@@ -12,6 +12,25 @@ let xmlNamespace = "http://www.w3.org/XML/1998/namespace"
 /// The properties CSS sets that are not presentation attributes.
 let cssOnlyProperties = ["mix-blend-mode", "isolation", "font-kerning"]
 
+/// The properties CSS may set: SVG's presentation attributes and what only
+/// CSS has, the shorthands `font` and `marker` with them. Not the geometry of
+/// SVG 1.1's attributes, which only SVG 2 lets style set, nor any other
+/// attribute (`class`, `href`, a filter's `dx`). In order.
+let svgStyleProperties = [
+    "alignment-baseline", "background-color", "baseline-shift", "clip-path", "clip-rule", "color", "color-interpolation",
+    "color-interpolation-filters", "color-rendering", "cursor", "direction", "display", "dominant-baseline",
+    "enable-background", "fill", "fill-opacity", "fill-rule", "filter", "flood-color", "flood-opacity", "font",
+    "font-family", "font-feature-settings", "font-kerning", "font-optical-sizing", "font-size", "font-size-adjust",
+    "font-stretch", "font-style", "font-variant", "font-variant-caps", "font-variation-settings", "font-weight",
+    "glyph-orientation-horizontal", "glyph-orientation-vertical", "image-rendering", "isolation", "kerning",
+    "letter-spacing", "lighting-color", "marker", "marker-end", "marker-mid", "marker-start", "mask", "mask-type",
+    "mix-blend-mode", "opacity", "overflow", "paint-order", "pointer-events", "shape-rendering", "stop-color",
+    "stop-opacity", "stroke", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin",
+    "stroke-miterlimit", "stroke-opacity", "stroke-width", "text-anchor", "text-decoration", "text-orientation",
+    "text-overflow", "text-rendering", "transform", "transform-origin", "unicode-bidi", "vector-effect", "visibility",
+    "white-space", "word-spacing", "writing-mode",
+]
+
 /// The values of `image-rendering` that only CSS gives it.
 let cssOnlyImageRendering = ["smooth", "high-quality", "crisp-edges", "pixelated"]
 
@@ -76,9 +95,6 @@ let svgNoneInitially = ["clip-path", "filter", "marker-end", "marker-mid", "mark
 let svgNormalInitially = ["font-stretch", "font-style", "font-variant", "font-weight", "letter-spacing", "word-spacing"]
 
 let svgOneInitially = ["fill-opacity", "flood-opacity", "opacity", "stop-opacity", "stroke-opacity"]
-
-/// The geometry attributes, which only SVG 2 lets style set.
-let svgGeometryAttributes = ["x", "y", "width", "height", "r", "rx", "ry", "cx", "cy", "x1", "y1", "x2", "y2", "d", "points", "href"]
 
 /// An SVG document, read from its XML: the elements of SVG's namespace,
 /// each with its attributes and the properties its style sheets, `style`
@@ -227,6 +243,10 @@ struct SvgNode {
     /// The attributes, by local name (`href` for `xlink:href` too,
     /// `xml:space`), and over them the properties of the cascade.
     var props: [String: String]
+
+    /// Whether CSS set the `transform`, whose lengths and angles then have
+    /// units.
+    var cssTransform: Bool = false
 
     /// The node this one is in; -1 for the root.
     var parent: Int
@@ -416,6 +436,15 @@ struct SvgBuilder {
     var limit: Int
     var elements: Int = 0
 
+    /// The elements' attributes as they are written, which selectors are
+    /// matched against, where one tests any; and those left out of an
+    /// element's properties, as CSS alone gives it them.
+    var written: [String: String][] = []
+    var leftOut: [Int: [String: String]] = [:]
+
+    /// The elements' classes, where there are rules.
+    var classes: [String: Bool][] = []
+
     init(limit: Int) {
         self.limit = limit
     }
@@ -437,6 +466,7 @@ struct SvgBuilder {
                 // of the name is not one of them.
                 let name = attribute.localName
                 if cssOnlyProperties.contains(name) || (name == "image-rendering" && cssOnlyImageRendering.contains(attribute.value)) {
+                    leftOut[nodes.count, default: [:]][name] = attribute.value
                     continue
                 }
 
@@ -493,14 +523,11 @@ struct SvgBuilder {
         nodes[parent].children.append(index)
     }
 
-    /// Whether CSS may set the property: not the geometry of SVG 1.1's
-    /// attributes, which only SVG 2 lets style set.
-    fn isStyleProperty(_ name: String) -> Bool => !svgGeometryAttributes.contains(name)
-
     /// Sets the property a declaration of CSS gives the element, each of
-    /// those of a shorthand (`marker`, which is no attribute) for it.
+    /// those of a shorthand (`marker`, which is no attribute) for it; one CSS
+    /// may not set is left out.
     mutating fn declare(_ index: Int, _ d: CssDeclaration) {
-        if !isStyleProperty(d.name) {
+        if case .Err(_) = svgStyleProperties.binarySearch(for: d.name) {
             return
         }
 
@@ -520,16 +547,36 @@ struct SvgBuilder {
         }
 
         nodes[index].props[d.name] = d.value
+        if d.name == "transform" {
+            nodes[index].cssTransform = true
+        }
     }
 
     /// Gives each element the properties of the style sheets and of its
     /// `style` attribute, over its presentation attributes: the sheets'
     /// rules in order of specificity and then of the sheets, `!important`
-    /// declarations after all others.
+    /// declarations after all others. An element is tried with the rules of
+    /// its id, its classes and its type alone.
     mutating fn cascade() {
         var rules: CssRule[] = []
         for sheet in sheets {
             parseStyleSheet(sheet, into: &rules)
+        }
+
+        let groups = CssRuleGroups(&rules)
+        if !rules.isEmpty {
+            classes = nodes.map { node in
+                var found: [String: Bool] = [:]
+                for name in (node.props["class"] ?? "").splitWhitespace() {
+                    found[String(name)] = true
+                }
+
+                return found
+            }
+        }
+
+        if rules.contains(where: { $0.selector.compounds.contains { !$0.attributes.isEmpty } }) {
+            written = nodes.map { $0.props }
         }
 
         for i in 0..<nodes.count {
@@ -537,17 +584,13 @@ struct SvgBuilder {
                 continue
             }
 
-            var matched: CssRule[] = []
-            for rule in rules {
-                if matches(rule.selector, i) {
-                    matched.append(rule)
-                }
-            }
-
-            matched.sort(by: { a, b in a.specificity < b.specificity || (a.specificity == b.specificity && a.order < b.order) })
             var important: CssDeclaration[] = []
-            for rule in matched {
-                for d in rule.declarations {
+            for k in rules.isEmpty ? [] : groups.candidates(id: nodes[i].props["id"], classes: classes[i], type: nodes[i].name) {
+                if !matches(rules[k].selector, i) {
+                    continue
+                }
+
+                for d in rules[k].declarations {
                     if d.important {
                         important.append(d)
                     } else {
@@ -653,33 +696,22 @@ struct SvgBuilder {
     }
 
     fn matchesCompound(_ compound: CssCompound, _ index: Int) -> Bool {
-        let node = nodes[index]
-        if compound.type != "" && compound.type != "*" && compound.type != node.name {
+        if compound.type != "" && compound.type != "*" && compound.type != nodes[index].name {
             return false
         }
 
-        if compound.id != "" && node.props["id"] != compound.id {
+        if compound.id != "" && nodes[index].props["id"] != compound.id {
             return false
         }
 
-        if !compound.classes.isEmpty {
-            let classes = (node.props["class"] ?? "").splitWhitespace()
-            for c in compound.classes {
-                var found = false
-                for k in classes {
-                    if k == c {
-                        found = true
-                    }
-                }
-
-                if !found {
-                    return false
-                }
+        for c in compound.classes {
+            if classes[index][c] == none {
+                return false
             }
         }
 
         for test in compound.attributes {
-            guard let actual = node.props[test.name] else { return false }
+            guard let actual = written[index][test.name] ?? leftOut[index]?[test.name] else { return false }
             if let v = test.value {
                 if actual != v {
                     return false
@@ -688,7 +720,7 @@ struct SvgBuilder {
         }
 
         if compound.firstChild {
-            let parent = node.parent
+            let parent = nodes[index].parent
             if parent < 0 {
                 return false
             }

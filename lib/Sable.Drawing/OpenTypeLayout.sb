@@ -180,11 +180,27 @@ struct LayoutBytes: Sendable {
 /// A lookup of GSUB or GPOS as read: where its subtables are (an
 /// extension's resolved to what it wraps), their type, its flags and its
 /// mark filtering set.
-struct LayoutLookup {
-    var type: Int
-    var flag: Int
-    var markSet: Int
-    var subtables: Int[]
+@immutable
+final class LayoutLookup {
+    let type: Int
+    let flag: Int
+    let markSet: Int
+    let subtables: Int[]
+
+    init(type: Int, flag: Int, markSet: Int, subtables: Int[]) {
+        self.type = type
+        self.flag = flag
+        self.markSet = markSet
+        self.subtables = subtables
+    }
+
+    /// One of nothing.
+    init() {
+        type = 0
+        flag = 0
+        markSet = 0
+        subtables = []
+    }
 }
 
 /// GSUB or GPOS: its scripts, features and lookups.
@@ -196,17 +212,36 @@ struct LayoutTable: Sendable {
     /// is, for a variable font at its coordinates: 0 for none.
     let substitutions: Int
 
-    init(_ data: LayoutBytes, extensionType: Int, substitutions: Int = 0) {
+    /// How many lookups are read: those of the list, or as many of the
+    /// first of them as `readableLookups` allows.
+    let lookupCount: Int
+
+    /// Those read so far: none for no table.
+    let lookups: KeptLookups?
+
+    /// The table with its lookups' keeper, or one made for it.
+    init(_ data: LayoutBytes, extensionType: Int, substitutions: Int = 0, lookups: KeptLookups? = none) {
         self.data = data
         self.extensionType = extensionType
         self.substitutions = substitutions
+        self.lookups = lookups ?? KeptLookups(data)
+        lookupCount = self.lookups!.count
+    }
+
+    /// No table.
+    static var empty: LayoutTable => LayoutTable()
+
+    init() {
+        data = LayoutBytes([], none)
+        extensionType = 7
+        substitutions = 0
+        lookups = none
+        lookupCount = 0
     }
 
     var scriptList: Int => data.u16(4)
     var featureList: Int => data.u16(6)
     var lookupList: Int => data.u16(8)
-
-    var lookupCount: Int => data.u16(lookupList)
 
     /// The table of the feature of the index in the list: the one its
     /// variation puts in its place, where one does.
@@ -235,48 +270,133 @@ struct LayoutTable: Sendable {
         return list + data.u16(list + 6 + 6 * index)
     }
 
-    /// The lookup of the index: no subtables where there is none.
+    /// The lookup of the index, read the first time it is asked for.
     fn lookup(_ index: Int) -> LayoutLookup {
-        var result = LayoutLookup(type: 0, flag: 0, markSet: 0, subtables: [])
-        if index >= lookupCount {
-            return result
+        guard let kept = lookups, index < kept.count else { return LayoutLookup() }
+        if let read = kept.read.withLock({ $0[index] }) {
+            return read
         }
 
-        let at = lookupList + data.u16(lookupList + 2 + 2 * index)
+        let read = readLookup(index) ?? kept.empty
+        kept.read.withLock { $0[index] = read }
+        return read
+    }
+
+    /// The lookup of the index as a plan has it.
+    fn planned(_ index: Int) -> PlannedLookup {
+        let lookup = self.lookup(index)
+        var entries = 0
+        // One applied from the end of the run has no use for a digest.
+        let digest = extensionType == 7 && lookup.type == 8 ? .all : digestOf(lookup, &entries)
+        // Its coverages are read some 64 times as fast as a rule is tried.
+        return PlannedLookup(lookup: lookup, digest: digest, cost: 1 + lookup.subtables.count + entries / 64)
+    }
+
+    /// The glyphs of the Coverage table at the offset added to the digest.
+    /// `entries` counts them, and the digest is of every glyph where they
+    /// are more than `maximumDigestEntries`.
+    fn addCoverage(_ digest: inout LayoutDigest, _ at: Int, _ entries: inout Int) {
+        let format = data.u16(at)
+        let count = data.u16(at + 2)
+        entries += count
+        if entries > maximumDigestEntries {
+            digest = .all
+        } else if format == 1 {
+            for k in 0..<count {
+                let g = data.u16(at + 4 + 2 * k)
+                digest.add(g, g)
+            }
+        } else if format == 2 {
+            for k in 0..<count {
+                let r = at + 4 + 6 * k
+                if data.u16(r) <= data.u16(r + 2) {
+                    digest.add(data.u16(r), data.u16(r + 2))
+                }
+            }
+        } else {
+            digest = .all
+        }
+    }
+
+    /// The digest of the glyphs the lookup's subtables may apply at: those
+    /// of the coverage of each one's first glyph, which `entries` counts.
+    fn digestOf(_ lookup: LayoutLookup, _ entries: inout Int) -> LayoutDigest {
+        let substituting = extensionType == 7
+        var digest = LayoutDigest.empty
+        for s in lookup.subtables {
+            let type = lookup.type
+            let format = data.u16(s)
+            let context = substituting ? (type == 5 || type == 6) : (type == 7 || type == 8)
+            if context && format == 3 {
+                if (substituting && type == 5) || (!substituting && type == 7) {
+                    addCoverage(&digest, s + data.u16(s + 6), &entries)
+                } else {
+                    let inputAt = s + 4 + 2 * data.u16(s + 2)
+                    addCoverage(&digest, s + data.u16(inputAt + 2), &entries)
+                }
+            } else {
+                addCoverage(&digest, s + data.u16(s + 2), &entries)
+            }
+
+            if digest.low == ~0 && digest.middle == ~0 && digest.high == ~0 {
+                break
+            }
+        }
+
+        return digest
+    }
+
+    /// The lookup of the index: none where it has no subtables. Those
+    /// whose offsets are past the table's end are none, however many the
+    /// lookup says it has, and nor is one whose offset is 0.
+    fn readLookup(_ index: Int) -> LayoutLookup? {
+        let offset = index >= lookupCount ? 0 : data.u16(lookupList + 2 + 2 * index)
+        if offset == 0 {
+            return none
+        }
+
+        let at = lookupList + offset
         let declared = data.u16(at)
-        result.type = declared
-        result.flag = data.u16(at + 2)
+        var type = declared
+        let flag = data.u16(at + 2)
+        var markSet = 0
+        var subtables: Int[] = []
         let count = data.u16(at + 4)
-        if (result.flag & 0x10) != 0 {
-            result.markSet = data.u16(at + 6 + 2 * count)
+        if (flag & 0x10) != 0 {
+            markSet = data.u16(at + 6 + 2 * count)
         }
 
-        for k in 0..<count {
-            let s = at + data.u16(at + 6 + 2 * k)
+        for k in 0..<heldSubtables(data, at) {
+            let place = data.u16(at + 6 + 2 * k)
+            if place == 0 {
+                continue
+            }
+
+            let s = at + place
             if declared == extensionType {
                 if data.u16(s) != 1 {
                     continue
                 }
 
                 let wrapped = data.u16(s + 2)
-                let offset = data.u32(s + 4)
-                if wrapped == extensionType || offset == 0 || s + offset >= data.length {
+                let inner = data.u32(s + 4)
+                if wrapped == extensionType || inner == 0 || s + inner >= data.length {
                     continue
                 }
 
-                if result.subtables.isEmpty {
-                    result.type = wrapped
-                } else if result.type != wrapped {
+                if subtables.isEmpty {
+                    type = wrapped
+                } else if type != wrapped {
                     continue
                 }
 
-                result.subtables.append(s + offset)
+                subtables.append(s + inner)
             } else {
-                result.subtables.append(s)
+                subtables.append(s)
             }
         }
 
-        return result
+        return subtables.isEmpty ? none : LayoutLookup(type: type, flag: flag, markSet: markSet, subtables: subtables)
     }
 
     /// The offset of the script's table, falling back to `DFLT`, `dflt`
@@ -496,6 +616,30 @@ struct LayoutTable: Sendable {
     }
 }
 
+/// How many subtables the lookup at the offset has: those it says, as far as
+/// their offsets are in the table.
+fn heldSubtables(_ data: LayoutBytes, _ at: Int) -> Int => data.u16(at + 4).min(((data.length - at - 6) / 2).max(0))
+
+/// How many of the GSUB or GPOS table's lookups, from the first, are read:
+/// so many that their subtables are no more than the table has bytes. A
+/// subtable takes 8 bytes and more with its offset, so that only a table
+/// whose lookups are one and the same has more, by which some kilobytes
+/// could say they are billions of them.
+fn readableLookups(_ data: LayoutBytes) -> Int {
+    let list = data.u16(8)
+    let count = list == 0 ? 0 : data.u16(list).min((data.length - list - 2).max(0) / 2)
+    var left = data.length
+    for k in 0..<count {
+        let offset = data.u16(list + 2 + 2 * k)
+        left -= offset == 0 ? 0 : heldSubtables(data, list + offset)
+        if left < 0 {
+            return k
+        }
+    }
+
+    return count
+}
+
 /// The most conditions of a table's feature variations that are looked at:
 /// their sets may share them.
 let maximumFeatureConditions: Int = 1 << 16
@@ -617,24 +761,13 @@ public struct OpenTypeLayout: Sendable {
         let gsubData = LayoutBytes(font.bytes, font.findTable("GSUB"))
         let gposData = LayoutBytes(font.bytes, font.findTable("GPOS"))
         let gdefData = LayoutBytes(font.bytes, font.findTable("GDEF"))
-        try checkLayoutHeader(gsubData, "GSUB")
-        try checkLayoutHeader(gposData, "GPOS")
-        if !gdefData.isEmpty {
-            if gdefData.length < 12 || gdefData.u16(0) != 1 {
-                throw .Corrupt("a GDEF table of no version known")
-            }
-
-            for at in [4, 6, 8, 10] {
-                if gdefData.u16(at) >= gdefData.length {
-                    throw .Corrupt("a GDEF table whose lists are outside it")
-                }
-            }
+        let places = font.layoutPlaces()
+        if let e = places.error {
+            throw e
         }
 
-        let substituting = gsubData.u16(2) == 0 ? 0 : chosenSubstitutions(gsubData, font.coordinates)
-        let positioning = gposData.u16(2) == 0 ? 0 : chosenSubstitutions(gposData, font.coordinates)
-        gsub = LayoutTable(gsubData, extensionType: 7, substitutions: substituting)
-        gpos = LayoutTable(gposData, extensionType: 9, substitutions: positioning)
+        gsub = LayoutTable(gsubData, extensionType: 7, substitutions: places.substitutions, lookups: places.gsub)
+        gpos = LayoutTable(gposData, extensionType: 9, substitutions: places.positioning, lookups: places.gpos)
         gdef = GlyphDefinitions(gdefData)
     }
 
@@ -691,6 +824,44 @@ fn checkLayoutHeader(_ data: LayoutBytes, _ name: String) throws(FontError) {
     for at in [4, 6, 8] {
         if data.u16(at) >= data.length {
             throw .Corrupt("a \(name) table whose lists are outside it")
+        }
+    }
+}
+
+extension Font {
+    /// Where its layout tables' parts are, or what is wrong with a header.
+    fn findLayoutPlaces() -> LayoutPlaces {
+        let gsub = LayoutBytes(bytes, findTable("GSUB"))
+        let gpos = LayoutBytes(bytes, findTable("GPOS"))
+        do {
+            try checkLayoutHeader(gsub, "GSUB")
+            try checkLayoutHeader(gpos, "GPOS")
+            try checkDefinitionsHeader(LayoutBytes(bytes, findTable("GDEF")))
+        } catch {
+            let nothing = KeptLookups(LayoutBytes([], none))
+            return LayoutPlaces(error: error, substitutions: 0, positioning: 0, gsub: nothing, gpos: nothing)
+        }
+
+        let substituting = gsub.u16(2) == 0 ? 0 : chosenSubstitutions(gsub, coordinates)
+        let positioning = gpos.u16(2) == 0 ? 0 : chosenSubstitutions(gpos, coordinates)
+        return LayoutPlaces(error: none, substitutions: substituting, positioning: positioning, gsub: KeptLookups(gsub), gpos: KeptLookups(gpos))
+    }
+}
+
+/// Throws unless the GDEF table is absent or has a version 1 and its lists
+/// inside it.
+fn checkDefinitionsHeader(_ data: LayoutBytes) throws(FontError) {
+    if data.isEmpty {
+        return
+    }
+
+    if data.length < 12 || data.u16(0) != 1 {
+        throw .Corrupt("a GDEF table of no version known")
+    }
+
+    for at in [4, 6, 8, 10] {
+        if data.u16(at) >= data.length {
+            throw .Corrupt("a GDEF table whose lists are outside it")
         }
     }
 }

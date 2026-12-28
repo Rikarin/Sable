@@ -129,7 +129,8 @@ static void watchdog_main(void *argument) {
             // is writing.
             coverage_write();
             terminal_restore();
-            _Exit(WATCHDOG_STATUS);
+            // Nor a loaded library's code, which may wait as well (#6321).
+            stop_at_once(WATCHDOG_STATUS);
         }
 
         watchdog_told = true;

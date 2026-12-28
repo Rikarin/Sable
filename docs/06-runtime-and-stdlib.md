@@ -1710,9 +1710,9 @@ Sable.IO            Reader Writer Seekable (and async ones, both of which with a
                     copy-on-write mappings as a U8 array, flush, advise,
                     resize), Pipe with PipeReader PipeWriter (pooled
                     segments, ByteSequence views, consumed/examined,
-                    backpressure, copied to and from streams), the
-                    standard streams as handles and redirected to files
-                    (ConsoleRedirection),
+                    backpressure, ended by an error, copied to and from
+                    streams), the standard streams as handles and
+                    redirected to files (ConsoleRedirection),
                     OsString and OsStr (the system's own text, whether or
                     not it is UTF-8), Environment (variables and arguments
                     as text and as OsString, set and removed under
@@ -1746,7 +1746,8 @@ Sable.IO.Hashing    the non-cryptographic hashes, System.IO.Hashing's: Crc32
 Sable.IO.Archives   ZipArchive (random access by the central directory,
                     Zip64) ZipWriter (to anything, with descriptors) Zip
                     (create, extract, update), TarReader TarWriter (old,
-                    ustar, pax and GNU headers) Tar; async writers and a
+                    ustar, pax and GNU headers) Tar, SevenZipArchive, and
+                    Archive for any of the three; async writers and a
                     reader; extraction that stays in its directory, with
                     limits (below)
 Sable.Net           Url (WHATWG URL parsing, as browsers do: WPT's
@@ -2129,7 +2130,8 @@ Sable.Concurrency   Channel and ThrowingChannel (unbounded, or bounded with
                     ConcurrentQueue (lock-free) ConcurrentStack
                     ConcurrentBag (striped by thread),
                     CancellationTokenSource/CancellationToken (handlers,
-                    linked, cancel(after:), withCancellation), Promise,
+                    linked, cancel(after:), cancel(when:),
+                    withCancellation), Promise,
                     Continuation (checked; a leak traps in debug),
                     withTimeout, race, whenAll/whenAny/whenEach,
                     withDiscardingTaskGroup (children let go of as they
@@ -3702,6 +3704,15 @@ as good as `zstd --train`'s.
 
 `Sable.IO.Archives` reads and writes zip and tar, and reads 7z.
 
+- **`Archive`** is an archive of any of the three, known by how it begins and
+  not by its name (but tar compressed by brotli or as zlib does, which only a
+  file's name says). It is opened from a file, from memory or from any
+  `Reader & Seekable`, and read from there as long as it is; `entry(named:)`,
+  `reader(for:)`, `read` and `extract` are as those of `ZipArchive` and
+  `SevenZipArchive`, a zip's password among them. Opening one stops at
+  `ArchiveLimits`: the entries, and the bytes that list them. Entries of a
+  compressed tar or a solid 7z folder are decompressed once where they are
+  read in their order, in part or whole.
 - **Extraction stays in its directory.** A name with "..", a root, a drive or
   a zero in it fails, with "/" between its parts or a backslash; on Windows,
   and where `portableNames` asks, so do devices' names and those Windows
@@ -3712,13 +3723,27 @@ as good as `zstd --train`'s.
   a file that is. Set-id bits are dropped. Limits bound the entries, each
   one's bytes and all of them; a program that swaps directories meanwhile is
   not defended against.
+- **Some of the entries, by other names.** `extract(to:options:_:)`, of
+  `Archive`, `ZipArchive`, `SevenZipArchive`, `Zip` and `Tar` alike, asks a
+  closure where each `ArchiveEntry` goes: a name in the directory, or none to
+  pass it over. `ExtractOptions.strippedComponents` leaves out so many of the
+  first parts of that name, or of the entry's own where there is no closure
+  (`tar --strip-components`), and passes over what has no more. Everything
+  above is asked of the name that comes of it, and nothing of the archive's
+  own: a symbolic link's target is looked at from where the link is made. The
+  whole of a name is refused where it leads out, the parts left out too. A
+  tar's hard link is made to where the file it names went, and fails where
+  that was passed over, as its bytes are gone by then.
 - **Zip** takes what the central directory says, and refuses an entry whose
   own header says another name or method, entries that overlap (the bombs
   that are a thousand times their size are made so), and bytes that are more,
   fewer or others than said. Names are UTF-8 where they say so, or are so on
-  Unix, else code page 437. A time is the extended field's, in UTC, or
-  MS-DOS's, as if it were. An entry is stored, or by deflate, bzip2, LZMA, xz
+  Unix, else code page 437. A time is the extended field's or NTFS's, in
+  UTC, or MS-DOS's, as if it were. An entry is stored, or by deflate, bzip2, LZMA, xz
   or Zstandard (`ZipMethod`), read and written, or by Deflate64, read only.
+  `Zip.update` keeps the fields of the entries it leaves alone, whichever
+  program's they are, their internal attributes and the version they need,
+  but for Zip64's field, which it makes anew.
 - **Tar** refuses sparse files, and a header's records of more than a
   megabyte, as it does all that its global headers say. Those give each entry
   after them the fields it has none of its own for (a time, a user); the rest
@@ -4359,8 +4384,12 @@ place.
   it under the child's lock, the lock a signal is sent under: a signal never
   goes to an identifier that may be another process's. A child is reaped
   whether or not it is waited for. `kill(tree: true)` ends the job a child
-  was put in before it ran on Windows; elsewhere it stops each process, then
-  ends its children and it, which does not reach one whose parent has ended.
+  was put in before it ran on Windows; elsewhere it stops each process, waits
+  until nothing of it runs (one in a `fork` goes on to the end of it), and
+  lists what they started until nothing new comes, then ends them all. It does
+  not reach one whose parent had ended before. A process is signaled only
+  while it is the one that was listed: by its start, and on Linux through a
+  descriptor of it.
 - **Signals.** The handler notes the signal and writes to a pipe; a thread
   reads it and wakes the tasks listening. What the signal did before is put
   back when the last of them goes. A task waiting for a signal does not keep
@@ -4425,8 +4454,9 @@ place.
 stream may be a terminal, whose size is not told and whose mode cannot be
 set) whether a stream is one, its size, and to put standard input in raw
 mode; the rest — styles, the cursor, the alternate screen, `cursorPosition` —
-is escape sequences, written only where standard output shows them
-(`ColorSupport`: NO_COLOR, CLICOLOR_FORCE, TERM, COLORTERM). Windows' console
+is escape sequences, written only where standard output shows them: styles
+as `ColorSupport` says (NO_COLOR, CLICOLOR_FORCE, TERM, COLORTERM), the rest
+where it is a terminal, whatever CLICOLOR_FORCE says. Windows' console
 is asked to read them (virtual terminal processing) and to send keys as a
 terminal does (virtual terminal input); its keys are read as events, UTF-16
 made UTF-8. `KeyEvent.decode` reads what terminals send, xterm's, the Linux

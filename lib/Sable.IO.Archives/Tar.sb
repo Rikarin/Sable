@@ -79,21 +79,24 @@ public struct Tar {
     /// and pipes are passed over. An archive compressed is known by how it
     /// begins (`Compression.detect`), and by brotli by its name.
     public static fn extract<Source: PathLike, Target: PathLike>(_ path: Source, to directory: Target, options: ExtractOptions = ExtractOptions()) throws(IoError) {
-        let file = try File.open(path)
-        guard let packing = try Tar.compression(file, path.filePath) else {
-            try Tar.extract(reading: BufferedReader(file), to: directory, options: options)
-            return
-        }
-
-        try Tar.extract(reading: ArchiveInput(Compression.reader(file, format: packing)), to: directory, options: options)
+        try Tar.extract(reading: try Tar.input(path.filePath), to: directory, options: options)
     }
 
-    /// The format a tar file is compressed in, by how it begins or, for
-    /// brotli, its name; its position is at its start again after.
-    static fn compression(_ file: FileHandle, _ path: FilePath) throws(IoError) -> CompressionFormat? {
-        let start = try file.read(at: 0, upTo: TarHeader.size)
-        // Windows moves the position there, too.
-        try file.seek(0, from: .Start)
+    /// The same, of the entries that the closure gives a name, by that name:
+    /// see `extract(reading:to:options:_:)`.
+    public static fn extract<Source: PathLike, Target: PathLike>(_ path: Source, to directory: Target, options: ExtractOptions = ExtractOptions(), _ place: (ArchiveEntry) throws(IoError) -> String?) throws(IoError) {
+        try Tar.extract(reading: try Tar.input(path.filePath), to: directory, options: options, place)
+    }
+
+    /// The archive in a file, decompressed.
+    static fn input(_ path: FilePath) throws(IoError) -> TarInput {
+        let source = try ArchiveSource(try File.open(path))
+        return TarInput(source, Tar.compression(try source.read(at: 0, upTo: TarHeader.size), path))
+    }
+
+    /// The format a tar archive is compressed in, by how it begins or, for
+    /// brotli, the name of its file, if it is one's.
+    static fn compression(_ start: U8[], _ path: FilePath?) -> CompressionFormat? {
         // A tar header's name may begin as a format's bytes do ("BZh9.txt"):
         // its sum says what it is.
         if TarHeader.begins(start) {
@@ -104,7 +107,7 @@ public struct Tar {
             return found
         }
 
-        let named = CompressionFormat.of(fileExtension: path.pathExtension ?? "")
+        let named = CompressionFormat.of(fileExtension: path?.pathExtension ?? "")
         return named == .Brotli || named == .Zlib ? named : none
     }
 
@@ -114,15 +117,92 @@ public struct Tar {
         let extraction = try Extraction(directory.filePath, options)
         while let entry = try reader.next() {
             try extraction.count()
-            match entry.kind {
-                case .Directory => { try extraction.directory(entry.name, mode: entry.mode, modified: entry.modified) }
-                case .Symlink   => { try extraction.link(entry.name, to: entry.linkTarget) }
-                case .HardLink  => { try extraction.hardLink(entry.name, to: entry.linkTarget) }
-                case .File      => { try extraction.file(entry.name, mode: entry.mode, modified: entry.modified, reading: &reader) }
-                case _          => { }
+            if !Tar.isExtracted(entry) {
+                continue
+            }
+
+            if let parts = try extraction.parts(entry.name, isLink: entry.kind == .Symlink) {
+                let target = entry.kind == .HardLink ? try extraction.parts(entry.linkTarget) : none
+                try Tar.make(entry, entry.name, parts, target: target, extraction, &reader)
             }
         }
 
         try extraction.finish()
     }
+
+    /// The same, of some of the entries, or by other names.
+    ///
+    /// The closure says where each goes, by a name in the directory: the
+    /// entry's own (`ArchiveEntry.name`) or another, or none to pass it over.
+    /// It is held to what an archive's own name is, after the closure and
+    /// `ExtractOptions.strippedComponents`, which is of the name it gives.
+    /// A hard link is made to where the file it names was extracted, and fails
+    /// where that was passed over.
+    ///
+    /// ```sable
+    /// import Sable.Text
+    ///
+    /// let writer = TarWriter(MemoryStream())
+    /// try! writer.add(TarEntry("docs/a.md"), "about".utf8Bytes())
+    /// try! writer.add(TarEntry("src/a.sb"), "code".utf8Bytes())
+    /// try! writer.finish()
+    /// let temp = try! Temp.directory()
+    /// try! Tar.extract(reading: MemoryStream(writer.inner.bytes), to: temp.path) { entry in
+    ///     entry.name.hasPrefix("docs/") ? "manual/\(entry.name.dropFirst(5))" : none
+    /// }
+    /// assert(try! File.read(temp.path.appending("manual/a.md")) == "about")
+    /// assert(!File.exists(temp.path.appending("src")))
+    /// ```
+    public static fn extract<Source: Reader, Target: PathLike>(reading source: Source, to directory: Target, options: ExtractOptions = ExtractOptions(), _ place: (ArchiveEntry) throws(IoError) -> String?) throws(IoError) {
+        var reader = TarReader(source)
+        let extraction = try Extraction(directory.filePath, options)
+        // Where each name's last entry went, for the hard links to it.
+        var placed: [String: TarPlace] = [:]
+        var i = -1
+        while let entry = try reader.next() {
+            i += 1
+            try extraction.count()
+            if !Tar.isExtracted(entry) {
+                continue
+            }
+
+            let target = entry.kind == .HardLink ? placed[ArchiveNames.key(entry.linkTarget)] : none
+            let size = entry.kind == .HardLink ? target?.size ?? 0 : entry.size
+            var parts: String[]? = none
+            if let name = try place(Archive.entry(entry, size: size, index: i)) {
+                parts = try extraction.parts(name, isLink: entry.kind == .Symlink)
+                if let given = parts {
+                    try Tar.make(entry, name, given, target: target?.parts, extraction, &reader)
+                }
+            }
+
+            placed[ArchiveNames.key(entry.name)] = TarPlace(parts: parts, size: size)
+        }
+
+        try extraction.finish()
+    }
+
+    /// Whether an entry is of a kind that is extracted.
+    static fn isExtracted(_ entry: TarEntry) -> Bool => match entry.kind {
+        case .File | .Directory | .Symlink | .HardLink => true
+        case _                                         => false
+    }
+
+    /// An entry made what it is, by the parts of its name; of a hard link,
+    /// with those of its target.
+    static fn make<Source: Reader>(_ entry: TarEntry, _ name: String, _ parts: String[], target: String[]?, _ extraction: Extraction, _ reader: inout TarReader<Source>) throws(IoError) {
+        match entry.kind {
+            case .Directory => { try extraction.directory(name, parts, mode: entry.mode, modified: entry.modified) }
+            case .Symlink   => { try extraction.link(name, parts, to: entry.linkTarget) }
+            case .HardLink  => { try extraction.hardLink(name, parts, to: entry.linkTarget, target) }
+            case _          => { try extraction.file(name, parts, mode: entry.mode, modified: entry.modified, reading: &reader) }
+        }
+    }
+}
+
+/// Where a tar archive's entry was extracted to: no parts where it was passed
+/// over. And how many bytes it has, a hard link those of its file.
+struct TarPlace {
+    let parts: String[]?
+    let size: Int
 }

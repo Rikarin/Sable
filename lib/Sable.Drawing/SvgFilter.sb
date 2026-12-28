@@ -153,6 +153,12 @@ fn feFilterItems(_ text: String) -> FeItem[]? {
             return r.at >= b.count ? items : none
         }
 
+        if feStartsWith(b, r.at, "url(") {
+            guard let id = r.urlReference() else { return none }
+            items.append(FeItem(name: "url", link: id))
+            continue
+        }
+
         let nameStart = r.at
         while r.at < b.count && feIdentByte(b[r.at]) {
             r.at += 1
@@ -170,23 +176,6 @@ fn feFilterItems(_ text: String) -> FeItem[]? {
         var item = FeItem(name: name)
         let closed = r.at < b.count && b[r.at] == 0x29
         match name {
-            case "url" => {
-                if r.at >= b.count || b[r.at] != 0x23 {
-                    return none
-                }
-
-                r.at += 1
-                let start = r.at
-                while r.at < b.count && b[r.at] != 0x20 && b[r.at] != 0x29 {
-                    r.at += 1
-                }
-
-                if r.at == start {
-                    return none
-                }
-
-                item.link = .fromUtf8Lossy(b[start..<r.at])
-            }
             case "blur" => {
                 if closed {
                     item.lengths.append(SvgLength(0))
@@ -496,14 +485,24 @@ extension SvgRender {
         var layer = device * unrest
         var lb = layer.transform(zone)
         // At most the largest image allowed: the layer drawn at a smaller
-        // scale where it would be larger.
+        // scale where it would be larger, by its sides here and by its bytes
+        // below.
         let maxW = F32(options.imageLimits.maximumWidth < 16384 ? options.imageLimits.maximumWidth : 16384)
         let maxH = F32(options.imageLimits.maximumHeight < 16384 ? options.imageLimits.maximumHeight : 16384)
-        let bounds = deviceBox ?? RectF(x: 0, y: 0, width: lb.maxX.maximum(1), height: lb.maxY.maximum(1))
-        var limit = unrest.transform(RectF(x: bounds.x - 2 * bounds.width, y: bounds.y - 2 * bounds.height, width: 5 * bounds.width, height: 5 * bounds.height))
+        // Where the area drawn into is not known (an element drawn alone),
+        // the filters' region is all there is to go by.
+        var limit = lb
+        if let bounds = deviceBox {
+            limit = unrest.transform(RectF(x: bounds.x - 2 * bounds.width, y: bounds.y - 2 * bounds.height, width: 5 * bounds.width, height: 5 * bounds.height))
+        }
+
         let fw = lb.width.minimum(limit.width)
         let fh = lb.height.minimum(limit.height)
         var k = fw > maxW || fh > maxH ? (maxW / fw).minimum(maxH / fh) : 1
+        if !(k > 0) {
+            return 2
+        }
+
         var ibox = Rect.zero
         var tries = 0
         while true {
@@ -519,14 +518,14 @@ extension SvgRender {
             let own = Rect(x: feInt(lb.x.floor()), y: feInt(lb.y.floor()), width: feInt(lb.width.ceiling().maximum(1)), height: feInt(lb.height.ceiling().maximum(1)))
             guard let fit = feFit(own, maxBox) else { return 2 }
             ibox = fit
-            // The images it needs at one time: smaller ones where there are
-            // many.
+            // Smaller where the layer is more bytes than an image may be, or
+            // the images it needs at one time more than two such.
             let bytes = fit.width * fit.height * 4
-            if live == 1 || tries == 4 || bytes / 2 * live <= options.imageLimits.maximumBytes {
+            if tries == 4 || bytes <= options.imageLimits.maximumBytes && bytes / 2 * live <= options.imageLimits.maximumBytes {
                 break
             }
 
-            k = (F32(options.imageLimits.maximumBytes) / (F32(bytes / 2) * F32(live))).squareRoot() * 0.98
+            k = (F32(options.imageLimits.maximumBytes) / (F32(bytes / 2) * F32(live.max(2)))).squareRoot() * 0.98
             tries += 1
         }
 
@@ -1538,7 +1537,7 @@ extension SvgRender {
         } else if !href.trimmed().hasPrefix("#") {
             let style = styleOf(p.node)
             let aspect = parseAspect(prop(p.node, "preserveAspectRatio"))
-            drawHref(&canvas, href, RectF(x: 0, y: 0, width: p.rect.width, height: p.rect.height), aspect, style)
+            drawHref(&canvas, p.node, href, RectF(x: 0, y: 0, width: p.rect.width, height: p.rect.height), aspect, style)
         }
 
         ctms = savedCtms

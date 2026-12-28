@@ -3,10 +3,11 @@ module Sable.Drawing
 import Sable.Math.Geometry
 import Sable.Text
 
-// A text's shaping, as usvg's (text/layout.rs): each chunk shaped whole,
-// a line of bidirectional runs, in each span's font, with the host's
-// fallback where a font lacks a character, and its glyphs grouped into
-// clusters.
+// A text's shaping: each chunk a line of bidirectional runs, each run of
+// spans of one font in them shaped alone, with the host's fallback where the
+// font lacks a character, and the glyphs grouped into clusters. (usvg shapes
+// the chunk whole in each font and exchanges the glyphs, so that a ligature
+// of one font swallows a letter of another.)
 
 /// A font a text is drawn with, and the metrics the layout takes from it,
 /// in its units.
@@ -92,36 +93,119 @@ fn os2Number(_ font: Font, _ at: Int) -> Int? {
 }
 
 /// The fonts a text is drawn with: those its spans ask the host for, by
-/// query, and the host's fallbacks.
+/// query, and the host's fallbacks; and the faces of them, each font at the
+/// values its axes are given, once.
 struct SvgTextFonts {
     var faces: SvgFontFace[] = []
+    var fonts: Font[] = []
+    var axes: FontAxis[][] = []
     var byQuery: [String: Int] = [:]
+    var byValues: [String: Int] = [:]
 
-    /// The face of the query's font, among `faces`; -1 where the host has
-    /// none.
-    mutating fn font(_ query: SvgFontQuery, _ options: SvgRenderOptions, _ variations: (String, F32)[:]) -> Int {
-        let key = "\(query.families)|\(query.weight)|\(query.italic)|\(query.stretch)|\(variations)"
-        if let k = byQuery[key] {
-            return k
+    /// The host's fallbacks (-1 for none), by the character and the faces
+    /// that lack it.
+    var fallbacks: [String: Int] = [:]
+
+    /// The face of the query's font at the values, among `faces`; -1 where
+    /// the host has none.
+    mutating fn face(_ query: SvgFontQuery, _ options: SvgRenderOptions, _ variations: (String, F32)[:]) -> Int {
+        let key = "\(query.families)|\(query.weight)|\(query.italic)|\(query.stretch)"
+        var index = byQuery[key] ?? -2
+        if index == -2 {
+            index = -1
+            if let font = options.fonts(query) {
+                index = add(font)
+            }
+
+            byQuery[key] = index
         }
 
-        var found = -1
-        if let font = options.fonts(query) {
-            if let face = SvgFontFace.of(font.varied(variations)) {
-                found = faces.count
-                faces.append(face)
+        return index < 0 ? -1 : face(index, variations)
+    }
+
+    /// The face, at the values, of the host's font for a character the
+    /// faces lack; -1 where it has none.
+    mutating fn fallback(_ character: Char, _ lacking: Int[], _ options: SvgRenderOptions, _ variations: (String, F32)[:]) -> Int {
+        let key = "\(character.codePoint) \(lacking)"
+        var index = fallbacks[key] ?? -2
+        if index == -2 {
+            index = -1
+            if let font = options.fallbackFont(character, lacking.map { faces[$0].font }) {
+                index = add(font)
+            }
+
+            fallbacks[key] = index
+        }
+
+        let found = index < 0 ? -1 : face(index, variations)
+        return lacking.contains(found) ? -1 : found
+    }
+
+    /// The font, among `fonts`: a font of the same bytes there already is
+    /// it.
+    mutating fn add(_ font: Font) -> Int {
+        let values = font.axisValues
+        // Among the last of them, for a host that makes a new one each time.
+        for k in (fonts.count - 64).max(0)..<fonts.count {
+            let known = fonts[k]
+            if known.collectionIndex == font.collectionIndex && known.bytes.sharesElements(with: font.bytes) {
+                let own = known.axisValues
+                if (0..<own.count).allSatisfy({ own[$0].1 == values[$0].1 }) {
+                    return k
+                }
             }
         }
 
-        byQuery[key] = found
-        return found
+        fonts.append(font)
+        axes.append(font.axes)
+        return fonts.count - 1
     }
 
-    mutating fn add(_ font: Font) -> Int {
-        guard let face = SvgFontFace.of(font) else { return -1 }
-        faces.append(face)
-        return faces.count - 1
+    /// The face of the font at the values, a later one of an axis over an
+    /// earlier: those of axes it has not, or past the axis's ends, make no
+    /// face of their own. -1 for a font that is of no use.
+    mutating fn face(_ index: Int, _ variations: (String, F32)[:]) -> Int {
+        var values: (String, F32)[] = []
+        var key = "\(index)"
+        for axis in axes[index] {
+            var value = axis.defaultValue
+            for (tag, given) in variations {
+                if tag == axis.tag && !given.isNaN {
+                    value = given.maximum(axis.minimum).minimum(axis.maximum)
+                }
+            }
+
+            values.append((axis.tag, value))
+            key += "|\(value)"
+        }
+
+        if let found = byValues[key] {
+            return found
+        }
+
+        var found = -1
+        if let face = SvgFontFace.of(fonts[index].varied(values)) {
+            found = faces.count
+            faces.append(face)
+        }
+
+        byValues[key] = found
+        return found
     }
+}
+
+/// A run of a chunk's bytes of one direction.
+struct SvgDirectionRun {
+    var start: Int
+    var end: Int
+    var direction: TextDirection
+}
+
+/// A run of a chunk's spans shaped alike: its bytes, and its first span.
+struct SvgFontRun {
+    var start: Int
+    var end: Int
+    var span: Int
 }
 
 /// A glyph of a shaped chunk: where in the chunk's bytes its cluster
@@ -142,9 +226,14 @@ struct SvgShapedGlyph {
 /// that make one, and where the layout puts it.
 struct SvgCluster {
     var byteIndex: Int
+
+    /// The chunk's span it is in, among the chunk's.
+    var span: Int
     var code: Int
     var width: F32
     var advance: F32
+
+    /// How much of the advance is space a `textLength` put after it.
     var lengthSpacing: F32 = 0
     var ascent: F32
     var descent: F32
@@ -156,12 +245,17 @@ struct SvgCluster {
     var size: F32
     var transform: Matrix3x2 = .identity
     var pathTransform: Matrix3x2 = .identity
+
+    /// How much longer along the line `textLength` makes its glyphs; its
+    /// width and advance have it already.
+    var stretch: F32 = 1
     var visible: Bool = true
 
     var height: F32 => ascent - descent
 
-    /// The transform of its glyphs: its path transform, then its own.
-    var fullTransform: Matrix3x2 => pathTransform * transform
+    /// The transform of its glyphs: its path transform and then, stretched
+    /// from its start, its own.
+    var fullTransform: Matrix3x2 => pathTransform * preScale(transform, stretch, 1)
 }
 
 // Transforms as usvg (tiny-skia) composes them: `pre` applies the given
@@ -179,148 +273,309 @@ fn preScale(_ m: Matrix3x2, _ x: F32, _ y: F32) -> Matrix3x2 => Matrix3x2(scale:
 fn nearZero(_ v: F32) -> Bool => v.abs() <= F32.leastNonzeroMagnitude * 4 || v == 0
 
 extension SvgRender {
-    /// The chunk's glyphs: shaped whole in its first span's font, each
-    /// other span's glyphs then shaped in its own font over them, cluster
-    /// by cluster.
-    fn chunkGlyphs(_ chunk: SvgTextChunk, _ fonts: inout SvgTextFonts) -> SvgShapedGlyph[] {
-        let text = String.fromUtf8Lossy(chunk.bytes)
-        // The chunk shaped in each font and with each feature asked for.
-        var shaped: [String: SvgShapedGlyph[]] = [:]
+    /// The chunk's glyphs, from the left: of each bidirectional run, those
+    /// of each run of one font in it. A span without a font has none.
+    fn chunkGlyphs(_ chunk: SvgTextChunk, _ items: SvgTextItem[], _ styles: SvgStyle[], _ fonts: inout SvgTextFonts) -> SvgShapedGlyph[] {
+        let runs = fontRuns(chunk)
         var glyphs: SvgShapedGlyph[] = []
-        var baseKey = ""
-        var first = true
-        for span in chunk.spans {
-            if span.font < 0 {
-                continue
-            }
-
-            var fresh: SvgShapedGlyph[] = []
-            if let found = shaped[span.shapingKey] {
-                fresh = found
-            } else {
-                fresh = shapeText(text, chunk.bytes, span, &fonts)
-                shaped[span.shapingKey] = fresh
-            }
-
-            if first {
-                glyphs = fresh
-                baseKey = span.shapingKey
-                first = false
-                continue
-            }
-
-            // The same font and features shape the same glyphs.
-            if span.shapingKey == baseKey {
-                continue
-            }
-
-            var used: [Int: Bool] = [:]
-            var i = 0
-            while i < fresh.count {
-                let g = fresh[i]
-                i += 1
-                if g.byteIndex < span.start || g.byteIndex >= span.end {
-                    continue
+        for run in directionRuns(chunk, items, styles) {
+            let start = run.start
+            let end = run.end
+            // The runs of fonts from the one `start` is in to the one before
+            // `end`.
+            let first = runs.partitionPoint { $0.end <= start }
+            let last = runs.partitionPoint { $0.start < end }
+            for k in first..<last {
+                let part = runs[run.direction == .LeftToRight ? k : first + last - 1 - k]
+                let span = chunk.spans[part.span]
+                if span.font >= 0 {
+                    glyphs.append(contentsOf: shapeText(chunk, start.max(part.start)..<end.min(part.end), run.direction, span, &fonts))
                 }
-
-                var at = -1
-                for j in 0..<glyphs.count {
-                    if glyphs[j].byteIndex == g.byteIndex {
-                        at = j
-                        break
-                    }
-                }
-
-                if at < 0 || used[at] != none {
-                    continue
-                }
-
-                used[at] = true
-                let before = glyphs[at].clusterLength
-                if before < g.clusterLength {
-                    // Fewer glyphs in the new font: the rest removed.
-                    for _ in 1..<g.clusterLength {
-                        if at + 1 < glyphs.count {
-                            glyphs.remove(at: at + 1)
-                        }
-                    }
-                } else if before > g.clusterLength {
-                    for j in 1..<before {
-                        if i < fresh.count {
-                            glyphs.insert(fresh[i], at: at + j)
-                            i += 1
-                        }
-                    }
-                }
-
-                glyphs[at] = g
             }
         }
 
         return glyphs
     }
 
-    /// The text shaped in the span's font and, where it lacks characters,
-    /// in fallback fonts the host finds.
-    fn shapeText(_ text: String, _ bytes: U8[], _ span: SvgTextSpanStyle, _ fonts: inout SvgTextFonts) -> SvgShapedGlyph[] {
-        var glyphs = shapeWith(text, span.font, span, fonts)
-        var used = [fonts.faces[span.font].font]
-        var rounds = 0
-        while rounds < 64 {
-            rounds += 1
-            var missing = -1
-            for g in glyphs {
-                if g.isMissing {
-                    missing = g.byteIndex
+    /// The chunk's runs of one direction from the left, as a paragraph of the
+    /// `<text>`'s `direction`. An element's `unicode-bidi` stands in it as
+    /// the control characters CSS Writing Modes 3 2.2 gives for it.
+    fn directionRuns(_ chunk: SvgTextChunk, _ items: SvgTextItem[], _ styles: SvgStyle[]) -> SvgDirectionRun[] {
+        var bytes: U8[] = []
+        // How many of the chunk's bytes come before each of `bytes`; empty
+        // where there is no other byte.
+        var before: Int[] = []
+        var controls: (String, String)[] = []
+        var any = false
+        for item in items {
+            let found = bidiControls(item, styles)
+            any = any || found.0 != ""
+            controls.append(found)
+        }
+
+        if any {
+            // The elements the text is in, outermost first.
+            var open: Int[] = []
+            fn put(_ text: String, _ at: Int) {
+                for b in text.utf8 {
+                    bytes.append(b)
+                    before.append(at)
+                }
+            }
+
+            for span in chunk.spans {
+                var within: Int[] = []
+                var at = items[span.item].parent
+                while at >= 0 {
+                    within.append(at)
+                    at = items[at].parent
+                }
+
+                within.reverse()
+                var same = 0
+                while same < open.count && same < within.count && open[same] == within[same] {
+                    same += 1
+                }
+
+                while open.count > same {
+                    put(controls[open.removeLast()].1, span.start)
+                }
+
+                for k in same..<within.count {
+                    put(controls[within[k]].0, span.start)
+                    open.append(within[k])
+                }
+
+                for k in span.start..<span.end {
+                    bytes.append(chunk.bytes[k])
+                    before.append(k)
+                }
+            }
+
+            while !open.isEmpty {
+                put(controls[open.removeLast()].1, chunk.bytes.count)
+            }
+
+            before.append(chunk.bytes.count)
+        } else {
+            bytes = chunk.bytes
+        }
+
+        let own = styles[items[0].style].text.isRightToLeft ? TextDirection.RightToLeft : .LeftToRight
+        let plain = prop(items[0].element, "unicode-bidi")?.trimmed() == "plaintext"
+        let paragraph = BidiParagraph(.fromUtf8Lossy(bytes), direction: plain ? none : own)
+        var runs: SvgDirectionRun[] = []
+        for run in paragraph.line(paragraph.range).runs {
+            var start = run.range.lowerBound.utf8Offset
+            var end = run.range.upperBound.utf8Offset
+            if any {
+                start = before[start]
+                end = before[end]
+            }
+
+            if start < end {
+                runs.append(SvgDirectionRun(start: start, end: end, direction: run.direction))
+            }
+        }
+
+        return runs
+    }
+
+    /// The control characters before and after an element's text for its
+    /// `unicode-bidi`; none for a text, and for the `<text>` those of an
+    /// override alone, as it is the paragraph.
+    fn bidiControls(_ item: SvgTextItem, _ styles: SvgStyle[]) -> (String, String) {
+        if item.isText {
+            return ("", "")
+        }
+
+        guard let value = prop(item.element, "unicode-bidi")?.trimmed() else { return ("", "") }
+        let backward = styles[item.style].text.isRightToLeft
+        let override = backward ? "\u{202E}" : "\u{202D}"
+        if item.parent < 0 {
+            return value == "bidi-override" || value == "isolate-override" ? (override, "\u{202C}") : ("", "")
+        }
+
+        return match value {
+            case "embed"            => (backward ? "\u{202B}" : "\u{202A}", "\u{202C}")
+            case "bidi-override"    => (override, "\u{202C}")
+            case "isolate"          => (backward ? "\u{2067}" : "\u{2066}", "\u{2069}")
+            case "isolate-override" => ("\u{2068}\(override)", "\u{202C}\u{2069}")
+            case "plaintext"        => ("\u{2068}", "\u{2069}")
+            case _                  => ("", "")
+        }
+    }
+
+    /// The chunk's runs of spans of one font and one setting of its
+    /// features. What is in one cluster with the character before it (a
+    /// mark, the second letter of a flag) is in that character's run.
+    fn fontRuns(_ chunk: SvgTextChunk) -> SvgFontRun[] {
+        var runs: SvgFontRun[] = []
+        // The clusters of the text up to `read`.
+        var clusters = ClusterState()
+        var read = 0
+        for (k, span) in chunk.spans.enumerated() {
+            var start = span.start
+            if let last = runs.last {
+                let before = chunk.spans[last.span]
+                if before.font == span.font && before.smallCaps == span.smallCaps && before.kerning == span.kerning {
+                    start = span.end
+                }
+            }
+
+            while start > 0 && start < span.end {
+                var continues = false
+                while read <= start {
+                    let (code, length) = decodeUtf8(chunk.bytes, read)
+                    continues = clusters.read(code, mark: code >= 0x300 && shapingCategory(code).isMark)
+                    read += length
+                }
+
+                if !continues {
                     break
                 }
+
+                start = read
             }
 
-            if missing < 0 {
-                break
+            if !runs.isEmpty {
+                runs[runs.count - 1].end = start
             }
 
-            let (code, _) = decodeUtf8(bytes, missing)
-            guard let c = Char.fromCodePoint(value: code) else { break }
-            guard let fallback = options.fallbackFont(c, used) else { break }
-            let face = fonts.add(fallback.varied(span.variations))
-            if face < 0 {
-                break
+            if start < span.end {
+                runs.append(SvgFontRun(start: start, end: span.end, span: k))
             }
+        }
 
-            let other = shapeWith(text, face, span, fonts)
-            var allMatched = true
-            for g in other {
-                if g.isMissing {
-                    allMatched = false
-                    break
-                }
+        return runs
+    }
+
+    /// The bytes of the chunk, of one font, shaped in it and, where it
+    /// lacks characters, in the fonts the host has for them. What none has
+    /// is the font's missing glyph.
+    fn shapeText(_ chunk: SvgTextChunk, _ range: Range<Int>, _ direction: TextDirection, _ span: SvgTextSpanStyle, _ fonts: inout SvgTextFonts) -> SvgShapedGlyph[] {
+        var glyphs = shapeWith(chunk, range, direction, span.font, span, fonts)
+        if !glyphs.contains(where: { $0.isMissing }) {
+            return glyphs
+        }
+
+        glyphs = withFallbacks(chunk, range, glyphs, direction, [span.font], &fonts)
+        let missing = fonts.faces[span.font].font.advance(of: .notdef)
+        for i in 0..<glyphs.count {
+            if glyphs[i].isMissing && glyphs[i].font != span.font {
+                glyphs[i].font = span.font
+                glyphs[i].width = missing
+                glyphs[i].dx = 0
+                glyphs[i].dy = 0
             }
-
-            if allMatched {
-                glyphs = other
-                break
-            }
-
-            if other.count != glyphs.count {
-                break
-            }
-
-            for i in 0..<glyphs.count {
-                if glyphs[i].isMissing && !other[i].isMissing {
-                    glyphs[i] = other[i]
-                }
-            }
-
-            used.append(fallback)
         }
 
         return glyphs
     }
 
-    /// The text shaped in one font: a line of left-to-right paragraph
-    /// level, each of its runs in its direction.
-    fn shapeWith(_ text: String, _ face: Int, _ span: SvgTextSpanStyle, _ fonts: SvgTextFonts) -> SvgShapedGlyph[] {
+    /// The glyphs, shaped of the range in the last of the faces, with those
+    /// of each run of clusters that have a missing one shaped again in the
+    /// host's fallback for its first character, and so on in that one's.
+    fn withFallbacks(_ chunk: SvgTextChunk, _ range: Range<Int>, _ glyphs: SvgShapedGlyph[], _ direction: TextDirection, _ lacking: Int[], _ fonts: inout SvgTextFonts) -> SvgShapedGlyph[] {
+        // The clusters in the text's order: each its first byte, the glyphs
+        // from which to which, and whether one is missing.
+        var clusters: (byte: Int, first: Int, end: Int, missing: Bool)[] = []
+        for (i, g) in glyphs.enumerated() {
+            if let last = clusters.last {
+                if last.byte == g.byteIndex {
+                    clusters[clusters.count - 1].end = i + 1
+                    clusters[clusters.count - 1].missing = last.missing || g.isMissing
+                    continue
+                }
+            }
+
+            clusters.append((g.byteIndex, i, i + 1, g.isMissing))
+        }
+
+        if direction == .RightToLeft {
+            clusters.reverse()
+        }
+
+        // The glyphs of the text's order, run by run.
+        var parts: SvgShapedGlyph[][] = []
+        var k = 0
+        while k < clusters.count {
+            let c = clusters[k]
+            let end = k + 1 < clusters.count ? clusters[k + 1].byte : range.upperBound
+            // No text needs more fonts than 64.
+            if c.missing && lacking.count < 64 {
+                var span = spanAt(chunk, c.byte)
+                let character = lackedCharacter(chunk, c.byte..<end, fonts.faces[lacking[lacking.count - 1]].font)
+                let face = fonts.fallback(character, lacking, options, chunk.spans[span].variations)
+                if face >= 0 {
+                    // With the clusters after it that lack a glyph too, up to
+                    // a span at other values of the fallback's axes.
+                    var next = k + 1
+                    while next < clusters.count && clusters[next].missing {
+                        let other = spanAt(chunk, clusters[next].byte)
+                        if other != span && fonts.fallback(character, lacking, options, chunk.spans[other].variations) != face {
+                            break
+                        }
+
+                        span = other
+
+                        next += 1
+                    }
+
+                    let piece = c.byte..<(next < clusters.count ? clusters[next].byte : range.upperBound)
+                    var used = lacking
+                    used.append(face)
+                    parts.append(withFallbacks(chunk, piece, shapeWith(chunk, piece, direction, face, chunk.spans[span], fonts), direction, used, &fonts))
+                    k = next
+                    continue
+                }
+            }
+
+            parts.append(glyphs[c.first..<c.end].toArray())
+            k += 1
+        }
+
+        if direction == .RightToLeft {
+            parts.reverse()
+        }
+
+        var found: SvgShapedGlyph[] = []
+        for part in parts {
+            found.append(contentsOf: part)
+        }
+
+        return found
+    }
+
+    /// The first character of a cluster that the font has no glyph for (a
+    /// mark, or its base); the cluster's first where it has each alone.
+    fn lackedCharacter(_ chunk: SvgTextChunk, _ range: Range<Int>, _ font: Font) -> Char {
+        var at = range.lowerBound
+        while at < range.upperBound {
+            let (code, length) = decodeUtf8(chunk.bytes, at)
+            if let c = Char.fromCodePoint(value: code) {
+                if font.glyph(for: c) == none && !OpenTypeShaper.hides(c) {
+                    return c
+                }
+            }
+
+            at += length
+        }
+
+        return Char.fromCodePoint(value: decodeUtf8(chunk.bytes, range.lowerBound).0) ?? '\u{FFFD}'
+    }
+
+    /// The bytes of the chunk shaped in one font and one direction. Letters
+    /// that join those before or after the bytes take the forms they have
+    /// there.
+    fn shapeWith(_ chunk: SvgTextChunk, _ range: Range<Int>, _ direction: TextDirection, _ face: Int, _ span: SvgTextSpanStyle, _ fonts: SvgTextFonts) -> SvgShapedGlyph[] {
+        var glyphs: SvgShapedGlyph[] = []
+        let start = range.lowerBound
+        let length = range.upperBound - start
+        if length <= 0 {
+            return glyphs
+        }
+
         var features: [Feature: Int] = [:]
         if span.smallCaps {
             features[Feature("smcp")] = 1
@@ -330,33 +585,40 @@ extension SvgRender {
             features[Feature("kern")] = 0
         }
 
-        let shaper = OpenTypeShaper(features: features)
         let font = fonts.faces[face].font
-        let paragraph = BidiParagraph(text, direction: .LeftToRight)
-        let line = paragraph.line(paragraph.range)
-        var glyphs: SvgShapedGlyph[] = []
-        for run in line.runs {
-            let start = run.range.lowerBound.utf8Offset
-            let end = run.range.upperBound.utf8Offset
-            if end <= start {
-                continue
-            }
+        // A zero width joiner stands for the letter joined to, and its glyph,
+        // a space of no width, is left out.
+        let joiner = "\u{200D}"
+        let joinsBefore = lettersJoin(chunk.bytes, start)
+        let joinsAfter = lettersJoin(chunk.bytes, start + length)
+        var text = joinsBefore ? joiner : ""
+        let shift = text.utf8Count
+        text += String.fromUtf8Lossy(chunk.bytes[start..<start + length])
+        if joinsAfter {
+            text += joiner
+        }
 
-            let sub = String.fromUtf8Lossy(text.utf8Bytes()[start..<end])
-            let ltr = run.direction == .LeftToRight
-            let shaped = shaper.shape(sub, font: font, direction: run.direction)
+        var shaped = OpenTypeShaper(features: features).shape(text, font: font, direction: direction)
+        if joinsBefore || joinsAfter {
+            let space = font.glyph(for: ' ')
+            shaped.removeAll { $0.xAdvance == 0 && $0.glyph == space }
             for i in 0..<shaped.count {
-                let g = shaped[i]
-                var stop = end - start
-                if ltr && i + 1 < shaped.count {
-                    stop = shaped[i + 1].cluster
-                } else if !ltr && i > 0 {
-                    stop = shaped[i - 1].cluster
-                }
-
-                glyphs.append(SvgShapedGlyph(id: g.glyph, byteIndex: start + g.cluster, clusterLength: (stop - g.cluster).max(0),
-                    dx: g.xOffset, dy: g.yOffset, width: g.xAdvance, font: face))
+                shaped[i].cluster = (shaped[i].cluster - shift).max(0)
             }
+        }
+
+        let ltr = direction == .LeftToRight
+        for i in 0..<shaped.count {
+            let g = shaped[i]
+            var stop = length
+            if ltr && i + 1 < shaped.count {
+                stop = shaped[i + 1].cluster
+            } else if !ltr && i > 0 {
+                stop = shaped[i - 1].cluster
+            }
+
+            glyphs.append(SvgShapedGlyph(id: g.glyph, byteIndex: start + g.cluster, clusterLength: (stop - g.cluster).max(0),
+                dx: g.xOffset, dy: g.yOffset, width: g.xAdvance, font: face))
         }
 
         return glyphs
@@ -374,8 +636,8 @@ extension SvgRender {
                 i += 1
             }
 
-            guard let span = spanAt(chunk, index) else { continue }
-            let size = span.style.fontSize
+            let span = spanAt(chunk, index)
+            let size = chunk.spans[span].style.fontSize
             var width: F32 = 0
             var advance: F32 = 0
             for k in start..<i {
@@ -388,22 +650,28 @@ extension SvgRender {
 
             let face = fonts.faces[glyphs[start].font]
             let (code, _) = decodeUtf8(chunk.bytes, index)
-            clusters.append(SvgCluster(byteIndex: index, code: code, width: width, advance: advance, ascent: face.ascentAt(size),
+            clusters.append(SvgCluster(byteIndex: index, span: span, code: code, width: width, advance: advance, ascent: face.ascentAt(size),
                 descent: face.descentAt(size), first: start, count: i - start, size: size))
         }
 
         return clusters
     }
 
-    /// The chunk's span that has the byte.
-    fn spanAt(_ chunk: SvgTextChunk, _ byte: Int) -> SvgTextSpanStyle? {
-        for s in chunk.spans {
-            if byte >= s.start && byte < s.end {
-                return s
+    /// Which of the chunk's spans, one after another from its first byte,
+    /// has the byte.
+    fn spanAt(_ chunk: SvgTextChunk, _ byte: Int) -> Int {
+        var low = 0
+        var high = chunk.spans.count - 1
+        while low < high {
+            let middle = (low + high + 1) / 2
+            if chunk.spans[middle].start <= byte {
+                low = middle
+            } else {
+                high = middle - 1
             }
         }
 
-        return none
+        return low
     }
 }
 
@@ -442,6 +710,41 @@ fn decodeUtf8(_ bytes: U8[], _ at: Int) -> (Int, Int) {
     }
 
     return (code, length)
+}
+
+/// Whether the letter that starts at the byte joins the one before it
+/// (Unicode 9.2), marks between them passed over.
+///
+/// ```sable
+/// let word = "\u{628}\u{64E}\u{628} \u{627}\u{628}".utf8Bytes()
+/// assert(lettersJoin(word, 4) && !lettersJoin(word, 7) && !lettersJoin(word, 9))
+/// assert(!lettersJoin(word, 0) && !lettersJoin(word, 2) && !lettersJoin(word, word.count))
+/// ```
+fn lettersJoin(_ bytes: U8[], _ at: Int) -> Bool {
+    // No letter of a script that joins is of one byte.
+    if at <= 0 || at >= bytes.count || bytes[at] < 0x80 || bytes[at - 1] < 0x80 {
+        return false
+    }
+
+    let after = joiningClass(decodeUtf8(bytes, at).0)
+    if after < 2 || after == 6 {
+        return false
+    }
+
+    var k = at
+    while k > 0 {
+        k -= 1
+        while k > 0 && (bytes[k] & 0xC0) == 0x80 {
+            k -= 1
+        }
+
+        let before = joiningClass(decodeUtf8(bytes, k).0)
+        if before != 6 {
+            return before == 1 || before == 3
+        }
+    }
+
+    return false
 }
 
 /// Whether the script lets letters be spaced: not those whose letters

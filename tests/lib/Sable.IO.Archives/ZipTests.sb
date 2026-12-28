@@ -167,6 +167,9 @@ fn anEntryNotSaidToBeLargeIsNot() throws {
     }
 
     expectThrows(saying: "a zip entry of 4 GiB or more, which was not said to be large") { _ = try small.write(zeros) }
+    // Its bytes are in what compresses it: it is not ended as if they were not.
+    expectThrows(saying: brokenOff) { try small.end() }
+    expectThrows(saying: brokenOff) { try small.finish() }
 }
 
 /// Two entries, for a test to damage.
@@ -663,4 +666,492 @@ fn aMemoryStreamOrAFileIsReadAsAnyStream(temp: TemporaryFiles) throws {
     expectThrows(saying: "the zip archive is corrupt: it has no end record") {
         _ = try ZipArchive(MemoryStream())
     }
+}
+
+/// Bytes kept, but where the write it is told of fails, of which it takes the
+/// half; the writes are counted from 1.
+final class FlakyWriter: Writer {
+    var bytes: U8[] = []
+    var writes: Int = 0
+    var failing: Int = 0
+    var failsToFlush: Bool = false
+
+    fn take(_ given: U8[:]) throws(IoError) {
+        writes += 1
+        if writes == failing {
+            bytes.append(contentsOf: given[..<(given.count / 2)])
+            throw .UnexpectedEof
+        }
+
+        bytes.append(contentsOf: given)
+    }
+
+    fn write(_ given: U8[:]) throws(IoError) {
+        try self.take(given)
+    }
+
+    fn flush() throws(IoError) {
+        if failsToFlush {
+            failsToFlush = false
+            throw .UnexpectedEof
+        }
+    }
+}
+
+/// The same, written to by a task.
+final class AsyncFlakyWriter: AsyncWriter {
+    let sink: FlakyWriter = FlakyWriter()
+
+    fn write(_ given: U8[:]) async throws(IoError) {
+        try sink.take(given)
+    }
+}
+
+let brokenOff: String = "the zip archive is broken off: what was written of it before failed"
+
+// The write that fails, of add, begin, write, end and finish (#3745).
+@test(arguments: [1, 2, 3, 4, 5])
+fn anArchiveWhoseWriteFailedIsBrokenOff(_ failing: Int) throws {
+    let sink = FlakyWriter()
+    sink.failing = failing
+    let writer = ZipWriter(sink)
+    let steps = [
+        { () throws(IoError) in try writer.add("a", "hello".utf8Bytes()) },
+        { () throws(IoError) in try writer.begin("b") },
+        { () throws(IoError) in try writer.write([1, 2, 3]) },
+        { () throws(IoError) in try writer.end() },
+        { () throws(IoError) in try writer.finish() }
+    ]
+    for step in steps[..<(failing - 1)] {
+        try step()
+    }
+
+    expect(problem { try steps[failing - 1]() } == "the stream ended before what was needed")
+    var reader = MemoryStream([1])
+    let count = sink.bytes.count
+    for step in steps {
+        expectThrows(saying: brokenOff) { try step() }
+    }
+
+    expectThrows(saying: brokenOff) { try writer.addDirectory("d") }
+    expectThrows(saying: brokenOff) { try writer.addSymlink("s", to: "a") }
+    expectThrows(saying: brokenOff) { try writer.add("r", reading: &reader) }
+    expect(sink.bytes.count == count)
+}
+
+@test
+fn anArchiveWhoseFlushFailedIsNotFinished() throws {
+    let sink = FlakyWriter()
+    sink.failsToFlush = true
+    let writer = ZipWriter(sink)
+    try writer.add("a", [1])
+    expectThrows(saying: "the stream ended before what was needed") { try writer.finish() }
+    expectThrows(saying: brokenOff) { try writer.finish() }
+}
+
+@test(arguments: [1, 2, 3, 4, 5])
+fn anArchiveWhoseAsyncWriteFailedIsBrokenOff(_ failing: Int) async throws {
+    let sink = AsyncFlakyWriter()
+    sink.sink.failing = failing
+    let writer = AsyncZipWriter(sink)
+    var said: String[] = []
+    var step = 0
+    while step < 10 {
+        do {
+            match step % 5 {
+                case 0 => { try await writer.add("a", "hello".utf8Bytes()) }
+                case 1 => { try await writer.begin("b") }
+                case 2 => { try await writer.write([1, 2, 3]) }
+                case 3 => { try await writer.end() }
+                case _ => { try await writer.finish() }
+            }
+
+            said.append("")
+        } catch {
+            said.append(error.description())
+        }
+
+        step += 1
+        if step == failing {
+            step = 5
+        }
+    }
+
+    var expected = String[](repeating: "", count: failing - 1)
+    expected.append("the stream ended before what was needed")
+    expected.append(contentsOf: String[](repeating: brokenOff, count: 5))
+    expect(said == expected)
+    let source = Pipe()
+    await source.writer.complete()
+    expect(await problemAsync { try await writer.add("r", reading: source.reader) } == brokenOff)
+    expect(await problemAsync { try await writer.addDirectory("d") } == brokenOff)
+}
+
+/// What is wrong with what an async closure does, as its error says it.
+fn problemAsync(_ body: async () throws(IoError) -> ()) async -> String {
+    do {
+        try await body()
+        return "nothing"
+    } catch {
+        return error.description()
+    }
+}
+
+/// So many bytes, a thousand at a time, and then an error.
+final class BreakingReader: Reader {
+    var left: Int
+
+    init(_ count: Int) {
+        left = count
+    }
+
+    fn read(into bytes: inout U8[:]) throws(IoError) -> Int {
+        if left == 0 {
+            throw .InvalidData(what: "the reader broke")
+        }
+
+        let got = bytes.count.min(other: left).min(other: 1000)
+        for i in 0..<got {
+            bytes[i] = U8(i & 7)
+        }
+
+        left -= got
+        return got
+    }
+}
+
+/// The same, read by a task.
+final class AsyncBreakingReader: AsyncReader {
+    var reader: BreakingReader
+
+    init(_ count: Int) {
+        reader = BreakingReader(count)
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        return try reader.read(upTo: count)
+    }
+}
+
+/// Options with a method, and with a password or not.
+fn optionsOf(_ method: ZipMethod, _ password: String?) -> ZipOptions {
+    var options = ZipOptions()
+    options.method = method
+    options.password = password
+    return options
+}
+
+// What is read before the reader fails, and how it is written.
+let broken: (Int, ZipMethod, String?)[] = [(0, .Deflate, none), (1, .Store, none), (300_000, .Deflate, none), (5000, .Store, "p"), (5000, .Lzma, none), (0, .Zstd, "p")]
+
+/// What an archive has in which an entry was left out.
+fn expectLeftOut(_ bytes: U8[]) throws {
+    let read = try ZipArchive(bytes)
+    expect(read.entries.map({ $0.name }) == ["a", "c", "d"])
+    expect((try read.read(read.entries[0])) == [1])
+    expect((try read.read(read.entries[1])) == [2, 3])
+    expect((try read.read(read.entries[2])) == [4])
+}
+
+@test(arguments: broken)
+fn anEntryWhoseReaderFailedIsLeftOut(_ given: (Int, ZipMethod, String?)) throws {
+    let writer = ZipWriter(MemoryStream())
+    try writer.add("a", [1])
+    var reader = BreakingReader(given.0)
+    expectThrows(saying: "the reader broke") { try writer.add("b", reading: &reader, options: optionsOf(given.1, given.2)) }
+    try writer.add("c", [2, 3])
+    var more = MemoryStream([4])
+    try writer.add("d", reading: &more)
+    try writer.finish()
+    try expectLeftOut(writer.inner.bytes)
+}
+
+@test(arguments: broken)
+fn anEntryWhoseAsyncReaderFailedIsLeftOut(_ given: (Int, ZipMethod, String?)) async throws {
+    let sink = AsyncFlakyWriter()
+    let writer = AsyncZipWriter(sink)
+    try await writer.add("a", [1])
+    var said = ""
+    do {
+        try await writer.add("b", reading: AsyncBreakingReader(given.0), options: optionsOf(given.1, given.2))
+    } catch {
+        said = error.description()
+    }
+
+    expect(said == "the reader broke")
+    try await writer.add("c", [2, 3])
+    try await writer.add("d", [4])
+    try await writer.finish()
+    try expectLeftOut(sink.sink.bytes)
+}
+
+@test
+fn anArchiveThatEndsWithAnEntryLeftOutIsRead() throws {
+    let writer = ZipWriter(MemoryStream())
+    var reader = BreakingReader(10)
+    expectThrows(saying: "the reader broke") { try writer.add("b", reading: &reader) }
+    try writer.finish()
+    expect((try ZipArchive(writer.inner.bytes)).entries.isEmpty)
+}
+
+@test
+fn anEntryLeftOutWhoseEndIsNotWrittenBreaksTheArchiveOff() {
+    let sink = FlakyWriter()
+    // Its header, its bytes, and its end.
+    sink.failing = 3
+    let writer = ZipWriter(sink)
+    var reader = BreakingReader(10)
+    expectThrows(saying: "the reader broke") { try writer.add("b", reading: &reader) }
+    expectThrows(saying: brokenOff) { try writer.finish() }
+}
+
+fn joined(_ parts: U8[][]) -> U8[] {
+    var all: U8[] = []
+    for part in parts {
+        all.append(contentsOf: part)
+    }
+
+    return all
+}
+
+fn little(_ value: Int, _ count: Int) -> U8[] {
+    return (0..<count).map { $0 < 8 ? U8(value >> (8 * $0) & 0xFF) : 0 }
+}
+
+/// An archive of one stored entry of "hello", as another program may write
+/// it: the system it was made on, its name, its MS-DOS time and the fields of
+/// its header and of its record in the central directory.
+fn foreign(_ name: U8[], host: Int = 0, time: Int, local: U8[] = [], central: U8[]) -> U8[] {
+    let common = joined([little(0, 4), little(time, 4), little(0x3610_A686, 4), little(5, 4), little(5, 4), little(name.count, 2)])
+    let header = joined([little(0x0403_4B50, 4), little(20, 2), common, little(local.count, 2), name, local, "hello".utf8Bytes()])
+    let record = joined([little(0x0201_4B50, 4), little(host << 8 | 20, 2), little(20, 2), common, little(central.count, 2), little(0, 14), name, central])
+    let end = joined([little(0x0605_4B50, 4), little(0, 4), little(1, 2), little(1, 2), little(record.count, 4), little(header.count, 4), little(0, 2)])
+    return joined([header, record, end])
+}
+
+/// The fields of the first entry's header, and of its record in the central
+/// directory.
+fn firstFields(_ archive: U8[]) -> (U8[], U8[]) {
+    let local = 30 + Int(archive.readU16(at: 26, endian: .Little))
+    let start = Int(archive.readU32(at: archive.count - 6, endian: .Little))
+    let central = start + 46 + Int(archive.readU16(at: start + 28, endian: .Little))
+    return (
+        archive[local..<(local + Int(archive.readU16(at: 28, endian: .Little)))].toArray(),
+        archive[central..<(central + Int(archive.readU16(at: start + 30, endian: .Little)))].toArray()
+    )
+}
+
+fn field(_ id: Int, _ data: U8[]) -> U8[] => joined([little(id, 2), little(data.count, 2), data])
+
+/// NTFS's field, of times in hundreds of nanoseconds since 1601.
+fn ntfs(_ modified: Int) -> U8[] {
+    return field(0x000A, joined([little(0, 4), little(1, 2), little(24, 2), little(modified, 8), little(modified + 1, 8), little(modified + 2, 8)]))
+}
+
+// The 1st of January 2026, 12:00, as MS-DOS has it; and 10:00 as NTFS has it.
+let noon: Int = 0x5C21_6000
+let ten: Int = (1_767_261_600 + 11_644_473_600) * 10_000_000
+
+// Its name in code page 437, and in Info-ZIP's Unicode path, with the CRC-32
+// of the other.
+let czech: String = "\u{17E}lu\u{165}ou\u{10D}k\u{FD}.txt"
+let czechRaw: U8[] = [0x7A, 0x6C, 0x75, 0xEC, 0x6F, 0x75, 0x63, 0x6B, 0xEC, 0x2E, 0x74, 0x78, 0x74]
+let czechPath: U8[] = field(0x7075, joined([[1], little(0xF194_6203, 4), czech.utf8Bytes()]))
+
+// Another program's owner, a time with the last read, and that alone.
+let owner: U8[] = field(0x7875, [1, 1, 7, 1, 9])
+let twoTimes: U8[] = field(0x5455, joined([[3], little(1, 4), little(2, 4)]))
+let oneTime: U8[] = field(0x5455, joined([[3], little(1, 4)]))
+
+/// An entry as it was, and the fields its copy has.
+struct Untouched: Sendable {
+    let name: U8[]
+    let local: U8[]
+    let central: U8[]
+    let keptLocal: U8[]
+    let keptCentral: U8[]
+}
+
+/// One that keeps all it has.
+fn untouched(_ name: U8[], _ local: U8[], _ central: U8[]) -> Untouched {
+    return Untouched(name: name, local: local, central: central, keptLocal: local, keptCentral: central)
+}
+
+let untouchedEntries: Untouched[] = [
+    untouched(czechRaw, [], czechPath),
+    untouched([0x61], [], ntfs(ten)),
+    // MS-DOS's time alone.
+    untouched([0x61], [], []),
+    // Its header has other fields than the directory, which has three bytes
+    // at their end that are none.
+    untouched([0x61], joined([twoTimes, owner]), joined([oneTime, owner, [0, 0, 0]])),
+    // Zip64's, which a copy has of its own where it needs it.
+    Untouched(
+        name: [0x61],
+        local: joined([field(1, little(0, 16)), owner]),
+        central: joined([owner, field(1, []), oneTime]),
+        keptLocal: owner,
+        keptCentral: joined([owner, oneTime]),
+    )
+]
+
+/// What `Zip.update` leaves alone keeps what its fields say, and gets no
+/// other (#3769).
+@test(arguments: [0, 1, 2, 3, 4])
+fn untouchedEntriesKeepTheirFields(_ which: Int) throws {
+    let entry = untouchedEntries[which]
+    let temp = try Temp.directory()
+    let path = temp.path.appending("a.zip")
+    try File.writeBytes(path, foreign(entry.name, time: noon, local: entry.local, central: entry.central))
+    let before = (try ZipArchive.open(path)).entries[0]
+    expect(before.name == (which == 0 ? czech : "a"))
+    // A copy of the copy is no other.
+    for _ in 0..<2 {
+        try Zip.update(path) { $0.set("new.txt", [1]) }
+        let archive = try ZipArchive.open(path)
+        let after = archive.entries[0]
+        expect(archive.entries.map({ $0.name }) == [before.name, "new.txt"])
+        expect(after.modified == before.modified && after.mode == before.mode)
+        expect((try archive.read(after)) == "hello".utf8Bytes())
+        let (local, central) = firstFields(try File.readBytes(path))
+        expect(local == entry.keptLocal && central == entry.keptCentral)
+    }
+}
+
+/// A time NTFS has, with a fraction.
+let ntfsTicks: Int = ten + 1_234_567
+
+/// A field, and the time an entry with it has: as many seconds of the day, and
+/// the fraction.
+let ntfsFields: (U8[], Int, Int)[] = [
+    (ntfs(ntfsTicks), 36_000, 123_456_700),
+    // After another attribute; and with the extended field's, on either side.
+    (field(0x000A, joined([little(0, 4), little(9, 2), little(1, 2), [5], little(1, 2), little(24, 2), little(ntfsTicks, 8), little(0, 8), little(0, 8)])), 36_000, 123_456_700),
+    (joined([ntfs(ntfsTicks), field(0x5455, joined([[1], little(1_767_225_601, 4)]))]), 1, 0),
+    (joined([field(0x5455, joined([[1], little(1_767_225_601, 4)])), ntfs(ntfsTicks)]), 1, 0),
+    // Damaged: too short, longer than the field, of another length, no time,
+    // and one before 1601.
+    (field(0x000A, []), 43_200, 0),
+    (field(0x000A, little(0, 7)), 43_200, 0),
+    (field(0x000A, joined([little(0, 4), little(1, 2), little(24, 2), little(ntfsTicks, 8)])), 43_200, 0),
+    (field(0x000A, joined([little(0, 4), little(1, 2), little(8, 2), little(ntfsTicks, 8)])), 43_200, 0),
+    (ntfs(0), 43_200, 0),
+    (field(0x000A, joined([little(0, 4), little(1, 2), little(24, 2), U8[](repeating: 0xFF, count: 24)])), 43_200, 0)
+]
+
+/// The time in UTC of NTFS's field, and not MS-DOS's of a clock two hours
+/// ahead, where the extended field has none (#3770).
+@test(arguments: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+fn ntfssTimeIsRead(_ which: Int) throws {
+    let (fields, seconds, fraction) = ntfsFields[which]
+    let entry = (try ZipArchive(foreign([0x61], time: noon, central: fields))).entries[0]
+    expect(entry.modified.secondsSinceEpoch == 1_767_225_600 + seconds)
+    expect(entry.modified.nanosecond == fraction)
+}
+
+/// An archive whose entries are of so many bytes, made on Windows, as its own
+/// PowerShell makes one, or on Unix.
+fn madeOn(_ host: U8, _ entries: (String, Int)[]) -> U8[] {
+    var made = archive { writer throws(IoError) in
+        for (name, count) in entries {
+            try writer.add(name, U8[](repeating: 1, count: count))
+        }
+    }
+
+    for i in 0..<(made.count - 4) {
+        if made[i] == 0x50 && made[i + 1] == 0x4B && made[i + 2] == 1 && made[i + 3] == 2 {
+            made[i + 5] = host
+        }
+    }
+
+    return made
+}
+
+/// `Compress-Archive` of Windows PowerShell 5.1 has backslashes, and an empty
+/// directory's name ends with one (#3771).
+@test
+fn aNameThatEndsWithABackslashIsADirectorys(temp: TemporaryFiles) throws {
+    let made = madeOn(0, [("in\\", 0), ("in\\a.txt", 1), ("in\\empty\\", 0)])
+    let read = try ZipArchive(made)
+    expect(read.entries.map({ $0.isDirectory }) == [true, false, true])
+    expect(read.entries.map({ $0.name }) == ["in\\", "in\\a.txt", "in\\empty\\"])
+    let path = temp.path.appending("a.zip")
+    try File.writeBytes(path, made)
+    let listed = (try Archive.open(path)).entries
+    expect(listed.map({ $0.name }) == ["in", "in\\a.txt", "in\\empty"])
+    expect(listed.map({ $0.isDirectory }) == [true, false, true])
+    var options = ExtractOptions()
+    options.portableNames = true
+    let portable = temp.path.appending("out")
+    try read.extract(to: portable, options: options)
+    expect((try File.readBytes(portable.appending("in/a.txt"))) == [1])
+    expect(Directory.exists(portable.appending("in/empty")) && (try Directory.list(portable)) == ["in"])
+    // Where the backslash is a letter of the name, each is a name of its own.
+    let plain = temp.path.appending("plain")
+    try read.extract(to: plain)
+    expect(Directory.exists(plain.appending("in\\empty\\")))
+    expect((try Directory.list(plain)).count == (PathStyle.native == .Windows ? 1 : 3))
+}
+
+@test
+fn aBackslashOfUnixsIsALetter() throws {
+    expect(!(try ZipArchive(madeOn(3, [("in\\", 0)]))).entries[0].isDirectory)
+}
+
+@test(arguments: ["..\\", "a\\..\\..\\", "C:\\", "\\", "\\\\host\\share\\", "in\\../"])
+fn aDirectoryWithABackslashIsNotMadeOutside(_ name: String) throws {
+    let temp = try Temp.directory()
+    let read = try ZipArchive(madeOn(0, [(name, 0)]))
+    expect(read.entries[0].isDirectory)
+    let said = problem { try read.extract(to: temp.path.appending("out")) }
+    expect(said.contains("leads out of the directory"), said)
+    expect((try Directory.list(temp.path)) == ["out"] && (try Directory.list(temp.path.appending("out"))).isEmpty)
+}
+
+/// The versions needed that the first entry's header and its record in the
+/// central directory say, and that record's internal attributes.
+fn firstVersions(_ archive: U8[]) -> Int[] {
+    let start = Int(archive.readU32(at: archive.count - 6, endian: .Little))
+    return [
+        Int(archive.readU16(at: 4, endian: .Little)),
+        Int(archive.readU16(at: start + 6, endian: .Little)),
+        Int(archive.readU16(at: start + 36, endian: .Little))
+    ]
+}
+
+/// What `Zip.update` leaves alone keeps its internal attributes, and the
+/// version it needs, whether that is less than ours would be or more, and
+/// whatever is in the byte above it (#6558).
+@test(arguments: [(10, 10, 1), (20, 63, 0), (0x0314, 0x0B0A, 0x8003)])
+fn untouchedEntriesKeepTheirVersionAndAttributes(_ local: Int, _ central: Int, _ attributes: Int) throws {
+    var bytes = foreign([0x61], time: noon, central: owner)
+    let start = Int(bytes.readU32(at: bytes.count - 6, endian: .Little))
+    bytes.writeU16(U16(local), at: 4, endian: .Little)
+    bytes.writeU16(U16(central), at: start + 6, endian: .Little)
+    bytes.writeU16(U16(attributes), at: start + 36, endian: .Little)
+    let temp = try Temp.directory()
+    let path = temp.path.appending("a.zip")
+    try File.writeBytes(path, bytes)
+    for _ in 0..<2 {
+        try Zip.update(path) { $0.set("new.txt", [1]) }
+        let made = try File.readBytes(path)
+        expect(firstVersions(made) == [local, central, attributes])
+        expect(firstFields(made).1 == owner)
+        expect((try ZipArchive(made).read(ZipArchive(made).entries[0])) == "hello".utf8Bytes())
+    }
+}
+
+/// One whose record needs Zip64's field needs its version, 4.5, though it did
+/// not say so: only the size is large here, as a copy is not decompressed.
+@test
+fn anUntouchedEntryOfZip64SaysItNeedsIt(temp: TemporaryFiles) throws {
+    var bytes = foreign([0x61], time: noon, central: field(1, little(1 << 32, 8)))
+    let start = Int(bytes.readU32(at: bytes.count - 6, endian: .Little))
+    bytes.writeU32(0xFFFF_FFFF, at: start + 24, endian: .Little)
+    bytes.writeU16(0x0314, at: start + 6, endian: .Little)
+    let path = temp.path.appending("a.zip")
+    try File.writeBytes(path, bytes)
+    try Zip.update(path) { $0.set("new.txt", [1]) }
+    expect(firstVersions(try File.readBytes(path)) == [45, 0x032D, 0])
+    expect((try ZipArchive.open(path)).entries[0].size == 1 << 32)
 }

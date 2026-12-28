@@ -1,0 +1,476 @@
+module SvgTextTests
+
+// Text of an SVG (Sable.Drawing's SvgDocument), as a sink is given it: which
+// glyphs of which font, where each is and what it is painted with, and how
+// much work a text of many parts takes.
+
+import DrawingSupport
+import Sable.Drawing
+import Sable.Math.Geometry
+import Sable.Testing
+import Sable.Text
+
+fn svg(_ body: String) -> SvgDocument => try! .parse("<svg xmlns='http://www.w3.org/2000/svg' width='300' height='100'>\(body)</svg>")
+
+/// A glyph drawn: how many glyphs its font has, its number, and its corners at the baseline.
+struct Drawn {
+    var font: Int
+    var glyph: Int
+    var size: F32
+    var start: PointF
+    var end: PointF
+    var color: Color?
+}
+
+/// What keeps each glyph drawn, in the sink's space, and the boxes filled.
+struct GlyphSink: DrawingSink {
+    var glyphs: Drawn[] = []
+    var texts: String[] = []
+    var fills: (RectF, Color?)[] = []
+    var transforms: Matrix3x2[] = [.identity]
+
+    mutating fn pushTransform(_ transform: Matrix3x2) {
+        transforms.append(transform * transforms[transforms.count - 1])
+    }
+
+    mutating fn popTransform() {
+        transforms.removeLast()
+    }
+
+    mutating fn pushClip(_ path: Path2D, rule: FillRule) { }
+
+    mutating fn popClip() { }
+
+    mutating fn pushLayer(opacity: F32, blend: BlendMode) { }
+
+    mutating fn popLayer() { }
+
+    mutating fn pushMask(_ kind: MaskKind) { }
+
+    mutating fn beginMaskedContent() { }
+
+    mutating fn popMask() { }
+
+    mutating fn fill(_ path: Path2D, with paint: Paint, rule: FillRule) {
+        fills.append((path.bounds, solid(paint)))
+    }
+
+    mutating fn stroke(_ path: Path2D, _ stroke: Stroke, with paint: Paint) { }
+
+    mutating fn drawImage(_ image: Image<Rgba8>, in rect: RectF, filter: SamplingFilter) { }
+
+    mutating fn drawGlyphs(_ run: GlyphRun, with paint: Paint) {
+        texts.append(run.text)
+        let scale = run.font.metrics.scale(forSize: run.size)
+        let m = transforms[transforms.count - 1]
+        var pen = run.origin.x
+        for g in run.glyphs {
+            let next = pen + F32(g.xAdvance) * scale
+            glyphs.append(Drawn(font: run.font.glyphCount, glyph: Int(g.glyph.value), size: run.size, start: m.transform(PointF(x: pen, y: run.origin.y)),
+                end: m.transform(PointF(x: next, y: run.origin.y)), color: solid(paint)))
+            pen = next
+        }
+    }
+}
+
+fn solid(_ paint: Paint) -> Color? {
+    return match paint {
+        case .Solid(let c) => c
+        case _             => none
+    }
+}
+
+fn drawn(_ body: String, _ options: SvgRenderOptions) -> GlyphSink {
+    var sink = GlyphSink()
+    svg(body).render(into: &sink, options: options)
+    return sink
+}
+
+fn withFont(_ font: Font) -> SvgRenderOptions {
+    var options = SvgRenderOptions()
+    options.fonts = { _ in font }
+    return options
+}
+
+/// A font of `a` to `z` and more, each glyph half an em wide: 8 at a size of
+/// 16, `a` glyph 1.
+let letters: Font = fontOf("abcdefghijklmnopqrstuvwxyz !\u{5D0}\u{5D1}\u{5D2}".scalars.map { $0.codePoint })
+
+/// Each glyph's place across, from its start to its end, to a hundredth.
+fn across(_ glyphs: Drawn[]) -> String => glyphs.map { "\(rounded($0.start.x)) to \(rounded($0.end.x))" }.joined(separator: ", ")
+
+fn rounded(_ v: F32) -> F32 => (v * 100).rounded() / 100 + 0
+
+// ---- Along a path ----------------------------------------------------------
+
+@test
+fn aPathIsMeasuredInSoManySteps() {
+    // Text at the start of a path of a line and 80 of no length, then of a
+    // closed one that ends where it starts, each measured whole for its
+    // `startOffset`: 81 curves and then 5. The first letter's place takes a
+    // few steps more, of the first curve alone.
+    let still = "M0 40H200" + "l0 0".repeated(80)
+    let body = "<text><textPath path='\(still)' startOffset='10%'>a</textPath></text><text><textPath path='M0 60H200V20H0V60Z' startOffset='10%'>b</textPath></text><text><textPath path='M0 80H200' startOffset='10%'>c</textPath></text>"
+    var options = withFont(letters)
+    options.maxElementsDrawn = 400
+    let all = drawn(body, options)
+    expect(all.glyphs.map { $0.glyph } == [1, 2, 3])
+    expect((all.glyphs[0].start.x - 20).abs() < 0.5 && (all.glyphs[1].start.x - 48).abs() < 0.5)
+    // Where no more may be measured, the text after is left out.
+    options.maxElementsDrawn = 81
+    expect(drawn(body, options).glyphs.map { $0.glyph } == [1])
+}
+
+// ---- Many spans ------------------------------------------------------------
+
+@test
+fn eachSpanIsDrawnAndDecoratedWhereItsClustersAre() {
+    let sink = drawn("<text y='20'>ab<tspan fill='red' text-decoration='underline'>c<tspan fill='blue'>d</tspan>e</tspan>f</text>", withFont(letters))
+    expect(across(sink.glyphs) == "0.0 to 8.0, 8.0 to 16.0, 16.0 to 24.0, 24.0 to 32.0, 32.0 to 40.0, 40.0 to 48.0")
+    expect(sink.glyphs.map { $0.color } == [.black, .black, .red, .blue, .red, .black])
+    // A line under each of the three spans.
+    expect(sink.fills.map { rounded($0.0.x) } == [16, 24, 32] && sink.fills.allSatisfy { rounded($0.0.width) == 8 })
+}
+
+@test(skip(if: Runtime.measurement(3) < 0, "no counts of instructions or cycles"))
+fn aTextOfManySpansTakesWorkInProportion() {
+    let options = withFont(letters)
+    fn spans(_ count: Int, _ attributes: String = "") -> SvgDocument => svg("<text y='20' \(attributes)>" + "<tspan>ab</tspan>".repeated(count) + "</text>")
+    fn work(_ document: SvgDocument) -> Int => effort {
+        var sink = GlyphSink()
+        document.render(into: &sink, options: options)
+        expect(sink.glyphs.count >= 1000)
+    }
+
+    for attributes in ["", "textLength='5000'", "text-decoration='underline'", "letter-spacing='1' word-spacing='1'"] {
+        let few = work(spans(500, attributes))
+        let many = work(spans(4000, attributes))
+        // 8 times the spans, with room for what a loaded machine adds; in
+        // the square of them it was over 60 times.
+        expect(many < 20 * few, "\(attributes): \(few) for 500, \(many) for 4000")
+    }
+}
+
+// ---- Several fonts ---------------------------------------------------------
+
+/// A font of the scalars, and a glyph after theirs that is a ligature
+/// (`liga`) of the first two.
+fn ligating(_ scalars: String) -> Font {
+    let codes = "\(scalars)\u{E000}".scalars.map { $0.codePoint }
+    var gsub: U8[] = []
+    // GSUB: DFLT, its liga, one lookup of type 4: 1 and then 2 is the last.
+    put16(&gsub, [1, 0, 10, 30, 44, 1, 0x4446, 0x4C54, 8, 4, 0, 0, 0xFFFF, 1, 0])
+    put16(&gsub, [1, 0x6C69, 0x6761, 8, 0, 1, 0])
+    put16(&gsub, [1, 4, 4, 0, 1, 8])
+    put16(&gsub, [1, 8, 1, 14, 1, 1, 1, 1, 4, codes.count, 2, 2])
+    return try! Font(withTables(fontBytesOf(codes), [(0x4753_5542, gsub)]))
+}
+
+/// The glyphs drawn, from the left, each its font's count of glyphs and its
+/// number.
+fn faces(_ glyphs: Drawn[]) -> String => glyphs.sorted { $0.start.x < $1.start.x }.map { "\($0.font):\($0.glyph)" }.joined(separator: " ")
+
+@test
+fn noLigatureCrossesAChangeOfFont() {
+    // `ti` is a ligature of the regular font, of 6 glyphs; the bold has 4.
+    let regular = ligating("tix ")
+    let bold = fontOf("tix".scalars.map { $0.codePoint })
+    var options = SvgRenderOptions()
+    options.fonts = { query in query.weight > 500 ? bold : regular }
+    expect(faces(drawn("<text y='20'>ti</text>", options).glyphs) == "6:5")
+    let split = drawn("<text y='20'>t<tspan font-weight='bold'>i</tspan>ti</text>", options)
+    expect(faces(split.glyphs) == "6:1 4:2 6:5")
+    expect(across(split.glyphs) == "0.0 to 8.0, 8.0 to 16.0, 16.0 to 24.0")
+    // Spans of one font are shaped together: the ligature is the first's.
+    expect(faces(drawn("<text y='20'>t<tspan fill='red'>i</tspan></text>", options).glyphs) == "6:5")
+    // Other features are other glyphs.
+    expect(faces(drawn("<text y='20'>t<tspan font-variant='small-caps'>i</tspan></text>", options).glyphs) == "6:1 6:2")
+    // From right to left too, where the later run is the left one.
+    let hebrew = ligating("\u{5D0}\u{5D1}\u{5D2}")
+    let other = fontOf([0x5D0, 0x5D1])
+    options.fonts = { query in query.weight > 500 ? other : hebrew }
+    expect(faces(drawn("<text y='20'>\u{5D0}\u{5D1}<tspan font-weight='bold'>\u{5D1}\u{5D0}</tspan>\u{5D2}</text>", options).glyphs) == "5:3 3:1 3:2 5:4")
+}
+
+@test
+fn aMarkIsShapedWithItsBaseWhateverItsSpan() {
+    let font = fontOf([0x61, 0x301, 0x62])
+    var options = SvgRenderOptions()
+    let bold = fontOf([0x61, 0x301, 0x62, 0x63])
+    options.fonts = { query in query.weight > 500 ? bold : font }
+    expect(faces(drawn("<text y='20'>a<tspan font-weight='bold'>\u{301}b</tspan></text>", options).glyphs) == "4:1 4:2 5:3")
+    expect(faces(drawn("<text y='20'>a<tspan font-weight='bold'>\u{301}</tspan>b</text>", options).glyphs) == "4:1 4:2 4:3")
+}
+
+@test
+fn aFlagIsOfOneFontWhateverItsSpans() {
+    // A flag's second letter in a span of another font, and a picture
+    // joined to the one before it, are the first span's; the next flag,
+    // and a letter, are not.
+    let font = fontOf([0x1F1E9, 0x1F1EA, 0x1F469, 0x200D, 0x61])
+    let bold = fontOf([0x1F1E9, 0x1F1EA, 0x1F469, 0x200D, 0x61, 0x62])
+    var options = SvgRenderOptions()
+    options.fonts = { query in query.weight > 500 ? bold : font }
+    let flags = "<text y='20'>\u{1F1E9}<tspan font-weight='bold'>\u{1F1EA}\u{1F1E9}\u{1F1EA}</tspan></text>"
+    expect(faces(drawn(flags, options).glyphs) == "6:1 6:2 7:1 7:2")
+    let joined = "<text y='20'>\u{1F469}\u{200D}<tspan font-weight='bold'>\u{1F469}a</tspan></text>"
+    expect(faces(drawn(joined, options).glyphs) == "6:3 6:3 7:5")
+}
+
+@test
+fn lettersJoinAcrossAChangeOfFont() {
+    // Beh and its isolated, final, initial and medial forms, with a GSUB of
+    // no use, which the shaper wants before it looks for them.
+    let forms = "\u{628}\u{FE8F}\u{FE90}\u{FE91}\u{FE92} "
+    let regular = ligating(forms)
+    let bold = ligating(forms + "!")
+    var options = SvgRenderOptions()
+    options.fonts = { query in query.weight > 500 ? bold : regular }
+    expect(faces(drawn("<text y='20'>\u{628}\u{628}\u{628}</text>", options).glyphs) == "8:3 8:5 8:4")
+    expect(faces(drawn("<text y='20'>\u{628}<tspan font-weight='bold'>\u{628}</tspan>\u{628}</text>", options).glyphs) == "8:3 9:5 8:4")
+    expect(faces(drawn("<text y='20'>\u{628} <tspan font-weight='bold'>\u{628}</tspan></text>", options).glyphs) == "9:2 8:6 8:2")
+}
+
+@test
+fn aFontIsAskedForOnceAndSizesAloneMakeNoFontsOfTheirOwn() {
+    var asked = 0
+    var options = SvgRenderOptions()
+    let font = ligating("ab")
+    options.fonts = { _ in
+        asked += 1
+        return font
+    }
+
+    // Each `b` after an `a` in one span is the ligature, also where every
+    // span has a size of its own; `a` and `b` of two spans are one too, as
+    // the font has no axis for the size.
+    fn body(_ count: Int) -> String => "<text y='20'>" + (0..<count).map { "<tspan font-size='\(10 + $0)'>a</tspan><tspan font-size='\(10 + $0).5'>b</tspan>" }.joined() + "</text>"
+    let sink = drawn(body(3), options)
+    expect(faces(sink.glyphs) == "4:3 4:3 4:3" && sink.glyphs.map { $0.size } == [10, 11, 12] && asked == 1)
+    // Sizes do not make work or memory more than in proportion.
+    let few = svg(body(100))
+    let many = svg(body(800))
+    fn made(_ document: SvgDocument) -> Int => bytesMade {
+        var counted = GlyphSink()
+        document.render(into: &counted, options: options)
+    }
+
+    let short = made(few)
+    let long = made(many)
+    expect(long < 12 * short, "\(short) bytes for 100, \(long) for 800")
+}
+
+// ---- Fallback fonts --------------------------------------------------------
+
+@test(arguments: [
+    // The regular font has `t`, `i`, their ligature (glyph 5 of its 6), `H`
+    // and a space; the fallback, of 4 glyphs, has U+4E2D, `H` and U+4E2E;
+    // the other, of 3, `t` and U+20AC. None has U+E123.
+    ("H \u{4E2D}", "8:3 8:4 4:1", "\u{4E2D}"),
+    ("\u{E123}\u{4E2D}", "8:0 4:1", "\u{E123} \u{4E2D}"),
+    ("\u{4E2D}\u{E123}", "4:1 8:0", "\u{4E2D} \u{E123} \u{E123}"),
+    ("ti \u{4E2D}\u{E123}", "8:5 8:4 4:1 8:0", "\u{4E2D} \u{E123} \u{E123}"),
+    // What two fallbacks have, each its own; and the first again.
+    ("\u{4E2D}\u{20AC}H\u{4E2E}", "4:1 3:2 8:3 4:3", "\u{4E2D} \u{20AC} \u{4E2E}"),
+    // One that no font has, many times over, is asked for once.
+    ("\u{E123}t\u{E123}t\u{E123}", "8:0 8:1 8:0 8:1 8:0", "\u{E123}"),
+])
+fn aFallbackDrawsWhatTheFontLacksAlone(_ text: String, _ wanted: String, _ asked: String) {
+    let regular = ligating("tiH \u{F000}\u{F001}")
+    let first = fontOf([0x4E2D, 0x48, 0x4E2E])
+    let second = fontOf([0x74, 0x20AC])
+    var options = withFont(regular)
+    var characters: String[] = []
+    options.fallbackFont = { c, lacking in
+        characters.append("\(c)")
+        for font in [first, second] {
+            if font.glyph(for: c) != none && !(lacking.contains { $0.glyphCount == font.glyphCount }) {
+                return font
+            }
+        }
+
+        // One that cannot help is asked no more.
+        return c == '\u{E123}' && lacking.count == 2 && lacking[1].glyphCount == 4 ? second : none
+    }
+
+    let sink = drawn("<text y='20'>\(text)</text>", options)
+    let plain = faces(sink.glyphs)
+    expect(plain == wanted.replacing("8:5", with: "8:7"))
+    expect(characters.joined(separator: " ") == asked)
+    expect(sink.texts.joined() == text)
+}
+
+@test
+fn aVariableFallbackIsAtTheValuesOfEachSpan() {
+    let variable = try! Font.load(drawingData("fonts/SableTestVar.ttf"))
+    var options = withFont(letters)
+    options.fallbackFont = { _, lacking in lacking.count == 1 ? variable : none }
+    let glyphs = drawn("<text y='20'>aI<tspan font-weight='900'>II</tspan>I</text>", options).glyphs
+    require(glyphs.count == 5)
+    let widths = glyphs.map { $0.end.x - $0.start.x }
+    expect(widths[2] > widths[1] + 0.1 && (widths[3] - widths[2]).abs() < 0.001 && (widths[4] - widths[1]).abs() < 0.001, "\(widths)")
+}
+
+// ---- textLength ------------------------------------------------------------
+
+@test
+fn stretchedTextStandsWhereItsLineHasIt() {
+    let options = withFont(letters)
+    let stretch = "lengthAdjust='spacingAndGlyphs'"
+    let inner = drawn("<text y='20'>abcd<tspan textLength='60' \(stretch) text-decoration='underline'>ef</tspan>gh</text>", options)
+    expect(across(inner.glyphs) == "0.0 to 8.0, 8.0 to 16.0, 16.0 to 24.0, 24.0 to 32.0, 32.0 to 62.0, 62.0 to 92.0, 92.0 to 100.0, 100.0 to 108.0")
+    // Its line is as long as it is, once.
+    expect(inner.fills.count == 1 && rounded(inner.fills[0].0.x) == 32 && rounded(inner.fills[0].0.width) == 60)
+    // A `dx` is as long as it says, before the text and in it.
+    expect(across(drawn("<text x='100' y='20' dx='10' textLength='60' \(stretch)>ab</text>", options).glyphs) == "110.0 to 140.0, 140.0 to 170.0")
+    expect(across(drawn("<text x='100' y='20' dx='0 10' textLength='60' \(stretch)>ab</text>", options).glyphs) == "100.0 to 130.0, 140.0 to 170.0")
+    // Anchored by its stretched length, and its letters' spacing stretched.
+    expect(across(drawn("<text x='100' y='20' text-anchor='end' textLength='60' \(stretch)>ab</text>", options).glyphs) == "40.0 to 70.0, 70.0 to 100.0")
+    expect(across(drawn("<text y='20' letter-spacing='4' textLength='40' \(stretch)>ab</text>", options).glyphs) == "0.0 to 16.0, 24.0 to 40.0")
+}
+
+@test
+fn stretchedTextOnAPathOrDownThePageIsAsLong() {
+    let options = withFont(letters)
+    let stretch = "textLength='60' lengthAdjust='spacingAndGlyphs'"
+    let along = drawn("<text><textPath path='M0 40H200' startOffset='10'><tspan \(stretch)>ab</tspan>c</textPath></text>", options).glyphs
+    require(along.count == 3)
+    for (k, (from, to)) in [(F32(10), F32(40)), (40, 70), (70, 78)].enumerated() {
+        let g = along[k]
+        expect((g.start.x - from).abs() < 0.6 && (g.end.x - to).abs() < 0.6, across(along))
+    }
+
+    let down = drawn("<text x='50' y='10' writing-mode='tb'><tspan \(stretch)>ab</tspan>c</text>", options).glyphs
+    expect(down.map { rounded($0.start.y) } == [10, 40, 70] && down.map { rounded($0.end.y) } == [40, 70, 78])
+}
+
+@test
+fn aTextLengthIsThatOfAllTheElementsText() {
+    let options = withFont(letters)
+    let stretch = "lengthAdjust='spacingAndGlyphs'"
+    // 5 spaces between 6 letters of 8: (98 - 48) / 5.
+    let spread = drawn("<text y='20' textLength='98'>ab<tspan fill='red'>cd</tspan>ef</text>", options).glyphs
+    expect(across(spread) == "0.0 to 8.0, 18.0 to 26.0, 36.0 to 44.0, 54.0 to 62.0, 72.0 to 80.0, 90.0 to 98.0")
+    let stretched = drawn("<text y='20' textLength='96' \(stretch)>ab<tspan fill='red'>cd</tspan>ef</text>", options).glyphs
+    expect(across(stretched) == "0.0 to 16.0, 16.0 to 32.0, 32.0 to 48.0, 48.0 to 64.0, 64.0 to 80.0, 80.0 to 96.0")
+    // An element of a length of its own is one piece: 4 spaces of 10
+    // between 5 pieces, of 68 in all.
+    let inner = drawn("<text y='20' textLength='108'>ab<tspan textLength='36'>cd</tspan>ef</text>", options).glyphs
+    expect(across(inner) == "0.0 to 8.0, 18.0 to 26.0, 36.0 to 44.0, 64.0 to 72.0, 82.0 to 90.0, 100.0 to 108.0")
+    // It keeps its length where the rest is stretched: 32 to 64.
+    let kept = drawn("<text y='20' textLength='100' \(stretch)>ab<tspan textLength='36' lengthAdjust='spacing'>cd</tspan>ef</text>", options).glyphs
+    expect(across(kept) == "0.0 to 16.0, 16.0 to 32.0, 32.0 to 40.0, 60.0 to 68.0, 68.0 to 84.0, 84.0 to 100.0")
+    // Nothing follows at a distance, and one letter is not moved.
+    expect(across(drawn("<text y='20'><tspan textLength='40'>ab</tspan>c<tspan textLength='40'>d</tspan>e</text>", options).glyphs) == "0.0 to 8.0, 32.0 to 40.0, 40.0 to 48.0, 48.0 to 56.0, 56.0 to 64.0")
+    // Letters' spacing is of the length: 8 + 2 + 8, and 22 more.
+    expect(across(drawn("<text y='20' letter-spacing='2' textLength='40'>ab</text>", options).glyphs) == "0.0 to 8.0, 32.0 to 40.0")
+}
+
+@test
+fn aTextLengthReachesOverTheChunksOfItsText() {
+    let options = withFont(letters)
+    // 3 spaces of 10 between four letters, of which `c` starts a line of
+    // its own; the space after `b` is at the end of the first.
+    let sink = drawn("<text y='20' textLength='62'>ab<tspan x='100' y='40'>cd</tspan></text>", options).glyphs
+    expect(across(sink) == "0.0 to 8.0, 18.0 to 26.0, 100.0 to 108.0, 118.0 to 126.0")
+    let end = drawn("<text x='50' y='20' text-anchor='end' textLength='62'>ab<tspan x='100' y='40'>cd</tspan></text>", options).glyphs
+    expect(across(end) == "24.0 to 32.0, 42.0 to 50.0, 74.0 to 82.0, 92.0 to 100.0")
+}
+
+// ---- Through a `<use>` -----------------------------------------------------
+
+@test
+fn usedTextTakesWhatItInheritsFromTheUse() {
+    let options = withFont(letters)
+    // A decoration is painted as the text is.
+    let lined = drawn("<defs><text id='t' y='20' text-decoration='underline'>ab</text></defs><use href='#t' fill='red'/>", options)
+    expect(lined.glyphs.allSatisfy { $0.color == .red } && lined.fills.map { $0.1 } == [.red])
+    let asked = drawn("<defs><text id='t' y='20'>a<tspan fill='lime'>b</tspan></text></defs><use href='#t' fill='red' text-decoration='overline'/>", options)
+    expect(asked.fills.map { $0.1 } == [.red, .red])
+    // Down the page, and a shift of the size the letters are.
+    let down = drawn("<defs><text id='t' x='50' y='20'>ab</text></defs><use href='#t' writing-mode='tb'/><use href='#t'/>", options).glyphs
+    expect(down.map { rounded($0.start.y) } == [20, 28, 20, 20] && down.map { rounded($0.end.y) } == [28, 36, 20, 20])
+    let shifted = drawn("<defs><text id='t' y='20'>a<tspan baseline-shift='1em'>b</tspan></text></defs><use href='#t' font-size='10'/>", options).glyphs
+    expect(shifted.map { $0.size } == [10, 10] && shifted.map { rounded($0.start.y) } == [20, 10])
+    // The rest of what text reads.
+    let hanging = drawn("<defs><text id='t' y='20'>a</text></defs><use href='#t' dominant-baseline='hanging'/><use href='#t'/><g dominant-baseline='hanging'><text y='20' dominant-baseline='no-change'>a</text></g>", options).glyphs
+    expect(hanging[0].start.y > 25 && hanging[1].start.y == 20 && hanging[2].start.y == hanging[0].start.y)
+}
+
+@test
+fn usedTextTakesItsFontsSettingsFromTheUse() {
+    let variable = try! Font.load(drawingData("fonts/SableTestVar.ttf"))
+    let wide = drawn("<defs><text id='t' y='20'>I</text></defs><use href='#t'/><use href='#t' style=\"font-variation-settings: 'wght' 900\"/>", withFont(variable)).glyphs
+    expect(wide[1].end.x > wide[0].end.x + 0.1)
+    // The pair of the kern table, drawn apart where kerning is off.
+    let sans = try! Font.load(drawingData("fonts/SableTestSans.ttf"))
+    let body = "<defs><text id='t' y='20'>AV</text></defs><use href='#t'/><use href='#t' kerning='0'/><use href='#t' style='font-kerning: none'/>"
+    let ends = drawn(body, withFont(sans)).glyphs.map { $0.end.x }
+    require(ends.count == 6)
+    expect(ends[1] < ends[3] - 0.1 && ends[3] == ends[5])
+}
+
+// ---- Direction -------------------------------------------------------------
+
+/// The characters drawn from the left, and where the first starts and the
+/// last ends.
+fn shown(_ body: String) -> String {
+    let glyphs = drawn(body, withFont(letters)).glyphs.sorted { $0.start.x < $1.start.x }
+    let characters = "?abcdefghijklmnopqrstuvwxyz !\u{5D0}\u{5D1}\u{5D2}".scalars.toArray()
+    return "\(rounded(glyphs.first?.start.x ?? -1)) \(glyphs.map { "\(characters[$0.glyph])" }.joined()) \(rounded(glyphs.last?.end.x ?? -1))"
+}
+
+@test(arguments: [
+    // The mark is after the letters, on the left, and the line ends at 100.
+    ("", "\u{5D0}\u{5D1}\u{5D2}!", "68.0 !\u{5D2}\u{5D1}\u{5D0} 100.0"),
+    ("start", "\u{5D0}\u{5D1}\u{5D2}!", "68.0 !\u{5D2}\u{5D1}\u{5D0} 100.0"),
+    ("middle", "\u{5D0}\u{5D1}\u{5D2}!", "84.0 !\u{5D2}\u{5D1}\u{5D0} 116.0"),
+    ("end", "\u{5D0}\u{5D1}\u{5D2}!", "100.0 !\u{5D2}\u{5D1}\u{5D0} 132.0"),
+    // Mixed text is a line that starts on the right.
+    ("start", "ab \u{5D0}\u{5D1}!", "52.0 !\u{5D1}\u{5D0} ab 100.0"),
+    ("start", "\u{5D0}<tspan fill='red'>\u{5D1} a</tspan>b!", "52.0 !ab \u{5D1}\u{5D0} 100.0"),
+])
+fn textFromRightToLeftStartsOnTheRight(_ anchor: String, _ text: String, _ wanted: String) {
+    let anchored = anchor == "" ? "" : "text-anchor='\(anchor)'"
+    expect(shown("<text x='100' y='20' direction='rtl' \(anchored)>\(text)</text>") == wanted)
+    // Inherited, through a `<use>` too.
+    expect(shown("<defs><text id='t' x='100' y='20'>\(text)</text></defs><use href='#t' direction='rtl' \(anchored)/>") == wanted)
+}
+
+@test
+fn whatFollowsALineFromRightToLeftIsOnItsLeft() {
+    // `c` has a `y` alone: it goes on where the line ended.
+    expect(shown("<text x='100' y='20' direction='rtl'>\u{5D0}\u{5D1}<tspan y='40'>\u{5D2}</tspan></text>") == "76.0 \u{5D2}\u{5D1}\u{5D0} 100.0")
+    expect(shown("<text x='100' y='20'>ab<tspan y='40'>c</tspan></text>") == "100.0 abc 124.0")
+    // Along a path the line ends where it would start.
+    let along = drawn("<text direction='rtl'><textPath path='M0 40H200' startOffset='100'>\u{5D0}\u{5D1}</textPath></text>", withFont(letters)).glyphs.sorted { $0.start.x < $1.start.x }
+    require(along.count == 2)
+    expect(along[0].glyph == 30 && (along[0].start.x - 84).abs() < 0.6 && (along[1].end.x - 100).abs() < 0.6)
+}
+
+@test(arguments: [
+    // A line from left to right: what a direction alone leaves as it is.
+    ("a<tspan direction='rtl'>\u{5D0}\u{5D1}!</tspan>b", "a\u{5D1}\u{5D0}!b"),
+    ("a<tspan direction='rtl' unicode-bidi='embed'>\u{5D0}\u{5D1}!</tspan>b", "a!\u{5D1}\u{5D0}b"),
+    ("a<tspan direction='rtl' unicode-bidi='isolate'>\u{5D0}\u{5D1}!</tspan>b", "a!\u{5D1}\u{5D0}b"),
+    ("a<tspan direction='rtl' unicode-bidi='bidi-override'>cd!</tspan>b", "a!dcb"),
+    ("a<tspan direction='rtl' unicode-bidi='isolate-override'>cd!</tspan>b", "a!dcb"),
+    ("a<tspan unicode-bidi='plaintext'>\u{5D0}\u{5D1}!</tspan>b", "a!\u{5D1}\u{5D0}b"),
+    // Over the elements within, and closed before the next.
+    ("<tspan direction='rtl' unicode-bidi='bidi-override'>c<tspan fill='red'>d</tspan>e</tspan><tspan>ab</tspan>", "edcab"),
+    ("<tspan direction='rtl' unicode-bidi='bidi-override'>c<tspan direction='ltr' unicode-bidi='bidi-override'>de</tspan>f</tspan>", "fdec"),
+    // Two of them apart are not one: without `isolate` the letters between
+    // which there is no other are one run.
+    ("<tspan unicode-bidi='isolate'>\u{5D0}</tspan><tspan unicode-bidi='isolate'>\u{5D1}</tspan>", "\u{5D0}\u{5D1}"),
+    ("<tspan>\u{5D0}</tspan><tspan>\u{5D1}</tspan>", "\u{5D1}\u{5D0}"),
+])
+fn unicodeBidiSetsAnElementsText(_ text: String, _ wanted: String) {
+    expect(shown("<text y='20'>\(text)</text>").split(" ")[1] == wanted)
+}
+
+@test
+fn unicodeBidiOfTheTextIsItsParagraphs() {
+    expect(shown("<text y='20' x='100' direction='rtl' unicode-bidi='bidi-override'>abc</text>") == "76.0 cba 100.0")
+    expect(shown("<text y='20' unicode-bidi='plaintext'>\u{5D0}\u{5D1}!</text>") == "0.0 !\u{5D1}\u{5D0} 24.0")
+    expect(shown("<text y='20' unicode-bidi='embed'>\u{5D0}\u{5D1}!</text>") == "0.0 \u{5D1}\u{5D0}! 24.0")
+}

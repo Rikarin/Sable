@@ -28,8 +28,13 @@ public struct TarReader<Inner: Reader>: Reader {
     var padding: Int
     var ended: Bool
 
-    // Where each header is read, and what is passed over.
+    // Where each header is read, and little that is passed over; and where
+    // more is, once there is.
     var header: U8[]
+    var room: U8[]
+
+    // Whether the reader could not be sought when it was tried.
+    var isStream: Bool
 
     /// Reading the reader: that of `Tar`'s compressed archives is one that
     /// decompresses.
@@ -40,6 +45,8 @@ public struct TarReader<Inner: Reader>: Reader {
         padding = 0
         ended = false
         header = U8[](repeating: 0, count: TarHeader.size)
+        room = []
+        isStream = false
     }
 
     /// What else the archive's global headers so far say of every entry that
@@ -114,22 +121,73 @@ public struct TarReader<Inner: Reader>: Reader {
         return try self.readAll(expecting: left)
     }
 
-    /// What is left of the entry and its padding read past, into the
-    /// buffer of the headers.
+    /// How many bytes are read at a time where more than a header's are passed
+    /// over.
+    static var roomCount: Int => 65536
+
+    /// What is left of the entry and its padding passed over: sought past,
+    /// where it is long and the reader can seek, or read.
     mutating fn skip() throws(IoError) {
+        if left > TarReader.roomCount && (try self.seekPast(TarRecords.rest(left, padding))) {
+            left = 0
+            padding = 0
+            return
+        }
+
         while left > 0 || padding > 0 {
-            let most = left > 0 ? left : padding
-            let got = try inner.read(into: &header[0..<(most < TarHeader.size ? most : TarHeader.size)])
+            let most = TarRecords.rest(left, padding)
+            var got = 0
+            if most <= TarHeader.size {
+                got = try inner.read(into: &header[0..<most])
+            } else {
+                if room.isEmpty {
+                    room = U8[](repeating: 0, count: TarReader.roomCount)
+                }
+
+                got = try inner.read(into: &room[0..<(most < TarReader.roomCount ? most : TarReader.roomCount)])
+            }
+
             if got == 0 {
                 throw .UnexpectedEof
             }
 
-            if left > 0 {
-                left -= got
-            } else {
-                padding -= got
-            }
+            let ofEntry = got < left ? got : left
+            left -= ofEntry
+            padding -= got - ofEntry
         }
+    }
+
+    /// The reader sought past so many bytes, where it can seek and has them:
+    /// whether it was. Where it has not, it is where it was, to be read.
+    mutating fn seekPast(_ count: Int) throws(IoError) -> Bool {
+        if isStream {
+            return false
+        }
+
+        guard var seeking = inner as? any Reader & Seekable else {
+            isStream = true
+            return false
+        }
+
+        var start = 0
+        var end = 0
+        do {
+            start = try seeking.seek(0, from: .Current)
+            end = try seeking.seek(0, from: .End)
+        } catch {
+            // A pipe's handle, say, which is a file's by its type.
+            isStream = true
+            return false
+        }
+
+        let isThere = count <= end - start
+        try seeking.seek(isThere ? start + count : start, from: .Start)
+        if let moved = seeking as? Inner {
+            inner = moved
+            return isThere
+        }
+
+        return false
     }
 
     /// The next 512 bytes, read into the buffer of the headers: false where

@@ -10,6 +10,10 @@ import Sable.Time
 /// Zip64's records are written where they are needed. `finish()` writes the
 /// central directory, without which there is no archive.
 ///
+/// Where a write to `inner` fails, the archive is broken off, as nobody knows
+/// how much of it was written: whatever is called after that throws an
+/// `IoError` that says so, `finish()` too.
+///
 /// ```sable
 /// let writer = ZipWriter(MemoryStream())
 /// try! writer.add("a.txt", "hello".utf8Bytes())
@@ -34,26 +38,36 @@ public final class ZipWriter<Inner: Writer> {
 
     /// An entry of the bytes.
     public fn add(_ name: String, _ bytes: U8[:], options: ZipOptions = ZipOptions()) throws(IoError) {
-        try inner.write(try builder.whole(name, bytes, options, mode: 0o100000 | options.mode & 0o7777))
+        try self.send(try builder.whole(name, bytes, options, mode: 0o100000 | options.mode & 0o7777))
     }
 
     /// A directory, whose name ends with "/", or is made to.
     public fn addDirectory(_ name: String, options: ZipOptions = ZipOptions()) throws(IoError) {
         let mode = options.mode == 0o644 ? 0o755 : options.mode & 0o7777
-        try inner.write(try builder.whole(name.hasSuffix("/") ? name : name + "/", [], options, mode: 0o040000 | mode))
+        try self.send(try builder.whole(name.hasSuffix("/") ? name : name + "/", [], options, mode: 0o040000 | mode))
     }
 
     /// A symbolic link to a path.
     public fn addSymlink(_ name: String, to target: String, options: ZipOptions = ZipOptions()) throws(IoError) {
-        try inner.write(try builder.whole(name, target.utf8Bytes(), options, mode: 0o120777))
+        try self.send(try builder.whole(name, target.utf8Bytes(), options, mode: 0o120777))
     }
 
-    /// An entry of everything the reader reads, a part at a time.
+    /// An entry of everything the reader reads, a part at a time. Where the
+    /// reader fails, the entry is left out: what was read is among the
+    /// archive's bytes, but not in its central directory, and more can be
+    /// added after it.
     public fn add<R: Reader>(_ name: String, reading reader: inout R, options: ZipOptions = ZipOptions()) throws(IoError) {
         try self.begin(name, options: options)
         var buffer = U8[](repeating: 0, count: 1 << 18)
         while true {
-            let got = try reader.read(into: &buffer[0...])
+            var got = 0
+            do {
+                got = try reader.read(into: &buffer[0...])
+            } catch {
+                self.abandon()
+                throw error
+            }
+
             if got == 0 {
                 break
             }
@@ -66,29 +80,48 @@ public final class ZipWriter<Inner: Writer> {
 
     /// An entry whose bytes are written next, up to 'end()'.
     public fn begin(_ name: String, options: ZipOptions = ZipOptions()) throws(IoError) {
-        try inner.write(try builder.begin(name, options))
+        try self.send(try builder.begin(name, options))
     }
 
     /// More of the entry begun.
     public fn write(_ bytes: U8[:]) throws(IoError) {
-        try inner.write(try builder.write(bytes))
+        try self.send(try builder.write(bytes))
     }
 
     /// The end of the entry begun.
     public fn end() throws(IoError) {
-        try inner.write(try builder.end())
+        try self.send(try builder.end())
     }
 
     /// The end of the archive, with a comment, and the writer flushed.
     public fn finish(comment: String = "") throws(IoError) {
-        try inner.write(try builder.finish(comment: comment))
+        try self.send(try builder.finish(comment: comment))
+        builder.isBroken = true
         try inner.flush()
+        builder.isBroken = false
     }
 
-    /// An entry of another archive, as it is there, not decompressed.
-    fn copy(_ entry: ZipEntry, from archive: ZipArchive) throws(IoError) {
+    /// The entry begun ended and left out. The error is the reader's: one of
+    /// the end's own is said by the next call, as the archive is broken off.
+    fn abandon() {
+        do {
+            try self.send(try builder.abandon())
+        } catch { }
+    }
+
+    /// What was made written. Where that fails, the archive is broken off.
+    fn send(_ bytes: U8[]) throws(IoError) {
+        builder.isBroken = true
+        try inner.write(bytes)
+        builder.isBroken = false
+    }
+
+    /// An entry of another archive, as it is there, not decompressed, with
+    /// what it has in the central directory there.
+    fn copy(_ entry: ZipEntry, central: ZipKept, from archive: ZipArchive) throws(IoError) {
         var data = try archive.data(of: entry)
-        let (before, after) = builder.copied(entry)
+        let (before, after) = try builder.copied(entry, local: try archive.keptLocal(of: entry), central: central)
+        builder.isBroken = true
         try inner.write(before)
         var buffer = U8[](repeating: 0, count: data.left < 1 << 20 ? data.left : 1 << 20)
         while data.left > 0 {
@@ -99,5 +132,7 @@ public final class ZipWriter<Inner: Writer> {
         if !after.isEmpty {
             try inner.write(after)
         }
+
+        builder.isBroken = false
     }
 }

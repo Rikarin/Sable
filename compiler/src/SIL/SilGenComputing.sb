@@ -52,6 +52,14 @@ struct GivenParts {
     var isClosure: Bool[] = []
 }
 
+/// A closure that code run while compiling made, in the instance of the
+/// function it is written in.
+struct WrittenClosure {
+    let closure: BoundClosure
+    let captures: Capture[]
+    let substitution: TypeSubstitution
+}
+
 extension SilGen {
     /// In compile-time evaluation: a value only the program has, by number.
     static var carriedBuiltin: String => "expression_carried"
@@ -193,7 +201,8 @@ extension SilGen {
 
                 return canWrite(inner, lowered, described)
             }
-            case .TypeOf(let held) => return type == .metadata && described[held] != none
+            case .TypeOf(let held)                => return type == .metadata && described[held] != none
+            case .Closure(let code, let captured) => return computing?.generator.evaluation?.closures[code].map({ canWrite($0, captured, type, described) }) ?? false
             case .Parts(let parts) => {
                 if let structType = type as? StructType {
                     return parts.count == structType.fields.count && !SilGen.holdsHashes(value, type)
@@ -228,13 +237,44 @@ extension SilGen {
         }
     }
 
+    /// Whether a closure made by code run while compiling can be made here,
+    /// as the type, of the values it captured: not one that captures a
+    /// variable, or that calls a function of the one it is written in.
+    fn canWrite(_ made: WrittenClosure, _ captured: ComputedValue[], _ type: SilType, _ described: Dictionary<SilType, TypeSymbol>) -> Bool {
+        guard let thick = type as? ThickFunctionType, let own = lower(SilGen.substitute(made.substitution, made.closure.type)) as? ThickFunctionType,
+            own == thick || FunctionLowering.onlyMayThrow(own.signature, thick.signature), captured.count == made.captures.count else {
+            return false
+        }
+
+        for capture in made.captures {
+            if case .Of(let symbol) = capture.key, symbol is FunctionSymbol {
+                return false
+            }
+
+            guard !capture.boxed, !capture.lent, capture.kind != .Weak, capture.kind != .Unowned, let held = lower(SilGen.substitute(made.substitution, capture.type)),
+                canWrite(captured[capture.field], held, described) else {
+                return false
+            }
+        }
+
+        let nodes = SilGen.descendants(made.closure.body)
+        let inside = Set(nodes.compactMap({ ($0 as? BoundLocalFunction)?.symbol }))
+        return !nodes.contains(where: { node in
+            guard let used = (node as? BoundCall)?.function ?? (node as? BoundFunctionReference)?.function else {
+                return false
+            }
+
+            return SilGen.isLocalFunction(used) && !inside.contains(used)
+        })
+    }
+
     /// How often the value holds each of the program's.
     static fn uses(_ value: ComputedValue, _ counts: inout Int[]) {
         match value {
             case .Carried(let index, _) => counts[index] += 1
             case .Boxed(_, let inner)   => SilGen.uses(inner, &counts)
             case .Case(_, let payload)  => SilGen.uses(payload, &counts)
-            case .Parts(let parts), .Elements(let parts) => {
+            case .Parts(let parts), .Elements(let parts), .Closure(_, let parts) => {
                 for part in parts {
                     SilGen.uses(part, &counts)
                 }
@@ -331,6 +371,12 @@ extension FunctionLowering {
                     return metatypeValue(BoundMetatype(at.syntax, concrete))
                 }
             }
+            case .Closure(let code, let captured) => {
+                if let thick = type as? ThickFunctionType, let made = generator.computing?.generator.evaluation?.closures[code],
+                    let closure = writeClosure(made, captured, thick, values, &counts, described, at) {
+                    return closure
+                }
+            }
             case .Parts(let parts) => {
                 var made: SilValue[] = []
                 if let structType = type as? StructType {
@@ -380,5 +426,45 @@ extension FunctionLowering {
         }
 
         return constantValue(value, type)
+    }
+
+    /// A closure made by code run while compiling, made here: its code
+    /// lowered as a closure of this function's, in the instance and with the
+    /// file of the function it is written in, and its context built of the
+    /// values it captured.
+    fn writeClosure(
+        _ made: WrittenClosure, _ captured: ComputedValue[], _ thick: ThickFunctionType, _ values: SilValue?[], _ counts: inout Int[], _ described: Dictionary<SilType, TypeSymbol>,
+        _ at: BoundNode
+    ) -> SilValue? {
+        let closure = made.closure
+        guard let tree = generator.compilation.treeOf(closure.syntax) else {
+            return none
+        }
+
+        let name = generator.closureName(function.name)
+        let before = generator.diagnosticBag.items.count
+        let own = substitution
+        substitution = made.substitution
+        let contextClass = made.captures.isEmpty ? none : contextType(closure, made.captures, name)
+        let source = generator.textOf(tree)
+        let code = SilFunction(name, thick.implementation)
+        code.sourceFile = tree.path
+        code.line = source.linePosition(closure.syntax.span.start).line
+        lowerCode(code, closure, closure.symbol, closure.body, made.captures, contextClass, source)
+        substitution = own
+        generator.place(before, tree)
+
+        guard let madeClass = contextClass else {
+            return emit(PartialApplyInst(emit(FunctionRefInst(name, thick.implementation)), none, thick))
+        }
+
+        let context = hold(emit(AllocRefInst(madeClass)))
+        for capture in made.captures {
+            let field = emit(RefElementAddrInst(context, capture.field))
+            let held = write(captured[capture.field], (field.type as! AddressType).pointee, values, &counts, described, at)
+            _ = emit(StoreInst(held, field, .Assign))
+        }
+
+        return emit(PartialApplyInst(emit(FunctionRefInst(name, thick.implementation)), unhold(context), thick))
     }
 }

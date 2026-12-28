@@ -814,3 +814,224 @@ fn aLinksTargetLongerThanTheSystemTakesIsNotWalked(temp: TemporaryFiles) throws 
     said = problem { try Tar.extract(reading: MemoryStream(short), to: temp.path.appending("short")) }
     expect(said.hasPrefix("a link, 'link', leads to 'd/../"), said)
 }
+
+/// Bytes read no more than so many at a time, the reads counted.
+final class CountingReader: Reader {
+    var stream: MemoryStream
+    let most: Int
+    var reads: Int = 0
+
+    init(_ bytes: U8[], most: Int = Int.max) {
+        stream = MemoryStream(bytes)
+        self.most = most
+    }
+
+    fn read(into bytes: inout U8[:]) throws(IoError) -> Int {
+        reads += 1
+        return try stream.read(into: &bytes[0..<bytes.count.min(other: most)])
+    }
+}
+
+/// The same, which can be sought, or says so and cannot.
+final class SeekingReader: Reader, Seekable {
+    let counting: CountingReader
+    let isPipe: Bool
+
+    init(_ bytes: U8[], isPipe: Bool = false) {
+        counting = CountingReader(bytes)
+        self.isPipe = isPipe
+    }
+
+    fn read(into bytes: inout U8[:]) throws(IoError) -> Int => try counting.read(into: &bytes)
+
+    fn seek(_ offset: Int, from origin: SeekOrigin) throws(IoError) -> Int {
+        if isPipe {
+            throw .Unsupported(what: "a pipe sought")
+        }
+
+        return try counting.stream.seek(offset, from: origin)
+    }
+}
+
+/// The same, read by a task.
+final class AsyncCountingReader: AsyncReader {
+    let counting: CountingReader
+
+    init(_ bytes: U8[]) {
+        counting = CountingReader(bytes)
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] => try counting.read(upTo: count)
+
+    fn read(into bytes: inout U8[:]) async throws(IoError) -> Int => try counting.read(into: &bytes)
+}
+
+/// Three megabytes and a byte, which are padded, between two small files.
+fn withALargeFile() -> U8[] {
+    return archive { writer throws(IoError) in
+        try writer.add(TarEntry("a"), [1])
+        try writer.add(TarEntry("large"), U8[](repeating: 7, count: 3 << 20 | 1))
+        try writer.add(TarEntry("b"), [2])
+    }
+}
+
+/// Every entry's name, with nothing of the large one read but so many bytes,
+/// and the last one's bytes.
+fn passingOver<R: Reader>(_ reader: R, _ count: Int) throws(IoError) -> (String[], U8[]) {
+    var tar = TarReader(reader)
+    var names: String[] = []
+    var last: U8[] = []
+    while let entry = try tar.next() {
+        names.append(entry.name)
+        last = entry.name == "large" ? try tar.read(upTo: count) : try tar.readToEnd()
+    }
+
+    return (names, last)
+}
+
+/// An entry that is not read is passed over by large reads, or by none where
+/// the reader can seek (#3765).
+@test(arguments: [0, 1, 1000])
+fn aLargeEntryIsPassedOverByFewReads(_ count: Int) async throws {
+    let bytes = withALargeFile()
+    let plain = CountingReader(bytes)
+    expect(try passingOver(plain, count) == (["a", "large", "b"], [2]))
+    // 49 of 64 KiB, and the headers, padding and small files.
+    expect(plain.reads <= 49 + 14, "\(plain.reads)")
+    let pipe = SeekingReader(bytes, isPipe: true)
+    expect(try passingOver(pipe, count) == (["a", "large", "b"], [2]))
+    expect(pipe.counting.reads == plain.reads)
+    let seeking = SeekingReader(bytes)
+    expect(try passingOver(seeking, count) == (["a", "large", "b"], [2]))
+    expect(seeking.counting.reads <= 14, "\(seeking.counting.reads)")
+    // A value that seeks, and one that gives less than is asked for.
+    expect(try passingOver(MemoryStream(bytes), count) == (["a", "large", "b"], [2]))
+    expect(try passingOver(CountingReader(bytes, most: 1001), count) == (["a", "large", "b"], [2]))
+
+    let source = AsyncCountingReader(bytes)
+    let reader = AsyncTarReader(source)
+    var names: String[] = []
+    while let entry = try await reader.next() {
+        names.append(entry.name)
+        if entry.name == "large" && count > 0 {
+            expect(!(try await reader.read(upTo: count)).isEmpty)
+        }
+    }
+
+    expect(names == ["a", "large", "b"])
+    expect(source.counting.reads <= 49 + 14, "\(source.counting.reads)")
+}
+
+/// An archive that ends within an entry passed over is cut short, whether the
+/// reader is sought or read: in the entry, and in what pads it.
+@test(arguments: [1024 + 512 + 100_000, 1024 + 512 + (3 << 20 | 1), 1024 + 512 + (3 << 20 | 1) + 510])
+fn anArchiveCutWithinWhatIsPassedOverIsAnError(_ count: Int) throws {
+    let bytes = withALargeFile()[..<count].toArray()
+    expectThrows(saying: "the stream ended before what was needed") { _ = try passingOver(CountingReader(bytes), 0) }
+    expectThrows(saying: "the stream ended before what was needed") { _ = try passingOver(SeekingReader(bytes), 0) }
+    expectThrows(saying: "the stream ended before what was needed") { _ = try passingOver(MemoryStream(bytes), 0) }
+    // Whole, but for the archive's end, which may be missing.
+    let whole = withALargeFile()[..<(1024 + 512 + (3 << 20) + 512)].toArray()
+    expect((try passingOver(SeekingReader(whole), 0)).0 == ["a", "large"])
+}
+
+@test
+fn aFileIsPassedOverFromWhereItIs(temp: TemporaryFiles) throws {
+    // With something before the archive, which was read.
+    let path = temp.path.appending("a.tar")
+    var bytes: U8[] = [1, 2, 3]
+    bytes.append(contentsOf: withALargeFile())
+    try File.writeBytes(path, bytes)
+    let file = try File.open(path)
+    expect((try file.read(upTo: 3)) == [1, 2, 3])
+    expect(try passingOver(file, 5) == (["a", "large", "b"], [2]))
+}
+
+/// An entry said to have as many bytes as there are numbers is cut short as
+/// any, and stops nothing.
+@test
+fn anEntrySaidToBeOfAnySizeIsCutShort() async throws {
+    let writer = TarWriter(MemoryStream())
+    try writer.begin(TarEntry("a", size: .max))
+    let bytes = writer.inner.bytes
+    var sizes = TarReader(MemoryStream(bytes))
+    expect((try sizes.next())!.size == Int.max)
+    expectThrows(saying: "the stream ended before what was needed") { _ = try passingOver(CountingReader(bytes), 0) }
+    expectThrows(saying: "the stream ended before what was needed") { _ = try passingOver(MemoryStream(bytes), 0) }
+    let reader = AsyncTarReader(AsyncCountingReader(bytes))
+    _ = try await reader.next()
+    var said = ""
+    do {
+        _ = try await reader.next()
+    } catch {
+        said = error.description()
+    }
+
+    expect(said == "the stream ended before what was needed")
+}
+
+/// A tar archive of a file, "a", and of what the closure adds.
+fn withLinks(_ links: (String, String)[]) -> U8[] {
+    return archive { writer throws(IoError) in
+        try writer.add(TarEntry("a"), "hello".utf8Bytes())
+        for (name, target) in links {
+            var link = TarEntry(name, kind: .HardLink)
+            link.linkTarget = target
+            try writer.add(link)
+        }
+    }
+}
+
+/// A hard link to its own place is that file, which stays (#5438).
+@test(arguments: [("a", "a"), ("./a", "a"), ("a", "./a"), ("a", ".//a")])
+fn aHardLinkToItselfLeavesTheFile(_ name: String, _ target: String) throws {
+    let temp = try Temp.directory()
+    var options = ExtractOptions()
+    for overwrite in [false, true, true] {
+        options.overwrite = overwrite
+        try Tar.extract(reading: MemoryStream(withLinks([(name, target)])), to: temp.path, options: options)
+        expect(try File.read(temp.path.appending("a")) == "hello", "\(overwrite)")
+        expect(try Directory.list(temp.path) == ["a"])
+    }
+}
+
+/// As `tar cf x.tar a b a b` has it, of one file with two names.
+@test
+fn aHardLinkMadeTwiceIsMadeOnce(temp: TemporaryFiles) throws {
+    let bytes = withLinks([("b", "a"), ("a", "a"), ("b", "a"), ("a", "b")])
+    try Tar.extract(reading: MemoryStream(bytes), to: temp.path)
+    expect(try Directory.list(temp.path).sorted() == ["a", "b"])
+    expect(try File.read(temp.path.appending("b")) == "hello")
+}
+
+@test
+fn aHardLinkTakesTheOldFilesPlace(temp: TemporaryFiles) throws {
+    let old = temp.path.appending("b")
+    let bytes = withLinks([("b", "a")])
+    try File.write(old, "old")
+    // One of the name that the link is made by first is left alone.
+    try File.write(temp.path.appending(".link-0"), "mine")
+    expect(problem { try Tar.extract(reading: MemoryStream(bytes), to: temp.path) } != "nothing")
+    expect(try File.read(old) == "old")
+    var options = ExtractOptions()
+    options.overwrite = true
+    try Tar.extract(reading: MemoryStream(bytes), to: temp.path, options: options)
+    expect(try File.read(old) == "hello")
+    expect(try File.read(temp.path.appending(".link-0")) == "mine")
+    expect(try Directory.list(temp.path).sorted() == [".link-0", "a", "b"])
+}
+
+/// What cannot be made leaves the old file: a link to nothing, or one where a
+/// directory is.
+@test
+fn aHardLinkThatIsNotMadeLeavesWhatWasThere(temp: TemporaryFiles) throws {
+    var options = ExtractOptions()
+    options.overwrite = true
+    try File.write(temp.path.appending("b"), "old")
+    try Directory.create(temp.path.appending("d"))
+    for (name, target) in [("b", "missing"), ("d", "a")] {
+        expect(problem { try Tar.extract(reading: MemoryStream(withLinks([(name, target)])), to: temp.path, options: options) } != "nothing", name)
+        expect(try File.read(temp.path.appending("b")) == "old" && Directory.exists(temp.path.appending("d")), name)
+        expect(try Directory.list(temp.path).sorted() == ["a", "b", "d"], name)
+    }
+}

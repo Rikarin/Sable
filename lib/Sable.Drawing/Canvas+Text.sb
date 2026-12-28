@@ -66,12 +66,13 @@ extension Canvas {
         var penY = 0
         var runStart = 0
         var runOrigin = origin
+        var documents = SvgGlyphDocuments()
         for k in 0..<glyphs.count {
             let g = glyphs[k]
             let x = origin.x + F32(penX + g.xOffset) * scale
             let y = origin.y - F32(penY + g.yOffset) * scale
             if font.isColorGlyph(g.glyph) {
-                if drawColorGlyph(g.glyph, x, y, font, size, foreground, palette) {
+                if drawColorGlyph(g.glyph, x, y, font, size, foreground, palette, &documents) {
                     if runStart < k {
                         fill(font.path(of: glyphs[runStart..<k], at: runOrigin, size: size), with: paint)
                     }
@@ -92,15 +93,17 @@ extension Canvas {
 
     /// Draws the color glyph with its origin at (x, y): its paint graph,
     /// else its SVG, else its image; false, drawing nothing, where it has
-    /// none of them or the one it has is malformed.
-    mutating fn drawColorGlyph(_ glyph: GlyphID, _ x: F32, _ y: F32, _ font: Font, _ size: F32, _ color: Color, _ palette: Int) -> Bool {
+    /// none of them or the one it has is malformed. The SVG documents read
+    /// are kept in `documents`.
+    mutating fn drawColorGlyph(_ glyph: GlyphID, _ x: F32, _ y: F32, _ font: Font, _ size: F32, _ color: Color, _ palette: Int, _ documents: inout SvgGlyphDocuments) -> Bool {
         var paint: ColorPaint? = none
-        var svg: SvgGlyphDocument? = none
+        var svg: Range<Int>? = none
         var bitmap: GlyphBitmap? = none
         do {
             paint = try font.colorPaint(of: glyph, palette: palette, foreground: color)
             if paint == none {
-                svg = try font.svgDocument(of: glyph)
+                let record = font.colorTables.svgRecord(font.bytes, Int(glyph.value))
+                svg = record < 0 ? none : try font.svgPlace(record)
             }
 
             if paint == none && svg == none {
@@ -118,8 +121,9 @@ extension Canvas {
             return true
         }
 
-        if let doc = svg {
-            return drawSvgGlyph(doc, x, y, font, size, color)
+        if let place = svg {
+            guard let document = documents.document(font, place) else { return false }
+            return drawSvgGlyph(document, svgElementID(glyph), x, y, font, size, color)
         }
 
         guard let b = bitmap else { return false }
@@ -140,22 +144,15 @@ extension Canvas {
 
     /// Draws the glyph's element of the SVG document, in the font's units
     /// with y down, with its origin at (x, y); false, drawing nothing,
-    /// where the document is not SVG or has no such element.
-    mutating fn drawSvgGlyph(_ doc: SvgGlyphDocument, _ x: F32, _ y: F32, _ font: Font, _ size: F32, _ color: Color) -> Bool {
-        var document: SvgDocument
-        do {
-            document = try .parse(bytes: doc.text.utf8Bytes())
-        } catch {
-            return false
-        }
-
+    /// where the document has no such element.
+    mutating fn drawSvgGlyph(_ document: SvgDocument, _ element: String, _ x: F32, _ y: F32, _ font: Font, _ size: F32, _ color: Color) -> Bool {
         let s = font.metrics.scale(forSize: size)
         var options = SvgRenderOptions()
         options.color = color
         options.rasterScale = s
         let user = transform
         transform = Matrix3x2(s, 0, 0, s, x, y) * user
-        let drawn = document.render(element: doc.elementID, into: &self, options: options)
+        let drawn = document.render(element: element, into: &self, options: options)
         transform = user
         return drawn
     }
@@ -269,6 +266,55 @@ extension Canvas {
                 restore()
             }
         }
+    }
+}
+
+/// The most bytes of SVG text whose documents a line of glyphs keeps: past
+/// them, those before are forgotten.
+let maximumKeptSvg: Int = 1 << 24
+
+/// Where a document is in a font's bytes.
+@derive(Equatable, Hashable)
+struct SvgPlace {
+    let at: Int
+    let length: Int
+}
+
+/// A document as it was read: none for one that is not SVG or is corrupt.
+struct KeptSvg {
+    let document: SvgDocument?
+}
+
+/// The SVG documents a line's glyphs are drawn from, each read once however
+/// many of them it draws: by where in the font it is, as records of the
+/// `SVG ` table may share one.
+struct SvgGlyphDocuments {
+    var kept: [SvgPlace: KeptSvg] = [:]
+    var bytes: Int = 0
+
+    /// The document at the place in the font's bytes.
+    mutating fn document(_ font: Font, _ place: Range<Int>) -> SvgDocument? {
+        let key = SvgPlace(at: place.lowerBound, length: place.count)
+        if let found = kept[key] {
+            return found.document
+        }
+
+        var document: SvgDocument? = none
+        var length = place.count
+        do {
+            let text = try font.svgText(place).utf8Bytes()
+            length = length.max(text.count)
+            document = try .parse(bytes: text)
+        } catch { }
+
+        if bytes + length > maximumKeptSvg {
+            kept.removeAll()
+            bytes = 0
+        }
+
+        kept[key] = KeptSvg(document: document)
+        bytes += length
+        return document
     }
 }
 

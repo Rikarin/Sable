@@ -1207,3 +1207,89 @@ fn plain9(_ n: Int) -> Int => n + 9
 fn plain10(_ n: Int) -> Int => n + 10
 
 fn plain11(_ n: Int) -> Int => n + 11
+//=== a-closure-a-dependency-keeps-is-made-where-it-is-used
+//@ steps
+// (#6550) The code of the closure is lowered in the package that keeps it:
+// what it calls is the dependency's alone.
+sable run -q
+sable run -q --release
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("db", "db")],
+}
+//--- src/main.sb
+module App
+
+import Db
+
+@inline(never)
+fn made(_ n: Int) -> Plan => start.then({ $0 + 1 }, n).then({ $0 }, 2)
+
+fn main() {
+    let plan = made(blackBox(3))
+    do {
+        print("\(plan.text) \(try plan.read(1)) \(try plan.read(1))")
+        print(try plan.read(101))
+    } catch let wrong as Wrong {
+        print(wrong.at)
+    } catch {
+        print("other")
+    }
+}
+//--- db/package.sb
+import Sable.Build
+
+let manifest = Package { name: "db", version: "0.1.0" }
+//--- db/src/lib.sb
+module Db
+
+public struct Field: FromExpression {
+    let name: String
+
+    public const init(_ expression: Expression<(Int) -> Int>) throws(ExpressionError) {
+        name = match expression.body.kind {
+            case .Binary(_, _, _) => "sum"
+            default => "field"
+        }
+    }
+}
+
+@inline(never)
+fn note(_ n: Int) -> Int => n + 1
+
+private struct Secret {
+    let by: Int
+    fn times(_ n: Int) -> Int => n * by
+}
+
+public struct Wrong: Error {
+    public let at: Int
+}
+
+public struct Plan {
+    public let text: String
+    public let read: (Int) throws(Wrong) -> Int
+
+    public const init(_ text: String, _ read: @escaping (Int) throws(Wrong) -> Int) {
+        self.text = text
+        self.read = read
+    }
+
+    public const fn then(_ field: Field, _ by: Int) -> Plan {
+        let secret = Secret(by: by)
+        let before = read
+        return Plan(text + "." + field.name, { n throws(Wrong) in
+            if n > 100 {
+                throw Wrong(at: n)
+            }
+
+            return try note(secret.times(before(n)))
+        })
+    }
+}
+
+public const start = Plan("a", { n in n + 1 })

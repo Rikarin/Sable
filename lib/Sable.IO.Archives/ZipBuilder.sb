@@ -12,6 +12,10 @@ import Sable.Time
 final class ZipBuilder {
     var records: ZipRecord[]
 
+    /// Of the records that are copies, by their place, what they had in the
+    /// other archive's central directory.
+    var kept: [Int: ZipKept]
+
     /// How many bytes there are so far.
     var position: Int
 
@@ -24,14 +28,28 @@ final class ZipBuilder {
     var sealing: ZipAesCipher?
     var isFinished: Bool
 
+    /// Whether some of what was made may not be in the archive: set while it
+    /// is written, and for good where that failed, as nobody knows how much
+    /// of it was written and so where anything after it is.
+    var isBroken: Bool
+
     init() {
         records = []
+        kept = [:]
         position = 0
         current = none
         packing = .Stored
         crc = Crc32()
         sealing = none
         isFinished = false
+        isBroken = false
+    }
+
+    /// Nothing more is made for an archive that is broken off.
+    fn checkWhole() throws(IoError) {
+        if isBroken {
+            throw .InvalidData(what: "the zip archive is broken off: what was written of it before failed")
+        }
     }
 
     static fn invalid(_ what: String) -> IoError {
@@ -40,6 +58,7 @@ final class ZipBuilder {
 
     /// An entry's record, as the options say it is.
     fn record(_ name: String, _ options: ZipOptions, mode: Int) throws(IoError) -> ZipRecord {
+        try self.checkWhole()
         precondition(!isFinished, "an entry after the end of the archive")
         precondition(current == none, "an entry within another")
         let bytes = name.utf8Bytes()
@@ -110,14 +129,22 @@ final class ZipBuilder {
         if let password = options.password {
             // Salt, the password's check, the bytes encrypted, and their code.
             let cipher = self.seal(&made, password, options.encryption)
-            var body = isStored ? bytes.toArray() : packed
-            cipher.encrypt(&body)
+            let body = isStored ? bytes : packed[0...]
             made.compressedSize = made.compressedSize + ZipAesCipher.saltCount(made.aesStrength) + 12
             made.isLarge = made.isLarge || made.compressedSize >= ZipRecord.wide
+            // Room for all of it, so that what ends it moves nothing.
+            output.reserveCapacity(made.compressedSize + made.name.count + 128)
             made.writeLocal(&output)
             output.write(bytes: cipher.salt)
             output.write(bytes: cipher.verifier)
             output.write(bytes: body)
+            // Encrypted where it lies, with no copy of it: it may be large.
+            let count = body.count
+            output.write(reserving: 0) { all, end in
+                cipher.encrypt(&all[(end - count)..<end])
+                return 0
+            }
+
             output.write(bytes: cipher.code())
         } else {
             made.writeLocal(&output)
@@ -173,6 +200,7 @@ final class ZipBuilder {
 
     /// More bytes of the entry begun.
     fn write(_ bytes: U8[:]) throws(IoError) -> U8[] {
+        try self.checkWhole()
         precondition(current != none, "bytes of no entry")
         var made = current!
         crc.update(bytes)
@@ -185,6 +213,7 @@ final class ZipBuilder {
 
     /// The end of the entry begun.
     fn end() throws(IoError) -> U8[] {
+        try self.checkWhole()
         precondition(current != none, "the end of no entry")
         var made = current!
         var output = ByteBuffer()
@@ -207,18 +236,29 @@ final class ZipBuilder {
         return all
     }
 
+    /// The end of the entry begun, which has not all it was to have: it is
+    /// not in the central directory.
+    fn abandon() throws(IoError) -> U8[] {
+        let after = try self.end()
+        records.removeLast()
+        return after
+    }
+
     /// What is in the output encrypted, where the entry is.
     fn encrypt(_ output: inout ByteBuffer) {
         if let cipher = sealing {
-            var bytes = output.takeBytes()
-            cipher.encrypt(&bytes)
-            output.write(bytes: bytes)
+            output.write(reserving: 0) { all, _ in
+                cipher.encrypt(&all[0...])
+                return 0
+            }
         }
     }
 
     fn added(_ made: inout ZipRecord, _ output: inout ByteBuffer) throws(IoError) -> U8[] {
         made.compressedSize += output.count
         if !made.isLarge && (made.size >= ZipRecord.wide || made.compressedSize >= ZipRecord.wide) {
+            // What compresses it has bytes that are not written.
+            isBroken = true
             throw .InvalidData(what: "a zip entry of 4 GiB or more, which was not said to be large")
         }
 
@@ -227,21 +267,23 @@ final class ZipBuilder {
         return output.takeBytes()
     }
 
-    /// An entry of another archive, as it is there compressed: what comes
-    /// before its bytes, and after them.
-    fn copied(_ entry: ZipEntry) -> (U8[], U8[]) {
+    /// An entry of another archive, as it is there compressed, with what its
+    /// header and its record in the central directory have (Zip64's field not
+    /// among it, which is made anew): what comes before its bytes, and after
+    /// them.
+    fn copied(_ entry: ZipEntry, local: ZipKept, central: ZipKept) throws(IoError) -> (U8[], U8[]) {
+        try self.checkWhole()
         // Its sizes are before it, whatever they were; but ZipCrypto's bytes
         // have in them the check of the password that goes with sizes after
         // them (ZipArchive.decrypt), so where they were they stay.
         let isLate = entry.encryption == .ZipCrypto && (entry.flags & 8) != 0
-        let seconds = entry.modified.secondsSinceEpoch
         let made = ZipRecord(
             name: entry.rawName,
             comment: entry.rawComment,
             flags: isLate ? entry.flags : entry.flags & ~8,
             method: entry.rawMethod,
             time: entry.time,
-            seconds: seconds >= -2_147_483_648 && seconds <= 2_147_483_647 ? I32(seconds) : none,
+            seconds: none,
             crc: entry.crc32,
             compressedSize: entry.compressedSize,
             size: entry.size,
@@ -253,13 +295,18 @@ final class ZipBuilder {
             aesStrength: entry.encryption?.strength ?? 0,
             aesMethod: entry.method.number,
         )
+        if local.fields.count + made.localLargeCount > ZipRecord.mostFields || central.fields.count + made.centralLargeCount > ZipRecord.mostFields {
+            throw .Unsupported(what: "a zip entry, '\(entry.name)', whose fields leave no room for Zip64's")
+        }
+
         var before = ByteBuffer()
-        made.writeLocal(&before)
+        made.writeLocal(&before, kept: local)
         var after = ByteBuffer()
         if isLate {
             made.writeDescriptor(&after)
         }
 
+        kept[records.count] = central
         records.append(made)
         position += before.count + entry.compressedSize + after.count
         return (before.takeBytes(), after.takeBytes())
@@ -267,6 +314,7 @@ final class ZipBuilder {
 
     /// The central directory, and the archive's end.
     fn finish(comment: String) throws(IoError) -> U8[] {
+        try self.checkWhole()
         precondition(current == none, "the end of the archive within an entry")
         precondition(!isFinished, "the archive is finished already")
         let text = comment.utf8Bytes()
@@ -276,8 +324,10 @@ final class ZipBuilder {
 
         isFinished = true
         var output = ByteBuffer()
+        var i = 0
         for record in records {
-            record.writeCentral(&output)
+            record.writeCentral(&output, kept: kept.isEmpty ? none : kept[i])
+            i += 1
         }
 
         let size = output.count

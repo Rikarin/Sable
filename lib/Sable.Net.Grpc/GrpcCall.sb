@@ -119,15 +119,11 @@ struct GrpcCallState {
 @immutable
 final class GrpcCallCore {
     let writer: PipeWriter?
-
-    /// What has the requests end with an error, once the call fails.
-    let requests: GrpcRequestsCut
     let state: Mutex<GrpcCallState> = Mutex(GrpcCallState())
     let head: Oneshot<Bool> = Oneshot()
 
-    init(_ writer: PipeWriter?, _ requests: GrpcRequestsCut) {
+    init(_ writer: PipeWriter?) {
         self.writer = writer
-        self.requests = requests
     }
 
     fn arrived(_ response: HttpResponse) {
@@ -183,10 +179,6 @@ final class GrpcCallCore {
             return
         }
 
-        if status.code != .ok {
-            requests.cut()
-        }
-
         record?.end(status)
         timer?.cancel()
         let watched = state.withLock { (all: inout GrpcCallState) in all.takeWatch() }
@@ -198,13 +190,18 @@ final class GrpcCallCore {
         if let writer = self.writer {
             unsafe {
                 _ = Task.detached {
-                    // What waits for room is let go, whether or not anything
-                    // reads the requests still.
-                    if status.code != .ok {
-                        await writer.cancelPendingFlush()
+                    if status.code == .ok {
+                        await writer.complete()
+                        return
                     }
 
-                    await writer.complete()
+                    // Requests cut short end with an error, never as whole
+                    // ones, so that what sends them resets the stream, and
+                    // the server does not take a part of them for all.
+                    await writer.complete(throwing: .Canceled)
+                    // What waits for room is let go, whether or not anything
+                    // reads the requests still.
+                    await writer.cancelPendingFlush()
                 }
             }
         }
@@ -394,7 +391,6 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
 
         let contentType = web?.contentType ?? "application/grpc"
         var writer: PipeWriter? = none
-        let requests = GrpcRequestsCut()
         let body: HttpBody
         if let message = single {
             var frame = GrpcFrame.encode(message: message, compressed: options.compressed)
@@ -406,7 +402,7 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
         } else {
             let pipe = Pipe()
             writer = pipe.writer
-            body = HttpBody(stream: GrpcRequestStream(pipe.reader, requests), contentType: contentType)
+            body = HttpBody(stream: GrpcRequestStream(pipe.reader), contentType: contentType)
         }
 
         var request = HttpRequest(.post, try channel.url(method), headers: headers, body: body)
@@ -418,7 +414,7 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
             request.versionPolicy = .Exact
         }
 
-        let core = GrpcCallCore(writer, requests)
+        let core = GrpcCallCore(writer)
         let call = GrpcCall<Request, Response>(method, core, options.compressed, channel.options.maxReceiveMessageSize, web)
         // Known before the request is sent: the server's reset at its own may
         // come before this task runs again.
@@ -790,7 +786,12 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
 
         // Told whether or not the task is canceled, as the server waits for it.
         await withTaskCancellationShield { try! await writing.lock() }
-        await writer.complete()
+        // A call that has failed ends its requests itself, with an error: an
+        // end said here first could be read as that of all of them.
+        if failed() == none {
+            await writer.complete()
+        }
+
         writing.unlock()
     }
 

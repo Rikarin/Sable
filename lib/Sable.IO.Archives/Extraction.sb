@@ -44,6 +44,22 @@ final class Extraction {
         }
     }
 
+    /// The parts of the name an entry is extracted by, once those that the
+    /// options leave out are: none where it is passed over. The whole name is
+    /// one that stays in the directory, so what is left of it does.
+    fn parts(_ name: String, isLink: Bool = false) throws(IoError) -> String[]? {
+        if isLink && options.links == .Skipped {
+            return none
+        }
+
+        let parts = try ArchiveNames.parts(name, portable: options.portableNames)
+        if options.strippedComponents <= 0 {
+            return parts
+        }
+
+        return parts.count > options.strippedComponents ? parts[options.strippedComponents...].toArray() : none
+    }
+
     /// Where an entry's name is, its directories made: none for the directory
     /// itself.
     fn place(_ parts: String[]) throws(IoError) -> FilePath {
@@ -91,8 +107,9 @@ final class Extraction {
         }
     }
 
-    fn directory(_ name: String, mode: Int?, modified: UtcDateTime?) throws(IoError) {
-        let parts = try ArchiveNames.parts(name, portable: options.portableNames)
+    /// A directory of the parts, as `parts` gives them; as are those of what
+    /// is made below. The name is what an error says.
+    fn directory(_ name: String, _ parts: String[], mode: Int?, modified: UtcDateTime?) throws(IoError) {
         if parts.isEmpty {
             return
         }
@@ -111,8 +128,7 @@ final class Extraction {
 
     /// A file made of what is read, which must be 'size' bytes, if that is
     /// known.
-    fn file<R: Reader>(_ name: String, mode: Int?, modified: UtcDateTime?, reading reader: inout R) throws(IoError) {
-        let parts = try ArchiveNames.parts(name, portable: options.portableNames)
+    fn file<R: Reader>(_ name: String, _ parts: String[], mode: Int?, modified: UtcDateTime?, reading reader: inout R) throws(IoError) {
         if parts.isEmpty {
             throw ArchiveNames.unsafeName(name)
         }
@@ -203,17 +219,12 @@ final class Extraction {
         #endif
     }
 
-    fn link(_ name: String, to target: String) throws(IoError) {
-        if options.links == .Skipped {
-            return
-        }
-
+    fn link(_ name: String, _ parts: String[], to target: String) throws(IoError) {
         // Before it is walked, which asks the system about each of its parts.
         if Extraction.isTooLong(target) {
             throw .InvalidData(what: "a link, '\(name)', leads to a target of \(target.utf8Count) bytes, longer than the system takes")
         }
 
-        let parts = try ArchiveNames.parts(name, portable: options.portableNames)
         if parts.isEmpty || options.links == .Refused || !ArchiveNames.staysInside(parts, target: target) {
             throw .InvalidData(what: "a link, '\(name)', leads to '\(target)'")
         }
@@ -227,10 +238,13 @@ final class Extraction {
         try File.createSymlink(at: path, to: target)
     }
 
-    /// Another name for a file that was extracted.
-    fn hardLink(_ name: String, to target: String) throws(IoError) {
-        let parts = try ArchiveNames.parts(name, portable: options.portableNames)
-        let targetParts = try ArchiveNames.parts(target, portable: options.portableNames)
+    /// Another name for a file that was extracted, where the parts of the
+    /// target are; none where it was passed over.
+    fn hardLink(_ name: String, _ parts: String[], to target: String, _ found: String[]?) throws(IoError) {
+        guard let targetParts = found else {
+            throw .InvalidData(what: "'\(name)' is another name for '\(target)', which was not extracted")
+        }
+
         if parts.isEmpty || targetParts.isEmpty {
             throw ArchiveNames.unsafeName(name)
         }
@@ -241,8 +255,46 @@ final class Extraction {
         }
 
         let path = try self.place(parts)
-        try self.clear(path)
-        try File.createHardLink(at: path, to: from)
+        guard let there = try? File.metadata(path, followLinks: false) else {
+            try File.createHardLink(at: path, to: from)
+            return
+        }
+
+        // The same file already, whether by the same name or by a link made
+        // before: tar programs that are given a path twice say so.
+        if there.isSameFile(as: try File.metadata(from, followLinks: false)) || path == from {
+            return
+        }
+
+        if !options.overwrite {
+            throw .AlreadyExists(path: path.string ?? "a file")
+        }
+
+        // Made beside it first: what is there is only gone once there is
+        // something to take its place.
+        let made = try self.besideLink(path, to: from)
+        do {
+            try self.clear(path)
+            try File.rename(from: made, to: path, overwrite: false)
+        } catch {
+            _ = try? File.remove(made)
+            throw error
+        }
+    }
+
+    /// A hard link to the file, made in the directory of the path under a name
+    /// that nothing there has.
+    fn besideLink(_ path: FilePath, to file: FilePath) throws(IoError) -> FilePath {
+        var i = 0
+        while true {
+            let made = path.parent!.appending(".link-\(i)")
+            if Extraction.kind(made) == none {
+                try File.createHardLink(at: made, to: file)
+                return made
+            }
+
+            i += 1
+        }
     }
 
     /// The directories' times set, the innermost first.

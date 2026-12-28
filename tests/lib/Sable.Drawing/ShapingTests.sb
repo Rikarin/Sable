@@ -14,6 +14,7 @@ module ShapingTests
 // spaces a font lacks, and malformed layout tables.
 
 import DrawingSupport
+import Sable.Concurrency
 import Sable.Drawing
 import Sable.IO
 import Sable.Testing
@@ -66,6 +67,8 @@ fn aCaseIsShapedAsHarfBuzzShapesIt(_ line: String) {
     let tail = fields.count == 6 ? fields[5] : ""
     let direction: TextDirection = tail == "rtl" || tail == "btt" ? .RightToLeft : .LeftToRight
     let glyphs = OpenTypeShaper(features: features, vertical: tail == "ttb" || tail == "btt").shape(text, font: font, direction: direction)
+    let again = OpenTypeShaper(features: features, vertical: tail == "ttb" || tail == "btt").shape(text, font: font, direction: direction)
+    expect(again == glyphs, "\(fields[0]): not the same by what the font kept")
     let want = fields[4].split(separator: '|')
     require(glyphs.count == want.count, "\(fields[0]): \(glyphs.count) glyphs, HarfBuzz's \(want.count)")
     var x = 0
@@ -311,6 +314,61 @@ fn aLetterTheFontLacksIsDrawnByItsPartsAlikeInFontUnitsAndAtASize(_ text: String
     let units = OpenTypeShaper().shape(text, font: font)
     expect(units == OpenTypeShaper(size: 1000).shape(text, font: font))
     expect(!units.contains { $0.glyph.value == 0 }, "\(units.map { Int($0.glyph.value) })")
+}
+
+/// The texts whose clusters are found: flags, joined emoji, skin tones and
+/// halfwidth katakana, with each one's clusters left to right and right to
+/// left.
+let clusteredTexts: (String, Int[], Int[])[] = [("\u{1F1E9}\u{1F1EA}", [0, 0], [0, 0]),
+    ("\u{1F1E9}\u{1F1EA}\u{1F1E8}\u{1F1FF}", [0, 0, 8, 8], [8, 8, 0, 0]), ("\u{1F1E9}\u{1F1EA}\u{1F1E8}", [0, 0, 8], [8, 0, 0]),
+    ("a\u{1F1E9}\u{1F1EA}", [0, 1, 1], [1, 1, 0]), ("\u{1F469}\u{200D}\u{1F469}", [0, 0, 0], [0, 0, 0]),
+    ("\u{1F469}\u{1F3FD}\u{200D}\u{2764}\u{FE0F}\u{200D}\u{1F469}b", [0, 0, 0, 0, 0, 0, 0, 24], [24, 0, 0, 0, 0, 0, 0, 0]),
+    ("\u{1F469}\u{1F469}", [0, 4], [4, 0]), ("a\u{200D}\u{1F469}", [0, 0, 4], [4, 0, 0]), ("\u{FF76}\u{FF9E}", [0, 0], [0, 0]),
+    ("\u{FF8A}\u{FF9F}\u{FF76}", [0, 0, 6], [6, 0, 0])]
+
+@test(arguments: clusteredTexts)
+fn aFlagAndJoinedEmojiAreOneCluster(_ text: String, _ forward: Int[], _ backward: Int[]) {
+    let font = sans()
+    let sized = OpenTypeShaper(size: font.metrics.unitsPerEm)
+    expect(OpenTypeShaper().shape(text, font: font).map { $0.cluster } == forward)
+    expect(sized.shape(text, font: font).map { $0.cluster } == forward)
+    expect(OpenTypeShaper().shape(text, font: font, direction: .RightToLeft).map { $0.cluster } == backward)
+}
+
+@test
+fn aFlagsLigatureIsMadeEitherWay() {
+    // The flag's letters (2 and 3) are 4, in the order they are written.
+    let font = try! Font(withTable(fontBytesOf([0x61, 0x1F1E9, 0x1F1EA, 0xE000]), 0x47535542, gsubOf([(4, words([1, 8, 1, 14, 1, 1, 2, 1, 4, 4, 2, 3]))], feature: [0])))
+    let test = OpenTypeShaper(features: [Feature("test"): 1])
+    for text in ["a\u{1F1E9}\u{1F1EA}", "\u{1F1E9}\u{1F1EA}\u{1F1E9}\u{1F1EA}"] {
+        let forward = test.shape(text, font: font).map { Int($0.glyph.value) }
+        expect(forward == (text.hasPrefix("a") ? [1, 4] : [4, 4]))
+        expect(test.shape(text, font: font, direction: .RightToLeft).map { Int($0.glyph.value) } == forward.reversed().toArray())
+    }
+}
+
+@test
+fn clustersAreGraphemes() {
+    // What each text of these has, read any way: a flag's letters, pictures,
+    // a skin tone, a joiner, a mark, a voiced mark and letters.
+    let font = sans()
+    let pieces = ["\u{1F1E9}", "\u{1F1EA}", "\u{1F469}", "\u{2764}", "\u{A9}", "\u{1F3FD}", "\u{200D}", "\u{FE0F}", "\u{FF9E}", "a", "\u{FF76}"]
+    forAll(Gen.number(in: 0...pieces.count - 1).array(count: 0...12)) { picked in
+        let text = picked.map { pieces[$0] }.joined()
+        var starts: Int[] = []
+        for g in text.graphemes {
+            starts.append(g.startIndex.utf8Offset)
+        }
+
+        var found: Int[] = []
+        for g in OpenTypeShaper().shape(text, font: font) {
+            if found.last != g.cluster {
+                found.append(g.cluster)
+            }
+        }
+
+        expect(found == starts, "\(picked)")
+    }
 }
 
 @test
@@ -865,10 +923,67 @@ fn aFeaturesLookupsAreFoundInProportion() {
     let test = OpenTypeShaper(features: [Feature("test"): 1])
     let few = withGsub(manyLookups(2000))
     let many = withGsub(manyLookups(30000))
+    // Once each: the font keeps them after.
+    let short = effort(tries: 1) { _ = test.shape("\u{11}", font: few) }
+    let long = effort(tries: 1) { _ = test.shape("\u{11}", font: many) }
     expect(test.shape("\u{11}", font: many).map { Int($0.glyph.value) } == [33])
-    let short = effort { _ = test.shape("\u{11}", font: few) }
-    let long = effort { _ = test.shape("\u{11}", font: many) }
     expect(long < 45 * short, "\(short) for 2000, \(long) for 30000")
+}
+
+/// A font of the letter alone, 1, whose GSUB has, for the script and the
+/// feature, `count` lookups that are one and then one that makes it 2: the
+/// one has `held` subtables, none of the letter, and says it has `claimed`.
+fn sharingLookups(_ code: Int, _ script: U32, _ feature: U32, _ count: Int, claimed: Int, held: Int) -> Font {
+    var t = gsubOf([], feature: (0...count).toArray())
+    t.writeU32(script, at: 12, endian: .Big)
+    t.writeU32(feature, at: 32, endian: .Big)
+    t.removeLast(2)
+    put16(&t, count + 1)
+    for _ in 0..<count {
+        put16(&t, 2 + 2 * (count + 1) + 22)
+    }
+
+    put16(&t, 2 + 2 * (count + 1))
+    for v in [1, 0, 1, 8, 2, 8, 1, 2, 1, 1, 1] {
+        put16(&t, v)
+    }
+
+    for v in [4, 0, claimed] {
+        put16(&t, v)
+    }
+
+    for _ in 0..<held {
+        put16(&t, 6 + 2 * held)
+    }
+
+    if held > 0 {
+        for v in [1, 6, 0, 1, 1, 9] {
+            put16(&t, v)
+        }
+    }
+
+    return try! Font(withTable(fontBytesOf([code, 0x25CC]), 0x47535542, t))
+}
+
+@test(arguments: [("A", 0x41, 0x6C61_746E, 0x6C69_6761), ("\u{915}", 0x915, 0x6465_7632, 0x626C_7766)])
+fn aLookupHasTheSubtablesItsTableHolds(_ text: String, _ code: Int, _ script: U32, _ feature: U32) {
+    // The last lookup of those that say they have 65,535 subtables, and
+    // have none, is reached: they are no work.
+    let font = sharingLookups(code, script, feature, 2000, claimed: 0xFFFF, held: 0)
+    let shaper = OpenTypeShaper(features: [Feature(tag: feature): 1])
+    var glyphs: ShapedGlyph[] = []
+    let made = allocations { glyphs = shaper.shape(text, font: font) }
+    let few = allocations { _ = shaper.shape(text, font: sharingLookups(code, script, feature, 1, claimed: 0xFFFF, held: 0)) }
+    expect(made < few, "\(made) allocations, \(few) with the making of a font")
+    expect(glyphs.map { Int($0.glyph.value) } == [2])
+}
+
+@test(arguments: [(2, 200, 2), (2000, 1, 2), (1000, 100, 1)])
+fn theSubtablesReadAreNoMoreThanTheTablesBytes(_ lookups: Int, _ held: Int, _ glyph: Int) {
+    // 100,000 subtables of a table of some 4 KB: the lookups past as many
+    // as it has bytes are left out, and the last with them.
+    let font = sharingLookups(0x41, 0x6C61_746E, 0x6C69_6761, lookups, claimed: held, held: held)
+    expect(OpenTypeShaper().shape("A", font: font).map { Int($0.glyph.value) } == [glyph])
 }
 
 /// A GSUB of the features for any script, each naming the first lookup
@@ -923,9 +1038,9 @@ fn theLookupsOfManyRunsAreCounted() {
     let many = withGsub(namingFeatures(tags, 30000))
     // Latin and Cyrillic, each letter a run.
     let text = "a\u{431}".repeated(500)
+    let short = effort(tries: 1) { _ = OpenTypeShaper().shape(text, font: few) }
+    let long = effort(tries: 1) { _ = OpenTypeShaper().shape(text, font: many) }
     assertEqual(OpenTypeShaper().shape(text, font: many).count, 1000)
-    let short = effort { _ = OpenTypeShaper().shape(text, font: few) }
-    let long = effort { _ = OpenTypeShaper().shape(text, font: many) }
     expect(long < 5 * short, "\(short) for 3000 a feature, \(long) for 30000")
 }
 
@@ -1043,6 +1158,35 @@ fn aFeatureIsAppliedToItsPartOfTheText() {
     let nested = withGsub(gsubOf([(5, context), (3, alternate)], feature: [0]))
     let found = OpenTypeShaper(features: [test: 2], ranges: [(test, 1, 1..<2)]).shape("\u{11}\u{11}", font: nested)
     expect(found.map { Int($0.glyph.value) } == [31, 30])
+}
+
+/// A font of 1, 2, / and the fraction slash whose `frac` makes 5 of the 1
+/// and 6 of the 2.
+fn fractions() -> Font {
+    var gsub = gsubOf([(1, words([2, 10, 2, 5, 6, 1, 2, 1, 2]))], feature: [0])
+    gsub.writeU32(0x6672_6163, at: 32, endian: .Big)
+    return try! Font(withTable(fontBytesOf([0x31, 0x32, 0x2F, 0x2044, 0xE000, 0xE001]), 0x47535542, gsub))
+}
+
+@test
+fn aFeatureTurnedOnIsAppliedToEveryGlyph() {
+    let font = fractions()
+    let frac = Feature("frac")
+    fn shaped(_ shaper: OpenTypeShaper, _ text: String, _ direction: TextDirection = .LeftToRight) -> Int[] {
+        return shaper.shape(text, font: font, direction: direction).map { Int($0.glyph.value) }
+    }
+
+    let on = OpenTypeShaper(features: [frac: 1])
+    expect(shaped(on, "1/2") == [5, 3, 6])
+    expect(shaped(on, "1/2") == shaped(on, "1/2", .RightToLeft).reversed().toArray())
+    expect(shaped(on, "1/21\u{2044}2") == [5, 3, 6, 5, 4, 6])
+    // By itself it is applied to what is around the slash alone, and in a
+    // part of the text to that part too.
+    expect(shaped(OpenTypeShaper(), "1/2") == [1, 3, 2] && shaped(OpenTypeShaper(), "1/2/1\u{2044}2") == [1, 3, 2, 3, 5, 4, 6])
+    expect(shaped(OpenTypeShaper(ranges: [(frac, 1, 0..<2)]), "1/2/1\u{2044}2") == [5, 3, 2, 3, 5, 4, 6])
+    expect(shaped(OpenTypeShaper(ranges: [(frac, 0, 4..<5)]), "1/2/1\u{2044}2") == [1, 3, 2, 3, 1, 4, 6])
+    expect(shaped(OpenTypeShaper(features: [frac: 1], ranges: [(frac, 0, 0..<1)]), "1/2/1\u{2044}2") == [1, 3, 6, 3, 5, 4, 6])
+    expect(shaped(OpenTypeShaper(features: [frac: 0]), "1/2/1\u{2044}2") == [1, 3, 2, 3, 1, 4, 2])
 }
 
 @test
@@ -1293,7 +1437,10 @@ fn aFeaturesLookupsAreThoseOfItsVariation(_ weight: Int, _ width: Int, _ glyph: 
     }
 
     let settings = [("wght", F32(weight)), ("wdth", F32(width))]
-    let substituted = varying([(0x4753_5542, withVariations(gsubOf(substitutions, feature: []), 0x7276_726E))], glyph2: 1, deltas: [0]).varied(settings)
+    let plain = varying([(0x4753_5542, withVariations(gsubOf(substitutions, feature: []), 0x7276_726E))], glyph2: 1, deltas: [0])
+    // The default's first, whose features are not the instance's.
+    expect(OpenTypeShaper().shape("I", font: plain).map { Int($0.glyph.value) } == [1])
+    let substituted = plain.varied(settings)
     expect(OpenTypeShaper().shape("I", font: substituted).map { Int($0.glyph.value) } == [glyph])
     let positioned = varying([(0x4750_4F53, withVariations(gsubOf(adjustments, feature: []), 0x6B65_726E))], glyph2: 1, deltas: [0]).varied(settings)
     expect(OpenTypeShaper().shape("I", font: positioned).map { $0.xAdvance } == [advance])
@@ -1329,7 +1476,102 @@ fn sharingConditions(_ records: Int) -> Font {
 fn theConditionsOfVariationsAreCounted() {
     let few = sharingConditions(1000)
     let many = sharingConditions(60000)
-    let short = effort { _ = try! OpenTypeLayout(few) }
-    let long = effort { _ = try! OpenTypeLayout(many) }
+    let short = effort(tries: 1) { _ = try! OpenTypeLayout(few) }
+    let long = effort(tries: 1) { _ = try! OpenTypeLayout(many) }
     expect(long < 8 * short, "\(short) for 1000, \(long) for 60000")
+}
+
+/// Shapers that differ in all a plan depends on, and texts of several
+/// scripts, one of them with a fraction.
+fn differentShapings() -> (OpenTypeShaper, String, TextDirection?)[] {
+    var result: (OpenTypeShaper, String, TextDirection?)[] = []
+    let texts = ["AVA f\u{69}", "1\u{2044}2", "\u{628}\u{64E}\u{644}\u{627}", "\u{915}\u{94D}\u{930}\u{93F}", "|J", "\u{5D0}\u{5B0}"]
+    var ranged = OpenTypeShaper()
+    ranged.ranges = [(Feature("kern"), 0, 0..<1)]
+    let shapers = [
+        OpenTypeShaper(), OpenTypeShaper(features: [Feature("kern"): 0]), OpenTypeShaper(features: [Feature("salt"): 2]), OpenTypeShaper(language: "dv"),
+        OpenTypeShaper(language: "ja"), OpenTypeShaper(vertical: true), OpenTypeShaper(script: "latn"), OpenTypeShaper(size: 100), ranged,
+    ]
+    for direction in [none, .RightToLeft] as TextDirection?[] {
+        for text in texts {
+            for shaper in shapers {
+                result.append((shaper, text, direction))
+            }
+        }
+    }
+
+    return result
+}
+
+@test(arguments: [
+    "TradArabicTest.ttf", "d3129450fafe5e5c98cfc25a4e71809b1b4d2855.ttf", "6991b13ce889466be6de3f66e891de2bc0f117ee.ttf", "../fonts/SableTestSans.ttf",
+    "../fonts/SableTestVar.ttf",
+])
+fn whatAFontKeepsIsOfTheTextItIsUsedFor(_ name: String) {
+    // One font shapes them all, in turn and then from the last, more than it
+    // keeps plans of; each as a font that shaped nothing before.
+    let font = shapingFont(name)
+    let all = differentShapings()
+    let wanted = all.map { $0.0.shape($0.1, font: shapingFont(name), direction: $0.2) }.toArray()
+    for turn in 0..<2 {
+        for n in 0..<all.count {
+            let k = turn == 0 ? n : all.count - 1 - n
+            expect(all[k].0.shape(all[k].1, font: font, direction: all[k].2) == wanted[k], "\(k), turn \(turn)")
+        }
+    }
+}
+
+@test
+fn threadsShapeWithOneFont() {
+    let name = "TradArabicTest.ttf"
+    let font = shapingFont(name)
+    let all = differentShapings()
+    let wanted = all.map { $0.0.shape($0.1, font: shapingFont(name), direction: $0.2) }.toArray()
+    let shaped = (0..<4 * all.count).parallel.map { all[$0 % all.count].0.shape(all[$0 % all.count].1, font: font, direction: all[$0 % all.count].2) }
+    for k in 0..<shaped.count {
+        expect(shaped[k] == wanted[k % all.count], "\(k)")
+    }
+}
+
+/// A GSUB whose one lookup, of the feature `test`, makes each of so many
+/// glyphs from 100 the next.
+fn covering(_ count: Int) -> U8[] {
+    var single: U8[] = []
+    for v in [1, 6, 1] {
+        put16(&single, v)
+    }
+
+    single.append(contentsOf: coverage((0..<count).map { 100 + 2 * $0 }.toArray()))
+    return gsubOf([(1, single)], feature: [0])
+}
+
+@test(skip(if: Runtime.measurement(3) < 0, "no counts of instructions or cycles"))
+fn aGlyphCostsNoMoreWhereALookupCoversMore() {
+    let test = OpenTypeShaper(features: [Feature("test"): 1])
+    let few = withGsub(covering(10))
+    let many = withGsub(covering(4000))
+    let first = test.shape("\u{11}", font: many)
+    let short = effort(tries: 20) { _ = test.shape("\u{11}", font: few) }
+    let long = effort(tries: 20) { _ = test.shape("\u{11}", font: many) }
+    expect(long < 3 * short, "\(short) for 10 glyphs, \(long) for 4000")
+    expect(first.map { Int($0.glyph.value) } == [17])
+}
+
+@test(arguments: [("TradArabicTest.ttf", "\u{628}\u{627}", 6), ("../fonts/SableTestSans.ttf", "\u{628}\u{627}", 6), ("6991b13ce889466be6de3f66e891de2bc0f117ee.ttf", "J", 6)])
+fn aWordTakesTheMemoryOfItsGlyphs(_ name: String, _ word: String, _ most: Int) {
+    let font = shapingFont(name)
+    let first = allocations { _ = OpenTypeShaper().shape(word, font: font) }
+    let next = allocations { _ = OpenTypeShaper().shape(word, font: font) }
+    expect(next <= most && first > next, "\(first), then \(next)")
+}
+
+@test
+fn aFontForgetsThePlansOfManyLookups() {
+    // Each of 40 languages' plans has 30,000 lookups, more than a font
+    // keeps in all: what is found again is the same.
+    let font = withGsub(manyLookups(30000))
+    let shaper = { (k: Int) in OpenTypeShaper(features: [Feature("test"): 1], language: "a\(Char.fromCodePoint(value: 0x61 + k % 26)!)\(k)") }
+    for k in 0..<80 {
+        expect(shaper(k % 40).shape("\u{11}", font: font).map { Int($0.glyph.value) } == [33])
+    }
 }

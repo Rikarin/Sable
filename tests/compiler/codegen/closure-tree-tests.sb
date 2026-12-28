@@ -692,3 +692,192 @@ fn main() {
     print(needed("f") { $0 > 1 })
     print(then("g") { $0 > 1 })
 }
+//=== a-chain-that-keeps-a-closure-is-one-constant-too
+// (#6550) What reads a row's part is a closure that a `const fn` of the chain
+// makes, of what it knows (the part's number) and of what the program has.
+module Main
+
+protocol RowPart<V> {
+    fn read(_ row: Int[], _ place: Int) -> V
+}
+
+protocol Loads {
+    static fn load(_ number: Int) -> Self
+}
+
+extension Int: Loads {
+    static fn load(_ number: Int) -> Int => number
+}
+
+extension String: Loads {
+    static fn load(_ number: Int) -> String => "row \(number)"
+}
+
+struct OneBeside<V: Loads>: RowPart<V> {
+    let index: Int
+
+    const init(_ index: Int) {
+        self.index = index
+    }
+
+    fn read(_ row: Int[], _ place: Int) -> V => V.load(row[index] + place)
+}
+
+struct ByClosure<V>: RowPart<V> {
+    let body: (Int[], Int) -> V
+
+    const init(_ body: @escaping (Int[], Int) -> V) {
+        self.body = body
+    }
+
+    fn read(_ row: Int[], _ place: Int) -> V => body(row, place)
+}
+
+struct Path<T, V>: FromExpression {
+    alias Function = (T) -> V
+
+    let name: String
+    let value: (any Any)?
+
+    const init(_ expression: Expression<(T) -> V>) throws(ExpressionError) {
+        match expression.body.kind {
+            case .Member(_, let name, _) => {
+                self.name = name
+                self.value = none
+            }
+            case .Binary(_, let left, let right) => {
+                guard case .Member(_, let name, _) = left.kind, case .Captured(let held) = right.kind else {
+                    throw ExpressionError("a field and a value are wanted here", at: expression.body)
+                }
+
+                self.name = name
+                self.value = held
+            }
+            default => throw ExpressionError("a field is wanted here", at: expression.body)
+        }
+    }
+}
+
+struct Query<T, R> {
+    let text: String
+    let values: (any Any)[]
+    let includes: String[]
+    let part: any RowPart<R>
+
+    const init(_ text: String, _ values: (any Any)[], _ includes: String[], _ part: any RowPart<R>) {
+        self.text = text
+        self.values = values
+        self.includes = includes
+        self.part = part
+    }
+
+    const fn filter(_ condition: Path<T, Bool>) -> Query<T, R> {
+        var values = self.values
+        if let value = condition.value {
+            values.append(value)
+        }
+
+        return Query(text + " WHERE " + condition.name + " = ?", values, includes, part)
+    }
+
+    const fn including<V>(_ path: Path<T, V>) -> String[] {
+        var all = includes
+        all.append(path.name)
+        return all
+    }
+
+    const fn byStruct<V: Loads>(_ path: Path<T, V>) -> Query<T, V> => Query<T, V>(text, values, including(path), OneBeside<V>(including(path).count - 1))
+
+    const fn byClosure<V: Loads>(_ path: Path<T, V>) -> Query<T, V> {
+        let names = including(path)
+        let i = names.count - 1
+        return Query<T, V>(text, values, names, ByClosure<V> { (row, place) in V.load(row[i] + place) })
+    }
+
+    // The closure captures a value of the program's.
+    const fn plus<V: Loads>(_ path: Path<T, V>, _ more: Int) -> Query<T, V> => Query<T, V>(text, values, including(path), ByClosure<V> { (row, place) in V.load(row[0] + place + more) })
+
+    // It captures another closure, and has one in it.
+    const fn twice<V: Loads>(_ path: Path<T, V>, _ by: Int) -> Query<T, V> {
+        let scaled = { (n: Int) in n * by }
+        return Query<T, V>(text, values, including(path), ByClosure<V> { (row, place) in V.load(row.map({ scaled($0) }).sum() + place) })
+    }
+
+    // It captures nothing, and does what only a program can.
+    const fn said<V: Loads>(_ path: Path<T, V>) -> Query<T, V> => Query<T, V>(text, values, including(path), ByClosure<V> { (row, place) in
+        print("read")
+        return V.load(place)
+    })
+
+    // It captures the query itself.
+    const fn whole(_ path: Path<T, String>) -> Query<T, String> => Query<T, String>(text, values, including(path), ByClosure<String> { (row, place) in "\(self.text) \(self.includes.count) \(place)" })
+
+    // A variable is an object the closures share: made as the program runs.
+    const fn counted<V: Loads>(_ path: Path<T, V>) -> Query<T, V> {
+        var calls = 0
+        return Query<T, V>(text, values, including(path), ByClosure<V> { (row, place) in
+            calls += 1
+            return V.load(calls)
+        })
+    }
+
+    // So is one that calls a function of the one it is in.
+    const fn helped<V: Loads>(_ path: Path<T, V>) -> Query<T, V> {
+        fn third(_ n: Int) -> Int => n * 3
+        return Query<T, V>(text, values, including(path), ByClosure<V> { (row, place) in V.load(third(place)) })
+    }
+}
+
+struct Order {
+    var id: Int
+    var customer: String
+}
+
+const orders = Query<Order, Int>("SELECT * FROM orders", [], [], OneBeside<Int>(0))
+
+@inline(never)
+fn withStruct(_ id: Int) -> Query<Order, String> => orders.filter { $0.id == id }.byStruct { $0.customer }
+
+@inline(never)
+fn withClosure(_ id: Int) -> Query<Order, String> => orders.filter { $0.id == id }.byClosure { $0.customer }
+
+@inline(never)
+fn withValue(_ id: Int) -> Query<Order, Int> => orders.filter { $0.id == id }.plus({ $0.id }, id)
+
+@inline(never)
+fn withClosures(_ id: Int) -> Query<Order, String> => orders.filter { $0.id == id }.twice({ $0.customer }, id)
+
+fn show<R>(_ query: Query<Order, R>) {
+    print("\(query.text) \(query.values.count) \(query.includes) \(query.part.read([40, 50], 2))")
+}
+
+fn cost(_ make: () -> Query<Order, String>) -> (allocations: Int, retains: Int) {
+    let before = MemoryStatistics.current()
+    let made = make()
+    let after = MemoryStatistics.current()
+    return (allocations: after.allocations - before.allocations, retains: after.retains - before.retains + (made.values.count - 1))
+}
+
+fn main() {
+    let id = blackBox(7)
+
+    // One object more than with the struct, for what the closure captured.
+    let (plain, kept) = (cost { withStruct(id) }, cost { withClosure(id) })
+    print("\(kept.allocations - plain.allocations <= 1) \(kept.retains == plain.retains)")
+    show(withStruct(id))
+    show(withClosure(id))
+    show(withValue(id))
+    show(withClosures(id))
+    show(orders.filter { $0.id == id }.said { $0.customer })
+    show(orders.filter { $0.id == id }.whole { $0.customer })
+    show(orders.filter { $0.id == id }.byClosure({ $0.id }).byClosure { $0.customer })
+    let counted = orders.filter { $0.id == id }.counted { $0.id }
+    show(counted)
+    show(counted)
+    show(orders.filter { $0.id == id }.helped { $0.id })
+}
+//=== a-chain-s-closure-is-made-in-the-program
+//@ source: a-chain-that-keeps-a-closure-is-one-constant-too
+//@ run: dump sil {file} -O0
+//@ agree:
+//@ view: sil Main.withClosure Main.withValue

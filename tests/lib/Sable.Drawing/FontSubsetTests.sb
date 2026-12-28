@@ -416,10 +416,126 @@ fn aSeacIsDrawnOut() {
     expect(seacs.isEmpty, "\(seacs)")
 }
 
+/// An INDEX of a CFF table: the count, 2-byte offsets and the items.
+fn cffIndex(_ items: U8[][]) -> U8[] {
+    var bytes: U8[] = []
+    put16(&bytes, [items.count])
+    if items.isEmpty {
+        return bytes
+    }
+
+    bytes.append(2)
+    var at = 1
+    put16(&bytes, [at])
+    for item in items {
+        at += item.count
+        put16(&bytes, [at])
+    }
+
+    for item in items {
+        bytes.append(contentsOf: item)
+    }
+
+    return bytes
+}
+
+/// A CFF font whose glyphs are .notdef, A, acute, and two seacs of those at
+/// (10, 20), each with the bytes of its width: the default width is 333,
+/// the nominal one 500.
+fn seacFont(base: U8[], accent: U8[], widths: U8[][]) -> Font {
+    // Numbers from -107 to 107 are 139 more; 21 is rmoveto, 5 rlineto.
+    var glyphs: U8[][] = [[14]]
+    var one = base
+    one.append(contentsOf: [189, 139, 21, 239, 139, 5, 139, 239, 5, 14])
+    var two = accent
+    two.append(contentsOf: [139, 139, 21, 189, 139, 5, 139, 189, 5, 14])
+    glyphs.append(one)
+    glyphs.append(two)
+    for width in widths {
+        var seac = width
+        // 10 20 65 194 endchar.
+        seac.append(contentsOf: [149, 159, 204, 247, 86, 14])
+        glyphs.append(seac)
+    }
+
+    // The table: its header and INDEXes, whose top DICT is of one length,
+    // then the charset, the charstrings and the Private DICT.
+    fn table(_ top: Int[]) -> (U8[], Int[]) {
+        var dict: U8[] = []
+        // Charset, CharStrings and Private's size and offset, of 5 bytes each.
+        for (value, key) in [(top[0], 15), (top[1], 17), (top[2], -1), (top[3], 18)] as (Int, Int)[] {
+            dict.append(29)
+            put32(&dict, value)
+            if key >= 0 {
+                dict.append(U8(key))
+            }
+        }
+
+        var bytes: U8[] = [1, 0, 4, 2]
+        bytes.append(contentsOf: cffIndex([[0x53, 0x65, 0x61, 0x63]]))
+        bytes.append(contentsOf: cffIndex([dict]))
+        bytes.append(contentsOf: cffIndex([]))
+        bytes.append(contentsOf: cffIndex([]))
+        let charset = bytes.count
+        // Format 0: A, acute, and two of other names.
+        bytes.append(0)
+        put16(&bytes, [34, 125, 200, 201])
+        let strings = bytes.count
+        bytes.append(contentsOf: cffIndex(glyphs))
+        let last = bytes.count
+        let own: U8[] = [28, 1, 77, 20, 28, 1, 244, 21]
+        bytes.append(contentsOf: own)
+        return (bytes, [charset, strings, own.count, last])
+    }
+
+    let places = table([0, 0, 0, 0]).1
+    var bytes = withTables(fontBytesOf([0x41, 0xB4, 0xC1, 0xC9]), [(0x4346_4620, table(places).0)])
+    bytes.writeU32(0x4F54_544F, at: 0, endian: .Big)
+    return try! Font(bytes)
+}
+
+@test
+fn aSeacDrawnOutKeepsItsOwnWidth() {
+    // A of 600 (100) and its accent of 300 (-200): one accented letter of
+    // 577 (77), and one of the default width.
+    let font = seacFont(base: [239], accent: [251, 92], widths: [[216], []])
+    var options = FontSubsetOptions()
+    options.cffFormat = .Cff
+    let data = (try! font.subset([GlyphID(3), GlyphID(4)], options: options)).data
+    // Then the A's lines, and the accent's from (150, 100) on.
+    let drawn: U8[] = [189, 139, 21, 239, 139, 5, 139, 239, 5, 251, 32, 59, 21, 189, 139, 5, 139, 189, 5, 14]
+    var wanted: U8[] = [216]
+    wanted.append(contentsOf: drawn)
+    wanted.append(contentsOf: drawn)
+    expect((0...data.count - wanted.count).contains { data[$0..<$0 + wanted.count].toArray() == wanted }, "\(data[(data.count - 80)..<data.count].toArray())")
+}
+
 fn openType() -> FontSubsetOptions {
     var options = FontSubsetOptions()
     options.cffFormat = .OpenTypeCff
     return options
+}
+
+@test(arguments: ["NotoColorEmoji.subset.ttf", "chromacheck-sbix.ttf"])
+fn aFontOfBitmapsAloneHasNoSubset(_ name: String) {
+    // The second's glyf is made another table, as it draws nothing.
+    var bytes = try! File.readBytes(fonts + name)
+    for k in 0..<Int(bytes.readU16(at: 4, endian: .Big)) {
+        if bytes.readU32(at: 12 + 16 * k, endian: .Big) == 0x676C_7966 {
+            bytes[12 + 16 * k] = 0x7A
+        }
+    }
+
+    let font = try! Font(bytes)
+    for retained in [true, false] {
+        var options = FontSubsetOptions()
+        options.retainGlyphIds = retained
+        for glyphs in [[], [GlyphID(1)], [GlyphID(60000)]] as GlyphID[][] {
+            expectThrows(FontError.Unsupported("a subset of a font of bitmaps alone")) { _ = try font.subset(glyphs, options: options) }
+        }
+    }
+
+    expect((try! font.outline(of: GlyphID(1))).isEmpty)
 }
 
 @test

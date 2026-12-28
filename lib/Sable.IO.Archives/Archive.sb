@@ -31,7 +31,8 @@ public enum ArchiveFormat: Sendable {
 /// ```
 public struct ArchiveEntry: Sendable {
     /// Its name, its directories' names before it, each after a "/"; a
-    /// directory's with no "/" at its end, whatever the archive has.
+    /// directory's with no "/" at its end, whatever the archive has, and no
+    /// backslash where that made it one (`ZipEntry.isDirectory`).
     public let name: String
 
     /// How many bytes it is: where it is a link, none.
@@ -55,8 +56,9 @@ public struct ArchiveEntry: Sendable {
 
 /// An archive, whichever of tar's (compressed by any `CompressionFormat`),
 /// zip's and 7-Zip's formats it is: known by how it begins, or, for tar
-/// compressed by brotli, by its name. Its entries can be listed and read,
-/// and all of them extracted; for what one format has of its own, see
+/// compressed by brotli, by its name. It is read from a file, from memory or
+/// from any stream that can seek. Its entries can be listed and read, whole
+/// or as streams, and all of them extracted; for what one format has of its own, see
 /// `ZipArchive`, `SevenZipArchive` and `TarReader`.
 ///
 /// ```sable
@@ -79,60 +81,95 @@ public final class Archive {
     /// Its files, directories and links, in its order.
     public let entries: ArchiveEntry[]
 
-    let path: FilePath
+    let source: ArchiveSource
     let zip: ZipArchive?
     let sevenZip: SevenZipArchive?
 
     /// A tar archive's entries, as its headers have them.
     let tar: TarEntry[]
 
-    /// The archive in a file: `IoError.Unsupported` where it is in no format
-    /// known here. One that lists more entries than the limits allow, or
-    /// takes more memory to list or read, is an error.
+    /// Which of them has each one's bytes, where it has hard links.
+    let holders: Int?[]
+
+    /// A tar archive as far as it was read, for the entry after.
+    var cursor: TarCursor?
+
+    /// Which entry has each name, once one was asked for.
+    var names: [String: Int]?
+
+    /// The archive in a file, which is open as long as this is:
+    /// `IoError.Unsupported` where it is in no format known here. One that
+    /// lists more than the limits allow, or takes more memory to list or
+    /// read, is an error.
     public static fn open(_ path: some PathLike, limits: ArchiveLimits = ArchiveLimits()) throws(IoError) -> Archive {
-        return try Archive(path.filePath, limits)
+        return try Archive(source: try ArchiveSource(try File.open(path)), path.filePath, limits)
     }
 
-    init(_ path: FilePath, _ limits: ArchiveLimits) throws(IoError) {
-        self.path = path
-        let file = try File.open(path)
-        let start = try file.read(at: 0, upTo: 512)
-        try file.seek(0, from: .Start)
-        let ending = (path.pathExtension ?? "").lowercased()
+    /// The archive read from any reader that can seek, as `ZipArchive(_:)`
+    /// reads one: the reader is kept and read as long as this is, and nothing
+    /// else should move it meanwhile. With no name of a file, tar compressed
+    /// by brotli or as zlib does is in no format known: read it with
+    /// `TarReader`.
+    ///
+    /// ```sable
+    /// let writer = ZipWriter(MemoryStream())
+    /// try! writer.add("a.txt", "from a stream".utf8Bytes())
+    /// try! writer.finish()
+    /// let archive = try! Archive(MemoryStream(writer.inner.bytes))
+    /// assert(archive.format == .Zip)
+    /// assert(try! archive.read(archive.entry(named: "a.txt")!) == "from a stream".utf8Bytes())
+    /// ```
+    public convenience init<Stream: Reader & Seekable>(_ reader: Stream, limits: ArchiveLimits = ArchiveLimits()) throws(IoError) {
+        try self.init(source: try ArchiveSource(reader), none, limits)
+    }
+
+    /// The archive in memory.
+    public convenience init(_ bytes: U8[], limits: ArchiveLimits = ArchiveLimits()) throws(IoError) {
+        try self.init(source: ArchiveSource(bytes), none, limits)
+    }
+
+    init(source: ArchiveSource, _ path: FilePath?, _ limits: ArchiveLimits) throws(IoError) {
+        self.source = source
+        cursor = none
+        names = none
+        let start = try source.read(at: 0, upTo: TarHeader.size)
+        let ending = (path?.pathExtension ?? "").lowercased()
         // A tar archive begins with a name, which may begin as any other
         // format does: its header's sum says what it is, so it is asked first.
         let isTar = TarHeader.begins(start)
         if !isTar && start.count >= 6 && start[..<6] == [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C] {
             format = .SevenZip
-            sevenZip = try SevenZipArchive(source: ArchiveSource(file), limits)
+            sevenZip = try SevenZipArchive(source: source, limits)
             entries = Archive.list(sevenZip!)
             zip = none
             tar = []
+            holders = []
             compression = none
         } else if !isTar && (start.count >= 2 && start[0] == 0x50 && start[1] == 0x4B || ending == "zip") {
             format = .Zip
-            zip = try ZipArchive(source: ArchiveSource(file))
-            try limits.check(entries: zip!.entries.count)
+            zip = try ZipArchive(source: source, limits)
             entries = Archive.list(zip!)
             sevenZip = none
             tar = []
+            holders = []
             compression = none
         } else {
             format = .Tar
-            compression = try Tar.compression(file, path)
+            compression = Tar.compression(start, path)
             if compression == none && !isTar {
                 throw .Unsupported(what: "an archive in no format known: not tar, zip or 7z")
             }
 
-            tar = try Archive.headers(file, compression, limits)
-            entries = Archive.list(tar)
+            tar = try Archive.headers(TarInput(source, compression), limits)
+            holders = Archive.holders(tar)
+            entries = Archive.list(tar, holders)
             zip = none
             sevenZip = none
         }
     }
 
-    static fn headers(_ file: FileHandle, _ compression: CompressionFormat?, _ limits: ArchiveLimits) throws(IoError) -> TarEntry[] {
-        var reader = TarReader(Archive.input(file, compression))
+    static fn headers(_ input: TarInput, _ limits: ArchiveLimits) throws(IoError) -> TarEntry[] {
+        var reader = TarReader(input)
         var all: TarEntry[] = []
         var kept = 0
         while let entry = try reader.next() {
@@ -142,10 +179,7 @@ public final class Archive {
                 kept += key.utf8Count + value.utf8Count
             }
 
-            if kept > limits.maximumHeader {
-                throw .InvalidData(what: "the archive has more than \(limits.maximumHeader) bytes of names and records")
-            }
-
+            try limits.check(header: kept)
             all.append(entry)
             try limits.check(entries: all.count)
         }
@@ -153,76 +187,96 @@ public final class Archive {
         return all
     }
 
-    /// A tar file's bytes, decompressed if they are compressed.
-    static fn input(_ file: FileHandle, _ compression: CompressionFormat?) -> ArchiveInput {
-        if let format = compression {
-            return ArchiveInput(Compression.reader(file, format: format))
+    /// Which entry of a tar archive each one's bytes are in: a file's in its
+    /// own, a hard link's in that of the file its target is a name of before
+    /// it, whether that is a link itself or not; none where there is no such
+    /// file, or the entry is neither. Empty where there is no hard link.
+    static fn holders(_ tar: TarEntry[]) -> Int?[] {
+        if !tar.contains(where: { $0.kind == .HardLink }) {
+            return []
         }
 
-        return ArchiveInput(BufferedReader(file))
+        // What each name is so far: the last of it.
+        var files: [String: Int] = [:]
+        var all: Int?[] = []
+        var i = 0
+        for entry in tar {
+            var holder: Int? = none
+            match entry.kind {
+                case .File     => { holder = i }
+                case .HardLink => { holder = files[ArchiveNames.key(entry.linkTarget)] }
+                case _         => { }
+            }
+
+            all.append(holder)
+            match entry.kind {
+                case .File, .HardLink, .Symlink, .Directory => { files[ArchiveNames.key(entry.name)] = holder }
+                // What is not extracted leaves the name to what had it.
+                case _ => { }
+            }
+
+            i += 1
+        }
+
+        return all
     }
 
     /// A hard link is listed as the file it names before it.
-    static fn list(_ tar: TarEntry[]) -> ArchiveEntry[] {
+    static fn list(_ tar: TarEntry[], _ holders: Int?[]) -> ArchiveEntry[] {
         var entries: ArchiveEntry[] = []
-        // The files so far by their names, where there are links to look one
-        // up for: the last of a name.
-        let hasLinks = tar.contains(where: { $0.kind == .HardLink })
-        var sizes: [String: Int] = [:]
         var i = 0
         for entry in tar {
-            let isSymlink = entry.kind == .Symlink
-            var size = isSymlink ? 0 : entry.size
-            if hasLinks {
-                if entry.kind == .HardLink, let named = sizes[entry.linkTarget] {
-                    size = named
-                } else if entry.kind == .File {
-                    sizes[entry.name] = entry.size
-                }
+            var size = entry.size
+            if entry.kind == .HardLink, let holder = holders[i] {
+                size = tar[holder].size
             }
 
-            entries.append(ArchiveEntry(name: Archive.name(entry.name), size: size, isDirectory: entry.kind == .Directory, isSymlink: isSymlink, modified: entry.modified, mode: entry.mode, index: i))
+            entries.append(Archive.entry(entry, size: size, index: i))
             i += 1
         }
 
         return entries
     }
 
-    /// A name with no "/" at its end, but where it is nothing else.
-    static fn name(_ name: String) -> String {
-        if !name.hasSuffix("/") {
+    /// A tar archive's entry, of so many bytes: a hard link has those of its
+    /// file.
+    static fn entry(_ entry: TarEntry, size: Int, index: Int) -> ArchiveEntry {
+        let isSymlink = entry.kind == .Symlink
+        return ArchiveEntry(name: Archive.name(entry.name), size: isSymlink ? 0 : size, isDirectory: entry.kind == .Directory, isSymlink: isSymlink, modified: entry.modified, mode: entry.mode, index: index)
+    }
+
+    static fn entry(_ entry: ZipEntry, index: Int) -> ArchiveEntry {
+        // One that ends with "\\" and is a directory was made on Windows.
+        let separator: U8 = entry.isDirectory && entry.name.hasSuffix("\\") ? 0x5C : 0x2F
+        return ArchiveEntry(name: Archive.name(entry.name, separator: separator), size: entry.isSymlink ? 0 : entry.size, isDirectory: entry.isDirectory, isSymlink: entry.isSymlink, modified: entry.modified, mode: entry.mode, index: index)
+    }
+
+    static fn entry(_ entry: SevenZipEntry, index: Int) -> ArchiveEntry {
+        return ArchiveEntry(name: entry.name, size: entry.isSymlink ? 0 : entry.size, isDirectory: entry.isDirectory, isSymlink: entry.isSymlink, modified: entry.modified, mode: entry.mode, index: index)
+    }
+
+    /// A name with no "/" at its end, or none of another separator, but where
+    /// it is nothing else.
+    static fn name(_ name: String, separator: U8 = 0x2F) -> String {
+        if name.utf8.last != separator {
             return name
         }
 
         // Found over the bytes, and cut once: there may be a million.
         let bytes = name.utf8Bytes()
         var end = bytes.count
-        while end > 1 && bytes[end - 1] == 0x2F {
+        while end > 1 && bytes[end - 1] == separator {
             end -= 1
         }
 
         return .fromUtf8Lossy(bytes[..<end])
     }
 
-    /// The last of a tar archive's entries before one with a name.
-    static fn named(_ tar: TarEntry[], _ name: String, before end: Int) -> Int? {
-        var i = end - 1
-        while i >= 0 {
-            if tar[i].name == name && tar[i].kind == .File {
-                return i
-            }
-
-            i -= 1
-        }
-
-        return none
-    }
-
     static fn list(_ zip: ZipArchive) -> ArchiveEntry[] {
         var entries: ArchiveEntry[] = []
         var i = 0
         for entry in zip.entries {
-            entries.append(ArchiveEntry(name: Archive.name(entry.name), size: entry.isSymlink ? 0 : entry.size, isDirectory: entry.isDirectory, isSymlink: entry.isSymlink, modified: entry.modified, mode: entry.mode, index: i))
+            entries.append(Archive.entry(entry, index: i))
             i += 1
         }
 
@@ -234,7 +288,7 @@ public final class Archive {
         var i = 0
         for entry in sevenZip.entries {
             if !entry.isAnti {
-                entries.append(ArchiveEntry(name: entry.name, size: entry.isSymlink ? 0 : entry.size, isDirectory: entry.isDirectory, isSymlink: entry.isSymlink, modified: entry.modified, mode: entry.mode, index: i))
+                entries.append(Archive.entry(entry, index: i))
             }
 
             i += 1
@@ -243,60 +297,150 @@ public final class Archive {
         return entries
     }
 
-    /// An entry's bytes, all of them: no more than 'limit'. A symbolic link's
-    /// are where it points, and a hard link's those of the file it names; a
-    /// directory has none. A tar archive is read again from its
-    /// start to the entry.
-    public fn read(_ entry: ArchiveEntry, limit: Int = Int.max) throws(IoError) -> U8[] {
+    /// The entry with the name: the last of them, where there are several.
+    public fn entry(named name: String) -> ArchiveEntry? {
+        if names == none {
+            var found: [String: Int] = [:]
+            var i = 0
+            for entry in entries {
+                found[entry.name] = i
+                i += 1
+            }
+
+            names = found
+        }
+
+        return names![name].map { entries[$0] }
+    }
+
+    /// An entry's bytes, to read in order, as `read` has them; with its
+    /// password, where it is encrypted. Without one, or with another,
+    /// `.PermissionDenied` of its name.
+    ///
+    /// The entries of a tar archive that is compressed are one stream, as
+    /// those of a solid 7z archive: each is read after those before it, which
+    /// reading them in their order does not decompress again.
+    public fn reader(for entry: ArchiveEntry, password: String? = none) throws(IoError) -> ArchiveEntryReader {
         if let archive = zip {
-            return try archive.read(archive.entries[entry.index], limit: limit)
+            let own = archive.entries[entry.index]
+            return ArchiveEntryReader(entry, try archive.reader(for: own, password: password), count: own.size)
+        }
+
+        if let archive = sevenZip {
+            let own = archive.entries[entry.index]
+            return ArchiveEntryReader(entry, try archive.reader(for: own), count: own.size)
+        }
+
+        let header = tar[entry.index]
+        if header.kind == .Symlink {
+            let target = header.linkTarget.utf8Bytes()
+            return ArchiveEntryReader(entry, MemoryStream(target), count: target.count)
+        }
+
+        let index = try self.holder(of: entry)
+        let size = tar[index].size
+        if size == 0 {
+            return ArchiveEntryReader(entry, MemoryStream(), count: 0)
+        }
+
+        var use: TarCursor? = none
+        if let last = cursor, !last.isBusy && last.index < index {
+            use = last
+        }
+
+        let found = use ?? TarCursor(TarInput(source, compression))
+        // Until its reader gives it back: for good, where this fails.
+        found.isBusy = true
+        while found.index < index {
+            if (try found.reader.next()) == none {
+                throw .UnexpectedEof
+            }
+
+            found.index += 1
+        }
+
+        cursor = found
+        return ArchiveEntryReader(entry, TarEntryReader(found, count: size), count: size)
+    }
+
+    /// Which of a tar archive's entries has an entry's bytes.
+    fn holder(of entry: ArchiveEntry) throws(IoError) -> Int {
+        if tar[entry.index].kind != .HardLink {
+            return entry.index
+        }
+
+        guard let holder = holders[entry.index] else {
+            throw .InvalidData(what: "'\(entry.name)' is a link to no file before it")
+        }
+
+        return holder
+    }
+
+    /// An entry's bytes, all of them: no more than 'limit'; with its
+    /// password, where it is encrypted. A symbolic link's are where it points,
+    /// and a hard link's those of the file it names; a directory has none.
+    public fn read(_ entry: ArchiveEntry, limit: Int = Int.max, password: String? = none) throws(IoError) -> U8[] {
+        if let archive = zip {
+            return try archive.read(archive.entries[entry.index], limit: limit, password: password)
         }
 
         if let archive = sevenZip {
             return try archive.read(archive.entries[entry.index], limit: limit)
         }
 
-        var index = entry.index
-        let header = tar[index]
-        if header.kind == .Symlink {
-            return header.linkTarget.utf8Bytes()
-        }
-
-        if header.kind == .HardLink {
-            guard let named = Archive.named(tar, header.linkTarget, before: index) else {
-                throw .InvalidData(what: "'\(entry.name)' is a link to no file before it")
-            }
-
-            index = named
-        }
-
-        if tar[index].size > limit {
+        if tar[entry.index].kind != .Symlink && tar[try self.holder(of: entry)].size > limit {
             throw .InvalidData(what: "'\(entry.name)' has more than \(limit) bytes")
         }
 
-        var reader = TarReader(Archive.input(try File.open(path), compression))
-        var i = 0
-        while (try reader.next()) != none {
-            if i == index {
-                return try reader.readToEnd()
-            }
-
-            i += 1
-        }
-
-        throw .UnexpectedEof
+        return try self.reader(for: entry).readToEnd()
     }
 
     /// Every entry made a file, a directory or a link in a directory, which
-    /// is made if it is not there. An entry that would be outside it fails,
-    /// and those after it are not made; see `ExtractOptions`.
-    public fn extract(to directory: some PathLike, options: ExtractOptions = ExtractOptions()) throws(IoError) {
+    /// is made if it is not there, those encrypted with the password. An entry
+    /// that would be outside it fails, and those after it are not made; see
+    /// `ExtractOptions`.
+    public fn extract(to directory: some PathLike, options: ExtractOptions = ExtractOptions(), password: String? = none) throws(IoError) {
         if let archive = zip {
-            try archive.extract(to: directory, options: options)
+            try archive.extract(to: directory, options: options, password: password)
         } else if let archive = sevenZip {
             try archive.extract(to: directory, options: options)
         } else {
-            try Tar.extract(reading: Archive.input(try File.open(path), compression), to: directory, options: options)
+            try Tar.extract(reading: TarInput(source, compression), to: directory, options: options)
+        }
+    }
+
+    /// The same, of some of the entries, or by other names.
+    ///
+    /// The closure says where each goes, by a name in the directory: the
+    /// entry's own (`ArchiveEntry.name`) or another, or none to pass it over.
+    /// It is held to what an archive's own name is, after the closure and
+    /// `ExtractOptions.strippedComponents`, which is of the name it gives.
+    /// A tar archive's hard link is made to where the file it names was
+    /// extracted, and fails where that was passed over.
+    ///
+    /// ```sable
+    /// let temp = try! Temp.directory()
+    /// try! Directory.create(temp.path.appending("in/docs/img"), recursive: true)
+    /// try! File.write(temp.path.appending("in/docs/a.md"), "about")
+    /// try! File.write(temp.path.appending("in/b.txt"), "other")
+    /// try! Zip.create(temp.path.appending("a.zip"), from: temp.path.appending("in"))
+    /// // The directory "docs" alone, and what is in it with no "docs/" before.
+    /// var options = ExtractOptions()
+    /// options.strippedComponents = 1
+    /// let archive = try! Archive.open(temp.path.appending("a.zip"))
+    /// try! archive.extract(to: temp.path.appending("made"), options: options) { entry in
+    ///     entry.name.hasPrefix("docs/") ? entry.name : none
+    /// }
+    /// assert(try! File.read(temp.path.appending("made/a.md")) == "about")
+    /// assert(try! Directory.list(temp.path.appending("made")).sorted() == ["a.md", "img"])
+    /// ```
+    public fn extract(to directory: some PathLike, options: ExtractOptions = ExtractOptions(), password: String? = none, _ place: (ArchiveEntry) throws(IoError) -> String?) throws(IoError) {
+        if let archive = zip {
+            try archive.extract(to: directory, options: options, password: password, place)
+        } else if let archive = sevenZip {
+            try archive.extract(to: directory, options: options, place)
+        } else {
+            try Tar.extract(reading: TarInput(source, compression), to: directory, options: options, place)
         }
     }
 }

@@ -1,0 +1,232 @@
+module SvgWorkTests
+
+// What an SVG document may cost: the elements and the characters it has
+// drawn, measured and laid out, however its references multiply them, and
+// what is read once and kept for the next that asks.
+
+import DrawingSupport
+import Sable.Drawing
+import Sable.Math.Geometry
+import Sable.Testing
+import Sable.Text
+
+fn svg(_ body: String) -> SvgDocument => try! .parse("<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>\(body)</svg>")
+
+fn limited(_ elements: Int) -> SvgRenderOptions {
+    var options = SvgRenderOptions()
+    options.maxElementsDrawn = elements
+    return options
+}
+
+/// Groups `g1` and on, each of ten uses of the one before, `g0` the first.
+fn tens(_ first: String, _ levels: Int) -> String {
+    var body = "<g id='g0'>\(first)</g>"
+    for k in 1..<levels {
+        body += "<g id='g\(k)'>" + "<use href='#g\(k - 1)'/>".repeated(10) + "</g>"
+    }
+
+    return body
+}
+
+/// A sink that counts what it is asked to fill.
+struct FillCounter: DrawingSink {
+    var fills: Int = 0
+    var masks: Int = 0
+
+    mutating fn pushTransform(_ transform: Matrix3x2) { }
+    mutating fn popTransform() { }
+    mutating fn pushClip(_ path: Path2D, rule: FillRule) { }
+    mutating fn popClip() { }
+    mutating fn pushLayer(opacity: F32, blend: BlendMode) { }
+    mutating fn popLayer() { }
+
+    mutating fn pushMask(_ kind: MaskKind) {
+        masks += 1
+    }
+
+    mutating fn beginMaskedContent() { }
+    mutating fn popMask() { }
+
+    mutating fn fill(_ path: Path2D, with paint: Paint, rule: FillRule) {
+        fills += 1
+    }
+
+    mutating fn stroke(_ path: Path2D, _ stroke: Stroke, with paint: Paint) { }
+    mutating fn drawImage(_ image: Image<Rgba8>, in rect: RectF, filter: SamplingFilter) { }
+    mutating fn drawGlyphs(_ run: GlyphRun, with paint: Paint) { }
+}
+
+@test
+fn aBoundingBoxIsFoundOnceForAnElement() {
+    // 10^11 squares of 10 by 10, whose box is found with a few hundred
+    // elements: were each looked at, the limit would come before the
+    // square of 20 by 20 after them, and the left half of the box, which is
+    // the clip, would end at 5.
+    let body = "<defs>\(tens("<rect width='10' height='10' fill='lime'/>", 12))</defs><clipPath id='c' clipPathUnits='objectBoundingBox'><rect width='.5' height='1'/></clipPath><g clip-path='url(#c)'><use href='#g11'/><rect width='20' height='20'/></g>"
+    let image = svg(body).rasterize(options: limited(2000))
+    expect(image[7, 5] == Rgba8(r: 0, g: 255, b: 0) && image[12, 5].a == 0, "\(image[7, 5]) and \(image[12, 5])")
+}
+
+@test
+fn aBoundingBoxIsFoundAgainInAnotherStyleOrViewport() {
+    // The one square is 5 and then 10 wide, by its font size and by the
+    // viewport it is used in.
+    let clip = "<clipPath id='c' clipPathUnits='objectBoundingBox'><rect width='1' height='1'/></clipPath>"
+    let sized = svg("\(clip)<defs><rect id='r' width='1em' height='5' fill='lime'/></defs><g font-size='5' clip-path='url(#c)'><use href='#r'/></g><g font-size='10' transform='translate(0 10)' clip-path='url(#c)'><use href='#r'/></g>").rasterize()
+    expect(sized[7, 2].a == 0 && sized[7, 12].g == 255 && sized[12, 12].a == 0)
+    let relative = svg("\(clip)<defs><rect id='r' width='50%' height='5' fill='lime' clip-path='url(#c)'/></defs><svg width='10' height='10'><use href='#r'/></svg><svg y='10' width='20' height='10'><use href='#r'/></svg>").rasterize()
+    expect(relative[7, 2].a == 0 && relative[7, 12].g == 255 && relative[12, 12].a == 0)
+}
+
+@test
+fn theShapesOfAClipPathAreElementsDrawn() {
+    // Each of eight squares clipped by the next clip path's eight, 12 deep.
+    var clips = ""
+    for k in 0..<12 {
+        clips += "<clipPath id='c\(k)'>" + "<rect width='20' height='20'\(k > 0 ? " clip-path='url(#c\(k - 1))'" : "")/>".repeated(8) + "</clipPath>"
+    }
+
+    let document = svg("\(clips)<rect width='20' height='20' clip-path='url(#c11)'/>")
+    var sink = FillCounter()
+    document.render(into: &sink, options: limited(1000))
+    expect(sink.fills > 0 && sink.fills <= 1000 && sink.masks <= 1000, "\(sink.fills) fills, \(sink.masks) masks")
+    // Within the limit all are applied.
+    let few = svg("<clipPath id='a'><rect width='5' height='20'/></clipPath><clipPath id='b'><rect width='20' height='20' clip-path='url(#a)'/><rect x='10' width='5' height='20'/></clipPath><rect width='20' height='20' fill='lime' clip-path='url(#b)'/>")
+    let image = few.rasterize(options: limited(5))
+    expect(image[2, 5].g == 255 && image[7, 5].a == 0 && image[12, 5].g == 255 && image[17, 5].a == 0)
+}
+
+@test(arguments: ["<text>abcdefghi</text>", "<text>a         b</text>", "<text><tspan>abcdefgh</tspan></text>", "<text><tref href='#words'/></text>"])
+fn theCharactersOfATextCountEachTimeItIsLaidOut(_ text: String) {
+    let font = try! Font.load(drawingData("fonts/SableTestSans.ttf"))
+    var asked = 0
+    var options = limited(100)
+    options.fonts = { _ in
+        asked += 1
+        return font
+    }
+
+    // Ten or so characters a time, a hundred times: ten are laid out.
+    let document = svg("<title id='words'>abcdefghi</title><defs>\(tens(text, 3))</defs><use href='#g2'/>")
+    var sink = FillCounter()
+    document.render(into: &sink, options: options)
+    expect(asked >= 8 && asked <= 13, "laid out \(asked) times")
+}
+
+@test
+fn aGradientsStopsAreReadOnceForWhateverIsPaintedWithThem() {
+    // Read for each of as many shapes, each stop makes some objects.
+    let n = 500
+    let stops = (0..<n).map { "<stop offset='\(F32($0) / F32(n))' stop-color='#0f0' stop-opacity='1'/>" }.joined()
+    let document = svg("<linearGradient id='a'>\(stops)</linearGradient>" + (0..<n).map { "<linearGradient id='g\($0)' href='#a'/><rect width='2' height='2' fill='url(#g\($0))'/><rect width='2' height='2' fill='url(#a)'/>" }.joined())
+    var sink = FillCounter()
+    let before = MemoryStatistics.current().allocations
+    document.render(into: &sink)
+    let made = MemoryStatistics.current().allocations - before
+    expect(sink.fills == 2 * n && made < 500 * n, "\(made) objects")
+}
+
+@test
+fn theStopsKeptHaveTheOpacityOfNoShape() {
+    let stops = "<g color='lime'><linearGradient id='a'><stop stop-color='currentColor'/><stop offset='1' stop-color='currentColor' stop-opacity='.5'/></linearGradient></g><linearGradient id='b' href='#a' x1='1' x2='0'/>"
+    let image = svg(stops + "<g color='red'><rect width='20' height='5' fill='url(#a)' fill-opacity='.5'/><rect y='5' width='20' height='5' fill='url(#a)'/><rect y='10' width='20' height='5' fill='url(#b)'/><rect y='15' width='20' height='5' fill='url(#a)' fill-opacity='.5'/></g>").rasterize()
+    let alphas = [(0, 2, 127), (19, 2, 64), (0, 7, 253), (19, 7, 129), (0, 12, 129), (19, 12, 253), (0, 17, 127), (19, 17, 64)]
+    for (x, y, alpha) in alphas {
+        expect(image[x, y].g == 255 && image[x, y].r == 0 && (Int(image[x, y].a) - alpha).abs() <= 2, "\(x), \(y): \(image[x, y])")
+    }
+}
+
+/// How often each `href` was asked for, and what was drawn.
+fn drawnAsking(_ body: String, _ given: SvgRenderOptions = SvgRenderOptions(), _ found: @escaping (String) -> U8[]?) -> (Image<Rgba8>, String[]) {
+    var asked: String[] = []
+    var options = given
+    options.resources = { href in
+        asked.append(href)
+        return found(href)
+    }
+
+    let image = svg(body).rasterize(options: options)
+    return (image, asked)
+}
+
+fn png(_ side: Int, _ color: Rgba8) -> U8[] => Image(width: side, height: side, fill: color).encoded(as: .Png)
+
+@test
+fn anImageIsAskedForOnceHoweverOftenItIsDrawn() {
+    let uses = "<defs><image id='a' href='a' width='5' height='5'/></defs><use href='#a'/><use href='#a' x='5'/><use href='#a' x='10'/>"
+    let others = "<image href='a' x='15' width='5' height='5'/><image href='b' width='5' height='5'/><image href='b' width='5' height='5'/><filter id='f'><feImage href='a'/></filter><rect y='10' width='10' height='10' filter='url(#f)'/>"
+    let half = Rgba8(r: 0, g: 100, b: 255, a: 128)
+    let (image, asked) = drawnAsking(uses + others) { $0 == "a" ? png(3, half) : none }
+    expect(asked == ["a", "b"])
+    for (x, y) in [(2, 2), (7, 2), (12, 2), (17, 2), (5, 15)] {
+        let pixel = image[x, y]
+        expect((Int(pixel.a) - 128).abs() <= 1 && (Int(pixel.g) - 100).abs() <= 2 && pixel.b >= 253, "\(x), \(y): \(pixel)")
+    }
+
+    // A document, and what is in it, as well.
+    let inner = "<svg xmlns='http://www.w3.org/2000/svg' width='5' height='5'><linearGradient id='g'><stop stop-color='lime'/></linearGradient><rect id='r' width='5' height='5' fill='url(#g)'/></svg>"
+    let (drawn, once) = drawnAsking(uses) { _ in inner.utf8Bytes() }
+    expect(once == ["a"] && drawn[2, 2].g == 255 && drawn[7, 2].g == 255 && drawn[12, 2] == Rgba8(r: 0, g: 255, b: 0) && drawn[17, 2].a == 0)
+}
+
+@test
+fn anImageOfADataUrlIsReadOnceHoweverOftenItIsDrawn() {
+    // Each reading of the document makes some objects for each element.
+    let inner = "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>\("<desc>a</desc>".repeated(1000))<rect width='20' height='20' fill='lime'/></svg>"
+    let url = "data:image/svg+xml;base64," + Base64.encode(inner.utf8Bytes())
+    let document = svg("<defs><image id='a' href='\(url)' width='20' height='20'/></defs>" + "<use href='#a'/>".repeated(100))
+    let before = MemoryStatistics.current().allocations
+    expect(document.rasterize()[10, 10] == Rgba8(r: 0, g: 255, b: 0))
+    let made = MemoryStatistics.current().allocations - before
+    expect(made < 100000, "\(made) objects")
+}
+
+@test
+fn whatIsKeptOfImagesHasALimitAndTheRestCountsAsDrawn() {
+    let color = Rgba8(r: 0, g: 255, b: 0)
+    var options = SvgRenderOptions()
+    let uses = "<defs><image id='a' href='a' width='20' height='20'/><image id='b' href='b' width='20' height='20'/></defs>" + "<use href='#a'/><use href='#b'/>".repeated(20)
+    // Of two images of 40,000 bytes there is room for one, and for the few
+    // bytes the other is read from.
+    options.imageLimits = ImageLimits(maximumBytes: 45000)
+    let (image, asked) = drawnAsking(uses, options) { _ in png(100, color) }
+    expect(image[5, 5] == color && asked == ["a", "b"])
+    // With room for the one alone, the other is asked for each time, of ten
+    // elements and one each, until there are as many as may be drawn.
+    options.imageLimits = ImageLimits(maximumBytes: 40000)
+    options.maxElementsDrawn = 60
+    let (second, more) = drawnAsking(uses, options) { _ in png(100, color) }
+    expect(second[5, 5] == color && more.count >= 4 && more.count <= 6, "\(more)")
+}
+
+/// A sink that keeps the images it is given.
+struct ImageSink: DrawingSink {
+    var images: Image<Rgba8>[] = []
+
+    mutating fn pushTransform(_ transform: Matrix3x2) { }
+    mutating fn popTransform() { }
+    mutating fn pushClip(_ path: Path2D, rule: FillRule) { }
+    mutating fn popClip() { }
+    mutating fn pushLayer(opacity: F32, blend: BlendMode) { }
+    mutating fn popLayer() { }
+    mutating fn pushMask(_ kind: MaskKind) { }
+    mutating fn beginMaskedContent() { }
+    mutating fn popMask() { }
+    mutating fn fill(_ path: Path2D, with paint: Paint, rule: FillRule) { }
+    mutating fn stroke(_ path: Path2D, _ stroke: Stroke, with paint: Paint) { }
+
+    mutating fn drawImage(_ image: Image<Rgba8>, in rect: RectF, filter: SamplingFilter) {
+        images.append(image)
+    }
+
+    mutating fn drawGlyphs(_ run: GlyphRun, with paint: Paint) { }
+}
+
+@test
+fn aSinkOfVectorsIsGivenAnImageAsItIs() {
+    let half = Rgba8(r: 3, g: 100, b: 255, a: 7)
+    let url = "data:image/png;base64," + Base64.encode(png(2, half))
+    var sink = ImageSink()
+    svg("<image id='a' href='\(url)' width='5' height='5'/><use href='#a'/>").render(into: &sink)
+    expect(sink.images.count == 2 && sink.images.allSatisfy { $0[1, 1] == half })
+}

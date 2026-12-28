@@ -97,9 +97,22 @@ let goldenSevenZipDeflate64: String = [
     "090000000000000000001111006600610072002e00620069006e000000150601002080a4810000"
 ].joined(separator: "")
 
+/// By xz, as 7-Zip 24.08 wrote it of the same (`-mm=xz -mtc=off -mta=off`).
+let goldenXz: String = [
+    "504b0304140000005f0057569c5dd4284f17180100001a240200070000006661722e62696efd377a585a0000016922de",
+    "36020021010b00000036a09601e2241900da5d00000052500a84f99bb28021a969d627e03e065a5f048d53d404ba3957",
+    "0509c15524de9db871593160a19ff96f4973f2c8ea8cba1a8b29692180fe33834cf87144a83ede07140be9cfe9827862",
+    "2bd9699b46fd52b6d79c802d57061bac823e4105c85d86ba8d515f5c988ece2d4f59b3b72ce263bfd9236589dd2ae1fe",
+    "72467e8852457875fd598b1de39c4f01ad364cd7885dbdee6afe435ad3517de49ae64a490a76baa7cb8ab85838475a76",
+    "057f22808c8cb122a9ea537c2c01aa1fe88ab094763c6481045d0e37cb24a314f8175b260be17f33ee3681e300000000",
+    "00d4284f170001f2019ac808004f09f7233e300d8b020000000001595a504b01023f00140000005f0057569c5dd4284f",
+    "17180100001a2402000700240000000000000020000000000000006661722e62696e0a0020000000000001001800c623",
+    "e6e8b096dd0100000000000000000000000000000000504b05060000000001000100590000003d0100000000"
+].joined(separator: "")
+
 let goldens: (String, String, ZipMethod)[] = [
     ("Deflate64", goldenDeflate64, .Deflate64), ("bzip2", goldenBzip2, .Bzip2), ("LZMA", goldenLzma, .Lzma),
-    ("LZMA without its marker", goldenLzmaUnmarked, .Lzma)
+    ("LZMA without its marker", goldenLzmaUnmarked, .Lzma), ("xz", goldenXz, .Xz)
 ]
 
 /// Every method an entry is written by.
@@ -275,4 +288,81 @@ fn sevenZipReadsOurs(_ method: ZipMethod) async throws {
     try File.writeBytes(temp.path.appending("ours.zip"), try made(method, withNone: method != .Xz))
     let listed = await run("7z", ["t", "-psable", "ours.zip"], in: temp.path)
     expect((listed ?? "").contains("Everything is Ok"), "\(method)")
+}
+
+/// An archive of "far.bin" by each method there is a reader of: 7-Zip's, and
+/// ours of those it does not write.
+fn ofEachMethod() throws -> (String, U8[])[] {
+    var all = goldens.map { ($0.0, hex($0.1)) }
+    for method in [ZipMethod.Deflate, .Zstd] {
+        let writer = ZipWriter(MemoryStream())
+        var options = ZipOptions()
+        options.method = method
+        try writer.add("far.bin", farBytes(), options: options)
+        try writer.finish()
+        expect((try ZipArchive(writer.inner.bytes)).entries[0].method == method)
+        all.append(("\(method)", writer.inner.bytes))
+    }
+
+    return all
+}
+
+/// The first entry's record in the central directory: where it is.
+fn record(_ archive: U8[]) -> Int => Int(archive.readU32(at: archive.count - 6, endian: .Little))
+
+/// An entry of any method is extracted, its CRC-32 checked, and no more read of
+/// it than the archive says it has, or the limits allow (#3773).
+@test
+fn eachMethodIsExtractedAndHeldToItsSizeAndChecksum(temp: TemporaryFiles) throws {
+    let size = farBytes().count
+    for (i, (method, whole)) in (try ofEachMethod()).enumerated() {
+        let into = temp.path.appending("\(i)")
+        try ZipArchive(whole).extract(to: into)
+        expect((try File.readBytes(into.appending("far.bin"))) == farBytes(), method)
+
+        var options = ExtractOptions()
+        options.limits.maximumEntry = size - 1
+        expect(problem { try ZipArchive(whole).extract(to: temp.path.appending("less\(i)"), options: options) } == "the archive has more bytes than the limits allow", method)
+
+        var other = whole
+        other[record(whole) + 16] = other[record(whole) + 16] ^ 1
+        let wrong = try ZipArchive(other)
+        expect(problem { try wrong.read(wrong.entries[0]) } == "'far.bin' has another checksum than the archive says", method)
+
+        for said in [0, 1000, size - 1, size + 1] {
+            other = whole
+            other.writeU32(U32(said), at: record(whole) + 24, endian: .Little)
+            let lying = try ZipArchive(other)
+            let reader = try lying.reader(for: lying.entries[0])
+            var count = 0
+            let found = problem {
+                var buffer = U8[](repeating: 0, count: 4096)
+                while true {
+                    let got = try reader.read(into: &buffer[0...])
+                    if got == 0 {
+                        break
+                    }
+
+                    count += got
+                }
+            }
+
+            expect(found != "nothing" && count <= size && count <= said, "\(method) said to be of \(said): \(count), \(found)")
+        }
+    }
+}
+
+/// Deflate's and Zstandard's, as 7-Zip's of the others: changed, they are the
+/// bytes or an error.
+@test(arguments: [ZipMethod.Deflate, .Zstd])
+fn damageOfOursIsNeverMoreThanAnError(_ method: ZipMethod) throws {
+    let whole = (try ofEachMethod()).first { $0.0 == "\(method)" }!.1
+    let expected = farBytes()
+    for at in 0..<whole.count {
+        var changed = whole
+        changed[at] = changed[at] ^ 0x5A
+        if let archive = try? ZipArchive(changed), let entry = archive.entry(named: "far.bin"), let read = try? archive.read(entry, limit: 1 << 20) {
+            expect(read == expected, "\(at)")
+        }
+    }
 }

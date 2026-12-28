@@ -51,8 +51,9 @@ public struct PipeReader: AsyncReader {
     }
 
     /// Up to 'count' bytes, copied out and consumed: empty once the writer
-    /// has completed and every byte is read. `.Canceled`, with nothing
-    /// consumed, where the read or its task is canceled.
+    /// has completed and every byte is read, or, where it completed with an
+    /// error, that. `.Canceled`, with nothing consumed, where the read or its
+    /// task is canceled.
     public fn read(upTo count: Int) async throws(IoError) -> U8[] {
         let result = try await readUncanceled()
         let take = result.buffer.count < count ? result.buffer.count : count
@@ -63,7 +64,8 @@ public struct PipeReader: AsyncReader {
 
     /// As many bytes as the slice has room for copied into it from the
     /// pipe's buffers and consumed: how many, none once the writer has
-    /// completed and every byte is read. `.Canceled` as `read(upTo:)`.
+    /// completed and every byte is read. The writer's error and `.Canceled`
+    /// as `read(upTo:)`.
     ///
     /// ```sable
     /// let pipe = Pipe()
@@ -95,12 +97,18 @@ public struct PipeReader: AsyncReader {
         return copied
     }
 
-    // What `read()` gives; one canceled is an error, and consumes nothing.
+    // What `read()` gives; one canceled is an error, and consumes nothing,
+    // and so is the writer's, once every byte before it is read.
     fn readUncanceled() async throws(IoError) -> ReadResult {
         let result = await read()
         if result.isCanceled {
             await advance(consumed: 0)
             throw .Canceled
+        }
+
+        if result.buffer.isEmpty, let error = result.error {
+            await advance(consumed: 0)
+            throw error
         }
 
         return result
@@ -110,6 +118,24 @@ public struct PipeReader: AsyncReader {
     /// buffered is let go.
     public fn complete() async {
         pipe.completeReading()
+    }
+
+    /// No more will be read, as this went wrong: the writer's writes throw
+    /// it, its flushes say it (`FlushResult.error`), and what is buffered is
+    /// let go. The first error given counts, also after a `complete()`.
+    ///
+    /// ```sable
+    /// let pipe = Pipe()
+    /// await pipe.reader.complete(throwing: .TimedOut)
+    /// do {
+    ///     try await pipe.writer.write([1])
+    ///     assert(false)
+    /// } catch {
+    ///     assert(error.description() == IoError.TimedOut.description())
+    /// }
+    /// ```
+    public fn complete(throwing error: IoError) async {
+        pipe.completeReading(error)
     }
 
     /// The read waiting now, or the next one, comes back at once, canceled.

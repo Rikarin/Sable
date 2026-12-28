@@ -1,0 +1,66 @@
+module SequenceSegmentsBench
+
+import Sable.IO
+import Sable.Testing
+
+// The same 128 KiB in segments of 4096 bytes and in many of 16, against
+// .NET's ReadOnlySequence and its SequenceReader: the runs up to each line
+// feed, every byte again as LEB128 integers, some of them split between two
+// segments, a search for a byte that is not there, and a copy. The lengths'
+// and the integers' sum, wrapped.
+
+fn segments(of size: Int) -> U8[][] {
+    var all: U8[][] = []
+    var next = 0
+    while next < 1 << 17 {
+        var segment = U8[](repeating: 0, count: size)
+        for i in 0..<size {
+            segment[i] = byte(next)
+            next += 1
+        }
+
+        all.append(segment)
+    }
+
+    return all
+}
+
+// A line feed at the end of every 64, and none elsewhere; two-byte integers
+// among those of one.
+fn byte(_ at: Int) -> U8 {
+    if at % 64 == 63 {
+        return 10
+    }
+
+    let low = U8.truncating(at &* 31) & 0x7F
+    let value = low == 10 ? 11 : low
+    return at % 5 == 0 && at % 64 != 62 ? value | 0x80 : value
+}
+
+fn run(_ bytes: ByteSequence) -> String {
+    var total: U64 = 0
+    for _ in 0..<10 {
+        let bytes = blackBox(bytes)
+        var lines = ByteSequenceReader(bytes)
+        while let line = lines.read(until: 10) {
+            total = total &+ U64(line.count)
+        }
+
+        var integers = ByteSequenceReader(bytes)
+        while !integers.isAtEnd {
+            total = total &+ (try! integers.readVarUInt())
+        }
+
+        total = total &+ (bytes.firstIndex(of: 255) == none ? 1 : 0)
+        total = total &+ U64(bytes.toArray().count)
+    }
+
+    return "\(total)"
+}
+
+@bench(arguments: [16, 4096])
+fn measure(_ b: Bencher, segment: Int) {
+    let bytes = ByteSequence(segments: segments(of: segment))
+    b.bytesPerIteration = bytes.count * 10
+    b.check(b.iterate { run(bytes) })
+}

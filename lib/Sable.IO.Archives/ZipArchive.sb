@@ -43,8 +43,8 @@ public final class ZipArchive {
 
     /// The archive in a file, which is open as long as this is: the file
     /// read as `init(_:)` reads any stream.
-    public static fn open(_ path: some PathLike) throws(IoError) -> ZipArchive {
-        return try ZipArchive(try File.open(path))
+    public static fn open(_ path: some PathLike, limits: ArchiveLimits = ArchiveLimits()) throws(IoError) -> ZipArchive {
+        return try ZipArchive(try File.open(path), limits: limits)
     }
 
     /// The archive read from any reader that can seek: a file, a
@@ -55,6 +55,9 @@ public final class ZipArchive {
     /// position left alone where `FileHandle.read(at:into:)` leaves it).
     /// .NET's `ZipArchive(Stream)`.
     ///
+    /// The limits say how many entries it may list, and how long its central
+    /// directory may be.
+    ///
     /// ```sable
     /// let writer = ZipWriter(MemoryStream())
     /// try! writer.add("a.txt", "from a stream".utf8Bytes())
@@ -62,18 +65,20 @@ public final class ZipArchive {
     /// let archive = try! ZipArchive(MemoryStream(writer.inner.bytes))
     /// assert(try! archive.read(archive.entries[0]) == "from a stream".utf8Bytes())
     /// ```
-    public convenience init<Stream: Reader & Seekable>(_ reader: Stream) throws(IoError) {
-        try self.init(source: try ArchiveSource(reader))
+    public convenience init<Stream: Reader & Seekable>(_ reader: Stream, limits: ArchiveLimits = ArchiveLimits()) throws(IoError) {
+        try self.init(source: try ArchiveSource(reader), limits)
     }
 
     /// The archive in memory.
-    public convenience init(_ bytes: U8[]) throws(IoError) {
-        try self.init(source: ArchiveSource(bytes))
+    public convenience init(_ bytes: U8[], limits: ArchiveLimits = ArchiveLimits()) throws(IoError) {
+        try self.init(source: ArchiveSource(bytes), limits)
     }
 
-    init(source: ArchiveSource) throws(IoError) {
+    init(source: ArchiveSource, _ limits: ArchiveLimits) throws(IoError) {
         self.source = source
         let end = try ZipArchive.findEnd(source)
+        try limits.check(entries: end.count)
+        try limits.check(header: end.size)
         comment = end.comment
         directory = end.directory
         shift = end.shift
@@ -237,6 +242,8 @@ public final class ZipArchive {
         var field = nameStart + nameLength
         let end = field + extraLength
         var nameCrc: U32? = none
+        // Whether the time is the extended field's, which goes before NTFS's.
+        var hasTime = false
         while field + 4 <= end {
             let id = bytes.readU16(at: field, endian: .Little)
             let length = Int(bytes.readU16(at: field + 2, endian: .Little))
@@ -266,6 +273,9 @@ public final class ZipArchive {
                 method = .of(Int(bytes.readU16(at: part + 5, endian: .Little)))
             } else if id == 0x5455 && length >= 5 && (bytes[part] & 1) != 0 {
                 modified = .fromUnix(Int(bytes.readI32(at: part + 1, endian: .Little)))
+                hasTime = true
+            } else if id == 0x000A && !hasTime {
+                modified = ZipFormat.time(ntfs: bytes, part, field) ?? modified
             } else if id == 0x7075 && length > 5 && bytes[part] == 1 {
                 // Worked out once, however many such fields there are.
                 let crc = nameCrc ?? Crc32.hash(rawName)
@@ -358,6 +368,67 @@ public final class ZipArchive {
         return ZipData(source: source, offset: start, left: entry.compressedSize)
     }
 
+    /// What a copy of an entry keeps of its header.
+    fn keptLocal(of entry: ZipEntry) throws(IoError) -> ZipKept {
+        let header = try source.readExactly(at: shift + entry.offset, 30)
+        let start = shift + entry.offset + 30 + Int(header.readU16(at: 26, endian: .Little))
+        let fields = ZipArchive.fields(try source.readExactly(at: start, Int(header.readU16(at: 28, endian: .Little))))
+        return ZipKept(version: Int(header.readU16(at: 4, endian: .Little)), attributes: 0, fields: fields)
+    }
+
+    /// What copies of the entries keep of their records in the central
+    /// directory, which is read again for them: an entry has not its own, as
+    /// only a copy asks for them.
+    fn keptCentral() throws(IoError) -> ZipKept[] {
+        let bytes = try source.readExactly(at: directory, source.size - directory)
+        var all: ZipKept[] = []
+        var at = 0
+        while all.count < entries.count {
+            // What was read once may be another by now.
+            if at + 46 > bytes.count || bytes.readU32(at: at, endian: .Little) != ZipFormat.central {
+                throw ZipArchive.corrupt("its central directory ends early")
+            }
+
+            let start = at + 46 + Int(bytes.readU16(at: at + 28, endian: .Little))
+            let end = start + Int(bytes.readU16(at: at + 30, endian: .Little))
+            let next = end + Int(bytes.readU16(at: at + 32, endian: .Little))
+            if next > bytes.count {
+                throw ZipArchive.corrupt("its central directory ends early")
+            }
+
+            all.append(ZipKept(
+                version: Int(bytes.readU16(at: at + 6, endian: .Little)),
+                attributes: Int(bytes.readU16(at: at + 36, endian: .Little)),
+                fields: ZipArchive.fields(bytes[start..<end].toArray()),
+            ))
+            at = next
+        }
+
+        return all
+    }
+
+    /// Fields without Zip64's, whose numbers are a copy's own.
+    static fn fields(_ bytes: U8[]) -> U8[] {
+        var kept: U8[] = []
+        var at = 0
+        while at + 4 <= bytes.count {
+            let end = at + 4 + Int(bytes.readU16(at: at + 2, endian: .Little))
+            if end > bytes.count {
+                break
+            }
+
+            if bytes.readU16(at: at, endian: .Little) != 1 {
+                kept.append(contentsOf: bytes[at..<end])
+            }
+
+            at = end
+        }
+
+        // What is at their end and is no field, as some programs' padding.
+        kept.append(contentsOf: bytes[at...])
+        return kept
+    }
+
     /// An entry's bytes, to read in order; with its password, where it is
     /// encrypted. Without one, or with another, `.PermissionDenied` of its
     /// name.
@@ -448,17 +519,48 @@ public final class ZipArchive {
     /// assert(try! File.read(temp.path.appending("notes/a.txt")) == "hello")
     /// ```
     public fn extract(to directory: some PathLike, options: ExtractOptions = ExtractOptions(), password: String? = none) throws(IoError) {
-        let extraction = try Extraction(directory.filePath, options)
+        try self.extract(directory.filePath, options, password) { entry, _ in entry.name }
+    }
+
+    /// The same, of some of the entries, or by other names.
+    ///
+    /// The closure says where each goes, by a name in the directory: the
+    /// entry's own (`ArchiveEntry.name`) or another, or none to pass it over.
+    /// It is held to what an archive's own name is, after the closure and
+    /// `ExtractOptions.strippedComponents`, which is of the name it gives.
+    ///
+    /// ```sable
+    /// let writer = ZipWriter(MemoryStream())
+    /// try! writer.add("docs/a.md", "about".utf8Bytes())
+    /// try! writer.add("src/a.sb", "code".utf8Bytes())
+    /// try! writer.finish()
+    /// let temp = try! Temp.directory()
+    /// try! ZipArchive(writer.inner.bytes).extract(to: temp.path) { $0.name.hasSuffix(".md") ? $0.name : none }
+    /// assert(try! File.read(temp.path.appending("docs/a.md")) == "about")
+    /// assert(!File.exists(temp.path.appending("src")))
+    /// ```
+    public fn extract(to directory: some PathLike, options: ExtractOptions = ExtractOptions(), password: String? = none, _ place: (ArchiveEntry) throws(IoError) -> String?) throws(IoError) {
+        try self.extract(directory.filePath, options, password) { entry, i throws(IoError) in try place(Archive.entry(entry, index: i)) }
+    }
+
+    fn extract(_ directory: FilePath, _ options: ExtractOptions, _ password: String?, _ place: (ZipEntry, Int) throws(IoError) -> String?) throws(IoError) {
+        let extraction = try Extraction(directory, options)
+        var i = -1
         for entry in entries {
+            i += 1
             try extraction.count()
+            guard let name = try place(entry, i), let parts = try extraction.parts(name, isLink: entry.isSymlink) else {
+                continue
+            }
+
             if entry.isSymlink {
                 let target = try self.read(entry, limit: 65536, password: password)
-                try extraction.link(entry.name, to: .fromUtf8Lossy(target))
+                try extraction.link(name, parts, to: .fromUtf8Lossy(target))
             } else if entry.isDirectory {
-                try extraction.directory(entry.name, mode: entry.mode, modified: entry.modified)
+                try extraction.directory(name, parts, mode: entry.mode, modified: entry.modified)
             } else {
                 var reader = try self.reader(for: entry, password: password)
-                try extraction.file(entry.name, mode: entry.mode, modified: entry.modified, reading: &reader)
+                try extraction.file(name, parts, mode: entry.mode, modified: entry.modified, reading: &reader)
             }
         }
 

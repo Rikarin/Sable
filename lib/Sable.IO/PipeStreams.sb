@@ -3,15 +3,15 @@ module Sable.IO
 // A pipe's ends copied to and from streams: .NET's PipeReader.CopyToAsync
 // and Stream.CopyToAsync(PipeWriter). What a server's connection is pumped
 // through: a task copies the socket into a pipe's writer while another
-// parses from its reader, and the response the other way. A pipe carries
-// no error from one end to the other, so its ends are not streams of their
-// own (.NET's PipeReader.Create(Stream)): the task that copies is given the
-// stream's.
+// parses from its reader, and the response the other way. The task that
+// copies is given the stream's error, and passes it to the pipe's other end
+// where that is to have it ('complete(throwing:)').
 
 extension PipeReader {
     /// Every byte written to the pipe, until its writer completes, written
     /// to the stream as it is read, a segment at a time: how many.
-    /// `.Canceled` where a read or its task is canceled; what the stream
+    /// `.Canceled` where a read or its task is canceled; the error the writer
+    /// completed with, once the bytes before it are written; what the stream
     /// throws, with the bytes it was given not consumed.
     ///
     /// ```sable
@@ -35,6 +35,10 @@ extension PipeReader {
 
             total += buffer.count
             await advance(consumed: buffer.count)
+            if let error = result.error {
+                throw error
+            }
+
             if result.isCompleted {
                 return total
             }
@@ -42,7 +46,8 @@ extension PipeReader {
     }
 
     /// Every byte written to the pipe, until its writer completes, written
-    /// to the stream, which is flushed at the end: how many.
+    /// to the stream, which is flushed at the end: how many. The error the
+    /// writer completed with, once the bytes before it are written.
     ///
     /// ```sable
     /// let pipe = Pipe()
@@ -70,6 +75,10 @@ extension PipeReader {
 
             total += buffer.count
             await advance(consumed: buffer.count)
+            if let error = result.error {
+                throw error
+            }
+
             if result.isCompleted {
                 try writer.flush()
                 return total
@@ -81,14 +90,19 @@ extension PipeReader {
 extension PipeWriter {
     /// Every byte of the stream, to its end, read into the pipe's own
     /// buffers and flushed to its reader as each is read: how many. The
-    /// pipe is not completed, so more may follow. `.Disconnected` once the
-    /// reader has completed, `.Canceled` where a flush or its task is
-    /// canceled; what the stream throws.
+    /// pipe is not completed, so more may follow. The reader's error, or
+    /// `.Disconnected`, once it has completed, `.Canceled` where a flush or
+    /// its task is canceled; what the stream throws.
     ///
     /// ```sable
-    /// fn pump<R: AsyncReader>(_ socket: R, into pipe: Pipe) async throws(IoError) {
-    ///     _ = try await pipe.writer.copy(from: socket)
-    ///     await pipe.writer.complete()
+    /// // What went wrong is the reader's to hear of too.
+    /// fn pump<R: AsyncReader>(_ socket: R, into pipe: Pipe) async {
+    ///     do {
+    ///         try await pipe.writer.copy(from: socket)
+    ///         await pipe.writer.complete()
+    ///     } catch {
+    ///         await pipe.writer.complete(throwing: error)
+    ///     }
     /// }
     /// ```
     @discardable

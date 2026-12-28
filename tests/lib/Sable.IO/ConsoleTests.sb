@@ -52,10 +52,32 @@ fn rawModeWithNoTerminalRunsTheBodyAsItIs() {
     expect(!Console.isAlternateScreen)
 }
 
+// The styles, too, where CLICOLOR_FORCE asks for them, and still nothing that
+// only a terminal does (#3331): run again with it, or this once without a
+// program to run.
 @test
-fn withoutATerminalNothingButTheTextIsWritten() {
-    if Runtime.environment("CLICOLOR_FORCE") != none {
-        try! skip("CLICOLOR_FORCE asks for styles")
+fn withoutATerminalNothingButTheTextIsWritten() async throws {
+    let isAgain = Runtime.environment("SABLE_TEST_AGAIN") != none
+    if !isAgain && !Runtime.executablePath().isEmpty {
+        for force in ["0", "1"] {
+            let done = try await Command(Runtime.executablePath())
+                .arguments(["--run-test", "ConsoleTests.withoutATerminalNothingButTheTextIsWritten"])
+                .environment("SABLE_TEST_AGAIN", "1")
+                .environment("CLICOLOR_FORCE", force)
+                .output()
+            expect(done.succeeded, done.errors)
+            // What each escape sequence begins with, and what follows it.
+            let parts = "[\(done.output)]".split("\u{1B}")
+            expect(parts.count > 1 == (force == "1"), "\(done.output:?)")
+            for part in parts[1...] {
+                let end = part.firstIndex(where: { $0 != '[' && $0 != ';' && !$0.isAsciiDigit })
+                expect(part.hasPrefix("[") && part[end!] == 'm', "\(done.output:?)")
+            }
+
+            expect(done.output.contains("plain ") && done.output.contains("alternate"), "\(done.output:?)")
+        }
+
+        return
     }
 
     Console.write("plain ", style: Style().bold())
@@ -74,6 +96,12 @@ fn withoutATerminalNothingButTheTextIsWritten() {
     Console.beep()
     Console.isCursorVisible = false
     expect(Console.isCursorVisible)
+    Console.withAlternateScreen {
+        expect(!Console.isAlternateScreen)
+        Console.write("alternate")
+    }
+
+    expectIoError("Unsupported") { _ = try Console.cursorPosition() }
     try! Console.flush()
     expect(Console.size == none || Console.isInputTerminal)
     expect(!Console.isRawMode)
@@ -402,20 +430,18 @@ fn aNonblockingInputIsWaitedFor() async throws {
 // however the program ends: the test is run again with standard error piped,
 // draws its bars there all the same ('force'), and exits or panics with them
 // up; the runtime writes what erases them last, or before the panic's
-// report. Bars finished are left as they are, and nothing is erased. A
-// hidden cursor (CLICOLOR_FORCE has the pipe take styles) stays hidden as
-// the lines are set: the two are kept apart.
+// report. Bars finished are left as they are, and nothing is erased.
 @test(skip(if: Runtime.executablePath().isEmpty, "no program to run again: the interpreter"))
 fn statusLinesLeftAreErasedAsTheProgramEnds() async throws {
     if let asked = Runtime.environment("SABLE_TEST_STATUS_LINES") {
-        Console.isCursorVisible = false
         let group = ProgressGroup(target: .standardError(force: true), clock: TestClock())
         let bars = asked.hasSuffix("3") ? 3 : asked.hasSuffix("2") ? 2 : 1
         for i in 0..<bars {
             group.add(total: 3, label: "Bar \(i)").advance()
         }
 
-        group.suspend { Console.writeError("hidden \(!Console.isCursorVisible)\n") }
+        // All of them drawn, however soon after the first.
+        group.suspend { }
         if asked.hasPrefix("panic") {
             fatalError("on purpose")
         }
@@ -432,14 +458,12 @@ fn statusLinesLeftAreErasedAsTheProgramEnds() async throws {
         let child = try Command(Runtime.executablePath())
             .arguments(["--run-test", "ConsoleTests.statusLinesLeftAreErasedAsTheProgramEnds"])
             .environment("SABLE_TEST_STATUS_LINES", ending)
-            .environment("CLICOLOR_FORCE", "1")
             .stdin(.Null)
             .stdout(.Null)
             .stderr(.Piped)
             .spawn()
         let written = try await child.stderr!.readText()
         _ = try await child.wait()
-        require(written.contains("hidden true\n"), "\(ending): \(written:?)")
         if ending.hasPrefix("panic") {
             let report = require(written.firstRange(of: "fatal error: on purpose"), "\(ending): \(written:?)")
             expect(String(written[..<report.lowerBound]).hasSuffix(erasing), "\(ending): \(written:?)")
@@ -776,6 +800,11 @@ fn theCursorAndTheScreenAreWrittenTo() async throws {
         Console.beep()
         Console.isCursorVisible = false
         Console.writeLine("hidden \(Console.isCursorVisible)")
+        // It stays so as lines of status are set: the two are kept apart.
+        let group = ProgressGroup(target: .standardError(force: true), clock: TestClock())
+        group.add(total: 3, label: "Bar").advance()
+        group.suspend { Console.writeLine("still \(Console.isCursorVisible)") }
+        group.finish()
         Console.isCursorVisible = true
         Console.writeLine("done \(Console.isCursorVisible)")
         return
@@ -784,7 +813,7 @@ fn theCursorAndTheScreenAreWrittenTo() async throws {
     let run = try runUnderTerminal("ConsoleTests.theCursorAndTheScreenAreWrittenTo")
     expect(run.waitFor("done true"), run.output)
     let written = run.output
-    for sequence in ["[3;5H", "[3C", "[1A", "[2D", "[5B", "[2J\u{1B}[H", "[2K", "[K", "[J", "\u{1B}7", "\u{1B}8", "]0;t\u{7}", "[?25l", "hidden false", "[?25h"] {
+    for sequence in ["[3;5H", "[3C", "[1A", "[2D", "[5B", "[2J\u{1B}[H", "[2K", "[K", "[J", "\u{1B}7", "\u{1B}8", "]0;t\u{7}", "[?25l", "hidden false", "still false", "[?25h"] {
         expect(written.contains(sequence), sequence)
     }
 

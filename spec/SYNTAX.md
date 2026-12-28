@@ -1848,6 +1848,10 @@ fn zip<A, B, S1, S2>(_ a: S1, _ b: S2) -> some Sequence<(A, B)>
   compiled for its types.
 - Constraints: protocol conformance (`T: P`), class inheritance (`T: Widget`),
   same-type (`where S.Element == T`), `Sized`, `Copyable`, `Sendable`.
+- `Copyable` is what every type parameter is asked unless it says `~Copyable`.
+  Of one that says so, `extension Box where T: Copyable`, and a method's
+  `fn copy() -> T where T: Copyable`, give members to the instances whose
+  argument is not `@noncopy`; a use on another is an error (S3023, S3007).
 - A `where` item is a constraint where a type is followed by `:`, or by `==`
   and a type that ends the item; anything else is a predicate over value
   parameters: `where N == 4`, `where N == M * 2`, `where (N == 0) || N > 8`.
@@ -4165,15 +4169,19 @@ written into the program as a constant is. A parameter may be an
 - **A chain is computed whole** where each step is a `const fn` or `const var`
   that does not read a captured value, and it starts from something the
   compiler knows: `orders.filter { … }.orderBy { … }.take(20)` is then one
-  constant with the captured values put in. Otherwise the same functions run
-  as the program does, on closures that are constants already.
+  constant with the captured values put in. A closure that a step makes and the
+  chain's value keeps is part of it, made where the chain is written of the
+  values it captured, unless it captures a variable or calls a function
+  declared in that step. Otherwise the same functions run as the program does,
+  on closures that are constants already.
 - **Only a closure's own text says what it does**, so a function's name or a
   variable that holds a closure is not taken. An overload that takes a function
   beside one that takes a type made from one is ambiguous for a closure
   (S3008); give them two names.
 - `expression.function` is the closure itself, to call when the program runs.
 - **A member for such closures alone** is a function or a computed property
-  marked `@expressionOnly("why")`: a relationship of a query's row, a function
+  marked `@expressionOnly("why")`, or by a source generator's attribute that
+  says so of it (docs/08 §8.1): a relationship of a query's row, a function
   that SQL has and the program has not. Its use anywhere else is S3217, which
   says why; so is one in a part of the closure that is captured, which the
   program works out. It has a body all the same, which runs where the use is
@@ -4205,7 +4213,7 @@ written into the program as a constant is. A parameter may be an
 | `@polymorphic` | generic fn | Single boxed instantiation |
 | `@deprecated("use X")` | any | Warning at use site |
 | `@available(macos, linux)`, `@available(macos: "14", *)` | any | Platform and version gate: a use in a build for another platform is S3096, and one from code built for an older version, unchecked by `#available`, S3668 (§22.1) |
-| `@expressionOnly("why")` | fn, computed property | Has a meaning only in a closure read while compiling (§21.2): a use anywhere else is S3217, with the message |
+| `@expressionOnly("why")` | fn, computed property | Has a meaning only in a closure read while compiling (§21.2): a use anywhere else is S3217, with the message. A generator's attribute may say it of the member it is on (docs/08 §8.1) |
 | `@extern("c", "name")` | fn | Foreign import |
 | `@builtin("name")`, `@builtin` | fn, var | The standard library's alone: a body that is the SIL builtin named (a runtime call among them), or, with no name, one the compiler writes per type or call (`Sable.Core` and `Sable.Interop`) |
 | `@export("name")` | fn, var | Foreign export |

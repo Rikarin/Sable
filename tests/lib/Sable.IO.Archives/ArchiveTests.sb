@@ -367,3 +367,606 @@ fn aHardLinkIsAsLongAsTheLastFileOfItsNameBeforeIt() throws {
     try File.writeBytes(path, writer.inner.bytes)
     expect((try Archive.open(path)).entries.map({ $0.size }) == [0, 2, 2, 4, 4, 0, 7])
 }
+
+/// A tar archive in a file of the directory: files, whose bytes are given, and
+/// what else has none.
+fn tarOf(_ directory: FilePath, _ entries: (String, TarEntryKind, String)[]) throws -> FilePath {
+    let writer = TarWriter(MemoryStream())
+    for (name, kind, text) in entries {
+        var entry = TarEntry(name, kind: kind)
+        if kind == .File {
+            try writer.add(entry, text.utf8Bytes())
+        } else {
+            entry.linkTarget = text
+            try writer.add(entry)
+        }
+    }
+
+    try writer.finish()
+    let path = directory.appending("a.tar")
+    try File.writeBytes(path, writer.inner.bytes)
+    return path
+}
+
+/// A hard link's bytes are those its extraction makes: of a link to a link,
+/// and by the target's parts, however it is written (#3764).
+@test
+fn hardLinksAreReadAsTheyAreExtracted(temp: TemporaryFiles) throws {
+    let path = try tarOf(temp.path, [
+        ("a", .File, "hello"),
+        ("b", .HardLink, "a"),
+        ("c", .HardLink, "b"),
+        ("d", .HardLink, "./a"),
+        ("./e", .HardLink, "c"),
+        ("f", .HardLink, "e"),
+        ("sub/", .Directory, ""),
+        ("sub//./g", .File, "within"),
+        ("h", .HardLink, "sub/g"),
+        ("sub/i", .HardLink, "./sub//g")
+    ])
+    let archive = try Archive.open(path)
+    try archive.extract(to: temp.path.appending("made"))
+    var links = 0
+    for entry in archive.entries.filter({ !$0.isDirectory }) {
+        let made = try File.readBytes(temp.path.appending("made").appending(entry.name))
+        expect(entry.size == made.count && (try archive.read(entry)) == made, entry.name)
+        links += 1
+    }
+
+    expect(links == 9)
+    expect(problem { try archive.read(archive.entries[2], limit: 4) }.contains("'c' has more than 4 bytes"))
+}
+
+/// What is no file of the archive has no bytes, here as in the extraction,
+/// which makes nothing outside the directory.
+@test(arguments: [
+    ("missing", "'link' is another name for 'missing', which is no file"),
+    ("link", "'link' is another name for 'link', which is no file"),
+    ("sub", "'link' is another name for 'sub', which is no file"),
+    ("../secret", "leads out of the directory"),
+    ("sub/../../secret", "leads out of the directory"),
+    ("/a", "leads out of the directory"),
+    ("..\\secret", "leads out of the directory")
+])
+fn aHardLinkToNoFileIsNotRead(_ target: String, _ said: String) throws {
+    let temp = try Temp.directory()
+    try File.write(temp.path.appending("secret"), "secret")
+    let path = try tarOf(temp.path, [("a", .File, "hello"), ("sub", .Directory, ""), ("link", .HardLink, target), ("again", .HardLink, "link")])
+    let archive = try Archive.open(path)
+    for i in [2, 3] {
+        expect(archive.entries[i].size == 0)
+        expect(problem { try archive.read(archive.entries[i]) }.contains("is a link to no file before it"))
+    }
+
+    let made = temp.path.appending("made")
+    let problems = problem { try archive.extract(to: made) }
+    expect(problems.contains(said), problems)
+    expect(try Directory.list(made).sorted() == ["a", "sub"])
+}
+
+/// A name that is a link by now, or a directory, is no file's.
+@test
+fn aHardLinkIsNotOfAFileReplaced(temp: TemporaryFiles) throws {
+    let path = try tarOf(temp.path, [("a", .File, "one"), ("a", .Symlink, "b"), ("x", .HardLink, "a"), ("a", .File, "three"), ("a", .Fifo, ""), ("y", .HardLink, "a")])
+    let archive = try Archive.open(path)
+    expect(archive.entries.map({ $0.size }) == [3, 0, 0, 5, 0, 5])
+    expect((try archive.read(archive.entries[5])) == "three".utf8Bytes())
+}
+
+// ---- From anywhere, and an entry at a time (#3766) ----------------------------------
+
+let kinds: String[] = ["tar", "tar.gz", "tar.xz", "zip", "7z"]
+
+/// An archive of the kind, and what each of its files has: of 7z the one
+/// above, which 7-Zip made in one folder.
+fn sample(_ kind: String) throws -> (U8[], (String, U8[])[]) {
+    if kind == "7z" {
+        let bytes = try Hex.decode(sevenZip)
+        let archive = try SevenZipArchive(bytes)
+        return (bytes, try ["a.txt", "c.bin"].map { name throws(IoError) in (name, try archive.read(archive.entry(named: name)!)) })
+    }
+
+    let files = (0..<6).map { ("d/\($0).bin", bytes(40_000 + 70_000 * ($0 % 2), seed: $0)) }
+    if kind == "zip" {
+        let writer = ZipWriter(MemoryStream())
+        try writer.addDirectory("d")
+        for (name, contents) in files {
+            try writer.add(name, contents)
+        }
+
+        try writer.finish()
+        return (writer.inner.bytes, files)
+    }
+
+    let writer = TarWriter(MemoryStream())
+    try writer.add(TarEntry("d/", kind: .Directory))
+    for (name, contents) in files {
+        try writer.add(TarEntry(name), contents)
+    }
+
+    try writer.finish()
+    let made = writer.inner.bytes
+    return (kind == "tar" ? made : (kind == "tar.gz" ? Gzip.compress(made) : Xz.compress(made)), files)
+}
+
+/// The archive read from memory, from a file, and from other streams that can
+/// seek.
+fn openings(_ bytes: U8[], _ temp: FilePath) throws -> Archive[] {
+    let path = temp.appending("archive")
+    try File.writeBytes(path, bytes)
+    return [
+        try Archive(bytes),
+        try Archive(MemoryStream(bytes)),
+        try Archive(Trickle(bytes, most: 1000)),
+        try Archive(try File.open(path)),
+        try Archive.open(path)
+    ]
+}
+
+@test(arguments: kinds)
+fn anyArchiveIsReadFromAnywhere(_ kind: String, temp: TemporaryFiles) throws {
+    let (bytes, files) = try sample(kind)
+    for (i, archive) in (try openings(bytes, temp.path)).enumerated() {
+        expect((archive.compression == none) == !kind.hasPrefix("tar."), kind)
+        for (name, contents) in files {
+            let entry = require(archive.entry(named: name), name)
+            expect(entry.name == name && entry.size == contents.count, name)
+            expect((try archive.read(entry)) == contents, name)
+            var reader = try archive.reader(for: entry)
+            expect(reader.entry.name == name)
+            expect((try reader.readExactly(100)) == contents[..<100].toArray(), name)
+            expect((try reader.readToEnd()) == contents[100...].toArray(), name)
+            expect((try readInto(&reader, 10)).isEmpty, name)
+            expect(problem { try archive.read(entry, limit: contents.count - 1) }.contains("has more than \(contents.count - 1) bytes"), name)
+        }
+
+        expect(archive.entry(named: "none") == none && archive.entry(named: "d/") == none)
+        let directory = require(archive.entries.first { $0.isDirectory })
+        expect(archive.entry(named: directory.name)!.isDirectory)
+        expect((try archive.reader(for: directory).readToEnd()).isEmpty)
+        let into = temp.path.appending("out\(i)")
+        try archive.extract(to: into)
+        for (name, contents) in files {
+            expect((try File.readBytes(into.appending(name))) == contents, name)
+        }
+    }
+}
+
+@test
+fn theLastEntryOfANameIsFound() throws {
+    let writer = TarWriter(MemoryStream())
+    for text in ["one", "three"] {
+        try writer.add(TarEntry("a"), text.utf8Bytes())
+    }
+
+    try writer.finish()
+    let archive = try Archive(writer.inner.bytes)
+    expect((try archive.read(archive.entry(named: "a")!)) == "three".utf8Bytes())
+}
+
+/// Entries read in their order, in part or whole, are not decompressed twice;
+/// one behind is read from the start.
+@test(arguments: [1, 1000, 40_000, 200_000])
+fn aCompressedTarIsDecompressedOnceForEntriesInOrder(_ count: Int) throws {
+    let (bytes, files) = try sample("tar.gz")
+    let stream = Begun(bytes, at: 0)
+    let archive = try Archive(stream)
+    let opened = stream.times.count
+    for (name, contents) in files {
+        var reader = try archive.reader(for: archive.entry(named: name)!)
+        let most = count.min(other: contents.count)
+        expect((try reader.readExactly(most)) == contents[..<most].toArray(), name)
+    }
+
+    expect(stream.times.count == opened + 1)
+    expect((try archive.read(archive.entry(named: files[1].0)!)) == files[1].1)
+    expect(stream.times.count == opened + 2)
+}
+
+@test(arguments: kinds)
+fn readersInUseAtOnceEachReadTheirOwn(_ kind: String) throws {
+    let (bytes, files) = try sample(kind)
+    let archive = try Archive(bytes)
+    var first = try archive.reader(for: archive.entry(named: files[0].0)!)
+    expect((try first.readExactly(10)) == files[0].1[..<10].toArray())
+    var second = try archive.reader(for: archive.entry(named: files[1].0)!)
+    expect((try second.readExactly(10)) == files[1].1[..<10].toArray())
+    expect((try first.readToEnd()) == files[0].1[10...].toArray())
+    let third = try archive.reader(for: archive.entry(named: files[1].0)!)
+    expect((try second.readToEnd()) == files[1].1[10...].toArray())
+    expect((try third.readToEnd()) == files[1].1)
+}
+
+/// The archive that was opened is read, whatever has its path by then.
+@test
+fn aTarIsReadFromWhatItWasOpenedFrom(temp: TemporaryFiles) throws {
+    let path = try tarOf(temp.path, [("a", .File, "hello")])
+    let bytes = try File.readBytes(path)
+    let source = MemoryStream(bytes)
+    let archive = try Archive(source)
+    let opened = try Archive.open(path)
+    let other = try tarOf(try Temp.directory().keep(), [("a", .File, "other")])
+    // Windows may not replace a file that is open.
+    if (try? File.rename(from: other, to: path)) != none {
+        expect((try opened.read(opened.entries[0])) == "hello".utf8Bytes())
+        try opened.extract(to: temp.path.appending("out"))
+        expect((try File.read(temp.path.appending("out/a"))) == "hello")
+    }
+
+    expect((try archive.read(archive.entries[0])) == "hello".utf8Bytes())
+}
+
+@test
+fn anEncryptedZipIsReadWithItsPassword(temp: TemporaryFiles) throws {
+    var options = ZipOptions()
+    options.password = "correct horse"
+    let writer = ZipWriter(MemoryStream())
+    try writer.add("plain", "plain".utf8Bytes())
+    try writer.add("secret", "hello".utf8Bytes(), options: options)
+    try writer.finish()
+    let archive = try Archive(writer.inner.bytes)
+    let entry = require(archive.entry(named: "secret"))
+    expect((try archive.read(entry, password: "correct horse")) == "hello".utf8Bytes())
+    expect((try archive.reader(for: entry, password: "correct horse").readToEnd()) == "hello".utf8Bytes())
+    var again = ExtractOptions()
+    again.overwrite = true
+    for password in [none, "wrong"] as String?[] {
+        for said in [
+            problem { try archive.read(entry, password: password) },
+            problem { try archive.reader(for: entry, password: password) },
+            problem { try archive.extract(to: temp.path.appending("not"), options: again, password: password) }
+        ] {
+            expect(said == "'secret' may not be used so", said)
+        }
+    }
+
+    try archive.extract(to: temp.path.appending("out"), password: "correct horse")
+    expect((try File.read(temp.path.appending("out/secret"))) == "hello" && (try File.read(temp.path.appending("out/plain"))) == "plain")
+}
+
+/// Opening stops at the limits, of the entries and of the bytes of their
+/// names, whatever the format; those that are right at them are opened.
+@test(arguments: ["tar", "tar.gz", "zip", "7z"])
+fn openingStopsAtTheLimits(_ kind: String) throws {
+    let (bytes, files) = try sample(kind)
+    let count = (try Archive(bytes)).entries.count
+    expect(count > files.count)
+    var limits = ArchiveLimits()
+    limits.maximumEntries = count
+    expect((try Archive(bytes, limits: limits)).entries.count == count)
+    limits.maximumEntries -= 1
+    expectThrows(saying: "the archive has more than \(count - 1) entries") { _ = try Archive(bytes, limits: limits) }
+    limits = ArchiveLimits()
+    // tar's names, zip's central directory, and 7z's header decompressed.
+    var least = 0
+    var most = 1 << 20
+    while least < most {
+        limits.maximumHeader = (least + most) / 2
+        let said = problem { try Archive(bytes, limits: limits) }
+        if said == "nothing" {
+            most = limits.maximumHeader
+        } else {
+            expect(said == "the archive has more than \(limits.maximumHeader) bytes of names and records", said)
+            least = limits.maximumHeader + 1
+        }
+    }
+
+    let names = (try Archive(bytes)).entries.reduce(0) { $0 + $1.name.utf8Count }
+    expect(least >= names && least < 2000, "\(least)")
+}
+
+/// 200 names of 100,000 bytes, of a few kilobytes compressed, are not kept.
+@test
+fn longNamesAreNotKeptBeyondTheLimit() throws {
+    let writer = TarWriter(MemoryStream())
+    for i in 0..<200 {
+        try writer.add(TarEntry("\(i)" + "n".repeated(100_000)))
+    }
+
+    try writer.finish()
+    let bytes = Gzip.compress(writer.inner.bytes)
+    var limits = ArchiveLimits()
+    limits.maximumHeader = 1_000_000
+    expectThrows(saying: "the archive has more than 1000000 bytes of names and records") { _ = try Archive(bytes, limits: limits) }
+}
+
+@test
+fn aZipOpensWithinItsLimits(temp: TemporaryFiles) throws {
+    let (bytes, _) = try sample("zip")
+    let path = temp.path.appending("a.zip")
+    try File.writeBytes(path, bytes)
+    var limits = ArchiveLimits()
+    limits.maximumEntries = 3
+    let said = "the archive has more than 3 entries"
+    expectThrows(saying: said) { _ = try ZipArchive(bytes, limits: limits) }
+    expectThrows(saying: said) { _ = try ZipArchive(MemoryStream(bytes), limits: limits) }
+    expectThrows(saying: said) { _ = try ZipArchive.open(path, limits: limits) }
+    var options = ExtractOptions()
+    options.limits = limits
+    expectThrows(saying: said) { try Zip.extract(path, to: temp.path.appending("out"), options: options) }
+}
+
+// ---- Some of the entries, by other names (#3767) ---------------------------------------
+
+/// Every file in the directory, by its name in it.
+fn filesIn(_ root: FilePath) throws -> String[] {
+    var names: String[] = []
+    for try entry in try Directory.walk(root) {
+        if (try entry.metadata()).isFile {
+            names.append("\(entry.path.strippingPrefix(root)!)".replacing("\\", with: "/"))
+        }
+    }
+
+    return names.sorted()
+}
+
+/// One directory of an archive, with the leading parts and without.
+@test(arguments: ["tar", "tar.gz", "zip"])
+fn oneDirectoryIsExtracted(_ kind: String, temp: TemporaryFiles) throws {
+    let entries = ["p-1.2/", "p-1.2/README", "p-1.2/src/", "p-1.2/src/a", "p-1.2/src/in/b", "p-1.2/srcs"]
+    var made = try archived(kind == "zip" ? "zip" : "tar", entries)
+    if kind == "tar.gz" {
+        made = Gzip.compress(made)
+    }
+
+    let archive = try Archive(made)
+    var options = ExtractOptions()
+    try archive.extract(to: temp.path.appending("0"), options: options) { $0.name.hasPrefix("p-1.2/src/") ? $0.name : none }
+    expect(try filesIn(temp.path.appending("0")) == ["p-1.2/src/a", "p-1.2/src/in/b"])
+    for (count, all, chosen) in [
+        (1, ["README", "src/a", "src/in/b", "srcs"], ["src/a", "src/in/b"]),
+        (2, ["a", "in/b"], ["a", "in/b"]),
+        (3, ["b"], ["b"]),
+        (4, [], [])
+    ] as (Int, String[], String[])[] {
+        options.strippedComponents = count
+        let whole = temp.path.appending("\(count)")
+        try archive.extract(to: whole, options: options)
+        expect(try filesIn(whole) == all, "\(count)")
+        let part = temp.path.appending("\(count)-src")
+        try archive.extract(to: part, options: options) { $0.name.hasPrefix("p-1.2/src/") ? $0.name : none }
+        expect(try filesIn(part) == chosen, "\(count)")
+    }
+}
+
+@test
+fn entriesOfA7zAreChosenAndRenamed(temp: TemporaryFiles) throws {
+    let bytes = try Hex.decode(sevenZip)
+    var options = ExtractOptions()
+    options.strippedComponents = 1
+    for (i, archive) in [try Archive(bytes), try Archive(MemoryStream(bytes))].enumerated() {
+        try archive.extract(to: temp.path.appending("strip\(i)"), options: options)
+        expect(try filesIn(temp.path.appending("strip\(i)")) == ["empty.txt"])
+        try archive.extract(to: temp.path.appending("some\(i)")) { $0.name == "c.bin" ? "x/y/c" : none }
+        expect(try filesIn(temp.path.appending("some\(i)")) == ["x/y/c"])
+        expect((try File.readBytes(temp.path.appending("some\(i)/x/y/c"))).count == 420)
+    }
+
+    try SevenZipArchive(bytes).extract(to: temp.path.appending("own")) { $0.isDirectory ? none : $0.name }
+    expect(try filesIn(temp.path.appending("own")) == ["a.txt", "c.bin", "dir/empty.txt"])
+}
+
+/// The functions that take a path do so too.
+@test
+fn theFilesOfAPathAreChosen(temp: TemporaryFiles) throws {
+    for kind in ["tar", "zip"] {
+        let path = temp.path.appending("a.\(kind)")
+        try File.writeBytes(path, try archived(kind, ["a", "b", "c/d"]))
+        let into = temp.path.appending(kind)
+        if kind == "tar" {
+            try Tar.extract(path, to: into) { $0.name == "b" ? none : "\($0.name).x" }
+        } else {
+            try Zip.extract(path, to: into) { $0.name == "b" ? none : "\($0.name).x" }
+        }
+
+        expect(try filesIn(into) == ["a.x", "c/d.x"], kind)
+    }
+}
+
+/// What extracting an archive of any kind, each of its files by the name, fails
+/// with: "nothing" if it does not.
+fn renamed(_ kind: String, _ name: String, to directory: FilePath, _ options: ExtractOptions = ExtractOptions()) throws -> String {
+    let bytes = kind == "7z" ? try Hex.decode(sevenZip) : try archived(kind, ["a"])
+    return problem { try Archive(bytes).extract(to: directory, options: options) { $0.isDirectory || $0.size == 0 ? none : name } }
+}
+
+/// A name the closure gives is held to what an archive's is, whatever parts of
+/// it are then left out.
+@test(arguments: ["tar", "zip", "7z"])
+fn aNameGivenDoesNotLeadOut(_ kind: String) throws {
+    let temp = try Temp.directory()
+    let into = temp.path.appending("into")
+    for count in 0..<3 {
+        var options = ExtractOptions()
+        options.strippedComponents = count
+        for name in ["../up", "a/../../up", "a/b/../../../up", "/root", "..", "a/b/..", "..\\up", "a\\..\\..\\up", "C:\\x", "c:x", "\\x", "a/b/c\0d", "//host/share/x"] {
+            expect(try renamed(kind, name, to: into, options) == "an entry's name, '\(name)', leads out of the directory, or is none a file may have", "\(count) of \(name)")
+        }
+
+        options.portableNames = true
+        for name in ["a/b/C:/x", "a/b/nul", "x/y/z."] {
+            expect(try renamed(kind, name, to: into, options).contains("leads out of the directory, or is none"), "\(count) of \(name)")
+        }
+    }
+
+    // None that a file may have; and what is only an empty part more.
+    for name in ["", ".", "./"] {
+        expect(try renamed(kind, name, to: into) != "nothing", name)
+    }
+
+    var options = ExtractOptions()
+    options.strippedComponents = 1
+    expect(try Directory.list(into).isEmpty)
+    let said = kind == "7z" ? try renamed("tar", "a//etc/x", to: into, options) : try renamed(kind, "a//etc/x", to: into, options)
+    expect(said == "nothing" && (try filesIn(into)) == ["etc/x"])
+    expect(try Directory.list(temp.path) == ["into"])
+}
+
+/// An archive's own name that leads out does so with parts left out as well,
+/// though what is left of it would not.
+@test(arguments: ["tar", "zip"])
+fn aNameWithPartsLeftOutDoesNotLeadOut(_ kind: String) throws {
+    let temp = try Temp.directory()
+    var options = ExtractOptions()
+    for count in 1..<4 {
+        options.strippedComponents = count
+        for name in ["../up", "p/../../up", "p/q/../../../up", "/root/x", "p/.."] {
+            let bytes = try namedAnyhow(kind, name)
+            expect(problem { try Archive(bytes).extract(to: temp.path.appending("into"), options: options) }.contains("leads out of the directory"), "\(count) of \(name)")
+        }
+    }
+
+    expect(try Directory.list(temp.path) == ["into"] && (try Directory.list(temp.path.appending("into"))).isEmpty)
+}
+
+/// An archive of a file by a name that a writer may refuse: one as long is
+/// written, and changed.
+fn namedAnyhow(_ kind: String, _ name: String) throws -> U8[] {
+    let writer = TarWriter(MemoryStream())
+    if kind == "tar" {
+        try writer.add(TarEntry(name), [1])
+        try writer.finish()
+        return writer.inner.bytes
+    }
+
+    let own = "z".repeated(name.utf8Count)
+    var bytes = try archived("zip", [own])
+    let (from, to) = (own.utf8Bytes(), name.utf8Bytes())
+    var i = 0
+    while i + from.count <= bytes.count {
+        if bytes[i..<(i + from.count)] == from[0...] {
+            for j in 0..<to.count {
+                bytes[i + j] = to[j]
+            }
+        }
+
+        i += 1
+    }
+
+    return bytes
+}
+
+/// A symbolic link is looked at from where it is made: one that led to inside
+/// may lead out from there. Refused before it is made, so this needs no leave
+/// to make one.
+@test(arguments: ["tar", "zip"])
+fn aLinkRenamedDoesNotLeadOut(_ kind: String) throws {
+    let temp = try Temp.directory()
+    let into = temp.path.appending("into")
+    let made = try archived(kind, ["p/", "p/q/", "p/q/esc->../../secret"])
+    var options = ExtractOptions()
+    for count in 1..<3 {
+        options.strippedComponents = count
+        expect(problem { try Archive(made).extract(to: into, options: options) }.hasSuffix("esc', leads to '../../secret'"))
+    }
+
+    options.strippedComponents = 0
+    for name in ["esc", "p/esc"] {
+        expect(problem { try Archive(made).extract(to: into) { $0.isSymlink ? name : none } } == "a link, '\(name)', leads to '../../secret'")
+    }
+
+    // Passed over, or not wanted, it is no matter.
+    try Archive(made).extract(to: into) { $0.isSymlink ? none : $0.name }
+    options.links = .Skipped
+    options.strippedComponents = 1
+    options.overwrite = true
+    try Archive(made).extract(to: into, options: options)
+    expect((try filesIn(into)).isEmpty && (try Directory.list(temp.path)) == ["into"])
+}
+
+@test(arguments: ["tar", "zip"])
+fn aLinkIsMadeByItsNewName(_ kind: String) throws {
+    let temp = try Temp.directory()
+    try skip(if: !linksMayBeMade(temp.path), "symbolic links may not be made here")
+    let made = try archived(kind, ["p/", "p/a", "p/q/", "p/q/up->../a"])
+    var options = ExtractOptions()
+    options.strippedComponents = 1
+    try Archive(made).extract(to: temp.path.appending("strip"), options: options)
+    expect(try File.readBytes(temp.path.appending("strip/q/up")) == [1])
+    // A file is not written through a link that another entry was made.
+    let through = try archived(kind, ["d/", "one->d", "two"])
+    expect(problem { try Archive(through).extract(to: temp.path.appending("through")) { $0.name == "two" ? "one/x" : $0.name } }.contains("'one' is in the way of an entry"))
+}
+
+/// A hard link is to where the file it names went, by the same rule.
+@test
+fn hardLinksFollowWhatIsRenamed(temp: TemporaryFiles) throws {
+    let path = try tarOf(temp.path, [("p/a", .File, "one"), ("p/b", .HardLink, "p/a"), ("p/a", .File, "three"), ("p/c", .HardLink, "./p/a"), ("p/d", .HardLink, "p/c")])
+    let archive = try Archive.open(path)
+    var options = ExtractOptions()
+    options.overwrite = true
+    options.strippedComponents = 1
+    let strip = temp.path.appending("strip")
+    try archive.extract(to: strip, options: options)
+    expect(try filesIn(strip) == ["a", "b", "c", "d"])
+    expect((try File.read(strip.appending("b"))) == "one" && (try File.read(strip.appending("d"))) == "three")
+
+    // By names that say nothing of the ones they had.
+    let numbers = temp.path.appending("numbers")
+    var next = 0
+    var sizes: Int[] = []
+    try archive.extract(to: numbers) { entry in
+        next += 1
+        sizes.append(entry.size)
+        return "\(next)"
+    }
+
+    expect(try ["1", "2", "3", "4", "5"].map({ name throws(IoError) in try File.read(numbers.appending(name)) }) == ["one", "one", "three", "three", "three"])
+    expect(sizes == [3, 3, 5, 5, 5])
+
+    // All of them to one place.
+    options.strippedComponents = 0
+    try archive.extract(to: temp.path.appending("one"), options: options) { _ in "x" }
+    expect((try filesIn(temp.path.appending("one"))) == ["x"] && (try File.read(temp.path.appending("one/x"))) == "three")
+}
+
+@test
+fn aHardLinkToWhatWasPassedOverFails(temp: TemporaryFiles) throws {
+    let path = try tarOf(temp.path, [("a", .File, "one"), ("p/b", .HardLink, "a")])
+    let archive = try Archive.open(path)
+    let into = temp.path.appending("into")
+    let said = "'p/b' is another name for 'a', which was not extracted"
+    var options = ExtractOptions()
+    options.strippedComponents = 1
+    expectThrows(saying: said) { try archive.extract(to: into, options: options) }
+    expectThrows(saying: said) { try archive.extract(to: into) { $0.name == "a" ? none : $0.name } }
+    expect(try Directory.list(into).isEmpty)
+    // A name that was passed over later is no name of the first file.
+    let twice = try tarOf(temp.path, [("a", .File, "one"), ("a", .File, "two"), ("b", .HardLink, "a")])
+    var seen = 0
+    expectThrows(saying: "'b' is another name for 'a', which was not extracted") {
+        try Tar.extract(twice, to: into) { entry in
+            seen += 1
+            return seen == 2 ? none : entry.name
+        }
+    }
+}
+
+/// The entries the closure is given are those that `Archive` lists, and its
+/// error is the extraction's.
+@test(arguments: ["tar", "zip", "7z"])
+fn theClosureIsGivenTheEntries(_ kind: String, temp: TemporaryFiles) throws {
+    let (bytes, _) = try sample(kind)
+    let archive = try Archive(bytes)
+    var given: ArchiveEntry[] = []
+    try archive.extract(to: temp.path) { entry in
+        given.append(entry)
+        return none
+    }
+
+    expect(given.map({ $0.name }) == archive.entries.map({ $0.name }) && given.map({ $0.size }) == archive.entries.map({ $0.size }))
+    expect(given.map({ $0.isDirectory }) == archive.entries.map({ $0.isDirectory }))
+    // They are the archive's own, and may be read from it.
+    expect((try archive.read(given.last!)) == (try archive.read(archive.entries.last!)))
+    expect(try Directory.list(temp.path).isEmpty)
+    expectThrows(saying: "stop") {
+        try archive.extract(to: temp.path) { _ throws(IoError) in
+            throw .InvalidData(what: "stop")
+        }
+    }
+
+    // Those passed over are counted too.
+    var options = ExtractOptions()
+    options.limits.maximumEntries = archive.entries.count - 1
+    expect(problem { try archive.extract(to: temp.path, options: options) { _ in none } }.hasSuffix("more than \(archive.entries.count - 1) entries"))
+}

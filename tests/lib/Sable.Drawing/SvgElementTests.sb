@@ -1,0 +1,74 @@
+module SvgElementTests
+
+// An element of an SVG document drawn alone, by its id
+// (`SvgDocument.render(element:into:)`), and the layers its filters take.
+
+import Sable.Drawing
+import Sable.Math.Geometry
+import Sable.Testing
+import Sable.Text
+
+let lime = Rgba8(r: 0, g: 255, b: 0)
+
+fn svg(_ body: String, _ side: Int = 20) -> SvgDocument => try! .parse("<svg xmlns='http://www.w3.org/2000/svg' width='\(side)' height='\(side)'>\(body)</svg>")
+
+/// The element drawn on a canvas of 20 by 40, its origin at the point; none
+/// where it is not one that is drawn.
+fn drawn(_ body: String, _ id: String, at origin: Vector2 = Vector2(0, 0)) -> Image<Rgba8>? {
+    var canvas = Canvas(width: 20, height: 40)
+    canvas.transform = Matrix3x2(translation: origin)
+    return svg(body).render(element: id, into: &canvas) ? canvas.image : none
+}
+
+@test(arguments: [
+    // Fitted to the root's 20 by 20, and to its own size.
+    ("viewBox='0 0 2 2'", 19, 19), ("viewBox='0 0 2 2' width='10' height='10'", 9, 9),
+    // Without a view box in user units, cut off where the viewport ends or not.
+    ("", 1, 1), ("viewBox='0 0 1 2'", 19, 19), ("viewBox='0 0 1 2' overflow='visible'", 19, 19), ("viewBox='0 0 1 2' style='overflow: visible'", 19, 19),
+])
+fn aSymbolIsDrawnAsAUseOfItIs(_ attributes: String, _ right: Int, _ bottom: Int) {
+    let symbol = "<g fill='lime'><symbol id='s' \(attributes)><rect width='2' height='2'/></symbol></g>"
+    let alone = require(drawn(symbol, "s"))
+    var used = Canvas(width: 20, height: 40)
+    svg("<g fill='lime'>\(symbol)<use href='#s'/></g>").render(into: &used)
+    expect(alone == used.image)
+    expect(alone[right, bottom] == lime && alone[right, bottom + 1].a == 0)
+}
+
+@test
+fn aSymbolsEffectsAreDrawnAndAHiddenOneIsNot() {
+    let image = drawn("<symbol id='s' opacity='.5'><rect width='20' height='20'/><rect width='20' height='20' fill='lime'/></symbol>", "s")!
+    expect((Int(image[5, 5].a) - 128).abs() <= 1 && image[5, 5].g == 255)
+    expect(drawn("<symbol id='s' display='none'><rect width='20' height='20'/></symbol>", "s")![5, 5].a == 0)
+}
+
+@test
+fn anElementOnlyOthersUseIsNotOneThatIsDrawn() {
+    let body = "<linearGradient id='a'><stop id='b'/></linearGradient><filter id='c'><feFlood id='d'/></filter><defs id='e'><rect id='f' width='5' height='5'/></defs><mask id='g'/>"
+    for id in ["a", "b", "c", "d", "e", "g"] {
+        expect(drawn(body, id) == none, "\(id)")
+    }
+
+    expect(drawn(body, "f")![2, 2].a == 255)
+}
+
+@test(arguments: [(-10, -10), (-10, 10), (10, -10), (10, 10), (-100, -200)])
+fn aFilteredElementIsDrawnWhereverItIs(_ x: Int, _ y: Int) {
+    let body = "<filter id='f'><feFlood flood-color='lime'/></filter><rect id='q' x='\(x)' y='\(y)' width='8' height='8' filter='url(#f)'/>"
+    let image = drawn(body, "q", at: Vector2(F32(5 - x), F32(15 - y)))!
+    // Its region is a tenth of its size larger on each side.
+    expect(image.pixels.filter { $0.a != 0 }.count == 100)
+    expect(image[5, 15] == lime && image[12, 22] == lime && image[3, 15].a == 0 && image[5, 25].a == 0)
+}
+
+@test(arguments: [80, 90, 95, 100, 120, 400])
+fn aFilteredElementOfTooManyBytesIsDrawnSmaller(_ side: Int) {
+    var options = SvgRenderOptions()
+    options.imageLimits = ImageLimits(maximumWidth: 1000, maximumHeight: 1000, maximumBytes: 40000)
+    // The filters' region is 1.2 times the picture, which is as large as an
+    // image may be from 100 on.
+    for filter in ["<feFlood flood-color='lime'/>", "<feFlood flood-color='lime' result='a'/><feFlood/><feFlood/><feMerge><feMergeNode/><feMergeNode in='a'/></feMerge>"] {
+        let image = svg("<filter id='f'>\(filter)</filter><rect width='\(side)' height='\(side)' filter='url(#f)'/>", side).rasterize(options: options)
+        expect(image.width == side.min(other: 100) && image.pixels.allSatisfy { $0 == lime }, "\(image[0, 0]) \(image[40, 40])")
+    }
+}

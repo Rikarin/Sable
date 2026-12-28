@@ -5,6 +5,7 @@ module ZipEncryptionTests
 // written is read back, whole and in parts; what is damaged is found.
 
 import ArchiveData
+import Sable.Crypto
 import Sable.IO
 import Sable.IO.Archives
 import Sable.IO.Hashing
@@ -458,4 +459,57 @@ fn damageIsNeverMoreThanAnError(_ which: Int) {
             expect(read == text, "cut at \(at)")
         }
     }
+}
+
+/// The key stream of a password and a salt by its definition, a block at a
+/// time: the counter, from 1, in little-endian bytes, enciphered.
+fn keyStream(_ password: String, _ salt: U8[:], _ count: Int) throws -> U8[] {
+    let derived = try Pbkdf2<Insecure.Sha1>.deriveKey(from: SymmetricKey(password.utf8Bytes()), salt: salt, iterations: 1000, byteCount: 66)
+    let cipher = try Hazmat.AesEcb(key: SymmetricKey(derived.bytes()[..<32]))
+    var stream: U8[] = []
+    var counter: U64 = 1
+    while stream.count < count {
+        var block = U8[](repeating: 0, count: 16)
+        block.writeU64(counter, at: 0, endian: .Little)
+        try cipher.encrypt(inPlace: &block)
+        stream.append(contentsOf: block)
+        counter += 1
+    }
+
+    return stream[..<count].toArray()
+}
+
+/// Bytes are enciphered a run at a time, whole or in parts that end anywhere:
+/// within a run of 64, a block, or the 4 KiB of key stream made at once
+/// (#3772).
+@test(arguments: [[10_000], [1, 62, 1, 65, 3967, 1, 5903], [4096, 4097, 1807], [100, 0, 9900]])
+fn eachByteIsEncipheredByItsOwnOfTheKeyStream(_ parts: Int[]) throws {
+    let plain = bytes(10_000)
+    var options = ZipOptions()
+    options.method = .Store
+    options.password = "sable"
+    options.modified = .fromUnix(0)
+    let writer = ZipWriter(MemoryStream())
+    if parts.count == 1 {
+        try writer.add("a", plain, options: options)
+    } else {
+        try writer.begin("a", options: options)
+        var at = 0
+        for part in parts {
+            try writer.write(plain[at..<(at + part)])
+            at += part
+        }
+
+        try writer.end()
+    }
+
+    try writer.finish()
+    let made = writer.inner.bytes
+    let archive = try ZipArchive(made)
+    expect(archive.entries[0].encryption == .Aes256 && archive.entries[0].size == 10_000)
+    // Its salt of 16 bytes, two that check the password, and its bytes.
+    let start = 30 + Int(made.readU16(at: 26, endian: .Little)) + Int(made.readU16(at: 28, endian: .Little))
+    let stream = try keyStream("sable", made[start..<(start + 16)], 10_000)
+    expect((0..<10_000).allSatisfy { made[start + 18 + $0] == (plain[$0] ^ stream[$0]) })
+    expect((try archive.read(archive.entries[0], password: "sable")) == plain)
 }

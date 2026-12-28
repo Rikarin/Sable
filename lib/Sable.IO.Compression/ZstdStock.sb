@@ -1,0 +1,176 @@
+module Sable.IO.Compression
+
+import Sable.Concurrency
+
+/// A parser's match tables: where the places of a hash are, of each kind its
+/// level has.
+@immutable
+final class ZstdTables {
+    let level: ZstdLevel
+    let hashes: Block
+    let chains: Block
+    let hashes3: Block
+
+    init(level: ZstdLevel) {
+        self.level = level
+        hashes = Block(count: level.hashBytes, zeroed: true)
+        chains = Block(count: level.chainBytes, zeroed: true)
+        hashes3 = Block(count: level.hash3Bytes, zeroed: true)
+    }
+
+    /// Another's of the same level.
+    unsafe fn copyAll(_ other: ZstdTables) {
+        copyBytes(from: other.hashes.address, to: hashes.address, hashes.count)
+        copyBytes(from: other.chains.address, to: chains.address, chains.count)
+        copyBytes(from: other.hashes3.address, to: hashes3.address, hashes3.count)
+    }
+}
+
+/// Tables with a dictionary's places in them, as they were made.
+@immutable
+final class ZstdMaster {
+    let tables: ZstdTables
+
+    /// The first place that is not in them.
+    let inserted: Int
+
+    init(tables: ZstdTables, inserted: Int) {
+        self.tables = tables
+        self.inserted = inserted
+    }
+}
+
+/// What an encoder begins with after a dictionary: tables as the master's,
+/// and a window the dictionary's bytes are at the start of. The encoder that
+/// has it is the only one that does, and puts the tables back as they were
+/// before it returns it.
+@immutable
+final class ZstdPrepared {
+    let master: ZstdMaster
+    let tables: ZstdTables
+    let window: Block
+
+    init(master: ZstdMaster, tables: ZstdTables, window: Block) {
+        self.master = master
+        self.tables = tables
+        self.window = window
+    }
+
+    var bytes: Int => tables.level.tableBytes + window.count
+}
+
+/// What a dictionary keeps for the encoders after it, so that a small message
+/// costs what it takes to compress and not what it takes to look through the
+/// dictionary: a master for each way it was looked through, and what encoders
+/// that are done have returned. It is 32 MiB at most: a level whose tables
+/// would be more is looked through each time.
+@immutable
+final class ZstdStock {
+    let kept: Mutex<Kept>
+
+    struct Kept: Sendable {
+        var masters: ZstdMaster[]
+        var spares: ZstdPrepared[]
+        var bytes: Int
+    }
+
+    static var most: Int => 32 << 20
+
+    init() {
+        kept = Mutex(Kept(masters: [], spares: [], bytes: 0))
+    }
+
+    /// What was made for encoders of the level, whose window has so many
+    /// bytes: none where it would be more than is kept.
+    fn take(_ level: ZstdLevel, window count: Int, content: U8[]) -> ZstdPrepared? {
+        let (spare, known, isTooMuch) = kept.withLock { (kept: inout Kept) -> (ZstdPrepared?, ZstdMaster?, Bool) in
+            var i = kept.spares.count
+            while i > 0 {
+                i -= 1
+                if kept.spares[i].window.count == count && kept.spares[i].tables.level == level {
+                    let spare = kept.spares.remove(at: i)
+                    kept.bytes -= spare.bytes
+                    return (spare, none, false)
+                }
+            }
+
+            for master in kept.masters {
+                if master.tables.level == level {
+                    return (none, master, false)
+                }
+            }
+
+            // Room is made by what is not in use.
+            var wanted = 2 * level.tableBytes + count
+            for master in kept.masters {
+                wanted += master.tables.level.tableBytes
+            }
+
+            if wanted > ZstdStock.most {
+                return (none, none, true)
+            }
+
+            return (none, none, false)
+        }
+
+        if let found = spare {
+            return found
+        }
+
+        if isTooMuch {
+            return none
+        }
+
+        let tables = ZstdTables(level: level)
+        let window = Block(count: count)
+        unsafe {
+            NativeMemory.copy(from: content, to: RawPtr(address: window.address))
+            clearAfter(window.address + content.count)
+            if let master = known {
+                tables.copyAll(master.tables)
+                return ZstdPrepared(master: master, tables: tables, window: window)
+            }
+
+            let parser = ZstdParser(level: level, block: 0, tables: tables)
+            parser.inserted = level.reach + 1
+            parser.insert(from: window.address, to: window.address + content.count, base: window.address - level.reach - 1)
+            let pristine = ZstdTables(level: level)
+            pristine.copyAll(tables)
+            return ZstdPrepared(master: self.keep(ZstdMaster(tables: pristine, inserted: parser.inserted)), tables: tables, window: window)
+        }
+    }
+
+    /// The master kept, unless another task has made the same meanwhile: the
+    /// one there is.
+    fn keep(_ made: ZstdMaster) -> ZstdMaster {
+        let bytes = made.tables.level.tableBytes
+        return kept.withLock { (kept: inout Kept) in
+            for master in kept.masters {
+                if master.tables.level == made.tables.level {
+                    return master
+                }
+            }
+
+            while kept.bytes + bytes > ZstdStock.most && !kept.spares.isEmpty {
+                kept.bytes -= kept.spares.removeLast().bytes
+            }
+
+            if kept.bytes + bytes <= ZstdStock.most {
+                kept.masters.append(made)
+                kept.bytes += bytes
+            }
+
+            return made
+        }
+    }
+
+    /// What an encoder has put back as it was, for the next.
+    fn give(_ prepared: ZstdPrepared) {
+        kept.withLock { (kept: inout Kept) in
+            if kept.bytes + prepared.bytes <= ZstdStock.most {
+                kept.spares.append(prepared)
+                kept.bytes += prepared.bytes
+            }
+        }
+    }
+}

@@ -2873,7 +2873,8 @@ literals alone, of whatever package, is set up by no unit (#1774,
 written where it is read, as a `const` is, and one with an inline array in it,
 or that is referred to, is constant data in each unit that names it. A
 library's symbols carry its value. The rest of a package's
-are all reached as the program starts, by the unit holding the entry point,
+are all reached as the program starts, those of the modules it is made of
+(below), by the unit holding the entry point,
 a package's after those of the packages whose modules it imports and before
 the program's own, in the order each package declares them, as the whole
 program sets them up (#1143). A library C links has no entry point: the
@@ -2947,6 +2948,31 @@ program's compile (2.4 s) gone, then to 0.15 s with the front key, parsing
 (1.5 s) and describing (2.4 s) gone, reading the 1,946 files (80 ms) and
 their key (14 ms, one file parsed) left; the build from 42 s to 32 s, then
 to 26–28 s.
+
+**What a program is made of** (#6518). Of its own package a program has every
+module. Of the packages it depends on it has those its files reach: a module
+they import, one such a module imports, and so on (`ModuleReach`). An import
+under `#if` counts where the file is compiled for it, and so does a module
+written in full with no import (`Shapes.Round.area(2)`), or by an alias of one
+above it. The other modules of a dependency are not checked, lowered, compiled
+or linked for the program, and none of their globals is set up as it starts: a
+module that registers something of itself does so only in a program that
+imports it, and a conformance or an `@export` in one no file imports is not in
+the program. So it is for an executable, a library C links, a program of
+tests, whose own files are its tests and documentation examples too, of
+benchmarks or of fuzz targets, and a source generator's. A session of the REPL
+has every module, as its next entry may import any. A single file built with
+no package is all its program's own.
+
+A package is cut into units over all its modules, and a unit is then compiled
+of its files the program reaches, whose text its key has: an import added
+brings the module in, one removed leaves it out, and two programs that reach
+the same modules of a dependency share its unit. Two that reach different ones
+have a unit each. `sable check` and `sable lint` read a package's every module,
+so what is wrong in a module of a dependency that a program does not reach is
+said where that package is checked, not by the program's build. A build that
+finds an error looks at the modules left out for what to say of it: that one of
+them has the member asked for, and which import brings it.
 
 **What a program keeps of its types** (#4323). The linker leaves out what
 nothing names, but what a unit makes for a type — witness tables,

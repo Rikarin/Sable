@@ -2479,6 +2479,13 @@ an extension, directly or through another (S3239), so a conformance joining
 the two lives in the extension:
 Sable.DependencyInjection makes `Logger.Of` `Injectable`.
 
+A program has the modules it reaches by its imports, of the standard library
+and of every other package it depends on: what no file of its own imports,
+directly or through another module, is not in it, and none of its globals is
+set up as it starts (#6518; docs/05 §5.4, "What a program is made of"). So a
+library may be as wide as this one, in modules, at no cost to a program that
+uses a part of it.
+
 ### Naming a type at a call
 
 A library function whose type parameter no other argument fixes takes it

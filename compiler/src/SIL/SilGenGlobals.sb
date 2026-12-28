@@ -665,7 +665,18 @@ extension SilGen {
         // Lowered in the entry point's context: a function of no parameters.
         let unit = FunctionType([], .unit)
         var statements: BoundStatement[] = []
-        for global in ordered {
+
+        // The constants first, which read nothing but each other, then what
+        // other packages start with, whose initial values may read any
+        // constant (#6577), then the rest.
+        var placed = ordered.filter { $0.field.isConstant }
+        let constantCount = placed.count
+        placed.append(contentsOf: ordered.filter { !$0.field.isConstant })
+        for (i, global) in placed.enumerated() {
+            if i == constantCount {
+                startGlobals(syntax, &statements)
+            }
+
             // Reached when something reaches it, and not before.
             if embeddingGlobals.contains(global.field) && !startShows(global.field, global.model) {
                 continue
@@ -690,13 +701,16 @@ extension SilGen {
             }
         }
 
+        if constantCount == placed.count {
+            startGlobals(syntax, &statements)
+        }
+
         let source = textOf(globalFields[0].model.tree)
         let initFunction = SilFunction(SilGen.globalsInit, unit)
         writingGlobals = true
         FunctionLowering(self, initFor, initFunction, source, .empty).lower(BoundBlock(syntax, [], statements))
         writingGlobals = false
         initFunction.removeUnreachableBlocks()
-        startGlobals(initFunction)
         var orderedFields: FieldSymbol[] = []
         for global in ordered where !throughToken(global.field) {
             orderedFields.append(global.field)
@@ -751,25 +765,28 @@ extension SilGen {
 
         let unit = FunctionType([], .unit)
         let initFunction = SilFunction(SilGen.globalsInit, unit)
-        _ = initFunction.addBlock().append(ReturnInst(none))
-        startGlobals(initFunction)
+        let entry = initFunction.addBlock()
+        for field in startedInOrder() {
+            if let global = globalOf(field) {
+                let address = entry.append(GlobalAddrInst(global.name, global.type))
+                _ = entry.append(BuiltinInst(SilBuiltins.globalSetUp, .unit, [address]))
+            }
+        }
+
+        _ = entry.append(ReturnInst(none))
         _ = silModule.add(initFunction)
         let deinitFunction = SilFunction(SilGen.globalsDeinit, unit)
         _ = deinitFunction.addBlock().append(ReturnInst(none))
         _ = silModule.add(deinitFunction)
     }
 
-    /// Sets up, first in '$globals.init', each global of another package
-    /// the program starts with (startedGlobals): a package's after those
-    /// of the packages it imports (packageRank), each package's in the
-    /// order it declares them. Each is set up through its token, by the
-    /// initializer its own unit lowers, so one that reads another set up
+    /// The globals of other packages the program starts with
+    /// (startedGlobals), in the order it sets them up: a package's after
+    /// those of the packages it depends on (packageRank), and one package's
+    /// in the order it declares them. Each is set up through its token, by
+    /// the initializer its own unit lowers, so one that reads another set up
     /// later sets that one up first, and none is set up twice.
-    fn startGlobals(_ initFunction: SilFunction) {
-        if startedGlobals.isEmpty || initFunction.blocks.isEmpty {
-            return
-        }
-
+    fn startedInOrder() -> FieldSymbol[] {
         var keyed: (field: FieldSymbol, rank: Int, at: Int)[] = []
         for (i, field) in startedGlobals.enumerated() {
             var rank = Int.max
@@ -781,18 +798,17 @@ extension SilGen {
         }
 
         keyed.sort(by: { a, b in a.rank != b.rank ? a.rank < b.rank : a.at < b.at })
-        let entry = initFunction.blocks[0]
-        let rest = entry.instructions
-        entry.instructions = []
-        for each in keyed {
-            if let global = globalOf(each.field) {
-                let address = entry.append(GlobalAddrInst(global.name, global.type))
-                _ = entry.append(BuiltinInst(SilBuiltins.globalSetUp, .unit, [address]))
-            }
-        }
+        return keyed.map { $0.field }
+    }
 
-        for instruction in rest {
-            _ = entry.append(instruction)
+    /// Adds to the statements of '$globals.init' those that set up what the
+    /// program starts with of other packages (startedInOrder), which
+    /// 'FunctionLowering.discarded' lowers so.
+    fn startGlobals(_ syntax: SyntaxNode, _ statements: inout BoundStatement[]) {
+        for field in startedInOrder() {
+            startedAtPlace.insert(field)
+            let target = BoundFieldAccess(syntax, none, field)
+            statements.append(BoundExpressionStatement(syntax, BoundAssignment(syntax, target, target)))
         }
     }
 

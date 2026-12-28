@@ -796,3 +796,111 @@ fn problemAsync(_ body: async () throws(IoError) -> ()) async -> String {
         return error.description()
     }
 }
+
+/// So many bytes, a thousand at a time, and then an error.
+final class BreakingReader: Reader {
+    var left: Int
+
+    init(_ count: Int) {
+        left = count
+    }
+
+    fn read(into bytes: inout U8[:]) throws(IoError) -> Int {
+        if left == 0 {
+            throw .InvalidData(what: "the reader broke")
+        }
+
+        let got = bytes.count.min(other: left).min(other: 1000)
+        for i in 0..<got {
+            bytes[i] = U8(i & 7)
+        }
+
+        left -= got
+        return got
+    }
+}
+
+/// The same, read by a task.
+final class AsyncBreakingReader: AsyncReader {
+    var reader: BreakingReader
+
+    init(_ count: Int) {
+        reader = BreakingReader(count)
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        return try reader.read(upTo: count)
+    }
+}
+
+/// Options with a method, and with a password or not.
+fn optionsOf(_ method: ZipMethod, _ password: String?) -> ZipOptions {
+    var options = ZipOptions()
+    options.method = method
+    options.password = password
+    return options
+}
+
+// What is read before the reader fails, and how it is written.
+let broken: (Int, ZipMethod, String?)[] = [(0, .Deflate, none), (1, .Store, none), (300_000, .Deflate, none), (5000, .Store, "p"), (5000, .Lzma, none), (0, .Zstd, "p")]
+
+/// What an archive has in which an entry was left out.
+fn expectLeftOut(_ bytes: U8[]) throws {
+    let read = try ZipArchive(bytes)
+    expect(read.entries.map({ $0.name }) == ["a", "c", "d"])
+    expect((try read.read(read.entries[0])) == [1])
+    expect((try read.read(read.entries[1])) == [2, 3])
+    expect((try read.read(read.entries[2])) == [4])
+}
+
+@test(arguments: broken)
+fn anEntryWhoseReaderFailedIsLeftOut(_ given: (Int, ZipMethod, String?)) throws {
+    let writer = ZipWriter(MemoryStream())
+    try writer.add("a", [1])
+    var reader = BreakingReader(given.0)
+    expectThrows(saying: "the reader broke") { try writer.add("b", reading: &reader, options: optionsOf(given.1, given.2)) }
+    try writer.add("c", [2, 3])
+    var more = MemoryStream([4])
+    try writer.add("d", reading: &more)
+    try writer.finish()
+    try expectLeftOut(writer.inner.bytes)
+}
+
+@test(arguments: broken)
+fn anEntryWhoseAsyncReaderFailedIsLeftOut(_ given: (Int, ZipMethod, String?)) async throws {
+    let sink = AsyncFlakyWriter()
+    let writer = AsyncZipWriter(sink)
+    try await writer.add("a", [1])
+    var said = ""
+    do {
+        try await writer.add("b", reading: AsyncBreakingReader(given.0), options: optionsOf(given.1, given.2))
+    } catch {
+        said = error.description()
+    }
+
+    expect(said == "the reader broke")
+    try await writer.add("c", [2, 3])
+    try await writer.add("d", [4])
+    try await writer.finish()
+    try expectLeftOut(sink.sink.bytes)
+}
+
+@test
+fn anArchiveThatEndsWithAnEntryLeftOutIsRead() throws {
+    let writer = ZipWriter(MemoryStream())
+    var reader = BreakingReader(10)
+    expectThrows(saying: "the reader broke") { try writer.add("b", reading: &reader) }
+    try writer.finish()
+    expect((try ZipArchive(writer.inner.bytes)).entries.isEmpty)
+}
+
+@test
+fn anEntryLeftOutWhoseEndIsNotWrittenBreaksTheArchiveOff() {
+    let sink = FlakyWriter()
+    // Its header, its bytes, and its end.
+    sink.failing = 3
+    let writer = ZipWriter(sink)
+    var reader = BreakingReader(10)
+    expectThrows(saying: "the reader broke") { try writer.add("b", reading: &reader) }
+    expectThrows(saying: brokenOff) { try writer.finish() }
+}

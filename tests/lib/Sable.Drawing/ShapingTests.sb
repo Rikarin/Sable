@@ -871,6 +871,62 @@ fn aFeaturesLookupsAreFoundInProportion() {
     expect(long < 45 * short, "\(short) for 2000, \(long) for 30000")
 }
 
+/// A font of the letter alone, 1, whose GSUB has, for the script and the
+/// feature, `count` lookups that are one and then one that makes it 2: the
+/// one has `held` subtables, none of the letter, and says it has `claimed`.
+fn sharingLookups(_ code: Int, _ script: U32, _ feature: U32, _ count: Int, claimed: Int, held: Int) -> Font {
+    var t = gsubOf([], feature: (0...count).toArray())
+    t.writeU32(script, at: 12, endian: .Big)
+    t.writeU32(feature, at: 32, endian: .Big)
+    t.removeLast(2)
+    put16(&t, count + 1)
+    for _ in 0..<count {
+        put16(&t, 2 + 2 * (count + 1) + 22)
+    }
+
+    put16(&t, 2 + 2 * (count + 1))
+    for v in [1, 0, 1, 8, 2, 8, 1, 2, 1, 1, 1] {
+        put16(&t, v)
+    }
+
+    for v in [4, 0, claimed] {
+        put16(&t, v)
+    }
+
+    for _ in 0..<held {
+        put16(&t, 6 + 2 * held)
+    }
+
+    if held > 0 {
+        for v in [1, 6, 0, 1, 1, 9] {
+            put16(&t, v)
+        }
+    }
+
+    return try! Font(withTable(fontBytesOf([code, 0x25CC]), 0x47535542, t))
+}
+
+@test(arguments: [("A", 0x41, 0x6C61_746E, 0x6C69_6761), ("\u{915}", 0x915, 0x6465_7632, 0x626C_7766)])
+fn aLookupHasTheSubtablesItsTableHolds(_ text: String, _ code: Int, _ script: U32, _ feature: U32) {
+    // The last lookup of those that say they have 65,535 subtables, and
+    // have none, is reached: they are no work.
+    let font = sharingLookups(code, script, feature, 2000, claimed: 0xFFFF, held: 0)
+    let shaper = OpenTypeShaper(features: [Feature(tag: feature): 1])
+    var glyphs: ShapedGlyph[] = []
+    let made = allocations { glyphs = shaper.shape(text, font: font) }
+    let few = allocations { _ = shaper.shape(text, font: sharingLookups(code, script, feature, 1, claimed: 0xFFFF, held: 0)) }
+    expect(made < few, "\(made) allocations, \(few) with the making of a font")
+    expect(glyphs.map { Int($0.glyph.value) } == [feature == 0x626C_7766 ? 1 : 2])
+}
+
+@test(arguments: [(2, 200, 2), (2000, 1, 2), (1000, 100, 1)])
+fn theSubtablesReadAreNoMoreThanTheTablesBytes(_ lookups: Int, _ held: Int, _ glyph: Int) {
+    // 100,000 subtables of a table of some 4 KB: the lookups past as many
+    // as it has bytes are left out, and the last with them.
+    let font = sharingLookups(0x41, 0x6C61_746E, 0x6C69_6761, lookups, claimed: held, held: held)
+    expect(OpenTypeShaper().shape("A", font: font).map { Int($0.glyph.value) } == [glyph])
+}
+
 /// A GSUB of the features for any script, each naming the first lookup
 /// `named` times.
 fn namingFeatures(_ tags: U32[:], _ named: Int) -> U8[] {

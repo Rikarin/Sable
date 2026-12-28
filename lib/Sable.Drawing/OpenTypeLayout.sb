@@ -196,17 +196,20 @@ struct LayoutTable: Sendable {
     /// is, for a variable font at its coordinates: 0 for none.
     let substitutions: Int
 
+    /// How many lookups are read: those of the list, or as many of the
+    /// first of them as `readableLookups` allows.
+    let lookupCount: Int
+
     init(_ data: LayoutBytes, extensionType: Int, substitutions: Int = 0) {
         self.data = data
         self.extensionType = extensionType
         self.substitutions = substitutions
+        lookupCount = readableLookups(data)
     }
 
     var scriptList: Int => data.u16(4)
     var featureList: Int => data.u16(6)
     var lookupList: Int => data.u16(8)
-
-    var lookupCount: Int => data.u16(lookupList)
 
     /// The table of the feature of the index in the list: the one its
     /// variation puts in its place, where one does.
@@ -235,14 +238,17 @@ struct LayoutTable: Sendable {
         return list + data.u16(list + 6 + 6 * index)
     }
 
-    /// The lookup of the index: no subtables where there is none.
+    /// The lookup of the index: no subtables where there is none. Those
+    /// whose offsets are past the table's end are none, however many the
+    /// lookup says it has, and nor is one whose offset is 0.
     fn lookup(_ index: Int) -> LayoutLookup {
         var result = LayoutLookup(type: 0, flag: 0, markSet: 0, subtables: [])
-        if index >= lookupCount {
+        let offset = index >= lookupCount ? 0 : data.u16(lookupList + 2 + 2 * index)
+        if offset == 0 {
             return result
         }
 
-        let at = lookupList + data.u16(lookupList + 2 + 2 * index)
+        let at = lookupList + offset
         let declared = data.u16(at)
         result.type = declared
         result.flag = data.u16(at + 2)
@@ -251,16 +257,21 @@ struct LayoutTable: Sendable {
             result.markSet = data.u16(at + 6 + 2 * count)
         }
 
-        for k in 0..<count {
-            let s = at + data.u16(at + 6 + 2 * k)
+        for k in 0..<heldSubtables(data, at) {
+            let offset = data.u16(at + 6 + 2 * k)
+            if offset == 0 {
+                continue
+            }
+
+            let s = at + offset
             if declared == extensionType {
                 if data.u16(s) != 1 {
                     continue
                 }
 
                 let wrapped = data.u16(s + 2)
-                let offset = data.u32(s + 4)
-                if wrapped == extensionType || offset == 0 || s + offset >= data.length {
+                let inner = data.u32(s + 4)
+                if wrapped == extensionType || inner == 0 || s + inner >= data.length {
                     continue
                 }
 
@@ -270,7 +281,7 @@ struct LayoutTable: Sendable {
                     continue
                 }
 
-                result.subtables.append(s + offset)
+                result.subtables.append(s + inner)
             } else {
                 result.subtables.append(s)
             }
@@ -494,6 +505,30 @@ struct LayoutTable: Sendable {
         work -= read / 4 + (features + data.u16(scriptList)) / 64
         return result
     }
+}
+
+/// How many subtables the lookup at the offset has: those it says, as far as
+/// their offsets are in the table.
+fn heldSubtables(_ data: LayoutBytes, _ at: Int) -> Int => data.u16(at + 4).min(((data.length - at - 6) / 2).max(0))
+
+/// How many of the GSUB or GPOS table's lookups, from the first, are read:
+/// so many that their subtables are no more than the table has bytes. A
+/// subtable takes 8 bytes and more with its offset, so that only a table
+/// whose lookups are one and the same has more, by which some kilobytes
+/// could say they are billions of them.
+fn readableLookups(_ data: LayoutBytes) -> Int {
+    let list = data.u16(8)
+    let count = list == 0 ? 0 : data.u16(list).min((data.length - list - 2).max(0) / 2)
+    var left = data.length
+    for k in 0..<count {
+        let offset = data.u16(list + 2 + 2 * k)
+        left -= offset == 0 ? 0 : heldSubtables(data, list + offset)
+        if left < 0 {
+            return k
+        }
+    }
+
+    return count
 }
 
 /// The most conditions of a table's feature variations that are looked at:

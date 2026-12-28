@@ -268,3 +268,79 @@ fn main() {
     a.x = 9
     print("\(by_value(a)) \(given(8).x) \(given(8).z)")
 }
+//=== an-enum-is-as-wide-as-clang-makes-it
+//@ steps
+// #2879: an enum whose constants need more than an int was an int, and the struct that holds it
+// too small. C says each size, by the target; on Windows every enum is an int, whose constants
+// keep their low bits.
+sable bindgen mix.h --module Mix -o linux.sb -- --target=x86_64-unknown-linux-gnu | -
+file linux.sb | grep public (struct|enum|let|var|static)|^    \w+ = 
+sable check --target x86_64-unknown-linux-gnu linux.sb | -
+sable bindgen mix.h --module Mix -o mac.sb -- --target=arm64-apple-macosx14 | -
+$ {python} -I same.py
+sable bindgen mix.h --module Mix -o windows.sb -- --target=x86_64-pc-windows-msvc | -
+file windows.sb | grep public (struct|enum|let|var|static)|^    \w+ = 
+sable check windows.sb | -
+sable bindgen mix.h --module Mix -o src/mix.sb | -
+$ {python} -I native.py
+sable run -q
+//--- mix.h
+#include <stddef.h>
+enum Mixed { MIXED_NONE = -1, MIXED_ALL = 0xFFFFFFFFu };
+struct Holds { enum Mixed what; int after; };
+typedef enum { BIG_ONE = 1, BIG_TWO = 0x100000000LL } Big;
+enum Top { TOP_ALL = 0xFFFFFFFFFFFFFFFFull, TOP_ONE = 1 };
+enum __attribute__((packed)) Tiny { TINY_A, TINY_B = 200 };
+enum __attribute__((packed)) Short { SHORT_A = -2, SHORT_B = 200 };
+enum WideFlagBits { WIDE_LOW = 1, WIDE_HIGH = 0x200000000LL };
+enum { LOOSE_LOW = -5, LOOSE_HIGH = 0xFFFFFFFEu };
+struct All { char c; Big big; enum Top top; enum Tiny tiny; enum Short narrow; char d; enum { IN_A = -1, IN_B = 0xFFFFFFFFu } in[2]; char last; };
+struct Plain { enum Small { SMALL_A, SMALL_B = 0x7FFFFFFF } small; enum Unsigned { UNSIGNED_TOP = 0x80000001u } top; char last; };
+size_t shape(int which);
+enum Mixed pass(enum Mixed m, struct Holds h);
+//--- mix.c
+#include "mix.h"
+size_t shape(int which) {
+    switch (which) {
+    case 0: return sizeof(struct Holds) * 1000 + offsetof(struct Holds, after);
+    case 1: return sizeof(struct All) * 1000 + offsetof(struct All, last);
+    case 2: return sizeof(struct Plain) * 1000 + offsetof(struct Plain, last);
+    }
+    return 0;
+}
+enum Mixed pass(enum Mixed m, struct Holds h) { return h.after == 7 ? h.what : m; }
+//--- same.py
+# macOS' are Linux'.
+print("the same" if open("linux.sb", encoding="utf-8").read() == open("mac.sb", encoding="utf-8").read() else "not the same")
+//--- native.py
+import os, shutil, subprocess
+os.makedirs("c", exist_ok=True)
+subprocess.run(["clang", "-O1", "-w", "-I.", "-c", "mix.c", "-o", "mix.o"], check=True)
+made = "c/mix_c.lib" if os.name == "nt" else "c/libmix_c.a"
+subprocess.run([shutil.which("llvm-ar") or "ar", "rcs", made, "mix.o"], check=True, stdout=subprocess.DEVNULL)
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    linkedLibraries: [.library("mix_c", paths: ["c"])],
+}
+//--- src/main.sb
+module Main
+
+import Mix
+import Sable.Interop
+
+fn hold<T, F>(_ which: CInt, _ field: FieldPath<T, F>) {
+    let ours = MemoryLayout<T>.size * 1000 + MemoryLayout<T>.offset(of: field)
+    print("\(which): \(ours as CSize == shape(which) ? "as C has it" : "\(ours), C's \(shape(which))")")
+}
+
+fn main() {
+    hold(0, \Holds.after)
+    hold(1, \All.last)
+    hold(2, \Plain.last)
+    let given = Holds(what: .MIXED_ALL, after: 7)
+    print("\(pass(.MIXED_NONE, given) == .MIXED_ALL) \(pass(.MIXED_NONE, Holds(what: .MIXED_ALL, after: 1)) == .MIXED_NONE)")
+}

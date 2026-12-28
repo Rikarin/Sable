@@ -1100,7 +1100,9 @@ property for each member, and bit-fields the units C packs them in, each by
 value: where the target clang reads the header for has them (`-- --target=`, or
 the host's), so a module with bit-fields is one for Windows, or one for the
 other systems. An enum is a struct of its integer, the type it is fixed to (`enum Heat :
-long`, `NS_ENUM`) or C's `int`, and one of a header only included is that
+long`, `NS_ENUM`) or as wide as clang says it is: C's `int`, or a `long` where
+its constants do not fit in one (`{ A = -1, B = 0xFFFFFFFFu }`, but on Windows,
+#2879). One of a header only included is that
 integer. A struct under `#pragma pack`, or aligned its own way, is laid out as
 clang lays it out, which a probe asks: as any struct (SDL 3's `pack(8)` on
 Windows), `@packed` or `@align(n)`, or left out where it is none of those. Flags are `@flags` enums (Vulkan's `…FlagBits`, and WebGPU's

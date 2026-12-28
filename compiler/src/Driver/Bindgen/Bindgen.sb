@@ -320,6 +320,12 @@ final class BindgenContext {
     /// Every enum clang saw, named or not, by id.
     var enumDecls: [String: ClangNode] = [:]
 
+    /// The integers of those clang gives another width than an int's, by id, as C spells them.
+    var enumIntegers: [String: String] = [:]
+
+    /// Those of no name declared in a field of the headers', by id: how C spells their type.
+    var enumFields: [String: String] = [:]
+
     /// Those, by clang's spelling of their type: 'enum Heat', and of one of
     /// no name that a record's field declares, the field's type's.
     var enumBySpelling: [String: ClangNode] = [:]
@@ -686,6 +692,14 @@ struct Bindgen {
 
         for p in 0..<parts.count {
             let tag = ClangJson.string(parts[p], "tagUsed")
+            if ClangJson.kind(parts[p]) == "EnumDecl" && Bindgen.nameOf(parts[p]).isEmpty && !outerSpelling.isEmpty,
+                let field = parts[(p + 1)...].first(where: { ClangJson.kind($0) == "FieldDecl" }) {
+                let (spelled, steps) = Bindgen.declaredType(Bindgen.strip(Bindgen.qualType(field)))
+                if spelled.hasPrefix("enum ("), let through = steps {
+                    context.enumFields[ClangJson.id(parts[p])] = Bindgen.fieldTypeProbe(outerSpelling, Bindgen.nameOf(field), through)
+                }
+            }
+
             if ClangJson.kind(parts[p]) != "RecordDecl" || !ClangJson.has(parts[p], "completeDefinition") || (tag != "struct" && tag != "union") {
                 continue
             }
@@ -734,7 +748,7 @@ struct Bindgen {
                 context.membersOf[id] = outerSpelling
             } else if !outerSpelling.isEmpty, let through = steps {
                 // An element of the field's type, through each of its pointers and its arrays' dimensions.
-                context.cSpelling[id] = "__typeof__(((\(outerSpelling) *)0)->\(fieldName)\("[0]".repeated(through)))"
+                context.cSpelling[id] = Bindgen.fieldTypeProbe(outerSpelling, fieldName, through)
             }
 
             context.nested[outerId, default: []].append(parts[p])
@@ -777,12 +791,16 @@ struct Bindgen {
 
     /// The spelling of the integer an enum is fixed to ('enum Heat : long'),
     /// through every typedef, or is of for a constant past an unsigned int's
-    /// ('1ull << 40', but on Windows), as clang types its constants; none for
-    /// one that is C's int.
-    static fn fixedInteger(_ node: ClangNode) -> String? {
+    /// ('1ull << 40', but on Windows), as clang types its constants, or that
+    /// clang says it is as wide as (noteEnumWidths); none for one that is C's int.
+    static fn fixedInteger(_ node: ClangNode, _ context: BindgenContext) -> String? {
         let fixed = ClangJson.get(node, "fixedUnderlyingType")
         if let given = ClangJson.string(fixed, "desugaredQualType") ?? ClangJson.string(fixed, "qualType") {
             return Bindgen.strip(given)
+        }
+
+        if let asked = context.enumIntegers[ClangJson.id(node)] {
+            return asked
         }
 
         for constant in ClangJson.objects(node, "inner") {
@@ -798,10 +816,77 @@ struct Bindgen {
         return none
     }
 
+    /// Asks clang how wide each enum is that no type fixes: a clang makes one
+    /// 64 bits wide where its constants do not fit in 32 ('{ A = -1, B =
+    /// 0xFFFFFFFFu }'), and less than 32 where it is packed ('-fshort-enums').
+    static fn noteEnumWidths(_ own: ClangNode[], _ context: BindgenContext, _ probe: (String[]) throws(BindgenError) -> [String: Probed]) throws(BindgenError) {
+        var asked: (id: String, c: String)[] = []
+        var ofHeaders: Set<String> = Set()
+        for (i, node) in own.enumerated() {
+            if ClangJson.kind(node) == "EnumDecl" && Bindgen.nameOf(node).isEmpty, let name = Bindgen.ownName(node, own, i) {
+                asked.append((id: ClangJson.id(node), c: name))
+            }
+
+            for each in Bindgen.enums(node) {
+                ofHeaders.insert(ClangJson.id(each))
+            }
+        }
+
+        // One in a field, by the field: its type, or what it is an array of.
+        for (id, c) in context.enumFields {
+            asked.append((id: id, c: c))
+        }
+
+        // One of a header only included is an int, but for what may make it none.
+        for (spelled, node) in context.enumBySpelling where !spelled.contains(character: '(') {
+            if ofHeaders.contains(ClangJson.id(node)) || Bindgen.mayBeNoInt(node) {
+                asked.append((id: ClangJson.id(node), c: spelled))
+            }
+        }
+
+        asked = asked.filter({ context.enumDecls[$0.id].map({ ClangJson.get($0, "fixedUnderlyingType") == none }) ?? false })
+
+        let probed = try probe(asked.flatMap({ ["sizeof(\($0.c))", "(\($0.c))-1 < 0"] }))
+        for (id, c) in asked {
+            let isSigned = probed["(\(c))-1 < 0"]?.bits == 1
+            let integer = match probed["sizeof(\(c))"]?.bits ?? 4 {
+                case 1  => "char"
+                case 2  => "short"
+                case 8  => context.target.longBytes == 8 ? "long" : "long long"
+                default => ""
+            }
+
+            if !integer.isEmpty {
+                context.enumIntegers[id] = isSigned ? (integer == "char" ? "signed char" : integer) : "unsigned " + integer
+            }
+        }
+    }
+
+    /// Whether an enum is packed, or has a constant that is no int's.
+    static fn mayBeNoInt(_ node: ClangNode) -> Bool {
+        return ClangJson.objects(node, "inner").contains(where: { part in
+            if ClangJson.kind(part) == "PackedAttr" {
+                return true
+            }
+
+            guard ClangJson.kind(part) == "EnumConstantDecl", let text = Bindgen.firstValue(part) else {
+                return false
+            }
+
+            return (try? I32.parse(text)) == none
+        })
+    }
+
+    /// The enum a declaration is, or those declared in the fields of the struct or union it is.
+    static fn enums(_ node: ClangNode) -> ClangNode[] {
+        let kind = ClangJson.kind(node)
+        return kind == "EnumDecl" ? [node] : kind == "RecordDecl" ? ClangJson.objects(node, "inner").flatMap({ Bindgen.enums($0) }) : []
+    }
+
     /// The Sable type of an enum's integer: the type it is fixed to
     /// ('enum Shade : NSInteger', a CLong), else C's int.
     static fn enumInteger(_ node: ClangNode, _ context: BindgenContext, _ unbindable: [String: String]) -> String {
-        guard let spelled = Bindgen.fixedInteger(node), let mapped = Bindgen.mapSpelling(spelled, context, unbindable, 0).sable else {
+        guard let spelled = Bindgen.fixedInteger(node, context), let mapped = Bindgen.mapSpelling(spelled, context, unbindable, 0).sable else {
             return "CInt"
         }
 
@@ -811,7 +896,7 @@ struct Bindgen {
 
     /// An enum's layout: its integer's.
     static fn enumLayout(_ node: ClangNode, _ context: BindgenContext, _ depth: Int) -> CLayout {
-        if let spelled = Bindgen.fixedInteger(node) {
+        if let spelled = Bindgen.fixedInteger(node, context) {
             let layout = Bindgen.layout(spelled, context, depth + 1)
             if layout.size > 0 {
                 return layout

@@ -42,6 +42,27 @@ struct SvgTextLayout {
     var crisp: Bool
 }
 
+/// A chunk's glyphs and their clusters, and the clusters' indexes span by
+/// span, each span's in the order they are drawn, from where in `order` its
+/// own start.
+struct SvgTextLine {
+    var glyphs: SvgShapedGlyph[]
+    var clusters: SvgCluster[]
+    var order: Int[] = []
+    var starts: Int[] = []
+}
+
+/// What a `textLength` counts as one: a cluster, or the text of an element
+/// within that has a `textLength` of its own. How long it is, and where its
+/// last cluster is, among the clusters of all chunks: the chunk's index and
+/// its own.
+struct SvgLengthPiece {
+    var advance: F32
+    var line: Int
+    var cluster: Int
+    var isFitted: Bool
+}
+
 /// A decoration's run of clusters: as wide as their advances, where the
 /// first is.
 struct SvgDecorationSpan {
@@ -121,7 +142,22 @@ extension SvgRender {
         var lastX: F32 = 0
         var lastY: F32 = 0
         var box: RectF? = none
+        var lines: SvgTextLine[] = []
         for chunk in chunks {
+            let glyphs = chunkGlyphs(chunk, &fonts)
+            var line = SvgTextLine(glyphs: glyphs, clusters: chunkClusters(chunk, glyphs, fonts))
+            if vertical {
+                applyWritingMode(&line.clusters)
+            }
+
+            applyLetterSpacing(chunk, &line.clusters)
+            applyWordSpacing(chunk, &line.clusters)
+            (line.order, line.starts) = clustersBySpan(line.clusters, chunk.spans.count)
+            lines.append(line)
+        }
+
+        applyTextLengths(items, styles, chunks, &lines)
+        for (c, chunk) in chunks.enumerated() {
             var x: F32 = 0
             var y: F32 = 0
             if chunk.flow == none {
@@ -129,8 +165,9 @@ extension SvgRender {
                 y = chunk.y ?? lastY
             }
 
-            let glyphs = chunkGlyphs(chunk, &fonts)
-            var clusters = chunkClusters(chunk, glyphs, fonts)
+            let line = lines[c]
+            let glyphs = line.glyphs
+            var clusters = line.clusters
             if clusters.isEmpty {
                 charOffset += chunk.scalars
                 continue
@@ -150,13 +187,6 @@ extension SvgRender {
                 n += 1
             }
 
-            if vertical {
-                applyWritingMode(&clusters)
-            }
-
-            applyLetterSpacing(chunk, &clusters)
-            applyWordSpacing(chunk, &clusters)
-            applyLengthAdjust(chunk, &clusters)
             var position = (F32(0), F32(0))
             if let flow = chunk.flow {
                 position = placeOnPath(chunk, flow, charOffset, scalarAt, positions, rotations, vertical, fonts, &clusters)
@@ -169,17 +199,15 @@ extension SvgRender {
                 textTs = preRotateAt(textTs, 90, x, y)
             }
 
-            // The chunk's box, which each span moves to its own baseline, and
-            // each span's clusters.
+            // The chunk's box, which each span moves to its own baseline.
             let chunkBox = boxOf(clusters)
-            let (order, starts) = clustersBySpan(clusters, chunk.spans.count)
             for k in 0..<chunk.spans.count {
                 let span = chunk.spans[k]
                 if span.font < 0 {
                     continue
                 }
 
-                let own = order[starts[k]..<starts[k + 1]]
+                let own = line.order[line.starts[k]..<line.starts[k + 1]]
                 let face = fonts.faces[span.font]
                 let size = span.style.fontSize
                 let decorationSpans = span.decorationStyles.isEmpty ? [] : decorationSpansOf(own, clusters)
@@ -302,63 +330,131 @@ extension SvgRender {
         }
     }
 
-    /// Fits each span with a `textLength` to it: the space between its
-    /// clusters, or (`spacingAndGlyphs`) them scaled.
-    fn applyLengthAdjust(_ chunk: SvgTextChunk, _ clusters: inout SvgCluster[]) {
-        var firstOf: [Int: Int] = [:]
-        for i in 0..<clusters.count {
-            if firstOf[clusters[i].byteIndex] == none {
-                firstOf[clusters[i].byteIndex] = i
+    /// Fits the text of each element with a `textLength` to it, that of the
+    /// elements in it included, whatever chunks it is in: by the space
+    /// between its clusters or, for `spacingAndGlyphs`, by stretching them.
+    /// An element in it with a `textLength` of its own keeps that, and is
+    /// moved as one cluster is (SVG 2 11.5).
+    fn applyTextLengths(_ items: SvgTextItem[], _ styles: SvgStyle[], _ chunks: SvgTextChunk[], _ lines: inout SvgTextLine[]) {
+        var targets = F32?[](repeating: none, count: items.count)
+        var any = false
+        for (k, item) in items.enumerated() {
+            if !item.isText {
+                targets[k] = textLength(item.element, styles[item.style].fontSize)
+                any = any || targets[k] != none
             }
         }
 
-        for span in chunk.spans {
-            guard let target = span.textLength else { continue }
-            var indexes: Int[] = []
-            var seen: [Int: Bool] = [:]
-            for b in span.start..<span.end {
-                if let i = firstOf[b] {
-                    if seen[i] == none {
-                        seen[i] = true
-                        indexes.append(i)
+        if !any {
+            return
+        }
+
+        // The spans of all chunks, in the text's order, which is that of
+        // the items they are of.
+        var spans: (item: Int, line: Int, span: Int)[] = []
+        for (c, chunk) in chunks.enumerated() {
+            for (k, span) in chunk.spans.enumerated() {
+                spans.append((span.item, c, k))
+            }
+        }
+
+        // The innermost first: those after their ancestors. Each one's text
+        // is gone through once, for the nearest that has a length.
+        var fitted = SvgLengthPiece?[](repeating: none, count: items.count)
+        for k in (0..<items.count).reversed() {
+            guard let target = targets[k] else { continue }
+            var pieces: SvgLengthPiece[] = []
+            var j = k + 1
+            while j < items[k].end {
+                if targets[j] != none {
+                    if let inner = fitted[j] {
+                        pieces.append(inner)
                     }
-                }
-            }
 
-            if indexes.isEmpty {
-                continue
-            }
-
-            indexes.sort()
-            if !span.spacingAndGlyphs {
-                var width: F32 = 0
-                for i in indexes {
-                    width += clusters[i].width
-                }
-
-                let factor = indexes.count > 1 ? (target - width) / F32(indexes.count - 1) : 0
-                for i in indexes {
-                    clusters[i].advance = clusters[i].width + factor
-                    clusters[i].lengthSpacing = factor
-                }
-            } else {
-                var length: F32 = 0
-                for i in indexes {
-                    length += clusters[i].advance
-                }
-
-                let factor = target / length
-                if !(factor >= 0.001) || !factor.isFinite {
+                    j = items[j].end
                     continue
                 }
 
-                for i in indexes {
-                    clusters[i].stretch = factor
-                    clusters[i].advance *= factor
-                    clusters[i].width *= factor
+                if items[j].isText {
+                    var at = spans.partitionPoint { $0.item < j }
+                    while at < spans.count && spans[at].item == j {
+                        let line = lines[spans[at].line]
+                        for n in line.starts[spans[at].span]..<line.starts[spans[at].span + 1] {
+                            pieces.append(SvgLengthPiece(advance: line.clusters[line.order[n]].advance, line: spans[at].line, cluster: line.order[n], isFitted: false))
+                        }
+
+                        at += 1
+                    }
+                }
+
+                j += 1
+            }
+
+            if pieces.isEmpty {
+                continue
+            }
+
+            pieces.sort { $0.line != $1.line ? $0.line < $1.line : $0.cluster < $1.cluster }
+            fit(&pieces, to: target, stretching: ownOrParent(items[k].element, "lengthAdjust") == "spacingAndGlyphs", &lines)
+            var length: F32 = 0
+            for piece in pieces {
+                length += piece.advance
+            }
+
+            let last = pieces[pieces.count - 1]
+            fitted[k] = SvgLengthPiece(advance: length, line: last.line, cluster: last.cluster, isFitted: true)
+        }
+    }
+
+    /// Makes the pieces, in the order they are drawn, as long as the target:
+    /// by more or less space after each but the last, or by stretching those
+    /// that have no length of their own.
+    fn fit(_ pieces: inout SvgLengthPiece[], to target: F32, stretching: Bool, _ lines: inout SvgTextLine[]) {
+        var length: F32 = 0
+        var kept: F32 = 0
+        for piece in pieces {
+            length += piece.advance
+            kept += piece.isFitted ? piece.advance : 0
+        }
+
+        if stretching {
+            let factor = (target - kept) / (length - kept)
+            if !(factor >= 0.001) || !factor.isFinite {
+                return
+            }
+
+            for (n, piece) in pieces.enumerated() {
+                if !piece.isFitted {
+                    pieces[n].advance *= factor
+                    lines[piece.line].clusters[piece.cluster].stretch = factor
+                    lines[piece.line].clusters[piece.cluster].advance *= factor
+                    lines[piece.line].clusters[piece.cluster].width *= factor
                 }
             }
+
+            return
         }
+
+        let space = (target - length) / F32(pieces.count - 1)
+        if pieces.count < 2 || !space.isFinite {
+            return
+        }
+
+        for n in 0..<(pieces.count - 1) {
+            let piece = pieces[n]
+            pieces[n].advance += space
+            lines[piece.line].clusters[piece.cluster].advance += space
+            lines[piece.line].clusters[piece.cluster].lengthSpacing += space
+        }
+    }
+
+    /// The element's own `textLength`; none for one it has not, or in error.
+    fn textLength(_ element: Int, _ fontSize: F32) -> F32? {
+        // resvg takes no `inherit` for it.
+        guard let text = prop(element, "textLength") else { return none }
+        guard let l = SvgLength.parse(text) else { return none }
+        let v = l.resolved(relativeTo: diagonal, fontSize: fontSize)
+        return v >= 0 ? v : none
     }
 
     /// Each cluster's `dx` and `dy` summed in logical order (which a

@@ -943,6 +943,7 @@ public final class PromoteSlots: SilFunctionPass {
 
         let uses = Uses(function)
         var dominators: DominatorTree? = none
+        var before: Dictionary<SilBlock, SilBlock[]>? = none
         for slot in slots {
             var store: StoreInst? = none
             var fits = true
@@ -976,9 +977,11 @@ public final class PromoteSlots: SilFunctionPass {
 
             if dominators == none {
                 dominators = DominatorTree(function)
+                before = Predecessors(function).table
             }
 
             let dominating = dominators!
+            let predecessors = before!
             let storeAt = SilEdit.indexOf(storeBlock.instructions, stored)
             let reached = uses.of(slot).allSatisfy({ user in
                 if user === stored || user is DeallocStackInst {
@@ -993,7 +996,7 @@ public final class PromoteSlots: SilFunctionPass {
                 return dominating.dominates(storeBlock, block)
             })
 
-            guard reached && PromoteSlots.emptiedOnce(slot, stored, uses) else {
+            guard reached && PromoteSlots.emptiedOnce(slot, stored, uses) && PromoteSlots.heldOnEveryWay(slot, stored, uses, predecessors) else {
                 continue
             }
 
@@ -1029,6 +1032,34 @@ public final class PromoteSlots: SilFunctionPass {
         }
 
         return emptying.allSatisfy({ !PromoteSlots.reaches(users, from: $0, before: stores) })
+    }
+
+    /// Whether every block that some way comes to with the slot still full is
+    /// come to so by all. One that ends in a trap leaves what the slot holds,
+    /// and may be shared with a way on which nothing was stored, as the
+    /// 'else' of 'guard let x = p as? C, x.isOpen' is: a slot may be either
+    /// there, and a value may not (#6570).
+    static fn heldOnEveryWay(_ slot: AllocStackInst, _ store: StoreInst, _ uses: Uses, _ predecessors: Dictionary<SilBlock, SilBlock[]>) -> Bool {
+        var emptying = Set<SilBlock>()
+        for user in uses.of(slot) where user is DestroyAddrInst || (user as? LoadInst)?.kind == .Take {
+            emptying.insert(user.block!)
+        }
+
+        // Every use is where the store has been: one in its block is after it.
+        let from = store.block!
+        var entered = Set<SilBlock>()
+        var pending = emptying.contains(from) ? [] : [from]
+        while let block = pending.popLast() {
+            for successor in block.successors {
+                if entered.insert(successor) && !emptying.contains(successor) {
+                    pending.append(successor)
+                }
+            }
+        }
+
+        return entered.allSatisfy({ block in
+            (predecessors[block] ?? []).allSatisfy({ ($0 === from || entered.contains($0)) && !emptying.contains($0) })
+        })
     }
 
     /// Whether code after 'start', on some path, comes to one of the

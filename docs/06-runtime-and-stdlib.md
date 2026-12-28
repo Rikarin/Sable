@@ -1073,7 +1073,9 @@ runs, has no records: a module that asks the registry gives it the list
 one argument), which a lookup of such a type consults after its records.
 Their tables are templates as a generic type's are, known by the kind (`[]`,
 `[:]`, `?`), and the one a program makes for a type it names is registered
-for it, in a whole program as in units. Tuples, functions and enums conform
+for it, in a whole program as in units. A unit that casts to a protocol they
+conform to makes the templates, though nothing in it opens a type: another
+unit may box the array. Tuples, functions and enums conform
 to nothing but what an enum declares.
 
 A **static member of an `any P.Type`** is one of the type the value holds,
@@ -1124,7 +1126,12 @@ and why), there is no template, and the unit registers that instead
 (`sable_register_untemplated`): the instance's record of the conformance,
 which the generic type declares, is then not answered for, by `isSubtype`, by
 a cast or by a constraint, rather than found to have no table once called
-through (#1759).
+through (#1759). Of an array, a slice or an optional, each unit makes the
+tables of those it names that a box may hold: what it boxes, or gives the
+metadata of, and what such a value is made of. One that is only the type of a
+local, a field or a result has none, as no cast ever meets it. The unit the
+program starts in makes those of what the units not told so box; a cast of one
+that has none, made as the program runs, is a trap that says so (#6537).
 
 Inside such code, a type made of a type parameter as a value — `T[].self`,
 `T?.self`, `(T, Int).self`, `Box<T>.self` — is its metadata made at run
@@ -1486,6 +1493,52 @@ try plugin.unload()     // PluginError.InUse while any of its objects is alive
   its copy of the standard library's code it uses. The program that loads
   them is 92,160 bytes built plainly and 507,904 with `--plugin-host`: the
   table keeps every symbol of the runtime, which a plugin may call.
+
+### Shared libraries (#6554)
+
+A program built with shared libraries (docs/05 §5.4) is several images with
+one runtime, which is in the standard library's. Unlike a plugin's (above),
+they are linked against one another and stay for as long as the process.
+
+- *A type has one record.* The metadata of a type a library declares, and of
+  every instance it made of a generic one, is the library's, and so are its
+  witness tables, its class object and its value witnesses: a program names
+  them, and `is` compares addresses as in a static program. A type only the
+  program names, `Pair<App.Item, Int>`, has its record in the program.
+- *References between records.* A record refers to another by its distance
+  (`SableRef`), which the loader cannot fix up. A reference to another
+  image's record is the distance to a word of this image that holds the
+  address, which the loader fills, with bit 62 set: no distance between two
+  addresses has it. The runtime inside a shared library, and code
+  compiled for one or against one, tests for it (`sable_ref`); a
+  static program's does neither. Addresses instead of distances
+  would have cost every record of a library a relocation, and each process
+  its own copy of those pages.
+- *A conformance given elsewhere.* `extension Int: Priced` in a program adds
+  nothing to the record of `Int`, which is not the program's. The image that
+  declares it registers it as it starts (`sable_register_conformances`), and a
+  look-up that finds none in a type's own record, nor its superclass's, asks
+  those. In a static program the record has it.
+- *What an image registers.* Each image has its own list of what was made for
+  its types — witness tables, describers, casters — and hands it to the
+  runtime as it is loaded: the libraries before what depends on them, the
+  program last. The runtime copies nothing of what is of an image's own
+  types, thousands in the standard library, of which a program uses few: a
+  type's record points at its entry of the list, which a look-up reads
+  (`entry_made`). A type made as the program runs, which has no record of an
+  image's but may equal one that has, is found by its name in an index made
+  the first time one is asked about. For a type of another image's, the list
+  has an entry of its own, which is copied into the runtime's registry as a
+  static program's all are.
+- *Globals.* A library's are in it, once. They are set up on first use, as in
+  any separately compiled program (docs/05 §5.4), by whichever image reaches
+  them, and the program's start is what sets up those whose initial value
+  does something, in the order of a static program; so they end in its
+  reverse as well.
+- *Thread-locals* are the runtime's alone, reached at an offset fixed as
+  the program is loaded.
+- *Errors, tasks and `deinit`* need nothing: an error is a returned value, a
+  task is the one executor's, and an object's deinit is in its class object.
 
 ### What is emitted
 

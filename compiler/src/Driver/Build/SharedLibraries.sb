@@ -1,0 +1,209 @@
+module Main
+
+// Programs linked against shared libraries of Sable's own (#6554, docs/05
+// §5.4, "Shared libraries"): what is built of one, kept as an entry of the
+// build cache, and put beside the program.
+
+import Compiler.CodeGen
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+
+/// A shared library built: where it is, and what it has for what links it.
+struct SharedLibrary {
+    let path: String
+    let names: SharedNames
+
+    var fileName: String => Path.fileName(path)
+}
+
+struct SharedLibraries {
+    /// Why a program is not built so, or none.
+    static fn refusal(_ settings: BuildSettings) -> String? {
+        let target = settings.native.targetOrHost
+        if target.platform != .Linux {
+            return "a program is linked against shared libraries (--shared-libraries, or a profile's 'shared-libraries') on Linux only, not for \(target.triple)"
+        }
+
+        if settings.native.runtime != .Full {
+            return "the shared library of the standard library has the full runtime, not the \(RuntimeProfiles.name(settings.native.runtime)) one: a program linked against it has no runtime profile of its own"
+        }
+
+        if settings.library != none || settings.plugin || settings.hotManifest != none || settings.hotPatch || settings.session != none || settings.native.pluginHostManifest != none {
+            return "only a program is linked against shared libraries: not a library for C, a plugin, a program that loads plugins or one reloaded as it runs"
+        }
+
+        if settings.whole {
+            return "a program linked against shared libraries is made of units: its profile cannot compile it whole ('codegen-units = 1' or 'incremental = false')"
+        }
+
+        return none
+    }
+
+    /// The settings of a program linked so: made of units, which find the
+    /// libraries beside it, and whose types' metadata carries fields' types,
+    /// as the libraries' does for any program.
+    static fn settings(_ given: BuildSettings) -> BuildSettings {
+        var settings = given
+        var native = given.native
+        native.rpath = true
+        if native.lto == .Fat {
+            native.lto = given.debug ? .Off : .Thin
+        }
+
+        settings.nativeGiven = native
+        settings.fieldDescriptors = true
+        return settings
+    }
+
+    /// The whole standard library, which one shared library has for every
+    /// program: its trees for the options, and a file that imports every module.
+    static fn everything(_ options: ParseOptions) -> (program: SourceFile, trees: SourceFile[]) {
+        var names: String[] = []
+        for (name, _) in LibraryTiers.modules {
+            names.append(name)
+        }
+
+        names.sort(by: { EmbeddedFiles.ordinalLess($0, $1) })
+        let program = SourceFile("shared.sb", .parse(names.map { "import \($0)\n" }.joined(), options))
+        return (program: program, trees: Library.forProgram([program], options))
+    }
+
+    /// The standard library and the runtime as one shared library, for the
+    /// settings of the programs that link it: from the build cache, or made
+    /// now. Or what is wrong.
+    static fn standard(_ library: (program: SourceFile, trees: SourceFile[]), _ options: ParseOptions, _ settings: BuildSettings, _ cache: BuildCache, _ timings: BuildTimings?) -> (library: SharedLibrary?, errors: String[]) {
+        let target = settings.native.targetOrHost
+        var own = settings.forLibrary
+        own.images = SharedEdge(exports: true, imports: none)
+        let native = own.native
+        let unit = LibraryUnit(cache, IncrementalBuild.standardLibraryKey(cache, own, library.trees, "none"), settings.profile, "std", target)
+        let runtime = NativeBuild.runtime(native, NativeBuild.ltoFlags(native, target.platform, NativeBuild.linksBitcodeFor(native)), cache, profile: settings.profile)
+        if !runtime.result.succeeded {
+            return (library: none, errors: [NativeBuild.explained(runtime.result, native).report])
+        }
+
+        let key = cache.key("shared", "sable-std", CompilerIdentity.version, unit.key.sourceChecksum, target.triple, [
+            "link=\(native.key)",
+            "llvm=\(LlvmLibrary.identity)",
+        ], dependencies: [unit.key.hash, Path.fileName(Path.directory(runtime.archive))])
+        let fileName = NativeBuild.libraryFileName("sable-std-\(key.hash.slice(from: 0, to: 16))", .Dynamic, target)
+        let held = cache.existing(key) == none ? SharedLibraries.turn(cache, fileName) : none
+        defer {
+            held?.close()
+        }
+
+        if cache.existing(key) == none && !unit.exists {
+            let started = BuildTimings.start(timings)
+            let made = IncrementalBuild.makeStandard(unit, library.program, library.trees, options, own, cache)
+            BuildTimings.end(timings, "shared standard library", started)
+            if !made.succeeded {
+                return (library: none, errors: made.errors)
+            }
+        }
+
+        let (directory, made) = cache.getOrCreate(key, settings.profile, { temporary in
+            SharedLibraries.link([unit], runtime, own, Path.join(temporary, fileName), temporary)
+        })
+
+        if !made.succeeded {
+            return (library: none, errors: ["internal error: linking the shared standard library failed:\n\(made.output)"])
+        }
+
+        guard let lines = try? File.readLines(Path.join(directory, SharedLibraries.exportsFile)) else {
+            return (library: none, errors: ["the build cache's '\(directory)' cannot be read"])
+        }
+
+        return (library: SharedLibrary(path: Path.join(directory, fileName), names: SharedNames(lines, key: key.hash)), errors: [])
+    }
+
+    /// The turn to make the library of that name, waited for while another
+    /// build makes it: it takes minutes and gigabytes of memory, and programs
+    /// built at once would each make the same. Let go when the handle closes, or
+    /// with the process; none where the cache cannot be locked, whose entries
+    /// are whole all the same.
+    static fn turn(_ cache: BuildCache, _ fileName: String) -> FileHandle? {
+        do {
+            try Directory.create(cache.root, recursive: true)
+            let file = try File.open(Path.join(cache.root, "\(fileName).lock"), options: .writing)
+            if !(try file.tryLock()) {
+                GlobalOptions.status("    Waiting for another build to make the shared standard library")
+                try file.lock()
+            }
+
+            return file
+        } catch {
+            return none
+        }
+    }
+
+    /// What a shared library's entry says it has ('ElfLibrary.lines').
+    static let exportsFile: String = "exports.txt"
+
+    /// Links library units and the runtime into the shared library 'output',
+    /// with what it exports beside it.
+    static fn link(_ units: LibraryUnit[], _ runtime: RuntimeBuild, _ settings: BuildSettings, _ output: String, _ directory: String) -> NativeBuildResult {
+        var inputs: String[] = []
+        var registrations: String[] = []
+        for unit in units {
+            inputs.append(contentsOf: unit.objects)
+            registrations.append(contentsOf: IncrementalBuild.registrationsIn(unit.abi).lines)
+        }
+
+        let (registered, registering) = IncrementalBuild.registrationsObject(registrations, describes: true, library: false, settings.native, directory, images: settings.images)
+        if !registered.succeeded {
+            return registered
+        }
+
+        inputs.append(registering)
+        inputs.append(contentsOf: runtime.objects)
+        var options = settings.native
+        options.linkArguments.append("-Wl,-z,defs")
+        // Every name it exports is of one version, the library's key, which a
+        // program linked against it records: the loader refuses another
+        // library in its place, by name, before any of its code runs.
+        let version = Path.join(directory, "version.map")
+        let name = Path.fileName(output).trimmingPrefix("lib").trimmingSuffix(".so")
+        guard (try? File.write(version, "\(name) { global: *; };\n")) != none else {
+            return NativeBuildResult(false, "cannot write '\(version)'")
+        }
+
+        options.linkArguments.append("-Wl,--version-script=\(version)")
+        let linked = NativeObjects.linkLibrary(inputs, output, .Dynamic, options)
+        _ = try? File.remove(registering)
+        _ = try? File.remove(version)
+        if !linked.succeeded {
+            return linked
+        }
+
+        guard let bytes = try? File.readBytes(output), let library = ElfLibrary.read(bytes) else {
+            return NativeBuildResult(false, "'\(output)' has no symbols to read")
+        }
+
+        guard (try? File.write(Path.join(directory, SharedLibraries.exportsFile), library.lines().map({ $0 + "\n" }).joined())) != none else {
+            return NativeBuildResult(false, "cannot write what '\(output)' exports")
+        }
+
+        return linked
+    }
+
+    /// The library put beside the program that links it, where its bytes are
+    /// not there already: what is wrong, or none.
+    static fn put(_ library: SharedLibrary, beside executable: String) -> String? {
+        let path = Path.join(Path.directory(executable), library.fileName)
+        if let there = try? File.metadata(path), let kept = try? File.metadata(library.path), there.size == kept.size {
+            return none
+        }
+
+        do {
+            let temporary = path + ".new"
+            try File.copy(from: library.path, to: temporary)
+            try File.rename(from: temporary, to: path)
+            return none
+        } catch {
+            return "cannot write '\(path)': \(ErrorText.of(error))"
+        }
+    }
+}

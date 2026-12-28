@@ -1126,3 +1126,227 @@ public enum Log {
 
     public static fn prefix() -> String => text.joined(separator: " ")
 }
+//=== a-static-that-may-hold-what-ends-by-reading-it-is-compiled-in-units
+// 'Traces.kept' may hold an 'Ending', whose deinit reads 'Traces.kept'. As
+// the program starts there is no 'Ending' yet, so the static does not need
+// itself, and nothing has the program compiled whole (#6568).
+sable build -v | grep whole|separately|error
+$ target/dev/app
+sable build --release -v | grep whole|separately|error
+$ target/release/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/main.sb
+module App
+
+import Traces
+
+fn main() {
+    leave(2)
+    print("ended: \(ended())")
+}
+//--- src/traces.sb
+module Traces
+
+import Sable.Concurrency
+
+class Ending { }
+
+final class Counted: Ending {
+    deinit {
+        Traces.kept.withLock { $0.ended += 1 }
+    }
+}
+
+struct Traces {
+    static let kept: Mutex<Traces> = Mutex(Traces())
+
+    var ended: Int = 0
+    var all: Ending[] = []
+}
+
+public fn leave(_ count: Int) {
+    for _ in 0..<count {
+        _ = Counted()
+    }
+
+    Traces.kept.withLock { $0.all.append(Ending()) }
+}
+
+public fn ended() -> Int => Traces.kept.withLock { $0.ended }
+//=== a-static-whose-initial-value-ends-what-reads-it-is-set-up-as-it-is-first-read
+// Here an 'Ending' is made and gone before 'kept' has its value: it needs
+// itself, which the program says as it starts.
+sable build -v | grep separately
+$ target/dev/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/main.sb
+module App
+
+final class Ending {
+    let name: String
+
+    init(_ name: String) {
+        self.name = name
+    }
+
+    deinit {
+        print("\(name) of \(unsafe { Traces.kept.count })")
+    }
+}
+
+final class Traces {
+    unsafe static let kept: Traces = Traces()
+
+    let count: Int
+    var last: Ending? = none
+
+    init() {
+        let first = Ending("the first")
+        count = first.name.count
+    }
+}
+
+fn main() {
+    print("started")
+    print(unsafe { Traces.kept.count })
+}
+//=== a-static-is-set-up-as-it-is-first-read-where-generic-code-ends-what-reads-it
+// 'make' ends a 'Made' that only its caller can name, and its deinit reads
+// 'kept' before that has its value: it read what was not there.
+sable build -v | grep separately
+$ target/dev/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/main.sb
+module App
+
+protocol Makes {
+    init()
+}
+
+final class Made: Makes {
+    init() { }
+
+    deinit {
+        print("made \(unsafe { Traces.kept.count })")
+    }
+}
+
+fn make<T: Makes>(_ type: T.Type) {
+    _ = T()
+}
+
+final class Traces {
+    unsafe static let kept: Traces = Traces()
+
+    let count: Int
+
+    init() {
+        make(Made.self)
+        count = 3
+    }
+}
+
+fn main() {
+    print("started \(unsafe { Traces.kept.count })")
+}
+//=== a-static-is-set-up-as-it-is-first-read-where-one-of-an-embedded-file-ends-what-reads-it
+// 'note', of an embedded file, has no place in the order of the others: what
+// its initial value makes and ends counts too.
+sable build -v | grep separately
+$ target/dev/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/note.txt
+hello
+//--- src/main.sb
+module App
+
+final class Ending {
+    deinit {
+        print("end \(unsafe { Traces.kept.count })")
+    }
+}
+
+final class Note {
+    let text: String
+
+    init(_ text: String) {
+        _ = Ending()
+        self.text = text
+    }
+}
+
+enum Notes {
+    unsafe static let note: Note = Note(#embed("note.txt"))
+}
+
+final class Traces {
+    unsafe static let kept: Traces = Traces()
+
+    let count: Int
+    var last: Ending? = none
+
+    init() {
+        count = unsafe { Notes.note.text.count }
+    }
+}
+
+fn main() {
+    print("started \(unsafe { Traces.kept.count })")
+}
+//=== a-static-with-a-closure-that-reads-it-is-compiled-in-units
+// What 'level' runs as it changes reads 'level', later. Making it runs a
+// closure under a lock and checks one that may be 'none', and calls nothing
+// that is not known: it does not need itself, and nothing has the program
+// compiled whole (#6568).
+sable build -v | grep whole|separately|error
+$ target/dev/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/main.sb
+module App
+
+import Keys
+
+fn main() {
+    print("changed to \(change(4)), of \(made())")
+}
+//--- src/keys.sb
+module Keys
+
+import Sable.Concurrency
+
+final class Key {
+    static let count: Mutex<Int> = Mutex(0)
+
+    let start: Int
+    let changed: @Sendable ((Int) -> Int)?
+
+    init(_ start: Int, changed: @Sendable ((Int) -> Int)? = none) {
+        precondition(start >= 0 && changed != none, "one that says what it does")
+        self.start = start
+        self.changed = changed
+        Key.count.withLock { $0 += 1 }
+    }
+}
+
+enum Keys {
+    unsafe static let level: Key = Key(3, changed: { $0 * unsafe { Keys.level.start } })
+}
+
+public fn change(_ value: Int) -> Int => unsafe { Keys.level.changed!(value) }
+
+public fn made() -> Int => Key.count.withLock { $0 }

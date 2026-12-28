@@ -1452,8 +1452,11 @@ let manifest = Package {
   With `--offline` nothing is fetched, submodules neither: what the cache has
   is used, and what it has not is an error that names the repository. A
   submodule's relative URL (`../data.git`) is taken from the dependency's.
-  A package from git is, like a registry package, a workspace of its own,
-  and a published package cannot depend on git alone.
+  Packages from one commit of a repository that a `workspace.sb` there has as
+  members are of that workspace, and see each other's `package` declarations,
+  as they do where it is built itself; any other package from git is, like a
+  registry package, a workspace of its own. A published package cannot depend
+  on git alone.
 - `tools:` are packages whose executables the build runs, as .NET's local
   tools and SwiftPM's build-tool plugins are: `.package(dependency,
   executables: [...])`, where the dependency is written as any other
@@ -1910,6 +1913,7 @@ error.
 | `panic` | `"abort"` | a trap always aborts; `"unwind"` is warned about |
 | `strip` | `"none"` | `"debuginfo"` or `"symbols"`: the link's `--strip-debug`/`--strip-all` on Linux, `-S`/`-S -x` on macOS; `"local"`, the symbols nothing needs by name — every one of the program's own, which are hidden (§5.4, "Symbols") — and not the debug information, `--discard-all` (and `objcopy --discard-all` after it, as GNU ld keeps the symbols it made local itself) and `-x`, which a backtrace and the debugger name functions by; a warning on Windows |
 | `rpath` | `false` | the executable looks for shared libraries beside itself (`$ORIGIN`, `@executable_path`); a warning on Windows, which does already |
+| `shared-libraries` | `false` | the standard library and the runtime are linked as a shared library, put beside the executable (§5.4, "Shared libraries"); Linux only |
 | `exclusivity` | `"checked"` / `"unchecked"` | keeps or drops the dynamic exclusivity checks (docs/02 §2.3) |
 | `overflow-checks` | `true` | `false`: integer `+ - *`, negation, `abs` and `as` wrap rather than trap, in the standard library's code too, but for the `Int` arithmetic its memory safety rests on (below) |
 | `arc-checks` | `true` / `false` | compiled code's retain and release trap on an object whose count is already zero — whose deinit has run — rather than count freed memory |
@@ -4652,6 +4656,116 @@ Bootstrapping).
 A file on disk may declare a module `Sable` or `Sable.*` only in the `lib/` of
 that checkout, or of the one a command is run in, or that an editor has open;
 any other is refused (S2012, #2666), whatever its package is.
+
+### Shared libraries (#6554)
+
+A machine whose programs are all written in Sable, by one compiler, holds
+the standard library once per program. With `shared-libraries = true` in the
+profile (`Profile`'s `sharedLibraries: true`), or `--shared-libraries` on
+the command line of `sable build` and `run`, a package's or a file's, a
+program is linked against its libraries as shared ones instead. Static is
+the default, and a build that does not ask is what it was: the same IR, the
+same objects, the same keys. Linux alone has them now; another target is
+refused, and so is a program that loads plugins, is one, is built with
+`--hot`, is a library C links (`--emit dylib|staticlib`), or names another
+runtime profile than the full one: each would have a runtime of its own, or
+a table of the runtime's symbols in the wrong image.
+
+It is not `--emit dylib`, a library for C, which has a runtime inside it and
+exports only what `@export` names. A shared library here is a unit
+of separate compilation, linked apart, and speaks Sable's own ABI, which is
+not stable. What keeps two that disagree apart is a key, in the library's
+name.
+
+**What is built.** A library is compiled *in a build of its own*: of its own
+files and of those it depends on, never of a program's. So nothing of a
+program is in it, or in its key, which is what lets every program use one
+file. The first is the standard library: every module of it and the C
+runtime, `libsable-std-<key>.so`, since the two call one another and a
+process can have one runtime. The first build that needs it makes it, in two
+entries of the build cache: the library's unit, as a static program's is but
+of every module, and what was linked of it, the shared library and
+`exports.txt`, the names it defines, read back from its dynamic symbol table:
+what the linker did is what a program may count on. A program's build copies
+the library beside the executable, which finds it there (`$ORIGIN`).
+Programs installed together need one copy of it, in a directory the loader
+looks in (`/usr/lib`), as of any shared library.
+
+Only the standard library is shared so far: the packages a program depends on
+are compiled into it, as in a static program. Making the library is a compile
+of every module, minutes and gigabytes of memory where it is optimized; it is
+made again only for another compiler, target or profile. Of several builds at
+once that need the same one, the first makes it and the others wait for it.
+
+**How a program binds to it.** A program's units are compiled as in any
+separate build, optimized ones too: nothing of a library is compiled whole
+with the program, and `lto = "fat"` is thin (none with debug information).
+Once a unit's module is built, what it has that the
+library exports is made an import (`LlvmNative.takeImports`): a
+declaration is looked up by the loader rather than bound in the image; a
+definition every unit may have a copy of becomes the library's, a type's
+metadata a declaration, a function's body one LLVM may inline and does not
+write (`available_externally`). So an instance the library made is the
+library's, and one it did not is the program's own. A call over the edge is
+a call through the loader's table, one indirect jump.
+
+**What is exported** is every function, witness table, metadata record and
+global that one unit of a static build could name of another: what is
+`hidden` there is `protected` here, seen from outside and still bound inside
+the library as if hidden, so that the library's own code is no slower.
+Nothing outside can take a name's place. A library also makes what a program
+might ask of its types (`SilGen.serveOthers`): the witness tables,
+describers and boxers of each of them, for every protocol the library sees,
+which in a static program the unit it starts in makes once some code casts
+to the protocol. A program so makes them of its own types alone. What an
+image registers of its types with the runtime (docs/06 §6.3) stays its own.
+
+**What may be inlined over the edge** is what already crosses units: the
+bodies of generic functions and those with an autoclosure (`isCopied`), the
+layout of types, the values of constants. All of it is in the key.
+
+**The key** is that of the library's cache entry: the compiler's identity,
+the target, the settings that change code (`codeOptions`), and the library's
+source; and it is part of the file's name and of its `soname`, so that a
+program names the one library it was built against. It is the ELF version of
+every symbol the library exports as well, so that another library put under
+that name is refused too. Either way the loader stops before any code runs,
+and says which library was wanted:
+
+```text
+app: error while loading shared libraries: libsable-std-8d1f0c52a7b3e964.so: cannot open shared object file: No such file or directory
+app: /usr/lib/libsable-std-8d1f0c52a7b3e964.so: version `sable-std-8d1f0c52a7b3e964' not found (required by app)
+```
+
+There is no other compatibility: a library and a program built by another
+compiler, or with other settings, do not go together, and are built again.
+
+**What is refused besides** is a program that separate compilation cannot
+build. A static build compiles such a one whole, with the library's source; a
+program with shared libraries has the library already, so its build stops and
+says what could not be lowered on its own (a static stored property of a type
+declared in a function is the one case known of a program that is right).
+
+**What it saves and costs**, measured on x86-64 Linux (Ubuntu 24.04), both
+built by the `release` profile, stripped. *hello* prints a line and waits for
+one; *edge* is a program of casts, reflection, JSON and tasks. Memory is what
+belongs to the process alone while one runs, then while two do
+(`smaps_rollup`, private pages); the start is the median of 200 whole runs.
+
+| | file | private memory, one | of each of two | whole run |
+|---|---|---|---|---|
+| hello, static | 155,040 | 0.5 MB | 0.2 MB | 0.4 ms |
+| hello, shared | 9,944 | 17.0 MB | 6.2 MB | 4.8 ms |
+| edge, static | 1,157,840 | 8.2 MB | 7.3–9.3 MB | 1.8 ms |
+| edge, shared | 149,152 | 27.8 MB | 14.5 MB | 6.3 ms |
+
+The library is 110.7 MB, 95.6 MB stripped: every module, as no one program
+decides which are left out. So sharing the standard library alone saves room
+only where many programs, or large ones, are installed: about a hundred like
+*edge*. The start and the 6 MB or so each further process pays are the
+library's 123,000 relocations, addresses in its metadata and tables that the
+loader writes when it is loaded. Making the library took about four minutes
+and 9.8 GB of memory optimized (`-j 6`), two and a half minutes for `dev`.
 
 ### Dependencies by name (#182, stage 9)
 

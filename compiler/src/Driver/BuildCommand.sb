@@ -49,6 +49,10 @@ struct BuildOptions {
     /// replace as it runs (#324).
     var hot: Bool = false
 
+    /// '--shared-libraries': linked against shared libraries of the standard
+    /// library and the runtime (#6554).
+    var sharedLibraries: Bool = false
+
     /// '--deny-unsafe' (SYNTAX.md §23).
     var denyUnsafe: Bool = false
 
@@ -86,6 +90,7 @@ struct BuildOptions {
             options.target = target
             options.sysroot = sysroot
             options.runtime = runtime
+            options.sharedLibraries = sharedLibraries
             return options
         }
     }
@@ -162,6 +167,14 @@ struct BuildCommand {
 
             if parsed.contains("output") {
                 return "\(report) writes its report to standard output, so it does not go with -o"
+            }
+        }
+
+        // A program that links shared libraries is made of units, and is one.
+        if parsed.flag("shared-libraries") {
+            let other = !emit.isEmpty ? "--emit \(emit)" : parsed.contains("emit") ? "--emit llvm-ir" : ["hot", "plugin-host"].first(where: { parsed.flag($0) }).map { "--" + $0 }
+            if let option = remarks ?? counts ?? guesses ?? other {
+                return "--shared-libraries builds a program of units linked against libraries, so it does not go with \(option)"
             }
         }
 
@@ -285,6 +298,7 @@ struct BuildCommand {
         options.shared = parsed.values("shared")
         options.pluginHost = parsed.flag("plugin-host")
         options.hot = parsed.flag("hot")
+        options.sharedLibraries = parsed.flag("shared-libraries")
         options.timings = parsed.flag("timings") ? BuildTimings() : none
         options.printsIr = printsIr
         options.sanitizesThreads = sanitize != none
@@ -486,7 +500,7 @@ struct BuildCommand {
         // first build that needed it; optimized, the program is compiled
         // whole, the library with it, so that the SIL passes see all of it.
         // A plugin, a patch and a hot program are always built so.
-        if plugin || !options.optimize && options.emit == none && target.hasRuntime {
+        if plugin || (!options.optimize || options.sharedLibraries) && options.emit == none && target.hasRuntime {
             return BuildCommand.buildSeparately(options, executable, target, manifest)
         }
 
@@ -660,7 +674,10 @@ struct BuildCommand {
     /// the file's is kept between builds.
     static fn buildSeparately(_ options: BuildOptions, _ executable: String, _ target: NativeTarget, _ manifest: String? = none) -> Int? {
         let input = NativeBuild.fullPath(options.input)
-        var settings = BuildSettings("dev", false, options.debug ? NativeBuild.fullPath(".") : none, options.exclusivity ?? true)
+        // A plugin, a patch and a hot program are built so whatever the level;
+        // what links shared libraries is optimized as it says.
+        let optimize = options.sharedLibraries && options.optimize
+        var settings = BuildSettings(optimize ? "release" : "dev", optimize, options.debug ? NativeBuild.fullPath(".") : none, options.exclusivity ?? !optimize)
         var native = options.native
         native.pluginHostManifest = options.pluginHost || options.hot ? manifest : none
         settings.library = BuildCommand.libraryKindOf(options.emit)

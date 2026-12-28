@@ -54,9 +54,15 @@ struct EndReads {
     var anything: ReadAtEnd = ReadAtEnd()
     var unknown: ReadAtEnd = ReadAtEnd()
 
+    /// Whether what any 'deinit' and any closure may read was not looked for,
+    /// as the end of none of the globals runs any code of the program's: each
+    /// is taken to be read by them, and goes after what is set up on first
+    /// use, which none of them can ask for as it goes.
+    var notAsked: Bool = false
+
     init() { }
 
-    fn isReadByAny(_ field: FieldSymbol) -> Bool => anything.globals.contains(field) || anything.unknown && unknown.globals.contains(field)
+    fn isReadByAny(_ field: FieldSymbol) -> Bool => notAsked || anything.globals.contains(field) || anything.unknown && unknown.globals.contains(field)
 
     /// The places each leads to.
     fn edges() -> Int[][] {
@@ -180,6 +186,11 @@ struct HeldDeinits {
     /// the program's, that it holds.
     var callsHeld: Bool = false
 
+    /// Whether a type declared in a function's body may be among what it
+    /// holds, by a protocol or a class of the program's: one is known only
+    /// once the body that declares it was followed.
+    var mayBeLocal: Bool = false
+
     init() { }
 }
 
@@ -240,9 +251,9 @@ extension SilGen {
         while true {
             let types = orderedTypes.types.count
             var reads = EndReads()
-            reads.anything = reachedAtEnd(by: everyDeinit())
+            var asksAny = false
             var known: Dictionary<TypeSymbol, (held: HeldDeinits, read: ReadAtEnd)> = [:]
-            var asksUnknown = reads.anything.unknown
+            var asksUnknown = false
             for (i, field) in all.enumerated() {
                 let type = field.type
                 var (held, read) = known[type] ?? (held: HeldDeinits(), read: ReadAtEnd())
@@ -257,6 +268,17 @@ extension SilGen {
                 reads.runsAny.append(held.anything)
                 reads.callsAny.append(held.callsHeld || read.unknown)
                 asksUnknown = asksUnknown || held.callsHeld || read.unknown
+                asksAny = asksAny || held.anything || held.mayBeLocal || !held.functions.isEmpty
+            }
+
+            // What any 'deinit' and any closure may read takes every body of
+            // the program to tell. Most programs' globals are tables, whose
+            // end runs neither.
+            if asksAny || asksUnknown {
+                reads.anything = reachedAtEnd(by: everyDeinit())
+                asksUnknown = asksUnknown || reads.anything.unknown
+            } else {
+                reads.notAsked = true
             }
 
             if asksUnknown {
@@ -323,6 +345,7 @@ extension SilGen {
                 return
             }
 
+            held.mayBeLocal = true
             for each in typesConforming(wanted) where !seen.contains(each) {
                 gatherHeld(each, open, &seen, &held)
             }
@@ -359,8 +382,9 @@ extension SilGen {
             gatherHeld(part, open, &seen, &held)
         }
 
-        if open && named.typeKind == .Class && !named.isFinal {
-            held.anything = true
+        if named.typeKind == .Class && !named.isFinal {
+            held.anything = held.anything || open
+            held.mayBeLocal = true
         }
 
         if inherited.contains(named) {

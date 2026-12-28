@@ -1,0 +1,421 @@
+module Compiler.CodeGen
+
+// A shared library of Sable's own, and what is linked against one (#6554,
+// docs/05 §5.4 and docs/06 §6.3, "Shared libraries"): which names of a
+// module another image sees, which it takes from one, and how a record
+// refers to another image's.
+
+import Compiler.SIL
+import Sable.Collections
+import Sable.Interop
+import Sable.Text
+
+/// What tells a reference to another image's record from one to this
+/// image's: a distance with this bit set is to a word that holds the address
+/// ('sable_ref', runtime/objects.c).
+struct SharedRefs {
+    static var elsewhere: Int => 1 << 62
+
+    /// A distance above it is such a one: a distance of its own image, or
+    /// to what the runtime made, is far below, and one backwards is negative.
+    static var least: Int => 1 << 61
+}
+
+extension LlvmNative {
+    /// Whether the symbol is one another image has: a name as the module has
+    /// it, which 'key' makes of the emitter's.
+    fn isImported(_ name: String) -> Bool => edge?.imports?.names.contains(name) ?? false
+
+    /// How a global that a static program hides is seen: hidden, or from
+    /// other images too where it is a shared library's; and what is another
+    /// image's as any image sees it, to be bound by the loader.
+    fn hide(_ global: LlvmRef) {
+        guard let images = edge else {
+            c.setVisibility(global, 1)
+            return
+        }
+
+        let name = name(of: global)
+        if isImported(name) {
+            return
+        }
+
+        // LLVMHiddenVisibility, LLVMProtectedVisibility.
+        c.setVisibility(global, images.exports && !SharedEdge.isOwn(name) ? 2 : 1)
+    }
+
+    /// Once the module is built: what it has a definition of that another
+    /// image exports is that image's. A function keeps its body, which LLVM
+    /// may inline and does not write ('available_externally'); a variable is
+    /// only declared, as its address is what it is known by. Each distance to
+    /// one is made one to a word that holds its address. Whether the module
+    /// is as it was.
+    fn takeImports() {
+        guard edge?.imports != none else {
+            return
+        }
+
+        var taken: LlvmRef[] = []
+        var function = c.getFirstFunction(llvmModule)
+        while !function.isNull {
+            if isTaken(function) {
+                if c.isDeclaration(function) == 0 {
+                    c.setLinkage(function, LlvmNative.availableExternally)
+                    c.setComdat(function, .null)
+                }
+
+                taken.append(function)
+            }
+
+            function = c.getNextFunction(function)
+        }
+
+        var variable = c.getFirstGlobal(llvmModule)
+        while !variable.isNull {
+            if isTaken(variable) {
+                if c.isDeclaration(variable) == 0 {
+                    c.setInitializer(variable, .null)
+                    c.setLinkage(variable, 0)
+                    c.setComdat(variable, .null)
+                }
+
+                taken.append(variable)
+            }
+
+            variable = c.getNextGlobal(variable)
+        }
+
+        for (i, global) in taken.enumerated() {
+            redirect(global, i)
+        }
+
+        // The entry of a type whose record is another image's: that image
+        // registers it, and what this one made for it is in an entry of its
+        // own ('LlvmEmitter.registrations').
+        variable = c.getFirstGlobal(llvmModule)
+        while !variable.isNull {
+            let next = c.getNextGlobal(variable)
+            let name = name(of: variable)
+            if name.hasPrefix("sable.entry."), isImported("sable.type." + name.trimmingPrefix("sable.entry.")), c.getFirstUse(variable).isNull {
+                globals[name] = none
+                c.deleteGlobal(variable)
+            }
+
+            variable = next
+        }
+    }
+
+    /// LLVMAvailableExternallyLinkage.
+    static var availableExternally: CInt => 1
+
+    /// Not one the module keeps to itself: its copy of a function another
+    /// unit has, beside it under the same name.
+    fn isTaken(_ global: LlvmRef) -> Bool {
+        let linkage = c.getLinkage(global)
+        return linkage != 8 && linkage != 9 && isImported(name(of: global))
+    }
+
+    /// Each distance to 'global', the module's 'index'th import, made one
+    /// to a word that holds its address.
+    fn redirect(_ global: LlvmRef, _ index: Int) {
+        var slot = LlvmRef.null
+        for number in LlvmEmitter.users(self, global) where !c.isAConstantExpr(number).isNull && c.getConstOpcode(number) == LlvmNative.pointerToInteger {
+            for distance in LlvmEmitter.users(self, number) where !c.isAConstantExpr(distance).isNull && c.getConstOpcode(distance) == LlvmNative.subtraction && c.getOperand(distance, 0).address == number.address {
+                if slot.isNull {
+                    slot = ".elsewhere.\(index)".withCString { self.c.addGlobal(self.llvmModule, self.pointer, $0.pointer) }
+                    c.setInitializer(slot, global)
+                    c.setLinkage(slot, LlvmCompile.privateLinkage)
+                    c.setGlobalConstant(slot, 1)
+                    c.setAlignment(slot, 8)
+                }
+
+                // 'slot - here + elsewhere', as 'slot - (here - elsewhere)'.
+                let here = c.constSub(c.getOperand(distance, 1), c.constInt(i64, U64(SharedRefs.elsewhere), 0))
+                c.replaceAllUsesWith(distance, c.constSub(c.constPtrToInt(slot, i64), here))
+            }
+        }
+    }
+
+    /// LLVMPtrToInt and LLVMSub.
+    static var pointerToInteger: CInt => 39
+    static var subtraction: CInt => 10
+
+    /// The runtime's module as a shared library has it: what is hidden is
+    /// exported, its thread-locals are where the loader puts those of what
+    /// the program is linked with, and it knows that there are other images
+    /// ('linked_images', runtime/objects.c), so that a release ships one
+    /// bitcode for both. What is wrong, or none.
+    fn shareRuntime() -> String? {
+        var function = c.getFirstFunction(llvmModule)
+        while !function.isNull {
+            if c.getVisibility(function) == 1 {
+                c.setVisibility(function, 2)
+            }
+
+            function = c.getNextFunction(function)
+        }
+
+        var known = false
+        var variable = c.getFirstGlobal(llvmModule)
+        while !variable.isNull {
+            if c.getVisibility(variable) == 1 {
+                c.setVisibility(variable, 2)
+            }
+
+            if c.isThreadLocal(variable) != 0 {
+                c.setThreadLocalMode(variable, LlvmNative.initialExec)
+            }
+
+            if name(of: variable) == "linked_images" {
+                c.setInitializer(variable, c.constInt(c.globalGetValueType(variable), 1, 0))
+                known = true
+            }
+
+            variable = c.getNextGlobal(variable)
+        }
+
+        return known ? none : "the runtime has no 'linked_images' to be told of other images by"
+    }
+
+    /// The function code reads such a reference with, inlined wherever it is
+    /// called: the module's own.
+    static var reference: String => "\"sable.ref\""
+
+    fn defineReference() {
+        let made = function(LlvmNative.reference, functionType(.pointer, [.pointer], variadic: false))
+        c.setLinkage(made, 8)
+        for name in ["alwaysinline", "nounwind"] {
+            c.addAttributeAtIndex(made, .truncating(-1), c.createEnumAttribute(context, kind(name), 0))
+        }
+
+        writeReference(made)
+    }
+
+    /// LLVMInitialExecTLSModel.
+    static var initialExec: CInt => 3
+
+    /// The body of 'fn(ref) -> pointer': what the 'SableRef' at the address
+    /// points at, null, this image's or another's.
+    fn writeReference(_ function: LlvmRef) {
+        let block = { (name: String) in
+            let made = name.withCString { self.c.createBasicBlockInContext(self.context, $0.pointer) }
+            self.c.appendExistingBasicBlock(function, made)
+            return made
+        }
+
+        let start = block("")
+        let present = block("present")
+        let elsewhere = block("elsewhere")
+        let here = block("here")
+        let absent = block("absent")
+        let builder = c.createBuilderInContext(context)
+        let from = c.getParam(function, 0)
+        c.positionBuilderAtEnd(builder, start)
+        let bits = c.buildLoad2(builder, i64, from, unnamed)
+        c.setAlignment(bits, 8)
+        attach(bits, LoadFacts.unchanging)
+        // LLVMIntEQ, LLVMIntSGT.
+        _ = c.buildCondBr(builder, c.buildICmp(builder, 32, bits, c.constInt(i64, 0, 0), unnamed), absent, present)
+        c.positionBuilderAtEnd(builder, present)
+        _ = c.buildCondBr(builder, c.buildICmp(builder, 38, bits, c.constInt(i64, U64(SharedRefs.least), 0), unnamed), elsewhere, here)
+        c.positionBuilderAtEnd(builder, elsewhere)
+        let distance = c.buildBinOp(builder, LlvmNative.subtraction, bits, c.constInt(i64, U64(SharedRefs.elsewhere), 0), unnamed)
+        let slot = c.buildGep2(builder, i8, from, list([distance]), 1, unnamed)
+        let held = c.buildLoad2(builder, pointer, slot, unnamed)
+        c.setAlignment(held, 8)
+        attach(held, LoadFacts.unchanging)
+        _ = c.buildRet(builder, held)
+        c.positionBuilderAtEnd(builder, here)
+        _ = c.buildRet(builder, c.buildGep2(builder, i8, from, list([bits]), 1, unnamed))
+        c.positionBuilderAtEnd(builder, absent)
+        _ = c.buildRet(builder, nullPointer)
+        c.disposeBuilder(builder)
+    }
+}
+
+/// What a shared library defines for others, read from the file the linker
+/// wrote, which is what a program may count on: the names of its dynamic
+/// symbol table, and what each type's record says it conforms to.
+public final class ElfLibrary {
+    let bytes: U8[]
+
+    /// Where each section's bytes go as the library is loaded, and are in the file.
+    var placed: (address: Int, count: Int, offset: Int)[] = []
+
+    /// The names it defines, each at its address, and those by address.
+    var symbols: Dictionary<String, Int> = [:]
+    var names: Dictionary<Int, String> = [:]
+
+    /// The words the loader fills with another image's address, by whose.
+    var filled: Dictionary<Int, String> = [:]
+
+    init(_ bytes: U8[]) {
+        self.bytes = bytes
+    }
+
+    /// The library whose file's bytes they are: none where they are not of a
+    /// 64-bit little-endian ELF file, or its tables are not where it says.
+    public static fn read(_ bytes: U8[]) -> ElfLibrary? {
+        let library = ElfLibrary(bytes)
+        return library.load() ? library : none
+    }
+
+    fn load() -> Bool {
+        guard bytes.count >= 64, bytes[0] == 0x7F, bytes[1] == 0x45, bytes[2] == 0x4C, bytes[3] == 0x46, bytes[4] == 2, bytes[5] == 1 else {
+            return false
+        }
+
+        guard let sections = number(40, 8), let size = number(58, 2), let count = number(60, 2), size >= 64 else {
+            return false
+        }
+
+        var table = -1
+        var relocations: (offset: Int, count: Int)[] = []
+        for i in 0..<count {
+            let header = sections + i * size
+            guard let kind = number(header + 4, 4), let address = number(header + 16, 8), let offset = number(header + 24, 8), let length = number(header + 32, 8) else {
+                return false
+            }
+
+            if address != 0 && kind != ElfLibrary.noBits {
+                placed.append((address: address, count: length, offset: offset))
+            }
+
+            if kind == ElfLibrary.dynamicSymbols {
+                table = header
+            } else if kind == ElfLibrary.relocationTable {
+                relocations.append((offset: offset, count: length / 24))
+            }
+        }
+
+        guard table >= 0, let offset = number(table + 24, 8), let length = number(table + 32, 8), let link = number(table + 40, 4), let strings = number(sections + link * size + 24, 8) else {
+            return false
+        }
+
+        var byIndex: String[] = []
+        for i in 0..<length / 24 {
+            let at = offset + i * 24
+            guard let start = number(at, 4), let section = number(at + 6, 2), let address = number(at + 8, 8), let name = text(strings + start) else {
+                return false
+            }
+
+            byIndex.append(name)
+            // Defined, and global or weak.
+            let binding = Int(bytes[at + 4]) >> 4
+            if section != 0 && (binding == 1 || binding == 2) {
+                symbols[name] = address
+                names[address] = name
+            }
+        }
+
+        for (start, entries) in relocations {
+            for i in 0..<entries {
+                guard let place = number(start + i * 24, 8), let symbol = number(start + i * 24 + 12, 4) else {
+                    return false
+                }
+
+                if symbol != 0 && symbol < byIndex.count {
+                    filled[place] = byIndex[symbol]
+                }
+            }
+        }
+
+        return true
+    }
+
+    /// SHT_NOBITS, SHT_DYNSYM and SHT_RELA.
+    static var noBits: Int => 8
+    static var dynamicSymbols: Int => 11
+    static var relocationTable: Int => 4
+
+    /// A line for each name it defines, in order; a type's record's with the
+    /// protocols it says the type conforms to after it, by their
+    /// descriptors' names, a tab before each.
+    public fn lines() -> String[] {
+        var lines: String[] = []
+        for name in symbols.map({ $0.0 }).sorted() {
+            lines.append(name.hasPrefix("sable.type.") ? ([[name], conformances(symbols[name]!)].flatMap { $0 }).joined(separator: "\t") : name)
+        }
+
+        return lines
+    }
+
+    /// The names of the protocols' descriptors a type's record at 'address'
+    /// refers to: 'SableTypeMetadata' and 'SableConformance' (runtime/objects.c).
+    fn conformances(_ address: Int) -> String[] {
+        guard let count = word(address + 24), count > 0, let records = target(address + 32) else {
+            return []
+        }
+
+        var found: String[] = []
+        for i in 0..<count {
+            if let named = target(records + i * 16).flatMap({ self.names[$0] }) ?? elsewhere(records + i * 16) {
+                found.append(named)
+            }
+        }
+
+        return found
+    }
+
+    /// What the reference at an address points at in this library.
+    fn target(_ address: Int) -> Int? {
+        guard let bits = word(address), bits != 0, bits <= SharedRefs.least else {
+            return none
+        }
+
+        return address + bits
+    }
+
+    /// The name of what it points at in another image.
+    fn elsewhere(_ address: Int) -> String? {
+        guard let bits = word(address), bits > SharedRefs.least else {
+            return none
+        }
+
+        return filled[address + bits - SharedRefs.elsewhere]
+    }
+
+    /// The word the library has at an address, before the loader.
+    fn word(_ address: Int) -> Int? {
+        for section in placed {
+            if address >= section.address && address + 8 <= section.address + section.count {
+                let at = section.offset + address - section.address
+                guard at + 8 <= bytes.count else {
+                    return none
+                }
+
+                var value = U64(0)
+                for i in 0..<8 {
+                    value |= U64(bytes[at + i]) << U64(i * 8)
+                }
+
+                return .truncating(value)
+            }
+        }
+
+        return none
+    }
+
+    /// A number of the file's own headers, none below zero.
+    fn number(_ at: Int, _ size: Int) -> Int? {
+        guard at >= 0, at <= bytes.count - size else {
+            return none
+        }
+
+        var value = U64(0)
+        for i in 0..<size {
+            value |= U64(bytes[at + i]) << U64(i * 8)
+        }
+
+        return value > U64(Int.max) ? none : Int(value)
+    }
+
+    fn text(_ start: Int) -> String? {
+        var end = start
+        while end >= 0 && end < bytes.count && bytes[end] != 0 {
+            end += 1
+        }
+
+        return start >= 0 && end < bytes.count ? .fromUtf8Lossy(bytes[start..<end]) : none
+    }
+}

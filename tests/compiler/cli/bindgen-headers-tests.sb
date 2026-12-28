@@ -133,3 +133,138 @@ fn main() {
     let made = item(link: list(), held: other(hidden: 4))
     print("\(made.link.next.isNull) \(made.held.hidden)")
 }
+//=== the-members-of-a-struct-or-union-with-no-name-are-the-outer-ones
+//@ steps
+// #3246: C11's nameless members were no field's, so the whole struct was left out. Sizes, offsets
+// and values are C's: a union, a struct, one in the other, more than one, after a bit-field, under
+// a '#pragma pack' that changes nothing, and in a header only included. One declared with its name
+// and no field is a member to Microsoft's compilers alone.
+sable bindgen shapes.h --module Shapes -o linux.sb -- -I. --target=x86_64-unknown-linux-gnu | -
+file linux.sb | grep public (var|struct)|^//   
+sable check --target x86_64-unknown-linux-gnu linux.sb | -
+sable bindgen alone.h --module Alone -o windows.sb -- --target=x86_64-pc-windows-msvc | -
+file windows.sb | grep public (var|struct)
+sable bindgen alone.h --module Alone -o windows.sb -- --target=x86_64-unknown-linux-gnu | -
+file windows.sb | grep public (var|struct)
+sable bindgen shapes.h --module Shapes -o src/shapes.sb -- -I. | -
+$ {python} -I native.py
+sable run -q
+//--- inner.h
+struct included { char tag; union { short low; double real; }; };
+//--- alone.h
+struct Named { struct Declared { int q; } *at; struct Alone { long long w; }; struct Alone after; };
+//--- shapes.h
+#include <stddef.h>
+#include "inner.h"
+struct A { int k; union { int x; float y; }; int z; };
+struct B { int k; struct { int x; float y; }; int z; };
+struct Aligned { char k; struct { char a; double b; }; char z; };
+union Vector { struct { float x, y; union { float z; int bits; }; }; float all[3]; };
+struct Two { char tag; union { int one; char first; }; struct { short in; void *there; }; int anonymous3; };
+struct Bits { unsigned on : 3; union { unsigned char low; unsigned short both; struct { unsigned mode : 4, level : 12; }; }; int last; };
+#pragma pack(push, 8)
+struct Marked { char tag; union { int i; double d; }; int last; };
+#pragma pack(pop)
+#pragma pack(push, 1)
+struct Tight { char tag; union { int i; double d; }; int last; };
+#pragma pack(pop)
+struct Long { int first; union { long double wide; int narrow; }; };
+#define PAIR(a, b) struct { int a; } a##_; struct { double b; } b##_;
+struct FromMacro { PAIR(p, q) int last; };
+struct Holds { char c; struct included in; union Vector v; };
+size_t shape(int which);
+int read_a(const struct A *a);
+int read_two(const struct Two *t);
+void set_bits(struct Bits *b);
+float length(const union Vector *v);
+int by_value(struct A a);
+struct A given(int x);
+//--- shapes.c
+#include "shapes.h"
+#define SIZE(n, T, m) case n: return sizeof(T) * 1000 + offsetof(T, m);
+size_t shape(int which) {
+    switch (which) {
+    SIZE(0, struct A, z)
+    SIZE(1, struct B, z)
+    SIZE(2, struct Aligned, b)
+    SIZE(3, union Vector, bits)
+    SIZE(4, struct Two, there)
+    SIZE(5, struct Bits, last)
+    SIZE(6, struct Marked, d)
+    SIZE(7, struct Holds, v)
+    SIZE(8, struct included, real)
+    }
+    return 0;
+}
+int read_a(const struct A *a) { return a->k * 100 + a->x * 10 + a->z; }
+int read_two(const struct Two *t) { return t->one + t->in + (t->there == t) * 1000 + t->anonymous3; }
+void set_bits(struct Bits *b) { b->on = 5; b->mode = 9; b->level = 300; b->last = 4; }
+float length(const union Vector *v) { return v->x + v->y * 10 + v->z * 100; }
+int by_value(struct A a) { return a.k * 100 + a.x * 10 + a.z; }
+struct A given(int x) { struct A a = { .k = 5, .x = x, .z = 6 }; return a; }
+//--- native.py
+import os, shutil, subprocess
+os.makedirs("c", exist_ok=True)
+subprocess.run(["clang", "-O1", "-w", "-I.", "-c", "shapes.c", "-o", "shapes.o"], check=True)
+made = "c/shapes_c.lib" if os.name == "nt" else "c/libshapes_c.a"
+subprocess.run([shutil.which("llvm-ar") or "ar", "rcs", made, "shapes.o"], check=True, stdout=subprocess.DEVNULL)
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    linkedLibraries: [.library("shapes_c", paths: ["c"])],
+}
+//--- src/main.sb
+module Main
+
+import Sable.Interop
+import Shapes
+
+fn hold<T, F>(_ which: CInt, _ field: FieldPath<T, F>) {
+    let ours = MemoryLayout<T>.size * 1000 + MemoryLayout<T>.offset(of: field)
+    print("\(which): \(ours as CSize == shape(which) ? "as C has it" : "\(ours), C's \(shape(which))")")
+}
+
+fn main() {
+    hold(0, \A.z)
+    hold(1, \B.z)
+    hold(2, \Aligned.anonymous.b)
+    hold(4, \Two.anonymous2.there)
+    hold(5, \Bits.last)
+    hold(7, \Holds.v)
+    print("\(MemoryLayout<Vector>.size) \(MemoryLayout<Marked>.size) \(MemoryLayout<included>.size)")
+
+    var a = A(k: 1, z: 3)
+    a.x = 2
+    unsafe { print(Memory.withPointer(to: &a) { p in unsafe { return read_a(p) } }) }
+    a.y = 1.0
+    print("\(a.x) \(a.z)")
+    var b = B()
+    b.x = 4
+    b.y = 2.5
+    print("\(b.anonymous.x) \(b.y)")
+
+    var two = Two(anonymous3: 7)
+    two.one = 20
+    two.in_ = 300
+    print(Memory.withPointer(to: &two) { p in
+        unsafe {
+            p.pointer(to: \.anonymous2.there).store(p.cast(to: Opaque.self))
+            return read_two(p)
+        }
+    })
+    var bits = Bits()
+    Memory.withPointer(to: &bits) { p in unsafe { set_bits(p) } }
+    print("\(bits.on) \(bits.mode) \(bits.level) \(bits.last)")
+    bits.level = 5
+    print("\(bits.mode) \(bits.level) \(bits.low)")
+
+    var vector = Vector(all: [1.0, 2.0, 0.0])
+    vector.z = 3.0
+    let sum = Memory.withPointer(to: &vector) { p in unsafe { return length(p) } }
+    print("\(sum) \(vector.all[2]) \(vector.anonymous.bits)")
+    a.x = 9
+    print("\(by_value(a)) \(given(8).x) \(given(8).z)")
+}

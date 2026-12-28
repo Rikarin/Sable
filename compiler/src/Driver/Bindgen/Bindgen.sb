@@ -236,6 +236,18 @@ final class BindgenContext {
     /// The header's records by id, as C spells their type for a probe.
     var cSpelling: [String: String] = [:]
 
+    /// The fields of a struct or union C gives no name ('union { int x; };'),
+    /// by id: the name each has in Sable. Their members are the outer's too.
+    var nameless: [String: String] = [:]
+
+    /// The records of those fields, by id: how C spells the type of the
+    /// record whose members theirs are, "" where it has no spelling.
+    var membersOf: [String: String] = [:]
+
+    /// Records with no name that clang's spelling does not tell apart, as a
+    /// macro declares each at the same place.
+    var alike: Set<String> = Set()
+
     /// The records packed, or aligned, their own way that are bound, by id.
     var ownLayouts: [String: OwnLayout] = [:]
 
@@ -649,9 +661,29 @@ struct Bindgen {
 
     /// The structs and unions declared in the fields of the record, and in
     /// theirs: each a type of its own, named by its own name or, with none,
-    /// by the struct's and the field's ('WGPUNativeDisplayHandle_data').
+    /// by the struct's and the field's ('WGPUNativeDisplayHandle_data'). One
+    /// that is the type of no field is only declared there. A field with no
+    /// name either, whose members C has as the struct's, is 'anonymous'.
     static fn nestedRecords(_ record: ClangNode, _ outer: String, _ context: BindgenContext) {
         let parts = ClangJson.objects(record, "inner")
+        let outerId = ClangJson.id(record)
+        let outerSpelling = context.cSpelling[outerId] ?? context.membersOf[outerId] ?? ""
+        var members: Set<String> = Set()
+        for part in parts {
+            members.insert(Bindgen.nameOf(part))
+        }
+
+        for part in parts where ClangJson.kind(part) == "FieldDecl" && !Bindgen.isBitfield(part) && Bindgen.nameOf(part).isEmpty {
+            var name = "anonymous"
+            var count = 1
+            while !members.insert(name) {
+                count += 1
+                name = "anonymous\(count)"
+            }
+
+            context.nameless[ClangJson.id(part)] = name
+        }
+
         for p in 0..<parts.count {
             let tag = ClangJson.string(parts[p], "tagUsed")
             if ClangJson.kind(parts[p]) != "RecordDecl" || !ClangJson.has(parts[p], "completeDefinition") || (tag != "struct" && tag != "union") {
@@ -667,25 +699,40 @@ struct Bindgen {
                 }
             }
 
-            guard let fieldNode = field, !ClangJson.has(fieldNode, "isImplicit"), let fieldName = ClangJson.string(fieldNode, "name"), !fieldName.isEmpty else {
-                continue
+            // The field may be an array of it, or a pointer to it or to a function that gives it.
+            let ownName = Bindgen.nameOf(parts[p])
+            let ownSpelling = Bindgen.tagSpelling(parts[p])
+            let (declared, steps) = Bindgen.declaredType(field.map { Bindgen.strip(Bindgen.qualType($0)) } ?? "")
+            var spelled = Bindgen.strip(declared)
+            var fieldName = ""
+            if ownName.isEmpty {
+                guard let fieldNode = field, spelled.contains(character: '(') else {
+                    continue
+                }
+
+                fieldName = context.nameless[ClangJson.id(fieldNode)] ?? Bindgen.nameOf(fieldNode)
+            } else {
+                // One of a name may be no field's, and is bound for itself.
+                spelled = ownSpelling
             }
 
-            // The field may be an array of it, or a pointer to it or to a function that gives it.
-            let (declared, steps) = Bindgen.declaredType(Bindgen.strip(Bindgen.qualType(fieldNode)))
-            let spelled = Bindgen.strip(declared)
-            let ownName = ClangJson.string(parts[p], "name") ?? ""
             let name = Bindgen.identifier(ownName.isEmpty ? "\(outer)_\(fieldName)" : ownName)
             let id = ClangJson.id(parts[p])
+            if let other = context.recordBySpelling[spelled], ClangJson.id(other) != id {
+                context.alike.insert(id)
+                context.alike.insert(ClangJson.id(other))
+            }
+
             context.structs[id] = name
             context.structByName[spelled] = name
             context.kinds[name] = tag == "union" ? .Union : .Struct
             context.records[id] = parts[p]
             context.recordBySpelling[spelled] = parts[p]
-            let outerId = ClangJson.id(record)
             if !ownName.isEmpty {
-                context.cSpelling[id] = (tag ?? "") + " " + ownName
-            } else if let outerSpelling = context.cSpelling[outerId], let through = steps {
+                context.cSpelling[id] = ownSpelling
+            } else if let fieldNode = field, context.nameless[ClangJson.id(fieldNode)] != none {
+                context.membersOf[id] = outerSpelling
+            } else if !outerSpelling.isEmpty, let through = steps {
                 // An element of the field's type, through each of its pointers and its arrays' dimensions.
                 context.cSpelling[id] = "__typeof__(((\(outerSpelling) *)0)->\(fieldName)\("[0]".repeated(through)))"
             }
@@ -1050,6 +1097,31 @@ struct Bindgen {
 
     /// Whether a field is a bit-field.
     static fn isBitfield(_ field: ClangNode) -> Bool => ClangJson.has(field, "isBitfield")
+
+    /// What a field is called in Sable: a name of its own where C gives it none.
+    static fn fieldName(_ field: ClangNode, _ context: BindgenContext) -> String {
+        return context.nameless[ClangJson.id(field)] ?? Bindgen.identifier(Bindgen.nameOf(field))
+    }
+
+    /// The struct or union a field with no name is.
+    static fn namelessRecord(_ field: ClangNode, _ context: BindgenContext) -> ClangNode? {
+        if context.nameless[ClangJson.id(field)] == none {
+            return none
+        }
+
+        let spelled = Bindgen.strip(Bindgen.qualType(field))
+        if let nested = context.recordBySpelling[spelled] {
+            return nested
+        }
+
+        for (_, record) in context.records {
+            if Bindgen.tagSpelling(record) == spelled {
+                return record
+            }
+        }
+
+        return none
+    }
 
     /// A node's name, "" for none.
     static fn nameOf(_ node: ClangNode) -> String => ClangJson.string(node, "name") ?? ""

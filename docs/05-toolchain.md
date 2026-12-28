@@ -1151,7 +1151,10 @@ a constant of its type. A constant at a limit of a type whose width each
 platform gives is that limit, not the value it has where bindgen runs
 (`ULONG_MAX` as an `unsigned long` is `CUnsignedLong.max`, `LONG_MAX` as one
 `CUnsignedLong.max >> 1`), so the binding holds for every target. A struct or union declared in a field
-(`union { ... } data`) is a type of its own, `<Struct>_<field>`.
+(`union { ... } data`) is a type of its own, `<Struct>_<field>`; one that C
+gives no field for (`union { int x; };`) is in a field `anonymous`, and its
+members are properties of the outer struct as they are C's, `s.x` (#3246). Each
+of those is where a probe says C has it, or the struct is left out.
 `--bind-from <dir or header>` binds too what the headers include from a
 directory, so that an umbrella of nothing but includes (SDL's `SDL.h`) binds
 its library, or one header, where it lies among other libraries'

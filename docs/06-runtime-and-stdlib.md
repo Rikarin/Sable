@@ -4361,8 +4361,12 @@ place.
   it under the child's lock, the lock a signal is sent under: a signal never
   goes to an identifier that may be another process's. A child is reaped
   whether or not it is waited for. `kill(tree: true)` ends the job a child
-  was put in before it ran on Windows; elsewhere it stops each process, then
-  ends its children and it, which does not reach one whose parent has ended.
+  was put in before it ran on Windows; elsewhere it stops each process, waits
+  until nothing of it runs (one in a `fork` goes on to the end of it), and
+  lists what they started until nothing new comes, then ends them all. It does
+  not reach one whose parent had ended before. A process is signaled only
+  while it is the one that was listed: by its start, and on Linux through a
+  descriptor of it.
 - **Signals.** The handler notes the signal and writes to a pipe; a thread
   reads it and wakes the tasks listening. What the signal did before is put
   back when the last of them goes. A task waiting for a signal does not keep

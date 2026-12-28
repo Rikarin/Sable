@@ -7,6 +7,9 @@
 #ifndef SZOMB
 #define SZOMB 5 // sys/proc.h's: ended, and not yet reaped
 #endif
+#ifndef SSTOP
+#define SSTOP 4 // stopped by a signal
+#endif
 #endif
 #else
 #include <sys/syscall.h>
@@ -835,114 +838,6 @@ static int process_signal(const PlatformProcess *process, int signal) {
     return signal_answer(kill((pid_t)process->id, signal));
 }
 
-// The process's children now; how many, in memory the caller frees.
-static pid_t *children_of(pid_t parent, size_t *count) {
-    size_t capacity = 64;
-    pid_t *children = malloc(capacity * sizeof(pid_t));
-    *count = 0;
-#if SABLE_IOS
-    // None: an iOS app starts no program.
-    (void)parent;
-#elif defined(__APPLE__)
-    while (children != NULL) {
-        int bytes = proc_listpids(PROC_PPID_ONLY, (uint32_t)parent, children, (int)(capacity * sizeof(pid_t)));
-        if (bytes <= 0) {
-            break;
-        }
-
-        if ((size_t)bytes >= capacity * sizeof(pid_t)) {
-            // As many as there was room for, so perhaps more.
-            capacity *= 2;
-            free(children);
-            children = malloc(capacity * sizeof(pid_t));
-            continue;
-        }
-
-        // Asked of each again: what is killed is the parent's, surely.
-        for (size_t i = 0; i < (size_t)bytes / sizeof(pid_t); i++) {
-            struct proc_bsdshortinfo info;
-            if (children[i] > 1 && proc_pidinfo(children[i], PROC_PIDT_SHORTBSDINFO, 0, &info, sizeof info) == (int)sizeof info
-                && info.pbsi_ppid == (uint32_t)parent) {
-                children[(*count)++] = children[i];
-            }
-        }
-
-        break;
-    }
-#else
-    DIR *processes = children == NULL ? NULL : opendir("/proc");
-    if (processes == NULL) {
-        return children;
-    }
-
-    struct dirent *entry;
-    while ((entry = readdir(processes)) != NULL) {
-        char *end;
-        long id = strtol(entry->d_name, &end, 10);
-        if (id <= 0 || *end != '\0') {
-            continue;
-        }
-
-        char name[64], line[512];
-        snprintf(name, sizeof name, "/proc/%ld/stat", id);
-        FILE *status = fopen(name, "re");
-        if (status == NULL) {
-            continue;
-        }
-
-        size_t length = fread(line, 1, sizeof line - 1, status);
-        fclose(status);
-        line[length] = '\0';
-        // "id (name) state parent ...", and a name may hold anything.
-        char *after = strrchr(line, ')');
-        char state;
-        long owner;
-        if (after == NULL || sscanf(after + 1, " %c %ld", &state, &owner) != 2 || owner != (long)parent) {
-            continue;
-        }
-
-        if (*count == capacity) {
-            pid_t *grown = realloc(children, capacity * 2 * sizeof(pid_t));
-            if (grown == NULL) {
-                break;
-            }
-
-            capacity *= 2;
-            children = grown;
-        }
-
-        children[(*count)++] = (pid_t)id;
-    }
-
-    closedir(processes);
-#endif
-    return children;
-}
-
-// Stopped first: a stopped process starts no more, and reaps none, so that
-// its children's identifiers stay theirs while they are killed. Whether the
-// root was, as process_signal_id says it: one this program may not stop is
-// left, with what it started.
-static int kill_tree(pid_t root) {
-    int stopped = root <= 1 ? 1 : signal_answer(kill(root, SIGSTOP));
-    if (stopped != 0) {
-        return stopped;
-    }
-
-    size_t count;
-    pid_t *children = children_of(root, &count);
-    for (size_t i = 0; i < count; i++) {
-        kill_tree(children[i]);
-    }
-
-    free(children);
-    return signal_answer(kill(root, SIGKILL));
-}
-
-static int process_kill_tree(const PlatformProcess *process) {
-    return kill_tree((pid_t)process->id);
-}
-
 static bool parent_watch(int64_t id, bool tree) {
     (void)id, (void)tree;
     return true;
@@ -963,26 +858,6 @@ static void parent_wait(int64_t id) {
     while (child ? getppid() == (pid_t)id : kill((pid_t)id, 0) == 0 || errno == EPERM) {
         struct timespec pause = { .tv_nsec = 250 * 1000 * 1000 };
         nanosleep(&pause, NULL);
-    }
-}
-
-_Noreturn static void process_end_killed(bool tree) {
-    // Twice: this process cannot be stopped while it looks, so another of its
-    // threads may have started one more. (What is killed stays its child,
-    // unreaped, till this one has ended.)
-    for (int i = 0; tree && i < 2; i++) {
-        size_t count;
-        pid_t *children = children_of(getpid(), &count);
-        for (size_t j = 0; j < count; j++) {
-            kill_tree(children[j]);
-        }
-
-        free(children);
-    }
-
-    kill(getpid(), SIGKILL);
-    for (;;) {
-        pause();
     }
 }
 
@@ -1450,6 +1325,460 @@ static PlatformPipe process_end(int64_t id) {
 }
 
 #endif
+
+// ---- A process and what it started -------------------------------------------
+
+#if SABLE_IOS
+
+// None: an iOS app starts no program.
+static int kill_tree(pid_t root, bool itself) {
+    return itself ? signal_answer(kill(root, SIGKILL)) : 0;
+}
+
+#else
+
+// A process as the system lists it: its parent, and its mark (process_mark's,
+// -1 where this user is not told), which tells it from another that is given
+// its identifier after it.
+typedef struct TreeProcess {
+    pid_t id, parent;
+    int64_t mark;
+    int64_t member; // where it is in the tree, or -1
+} TreeProcess;
+
+// One of the tree. 'parent' is its parent's place there.
+typedef struct TreeMember {
+    pid_t id;
+    int64_t mark, parent;
+    bool sent;    // the signal to stop
+    bool settled; // it starts no more: stopped, ended, or not to be stopped
+} TreeMember;
+
+typedef struct ProcessTree {
+    TreeMember *members;
+    size_t count, capacity;
+    long patience; // microseconds left to wait for processes to stop, for all of the tree
+} ProcessTree;
+
+enum { TREE_GONE, TREE_SEEN, TREE_UNKNOWN };
+
+#if defined(__APPLE__)
+
+#include <mach/thread_info.h>
+
+static int tree_look(pid_t id, TreeProcess *seen) {
+    struct proc_bsdinfo bsd;
+    struct proc_bsdshortinfo brief;
+    *seen = (TreeProcess){ .id = id, .mark = -1, .member = -1 };
+    if (proc_pidinfo(id, PROC_PIDTBSDINFO, 0, &bsd, PROC_PIDTBSDINFO_SIZE) == PROC_PIDTBSDINFO_SIZE) {
+        seen->parent = (pid_t)bsd.pbi_ppid;
+        seen->mark = apple_mark(&bsd);
+        return TREE_SEEN;
+    }
+
+    if (proc_pidinfo(id, PROC_PIDT_SHORTBSDINFO, 0, &brief, PROC_PIDT_SHORTBSDINFO_SIZE) == PROC_PIDT_SHORTBSDINFO_SIZE) {
+        seen->parent = (pid_t)brief.pbsi_ppid;
+        return TREE_SEEN;
+    }
+
+    return TREE_GONE;
+}
+
+// Every process there is, in memory the caller frees.
+static TreeProcess *tree_processes(size_t *count) {
+    *count = 0;
+    int capacity = 1024, listed;
+    pid_t *ids = NULL;
+    while (true) {
+        free(ids);
+        ids = malloc((size_t)capacity * sizeof(pid_t));
+        if (ids == NULL) {
+            return NULL;
+        }
+
+        // As many as there was room for: perhaps more.
+        listed = proc_listallpids(ids, capacity * (int)sizeof(pid_t));
+        if (listed < capacity) {
+            break;
+        }
+
+        capacity *= 2;
+    }
+
+    TreeProcess *all = listed <= 0 ? NULL : malloc((size_t)listed * sizeof *all);
+    for (int i = 0; all != NULL && i < listed; i++) {
+        if (ids[i] > 1 && tree_look(ids[i], &all[*count]) == TREE_SEEN) {
+            (*count)++;
+        }
+    }
+
+    free(ids);
+    return all;
+}
+
+// Whether nothing of the process runs. That its state is "stopped" does not
+// say so: it is from the moment the signal is sent, while a thread in the
+// kernel goes on to the end of its call, a fork's too, and stops only as it
+// would return. So no thread may be running, or in a wait that no signal ends.
+static bool tree_is_still(pid_t id) {
+    struct proc_bsdshortinfo brief;
+    if (proc_pidinfo(id, PROC_PIDT_SHORTBSDINFO, 0, &brief, PROC_PIDT_SHORTBSDINFO_SIZE) != PROC_PIDT_SHORTBSDINFO_SIZE
+        || brief.pbsi_status == SZOMB) {
+        return true;
+    }
+
+    if (brief.pbsi_status != SSTOP) {
+        return false;
+    }
+
+    // Not told of another user's threads, which this one cannot stop either.
+    struct proc_taskinfo task;
+    if (proc_pidinfo(id, PROC_PIDTASKINFO, 0, &task, PROC_PIDTASKINFO_SIZE) != PROC_PIDTASKINFO_SIZE || task.pti_threadnum <= 0) {
+        return true;
+    }
+
+    size_t room = ((size_t)task.pti_threadnum + 16) * sizeof(uint64_t);
+    uint64_t *threads = malloc(room);
+    int bytes = threads == NULL ? 0 : proc_pidinfo(id, PROC_PIDLISTTHREADS, 0, threads, (int)room);
+    bool still = task.pti_numrunning == 0;
+    for (size_t i = 0; still && bytes > 0 && i < (size_t)bytes / sizeof(uint64_t); i++) {
+        struct proc_threadinfo thread;
+        if (proc_pidinfo(id, PROC_PIDTHREADINFO, threads[i], &thread, PROC_PIDTHREADINFO_SIZE) == PROC_PIDTHREADINFO_SIZE) {
+            still = thread.pth_run_state != TH_STATE_RUNNING && thread.pth_run_state != TH_STATE_UNINTERRUPTIBLE;
+        }
+    }
+
+    free(threads);
+    return still;
+}
+
+// macOS has no handle of a process to signal: only the moment between the
+// look and the signal is left in which it could end and another be given its
+// identifier, and identifiers are given in turn, so not again at once.
+static int tree_send(const TreeMember *member, int signal) {
+    TreeProcess now;
+    if (tree_look(member->id, &now) != TREE_SEEN || now.mark != member->mark) {
+        return 1;
+    }
+
+    return signal_answer(kill(member->id, signal));
+}
+
+#else
+
+// Its state, parent and start: fields 3, 4 and 22 of its stat.
+static int tree_look(pid_t id, TreeProcess *seen) {
+    size_t length;
+    *seen = (TreeProcess){ .id = id, .mark = -1, .member = -1 };
+    char *fields = proc_file(id, "stat", &length);
+    if (fields == NULL) {
+        return errno == EMFILE || errno == ENFILE || errno == ENOMEM ? TREE_UNKNOWN : TREE_GONE;
+    }
+
+    // "id (name) state parent ...", and a name may hold anything.
+    char *closing = strrchr(fields, ')');
+    long parent = 0;
+    unsigned long long start = 0;
+    int parsed = closing == NULL ? 0
+        : sscanf(closing + 1, " %*c %ld %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %llu", &parent, &start);
+    free(fields);
+    if (parsed != 2) {
+        return TREE_GONE;
+    }
+
+    seen->parent = (pid_t)parent;
+    seen->mark = (int64_t)start;
+    return TREE_SEEN;
+}
+
+// Every process there is, in memory the caller frees. Zombies too: one's
+// first thread may have ended and others run.
+static TreeProcess *tree_processes(size_t *count) {
+    *count = 0;
+    DIR *processes = opendir("/proc");
+    if (processes == NULL) {
+        return NULL;
+    }
+
+    size_t capacity = 512;
+    TreeProcess *all = malloc(capacity * sizeof *all);
+    struct dirent *entry;
+    while (all != NULL && (entry = readdir(processes)) != NULL) {
+        char *end;
+        long id = strtol(entry->d_name, &end, 10);
+        if (id <= 1 || *end != '\0') {
+            continue;
+        }
+
+        if (*count == capacity) {
+            TreeProcess *grown = realloc(all, capacity * 2 * sizeof *all);
+            if (grown == NULL) {
+                break;
+            }
+
+            capacity *= 2;
+            all = grown;
+        }
+
+        if (tree_look((pid_t)id, &all[*count]) == TREE_SEEN) {
+            (*count)++;
+        }
+    }
+
+    closedir(processes);
+    return all;
+}
+
+// Whether nothing of the process runs: each of its threads is stopped or has
+// ended. One in a fork is not until it has done it. Looked at twice, as one
+// thread may have started another after the first list was made, which stops
+// before it does anything once the rest have.
+static bool tree_is_still(pid_t id) {
+    char name[64];
+    snprintf(name, sizeof name, "/proc/%ld/task", (long)id);
+    for (int look = 0; look < 2; look++) {
+        DIR *threads = opendir(name);
+        if (threads == NULL) {
+            return true;
+        }
+
+        bool still = true;
+        struct dirent *entry;
+        while (still && (entry = readdir(threads)) != NULL) {
+            char *end;
+            long thread = strtol(entry->d_name, &end, 10);
+            if (thread <= 0 || *end != '\0') {
+                continue;
+            }
+
+            char what[48];
+            size_t length;
+            snprintf(what, sizeof what, "task/%ld/stat", thread);
+            char *fields = proc_file(id, what, &length);
+            char *closing = fields == NULL ? NULL : strrchr(fields, ')');
+            char state = 'X';
+            if (closing != NULL) {
+                sscanf(closing + 1, " %c", &state);
+            }
+
+            free(fields);
+            still = strchr("TtZXx", state) != NULL;
+        }
+
+        closedir(threads);
+        if (!still) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// Sent by a descriptor of the process (Linux 5.3): opened before it is looked
+// at, so that what is signaled is what was looked at, whatever has ended
+// since.
+static int tree_send(const TreeMember *member, int signal) {
+    int process = (int)process_end(member->id);
+    TreeProcess now;
+    int look = tree_look(member->id, &now);
+    int answer;
+    if (look == TREE_GONE || (look == TREE_SEEN && now.mark != member->mark)) {
+        answer = 1;
+    } else if (look == TREE_UNKNOWN && signal != SIGKILL) {
+        answer = 3;
+    } else {
+        // With no more files to open it cannot be looked at. What was stopped
+        // is not left so, and nothing has reaped it: its parent is stopped.
+#ifndef SYS_pidfd_send_signal
+#define SYS_pidfd_send_signal 424 // on every architecture there is a Sable for
+#endif
+        int sent = process < 0 ? -1 : (int)syscall(SYS_pidfd_send_signal, process, signal, NULL, 0);
+        answer = signal_answer(process < 0 || (sent != 0 && errno == ENOSYS) ? kill(member->id, signal) : sent);
+    }
+
+    if (process >= 0) {
+        close(process);
+    }
+
+    return answer;
+}
+
+#endif
+
+static int tree_order(const void *left, const void *right) {
+    pid_t a = ((const TreeProcess *)left)->id, b = ((const TreeProcess *)right)->id;
+    return a < b ? -1 : a > b;
+}
+
+static TreeProcess *tree_find(TreeProcess *all, size_t count, pid_t id) {
+    TreeProcess key = { .id = id };
+    return count == 0 ? NULL : bsearch(&key, all, count, sizeof key, tree_order);
+}
+
+static bool tree_add(ProcessTree *tree, TreeMember member) {
+    if (tree->count == tree->capacity) {
+        size_t capacity = tree->capacity == 0 ? 64 : tree->capacity * 2;
+        TreeMember *grown = realloc(tree->members, capacity * sizeof *grown);
+        if (grown == NULL) {
+            return false;
+        }
+
+        tree->members = grown;
+        tree->capacity = capacity;
+    }
+
+    tree->members[tree->count++] = member;
+    return true;
+}
+
+// The processes listed once more, and those added that the tree's started,
+// and they did, each after its parent. How many.
+static size_t tree_grow(ProcessTree *tree) {
+    size_t count, before = tree->count;
+    TreeProcess *all = tree_processes(&count);
+    if (all == NULL) {
+        return 0;
+    }
+
+    qsort(all, count, sizeof *all, tree_order);
+    for (size_t i = 0; i < tree->count; i++) {
+        TreeProcess *found = tree_find(all, count, tree->members[i].id);
+        if (found != NULL && found->mark == tree->members[i].mark) {
+            found->member = (int64_t)i;
+        }
+    }
+
+    for (bool more = true; more;) {
+        more = false;
+        for (size_t i = 0; i < count; i++) {
+            TreeProcess *each = &all[i];
+            TreeProcess *parent = each->member >= 0 ? NULL : tree_find(all, count, each->parent);
+            if (parent == NULL || parent->member < 0) {
+                continue;
+            }
+
+            // The parent still runs, and may have ended while the list was
+            // made, its identifier given to another: what began before it is
+            // the other's.
+            if (!tree->members[parent->member].settled && each->mark >= 0 && each->mark < parent->mark) {
+                continue;
+            }
+
+            TreeMember member = { .id = each->id, .mark = each->mark, .parent = parent->member };
+            if (!tree_add(tree, member)) {
+                more = false;
+                break;
+            }
+
+            each->member = (int64_t)tree->count - 1;
+            more = true;
+        }
+    }
+
+    free(all);
+    return tree->count - before;
+}
+
+// Waits until nothing of the process runs, which was sent the signal to stop:
+// it is sent and not yet taken, and what was in a fork goes on to the end of
+// it (#6553). macOS loses the signal to a child of a vfork, so it is sent
+// again.
+static void tree_settle(ProcessTree *tree, TreeMember *member) {
+    for (long pause = 50; !tree_is_still(member->id) && tree->patience > 0; pause = pause < 1000 ? pause * 2 : pause) {
+        struct timespec wait = { .tv_nsec = pause * 1000 };
+        nanosleep(&wait, NULL);
+        tree->patience -= pause;
+        tree_send(member, SIGSTOP);
+    }
+
+    member->settled = true;
+}
+
+// Those not yet stopped, stopped, a generation at a time: a parent in a vfork
+// stops only once its child runs its program or has ended, which it does not
+// where it is stopped first. Whether there were any.
+static bool tree_stop(ProcessTree *tree) {
+    bool any = false;
+    for (bool more = true; more; any = any || more) {
+        more = false;
+        for (size_t i = 0; i < tree->count; i++) {
+            TreeMember *member = &tree->members[i];
+            if (!member->sent && !member->settled && tree->members[member->parent].settled) {
+                member->sent = true;
+                member->settled = tree_send(member, SIGSTOP) != 0;
+                more = true;
+            }
+        }
+
+        // Once each has the signal: they stop side by side.
+        for (size_t i = 0; i < tree->count; i++) {
+            if (!tree->members[i].settled && tree->members[i].sent) {
+                tree_settle(tree, &tree->members[i]);
+                more = true;
+            }
+        }
+    }
+
+    return any;
+}
+
+// All of them stopped before any is killed: a stopped process starts no more,
+// so none is missed; and it reaps none, so that its children's identifiers
+// stay theirs. Listed until nothing new comes, twice, once all are stopped.
+// Whether the root was killed, as process_signal_id says it: one this program
+// may not stop is left, with what it started. Without 'itself' the root is
+// this process, which is not stopped, nor killed.
+//
+// Bounded: by 'patience', for one that does not stop (a disk that does not
+// answer, a child of a vfork that waits), and by the times it is listed, for
+// a tree that grows faster than it is stopped; it is killed as far as it is
+// known.
+static int kill_tree(pid_t root, bool itself) {
+    int stopped = !itself ? 0 : root <= 1 ? 1 : signal_answer(kill(root, SIGSTOP));
+    if (stopped != 0) {
+        return stopped;
+    }
+
+    // The caller's own child, not yet reaped, or this process: its identifier
+    // is its own, and needs no look.
+    TreeProcess first;
+    ProcessTree tree = { .patience = 3 * 1000 * 1000 };
+    if (tree_look(root, &first) == TREE_SEEN && tree_add(&tree, (TreeMember){ .id = root, .mark = first.mark, .sent = itself, .settled = !itself })) {
+        for (int look = 0, quiet = 0; look < 200 && quiet < 2; look++) {
+            bool any = tree_stop(&tree);
+            quiet = tree_grow(&tree) > 0 || any ? 0 : quiet + 1;
+        }
+    }
+
+    // Children first: one is not reaped before its parent is let go on, which
+    // it never is.
+    for (size_t i = tree.count; i-- > 1;) {
+        tree_send(&tree.members[i], SIGKILL);
+    }
+
+    free(tree.members);
+    return itself ? signal_answer(kill(root, SIGKILL)) : 0;
+}
+
+#endif
+
+static int process_kill_tree(const PlatformProcess *process) {
+    return kill_tree((pid_t)process->id, true);
+}
+
+_Noreturn static void process_end_killed(bool tree) {
+    // Twice: this process cannot be stopped while it looks, so another of its
+    // threads may have started one more. (What is killed stays its child,
+    // unreaped, till this one has ended.)
+    for (int i = 0; tree && i < 2; i++) {
+        kill_tree(getpid(), false);
+    }
+
+    kill(getpid(), SIGKILL);
+    for (;;) {
+        pause();
+    }
+}
 
 // ---- Signals ---------------------------------------------------------------
 

@@ -1496,8 +1496,9 @@ try plugin.unload()     // PluginError.InUse while any of its objects is alive
 
 ### Shared libraries (#6554)
 
-A program built with shared libraries (docs/05 §5.4) is several images with
-one runtime, which is in the standard library's. Unlike a plugin's (above),
+A program built with shared libraries (docs/05 §5.4) is several images — it,
+the standard library, and each package it depends on — with one runtime, which
+is in the standard library's. Unlike a plugin's (above),
 they are linked against one another and stay for as long as the process.
 
 - *A type has one record.* The metadata of a type a library declares, and of
@@ -1505,6 +1506,16 @@ they are linked against one another and stay for as long as the process.
   witness tables, its class object and its value witnesses: a program names
   them, and `is` compares addresses as in a static program. A type only the
   program names, `Pair<App.Item, Int>`, has its record in the program.
+- *A record two libraries have.* `Holder<Int>`, of a generic type of one
+  package, may be made by two others that know nothing of one another. Each
+  has the record, in case the other is not there, and the loader takes the one
+  it finds first for every image: a record and a class object that name nothing
+  of the library's own modules (`SharedEdge.isJoined`) are not bound inside the
+  library, as all else it has is, and are of one ELF version in every library,
+  `sable-records`, not the library's. Everything else a library made of such a
+  type — its tables, its functions — is as good as the other's, and is its
+  own. What only one of them knows the type conforms to, by an extension of its
+  own, it registers as it starts, as below, whichever record is taken.
 - *References between records.* A record refers to another by its distance
   (`SableRef`), which the loader cannot fix up. A reference to another
   image's record is the distance to a word of this image that holds the
@@ -1533,8 +1544,10 @@ they are linked against one another and stay for as long as the process.
 - *Globals.* A library's are in it, once. They are set up on first use, as in
   any separately compiled program (docs/05 §5.4), by whichever image reaches
   them, and the program's start is what sets up those whose initial value
-  does something, in the order of a static program; so they end in its
-  reverse as well.
+  does something, a package's among them, in the order of a static program: a
+  package's before those of what depends on it. So they end in its reverse as
+  well, and a loaded library runs no code of its own but what registers its
+  types.
 - *Thread-locals* are the runtime's alone, reached at an offset fixed as
   the program is loaded.
 - *Errors, tasks and `deinit`* need nothing: an error is a returned value, a

@@ -11,7 +11,7 @@ struct PackageUnits {
     /// A binary's units, in the order of PackageBuilder.program: its own
     /// files, the entry first, then each package's library, its own first. What the
     /// generators wrote is in the unit of the file it was written for.
-    static fn of(_ graph: PackageGraph, _ memberName: String, _ bin: BinTarget, _ generated: GeneratedSources) throws(PackageError) -> UnitPlan[] {
+    static fn of(_ graph: PackageGraph, _ memberName: String, _ bin: BinTarget, _ generated: GeneratedSources, shared: Bool = false) throws(PackageError) -> UnitPlan[] {
         let own = graph.packages[memberName]!
         var files: PlannedFile[] = []
         for file in bin.sources {
@@ -19,16 +19,21 @@ struct PackageUnits {
         }
 
         var units = [UnitPlan("bin \(memberName)/\(bin.name)", files)]
-        units.append(contentsOf: try PackageUnits.libraryUnits(graph, memberName, generated))
+        units.append(contentsOf: try PackageUnits.libraryUnits(graph, memberName, generated, shared: shared))
         return units
     }
 
     /// A library's units (LibraryUnits): the member's own library first,
-    /// which leads it, then each dependency's.
-    static fn libraryUnits(_ graph: PackageGraph, _ memberName: String, _ generated: GeneratedSources) throws(PackageError) -> UnitPlan[] {
+    /// which leads it, then each dependency's: with 'shared', each of those
+    /// one unit, a shared library's (SharedLibraries), wherever it is from.
+    static fn libraryUnits(_ graph: PackageGraph, _ memberName: String, _ generated: GeneratedSources, shared: Bool = false) throws(PackageError) -> UnitPlan[] {
         var units: UnitPlan[] = []
         for pkg in graph.closure(memberName) {
-            units.append(contentsOf: try PackageUnits.unitsOf(graph, pkg, generated))
+            if shared && pkg.name != memberName {
+                units.append(try PackageUnits.sharedUnit(graph, pkg, generated))
+            } else {
+                units.append(contentsOf: try PackageUnits.unitsOf(graph, pkg, generated))
+            }
         }
 
         return units
@@ -98,6 +103,33 @@ struct PackageUnits {
         }
 
         return units
+    }
+
+    /// A package's library as the one unit a shared library has. Its files are
+    /// named as the package's, not by where they are, so that it is the same
+    /// library whichever workspace builds it.
+    static fn sharedUnit(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ generated: GeneratedSources) throws(PackageError) -> UnitPlan {
+        let prefix = "\(pkg.name)-\(pkg.version)"
+        var files: PlannedFile[] = []
+        for file in graph.librarySources(pkg) {
+            for (i, source) in (try PackageUnits.withGenerated(graph, pkg, file, generated)).enumerated() {
+                let place = i == 0 ? Workspace.relativePath(file, pkg.pkg.directory) : "generated/\(Path.fileName(source.path))"
+                files.append(source.named("\(prefix)/\(place)"))
+            }
+        }
+
+        var dependencies: String[] = []
+        for needed in graph.closure(pkg.name) where needed.name != pkg.name {
+            dependencies.append(PackageUnits.unitName(needed))
+        }
+
+        var owner = PackageUnit(name: pkg.name, version: pkg.version.toString(), dependencies: dependencies)
+        owner.linkArguments = graph.linkArguments(pkg.name)
+        owner.linkInputs = graph.linkInputs(pkg.name)
+        owner.directory = pkg.isOnDisk ? graph.workspace.relative(pkg.pkg.directory) : none
+        var unit = UnitPlan(PackageUnits.unitName(pkg), files)
+        unit.packageUnit = owner
+        return unit
     }
 
     /// Which unit each of a package's files (with what the generators

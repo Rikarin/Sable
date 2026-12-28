@@ -13,8 +13,14 @@ import Sable.IO
 
 /// A shared library built: where it is, and what it has for what links it.
 struct SharedLibrary {
+    /// The unit it has (BuildUnit.name).
+    let unit: String
     let path: String
     let names: SharedNames
+
+    /// Where the records of the unit are, beside the library: all a program
+    /// is compiled against it by, with its source ('LibraryUnit').
+    var directory: String => Path.directory(path)
 
     var fileName: String => Path.fileName(path)
 }
@@ -78,7 +84,11 @@ struct SharedLibraries {
         let target = settings.native.targetOrHost
         var own = settings.forLibrary
         own.images = SharedEdge(exports: true, imports: none)
-        let native = own.native
+        // What the program links besides is not the library's.
+        var native = own.native
+        native.linkArguments = []
+        native.linkInputs = ""
+        own.nativeGiven = native
         let unit = LibraryUnit(cache, IncrementalBuild.standardLibraryKey(cache, own, library.trees, "none"), settings.profile, "std", target)
         let runtime = NativeBuild.runtime(native, NativeBuild.ltoFlags(native, target.platform, NativeBuild.linksBitcodeFor(native)), cache, profile: settings.profile)
         if !runtime.result.succeeded {
@@ -105,18 +115,143 @@ struct SharedLibraries {
         }
 
         let (directory, made) = cache.getOrCreate(key, settings.profile, { temporary in
-            SharedLibraries.link([unit], runtime, own, Path.join(temporary, fileName), temporary)
+            SharedLibraries.link(unit, runtime.objects, [], own, Path.join(temporary, fileName), temporary)
         })
 
         if !made.succeeded {
             return (library: none, errors: ["internal error: linking the shared standard library failed:\n\(made.output)"])
         }
 
+        return SharedLibraries.read("std", directory, fileName, key.hash)
+    }
+
+    /// A shared library whose entry is made.
+    static fn read(_ unit: String, _ directory: String, _ fileName: String, _ key: String) -> (library: SharedLibrary?, errors: String[]) {
         guard let lines = try? File.readLines(Path.join(directory, SharedLibraries.exportsFile)) else {
             return (library: none, errors: ["the build cache's '\(directory)' cannot be read"])
         }
 
-        return (library: SharedLibrary(path: Path.join(directory, fileName), names: SharedNames(lines, key: key.hash)), errors: [])
+        return (library: SharedLibrary(unit: unit, path: Path.join(directory, fileName), names: SharedNames(lines, key: key)), errors: [])
+    }
+
+    /// Every library a program of the units is linked against: the standard
+    /// library's, then that of each package whose unit is a library, after
+    /// those it depends on. Each is from the build cache, or made now, in a
+    /// build of its own: of its files and of those it depends on, nothing of
+    /// the program's.
+    static fn all(
+        _ units: UnitPlan[], _ fileHashes: String[][], _ library: (program: SourceFile, trees: SourceFile[]), _ options: ParseOptions, _ settings: BuildSettings,
+        _ cache: BuildCache, _ cacheDirectory: String, _ timings: BuildTimings?
+    ) -> (libraries: SharedLibrary[], errors: String[]) {
+        let (standard, errors) = SharedLibraries.standard(library, options, settings, cache, timings)
+        guard let first = standard else {
+            return (libraries: [], errors: errors)
+        }
+
+        var made = [first]
+        var keyed: BuildUnit[] = []
+        for i in 0..<units.count {
+            keyed.append(BuildUnit(units[i].name, [], IncrementalBuild.unitContent(fileHashes[i]), library: units[i].packageUnit != none))
+        }
+
+        let standardEntry = IncrementalBuild.standardLibraryKey(cache, settings.keyingLibraries, library.trees, "none")
+        _ = IncrementalBuild.keyDependencies(keyed, units, units.map { _ in "none" }, standardEntry, settings, cache)
+        for i in (0..<units.count).reversed() {
+            guard let owner = units[i].packageUnit, let entry = keyed[i].entry else {
+                continue
+            }
+
+            let needs = made.filter { $0.unit == first.unit || owner.dependencies.contains($0.unit) }
+            var plans = [units[i]]
+            plans.append(contentsOf: units.filter { owner.dependencies.contains($0.name) })
+            let (built, problems) = SharedLibraries.package(owner, plans, entry, needs, settings, cache, cacheDirectory, timings)
+            guard let shared = built else {
+                return (libraries: [], errors: problems)
+            }
+
+            made.append(shared)
+        }
+
+        return (libraries: made, errors: [])
+    }
+
+    /// A package's library as a shared one: 'plans' are its unit and those of
+    /// the packages it depends on, and 'needs' the libraries that have those.
+    static fn package(
+        _ owner: PackageUnit, _ plans: UnitPlan[], _ entry: CacheKey, _ needs: SharedLibrary[], _ settings: BuildSettings,
+        _ cache: BuildCache, _ cacheDirectory: String, _ timings: BuildTimings?
+    ) -> (library: SharedLibrary?, errors: String[]) {
+        let target = settings.native.targetOrHost
+        let unit = plans[0].name
+        var own = settings
+        var native = own.native
+        native.linkArguments = []
+        native.linkInputs = owner.linkInputs
+        own.nativeGiven = native
+        var dependencies = [entry.hash]
+        dependencies.append(contentsOf: needs.map { $0.names.key })
+        // A folder C libraries are in is where this machine has them, and
+        // says nothing of which they are, as 'linkInputs' does.
+        let key = cache.key("shared", owner.name, owner.version, entry.sourceChecksum, target.triple, [
+            "link=\(native.key)",
+            "arguments=\(owner.linkArguments.filter({ !$0.hasPrefix("-L") }).joined(separator: " "))",
+            "llvm=\(LlvmLibrary.identity)",
+        ], dependencies: dependencies)
+        native.linkArguments = owner.linkArguments
+        own.nativeGiven = native
+        let fileName = NativeBuild.libraryFileName("\(owner.name)-\(key.hash.slice(from: 0, to: 16))", .Dynamic, target)
+        if let directory = cache.existing(key) {
+            return SharedLibraries.read(unit, directory, fileName, key.hash)
+        }
+
+        let held = SharedLibraries.turn(cache, fileName)
+        defer {
+            held?.close()
+        }
+
+        if cache.existing(key) == none {
+            GlobalOptions.status("   Compiling \(owner.name) v\(owner.version) (shared library)")
+        }
+
+        own.makesShared = true
+        own.shared = needs
+        var failed: String[] = []
+        var isWrong = false
+        let (directory, linked) = cache.getOrCreate(key, settings.profile, { temporary in
+            let outcome = IncrementalBuild.build(plans, own, unit, Path.join(Path.join(cacheDirectory, "shared"), owner.name), timings: timings, cache: cache)
+            if !outcome.succeeded {
+                failed = outcome.errors
+                isWrong = outcome.isWrong
+                return NativeBuildResult(false, outcome.errors.joined(separator: "\n"))
+            }
+
+            let library = LibraryUnit(cache, entry, settings.profile, IncrementalBuild.libraryName(owner), target)
+            var edged = own.forLibrary
+            edged.images = SharedEdge(exports: true, imports: .joined(needs.map { $0.names }), modules: outcome.modules)
+            return SharedLibraries.link(library, [], needs, edged, Path.join(temporary, fileName), temporary)
+        })
+
+        if !linked.succeeded {
+            // What is wrong with its code is so of a static one too.
+            var said = isWrong ? [] : ["error: package '\(owner.name)' cannot be built as a shared library:"]
+            said.append(contentsOf: (failed.isEmpty ? [linked.output] : failed).map { SharedLibraries.placed($0, owner) })
+            return (library: none, errors: said)
+        }
+
+        return SharedLibraries.read(unit, directory, fileName, key.hash)
+    }
+
+    /// The modules files declare.
+    static fn modules(_ files: SourceFile[]) -> String[] => Set(files.compactMap { $0.header.moduleName }).sorted()
+
+    /// What was said of a package's file, by where the file is: a library's
+    /// files are named as the package's wherever it is built.
+    static fn placed(_ said: String, _ owner: PackageUnit) -> String {
+        guard let directory = owner.directory else {
+            return said
+        }
+
+        return said.replacing("\(owner.name)-\(owner.version)/", with: directory.isEmpty ? "" : directory + "/")
     }
 
     /// The turn to make the library of that name, waited for while another
@@ -142,14 +277,23 @@ struct SharedLibraries {
     /// What a shared library's entry says it has ('ElfLibrary.lines').
     static let exportsFile: String = "exports.txt"
 
-    /// Links library units and the runtime into the shared library 'output',
-    /// with what it exports beside it.
-    static fn link(_ units: LibraryUnit[], _ runtime: RuntimeBuild, _ settings: BuildSettings, _ output: String, _ directory: String) -> NativeBuildResult {
-        var inputs: String[] = []
-        var registrations: String[] = []
-        for unit in units {
-            inputs.append(contentsOf: unit.objects)
-            registrations.append(contentsOf: IncrementalBuild.registrationsIn(unit.abi).lines)
+    /// Links a library's unit, and the runtime's objects where it has that,
+    /// into the shared library 'output', linked against 'needs', with what it
+    /// exports beside it and the unit's records.
+    static fn link(_ unit: LibraryUnit, _ runtime: String[], _ needs: SharedLibrary[], _ settings: BuildSettings, _ output: String, _ directory: String) -> NativeBuildResult {
+        var inputs = unit.objects
+        let registrations = IncrementalBuild.registrationsIn(unit.abi).lines
+        for record in [unit.abi, unit.asksPath, unit.rootsPath, unit.symbols] {
+            // Its declarations are not kept where they cannot be written.
+            if record == unit.symbols && !File.exists(record) {
+                continue
+            }
+
+            do {
+                try File.copy(from: record, to: Path.join(directory, Path.fileName(record)))
+            } catch {
+                return NativeBuildResult(false, "'\(record)' cannot be copied: \(ErrorText.of(error))")
+            }
         }
 
         let (registered, registering) = IncrementalBuild.registrationsObject(registrations, describes: true, library: false, settings.native, directory, images: settings.images)
@@ -158,15 +302,21 @@ struct SharedLibraries {
         }
 
         inputs.append(registering)
-        inputs.append(contentsOf: runtime.objects)
+        inputs.append(contentsOf: runtime)
+        for need in needs.reversed() {
+            inputs.append(need.path)
+        }
+
         var options = settings.native
         options.linkArguments.append("-Wl,-z,defs")
         // Every name it exports is of one version, the library's key, which a
         // program linked against it records: the loader refuses another
-        // library in its place, by name, before any of its code runs.
+        // library in its place, by name, before any of its code runs. But for
+        // the types' records, which two libraries may both have, for the
+        // loader to take one (SharedEdge.isJoined).
         let version = Path.join(directory, "version.map")
         let name = Path.fileName(output).trimmingPrefix("lib").trimmingSuffix(".so")
-        guard (try? File.write(version, "\(name) { global: *; };\n")) != none else {
+        guard (try? File.write(version, "sable-records { global: sable.type.*; sable.meta.*; };\n\(name) { global: *; };\n")) != none else {
             return NativeBuildResult(false, "cannot write '\(version)'")
         }
 

@@ -1913,7 +1913,7 @@ error.
 | `panic` | `"abort"` | a trap always aborts; `"unwind"` is warned about |
 | `strip` | `"none"` | `"debuginfo"` or `"symbols"`: the link's `--strip-debug`/`--strip-all` on Linux, `-S`/`-S -x` on macOS; `"local"`, the symbols nothing needs by name — every one of the program's own, which are hidden (§5.4, "Symbols") — and not the debug information, `--discard-all` (and `objcopy --discard-all` after it, as GNU ld keeps the symbols it made local itself) and `-x`, which a backtrace and the debugger name functions by; a warning on Windows |
 | `rpath` | `false` | the executable looks for shared libraries beside itself (`$ORIGIN`, `@executable_path`); a warning on Windows, which does already |
-| `shared-libraries` | `false` | the standard library and the runtime are linked as a shared library, put beside the executable (§5.4, "Shared libraries"); Linux only |
+| `shared-libraries` | `false` | the standard library with the runtime, and every package the program depends on, are linked as shared libraries, put beside the executable (§5.4, "Shared libraries"); Linux only |
 | `exclusivity` | `"checked"` / `"unchecked"` | keeps or drops the dynamic exclusivity checks (docs/02 §2.3) |
 | `overflow-checks` | `true` | `false`: integer `+ - *`, negation, `abs` and `as` wrap rather than trap, in the standard library's code too, but for the `Int` arithmetic its memory safety rests on (below) |
 | `arc-checks` | `true` / `false` | compiled code's retain and release trap on an object whose count is already zero — whose deinit has run — rather than count freed memory |
@@ -4660,7 +4660,7 @@ any other is refused (S2012, #2666), whatever its package is.
 ### Shared libraries (#6554)
 
 A machine whose programs are all written in Sable, by one compiler, holds
-the standard library once per program. With `shared-libraries = true` in the
+the standard library, and each package they share, once per program. With `shared-libraries = true` in the
 profile (`Profile`'s `sharedLibraries: true`), or `--shared-libraries` on
 the command line of `sable build` and `run`, a package's or a file's, a
 program is linked against its libraries as shared ones instead. Static is
@@ -4680,7 +4680,13 @@ name.
 **What is built.** A library is compiled *in a build of its own*: of its own
 files and of those it depends on, never of a program's. So nothing of a
 program is in it, or in its key, which is what lets every program use one
-file. The first is the standard library: every module of it and the C
+file. Every package a program depends on, directly or through another, is one,
+each `lib<package>-<key>.so`, wherever its source is from: a path, git or a
+registry. No manifest lists them, and only the program's own package is in the
+executable, its library with its program. A package that cannot be built so
+stops the build, which names it and says why.
+
+The first is the standard library: every module of it and the C
 runtime, `libsable-std-<key>.so`, since the two call one another and a
 process can have one runtime. The first build that needs it makes it, in two
 entries of the build cache: the library's unit, as a static program's is but
@@ -4691,11 +4697,22 @@ the library beside the executable, which finds it there (`$ORIGIN`).
 Programs installed together need one copy of it, in a directory the loader
 looks in (`/usr/lib`), as of any shared library.
 
-Only the standard library is shared so far: the packages a program depends on
-are compiled into it, as in a static program. Making the library is a compile
-of every module, minutes and gigabytes of memory where it is optimized; it is
-made again only for another compiler, target or profile. Of several builds at
-once that need the same one, the first makes it and the others wait for it.
+Making it is a compile of every module, minutes and gigabytes of memory where
+it is optimized; it is made again only for another compiler, target or
+profile. Of several builds at once that need the same one, the first makes it
+and the others wait for it.
+
+Each package's follows, after those it depends on (`SharedLibraries.all`): one
+unit, compiled as a registry package's is in a static build
+(`IncrementalBuild.build`, of its files and its dependencies' alone), and
+linked against the libraries that have the rest, every name it uses defined by
+one of them (`-z defs`). The C libraries its manifest and its build script
+name are linked into it, not into the program. All of its modules are in it,
+whichever the program uses. Its entry has the library, `exports.txt` and the
+unit's records (`.abi`, `.symbols`, `.asks`, `.roots`), which with its source
+are all that a program is compiled against. Its files are named by the package
+and its version (`shapes-1.0.0/src/lib.sb`), not by where they are, so that
+two workspaces that use one package have one library.
 
 **How a program binds to it.** A program's units are compiled as in any
 separate build, optimized ones too: nothing of a library is compiled whole
@@ -4713,11 +4730,15 @@ a call through the loader's table, one indirect jump.
 global that one unit of a static build could name of another: what is
 `hidden` there is `protected` here, seen from outside and still bound inside
 the library as if hidden, so that the library's own code is no slower.
-Nothing outside can take a name's place. A library also makes what a program
+Nothing outside can take a name's place, but for a record two libraries may
+both have (docs/06 §6.3). A library also makes what a program
 might ask of its types (`SilGen.serveOthers`): the witness tables,
 describers and boxers of each of them, for every protocol the library sees,
 which in a static program the unit it starts in makes once some code casts
-to the protocol. A program so makes them of its own types alone. What an
+to the protocol. Of a type, a protocol and what says that the one conforms to
+the other, each may be another image's: the one that has any of the three
+makes them (`SilGen.isServedElsewhere`), and one that has none of them leaves
+them to those that do. What an
 image registers of its types with the runtime (docs/06 §6.3) stays its own.
 
 **What may be inlined over the edge** is what already crosses units: the
@@ -4725,11 +4746,12 @@ bodies of generic functions and those with an autoclosure (`isCopied`), the
 layout of types, the values of constants. All of it is in the key.
 
 **The key** is that of the library's cache entry: the compiler's identity,
-the target, the settings that change code (`codeOptions`), and the library's
-source; and it is part of the file's name and of its `soname`, so that a
+the target, the settings that change code (`codeOptions`), the library's
+source, the features turned on, the C libraries it links, and the keys of the
+libraries it is linked against; and it is part of the file's name and of its `soname`, so that a
 program names the one library it was built against. It is the ELF version of
-every symbol the library exports as well, so that another library put under
-that name is refused too. Either way the loader stops before any code runs,
+every symbol the library exports as well, but for the types' records, so that
+another library put under that name is refused too. Either way the loader stops before any code runs,
 and says which library was wanted:
 
 ```text

@@ -1,0 +1,135 @@
+//@ requires: clang
+// 'sable bindgen' of headers as C libraries write them, each binding compiled and run with the
+// library, whose own sizes and offsets it is held to.
+//=== one-header-of-a-directory-others-share-is-bound-and-libcs-structs-where-needed
+//@ steps
+// #6505: 'sys/list.h' lies beside headers of other libraries, so it is named itself; 'struct
+// timespec' is <time.h>'s, bound since a struct holds it. What is pointed at alone stays opaque.
+sable bindgen all.h --module Lib -o src/lib.sb --bind-from inc --bind-from sys/list.h -- -Iinc -Isys | -
+file src/lib.sb | grep ^public (struct|enum|alias|let|unsafe fn|fn)|^// |^//   
+$ {python} -I native.py
+sable run -q
+//--- all.h
+#include <lib/item.h>
+//--- inc/lib/item.h
+#include <list.h>
+#include <other.h>
+#include <time.h>
+struct item { struct list link; int n; struct other *other; };
+struct stamped { struct timespec when; int id; };
+typedef struct outer_pair pair_t;
+int use(struct item *i, struct stamped *s);
+long long seconds(const struct timespec *when);
+struct timespec later(struct timespec when, int by);
+int sum(const outer_t *given, const named_t many[2]);
+//--- sys/list.h
+#pragma once
+struct list { struct list *prev, *next; };
+#define LIST_LIMIT 12
+//--- sys/other.h
+#pragma once
+#define OTHER_LIMIT 13
+struct other { int hidden; };
+struct outer_inner { short low; enum { OUTER_ONE = 1 } kind; };
+typedef struct { char tag; struct outer_inner inner[2]; union { int whole; float real; } value; } outer_t;
+typedef struct named { long long wide; } named_t;
+struct outer_pair { int a, b; };
+int other_function(void);
+//--- lib.c
+#include "all.h"
+int use(struct item *i, struct stamped *s) { return i->n + (i->link.next == &i->link) * 100 + (int)s->when.tv_sec + s->id; }
+long long seconds(const struct timespec *when) { return when->tv_sec * 1000 + when->tv_nsec / 1000000; }
+struct timespec later(struct timespec when, int by) { when.tv_sec += by; return when; }
+int sum(const outer_t *given, const named_t many[2]) { return given->tag + given->inner[1].low + given->value.whole + (int)many[1].wide; }
+//--- native.py
+import os, shutil, subprocess
+os.makedirs("c", exist_ok=True)
+subprocess.run(["clang", "-O1", "-w", "-I.", "-Iinc", "-Isys", "-c", "lib.c", "-o", "lib.o"], check=True)
+made = "c/lib_c.lib" if os.name == "nt" else "c/liblib_c.a"
+subprocess.run([shutil.which("llvm-ar") or "ar", "rcs", made, "lib.o"], check=True, stdout=subprocess.DEVNULL)
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    linkedLibraries: [.library("lib_c", paths: ["c"])],
+}
+//--- src/main.sb
+module Main
+
+import Lib
+import Sable.Interop
+
+fn main() {
+    var one = item(n: 5)
+    var stamp = stamped(when: timespec(tv_sec: 20, tv_nsec: 5_000_000), id: 3)
+    Memory.withPointer(to: &one) { i in
+        unsafe {
+            let link = i.pointer(to: \.link)
+            link.store(list(prev: link, next: link))
+            print(Memory.withPointer(to: &stamp) { s in
+                unsafe {
+                    print(seconds(s.pointer(to: \.when)))
+                    return use(i, s)
+                }
+            })
+        }
+    }
+
+    print(later(stamp.when, 4).tv_sec)
+    var given = outer_t(tag: 1, value: outer_t_value(whole: 30))
+    given.inner[1].low = 200
+    var many: named_t[2] = [named_t(wide: 0), named_t(wide: 4000)]
+    Memory.withPointer(to: &given) { g in
+        Memory.withPointer(to: &many) { m in
+            unsafe { print(sum(g, m.cast(to: named_t.self))) }
+        }
+    }
+}
+//=== bind-from-what-nothing-is-included-from-is-an-error
+//@ steps
+// #6505: a misspelled directory or header, or one that is not included, bound nothing in silence.
+sable bindgen all.h --module M --bind-from misspelled -- -Isys
+sable bindgen all.h --module M --bind-from sys/lost.h -- -Isys
+sable bindgen all.h --module M --bind-from sys/other.h -- -Isys
+sable bindgen all.h --module M --bind-from empty -- -Isys
+sable bindgen all.h sys/list.h --module M --bind-from sys/list.h -o m.sb -- -Isys | -
+//--- all.h
+#include <list.h>
+//--- sys/list.h
+#pragma once
+struct list { struct list *prev, *next; };
+//--- sys/other.h
+struct other { int hidden; };
+//--- empty/README
+No header.
+//=== one-header-may-be-another-modules
+//@ steps
+// '--import' names one header as '--bind-from' does.
+sable bindgen sys/list.h --module Lists -o src/lists.sb | -
+sable bindgen item.h --module Items --import Lists=sys/list.h -o src/items.sb -- -Isys | -
+file src/items.sb | grep .
+sable run -q
+//--- item.h
+#include <list.h>
+#include <other.h>
+struct item { struct list link; struct other held; };
+//--- sys/list.h
+struct list { struct list *prev, *next; };
+//--- sys/other.h
+struct other { int hidden; };
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/main.sb
+module Main
+
+import Items
+import Lists
+
+fn main() {
+    let made = item(link: list(), held: other(hidden: 4))
+    print("\(made.link.next.isNull) \(made.held.hidden)")
+}

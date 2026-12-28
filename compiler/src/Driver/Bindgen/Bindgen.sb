@@ -36,12 +36,13 @@ struct BindgenError: Error {
 /// How Bindgen binds, beyond the headers: 'sable bindgen''s flags
 /// (BindgenOptions).
 struct BindgenOptions {
-    /// Directories whose headers are bound too where the headers given
-    /// include them ('--bind-from'): an umbrella's, SDL's 'SDL.h'.
+    /// Headers, or directories of them, that are bound too where the
+    /// headers given include them ('--bind-from'): an umbrella's, SDL's
+    /// 'SDL.h', or one of those in a directory many libraries share.
     var bindFrom: String[] = []
 
-    /// Directories whose headers another module binds ('--import'): a type
-    /// the headers take from one of them is that module's, by the name it
+    /// Directories whose headers another module binds ('--import'), or one
+    /// such header: a type the headers take from one of them is that module's, by the name it
     /// binds it as ('Vulkan.VkInstance'), and is not declared again.
     var imports: BindgenImport[] = []
 
@@ -59,11 +60,33 @@ struct BindgenOptions {
     var bind: String[] = []
 }
 
-/// A module that binds the headers of a directory: '--import
+/// A module that binds the headers of a directory, or one header: '--import
 /// Vulkan=include/vulkan' (BindgenImport).
 struct BindgenImport {
     let importedModule: String
-    let directory: String
+    let place: String
+}
+
+/// Where headers are, as an option names it: a directory, of every header
+/// under it, or one header.
+struct HeaderPlace {
+    /// The header's full path, or the directory's, ending with a separator.
+    let path: String
+    let isDirectory: Bool
+
+    init(_ given: String) {
+        isDirectory = Directory.exists(given) || !File.exists(given)
+        path = isDirectory ? Bindgen.directoryRoot(given) : NativeBuild.fullPath(given)
+    }
+
+    /// Whether the header of this full path is there.
+    fn holds(_ header: String) -> Bool {
+        if !isDirectory {
+            return Bindgen.samePath(header, path)
+        }
+
+        return NativeTarget.host.platform == .Windows ? header.lowercased().hasPrefix(path.lowercased()) : header.hasPrefix(path)
+    }
 }
 
 /// A header bound: its full path and its text (Bindgen.Source).
@@ -394,7 +417,7 @@ struct Bindgen {
             sources.append(Bindgen.source(NativeBuild.fullPath(header)))
         }
 
-        for included in Bindgen.included(errors, options.bindFrom) {
+        for included in try Bindgen.included(errors, options.bindFrom, headers) {
             if !sources.contains(where: { Bindgen.samePath($0.path, included) }) {
                 sources.append(Bindgen.source(included))
             }
@@ -458,14 +481,11 @@ struct Bindgen {
     }
 
     /// The headers clang's '-H' says were included that are in one of the
-    /// directories, each after those it includes, as clang finishes reading
-    /// them: a macro naming another's is after it.
-    static fn included(_ listing: String, _ directories: String[]) -> String[] {
-        var roots: String[] = []
-        for directory in directories {
-            roots.append(Bindgen.directoryRoot(directory))
-        }
-
+    /// places '--bind-from' names, each after those it includes, as clang
+    /// finishes reading them: a macro naming another's is after it. A place
+    /// that none of them is in, nor a header given, is an error.
+    static fn included(_ listing: String, _ places: String[], _ headers: String[]) throws(BindgenError) -> String[] {
+        let roots = places.map { HeaderPlace($0) }
         var found: String[] = []
         var opened: (Int, String)[] = []
         for line in listing.split(separator: '\n') {
@@ -490,6 +510,16 @@ struct Bindgen {
             Bindgen.finish(opened.removeLast().1, roots, &found)
         }
 
+        var bound = found
+        bound.append(contentsOf: headers.map { NativeBuild.fullPath($0) })
+        for i in 0..<places.count {
+            if !bound.contains(where: { roots[i].holds($0) }) {
+                let there = File.exists(places[i]) || Directory.exists(places[i])
+                let why = !there ? "there is no such file or directory" : roots[i].isDirectory ? "'\(headers.joined(separator: "', '"))' includes no header from there" : "'\(headers.joined(separator: "', '"))' does not include it"
+                throw BindgenError("'--bind-from \(places[i])' matches nothing: \(why)")
+            }
+        }
+
         return found
     }
 
@@ -510,16 +540,8 @@ struct Bindgen {
         return path == "/" || path == "\\" || (path.utf8Count == 3 && path.utf8[1] == 0x3A)
     }
 
-    static fn finish(_ path: String, _ roots: String[], _ found: inout String[]) {
-        let windows = NativeTarget.host.platform == .Windows
-        var under = false
-        for root in roots {
-            if windows ? path.lowercased().hasPrefix(root.lowercased()) : path.hasPrefix(root) {
-                under = true
-            }
-        }
-
-        if under && !found.contains(where: { Bindgen.samePath($0, path) }) && File.exists(path) {
+    static fn finish(_ path: String, _ roots: HeaderPlace[], _ found: inout String[]) {
+        if roots.contains(where: { $0.holds(path) }) && !found.contains(where: { Bindgen.samePath($0, path) }) && File.exists(path) {
             found.append(path)
         }
     }

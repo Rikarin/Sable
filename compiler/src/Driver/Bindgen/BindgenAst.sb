@@ -80,6 +80,8 @@ extension Bindgen {
         let output = TextBuilder()
 
         Bindgen.nameRecords(own, context)
+        let outside = OutsideTypes(all, context)
+        outside.need(of: own)
         Bindgen.noteInterfaces(own, ownSources, context)
         let categories = try Bindgen.noteObjc(all, own, files, options, context)
 
@@ -94,7 +96,9 @@ extension Bindgen {
         // does; one that is not is left out, and so is everything using it.
         // Those declared in a field of one ('union { ... } data') come before it.
         var structs: ClangNode[] = []
-        for n in own {
+        var declared = outside.records()
+        declared.append(contentsOf: own)
+        for n in declared {
             if ClangJson.kind(n) == "RecordDecl" && ClangJson.has(n, "id") && context.structs[ClangJson.id(n)] != none {
                 Bindgen.withNested(n, context, &structs)
             }
@@ -133,6 +137,7 @@ extension Bindgen {
             written.body.append("\n/// A struct that starts with 'sType' and 'pNext' (or 'type' and 'next'), or with a chained struct's header: one a chain of them can hold.\npublic protocol Chainable { }\n")
         }
 
+        Bindgen.emitStructAliases(written.body, outside.typedefs, context, unbindable)
         Bindgen.emitStructAliases(written.body, own, context, unbindable)
         Bindgen.emitConstants(written, statics, macros, probed, context, unbindable)
         if !written.constants.isEmpty {
@@ -245,27 +250,14 @@ extension Bindgen {
             return
         }
 
-        var roots: (String, String)[] = []
-        for imported in options.imports {
-            roots.append((imported.importedModule, Bindgen.directoryRoot(imported.directory)))
-        }
-
-        let windows = NativeTarget.host.platform == .Windows
+        let places = options.imports.map { (importer: $0.importedModule, place: HeaderPlace($0.place)) }
         for i in 0..<all.count {
             guard !hasSource[i], let file = files[i], !file.isEmpty else {
                 continue
             }
 
             let path = Bindgen.fullPathOf(file)
-            var importedFrom: String? = none
-            for (importer, directory) in roots {
-                if windows ? path.lowercased().hasPrefix(directory.lowercased()) : path.hasPrefix(directory) {
-                    importedFrom = importer
-                    break
-                }
-            }
-
-            guard let fromModule = importedFrom else {
+            guard let fromModule = places.first(where: { $0.place.holds(path) })?.importer else {
                 continue
             }
 
@@ -287,23 +279,10 @@ extension Bindgen {
     static fn nameRecords(_ own: ClangNode[], _ context: BindgenContext) {
         // Structs and unions, naming the anonymous ones after the typedef that owns them.
         for i in 0..<own.count {
-            let node = own[i]
-            let tag = ClangJson.string(node, "tagUsed") ?? ""
-            if ClangJson.kind(node) != "RecordDecl" || (tag != "struct" && tag != "union") || !ClangJson.has(node, "completeDefinition") {
-                continue
+            let tag = ClangJson.string(own[i], "tagUsed") ?? ""
+            if ClangJson.kind(own[i]) == "RecordDecl" && (tag == "struct" || tag == "union") && ClangJson.has(own[i], "completeDefinition") {
+                Bindgen.nameRecord(own[i], own, i, context)
             }
-
-            let id = ClangJson.id(node)
-            guard let name = Bindgen.ownName(node, own, i) else {
-                continue
-            }
-
-            let sable = Bindgen.identifier(name)
-            context.structs[id] = sable
-            context.cSpelling[id] = Bindgen.nameOf(node).isEmpty ? name : tag + " " + name
-            context.structByName[tag + " " + name] = sable
-            context.kinds[sable] = tag == "union" ? .Union : .Struct
-            Bindgen.nestedRecords(node, sable, context)
         }
 
         for i in 0..<own.count {
@@ -319,6 +298,22 @@ extension Bindgen {
                 context.kinds[Bindgen.identifier(name)] = name.contains("FlagBits") ? .Flags : .Enum
             }
         }
+    }
+
+    /// Names the struct or union at a place of the declarations, and those in its fields.
+    static fn nameRecord(_ node: ClangNode, _ declarations: ClangNode[], _ at: Int, _ context: BindgenContext) {
+        guard let name = Bindgen.ownName(node, declarations, at) else {
+            return
+        }
+
+        let tag = ClangJson.string(node, "tagUsed") ?? ""
+        let id = ClangJson.id(node)
+        let sable = Bindgen.identifier(name)
+        context.structs[id] = sable
+        context.cSpelling[id] = Bindgen.nameOf(node).isEmpty ? name : tag + " " + name
+        context.structByName[tag + " " + name] = sable
+        context.kinds[sable] = tag == "union" ? .Union : .Struct
+        Bindgen.nestedRecords(node, sable, context)
     }
 
     /// Notes the interface tables, JNI's: a typedef 'T' of a pointer to one of the header's structs, each

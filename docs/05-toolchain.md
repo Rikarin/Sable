@@ -1091,7 +1091,8 @@ fuzzing found reach.
 interface file format of §5.4): a module of `@extern("c")` functions,
 structs and integer constants, read from the header by clang itself. C's types
 are `Sable.Interop`'s (`CInt`, `CLong`, `CSize`), so the module is the same on
-every platform; a pointer is a `RawPtr` — of an empty enum, where C only names
+every platform (but for what a system's own header has its own way, a bit-field
+or `struct timespec`); a pointer is a `RawPtr` — of an empty enum, where C only names
 the struct — a function pointer a `CFunction`, `...` is `CVarArg...`, and a
 function given a pointer is `unsafe` (docs/06, "Calling C", has an example). An
 array in a struct is an inline array (`CFloat[4]`), a union its storage with a
@@ -1151,9 +1152,18 @@ platform gives is that limit, not the value it has where bindgen runs
 (`ULONG_MAX` as an `unsigned long` is `CUnsignedLong.max`, `LONG_MAX` as one
 `CUnsignedLong.max >> 1`), so the binding holds for every target. A struct or union declared in a field
 (`union { ... } data`) is a type of its own, `<Struct>_<field>`.
-`--bind-from <dir>` binds too what the headers include from a directory, so
-that an umbrella of nothing but includes (SDL's `SDL.h`) binds its library;
-`--import <Module>=<dir>` says that what they include from a directory is
+`--bind-from <dir or header>` binds too what the headers include from a
+directory, so that an umbrella of nothing but includes (SDL's `SDL.h`) binds
+its library, or one header, where it lies among other libraries'
+(`/usr/include/wayland-util.h`); one that nothing included is in, a
+misspelled folder, is an error (#6505). A struct or union of a header that is
+bound by neither option is bound where the binding cannot do without it: where a
+bound struct holds one, a function takes or returns one, or takes a `const`
+pointer to one, which its caller has to make (`struct timespec` of `<time.h>`),
+and so are the structs it holds in turn. It has the layout it has where bindgen
+runs, or in the target clang is given. Any other is pointed at as an empty enum
+of its name.
+`--import <Module>=<dir or header>` says that what they include from there is
 another module's, which binds it: a type of it is that module's, by the name
 its binding gives it, and the binding imports the module and declares none
 of it again (`openxr_platform.h`, with `--import Vulkan=<include>/vulkan`,

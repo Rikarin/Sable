@@ -2985,10 +2985,15 @@ it, and what names the metadata keeps the type:
 - In a unit the metadata's last field points at the type's **entry**
   (`sable.entry.T`): the metadata, what is registered of it, and a generic
   class's shape. The entries are in a section of their own (`sable_types`;
-  `__DATA,__sable_types` in Mach-O, `.sabtyp$m` in COFF), each in a COMDAT or
-  an atom of its own, so the linker keeps an entry with its metadata and
-  joins those left into one array. Metadata and entry point at one another,
-  which needs neither ELF's link order nor Mach-O's `live_support`.
+  `__DATA,__sable_types` in Mach-O, `.sabtyp$m` in COFF), each in one COMDAT
+  with its metadata, or an atom of its own, so the linker keeps an entry with
+  its metadata and joins those left into one array. Metadata and entry point at
+  one another, which needs neither ELF's link order nor Mach-O's
+  `live_support`. The COMDAT is of the two, not of the entry alone: ThinLTO
+  makes a name no other unit uses its unit's own, and takes it out of a COMDAT
+  that has nothing else in it; the entries of such names were then one section
+  of the unit's object, which the linker keeps or leaves out whole, and with it
+  every type of the unit (#6518).
 - What is registered is another unit's to know, and every unit's copy of the
   metadata must be the same, so the entry only names it
   (`sable.registered.<hash>`). Each unit says in its `.abi` what it made for
@@ -2999,8 +3004,8 @@ it, and what names the metadata keeps the type:
   is an empty list: weak, or on Windows `/alternatename`.
 - What is made once for every instance of a generic type, its template
   tables and what runs a deinit, is found by the generic type's name. It is
-  an entry too, of no type (`sable.generic.<hash>`), which each instance's
-  entry points at.
+  an entry too, of no type (`sable.generic.<hash>`), in one COMDAT with the
+  list it points at, which each instance's entry points at.
 - As the program starts that object gives the runtime the array
   (`sable_register_types`), which fills the same registries as before.
 - A type may also be asked about by an equal one, made as the program runs

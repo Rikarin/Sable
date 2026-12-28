@@ -248,7 +248,8 @@ extension LlvmEmitter {
 
         let entry = typeEntryName(type, name)
         let flags = metadata.flagsIn(silModule)
-        let record = sharedConstant(name, records.type)
+        let joined = entry != none && joinsEntries ? name : none
+        let record = llvm.constant(name, records.type, linkage: metadataLinkage, inComdat: inComdat(name, metadataLinkage), with: joined)
         record.open()
         record.integer(metadata.kind.value)
         record.integer(fields.count)
@@ -667,6 +668,9 @@ extension LlvmEmitter {
     /// they are loaded.
     var registersByType: Bool => silModule.map({ $0.unit != none && $0.pluginUnit == none }) ?? false
 
+    /// Whether a type's entry is in one COMDAT with its metadata.
+    var joinsEntries: Bool => target.family != .MacOS
+
     /// The section the linker joins the entries of a program's types into,
     /// and on Windows, where it sorts them by what follows the '$', those
     /// before the first and after the last.
@@ -681,7 +685,11 @@ extension LlvmEmitter {
 
     /// A type's entry among those the program registers as it starts
     /// ('SableTypeEntry'): its metadata points at it, and it at the
-    /// metadata, so that the linker keeps both or neither. Every unit's copy
+    /// metadata, so that the linker keeps both or neither. They are in one
+    /// COMDAT, not each in its own: ThinLTO takes a name no other module uses
+    /// out of a COMDAT it is alone in, and an entry of none is joined with
+    /// the object's others in one section, which is kept whole (#6518).
+    /// Mach-O has no COMDATs, and keeps each name apart. Every unit's copy
     /// of the metadata is the same, so which tables and describers there are
     /// is not in it, but named: the object the build links last defines the
     /// name for each type a unit made one for, and where it does not, there
@@ -704,7 +712,7 @@ extension LlvmEmitter {
         }
 
         let name = "\"sable.entry.\(mangled)\""
-        let entry = llvm.constant(name, records.entry, linkage: metadataLinkage, align: TypeLayout.pointerBytes, inComdat: target.family != .MacOS, section: LlvmEmitter.entrySection(target))
+        let entry = llvm.constant(name, records.entry, linkage: metadataLinkage, align: TypeLayout.pointerBytes, section: LlvmEmitter.entrySection(target), with: joinsEntries ? metadata : none)
         entry.open()
         refer(entry, metadata)
         refer(entry, registered)
@@ -1055,7 +1063,7 @@ extension LlvmEmitter {
             }
 
             let listed = isGeneric ? "\"sable.registered.#\(mangled)\"" : LlvmEmitter.registeredName(mangled)
-            let list = llvm.constant(listed, .structure([.i64, .array(each.count, .structure([.i64, .pointer]))]), linkage: .Hidden, align: 8)
+            let list = llvm.constant(listed, .structure([.i64, .array(each.count, .structure([.i64, .pointer]))]), linkage: .Hidden, align: 8, with: isGeneric && target.family != .MacOS ? LlvmEmitter.genericSymbol(mangled) : none)
             list.open()
             list.integer(each.count)
             list.open()
@@ -1069,10 +1077,11 @@ extension LlvmEmitter {
             list.close()
             list.close()
 
-            // An entry of no type, among the types'.
+            // An entry of no type, among the types', in one COMDAT with its
+            // list, which nothing else names (typeEntryName).
             if isGeneric {
                 let name = LlvmEmitter.genericSymbol(mangled)
-                let own = llvm.constant(name, entry, linkage: .Hidden, align: align, inComdat: target.family != .MacOS, section: LlvmEmitter.entrySection(target))
+                let own = llvm.constant(name, entry, linkage: .Hidden, align: align, section: LlvmEmitter.entrySection(target), with: target.family != .MacOS ? name : none)
                 own.open()
                 own.zero()
                 if relative {

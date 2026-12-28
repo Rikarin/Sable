@@ -2398,6 +2398,8 @@ fn fallsSilent(_ listener: TcpListener, after answers: Int, _ seen: Channel<Http
             group.spawn {
                 let reader = Http2FrameReader(tcp)
                 var left = isFirst ? answers : .max
+                var held: Http2Frame[] = []
+                var hasBeenHeard = false
                 do {
                     _ = try await reader.readPreface()
                     try await tcp.write(Http2Settings().frame().encoded())
@@ -2407,8 +2409,18 @@ fn fallsSilent(_ listener: TcpListener, after answers: Int, _ seen: Channel<Http
                             try await tcp.write(answer(frame.streamId))
                         }
 
+                        // Nothing is told of before the client has read the
+                        // server's SETTINGS, which counts as heard from it.
                         if isFirst {
-                            seen.trySend(frame)
+                            held.append(frame)
+                            hasBeenHeard = hasBeenHeard || (frame.type == .settings && frame.has(Http2Frame.ack))
+                            if hasBeenHeard {
+                                for frame in held {
+                                    seen.trySend(frame)
+                                }
+
+                                held.removeAll()
+                            }
                         }
                     }
                 } catch { }
@@ -2446,6 +2458,7 @@ fn anHttp2ConnectionOnWhichAPingIsNotAnsweredIsGivenUp(_ answers: Int) async thr
         _ = await next(.headers, seen)
         given.cancel()
         expect(await given.value == none)
+        try await clock.waitForSleepers(2)
         await clock.advance(by: .seconds(5))
     }
 

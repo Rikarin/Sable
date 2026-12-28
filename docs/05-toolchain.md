@@ -1181,7 +1181,8 @@ declare no C function (an Objective-C header's messages are sent through
 `ObjCRuntime` already); `--internal` makes the declarations the
 module's own. A header two modules both include (`khrplatform.h`) is
 bound by the one that binds from its directory, the other mapping its
-typedefs to what they name. A function of a calling convention that is
+typedefs to what they name. A function C gives a symbol of its own
+(`__asm__("open64")`) is linked, or looked up, by that. A function of a calling convention that is
 not the target's for C (`vectorcall`, `ms_abi` but on Windows) is not bound,
 and a pointer to one is a `RawPtr`. What cannot cross (`va_list`, a block, a macro of a type Sable
 has no constant of, or whose text is not UTF-8) is listed in a comment.

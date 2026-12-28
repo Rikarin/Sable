@@ -381,13 +381,14 @@ class AConsoleEventsSender(unittest.TestCase):
 class TheCompilerHeldToTheCSharp(unittest.TestCase):
     def held(self, *rows):
         """--hold's exit code and what it says, with abc1234 checked out, of
-        rows of a commit, a compiler, a measure and its milliseconds."""
+        rows of a commit, a compiler, a measure, its milliseconds and, where
+        they are known, the lines of what was checked."""
         where = f"{baseline.platform.system().lower()}-{baseline.platform.machine().lower()}"
         said = io.StringIO()
         with tempfile.TemporaryDirectory() as directory:
             history = pathlib.Path(directory) / "history.tsv"
-            history.write_text(baseline.HEADER + "".join(f"2026-12-25\t{commit}\t{compiler}\t{where}\t{measure}\t{ms}\t100\n"
-                                                         for commit, compiler, measure, ms in rows), encoding="utf-8")
+            history.write_text(baseline.HEADER + "".join(f"2026-12-25\t{commit}\t{compiler}\t{where}\t{measure}\t{ms}\t100\t{lines[0] if lines else '-'}\n"
+                                                         for commit, compiler, measure, ms, *lines in rows), encoding="utf-8")
             with mock.patch.object(baseline, "HISTORY", history), mock.patch.object(baseline, "commit", lambda tree: "abc1234+"), \
                     contextlib.redirect_stdout(said):
                 return baseline.hold(0.2, 0.1), said.getvalue()
@@ -412,6 +413,27 @@ class TheCompilerHeldToTheCSharp(unittest.TestCase):
         status, said = self.held(*self.CSHARP, ("old", "port-release", "check-A", 900), ("old", "port-release", "check-B", 900))
         self.assertEqual(status, 1)
         self.assertIn("no port-release rows of abc1234", said)
+
+    def test_a_check_is_held_for_each_line_of_its_library(self):
+        bar = ("old", "csharp-r2r", "check-A", 1000, 10000)
+        # Half as many lines again, in half as much time again: no slower.
+        status, said = self.held(bar, ("abc1234", "port-release", "check-A", 1500, 15000))
+        self.assertEqual(status, 0, said)
+        self.assertRegex(said, r"check-A +1500 +1500 .* 1000 ms for 10000 lines, 15000 here")
+        # The same time for as many lines, or for fewer, is a slower compiler.
+        for lines in (10000, 8000):
+            self.assertEqual(self.held(bar, ("abc1234", "port-release", "check-A", 1500, lines))[0], 1)
+        self.assertEqual(self.held(bar, ("abc1234", "port-release", "check-A", 1900, 15000))[0], 1)
+        # What has no lines is held to the time itself.
+        self.assertEqual(self.held(bar, ("abc1234", "port-release", "check-A", 1500))[0], 1)
+
+    def test_what_is_recorded_says_how_long_a_library_was(self):
+        rows = [line.split("\t") for line in baseline.HISTORY.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual("\t".join(rows[0]) + "\n", baseline.HEADER)
+        self.assertEqual({len(row) for row in rows}, {len(rows[0])})
+        bars = {(row[3], row[4]): row[7] for row in rows if row[2] == "csharp-r2r" and row[4].startswith("check-")}
+        self.assertTrue(bars and all(lines.isdigit() for lines in bars.values()), bars)
+        self.assertGreater(baseline.lines_of(baseline.ROOT, "Sable.Core"), 10000)
 
     def test_each_module_checked_has_a_row_of_the_csharp(self):
         rows = [line.split("\t") for line in baseline.HISTORY.read_text(encoding="utf-8").splitlines()]

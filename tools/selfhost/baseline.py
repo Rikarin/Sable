@@ -44,7 +44,8 @@ tag's. CI's Benchmarks workflow so measures the last C# release
 --record appends a row per measure to benchmarks/selfhost/history.tsv: the
 date, the commit measured (the tree's; `+` for uncommitted changes), which
 compiler, the OS and architecture, the measure, milliseconds and peak
-megabytes. The compiler's rows are compared with the C# one's of the same OS
+megabytes, and, of a check-*, the lines of the module checked ("-" of any
+other measure, and where they are not known). The compiler's rows are compared with the C# one's of the same OS
 (csharp-r2r, the C# compiler as it was released until 0.9.3, kept as the
 bar): no slower and no bigger (#496, "No slower, no bigger").
 
@@ -55,7 +56,11 @@ measure, and exits 1 if one is slower by more than --tolerance (default
 0.20, a fifth, for the runners' noise) plus 10 ms, or bigger by more than
 --memory-tolerance (default 0.10) plus 16 MB. It exits 1 too where the C#
 has a row of a measure this commit has none of: an older commit's number is
-not this one's. A measure the C# has no row of is named and not held, nor is
+not this one's. A check-* is held for each line of its library: the C#'s row
+is of v0.9.3's library, so its time is taken as many times over as this one's
+module has more lines, or fewer, and a library that grew is no slower compiler.
+Its memory is held as it is, most of which does not grow with the module.
+A measure the C# has no row of is named and not held, nor is
 an OS with none of its rows (the Benchmarks workflow's `compiler` job runs
 it after measuring both).
 """
@@ -81,9 +86,14 @@ import sable_executable  # noqa: E402
 git_environment.leave_repository()
 
 HISTORY = ROOT / "benchmarks" / "selfhost" / "history.tsv"
-HEADER = "date\tcommit\tcompiler\tplatform\tmeasure\tms\tpeak_mb\n"
+HEADER = "date\tcommit\tcompiler\tplatform\tmeasure\tms\tpeak_mb\tlines\n"
 # Each in the C#'s library (--tree's v0.9.3) too, by this name, as its rows are.
 MODULES = ["Sable.Core", "Sable.Collections", "Sable.Text", "Sable.Serialize", "Sable.Net.Http"]
+
+
+def lines_of(tree, module):
+    """How many lines the files of a library module have."""
+    return sum(file.read_bytes().count(b"\n") for file in (tree / "lib" / module).rglob("*.sb"))
 
 
 def commit(tree):
@@ -244,11 +254,11 @@ def measure_all(measures, scratch, lsp):
 
 
 def newest(rows, compiler, where):
-    """The newest row of each measure of a compiler on a platform: measure -> (ms, peak MB, commit)."""
+    """The newest row of each measure of a compiler on a platform: measure -> (ms, peak MB, lines or none)."""
     found = {}
     for row in rows:
         if row[2] == compiler and row[3] == where:
-            found[row[4]] = (float(row[5]), float(row[6]), row[1])
+            found[row[4]] = (float(row[5]), float(row[6]), int(row[7]) if row[7] != "-" else None)
     return found
 
 
@@ -269,16 +279,20 @@ def hold(tolerance, memory_tolerance, compiler="port-release", bar="csharp-r2r")
 
     over = []
     print(f"{'measure':24} {compiler + ' ms':>16} {bar + ' ms':>14} {'MB':>8} {'C# MB':>8}")
-    for measure, (ms, mb, _) in ours.items():
+    for measure, (ms, mb, lines) in ours.items():
         if measure not in theirs:
             print(f"{measure:24} {ms:16.0f} {'not held':>14} {mb:8.0f}")
             continue
-        their_ms, their_mb, _ = theirs[measure]
+        their_ms, their_mb, their_lines = theirs[measure]
+        note = ""
+        if lines and their_lines:
+            note = f"  {their_ms:.0f} ms for {their_lines} lines, {lines} here"
+            their_ms *= lines / their_lines
         slow = ms > their_ms * (1 + tolerance) + 10
         big = their_mb > 0 and mb > their_mb * (1 + memory_tolerance) + 16
         flag = "  slower" if slow else ""
         flag += "  bigger" if big else ""
-        print(f"{measure:24} {ms:16.0f} {their_ms:14.0f} {mb:8.0f} {their_mb:8.0f}{flag}")
+        print(f"{measure:24} {ms:16.0f} {their_ms:14.0f} {mb:8.0f} {their_mb:8.0f}{flag}{note}")
         if slow or big:
             over.append(measure)
     missing = [measure for measure in theirs if measure not in ours]
@@ -326,11 +340,12 @@ def main():
         new = not HISTORY.exists()
         date = datetime.date.today().isoformat()
         where = f"{platform.system().lower()}-{platform.machine().lower()}"
+        lines = {f"check-{module}": lines_of(measures.tree, module) for module in MODULES}
         with HISTORY.open("a", encoding="utf-8", newline="\n") as history:
             if new:
                 history.write(HEADER)
             for measure, ms, peak in measures.results:
-                history.write(f"{date}\t{commit(measures.tree)}\t{name}\t{where}\t{measure}\t{ms:.0f}\t{peak:.0f}\n")
+                history.write(f"{date}\t{commit(measures.tree)}\t{name}\t{where}\t{measure}\t{ms:.0f}\t{peak:.0f}\t{lines.get(measure, "-")}\n")
 
 
 if __name__ == "__main__":

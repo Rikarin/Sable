@@ -169,14 +169,20 @@ extension SvgRender {
                 textTs = preRotateAt(textTs, 90, x, y)
             }
 
-            for span in chunk.spans {
+            // The chunk's box, which each span moves to its own baseline, and
+            // each span's clusters.
+            let chunkBox = boxOf(clusters)
+            let (order, starts) = clustersBySpan(clusters, chunk.spans.count)
+            for k in 0..<chunk.spans.count {
+                let span = chunk.spans[k]
                 if span.font < 0 {
                     continue
                 }
 
+                let own = order[starts[k]..<starts[k + 1]]
                 let face = fonts.faces[span.font]
                 let size = span.style.fontSize
-                let decorationSpans = decorationSpansOf(span, clusters)
+                let decorationSpans = span.decorationStyles.isEmpty ? [] : decorationSpansOf(own, clusters)
                 var spanTs = preTranslate(textTs, x, y)
                 if chunk.flow == none {
                     // The span moved, not its clusters, which may be rotated.
@@ -203,8 +209,9 @@ extension SvgRender {
                     }
                 }
 
-                if let spanBox = placeSpan(span, clusters, glyphs, fonts, spanTs, chunk.bytes, &laid) {
-                    box = unionOf(box, spanBox)
+                if let shown = chunkBox {
+                    placeSpan(own, clusters, glyphs, fonts, spanTs, chunk.bytes, &laid)
+                    box = unionOf(box, boundsOf(cornersOf(shown, spanTs)))
                     spans.append(laid)
                 }
             }
@@ -263,9 +270,8 @@ extension SvgRender {
                 continue
             }
 
-            guard let span = spanAt(chunk, clusters[i].byteIndex) else { continue }
             if i != clusters.count - 1 {
-                clusters[i].advance += span.letterSpacing
+                clusters[i].advance += chunk.spans[clusters[i].span].letterSpacing
             }
 
             if !(clusters[i].advance > 0) || !clusters[i].advance.isFinite {
@@ -291,9 +297,7 @@ extension SvgRender {
 
         for i in 0..<clusters.count {
             if separatesWords(clusters[i].code) {
-                if let span = spanAt(chunk, clusters[i].byteIndex) {
-                    clusters[i].advance += span.wordSpacing
-                }
+                clusters[i].advance += chunk.spans[clusters[i].span].wordSpacing
             }
         }
     }
@@ -455,10 +459,9 @@ extension SvgRender {
             t = preRotateAt(t, normal.angle, half, 0)
             let cp = offset + scalarAt[clusters[i].byteIndex]
             var shift: F32 = 0
-            if let span = spanAt(chunk, clusters[i].byteIndex) {
-                if span.font >= 0 {
-                    shift = -baselineOf(span, fonts.faces[span.font], vertical)
-                }
+            let span = chunk.spans[clusters[i].span]
+            if span.font >= 0 {
+                shift = -baselineOf(span, fonts.faces[span.font], vertical)
             }
 
             let dy = shifts[i].y
@@ -507,35 +510,57 @@ extension SvgRender {
         return result
     }
 
-    /// The runs of the span's clusters a decoration is drawn under: broken
-    /// where a cluster is moved on its own.
-    fn decorationSpansOf(_ span: SvgTextSpanStyle, _ clusters: SvgCluster[]) -> SvgDecorationSpan[] {
-        var found: SvgDecorationSpan[] = []
-        var started = false
-        var width: F32 = 0
-        var transform = Matrix3x2.identity
+    /// The box of the clusters shown, each its advance wide (1 where it has
+    /// none) and its font's height tall; none where there are none.
+    fn boxOf(_ clusters: SvgCluster[]) -> RectF? {
+        var corners: PointF[] = []
         for c in clusters {
-            if c.byteIndex >= span.start && c.byteIndex < span.end {
-                if started && c.relativeShift {
-                    started = false
-                    found.append(SvgDecorationSpan(width: width, transform: transform))
-                }
-
-                if !started {
-                    width = c.advance
-                    started = true
-                    transform = c.transform
-                } else {
-                    width += c.advance
-                }
-            } else if started {
-                found.append(SvgDecorationSpan(width: width, transform: transform))
-                started = false
+            if c.visible && c.height > 0 {
+                corners.append(contentsOf: cornersOf(RectF(x: 0, y: -c.ascent, width: c.advance > 0 ? c.advance : 1, height: c.height), c.fullTransform))
             }
         }
 
-        if started {
-            found.append(SvgDecorationSpan(width: width, transform: transform))
+        return boundsOf(corners)
+    }
+
+    /// The clusters' indexes span by span, each span's in the order they are
+    /// drawn, and where each span's start.
+    fn clustersBySpan(_ clusters: SvgCluster[], _ count: Int) -> (Int[], Int[]) {
+        var starts = Int[](repeating: 0, count: count + 1)
+        for c in clusters {
+            starts[c.span + 1] += 1
+        }
+
+        for k in 0..<count {
+            starts[k + 1] += starts[k]
+        }
+
+        var next = starts
+        var order = Int[](repeating: 0, count: clusters.count)
+        for i in 0..<clusters.count {
+            let k = clusters[i].span
+            order[next[k]] = i
+            next[k] += 1
+        }
+
+        return (order, starts)
+    }
+
+    /// The runs of a span's clusters (by their indexes) a decoration is
+    /// drawn under: broken where another span's are between them and where a
+    /// cluster is moved on its own.
+    fn decorationSpansOf(_ own: Int[:], _ clusters: SvgCluster[]) -> SvgDecorationSpan[] {
+        var found: SvgDecorationSpan[] = []
+        var previous = -1
+        for i in own {
+            let c = clusters[i]
+            if previous < 0 || i != previous + 1 || c.relativeShift {
+                found.append(SvgDecorationSpan(width: c.advance, transform: c.transform))
+            } else {
+                found[found.count - 1].width += c.advance
+            }
+
+            previous = i
         }
 
         return found
@@ -558,11 +583,9 @@ extension SvgRender {
         return path.isEmpty ? none : path
     }
 
-    /// The span's runs and outline, into `laid`, and its box: that of all
-    /// the chunk's clusters shown (as usvg has it), each its advance wide
-    /// (1 where it has none) and its font's height tall.
-    fn placeSpan(_ span: SvgTextSpanStyle, _ clusters: SvgCluster[], _ glyphs: SvgShapedGlyph[], _ fonts: SvgTextFonts, _ spanTs: Matrix3x2, _ bytes: U8[], _ laid: inout SvgLaidSpan) -> RectF? {
-        var corners: PointF[] = []
+    /// The runs and the outline of a span's clusters (by their indexes),
+    /// into `laid`.
+    fn placeSpan(_ own: Int[:], _ clusters: SvgCluster[], _ glyphs: SvgShapedGlyph[], _ fonts: SvgTextFonts, _ spanTs: Matrix3x2, _ bytes: U8[], _ laid: inout SvgLaidSpan) {
         var current: SvgPlacedRun? = none
         var currentGlyphs: ShapedGlyph[] = []
         var currentFont = -1
@@ -570,23 +593,9 @@ extension SvgRender {
         var currentHigh = 0
         var expected: F32 = 0
         var scale: F32 = 0
-        for c in clusters {
-            if !c.visible {
-                continue
-            }
-
-            var advance = c.advance
-            if advance <= 0 {
-                advance = 1
-            }
-
-            if c.height > 0 {
-                if let r = boundsOf(cornersOf(RectF(x: 0, y: -c.ascent, width: advance, height: c.height), c.fullTransform)) {
-                    corners.append(contentsOf: cornersOf(r, spanTs))
-                }
-            }
-
-            if c.byteIndex < span.start || c.byteIndex >= span.end || c.count == 0 {
+        for i in own {
+            let c = clusters[i]
+            if !c.visible || c.count == 0 {
                 continue
             }
 
@@ -648,8 +657,6 @@ extension SvgRender {
         if let run = current {
             finishRun(run, currentGlyphs, currentLow, currentHigh, bytes, &laid)
         }
-
-        return boundsOf(corners)
     }
 
     /// Adds the run, its text the bytes its glyphs are of, to the span.

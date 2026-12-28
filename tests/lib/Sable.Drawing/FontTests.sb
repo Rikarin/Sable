@@ -853,15 +853,95 @@ fn aCompositesComponentsMoveByTheirDeltas() {
     expect(bold.width == 160 && (bold.minX - plain.minX - (20 - 30)).abs() < 0.01)
 }
 
+/// A font of one axis, `wght` from 100 to 900 about 400, without HVAR or
+/// VVAR, each of its glyphs 500 wide and 1,000 high. At 900 gvar moves 1, a
+/// square, 100 wider on the right, its advance's phantom point 300, its top
+/// 40 up and its bottom 20 down; 2 is that square with its metrics, 3 with
+/// its own, whose advance is 50 more, and 4, which is empty, names its
+/// advance's point alone, 70 less.
+fn phantomFont() -> Font {
+    var glyf: U8[] = []
+    put16(&glyf, [1, 0, 0, 500, 700, 3, 0, 0x0101, 0x0101, 0, 500, 0, 0xFFFF - 499, 0, 0, 700, 0])
+    put16(&glyf, [0xFFFF, 0, 0, 0, 0, 0x202, 1, 0])
+    put16(&glyf, [0xFFFF, 0, 0, 0, 0, 2, 1, 0])
+    var loca: U8[] = []
+    put16(&loca, [0, 0, 17, 25, 33, 33])
+    // The deltas along x and y of all points, or of the second alone.
+    fn moved(_ index: Int, _ data: U8[]) -> U8[] {
+        var tuple: U8[] = []
+        put16(&tuple, [1, 10, data.count, 0x8000 | index, 0x4000])
+        tuple.append(contentsOf: data)
+        return tuple
+    }
+
+    fn all(_ xs: Int[], _ ys: Int[]) -> U8[] {
+        var data: U8[] = []
+        for values in [xs, ys] {
+            data.append(U8(0x40 + values.count - 1))
+            put16(&data, values.map { $0 & 0xFFFF })
+        }
+
+        return moved(0, data)
+    }
+
+    let own = all([0, 0, 50, 0, 0], [0, 0, 0, 0, 0])
+    let glyphs: U8[][] = [[], all([0, 100, 100, 0, 0, 300, 0, 0], [0, 0, 0, 0, 0, 0, 40, -20]), own, own, moved(0x2000, [1, 0, 1, 0x40, 0xFF, 0xBA, 0x80, 0])]
+    var gvar: U8[] = []
+    put16(&gvar, [1, 0, 1, 0, 0, 44, 5, 1, 0, 44])
+    var data: U8[] = []
+    for g in glyphs {
+        put32(&gvar, data.count)
+        data.append(contentsOf: g)
+    }
+
+    put32(&gvar, data.count)
+    gvar.append(contentsOf: data)
+    var fvar: U8[] = []
+    put16(&fvar, [1, 0, 16, 2, 1, 20, 0, 4, 0x7767, 0x6874, 100, 0, 400, 0, 900, 0, 0, 0])
+    var vhea: U8[] = []
+    put16(&vhea, [1, 0, 500, 0xFE0C, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5])
+    var vmtx: U8[] = []
+    for _ in 0..<5 {
+        put16(&vmtx, [1000, 0])
+    }
+
+    return try! Font(withTables(fontBytesOf([0x61, 0x62, 0x63, 0x64]), [(0x676C_7966, glyf), (0x6C6F_6361, loca), (0x6776_6172, gvar),
+        (0x6676_6172, fvar), (0x7668_6561, vhea), (0x766D_7478, vmtx)]))
+}
+
+@test(arguments: [(400, [500, 500, 500, 500], 1000, 500), (650, [650, 650, 525, 465], 1030, 550), (900, [800, 800, 550, 430], 1060, 600), (100, [500, 500, 500, 500], 1000, 500)])
+fn withoutHvarAdvancesFollowGvar(_ weight: Int, _ wanted: Int[], _ down: Int, _ width: Int) {
+    let font = phantomFont().varied([("wght", F32(weight))])
+    let glyphs = (1...4).map { GlyphID(U16($0)) }.toArray()
+    // Asked again they are the same.
+    for _ in 0..<2 {
+        expect(glyphs.map { font.advance(of: $0) } == wanted)
+        expect(font.verticalAdvance(of: glyphs[0]) == down && font.verticalAdvance(of: glyphs[3]) == 1000)
+    }
+
+    expect(Int(bar(font, 'a').width) == width)
+    expect(OpenTypeShaper().shape("abcd", font: font).map { $0.xAdvance } == wanted)
+    let subset = try! Font((try! font.subset(glyphs)).data)
+    expect(glyphs.map { subset.advance(of: $0) } == wanted)
+}
+
 @test
 fn aDamagedVariableFontReadsWithoutFailing() {
     // Each byte of the font set to 0xFF in turn: what reads, varies
     // without failing.
     let bytes = try! File.readBytes(fontDirectory + "SableTestVar.ttf")
+    let hvar = 12 + 16 * require((0..<Int(bytes.readU16(at: 4, endian: .Big))).first { bytes.readU32(at: 12 + 16 * $0, endian: .Big) == 0x4856_4152 })
     var read = 0
-    for k in 0..<bytes.count {
+    for k in 0..<2 * bytes.count {
+        // Then without HVAR, the tag of which is another's.
         var damaged = bytes
-        damaged[k] = 0xFF
+        if k >= bytes.count {
+            for at in hvar..<hvar + 4 {
+                damaged[at] = 0x7A
+            }
+        }
+
+        damaged[k % bytes.count] = 0xFF
         guard let font = try? Font(damaged) else { continue }
         let varied = font.varied([("wght", 650), ("wdth", 200)])
         for c in ['I', 'L'] {

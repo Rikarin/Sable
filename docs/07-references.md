@@ -22,9 +22,9 @@ VB and C# share a layer that neither quite fits.
 ### Swift Intermediate Language
 `github.com/swiftlang/swift`, `docs/SIL/` (formerly `docs/SIL.rst`).
 
-The single most important document for the middle of the compiler. SIL exists precisely because
-ARC optimization and ownership checking cannot be done on LLVM IR, which is the
-same reason Sable needs it.
+The single most important document for the middle of the compiler. SIL exists
+precisely because ARC optimization and ownership checking cannot be done on
+LLVM IR, which is the same reason Sable needs it.
 
 **Take:** the ownership model (`@owned` / `@guaranteed` / `@trivial`), the
 ownership verifier, textual SIL as a testing format, and the pass pipeline

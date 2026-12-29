@@ -320,8 +320,13 @@ language. Like Sable they are young, and change often:
 
 The compiler, runtime, standard library, package manager and language server
 are all built and tested. What's still missing is tracked in
-[GitHub issues](https://github.com/Rikarin/Sable/issues). Issue #224 is the
-compiler's overview, and issue #1 tracks the standard library.
+[GitHub issues](https://github.com/Rikarin/Sable/issues): the label
+[`compiler`](https://github.com/Rikarin/Sable/issues?q=is%3Aissue+is%3Aopen+label%3Acompiler)
+has the compiler's,
+[`stdlib`](https://github.com/Rikarin/Sable/issues?q=is%3Aissue+is%3Aopen+label%3Astdlib)
+the standard library's and
+[`runtime`](https://github.com/Rikarin/Sable/issues?q=is%3Aissue+is%3Aopen+label%3Aruntime)
+the runtime's, and `priority: high` marks what comes first.
 
 ## Contributing
 

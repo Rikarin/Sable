@@ -63,17 +63,17 @@ module's internals: `sable test compiler/fuzz compiler/src compiler/tests`,
 run from the repository's root, builds the compiler and the tests as one
 program, unoptimized (a few minutes), and runs the compiler's `@fuzz`
 targets on their seeds as well (compiler/fuzz comes first: its directory
-has them). Not in package mode, whose tests see a library's public API
-alone, and compiler/ is an executable.
+has them). Not as the package's tests, `sable test` in compiler/: those are of
+`src/` and `tests/` without `fuzz/`, and run where the command does, while many
+read files by their paths from the repository's root.
 
 [tests/compiler/README.md](tests/compiler/README.md) says how a case is
 written. `--emit sil` and `--emit llvm-ir` print a stage's output instead of
 building, and `-g` builds with DWARF debug information for lldb.
 
-The C# compiler (`src/`, released last as 0.9.3) was deleted once the
-compiler in Sable replaced it; its xUnit tests not yet expressed as
-`tests/compiler` cases are ported from tag v0.9.3, tracked in #695 (#690
-to #694): those that call the compiler's functions to `compiler/tests`.
+The first compiler was in C# (`src/`, released last as 0.9.3).
+[docs/selfhost.md](docs/selfhost.md) says how it was replaced, and where each of
+its tests went.
 
 ## Spelling
 

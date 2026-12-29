@@ -545,7 +545,9 @@ holds — an object's own class, which may be a subclass of the one boxed
 (`sable_box_value_metadata`) — is asked for Q's witness table
 (`sable_witness_table`, each part's for `any A & B`), and the existential is
 the same box, shared, with that metadata and the tables. `animal as? any
-Named` boxes the object as its static class and asks the same. An instance
+Named` asks the object's own class the same, and boxes the object, as its
+static class, only where it conforms: one that does not costs no allocation
+(#6383). Only a cast to an instance of a generic protocol boxes it first. An instance
 of a generic protocol, `any Producer<Animal>`, which a conformer to
 `Producer<Dog>` may fill by variance, is cast by trying each conforming
 type of the program in turn, with its own table. Where the two instances hold

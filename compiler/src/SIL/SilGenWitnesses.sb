@@ -1204,6 +1204,41 @@ extension SilGen {
         return other
     }
 
+    /// The function that casts what an operand of a type lowered to 'held'
+    /// has: an object of its own ('objectCast'), else an existential's box.
+    fn castOf(_ held: SilType?, _ target: TypeSymbol, _ at: SyntaxNode, testing: Bool = false) -> (name: String, type: FunctionType)? {
+        if let object = held, SilType.isObjectReference(object), let made = objectCast(object, target, at, testing: testing) {
+            return made
+        }
+
+        return existentialCast(target, at, testing: testing)
+    }
+
+    /// 'animal as? any Named', of an object in no box: its own class is asked
+    /// for the witness tables, and a box is made for it only where it has
+    /// them (#6383). None where the registry does not answer, as for an
+    /// instance of a generic protocol, or where every object is one.
+    private fn objectCast(_ object: SilType, _ target: TypeSymbol, _ at: SyntaxNode, testing: Bool) -> (name: String, type: FunctionType)? {
+        guard target is ExistentialTypeSymbol, !target.equals(core.anyError), let layout = lower(target) as? StructType, let tabled = tabledProtocols(layout), !tabled.isEmpty,
+            let optional = lower(OptionalTypeSymbol(target)) as? EnumType else {
+            return none
+        }
+
+        let name = "$cast$\(testing ? "is" : "to")$\(SilGen.sanitize(metadataType(target, layout).description))$of$\(SilGen.sanitize(object.description))"
+        let type = FunctionType([object], testing ? .bool : optional)
+        if silModule.find(name) == none {
+            let cast = SilFunction(name, type)
+            let entry = cast.addBlock()
+            let given = entry.addArgument(object)
+            let joined = cast.addBlock()
+            _ = joined.append(ReturnInst(joined.addArgument(type.result)))
+            registryCast(cast, entry, given, joined, optional, layout, tabled, at, testing: testing, unboxed: true)
+            _ = silModule.add(cast)
+        }
+
+        return (name: name, type: type)
+    }
+
     /// A cast function made, which looks in an 'any Error' the box holds
     /// where one may (#948): in a unit, another may put one there.
     fn madeBoxCast(_ cast: SilFunction, _ target: TypeSymbol, _ at: SyntaxNode) {

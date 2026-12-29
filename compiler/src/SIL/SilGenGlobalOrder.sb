@@ -343,48 +343,92 @@ extension SilGen {
             edges[global.field] = found
         }
 
-        var cyclic = Set<FieldSymbol>()
         if !uncertain {
-            return cyclic
+            return Set()
         }
 
-        let reached = { (from: FieldSymbol) in
-            var seen = Set<FieldSymbol>()
-            var pending = [from]
-            while let next = pending.popLast() {
-                for need in edges[next] ?? [] {
-                    if seen.insert(need.global) {
-                        pending.append(need.global)
-                    }
+        return ringsOfMaybe(ordering.ordered.map { $0.field }, edges)
+    }
+
+    /// The globals on a ring of needs one of which is only a 'maybe': of
+    /// each set that all lead to one another (Tarjan's strongly connected
+    /// components) with such a need inside it, all.
+    private fn ringsOfMaybe(_ globals: FieldSymbol[], _ edges: Dictionary<FieldSymbol, GlobalNeed[]>) -> Set<FieldSymbol> {
+        // Each global as it is come to, by its number: the lowest number a way from it leads back to, how many of its
+        // needs were followed, and the set it is of, none until that is known.
+        var numbers: Dictionary<FieldSymbol, Int> = [:]
+        var fields: FieldSymbol[] = []
+        var lowest: Int[] = []
+        var followed: Int[] = []
+        var ring: Int?[] = []
+        var open: Int[] = []
+        var way: Int[] = []
+        var steps = 0
+        for start in globals where numbers[start] == none {
+            var entering: FieldSymbol? = start
+            while true {
+                if let field = entering {
+                    entering = none
+                    let number = fields.count
+                    numbers[field] = number
+                    fields.append(field)
+                    lowest.append(number)
+                    followed.append(0)
+                    ring.append(none)
+                    open.append(number)
+                    way.append(number)
                 }
-            }
 
-            return seen
-        }
+                guard let at = way.last else {
+                    break
+                }
 
-        var reach: Dictionary<FieldSymbol, Set<FieldSymbol>> = [:]
-        for global in ordering.ordered {
-            for need in edges[global.field] ?? [] where need.maybe && !(cyclic.contains(global.field) && cyclic.contains(need.global)) {
-                let ahead = reach[need.global] ?? reached(need.global)
-                reach[need.global] = ahead
-                if need.global !== global.field && !ahead.contains(global.field) {
+                steps += 1
+                if let needs = edges[fields[at]], followed[at] < needs.count {
+                    let next = needs[followed[at]].global
+                    followed[at] += 1
+                    if let known = numbers[next] {
+                        if ring[known] == none {
+                            lowest[at] = lowest[at].min(other: known)
+                        }
+                    } else {
+                        entering = next
+                    }
+
                     continue
                 }
 
-                // All that is on a way from one back to the other.
-                cyclic.insert(global.field)
-                cyclic.insert(need.global)
-                for between in ahead where !cyclic.contains(between) {
-                    let on = reach[between] ?? reached(between)
-                    reach[between] = on
-                    if on.contains(global.field) {
-                        cyclic.insert(between)
+                way.removeLast()
+                if lowest[at] == at {
+                    while let member = open.popLast() {
+                        ring[member] = at
+                        if member == at {
+                            break
+                        }
                     }
+                } else if let before = way.last {
+                    lowest[before] = lowest[before].min(other: lowest[at])
                 }
             }
         }
 
-        return cyclic
+        var uncertain = Set<Int>()
+        for global in globals {
+            let own = ring[numbers[global]!]!
+            for need in edges[global] ?? [] {
+                steps += 1
+                if need.maybe && ring[numbers[need.global]!]! == own {
+                    uncertain.insert(own)
+                }
+            }
+        }
+
+        silModule.steppedForRings += steps
+        if uncertain.isEmpty {
+            return Set()
+        }
+
+        return Set(globals.filter { uncertain.contains(ring[numbers[$0]!]!) })
     }
 
     fn globalNeeds(_ field: FieldSymbol, _ ordering: GlobalOrdering) -> GlobalNeed[] {

@@ -1765,7 +1765,7 @@ error: package.sb:3:1: #if: a manifest has no conditional compilation: what
        `when: .os(.Linux)` on a dependency (docs/05 §5.2.4)
 error: package.sb:2:5: effect: a manifest cannot use 'Runtime': it may not read,
        write or wait, so that it means the same on every machine
-error: package.sb:11:1: manifest: evaluating it took more than 20,000,000 steps:
+error: package.sb:6:9: manifest: evaluating it took more than 20,000,000 steps:
        a manifest is data, and should be quick to compute
 ```
 
@@ -1776,7 +1776,9 @@ setting no target has) is reported with the setting's path
 (`version: "1.x"`), the argument (`branch: "main"` of a `.git(...)`), the
 element of a list (`.path("utils", "util")`). A value the manifest computes
 is placed at the nearest expression it writes: the field that holds it, else
-`let manifest`. An error of the file as a whole has no line:
+`let manifest`. What stops the evaluation, a trap or a limit, is placed at the
+manifest's line it was on, or that called the library's function it was in. An
+error of the file as a whole has no line:
 `error: package.sb: manifest: ...`.
 
 ### 5.2.6 Evaluation, caching and what other tools read

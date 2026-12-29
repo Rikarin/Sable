@@ -144,3 +144,132 @@ import Sable.Testing
 fn one() {
     expect(1 == 1)
 }
+//=== a-field-named-as-one-of-its-superclass-is-kept-as-itself
+// A field may have the name of a private one of its class's superclass. A
+// body that uses it, kept while another of its file is changed, still uses
+// it and not the superclass's (#6623): 'held' would end the compiler, whose
+// superclass's is no tuple, and 'count' would be read as the wrong number.
+// The same optimized.
+sable run -q
+write src/derived.sb "module App\n\nfinal class Derived: Base {\n    private var held: (Int[], Int[]) = ([1], [2, 3])\n    private var count: Int = 20\n\n    fn sum() -> Int {\n        let (a, b) = held\n        return a.count + b.count + held.0.count\n    }\n\n    fn counted() -> Int {\n        count = count + 1\n        return count\n    }\n\n    fn other() -> Int => 2\n}\n"
+sable run -q
+write src/derived.sb "module App\n\nfinal class Derived: Base {\n    private var held: (Int[], Int[]) = ([1], [2, 3])\n    private var count: Int = 20\n\n    fn sum() -> Int {\n        let (a, b) = held\n        return a.count + b.count + held.0.count\n    }\n\n    fn counted() -> Int {\n        count = count + 1\n        return count\n    }\n\n    fn other() -> Int => 3\n}\n"
+sable build --timings | grep bodies kept
+$ target/dev/app
+sable build --release -q
+write src/derived.sb "module App\n\nfinal class Derived: Base {\n    private var held: (Int[], Int[]) = ([1], [2, 3])\n    private var count: Int = 20\n\n    fn sum() -> Int {\n        let (a, b) = held\n        return a.count + b.count + held.0.count\n    }\n\n    fn counted() -> Int {\n        count = count + 1\n        return count\n    }\n\n    fn other() -> Int => 4\n}\n"
+sable build --release -q
+write src/derived.sb "module App\n\nfinal class Derived: Base {\n    private var held: (Int[], Int[]) = ([1], [2, 3])\n    private var count: Int = 20\n\n    fn sum() -> Int {\n        let (a, b) = held\n        return a.count + b.count + held.0.count\n    }\n\n    fn counted() -> Int {\n        count = count + 1\n        return count\n    }\n\n    fn other() -> Int => 5\n}\n"
+sable build --release --timings | grep bodies kept
+$ target/release/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/main.sb
+module App
+
+fn main() {
+    let derived = Derived()
+    print("\(derived.sum()) \(derived.counted()) \(derived.other()) \(derived.base())")
+}
+//--- src/base.sb
+module App
+
+open class Base {
+    private var held: Int = 1
+    private var count: Int = 5
+
+    init() { }
+
+    fn base() -> Int => held + count
+}
+//--- src/derived.sb
+module App
+
+final class Derived: Base {
+    private var held: (Int[], Int[]) = ([1], [2, 3])
+    private var count: Int = 20
+
+    fn sum() -> Int {
+        let (a, b) = held
+        return a.count + b.count + held.0.count
+    }
+
+    fn counted() -> Int {
+        count = count + 1
+        return count
+    }
+
+    fn other() -> Int => 1
+}
+//=== kept-sil-that-does-not-fit-is-not-taken
+// The SIL kept of a body no longer of the types there are, as by a mistake
+// of the compiler's: its unit is compiled from source instead (#6623). One
+// line of it is changed here, to an element its tuple lacks and then to a
+// value of another type.
+$ {python} -I unfit.py
+//--- unfit.py
+import glob, os, re, subprocess
+
+sable = os.environ["SABLE_TESTED"]
+
+
+def built(other):
+    with open("src/two.sb", encoding="utf-8") as file:
+        text = file.read()
+    with open("src/two.sb", "w", encoding="utf-8", newline="") as file:
+        file.write(re.sub(r"other\(\) -> Int => \d+", f"other() -> Int => {other}", text))
+    done = subprocess.run([sable, "build", "--timings"], capture_output=True, text=True, encoding="utf-8")
+    kept = re.search(r"bodies kept +(\d+)", done.stdout + done.stderr)
+    ran = subprocess.run([os.path.join("target", "dev", "app")], capture_output=True, text=True, encoding="utf-8")
+    print(done.returncode, "kept" if kept and int(kept[1]) > 0 else "none kept", ran.stdout.strip())
+    if done.returncode != 0:
+        print(done.stderr)
+
+
+def damage(old, new):
+    changed = 0
+    for path in glob.glob("target/dev/cache/objects/parts/*.sil"):
+        with open(path, encoding="utf-8", newline="") as file:
+            text = file.read()
+        found, count = re.subn(old, new, text)
+        if count > 0 and "App.pair" in text:
+            changed += count
+            with open(path, "w", encoding="utf-8", newline="") as file:
+                file.write(found)
+    print("changed:", changed > 0)
+
+
+for other in (1, 2, 3):
+    built(other)
+damage(r"(= tuple_extract %\d+, )1\b", r"\g<1>7")
+built(4)
+built(5)
+built(6)
+damage(r"= integer_literal \$Int, 41\b", "= integer_literal $String, 41")
+built(7)
+built(8)
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/main.sb
+module App
+
+fn main() {
+    print("\(second(pair())) \(other())")
+}
+//--- src/two.sb
+module App
+
+@inline(never)
+fn pair() -> (Int, Int) => (1, 41)
+
+@inline(never)
+fn second(_ of: (Int, Int)) -> Int {
+    let (_, b) = of
+    return b
+}
+
+fn other() -> Int => 0

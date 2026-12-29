@@ -3382,7 +3382,10 @@ with where it is; and what each global is laid out as, whose memory is in
 the shared part: where one's type is another size now, the unit is lowered
 whole. Each part emitted also saves its functions' SIL beside its object
 (`<key>.sil`, `SilPrinter.printExact`), its first line naming the types'
-declarations it is read with (`<hash>.head`).
+declarations it is read with (`<hash>.head`). A field with the name of one
+of its class's superclass is written with where it is too (`#held, 1`), and
+a body whose SIL does not fit the types it is read with is not taken: the
+unit is lowered whole (#6623).
 
 The next build of the unit with the same settings reaches: each body that
 is new, whose text or column changed, that was warned of, that takes a

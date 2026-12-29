@@ -259,8 +259,8 @@ overloads share is of all of them; a refactoring's has to be of one, and says
 the places there are. An answer is a line `file:line:column: <source line>`,
 the file from the current directory, in the order of files and lines; with
 `--json` (or `--message-format json`) an object to a line. A question with no
-answer says so on standard error and exits 0; one that cannot be asked (no
-such name, file or place) exits 1. The uses and callers of a method are also
+answer says so (*An empty answer*, below) and exits 0; one that cannot be
+asked (no such name, file or place) exits 1. The uses and callers of a method are also
 those of what it is bound to by name: a protocol's requirement, what meets
 it, an override.
 

@@ -47,7 +47,7 @@ sable diag <counters|trace|heap> <pid>  a running program's counters, events and
 sable dump <layer> <file>          a layer's output as text — tree, diagnostics, interface, SIL, IR — for comparing compilers (#496)
 sable toolchain <install|list|default|pin|uninstall>  manage toolchain versions
 sable target <add|list|remove>     the targets there are, and another machine's C library (§5.2.14)
-sable completions <bash|zsh|fish>  print a shell completion script
+sable completions <bash|zsh|fish|powershell>  print a shell completion script
 sable help <command>               a command's arguments, as <command> --help
 sable <name> [args...]             a package's command: runs sable-<name> (below)
 ```

@@ -4086,7 +4086,20 @@ extension SilInterpreter {
             case .Trunc     => return Answer(SilInterpreter.realOf(x.truncated(), type))
             case .Round     => return Answer(SilInterpreter.realOf(x.rounded(), type))
             case .RoundEven => return Answer(SilInterpreter.realOf(x.roundedToNearestOrEven(), type))
-            case .Copysign  => return Answer(SilInterpreter.realOf(x.copySign(y), type))
+            // In the type itself, as native code does it, for a signaling
+            // NaN to stay one; but a BF16's is of the double (bf16Intrinsic).
+            case .Copysign => {
+                if let h = operands[0] as? F16 {
+                    return Answer(h.copySign(operands[1]! as! F16))
+                }
+
+                if let f = operands[0] as? F32 {
+                    return Answer(f.copySign(operands[1]! as! F32))
+                }
+
+                return Answer(SilInterpreter.realOf(x.copySign(y), type))
+            }
+
             case .Minimum   => return Answer(SilInterpreter.realOf(x.minimum(y), type))
             case .Maximum   => return Answer(SilInterpreter.realOf(x.maximum(y), type))
             case .Remainder => return Answer(SilInterpreter.realOf(x.remainder(dividingBy: y), type))
@@ -4258,6 +4271,18 @@ extension SilInterpreter {
         }
 
         if type == .f32 || type == .f16 || type == .bf16 {
+            // A sign alone is changed in the type itself: a NaN made wider and
+            // narrow again would come back a quiet one.
+            if let h = operands[0] as? F16 {
+                if op == .Neg {
+                    return Answer(-h)
+                }
+
+                if op == .Abs {
+                    return Answer(h.abs())
+                }
+            }
+
             // An F16 or a BF16 is computed as a float and rounded back, which
             // gives the value each operation would: a float has room enough
             // that the two roundings never disagree.
@@ -4353,14 +4378,16 @@ extension SilInterpreter {
         return value! as! F32
     }
 
-    /// An F32 as the type it is computed for, rounded once.
+    /// An F32 as the type it is computed for, rounded once. A NaN keeps its
+    /// sign and what a BF16 has room for of its payload, made quiet, as
+    /// native code narrows it (FunctionEmitter.floatToBf16).
     static fn singleOf(_ value: F32, _ type: SilType) -> AnyValue {
         if type == .f16 {
             return F16(value)
         }
 
         if type == .bf16 {
-            return BF16(value)
+            return value.isNaN ? BF16.fromBits(U16(value.bits >> 16) | 0x0040) : BF16(value)
         }
 
         return value
@@ -4640,6 +4667,11 @@ extension SilInterpreter {
             }
 
             throw failed
+        }
+
+        // Straight to the float it widens to, a NaN with it.
+        if to == .f32 && (from == .f16 || from == .bf16) {
+            return SilInterpreter.single(value)
         }
 
         return SilInterpreter.realOf(real, to)

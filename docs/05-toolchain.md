@@ -4236,8 +4236,9 @@ half-made: a `<hash>.tmp-<pid>-…` directory whose process is gone, or that is
 older than a day. A build removes those too as it starts, and `sable cache
 list` counts what is unfinished, being made or left, and what is broken in
 its last line (#1414), and the records kept for each compiler, those two and
-the identities (`compiler-identity/`, a file for each executable, which
-`prune` removes by age), which can be most of a cache where the compiler is
+the identities (`compiler-identity/`, a file for each executable, and on
+Windows for each answer of the C compiler about itself, which is not started
+to ask again while it is the same file; `prune` removes them by age), which can be most of a cache where the compiler is
 developed (#2315); `sable cache clean` removes everything, the records
 too. Each is renamed out of the way before it is deleted, so that no build
 finds half of one. What cannot be removed, as a file another program has open

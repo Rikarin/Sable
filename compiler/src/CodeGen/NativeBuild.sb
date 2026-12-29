@@ -297,7 +297,7 @@ public struct NativeBuild {
     public static var compilerVersion: (major: Int, apple: Bool)? {
         get {
             return NativeBuild.versionFound.getOrInit({
-                if let (exitCode, output) = NativeBuild.run(NativeBuild.compilerPath, ["--version"]), exitCode == 0 {
+                if let (exitCode, output) = NativeBuild.askCompiler(["--version"]), exitCode == 0 {
                     return NativeBuild.parseVersion(output)
                 }
 
@@ -350,7 +350,7 @@ public struct NativeBuild {
 
     /// True when a C compiler can be run here.
     public static fn isAvailable() -> Bool {
-        if let (exitCode, _) = NativeBuild.run(NativeBuild.compilerPath, ["--version"]) {
+        if let (exitCode, _) = NativeBuild.askCompiler(["--version"]) {
             return exitCode == 0
         }
 
@@ -1197,7 +1197,7 @@ public struct NativeBuild {
         fn ask() -> String? {
             var arguments = target.clangFlags
             arguments.append(contentsOf: ["--rtlib=compiler-rt", "-print-libgcc-file-name"])
-            guard let (exitCode, output) = NativeBuild.run(NativeBuild.compilerPath, arguments), exitCode == 0 else {
+            guard let (exitCode, output) = NativeBuild.askCompiler(arguments), exitCode == 0 else {
                 return none
             }
 
@@ -2149,6 +2149,62 @@ public struct NativeBuild {
             return none
         }
     }
+
+    /// What the C compiler answers to 'arguments', a question about itself:
+    /// as 'run'. On Windows, where starting it takes a third of the time of a
+    /// build with nothing to do, an answer is kept beside the compiler's
+    /// identities ('CompilerIdentity.keptDirectory') for as long as the
+    /// executable is the same file in a directory nothing was put in; a
+    /// system whose 'clang' may be a script or a stand-in for another (macOS's
+    /// is) is asked each time.
+    static fn askCompiler(_ arguments: String[]) -> (Int, String)? {
+        #if os(windows)
+        if let place = NativeBuild.compilerPlace() {
+            let name = CacheKey.checksum("answer-of-the-c-compiler\n\(place)\n\(arguments.joined(separator: "\n"))").slice(from: 0, to: 32)
+            let kept = Path.join(Path.join(Path.join(NativeBuild.sableHome, "cache"), CompilerIdentity.keptDirectory), name)
+            if let text = try? File.read(kept), !text.isEmpty {
+                return (0, text)
+            }
+
+            let answer = NativeBuild.run(NativeBuild.compilerPath, arguments)
+            if let (exitCode, text) = answer, exitCode == 0 {
+                _ = try? Directory.create(Path.directory(kept), recursive: true)
+                try? File.replaceContents(kept, text, sync: false)
+            }
+
+            return answer
+        }
+        #endif
+        return NativeBuild.run(NativeBuild.compilerPath, arguments)
+    }
+
+    #if os(windows)
+    /// Which file 'compilerPath' runs, how big and since when, and since when
+    /// its directory is as it is; none where that is not plain.
+    static fn compilerPlace() -> String? {
+        let given = NativeBuild.compilerPath
+        var candidates = [given, given + ".exe"]
+        if !given.contains("/") && !given.contains("\\") {
+            // As CreateProcess looks for it.
+            var directories = Environment.executablePath.map({ [Path.directory("\($0)")] }) ?? []
+            directories.append(".")
+            directories.append(contentsOf: (Environment.variable("PATH") ?? "").split(separator: ';').map { String($0) })
+            candidates = directories.flatMap { [Path.join($0, given + ".exe"), Path.join($0, given)] }
+        }
+
+        for path in candidates {
+            if let file = try? File.metadata(path), file.isFile {
+                guard path.lowercased().hasSuffix(".exe"), let directory = try? File.metadata(Path.directory(path)) else {
+                    return none
+                }
+
+                return "\(path)\n\(file.size)\n\(file.modified)\n\(directory.modified)"
+            }
+        }
+
+        return none
+    }
+    #endif
 
     /// As 'run', started in 'directory', from which the paths its
     /// arguments give are read. What a tool writes of where it ran and of

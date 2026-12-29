@@ -846,6 +846,8 @@ Overloading on parameter types, counts and labels is allowed. Overloading on
 return type alone is not. Two functions, methods, initializers, subscripts or
 operators of one scope that take the same, of generic ones under the same
 constraints, are one declared twice (S2000), and a type has one `deinit`.
+Only functions overload one another: one with the name of a type or an alias of
+its scope would hide what makes the type, and is S2000 too.
 Functions of one name of several modules a file imports overload one another as
 if one module had them, in whatever order they are imported; those of the
 file's own module are found before any (§1). Resolution order: exact match →

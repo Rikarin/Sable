@@ -311,38 +311,30 @@ extension SemanticModel {
 
         visited.append(current)
         if let named = current as? NamedTypeSymbol {
-            var explicits: Symbol[] = []
+            let through = TypeSubstitution.forType(named)
+            // Only a nearer type can hide a member. Overloads here may
+            // take the same types under different generic constraints.
+            let nearer = seen
             for member in named.originalDefinition.members {
                 if member is ExtensionSymbol || member.name.isEmpty || !Visibility.reaches(member, scope) {
                     continue
                 }
 
-                if Binder.isExplicit(member) {
-                    explicits.append(member)
-                    continue
-                }
-
-                let key = member.name + SemanticModel.arity(member)
-                if !seen.contains(key) {
-                    seen.insert(key)
+                // An explicit implementation hides its protocol's
+                // requirement, but is not offered through this type.
+                let key = SemanticModel.memberKey(member, through)
+                seen.insert(key)
+                if !nearer.contains(key) && !Binder.isExplicit(member) {
                     members.append(member)
                 }
             }
 
-            // An explicit implementation is its protocol's, whose
-            // requirement is then not reached through this type either.
-            for member in explicits {
-                seen.insert(member.name + SemanticModel.arity(member))
-            }
-
             for baseType in named.originalDefinition.baseTypes {
-                collectMembers(baseType, scope, &visited, &seen, &members)
+                collectMembers(through.apply(baseType), scope, &visited, &seen, &members)
             }
         } else if let array = current as? ArrayTypeSymbol {
             for member in compilation.arrayMembers(array) where Visibility.reaches(member, scope) {
-                let key = member.name + SemanticModel.arity(member)
-                if !seen.contains(key) {
-                    seen.insert(key)
+                if seen.insert(SemanticModel.memberKey(member)) {
                     members.append(member)
                 }
             }
@@ -365,17 +357,17 @@ extension SemanticModel {
         }
     }
 
-    static fn arity(_ member: Symbol) -> String {
+    /// What a nearer member hides. Read a base's parameters through the
+    /// type that inherits it, so an override of 'f(_: T)' in 'Base<Int>'
+    /// has the same key as 'f(_: Int)'.
+    static fn memberKey(_ member: Symbol, _ through: TypeSubstitution = .empty) -> String {
         guard let function = member as? FunctionSymbol else {
-            return ""
+            return member.name
         }
 
-        var labels: String[] = []
-        for parameter in function.parameters {
-            labels.append(parameter.label ?? "_")
-        }
-
-        return "/" + labels.joined(separator: ",")
+        let parameters = function.parameters.map { "\($0.passedLabel):\(through.apply($0.type).toWholeString())" }
+        let prefix = function.isStatic ? "static " : ""
+        return "\(prefix)\(member.name)(\(parameters.joined(separator: ",")))"
     }
 
     /// The token at a position: the one whose span holds it, or the word

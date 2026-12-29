@@ -1824,6 +1824,9 @@ An optional is extended the same way: `extension<T: Debug> T?: P { }` is
 Extensions of different optionals may each give a member of one name, as those
 of different arrays may: a use means the one for its value, and of two that
 are, the one that asks more, `extension Int?` before `extension<T> T?`.
+A subscript it gives optionals is the optional's own, as a method is: `a[at: 1]`
+is it where one takes the indices written, and `a?[at: 1]` is always that of what
+`a` holds. Where none fits, `a[1]` is refused, as the value may be none (S3011).
 
 ### Views of a slice's bytes
 

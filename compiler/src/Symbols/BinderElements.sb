@@ -35,6 +35,45 @@ extension Binder {
         let indexed = (type as? OptionalTypeSymbol)?.underlyingType ?? type
         let declared = lookupMember(indexed, "subscript")?.members ?? []
         return Binder.takesAutoclosure(declared.compactMap({ $0 as? FunctionSymbol })) || Binder.takesAutoclosure(callOperators(indexed, "[]"))
+            || type is OptionalTypeSymbol && Binder.takesAutoclosure(ownIndexing(type)?.members.compactMap({ $0 as? FunctionSymbol }) ?? [])
+    }
+
+    /// The subscripts a type has, or else its 'operator []'s: an optional's
+    /// are those its extensions give it, not those of what it holds.
+    private fn ownIndexing(_ type: TypeSymbol) -> MemberLookup? => lookupMember(type, "subscript") ?? findCallOperators(type, "[]")
+
+    /// Whether 'a[…]' on an optional is a subscript an extension gives the
+    /// optional itself, 'extension<T> T? { subscript(at i: Int) … }': one
+    /// that this code sees and that takes these indices (#6644).
+    private fn indexesOptional(_ receiver: BoundExpression, _ indices: BoundExpression[], _ syntax: ElementAccessExpressionSyntax) -> Bool {
+        guard let found = ownIndexing(receiver.type) else {
+            return false
+        }
+
+        let onType = receiver is BoundTypeExpression
+        let labels = syntax.argumentList.arguments.map { $0.nameToken?.name }
+        return found.members.contains(where: { member in
+            guard let candidate = member as? FunctionSymbol, self.isAccessible(candidate) else {
+                return false
+            }
+
+            // An operator takes the value first.
+            let isOperator = candidate.functionKind == .Operator
+            if !isOperator && candidate.isStatic != onType {
+                return false
+            }
+
+            var given = indices
+            var named = labels
+            if isOperator {
+                given.insert(receiver, at: 0)
+                named.insert(none, at: 0)
+            }
+
+            return [false, true].contains(where: { supertypes in
+                self.score(candidate, given, named, found.substitution, byHeaders: false, supertypes: supertypes) != none
+            })
+        })
     }
 
     static fn takesAutoclosure(_ candidates: FunctionSymbol[]) -> Bool {
@@ -70,10 +109,23 @@ extension Binder {
             return BoundError(node, children)
         }
 
+        // 'a[at: 1]' inside 'if a != none': a subscript the narrowed type has
+        // none of is still the declared optional's own, as a member is.
+        if syntax.questionToken.isNone, Binder.givesNarrowedOptional(receiver), !(receiver.type is ArrayTypeSymbol), ownIndexing(receiver.type) == none {
+            let declared = asDeclaredOptional(receiver)
+            if declared.type is OptionalTypeSymbol, indexesOptional(declared, indices, syntax) {
+                return bindElementAccessCore(syntax, declared, indices)
+            }
+        }
+
         // 'd?[k]' indexes through an optional and gives an optional back,
         // as 'c?.items[i]' does, whose '[...]' goes on the chain.
         if let optional = receiver.type as? OptionalTypeSymbol {
             if syntax.questionToken.isNone && !Binder.continuesChain(syntax.expression, receiver, core.optional) {
+                if indexesOptional(receiver, indices, syntax) {
+                    return bindElementAccessCore(syntax, receiver, indices)
+                }
+
                 error(.ERR_NotOptional, node.span, "'\(receiver.type.toDisplayString())' may hold nothing, so index it with '?[...]' or unwrap it first")
                 var children = [receiver]
                 children.append(contentsOf: bindUnbound(indices))

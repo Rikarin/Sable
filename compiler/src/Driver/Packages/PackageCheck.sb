@@ -187,7 +187,7 @@ extension PackageBuilder {
             }
 
             GlobalOptions.status("    Checking \(PackageBuilder.describe(graph.packages[member.name]!, workspace))")
-            graph.reads = PackageReads()
+            graph.reads = checks.reads
             let generated = PackageGenerators.run(graph, member.name, optimize: false, timings: timings)
             if !generated.errors.isEmpty || !generated.warnings.isEmpty {
                 CheckCommand.write(generated.errors)
@@ -206,7 +206,7 @@ extension PackageBuilder {
             errors.append(contentsOf: try PackageBuilder.tiersBroken(graph, member, generated))
             var said: (errors: String[], warnings: String[]) = (errors: [], warnings: [])
             if request.bin == none {
-                let checked = try PackageBuilder.checkMember(workspace, graph, member, generated, timings, before: checks.before(member.name))
+                let checked = try PackageBuilder.checkMember(workspace, graph, member, generated, timings, checks: checks)
                 checks.checked(member.name, checked.library)
                 said = checked.said
             } else {
@@ -299,7 +299,8 @@ extension PackageBuilder {
     /// the generators wrote for the tests, run already, and 'levels' the
     /// command line's, over the member's; what is said at those is not kept.
     ///
-    /// 'before': the check of a member this one depends on (MemberChecks).
+    /// 'checks': those of the members before this one, for what they found
+    /// of the ones it depends on.
     static fn checkMember(
         _ workspace: Workspace,
         _ graph: PackageGraph,
@@ -308,7 +309,7 @@ extension PackageBuilder {
         _ timings: BuildTimings?,
         tests given: GeneratedSources? = none,
         levels: (name: String, level: LintLevel)[] = [],
-        before: CheckedProgram? = none
+        checks: MemberChecks
     ) throws(PackageError) -> MemberCheck {
         // With the dev-dependencies' generators, which may say that the
         // tests are wrong: the rest is checked without them.
@@ -368,6 +369,12 @@ extension PackageBuilder {
         started = BuildTimings.start(timings)
         SourceFile.parseAll(all)
         BuildTimings.end(timings, "parse", started)
+        // Where a dev build keeps what it says of a library alone, which is
+        // what is said of it here but for the lints.
+        let answers = Path.join(PackageBuilder.outputDirectory(workspace, graph.builds, Profile.dev.name), "cache")
+        started = BuildTimings.start(timings)
+        let earlier = try PackageBuilder.checkedBefore(graph, member.name, plan.together.files, generated, answers, optimize: false, checks)
+        BuildTimings.end(timings, "checked before", started)
         started = BuildTimings.start(timings)
         let targets = try PackageLints.targets(graph, member, generated, tests: tests)
         BuildTimings.end(timings, "read", started)
@@ -380,7 +387,7 @@ extension PackageBuilder {
         var whole = {
             var together = plan.together.unread()
             together.kept = kept
-            return Pipeline.checkAndLint(together, lints, before: before, asking: targets.map { PackageBuilder.part(of: together.files, $0.files) }, timings: timings)
+            return Pipeline.checkAndLint(together, lints, before: earlier, asking: targets.map { PackageBuilder.part(of: together.files, $0.files) }, timings: timings)
         }()
 
         if levels.isEmpty && whole.lints != none {
@@ -422,11 +429,11 @@ extension PackageBuilder {
             order.swapAt(0, 1)
         }
 
-        var checks: ProgramCheck?[] = targets.map { _ in none }
+        var saidOf: ProgramCheck?[] = targets.map { _ in none }
         for i in order {
             let program = targets[i]
             if let known = whole.parts[i] ?? (hasLibrary && i == 0 ? library : none) {
-                checks[i] = ProgramCheck { warnings: known.warnings.map { $0.text } }
+                saidOf[i] = ProgramCheck { warnings: known.warnings.map { $0.text } }
                 continue
             }
 
@@ -434,13 +441,13 @@ extension PackageBuilder {
             // error is not linted, and what these say is said where they are
             // a program without it.
             let isAside = hasLibrary && i == 0 && order[0] != 0 && !isBuiltAlone
-            if isAside, let binary = checks[order[0]], binary.errors.isEmpty {
+            if isAside, let binary = saidOf[order[0]], binary.errors.isEmpty {
                 continue
             }
 
             // The whole is this target, errors and all.
             if program.files.count == plan.together.files.count && !PackageBuilder.part(of: plan.together.files, program.files).isEmpty {
-                checks[i] = ProgramCheck { errors: whole.errors, warnings: whole.warnings }
+                saidOf[i] = ProgramCheck { errors: whole.errors, warnings: whole.warnings }
                 continue
             }
 
@@ -455,25 +462,25 @@ extension PackageBuilder {
 
             let here = asked.unread()
             let needed = library == none && hasLibrary && i > 0 ? PackageBuilder.part(of: here.files, targets[0].files) : []
-            var checked = Pipeline.checkAndLint(here, lints, before: library ?? before, asking: [needed], timings: timings)
+            var checked = Pipeline.checkAndLint(here, lints, before: library ?? earlier, asking: [needed], timings: timings)
             library = library ?? (hasLibrary && i == 0 ? checked.checked : checked.parts[0])
             checked.checked = none
             checked.parts = []
             if !isAside || checked.errors.isEmpty {
-                checks[i] = checked
+                saidOf[i] = checked
             }
         }
 
         // The whole's lints first, as 'sable lint' says them.
         var linted: String[] = []
-        for check in [[whole], checks.compactMap({ $0 })].joined() {
+        for check in [[whole], saidOf.compactMap({ $0 })].joined() {
             if let lints = check.lints {
                 linted.append(contentsOf: lints.errors)
                 linted.append(contentsOf: lints.warnings)
             }
         }
 
-        for check in checks {
+        for check in saidOf {
             if let said = check {
                 say(said.errors, said.warnings)
                 say(said.lints?.errors ?? [], said.lints?.warnings ?? [])
@@ -485,6 +492,11 @@ extension PackageBuilder {
             started = BuildTimings.start(timings)
             ResultCache.write(cached, key, found, warnings, lints: linted)
             IncrementalBuild.writeFields(fieldsPath, key, fields)
+            if hasLibrary, let said = saidOf[0], said.errors.isEmpty {
+                let (file, answer) = PackageBuilder.libraryAnswer(graph, member.name, targets[0].files, answers)
+                ResultCache.write(file, answer, [], said.warnings)
+            }
+
             BuildTimings.end(timings, "result cache", started)
         }
 

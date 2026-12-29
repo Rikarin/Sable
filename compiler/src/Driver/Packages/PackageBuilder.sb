@@ -415,17 +415,6 @@ struct PackageBuilder {
         return count
     }
 
-    /// Where a build puts what it makes: 'target/<profile>/', and another
-    /// machine's 'target/<triple>/<profile>/', as Cargo's does, beside this
-    /// machine's.
-    static fn output(_ workspace: Workspace, _ profile: Profile, _ target: NativeTarget?) -> String {
-        guard let other = target, !other.isHost else {
-            return Path.join(workspace.targetDirectory, profile.name)
-        }
-
-        return Path.join(Path.join(workspace.targetDirectory, other.given), profile.name)
-    }
-
     /// 'sable build': every binary of the selected members (or the one
     /// 'request.bin' names), to 'target/<profile>/'; a member with only a
     /// library is type-checked. None means it failed.
@@ -449,7 +438,8 @@ struct PackageBuilder {
         let profile = try request.profile(of: workspace)
 
         let target = request.target ?? NativeTarget.host
-        let output = PackageBuilder.output(workspace, profile, request.target)
+        let output = PackageBuilder.outputDirectory(workspace, request.target, profile.name)
+
         if let bare = request.target, !bare.hasRuntime {
             throw PackageError(NativeBuild.noRuntime(bare))
         }
@@ -597,6 +587,56 @@ struct PackageBuilder {
         return built
     }
 
+    /// Where a build keeps what it says of a member that is a library alone,
+    /// in its cache 'cache', and the key it is under: of the files it is
+    /// checked with, and whether it refuses reflection. 'sable check' keeps
+    /// it there too, where it checked the same files.
+    static fn libraryAnswer(_ graph: PackageGraph, _ member: String, _ trees: SourceFile[], _ cache: String, denyReflection: Bool = false) -> (file: String, key: String) {
+        return (file: Path.join(Path.join(cache, "checked"), ResultCache.fileName(member) + ".json"), key: ResultCache.key(trees, "build|\(graph.builds?.triple ?? "host")\(denyReflection ? "|deny-reflection" : "")"))
+    }
+
+    /// What the check of a member that has the files 'program' goes by:
+    /// one of this run (MemberChecks.before), or a library it depends on that
+    /// an earlier run found nothing wrong with, and nothing to warn of, in the
+    /// files it has now ('libraryAnswer'), where that has more of them. Its
+    /// bodies are not bound again, and its functions lowered where reached,
+    /// as the standard library's are. Not one that is the smaller part of the
+    /// program, which is checked with its modules apart then.
+    static fn checkedBefore(_ graph: PackageGraph, _ member: String, _ program: SourceFile[], _ generated: GeneratedSources, _ cache: String, optimize: Bool, _ checks: MemberChecks) throws(PackageError) -> CheckedProgram? {
+        let before = checks.before(member)
+        let answers = Path.join(cache, "checked")
+        let known = graph.closure(member).map({ $0.name }).filter { name in
+            name != member && File.exists(Path.join(answers, ResultCache.fileName(name) + ".json"))
+        }
+
+        let same = known.map({ (name: $0, all: graph.closure($0)) }).filter { !$0.all.contains(where: { checks.changed.contains($0.name) }) }
+        let largest = same.sorted(by: { $0.all.count > $1.all.count })
+        let size = program.reduce(0) { $0 + $1.length }
+        for (name, _) in largest.prefix(3) {
+            let trees = try PackageBuilder.program(graph, name, none, generated, optimize: optimize, deferred: true)
+            if trees.isEmpty || trees.count <= (before?.files.count ?? 0) || trees.reduce(0, { $0 + $1.length }) * 2 < size {
+                continue
+            }
+
+            let (file, key) = PackageBuilder.libraryAnswer(graph, name, trees, cache)
+            if let said = ResultCache.read(file, key), said.errors.isEmpty, said.warnings.isEmpty {
+                return CheckedProgram(trees, library: Library.forProgram(trees, trees[0].options), warnings: [], functions: .ofAnotherRun(), isWhole: false)
+            }
+        }
+
+        return before
+    }
+
+    /// Where a build of a profile puts what it makes for a target, this
+    /// machine's where none: another's in a directory of its own.
+    static fn outputDirectory(_ workspace: Workspace, _ target: NativeTarget?, _ profile: String) -> String {
+        if let other = target, !other.isHost {
+            return Path.join(Path.join(workspace.targetDirectory, other.given), profile)
+        }
+
+        return Path.join(workspace.targetDirectory, profile)
+    }
+
     /// What a build says of a member that is a library alone, which it only
     /// type-checks: its files and its dependencies', as a program with no
     /// entry point. Kept in the build's cache, as 'sable check' keeps what
@@ -604,14 +644,24 @@ struct PackageBuilder {
     /// not parsed, checked or lowered (#1681). 'denyReflection': what it
     /// refuses of reflection too, as a binary's build does.
     static fn checkLibrary(_ graph: PackageGraph, _ member: LocalPackage, _ generated: GeneratedSources, _ profile: Profile, _ cache: String, _ plan: ProgramPlan, _ checks: MemberChecks, _ timings: BuildTimings?, denyReflection: Bool) throws(PackageError) -> (errors: String[], warnings: String[]) {
+        // A dependency's files are read and parsed once for all the members.
+        var started = BuildTimings.start(timings)
+        graph.reads = checks.reads
+        defer {
+            graph.reads = none
+        }
+
+        checks.reads.forgetNodes()
         let trees = try PackageBuilder.program(graph, member.name, none, generated, optimize: !profile.debugAssertions, deferred: true)
+        BuildTimings.end(timings, "read", started)
         if trees.isEmpty {
+            checks.checked(member.name, none)
             return (errors: [], warnings: [])
         }
 
+        started = BuildTimings.start(timings)
         let on = graph.builds?.triple ?? "host"
-        let key = ResultCache.key(trees, "build|\(on)\(denyReflection ? "|deny-reflection" : "")")
-        let kept = Path.join(Path.join(cache, "checked"), ResultCache.fileName(member.name) + ".json")
+        let (kept, key) = PackageBuilder.libraryAnswer(graph, member.name, trees, cache, denyReflection: denyReflection)
         let known = ResultCache.read(kept, key)
         let fieldsPath = IncrementalBuild.fieldsPath(cache, "check \(member.name)")
         let steps = BuildSteps.current
@@ -627,23 +677,32 @@ struct PackageBuilder {
                 : IncrementalBuild.missed(member.name, "", described, fieldsPath, key, fields))
         }
 
+        BuildTimings.end(timings, "result cache", started)
         if let said = known {
+            checks.checked(member.name, none)
             return (errors: said.errors, warnings: said.warnings)
         }
 
         // Checked, and that is all.
         plan.add(0)
+        started = BuildTimings.start(timings)
         SourceFile.parseAll(trees)
-        let checked = Pipeline.checkAndLint(LintProgram(files: trees, linted: []), .`default`, before: checks.before(member.name), timings: timings)
+        BuildTimings.end(timings, "parse", started)
+        started = BuildTimings.start(timings)
+        let before = try PackageBuilder.checkedBefore(graph, member.name, trees, generated, cache, optimize: !profile.debugAssertions, checks)
+        BuildTimings.end(timings, "checked before", started)
+        let checked = Pipeline.checkAndLint(LintProgram(files: trees, linted: []).unread(), .`default`, before: before, timings: timings)
         var errors = checked.errors
         let warnings = checked.warnings
-        checks.checked(member.name, checked.checked)
         if errors.isEmpty && denyReflection {
             errors = Pipeline.reflectionDenied(trees)
         }
 
+        checks.checked(member.name, checked.checked)
+        started = BuildTimings.start(timings)
         ResultCache.write(kept, key, errors, warnings)
         IncrementalBuild.writeFields(fieldsPath, key, fields)
+        BuildTimings.end(timings, "result cache", started)
         return (errors: errors, warnings: warnings)
     }
 

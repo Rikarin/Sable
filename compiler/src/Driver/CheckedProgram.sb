@@ -41,6 +41,14 @@ final class MemberChecks {
     var left: String[]
     var known: Dictionary<String, CheckedProgram> = [:]
 
+    /// The members checked anew, whose answers an earlier run kept are of
+    /// other files, as are those of the members that depend on them.
+    var changed: Set<String> = Set()
+
+    /// The files read for the members checked so far that one after them
+    /// has too.
+    let reads: PackageReads = PackageReads()
+
     init(_ graph: PackageGraph, _ members: LocalPackage[]) {
         self.graph = graph
         left = members.map { $0.name }
@@ -79,6 +87,7 @@ final class MemberChecks {
         left.removeAll(where: { $0 == member })
         if let found = library {
             known[member] = found
+            changed.insert(member)
         }
 
         var needed = Set<String>()
@@ -91,6 +100,8 @@ final class MemberChecks {
         for name in known.keys.filter({ !needed.contains($0) }) {
             known[name] = none
         }
+
+        reads.keep(of: needed)
     }
 }
 
@@ -109,16 +120,21 @@ struct CheckedProgram {
     /// The functions its SIL checks lowered.
     let functions: CheckedFunctions
 
+    /// Whether 'functions' has all that the program's files reach: not where
+    /// some of the files were checked by a run before this one.
+    let isWhole: Bool
+
     /// What the files lowered with the program's declare, when they are not
     /// its own ('Compilation.declaredNames'): 'functions' has theirs too.
     let others: Set<String>
 
     /// 'program''s files are kept without the nodes the check made of them.
-    init(_ program: SourceFile[], library: SourceFile[], warnings: PlacedWarning[], functions: CheckedFunctions, others: SourceFile[] = []) {
+    init(_ program: SourceFile[], library: SourceFile[], warnings: PlacedWarning[], functions: CheckedFunctions, others: SourceFile[] = [], isWhole: Bool = true) {
         files = program.map { $0.unread() }
         self.library = library
         self.warnings = warnings
         self.functions = functions
+        self.isWhole = isWhole
         self.others = Compilation.declaredNames(others)
     }
 
@@ -147,8 +163,9 @@ struct CheckedProgram {
             return none
         }
 
-        let isLeft = compilation.leavesAsTheyAre(same, library: library, calls: { functions.reach($0) })
-        if !isLeft && !compilation.standBefore(same, library: library, calls: { functions.reach($0) }) {
+        // Any of its classes' methods may be called where that is not known.
+        let calls = { (type: NamedTypeSymbol) in !isWhole || functions.reach(type) }
+        if !compilation.leavesAsTheyAre(same, library: library, calls: calls) && !compilation.standBefore(same, library: library, calls: calls) {
             return none
         }
 

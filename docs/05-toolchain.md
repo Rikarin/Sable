@@ -5257,9 +5257,22 @@ what the member adds may change what is said of it, and where the standard
 library's modules it uses are first checked, with it. `sable build` does so
 for its members that are a library alone. `--timings` counts the bodies
 checked and those checked before. What a member's check found is held only
-while a later one needs it, and is not kept from one command to the next: a
-dependency whose answer is read from `target/check/` is bound again by a
-member that is not.
+while a later one needs it, and is not kept from one command to the next. Of
+one whose answer is read instead, what a build says of it as a library alone
+is asked for (`target/<profile>/cache/checked/<package>.json`, below), which is
+under the text of its files and of all it depends on: where that is that
+nothing is wrong and nothing to warn of, a member that depends on it binds none
+of its bodies either, and lowers of them what it reaches, as of the standard
+library (#6586, `PackageBuilder.checkedBefore`). The same is asked of what the
+member adds as above, any method of the dependency's classes being taken as
+called. A dependency that is the smaller part of the program is checked with
+it, which has its modules checked side by side.
+
+A build only checks a member that is a library, with its files and its
+dependencies' alone. `sable check` writes the answer of that beside its own
+(`PackageBuilder.libraryAnswer`), as it checked the same files, together with
+the tests and the binaries where those change nothing of it: a `sable build`
+after it checks no library again.
 
 **The lints of a file, kept** (#4300). `target/check/<package>.lints` has, of
 each linted file, what the lints that look at one file by itself said

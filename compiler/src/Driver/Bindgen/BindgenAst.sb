@@ -37,7 +37,7 @@ struct BoundHandles {
 
 extension Bindgen {
     static fn fromAst(_ root: ClangNode, _ sources: BindgenSource[], _ several: Bool, _ headerName: String, _ moduleName: String, _ macros: Macro[], _ target: BindgenTarget, _ probe: (String[]) throws(BindgenError) -> [String: Probed], _ options: BindgenOptions) throws(BindgenError) -> String {
-        let context = BindgenContext(target)
+        let context = BindgenContext(target, moduleName)
         var texts: String[] = []
         for s in sources {
             texts.append(s.text)
@@ -106,7 +106,12 @@ extension Bindgen {
             }
         }
 
+        for n in structs {
+            Bindgen.nameMembers(n, context)
+        }
+
         let unbindable = try Bindgen.findUnbindable(structs, context, probe)
+        Bindgen.nameTopLevel(own, structs, macros, context, unbindable)
 
         // Which types pointers name is known once which structs are bound is: what is mapped from
         // here on, interfaces' and function pointers' typedefs too, names them.
@@ -180,6 +185,100 @@ extension Bindgen {
         let text = head.build() + output.build()
         return options.internalOnly ? Bindgen.withoutTopLevelPublic(text) : text
     }
+
+    /// Names a record's fields: each its own, where Sable's rules make one of two of C's ('in', 'in_'),
+    /// and none the module's, whose name says a type that a field hides ('inside').
+    static fn nameMembers(_ record: ClangNode, _ context: BindgenContext) {
+        let fields = Bindgen.fields(record).filter({ !Bindgen.nameOf($0).isEmpty })
+        let names = Bindgen.identifiers(fields.map({ Bindgen.nameOf($0) }), besides: Set([context.moduleName]))
+        for (field, name) in zip(fields, names) where name != Bindgen.identifier(Bindgen.nameOf(field)) {
+            context.members[ClangJson.id(field)] = name
+        }
+    }
+
+    /// The Sable identifiers of names that are beside one another in C, no
+    /// two alike, and none of 'taken'.
+    static fn identifiers(_ names: String[], besides taken: Set<String> = Set()) -> String[] {
+        var used = taken
+        for name in names where Bindgen.identifier(name) == name && !taken.contains(name) {
+            used.insert(name)
+        }
+
+        return names.map({ given in
+            var name = Bindgen.identifier(given)
+            if name == given && !taken.contains(name) {
+                return name
+            }
+
+            while !used.insert(name) {
+                name += "_"
+            }
+
+            return name
+        })
+    }
+
+    /// Names the functions and constants that would have a type's name: C
+    /// keeps 'struct stat' and 'stat()' apart, and Sable does not.
+    static fn nameTopLevel(_ own: ClangNode[], _ structs: ClangNode[], _ macros: Macro[], _ context: BindgenContext, _ unbindable: [String: String]) {
+        var names: String[] = []
+        var seen = Set<String>()
+        let add = { (name: String) in
+            if !name.isEmpty && seen.insert(name) {
+                names.append(name)
+            }
+        }
+
+        // What pointers alone name is a type too, known once all is mapped.
+        context.opaque.removeAll()
+        for node in own {
+            let kind = ClangJson.kind(node)
+            if kind == "FunctionDecl" {
+                add(Bindgen.nameOf(node))
+                for p in ClangJson.objects(node, "inner") where ClangJson.kind(p) == "ParmVarDecl" {
+                    _ = Bindgen.map(ClangJson.get(p, "type"), context, unbindable)
+                }
+
+                _ = Bindgen.returnType(Bindgen.functionType(node)).map({ Bindgen.mapSpelling(Bindgen.strip($0), context, unbindable, 0) })
+            } else if kind == "VarDecl" {
+                add(Bindgen.nameOf(node))
+            } else if kind == "TypedefDecl" {
+                _ = Bindgen.mapSpelling(Bindgen.strip(Bindgen.qualType(node)), context, unbindable, 1)
+            }
+
+            for each in Bindgen.enums(node) where context.enums[ClangJson.id(each)] == none {
+                for constant in ClangJson.objects(each, "inner") {
+                    add(Bindgen.nameOf(constant))
+                }
+            }
+        }
+
+        for macro in macros {
+            add(macro.name)
+        }
+
+        for record in structs where unbindable[ClangJson.id(record)] == none {
+            for field in Bindgen.fields(record) {
+                _ = Bindgen.mapField(field, context, unbindable)
+            }
+        }
+
+        var types = Set<String>()
+        for (name, _) in context.kinds {
+            types.insert(name)
+        }
+
+        for name in context.opaque {
+            types.insert(name)
+        }
+
+        for (name, given) in zip(names, Bindgen.identifiers(names, besides: types)) where given != Bindgen.identifier(name) {
+            context.topLevel[name] = given
+        }
+    }
+
+    /// What a function or a constant is called in Sable.
+    static fn topLevel(_ name: String, _ context: BindgenContext) -> String => context.topLevel[name] ?? Bindgen.identifier(name)
 
     /// Notes every typedef, record, tag and enum clang saw, the headers' and
     /// their includes'.
@@ -596,6 +695,10 @@ extension Bindgen {
             }
 
             let mapped = Bindgen.mapSpelling(Bindgen.strip(Bindgen.qualType(node)), context, [:], 1)
+            if let of = mapped.sable, Bindgen.written.contains(name) && CppModel.same(Bindgen.scalar(of, context)) == CppModel.same(name) {
+                continue // 'typedef unsigned char U8': Sable's own
+            }
+
             if let of = mapped.sable, !mapped.pointer && of != aliasName && Bindgen.isScalar(Bindgen.scalar(of, context)) {
                 scalarAliases.append((aliasName, of))
                 context.named[name] = .of(aliasName)
@@ -745,7 +848,7 @@ extension Bindgen {
             guard let name = context.enums[id] else {
                 for (constant, value) in values {
                     if written.bound.insert(constant) {
-                        constants.append("public let \(Bindgen.identifier(constant)): \(raw) = \(Bindgen.enumValue(value, raw, Bindgen.scalar(raw, context), context.target))\n")
+                        constants.append("public let \(Bindgen.topLevel(constant, context)): \(raw) = \(Bindgen.enumValue(value, raw, Bindgen.scalar(raw, context), context.target))\n")
                         written.constantTypes[constant] = raw
                     }
                 }
@@ -757,17 +860,16 @@ extension Bindgen {
                 continue
             }
 
-            var caseNames: String[] = []
-            for (constant, _) in values {
-                caseNames.append(Bindgen.identifier(constant))
-            }
-
+            // Beside the struct's own 'rawValue'; what the struct's name is said by where a constant has it.
+            let isFlags = context.kinds[name] == .Flags
+            let caseNames = Bindgen.identifiers(values.map({ $0.0 }), besides: isFlags ? Set() : Set(["rawValue"]))
+            let this = Bindgen.inside(name, Set(caseNames), context)
             context.cases[name] = caseNames
             if context.kinds[name] == .Flags {
                 let bits = Bindgen.enumLayout(node, context, 0).size * 8
                 body.append("\n/// C's flags '\(name)': any set of them.\n@flags\npublic enum \(name): U\(bits) {\n")
-                for (constant, value) in values {
-                    body.append("    \(Bindgen.identifier(constant)) = \((value unchecked as U64) & (U64.max >> (64 - bits as U64)))\n")
+                for (i, (_, value)) in values.enumerated() {
+                    body.append("    \(caseNames[i]) = \((value unchecked as U64) & (U64.max >> (64 - bits as U64)))\n")
                 }
 
                 body.append("}\n")
@@ -778,8 +880,8 @@ extension Bindgen {
             body.append("\n/// C's enum '\(name)': its integer, which may be one of the constants here or another.\n")
             body.append("public struct \(name): Equatable {\n    public var rawValue: \(raw)\n\n")
             body.append("    public init(rawValue: \(raw)) {\n        self.rawValue = rawValue\n    }\n\n")
-            for (constant, value) in values {
-                body.append("    public static var \(Bindgen.identifier(constant)): \(name) => \(name)(rawValue: \(Bindgen.enumValue(value, raw, Bindgen.scalar(raw, context), context.target)))\n")
+            for (i, (_, value)) in values.enumerated() {
+                body.append("    public static var \(caseNames[i]): \(name) => \(this)(rawValue: \(Bindgen.enumValue(value, raw, Bindgen.scalar(raw, context), context.target)))\n")
             }
 
             body.append("\n    public operator == (lhs: \(name), rhs: \(name)) -> Bool => lhs.rawValue == rhs.rawValue\n}\n")
@@ -882,7 +984,7 @@ extension Bindgen {
 
             let next = types[0] == "RawPtr<\(name)>" ? 0 : types[1] == "RawPtr<\(name)>" ? 1 : -1
             if next >= 0 && context.kinds[types[1 - next]] == .Enum {
-                headers[name] = (Bindgen.identifier(Bindgen.nameOf(fields[next])), Bindgen.identifier(Bindgen.nameOf(fields[1 - next])), types[1 - next])
+                headers[name] = (Bindgen.fieldName(fields[next], context), Bindgen.fieldName(fields[1 - next], context), types[1 - next])
             }
         }
 
@@ -946,7 +1048,7 @@ extension Bindgen {
 
                 let header = Bindgen.mapField(f, context, unbindable).sable ?? ""
                 if header.hasPrefix("RawPtr<") && headers[Lexer.slice(header, 7, header.utf8Count - 1)] != none {
-                    starts = (Bindgen.identifier(Bindgen.nameOf(f)), header)
+                    starts = (Bindgen.fieldName(f, context), header)
                     break
                 }
             }
@@ -959,6 +1061,9 @@ extension Bindgen {
             fieldAligns = laidOut.fieldAligns
         }
 
+        let hidden = Bindgen.memberNames(node, context, unbindable)
+        let base = Bindgen.madeUp("bits", hidden)
+
         let members = TextBuilder()
         let accessors = TextBuilder()
         let (laid, offsets) = Bindgen.placed(node, context, 0)
@@ -969,7 +1074,7 @@ extension Bindgen {
 
         // The integers C packs bit-fields in, and bytes of no field, each a part of the storage.
         fn unit(_ bytes: Int) -> String {
-            let storage = "bits\(units)"
+            let storage = "\(base)\(units)"
             units += 1
             members.append("    public var \(storage): U\(bytes * 8) = 0\n")
             end = Bindgen.round(end, bytes) + bytes
@@ -1008,7 +1113,7 @@ extension Bindgen {
                         pieces.append((name: unit(bytes), at: first, bytes: bytes))
                     }
 
-                    Bindgen.bitField(accessors, member, pieces, context, unbindable)
+                    Bindgen.bitField(accessors, member, pieces, hidden, context, unbindable)
                 }
 
                 continue
@@ -1016,7 +1121,7 @@ extension Bindgen {
 
             let fieldName = Bindgen.fieldName(field, context)
             let type = Bindgen.mapField(field, context, unbindable).sable ?? ""
-            var zero = Bindgen.zero(type, context)
+            var zero = Bindgen.zero(type, context, in: hidden)
             if f == 0, let constant = sType {
                 zero = constant
             } else if f == 0, let start = held, !start.isEmpty {
@@ -1111,7 +1216,7 @@ extension Bindgen {
 
             let (constant, reason) = Bindgen.staticConstant(node, probed[name], context, unbindable)
             if let (type, value) = constant {
-                constants.append("public let \(Bindgen.identifier(name)): \(type) = \(value)\n")
+                constants.append("public let \(Bindgen.topLevel(name, context)): \(type) = \(value)\n")
                 written.constantTypes[name] = type
             } else {
                 written.skipped.append("let \(name): \(reason ?? "")")
@@ -1136,28 +1241,28 @@ extension Bindgen {
 
             if let value = Bindgen.signedLiteral(macro.body) {
                 written.bound.insert(macro.name)
-                constants.append("public let \(Bindgen.identifier(macro.name)): Int = \(value)\n")
+                constants.append("public let \(Bindgen.topLevel(macro.name, context)): Int = \(value)\n")
                 written.constantTypes[macro.name] = "Int"
             } else if Bindgen.isNoNumber(macro.body) {
                 written.skipped.append("macro \(macro.name): C reads no number in '\(macro.body)'")
             } else if let text = Bindgen.sableString(macro.body) {
                 written.bound.insert(macro.name)
-                constants.append("public let \(Bindgen.identifier(macro.name)): String = \(text)\n")
+                constants.append("public let \(Bindgen.topLevel(macro.name, context)): String = \(text)\n")
                 written.constantTypes[macro.name] = "String"
             } else if let (limitType, limit) = Bindgen.limit(macro.body) {
                 written.bound.insert(macro.name)
-                constants.append("public let \(Bindgen.identifier(macro.name)): \(limitType) = \(limit)\n")
+                constants.append("public let \(Bindgen.topLevel(macro.name, context)): \(limitType) = \(limit)\n")
                 written.constantTypes[macro.name] = limitType
             } else if let other = Bindgen.otherName(macro.body), let otherType = written.constantTypes[other] {
                 // Another name of a constant bound before it.
                 written.bound.insert(macro.name)
-                constants.append("public let \(Bindgen.identifier(macro.name)): \(otherType) = \(Bindgen.identifier(other))\n")
+                constants.append("public let \(Bindgen.topLevel(macro.name, context)): \(otherType) = \(Bindgen.topLevel(other, context))\n")
                 written.constantTypes[macro.name] = otherType
             } else if let value = probed[macro.name] {
                 let (constant, reason) = Bindgen.macroConstant(value, macro.body, context, unbindable)
                 if let (type, expression) = constant {
                     written.bound.insert(macro.name)
-                    constants.append("public let \(Bindgen.identifier(macro.name)): \(type) = \(expression)\n")
+                    constants.append("public let \(Bindgen.topLevel(macro.name, context)): \(type) = \(expression)\n")
                     written.constantTypes[macro.name] = type
                 } else if let why = reason {
                     written.skipped.append("macro \(macro.name): \(why)")
@@ -1265,7 +1370,7 @@ extension Bindgen {
             }
 
             // A library opened as the program runs has no function to link with: each is its table's.
-            let sableName = Bindgen.identifier(name)
+            let sableName = Bindgen.topLevel(name, context)
             if options.dynamic != none && variadic {
                 written.skipped.append("fn \(name): it takes variable arguments (...), which a function looked up as the program runs cannot")
                 continue

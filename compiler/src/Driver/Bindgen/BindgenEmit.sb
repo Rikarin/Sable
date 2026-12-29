@@ -26,9 +26,11 @@ extension Bindgen {
     /// each member.
     static fn emitUnion(_ body: TextBuilder, _ node: ClangNode, _ name: String, _ context: BindgenContext, _ unbindable: [String: String]) {
         let storage = Bindgen.unionStorage(node, context)
+        let hidden = Bindgen.memberNames(node, context, unbindable)
+        let base = Bindgen.madeUp("storage", hidden)
         let aligned = storage.partAlign == 0 ? "" : "@align(\(storage.partAlign)) "
         let fields = { (parts: (element: String, count: Int)[]) in
-            parts.enumerated().map({ "    \($0.offset == 0 ? aligned : "")public var storage\($0.offset == 0 ? "" : "\($0.offset)"): \($0.element.element)[\($0.element.count)] = \(Bindgen.zero("\($0.element.element)[\($0.element.count)]", context))\n" }).joined(separator: "")
+            parts.enumerated().map({ "    \($0.offset == 0 ? aligned : "")public var \(base)\($0.offset == 0 ? "" : "\($0.offset)"): \($0.element.element)[\($0.element.count)] = \(Bindgen.zero("\($0.element.element)[\($0.element.count)]", context))\n" }).joined(separator: "")
         }
 
         body.append("\n/// C's union '\(name)': its storage, and each member's view of it.\n\(storage.attributes)public struct \(name) {\n")
@@ -40,7 +42,7 @@ extension Bindgen {
         }
 
         body.append("\n    public init() { }\n")
-        Bindgen.unionBitFields(body, Bindgen.fields(node).filter { Bindgen.isBitfield($0) }, context, unbindable)
+        Bindgen.unionBitFields(body, Bindgen.fields(node).filter { Bindgen.isBitfield($0) }, Bindgen.madeUp("bits", hidden), hidden, context, unbindable)
         for field in Bindgen.fields(node) {
             if Bindgen.isBitfield(field) {
                 continue
@@ -48,16 +50,17 @@ extension Bindgen {
 
             let member = Bindgen.fieldName(field, context)
             let type = Bindgen.mapField(field, context, unbindable).sable ?? ""
+            let value = Bindgen.inside(type, hidden, context)
             body.append("\n    public init(\(member): \(type)) {\n        self.\(member) = \(member)\n    }\n")
             body.append("""
 
                     public var \(member): \(type) {
                         get {
                             var copy = self
-                            return Memory.withPointer(to: &copy) { p in unsafe { return p.cast(to: \(type).self).load() } }
+                            return Memory.withPointer(to: &copy) { p in unsafe { return p.cast(to: \(value).self).load() } }
                         }
                         set {
-                            Memory.withPointer(to: &self) { p in unsafe { p.cast(to: \(type).self).store(newValue) } }
+                            Memory.withPointer(to: &self) { p in unsafe { p.cast(to: \(value).self).store(newValue) } }
                         }
                     }
 
@@ -68,6 +71,63 @@ extension Bindgen {
         }
 
         body.append("}\n")
+    }
+
+    /// What each member of a struct or union is called in Sable, with those
+    /// of its own with no name: within it, each hides a type of that name.
+    static fn memberNames(_ record: ClangNode, _ context: BindgenContext, _ unbindable: [String: String]) -> Set<String> {
+        var names = Set(Bindgen.members(record, context, unbindable).map({ $0.name }))
+        for field in Bindgen.fields(record) where context.nameless[ClangJson.id(field)] != none {
+            names.insert(Bindgen.fieldName(field, context))
+        }
+
+        return names
+    }
+
+    /// The start of the names bindgen makes up for a record's storage,
+    /// 'bits0' and 'bitsU32': another where a member of C's has one of them.
+    static fn madeUp(_ start: String, _ members: Set<String>) -> String {
+        var base = start
+        while members.contains(where: { name in
+            guard name.hasPrefix(base) else {
+                return false
+            }
+
+            let rest = Lexer.slice(name, base.utf8Count + (name.hasPrefix(base + "U") ? 1 : 0), name.utf8Count)
+            return rest.utf8Bytes().allSatisfy({ $0 >= 0x30 && $0 <= 0x39 })
+        }) {
+            base += "_"
+        }
+
+        return base
+    }
+
+    /// A type as an expression in a struct or union says it: with its
+    /// module's name before each of the binding's types a member hides.
+    static fn inside(_ type: String, _ hidden: Set<String>, _ context: BindgenContext) -> String {
+        if hidden.isEmpty {
+            return type
+        }
+
+        let bytes = type.utf8Bytes()
+        let made = TextBuilder()
+        var at = 0
+        while at < bytes.count {
+            var end = at
+            while end < bytes.count && Bindgen.isWord(bytes[end]) {
+                end += 1
+            }
+
+            let word = Lexer.slice(type, at, end.max(other: at + 1))
+            if end > at && (at == 0 || bytes[at - 1] != 0x2E) && hidden.contains(word) {
+                made.append(context.moduleName + ".")
+            }
+
+            made.append(word)
+            at = end.max(other: at + 1)
+        }
+
+        return made.build()
     }
 
     /// The members of a struct or union with no name, which C has as the
@@ -120,16 +180,15 @@ extension Bindgen {
     /// A union's bit-fields, each from the union's first bit: a view of the
     /// storage as each unit they are declared of, and a property and an
     /// initializer for each.
-    static fn unionBitFields(_ body: TextBuilder, _ fields: ClangNode[], _ context: BindgenContext, _ unbindable: [String: String]) {
+    static fn unionBitFields(_ body: TextBuilder, _ fields: ClangNode[], _ base: String, _ hidden: Set<String>, _ context: BindgenContext, _ unbindable: [String: String]) {
         var viewed: Set<String> = Set()
         for field in fields {
-            let given = Bindgen.nameOf(field)
-            if given.isEmpty {
+            if Bindgen.nameOf(field).isEmpty {
                 continue // padding
             }
 
             let unit = "U\(Bindgen.bitFieldBytes(field, context) * 8)"
-            let view = "bits" + unit
+            let view = base + unit
             if viewed.insert(unit) {
                 body.append("""
 
@@ -146,11 +205,11 @@ extension Bindgen {
                     """)
             }
 
-            let member = Bindgen.identifier(given)
+            let member = Bindgen.fieldName(field, context)
             let type = Bindgen.bitFieldType(field, unit, context, unbindable)
             body.append("\n    public init(\(member): \(type)) {\n        self.\(member) = \(member)\n    }\n")
             let bytes = Bindgen.bitFieldBytes(field, context)
-            Bindgen.bitField(body, BitField(node: field, offset: 0, width: Bindgen.bitWidth(field), bytes: bytes), [(name: view, at: 0, bytes: bytes)], context, unbindable)
+            Bindgen.bitField(body, BitField(node: field, offset: 0, width: Bindgen.bitWidth(field), bytes: bytes), [(name: view, at: 0, bytes: bytes)], hidden, context, unbindable)
         }
     }
 
@@ -163,9 +222,8 @@ extension Bindgen {
 
     /// A bit-field's property, as the integer it is declared: its bits of
     /// the unit it is in, or of each unit it crosses.
-    static fn bitField(_ accessors: TextBuilder, _ field: BitField, _ units: (name: String, at: Int, bytes: Int)[], _ context: BindgenContext, _ unbindable: [String: String]) {
-        let given = Bindgen.nameOf(field.node)
-        if given.isEmpty {
+    static fn bitField(_ accessors: TextBuilder, _ field: BitField, _ units: (name: String, at: Int, bytes: Int)[], _ hidden: Set<String>, _ context: BindgenContext, _ unbindable: [String: String]) {
+        if Bindgen.nameOf(field.node).isEmpty {
             return // padding
         }
 
@@ -179,7 +237,7 @@ extension Bindgen {
             }
         }
 
-        let name = Bindgen.identifier(given)
+        let name = Bindgen.fieldName(field.node, context)
         let whole = "U\(field.bytes * 8)"
         let type = Bindgen.bitFieldType(field.node, whole, context, unbindable)
         let number = Bindgen.scalar(type, context)

@@ -1217,7 +1217,8 @@ integer. A struct under `#pragma pack`, or aligned its own way, is laid out as
 clang lays it out, which a probe asks: as any struct (SDL 3's `pack(8)` on
 Windows), or by `@packed(n)` (Core Media's `pack(4)`) and `@align(n)`, on the
 struct or on the field as the header has it, or left out where none of those
-make it. Flags are `@flags` enums (Vulkan's `…FlagBits`, and WebGPU's
+make it. A bit-field of an enum is of the enum's type, with the sign its
+integer has in C for the target. Flags are `@flags` enums (Vulkan's `…FlagBits`, and WebGPU's
 `static const` values of a `…Flags` typedef), a typedef of a pointer to a
 struct C never defines a handle type of its own (and a typedef of one an
 alias), a typedef of a number an alias of it (`typedef uint32_t VkBool32` is

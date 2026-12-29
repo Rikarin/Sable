@@ -213,11 +213,55 @@ extension Bindgen {
         }
     }
 
-    /// The type of a bit-field's property: the integer it is declared, by the
-    /// header's own name for it too, or its unit where that is an enum.
+    /// The type of a bit-field's property: the integer or the enum it is
+    /// declared, by the header's own name for it too.
     static fn bitFieldType(_ field: ClangNode, _ unit: String, _ context: BindgenContext, _ unbindable: [String: String]) -> String {
         let declared = Bindgen.map(ClangJson.get(field, "type"), context, unbindable).sable ?? unit
-        return Bindgen.isScalar(Bindgen.scalar(declared, context)) ? declared : unit
+        let kind = context.kinds[declared]
+        return Bindgen.isScalar(Bindgen.scalar(declared, context)) || kind == .Enum || kind == .Flags ? declared : unit
+    }
+
+    /// The enum a type is, through its typedefs.
+    static fn enumeration(_ spelled: String, _ context: BindgenContext, _ depth: Int = 0) -> ClangNode? {
+        if let found = context.enumBySpelling[spelled] {
+            return found
+        }
+
+        guard depth <= 32, let typedef = context.typedefs[spelled] else {
+            return none
+        }
+
+        if let id = Bindgen.taggedId(typedef), let found = context.enumDecls[id] {
+            return found
+        }
+
+        let underlying = Bindgen.strip(Bindgen.underlying(typedef))
+        return underlying == spelled ? none : Bindgen.enumeration(underlying, context, depth + 1)
+    }
+
+    /// Whether a bit-field's highest bit is its sign, as its integer has one
+    /// in C, whose name in Sable is 'number': an enum's, where C chooses it, is
+    /// an int with Microsoft's compiler, and unsigned elsewhere but where a
+    /// constant is negative; a 'char' and a 'wchar_t' are the target's.
+    static fn isSignedBitField(_ field: ClangNode, _ number: String, _ context: BindgenContext) -> Bool {
+        if let node = Bindgen.enumeration(Bindgen.strip(Bindgen.qualType(field)), context) {
+            if let spelled = Bindgen.fixedInteger(node, context) {
+                let integer = Bindgen.scalar(Bindgen.mapSpelling(spelled, context, [:], 0).sable ?? "", context)
+                return Bindgen.isSignedInteger(integer, context.target)
+            }
+
+            return context.target.microsoftUnions || ClangJson.objects(node, "inner").contains(where: { ClangJson.kind($0) == "EnumConstantDecl" && (Bindgen.firstValue($0)?.hasPrefix("-") ?? false) })
+        }
+
+        return Bindgen.isSignedInteger(number, context.target)
+    }
+
+    static fn isSignedInteger(_ sable: String, _ target: BindgenTarget) -> Bool {
+        return match sable {
+            case "CChar"  => target.signedChar
+            case "CWChar" => target.signedWchar
+            default       => ["CInt", "CShort", "CLong", "CLongLong", "CSignedChar", "CSignedSize", "I8", "I16", "I32", "I64"].contains(sable)
+        }
     }
 
     /// A bit-field's property, as the integer it is declared: its bits of
@@ -242,9 +286,11 @@ extension Bindgen {
         let type = Bindgen.bitFieldType(field.node, whole, context, unbindable)
         let number = Bindgen.scalar(type, context)
         let isBool = number == "Bool"
-        let signed = ["CInt", "CShort", "CLong", "CLongLong", "CSignedChar", "CChar", "CSignedSize", "I8", "I16", "I32", "I64"].contains(number)
+        let signed = Bindgen.isSignedBitField(field.node, number, context)
+        let kind = context.kinds[type]
+        let given = kind == .Enum ? "newValue.rawValue" : kind == .Flags ? "(newValue as \(whole))" : "newValue"
         var get = ""
-        var value = "newValue"
+        var value = given
         var sets = ""
         if parts.count == 1 {
             let part = parts[0]
@@ -255,12 +301,18 @@ extension Bindgen {
             let bits = field.bytes * 8
             let all = parts.map({ "\(whole).truncating((\($0.storage) >> \($0.low)) & \(ones($0.count))) << \($0.from)" }).joined(separator: " | ")
             get = signed ? ".truncating(I\(bits).truncating((\(all)) << \(bits - field.width)) >> \(bits - field.width))" : all
-            sets = "            let value = \(isBool ? "newValue ? 1 as \(whole) : 0" : "\(whole).truncating(newValue)")\n"
+            sets = "            let value = \(isBool ? "newValue ? 1 as \(whole) : 0" : "\(whole).truncating(\(given))")\n"
             value = "value"
         }
 
         if !signed {
             get = isBool ? "(\(get)) != 0" : ".truncating(\(get))"
+        }
+
+        if kind == .Enum {
+            get = "\(Bindgen.inside(type, hidden, context))(rawValue: \(get))"
+        } else if kind == .Flags {
+            get = "\(whole)\(get) as \(type)"
         }
 
         for part in parts {

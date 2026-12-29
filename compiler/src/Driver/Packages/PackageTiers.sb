@@ -1,0 +1,96 @@
+module Main
+
+// The tiers a package gives its modules ('modules: [.core("A"),
+// .extension("B")]', Sable.Build's Module), held to as the standard library's
+// own are (LibraryTiers, S3239).
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension PackageBuilder {
+    /// What is wrong with a member's modules as its manifest lists them: a
+    /// core module that imports an extension one, by itself or through a
+    /// module of the package's that is not listed, where the import is
+    /// written (S3239); and one listed that no file declares. A file is not
+    /// parsed for it, and none is looked at where nothing is listed, or the
+    /// standard library's modules alone, whose compilation holds them to it.
+    static fn tiersBroken(_ graph: PackageGraph, _ member: LocalPackage, _ generated: GeneratedSources) throws(PackageError) -> String[] {
+        var isCore: Dictionary<String, Bool> = [:]
+        var listed: String[] = []
+        for (name, tier) in member.manifest.modules where LibraryTiers.tierOf(name) == none {
+            isCore[name] = tier == "core"
+            listed.append(name)
+        }
+
+        if listed.isEmpty {
+            return []
+        }
+
+        let own = graph.packages[member.name]!
+        var trees: SourceFile[] = []
+        var paths = Set<String>()
+        for file in [member.bins.flatMap({ $0.sources }), graph.librarySources(own)].flatMap({ $0 }) where paths.insert(file) {
+            trees.append(try PackageBuilder.parse(graph, own, file, false, deferred: true))
+            for path in generated.forOrigin(file) {
+                trees.append(try PackageBuilder.parse(graph, own, path, false, deferred: true, writtenFor: file))
+            }
+        }
+
+        var imports: Dictionary<String, String[]> = [:]
+        for tree in trees {
+            if let name = tree.header.moduleName {
+                imports[name, default: []].append(contentsOf: tree.header.imports)
+            }
+        }
+
+        // The extension an import of a module brings: itself, or one that a
+        // module not listed imports, directly or not.
+        fn extensionOf(_ start: String) -> String? {
+            var seen = Set([start])
+            var work = [start]
+            while let name = work.popLast() {
+                if let core = isCore[name] {
+                    if !core {
+                        return name
+                    }
+
+                    // Said where that one imports it.
+                    continue
+                }
+
+                for next in imports[name] ?? [] where seen.insert(next) {
+                    work.append(next)
+                }
+            }
+
+            return none
+        }
+
+        var errors: String[] = []
+        for tree in trees {
+            guard let name = tree.header.moduleName, isCore[name] == true, tree.header.imports.contains(where: { extensionOf($0) != none }), let unit = CompilationUnitSyntax.cast(tree.root) else {
+                continue
+            }
+
+            for importing in unit.imports {
+                let imported = Compilation.nameOf(importing.name)
+                guard let found = extensionOf(imported) else {
+                    continue
+                }
+
+                let through = found == imported ? "'\(imported)', an extension" : "'\(imported)', which imports '\(found)', an extension"
+                let diagnostic = SableDiagnostic.error(.ERR_CoreImportsExtension, importing.name.node.span,
+                    "'\(name)' is a core module of package '\(member.name)' and cannot import \(through) (its manifest's 'modules'): move what needs it into '\(found)' or another extension")
+                errors.append(LibraryGenerators.format(diagnostic, tree))
+            }
+        }
+
+        for name in listed where imports[name] == none {
+            errors.append("error: \(ManifestError(file: member.manifest.file, line: 0, key: "modules", message: "'\(name)' is listed, and no file of the package declares it").description)")
+        }
+
+        return errors
+    }
+}

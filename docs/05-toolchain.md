@@ -324,7 +324,10 @@ standard output: an editor reads one stream. `sable run`'s program is the
 exception after `{"type":"run",...}` (above); `sable test` writes its run's
 events, as `--json` does (below), and so do `sable bench` (#4267) and `fuzz`; `dump`, `interpret`, `lsp` and
 `debug` write what is theirs, as their help says, and `repl` as "A session for
-an editor" below. Each line is there for its reader as it is written, on a pipe
+an editor" below. A command line that is refused is a `diagnostic` of
+severity `error`, and a `message` of where the options are, whatever is wrong
+with it, a global option among them; `--help` and `--version` are `output`
+objects, one a line. Each line is there for its reader as it is written, on a pipe
 too. The tool of a package run by its name (`sable <name>`) is built as any
 command builds, and what it writes then is its own. Each object has a `type`; a
 reader passes over a type, and a member, it does not know. What is added —

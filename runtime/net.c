@@ -953,15 +953,26 @@ int64_t sable_net_interfaces(bool list) {
     return net_interface_count < 0 ? -1 : net_interface_count;
 }
 
+// Whether the row is one of those listed: a program may ask for any.
+static bool net_interface_listed(int64_t row) {
+    return row >= 0 && row < net_interface_count;
+}
+
+// Empty for a row that is not there.
 SableString *sable_net_interface_name(int64_t row) {
     // Any bytes but a few on Linux, text or not.
-    return make_ctext(net_interfaces[row].name);
+    return make_ctext(net_interface_listed(row) ? net_interfaces[row].name : "");
 }
 
 // A part of the row: 0 the interface's index, 1 its flags, 2 its MTU, 3 its
 // hardware address, 4 its address's prefix length; 5, its address is kept
-// for net_address, and its family given.
+// for net_address, and its family given. 0 for a row that is not there, and
+// no address kept.
 int64_t sable_net_interface(int64_t row, int64_t part) {
+    if (!net_interface_listed(row)) {
+        return 0;
+    }
+
     const PlatformInterface *at = &net_interfaces[row];
     switch (part) {
         case 0: return at->index;

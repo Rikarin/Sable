@@ -269,7 +269,16 @@ struct TestHarness {
         let libraryFiles = TestHarness.libraryFor(importing, primary.options)
         var alone = program
         alone.append(contentsOf: libraryFiles)
-        let checkedAlone = Compilation(alone, primary.options)
+        // The library's declarations from its symbols where they are kept, as
+        // a build has them (Pipeline.checkAndLower), and from its source where
+        // its bodies are to be checked with the program's.
+        let symbols = wholeLibrary ? none : Library.symbolsFor(importing, libraryFiles, primary.options)
+        var checkedAlone = Compilation.create(alone, primary.options, libraries: symbols.map { [$0] } ?? [])
+        let declaredAlone = TestHarness.againstSymbols(checkedAlone, program, madeAgain: madeAgain)
+        if !declaredAlone {
+            checkedAlone = Compilation(alone, primary.options)
+        }
+
         let tests = checkedAlone.getTestFunctions(kind).filter { only == none || $0.qualifiedName == only! }
         // A test build replays the fuzz targets' saved inputs too.
         var run = fuzzing.map({ tests.filter($0) }) ?? tests
@@ -300,8 +309,13 @@ struct TestHarness {
         var withHarness = program
         withHarness.append(contentsOf: harness)
         var files = withHarness
-        files.append(contentsOf: TestHarness.libraryFor(withHarness, primary.options))
-        let compilation = Compilation(files, primary.options)
+        let harnessLibrary = TestHarness.libraryFor(withHarness, primary.options)
+        files.append(contentsOf: harnessLibrary)
+        let harnessSymbols = declaredAlone && symbols != none ? Library.symbolsFor(withHarness, harnessLibrary, primary.options) : none
+        var compilation = Compilation.create(files, primary.options, libraries: harnessSymbols.map { [$0] } ?? [])
+        if !TestHarness.againstSymbols(compilation, withHarness, madeAgain: madeAgain) {
+            compilation = Compilation(files, primary.options)
+        }
 
         // The program alone: what is wrong with it, said as a build of it
         // says it.
@@ -497,6 +511,21 @@ struct TestHarness {
 
         front.fileHashes = HarnessParts.hashes(compilation.syntaxTrees)
         front.sources = debugged ? Pipeline.embeddedSources(compilation.syntaxTrees, program) : none
+    }
+
+    /// Whether a compilation whose library may be declared from its symbols
+    /// can stay so: none of the library's bodies is to be checked with
+    /// 'program'. True of one declared from its source.
+    static fn againstSymbols(_ compilation: Compilation, _ program: SourceFile[], madeAgain: Bool) -> Bool {
+        if !compilation.isAgainstInterface {
+            return true
+        }
+
+        guard let check = LibraryCheck.checkFor(compilation, program) else {
+            return false
+        }
+
+        return madeAgain || check.skipped != none
     }
 
     /// The files whose bodies are not checked with the program: the

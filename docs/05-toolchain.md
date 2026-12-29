@@ -3602,7 +3602,9 @@ What the compiler writes for the tests themselves, their closures and cases,
 is in files of 512 tests each (`TestHarness.testsPerFile`), so that it is
 split too.
 The trees, the declarations and the bound bodies are let go of before the
-first is written (`TestHarness.lower` gives the SIL alone). On a package
+first is written (`TestHarness.lower` gives the SIL alone). The library is
+declared from its symbols, as for a build, where it is known to check
+(`TestHarness.againstSymbols`). On a package
 of N tests of the usual shapes, 20 a file, one in five with three cases
 (Windows, `-j 2`, peak of memory committed by a clean `sable test`):
 

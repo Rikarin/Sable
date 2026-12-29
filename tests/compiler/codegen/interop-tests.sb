@@ -551,6 +551,148 @@ let manifest = Package {
     targets: [.executable("interop", path: "packed-and-aligned-structs-are-cs.sb")],
     build: .script("build.sb", allowExec: ["clang", "llvm-ar", "ar"]),
 }
+//=== a-struct-aligned-as-a-whole-is-passed-apart-from-one-of-an-aligned-member
+//@ run: run -q --release
+//@ no-file
+// #6651: 'struct __attribute__((aligned(16)))' and '_Alignas(16)' on a member are laid out alike,
+// and on 64-bit Arm's Linux C begins only the second at an even register.
+module Main
+
+@align(16)
+struct Whole {
+    var v: I32[4]
+}
+
+struct Member {
+    @align(16) var v: I32[4]
+}
+
+@packed(4)
+struct Time {
+    var value: I64
+    var scale: I32
+    var flags: U32
+    var epoch: I64
+}
+
+struct Inner {
+    var whole: Whole
+}
+
+@extern("c")
+fn c_whole(_ a: I32, _ s: Whole) -> I32
+
+@extern("c")
+fn c_member(_ a: I32, _ s: Member) -> I32
+
+@extern("c")
+fn c_inner(_ a: I32, _ s: Inner) -> I32
+
+@extern("c")
+fn c_whole_of(_ a: I32) -> Whole
+
+@extern("c")
+fn c_member_of(_ a: I32) -> Member
+
+@extern("c")
+fn c_time(_ t: Time, _ by: I32) -> Time
+
+@extern("c")
+fn c_layout() -> Int
+
+@export("c", "sable_whole")
+fn whole(_ a: I32, _ s: Whole) -> I32 {
+    return a + s.v[0] * 10 + s.v[3] * 100
+}
+
+@export("c", "sable_member")
+fn member(_ a: I32, _ s: Member) -> I32 {
+    return a + s.v[0] * 10 + s.v[3] * 100
+}
+
+fn main() {
+    print(c_whole(1, Whole(v: [2, 0, 0, 3])))
+    print(c_member(1, Member(v: [2, 0, 0, 3])))
+    print(c_inner(1, Inner(whole: Whole(v: [2, 0, 0, 3]))))
+    print("\(c_whole_of(5).v[3]) \(c_member_of(6).v[3])")
+    let t = c_time(Time(value: 1, scale: 2, flags: 3, epoch: 4), 10)
+    print("\(t.value) \(t.scale) \(t.flags) \(t.epoch)")
+    print(c_layout() == MemoryLayout<Time>.size * 1000 + MemoryLayout<Time>.alignment)
+}
+//--- side.c
+#include <stdint.h>
+typedef struct __attribute__((aligned(16))) { int v[4]; } Whole;
+typedef struct { _Alignas(16) int v[4]; } Member;
+typedef struct { Whole whole; } Inner;
+#pragma pack(push, 4)
+typedef struct { int64_t value; int32_t scale; uint32_t flags; int64_t epoch; } Time;
+#pragma pack(pop)
+int sable_whole(int a, Whole s);
+int sable_member(int a, Member s);
+int c_whole(int a, Whole s) { return sable_whole(a, s) + s.v[3] * 1000; }
+int c_member(int a, Member s) { return sable_member(a, s) + s.v[3] * 1000; }
+int c_inner(int a, Inner s) { return a + s.whole.v[0] * 10 + s.whole.v[3] * 100; }
+Whole c_whole_of(int a) { Whole s = {{1, 2, 3, a}}; return s; }
+Member c_member_of(int a) { Member s = {{1, 2, 3, a}}; return s; }
+Time c_time(Time t, int by) { t.value += by; t.epoch *= by; return t; }
+int64_t c_layout(void) { return (int64_t)(sizeof(Time) * 1000 + _Alignof(Time)); }
+//--- build.sb
+module Build
+
+import Sable.IO
+import Sable.Process
+
+// The C side, compiled by clang (-O2) and archived for the link.
+fn main() {
+    let outDir = Environment.variable("OUT_DIR")!
+    let windows = Environment.variable("SABLE_TARGET_OS") == "windows"
+    let object = Path.join(outDir, "side.o")
+    let compiled = try! Process.run("clang", ["-O2", "-c", "side.c", "-o", object])
+    if !compiled.succeeded {
+        Console.writeErrorLine(compiled.errors)
+        let failed: Int? = none
+        print(failed!)
+    }
+    let archived = try! Process.run(windows ? "llvm-ar" : "ar", ["rcs", Path.join(outDir, windows ? "side.lib" : "libside.a"), object])
+    print(archived.succeeded ? "" : "sable:warning=ar failed")
+    print("sable:link-search=\(outDir)")
+    print("sable:link-lib=side")
+    print("sable:rerun-if-changed=side.c")
+}
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "interop",
+    version: "0.1.0",
+    targets: [.executable("interop", path: "a-struct-aligned-as-a-whole-is-passed-apart-from-one-of-an-aligned-member.sb")],
+    build: .script("build.sb", allowExec: ["clang", "llvm-ar", "ar"]),
+}
+//=== each-target-passes-aligned-structs-as-its-c-x86_64-linux
+//@ source: a-struct-aligned-as-a-whole-is-passed-apart-from-one-of-an-aligned-member
+//@ run: dump ir --target x86_64-unknown-linux-gnu {file}
+//@ view: grep ^declare .*@c_
+//@ check: clean
+//=== each-target-passes-aligned-structs-as-its-c-x86_64-windows
+//@ source: a-struct-aligned-as-a-whole-is-passed-apart-from-one-of-an-aligned-member
+//@ run: dump ir --target x86_64-pc-windows-msvc {file}
+//@ view: grep ^declare .*@c_
+//@ check: clean
+//=== each-target-passes-aligned-structs-as-its-c-aarch64-linux
+//@ source: a-struct-aligned-as-a-whole-is-passed-apart-from-one-of-an-aligned-member
+//@ run: dump ir --target aarch64-unknown-linux-gnu {file}
+//@ view: grep ^declare .*@c_
+//@ check: clean
+//=== each-target-passes-aligned-structs-as-its-c-aarch64-macos
+//@ source: a-struct-aligned-as-a-whole-is-passed-apart-from-one-of-an-aligned-member
+//@ run: dump ir --target aarch64-apple-darwin {file}
+//@ view: grep ^declare .*@c_
+//@ check: clean
+//=== each-target-passes-aligned-structs-as-its-c-aarch64-windows
+//@ source: a-struct-aligned-as-a-whole-is-passed-apart-from-one-of-an-aligned-member
+//@ run: dump ir --target aarch64-pc-windows-msvc {file}
+//@ view: grep ^declare .*@c_
+//@ check: clean
 //=== sable-calls-a-variadic-c-function
 //@ run: run -q --release
 //@ no-file

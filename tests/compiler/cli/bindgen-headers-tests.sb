@@ -677,3 +677,179 @@ fn main() {
     p.at[5] = 2.0
     print(Memory.withPointer(to: &p) { p in unsafe { return corner(p) } })
 }
+//=== a-struct-aligned-as-a-whole-or-by-a-member-is-bound-as-its-header-has-it
+//@ steps
+// #6651: both were '@align(16)' on the struct, and 64-bit Arm's Linux passes the two in other registers.
+sable bindgen lib.h --module Lib -o src/lib.sb | -
+file src/lib.sb | grep ^//  |@align|@packed|^public struct
+$ {python} -I native.py
+sable run -q
+//--- lib.h
+#include <stddef.h>
+struct __attribute__((aligned(16))) whole { int v[4]; };
+struct member { _Alignas(16) int v[4]; };
+struct later { char c; _Alignas(8) int n; char last; };
+union of_whole { struct whole w; int i; };
+union of_member { struct member m; int i; };
+union __attribute__((aligned(16))) itself { int i; float f; };
+struct __attribute__((packed)) mixed { char c; _Alignas(4) short n; long long wide; };
+int f(int a, struct whole s);
+int g(int a, struct member s);
+struct whole made(int last);
+size_t shape(int which);
+//--- lib.c
+#include "lib.h"
+int f(int a, struct whole s) { return a + s.v[0] * 10 + s.v[3] * 100; }
+int g(int a, struct member s) { return a + s.v[0] * 10 + s.v[3] * 100; }
+struct whole made(int last) { struct whole s = {{1, 2, 3, last}}; return s; }
+size_t shape(int which) {
+    switch (which) {
+    case 0: return sizeof(struct later) * 1000 + offsetof(struct later, n) * 10 + _Alignof(struct later);
+    case 1: return sizeof(struct mixed) * 1000 + offsetof(struct mixed, wide) * 10 + _Alignof(struct mixed);
+    case 2: return sizeof(union of_member) * 1000 + _Alignof(union of_member);
+    case 3: return sizeof(union itself) * 1000 + _Alignof(union itself);
+    }
+    return 0;
+}
+//--- native.py
+import os, shutil, subprocess
+os.makedirs("c", exist_ok=True)
+subprocess.run(["clang", "-O1", "-w", "-I.", "-c", "lib.c", "-o", "lib.o"], check=True)
+made = "c/lib_c.lib" if os.name == "nt" else "c/liblib_c.a"
+subprocess.run([shutil.which("llvm-ar") or "ar", "rcs", made, "lib.o"], check=True, stdout=subprocess.DEVNULL)
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    linkedLibraries: [.library("lib_c", paths: ["c"])],
+}
+//--- src/main.sb
+module Main
+
+import Lib
+import Sable.Interop
+
+/// Where the first byte that is not zero is.
+fn place<T>(_ given: T) -> Int {
+    var value = given
+    return Memory.withPointer(to: &value) { p in
+        unsafe {
+            let bytes = p.cast(to: U8.self)
+            for i in 0..<MemoryLayout<T>.size {
+                if bytes.load(at: i) != 0 {
+                    return i
+                }
+            }
+        }
+
+        return -1
+    }
+}
+
+fn main() {
+    print("\(f(1, whole(v: [2, 0, 0, 3]))) \(g(1, member(v: [2, 0, 0, 3]))) \(made(7).v[3])")
+    print(shape(0) as Int == MemoryLayout<later>.size * 1000 + MemoryLayout<later>.offset(of: \later.n) * 10 + MemoryLayout<later>.alignment)
+    print(shape(1) as Int == MemoryLayout<mixed>.size * 1000 + place(mixed(wide: -1)) * 10 + MemoryLayout<mixed>.alignment)
+    print(shape(2) as Int == MemoryLayout<of_member>.size * 1000 + MemoryLayout<of_member>.alignment)
+    print(shape(3) as Int == MemoryLayout<itself>.size * 1000 + MemoryLayout<itself>.alignment)
+}
+//=== a-struct-packed-to-4-is-bound-and-crosses-by-value
+//@ steps
+// #6456: Core Media's CMTime and all that has one were left out.
+sable bindgen lib.h --module Lib -o src/lib.sb | -
+file src/lib.sb | grep ^//  |@packed|^public struct
+$ {python} -I native.py
+sable run -q
+//--- lib.h
+#include <stddef.h>
+#include <stdint.h>
+#pragma pack(push, 4)
+typedef struct { int64_t value; int32_t timescale; uint32_t flags; int64_t epoch; } CMTime;
+typedef struct { CMTime duration, presentation, decode; } CMSampleTimingInfo;
+typedef void (*Output)(void *owner, void *frame, int32_t status, uint32_t flags, void *image, CMTime presentation, CMTime duration);
+typedef struct { Output callback; void *owner; } OutputRecord;
+#pragma pack(pop)
+#pragma pack(push, 2)
+typedef struct { char tag; int length; long long wide; } Two;
+#pragma pack(pop)
+CMTime later(CMTime at, int by);
+int64_t total(CMSampleTimingInfo info);
+void decode(OutputRecord record, CMTime at);
+size_t shape(int which);
+//--- lib.c
+#include "lib.h"
+CMTime later(CMTime at, int by) { at.value += by; at.epoch *= by; return at; }
+int64_t total(CMSampleTimingInfo info) { return info.duration.value + info.presentation.epoch * 10 + info.decode.epoch * 100; }
+void decode(OutputRecord record, CMTime at) {
+    CMTime duration = {7, 600, 1, 8};
+    record.callback(record.owner, 0, -5, 3, 0, at, duration);
+}
+size_t shape(int which) {
+    switch (which) {
+    case 0: return sizeof(CMTime) * 1000 + offsetof(CMTime, epoch) * 10 + _Alignof(CMTime);
+    case 1: return sizeof(CMSampleTimingInfo) * 1000 + offsetof(CMSampleTimingInfo, decode) * 10 + _Alignof(CMSampleTimingInfo);
+    case 2: return sizeof(OutputRecord) * 1000 + offsetof(OutputRecord, owner) * 10 + _Alignof(OutputRecord);
+    case 3: return sizeof(Two) * 1000 + offsetof(Two, wide) * 10 + _Alignof(Two);
+    }
+    return 0;
+}
+//--- native.py
+import os, shutil, subprocess
+os.makedirs("c", exist_ok=True)
+subprocess.run(["clang", "-O1", "-w", "-I.", "-c", "lib.c", "-o", "lib.o"], check=True)
+made = "c/lib_c.lib" if os.name == "nt" else "c/liblib_c.a"
+subprocess.run([shutil.which("llvm-ar") or "ar", "rcs", made, "lib.o"], check=True, stdout=subprocess.DEVNULL)
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    linkedLibraries: [.library("lib_c", paths: ["c"])],
+}
+//--- src/main.sb
+module Main
+
+import Lib
+import Sable.Interop
+
+fn decoded(_ owner: RawPtr<Opaque>, _ frame: RawPtr<Opaque>, _ status: I32, _ flags: U32, _ image: RawPtr<Opaque>, _ at: CMTime, _ duration: CMTime) {
+    print("\(status) \(flags) \(at.value) \(at.timescale) \(at.epoch) \(duration.value) \(duration.timescale) \(duration.epoch)")
+}
+
+/// Where the first byte that is not zero is.
+fn place<T>(_ given: T) -> Int {
+    var value = given
+    return Memory.withPointer(to: &value) { p in
+        unsafe {
+            let bytes = p.cast(to: U8.self)
+            for i in 0..<MemoryLayout<T>.size {
+                if bytes.load(at: i) != 0 {
+                    return i
+                }
+            }
+        }
+
+        return -1
+    }
+}
+
+fn hold<T>(_ which: CInt, _ last: T) {
+    let ours = MemoryLayout<T>.size * 1000 + place(last) * 10 + MemoryLayout<T>.alignment
+    print("\(which): \(ours == shape(which) as Int ? "as C has it" : "\(ours), C's \(shape(which))")")
+}
+
+fn main() {
+    hold(0, CMTime(epoch: -1))
+    hold(1, CMSampleTimingInfo(decode: CMTime(value: -1)))
+    hold(2, OutputRecord(owner: RawPtr(address: -1)))
+    hold(3, Two(wide: -1))
+    let at = later(CMTime(value: 1, timescale: 2, flags: 3, epoch: 4), 10)
+    print("\(at.value) \(at.timescale) \(at.flags) \(at.epoch)")
+    print(total(CMSampleTimingInfo(duration: at, presentation: at, decode: at)))
+    unsafe {
+        decode(OutputRecord(callback: cFunction(decoded), owner: .null), at)
+    }
+}

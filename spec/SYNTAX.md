@@ -4284,7 +4284,8 @@ written into the program as a constant is. A parameter may be an
 | `@extern("c", "name")` | fn | Foreign import |
 | `@builtin("name")`, `@builtin` | fn, var | The standard library's alone: a body that is the SIL builtin named (a runtime call among them), or, with no name, one the compiler writes per type or call (`Sable.Core` and `Sable.Interop`) |
 | `@export("name")` | fn, var | Foreign export |
-| `@packed` / `@align(16)` | struct | Layout control |
+| `@packed`, `@packed(4)` | struct | Fields aligned to a byte, or to no more than 4 |
+| `@align(16)` | struct, stored property of one | Aligned to at least 16 |
 | `@test` / `@bench` | fn | Collected by `sable test` / `sable bench`; `@test` may say `arguments: [...]`, `tags: [...]`, `timeout: .seconds(5)` and `traps` (docs/05 §5.1) |
 | `@suite(tags: [...], serialized)` | struct, class | A value of it is made for each of its instance `@test`s, by its initializer of fixtures (S3114); what it says of tags, the timeout and the like is of all of them (docs/05 §5.1) |
 | `@fuzz` | fn taking `U8[:]`, or one to four `Arbitrary` values | A fuzz target, run by `sable fuzz` under libFuzzer: it fails by trapping or throwing. `@fuzz(mutator: f)`: `f`, a function of the module taking an input and a `U64` seed, makes other inputs of one |
@@ -4299,12 +4300,30 @@ written into the program as a constant is. A parameter may be an
 | `@frozen` | union | Never gains a case: another module may match it without `default` |
 
 `@packed` lays a struct's fields one after another with no padding, and
-aligns the struct to a byte. `@align(n)`, a power of two up to 16 (the
+aligns the struct to a byte. `@packed(n)`, `n` a power of two up to 16, is C's
+`#pragma pack(n)`: no field is aligned to more than `n` bytes for its type, nor
+the struct for its fields. `@align(n)`, a power of two up to 16 (the
 alignment of every block the runtime allocates; more is S3510), aligns the
 struct to at least `n` and rounds its size up to a multiple of it; with
 `@packed`, the struct is aligned to exactly `n`. Both are C's layouts —
 `__attribute__((packed))` and `_Alignas(n)` — and a struct passed to or from
-C is passed as C passes its own. A field of a packed struct passed `inout`
+C is passed as C passes its own.
+
+On a stored property of a struct, `@align(n)` is C's `_Alignas(n)` on a member:
+the property is at a multiple of `n`, packed or not, and the struct aligned to
+`n` for it. The layout of a struct whose first property has it is that of one
+that has it as a whole, but not what C calls them by: on 64-bit Arm's Linux a
+struct of 16 bytes begins at an even register where a property is aligned to
+16, and at the next one where only the struct is.
+
+```sable
+@align(16)
+struct Whole { var v: I32[4] }
+
+struct Member { @align(16) var v: I32[4] }
+```
+
+A field of a packed struct passed `inout`
 is copied to an aligned place and back. On an `@inline_layout` struct,
 `@align(n)` puts the struct at a multiple of `n` from the start of a value
 that holds it, and rounds its fixed part up to one.

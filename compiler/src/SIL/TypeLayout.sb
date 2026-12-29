@@ -347,6 +347,18 @@ public struct TypeLayout {
         return parts
     }
 
+    /// What '@align(n)' on a struct's fields gives each of its parts: 0 for
+    /// one with none, and nothing where no field has one.
+    public static fn partAlignments(_ type: StructType) -> Int[] {
+        if type.fieldAlignments.isEmpty || type.deinitFunction == none {
+            return type.fieldAlignments
+        }
+
+        var alignments = [0]
+        alignments.append(contentsOf: type.fieldAlignments)
+        return alignments
+    }
+
     /// Where a struct's field is among its parts: one further along when there is a live byte.
     public static fn partIndex(_ type: StructType, _ field: Int) -> Int => type.deinitFunction == none ? field : field + 1
 
@@ -356,7 +368,7 @@ public struct TypeLayout {
             return known.layout
         }
 
-        let laidOut = TypeLayout.layOut(TypeLayout.structParts(type), type.isPacked, type.alignment)
+        let laidOut = TypeLayout.layOut(TypeLayout.structParts(type), type.packing, type.alignment, TypeLayout.partAlignments(type))
         TypeLayout.keeping.withLock({ _ in type.layoutKept = (width: TypeLayout.pointerBytes, layout: laidOut) })
         return laidOut
     }
@@ -366,7 +378,7 @@ public struct TypeLayout {
             return known.layout
         }
 
-        let laidOut = TypeLayout.layOut(type.elements, false, 0)
+        let laidOut = TypeLayout.layOut(type.elements, 0, 0)
         TypeLayout.keeping.withLock({ _ in type.layoutKept = (width: TypeLayout.pointerBytes, layout: laidOut) })
         return laidOut
     }
@@ -433,7 +445,7 @@ public struct TypeLayout {
             return known.layout
         }
 
-        let laidOut = TypeLayout.layOut(TypeLayout.objectParts(type), false, 0)
+        let laidOut = TypeLayout.layOut(TypeLayout.objectParts(type), 0, 0)
         TypeLayout.keeping.withLock({ _ in type.layoutKept = (width: TypeLayout.pointerBytes, layout: laidOut) })
         return laidOut
     }
@@ -455,21 +467,24 @@ public struct TypeLayout {
     /// Where a field of a struct is, from its start.
     public static fn fieldOffset(_ type: StructType, _ field: Int) -> Int => TypeLayout.of(type).offsets[TypeLayout.partIndex(type, field)]
 
-    public static fn layOut(_ parts: SilType[], _ packed: Bool, _ alignment: Int) -> Aggregate {
+    /// 'packing': the most a part's type aligns it to, '@packed(n)''s n, 0
+    /// for as much as it is. 'given': what '@align(n)' on each part raises
+    /// that to, whatever the packing.
+    public static fn layOut(_ parts: SilType[], _ packing: Int, _ alignment: Int, _ given: Int[] = []) -> Aggregate {
+        var aligns: Int[] = []
         var natural = 1
-        if !parts.isEmpty {
-            natural = TypeLayout.align(parts[0])
-            for part in parts {
-                natural = (natural).max(other: TypeLayout.align(part))
-            }
+        for (i, part) in parts.enumerated() {
+            let own = packing == 0 ? TypeLayout.align(part) : TypeLayout.align(part).min(other: packing)
+            aligns.append(i < given.count ? own.max(other: given[i]) : own)
+            natural = natural.max(other: aligns[i])
         }
 
-        let align = packed ? (1).max(other: alignment) : (natural).max(other: alignment)
+        let align = natural.max(other: alignment)
         var offsets: Int[] = []
-        let explicitly = packed || alignment > natural || !parts.allSatisfy({ p in TypeLayout.writtenAlign(p) == TypeLayout.align(p) })
+        let explicitly = packing != 0 || alignment > natural || given.contains(where: { $0 != 0 }) || !parts.allSatisfy({ p in TypeLayout.writtenAlign(p) == TypeLayout.align(p) })
         var end = 0
-        for part in parts {
-            let at = packed ? end : TypeLayout.roundUp(end, TypeLayout.align(part))
+        for (i, part) in parts.enumerated() {
+            let at = TypeLayout.roundUp(end, aligns[i])
             offsets.append(at)
             end = at + TypeLayout.size(part)
         }

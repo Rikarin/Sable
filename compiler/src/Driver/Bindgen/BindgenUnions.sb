@@ -32,6 +32,11 @@ struct UnionStorage {
     /// '@packed' or '@align(n)', each on a line.
     var attributes: String = ""
 
+    /// What '@align(n)' on the first of them aligns that to, 0 for none:
+    /// where a member is so aligned, not the union only as a whole, which
+    /// 64-bit Arm's Linux passes in other registers.
+    var partAlign: Int = 0
+
     /// Why no storage is passed as C passes the union.
     var reason: String? = none
 }
@@ -87,10 +92,8 @@ extension Bindgen {
     }
 
     static fn scalars(_ record: ClangNode, at: Int, _ context: BindgenContext, _ into: inout CScalar[]) {
-        let isUnion = ClangJson.string(record, "tagUsed") == "union"
-        let packed = context.ownLayouts[ClangJson.id(record)]?.attribute == "@packed"
+        let own = context.ownLayouts[ClangJson.id(record)]?.offsets
         let offsets = Bindgen.placed(record, context, 0).offsets
-        var end = 0
         for (i, field) in Bindgen.fields(record).enumerated() {
             if Bindgen.isBitfield(field) {
                 let width = Bindgen.bitWidth(field)
@@ -103,10 +106,7 @@ extension Bindgen {
             }
 
             let spelled = Bindgen.strip(Bindgen.qualType(field))
-            Bindgen.scalars(spelled, at: at + (packed ? end : offsets[i] / 8), context, &into)
-            if packed && !isUnion {
-                end += Bindgen.layout(spelled, context, 0).size
-            }
+            Bindgen.scalars(spelled, at: at + (own?[i] ?? offsets[i] / 8), context, &into)
         }
     }
 
@@ -188,6 +188,16 @@ extension Bindgen {
     /// The storage of a union: as large and as aligned as C's, and passed as
     /// C passes the union.
     static fn unionStorage(_ node: ClangNode, _ context: BindgenContext) -> UnionStorage {
+        var storage = Bindgen.storageOf(node, context)
+        if storage.attributes.contains("@align(16)\n") && (context.ownLayouts[ClangJson.id(node)]?.natural ?? 16) == 16 {
+            storage.attributes = storage.attributes.replacing("@align(16)\n", with: "")
+            storage.partAlign = 16
+        }
+
+        return storage
+    }
+
+    static fn storageOf(_ node: ClangNode, _ context: BindgenContext) -> UnionStorage {
         let layout = Bindgen.recordLayout(node, context, 0)
         var slot = layout.align.min(other: 8)
         let align = layout.align == 1 ? "" : "@align(\(layout.align))\n"

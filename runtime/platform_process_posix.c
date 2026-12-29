@@ -665,9 +665,15 @@ static bool open_stream(const ProcessSpec *spec, int which, int *stream, Platfor
 // The group the user database has for the user; false where it has no such
 // user.
 static bool user_group(uid_t user, gid_t *group) {
-    char *name = user_record(user, false, group);
-    free(name);
-    return name != NULL;
+    Account account = user_account(user);
+    bool known = account.name != NULL;
+    if (known) {
+        *group = account.group;
+    }
+
+    free(account.name);
+    free(account.home);
+    return known;
 }
 
 // This process is the program from now on, with the arguments; returns only
@@ -899,13 +905,14 @@ static int process_signal_id(int64_t id, int signal) {
 // The name of the user of the identifier, into 'name': NULL where the user
 // database has none.
 static const char *process_user(uid_t user, char *name, size_t size) {
-    char *found = user_record(user, false, NULL);
-    if (found == NULL) {
+    Account account = user_account(user);
+    free(account.home);
+    if (account.name == NULL) {
         return NULL;
     }
 
-    snprintf(name, size, "%s", found);
-    free(found);
+    snprintf(name, size, "%s", account.name);
+    free(account.name);
     return name;
 }
 

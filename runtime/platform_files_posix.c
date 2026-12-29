@@ -10,6 +10,7 @@
 #include <sys/sysctl.h>
 #endif
 #if !defined(__wasi__)
+#include <grp.h>
 #include <pwd.h>
 #include <sys/file.h>
 #include <sys/utsname.h>
@@ -501,41 +502,120 @@ static char *host_name(void) {
 }
 
 #if !defined(__wasi__)
-// The name of the user of the identifier, or their home, as the user
-// database has it, in memory the caller frees; NULL where it has none. Their
-// group is put in 'group', where that is asked. By getpwuid_r, as what
-// getpwuid gives is overwritten by another thread's.
-static char *user_record(uid_t user, bool home, gid_t *group) {
-    for (size_t size = 1024;; size *= 2) {
+// What the system's database of users, or that of groups, has of one of them.
+typedef struct Account {
+    // Its name, in memory the caller frees; NULL where the database has none.
+    char *name;
+    // A user's alone: the home, which the caller frees too, and the group.
+    char *home;
+    gid_t group;
+    int64_t id;
+} Account;
+
+// The user, or the group ('of_group'), of the name, or where that is NULL of
+// the number: 0, its name NULL where there is no such one, or the error the
+// database failed with. By the calls ending in _r, as what the others give
+// is overwritten by another thread's; they ask what the system's NSS names
+// (LDAP, SSSD, systemd), where it has one, and not the files alone. A
+// group's record names every member, which of a directory service's are
+// hundreds, so the room for it grows from 'room' while there is too little.
+#define ACCOUNT_ROOM_MOST ((size_t)1 << 20)
+
+static int account_find(bool of_group, const char *name, int64_t id, size_t room, Account *account) {
+    *account = (Account){ NULL, NULL, 0, -1 };
+    // A number the system's own type has not is no one's, not that of the
+    // one its lowest bits name.
+    if (name == NULL && (id < 0 || id != (int64_t)(uid_t)id || id != (int64_t)(gid_t)id)) {
+        return 0;
+    }
+
+    for (size_t size = room;; size *= 2) {
         char *text = malloc(size);
         if (text == NULL) {
             sable_trap("out of memory");
         }
 
-        struct passwd entry, *found = NULL;
-        int failed;
+        struct passwd user, *user_found = NULL;
+        struct group group, *group_found = NULL;
+        int code;
         do {
-            failed = getpwuid_r(user, &entry, text, size, &found);
-        } while (failed == EINTR);
-        const char *wanted = failed != 0 || found == NULL ? NULL : home ? found->pw_dir : found->pw_name;
-        char *result = wanted == NULL ? NULL : copy_text(wanted);
-        if (result != NULL && group != NULL) {
-            *group = found->pw_gid;
+            code = of_group ? (name != NULL ? getgrnam_r(name, &group, text, size, &group_found) : getgrgid_r((gid_t)id, &group, text, size, &group_found))
+                            : (name != NULL ? getpwnam_r(name, &user, text, size, &user_found) : getpwuid_r((uid_t)id, &user, text, size, &user_found));
+        } while (code == EINTR);
+        if (code == 0 && group_found != NULL) {
+            account->name = copy_text(group_found->gr_name);
+            account->id = (int64_t)group_found->gr_gid;
+        } else if (code == 0 && user_found != NULL) {
+            account->name = copy_text(user_found->pw_name);
+            account->home = user_found->pw_dir == NULL ? NULL : copy_text(user_found->pw_dir);
+            account->group = user_found->pw_gid;
+            account->id = (int64_t)user_found->pw_uid;
         }
 
         free(text);
-        if (failed != ERANGE || size >= (size_t)1 << 20) {
-            return result;
+        if (code != ERANGE || size >= ACCOUNT_ROOM_MOST) {
+            // No such one: 0 by POSIX, but any of these too, by the module
+            // that was asked (getpwnam(3)).
+            return code == ENOENT || code == ESRCH || code == EBADF || code == EPERM ? 0 : code;
         }
     }
 }
+
+// The user of the number, whose name is NULL where the database has none or
+// failed: for what makes do without.
+static Account user_account(uid_t user) {
+    Account account;
+    account_find(false, NULL, (int64_t)user, 1024, &account);
+    return account;
+}
 #endif
+
+// Where the database failed, as FileError has it: by the system's code alone,
+// as no kind of a file's error says it.
+static bool account_failed(int code, FileError *error) {
+    if (code != 0) {
+        error->kind = FILE_ERROR_OTHER;
+        error->code = code;
+    }
+
+    return code != 0;
+}
+
+static bool account_name(bool of_group, int64_t id, char **name, FileError *error) {
+#if defined(__wasi__)
+    (void)of_group, (void)id;
+    *name = NULL;
+    return !account_failed(0, error);
+#else
+    Account account;
+    int code = account_find(of_group, NULL, id, 1024, &account);
+    free(account.home);
+    *name = account.name;
+    return !account_failed(code, error);
+#endif
+}
+
+static bool account_id(bool of_group, const char *name, int64_t *id, FileError *error) {
+#if defined(__wasi__)
+    (void)of_group, (void)name;
+    *id = -1;
+    return !account_failed(0, error);
+#else
+    Account account;
+    int code = account_find(of_group, name, -1, 1024, &account);
+    free(account.home);
+    free(account.name);
+    *id = account.id;
+    return !account_failed(code, error);
+#endif
+}
 
 static char *user_name(void) {
 #if !defined(__wasi__)
-    char *name = user_record(geteuid(), false, NULL);
-    if (name != NULL) {
-        return name;
+    Account account = user_account(geteuid());
+    free(account.home);
+    if (account.name != NULL) {
+        return account.name;
     }
 #endif
     char *user = environment_variable("USER");
@@ -555,7 +635,9 @@ static char *home_directory(void) {
 #if !defined(__wasi__)
     if (home == NULL || home[0] == '\0') {
         free(home);
-        home = user_record(geteuid(), true, NULL);
+        Account account = user_account(geteuid());
+        free(account.name);
+        home = account.home;
     }
 #endif
     return home;

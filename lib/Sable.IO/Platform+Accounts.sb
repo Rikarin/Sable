@@ -1,0 +1,125 @@
+module Sable.IO
+
+// The system's users and groups, whose numbers a file's metadata gives
+// (FileMetadata.uid and gid), and their names.
+
+extension Platform {
+    /// The name of the user of the number, as `FileMetadata.uid` and
+    /// `PeerCredentials.userId` give it: what `ls -l` shows. `Platform.userName`
+    /// is that of the user the program runs as.
+    ///
+    /// The system's database of users is asked (`getpwuid_r`), and so every
+    /// source it is set up with, not `/etc/passwd` alone: LDAP, SSSD,
+    /// systemd's user records. Asking one of those may take as long as its
+    /// server takes to answer.
+    ///
+    /// None where the system has no user of the number: the user was
+    /// removed, or the file is from another machine. That is no error; the
+    /// number itself is then what to show. Throws `IoError.Os`, with the
+    /// system's code, where the database could not be asked, so that a
+    /// service that is down is not taken for a user who is not there.
+    ///
+    /// Always none on Windows and WASI, whose files have no such numbers:
+    /// `FileMetadata.uid` is none there too.
+    ///
+    /// ```sable
+    /// import Sable.IO
+    ///
+    /// fn ownerOf(_ path: String) throws(IoError) -> String {
+    ///     guard let uid = (try File.metadata(path)).uid else {
+    ///         return "?"
+    ///     }
+    ///
+    ///     return (try? Platform.userName(of: uid)) ?? "\(uid)"
+    /// }
+    ///
+    /// let owner = try! ownerOf(".")
+    /// assert(!owner.isEmpty)
+    /// ```
+    public static fn userName(of id: Int) throws(IoError) -> String? => try accountName(ofGroup: false, id)
+
+    /// The name of the group of the number, as `FileMetadata.gid` gives it;
+    /// none where the system has no such group. As `userName(of:)` in all
+    /// else.
+    ///
+    /// ```sable
+    /// import Sable.IO
+    ///
+    /// // No system numbers a group so.
+    /// let name = try! Platform.groupName(of: -1)
+    /// assert(name == none)
+    /// ```
+    public static fn groupName(of id: Int) throws(IoError) -> String? => try accountName(ofGroup: true, id)
+
+    /// The number of the user of the name, as `Command.userId` takes it; none
+    /// where the system has no such user. As `userName(of:)` in all else.
+    ///
+    /// ```sable
+    /// import Sable.IO
+    ///
+    /// if let root = try! Platform.userId(named: "root") {
+    ///     assert(root == 0)
+    /// }
+    /// ```
+    public static fn userId(named name: String) throws(IoError) -> Int? => try accountId(ofGroup: false, name)
+
+    /// The number of the group of the name; none where the system has no
+    /// such group. As `userName(of:)` in all else.
+    ///
+    /// ```sable
+    /// import Sable.IO
+    ///
+    /// let id = try! Platform.groupId(named: "no such group")
+    /// assert(id == none)
+    /// ```
+    public static fn groupId(named name: String) throws(IoError) -> Int? => try accountId(ofGroup: true, name)
+}
+
+fn accountName(ofGroup: Bool, _ id: Int) throws(IoError) -> String? {
+    var text = U8[](repeating: 0, count: 256)
+    while true {
+        let capacity = text.count
+        let length = text.withMutablePointer { bytes in
+            unsafe {
+                return nameOfAccount(ofGroup, id, bytes, capacity)
+            }
+        }
+
+        if length < -1 {
+            throw .lastFileError(database(ofGroup))
+        }
+
+        if length < 0 {
+            return none
+        }
+
+        if length <= capacity {
+            return text[0..<length].toString()
+        }
+
+        text = U8[](repeating: 0, count: length)
+    }
+}
+
+fn accountId(ofGroup: Bool, _ name: String) throws(IoError) -> Int? {
+    let id = withBytes(name) { bytes, count in
+        unsafe {
+            return idOfAccount(ofGroup, bytes, count)
+        }
+    }
+
+    if id < -1 {
+        throw .lastFileError(database(ofGroup))
+    }
+
+    return id < 0 ? none : id
+}
+
+fn database(_ ofGroup: Bool) -> String => ofGroup ? "the system's groups" : "the system's users"
+
+// The runtime's (runtime/io.c).
+@extern("c", "sable_account_name")
+unsafe fn nameOfAccount(_ ofGroup: Bool, _ id: Int, _ text: RawPtr<U8>, _ capacity: Int) -> Int
+
+@extern("c", "sable_account_id")
+unsafe fn idOfAccount(_ ofGroup: Bool, _ name: RawPtr<U8>, _ length: Int) -> Int

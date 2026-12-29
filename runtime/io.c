@@ -1069,6 +1069,48 @@ SableString *sable_system_text(int64_t which) {
     return result;
 }
 
+// The name of the user, or for 'of_group' of the group, of the number put at
+// 'text', as many of its bytes as the 'capacity' takes: how many it has,
+// which may be more; -1 where the system has no such one, -2 on failure
+// (sable_file_error).
+int64_t sable_account_name(bool of_group, int64_t id, uint8_t *text, int64_t capacity) {
+    char *name;
+    if (!account_name(of_group, id, &name, file_error_cleared())) {
+        return -2;
+    }
+
+    if (name == NULL) {
+        return -1;
+    }
+
+    int64_t length = (int64_t)strlen(name);
+    memcpy(text, name, (size_t)(length < capacity ? length : capacity));
+    free(name);
+    return length;
+}
+
+// The number of the user, or the group, of the name of 'length' bytes at
+// 'text'; -1 where the system has no such one, as for a name with a NUL,
+// which would be cut short to another's; -2 on failure.
+int64_t sable_account_id(bool of_group, const uint8_t *text, int64_t length) {
+    FileError *error = file_error_cleared();
+    if (length <= 0 || memchr(text, '\0', (size_t)length) != NULL) {
+        return -1;
+    }
+
+    char *name = malloc((size_t)length + 1);
+    if (name == NULL) {
+        sable_trap("out of memory");
+    }
+
+    memcpy(name, text, (size_t)length);
+    name[length] = '\0';
+    int64_t id;
+    bool said = account_id(of_group, name, &id, error);
+    free(name);
+    return said ? id : -2;
+}
+
 // '#available(macos: "14", *)' where the build's minimum does not settle it:
 // whether the system running the program is at least major.minor.patch.
 // Only macOS and Windows have versions to ask; elsewhere the compiler folds

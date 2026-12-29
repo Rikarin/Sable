@@ -1772,7 +1772,10 @@ Sable.IO            Reader Writer Seekable (and async ones, both of which with a
                     synced, renamed, with the old file's permissions),
                     replaced with a backup, linked, metadata — FileAttributes, inode,
                     device, links, owner — permissions, attributes and
-                    times, made time too), DriveInfo (a path's file
+                    times, made time too), the name of a user or a group by
+                    its number and the number by the name, as the system's
+                    NSS has them (Platform.userName(of:), groupName(of:),
+                    userId(named:), groupId(named:)), DriveInfo (a path's file
                     system, or all of them: space, root, format and
                     DriveKind), Directory (create, list, lazy entries,
                     walk with attributes to skip, glob, copy, remove,

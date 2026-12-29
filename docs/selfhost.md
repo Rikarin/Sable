@@ -1294,15 +1294,15 @@ A build with debug information names its source files where they are, for
 a debugger to find: it is the same bytes when built again in the same
 place, and a build without (`--release`) wherever it is built.
 
-Where it stands, on Windows x86_64: 0.9.2 stops in 30 s at stage 1, on
+Before 0.9.3, on Windows x86_64: 0.9.2 stopped in 30 s at stage 1, on
 `@syntax`'s S3232 for every slot of `SyntaxNode` (nodes made by `@syntax`'s
-`make` came after it), and compiler/ uses `Char.isXidStart`, which came
+`make` came after it), and compiler/ used `Char.isXidStart`, which came
 after it too. With the C# at 6728c924 as stage 1's compiler instead
 (`--bootstrap src/Sable.Driver/bin/Release/net11.0/sable.exe`), stage 1
 took 702 s, stage 2 (the port building itself) 2,213 s and stage 3
-4,856 s, on a loaded machine; stages 2 and 3 are the same program by
+4,856 s, on a loaded machine; stages 2 and 3 were the same program by
 `compare` (12 bytes of 169,503,232 differ: the link's time and the PDB's
-GUID), and so are stages 1 and 2. Linux and macOS have not been run.
+GUID), and so were stages 1 and 2.
 
 ### Switching to the compiler in Sable
 
@@ -1554,8 +1554,7 @@ The last C# release is 0.9.3. Then:
      (`SABLE_TEST_NATIVE=all`)" (the `agree: interpret` directive),
      "The library's interface" (`LibrarySymbolsTests`, `LibrarySourceTests`,
      `BuildCacheTests.AWarmBuildParsesNoFileOfTheStandardLibrary`: their
-     successors, below). Their successors are not written yet (#691):
-     AGENTS.md says so.
+     successors, below, which AGENTS.md names).
    - [x] docs/05-toolchain.md, docs/06-runtime-and-stdlib.md,
      docs/02-memory-model.md, docs/03-type-system.md, docs/07-references.md,
      spec/SYNTAX.md, spec/lexical.md: a `src/.../X.cs` they cite becomes

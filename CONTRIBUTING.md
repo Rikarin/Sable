@@ -420,9 +420,12 @@ runs the nightly targets shortly on a branch.
 
 ## Design documents
 
-[docs/04-implementation-plan.md](docs/04-implementation-plan.md) is the build
-plan, with each phase as built, its measurements, and the exit criteria still
-open. [docs/07-references.md](docs/07-references.md) is the annotated reading
+[docs/05-toolchain.md](docs/05-toolchain.md) and
+[docs/06-runtime-and-stdlib.md](docs/06-runtime-and-stdlib.md) say what the
+toolchain, the runtime and the library are.
+[docs/04-implementation-plan.md](docs/04-implementation-plan.md) is the plan
+that the first compiler, in C#, was built by: history, not kept up.
+[docs/07-references.md](docs/07-references.md) is the annotated reading
 list behind the design.
 [docs/11-shared-libraries.md](docs/11-shared-libraries.md) says how a
 distribution builds and installs the standard library and packages as shared

@@ -300,6 +300,14 @@ void sable_leaks_exit_status(int64_t status) {
     leaks_exit_status = (int)status;
 }
 
+// The last test of this process has been said to have ended, and main is about
+// to return the status: on Windows the process then ends with none of its
+// libraries' destructors run (end_tested, objects.c).
+void sable_test_over(int64_t status) {
+    test_over_status = (int)status;
+    test_over = true;
+}
+
 // The program is a tool, the compiler in Sable (compiler/src/main.sb calls
 // this first): SABLE_CHECK_LEAKS and SABLE_STATS are for the programs it
 // builds and runs, which are given them, not for its own objects. What was

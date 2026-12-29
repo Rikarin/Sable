@@ -599,7 +599,9 @@ those that share a fixture (docs/06 §6.4) and for the cases of a suite's
 functions, up to 64 of them, one after another. A test that traps ends its process; those after it
 in the process are run in another. A process one of whose tests failed ends with its last,
 whatever tasks they left; one whose tests passed waits for theirs for 30 s, and is then ended,
-the last failed for it, with where the tasks were. A test that was to run passes only by having
+the last failed for it, with where the tasks were. On Windows it ends once it has done its own
+(output, coverage, the leak check), with no destructor run of a library a test loaded, which may
+wait there for a thread the system has ended already (#6618). A test that was to run passes only by having
 begun and come to its end: one whose process ended before it began, or in it with status 0
 (`Process.exit(0)`), fails. What `@test` may say of one:
 

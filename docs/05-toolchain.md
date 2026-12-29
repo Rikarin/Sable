@@ -1181,7 +1181,8 @@ every platform (but for what a system's own header has its own way, a bit-field
 or `struct timespec`); a pointer is a `RawPtr` — of an empty enum, where C only names
 the struct — a function pointer a `CFunction`, `...` is `CVarArg...`, and a
 function given a pointer is `unsafe` (docs/06, "Calling C", has an example). An
-array in a struct is an inline array (`CFloat[4]`), a union its storage with a
+array in a struct is an inline array (`CFloat[4]`, of a `typedef float
+vec4[4]` too), a union its storage with a
 property for each member, and bit-fields the units C packs them in, each by
 value: where the target clang reads the header for has them (`-- --target=`, or
 the host's), so a module with bit-fields is one for Windows, or one for the

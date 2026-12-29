@@ -605,3 +605,75 @@ int text(void);
 extern int counter;
 #define counter counter
 #define other_name read_file
+//=== a-field-of-a-typedef-of-an-array-is-an-inline-array
+//@ steps
+// #3038: 'typedef float vec3[3]' was no array in a field, so the struct, and what takes it, was left
+// out. The typedef may be of a typedef's array, or in a header only included.
+sable bindgen lib.h --module Lib -o src/lib.sb | -
+file src/lib.sb | grep ^public (struct|union|fn|unsafe fn)|^    public var|^//  
+$ {python} -I native.py
+sable run -q
+//--- inner.h
+typedef unsigned char u8;
+typedef u8 digest[20];
+//--- lib.h
+#include <stdarg.h>
+#include <stddef.h>
+#include "inner.h"
+typedef float vec3[3];
+typedef vec3 mat3[3];
+typedef struct ray { vec3 origin; const vec3 direction; float length; } ray;
+struct pose { char tag; mat3 turn; vec3 at[2]; digest sum; char last; };
+union either { vec3 v; mat3 m; int i; };
+struct late { va_list rest; };
+size_t shape(int which);
+float dot(ray r);
+float corner(const struct pose *p);
+//--- lib.c
+#include "lib.h"
+size_t shape(int which) {
+    switch (which) {
+    case 0: return sizeof(ray) * 1000 + offsetof(ray, length);
+    case 1: return sizeof(struct pose) * 1000 + offsetof(struct pose, at);
+    case 2: return sizeof(struct pose) * 1000 + offsetof(struct pose, last);
+    }
+    return sizeof(union either) * 1000;
+}
+float dot(ray r) { return (r.origin[0] * r.direction[0] + r.origin[1] * r.direction[1] + r.origin[2] * r.direction[2]) * r.length; }
+float corner(const struct pose *p) { return p->turn[2][1] + p->at[1][2]; }
+//--- native.py
+import os, shutil, subprocess
+os.makedirs("c", exist_ok=True)
+subprocess.run(["clang", "-O1", "-w", "-I.", "-c", "lib.c", "-o", "lib.o"], check=True)
+made = "c/lib_c.lib" if os.name == "nt" else "c/liblib_c.a"
+subprocess.run([shutil.which("llvm-ar") or "ar", "rcs", made, "lib.o"], check=True, stdout=subprocess.DEVNULL)
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    linkedLibraries: [.library("lib_c", paths: ["c"])],
+}
+//--- src/main.sb
+module Main
+
+import Lib
+import Sable.Interop
+
+fn hold<T, F>(_ which: CInt, _ field: FieldPath<T, F>) {
+    let ours = MemoryLayout<T>.size * 1000 + MemoryLayout<T>.offset(of: field)
+    print("\(which): \(ours as CSize == shape(which) ? "as C has it" : "\(ours), C's \(shape(which))")")
+}
+
+fn main() {
+    hold(0, \ray.length)
+    hold(1, \pose.at)
+    hold(2, \pose.last)
+    hold(3, \either.storage)
+    print(dot(ray(origin: [1.0, 2.0, 3.0], direction: [4.0, 5.0, 6.0], length: 2.0)))
+    var p = pose()
+    p.turn[7] = 1.5
+    p.at[5] = 2.0
+    print(Memory.withPointer(to: &p) { p in unsafe { return corner(p) } })
+}

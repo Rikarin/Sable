@@ -5318,7 +5318,7 @@ declares what it needs:
 
 ```sable
 build: .script("build.sb",
-               allowNet: false,
+               allowNet: false,             // the default: no network
                allowExec: ["pkg-config", "glslc"],
                allowRead: ["$OUT_DIR", "shaders/"],
                allowWrite: ["$OUT_DIR"],
@@ -5348,6 +5348,11 @@ the declaration is enforced, not trusted:
   (`target/<profile>/build/<package>-<version>/out`). Paths are taken from
   the package's directory with links followed, so a link cannot lead out, one
   to what does not exist yet neither: what is done is done where it leads.
+- It uses the network (`Sable.Net`: sockets, and names looked up) only with
+  `allowNet: true`. A local socket is a file, and one it binds, connects or
+  sends to is where it may write. What it was told there is in no key: it runs
+  again as any other script does, so what it fetches is better pinned, by a
+  checksum the script holds it to.
 - It opens no native library, whose code nothing would confine.
 - It runs only the programs `allowExec` names. Such a program is a process of
   its own, which the interpreter cannot confine: `allowExec` is the line.
@@ -5386,8 +5391,8 @@ the declaration is enforced, not trusted:
   Windows. What a program makes of its arguments is for who lists it in
   `allowExec` to know.
 - A refusal stops the build, naming the path or program and the list to add it
-  to; so does a trap or a type error in the script, with what it wrote to
-  standard error.
+  to, or `allowNet`; so does a trap or a type error in the script, with what it
+  wrote to standard error.
 - It runs for at most 1,000,000,000 steps of the interpreter and in at most 1 GB
   of memory; past either the build stops with an error. Nothing raises the
   limits: work that takes more is for a program the script runs (`allowExec`,
@@ -5410,8 +5415,7 @@ theirs) — but they are not part of the package's program. What those
 libraries' source generators write (docs/08), and the standard library's
 (`@syntax`), is part of them, under `target/generated-for-build-scripts/`; the
 script may use its build-dependencies' generators itself, but not its own
-package's, which are compiled after it. Not built yet:
-`allowNet` allows nothing, as there is no network library to reach.
+package's, which are compiled after it.
 A build script is for code that comes from outside the program, such as a
 schema file, a C header or a shader. Code that comes from the program's own
 declarations is written by a source generator (docs/08). A generator can read

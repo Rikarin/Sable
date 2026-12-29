@@ -89,6 +89,11 @@ TSAN_MODULES = {"Sable.Collections", "Sable.Concurrency"}
 VECTOR_MODULES = {"Sable.Core", "Sable.Collections", "Sable.IO.Hashing", "Sable.Math", "Sable.Text",
                   "Sable.Serialize.Csv", "Sable.Serialize.Json"}
 CROSS_EXAMPLES = ("examples/01-hello.sb", "examples/02-shapes.sb")
+# What makes shared libraries, whose programs the cross job builds for arm64.
+SHARED_LIBRARIES = (
+    "compiler/src/CodeGen/SharedImages.sb", "compiler/src/Driver/Build/SharedLibraries.sb", "compiler/src/Driver/Build/InstalledLibraries.sb",
+    "tests/compiler/packages/shared-library-tests", "tools/ci/shared-libraries.py",
+)
 
 # What is built or behaves otherwise on each system (#773): a change to one
 # of these runs macOS's and Windows' jobs too. The one list of them; a
@@ -369,7 +374,7 @@ def choose(changed: list[str], lib: dict, compiler: dict, modules: list[str], wa
     job("ios", module_in(MOBILE_MODULES) or compiler_test("tests/compiler/codegen/mobile-tests.sb"))
     job("android", module_in(MOBILE_MODULES) or compiler_test("tests/compiler/codegen/mobile-tests.sb")
         or changed_under("tools/android/", CROSS_EXAMPLES[0]))
-    job("cross", changed_under(*CROSS_EXAMPLES))
+    job("cross", changed_under(*CROSS_EXAMPLES, *SHARED_LIBRARIES))
     job("tsan", module_in(TSAN_MODULES) or changed_under("tools/tsan/"))
     job("vectorized", module_in(VECTOR_MODULES))
     job("symbols-interface", compiler_test("tests/compiler/symbols/core-library.sb") or changed_under("lib/"))

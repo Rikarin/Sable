@@ -45,6 +45,10 @@ final class InstalledLibrary {
     let dependencies: String[]
     let needs: (name: String, key: String)[]
 
+    /// Those of its dependencies whose generators it hands on
+    /// (PackageGraph.withHandedOn).
+    let handsOn: String[]
+
     /// What a link of a program that calls the C libraries it names is given.
     let linkArguments: String[]
 
@@ -58,7 +62,7 @@ final class InstalledLibrary {
 
     init(
         folder: String, name: String, version: String, key: String, fileName: String, compiler: String, compilerVersion: String, target: String, options: String[], features: String[], workspace: String,
-        dependencies: String[], needs: (name: String, key: String)[], linkArguments: String[], files: String[], generatorInputs: String[], generatorStepLimit: Int?, records: String
+        dependencies: String[], needs: (name: String, key: String)[], handsOn: String[], linkArguments: String[], files: String[], generatorInputs: String[], generatorStepLimit: Int?, records: String
     ) {
         self.folder = folder
         self.name = name
@@ -73,6 +77,7 @@ final class InstalledLibrary {
         self.workspace = workspace
         self.dependencies = dependencies
         self.needs = needs
+        self.handsOn = handsOn
         self.linkArguments = linkArguments
         self.files = files
         self.generatorInputs = generatorInputs
@@ -134,7 +139,7 @@ final class InstalledLibrary {
         }
 
         return InstalledLibrary(folder: folder, name: name, version: version, key: key, fileName: fileName, compiler: compiler, compilerVersion: compilerVersion, target: target, options: options, features: features,
-            workspace: workspace, dependencies: dependencies, needs: needs, linkArguments: linkArguments, files: files, generatorInputs: inputs, generatorStepLimit: text("generator-step-limit").flatMap { try? Int.parse($0) },
+            workspace: workspace, dependencies: dependencies, needs: needs, handsOn: list("hands-on") ?? [], linkArguments: linkArguments, files: files, generatorInputs: inputs, generatorStepLimit: text("generator-step-limit").flatMap { try? Int.parse($0) },
             records: records)
     }
 
@@ -160,6 +165,7 @@ final class InstalledLibrary {
                 ("workspace", RegistryJson.string(workspace)),
                 ("dependencies", RegistryJson.strings(dependencies)),
                 ("needs", RegistryJson.object(needed)),
+                ("hands-on", RegistryJson.strings(handsOn)),
                 ("link-arguments", RegistryJson.strings(linkArguments)),
                 ("files", RegistryJson.strings(files)),
                 ("generator-inputs", RegistryJson.strings(generatorInputs)),
@@ -184,7 +190,7 @@ final class InstalledLibrary {
         }
 
         for dependency in dependencies {
-            manifest.dependencies.append(DependencySpec(name: dependency, version: none, path: none, git: none, optional: false, defaultFeatures: false, features: [], line: 0))
+            manifest.dependencies.append(DependencySpec(name: dependency, version: none, path: none, git: none, optional: false, defaultFeatures: false, features: [], line: 0, isPublic: handsOn.contains(dependency)))
         }
 
         for feature in features {
@@ -211,7 +217,7 @@ final class InstalledLibrary {
         }
 
         if self.target != target {
-            return "\(what) is for \(self.target), and this builds for \(target)"
+            return "\(what) is for \(self.target), and this builds for \(target): a program is linked against libraries for its own target, which 'sable install --libraries' makes with the same --target, in a folder of their own"
         }
 
         for (one, other) in zip(options, InstalledLibrary.options(settings)) where one != other {
@@ -232,6 +238,19 @@ final class InstalledLibrary {
         }
 
         return (library: SharedLibrary(unit: unit, package: name, path: path, directory: directory, names: SharedNames(lines, key: key), records: records, isInstalled: true), errors: [])
+    }
+
+    /// Why libraries for a target are not put into a folder, or none: one folder
+    /// is one system's, as it has one interface of each package.
+    static fn problem(_ folder: String, for target: NativeTarget) -> String? {
+        for name in ((try? Directory.list(Path.join(folder, InstalledLibrary.interfacesFolder))) ?? []).sorted() {
+            // One that cannot be read is made again.
+            if let there = try? InstalledLibrary.read(folder, name), there.target != target.triple {
+                return "'\(folder)' has libraries for \(there.target) (\(there.name) \(there.version)), and these are for \(target.triple): install those of each target in a folder of their own"
+            }
+        }
+
+        return none
     }
 
     /// Puts a library built into a folder: the library under its own name, beside
@@ -270,8 +289,12 @@ final class InstalledLibrary {
             let described = InstalledLibrary(folder: folder, name: name, version: pkg?.package.version.toString() ?? CompilerIdentity.version, key: library.names.key, fileName: library.fileName, compiler: cache.identity,
                 compilerVersion: CompilerIdentity.version, target: settings.native.targetOrHost.triple, options: InstalledLibrary.options(settings), features: pkg?.package.features ?? [],
                 workspace: pkg.map({ InstalledLibrary.workspace($0.graph, $0.package) }) ?? "", dependencies: pkg?.package.dependencies ?? [], needs: needs.map { (name: $0.package, key: $0.names.key) },
+                handsOn: pkg.map({ given in
+                    given.package.pkg.manifest.dependencies.filter({ $0.isPublic && given.package.dependencies.contains($0.name) }).map({ $0.name })
+                }) ?? [],
                 linkArguments: pkg.map({ InstalledLibrary.linkArguments($0.graph, $0.package) }) ?? [], files: files, generatorInputs: inputs, generatorStepLimit: pkg?.package.pkg.manifest.generatorStepLimit,
                 records: library.records)
+
             try File.write(Path.join(made, InstalledLibrary.descriptionFile), described.text)
 
             // The library first: nothing is built against one that is not there.

@@ -73,7 +73,9 @@ so that a distribution can have a package of each: one of libraries, which any
 number of keys of one Sable package can be installed of side by side, and one for
 development, of which there is one version at a time. The interface has the package's
 declarations and comments, and the bodies that are part of its interface; every
-other body is blank.
+other body is blank. The package's source generators are there too, and run over a
+program that depends on the package, or on one that hands it on (`isPublic: true`),
+as they do with its source.
 
 The profile is that of the package's own manifest. `strip: "symbols"` makes the files a
 third smaller or more, and what a trap prints less useful.
@@ -99,12 +101,44 @@ the libraries were built. So a `dev` build, whose assertions are on, is refused
 against libraries of `release`: use a profile with `debugAssertions: false`, or
 libraries installed with `--profile dev` in a folder of their own.
 
+## Building an image on another machine
+
+`--target` says what the libraries and the programs are for, and `--sysroot` where
+the root of that system is on the machine that builds, whose C library they are
+linked with. Give both commands the same two. So an image is built against its own C
+library, and one for arm64 on x86-64:
+
+```bash
+root=/build/image                            # with the C library and its headers in it
+for="--target aarch64-unknown-linux-gnu --sysroot $root"
+
+sable install sable-std $for --libraries $root/usr/lib/sable
+sable install --path shapes $for --libraries $root/usr/lib/sable --installed-libraries $root/usr/lib/sable
+sable build --release $for --installed-libraries $root/usr/lib/sable
+sable libraries --sysroot $root $root/usr/bin/app
+```
+
+The program is in `target/aarch64-unknown-linux-gnu/release/`, or `target/release/`
+where the target is the machine's own. It looks for its libraries in
+`/usr/lib/sable`: a folder under the sysroot is named as the image has it. Installed
+elsewhere, in a staging folder, the libraries are found by where that folder is on the
+machine that builds, so build programs against the ones in the root.
+
+The machine that builds needs clang, once for each target, to compile the runtime.
+Without `--sysroot`, the C library is the machine's, or for another target the one
+`sable target add` puts in `~/.sable`. A library's key is the same whichever it is, and
+wherever the root is; what it takes of the C library, by symbol versions, is what the
+one it was linked with has, so use one no newer than that of the systems it runs on.
+
+One folder has the libraries of one target.
+
 ## What a program needs
 
 ```bash
 sable libraries /usr/bin/app
 sable libraries --json /usr/bin/app
 sable libraries --installed-libraries /usr/lib/sable     # those a folder has
+sable libraries --sysroot /build/image /build/image/usr/bin/app
 ```
 
 ```text

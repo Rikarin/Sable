@@ -4592,7 +4592,8 @@ app: /usr/lib/libsable-std-8d1f0c52a7b3e964.so: version `sable-std-8d1f0c52a7b3e
 ```
 
 `sable libraries <program>` says the rest: every library a program needs, where
-it is, and of one that is not there which others of its package are.
+it is, and of one that is not there which others of its package are; `--sysroot`
+where the program is of an image, whose folders are under it.
 
 There is no other compatibility: a library and a program built by another
 compiler do not go together, and are built again.
@@ -4609,10 +4610,17 @@ put beside it but the library of a package that is not there. The folder has
 - `lib<package>-<key>.so`, what a program needs to run, of any number of keys;
 - `interfaces/<package>/`, what it needs to be built, one of each package, the
   last installed: `library.json` (the version, the library and its key, the
-  compiler, the target, the features, the packages it depends on and the key of
-  each), the package's files as its interface has them, with their bodies blank,
+  compiler, the target, the features, the packages it depends on, the key of
+  each and which of them it hands on, docs/08 §8.2), the package's files as its interface has them, with their bodies blank,
   what its generators wrote among them, its `generators/`, what those files embed
   and generators read, and the records of its unit.
+
+`--target` and `--sysroot` are for `sable install --libraries` what they are for a
+build (#6606): a system's libraries are made on any machine, `sable-std` among
+them, and its programs built with the same two. A folder is of one target; another's
+library is not put there, nor a program linked against it. Which C library one was
+linked with, and where that was, is in no library's own key, only in its entry's in
+the cache, as nothing of it is in what a program is compiled against.
 
 A dependency is taken from there by its name, wherever the manifest says its
 source is — a path, git, a registry — which is then not looked at, nor

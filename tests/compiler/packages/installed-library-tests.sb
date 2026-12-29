@@ -287,3 +287,176 @@ else:
     text = re.sub("-[0-9a-f]{16}", "-<key>", re.sub("(.*\\(shared library\\)| *Waiting for another build .*)\n", "", run.stdout + run.stderr))
     print(re.sub(r"this is sable [0-9.]+", "this is sable <version>", re.sub(r"target\(s\) in [0-9.]+s", "target(s)", re.sub(r"\(sable-std [0-9.]+", "(sable-std <version>", text))), end="")
     sys.exit(run.returncode)
+//=== libraries-are-installed-for-another-system
+//@ steps
+//@ requires: os:linux arch:x64
+// For the system under 'root' (#6606), whose C library is this machine's by
+// links: what is there is found by its path there, and has the key it has
+// whichever C library it is linked with. For another target it is refused, and
+// so are two of them in one folder.
+$ {python} -I say.py root
+cd shapes
+$ {python} -I ../say.py {sable} install --path . --profile dev --target x86_64-unknown-linux-gnu --sysroot ../root --libraries ../root/usr/lib/sable
+sable install --path . --profile dev --libraries ../here | -
+cd app
+$ {python} -I ../say.py same
+$ {python} -I ../say.py {sable} build --target x86_64-unknown-linux-gnu --sysroot ../root --installed-libraries ../root/usr/lib/sable
+$ {python} -I ../say.py run target/dev/app
+$ {python} -I ../say.py {sable} libraries target/dev/app
+$ {python} -I ../say.py {sable} libraries --sysroot ../root target/dev/app
+$ {python} -I ../say.py {sable} build --target aarch64-unknown-linux-gnu --installed-libraries ../root/usr/lib/sable
+cd shapes
+$ {python} -I ../say.py {sable} install --path . --profile dev --target aarch64-unknown-linux-gnu --libraries ../root/usr/lib/sable
+$ {python} -I ../say.py {sable} install sable-std --profile dev --target aarch64-unknown-linux-gnu --libraries ../root/usr/lib/sable
+$ {python} -I ../say.py {sable} install sable-std --target aarch64-pc-windows-msvc --libraries ../other
+$ {python} -I ../say.py {sable} install sable-std --target sparc-linux --libraries ../other
+sable install --path . --target aarch64-unknown-linux-gnu
+sable install --path . --sysroot ../root
+sable libraries --sysroot ../root --installed-libraries ../root/usr/lib/sable
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0", dependencies: [.path("shapes", "../shapes")] }
+//--- app/src/main.sb
+module App
+
+import Shapes
+
+@main
+fn main() {
+    print("\(sides())")
+}
+//--- shapes/package.sb
+import Sable.Build
+
+let manifest = Package { name: "shapes", version: "1.2.3" }
+//--- shapes/src/lib.sb
+module Shapes
+
+public fn sides() -> Int => 4
+//--- say.py
+import os
+import re
+import subprocess
+import sys
+
+if sys.argv[1] == "root":
+    os.makedirs("root/usr/lib")
+    for name in ["lib", "lib64", "usr/include"]:
+        if os.path.exists("/" + name):
+            os.symlink("/" + name, "root/" + name)
+    for name in os.listdir("/usr/lib"):
+        os.symlink("/usr/lib/" + name, "root/usr/lib/" + name)
+elif sys.argv[1] == "same":
+    def libraries(folder):
+        return sorted(name for name in os.listdir(folder) if name.endswith(".so"))
+    print(libraries("../root/usr/lib/sable") == libraries("../here"))
+elif sys.argv[1] == "run":
+    sys.exit(subprocess.run(sys.argv[2:], env={"LD_LIBRARY_PATH": "../root/usr/lib/sable"}).returncode)
+else:
+    run = subprocess.run(sys.argv[1:], capture_output=True, text=True)
+    text = re.sub("-[0-9a-f]{16}", "-<key>", re.sub("(.*\\(shared library\\)| *Waiting for another build .*)\n", "", run.stdout + run.stderr))
+    print(re.sub(r"target\(s\) in [0-9.]+s", "target(s)", re.sub("sable-std [0-9.]+", "sable-std <version>", text)), end="")
+    sys.exit(run.returncode)
+//=== an-installed-package-hands-on-another-ones-generators
+//@ steps
+// 'kit' hands on 'marks' (#6590), and uses its attribute itself; the program
+// depends on 'kit' alone, with neither's source. It writes the attribute, with
+// what the generator reads beside it and what 'kit' imports for it. 'hidden',
+// which 'kit' does not hand on, is named where its attribute is written.
+cd kit
+sable install --path . --profile dev --libraries ../system | -
+cd .
+$ {python} -I say.py move
+cd app
+sable build --installed-libraries ../system | -
+$ target/dev/app
+$ {python} -I ../say.py wrote
+write app/src/main.sb "module App\n\nimport Kit\n\n@veiled\nstruct Card { }\n\n@main\nfn main() { }\n"
+$ {python} -I ../say.py {sable} build --installed-libraries ../system
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0", dependencies: [.registry("kit", "1")] }
+//--- app/src/main.sb
+module App
+
+import Kit
+
+@marked
+struct Card {
+    let side: Int
+}
+
+@main
+fn main() {
+    print("\(Card(side: 2).mark()) \(Own().mark())")
+}
+//--- kit/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "kit",
+    version: "1.0.0",
+    dependencies: [.path("marks", "../marks", isPublic: true), .path("hidden", "../hidden")],
+}
+//--- kit/src/lib.sb
+module Kit
+
+public import Marks
+
+@marked
+public struct Own {
+    public init() { }
+}
+//--- marks/package.sb
+import Sable.Build
+
+let manifest = Package { name: "marks", version: "1.0.0", generatorInputs: ["words.txt"] }
+//--- marks/words.txt
+word
+//--- marks/src/lib.sb
+module Marks
+
+public fn written(_ text: String) -> String => "<\(text)>"
+//--- marks/generators/marked.sb
+module Generators
+
+import Sable.Generators
+
+@generator("marked")
+fn marked(_ d: Declaration, into output: inout Output) {
+    let modules = d.importedModules.filter({ !$0.hasPrefix("Sable") }).joined(separator: " ")
+    output.add(file: "\(d.name).marked.sb", "extension \(d.name) {\n    public fn mark() -> String => written(\"\(d.name) sees \(modules)\")\n}\n")
+}
+//--- hidden/package.sb
+import Sable.Build
+
+let manifest = Package { name: "hidden", version: "1.0.0" }
+//--- hidden/src/lib.sb
+module Hidden
+//--- hidden/generators/veiled.sb
+module Generators
+
+import Sable.Generators
+
+@generator("veiled")
+fn veiled(_ d: Declaration, into output: inout Output) {
+}
+//--- say.py
+import os
+import re
+import subprocess
+import sys
+
+if sys.argv[1] == "move":
+    for name in ["kit", "marks", "hidden"]:
+        os.rename(name, "no-" + name)
+elif sys.argv[1] == "wrote":
+    for folder, _, files in sorted(os.walk("target/generated")):
+        for name in sorted(files):
+            print(name)
+else:
+    run = subprocess.run(sys.argv[1:], capture_output=True, text=True)
+    print(re.sub("-[0-9a-f]{16}", "-<key>", run.stdout + run.stderr), end="")
+    sys.exit(run.returncode)

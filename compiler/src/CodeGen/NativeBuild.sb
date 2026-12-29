@@ -115,13 +115,18 @@ public struct NativeOptions {
 
     /// The settings as text, every one of them: what a cache of builds made
     /// with them is keyed by.
-    public var key: String {
-        get {
-            let runtimeKey = runtime == .Full ? "" : "|runtime=" + RuntimeProfiles.name(runtime)
-            let hostKey = pluginHostManifest.map { "|plugin-host=" + CacheKey.checksum($0) } ?? ""
-            let sharedKey = sharedLibraries ? "|shared-libraries" + (installedLibraries.map { "=" + $0 } ?? "") : ""
-            return "\(optLevel)|\(NativeOptions.capital(debugInfo))|\(NativeOptions.ltoName(lto))|\(NativeOptions.stripName(strip))|\(NativeOptions.capital(rpath))|\(target?.triple ?? "")|\(NativeBuild.sysrootFor(self) ?? "")|\(linkArguments.joined(separator: " "))|\(linkInputs)|\(NativeOptions.capital(positionIndependent))\(runtimeKey)\(hostKey)\(sharedKey)\(NativeBuild.sysrootStamp(self).map { "|sysroot-files=" + $0 } ?? "")"
-        }
+    public var key: String => keyed("\(target?.triple ?? "")|\(NativeBuild.sysrootFor(self) ?? "")", NativeBuild.sysrootStamp(self).map { "|sysroot-files=" + $0 } ?? "")
+
+    /// Of the same, what the own key of a shared library linked with them has
+    /// (docs/05 §5.4, "Shared libraries"): all but where the C library is, and
+    /// which, that no program linked against it is compiled by.
+    public var sharedKey: String => keyed(targetOrHost.triple, "")
+
+    private fn keyed(_ target: String, _ stamp: String) -> String {
+        let runtimeKey = runtime == .Full ? "" : "|runtime=" + RuntimeProfiles.name(runtime)
+        let hostKey = pluginHostManifest.map { "|plugin-host=" + CacheKey.checksum($0) } ?? ""
+        let sharing = sharedLibraries ? "|shared-libraries" + (installedLibraries.map { "=" + $0 } ?? "") : ""
+        return "\(optLevel)|\(NativeOptions.capital(debugInfo))|\(NativeOptions.ltoName(lto))|\(NativeOptions.stripName(strip))|\(NativeOptions.capital(rpath))|\(target)|\(linkArguments.joined(separator: " "))|\(linkInputs)|\(NativeOptions.capital(positionIndependent))\(runtimeKey)\(hostKey)\(sharing)\(stamp)"
     }
 
     /// A Bool as .NET writes it.
@@ -1868,10 +1873,8 @@ public struct NativeBuild {
         if options.rpath {
             if platform == .Linux {
                 flags.append("-Wl,-rpath,$ORIGIN")
-                if let folder = options.installedLibraries {
-                    // Under the target's root, where it is this machine's.
-                    let root = NativeBuild.sysrootFor(options).map { NativeBuild.fullPath($0) } ?? ""
-                    flags.append("-Wl,-rpath," + (!root.isEmpty && root != "/" && folder.hasPrefix(root + "/") ? folder.slice(from: root.count, to: folder.count) : folder))
+                if let folder = options.installedLibraries, let place = NativeBuild.placeInTarget(folder, options) {
+                    flags.append("-Wl,-rpath," + place)
                 }
             } else if platform == .MacOS {
                 flags.append("-Wl,-rpath,@executable_path")
@@ -1880,6 +1883,19 @@ public struct NativeBuild {
 
         flags.append(contentsOf: options.linkArguments)
         return flags
+    }
+
+    /// Where a folder of this machine is for a Linux program built with these
+    /// options, as it runs: one under the sysroot, without that. None where it
+    /// has no path there: one of Windows that is not under the sysroot.
+    static fn placeInTarget(_ folder: String, _ options: NativeOptions) -> String? {
+        let root = NativeBuild.sysrootFor(options).map { NativeBuild.fullPath($0) } ?? ""
+        let separator = NativeBuild.host == .Windows ? "\\" : "/"
+        if !root.isEmpty && root != "/" && folder.hasPrefix(root + separator) {
+            return folder.slice(from: root.count, to: folder.count).replacing(separator, with: "/")
+        }
+
+        return NativeBuild.host == .Windows ? none : folder
     }
 
     /// Whether this machine's link takes LLVM bitcode (linksBitcodeFor).

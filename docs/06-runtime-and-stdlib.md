@@ -666,8 +666,7 @@ so it is held indirectly, and nothing is allocated on the heap for it.
   passes after it treat as any other; what cannot be copied stays generic
   and is called as before, and the generic functions nothing calls any more
   are dropped. `-Os` copies only small functions and calls in loops;
-  `SABLE_SPECIALIZE=0` turns the pass off, and `SABLE_SPECIALIZE_TRACE=1`
-  says why a copy was not made.
+  `SABLE_SPECIALIZE_TRACE=1` says why a copy was not made.
 - A build for size (`-Os`, `-Oz`) then keeps one body of a generic
   function's copies that differ only in the classes they hold references
   to (#639, `ShareLayouts` in compiler/src/SIL/ShareLayouts.sb), as .NET

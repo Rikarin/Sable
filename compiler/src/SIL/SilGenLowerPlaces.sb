@@ -182,10 +182,12 @@ extension FunctionLowering {
     /// itself reach the place, though it does not name it: a closure may
     /// have captured it, and an object's method be of the object it is in,
     /// but for a local or an inout parameter no closure captured (#3206).
+    /// Nor may what a 'modify' yields to reach a part of a value's self, which
+    /// whoever calls the 'modify' holds until it is done (#6440).
     fn givenBeside(_ i: Int, _ arguments: BoundExpression[], called: BoundExpression?) -> BoundExpression[]? {
         var others: BoundExpression[] = []
         if let callee = called, !(callee is BoundSelfAccess) {
-            if rootAlone(arguments[i]) == none && mayHoldCode(sub(callee.type)) {
+            if rootAlone(arguments[i]) == none && mayHoldCode(sub(callee.type)) && !(isYieldedTo(callee) && isInOwnSelf(arguments[i])) {
                 return none
             }
 
@@ -197,6 +199,36 @@ extension FunctionLowering {
         }
 
         return others
+    }
+
+    /// Whether what is called is what a 'modify' yields to.
+    fn isYieldedTo(_ callee: BoundExpression) -> Bool =>
+        (callee as? BoundParameterAccess)?.parameter.name == SemanticModel.yieldParameterName
+
+    /// Whether a place is in a value's self that this member may change, with
+    /// no object on the way to it (ownRoot).
+    fn isInOwnSelf(_ place: BoundExpression) -> Bool {
+        var at = FunctionLowering.placeWithin(place)
+        while !ownRoot(at) {
+            var within: BoundExpression? = none
+            if let index = at as? BoundIndexAccess {
+                within = index.receiver
+            } else if let access = at as? BoundFieldAccess {
+                within = access.receiver
+            } else if let element = at as? BoundTupleElementAccess {
+                within = element.receiver
+            } else if let conversion = at as? BoundConversion, conversion.isForceUnwrap || conversion.conversionKind == .Identity {
+                within = conversion.operand
+            }
+
+            guard let next = within, !FunctionLowering.isObject(sub(next.type)) else {
+                return false
+            }
+
+            at = next
+        }
+
+        return true
     }
 
     /// A function, an object, or what may be either.

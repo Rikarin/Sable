@@ -857,6 +857,9 @@ fn f(x: Int | String | None) {
 ```
 
 Narrowing is tracked per-binding in a flow lattice over the union's case set.
+A test that fails takes its cases out, and what may be `none` may be so still: an
+`Int | String | None` that is no `Int` is a `String?`, and one that is no `Int?`,
+which `none` is too, a `String`.
 
 **What a test said holds until the binding may have been written.** A `let` and a
 parameter passed by value never are. Of any other binding it ends:

@@ -4049,22 +4049,37 @@ and `LibrarySymbolsTests` binds every body of the whole library against its
 own symbols.
 
 A body the program makes code of is still read from its file. What that is, and
-what it costs in a build that compiles the one unit (processor time of `sil`,
-the median of 7, of which the three-line program's is 8 ms; Windows, 29 Dec
-2026, #6260):
+what it costs in a build that compiles the one unit (processor time of `sil`, the
+median of 7 builds of each compiler by turns; x86-64 Linux, a machine with other work,
+30 Dec 2026, #6260), before the archive had the templates below and now:
 
-| program | files parsed | `sil` | for |
-|---|---:|---:|---|
-| `x as? any Debug`, `x` an `any P` | 21 | 123 ms | the templates of `Debug` of the library's generic types, which what the cast finds may be of |
-| `["a": 1, "b": 2]` | 3 | 55 ms | `Dictionary`'s and `Array`'s functions, compiled for these types |
-| `T` given as a generic function's, cast `as? any Debug` | 3 | 14 ms | a witness a protocol's extension gives, the initial value of a field |
-| `print` of an array of a derived struct | 2 | 13 ms | the array's functions, compiled for the struct |
-| a class with `==`, `<` and `hash(into:)` of its own | 1 | 10 ms | the operators its protocols give it |
-| `throws` an error union of its own; `print` of an enum | 0 | 8 to 9 ms | |
+| program | files parsed | now | `sil` | now | for |
+|---|---:|---:|---:|---:|---|
+| three lines that print one | 0 | 0 | 9 ms | 9 ms | |
+| `x as? any Debug`, `x` an `any P` | 21 | 0 | 145 ms | 13 ms | |
+| the same, of an `any Any` that holds a dictionary of sets | 93 | 12 | 971 ms | 112 ms | the functions of `Dictionary`, `Set` and `Array`, and their `Debug`, compiled for these types |
+| `T` given as a generic function's, cast `as? any Debug`, called with an `Int`, an array and a dictionary | 7 | 5 | 72 ms | 72 ms | the same of `Dictionary` and `Array` |
+| `["a": 1, "b": 2]` | 3 | 3 | 65 ms | 59 ms | `Dictionary`'s and `Array`'s functions, compiled for these types |
+| `print` of an array of a derived struct | 2 | 2 | 18 ms | 16 ms | the array's functions, compiled for the struct |
+| a class with `==`, `<` and `hash(into:)` of its own | 1 | 1 | 12 ms | 13 ms | `Hasher.combine`, compiled for what it hashes |
+| `throws` an error union of its own, and `print` of it | 1 | 1 | 14 ms | 12 ms | `print`, compiled for the union |
 
-Only the first are bodies the program has no code of its own for: the library's
-archive could have those templates, as a shared library does
-(`SilGen.isServedElsewhere`), but a static build does not ask it yet.
+Each is for a body the program has no code of its own for until it is compiled
+for the program's types, whose instances no library could have. Where
+code no one wrote is said to be, in a table or a describer the program makes of its
+own type, is told without the file parsed (`Compilation.placeOf`).
+
+What `x as? any Debug` takes of the library's types, the archive has (#6260): the
+tables of `Debug` and what it refines of its types, and the templates of its
+generic ones, arrays and optionals, which are most of what a program casts an
+`any P` to, or prints. Nothing of the library's own code asks for them, so its unit
+makes them last (`SilGen.serveUnasked`) and says so in its `.asks`: `serves`, the
+protocols, and `when`, what those templates ask of others' types, which a unit that
+casts then answers for its own. One that does says `wants`, and makes none of
+them (`SilGen.isMadeByLibrary`). They are registered only in a program some unit of
+which wants them (`IncrementalBuild.wantsServed`): what is not registered nothing
+refers to, and the linker leaves it out, so a program without a cast is no larger.
+Another protocol's templates a program still makes, of the library's files.
 
 **Dependents only.** A unit depends on the units declaring a module it
 imports or names in full (`Shapes.Square` needs no import; read off the

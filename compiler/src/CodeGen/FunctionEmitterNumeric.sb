@@ -412,8 +412,8 @@ extension FunctionEmitter {
         let op = name.slice(from: 0, to: separator)
         let typeName = name.slice(from: separator + 1, to: name.count)
         let type = SilType.numbers.first(where: { $0.description == typeName })!
-        if type == .bf16 || type == .f16 && LlvmEmitter.halfBits {
-            return bitsFloatIntrinsic(op, type, builtin)
+        if type == .bf16 {
+            return bf16Intrinsic(op, builtin)
         }
 
         let given = builtin.operands.map { self.value($0) }
@@ -674,13 +674,6 @@ extension FunctionEmitter {
         return builder.select(negative, negated, value, as: name)
     }
 
-    /// Whether a float is its bits: a BF16, computed as the float it
-    /// widens to exactly and narrowed back, as the interpreter computes it:
-    /// a float has room enough that the two roundings never disagree. So is
-    /// an F16 on wasm32, which is its bits too (LlvmEmitter.halfBits), but
-    /// for its sign, which is a bit of them.
-    static fn isBits(_ type: SilType) -> Bool => type == .bf16 || type == .f16 && LlvmEmitter.halfBits
-
     /// The float a narrower one widens to exactly: a float as it is.
     fn widenToFloat(_ type: SilType, _ value: LlvmValue) -> LlvmValue {
         if type == .bf16 {
@@ -688,22 +681,19 @@ extension FunctionEmitter {
         }
 
         if type == .f16 {
-            return LlvmEmitter.halfBits ? halfToFloat(value) : builder.convert(.FloatExtend, value, to: .float)
+            return builder.convert(.FloatExtend, value, to: .float)
         }
 
         return value
     }
 
-    /// The operations on a float narrower than F64, but for printing.
+    /// The operations on a float narrower than F64, but for printing. A
+    /// BF16's, which is its bits, are of the float it widens to exactly,
+    /// narrowed back, as the interpreter computes them: a float has room
+    /// enough that the two roundings never disagree.
     fn floatArithmetic(_ op: String, _ type: SilType, _ given: LlvmValue[], _ reassociates: Bool, _ name: LlvmName) -> LlvmValue? {
         let builder = self.builder
-        let isBits = FunctionEmitter.isBits(type)
-        if isBits && type == .f16 && (op == "neg" || op == "abs") {
-            return op == "neg"
-                ? builder.binary(.Xor, given[0], builder.integer(.i16, -32768), as: name)
-                : builder.binary(.And, given[0], builder.integer(.i16, 32767), as: name)
-        }
-
+        let isBits = type == .bf16
         let operands = isBits ? given.map { self.widenToFloat(type, $0) } : given
         if op.hasPrefix("cmp_") {
             return builder.compareFloats(FunctionEmitter.floatPredicate(op.slice(from: 4, to: op.count)), operands[0], operands[1], as: name)
@@ -738,11 +728,7 @@ extension FunctionEmitter {
             }
         }
 
-        if !isBits {
-            return result
-        }
-
-        return type == .f16 ? floatToHalf(result, as: name) : floatToBf16(result, as: name)
+        return isBits ? floatToBf16(result, as: name) : result
     }
 
     /// The operations on an integer other than Int, but for printing.
@@ -896,26 +882,6 @@ extension FunctionEmitter {
             return doubleToBf16(from == .f64 ? value : convert(from, .f64, value, as: builder.name()), as: name)
         }
 
-        // An F16 on wasm32, its bits (LlvmEmitter.halfBits), is converted
-        // as the float it widens to exactly, and to one from a float or a
-        // double, rounded once: an integer through a float, exact up to
-        // 2^24, past which any is past the F16's greatest value either way.
-        if LlvmEmitter.halfBits && from == .f16 && to != .f16 {
-            if to == .f64 {
-                return halfToDouble(value, as: name)
-            }
-
-            return to == .f32 ? halfToFloat(value, as: name) : convertFloat(.f32, shown: from, to, halfToFloat(value), as: name)
-        }
-
-        if LlvmEmitter.halfBits && to == .f16 && from != .f16 && (fromInteger?.bits ?? 0) != 128 {
-            if from == .f64 {
-                return doubleToHalf(value, as: name)
-            }
-
-            return floatToHalf(from == .f32 ? value : convert(from, .f32, value, as: builder.name()), as: name)
-        }
-
         if let source = fromInteger, let target = toInteger {
             // Through i129, which holds every value of every type here,
             // a U128's as well as an I128's.
@@ -934,7 +900,7 @@ extension FunctionEmitter {
         }
 
         if toInteger != none {
-            return convertFloat(from, shown: from, to, value, as: name)
+            return convertFloat(from, to, value, as: name)
         }
 
         return builder.convert(SilType.floatBits(from)! < SilType.floatBits(to)! ? .FloatExtend : .FloatTruncate, value, to: toType, as: name)
@@ -961,17 +927,13 @@ extension FunctionEmitter {
         let single = builder.convert(signed ? .SignedToFloat : .UnsignedToFloat, narrow, to: .float, as: singleName)
         let below = builder.compare(.SignedLess, value, builder.integer(.i128, 0), as: negativeName)
         let negative = signed ? below : builder.boolean(false)
-        let half = LlvmEmitter.llvmType(.f16)
-        let rounded = LlvmEmitter.halfBits ? floatToHalf(single, as: roundedName) : builder.convert(.FloatTruncate, single, to: half, as: roundedName)
-        let lowest = LlvmEmitter.halfBits ? builder.integer(half, -1024) : builder.half(bits: 0xFC00)
-        let highest = LlvmEmitter.halfBits ? builder.integer(half, 31744) : builder.half(bits: 0x7C00)
-        let infinite = builder.select(negative, lowest, highest, as: infiniteName)
+        let rounded = builder.convert(.FloatTruncate, single, to: .half, as: roundedName)
+        let infinite = builder.select(negative, builder.half(bits: 0xFC00), builder.half(bits: 0x7C00), as: infiniteName)
         return builder.select(small, rounded, infinite, as: name)
     }
 
-    /// A float to an integer, trapping where it does not fit: 'shown' is
-    /// the type the trap names, the F16 a float on wasm32 widened from.
-    fn convertFloat(_ from: SilType, shown: SilType, _ to: SilType, _ value: LlvmValue, as name: LlvmName) -> LlvmValue {
+    /// A float to an integer, trapping where it does not fit.
+    fn convertFloat(_ from: SilType, _ to: SilType, _ value: LlvmValue, as name: LlvmName) -> LlvmValue {
         let builder = self.builder
         let fromType = LlvmEmitter.llvmType(from)
         let target = SilType.integerInfo(to)!
@@ -982,14 +944,14 @@ extension FunctionEmitter {
         // Where the float has no value that is one below the least integer,
         // it has none between the two either.
         let (low, high) = FunctionEmitter.bounds(target.bits, target.signed)
-        let hasBelow = !target.signed || target.bits <= FunctionEmitter.significantBits(shown)
+        let hasBelow = !target.signed || target.bits <= FunctionEmitter.significantBits(from)
         let aboveLow = hasBelow
-            ? builder.compareFloats(.Greater, value, builder.float(fromType, FunctionEmitter.floatBound(low - BigInt(1), shown)))
-            : builder.compareFloats(.GreaterOrEqual, value, builder.float(fromType, FunctionEmitter.floatBound(low, shown)))
-        let belowHigh = builder.compareFloats(.Less, value, builder.float(fromType, FunctionEmitter.floatBound(high + BigInt(1), shown)))
+            ? builder.compareFloats(.Greater, value, builder.float(fromType, FunctionEmitter.floatBound(low - BigInt(1), from)))
+            : builder.compareFloats(.GreaterOrEqual, value, builder.float(fromType, FunctionEmitter.floatBound(low, from)))
+        let belowHigh = builder.compareFloats(.Less, value, builder.float(fromType, FunctionEmitter.floatBound(high + BigInt(1), from)))
         let inside = builder.binary(.And, aboveLow, belowHigh)
         let outside = builder.binary(.Xor, inside, builder.boolean(true))
-        trapIf(outside, "\(shown.description) does not fit in \(to.description)")
+        trapIf(outside, "\(from.description) does not fit in \(to.description)")
         return builder.convert(target.signed ? .FloatToSigned : .FloatToUnsigned, value, to: LlvmEmitter.llvmType(to), as: name)
     }
 

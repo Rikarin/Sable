@@ -58,6 +58,10 @@ not part of the package's library or binaries, and a build never links them.
 The compiler builds them as a separate program, the *generator program*, and
 runs that program in the SIL interpreter.
 
+`@generator` anywhere else is S3093, as nothing would run it: in a
+`generators/` directory among a package's sources, `src/generators/`, too, and
+in the sources of a package that a workspace keeps under a `generators/`.
+
 A generator is a top-level function with `@generator("name")`. There are two
 kinds, told apart by their first parameter:
 

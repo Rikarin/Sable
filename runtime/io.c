@@ -822,6 +822,7 @@ SableArray *sable_file_metadata(int64_t file, const SableMetadata *type) {
 }
 
 bool sable_file_close(int64_t file) {
+    close_hold();
     return file_close(file, file_error_cleared());
 }
 

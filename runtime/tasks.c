@@ -2094,12 +2094,23 @@ static void io_close_wait(int spins) {
     }
 }
 
-// Tests alone: closes that this thread begins wait, their handles naming
-// nothing already, while it is not 0; it is made 2 once one does.
+// Tests alone: closes that this thread begins (a socket's, a file's, a
+// pipe's) wait, their handles naming nothing already, while it is not 0; it
+// is made 2 once one does.
 static _Thread_local int32_t *closes_held;
 
 void sable_net_hold_closes_for_tests(int64_t held) {
     closes_held = (int32_t *)(intptr_t)held;
+}
+
+// Where a close is held: its handle is given up, and is not closed yet.
+static void close_hold(void) {
+    if (__builtin_expect(closes_held != NULL, 0) && __atomic_load_n(closes_held, __ATOMIC_SEQ_CST) != 0) {
+        __atomic_store_n(closes_held, 2, __ATOMIC_SEQ_CST);
+        while (__atomic_load_n(closes_held, __ATOMIC_SEQ_CST) != 0) {
+            thread_yield();
+        }
+    }
 }
 
 // Whether a close waits, which may go on from now on if 'go_on'.
@@ -2148,13 +2159,7 @@ static PlatformSocket io_source_end(int64_t handle, bool gives) {
         pipe_unwatch(socket);
     }
 
-    if (__builtin_expect(closes_held != NULL, 0) && __atomic_load_n(closes_held, __ATOMIC_SEQ_CST) != 0) {
-        __atomic_store_n(closes_held, 2, __ATOMIC_SEQ_CST);
-        while (__atomic_load_n(closes_held, __ATOMIC_SEQ_CST) != 0) {
-            thread_yield();
-        }
-    }
-
+    close_hold();
     for (int spins = 0; __atomic_load_n(&source->users, __ATOMIC_ACQUIRE) > 0; spins++) {
         io_close_wait(spins);
     }

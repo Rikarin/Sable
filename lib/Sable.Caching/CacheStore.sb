@@ -44,7 +44,10 @@ import Sable.Time
 // hand goes, unless it was read since the hand last passed, when its mark
 // is cleared and it is passed over: a second chance. A new entry takes the
 // place of the one that went, behind the hand, the last the hand comes to.
-// So a write touches the entries it sets and lets go of, and its own words,
+// One that comes while there is room goes to the end of the ring, which the
+// hand, amid it, comes to before what is behind it: it is marked, so that the
+// hand goes past it once, and those after it follow it there until the hand is
+// round (`appended`). So a write touches the entries it sets and lets go of, and its own words,
 // and not their neighbors, as a list's links would.
 //
 // A part's share of the capacity is its own until a large entry is set, one
@@ -539,12 +542,13 @@ final class CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         }
     }
 
-    // Into a list: where the hand let one go last, behind it, else at the
-    // end of the ring, which grows, or loses its holes first where they
-    // are most of it.
+    // Into a list, for the hand to come to last: where it let one go last,
+    // right behind it, else at the end of the ring, which grows, or loses its
+    // holes first where they are most of it. Another hole, of one that was
+    // removed, is left: the hand may be about to come to it (#6585).
     fn place(_ node: Int, _ list: Int) {
         var i = ring(list, ringFreed)
-        if i >= 0 && self.node(list, i) == 0 {
+        if i >= 0 && i + 1 == ring(list, ringHand) && self.node(list, i) == 0 {
             setRing(list, ringFreed, -1)
             setRing(list, ringHoles, ring(list, ringHoles) - 1)
         } else {
@@ -557,6 +561,15 @@ final class CacheStore<Key: Hashable & Sendable, Value: Sendable> {
             }
 
             i = ring(list, ringLength)
+            if ring(list, ringHand) >= i {
+                round(list)
+            }
+
+            if list == 1 && (ring(list, ringHand) != 0 || ring(list, ringFreed) == appended) {
+                Int.atomicStore(node + nodeAccessed * 8, 1, relaxed)
+                setRing(list, ringFreed, appended)
+            }
+
             setRing(list, ringLength, i + 1)
         }
 
@@ -582,7 +595,10 @@ final class CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         let i = CacheStore.word(node, nodePlace)
         setNode(list, i, 0)
         setRing(list, ringHoles, ring(list, ringHoles) + 1)
-        setRing(list, ringFreed, i)
+        if ring(list, ringFreed) != appended {
+            setRing(list, ringFreed, i)
+        }
+
         let size = CacheStore.word(node, nodeSize)
         setRing(list, ringUsed, used(list) - size)
         add(wordSize, -size)
@@ -650,7 +666,18 @@ final class CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         setRing(list, ringLength, kept)
         setRing(list, ringHand, 0)
         setRing(list, ringHoles, 0)
-        setRing(list, ringFreed, -1)
+        if ring(list, ringFreed) != appended {
+            setRing(list, ringFreed, -1)
+        }
+    }
+
+    // The hand at the start again: what was marked as it came is behind what
+    // was there before it from now on.
+    fn round(_ list: Int) {
+        setRing(list, ringHand, 0)
+        if ring(list, ringFreed) == appended {
+            setRing(list, ringFreed, -1)
+        }
     }
 
     // The node at the hand, the hand moved to it past the holes; 0 for none.
@@ -659,6 +686,7 @@ final class CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         var hand = ring(list, ringHand)
         for _ in 0..<length {
             if hand >= length {
+                round(list)
                 hand = 0
             }
 
@@ -1539,8 +1567,9 @@ const wordWrites = 31
 const sampled = 15
 
 // A ring's words: its nodes' block and its room, how far it is used, the
-// hand, the sizes of the entries in it, where the hand let one go last
-// (-1 for nowhere), and how many holes it has.
+// hand, the sizes of the entries in it, where one went last (-1 for nowhere,
+// `appended` for none while what comes goes to the end until the hand is
+// round), and how many holes it has.
 const ringAddress = 0
 const ringRoom = 1
 const ringLength = 2
@@ -1548,6 +1577,7 @@ const ringHand = 3
 const ringUsed = 4
 const ringFreed = 5
 const ringHoles = 6
+const appended = -2
 
 // How many places a write looks at for what has expired, once something may
 // have.

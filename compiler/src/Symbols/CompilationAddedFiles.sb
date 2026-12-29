@@ -248,11 +248,41 @@ final class AddedFiles {
     /// false where that is not known.
     fn gatherInherited() -> Bool {
         for tree in compilation.syntaxTrees where !known.contains(tree) {
+            if compilation.isFromInterface(tree) {
+                if !gatherDeclaredBases(tree) {
+                    return false
+                }
+
+                continue
+            }
+
             for node in tree.root.descendantNodes() {
                 let bases = ClassDeclarationSyntax.cast(node)?.baseTypes ?? ActorDeclarationSyntax.cast(node)?.baseTypes
                 if bases != none && !gatherBases(node) {
                     return false
                 }
+            }
+        }
+
+        return true
+    }
+
+    /// 'gatherBases' of what a file declares whose declarations were read
+    /// from the library's interface, which is not parsed for it: parsing
+    /// Sable.Testing's, and what it imports, for the library beside a
+    /// package's tests took an eighth of the package's check.
+    fn gatherDeclaredBases(_ tree: SourceFile) -> Bool {
+        for declared in compilation.interfaceDeclarations(tree) {
+            guard let type = declared as? NamedTypeSymbol, !type.baseTypes.isEmpty else {
+                continue
+            }
+
+            if type.typeKind == .Class || type.typeKind == .Actor {
+                if !gatherBases(of: type) {
+                    return false
+                }
+            } else {
+                derives = derives || type.baseTypes.contains(where: { self.isOwn($0) })
             }
         }
 
@@ -304,6 +334,14 @@ final class AddedFiles {
             return false
         }
 
+        // One of a module of the library's that the known files do not
+        // import, taken from its interface: they see nothing it gives their
+        // types (Visibility, #992), so a conformance alone could change them.
+        if compilation.isFromInterface(tree), let name = tree.moduleName, !knownModules.contains(name), !isNamedWithin(name),
+            (extensionsIn[tree] ?? []).allSatisfy({ self.conformsNothingKnown($0) }) {
+            return gatherDeclaredBases(tree)
+        }
+
         guard let unit = CompilationUnitSyntax.cast(tree.root) else {
             return false
         }
@@ -325,11 +363,8 @@ final class AddedFiles {
                 }
             }
         } else {
-            // 'A.B', beside a module 'A' with a type 'B' perhaps.
-            var parts = moduleName.split(separator: '.')
-            let name = parts.removeLast()
-            if knownModules.contains(parts.joined(separator: ".")) {
-                unseen.insert(name)
+            if isNamedWithin(moduleName) {
+                unseen.insert(moduleName.split(separator: '.').last!)
             }
         }
 
@@ -350,6 +385,13 @@ final class AddedFiles {
         }
 
         return true
+    }
+
+    /// Whether a module is 'A.B' beside a known module 'A', with a type 'B' perhaps.
+    fn isNamedWithin(_ moduleName: String) -> Bool {
+        var parts = moduleName.split(separator: '.')
+        parts.removeLast()
+        return knownModules.contains(parts.joined(separator: "."))
     }
 
     /// A declaration at the top level of a known module.
@@ -428,6 +470,10 @@ final class AddedFiles {
             return false
         }
 
+        return gatherBases(of: type)
+    }
+
+    fn gatherBases(of type: NamedTypeSymbol) -> Bool {
         if !type.baseTypes.allSatisfy({ $0 is NamedTypeSymbol }) {
             return false
         }

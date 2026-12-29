@@ -128,7 +128,10 @@ tools/stdlib-coverage.sh Sable.Core
   benchmark's allocations, bytes, retains or releases, or in its
   instructions beyond the tolerance, fails it, unless
   `benchmarks/allowed-increases.tsv` lists it with a reason (a line for the
-  change that needs it, removed by the next). A time there is flagged when
+  change that needs it, removed by the next). So does a part of a program
+  the compiler makes (code, data, debug information) that grew by more than
+  1% (*Size of programs*, `tools/bench/compare.py --base <sable> size/hello`
+  in seconds). A time there is flagged when
   it is outside the spread, never failed: read it, don't wave it off.
   `tools/bench/compare.py --base <base's sable>` runs the same locally.
 

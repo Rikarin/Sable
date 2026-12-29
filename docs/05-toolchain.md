@@ -3001,7 +3001,11 @@ by what their initial values read through the functions they call
 (S3411): it reads those functions' bodies in other units from their files as
 written, bound as the declarations the interfaces gave, and notes the files
 it read beside its object (`<key>.reads`, each with its hash); it is compiled
-again when one of them changes, though no interface has (#522). The
+again when one of them changes, though no interface has (#522). A static of
+a type declared in a function has its place in that order as any other, but
+is set up by an initializer that its own unit lowers, as what it calls may
+be that body's: such a body is part of its file's interface, for the unit
+with the entry point to find the static in (#6572). The
 units are lowered each after those it depends on, and a unit's checks and
 stack promotion take a call to another's function as the whole program's
 would (#1057, #996): beside its object (`<key>.roots`, a library's in its
@@ -4720,8 +4724,9 @@ guide for authors and distributions.
 **What is refused besides** is a program that separate compilation cannot
 build. A static build compiles such a one whole, with the library's source; a
 program with shared libraries has the library already, so its build stops and
-says what could not be lowered on its own (a static stored property of a type
-declared in a function is the one case known of a program that is right).
+says what could not be lowered on its own: known of a program that is right
+are a `deinit` that may read a global, of a type declared in a function, and
+a global of the program's own whose initial value may need itself.
 
 **What it saves and costs**, measured on x86-64 Linux (Ubuntu 24.04), both
 built by the `release` profile, stripped. *hello* prints a line and waits for

@@ -1242,6 +1242,34 @@ final class TextPlaces {
         lines = SourceLines(text)
     }
 
+    /// Where 'static' is written, as a word or in one.
+    private var statics: Int[]? = none
+
+    /// Whether 'static' is written between two byte offsets.
+    fn hasStatic(_ start: Int, _ end: Int) -> Bool {
+        let found: Int[]
+        if let known = statics {
+            found = known
+        } else {
+            found = SourceFile.placesOfStatic(in: bytes)
+            statics = found
+        }
+
+        // The first at the start or after.
+        var low = 0
+        var high = found.count
+        while low < high {
+            let middle = (low + high) / 2
+            if found[middle] < start {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        return low < found.count && found[low] < end
+    }
+
     /// The one-based line and column of a byte offset, the column in UTF-16
     /// units (SourceText.GetLinePosition).
     fn linePosition(_ position: Int) -> (line: Int, column: Int) => lines.linePosition(position)
@@ -1484,6 +1512,21 @@ final class FingerprintWriter {
         return ""
     }
 
+    /// Whether a type declared in a body has a static that is stored.
+    static fn declaresStatic(_ body: SyntaxNode) -> Bool {
+        var pending = [body]
+        while let node = pending.popLast() {
+            if let field = FieldDeclarationSyntax.cast(node), FingerprintWriter.hasModifier(field.modifiers, SableKind.StaticKeyword.raw),
+                field.accessors == none || field.declarator.initializer != none {
+                return true
+            }
+
+            pending.append(contentsOf: node.childNodes)
+        }
+
+        return false
+    }
+
     /// The body of a declaration whose body is not interface, or none.
     fn body(_ node: SyntaxNode) -> SyntaxNode? {
         var found: SyntaxNode? = none
@@ -1584,6 +1627,13 @@ final class FingerprintWriter {
         }
 
         guard let holder = container else {
+            return none
+        }
+
+        // Nor one with a type that has a static of its own: the unit the program
+        // starts in has it made as the program starts, at its place among the
+        // others (SilGen.isLocalStatic, #6572).
+        if places.hasStatic(body.span.start, body.span.start + body.span.length) && FingerprintWriter.declaresStatic(body) {
             return none
         }
 

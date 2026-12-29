@@ -80,6 +80,17 @@ extension SilGen {
                 continue
             }
 
+            if all && !patch && isLocalStatic(field), let name = declareGlobal(field) {
+                let held = (field: field, name: name, model: bodyModel(model, field.declarations[0]))
+                localGlobals.insert(field)
+                globalFields.append(held)
+                if ownsOrWhole(tree) {
+                    firstUseGlobals.append(held)
+                }
+
+                continue
+            }
+
             // One set up on first use is set up by its own unit: another,
             // the one the program starts in too, makes its storage only
             // where its code names it.
@@ -238,14 +249,6 @@ extension SilGen {
         // reads it, or it is a 'let', which is asked for only where its
         // place is wanted (globalOf).
         if evaluation == none && field.isConstant && field.exportName == none && (field.isKnownLiteral || constantRead(field) != none) {
-            return none
-        }
-
-        // Separately, the unit the program starts in sets up every global,
-        // and sees no other unit's bodies: a static of a type declared in one
-        // is the whole program's to compile.
-        if unit != none, !compilation.isTakenFromInterface(field), !field.declarations.isEmpty, SilGen.insideBody(field.declarations[0]) {
-            unsupported(field.declarations[0], "a static stored property of a type declared in a function, compiled separately")
             return none
         }
 
@@ -462,7 +465,118 @@ extension SilGen {
             return false
         }
 
-        return SilGen.isStandardLibraryMember(field) || ofAnotherPackage(field) || SilGen.embeds(field)
+        return SilGen.isStandardLibraryMember(field) || ofAnotherPackage(field) || SilGen.embeds(field) || isLocalStatic(field)
+    }
+
+    /// Whether, where units are lowered apart, a global is a static of a type
+    /// one of the program's own functions declares: what its initial value
+    /// calls may be that function's own too, which no other unit names, so
+    /// that its unit makes it, through its token (#6572). The body that
+    /// declares it is in its file's interface (FingerprintWriter.body).
+    fn isLocalStatic(_ field: FieldSymbol) -> Bool {
+        // Of the library's, asked first: its declaration would be parsed.
+        if unit == none || evaluation != none || !field.isStatic || !field.hasInitializer || field.isConstant || SilGen.isStandardLibraryMember(field) ||
+            compilation.isTakenFromInterface(field) || field.declarations.isEmpty || SilGen.isSessions(field) {
+            return false
+        }
+
+        return SilGen.insideBody(field.declarations[0]) && !ofAnotherPackage(field) && literalLet(field) == none
+    }
+
+    /// Adds the statics of types the functions of other units declare, which
+    /// no list of their declarations has, each at its place among its file's.
+    /// The bodies that declare them are bound for it, and no other.
+    fn addLocalStatics(_ globals: inout (field: FieldSymbol, model: SemanticModel)[]) {
+        var added: Dictionary<SourceFile, (field: FieldSymbol, model: SemanticModel)[]> = [:]
+        for tree in compilation.syntaxTrees where !ownsOrWhole(tree) && !takesInterface(tree) && !CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(tree)) && mayName(tree) {
+            let model = compilation.getSemanticModel(tree)
+            var found: (field: FieldSymbol, model: SemanticModel)[] = []
+            for declaration in SilGen.staticsInBodies(tree) {
+                if compilation.getDeclaredSymbol(declaration) == none, let member = SilGen.bindableMember(around: declaration) {
+                    _ = model.getMemberModel(member).getBoundNode(member)
+                }
+
+                if let field = compilation.getDeclaredSymbol(declaration) as? FieldSymbol, SilGen.isGlobal(field) {
+                    found.append((field: field, model: model))
+                }
+            }
+
+            if !found.isEmpty {
+                added[tree] = found
+            }
+        }
+
+        if added.isEmpty {
+            return
+        }
+
+        var ordered: (field: FieldSymbol, model: SemanticModel)[] = []
+        var i = 0
+        while i < globals.count {
+            let tree = globals[i].model.tree
+            let first = ordered.count
+            while i < globals.count && globals[i].model.tree === tree {
+                ordered.append(globals[i])
+                i += 1
+            }
+
+            if let more = added[tree] {
+                added[tree] = none
+                var own = ordered[first...].toArray()
+                ordered.removeLast(own.count)
+                own.append(contentsOf: more)
+                own.sort(by: { $0.field.declarations[0].span.start < $1.field.declarations[0].span.start })
+                ordered.append(contentsOf: own)
+            }
+        }
+
+        // Of files with no other global, before the first of a later file's.
+        for (at, tree) in compilation.syntaxTrees.enumerated() {
+            guard let more = added[tree] else {
+                continue
+            }
+
+            let later = Set(compilation.syntaxTrees[(at + 1)...])
+            let place = ordered.firstIndex(where: { later.contains($0.model.tree) }) ?? ordered.count
+            for (offset, each) in more.enumerated() {
+                ordered.insert(each, at: place + offset)
+            }
+        }
+
+        globals = ordered
+    }
+
+    /// The statics that types declared in the bodies of a file have, found by
+    /// the word: a walk of every file's nodes would be a tenth of a build.
+    static fn staticsInBodies(_ tree: SourceFile) -> SyntaxNode[] {
+        var found: SyntaxNode[] = []
+        for at in SourceFile.placesOfStatic(in: tree.text.utf8Bytes()) {
+            var current: SyntaxNode? = tree.root
+            while let node = current {
+                if FieldDeclarationSyntax.cast(node) != none && node.span.start <= at && SilGen.insideBody(node) && !found.contains(node) {
+                    found.append(node)
+                }
+
+                current = node.childNode(at: at)
+            }
+        }
+
+        return found
+    }
+
+    /// The declaration bound as one that the node is in.
+    static fn bindableMember(around node: SyntaxNode) -> SyntaxNode? {
+        var member: SyntaxNode? = none
+        var at: SyntaxNode? = node
+        while let here = at {
+            if SemanticModel.isBindableMember(here) {
+                member = here
+            }
+
+            at = here.parent
+        }
+
+        return member
     }
 
     /// Whether the program's own global has an '#embed' in its initial value
@@ -471,7 +585,7 @@ extension SilGen {
     /// for one whose value does more, which the program's start reaches at
     /// its place in the order, as the others are given theirs.
     fn embedsAmongOthers(_ field: FieldSymbol) -> Bool {
-        if !setUpOnFirstUse(field) || SilGen.isSessions(field) || SilGen.isStandardLibraryMember(field) || ofAnotherPackage(field) {
+        if !setUpOnFirstUse(field) || SilGen.isSessions(field) || SilGen.isStandardLibraryMember(field) || ofAnotherPackage(field) || isLocalStatic(field) {
             return false
         }
 
@@ -479,7 +593,10 @@ extension SilGen {
     }
 
     /// Whether the program's start sets the global up through its token.
-    fn throughToken(_ field: FieldSymbol) -> Bool => cyclicGlobals.contains(field) || embeddingGlobals.contains(field)
+    fn throughToken(_ field: FieldSymbol) -> Bool => cyclicGlobals.contains(field) || isMadeApart(field)
+
+    /// Whether one of the program's own is made by an initializer its own unit has.
+    private fn isMadeApart(_ field: FieldSymbol) -> Bool => embeddingGlobals.contains(field) || localGlobals.contains(field)
 
     /// Whether a global is one of a session's entry (ModuleSymbol.sessionEntry).
     static fn isSessions(_ field: FieldSymbol) -> Bool {
@@ -567,7 +684,7 @@ extension SilGen {
     /// global from then on has it made anew (SilGenGlobalEnds.sb).
     fn lowerFirstUseInitializers() {
         for global in firstUseGlobals {
-            lowerFirstUse(global)
+            lowerFirstUse(global, ended: isLocalStatic(global.field))
         }
     }
 
@@ -676,13 +793,13 @@ extension SilGen {
         }
 
         let ordered = orderGlobals()
-        if unit != none, let first = ordered.first(where: { cyclicGlobals.contains($0.field) && !embeddingGlobals.contains($0.field) }) {
+        if unit != none, let first = ordered.first(where: { cyclicGlobals.contains($0.field) && !isMadeApart($0.field) }) {
             // Each unit reads the program's own without a check, and only
             // this one knows that one of these is checked: the whole does.
             unsupported(first.field.declarations[0], "'\(SilGen.globalName(first.field))', whose initial value may need itself, compiled separately")
         }
 
-        for global in ordered where cyclicGlobals.contains(global.field) && !embeddingGlobals.contains(global.field) {
+        for global in ordered where cyclicGlobals.contains(global.field) && !isMadeApart(global.field) {
             silModule.lazyGlobals.insert(global.name)
             lowerFirstUse(global, ended: true)
         }

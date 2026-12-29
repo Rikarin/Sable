@@ -1,0 +1,80 @@
+module Main
+
+// Code that a compilation refuses whole and so does not bind: the
+// statements at the top of a file that is not its program's entry file
+// (S2008). What is used in them is not known, so what looks for uses says
+// that it did not look there, and an edit that would leave them behind is
+// not made (#4307).
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+import Sable.Text
+
+extension LanguageServer {
+    /// Whether a compilation does not bind the statements at the top level of
+    /// a document, by its URI.
+    static fn isUnbound(_ analysis: Analysis, _ uri: String) -> Bool {
+        guard let document = analysis.snapshot.find(uri), let unit = CompilationUnitSyntax.cast(document.file.root), Compilation.firstTopLevelStatement(unit) != none else {
+            return false
+        }
+
+        return !Compilation.isManifestFile(document.file) && analysis.compilation.treeOf(document.file.root) != none && analysis.compilation.topLevelMain(of: unit.node) == none
+    }
+
+    /// The first of a file's top-level statements; with names, the first that
+    /// has one of them.
+    static fn topStatement(_ unit: CompilationUnitSyntax, naming names: String[]?) -> SyntaxNode? {
+        for member in unit.members where TopLevelStatementSyntax.cast(member.node) != none {
+            guard let wanted = names else {
+                return member.node
+            }
+
+            if member.node.descendantTokens().contains(where: { wanted.contains($0.name) }) {
+                return member.node
+            }
+        }
+
+        return none
+    }
+
+    /// The top-level statements of the workspace's files that have one of
+    /// some names, and are not bound, in the packages that compile a file.
+    fn unboundUses(_ snapshot: LspSnapshot, _ declaring: LspDocument, naming names: String[]) throws(LspError) -> (document: LspDocument, statement: SyntaxNode)[] {
+        var found: (document: LspDocument, statement: SyntaxNode)[] = []
+        let path = LspWorkspace.fullPath(declaring.file.path)
+        for document in snapshot.byUri where names.contains(where: { document.text.contains($0) }) {
+            guard let unit = CompilationUnitSyntax.cast(document.file.root), let statement = LanguageServer.topStatement(unit, naming: names) else {
+                continue
+            }
+
+            let key = snapshot.keyOf(document)
+            if key != snapshot.keyOf(declaring) && !(snapshot.layout.project(key)?.dependencies.contains(where: { LspWorkspace.fullPath($0.path) == path }) ?? false) {
+                continue
+            }
+
+            if LanguageServer.isUnbound(try referenceAnalysis(snapshot, key: key).analysis, document.uri) {
+                found.append((document: document, statement: statement))
+            }
+        }
+
+        return found
+    }
+
+    /// Refuses an edit of a file whose statements are not bound, or of what
+    /// has one of some names, where statements that are not bound have it.
+    fn refuseUnbound(_ snapshot: LspSnapshot, _ document: LspDocument, naming names: String[]) throws(LspError) {
+        if let unit = CompilationUnitSyntax.cast(document.file.root), let statement = LanguageServer.topStatement(unit, naming: none), LanguageServer.isUnbound(try referenceAnalysis(snapshot, document).analysis, document.uri) {
+            throw LspError(LspError.requestFailed, "the statements at the top level of \(LanguageServer.placeText(document, statement.span.start)) are not checked, as its program starts in another file (S2008)")
+        }
+
+        if let (other, statement) = try unboundUses(snapshot, document, naming: names).first {
+            let name = names.first(where: { name in
+                statement.descendantTokens().contains(where: { $0.name == name })
+            }) ?? names[0]
+
+            throw LspError(LspError.requestFailed, "'\(name)' is in the statements at the top level of \(LanguageServer.placeText(other, statement.span.start)), which are not checked, as its program starts in another file (S2008)")
+        }
+    }
+}

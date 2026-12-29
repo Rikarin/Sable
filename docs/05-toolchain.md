@@ -300,6 +300,11 @@ its last names (`Shop/Stock/`, `Stock/`), goes with it; one that stays is told
 of, with why. A module of the library or of a package outside the workspace is
 not renamed, nor one to a name there is already.
 
+*Statements that are not checked* (#4307), those at the top level of a file
+that is not its program's entry file (S2008), may use anything. `query usages`
+and `callers` say where such have the name, and a refactoring of what they name,
+or in their file, is refused.
+
 *What is derived* from a type's stored properties by their names (#3203) is no
 reason to change it without a word. `encapsulate-field` stores the property
 under another name: where the type derives `Serializable`, with

@@ -1,7 +1,7 @@
 module Main
 
 // src/Sable.Driver/Commands/CheckCommand.cs: 'sable check', type-checking
-// without generating code, of a file, of a directory's files together, or
+// without generating code, of files, of a directory's files together, or
 // of the package in this directory (PackageBuilder.check).
 
 import Compiler.CodeGen
@@ -14,11 +14,12 @@ import Sable.IO
 
 struct CheckCommand {
     static fn run(_ parsed: ParsedArguments) -> Int {
-        if let path = parsed.value("path") {
+        let paths = parsed.values("paths")
+        if !paths.isEmpty {
             // A file or a directory takes no option of a package's but the
             // target it is checked for, and what is accepted of it.
-            if let option = PackageCommand.firstGiven(parsed, PackageCommand.requestOptions.filter { $0 != "target" && !AcceptedCode.names.contains($0) }) {
-                return ToolCommands.badUsage("check", "'\(option)' is for a package, and '\(path)' is checked by itself")
+            if let option = PackageCommand.firstGiven(parsed, PackageCommand.requestOptions.filter { $0 != "target" && $0 != "timings" && !AcceptedCode.names.contains($0) }) {
+                return ToolCommands.badUsage("check", "'\(option)' is for a package, and '\(paths[0])' is checked by itself")
             }
 
             guard let request = PackageCommand.request(parsed) else {
@@ -30,46 +31,7 @@ struct CheckCommand {
                 return 2
             }
 
-            if path == StandardInputSource.given && !StandardInputSource.take() {
-                return 1
-            }
-
-            let options = CheckCommand.options(target)
-            BuildSteps.current.start("check", of: Path.fileName(BuildCommand.shown(path)))
-            defer {
-                BuildSteps.current.finish()
-            }
-
-            let isRead = StandardInputSource.holds(path)
-            if isRead || path.hasSuffix(".sb") {
-                if !isRead && !File.exists(path) {
-                    Lines.fail("no such file '\(path)'")
-                    return 1
-                }
-
-                // Checked as a debug build is: 'DEBUG' is defined.
-                guard let text = Library.sourceSaid(path) else {
-                    return 1
-                }
-
-                let tree = SourceFile(BuildCommand.shown(path), .parse(text, options), directory: BuildCommand.directoryOf(path))
-                let checked = Pipeline.checkAndLint(LintProgram(files: [tree], linted: [tree]), .`default`)
-                var (errors, warnings) = (checked.errors, checked.warnings)
-                if let lints = checked.lints {
-                    errors.append(contentsOf: lints.errors)
-                    warnings.append(contentsOf: lints.warnings)
-                }
-
-                return CheckCommand.report(CheckCommand.accepting([tree], request, errors), warnings)
-            }
-
-            if Directory.exists(path) {
-                let (found, warnings) = CheckCommand.checkDirectory(path, options, request)
-                return CheckCommand.report(found, warnings)
-            }
-
-            Lines.fail(File.exists(path) ? "'\(path)' is not a .sb file" : "there is no file or directory '\(path)'")
-            return 1
+            return CheckCommand.checkEach(paths, CheckCommand.options(target), request)
         }
 
         guard let request = PackageCommand.request(parsed) else {
@@ -81,6 +43,71 @@ struct CheckCommand {
         } catch {
             return PackageCommand.report(error)
         }
+    }
+
+    /// Checks each path by itself, in the order given: what two of them say
+    /// alike is said once, and one that is not there keeps none after it from
+    /// being checked. The exit code.
+    static fn checkEach(_ paths: String[], _ options: ParseOptions, _ request: BuildRequest) -> Int {
+        let timings = request.timings ? BuildTimings() : none
+        let steps = BuildSteps.current
+        var reported: String[] = []
+        var failed = false
+        for path in paths {
+            steps.start("check", of: Path.fileName(BuildCommand.shown(path)))
+            let said = CheckCommand.checkPath(path, options, request, timings)
+            steps.finish()
+            guard let (errors, warnings) = said else {
+                failed = true
+                continue
+            }
+
+            PackageBuilder.writeOnce(errors, warnings, &reported)
+            failed = failed || !errors.isEmpty
+        }
+
+        DiagnosticDocs.writeHint(reported)
+        timings?.write()
+        return failed ? 1 : 0
+    }
+
+    /// What checking a file, or a directory's files together, says; none,
+    /// having said so, where there is nothing to check.
+    static fn checkPath(_ path: String, _ options: ParseOptions, _ request: BuildRequest, _ timings: BuildTimings?) -> (errors: String[], warnings: String[])? {
+        // Read once, however often it is named.
+        if path == StandardInputSource.given && !StandardInputSource.holds(path) && !StandardInputSource.take() {
+            return none
+        }
+
+        let isRead = StandardInputSource.holds(path)
+        if isRead || path.hasSuffix(".sb") {
+            if !isRead && !File.exists(path) {
+                Lines.fail("no such file '\(path)'")
+                return none
+            }
+
+            // Checked as a debug build is: 'DEBUG' is defined.
+            guard let text = Library.sourceSaid(path) else {
+                return none
+            }
+
+            let tree = SourceFile(BuildCommand.shown(path), .parse(text, options), directory: BuildCommand.directoryOf(path))
+            let checked = Pipeline.checkAndLint(LintProgram(files: [tree], linted: [tree]), .`default`, timings: timings)
+            var (errors, warnings) = (checked.errors, checked.warnings)
+            if let lints = checked.lints {
+                errors.append(contentsOf: lints.errors)
+                warnings.append(contentsOf: lints.warnings)
+            }
+
+            return (errors: CheckCommand.accepting([tree], request, errors), warnings: warnings)
+        }
+
+        if Directory.exists(path) {
+            return CheckCommand.checkDirectory(path, options, request, timings)
+        }
+
+        Lines.fail(File.exists(path) ? "'\(path)' is not a .sb file" : "there is no file or directory '\(path)'")
+        return none
     }
 
     /// What a build with the request's options refuses of the files, before
@@ -104,16 +131,6 @@ struct CheckCommand {
         return options
     }
 
-    /// The errors and the warnings, each with a line after it, then the
-    /// hint; the exit code.
-    static fn report(_ found: String[], _ warnings: String[]) -> Int {
-        var all = found
-        all.append(contentsOf: warnings)
-        CheckCommand.write(all)
-        DiagnosticDocs.writeHint(all)
-        return found.isEmpty ? 0 : 1
-    }
-
     /// Each diagnostic, and an empty line after it, on standard error.
     static fn write(_ diagnostics: String[]) {
         for diagnostic in diagnostics {
@@ -126,7 +143,8 @@ struct CheckCommand {
     /// standard library module stands in for the library's of its name,
     /// in the library's workspace. A module's 'generators/', a 'package.sb'
     /// and what a build wrote in a 'target/' are not checked.
-    static fn checkDirectory(_ directory: String, _ options: ParseOptions = CheckCommand.options(), _ request: BuildRequest = BuildRequest()) -> (errors: String[], warnings: String[]) {
+    static fn checkDirectory(_ directory: String, _ options: ParseOptions = CheckCommand.options(), _ request: BuildRequest = BuildRequest(), _ timings: BuildTimings? = none) -> (errors: String[], warnings: String[]) {
+        let reading = BuildTimings.start(timings)
         var files: (path: String, name: String)[] = []
         for path in TestCommand.filesUnder(directory) {
             files.append((path: path, name: SourcePath.shown(path)))
@@ -148,6 +166,7 @@ struct CheckCommand {
             return (tree: tree, unread: none)
         }
 
+        BuildTimings.end(timings, "read", reading)
         let unread = read.compactMap({ $0.unread })
         if !unread.isEmpty {
             return (errors: unread, warnings: [])
@@ -159,7 +178,7 @@ struct CheckCommand {
             return (errors: ["error: no .sb files under '\(directory)'"], warnings: [])
         }
 
-        let (errors, warnings) = Pipeline.diagnose(trees)
+        let (errors, warnings) = Pipeline.diagnose(trees, timings: timings)
         return (errors: CheckCommand.accepting(trees, request, errors), warnings: warnings)
     }
 }

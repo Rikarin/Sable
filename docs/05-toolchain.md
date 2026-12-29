@@ -17,7 +17,7 @@ sable test [filter] [--filter expr] [--doc] [-j n] [--timeout 5s] [--coverage]  
 sable test --affected <base> [--list [--json]]  run only the tests a change since <base> reaches (§5.2.17)
 sable bench [filter] [--filter expr] [--compare ref] [--job how] [--json]  run @bench functions; compare with a baseline, a commit or another build
 sable fuzz [target] [--duration 8h] fuzz a @fuzz function with libFuzzer; --replay, --minimize, --status, --clean, --output
-sable check [--deny-warnings] [--json]  type-check and lint, no codegen (fast)
+sable check [--deny-warnings] [--json] [path...]  type-check and lint, no codegen (fast)
 sable fix [--check | --dry-run]    apply the fixes the lints suggest
 sable fmt [--check]                format; no options, ever
 sable doc [--open] [--json]        generate documentation + symbol graph
@@ -5594,6 +5594,11 @@ the declarations but cannot read, write or run anything.
   that edits source (`fix`, `refactor --apply`, `add`, `remove`, `workspace`):
   the bytes that are not text would not come back. So is one that would not
   parse as formatted, which is a bug of the formatter's (#2841).
+- `sable check <path>...` checks files and directories by themselves, each as a
+  program of its own, in the order given (#6586): one that has an error or is
+  not there keeps none after it from being checked, and what two of them say
+  alike is said once. It takes of a package's options `--target`, those that
+  refuse code and `--timings`, whose one table is of all of them.
 - `sable check` runs the lint set over every file of a package that a command
   builds: its library's, its binaries' entry files and those under `tests/`
   and `benches/`, not what a generator or a build script wrote. Lints are in three tiers: `error` (always

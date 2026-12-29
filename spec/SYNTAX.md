@@ -4192,7 +4192,9 @@ written into the program as a constant is. A parameter may be an
 `Expression<(T) -> Bool>` itself.
 
 - **The body is one expression** (S3216): no statements, `try`, `await`,
-  `match`, assignment or cast.
+  `match`, assignment or cast, and no union case with a payload or record
+  literal of the closure's parameters. An initializer's call is one:
+  `Pair(a: $0.id, b: 2)`, not `Pair { a: $0.id, b: 2 }`.
 - **A value the closure captures** reaches the initializer as a `Captured`
   node. It may be kept, converted with `as` and passed on; reading it is S3214,
   since only the program has it. Each is evaluated once for each time it is

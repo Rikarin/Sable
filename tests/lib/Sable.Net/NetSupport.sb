@@ -2,6 +2,7 @@ module NetSupport
 
 // What several files of Sable.Net's tests use.
 
+import Sable.Concurrency
 import Sable.IO
 import Sable.Net
 
@@ -14,6 +15,16 @@ public fn ip(_ text: String) -> IpAddress {
 public fn thrown(_ body: async () throws(IoError) -> ()) async -> String {
     do {
         try await body()
+        return ""
+    } catch {
+        return error.description()
+    }
+}
+
+/// The same of a body that does not wait.
+public fn thrownBy(_ body: () throws(IoError) -> ()) -> String {
+    do {
+        try body()
         return ""
     } catch {
         return error.description()
@@ -34,4 +45,49 @@ public fn dataFile(_ name: String) -> String {
     }
 
     return "tests/lib/Sable.Net/data/\(name)"
+}
+
+@extern("c", "sable_net_hold_closes_for_tests")
+fn holdCloses(_ held: Int)
+
+@extern("c", "sable_net_close_held_for_tests")
+fn closeIsHeld(_ held: Int, _ goOn: Bool) -> Bool
+
+/// Closed by two threads: the first is held while it closes, and the second
+/// closes meanwhile, then runs 'after', whose result this gives.
+public fn closedByTwo<T: Sendable>(_ close: @Sendable () -> (), after: @Sendable () -> T) -> T {
+    unsafe {
+        let held = RawPtr<I32>.allocate(count: 1)
+        held.initialize(to: 1)
+        let gate = held.address
+        let first = Thread.spawn {
+            holdCloses(gate)
+            close()
+            holdCloses(0)
+        }
+
+        while !closeIsHeld(gate, false) {
+            Thread.yield()
+        }
+
+        let second = Thread.spawn {
+            close()
+            return after()
+        }
+
+        // Were it not to wait for the first, it would be done long before.
+        for _ in 0..<100_000 {
+            if second.isFinished {
+                break
+            }
+
+            Thread.yield()
+        }
+
+        _ = closeIsHeld(gate, true)
+        let result = second.join()
+        first.join()
+        held.deallocate()
+        return result
+    }
 }

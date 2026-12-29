@@ -603,3 +603,78 @@ fn aGroupIsFoundWhateverItsRecordTakes() async throws {
     }
 }
 #endif
+
+@extern("c", "sable_net_hold_closes_for_tests")
+fn holdCloses(_ held: Int)
+
+@extern("c", "sable_net_close_held_for_tests")
+fn closeIsHeld(_ held: Int, _ goOn: Bool) -> Bool
+
+/// Closed by two threads: the first is held while it closes, and the second
+/// closes meanwhile, then runs 'after', whose result this gives.
+fn closedByTwo<T: Sendable>(_ close: @Sendable () -> (), after: @Sendable () -> T) -> T {
+    unsafe {
+        let held = RawPtr<I32>.allocate(count: 1)
+        held.initialize(to: 1)
+        let gate = held.address
+        let first = Thread.spawn {
+            holdCloses(gate)
+            close()
+            holdCloses(0)
+        }
+
+        while !closeIsHeld(gate, false) {
+            Thread.yield()
+        }
+
+        let second = Thread.spawn {
+            close()
+            return after()
+        }
+
+        // Were it not to wait for the first, it would be done long before.
+        for _ in 0..<100_000 {
+            if second.isFinished {
+                break
+            }
+
+            Thread.yield()
+        }
+
+        _ = closeIsHeld(gate, true)
+        let result = second.join()
+        first.join()
+        held.deallocate()
+        return result
+    }
+}
+
+// What binding the name throws, "" for nothing.
+fn binding(_ name: String) -> String {
+    do {
+        try LocalListener.bind(name: name).close()
+        return ""
+    } catch {
+        return error.description()
+    }
+}
+
+// The name, which on Windows a connection has too, is free once `close`
+// returns, also where another thread began to close it and is not done (#6591).
+@test
+fn aNameIsFreeOnceEitherOfTwoThreadsHasClosedItsLastStream() async throws {
+    let name = unique()
+    let server = try LocalListener.bind(name: name)
+    let client = try await LocalStream.connect(name: name, timeout: .seconds(10))
+    let connection = try await server.accept()
+    server.close()
+    client.close()
+    assertEqual(closedByTwo({ connection.close() }, after: { binding(name) }), "")
+}
+
+@test
+fn aNameIsFreeOnceEitherOfTwoThreadsHasClosedItsListener() throws {
+    let name = unique()
+    let server = try LocalListener.bind(name: name)
+    assertEqual(closedByTwo({ server.close() }, after: { binding(name) }), "")
+}

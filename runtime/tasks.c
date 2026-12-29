@@ -1863,6 +1863,7 @@ typedef struct IoSource {
     uint8_t coalesce;           // NET_OPTION_COALESCE's
     int32_t users;              // calls on it now
     int64_t generation;
+    int64_t closing;            // the handle whose close goes on, or 0
     int64_t index;              // in the table
     uint64_t ticks[2];          // reports, to read and to write
     SableTask *waiter[2];       // the tasks waiting to read, to write, through 'next_io'
@@ -1884,19 +1885,25 @@ static int64_t source_handle(const IoSource *source) {
     return (source->generation << SOURCE_INDEX_BITS) | (source->index + 1);
 }
 
-// The source a handle names, or NULL once it is closed.
-static IoSource *source_of(int64_t handle) {
+// The source a handle was made for, which may be another's by now, or NULL.
+static IoSource *source_at(int64_t handle) {
     int64_t index = (handle & ((INT64_C(1) << SOURCE_INDEX_BITS) - 1)) - 1;
     if (handle <= 0 || index < 0 || index / SOURCE_CHUNK >= SOURCE_CHUNKS) {
         return NULL;
     }
 
     IoSource *chunk = __atomic_load_n(&source_chunks[index / SOURCE_CHUNK], __ATOMIC_ACQUIRE);
-    if (chunk == NULL || handle >> SOURCE_INDEX_BITS != __atomic_load_n(&chunk[index % SOURCE_CHUNK].generation, __ATOMIC_ACQUIRE)) {
+    return chunk == NULL ? NULL : &chunk[index % SOURCE_CHUNK];
+}
+
+// The source a handle names, or NULL once it is closed.
+static IoSource *source_of(int64_t handle) {
+    IoSource *source = source_at(handle);
+    if (source == NULL || handle >> SOURCE_INDEX_BITS != __atomic_load_n(&source->generation, __ATOMIC_ACQUIRE)) {
         return NULL;
     }
 
-    return &chunk[index % SOURCE_CHUNK];
+    return source;
 }
 
 // A source no socket has.
@@ -2077,10 +2084,40 @@ static void io_end(IoSource *source) {
     __atomic_fetch_sub(&source->users, 1, __ATOMIC_RELEASE);
 }
 
+// A turn of waiting for another thread to be done with a socket: soon, but
+// where the system's close waits for what was written to be sent.
+static void io_close_wait(int spins) {
+    if (spins > 4096) {
+        sable_time_sleep(1000000);
+    } else if (spins > 64) {
+        thread_yield();
+    }
+}
+
+// Tests alone: closes that this thread begins wait, their handles naming
+// nothing already, while it is not 0; it is made 2 once one does.
+static _Thread_local int32_t *closes_held;
+
+void sable_net_hold_closes_for_tests(int64_t held) {
+    closes_held = (int32_t *)(intptr_t)held;
+}
+
+// Whether a close waits, which may go on from now on if 'go_on'.
+bool sable_net_close_held_for_tests(int64_t held, bool go_on) {
+    int32_t *at = (int32_t *)(intptr_t)held;
+    return (go_on ? __atomic_exchange_n(at, 0, __ATOMIC_SEQ_CST) : __atomic_load_n(at, __ATOMIC_SEQ_CST)) == 2;
+}
+
 // The socket closed: no longer watched, and whoever waits on it woken, to
 // find it closed. Its handle names nothing from now on.
+//
+// It is closed once this returns, whichever thread began to close it: its
+// address or name may be bound again. A close waits for one that goes on in
+// another thread, which itself waits for no task and runs none of the
+// program's code: for calls on the socket, none of which waits, for the
+// pipe's callback, which only queues tasks, and for the system.
 static void io_source_close(int64_t handle) {
-    IoSource *source = source_of(handle);
+    IoSource *source = source_at(handle);
     if (source == NULL) {
         return;
     }
@@ -2088,11 +2125,16 @@ static void io_source_close(int64_t handle) {
     spin_lock(&source->lock);
     if (source_handle(source) != handle) {
         spin_unlock(&source->lock);
+        for (int spins = 0; __atomic_load_n(&source->closing, __ATOMIC_ACQUIRE) == handle; spins++) {
+            io_close_wait(spins);
+        }
+
         return;
     }
 
     PlatformSocket socket = source->socket;
     uint8_t kind = source->kind;
+    __atomic_store_n(&source->closing, handle, __ATOMIC_RELEASE);
     io_source_retire(source);
     SableTask *readers = io_take_waiters(source, 0);
     SableTask *writers = io_take_waiters(source, 1);
@@ -2103,13 +2145,19 @@ static void io_source_close(int64_t handle) {
         pipe_unwatch(socket);
     }
 
-    for (int spins = 0; __atomic_load_n(&source->users, __ATOMIC_ACQUIRE) > 0; spins++) {
-        if (spins > 64) {
+    if (__builtin_expect(closes_held != NULL, 0) && __atomic_load_n(closes_held, __ATOMIC_SEQ_CST) != 0) {
+        __atomic_store_n(closes_held, 2, __ATOMIC_SEQ_CST);
+        while (__atomic_load_n(closes_held, __ATOMIC_SEQ_CST) != 0) {
             thread_yield();
         }
     }
 
+    for (int spins = 0; __atomic_load_n(&source->users, __ATOMIC_ACQUIRE) > 0; spins++) {
+        io_close_wait(spins);
+    }
+
     source_close(socket, kind);
+    __atomic_store_n(&source->closing, 0, __ATOMIC_RELEASE);
     io_resume_all(readers);
     io_resume_all(writers);
     io_source_free(source);

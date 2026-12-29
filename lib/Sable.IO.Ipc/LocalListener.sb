@@ -52,6 +52,10 @@ public final class LocalListener: Sendable {
     // Windows: the instance of the pipe a client connects to next.
     let instance: Atomic<Int>
 
+    // Held while it closes, and on Windows while its next instance is made:
+    // the name is free once 'close' returns, whoever closes it too.
+    let closing: Mutex<()> = Mutex(())
+
     #if os(windows)
     // Held by the one task that waits at the instance: once a client is
     // connected to it, it is that task's stream, which no other may ask of.
@@ -224,15 +228,18 @@ public final class LocalListener: Sendable {
             let result = localAccept(handle)
             if result == 0 {
                 // The next client connects to another instance, made first.
-                let next = LocalListener.instance(name, access, messages, first: false)
-                if next == 0 {
-                    throw .lastSystemError(name)
-                }
+                try closing.withLock { _ throws(IoError) in
+                    // Closed meanwhile, and the client's instance with it.
+                    if instance.load() != handle {
+                        throw .Disconnected
+                    }
 
-                // Closed meanwhile, and the client's instance with it.
-                if !instance.compareExchange(expected: handle, desired: next).exchanged {
-                    Runtime.closeSocket(next)
-                    throw .Disconnected
+                    let next = LocalListener.instance(name, access, messages, first: false)
+                    if next == 0 {
+                        throw .lastSystemError(name)
+                    }
+
+                    instance.store(next)
                 }
 
                 let writer = localWriter(handle)
@@ -275,25 +282,28 @@ public final class LocalListener: Sendable {
     /// Stops listening: a task waiting in 'accept' wakes and throws, and a
     /// client that connects finds no server (NotFound). The connections
     /// accepted go on. The socket's file is removed, and the name is free;
-    /// on Windows once those connections are closed too.
+    /// on Windows once those connections are closed too. All that is so once
+    /// this returns, also where another task began to close it.
     public fn close() {
-        #if os(windows)
-        let handle = instance.exchange(0)
-        if handle != 0 {
-            presence.end()
-            Runtime.closeSocket(handle)
-        }
-        #else
-        if let listener = unix {
-            if instance.exchange(-1) == 0 {
-                // The socket goes first: until the claim is let go of,
-                // what is at the path is this listener's.
-                try? File.remove(path)
-                listener.close()
-                claim.release()
+        closing.withLock { _ in
+            #if os(windows)
+            let handle = instance.exchange(0)
+            if handle != 0 {
+                presence.end()
+                Runtime.closeSocket(handle)
             }
+            #else
+            if let listener = unix {
+                if instance.exchange(-1) == 0 {
+                    // The socket goes first: until the claim is let go of,
+                    // what is at the path is this listener's.
+                    try? File.remove(path)
+                    listener.close()
+                    claim.release()
+                }
+            }
+            #endif
         }
-        #endif
     }
 }
 

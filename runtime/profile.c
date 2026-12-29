@@ -73,9 +73,13 @@ static void profile_write_one(const SableProfile *profile) {
     fputs("sable-profile 1\n", file);
     for (int64_t s = 0; s < profile->site_count; s++) {
         const SableProfileSite *site = &profile->sites[s];
+        // Each count is read once: a thread still running adds to them, and
+        // a site's total is what its functions' were (ProfileData.parse).
+        int64_t counts[PROFILE_TARGETS];
         int64_t total = __atomic_load_n(&site->other, __ATOMIC_RELAXED);
         for (int t = 0; t < PROFILE_TARGETS; t++) {
-            total += __atomic_load_n(&site->counts[t], __ATOMIC_RELAXED);
+            counts[t] = __atomic_load_n(&site->counts[t], __ATOMIC_RELAXED);
+            total += counts[t];
         }
 
         if (total == 0) {
@@ -87,7 +91,7 @@ static void profile_write_one(const SableProfile *profile) {
             void *target = __atomic_load_n(&site->targets[t], __ATOMIC_RELAXED);
             const char *name = target == NULL ? NULL : profile_name(profile, target);
             if (name != NULL) {
-                fprintf(file, "target\t%lld\t%s\n", (long long)__atomic_load_n(&site->counts[t], __ATOMIC_RELAXED), name);
+                fprintf(file, "target\t%lld\t%s\n", (long long)counts[t], name);
             }
         }
     }

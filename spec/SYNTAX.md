@@ -322,7 +322,9 @@ Never                  // the empty type; a function returning Never does not re
 
 The literal `none` is the optional's case `.None` and is only valid where an
 optional is expected. `Optional<T>` is a `@frozen union { Some(T), None }`, so
-`.Some(x)` and `.None` are also spellable; `none` is the idiomatic form.
+`.Some(x)` and `.None` are also spellable, with the type before them too:
+`Optional<Int>.Some(4)`, `Int?.None`, and `Optional.None` where the context
+says what is optional. `none` is the idiomatic form.
 
 A value converts implicitly to an optional of its type, and an optional to an
 optional of it at any depth, wrapped as many times as it takes, as Swift's

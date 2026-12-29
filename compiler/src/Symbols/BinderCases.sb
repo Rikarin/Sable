@@ -165,6 +165,60 @@ extension Binder {
         return convert(convert(value, optional.underlyingType, argument.expression.node), optional, syntax.node)
     }
 
+    /// 'Optional<Int>.None' and the 'Optional<Int>.Some' of a call, written
+    /// with the type as any union's cases are: the compiler's own, as an
+    /// optional's declaration has none (CoreTypes). Of 'Optional' named bare
+    /// the context says what it wraps, and for '.Some' the value it is given
+    /// does where that does not. None for any other member or type.
+    fn optionalCase(_ node: SyntaxNode, _ type: TypeSymbol, _ name: String, _ expectedType: TypeSymbol?) -> BoundExpression? {
+        guard name == "Some" || name == "None", isOptionalType(type) else {
+            return none
+        }
+
+        if name == "Some" {
+            return BoundOptionalSome(node, type)
+        }
+
+        let known = (type as? OptionalTypeSymbol) ?? (expectedType as? OptionalTypeSymbol)
+        return BoundLiteral(node, known ?? OptionalTypeSymbol(ErrorTypeSymbol.instance), none)
+    }
+
+    /// 'Int?', or 'Optional' with nothing said of what it wraps.
+    fn isOptionalType(_ type: TypeSymbol) -> Bool => type is OptionalTypeSymbol || (type as? NamedTypeSymbol)?.originalDefinition === core.optional
+
+    /// What to write for Swift's 'Optional.some' and 'Optional.none'.
+    fn optionalCaseHint(_ type: TypeSymbol, _ name: String) -> String {
+        return (name == "some" || name == "none") && isOptionalType(type) ? ": an optional's cases are '.Some' and '.None'" : ""
+    }
+
+    /// 'Optional<Int>.Some(x)': 'x', wrapped.
+    fn bindTypedSome(_ node: SyntaxNode, _ callee: BoundOptionalSome, _ arguments: BoundExpression[], _ labels: String?[], _ syntaxes: ExpressionSyntax[], _ expectedType: TypeSymbol?) -> BoundExpression {
+        if arguments.count != 1 || labels[0] != none {
+            error(.ERR_NoMatchingOverload, node.span, "'.Some' takes one value, the one the optional holds, with no label")
+            return BoundError(node, bindUnbound(arguments))
+        }
+
+        // What waited for a context has one now: what the optional wraps.
+        let wrapped = ((callee.type as? OptionalTypeSymbol) ?? (expectedType as? OptionalTypeSymbol))?.underlyingType
+        var given = arguments[0]
+        if given is BoundUnboundClosure || removeSpeculated(syntaxes[0]) {
+            given = bindExpression(syntaxes[0], expectedType: wrapped)
+        }
+
+        if wrapped == none, let group = given as? BoundFunctionGroup {
+            given = materialize(group, none)
+        }
+
+        let value = marked(given, syntaxes[0], .None, "what '.Some' holds")
+        if wrapped == none && !value.hasError && TypeSubstitution.containsError(value.type) {
+            error(.ERR_CannotInferTypeArgument, node.span, "cannot infer 'Wrapped' of 'Optional' from 'Some': give it a type, as in 'Optional<Int>.Some'")
+            return BoundError(node, [value])
+        }
+
+        let held = wrapped ?? value.type
+        return convert(convert(value, held, syntaxes[0].node), OptionalTypeSymbol(held), node)
+    }
+
     /// True when 'expression' is what a call calls: the 'E.Bad' of
     /// 'E.Bad(at: 1)', parentheses and all.
     static fn isCallee(_ expression: ExpressionSyntax) -> Bool => Binder.isCalledHere(expression.node)
@@ -193,8 +247,11 @@ extension Binder {
             // What the context wants settles the parameters the payload does
             // not mention: 'Outcome.Ok(value: 1)' where 'Outcome<Int, AppError>'
             // is expected has nothing else to say what 'E' is.
+            // They were checked where that type was written.
+            var givenByContext = false
             let wanted = Binder.expand(expectedType)
             if let expected = Binder.expand(wanted) as? NamedTypeSymbol, expected.isConstructed, expected.originalDefinition === definition.originalDefinition {
+                givenByContext = true
                 for i in 0..<definition.typeParameters.count {
                     map[definition.typeParameters[i]] = expected.typeArguments[i]
                 }
@@ -247,11 +304,8 @@ extension Binder {
             var argument = arguments[i]
             if arguments[i] is BoundUnboundClosure || removeSpeculated(syntaxes[i]) {
                 argument = bindGiven(syntaxes[i], substitution.apply(field.type), isSendable: field.isSendable)
-            // They were checked where that type was written.
-            var givenByContext = false
             }
 
-                givenByContext = true
             if let closure = argument as? BoundClosure, closure.givesNothing, let function = Binder.expand(substitution.apply(field.type)) as? FunctionTypeSymbol {
                 argument = Binder.giving(function.returnType, closure)
             }

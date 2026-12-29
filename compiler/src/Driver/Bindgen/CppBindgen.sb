@@ -50,15 +50,17 @@ final class CppEnumInfo {
     let name: String
     let node: ClangNode
     let file: String?
+    let isPublic: Bool
     var sableName: String = ""
     var underlying: String = "int"
     var bound: Bool = false
 
-    init(_ qualified: String, _ name: String, _ node: ClangNode, _ file: String?) {
+    init(_ qualified: String, _ name: String, _ node: ClangNode, _ file: String?, _ isPublic: Bool) {
         self.qualified = qualified
         self.name = name
         self.node = node
         self.file = file
+        self.isPublic = isPublic
     }
 }
 
@@ -171,6 +173,7 @@ struct CppBindgen {
         }
 
         model.select(bind, files)
+        model.refused = try CppBindgen.refused(model, parsed, clangArguments)
         var shims: String[] = []
         for include in includes {
             shims.append(include.0)
@@ -247,6 +250,59 @@ struct CppBindgen {
         return values
     }
 
+    /// What C++ refuses of what the shim would say, as clang does: a class
+    /// passed by value that has no copy, and a base that is ambiguous.
+    static fn refused(_ model: CppModel, _ includes: String[], _ clangArguments: String[]) throws(BindgenError) -> Set<String> {
+        var asked: (String, String)[] = []
+        for (qualified, info) in model.classes where info.bound {
+            asked.append((qualified, "std::is_constructible<::\(qualified), ::\(qualified) &>::value"))
+            for based in model.publicBases(info) where based.bound {
+                asked.append(("\(qualified) as \(based.qualified)", "std::is_convertible<::\(qualified) *, ::\(based.qualified) *>::value"))
+            }
+        }
+
+        var refused = Set<String>()
+        if asked.isEmpty {
+            return refused
+        }
+
+        let directory = try Bindgen.temporaryDirectory("to ask C++ in")
+        defer {
+            _ = try? directory.remove()
+        }
+
+        let probe = TextBuilder()
+        for include in includes {
+            probe.append("#include \(include)\n")
+        }
+
+        probe.append("#include <type_traits>\n")
+        for (i, (_, question)) in asked.enumerated() {
+            probe.append("enum { __sable_probe_\(i) = \(question) ? 1 : 0 };\n")
+        }
+
+        let unit = directory.path.appending("probe.cpp")
+        try Bindgen.writeProbe(unit, probe.build())
+        var arguments = ["-x", "c++", "-fsyntax-only", "-ferror-limit=0", "-Wno-everything", "-Xclang", "-ast-dump=json", "-Xclang", "-ast-dump-filter=__sable_probe_"]
+        if !clangArguments.contains(where: { $0.hasPrefix("-std=") }) {
+            arguments.append("-std=c++17")
+        }
+
+        arguments.append(contentsOf: clangArguments)
+        arguments.append("\(unit)")
+
+        // One it cannot answer is an error of its own, and is left to the shim's compiler.
+        let (_, output, _) = try CppBindgen.dumpWith(arguments)
+        for node in ClangJson.parseAll(output) {
+            if let name = ClangJson.string(node, "name"), name.hasPrefix("__sable_probe_"), Bindgen.firstValue(node) == "0",
+                let i = try? Int.parse(Lexer.slice(name, 14, name.utf8Count)) {
+                refused.insert(asked[i].0)
+            }
+        }
+
+        return refused
+    }
+
     /// clang run with the arguments: how it exited, the dump it wrote, and what it said.
     static fn dumpWith(_ arguments: String[]) throws(BindgenError) -> (Int, String, String) {
         let program = CppBindgen.compilerPath
@@ -300,6 +356,10 @@ final class CppModel {
     let shim = TextBuilder()
     var skipped: String[] = []
     var symbols: Set<String> = Set()
+
+    /// What clang says no to (CppBindgen.refused): the classes that cannot be
+    /// copied, and 'Derived as Base' where that base is not one alone.
+    var refused: Set<String> = Set()
 
     init(_ moduleName: String, _ exceptions: Bool) {
         self.moduleName = moduleName
@@ -387,7 +447,7 @@ final class CppModel {
 
         if kind == "EnumDecl", let q = qualified, ClangJson.has(node, "inner") {
             if enums[q] == none {
-                enums[q] = CppEnumInfo(q, name!, node, at)
+                enums[q] = CppEnumInfo(q, name!, node, at, visible)
             }
 
             skip(node)
@@ -468,7 +528,7 @@ final class CppModel {
         }
 
         for (_, info) in enums {
-            info.bound = chosen(info.qualified, info.file, bind, files)
+            info.bound = info.isPublic && chosen(info.qualified, info.file, bind, files)
         }
 
         var kept: CppFunctionInfo[] = []
@@ -598,7 +658,7 @@ final class CppModel {
         }
 
         if let info = CppModel.lookup(classes, named, scope) {
-            return info.bound ? CppType(classInfo: info, form: form) : .no("'\(info.qualified)', which is not bound")
+            return info.bound ? CppType(classInfo: info, form: form) : .no("'\(info.qualified)', which is \(info.isPublic ? "not bound" : "not public")")
         }
 
         if let enumInfo = CppModel.lookup(enums, named, scope) {
@@ -606,7 +666,7 @@ final class CppModel {
                 return .no("a pointer or reference to an enum ('\(named)')")
             }
 
-            return enumInfo.bound ? CppType(enumInfo: enumInfo) : .no("'\(enumInfo.qualified)', which is not bound")
+            return enumInfo.bound ? CppType(enumInfo: enumInfo) : .no("'\(enumInfo.qualified)', which is \(enumInfo.isPublic ? "not bound" : "not public")")
         }
 
         if let (aliased, aliasScope) = CppModel.lookup(aliasesByName, named, scope) {
@@ -1124,6 +1184,11 @@ final class CppModel {
     fn overloads(_ call: CppCall, _ target: String, _ sableName: String, _ node: ClangNode, _ scope: String, _ owner: CppClassInfo?) -> CppCallable[] {
         let functionType = ClangJson.string(ClangJson.get(node, "type"), "qualType") ?? ""
         let qualifiers = CppModel.functionQualifiers(functionType)
+        if qualifiers.contains("&&") {
+            skipped.append("\(target): it is called on an object that is moved from ('&&')")
+            return []
+        }
+
         var parameters: (String, CppType, Bool)[] = []
         var index = 0
         for parameter in ClangJson.objects(node, "inner") {
@@ -1131,7 +1196,11 @@ final class CppModel {
                 continue
             }
 
-            let parameterType = type(ClangJson.get(parameter, "type") ?? CppModel.emptyNode, scope)
+            var parameterType = type(ClangJson.get(parameter, "type") ?? CppModel.emptyNode, scope)
+            if let taken = parameterType.classInfo, parameterType.form == .Value && refused.contains(taken.qualified) {
+                parameterType = .no("a '\(taken.qualified)', which cannot be copied")
+            }
+
             let given = ClangJson.string(parameter, "name") ?? ""
             let name = given.isEmpty ? "p\(index)" : given
             if let reason = parameterType.reason {
@@ -1392,6 +1461,11 @@ final class CppModel {
         // A base, by the same object: what a function taking the base is given.
         for based in publicBases(info) {
             if !based.bound {
+                continue
+            }
+
+            if refused.contains("\(q) as \(based.qualified)") {
+                skipped.append("\(q): it has its base '\(based.qualified)' more than once")
                 continue
             }
 

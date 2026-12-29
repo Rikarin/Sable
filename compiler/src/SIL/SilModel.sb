@@ -797,8 +797,10 @@ public final class SilModule {
 
     /// What every array, slice, optional and structural union conforms to,
     /// where each type it is of conforms to each protocol required. Their
-    /// metadata has no records: the runtime is given this list.
-    public var structuralConformances: (kind: MetadataKind, protocolName: String, requirements: String[], pattern: String)[] = []
+    /// metadata has no records: the runtime is given this list. An array's
+    /// element is as 'pattern' says, and 'asked' has which of the types that
+    /// leaves open each requirement is of (patternOf).
+    public var structuralConformances: (kind: MetadataKind, protocolName: String, requirements: String[], pattern: String, asked: Int[])[] = []
 
     /// Set once AsyncLowering has made the async functions coroutines: what
     /// runs the module — the interpreter, the code generator — needs it
@@ -988,48 +990,118 @@ public final class SilModule {
     }
 
     /// What the registry knows the types a template serves by, from its
-    /// conformer: a sign for each array ('[]'), slice ('[:]') and optional
-    /// ('?') from the outermost in, and a generic type's name with '<', down to
-    /// the one type that may be any: '[]' for 'E[]', '[][]' for 'E[][]' and
-    /// '[]M.Box<' for 'Box<E>[]' (#6609). The runtime's 'matched' reads it.
+    /// conformer, as 'matched' reads it: a sign for each array ('[]'), slice
+    /// ('[:]'), optional ('?') and tuple ('(,)' for two parts), a generic
+    /// type's name with '<', each before what it is of, '$0' for the first
+    /// type left open, '$1' for the next, and a type known as '=Int;'. The
+    /// one '$0' at the end is left out: '[][]' for 'E[][]'. None where a part
+    /// is none of these.
     public static fn patternOf(_ type: SilType) -> String? {
-        if type is OpaqueType {
-            return ""
-        }
-
-        if let element = SilModule.structuralElement(type) {
-            guard let rest = SilModule.patternOf(element) else {
-                return none
-            }
-
-            return "\(type is SliceType ? "[:]" : type is ArrayType ? "[]" : "?")\(rest)"
-        }
-
-        guard let nominal = type as? NominalType, nominal.typeArguments.count == 1, let rest = SilModule.patternOf(nominal.typeArguments[0]) else {
-            return none
-        }
-
-        return "\(TypeMetadata.declaredName(nominal))<\(rest)"
+        var open: String[] = []
+        var pattern = ""
+        return SilModule.describe(type, &pattern, &open) ? SilModule.trimmed(pattern) : none
     }
 
-    /// The type a pattern leaves open, in a type that is as it says; none in
-    /// one that is not.
-    public static fn matched(_ type: SilType, _ pattern: String) -> SilType? {
-        if pattern.isEmpty {
-            return type
+    static fn describe(_ type: SilType, _ pattern: inout String, _ open: inout String[]) -> Bool {
+        if let opaque = type as? OpaqueType {
+            var index = open.count
+            if let known = open.firstIndex(of: opaque.name) {
+                index = known
+            } else {
+                open.append(opaque.name)
+            }
+
+            guard let sign = SilModule.openSign(index) else {
+                return false
+            }
+
+            pattern += sign
+            return true
         }
 
+        guard let (sign, parts) = SilModule.signOf(type) else {
+            pattern += "=\(TypeMetadata.displayName(type));"
+            return !SilType.mentionsOpaque(type)
+        }
+
+        pattern += sign
+        for part in parts {
+            if !SilModule.describe(part, &pattern, &open) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// How a pattern begins for a type made of others, and those; none for a
+    /// type it names whole.
+    static fn signOf(_ type: SilType) -> (sign: String, parts: SilType[])? {
         if let element = SilModule.structuralElement(type) {
-            let sign = type is SliceType ? "[:]" : type is ArrayType ? "[]" : "?"
-            return pattern.hasPrefix(sign) ? SilModule.matched(element, String(pattern.dropFirst(sign.count))) : none
+            return (sign: type is SliceType ? "[:]" : type is ArrayType ? "[]" : "?", parts: [element])
         }
 
-        guard let nominal = type as? NominalType, nominal.typeArguments.count == 1 else {
+        if let tuple = type as? TupleType, tuple.elements.count > 1 {
+            return (sign: SilModule.tupleSign(tuple.elements.count), parts: tuple.elements)
+        }
+
+        guard let nominal = type as? NominalType, !nominal.typeArguments.isEmpty else {
             return none
         }
 
-        let name = "\(TypeMetadata.declaredName(nominal))<"
-        return pattern.hasPrefix(name) ? SilModule.matched(nominal.typeArguments[0], String(pattern.dropFirst(name.count))) : none
+        return (sign: "\(TypeMetadata.declaredName(nominal))<", parts: nominal.typeArguments)
+    }
+
+    /// '(,)' for a tuple of two, '(,,)' for one of three.
+    static fn tupleSign(_ count: Int) -> String => "(\((1..<count).map { _ in "," }.joined()))"
+
+    /// How a pattern names the type it leaves open at an index: '$0' and on,
+    /// a character each. None past the most there may be.
+    static fn openSign(_ index: Int) -> String? => index < SilModule.mostOpen ? "$\(SilModule.openIndex(index))" : none
+
+    /// An open type's index, as a character: '0' and on.
+    public static fn openIndex(_ index: Int) -> Char => Char.fromCodePoint(value: 48 + index)!
+
+    /// The runtime's MOST_OPEN.
+    static let mostOpen: Int = 32
+
+    /// A pattern without its one '$0', where that is the end of it.
+    static fn trimmed(_ pattern: String) -> String =>
+        pattern.hasSuffix("$0") && pattern.indexOf(character: '$') == pattern.utf8Count - 2 ? String(pattern.dropLast(2)) : pattern
+
+    /// The types a pattern leaves open in a type that is as it says, in
+    /// their order; none for one that is not.
+    public static fn matched(_ type: SilType, _ pattern: String) -> SilType[]? {
+        var open: SilType[] = []
+        var rest = pattern
+        return SilModule.match(type, &rest, &open) && rest.isEmpty ? open : none
+    }
+
+    static fn match(_ type: SilType, _ rest: inout String, _ open: inout SilType[]) -> Bool {
+        if rest.isEmpty || rest.hasPrefix("$") {
+            let index = rest.isEmpty ? 0 : Int(rest.utf8[1]) - 48
+            rest = String(rest.dropFirst(2))
+            if index < open.count {
+                return open[index] == type
+            }
+
+            open.append(type)
+            return true
+        }
+
+        let (sign, parts) = SilModule.signOf(type) ?? (sign: "=\(TypeMetadata.displayName(type));", parts: [])
+        if !rest.hasPrefix(sign) {
+            return false
+        }
+
+        rest = String(rest.dropFirst(sign.count))
+        for part in parts {
+            if !SilModule.match(part, &rest, &open) {
+                return false
+            }
+        }
+
+        return true
     }
 
     /// Whether an array, a slice, an optional or a structural union conforms to the protocol.
@@ -1049,11 +1121,11 @@ public final class SilModule {
 
         let kind: MetadataKind = type is SliceType ? .Slice : type is ArrayType ? .Array : .Optional
         return structuralConformances.contains(where: { c in
-            guard c.kind == kind && c.protocolName == protocolName, let inner = SilModule.matched(element, c.pattern) else {
+            guard c.kind == kind && c.protocolName == protocolName, let open = SilModule.matched(element, c.pattern) else {
                 return false
             }
 
-            return c.requirements.allSatisfy({ r in self.hasConformance(inner, r) })
+            return c.requirements.indices.allSatisfy({ i in self.hasConformance(open[c.asked[i]], c.requirements[i]) })
         })
     }
 

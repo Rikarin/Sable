@@ -869,24 +869,57 @@ static const SableWitnessTable *template_instance(const SableTypeMetadata *type,
     return table;
 }
 
-// The type a pattern leaves open in a type that is as it says, or null for
-// one that is not: a sign for each array, slice and optional, or a generic
-// type's name with '<', from the outermost in, "[][]" for 'E[][]' and
-// "[]M.Box<" for 'Box<E>[]' (SilModule.patternOf, #6609).
-static const SableTypeMetadata *matched(const SableTypeMetadata *type, const char *pattern) {
-    while (*pattern != '\0') {
-        const char *sign = type->kind == SABLE_KIND_ARRAY ? "[]" : type->kind == SABLE_KIND_SLICE ? "[:]" : type->kind == SABLE_KIND_OPTIONAL ? "?" : NULL;
-        size_t length = sign == NULL ? strcspn(pattern, "<") + 1 : strlen(sign);
-        const char *name = sign == NULL ? type_name_of(type) : sign;
-        if (type->argument_count < 1 || name == NULL || strncmp(name, pattern, length) != 0) {
-            return NULL;
+// The most types a pattern may leave open (SilModule.mostOpen).
+enum { MOST_OPEN = 32 };
+
+// Matches a type with a pattern, from where that is on: whether the type is as
+// it says, and the types it leaves open (SilModule.patternOf, #6609). A sign
+// for each array, slice, optional and tuple ("(,)" of two), or a generic type's
+// name with '<', each before what it is of; "$0" for the first type left open,
+// "$1" for the next, the same type wherever it is there again; and "=Int;" for
+// one known. Where it ends, at '|' too, the rest is the first left open:
+// "[][]" for 'E[][]', "[](,)$0$1" for '(K, V)[]'.
+static bool match_pattern(const SableTypeMetadata *type, const char **pattern, const SableTypeMetadata **open) {
+    const char *at = *pattern;
+    if (*at == '\0' || *at == '|' || *at == '$') {
+        int index = *at == '$' ? at[1] - '0' : 0;
+        *pattern = *at == '$' ? at + 2 : at;
+        if (open[index] == NULL) {
+            open[index] = type;
         }
 
-        pattern += length;
-        type = type_argument(type, 0);
+        return open[index] == type || sable_metadata_equal(open[index], type);
     }
 
-    return type;
+    const char *name = type_name_of(type);
+    if (*at == '=') {
+        size_t length = strcspn(at, ";") - 1;
+        *pattern = at + length + 2;
+        return name != NULL && strncmp(name, at + 1, length) == 0 && name[length] == '\0';
+    }
+
+    if (*at == '(') {
+        size_t length = strcspn(at, ")") + 1;
+        *pattern = at + length;
+        if (type->kind != SABLE_KIND_TUPLE || type->argument_count != (int64_t)length - 1) {
+            return false;
+        }
+    } else {
+        const char *sign = type->kind == SABLE_KIND_ARRAY ? "[]" : type->kind == SABLE_KIND_SLICE ? "[:]" : type->kind == SABLE_KIND_OPTIONAL ? "?" : name;
+        size_t length = sign == name ? strcspn(at, "<") + 1 : strlen(sign);
+        *pattern = at + length;
+        if (type->argument_count < 1 || sign == NULL || strncmp(sign, at, length) != 0) {
+            return false;
+        }
+    }
+
+    for (int64_t i = 0; i < type->argument_count; i++) {
+        if (!match_pattern(type_argument(type, i), pattern, open)) {
+            return false;
+        }
+    }
+
+    return true;
 }
 
 // Whether a template's name is the type's: the pattern of an array, a slice or
@@ -895,8 +928,10 @@ static bool is_instance_of(const SableTypeMetadata *type, const char *name, size
     switch (type->kind) {
     case SABLE_KIND_ARRAY:
     case SABLE_KIND_SLICE:
-    case SABLE_KIND_OPTIONAL:
-        return matched(type, name) != NULL;
+    case SABLE_KIND_OPTIONAL: {
+        const SableTypeMetadata *open[MOST_OPEN] = { NULL };
+        return match_pattern(type, &name, open);
+    }
     default:
         if ((type->flags & SABLE_TYPE_STRUCTURAL) != 0) {
             return strcmp(name, "|") == 0;
@@ -928,7 +963,7 @@ typedef struct SableStructuralConformance {
     int64_t requirement_count; // of each type argument
     SableRef requirements;     // SableRef[]: each const SableProtocol *
     SableRef type;             // const SableTypeMetadata *: the one an extension names, 'Int[]' (#6546), or null for every one
-    SableRef pattern;          // const char *: what its element is, "[]" of 'E[][]' (matched), or null for any
+    SableRef pattern;          // const char *: what its element is, "[]" of 'E[][]' (match_pattern), or null for any; after '|' the open type each requirement is of
 } SableStructuralConformance;
 
 typedef struct SableStructuralRecord {
@@ -982,13 +1017,14 @@ static const SableConformance *structural_conformance(const SableTypeMetadata *t
                 continue;
             }
 
-            // What is asked is asked of the one type its pattern leaves open.
+            // What is asked is asked of the types its pattern leaves open.
+            const SableTypeMetadata *open[MOST_OPEN] = { NULL };
             const char *pattern = SABLE_REF(each->pattern);
-            const SableTypeMetadata *open = pattern == NULL ? NULL : matched(type_argument(type, 0), pattern);
-            bool holds = pattern == NULL ? SABLE_REF(each->type) == NULL || sable_metadata_equal(SABLE_REF(each->type), type) : open != NULL;
+            bool holds = pattern == NULL ? SABLE_REF(each->type) == NULL || sable_metadata_equal(SABLE_REF(each->type), type) : match_pattern(type_argument(type, 0), &pattern, open);
             for (int64_t k = 0; k < each->requirement_count && holds; k++) {
                 for (int64_t m = 0; m < (is_union ? type->argument_count : 1) && holds; m++) {
-                    holds = sable_type_conformance(open == NULL ? type_argument(type, m) : open, sable_ref((const SableRef *)SABLE_REF(each->requirements) + k)) != NULL;
+                    int asked = pattern != NULL && *pattern == '|' ? pattern[1 + k] - '0' : 0;
+                    holds = sable_type_conformance(pattern == NULL ? type_argument(type, m) : open[asked], sable_ref((const SableRef *)SABLE_REF(each->requirements) + k)) != NULL;
                 }
             }
 

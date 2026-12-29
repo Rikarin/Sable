@@ -1071,9 +1071,15 @@ they are of does. Their metadata, made alike in every unit and as the program
 runs, has no records: a module that asks the registry gives it the list
 (`sable_register_structural`: the kind, the protocol, what is required of the
 one argument), which a lookup of such a type consults after its records.
-What an extension of arrays of others gives, `extension<E> E[][]: P`, has the
-pattern of the element besides (`[]`), and asks what it requires of the type
-that leaves open.
+What an extension of arrays of others gives, `extension<E> E[][]: P` or
+`extension<K, V> (K, V)[]: P`, has the pattern of the element besides (`[]`,
+`(,)$0$1`; `(,)$0$0` for `(E, E)[]`), and asks what it requires of the types
+that leaves open. A pattern is of arrays, slices, optionals, tuples, instances
+of generic types and types known by name. The labels of a tuple are not part of
+its metadata, nor of what a cast asks. Where a cast or a call that opens a type
+asks for a conformance that has none, `extension<E> (() -> E)[]: P`, or whose
+extension asks more of its parameters than protocols, code compiled once could
+only be told no, and the build refuses it (S7005).
 Their tables are templates as a generic type's are, known by the kind (`[]`,
 `[:]`, `?`) or the pattern (`[][]`), and the one a program makes for a type it names is registered
 for it, in a whole program as in units. A unit that casts to a protocol they

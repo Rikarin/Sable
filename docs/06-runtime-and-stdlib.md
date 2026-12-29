@@ -1157,7 +1157,8 @@ array of any kind, a tuple, a closure, an optional or a union (`x as? U8[]`,
 `x is (Int | String)`): the box is asked by the cast function an `any Any`'s
 is, an optional asked for of the value whole, any other of what an optional
 holds (FunctionLowering.opaqueAsked, #2207). A value of a struct, a class, a union or a
-tuple made of them, laid out at run time (`Box<T>`, `(T, String)`), is erased
+tuple made of them, laid out at run time (`Box<T>`, `(T, String)`), and an
+array, a slice or an optional of them (`T[]`, `T[:]`, `T?`) is erased
 the same way, its metadata made at run time and boxed as a value of the type
 known is, so `as? Box<Int[]>` where the types are known finds it; for `any P`
 each table is the registry's, of the conformance's template, and a type with

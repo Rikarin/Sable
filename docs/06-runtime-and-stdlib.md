@@ -38,9 +38,8 @@ runtime that is not C, written beside every module built for it (docs/05
 | `full` | + the tools: backtraces named by the source's lines (`lines.c`), coverage, call profiles |
 
 **Choosing one.** `--runtime minimal|standard|full` (`sable build` and
-`run`, for a file or a package), or `runtime = "minimal"` in a manifest's
-`[targets.<triple>]` (`.target("wasm32-wasi", runtime: .minimal)` in
-package.sb); the flag wins. Without either, the full runtime, compiled as it
+`run`, for a file or a package), or `targetSettings: [.target("wasm32-wasi", runtime: .minimal)]` in
+`package.sb`; the flag wins. Without either, the full runtime, compiled as it
 always was: every existing program and test links what it did.
 `--profile-generate` needs the full runtime. `minimal` plus
 `--deny-reflection` is the embedded story.
@@ -339,8 +338,8 @@ accessors.
   object: the builtin `class_conforms:M.Named`, a call of `sable_conforms`
   with the descriptor.
 - **`--deny-reflection`** (`sable build`/`run`/`check`, for a file or a package; or
-  `[targets.<triple>] reflection = false` in a manifest): the field descriptors carry
-  no names, and `Mirror`, `TypeInfo` and the `Reflect` questions are refused
+  `targetSettings: [.target("<triple>", reflection: false)]` in `package.sb`):
+  the field descriptors carry no names, and `Mirror`, `TypeInfo` and the `Reflect` questions are refused
   (S3450). Printing values is not reflection and still works. A type's
   metadata keeps its name: a trap message has it anyway.
 
@@ -5889,7 +5888,7 @@ string catalogs, with Project Fluent's syntax for the files (issue #135).
   as in .NET.
 - **Typed accessors.** `@localizable(defaultLocale: "en")` on an empty
   struct or enum, with the resource directory in the package's
-  `[generators] inputs`, has the module's generator write a static function
+  `generatorInputs:`, has the module's generator write a static function
   for each message and attribute of the default locale, taking its
   variables by name and the locale, and embeds the files. What a message
   does with a variable, wherever it does, is its type: chosen by as a number

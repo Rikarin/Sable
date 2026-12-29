@@ -360,6 +360,40 @@ fn listenersAndDatagramSocketsGiveTheirDescriptors() async throws {
     try File.remove(other)
 }
 
+/// What a socket was asked to tell of its datagrams it tells whoever adopts it:
+/// their ECN codepoint, where that was on.
+@test(arguments: [false, true], skip(if: handsNoneDown, "the system hands no socket down by descriptor"))
+fn anAdoptedSocketTellsTheCodepointsItWasAskedFor(_ six: Bool) async throws {
+    let loopback = six ? .v6Loopback : IpAddress.v4Loopback
+    let sender = try UdpSocket.bind(SocketAddress(loopback, port: 0))
+    let asked = try UdpSocket.bind(SocketAddress(loopback, port: 0))
+    let unasked = try UdpSocket.bind(SocketAddress(loopback, port: 0))
+    let marks = (try? sender.setEcn(.Ect0)) != none && (try? asked.setEcn(.NotEct)) != none
+    try skip(if: !marks, "the system cannot mark datagrams for ECN, or tell their marks")
+    let telling = try UdpSocket.adopting(descriptor: number(try asked.takeDescriptor()))
+    try await sender.send([1], to: telling.localAddress)
+    expect((try await telling.receive()).ecn == .Ect0)
+    let silent = try UdpSocket.adopting(descriptor: number(try unasked.takeDescriptor()))
+    try await sender.send([2], to: silent.localAddress)
+    expect((try await silent.receive()).ecn == .NotEct)
+}
+
+/// And where each of those that came as one ends.
+@test(skip(if: handsNoneDown, "the system hands no socket down by descriptor"))
+fn anAdoptedSocketTellsTheSizeOfDatagramsThatCameAsOne() async throws {
+    let sender = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    let asked = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    try skip(if: (try? asked.setCoalescing(true)) == none, "the system does not coalesce datagrams received")
+    let receiver = try UdpSocket.adopting(descriptor: number(try asked.takeDescriptor()))
+    try await sender.send(U8[](repeating: 7, count: 2500), to: receiver.localAddress, segmentSize: 1000)
+    var sizes: Int[] = []
+    while sizes.sum() < 2500 {
+        sizes.append(contentsOf: (try await receiver.receive()).segments.map { $0.count })
+    }
+
+    assertEqual(sizes, [1000, 1000, 500])
+}
+
 @test(skip(if: !handsNoneDown, "the system hands sockets down by descriptor"))
 fn aSocketWhoseDescriptorCannotBeTakenStaysOpen() async throws {
     let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))

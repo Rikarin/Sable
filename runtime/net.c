@@ -705,9 +705,28 @@ int64_t sable_net_send_file(int64_t handle, int64_t file, int64_t offset, int64_
 // one, watched from now on: its handle; or 0, with net_error saying why
 // (NET_ERROR_INVALID: not one of the kind, and left as it was). 'given' is
 // the descriptor, and in the bits above its 32 the kind (NET_ADOPT_): 0, a
-// TCP listener, is the descriptor alone.
+// TCP listener, is the descriptor alone. What a UDP socket was asked to tell
+// of its datagrams, which its source keeps, the system is asked for.
 int64_t sable_net_adopt(int64_t given) {
-    return net_open(socket_adopt((int)(given & 0x7FFFFFFF), (int)(given >> 32)), REACTOR_READABLE | REACTOR_WRITABLE);
+    int kind = (int)(given >> 32);
+    int64_t handle = net_open(socket_adopt((int)(given & 0x7FFFFFFF), kind), REACTOR_READABLE | REACTOR_WRITABLE);
+    PlatformSocket at;
+    IoSource *source = handle != 0 && kind == NET_ADOPT_UDP ? io_begin(handle, &at, 0, NULL) : NULL;
+    if (source != NULL) {
+        // One the system cannot say is taken to be off.
+        int64_t value;
+        if (socket_get_option(at, NET_OPTION_ECN, &value) && value >= 0) {
+            source->ecn = (uint8_t)(4 | value);
+        }
+
+        if (socket_get_option(at, NET_OPTION_COALESCE, &value)) {
+            source->coalesce = value != 0;
+        }
+
+        io_end(source);
+    }
+
+    return handle;
 }
 
 // The socket's descriptor, the caller's to close, and its handle closed as by

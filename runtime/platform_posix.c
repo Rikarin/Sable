@@ -3537,6 +3537,36 @@ static bool socket_get_option(PlatformSocket socket, int option, int64_t *value)
         case NET_OPTION_MULTICAST_LOOP: level = six ? IPPROTO_IPV6 : IPPROTO_IP; name = six ? IPV6_MULTICAST_LOOP : IP_MULTICAST_LOOP; break;
         case NET_OPTION_MULTICAST_HOPS: level = six ? IPPROTO_IPV6 : IPPROTO_IP; name = six ? IPV6_MULTICAST_HOPS : IP_MULTICAST_TTL; break;
         case NET_OPTION_IPV6_ONLY: level = IPPROTO_IPV6; name = IPV6_V6ONLY; break;
+        case NET_OPTION_ECN: {
+            // Whether the codepoints of what is received are told, and if so
+            // the one sent; -1 if not.
+            int told = 0, sent = 0;
+            bool known = false;
+            length = sizeof told;
+            if (six) {
+                known = getsockopt(fd, IPPROTO_IPV6, IPV6_RECVTCLASS, &told, &length) == 0;
+            } else {
+#ifdef IP_RECVTOS
+                known = getsockopt(fd, IPPROTO_IP, IP_RECVTOS, &told, &length) == 0;
+#else
+                errno = ENOPROTOOPT;
+#endif
+            }
+
+            length = sizeof sent;
+            if (!known || getsockopt(fd, six ? IPPROTO_IPV6 : IPPROTO_IP, six ? IPV6_TCLASS : IP_TOS, &sent, &length) != 0) {
+                socket_fail();
+                return false;
+            }
+
+            *value = told != 0 ? sent & 3 : -1;
+            return true;
+        }
+
+#if defined(__linux__)
+        // An older kernel may take it and not say it.
+        case NET_OPTION_COALESCE: level = SOL_UDP; name = UDP_GRO; break;
+#endif
         default: errno = ENOPROTOOPT; socket_fail(); return false;
     }
 

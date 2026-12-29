@@ -61,6 +61,12 @@ static bool handle_metadata(HANDLE handle, FileMetadata *metadata, FileError *er
     metadata->links = (int64_t)info.nNumberOfLinks;
     metadata->has_identity = 1;
     metadata->uid = metadata->gid = metadata->has_owner = 0;
+    // Of the handle there is, and so next to nothing beside opening it;
+    // GetCompressedFileSize opens the file again, and says the length of one
+    // that is neither compressed nor sparse.
+    FILE_STANDARD_INFO standard;
+    metadata->has_allocated = GetFileInformationByHandleEx(handle, FileStandardInfo, &standard, sizeof standard) != FALSE;
+    metadata->allocated = metadata->has_allocated ? standard.AllocationSize.QuadPart : 0;
     return true;
 }
 

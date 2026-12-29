@@ -4301,7 +4301,9 @@ the others: a version, a flag, a module, a feature, as in `(release, -flto)`
 prune [--max-age <days>]` removes the entries another build of the compiler
 wrote, its records that a library checks cleanly and its library symbols
 (`library-checked/` and `library-symbols/`, below), the entries, packages
-and evaluated manifests no build has used in that many days (default 30),
+and evaluated manifests no build has used in that many days (default 30; a
+build notes that it used one at most once an hour, so one stays up to an hour
+longer than that, but for `--max-age 0`, which removes all),
 entries that lost a file, and what an interrupted build left
 half-made: a `<hash>.tmp-<pid>-…` directory whose process is gone, or that is
 older than a day. A build removes those too as it starts, and `sable cache

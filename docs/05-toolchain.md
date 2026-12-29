@@ -4837,7 +4837,11 @@ program is held to what it shares with its libraries: the compiler, the
 target, and of its profile `debug-assertions`, `deny-reflection` and
 `arc-checks`; how else each is built is its own. Each library names the keys of
 those it was linked against, and one of them being another now is an error that
-says which package is to be installed again.
+says which package is to be installed again. `docs/11-shared-libraries.md` is the
+guide for authors and distributions.
+
+`sable test` links a package's tests statically, whatever the profile says, with
+`--coverage` too.
 
 **What is refused besides** is a program that separate compilation cannot
 build. A static build compiles such a one whole, with the library's source; a
@@ -4891,6 +4895,19 @@ What is private though the file is shared, and most of the start, is
 relocations: addresses in metadata and tables, 124,000 in the standard library
 and 158,000 in Anbu, which the loader writes into 16 MB of pages as it loads
 them. They are the same for every program, however little of a library it uses.
+
+A call over the edge, of 200 million in a loop that each wait for the one before, the
+least of 7 runs, `release`; both functions multiply, add and mask:
+
+| | static | shared |
+|---|---|---|
+| a function that is not inlined | 0.82 ns | 0.80 ns |
+| the same, called inside its library | 0.81 ns | 0.82 ns |
+| an `open` method of a class of the library | 0.78 ns | 0.91 ns |
+| a function that a static program inlines | 0.23 ns | 0.80 ns |
+
+So the jump through the loader's table costs nothing that can be measured beside a
+call; not to be inlined does, of a function that does next to nothing.
 
 A library is one unit, so a change to a package makes all of it again, where a
 static build cuts a workspace's package into several; the program itself is

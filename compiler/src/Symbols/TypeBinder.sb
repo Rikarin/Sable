@@ -1957,7 +1957,7 @@ public final class TypeBinder {
 
             // 'S.Element == T' makes two types one; it is not a conformance.
             if isSame {
-                TypeBinder.require(SameTypeRequirement(left, right), of: context)
+                require(SameTypeRequirement(left, right), of: context, constraint.node)
                 continue
             }
 
@@ -3386,21 +3386,58 @@ public final class TypeBinder {
         if let proto = constraint as? NamedTypeSymbol, proto.typeKind == .Protocol {
             let associated = proto.originalDefinition.associatedTypes
             for (i, said) in arguments.enumerated() where i < associated.count {
-                TypeBinder.require(SameTypeRequirement(AssociatedTypes.member(subject, associated[i]), said), of: context)
+                require(SameTypeRequirement(AssociatedTypes.member(subject, associated[i]), said), of: context, written.node)
             }
         }
 
         return constraint
     }
 
-    /// Adds a 'where A == B' to a declaration's own.
-    static fn require(_ requirement: SameTypeRequirement, of context: Symbol) {
+    /// Adds a 'where A == B' to a declaration's own, held to those before it.
+    fn require(_ requirement: SameTypeRequirement, of context: Symbol, _ written: SyntaxNode) {
+        let earlier = TypeBinder.sameTypes(of: context)
+        deferLate(about: context, { self.checkContradiction(requirement, earlier, context, written) })
         if let function = context as? FunctionSymbol {
             function.sameTypeRequirements.append(requirement)
         } else if let type = context as? NamedTypeSymbol {
             type.sameTypeRequirements.append(requirement)
         } else if let ext = context as? ExtensionSymbol {
             ext.sameTypeRequirements.append(requirement)
+        }
+    }
+
+    /// A declaration's own same-type requirements.
+    static fn sameTypes(of context: Symbol) -> SameTypeRequirement[] {
+        if let function = context as? FunctionSymbol {
+            return function.sameTypeRequirements
+        }
+
+        return (context as? ExtensionSymbol)?.sameTypeRequirements ?? (context as? NamedTypeSymbol)?.sameTypeRequirements ?? []
+    }
+
+    /// S3679 where a same-type requirement makes a type one that it can never
+    /// be, by those before it, those around it and what the protocols ask:
+    /// 'where T == Int, T == String' (#2769).
+    fn checkContradiction(_ requirement: SameTypeRequirement, _ earlier: SameTypeRequirement[], _ context: Symbol, _ written: SyntaxNode) {
+        var around = TypeEquivalence.requirementsOf(context.containingSymbol)
+        if let ext = context as? ExtensionSymbol {
+            around.append(contentsOf: TypeEquivalence.requirementsOf(ext.extendedType))
+        }
+
+        around.append(contentsOf: earlier)
+        let known = TypeEquivalence.forRequirements(around, TypeEquivalence.conformanceRequirementsOf(context))
+        let left = known.canonical(requirement.left)
+        let right = known.canonical(requirement.right)
+        if TypeEquivalence.areNeverOne(left, right) {
+            let kept = requirement.left.equals(left) ? requirement.right : requirement.left
+            let (one, other) = requirement.left.equals(left) ? (right, left) : (left, right)
+            diagnosticBag.error(
+                .ERR_ClauseAboutNoParameter,
+                written.span,
+                kept.equals(one)
+                ? "no type is both '\(one.toDisplayString())' and '\(other.toDisplayString())', so nothing meets this"
+                : "'\(kept.toDisplayString())' is '\(one.toDisplayString())' already, and can never be '\(other.toDisplayString())' too, so nothing meets both"
+            )
         }
     }
 

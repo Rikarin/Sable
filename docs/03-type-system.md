@@ -601,7 +601,8 @@ Mitigations, in the order they should be implemented:
 A `where` clause is about a type parameter, or an associated type of one. One
 that names none, `where Int: P`, is an error (S3679), as is a function's or a
 type's about a type made of a parameter, `where T[]: P`; an extension's is
-asked of the type it extends.
+asked of the type it extends. So is one that no type can meet beside the others,
+`where T == Int, T == String`, or beside what a protocol asks.
 
 A generic parameter constrained to an integer type, `N: Int`, is a value
 parameter: it stands for a number rather than a type, is given one as

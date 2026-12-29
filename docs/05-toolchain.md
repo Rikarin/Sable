@@ -5248,25 +5248,40 @@ at once (docs/selfhost.md, "A module at a time", has the numbers).
 `--timings` says, beside each phase's times, the most memory the process
 had held when the phase ended.
 
-**A dependency checked once** (#4299). `sable check` and `sable lint` of a
-workspace's members check each after those it depends on, and a member goes
-by what its dependency's library was found to be (`MemberChecks`,
-Driver/CheckedProgram.sb), as a package's binary goes by its library's: of
-the dependency's files no body is bound, lowered or checked again, but where
-what the member adds may change what is said of it, and where the standard
-library's modules it uses are first checked, with it. `sable build` does so
-for its members that are a library alone. `--timings` counts the bodies
-checked and those checked before. What a member's check found is held only
-while a later one needs it, and is not kept from one command to the next. Of
-one whose answer is read instead, what a build says of it as a library alone
-is asked for (`target/<profile>/cache/checked/<package>.json`, below), which is
-under the text of its files and of all it depends on: where that is that
-nothing is wrong and nothing to warn of, a member that depends on it binds none
-of its bodies either, and lowers of them what it reaches, as of the standard
-library (#6586, `PackageBuilder.checkedBefore`). The same is asked of what the
-member adds as above, any method of the dependency's classes being taken as
-called. A dependency that is the smaller part of the program is checked with
-it, which has its modules checked side by side.
+**A dependency checked once** (#4299, #6615). The bodies of a package's
+library are bound, lowered and checked by the first check that has them, and
+by no other: `sable check`, `sable lint` and `sable build` of a package go by
+what a check found of each package it depends on (`KnownPackages`,
+Driver/KnownPackages.sb), of this command or of one before it, a member of the
+workspace or not. A member is checked after those it depends on, and its check
+finds it of those too that are no members, or of which nothing is known. Of
+the files of a package that is known no body is bound, lowered or checked
+again, nor are its generic functions' instances that its own check had; what
+the package above makes of them, an instance for a type of its own, is lowered
+with it. `--timings` counts the `bodies checked` and those `checked before`.
+
+What is known of a package is in `target/<profile>/cache/checked/<package>.known`:
+what the compiler warned of in it, the lints aside, and of each of its functions
+what root inference said, which the callers' checks need. It is under a key
+that holds the compiler, the target and, of the package and of each that it
+depends on, every file's path and text, what `#embed` reads and what it is
+parsed with (its features, `#if` symbols, profile and generators' attributes):
+a change of any of these, and the package is checked again, with all that depend
+on it. A record that is cut short, or of another format, is none.
+
+The rest of what an answer hangs on is the program above, and is asked of each
+one, once its declarations are bound. A module sees nothing of one that it does
+not import (SE-0444), so what is declared after a package's modules changes them
+in one way only (`Compilation.standBefore`): by a conformance of a type they
+know to a protocol they know. Then, or where a file of the program is of one of
+their modules and `Compilation.leavesAsTheyAre` finds that it may be seen, the
+package is checked with the program, as if nothing was known, and `--timings`
+says which and why. A class derived from one of the package's makes the calls
+of its methods dispatch: in a check those of an open class do in any case
+(`SilGen.check`'s `dispatchesOpen`), which may find an error that is none, and
+hides none. So an error found on SIL is looked for again with the program
+lowered as it is and nothing known: what is said is what a check of the whole
+says.
 
 A build only checks a member that is a library, with its files and its
 dependencies' alone. `sable check` writes the answer of that beside its own

@@ -460,7 +460,11 @@ struct PackageBuilder {
 
         let runtime = PackageBuilder.runtimeProfileOf(workspace, request)
         let selected = MemberChecks.dependenciesFirst(graph, try PackageBuilder.selected(workspace, request.packageNames))
-        let checks = MemberChecks(graph, selected.filter { $0.bins.isEmpty })
+        let checks = MemberChecks(graph, selected.filter { $0.bins.isEmpty }, cache: Path.join(output, "cache"))
+        defer {
+            checks.write()
+        }
+
         try PackageBuilder.checkExecutableNames(selected, request.bin)
         steps.expect(PackageBuilder.programs(selected, request))
         for member in selected {
@@ -595,38 +599,6 @@ struct PackageBuilder {
         return (file: Path.join(Path.join(cache, "checked"), ResultCache.fileName(member) + ".json"), key: ResultCache.key(trees, "build|\(graph.builds?.triple ?? "host")\(denyReflection ? "|deny-reflection" : "")"))
     }
 
-    /// What the check of a member that has the files 'program' goes by:
-    /// one of this run (MemberChecks.before), or a library it depends on that
-    /// an earlier run found nothing wrong with, and nothing to warn of, in the
-    /// files it has now ('libraryAnswer'), where that has more of them. Its
-    /// bodies are not bound again, and its functions lowered where reached,
-    /// as the standard library's are. Not one that is the smaller part of the
-    /// program, which is checked with its modules apart then.
-    static fn checkedBefore(_ graph: PackageGraph, _ member: String, _ program: SourceFile[], _ generated: GeneratedSources, _ cache: String, optimize: Bool, _ checks: MemberChecks) throws(PackageError) -> CheckedProgram? {
-        let before = checks.before(member)
-        let answers = Path.join(cache, "checked")
-        let known = graph.closure(member).map({ $0.name }).filter { name in
-            name != member && File.exists(Path.join(answers, ResultCache.fileName(name) + ".json"))
-        }
-
-        let same = known.map({ (name: $0, all: graph.closure($0)) }).filter { !$0.all.contains(where: { checks.changed.contains($0.name) }) }
-        let largest = same.sorted(by: { $0.all.count > $1.all.count })
-        let size = program.reduce(0) { $0 + $1.length }
-        for (name, _) in largest.prefix(3) {
-            let trees = try PackageBuilder.program(graph, name, none, generated, optimize: optimize, deferred: true)
-            if trees.isEmpty || trees.count <= (before?.files.count ?? 0) || trees.reduce(0, { $0 + $1.length }) * 2 < size {
-                continue
-            }
-
-            let (file, key) = PackageBuilder.libraryAnswer(graph, name, trees, cache)
-            if let said = ResultCache.read(file, key), said.errors.isEmpty, said.warnings.isEmpty {
-                return CheckedProgram(trees, library: Library.forProgram(trees, trees[0].options), warnings: [], functions: .ofAnotherRun(), isWhole: false)
-            }
-        }
-
-        return before
-    }
-
     /// Where a build of a profile puts what it makes for a target, this
     /// machine's where none: another's in a directory of its own.
     static fn outputDirectory(_ workspace: Workspace, _ target: NativeTarget?, _ profile: String) -> String {
@@ -655,7 +627,7 @@ struct PackageBuilder {
         let trees = try PackageBuilder.program(graph, member.name, none, generated, optimize: !profile.debugAssertions, deferred: true)
         BuildTimings.end(timings, "read", started)
         if trees.isEmpty {
-            checks.checked(member.name, none)
+            checks.checked(member.name)
             return (errors: [], warnings: [])
         }
 
@@ -679,7 +651,7 @@ struct PackageBuilder {
 
         BuildTimings.end(timings, "result cache", started)
         if let said = known {
-            checks.checked(member.name, none)
+            checks.checked(member.name)
             return (errors: said.errors, warnings: said.warnings)
         }
 
@@ -689,17 +661,20 @@ struct PackageBuilder {
         SourceFile.parseAll(trees)
         BuildTimings.end(timings, "parse", started)
         started = BuildTimings.start(timings)
-        let before = try PackageBuilder.checkedBefore(graph, member.name, trees, generated, cache, optimize: !profile.debugAssertions, checks)
+        var packages = checks.packages(member.name, trees, own: trees)
         BuildTimings.end(timings, "checked before", started)
-        let checked = Pipeline.checkAndLint(LintProgram(files: trees, linted: []).unread(), .`default`, before: before, timings: timings)
+        let program = LintProgram(files: trees, linted: []).unread()
+        let unknown = packages.unknown
+        let checked = Pipeline.checkAndLint(program, .`default`, packages: packages, asking: unknown.map { packages.program($0, in: program.files) }, timings: timings)
         var errors = checked.errors
         let warnings = checked.warnings
         if errors.isEmpty && denyReflection {
             errors = Pipeline.reflectionDenied(trees)
         }
 
-        checks.checked(member.name, checked.checked)
         started = BuildTimings.start(timings)
+        checks.learn(checked.checked, unknown, checked.parts, &packages)
+        checks.checked(member.name)
         ResultCache.write(kept, key, errors, warnings)
         IncrementalBuild.writeFields(fieldsPath, key, fields)
         BuildTimings.end(timings, "result cache", started)

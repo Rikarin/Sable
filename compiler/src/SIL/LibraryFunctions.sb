@@ -37,14 +37,7 @@ public final class LibraryFunctions {
     /// No more are added then.
     static var most: Int => 40_000
 
-    static var format: String => "sable-library-functions-1"
-
-    /// Whether a function of a class is among them, as each one of them calls is.
-    fn reach(_ type: NamedTypeSymbol) -> Bool {
-        let name = SilGen.qualifiedName(type)
-        let (member, generic) = (name + ".", name + "<")
-        return found.contains(where: { function, _ in function.hasPrefix(member) || function.hasPrefix(generic) })
-    }
+    static var format: String => "sable-library-functions-3"
 
     /// The name a message shows a function by, "" for its own, and what root
     /// inference found of it, added to 'summaries'; none of one not here.
@@ -53,6 +46,11 @@ public final class LibraryFunctions {
             return none
         }
 
+        return LibraryFunctions.take(name, text, &summaries)
+    }
+
+    /// 'take' of a function's own text.
+    static fn take(_ name: String, _ text: String, _ summaries: inout RootSummaries) -> String? {
         let parts = text.split(separator: '\t')
         guard parts.count == 5 else {
             return none
@@ -81,19 +79,12 @@ public final class LibraryFunctions {
     /// library: none where that is nothing more.
     public fn adding(_ checked: CheckedFunctions) -> LibraryFunctions? {
         var all = found
-        for name in checked.ofLibrary {
-            guard found[name] == none, let shown = checked.functions[name] else {
-                continue
-            }
-
-            let known = checked.summaries
-            let local = known.localResults[name].map({ "=" + $0 }) ?? "-"
-            let line = [shown, LibraryFunctions.words(known.summaries[name]), LibraryFunctions.words(known.escapes[name]), LibraryFunctions.words(known.stores[name]), local]
-            if name.contains("\t") || name.contains("\n") || line.contains(where: { $0.contains("\t") || $0.contains("\n") }) {
+        for (name, home) in checked.homes where home.isEmpty && found[name] == none && checked.functions[name] != none {
+            guard let line = checked.line(name) else {
                 return none
             }
 
-            all[name] = line.joined(separator: "\t")
+            all[name] = line
         }
 
         return all.count == found.count || all.count > LibraryFunctions.most ? none : LibraryFunctions(all)
@@ -117,8 +108,7 @@ public final class LibraryFunctions {
         }
 
         lines.sort()
-        let body = lines.joined(separator: "\n")
-        return "\(LibraryFunctions.format) \(lines.count)\n" + body
+        return "\(LibraryFunctions.format) \(lines.count)\n" + lines.joined(separator: "\n")
     }
 
     /// Those a text written has; none of one that is not whole.
@@ -161,32 +151,78 @@ public final class LibraryFunctions {
     }
 }
 
-extension SilGen {
-    /// Whether a function is the library's, and so is all it is lowered for:
-    /// every program with the library, known to check cleanly, that asks for
-    /// one of this name has the same (LibraryFunctions). Of the files
-    /// 'onDemand' picks, some are the program's own, checked before.
-    fn isLibraryAlone(_ model: SemanticModel, _ substitution: TypeSubstitution) -> Bool {
-        return isLibraryFile(model.tree) && !instancesAlike.standing && substitution.parameters.allSatisfy { parameter in
-            self.substitutedByLibrary(substitution.lookup(parameter))
+/// What checks found of the functions of packages a program depends on, as
+/// they are in it: of each what 'CheckedFunctions.line' writes, by name.
+/// One has not all that those call: what root inference found of a function
+/// holds for what it calls too.
+public final class PackageFunctions {
+    var found: Dictionary<String, String> = [:]
+
+    public init() { }
+
+    public fn add(_ functions: Dictionary<String, String>) {
+        found.reserveCapacity(found.count + functions.count)
+        for (name, text) in functions {
+            found[name] = text
         }
     }
 
-    private fn substitutedByLibrary(_ type: TypeSymbol?) -> Bool {
+    /// As LibraryFunctions.take.
+    fn take(_ name: String, _ summaries: inout RootSummaries) -> String? {
+        return found[name].flatMap { LibraryFunctions.take(name, $0, &summaries) }
+    }
+}
+
+extension SilGen {
+    /// The files of the program that a function and the types it is lowered
+    /// for are declared in, a line each: any program with those, and the
+    /// standard library, that asks for one of this name has the same, where
+    /// it cannot change how they lower. "" for one of the standard library
+    /// alone, known to check cleanly; none where that is not followed.
+    fn homeOf(_ model: SemanticModel, _ substitution: TypeSubstitution) -> String? {
+        if instancesAlike.standing {
+            return none
+        }
+
+        var files: String[] = []
+        homeOf(model.tree, &files)
+        for parameter in substitution.parameters {
+            if !homeOf(substitution.lookup(parameter), &files) {
+                return none
+            }
+        }
+
+        files.sort()
+        return files.joined(separator: "\n")
+    }
+
+    private fn homeOf(_ type: TypeSymbol?, _ files: inout String[]) -> Bool {
         if let array = type as? ArrayTypeSymbol {
-            return array.arrayKind == .Grow && substitutedByLibrary(array.elementType)
+            return array.arrayKind == .Grow && homeOf(array.elementType, &files)
         }
 
         if let optional = type as? OptionalTypeSymbol {
-            return substitutedByLibrary(optional.underlyingType)
+            return homeOf(optional.underlyingType, &files)
         }
 
         if let tuple = type as? TupleTypeSymbol {
-            return tuple.elementTypes.allSatisfy { self.substitutedByLibrary($0) }
+            for element in tuple.elementTypes {
+                if !homeOf(element, &files) {
+                    return false
+                }
+            }
+
+            return true
         }
 
-        guard let named = type as? NamedTypeSymbol, named.typeArguments.allSatisfy({ self.substitutedByLibrary($0) }) else {
+        guard let named = type as? NamedTypeSymbol else {
             return false
+        }
+
+        for argument in named.typeArguments {
+            if !homeOf(argument, &files) {
+                return false
+            }
         }
 
         if named.typeKind == .Builtin {
@@ -199,8 +235,19 @@ extension SilGen {
             return false
         }
 
-        return isLibraryFile(tree)
+        homeOf(tree, &files)
+        return true
     }
 
-    private fn isLibraryFile(_ tree: SourceFile) -> Bool => onDemand?(tree) == true && CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(tree))
+    private fn homeOf(_ tree: SourceFile, _ files: inout String[]) {
+        // The program may bring files of the library, which are its own.
+        let isOwn = compilation.asked.map({ $0.contains(tree) }) ?? (onDemand?(tree) != true)
+        if !isOwn && CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(tree)) {
+            return
+        }
+
+        if !files.contains(tree.path) {
+            files.append(tree.path)
+        }
+    }
 }

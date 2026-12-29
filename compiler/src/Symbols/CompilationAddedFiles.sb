@@ -50,6 +50,12 @@ extension Compilation {
     /// the files have alone, said of the others' class. With none said, there
     /// is none without those.
     public fn standAlone(_ files: SourceFile[], library: SourceFile[], cycles: Bool) -> Bool {
+        // Modules after theirs, which they do not import, they name nothing of.
+        let after = AddedFiles(self, files, library)
+        if after.areOnlyAfter() && after.gatherInherited() {
+            return !(cycles && after.derives)
+        }
+
         let added = AddedFiles(self, files, library)
         return added.changeNothing() && !(cycles && added.derives) && added.areUnnamed()
     }
@@ -59,6 +65,11 @@ extension Compilation {
     /// that no file of 'files' is to mean by them ('leavesUnnamed', asked
     /// where their bodies are bound); none where 'files' do not stand alone.
     public fn namesBeside(_ files: SourceFile[], library: SourceFile[], cycles: Bool) -> Set<String>? {
+        let after = AddedFiles(self, files, library)
+        if after.areOnlyAfter() && after.gatherInherited() {
+            return cycles && after.derives ? none : Set()
+        }
+
         let added = AddedFiles(self, files, library)
         return added.changeNothing() && !(cycles && added.derives) ? added.givenNames : none
     }
@@ -143,6 +154,9 @@ final class AddedFiles {
     /// The classes of the known files that others derive from.
     var inherited: NamedTypeSymbol[] = []
 
+    /// What 'areOnlyAfter' found that kept it from being so.
+    var why: String = ""
+
     /// The members extensions give known types.
     var given: (type: NamedTypeSymbol, name: String)[] = []
 
@@ -207,6 +221,7 @@ final class AddedFiles {
     fn areOnlyAfter() -> Bool {
         for tree in known {
             guard let name = tree.moduleName else {
+                why = "\(tree.path) is of no module"
                 return false
             }
 
@@ -214,7 +229,8 @@ final class AddedFiles {
         }
 
         for tree in known {
-            if tree.header.imports.contains(where: { !self.knownModules.contains($0) }) {
+            if let missing = tree.header.imports.first(where: { !self.knownModules.contains($0) }) {
+                why = "\(tree.path) imports \(missing)"
                 return false
             }
         }
@@ -226,6 +242,7 @@ final class AddedFiles {
 
             let name = tree.header.moduleName ?? Compilation.impliedEntryModule
             if knownModules.contains(name) {
+                why = "\(tree.path) is of its module \(name)"
                 return false
             }
 
@@ -236,12 +253,18 @@ final class AddedFiles {
                 unseen.insert(last)
             }
 
-            if !(extensionsIn[tree] ?? []).allSatisfy({ self.conformsNothingKnown($0) }) {
+            if let ext = (extensionsIn[tree] ?? []).first(where: { !self.conformsNothingKnown($0) }) {
+                why = "\(tree.path) conforms \(ext.extendedType.name) to a protocol it knows"
                 return false
             }
         }
 
-        return unseen.isEmpty || AddedFiles.tokens(unseen, files, first: true).isEmpty
+        if let (tree, token) = unseen.isEmpty ? none : AddedFiles.tokens(unseen, files, first: true).first {
+            why = "\(tree.path) writes \(token.text), a module's last name"
+            return false
+        }
+
+        return true
     }
 
     /// Keeps the known files' classes that a file beyond them derives from;

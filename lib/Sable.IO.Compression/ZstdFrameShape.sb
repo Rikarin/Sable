@@ -1,0 +1,55 @@
+module Sable.IO.Compression
+
+/// How an encoder goes about a frame: the level's parameters for as many bytes
+/// as there are to be, and how much memory they ask for.
+struct ZstdFrameShape {
+    let parameters: ZstdLevel
+
+    /// How many bytes a block has at most: no more than the window.
+    let blockSize: Int
+
+    /// How many bytes a block here has at most: no more than there are to be.
+    let mostInBlock: Int
+
+    /// How many bytes the window has, with room to spare.
+    let windowSize: Int
+
+    /// About how many places there are to be, for a parser whose tables are
+    /// put back after.
+    let places: Int
+
+    /// Of a frame of so many bytes, or -1 where that is not known, after a
+    /// dictionary of `known`.
+    init(level: Int, windowLog: Int?, known: Int, contentSize: Int) {
+        let size = contentSize < 1 << 60 ? contentSize : 1 << 60
+        var made = ZstdLevel(level: level, expecting: size < 0 ? .max : size + known)
+        if let log = windowLog {
+            made.windowLog = size < 0 || log < made.windowLog ? log : made.windowLog
+            made.reach = 1 << made.windowLog
+        } else if size < 0 && known > 1 << made.windowLog {
+            // The whole dictionary in reach of the first bytes at least.
+            while made.windowLog < 27 && 1 << made.windowLog < known {
+                made.windowLog += 1
+            }
+
+            made.reach = 1 << made.windowLog
+        }
+
+        // Of a small message after a dictionary each match counts: the first
+        // found is not taken before the next place is looked at.
+        if made.strategy == .Greedy && size >= 0 && size < known {
+            made.strategy = .Lazy
+        }
+
+        parameters = made
+        blockSize = made.reach < ZstdBlocks.maxBlock ? made.reach : ZstdBlocks.maxBlock
+        let reach = 1 << made.windowLog
+        mostInBlock = size >= 0 && size < blockSize ? size : blockSize
+        // What all of is in reach is never moved on: it has room for itself. A
+        // dictionary's window has room for all that its level is used for.
+        let isInReach = size >= 0 && size + known <= reach
+        let spare = (reach > 524288 ? reach : 524288) + (known > 0 ? blockSize : mostInBlock)
+        windowSize = 64 + (isInReach ? (known > 0 ? reach : size) : (known > reach ? known : reach) + spare)
+        places = size < 0 ? .max : size + 8
+    }
+}

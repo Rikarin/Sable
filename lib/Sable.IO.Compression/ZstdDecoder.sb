@@ -106,6 +106,29 @@ public final class ZstdDecoder: Decompressor {
         announced = 0
     }
 
+    /// Ready for other bytes, as a decoder just made is, by the same limits and
+    /// dictionary: what it had of a frame, and an error it threw, are dropped.
+    /// Its memory is kept, and is as much as the largest frame took.
+    ///
+    /// ```sable
+    /// let decoder = ZstdDecoder()
+    /// for message in [[1, 2, 3], [4, 5, 6, 7]] as U8[][] {
+    ///     var bytes = ByteBuffer()
+    ///     decoder.reset()
+    ///     let step = try! decoder.decompress(Zstd.compress(message), into: &bytes)
+    ///     assert(step.status == .Finished && bytes.bytes == message)
+    /// }
+    /// ```
+    public fn reset() {
+        input.reset()
+        window.reset()
+        stage = .Start
+        hadFrame = false
+        totalRead = 0
+        totalWritten = 0
+        announced = 0
+    }
+
     public static var isConcatenable: Bool => true
 
     public var isFinished: Bool => (stage == .Start && hadFrame && input.count == 0 || stage == .Finished) && window.pending == 0
@@ -223,14 +246,7 @@ public final class ZstdDecoder: Decompressor {
         }
 
         unsafe {
-            // As much of a magic number as there is, and more than that only
-            // where it is one.
-            let have = count < 4 ? count : 4
-            let mask = have == 4 ? 0xFFFF_FFFF : (1 << (8 * have)) - 1
-            let word = (load32(at) unchecked as Int) & mask
-            let isFrame = word == (0xFD2F_B528 & mask)
-            let isSkippable = (word & ~0xF) == (0x184D_2A50 & mask & ~0xF)
-            if !isFrame && !isSkippable {
+            guard let kind = ZstdFrameHeader.kind(at, count) else {
                 if hadFrame {
                     stage = .Finished
                     return true
@@ -243,7 +259,7 @@ public final class ZstdDecoder: Decompressor {
                 return false
             }
 
-            if !isFrame {
+            if kind == .Skippable {
                 if count < 8 {
                     return false
                 }
@@ -255,54 +271,15 @@ public final class ZstdDecoder: Decompressor {
                 return true
             }
 
-            if count < 5 {
+            guard let (header, size) = try ZstdFrameHeader.read(at, count) else {
                 return false
             }
 
-            let descriptor = load8(at + 4)
-            let isSingle = (descriptor & 0x20) != 0
-            let idSize = (descriptor & 3) == 3 ? 4 : descriptor & 3
-            let sizeFlag = descriptor >> 6
-            let sizeSize = sizeFlag == 0 ? (isSingle ? 1 : 0) : 1 << sizeFlag
-            let header = 5 + (isSingle ? 0 : 1) + idSize + sizeSize
-            if count < header {
-                return false
-            }
-
-            if (descriptor & 8) != 0 {
-                throw .Corrupt("a frame header of no known kind")
-            }
-
-            var from = at + 5
-            var windowSize = 0
-            if !isSingle {
-                let code = load8(from)
-                from += 1
-                let base = 1 << (10 + (code >> 3))
-                windowSize = base + base / 8 * (code & 7)
-            }
-
-            let id = idSize == 0 ? 0 : (idSize == 1 ? load8(from) : (idSize == 2 ? load16(from) : load32(from) unchecked as Int))
-            from += idSize
-            contentSize = match sizeSize {
-                case 0 => -1
-                case 1 => load8(from)
-                case 2 => load16(from) + 256
-                case 4 => load32(from) unchecked as Int
-                case _ => load64(from) unchecked as Int
-            }
-
-            from += sizeSize
-            if sizeSize == 8 && contentSize < 0 {
-                throw .Corrupt("a frame of more bytes than there are")
-            }
-
-            if isSingle {
-                windowSize = contentSize
-            }
-
-            if id != 0 && id != (dictionary?.id ?? 0) unchecked as Int {
-                throw .DictionaryNeeded(id: id unchecked as U32)
+            let id = header.dictionaryId
+            let windowSize = header.windowSize
+            contentSize = header.contentSize ?? -1
+            if id != 0 && id != dictionary?.id {
+                throw .DictionaryNeeded(id: id)
             }
 
             if windowSize > maximumWindow {
@@ -314,11 +291,11 @@ public final class ZstdDecoder: Decompressor {
             }
 
             maximumBlock = windowSize < ZstdBlocks.maxBlock ? windowSize : ZstdBlocks.maxBlock
-            hasChecksum = (descriptor & 4) != 0
+            hasChecksum = header.hasChecksum
             frameLength = 0
             hash = XxHash64()
             hadFrame = true
-            input.position = from
+            input.position = at + size
             window.forget()
             let known = dictionary == none ? 0 : dictionary!.content.count
             let reach = contentSize >= 0 && contentSize < windowSize ? contentSize : windowSize

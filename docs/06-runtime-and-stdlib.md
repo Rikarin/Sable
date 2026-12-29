@@ -3748,7 +3748,12 @@ runs the codecs in `tests/compiler/codegen/compression-tests.sb`.
   below 0, and their parameters: hash tables (1 to 4), rows of the last places
   with a hash and eight more bits of it beside each (5 to 13), a tree of
   places and the parse of least bits over a whole block (14 to 22). It does
-  not split blocks by their content, nor write several at once.
+  not split blocks by their content, nor write several at once. An encoder that
+  is `reset` keeps its tables and does not clear them: the next frame's places
+  are counted on from the last's, so that every one in them is out of reach.
+  One told its content's length chooses smaller tables, and writes it in the
+  frame, where `Zstd.frameHeader(of:)` reads it, with the window's size and
+  the dictionary's number.
 - **Brotli** decodes by tables of eight bits, the bits in variables across a
   whole run of commands. The static dictionary, its transforms and its context
   tables are RFC 7932's, made into a source file by

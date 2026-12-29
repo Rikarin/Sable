@@ -3040,7 +3040,8 @@ the parameter's elements, as `let p: (F32, F32) = (0, 1)` does: `remap(x, from:
 A leading dot is for the overload whose parameter's type has a member of that
 name, a built-in one's too: `grid[.All]` is the subscript of a union with an
 `All`, not one of an Int. A type parameter of the code around has the members
-its constraints give, and no other. Of two members of extensions of one type that fit
+its constraints give, and no other: where a `T: Named` is wanted, `.named(1)` is
+`T.named(1)`, and so it is of an associated type, `T.Item`. Of two members of extensions of one type that fit
 alike, the one whose extension says what a type parameter is (`where T == F32`)
 is chosen over one that says what it conforms to (`where T: Numeric`).
 
@@ -4031,8 +4032,8 @@ destroyed and `pool` is where it was. Until then `pool.alloc(…)` is refused
 (S3061), and an allocation in the same region by another name, a struct's
 field or a function that has it traps, in a release build too.
 
-A region is a value of the type `Region`, passed on (`in: arena`) and put in a
 A region has a name, by which values are allocated in it: `region { … }` is S1004.
+A region is a value of the type `Region`, passed on (`in: arena`) and put in a
 struct, a tuple, an optional or an array as any other; what holds one, and what
 is allocated through it, is held to the region as a reference into it is
 (S3061), and an object holds only one no block ends, a `FrameAllocator`'s.

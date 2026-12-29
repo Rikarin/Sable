@@ -1,0 +1,211 @@
+module Compiler.SIL
+
+import Sable.Collections
+import Sable.Text
+
+/// What a function is, written without a name of a field, a case or a value:
+/// each by its number. It is what a check compares beside the function's text
+/// (KeptParts.checkJoined), which it shares nothing with: a text that says
+/// too little, as one that named a field and not which of two of the name
+/// (#6623), says the same of two functions that differ, and its reader makes
+/// the one of the other.
+///
+/// Not written are a function's 'end' and its references held for the root
+/// checker, which only a function just lowered has, and what a message calls
+/// a method ('ClassMethodInst.shown').
+public struct SilFacts {
+    let builder: TextBuilder = TextBuilder()
+    var values: Dictionary<SilValue, Int> = [:]
+    var blocks: Dictionary<SilBlock, Int> = [:]
+
+    /// The types written with what they hold, once each.
+    var told: Set<String> = Set()
+
+    public static fn of(_ function: SilFunction) -> String {
+        var facts = SilFacts()
+        facts.write(function)
+        return facts.builder.build()
+    }
+
+    mutating fn write(_ function: SilFunction) {
+        for block in function.blocks {
+            blocks[block] = blocks.count
+            for argument in block.arguments {
+                values[argument] = values.count
+            }
+
+            for instruction in block.instructions {
+                values[instruction] = values.count
+            }
+        }
+
+        builder.append("function inline \(function.inline == .Always ? 1 : function.inline == .Never ? 2 : 0)")
+        builder.append(" vectorized \(function.vectorized) derived \(function.derived) scopes \(function.scopes.count) decisions \(function.decisions.count)")
+        builder.append(" roots \(function.resultRoots.map({ SilFacts.list($0) }) ?? "-") parameters \(function.parameterNames.joined(separator: ","))\n")
+        for block in function.blocks {
+            builder.append("block")
+            for argument in block.arguments {
+                builder.append(argument.isGuaranteed ? " guaranteed" : " owned")
+                type(argument.type)
+            }
+
+            builder.append("\n")
+            for instruction in block.instructions {
+                write(instruction)
+            }
+        }
+    }
+
+    mutating fn write(_ instruction: SilInstruction) {
+        builder.append(instruction.opcode)
+        for operand in instruction.operands {
+            builder.append(" \(values[operand] ?? -1)")
+        }
+
+        if instruction.hasResult {
+            type(instruction.type)
+        }
+
+        builder.append(SilFacts.own(instruction))
+        if let destroyed = instruction as? DestroyValueInst {
+            builder.append(" taking \(SilFacts.list(destroyed.taking.map({ values[$0] ?? -1 })))")
+        } else if let destroyed = instruction as? DestroyAddrInst {
+            builder.append(" taking \(SilFacts.list(destroyed.taking.map({ values[$0] ?? -1 })))")
+        } else if let branch = instruction as? BranchInst {
+            to(branch.target)
+        } else if let branch = instruction as? CondBranchInst {
+            to(branch.whenTrue)
+            to(branch.whenFalse)
+        } else if let applied = instruction as? TryApplyInst {
+            type(applied.resultType)
+            to(applied.normal)
+            to(applied.error)
+        } else if let switched = instruction as? SwitchEnumInst {
+            for (caseIndex, target) in switched.cases {
+                builder.append(" \(caseIndex)")
+                to(target)
+            }
+
+            if let other = switched.defaultTarget {
+                builder.append(" default")
+                to(other)
+            }
+        }
+
+        if let at = instruction.location {
+            builder.append(" at \(at.line):\(at.column):\(at.scope)\(at.inlined == none ? "" : " inlined")")
+        }
+
+        builder.append(instruction.inlinedSite.map({ " site \($0)" }) ?? "")
+        builder.append("\n")
+    }
+
+    mutating fn to(_ block: SilBlock) {
+        builder.append(" to \(blocks[block] ?? -1)")
+    }
+
+    /// A type by its name, and where one of the program's is met first, what
+    /// it holds, in order.
+    mutating fn type(_ type: SilType) {
+        let name = type.description
+        builder.append(" $\(name)")
+        guard type is NominalType, told.insert(name) else {
+            return
+        }
+
+        builder.append("{")
+        if let held = type as? StructType {
+            for field in held.fields {
+                builder.append(" \(field.name): \(field.type.description)")
+            }
+        } else if let held = type as? ClassType {
+            for field in held.fields {
+                builder.append(" \(field.name): \(field.type.description)")
+            }
+        } else if let held = type as? EnumType {
+            for each in held.cases {
+                builder.append(" \(each.name): \(each.payload?.description ?? "-")")
+            }
+        }
+
+        builder.append("}")
+    }
+
+    static fn list(_ numbers: Int[]) -> String => "(\(numbers.map({ "\($0)" }).joined(separator: ",")))"
+
+    /// What an instruction says beside its operands, its type and where it
+    /// goes.
+    static fn own(_ instruction: SilInstruction) -> String {
+        if let each = instruction as? IntegerLiteralInst {
+            return " \(each.wideValue)"
+        } else if let each = instruction as? FloatLiteralInst {
+            return " \(SilPrinter.roundTrip(each.value))"
+        } else if let each = instruction as? MetadataInst {
+            return " \(each.described.description)"
+        } else if let each = instruction as? StringLiteralInst {
+            return " \(each.value.utf8.count) \(each.value)"
+        } else if let each = instruction as? BytesLiteralInst {
+            return " \(each.bytes)"
+        } else if let each = instruction as? BuiltinInst {
+            return " \(each.name) \(each.inBounds) \(each.noOverflow) \(each.reassociate) \(each.always) \(each.aliasScope)"
+        } else if let each = instruction as? StructInst {
+            return " \(each.borrowed)"
+        } else if let each = instruction as? StructExtractInst {
+            return " \(each.fieldIndex)"
+        } else if let each = instruction as? StructTakeInst {
+            return " \(each.fieldIndex)"
+        } else if let each = instruction as? StructElementAddrInst {
+            return " \(each.fieldIndex)"
+        } else if let each = instruction as? TupleExtractInst {
+            return " \(each.element)"
+        } else if let each = instruction as? TupleElementAddrInst {
+            return " \(each.element)"
+        } else if let each = instruction as? EnumPayloadAddrInst {
+            return " \(each.caseIndex)"
+        } else if let each = instruction as? EnumInst {
+            return " \(each.caseIndex) \(each.borrowed)"
+        } else if let each = instruction as? CondFailInst {
+            return " \(each.message)"
+        } else if let each = instruction as? AllocStackInst {
+            return " \(each.variableName ?? "-") \(each.unmanaged)"
+        } else if let each = instruction as? LoadInst {
+            return " \(each.kind == .Trivial ? 0 : each.kind == .Copy ? 1 : 2) \(each.isHeld) \(each.leavesReference)"
+        } else if let each = instruction as? StoreInst {
+            return " \(each.kind == .Init ? 0 : 1) \(each.intoFresh)"
+        } else if let each = instruction as? LoadBorrowInst {
+            return " \(each.isStill)"
+        } else if let each = instruction as? UnownedCopyValueInst {
+            return " \(each.storage?.description ?? "-")"
+        } else if let each = instruction as? StrongCopyUnownedValueInst {
+            return " \(each.borrowed)"
+        } else if let each = instruction as? DestroyValueInst {
+            return " \(each.uncounted) \(each.reuse)"
+        } else if let each = instruction as? DestroyAddrInst {
+            return " \(each.uncounted) \(each.reuse)"
+        } else if let each = instruction as? AllocRefInst {
+            return " \(each.onStack) \(each.unassigned) \(each.reuse)"
+        } else if let each = instruction as? RefElementAddrInst {
+            return " \(each.fieldIndex)"
+        } else if let each = instruction as? UncheckedRefCastInst {
+            return " \(each.layout)"
+        } else if let each = instruction as? OwnedUpcastInst {
+            return " \(each.layout)"
+        } else if let each = instruction as? ClassMethodInst {
+            return " \(each.method)"
+        } else if let each = instruction as? GlobalAddrInst {
+            return " \(each.global) \(each.isReady)"
+        } else if let each = instruction as? FunctionRefInst {
+            return " \(each.function)"
+        } else if let each = instruction as? ApplyInst {
+            return " lent \(SilFacts.list(each.lent)) reads \(SilFacts.list(each.reads)) outs \(SilFacts.list(each.outs))"
+        } else if let each = instruction as? TryApplyInst {
+            return " lent \(SilFacts.list(each.lent)) reads \(SilFacts.list(each.reads)) outs \(SilFacts.list(each.outs))"
+        } else if let each = instruction as? CondBranchInst {
+            return " \(each.trueArgumentCount)"
+        } else if let each = instruction as? SwitchEnumInst {
+            return " \(each.takes)"
+        }
+
+        return ""
+    }
+}

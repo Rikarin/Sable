@@ -3724,7 +3724,9 @@ unit lowered whole, its functions, types and tables in the order of their
 names, so that the parts' keys do not hang on what was kept. What the front
 record finds reached by what lowering said (#996) is found before the
 passes. `SABLE_CHECK_FRONT=1` compares the module, before the passes, with
-the unit lowered whole: each function's SIL and linkage, what is registered,
+the unit lowered whole: each function's SIL, as text and by its numbers
+(`SilFacts`: a field's index, not only its name, which another field may
+have), and linkage, what is registered,
 the roots, types, asks and what it relied on. Which body had a type
 registered with the runtime, or asked another unit for its tables, is not
 known: what one that is gone did lasts, unused, until the unit is next

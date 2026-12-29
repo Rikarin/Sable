@@ -225,7 +225,7 @@ extension SemanticModel {
         // Base types and extensions bind with the signatures.
         compilation.typeBinder.forceAll()
         var members: Symbol[] = []
-        var seen = Set<String>()
+        var seen: Dictionary<String, Symbol[]> = [:]
         var visited: TypeSymbol[] = []
         collectMembers(type, scope, &visited, &seen, &members)
         return members
@@ -245,7 +245,7 @@ extension SemanticModel {
         let instance: (Symbol) -> Bool = { !Binder.isStaticMember($0) }
         compilation.typeBinder.forceAll()
         var candidates: Symbol[] = []
-        var keys = Set<String>()
+        var keys: Dictionary<String, Symbol[]> = [:]
         var visited: TypeSymbol[] = []
         collectMembers(type, none, &visited, &keys, &candidates)
 
@@ -304,48 +304,37 @@ extension SemanticModel {
         return none
     }
 
-    fn collectMembers(_ current: TypeSymbol, _ scope: FileScope?, _ visited: inout TypeSymbol[], _ seen: inout Set<String>, _ members: inout Symbol[]) {
+    /// The members of a type and then of what it has members from, nearest
+    /// first: an overload each (#4279), and none that a nearer type's hides
+    /// from a call. 'seen' has the members met, by their names.
+    fn collectMembers(_ current: TypeSymbol, _ scope: FileScope?, _ visited: inout TypeSymbol[], _ seen: inout Dictionary<String, Symbol[]>, _ members: inout Symbol[]) {
         if visited.contains(where: { $0.equals(current) }) {
             return
         }
 
         visited.append(current)
         if let named = current as? NamedTypeSymbol {
-            var explicits: Symbol[] = []
+            var own: Symbol[] = []
             for member in named.originalDefinition.members {
                 if member is ExtensionSymbol || member.name.isEmpty || !Visibility.reaches(member, scope) {
                     continue
                 }
 
-                if Binder.isExplicit(member) {
-                    explicits.append(member)
-                    continue
-                }
-
-                let key = member.name + SemanticModel.arity(member)
-                if !seen.contains(key) {
-                    seen.insert(key)
-                    members.append(member)
-                }
+                own.append(member)
             }
 
             // An explicit implementation is its protocol's, whose
             // requirement is then not reached through this type either.
-            for member in explicits {
-                seen.insert(member.name + SemanticModel.arity(member))
+            SemanticModel.addLevel(own.filter { !Binder.isExplicit($0) }, &seen, &members)
+            for member in own where Binder.isExplicit(member) {
+                seen[member.name, default: []].append(member)
             }
 
             for baseType in named.originalDefinition.baseTypes {
                 collectMembers(baseType, scope, &visited, &seen, &members)
             }
         } else if let array = current as? ArrayTypeSymbol {
-            for member in compilation.arrayMembers(array) where Visibility.reaches(member, scope) {
-                let key = member.name + SemanticModel.arity(member)
-                if !seen.contains(key) {
-                    seen.insert(key)
-                    members.append(member)
-                }
-            }
+            SemanticModel.addLevel(compilation.arrayMembers(array).filter { Visibility.reaches($0, scope) }, &seen, &members)
         } else if let optional = current as? OptionalTypeSymbol {
             collectMembers(compilation.core.optional.construct([optional.underlyingType]), scope, &visited, &seen, &members)
         } else if let reference = current as? ReferenceTypeSymbol {
@@ -365,17 +354,49 @@ extension SemanticModel {
         }
     }
 
-    static fn arity(_ member: Symbol) -> String {
-        guard let function = member as? FunctionSymbol else {
-            return ""
+    /// Adds the members one type gives: all but those a nearer type's hide,
+    /// and one of those that extensions repeat for other conditions.
+    static fn addLevel(_ own: Symbol[], _ seen: inout Dictionary<String, Symbol[]>, _ members: inout Symbol[]) {
+        var level: Dictionary<String, Symbol[]> = [:]
+        for member in own {
+            let isHidden = seen[member.name]?.contains(where: { SemanticModel.isHidden(member, by: $0) }) ?? false
+            let isRepeated = level[member.name]?.contains(where: { SemanticModel.isRepeated(member, $0) }) ?? false
+            if isHidden || isRepeated {
+                continue
+            }
+
+            level[member.name, default: []].append(member)
+            members.append(member)
         }
 
-        var labels: String[] = []
-        for parameter in function.parameters {
-            labels.append(parameter.label ?? "_")
+        for (name, found) in level {
+            seen[name, default: []].append(contentsOf: found)
+        }
+    }
+
+    static fn isHidden(_ member: Symbol, by nearer: Symbol) -> Bool {
+        if member is FunctionSymbol || nearer is FunctionSymbol || member is FieldSymbol && nearer is FieldSymbol {
+            return Binder.hides(nearer, member)
         }
 
-        return "/" + labels.joined(separator: ",")
+        return true
+    }
+
+    /// Whether extensions repeat a member of a type for other conditions. Two
+    /// under one condition that are written alike differ in what their type
+    /// parameters are asked, or one would be declared twice.
+    static fn isRepeated(_ a: Symbol, _ b: Symbol) -> Bool {
+        guard let one = a as? FunctionSymbol, let other = b as? FunctionSymbol else {
+            return !(a is FunctionSymbol) && !(b is FunctionSymbol) && Binder.isStaticMember(a) == Binder.isStaticMember(b)
+        }
+
+        if let container = other.containingSymbol, Compilation.askAlike(one.containingSymbol, container) {
+            return false
+        }
+
+        return one.isStatic == other.isStatic && one.parameters.count == other.parameters.count && zip(one.parameters, other.parameters).allSatisfy { mine, theirs in
+            mine.passedLabel == theirs.passedLabel && mine.type.spelled(.Path) == theirs.type.spelled(.Path)
+        }
     }
 
     /// The token at a position: the one whose span holds it, or the word

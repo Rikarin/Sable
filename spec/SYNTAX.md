@@ -3100,7 +3100,13 @@ true (S3240 warns).
 
 A plain `as` does not look into an optional: `n as Int?` and `dog as Animal?`
 wrap, and `n as U8` of an `Int?` is refused (S3066). Unwrap it first, or ask
-with `as?` or `as!`.
+with `as?` or `as!`. A number converted to an optional of another is converted
+and then wrapped: `i as Int?` of an I32.
+
+Nor does a plain `as` ask what a union, an existential or a type parameter's
+value holds: `u as Int` of an `Int | String` and `x as Int` of an `any Any` are
+refused alike (S3066), and `as?` and `as!` ask. To what every value of the type is,
+it converts: `u as any Any`, `u as (Int | String | Bool)`.
 
 Of an optional, `is`, `as?`, `as!` and the patterns `is T` and `let x as T` ask
 of the value it holds: `none` is no `T`, and `as!` of it traps.

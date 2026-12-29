@@ -75,6 +75,10 @@ A conformance exists only if declared, in the type's declaration or an
 declared only in the module that defines `T` or the module that defines `P`.
 This guarantees at most one conformance per pair, globally, which is what makes
 `any P` sound and makes conformance lookup a static map rather than a search.
+The `T` of the pair is the type as declared, not one construction of it: a
+generic type, all optionals, and all arrays of one kind conform to a protocol
+once, whatever their arguments and whatever the conformance's conditions
+(S3053), so that no two conformances have to be shown never to overlap.
 
 Nor does what a conformance *means* depend on the program it is compiled
 into. The members that meet its requirements, and the protocol's defaults where

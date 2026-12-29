@@ -2055,9 +2055,10 @@ class LspSession:
             os.makedirs(os.path.dirname(at(new)), exist_ok=True)
             os.replace(at(old), at(new))
             out.append(f"{before} moved to {after}")
-            if before in texts:
-                texts[after] = texts.pop(before)
-                order[order.index(before)] = after
+            # Of a folder, each file in it.
+            for name in [n for n in order if n == before or n.startswith(before + "/")]:
+                texts[after + name[len(before):]] = texts.pop(name)
+                order[order.index(name)] = after + name[len(before):]
 
         for step in (edit or {}).get("documentChanges", []):
             kind = step.get("kind")

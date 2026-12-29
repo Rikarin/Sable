@@ -474,7 +474,8 @@ extension LanguageServer {
     /// The name in backquotes in the prose of the doc comments of
     /// documents — '`name`', '`Type.name`', '`name(_:)`' —
     /// outside their examples: found by its text alone, so offered apart.
-    static fn proseReferences(_ documents: LspDocument[], _ name: String) -> (document: LspDocument, span: TextSpan)[] {
+    /// 'at' finds it in a line, where it is not a name of one word.
+    static fn proseReferences(_ documents: LspDocument[], _ name: String, at quoted: ((String) -> Int[])? = none) -> (document: LspDocument, span: TextSpan)[] {
         var found: (document: LspDocument, span: TextSpan)[] = []
         for document in documents {
             let text = document.text
@@ -496,7 +497,7 @@ extension LanguageServer {
                     }
 
                     let start = lines.position(line.line, 1) + line.prefix
-                    for at in LanguageServer.quotedNames(line.text, name) {
+                    for at in quoted?(line.text) ?? LanguageServer.quotedNames(line.text, name) {
                         found.append((document: document, span: TextSpan(start: start + at, length: name.utf8Count)))
                     }
                 }
@@ -614,33 +615,15 @@ extension LanguageServer {
                 continue
             }
 
-            let written = analysis.mapped(tree)
             let declared = family.symbols.flatMap { symbol in
                 symbol.declarations.filter { $0.root == tree.root }.compactMap { Symbol.nameTokenOf(symbol, $0)?.span.start }
             }
 
             for span in spans {
-                guard let (path, range) = written.origin(of: span) else {
+                guard let (input, at) = LanguageServer.inputPlace(analysis, tree, span, &inputs) else {
                     continue
                 }
 
-                var document = inputs[path]
-                if document == none {
-                    let uri = LspWorkspace.uriOf(path)
-                    if let open = analysis.snapshot.inputs[LspWorkspace.keyOf(uri)] {
-                        document = open
-                    } else if let read = try? File.read(path) {
-                        document = LspDocument(input: uri, path, read, none, isOpen: false)
-                    } else {
-                        continue
-                    }
-
-                    inputs[path] = document
-                }
-
-                let input = document!
-                let start = input.lines.offsetOf(range.start)
-                let at = TextSpan(start: start, length: input.lines.offsetOf(range.end) - start)
                 if at.of(input.text) == family.name {
                     let isDeclaration = declared.contains(span.start)
                     found.append(MappedUse(document: input, span: at, around: RenameAround.at(tree.root, span.start, family.symbols[0], declared: isDeclaration), isDeclaration: isDeclaration))
@@ -649,6 +632,30 @@ extension LanguageServer {
         }
 
         return found
+    }
+
+    /// Where a span a generator copied from one of its inputs is there: the
+    /// input as it is open, or else on disk, kept in 'inputs' by its path.
+    static fn inputPlace(_ analysis: Analysis, _ tree: SourceFile, _ span: TextSpan, _ inputs: inout Dictionary<String, LspDocument>) -> (document: LspDocument, span: TextSpan)? {
+        guard let (path, range) = analysis.mapped(tree).origin(of: span) else {
+            return none
+        }
+
+        if inputs[path] == none {
+            let uri = LspWorkspace.uriOf(path)
+            if let open = analysis.snapshot.inputs[LspWorkspace.keyOf(uri)] {
+                inputs[path] = open
+            } else if let read = try? File.read(path) {
+                inputs[path] = LspDocument(input: uri, path, read, none, isOpen: false)
+            }
+        }
+
+        guard let input = inputs[path] else {
+            return none
+        }
+
+        let start = input.lines.offsetOf(range.start)
+        return (document: input, span: TextSpan(start: start, length: input.lines.offsetOf(range.end) - start))
     }
 
     /// The files a package's generators read (its manifest's
@@ -669,10 +676,12 @@ extension LanguageServer {
             }
         }
 
-        if !named {
-            return []
-        }
+        return named ? LanguageServer.inputFiles(analysis, known, naming: family.name, mapped) : []
+    }
 
+    /// The files a package's generators read that have a name as a word
+    /// other than where 'mapped' says.
+    static fn inputFiles(_ analysis: Analysis, _ known: LanguageProject, naming name: String, _ mapped: MappedUse[]) -> String[] {
         var files: String[] = []
         for input in known.generatorInputs {
             if Directory.exists(input) {
@@ -701,7 +710,7 @@ extension LanguageServer {
             }
 
             let open = analysis.snapshot.inputs[path]?.text ?? text
-            if LanguageServer.wordStarts(open, family.name).contains(where: { !covered.contains($0) }) {
+            if LanguageServer.wordStarts(open, name).contains(where: { !covered.contains($0) }) {
                 found.append(SourcePath.shown(file, from: known.directory))
             }
         }

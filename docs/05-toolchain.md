@@ -260,6 +260,7 @@ sable query callers total                   each call, and the function it is in
 sable query implementations Shape           what conforms to it, or derives from it
 sable query overrides Shape.area            what overrides it, or meets it
 sable refactor rename Shape.area surface    a diff of every edit; --apply makes them
+sable refactor rename Shop.Stock Shop.Store a module, wherever it is named, and its folder
 sable refactor list src/main.sb:7:17        the refactorings there, and why one cannot be
 sable refactor extract-local src/main.sb:7:11-7:30 --apply
 sable check --json                          diagnostics, with the edits that fix them
@@ -287,6 +288,17 @@ else, is refused with the reason. Files that changed on disk meanwhile are not
 written over. The files are changed all or none: each new text is written
 beside its file first, and where one cannot be written, or replaced, the
 others are as they were.
+
+*A module is renamed* (#6645) by its name here, and in an editor at its
+`module` line, at an import of it or at a name written with it in front: in
+the `module` line of each of its files, every import, every name with it in
+front, in strings and doc examples too, in the manifest's `modules:`, and in
+the prose of documentation, in each package of the workspace that compiles it.
+A longer module's name (`Shop.Stock.Deep`) is another's and stays. A folder
+that holds its files alone and is named after it, whole (`Shop.Stock/`) or by
+its last names (`Shop/Stock/`, `Stock/`), goes with it; one that stays is told
+of, with why. A module of the library or of a package outside the workspace is
+not renamed, nor one to a name there is already.
 
 *What is derived* from a type's stored properties by their names (#3203) is no
 reason to change it without a word. `encapsulate-field` stores the property

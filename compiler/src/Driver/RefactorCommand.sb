@@ -21,6 +21,16 @@ struct FileEdit {
     var after: String?
     var old: String
     var new: String
+
+    /// Whether it is elsewhere after only because its folder is.
+    var isInFolder = false
+}
+
+/// What a workspace edit does: to each file, and the folders it renames,
+/// whose files are among those.
+struct RefactorEdits {
+    var files: FileEdit[] = []
+    var folders: (from: String, to: String)[] = []
 }
 
 struct RefactorCommand {
@@ -43,7 +53,7 @@ struct RefactorCommand {
 
         return QueryCommand.asking {
             let session = try ServerSession(".")
-            let asked = try session.place(place)
+            let asked = try session.place(place, modules: what == "rename")
             if what == "list" {
                 return try RefactorCommand.list(session, asked, json)
             }
@@ -61,7 +71,8 @@ struct RefactorCommand {
                 ]))
             }
 
-            let files = try RefactorCommand.files(session, edit)
+            let edits = try RefactorCommand.files(session, edit)
+            let files = edits.files
             for file in files {
                 RefactorCommand.show(session, file, json)
             }
@@ -78,7 +89,7 @@ struct RefactorCommand {
                 return 0
             }
 
-            try RefactorCommand.apply(session, files)
+            try RefactorCommand.apply(session, edits)
             return 0
         }
     }
@@ -154,8 +165,9 @@ struct RefactorCommand {
 
     /// A workspace edit as what it does to each file, in the order it names
     /// them.
-    static fn files(_ session: ServerSession, _ edit: JsonValue) throws(AskError) -> FileEdit[] {
+    static fn files(_ session: ServerSession, _ edit: JsonValue) throws(AskError) -> RefactorEdits {
         var files: FileEdit[] = []
+        var folders: (from: String, to: String)[] = []
         let at = { (uri: String) in
             let path = LspWorkspace.fullPath(LspWorkspace.pathOf(uri) ?? uri)
             if let known = files.firstIndex(where: { $0.after == path }) {
@@ -177,8 +189,22 @@ struct RefactorCommand {
             if kind == "create" {
                 files.append(FileEdit(before: none, after: LspWorkspace.fullPath(LspWorkspace.pathOf(Lsp.string(step, "uri") ?? "") ?? ""), old: "", new: ""))
             } else if kind == "rename" {
-                let index = at(Lsp.string(step, "oldUri") ?? "")
-                files[index].after = LspWorkspace.fullPath(LspWorkspace.pathOf(Lsp.string(step, "newUri") ?? "") ?? "")
+                let old = Lsp.string(step, "oldUri") ?? ""
+                let from = LspWorkspace.fullPath(LspWorkspace.pathOf(old) ?? old)
+                let to = LspWorkspace.fullPath(LspWorkspace.pathOf(Lsp.string(step, "newUri") ?? "") ?? "")
+                if Directory.exists(from) {
+                    folders.append((from: from, to: to))
+                    FolderWalk.through(from, skipping: { _ in false }, { directory, names in
+                        for name in names {
+                            let path = LspWorkspace.fullPath(Path.join(directory, name))
+                            let index = at(LspWorkspace.uriOf(path))
+                            files[index].after = Path.join(to, SourcePath.relative(path, to: from) ?? name)
+                            files[index].isInFolder = true
+                        }
+                    })
+                } else {
+                    files[at(old)].after = to
+                }
             } else if kind == "delete" {
                 let index = at(Lsp.string(step, "uri") ?? "")
                 files[index].after = none
@@ -189,7 +215,7 @@ struct RefactorCommand {
             }
         }
 
-        return files.filter { $0.before != $0.after || $0.old != $0.new }
+        return RefactorEdits(files: files.filter { $0.before != $0.after || $0.old != $0.new }, folders: folders)
     }
 
     /// A text with the protocol's edits of it made.
@@ -301,7 +327,18 @@ struct RefactorCommand {
     }
 
     /// Writes the files, all or none.
-    static fn apply(_ session: ServerSession, _ files: FileEdit[]) throws(AskError) {
+    static fn apply(_ session: ServerSession, _ edits: RefactorEdits) throws(AskError) {
+        // What is only in a folder that is renamed goes with it as it is.
+        let files = edits.files.filter { !$0.isInFolder || $0.old != $0.new }.map { file in
+            var here = file
+            here.after = file.isInFolder ? file.before : file.after
+            return here
+        }
+
+        for (_, to) in edits.folders where File.exists(to) || Directory.exists(to) {
+            throw AskError("there is a \(session.shown(to)) already; nothing is changed")
+        }
+
         for file in files {
             // What is on disk is still what was read.
             if let path = file.before {
@@ -323,7 +360,7 @@ struct RefactorCommand {
         }
 
         do {
-            try FileChanges.make(files.map { FileChange(before: $0.before, after: $0.after, text: $0.new) })
+            try FileChanges.make(files.map { FileChange(before: $0.before, after: $0.after, text: $0.new) }, folders: edits.folders)
         } catch {
             let left = error.changed.map { session.shown($0) }.joined(separator: ", ")
             throw AskError("cannot write \(session.shown(error.path)): \(error.reason); " + (left.isEmpty ? "nothing is changed" : "changed, and not put back: \(left)"))

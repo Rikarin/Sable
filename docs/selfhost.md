@@ -419,11 +419,9 @@ top level here: its instructions, builtins and numeric operations by part
 of the C# file). `LlvmLifetimes.sb` scans the function's text where the C#
 uses regexes, and `SymbolNames.sb` shortens the symbols. Before emitting,
 `AsyncLowering`, `ShareStores` and `StackHeaders` (`compiler/src/SIL`) run
-as in the C#; the SIL interpreter runs AsyncLowering too. `NetHashSet.sb`
-enumerates SIL values in the order .NET's `HashSet` does, which the frames
-AsyncLowering makes follow. The target is the host's, as `clang
--print-target-triple` says, and the header's data layout is clang's for it
-(`NativeTarget.sb`, `NativeBuild.sb`).
+as in the C#; the SIL interpreter runs AsyncLowering too. The target is the
+host's, as `clang -print-target-triple` says, and the header's data layout
+is clang's for it (`NativeTarget.sb`, `NativeBuild.sb`).
 
 The port answers `sable dump ir <file>` at `-O0`, as the C# driver does.
 Where it stands: of the 37 programs in `tests/corpus`, `tests/programs`

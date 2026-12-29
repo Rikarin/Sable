@@ -459,6 +459,10 @@ struct BuildOutcome {
     /// left out of it may say more of (IncrementalBuild.saidWithAll).
     var isWrong: Bool = false
 
+    /// Whether 'errors' are of the code itself, found as a unit was lowered,
+    /// and a module left out has nothing to add.
+    var isOfCode: Bool = false
+
     init(_ succeeded: Bool, _ errors: String[], _ kind: String, _ compiled: Int, _ reused: Int) {
         self.succeeded = succeeded
         self.errors = errors
@@ -934,6 +938,11 @@ struct LoweredUnit {
     let abi: String
     let errors: String[]
     var alone: Bool = false
+
+    /// Whether 'errors', where it did so, are so of the whole program too
+    /// (SilGen.isSettled); and each of them on a line.
+    var isSettled: Bool = false
+    var reasons: String[] = []
 
     /// The other units' files whose bodies ordering the globals read.
     var readForOrder: Set<SourceFile> = Set()
@@ -2176,7 +2185,7 @@ struct IncrementalBuild {
                 // were not keyed to carry them, so the program is compiled
                 // whole, which has them.
                 let unforeseen = lowered.readsFields && !settings.fieldDescriptors && unit !== standard
-                if lowered.alone && !unit.isLibrary && unit !== own[0] && !retried.contains(unit.name) {
+                if lowered.alone && !lowered.isSettled && !unit.isLibrary && unit !== own[0] && !retried.contains(unit.name) {
                     let last = ordered.last === own[0] ? ordered.count - 1 : ordered.count
                     if at < last {
                         // What its root inference said, taking the worst of
@@ -2202,10 +2211,19 @@ struct IncrementalBuild {
                     _ = pool.finish()
                 }
 
+                // What is wrong with the unit's own code whatever else there is
+                // is said at once: the whole program would say it again, once
+                // all of it was compiled (#6596).
+                if lowered.alone && lowered.isSettled {
+                    var outcome = BuildOutcome.failed(lowered.errors, warnings: warnings)
+                    outcome.isOfCode = true
+                    return outcome
+                }
+
                 if lowered.alone || led {
                     // A unit sees less than the whole program: what it reports,
                     // the whole program's compilation says authoritatively.
-                    return IncrementalBuild.fallBack("unit '\(unit.name)' could not be lowered on its own", lowered.errors.joined(separator: "\n"), sources, settings, executable, cache, timings, progress)
+                    return IncrementalBuild.fallBack("unit '\(unit.name)' could not be lowered on its own", lowered.errors.joined(separator: "\n"), sources, settings, executable, cache, timings, progress, reasons: lowered.reasons)
                 }
 
                 if unforeseen {
@@ -3247,9 +3265,10 @@ struct IncrementalBuild {
     }
 
     /// The program compiled whole instead, saying why: in the log, with
-    /// '-v' followed by all that the step that failed said, and so in the
-    /// outcome of a build that has no whole program to compile.
-    static fn fallBack(_ reason: String, _ said: String, _ sources: ProgramSources, _ settings: BuildSettings, _ executable: String, _ cache: BuildCache, _ timings: BuildTimings?, _ progress: ProgramPlan) -> BuildOutcome {
+    /// '-v' followed by all that the step that failed said, else by its
+    /// first 'reasons', a line each; and by all in the outcome of a build that
+    /// has no whole program to compile.
+    static fn fallBack(_ reason: String, _ said: String, _ sources: ProgramSources, _ settings: BuildSettings, _ executable: String, _ cache: BuildCache, _ timings: BuildTimings?, _ progress: ProgramPlan, reasons: String[] = []) -> BuildOutcome {
         let detail = said.isEmpty ? reason : "\(reason):\n\(said.trimmedEnd())"
         // A plugin is made of units, or not at all, and so are a session's
         // program, a hot one, whose functions a patch finds by its unit's
@@ -3267,8 +3286,19 @@ struct IncrementalBuild {
         }
 
         Lines.writeError("note: \(reason); compiling the program whole\(Platform.newline)")
-        if !said.isEmpty && GlobalOptions.current.verbosity == .Verbose && GlobalOptions.current.messageFormat == "human" {
-            Lines.writeError("\(said.trimmedEnd())\(Platform.newline)")
+        if GlobalOptions.current.messageFormat == "human" {
+            if GlobalOptions.current.verbosity != .Verbose {
+                let shown = 3
+                for reason in reasons.prefix(shown) {
+                    Lines.writeError("  = \(reason)\(Platform.newline)")
+                }
+
+                if reasons.count > shown {
+                    Lines.writeError("  = and \(reasons.count - shown) more, which '--verbose' says\(Platform.newline)")
+                }
+            } else if !said.isEmpty {
+                Lines.writeError("\(said.trimmedEnd())\(Platform.newline)")
+            }
         }
 
         return IncrementalBuild.whole(sources.whole(), settings, executable, cache, timings, progress)
@@ -3957,6 +3987,8 @@ struct IncrementalBuild {
             // for the units that call them to be checked against (#996).
             var refused = LoweredUnit(none, "", errors, alone: true)
             refused.unit = silModule.unit
+            refused.isSettled = SilGen.isSettled(lowering, compilation, silModule, owns: { owned.contains($0) })
+            refused.reasons = lowering.map { IncrementalBuild.inShort($0.diagnostic, $0.tree) }
             return refused
         }
 
@@ -4706,6 +4738,16 @@ struct IncrementalBuild {
     /// A diagnostic with its file, line and source where its file is known.
     static fn formatted(_ diagnostic: SableDiagnostic, _ tree: SourceFile?, among files: SourceFile[] = []) -> String {
         return tree.map { LibraryGenerators.format(diagnostic, $0, among: files) } ?? "error[\(diagnostic.id)]: \(diagnostic.message)"
+    }
+
+    /// A diagnostic on one line, with its place where it has one.
+    static fn inShort(_ diagnostic: SableDiagnostic, _ tree: SourceFile?) -> String {
+        guard let file = tree else {
+            return "\(diagnostic.id): \(diagnostic.message)"
+        }
+
+        let (line, column) = file.lines.linePosition(diagnostic.span.start.min(other: file.length))
+        return "\(file.path):\(line):\(column): \(diagnostic.id): \(diagnostic.message)"
     }
 
     /// The line of a tool's output that says what went wrong: its first

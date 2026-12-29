@@ -1,0 +1,91 @@
+module Compiler.SIL
+
+// Which of the errors that lowering a unit on its own gave are so of the
+// whole program, which sees more: a build ends at those, and compiles the
+// program whole for the others alone (#1057, #6596).
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Syntax
+
+extension SilGen {
+    /// Whether all that lowering a unit said is of errors no larger part of the
+    /// program takes back, and it says all of them: each in a file of the unit's own, of what the code there
+    /// does with values it has itself. Not what lowering has no code for
+    /// (S7000) or cannot compile once, as the whole program copies it for each
+    /// type; nor what root inference found, where it took the worst of a
+    /// function no unit has said anything of ('callsUnknown').
+    public static fn isSettled(_ said: (diagnostic: SableDiagnostic, tree: SourceFile?)[], _ compilation: Compilation, _ silModule: SilModule, owns: (SourceFile) -> Bool) -> Bool {
+        var unknown: Bool? = none
+        return !said.isEmpty && said.allSatisfy { each in
+            if each.diagnostic.severity != .Error {
+                return true
+            }
+
+            guard let tree = each.tree, owns(tree), !SilGen.isStandardLibrary(tree) else {
+                return false
+            }
+
+            // Said of a generic function as it is compiled once, one may be of
+            // that code and of no instance.
+            let anywhere = each.diagnostic.code == .ERR_OverlappingAccess
+            if !anywhere && SilGen.isInGeneric(tree, each.diagnostic.span.start, compilation) {
+                return false
+            }
+
+            switch each.diagnostic.code {
+                case .ERR_UsedAfterMove, .ERR_CopyOfNoncopyable, .ERR_PartialMove, .ERR_CannotTake, .ERR_CapturedRead, .ERR_CompileError, .ERR_ExpressionError,
+                    .ERR_NotConstant, .ERR_ConstantOverflow, .ERR_ConstantEvaluationFailed, .ERR_GlobalInitializationCycle, .ERR_CFunctionCaptures,
+                    .ERR_InlineArrayTooLarge, .ERR_ArrayCapacity, .ERR_ReflectionDenied:
+                        return true
+                case .ERR_OverlappingAccess, .ERR_ReferenceOutlivesRoot, .ERR_ElementReferenceKept:
+                    let calls = unknown ?? SilGen.callsUnknown(silModule)
+                    unknown = calls
+                    return !calls
+                default:
+                    return false
+            }
+        }
+    }
+
+    /// Whether a unit's code names a function whose body it has not, and of
+    /// which nothing was said (SilUnit.promised), or one compiled once, whose
+    /// calls through its type parameters may do anything, where an instance's
+    /// are known.
+    static fn callsUnknown(_ silModule: SilModule) -> Bool {
+        for function in silModule.functions {
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let reference = instruction as? FunctionRefInst,
+                        reference.function.hasSuffix("$generic") || silModule.find(reference.function)?.isSeen != true && !silModule.promised.contains(reference.function) {
+                        return true
+                    }
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// Whether a place in a file is in generic code: a function, or a member
+    /// of a type, with type parameters of its own or of what it is in.
+    static fn isInGeneric(_ tree: SourceFile, _ position: Int, _ compilation: Compilation) -> Bool {
+        var at = tree.root.token(at: position)?.parent
+        while let node = at {
+            if SilProgram.isDeclaration(node.kind), let symbol = compilation.getDeclaredSymbol(node) {
+                let type = symbol as? NamedTypeSymbol ?? symbol.containingSymbol as? NamedTypeSymbol
+                if type?.typeParameters.isEmpty == false || type?.typeKind == .Protocol {
+                    return true
+                }
+
+                if let function = symbol as? FunctionSymbol, !SilGen.typeParametersOf(function).isEmpty {
+                    return true
+                }
+            }
+
+            at = node.parent
+        }
+
+        return false
+    }
+}

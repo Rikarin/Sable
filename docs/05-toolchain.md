@@ -2860,7 +2860,11 @@ others' interfaces. What gives a `some P` — a function, or a property's or a
 subscript's getter — keeps its body there, as what it hides is what the body
 gives: the body is bound for the units compiled against it (#2931). A unit found to need compiling is parsed from its
 source; so is the whole program, when a build falls back to compiling it
-whole, which a note says, and `-v` why. A global of the standard library,
+whole, which a note says with what the unit reported, `-v` with the code.
+What lowering a unit finds wrong in the package's own source, and no more of
+the program takes back (S3062 of a call's own arguments, a value used after its
+move, a constant that cannot be computed), ends the build there instead: the
+whole program would be compiled to say it again (#6596). A global of the standard library,
 or of a package other than the one holding the entry point, is set up by
 the initializer its own unit lowers, which a read runs the first time it
 reaches it (#755, #769): a dependency's unit taken from the cache shows no
@@ -2914,7 +2918,8 @@ through a class's table or a witness is taken at the worst, as the whole
 program takes it. The units of a package cut into several call one another,
 so one is lowered before another it calls: one refused so is lowered once
 more after the others, before the unit the program starts in, and the
-program is compiled whole only if it is refused again. A unit notes the
+program is compiled whole only if it is refused again, for something it took
+the worst of (compiler/src/SIL/SilUnitErrors.sb). A unit notes the
 summaries it took of others' (`<key>.relied`); when a unit it took them
 from says otherwise of one, it is compiled again too, though no interface
 has changed, and a body changed with its summary as it was compiles no

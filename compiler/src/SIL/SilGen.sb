@@ -159,6 +159,16 @@ public final class SilGen {
     /// not lowered again; none for none.
     var checkedBefore: CheckedFunctions? = none
 
+    /// The library's functions other programs' checks lowered, which this one
+    /// does not; none where the program may change them, or nothing is kept
+    /// of a check.
+    var libraryFunctions: LibraryFunctions? = none
+
+    /// Of what this check lowers, those it may leave to the checks after it
+    /// ('isLibraryAlone'), and what 'libraryFunctions' says of those it took.
+    var ofLibrary: Set<String> = Set()
+    var takenOfLibrary: RootSummaries = .empty
+
     /// The instances of the library's functions a check lowers one of (SilGenAlike.sb).
     var instancesAlike = AlikeInstances()
 
@@ -1348,8 +1358,12 @@ public final class SilGen {
     /// 'turn': for a module checked in a compilation of its own beside those
     /// it imports, by its place among them: what they lowered is waited for
     /// and not lowered again (ModuleTurns).
-    public static fn check(_ compilation: Compilation, onDemand: ((SourceFile) -> Bool)? = none, before: CheckedFunctions? = none, jobs: Int = 1, unit: SilUnit? = none, program: SilProgram? = none, turn: (turns: ModuleTurns, at: Int)? = none)
-        -> (found: (diagnostic: SableDiagnostic, tree: SourceFile?)[], functions: CheckedFunctions?) {
+    ///
+    /// 'library': the library's functions other programs' checks lowered,
+    /// where the program cannot change what they found: not lowered here,
+    /// and those that are here are noted for the next.
+    public static fn check(_ compilation: Compilation, onDemand: ((SourceFile) -> Bool)? = none, before: CheckedFunctions? = none, jobs: Int = 1, unit: SilUnit? = none, program: SilProgram? = none, turn: (turns: ModuleTurns, at: Int)? = none,
+        library: LibraryFunctions? = none) -> (found: (diagnostic: SableDiagnostic, tree: SourceFile?)[], functions: CheckedFunctions?) {
         // What is none of the steps timed: letting go of the SIL, above all.
         let started = compilation.phaseStart()
         defer {
@@ -1368,6 +1382,7 @@ public final class SilGen {
         generator.onDemand = onDemand
         generator.checkedBefore = before
         generator.turn = turn
+        generator.libraryFunctions = library
         generator.checking = true
         generator.jobs = jobs
         generator.lowerAll()
@@ -1385,7 +1400,7 @@ public final class SilGen {
         }
 
         if let all = before, all.isAddedTo {
-            all.add(generator.silModule, summaries)
+            all.add(generator.silModule, summaries, ofLibrary: generator.ofLibrary)
             if !kept.contains(where: { $0.diagnostic.severity == .Error }) {
                 generator.noteServed()
             }
@@ -1393,7 +1408,7 @@ public final class SilGen {
             return (found: kept, functions: all)
         }
 
-        return (found: kept, functions: CheckedFunctions(generator.silModule, summaries, generator.checkedBefore))
+        return (found: kept, functions: CheckedFunctions(generator.silModule, summaries, generator.checkedBefore, ofLibrary: turn?.turns.ofLibrary.withLock({ $0 }) ?? generator.ofLibrary, library: library))
     }
 
     /// Lowers every function, starting the program at the one given rather
@@ -2626,7 +2641,7 @@ public final class SilGen {
 
         started = compilation.phaseStart()
         let adding = checkedBefore.flatMap { $0.isAddedTo ? $0 : none }
-        let summaries = RootChecker.summarize(silModule, before: turn == none && adding == none ? checkedBefore?.summaries ?? promised : promised, adding: adding)
+        let summaries = RootChecker.summarize(silModule, before: turn == none && adding == none ? checkedBefore?.summaries ?? promised : promised, adding: adding, taken: takenOfLibrary)
         self.summaries = summaries
         if let mine = turn {
             mine.turns.tell(mine.at, found: summaries)
@@ -2677,6 +2692,7 @@ public final class SilGen {
     /// root inference found of those before it: of what a function here
     /// calls without its body, theirs.
     fn tellLowered(_ turns: ModuleTurns, _ at: Int) -> RootSummaries? {
+        turns.ofLibrary.withLock({ $0.formUnion(ofLibrary) })
         let before = checkedBefore?.functions ?? [:]
         var all = before
         _ = CheckedFunctions.add(silModule, to: &all)

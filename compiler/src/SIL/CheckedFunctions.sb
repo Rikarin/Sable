@@ -14,6 +14,7 @@ import Sable.Concurrency
 public struct LoweredFunctions: Sendable {
     let functions: Dictionary<String, String>
     let summaries: RootSummaries
+    let ofLibrary: Set<String>
 }
 
 /// The modules of a program, each checked in a compilation of its own on a
@@ -28,6 +29,9 @@ public struct LoweredFunctions: Sendable {
 public final class ModuleTurns {
     let functions: Mutex<Dictionary<Int, Dictionary<String, String>>> = Mutex([:])
     let summaries: Mutex<Dictionary<Int, RootSummaries>> = Mutex([:])
+
+    /// Those of 'functions' that are the library's alone (LibraryFunctions).
+    let ofLibrary: Mutex<Set<String>> = Mutex(Set())
 
     /// For each a permit once it is told, passed on by each that waits.
     let lowered: Semaphore[]
@@ -106,22 +110,36 @@ public final class CheckedFunctions {
     /// found an error.
     var lowered: Set<String>
 
+    /// Of 'functions', those that every program with the same library has
+    /// the same (SilGen.isLibraryAlone).
+    var ofLibrary: Set<String>
+
+    /// The library's functions that were not lowered, and what they call:
+    /// some check before found nothing wrong with them.
+    let library: LibraryFunctions?
+
     /// Those the modules of a program checked apart lowered.
-    public init(_ modules: LoweredFunctions) {
+    public init(_ modules: LoweredFunctions, library: LibraryFunctions? = none) {
         functions = modules.functions
         summaries = modules.summaries
         again = Set()
         lowered = Set(modules.functions.map { $0.0 })
+        ofLibrary = modules.ofLibrary
+        self.library = library
         isAddedTo = false
     }
 
     /// How many functions were lowered.
     public var count: Int => functions.count
 
-    /// What it has for the check of another module, on another thread.
-    public var forModules: LoweredFunctions => LoweredFunctions(functions: functions, summaries: summaries)
+    /// Of a program checked by a run before this one: none of its functions
+    /// is known, and each that is reached is lowered.
+    public static fn ofAnotherRun() -> CheckedFunctions => CheckedFunctions(lowered: [:])
 
-    init(_ silModule: SilModule, _ summaries: RootSummaries, _ before: CheckedFunctions?) {
+    /// What it has for the check of another module, on another thread.
+    public var forModules: LoweredFunctions => LoweredFunctions(functions: functions, summaries: summaries, ofLibrary: ofLibrary)
+
+    init(_ silModule: SilModule, _ summaries: RootSummaries, _ before: CheckedFunctions?, ofLibrary: Set<String> = Set(), library: LibraryFunctions? = none) {
         var functions = before?.functions ?? [:]
         var again = before?.again ?? Set()
         let lowered = CheckedFunctions.add(silModule, to: &functions)
@@ -133,22 +151,27 @@ public final class CheckedFunctions {
         self.summaries = summaries
         self.again = again
         self.lowered = lowered
+        self.ofLibrary = (before?.ofLibrary ?? Set()).union(ofLibrary)
+        self.library = library ?? before?.library
         isAddedTo = false
     }
 
     /// Those an earlier check lowered, for the modules of a program to add
     /// theirs to one after another.
-    init(adding before: CheckedFunctions?) {
+    init(adding before: CheckedFunctions?, library: LibraryFunctions? = none) {
         functions = before?.functions ?? [:]
         summaries = before?.summaries ?? .empty
         again = before?.again ?? Set()
         lowered = Set()
+        ofLibrary = before?.ofLibrary ?? Set()
+        self.library = library ?? before?.library
         files = before?.files ?? Set()
         isAddedTo = true
     }
 
     /// Adds what a module lowered, and what is now known of all.
-    fn add(_ silModule: SilModule, _ known: RootSummaries) {
+    fn add(_ silModule: SilModule, _ known: RootSummaries, ofLibrary: Set<String>) {
+        self.ofLibrary.formUnion(ofLibrary)
         lowered = CheckedFunctions.add(silModule, to: &functions)
         for name in lowered {
             again.remove(name)
@@ -172,6 +195,8 @@ public final class CheckedFunctions {
         summaries = .empty
         again = Set()
         self.lowered = Set()
+        ofLibrary = Set()
+        library = none
         isAddedTo = false
     }
 
@@ -206,8 +231,12 @@ public final class CheckedFunctions {
     }
 
     /// Whether a function of a class was lowered, as each that a lowered one
-    /// calls is.
+    /// calls is; or may be called by one of the library's that was not.
     public fn reach(_ type: NamedTypeSymbol) -> Bool {
+        if library?.reach(type) == true {
+            return true
+        }
+
         let name = SilGen.qualifiedName(type)
         let (member, generic) = (name + ".", name + "<")
         for (function, _) in functions {

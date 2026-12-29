@@ -48,6 +48,9 @@ struct ModulePlan: Sendable {
 
     let timed: Bool
 
+    /// The library's functions other programs' checks lowered (LibraryCheck.functions).
+    let functions: LibraryFunctions?
+
     /// The threads each module's roots are checked on.
     let jobs: Int
 }
@@ -168,7 +171,7 @@ final class ModuleChecks {
     /// of the files 'program' and the standard library's 'standard'; none
     /// where a module may be told something by one after it, or is in a ring
     /// of them, or a declaration is wrong: it is to be checked whole.
-    static fn planned(_ compilation: Compilation, _ program: SourceFile[], _ standard: SourceFile[], _ whole: LintProgram, _ configuration: LintConfiguration, asking parts: SourceFile[][], timed: Bool) -> ModulePlan? {
+    static fn planned(_ compilation: Compilation, _ program: SourceFile[], _ standard: SourceFile[], _ whole: LintProgram, _ configuration: LintConfiguration, asking parts: SourceFile[][], timed: Bool, functions: LibraryFunctions?) -> ModulePlan? {
         let library = Set(standard)
         let (each, cyclic) = SilGen.modulesInOrder(compilation, { library.contains($0) })
         let modules = ModuleChecks.together(each) { $0.length }
@@ -231,7 +234,7 @@ final class ModuleChecks {
         return ModulePlan(program: ModuleChecks.unread(program), standard: standard, modules: modules.map { files in
             files.map { places[$0]! }
         }, symbols: symbols, later: later, linted: linted, kept: whole.kept, elsewhere: whole.elsewhere,
-            configuration: configuration, parts: asked, timed: timed, jobs: GlobalOptions.current.jobs ?? 0)
+            configuration: configuration, parts: asked, timed: timed, functions: functions, jobs: GlobalOptions.current.jobs ?? 0)
     }
 
     /// Checks every module, several at a time, each started after those
@@ -395,7 +398,7 @@ final class ModuleChecks {
         isLowering = true
         let unit = SilUnit({ mine.contains($0) || standard.contains($0) })
         unit.setsUpGlobals = at == plan.modules.count - 1
-        let (said, functions) = SilGen.check(compilation, onDemand: { standard.contains($0) }, jobs: plan.jobs, unit: unit, program: .walking(compilation), turn: (turns: turns, at: at))
+        let (said, functions) = SilGen.check(compilation, onDemand: { standard.contains($0) }, jobs: plan.jobs, unit: unit, program: .walking(compilation), turn: (turns: turns, at: at), library: plan.functions)
         guard let checked = functions, !stopped.load(), !said.contains(where: { $0.diagnostic.severity == .Error }) else {
             return none
         }
@@ -471,11 +474,13 @@ extension Pipeline {
         // The program's declarations, bound once for what they say of its
         // modules, and let go of before those are checked.
         var cycles: (file: Int, start: Int, text: String)[] = []
+        var library: LibraryCheck? = none
         var started = BuildTimings.start(timings)
         let declared = {
             let trees = ModuleChecks.unread(program)
             let compilation = Pipeline.declared(trees, standard, symbols, timings: timings)
-            let plan = ModuleChecks.planned(compilation, trees, standard, whole, configuration, asking: parts, timed: timings != none)
+            library = LibraryCheck.checkFor(compilation, trees, closely: true)
+            let plan = ModuleChecks.planned(compilation, trees, standard, whole, configuration, asking: parts, timed: timings != none, functions: library?.functions)
             if plan != none {
                 for (diagnostic, placed) in compilation.getDeclarationDiagnosticsByFile() where diagnostic.code == .WRN_StrongReferenceCycle {
                     if let tree = placed, let at = trees.firstIndex(where: { $0 === tree }) {
@@ -535,7 +540,11 @@ extension Pipeline {
             }
         }
 
-        let functions = CheckedFunctions(modules[modules.count - 1].functions!)
+        let functions = CheckedFunctions(modules[modules.count - 1].functions!, library: plan.functions)
+        if let before = plan.functions {
+            library!.keep(functions, before)
+        }
+
         var alone: CheckedProgram?[] = parts.map { _ in none }
         if warned.isEmpty && program.count == whole.files.count {
             for (i, part) in parts.enumerated() {

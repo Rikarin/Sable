@@ -4495,6 +4495,20 @@ average about 10); a first server, with the library not yet known, lowers
 it whole in 1.7 s. A build's records are not the server's: its files are
 parsed with `DEBUG` or `RELEASE`, so the server learns its own.
 
+Beside a record is `<name>.functions` (#6586, `LibraryFunctions.sb`): what root
+inference said of each function of the library that a check with those files
+lowered. A check needs no more of a function of a library known to check, so
+the next, of any program with the same modules, lowers none of them, where they
+and what they are generic over are the library's own. An instance of a type of
+the program's is not kept, as another program may have another of its name. The
+file has the key of the record, so of one compiler with one library, target,
+profile and set of files. It is written after a check that found nothing wrong
+of a program that cannot change how the library lowers, holds with each function
+all those it calls, names how many it has, and is not read where that is not so.
+It grows to 40,000 functions, and no further. The SIL checks of a package of
+3,600 lines after an edit of a body went from 1.18 s of processor time to 0.26
+(docs/selfhost.md, "What the commands cost").
+
 Measured (#182), `sable` built Release, on a machine under a load average
 of 10–35, so the times are rough:
 

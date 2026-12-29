@@ -668,6 +668,84 @@ extension Bindgen {
         return probed
     }
 
+    /// The values of the names that are constants of a float or a double,
+    /// as clang works them out. It says no float's value, so each is scaled by
+    /// powers of two until it is from 1 to 2, and is the scale and an integer
+    /// of 53 bits.
+    static fn floatValues(_ names: String[], _ unit: String, _ given: String[]) throws(BindgenError) -> [String: F64] {
+        var values: [String: F64] = [:]
+        if names.isEmpty {
+            return values
+        }
+
+        let down = [512, 256, 128, 64, 32, 16, 8, 4, 2, 1]
+        var steps = down
+        steps.append(512)
+        steps.append(contentsOf: down)
+        let probe = TextBuilder()
+        probe.append(Bindgen.includes(unit))
+        for (i, name) in names.enumerated() {
+            let shown = "__sable_probe_\(i)"
+            let kept = "__sable_float_\(i)"
+            probe.append("static const double \(kept)_s = (double)(\(name)); static const double \(kept)_0 = __builtin_fabs(\(kept)_s); enum { \(shown)_s = __builtin_copysign(1.0, \(kept)_s) < 0 };\n")
+            for (step, by) in steps.enumerated() {
+                let last = "\(kept)_\(step)"
+                let above = step < down.count
+                probe.append("enum { \(shown)_\(step) = \(last) \(above ? ">= 0x1p\(by)" : "< 0x1p\(1 - by)") }; ")
+                probe.append("static const double \(kept)_\(step + 1) = \(shown)_\(step) ? \(last) * 0x1p\(above ? 0 - by : by) : \(last);\n")
+            }
+
+            let scaled = "(unsigned long long)(\(kept)_\(steps.count) * 0x1p52)"
+            probe.append("enum { \(shown)_h = (int)(\(scaled) >> 32), \(shown)_l = (int)(\(scaled) & 0xFFFFFFFFu) };\n")
+        }
+
+        let directory = try Bindgen.temporaryDirectory("for clang to work out the macros' values in")
+        defer {
+            _ = try? directory.remove()
+        }
+
+        let file = directory.path.appending("floats.c")
+        try Bindgen.writeProbe(file, probe.build())
+        var arguments = given
+        arguments.append(contentsOf: ["-Xclang", "-ast-dump=json", "-Xclang", "-ast-dump-filter=__sable_probe_", "-fsyntax-only", "-ferror-limit=0", "-Wno-everything", "\(file)"])
+        let (output, errors, exitCode) = try Bindgen.clang(arguments)
+        if exitCode != 0 && (exitCode != 1 || errors.contains("fatal error")) {
+            throw BindgenError("clang could not read the probe of the macros' values:\n\(errors.trimmedEnd())")
+        }
+
+        // One that is no constant is an error, and has no values.
+        var found: [String: Int] = [:]
+        for node in ClangJson.parseAll(output) {
+            if let named = ClangJson.string(node, "name"), let value = Bindgen.firstValue(node).flatMap({ try? Int.parse($0) }) {
+                found[named] = value
+            }
+        }
+
+        for (i, name) in names.enumerated() {
+            let value = { (part: String) in found["__sable_probe_\(i)_\(part)"] }
+            guard let high = value("h"), let low = value("l"), let negative = value("s") else {
+                continue
+            }
+
+            var scale = -52
+            for (step, by) in steps.enumerated() where value("\(step)") == 1 {
+                scale += step < down.count ? by : 0 - by
+            }
+
+            // In two steps, as neither is past what an F64 holds.
+            var number = F64((high << 32) | (low & 0xFFFFFFFF))
+            while scale != 0 {
+                let by = scale.max(other: -1000).min(other: 1000)
+                number *= F64.fromBits(U64(by + 1023) << 52)
+                scale -= by
+            }
+
+            values[name] = negative == 1 ? -number : number
+        }
+
+        return values
+    }
+
     /// '^\(?([A-Za-z_]\w*)\)?$': the name the body is.
     static fn otherName(_ body: String) -> String? {
         let b = body.utf8Bytes()
@@ -819,8 +897,10 @@ extension Bindgen {
     }
 
     /// A float's constant: NaN, an infinity, or the literal written as
-    /// Sable writes a float; none for another.
-    static fn floatConstant(_ type: String, _ kind: Int, _ literal: String?) -> String? {
+    /// Sable writes a float; for another the shortest that is the value clang
+    /// works out, and none where it works out none.
+    static fn floatConstant(_ type: String, _ probed: Probed?, _ literal: String?) -> String? {
+        let kind = probed?.float ?? 0
         if kind == 1 {
             return "\(type).nan"
         }
@@ -829,7 +909,8 @@ extension Bindgen {
             return "\(kind < 0 ? "-" : "")\(type).infinity"
         }
 
-        guard let given = literal, let text = Bindgen.floatLiteral(given) else {
+        let worked = probed?.value.map({ type == "CFloat" || type == "F32" ? "\(F32($0))" : "\($0)" })
+        guard let text = literal.flatMap({ Bindgen.floatLiteral($0) }) ?? worked else {
             return none
         }
 
@@ -860,35 +941,116 @@ extension Bindgen {
         return (negative ? "-" : "") + mantissa + power
     }
 
+    /// A variable's initializer, under the casts and the parentheses C puts around it.
+    static fn initializer(_ node: ClangNode) -> ClangNode? {
+        var initializer = ClangJson.objects(node, "inner").last
+        while let at = initializer, ["ImplicitCastExpr", "ParenExpr", "ConstantExpr"].contains(ClangJson.kind(at) ?? "") {
+            initializer = ClangJson.objects(at, "inner").first
+        }
+
+        return initializer
+    }
+
+    /// A string as clang's dump writes it, a byte that is not ASCII in
+    /// octal, as Sable does; none for one that is not UTF-8, or of wide
+    /// characters.
+    static fn clangString(_ value: String) -> String? {
+        guard let literals = Bindgen.stringLiterals(value.hasPrefix("u8") ? Lexer.slice(value, 2, value.utf8Count) : value) else {
+            return none
+        }
+
+        let b = literals.joined(separator: "").utf8Bytes()
+        var bytes: U8[] = []
+        var i = 0
+        while i < b.count {
+            if b[i] != 0x5C {
+                bytes.append(b[i])
+                i += 1
+                continue
+            }
+
+            i += 1
+            if b[i] >= 0x30 && b[i] <= 0x37 {
+                var number = 0
+                let end = (i + 3).min(other: b.count)
+                while i < end && b[i] >= 0x30 && b[i] <= 0x37 {
+                    number = number * 8 + (b[i] as Int - 0x30)
+                    i += 1
+                }
+
+                bytes.append(U8(number & 0xFF))
+                continue
+            }
+
+            let escaped: U8 = match b[i] {
+                case 0x6E => 0x0A
+                case 0x74 => 0x09
+                case 0x72 => 0x0D
+                case 0x61 => 0x07
+                case 0x62 => 0x08
+                case 0x66 => 0x0C
+                case 0x76 => 0x0B
+                default   => b[i]
+            }
+
+            bytes.append(escaped)
+
+            i += 1
+        }
+
+        guard let text = try? String.fromUtf8(bytes) else {
+            return none
+        }
+
+        let written = TextBuilder()
+        written.append("\"")
+        for c in text {
+            if c == '"' || c == '\\' {
+                written.append("\\\(c)")
+            } else if c == '\n' || c == '\t' || c == '\r' {
+                written.append(c == '\n' ? "\\n" : c == '\t' ? "\\t" : "\\r")
+            } else if c.codePoint < 0x20 || c.codePoint == 0x7F {
+                written.append("\\u{\(Bindgen.upperHex(Int(c.codePoint)))}")
+            } else {
+                written.append("\(c)")
+            }
+        }
+
+        written.append("\"")
+        return written.build()
+    }
+
     /// A 'static const' value that is not a flag: a constant of its type,
     /// as clang works its initializer out; none, with why, for one Sable
     /// has no constant of.
     static fn staticConstant(_ node: ClangNode, _ probed: Probed?, _ context: BindgenContext, _ unbindable: [String: String]) -> ((String, String)?, String?) {
-        let mapped = Bindgen.mapSpelling(Bindgen.strip(Bindgen.qualType(node)), context, unbindable, 0)
+        let spelled = Bindgen.strip(Bindgen.qualType(node))
+        let isText = spelled == "char *" || (Bindgen.arrayType(spelled).map({ Bindgen.strip($0.0) == "char" }) ?? false)
+        if isText, let written = Bindgen.initializer(node), ClangJson.kind(written) == "StringLiteral" {
+            if let text = Bindgen.clangString(ClangJson.string(written, "value") ?? "") {
+                return (("String", text), none)
+            }
+
+            return (none, "its text is not UTF-8")
+        }
+
+        let mapped = Bindgen.mapSpelling(spelled, context, unbindable, 0)
         guard let type = mapped.sable else {
             return (none, "its type is \(mapped.reason ?? "")")
         }
 
         let scalar = Bindgen.scalar(type, context)
         if scalar == "CFloat" || scalar == "CDouble" || scalar == "F32" || scalar == "F64" {
-            // The initializer's literal, under the casts and the parentheses C puts around it.
-            let inner = ClangJson.objects(node, "inner")
-            var initializer = inner.isEmpty ? none : inner[inner.count - 1]
-            while let at = initializer, ClangJson.kind(at) == "ImplicitCastExpr" || ClangJson.kind(at) == "ParenExpr" || ClangJson.kind(at) == "ConstantExpr" {
-                let next = ClangJson.objects(at, "inner")
-                initializer = next.isEmpty ? none : next[0]
-            }
-
             var literal: String? = none
-            if let at = initializer, ClangJson.kind(at) == "FloatingLiteral" || ClangJson.kind(at) == "IntegerLiteral" {
+            if let at = Bindgen.initializer(node), ClangJson.kind(at) == "FloatingLiteral" || ClangJson.kind(at) == "IntegerLiteral" {
                 literal = ClangJson.string(at, "value")
             }
 
-            if let value = Bindgen.floatConstant(scalar, probed?.float ?? 0, literal) {
+            if let value = Bindgen.floatConstant(scalar, probed, literal) {
                 return ((type, value), none)
             }
 
-            return (none, "its value is not a float's literal")
+            return (none, "its value is not a constant")
         }
 
         guard let given = probed, let bits = given.bits else {
@@ -969,11 +1131,11 @@ extension Bindgen {
         // A float: NaN, an infinity, or the literal the macro is.
         if spelled == "float" || spelled == "double" {
             let type = spelled == "float" ? "CFloat" : "CDouble"
-            if let value = Bindgen.floatConstant(type, probed.float, body) {
+            if let value = Bindgen.floatConstant(type, probed, body) {
                 return ((type, value), none)
             }
 
-            return (none, "its value is a '\(spelled)' that is not a literal")
+            return (none, "its value is not a constant")
         }
 
         guard let signed = Bindgen.signed(spelled) else {

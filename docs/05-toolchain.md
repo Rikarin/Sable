@@ -1258,11 +1258,12 @@ generic class's type parameter (`NSArray`'s `ObjectType`) is what it stands
 for: `id` where it has no bound, its bound's class where it has one. A `#define` is a constant: of an
 integer literal (an `Int`, or of its C type where that is unsigned:
 `0xFFFFFFFF` is a `CUnsignedInt`), of a string, of another constant's name, or of what clang
-works out of an expression (`SDL_UINT64_C(0x20)`, `(1 << 4)`); a cast is of
+works out of an expression (`SDL_UINT64_C(0x20)`, `(1 << 4)`, `(2.0f * 3.14f)`); a cast is of
 the type cast to (`EGL_CAST(EGLDisplay, 0)` a null `RawPtr<Opaque>`), a
 limit of a type Sable's own (`UINT32_MAX` is `U32.max`, `SIZE_MAX`
 `CSize.max`, `NAN` `CFloat.nan`), and a `static const` value that is no flag
-a constant of its type. A constant at a limit of a type whose width each
+a constant of its type (a `static const char []` or `const char *const` of a
+literal a `String`). A constant at a limit of a type whose width each
 platform gives is that limit, not the value it has where bindgen runs
 (`ULONG_MAX` as an `unsigned long` is `CUnsignedLong.max`, `LONG_MAX` as one
 `CUnsignedLong.max >> 1`), so the binding holds for every target. A struct or union declared in a field

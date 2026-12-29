@@ -772,6 +772,89 @@ import glob
 
 # One library of each package, whichever build put it there.
 print(sorted(name.replace("\\", "/").split("/")[-1].rsplit("-", 1)[0] for name in glob.glob("target/dev/lib*.so")))
+//=== a-changed-body-serves-a-program-that-was-not-rebuilt
+//@ steps
+// The key is of the interface and of all a program may have taken from the
+// source: a library of another body is of the same key, and the program that
+// was there runs it. Its text is longer, and not all ASCII, so everything
+// after it is elsewhere in the file.
+sable build --shared-libraries -p app | -
+$ target/dev/app
+$ {python} -I keys.py keep
+$ {python} -I keys.py away
+write libs/shapes/src/lib.sb "module Shapes\n\npublic fn area(_ sides: Int) -> Int {\n    // größer\n    let größe = \"äöü\"\n    return sides * 100 + größe.count\n}\n\npublic fn twice<T>(_ value: T, _ change: (T) -> T) -> T => change(change(value))\n\npublic struct Box {\n    public let side: Int\n    public init(_ side: Int) { self.side = side }\n    public fn label() -> String {\n        return \"a box of \\(side)\"\n    }\n}\n"
+sable build --shared-libraries -p shapes | -
+$ {python} -I keys.py compare
+$ target/dev/app
+// The program built again takes nothing of it anew.
+sable build --shared-libraries -p app | -
+$ {python} -I keys.py compare
+$ target/dev/app
+// Of a generic function's body the program has a copy: another key, and the
+// program that was there is refused before any of its code runs.
+$ {python} -I keys.py away
+write libs/shapes/src/lib.sb "module Shapes\n\npublic fn area(_ sides: Int) -> Int => sides * 100\n\npublic fn twice<T>(_ value: T, _ change: (T) -> T) -> T => change(change(change(value)))\n\npublic struct Box {\n    public let side: Int\n    public init(_ side: Int) { self.side = side }\n    public fn label() -> String {\n        return \"a box of \\(side)\"\n    }\n}\n"
+sable build --shared-libraries -p shapes | -
+$ {python} -I keys.py compare
+$ {python} -I keys.py refused
+// Of a stored field, though none of the other names or bodies changed.
+$ {python} -I keys.py away
+write libs/shapes/src/lib.sb "module Shapes\n\npublic fn area(_ sides: Int) -> Int => sides * sides\n\npublic fn twice<T>(_ value: T, _ change: (T) -> T) -> T => change(change(value))\n\npublic struct Box {\n    let more: Int = 2\n    public let side: Int\n    public init(_ side: Int) { self.side = side }\n    public fn label() -> String {\n        return \"box \\(side)\"\n    }\n}\n"
+sable build --shared-libraries -p shapes | -
+$ {python} -I keys.py compare
+//--- workspace.sb
+import Sable.Build
+
+let workspace = Workspace { members: ["app", "libs/shapes"] }
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0", dependencies: [.path("shapes", "../libs/shapes")] }
+//--- app/src/main.sb
+module App
+
+import Shapes
+
+@main
+fn main() {
+    print("\(area(3)) \(twice(5, { $0 * 2 })) \(Box(4).label())")
+}
+//--- libs/shapes/package.sb
+import Sable.Build
+
+let manifest = Package { name: "shapes", version: "1.0.0" }
+//--- libs/shapes/src/lib.sb
+module Shapes
+
+public fn area(_ sides: Int) -> Int => sides * sides
+
+public fn twice<T>(_ value: T, _ change: (T) -> T) -> T => change(change(value))
+
+public struct Box {
+    public let side: Int
+    public init(_ side: Int) { self.side = side }
+    public fn label() -> String {
+        return "box \(side)"
+    }
+}
+//--- keys.py
+import glob
+import os
+import re
+import subprocess
+import sys
+
+there = glob.glob("target/dev/libshapes-*.so")
+if sys.argv[1] == "keep":
+    open("kept.txt", "w").write(there[0])
+elif sys.argv[1] == "away":
+    for path in there:
+        os.remove(path)
+elif sys.argv[1] == "compare":
+    print("the same key" if there == [open("kept.txt").read()] else "another key")
+else:
+    run = subprocess.run(["target/dev/app"], capture_output=True, text=True)
+    print(run.returncode, repr(run.stdout), re.sub("-[0-9a-f]{16}", "-<key>", run.stderr.split(": ", 1)[1].strip()))
 //=== a-package-that-cannot-be-shared-is-named
 //@ steps
 // None of a program's packages is linked into it instead, unsaid; and what
@@ -805,6 +888,37 @@ let manifest = Package { name: "counts", version: "1.0.0" }
 module Counts
 
 public fn next() -> Int => 1
+//=== a-packages-tests-count-coverage-whatever-its-profile-says
+//@ run: test --coverage
+//@ agree: test --coverage --release
+//@ view: grep -o coverage: [^;]*|\w+/lib\.sb: .*
+//@ stderr: none
+// They are linked statically, so that they count what the library's code ran.
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "counts", version: "1.0.0", profiles: [.dev(sharedLibraries: true)] }
+//--- src/lib.sb
+module Counts
+
+public fn sign(_ x: Int) -> Int {
+    if x < 0 {
+        return -1
+    }
+
+    return x == 0 ? 0 : 1
+}
+//--- tests/sign.sb
+module SignTests
+
+import Counts
+import Sable.Testing
+
+@test
+fn ofWhatIsNotNegative() {
+    expect(sign(0) == 0)
+    expect(sign(9) == 1)
+}
 //=== what-cannot-share-a-library-is-refused
 //@ steps
 sable build main.sb --shared-libraries --plugin-host

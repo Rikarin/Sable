@@ -1545,7 +1545,12 @@ they are linked against one another and stay for as long as the process.
   any separately compiled program (docs/05 §5.4), by whichever image reaches
   them, and the program's start is what sets up those whose initial value
   does something, a package's among them, in the order of a static program: a
-  package's before those of what depends on it. So they end in its reverse as
+  package's before those of what depends on it. A program reads no body of another
+  image's, which may not be what the library has as it runs: which of a
+  library's globals it starts with is what the library's own build said of each
+  (`SilUnitInfo.starts`), and what a function of a library does to the program's
+  own is told by its call, as of the standard library's
+  (`SilGen.isUnseen`). So they end in its reverse as
   well, and a loaded library runs no code of its own but what registers its
   types.
 - *Thread-locals* are the runtime's alone, reached at an offset fixed as

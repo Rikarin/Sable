@@ -21,6 +21,16 @@ struct InstalledPackage {
     var path: String? = none
 }
 
+/// Where 'sable install --libraries' puts a package's shared libraries.
+struct LibraryInstall {
+    let folder: String
+
+    /// The folder of those that are there already ('--installed-libraries').
+    let installed: String?
+    let profile: String
+    let features: FeatureRequest
+}
+
 struct Installer {
     static fn binDirectory() -> String => Path.join(PackageEnvironment.home, "bin")
 
@@ -29,7 +39,7 @@ struct Installer {
     /// Installs 'specification' ('name' or 'name@requirement') from
     /// 'registry': only the binary 'bin' when given, else all of them;
     /// with 'force', replacing binaries of the same names.
-    static fn install(_ registry: any PackageRegistry, _ specification: String, _ bin: String?, _ force: Bool) throws(PackageError) -> InstalledPackage {
+    static fn install(_ registry: any PackageRegistry, _ specification: String, _ bin: String?, _ force: Bool, libraries: LibraryInstall? = none) throws(PackageError) -> InstalledPackage {
         let (name, requirementText) = PackageOperations.splitSpecification(specification)
         if let problem = Manifest.packageNameProblem(name) {
             throw .usage(problem)
@@ -101,7 +111,7 @@ struct Installer {
             throw PackageError("the archive of \(name) v\(entry.version) is not that package: its manifest is \(workspace.current.map { "\($0.name) v\($0.version)'s" } ?? "a workspace's")")
         }
 
-        if member.bins.isEmpty {
+        if member.bins.isEmpty && libraries == none {
             throw PackageError("\(name) v\(entry.version) has no binaries to install; it is a library")
         }
 
@@ -116,6 +126,11 @@ struct Installer {
             PackageEnvironment.registryGiven = given
         }
 
+        if let into = libraries {
+            try Installer.installLibraries(workspace, member, into, locked: false)
+            return InstalledPackage(name: name, version: entry.version, binaries: [])
+        }
+
         guard let built = try PackageBuilder.build(workspace, request) else {
             throw PackageError("could not build \(name) v\(entry.version)")
         }
@@ -126,7 +141,7 @@ struct Installer {
     /// Installs the package in 'directory' as it is there, whatever its
     /// manifest says of publishing: built with the release profile in its
     /// own 'target/', with its workspace's lock file.
-    static fn installFrom(_ directory: String, _ bin: String?, _ force: Bool, locked: Bool) throws(PackageError) -> InstalledPackage {
+    static fn installFrom(_ directory: String, _ bin: String?, _ force: Bool, locked: Bool, libraries: LibraryInstall? = none) throws(PackageError) -> InstalledPackage {
         let full = NativeBuild.fullPath(directory)
         if !ManifestFiles.exists(full) {
             throw PackageError("there is no \(ManifestFiles.packageFile) in '\(directory)'")
@@ -135,6 +150,11 @@ struct Installer {
         let workspace = try Workspace.load(full)
         guard let member = workspace.current else {
             throw PackageError("'\(directory)' is a workspace, not a package: give the directory of the member to install")
+        }
+
+        if let into = libraries {
+            try Installer.installLibraries(workspace, member, into, locked: locked)
+            return InstalledPackage(name: member.name, version: member.version, binaries: [], path: member.directory)
         }
 
         if member.bins.isEmpty {
@@ -157,6 +177,95 @@ struct Installer {
         }
 
         return try Installer.place(InstalledPackage(name: member.name, version: member.version, binaries: [], path: member.directory), built, force, only: bin != none)
+    }
+
+    /// Builds the package's shared library, and those of the packages it depends
+    /// on, and puts in the folder each that is not
+    /// installed already where 'into' says some are.
+    static fn installLibraries(_ workspace: Workspace, _ member: LocalPackage, _ into: LibraryInstall, locked: Bool) throws(PackageError) {
+        var request = BuildRequest()
+        request.profile = into.profile
+        request.packageNames = [member.name]
+        request.locked = locked
+        request.features = into.features
+        request.sharedLibraries = true
+        request.installedLibraries = into.installed
+        let graph = try PackageBuilder.resolve(workspace, request, tests: false)
+        request.target = graph.builds
+        let profile = try workspace.rootManifest.profileNamed(request.profile)
+        let generated = PackageGenerators.run(graph, member.name, optimize: !profile.debugAssertions)
+        PackageBuilder.report(generated.warnings)
+        if !generated.errors.isEmpty {
+            PackageBuilder.report(generated.errors)
+            throw PackageError("could not build \(member.name) v\(member.version)")
+        }
+
+        var settings = PackageUnits.settingsFor(graph, member.name, profile, request, profile.debug ? workspace.root : none)
+        if let problem = NativeBuild.missingRuntimeCompiler(settings.native) {
+            throw PackageError("\(problem)")
+        }
+
+        settings.librariesAlone = true
+        settings.installsLibraries = true
+        let output = Path.join(workspace.targetDirectory, profile.name)
+        // A program's own is nothing for others: those it depends on are.
+        let units = try PackageUnits.libraryUnits(graph, member.name, generated, shared: true, alone: !graph.librarySources(graph.packages[member.name]!).isEmpty).filter { $0.packageUnit != none && !$0.files.isEmpty }.map { $0 }
+        if units.isEmpty {
+            try Installer.installStandard(into)
+            return
+        }
+
+        let outcome = IncrementalBuild.build(units, settings, Path.join(output, "shared \(member.name)"), Path.join(output, "cache"))
+        if !outcome.succeeded {
+            PackageBuilder.report(outcome.errors)
+            throw PackageError("could not build \(member.name) v\(member.version)")
+        }
+
+        let cache = BuildCache.standard
+        for library in outcome.shared where !library.isInstalled {
+            guard let unit = units.first(where: { $0.name == library.unit }) else {
+                try Installer.placeLibrary(library, [], none, settings, cache, into)
+                continue
+            }
+
+            let needs = outcome.shared.filter { other in other.package == SharedLibraries.standardName || unit.packageUnit!.dependencies.contains(other.unit) }.map { $0 }
+            try Installer.placeLibrary(library, needs, (graph: graph, package: graph.packages[library.package]!, unit: unit), settings, cache, into)
+        }
+    }
+
+    /// The standard library alone.
+    static fn installStandard(_ into: LibraryInstall) throws(PackageError) {
+        let known: Profile[] = [.dev, .release]
+        guard let profile = known.first(where: { $0.name == into.profile }) else {
+            throw .usage("the standard library is built with the profile 'release' or 'dev', not '\(into.profile)'")
+        }
+
+        var settings = BuildSettings(profile.name, profile.optimize, none, profile.exclusivity)
+        var native = profile.native
+        native.sharedLibraries = true
+        settings.nativeGiven = native
+        settings.arcChecks = profile.arcChecks
+        settings.debugAssertionsGiven = profile.debugAssertions
+        settings.overflowChecks = profile.overflowChecks
+        if let refusal = SharedLibraries.refusal(settings) {
+            throw PackageError(refusal)
+        }
+
+        settings = SharedLibraries.settings(settings)
+        let everything = SharedLibraries.everything(settings.parseOptions(PlannedFile("shared.sb", "shared.sb", [])))
+        let cache = BuildCache.standard
+        let (library, errors) = SharedLibraries.standard(everything, everything.program.options, settings, cache, none)
+        guard let made = library else {
+            PackageBuilder.report(errors)
+            throw PackageError("could not build the shared standard library")
+        }
+
+        try Installer.placeLibrary(made, [], none, settings, cache, into)
+    }
+
+    private static fn placeLibrary(_ library: SharedLibrary, _ needs: SharedLibrary[], _ pkg: (graph: PackageGraph, package: ResolvedPackage, unit: UnitPlan)?, _ settings: BuildSettings, _ cache: BuildCache, _ into: LibraryInstall) throws(PackageError) {
+        try InstalledLibrary.install(library, needs, pkg, settings, cache, in: into.folder)
+        GlobalOptions.status("   Installed \(Path.join(into.folder, library.fileName))")
     }
 
     /// Copies the binaries built for 'given' where they are installed, and

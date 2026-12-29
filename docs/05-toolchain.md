@@ -30,7 +30,8 @@ sable publish [--dry-run]          publish to the registry
 sable search <query> [--json]      search the registry; --versions: a package's every version
 sable login / logout               keep or forget a network registry's token
 sable owner [<pkg>] [--add|--remove <key>]  who may publish a package
-sable install <pkg>[@<ver>]|--path <dir>  build a package's binaries into ~/.sable/bin
+sable install <pkg>[@<ver>]|--path <dir>  build a package's binaries into ~/.sable/bin, or with --libraries <dir> its shared libraries there (§5.4)
+sable libraries <program>          the shared libraries of Sable's a program needs, and where each is (§5.4)
 sable workspace <init|add|remove>  make a workspace, add a member, take one out (§5.2.3)
 sable tool <run|list>              run or list the package's tools, built at their locked versions
 sable cache <list|prune|clean|warm> the package and build cache: list, collect, fill
@@ -319,6 +320,7 @@ given another meaning is, and is said in the release's notes. The types:
 | `fuzzFunction` | `fuzz --list` | `name`, `file`, `line` |
 | `fuzzTarget` | `fuzz --status` | "For a program to read" below |
 | `packageTree` | `tree` | below |
+| `sharedLibrary` | `libraries` | `library` (its file's name), `package`, `key`, `version` and `path` (null where not known, and not found), `others` (those of the package there are, of one not found) |
 | `searchResult` | `search` | `name`, `version`, `description` (or null) |
 | `packageVersion` | `search --versions` | `name`, `version`, `yanked` |
 | `symbolGraph` | `doc --json` | `formatVersion`, `modules`, `symbols`, `relationships` |
@@ -4719,9 +4721,12 @@ unit, compiled as a registry package's is in a static build
 linked against the libraries that have the rest, every name it uses defined by
 one of them (`-z defs`). The C libraries its manifest and its build script
 name are linked into it, not into the program. All of its modules are in it,
-whichever the program uses. Its entry has the library, `exports.txt` and the
-unit's records (`.abi`, `.symbols`, `.asks`, `.roots`), which with its source
-are all that a program is compiled against. Its files are named by the package
+whichever the program uses. Its entry has the library, `exports.txt`, the
+unit's records (`.abi`, `.symbols`, `.asks`, `.roots`) and the package's
+interface (`package.sbi`, as `.sbi` above), which are all that a program is
+compiled against: what is compiled is the interface's text, which has no body
+that is not part of it, so nothing else of the source can get into the program
+(`ProgramSources.blanked`). Its files are named by the package
 and its version (`shapes-1.0.0/src/lib.sb`), not by where they are, so that
 two workspaces that use one package have one library.
 
@@ -4756,25 +4761,87 @@ every instance the standard library has. What an
 image registers of its types with the runtime (docs/06 §6.3) stays its own.
 
 **What may be inlined over the edge** is what already crosses units: the
-bodies of generic functions and those with an autoclosure (`isCopied`), the
-layout of types, the values of constants. All of it is in the key.
+bodies of generic functions, those with an autoclosure (`isCopied`) and the
+others an interface has, the layout of types, the values of constants. All of
+it is in the key.
 
-**The key** is that of the library's cache entry: the compiler's identity,
-the target, the settings that change code (`codeOptions`), the library's
-source, the features turned on, the C libraries it links, and the keys of the
-libraries it is linked against; and it is part of the file's name and of its `soname`, so that a
-program names the one library it was built against. It is the ELF version of
+**The key** is of the library's interface, and of all that what is linked
+against it may have taken of its source (`SharedLibraries.interfaceKey`), so
+that a library whose other bodies changed is of the same key, and serves the
+programs that are there:
+
+- the compiler's identity, the target, the settings that change code
+  (`codeOptions`), and the features turned on;
+- every file's interface, token for token, with the bodies in it, and what those
+  embed; but not where in the file each thing is;
+- what the unit's records say: the layout of its types, the values of its
+  constants, what its functions were found to do that a caller is compiled by
+  (`.roots`), which of its globals a program starts with;
+- every name the library exports, and what its types' records say they conform to;
+- the C libraries it links, and the keys of the libraries it is linked against.
+
+Where there is doubt, it is in. So a key changes for more than what breaks a
+program: a function added, a private one too, since a body of the interface
+may call it; and a changed body that uses an instance of a generic type the
+library did not have. The package's version is not in it, so that a patch
+release can take the place of the one before. Nor is a line of its source: what
+a program has of those, in the traps and the debug information of a body it
+copied, is as of the version it was compiled against. The standard library's key
+is of its whole source, which is the compiler's.
+
+What an entry of the cache is found by is another key, of all the library is
+made of. A library is linked under that, what it exports read, and its own key
+then written over it (`ElfLibrary.renamed`), which takes no second link.
+
+The key is part of the file's name and of its `soname`, so that a
+program names the one library it was built against, and libraries of two keys
+are there side by side. It is the ELF version of
 every symbol the library exports as well, but for the types' records, so that
 another library put under that name is refused too. Either way the loader stops before any code runs,
-and says which library was wanted:
+and says which library was wanted, by its package and its key:
 
 ```text
 app: error while loading shared libraries: libsable-std-8d1f0c52a7b3e964.so: cannot open shared object file: No such file or directory
 app: /usr/lib/libsable-std-8d1f0c52a7b3e964.so: version `sable-std-8d1f0c52a7b3e964' not found (required by app)
 ```
 
+`sable libraries <program>` says the rest: every library a program needs, where
+it is, and of one that is not there which others of its package are.
+
 There is no other compatibility: a library and a program built by another
-compiler, or with other settings, do not go together, and are built again.
+compiler do not go together, and are built again.
+
+**Installed libraries.** `sable install --libraries <dir>` puts a package's
+library in a folder of the system, with those of the packages it depends on, and
+`sable build --installed-libraries <dir>` builds a program against what is there,
+with none of the packages' sources (`InstalledLibrary`). That option is the one
+thing that says where they are: no variable, no folder looked in besides, no file
+of the machine's. The program is given the folder to find them in as it runs
+(`RUNPATH`, after its own; without the `--sysroot` it is under), and nothing is
+put beside it but the library of a package that is not there. The folder has
+
+- `lib<package>-<key>.so`, what a program needs to run, of any number of keys;
+- `interfaces/<package>/`, what it needs to be built, one of each package, the
+  last installed: `library.json` (the version, the library and its key, the
+  compiler, the target, the features, the packages it depends on and the key of
+  each), the package's files as its interface has them, with their bodies blank,
+  what its generators wrote among them, its `generators/`, what those files embed
+  and generators read, and the records of its unit.
+
+A dependency is taken from there by its name, wherever the manifest says its
+source is — a path, git, a registry — which is then not looked at, nor
+fetched; a member of the workspace never is. It has to be a version the manifest
+takes and to have the features asked for; that is an error, not a reason to build
+another. No lock file is written, as what the system has is no one's to lock. The
+program is held to what it shares with its libraries: the compiler, the
+target, and of its profile `debug-assertions`, `deny-reflection` and
+`arc-checks`; how else each is built is its own. Each library names the keys of
+those it was linked against, and one of them being another now is an error that
+says which package is to be installed again. `docs/11-shared-libraries.md` is the
+guide for authors and distributions.
+
+`sable test` links a package's tests statically, whatever the profile says, with
+`--coverage` too.
 
 **What is refused besides** is a program that separate compilation cannot
 build. A static build compiles such a one whole, with the library's source; a
@@ -4828,6 +4895,19 @@ What is private though the file is shared, and most of the start, is
 relocations: addresses in metadata and tables, 124,000 in the standard library
 and 158,000 in Anbu, which the loader writes into 16 MB of pages as it loads
 them. They are the same for every program, however little of a library it uses.
+
+A call over the edge, of 200 million in a loop that each wait for the one before, the
+least of 7 runs, `release`; both functions multiply, add and mask:
+
+| | static | shared |
+|---|---|---|
+| a function that is not inlined | 0.82 ns | 0.80 ns |
+| the same, called inside its library | 0.81 ns | 0.82 ns |
+| an `open` method of a class of the library | 0.78 ns | 0.91 ns |
+| a function that a static program inlines | 0.23 ns | 0.80 ns |
+
+So the jump through the loader's table costs nothing that can be measured beside a
+call; not to be inlined does, of a function that does next to nothing.
 
 A library is one unit, so a change to a package makes all of it again, where a
 static build cuts a workspace's package into several; the program itself is

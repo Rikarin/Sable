@@ -533,7 +533,11 @@ static bool is_tool_thread(DWORD thread) {
     return false;
 }
 
+// One caller at a time: a trace's thread and the one that answers "threads"
+// may both be here, and each stop the other in the same moment, with nobody
+// left to let either go on.
 static void each_thread_frames(void (*told)(void **frames, int count, bool waits)) {
+    static SRWLOCK stopping = SRWLOCK_INIT;
     HANDLE threads = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (threads == INVALID_HANDLE_VALUE) {
         return;
@@ -547,6 +551,7 @@ static void each_thread_frames(void (*told)(void **frames, int count, bool waits
 
     THREADENTRY32 entry;
     entry.dwSize = sizeof entry;
+    AcquireSRWLockExclusive(&stopping);
     for (BOOL more = Thread32First(threads, &entry); more; more = Thread32Next(threads, &entry)) {
         if (entry.th32OwnerProcessID != GetCurrentProcessId() || entry.th32ThreadID == GetCurrentThreadId()) {
             continue;
@@ -563,6 +568,7 @@ static void each_thread_frames(void (*told)(void **frames, int count, bool waits
         }
     }
 
+    ReleaseSRWLockExclusive(&stopping);
     free(stopped);
     CloseHandle(threads);
 }

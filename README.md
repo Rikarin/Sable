@@ -152,7 +152,7 @@ In GitHub Actions, the repository is an action that installs the toolchain your
 workspace pins (or the latest), puts `sable` on the path and caches builds:
 
 ```yaml
-- uses: Rikarin/Sable@v0.28.0
+- uses: Rikarin/Sable@v0.29.0
 - run: sable build
 ```
 
@@ -258,6 +258,7 @@ features, build profiles and build scripts are all described in
 | `sable tool` | run or list the package's tools, at their locked versions |
 | `sable publish`, `yank`, `search`, `owner`, `login`, `logout` | work with a registry |
 | `sable install`, `uninstall` | install a published package's binaries in `~/.sable/bin`, or remove them |
+| `sable libraries` | the shared libraries of Sable's a program needs, and where each is ([docs/11](docs/11-shared-libraries.md)) |
 | `sable registry` | serve a registry of your own, and issue its tokens |
 | `sable toolchain` | install, list, choose and pin toolchain versions (see Install) |
 | `sable target` | add the C library of another machine, for `--target` |
@@ -312,6 +313,7 @@ language. Like Sable they are young, and change often:
 | [docs/06-runtime-and-stdlib.md](docs/06-runtime-and-stdlib.md) | The runtime, reflection and the standard library |
 | [docs/08-source-generators.md](docs/08-source-generators.md) | Source generators |
 | [docs/09-globalization.md](docs/09-globalization.md) | Locales: what `Sable.Globalization` is built on, and why |
+| [docs/11-shared-libraries.md](docs/11-shared-libraries.md) | Shipping the standard library and packages as shared libraries: a guide for authors and distributions |
 | [docs/diagnostics/](docs/diagnostics/) | What every compiler diagnostic means — the pages `sable explain` prints |
 
 ## Status

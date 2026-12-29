@@ -424,6 +424,9 @@ runs the nightly targets shortly on a branch.
 plan, with each phase as built, its measurements, and the exit criteria still
 open. [docs/07-references.md](docs/07-references.md) is the annotated reading
 list behind the design.
+[docs/11-shared-libraries.md](docs/11-shared-libraries.md) says how a
+distribution builds and installs the standard library and packages as shared
+libraries.
 
 ## Commits
 

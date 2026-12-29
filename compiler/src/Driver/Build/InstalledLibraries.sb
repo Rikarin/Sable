@@ -1,0 +1,361 @@
+module Main
+
+// Shared libraries of packages put in a folder of the system (#6554, docs/05
+// §5.4, "Installed libraries"): what 'sable install --libraries' writes there, and
+// what '--installed-libraries' builds a program against, with none of the
+// packages' sources.
+
+import Compiler.CodeGen
+import Compiler.SIL
+import Compiler.Syntax
+import Sable.IO
+
+/// A package installed as a shared library: '<folder>/lib<name>-<key>.so', and,
+/// for what is compiled against it, '<folder>/interfaces/<name>/' with this
+/// description of it, its files as its interface has them, and the records its
+/// unit was made with. The standard library's has no files: they are the
+/// compiler's own.
+@immutable
+final class InstalledLibrary {
+    /// The folder the library is in.
+    let folder: String
+    let name: String
+    let version: String
+
+    /// The library's own key (SharedNames.key), and its file's name.
+    let key: String
+    let fileName: String
+
+    /// The compiler that made it (BuildCache.identity), and its version.
+    let compiler: String
+    let compilerVersion: String
+    let target: String
+
+    /// What a program that links it has to be built with too
+    /// (InstalledLibrary.options).
+    let options: String[]
+    let features: String[]
+
+    /// The workspace its files are of, whose packages see one another's
+    /// 'package' members.
+    let workspace: String
+
+    /// The packages it names as its dependencies; and the key of the library of
+    /// each package it was linked against, the standard library's among them.
+    let dependencies: String[]
+    let needs: (name: String, key: String)[]
+
+    /// What a link of a program that calls the C libraries it names is given.
+    let linkArguments: String[]
+
+    /// Its files, by their paths in 'directory', in the order of its interface.
+    let files: String[]
+    let generatorInputs: String[]
+    let generatorStepLimit: Int?
+
+    /// What its unit's records are named by (SharedLibrary.records).
+    let records: String
+
+    init(
+        folder: String, name: String, version: String, key: String, fileName: String, compiler: String, compilerVersion: String, target: String, options: String[], features: String[], workspace: String,
+        dependencies: String[], needs: (name: String, key: String)[], linkArguments: String[], files: String[], generatorInputs: String[], generatorStepLimit: Int?, records: String
+    ) {
+        self.folder = folder
+        self.name = name
+        self.version = version
+        self.key = key
+        self.fileName = fileName
+        self.compiler = compiler
+        self.compilerVersion = compilerVersion
+        self.target = target
+        self.options = options
+        self.features = features
+        self.workspace = workspace
+        self.dependencies = dependencies
+        self.needs = needs
+        self.linkArguments = linkArguments
+        self.files = files
+        self.generatorInputs = generatorInputs
+        self.generatorStepLimit = generatorStepLimit
+        self.records = records
+    }
+
+    /// Where what a program is compiled against it by is.
+    var directory: String => InstalledLibrary.directory(folder, name)
+
+    /// Where the library itself is, as the program that runs finds it.
+    var path: String => Path.join(folder, fileName)
+
+    static fn directory(_ folder: String, _ name: String) -> String => Path.join(Path.join(folder, InstalledLibrary.interfacesFolder), name)
+
+    static let interfacesFolder: String = "interfaces"
+    static let descriptionFile: String = "library.json"
+
+    /// Of the description, which another version of it may write another way.
+    static let format: String = "sable-library-1"
+
+    /// What of a build's settings the program and the library have to share:
+    /// which code '#if DEBUG' takes, and what types' metadata and objects carry.
+    /// The rest each is built with by itself.
+    static fn options(_ settings: BuildSettings) -> String[] => [
+        "debug-assertions=\(settings.debugAssertions ? "on" : "off")",
+        "deny-reflection=\(settings.denyReflection ? "on" : "off")",
+        "arc-checks=\(settings.arcChecks ? "on" : "off")",
+    ]
+
+    /// The package installed in the folder under that name; none where there is
+    /// none.
+    static fn read(_ folder: String, _ name: String) throws(PackageError) -> InstalledLibrary? {
+        let path = Path.join(InstalledLibrary.directory(folder, name), InstalledLibrary.descriptionFile)
+        if !File.exists(path) {
+            return none
+        }
+
+        let damaged = PackageError("'\(path)' does not describe an installed library this compiler can read: install \(name) again")
+        guard let root = RegistryJson.parse(try Library.source(path)).0, ClangJson.string(root, "format") == InstalledLibrary.format else {
+            throw damaged
+        }
+
+        let text = { (key: String) in ClangJson.string(root, key) }
+        let list = { (key: String) in RegistryJson.stringsOf(ClangJson.get(root, key)) }
+        guard let version = text("version"), let key = text("key"), let fileName = text("library"), let compiler = text("compiler"), let compilerVersion = text("compiler-version"), let target = text("target"),
+            let workspace = text("workspace"), let records = text("records"), let options = list("options"), let features = list("features"), let dependencies = list("dependencies"),
+            let linkArguments = list("link-arguments"), let files = list("files"), let inputs = list("generator-inputs") else {
+            throw damaged
+        }
+
+        var needs: (name: String, key: String)[] = []
+        for (needed, value) in ClangJson.members(ClangJson.get(root, "needs")) {
+            guard case .Text(let its) = value else {
+                throw damaged
+            }
+
+            needs.append((name: needed, key: its))
+        }
+
+        return InstalledLibrary(folder: folder, name: name, version: version, key: key, fileName: fileName, compiler: compiler, compilerVersion: compilerVersion, target: target, options: options, features: features,
+            workspace: workspace, dependencies: dependencies, needs: needs, linkArguments: linkArguments, files: files, generatorInputs: inputs, generatorStepLimit: text("generator-step-limit").flatMap { try? Int.parse($0) },
+            records: records)
+    }
+
+    /// The description, as its file has it.
+    var text: String {
+        get {
+            var needed: (String, ClangNode)[] = []
+            for need in needs {
+                needed.append((need.name, RegistryJson.string(need.key)))
+            }
+
+            var fields = [
+                ("format", RegistryJson.string(InstalledLibrary.format)),
+                ("name", RegistryJson.string(name)),
+                ("version", RegistryJson.string(version)),
+                ("key", RegistryJson.string(key)),
+                ("library", RegistryJson.string(fileName)),
+                ("compiler", RegistryJson.string(compiler)),
+                ("compiler-version", RegistryJson.string(compilerVersion)),
+                ("target", RegistryJson.string(target)),
+                ("options", RegistryJson.strings(options)),
+                ("features", RegistryJson.strings(features)),
+                ("workspace", RegistryJson.string(workspace)),
+                ("dependencies", RegistryJson.strings(dependencies)),
+                ("needs", RegistryJson.object(needed)),
+                ("link-arguments", RegistryJson.strings(linkArguments)),
+                ("files", RegistryJson.strings(files)),
+                ("generator-inputs", RegistryJson.strings(generatorInputs)),
+                ("records", RegistryJson.string(records)),
+            ]
+            if let limit = generatorStepLimit {
+                fields.append(("generator-step-limit", RegistryJson.string("\(limit)")))
+            }
+
+            return RegistryJson.indented(RegistryJson.object(fields)) + "\n"
+        }
+    }
+
+    /// The package as a build of what depends on it has it: with the
+    /// dependencies it was built with, at those versions, and its features.
+    fn package() throws(PackageError) -> LocalPackage {
+        let manifest = Manifest(Path.join(directory, InstalledLibrary.descriptionFile))
+        do {
+            manifest.pkg = PackageInfo(name: name, version: try Version.parse(version), edition: "", authors: [], description: none)
+        } catch {
+            throw PackageError("'\(manifest.file)' has no version: \(error.description())")
+        }
+
+        for dependency in dependencies {
+            manifest.dependencies.append(DependencySpec(name: dependency, version: none, path: none, git: none, optional: false, defaultFeatures: false, features: [], line: 0))
+        }
+
+        for feature in features {
+            manifest.features[feature] = []
+        }
+
+        manifest.generatorInputs = generatorInputs
+        manifest.generatorStepLimit = generatorStepLimit
+        return LocalPackage(directory, manifest, installed: self)
+    }
+
+    /// Why a program of these settings is not built against it, or none.
+    fn problem(_ settings: BuildSettings, _ cache: BuildCache) -> String? {
+        let target = settings.native.targetOrHost.triple
+        let what = "'\(path)' (\(name) \(version))"
+        if !File.exists(path) {
+            let others = InstalledLibrary.libraries(of: name, in: folder)
+            return "\(what), which '\(directory)' is the interface of, is not there\(others.isEmpty ? "" : ": there \(others.count == 1 ? "is" : "are") \(others.joined(separator: ", "))"); install \(name) again"
+        }
+
+        if compiler != cache.identity {
+            let same = compilerVersion == CompilerIdentity.version
+            return "\(what) was built by \(same ? "another compiler of version \(compilerVersion)" : "sable \(compilerVersion)"), and this is \(same ? "not that one" : "sable \(CompilerIdentity.version)"): a program is linked against libraries of its own compiler alone; install \(name) again with this one"
+        }
+
+        if self.target != target {
+            return "\(what) is for \(self.target), and this builds for \(target)"
+        }
+
+        for (one, other) in zip(options, InstalledLibrary.options(settings)) where one != other {
+            return "\(what) was built with \(one), and the program's profile '\(settings.profile)' has \(other): build it with a profile that has the same (sable install's is 'release')"
+        }
+
+        return none
+    }
+
+    /// The files of libraries of a package in a folder, whatever their keys.
+    static fn libraries(of name: String, in folder: String) -> String[] =>
+        ((try? Directory.list(folder)) ?? []).filter({ SharedLibraries.nameOf($0)?.name == name }).sorted()
+
+    /// It as a library a program is linked against.
+    fn shared(_ unit: String) -> (library: SharedLibrary?, errors: String[]) {
+        guard let lines = try? File.readLines(Path.join(directory, SharedLibraries.exportsFile)) else {
+            return (library: none, errors: ["error: '\(directory)' has no \(SharedLibraries.exportsFile): install \(name) again"])
+        }
+
+        return (library: SharedLibrary(unit: unit, package: name, path: path, directory: directory, names: SharedNames(lines, key: key), records: records, isInstalled: true), errors: [])
+    }
+
+    /// Puts a library built into a folder: the library under its own name, beside
+    /// those of other keys, and in place of what was there what is needed to
+    /// build against it. 'pkg' is what the package is, but for the standard
+    /// library.
+    static fn install(_ library: SharedLibrary, _ needs: SharedLibrary[], _ pkg: (graph: PackageGraph, package: ResolvedPackage, unit: UnitPlan)?, _ settings: BuildSettings, _ cache: BuildCache, in folder: String) throws(PackageError) {
+        let name = library.package
+        let directory = InstalledLibrary.directory(folder, name)
+        let made = directory + ".new"
+        do {
+            if Directory.exists(made) {
+                try Directory.remove(made, recursive: true)
+            }
+
+            try Directory.create(made, recursive: true)
+            for record in ["\(library.records).abi", "\(library.records).asks", "\(library.records).roots", "\(library.records).symbols", SharedLibraries.exportsFile, SharedLibraries.interfaceFile] {
+                let from = Path.join(library.directory, record)
+                if File.exists(from) {
+                    try File.copy(from: from, to: Path.join(made, record))
+                }
+            }
+
+            var files: String[] = []
+            var inputs: String[] = []
+            if let (_, package, unit) = pkg {
+                files = try InstalledLibrary.writeFiles(library, unit, settings, in: made)
+                let source = package.pkg.directory
+                try InstalledLibrary.copy(Path.join(source, "generators"), to: Path.join(made, "generators"))
+                for input in package.pkg.manifest.generatorInputs {
+                    inputs.append(input)
+                    try InstalledLibrary.copy(Path.join(source, input), to: Path.join(made, input))
+                }
+            }
+
+            let described = InstalledLibrary(folder: folder, name: name, version: pkg?.package.version.toString() ?? CompilerIdentity.version, key: library.names.key, fileName: library.fileName, compiler: cache.identity,
+                compilerVersion: CompilerIdentity.version, target: settings.native.targetOrHost.triple, options: InstalledLibrary.options(settings), features: pkg?.package.features ?? [],
+                workspace: pkg.map({ InstalledLibrary.workspace($0.graph, $0.package) }) ?? "", dependencies: pkg?.package.dependencies ?? [], needs: needs.map { (name: $0.package, key: $0.names.key) },
+                linkArguments: pkg.map({ InstalledLibrary.linkArguments($0.graph, $0.package) }) ?? [], files: files, generatorInputs: inputs, generatorStepLimit: pkg?.package.pkg.manifest.generatorStepLimit,
+                records: library.records)
+            try File.write(Path.join(made, InstalledLibrary.descriptionFile), described.text)
+
+            // The library first: nothing is built against one that is not there.
+            let path = Path.join(folder, library.fileName)
+            try File.copy(from: library.path, to: path + ".new", overwrite: true)
+            try File.rename(from: path + ".new", to: path)
+            if Directory.exists(directory) {
+                try Directory.remove(directory, recursive: true)
+            }
+
+            try File.rename(from: made, to: directory)
+        } catch {
+            throw PackageError(ErrorText.of(error, at: directory))
+        }
+    }
+
+    /// The package's files as its interface has them, each where it is in the
+    /// package, with the files they embed: their paths, in the interface's order.
+    private static fn writeFiles(_ library: SharedLibrary, _ unit: UnitPlan, _ settings: BuildSettings, in directory: String) throws(IoError) -> String[] {
+        guard let interface = InterfaceFile.read(library.interface, unit.name, unit.files.map { $0.name }) else {
+            throw .InvalidData(what: "'\(library.interface)' cannot be read")
+        }
+
+        var files: String[] = []
+        for (planned, (_, face)) in zip(unit.files, interface.files) {
+            // 'name-version/' goes before each (PackageUnits.sharedUnit).
+            let place = planned.name.splitOnce("/")!.1
+            let path = Path.join(directory, place)
+            files.append(place)
+            try Directory.create(Path.directory(path), recursive: true)
+            try File.write(path, face.source)
+            let base = planned.directory
+            for embedded in EmbeddedFiles.paths(face.source, settings.parseOptions(planned)) {
+                let to = Path.normalized(Path.join(Path.directory(path), embedded))
+                if !BuildScripts.isUnder(to, directory) {
+                    throw .InvalidData(what: "'\(embedded)', which \(place) embeds, is outside the package, and no part of what is installed")
+                }
+
+                try InstalledLibrary.copy(Path.join(base, embedded), to: to)
+            }
+        }
+
+        return files
+    }
+
+    /// Copies a file, or a folder with all in it, where it is there.
+    private static fn copy(_ from: String, to: String) throws(IoError) {
+        if Directory.exists(from) {
+            for name in try Directory.list(from) {
+                try InstalledLibrary.copy(Path.join(from, name), to: Path.join(to, name))
+            }
+        } else if File.exists(from) {
+            try Directory.create(Path.directory(to), recursive: true)
+            try File.copy(from: from, to: to, overwrite: true)
+        }
+    }
+
+    /// The workspace of a package's files, by a name that holds wherever they are.
+    private static fn workspace(_ graph: PackageGraph, _ package: ResolvedPackage) -> String {
+        if let own = package.ownWorkspace {
+            return own
+        }
+
+        return "workspace of \(graph.workspace.members.map({ $0.name }).min() ?? package.name)"
+    }
+
+    /// What the C libraries the package itself calls are to the link of a
+    /// program that calls them by its generic or inlined code: those the
+    /// system has. One of the package's own folders is part of the library.
+    private static fn linkArguments(_ graph: PackageGraph, _ package: ResolvedPackage) -> String[] {
+        let arguments = graph.linkArguments(package.name)
+        let folders = arguments.filter({ $0.hasPrefix("-L") }).map({ String($0.dropFirst(2)) })
+        let own = folders.filter({ BuildScripts.isUnder($0, package.pkg.directory) || BuildScripts.isUnder($0, graph.workspace.targetDirectory) })
+        return arguments.filter({ argument in
+            if argument.hasPrefix("-L") {
+                return !own.contains(String(argument.dropFirst(2)))
+            }
+
+            if !argument.hasPrefix("-l") {
+                return argument.hasPrefix("-")
+            }
+
+            let name = String(argument.dropFirst(2))
+            return !own.contains(where: { File.exists(Path.join($0, "lib\(name).a")) || File.exists(Path.join($0, "lib\(name).so")) })
+        }).map({ $0 })
+    }
+}

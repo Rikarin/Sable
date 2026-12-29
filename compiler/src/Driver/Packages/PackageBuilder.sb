@@ -55,6 +55,10 @@ struct BuildRequest {
     /// '--shared-libraries': as a profile's 'shared-libraries' (#6554).
     var sharedLibraries: Bool = false
 
+    /// '--installed-libraries': the folder of the system's shared libraries
+    /// (InstalledLibrary), which are linked against instead of being built.
+    var installedLibraries: String? = none
+
     /// '--timings': where the build's time went (BuildTimings).
     var timings: Bool = false
 
@@ -119,6 +123,11 @@ struct PackageBuilder {
     /// are those of what is built alone (#3192): the members asked for, and
     /// what they depend on, for their tests too unless 'tests' says not.
     static fn resolve(_ workspace: Workspace, _ request: BuildRequest, tests: Bool = true) throws(PackageError) -> PackageGraph {
+        workspace.installedLibraries = request.installedLibraries
+        if let folder = request.installedLibraries, !Directory.exists(Path.join(folder, InstalledLibrary.interfacesFolder)) {
+            throw PackageError("there are no libraries installed in '\(folder)': it has no '\(InstalledLibrary.interfacesFolder)' folder, which 'sable install --libraries' makes")
+        }
+
         let target = try PackageBuilder.held(workspace, request.target, request.minimumOs)
         let names = (try PackageBuilder.selected(workspace, request.packageNames)).map { $0.name }
         try PackageBuilder.reportManifestWarnings(workspace)
@@ -467,7 +476,11 @@ struct PackageBuilder {
 
             let closure = graph.closure(member.name)
             for i in 1..<closure.count {
-                GlobalOptions.status("   Compiling \(PackageBuilder.describe(closure[i], workspace))")
+                if let library = closure[i].pkg.installed {
+                    GlobalOptions.status("       Using \(library.name) v\(library.version) (\(library.path))")
+                } else {
+                    GlobalOptions.status("   Compiling \(PackageBuilder.describe(closure[i], workspace))")
+                }
             }
 
             GlobalOptions.status("   Compiling \(PackageBuilder.describe(graph.packages[member.name]!, workspace))")
@@ -508,7 +521,10 @@ struct PackageBuilder {
                     plan.close()
                 }
 
-                let (errors, warnings) = try PackageBuilder.checkLibrary(graph, member, generated, profile, Path.join(output, "cache"), plan, checks, timings)
+                // Of what is installed there are not the bodies to check with it:
+                // its library's build says all there is to say.
+                let isWhole = !closure.contains(where: { $0.pkg.installed != none })
+                let (errors, warnings) = isWhole ? try PackageBuilder.checkLibrary(graph, member, generated, profile, Path.join(output, "cache"), plan, checks, timings) : (errors: [], warnings: [])
                 PackageBuilder.report(warnings)
                 if !errors.isEmpty {
                     PackageBuilder.failed(errors, member.name)

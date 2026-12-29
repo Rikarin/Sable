@@ -33,8 +33,8 @@ static int terminal_mode_now;
 static int terminal_shown;
 static pid_t terminal_owner;
 
-// A change by a program in the background would stop it (SIGTTOU), which is
-// no time for that: what it left behind is put back all the same.
+// The mode put back. That would stop a program in the background (SIGTTOU),
+// which is no time for it: what it left behind is undone all the same.
 static bool terminal_apply(int terminal, const struct termios *mode) {
     sigset_t output, before;
     sigemptyset(&output);
@@ -46,6 +46,44 @@ static bool terminal_apply(int terminal, const struct termios *mode) {
     }
 
     pthread_sigmask(SIG_SETMASK, &before, NULL);
+    return done == 0;
+}
+
+// The terminal's mode changed, or with none only waited for until the terminal
+// is this program's to change: one in the background (started with '&', or
+// gone on by 'bg' after Ctrl+Z) is stopped here, as the system stops any that
+// changes its terminal, until the shell gives it the foreground, and the
+// terminal stays as the shell has it (#2018). False where the system says that
+// it never will be: no shell is left to do so.
+//
+// Only asked, it starts output that nothing stopped, which changes nothing: a
+// mode read now and set again would be the shell's by then. The signal must
+// stop the program, so it is let through, and does what it does without a
+// handler. One the program ignores stops nothing, as the system has it.
+static bool terminal_change(int terminal, const struct termios *mode) {
+    struct sigaction nothing, own;
+    memset(&nothing, 0, sizeof nothing);
+    nothing.sa_handler = SIG_DFL;
+    bool caught = sigaction(SIGTTOU, NULL, &own) == 0 && own.sa_handler != SIG_DFL && own.sa_handler != SIG_IGN;
+    if (caught) {
+        sigaction(SIGTTOU, &nothing, NULL);
+    }
+
+    sigset_t output, before;
+    sigemptyset(&output);
+    sigaddset(&output, SIGTTOU);
+    pthread_sigmask(SIG_UNBLOCK, &output, &before);
+    int done;
+    while ((done = mode == NULL ? tcflow(terminal, TCOON) : tcsetattr(terminal, TCSANOW, mode)) != 0 && errno == EINTR) {
+    }
+
+    int error = errno;
+    pthread_sigmask(SIG_SETMASK, &before, NULL);
+    if (caught) {
+        sigaction(SIGTTOU, &own, NULL);
+    }
+
+    errno = error;
     return done == 0;
 }
 
@@ -194,21 +232,28 @@ static void terminal_stopping(void) {
     __atomic_sub_fetch(&terminal_readers, 1, __ATOMIC_SEQ_CST);
 }
 
+// In the background the program is stopped again before each thing, and none
+// is done where the terminal is never to be its own.
 static void terminal_going_on(void) {
     __atomic_add_fetch(&terminal_readers, 1, __ATOMIC_SEQ_CST);
     int64_t order = 0;
     for (int i; (i = terminal_step(&order, false)) >= 0;) {
+        int terminal = i < TERMINAL_NOTES ? terminal_notes[i].place.output : i == TERMINAL_IS_MODE ? STDIN_FILENO : STDOUT_FILENO;
+        if (!terminal_change(terminal, NULL)) {
+            continue;
+        }
+
         if (i < TERMINAL_NOTES) {
             TerminalNote *note = &terminal_notes[i];
             const TerminalTexts *texts = terminal_texts(note);
             if (note->place.input >= 0) {
-                terminal_apply(note->place.input, &note->place.stopped);
+                terminal_change(note->place.input, &note->place.stopped);
             }
 
             terminal_put(note->place.output, texts->bytes[1], texts->length[1]);
         } else if (i == TERMINAL_IS_MODE) {
             struct termios raw = terminal_raw(__atomic_load_n(&terminal_mode_now, __ATOMIC_ACQUIRE));
-            terminal_apply(STDIN_FILENO, &raw);
+            terminal_change(STDIN_FILENO, &raw);
         } else {
             terminal_write(i == TERMINAL_IS_SCREEN ? "\x1b[?1049h" : "\x1b[?25l");
         }
@@ -318,6 +363,11 @@ static int terminal_mode(int mode) {
         return done ? before : -1;
     }
 
+    // Before the mode is read, which is the shell's own till then.
+    if (!terminal_change(STDIN_FILENO, NULL)) {
+        return -1;
+    }
+
     if (before == 0 && tcgetattr(STDIN_FILENO, &terminal_before) != 0) {
         return -1;
     }
@@ -331,7 +381,7 @@ static int terminal_mode(int mode) {
     __atomic_store_n(&terminal_mode_now, mode, __ATOMIC_RELEASE);
     terminal_watch();
     struct termios raw = terminal_raw(mode);
-    if (!terminal_apply(STDIN_FILENO, &raw)) {
+    if (!terminal_change(STDIN_FILENO, &raw)) {
         __atomic_store_n(&terminal_mode_now, before, __ATOMIC_RELEASE);
         return -1;
     }

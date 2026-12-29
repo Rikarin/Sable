@@ -4572,7 +4572,9 @@ console's and the kitty protocol's.
   for each signal that ends a program and has no handler of the program's
   (`Signals` keep theirs; one let go gets the runtime's again): the handler
   undoes, and sends the signal again to do what it did. SIGTSTP undoes, stops,
-  and on going on does it all again. On Windows the console handler does it
+  and on going on does it all again; in the background (`bg`, or started with
+  `&`) only once the shell gives the program the terminal, which stops it
+  till then (SIGTTOU). On Windows the console handler does it
   for Ctrl+C, Ctrl+Break and the window closed that the program does not
   catch, and an unhandled exception's filter for a crash.
 - **What a package does to the terminal** in ways `Console` does not know

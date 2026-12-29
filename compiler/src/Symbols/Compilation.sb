@@ -1246,6 +1246,7 @@ public final class Compilation {
         }
 
         if let list = typeParameters {
+            reportRepeats(Compilation.namesIn(list))
             var made: TypeParameterSymbol[] = []
             var i = 0
             for parameter in list.parameters {
@@ -1451,7 +1452,7 @@ public final class Compilation {
         }
 
         if let list = declaration.typeParameters {
-            function.typeParameters = Compilation.typeParametersOf(list, function)
+            function.typeParameters = declaredTypeParameters(list, function)
         }
 
         var parameters: ParameterSymbol[] = []
@@ -1533,6 +1534,42 @@ public final class Compilation {
         return made
     }
 
+    /// The same, of a declaration being read, with a name written twice
+    /// reported.
+    fn declaredTypeParameters(_ list: GenericParameterListSyntax, _ owner: Symbol) -> TypeParameterSymbol[] {
+        reportRepeats(Compilation.namesIn(list))
+        return Compilation.typeParametersOf(list, owner)
+    }
+
+    static fn namesIn(_ list: GenericParameterListSyntax) -> SyntaxToken[] => list.parameters.map({ $0.identifier }).toArray()
+
+    /// Each name of one list, type parameters or a case's labels, that an
+    /// earlier one has: nothing could name the second (S2000, #2584).
+    static fn repeats(among names: SyntaxToken[]) -> SableDiagnostic[] {
+        var found: SableDiagnostic[] = []
+        for i in 0..<names.count {
+            let name = names[i].name
+            guard !name.isEmpty && name != "_", let first = names[..<i].first(where: { $0.name == name }) else {
+                continue
+            }
+
+            var diagnostic = SableDiagnostic.error(.ERR_DuplicateDeclaration, names[i].span, "'\(name)' is already declared in this scope")
+            if let related = DiagnosticLocation.at(first, "declared first here") {
+                diagnostic.related.append(related)
+            }
+
+            found.append(diagnostic)
+        }
+
+        return found
+    }
+
+    fn reportRepeats(_ names: SyntaxToken[]) {
+        for diagnostic in Compilation.repeats(among: names) {
+            reportDeclaration(diagnostic, currentScope?.tree)
+        }
+    }
+
     /// Whether any of the attributes has this name ('AttributeName').
     static fn hasAttribute(_ attributes: SyntaxList<AttributeSyntax>, _ name: String) -> Bool {
         for attribute in attributes {
@@ -1558,6 +1595,11 @@ public final class Compilation {
     /// they are left alone. So are a protocol's requirement and the default
     /// an extension of it gives, which are meant to match.
     fn checkRedeclaration(_ function: FunctionSymbol, _ at: SyntaxToken, _ container: Symbol, _ tree: SourceFile?) {
+        if let carrier = (container as? ExtensionSymbol)?.extendedType, carrier.extendedArray != none {
+            checkArrayRedeclaration(function, at, container, carrier, tree)
+            return
+        }
+
         if Compilation.isConstrained(container) {
             return
         }
@@ -1595,11 +1637,6 @@ public final class Compilation {
             if !Compilation.repeats(earlier, container, function.declaredAccessibility) {
                 continue
             }
-        if let carrier = (container as? ExtensionSymbol)?.extendedType, carrier.extendedArray != none {
-            checkArrayRedeclaration(function, at, container, carrier, tree)
-            return
-        }
-
 
             if function.functionKind == .Deinitializer {
                 var second = SableDiagnostic.error(.ERR_DuplicateDeclaration, at.span, "'\(container.name)' has a 'deinit' already, and a type has one: put what both do in it")
@@ -1647,6 +1684,8 @@ public final class Compilation {
         if let library = Compilation.libraryOf(earlier, tree) {
             diagnostic = .error(.ERR_DuplicateDeclaration, at.span, "'\(shown)' is already declared by '\(library)', whose type this extends, with the same parameters")
         }
+
+        reportDeclaration(diagnostic, tree)
     }
 
     /// Whether a function is written where its declaration is, and not made
@@ -1684,8 +1723,6 @@ public final class Compilation {
 
     /// True when two functions take the same thing the same way: as both
     /// static or both not, the same parameters under the same labels,
-
-        reportDeclaration(diagnostic, tree)
     /// passed alike, implementing the same protocol, if either names one,
     /// and asking the same of as many type parameters. An operator's
     /// parameters have no labels, and its fixity tells it apart. A
@@ -1701,6 +1738,10 @@ public final class Compilation {
 
         // 'b', read with the names of 'a'.
         var names: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        for parameter in around.parameters {
+            names[parameter] = around.lookup(parameter)
+        }
+
         for (mine, theirs) in zip(a.typeParameters, b.typeParameters) {
             names[theirs] = mine
         }
@@ -1739,10 +1780,6 @@ public final class Compilation {
     static fn asksSame(_ a: Asked, _ b: Asked, _ renamed: TypeSubstitution) -> Bool {
         for (mine, theirs) in zip(a.typeParameters, b.typeParameters) {
             if mine.allowsNoncopyable != theirs.allowsNoncopyable || TypeBinder.isValueParameter(mine) != TypeBinder.isValueParameter(theirs) {
-        for parameter in around.parameters {
-            names[parameter] = around.lookup(parameter)
-        }
-
                 return false
             }
         }
@@ -1946,6 +1983,7 @@ public final class Compilation {
 
         if conditional, let ext = container as? ExtensionSymbol {
             checkConditions(ext, name, binding.identifier, accessibility)
+            checkArrayRepeats(name, binding.identifier, ext)
         }
 
         let modifiers = declaration.modifiers
@@ -1987,7 +2025,6 @@ public final class Compilation {
                 }
 
                 if accessor.keyword.kind == SableKind.SetKeyword.raw {
-            checkArrayRepeats(name, binding.identifier, ext)
                     setter = true
                 }
             }
@@ -2635,7 +2672,7 @@ public final class Compilation {
 
         let aliasSymbol = AliasSymbol(name, container, declaration.node, Compilation.accessibilityOf(declaration.modifiers, container))
         if let list = declaration.typeParameters {
-            aliasSymbol.typeParameters = Compilation.typeParametersOf(list, aliasSymbol)
+            aliasSymbol.typeParameters = declaredTypeParameters(list, aliasSymbol)
         }
 
         typeBinder.bindAliasTarget(aliasSymbol, declaration.type)
@@ -2658,6 +2695,7 @@ public final class Compilation {
 
         let unionCase = UnionCaseSymbol(name, unionType, declaration.node)
         if let payload = declaration.payload {
+            reportRepeats(payload.fields.compactMap({ $0.nameToken }).toArray())
             var fields: ParameterSymbol[] = []
             var i = 0
             for field in payload.fields {
@@ -2719,7 +2757,7 @@ public final class Compilation {
         // initializer's own parameters, inferred at the call from its
         // arguments as a generic function's are.
         if let list = declaration.typeParameters {
-            function.typeParameters = Compilation.typeParametersOf(list, function)
+            function.typeParameters = declaredTypeParameters(list, function)
         }
 
         var parameters: ParameterSymbol[] = []
@@ -2823,7 +2861,7 @@ public final class Compilation {
         function.builtin = builtinFamilyChecked(declaration.attributes, builtinOf(declaration.node), container)
 
         if let list = declaration.typeParameters {
-            function.typeParameters = Compilation.typeParametersOf(list, function)
+            function.typeParameters = declaredTypeParameters(list, function)
         }
 
         var parameters: ParameterSymbol[] = []
@@ -2903,7 +2941,7 @@ public final class Compilation {
 
         // 'subscript<T: Hashable>(_ key: T) -> Int', as a function's (#1124).
         if let list = declaration.typeParameters {
-            function.typeParameters = Compilation.typeParametersOf(list, function)
+            function.typeParameters = declaredTypeParameters(list, function)
         }
 
         var parameters: ParameterSymbol[] = []
@@ -2981,6 +3019,11 @@ public final class Compilation {
     fn declareAssociatedType(_ declaration: AssociatedTypeDeclarationSyntax, _ proto: NamedTypeSymbol) {
         let name = declaration.identifier.name
         if name.isEmpty {
+            return
+        }
+
+        if let existing = proto.associatedTypes.first(where: { $0.name == name }) {
+            reportDuplicate(declaration.identifier, name, existing)
             return
         }
 

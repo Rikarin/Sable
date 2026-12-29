@@ -759,6 +759,47 @@ static void lookups_without_thread(void) {
 }
 #endif
 
+// Tests alone: what the next lookup this thread begins comes to, the system
+// asked nothing. How long that takes, and what it says, is not the machine's
+// to provoke.
+enum {
+    LOOKUP_ASKED = 0,       // the system, as ever
+    LOOKUP_NEVER_DONE = -1, // waited for until its caller has gone
+    LOOKUP_FINDS_NONE = -2,
+    LOOKUP_FINDS_ONE = -3,  // 192.0.2.1, twice, and an address of no family known here; no name
+};                          // or it fails, of a NET_ERROR_ kind
+
+static _Thread_local int64_t lookup_answer;
+
+void sable_net_answer_lookup_for_tests(int64_t answer) {
+    lookup_answer = answer;
+}
+
+static void lookup_answered(Lookup *lookup, int64_t answer) {
+    if (answer == LOOKUP_NEVER_DONE) {
+        return;
+    }
+
+    if (answer == LOOKUP_FINDS_ONE) {
+        lookup->addresses = calloc(3, sizeof *lookup->addresses);
+        if (lookup->addresses == NULL) {
+            sable_trap("out of memory");
+        }
+
+        for (int i = 0; i < 2; i++) {
+            lookup->addresses[i].family = 4;
+            lookup->addresses[i].low = 0xC0000201;
+        }
+
+        lookup->count = 3;
+    } else if (answer != LOOKUP_FINDS_NONE) {
+        lookup->count = -1;
+        lookup->failure = (NetFailure) { (int)answer, 0 };
+    }
+
+    lookup->done = true;
+}
+
 // The lookup queued, and a thread started for it if fewer than the most
 // run: the lookup, to be ended once with net_resolve_end; or 0.
 static int64_t lookup_start(Lookup *lookup) {
@@ -770,6 +811,15 @@ static int64_t lookup_start(Lookup *lookup) {
         net_last_failure.kind = NET_ERROR_UNSUPPORTED;
         net_last_failure.code = 0;
         return 0;
+    }
+
+    int64_t answer = lookup_answer;
+    if (answer != LOOKUP_ASKED) {
+        lookup_answer = LOOKUP_ASKED;
+        lookup->references = 1; // no thread's
+        lookup_answered(lookup, answer);
+        net_last_status = NET_DONE;
+        return (int64_t)(intptr_t)lookup;
     }
 
     spin_lock(&lookups_lock);

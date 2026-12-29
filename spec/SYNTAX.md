@@ -3593,6 +3593,9 @@ leave as `throw` does: `case .Some(let r) => return r` is `=> { return r }`.
       static fn from(_ error: IoError) -> AppError => .Io(error)
   }
   ```
+  A generic error's is that of its instance: `extension Wrap: From<T>` converts
+  an `IoError` to a `Wrap<IoError>`, and `extension Wrap<IoError>:
+  From<IoError>` to that instance and no other.
 - `defer` blocks run on the throwing path.
 
 ### Throwing iteration

@@ -1220,16 +1220,7 @@ extension FunctionLowering {
             return none
         }
 
-        let members = TypeSubstitution.forType(target)
-        var fromFunction: FunctionSymbol? = none
-        for member in target.originalDefinition.members(named: "from") {
-            if let candidate = member as? FunctionSymbol, candidate.isStatic, candidate.parameters.count == 1, candidate.typeParameters.isEmpty, members.apply(candidate.parameters[0].type).equals(errorSource), members.apply(candidate.returnType).equals(target) {
-                fromFunction = candidate
-                break
-            }
-        }
-
-        guard let conversion = fromFunction else {
+        guard let (conversion, members) = FunctionLowering.fromFunction(target, errorSource) else {
             return none
         }
 
@@ -1262,6 +1253,52 @@ extension FunctionLowering {
         }
 
         return converted
+    }
+
+    /// The static 'from' that makes a type of an error, and what its type
+    /// parameters are for it: the type's own, else one a superclass or a
+    /// protocol's extension gives it, of its Self.
+    static fn fromFunction(_ target: NamedTypeSymbol, _ source: TypeSymbol) -> (function: FunctionSymbol, members: TypeSubstitution)? {
+        var levels: TypeSymbol[] = [target]
+        levels.append(contentsOf: Conversions.supertypes(target))
+        for level in levels {
+            guard let named = level as? NamedTypeSymbol else {
+                continue
+            }
+
+            var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+            for given in [TypeSubstitution.forType(named), target.dynamicSelves(target)] {
+                for parameter in given.parameters {
+                    map[parameter] = given.lookup(parameter)
+                }
+            }
+
+            if let own = named.originalDefinition.selfTypeParameter {
+                map[own] = target
+            }
+
+            let members = TypeSubstitution(map)
+            for member in named.originalDefinition.members(named: "from") {
+                if let candidate = member as? FunctionSymbol, candidate.isStatic, candidate.parameters.count == 1, candidate.typeParameters.isEmpty,
+                    named.typeKind != .Protocol || candidate.containingSymbol is ExtensionSymbol,
+                    members.apply(candidate.parameters[0].type).equals(source), members.apply(candidate.returnType).equals(target),
+                    FunctionLowering.isGiven(candidate, target, named, members) {
+                    return (function: candidate, members: members)
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// Whether a type has a member an extension of it, or of what it inherits
+    /// from or conforms to, may give only under a condition.
+    static fn isGiven(_ member: FunctionSymbol, _ target: NamedTypeSymbol, _ through: NamedTypeSymbol, _ members: TypeSubstitution) -> Bool {
+        guard let ext = member.containingSymbol as? ExtensionSymbol, ext.isConstrained else {
+            return true
+        }
+
+        return (through.typeKind == .Protocol ? ext.unmet(by: target, through: through, none) : ext.unmet(members, none)) == none
     }
 
     /// An error leaving the program's 'main', sync or async, which nothing

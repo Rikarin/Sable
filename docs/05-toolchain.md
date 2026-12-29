@@ -102,6 +102,22 @@ command's, `--lib` not with `--bin`, `--limit` not with `--versions`
 with `alone`, `excluding` and `requiring` of an `ArgumentParser`), and the
 refusal names the two: `'--list' does not go with '--target'`.
 
+**A file and its name**. A command that takes a file says of it the path from
+the current directory, with `/` on every system and no `./` before it
+(`src/a.sb`), or for a file elsewhere the path given (#6199). `sable check`,
+`lint`, `run`, `interpret` and `fmt` take `-` for one, a program on standard
+input, which they call `<stdin>`; what it `#embed`s is found from the current
+directory (#6189). A command that works on a package and is run in none says
+that there is no `package.sb`, and exits 1; loose files are taken where they
+or their folder are named (`sable lint .`, `sable doc .`), by `sable fmt`,
+and by `query` and `refactor` (#6198). A line ends with LF on every system
+(#6200).
+
+**An empty answer** (#6197). A command that finds nothing to list, or nothing
+to do, says so in a line on standard error (`note: nothing is installed`,
+`Nothing to format`) and exits 0. `-q` leaves it out; with `--message-format
+json` it is an object of type `message`.
+
 **Exit codes** (#4270). Every command ends with one of three:
 
 - **0**: it is done, also where there was nothing to do: a package without
@@ -5582,7 +5598,7 @@ the declarations but cannot read, write or run anything.
   and never checks the bodies of a library those cannot change:
   inside a package its own files are compiled with it and have its manifest's
   levels (`sable lint tests`), and files outside one, or run from outside it,
-  are a program of their own.
+  or standard input (`-`), are a program of their own.
 - The library, the binaries and the tests are linted as one program, so what
   only the tests or one binary uses is not unused. A binary that declares a
   name another binary or a test of its module declares (two with a `main`),

@@ -3704,7 +3704,7 @@ are copied in and out of it a run at a time, while they are in the cache
 (`NativeMemory.copy`, to and from a `U8[:]`). What keeps every access in that
 memory is the code around it: margins at both ends of a buffer, every length
 and distance checked against them. The interpreter, which checks each access,
-runs the codecs in `CompressionTests`.
+runs the codecs in `tests/compiler/codegen/compression-tests.sb`.
 
 - **Inflate** decodes by tables of eleven bits of a literal's or length's
   code and eight of a distance's, with subtables for longer codes, from a
@@ -4224,7 +4224,7 @@ the machine sleeps:
 | `SuspendingClock` | `CLOCK_UPTIME_RAW` | `CLOCK_MONOTONIC` | `QueryUnbiasedInterruptTime`, to the tick | `CLOCK_MONOTONIC` |
 | `SystemClock` | `CLOCK_REALTIME` | `CLOCK_REALTIME` | `GetSystemTimePreciseAsFileTime` | `CLOCK_REALTIME` |
 
-Interpreted programs have one clock for the first two, .NET's `Stopwatch`.
+Interpreted programs have one clock for the first two, the monotonic one.
 The runtime's timers are on the monotonic clock; the other two clocks sleep
 on it and look again.
 
@@ -4400,9 +4400,7 @@ imports nothing and reads its zones through `Sable.Core`'s `Runtime`.
   does not, so on macOS it is a removal and a making. What the system drops,
   or 16384 events not taken, is one `.Rescan`. A task waiting does not keep a program
   going once main has returned.
-- **The interpreter** makes the same calls on POSIX, through the C library;
-  on Windows it makes .NET's, whose recursive removal follows no reparse
-  point but is by path.
+- **The interpreter** makes the same calls of the runtime as a built program.
 - **File providers.** .NET's `IFileProvider` is `FileSystem`: its physical
   provider `DiskFileSystem`, its embedded one an `InMemoryFileSystem` made
   of what the program carries (`InMemoryFileSystem(embedded:
@@ -7572,7 +7570,8 @@ fn main() {
 
 The package names the library, `linkedLibraries: [.library("z")]` (docs/05
 §5.2.18), or its build script finds it (§5.6); or there is no library at the link, and `DynamicLibrary.open("libz.so.1")` looks the
-functions up. `InteropTests` builds and runs the example as it stands here.
+functions up. `tests/compiler/codegen/interop-tests.sb` builds and runs the
+example as it stands here.
 
 What holds it together:
 
@@ -7639,8 +7638,9 @@ UTF-16 as WTF-8, which the runtime converts both ways without loss
 and `Command` passes them on as they are.
 
 Not here: C functions with `va_list`; unions, bit-fields and arrays inside
-structs passed by value; blocks; `long double`. The interpreter calls no C
-(S7000 at compile time, a trap when run).
+structs passed by value; blocks; `long double`. The interpreter calls no
+C: a program it runs stops at the call, and a `comptime` block calls only a
+`const fn` (S3220).
 
 ### Calling JavaScript
 
@@ -7786,8 +7786,9 @@ async fn readme() throws(JavaScriptError) -> String {
   `withContinuation` is for code that calls back on the program's side;
   only the page settles a call of its, between its calls into the program.
 
-`BrowserTests` builds the example and runs it under Node with a stand-in for
-`requestAnimationFrame`; `InteropTests` (Sable.Symbols) checks the names.
+`tests/compiler/cli/browser-tests.sb` builds the example and runs it under Node
+with a stand-in for `requestAnimationFrame`;
+`tests/compiler/symbols/interop-symbols.sb` checks the names.
 A binding of the DOM, WebGPU or Web Audio is a library of `@extern("js")`
 functions and the imports its loader gives (SableLang/Platform#13, #14, #16).
 

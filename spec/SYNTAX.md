@@ -1111,6 +1111,12 @@ public open class Document: Node, Equatable {
 - A stored `let` is set once on every path, as a local one is (§3): a second
   assignment, one a loop runs again, and one to a `let` with an initial value
   are errors (S3010).
+- A field's initial value, a `let`'s too, is its default and no fixed value:
+  with `let version: Int = 1`, `Header(size: 2)` and `Header { size: 2 }` have a
+  `version` of 1, and `Header(version: 6, size: 2)` and
+  `Header { version: 6, size: 2 }` one of 6. Only an initializer that the struct
+  declares cannot set it. What is the same for every value is a
+  `static let version = 1`, or a property computed: `var version: Int => 1`.
 - In an expression, `Self` is the enclosing type: `Self(x: 3)` makes one,
   `Self.zero` reads a static member.
 - A method named alone, `f()`, is the type's own. A type may have an instance
@@ -3450,9 +3456,10 @@ the call, `self` is shared with such closures as a captured `inout`
 parameter is, and written back to the caller however the call ends. A
 closure that may escape may read either but not change it (S3205): after the
 call a change would reach no caller, and what the closure reads then is the
-value the call ended with. A local function is held to the same where it is
-used as a value that may escape, or from a closure that may, and is not
-where it is only called. A closure
+value the call ended with. A local function is held to the same for an `inout`
+parameter where it is used as a value that may escape, or from a closure that
+may, and is not where it is only called; `self` it may not change even then, by
+an assignment to a field (S3010) or by a `mutating` member (S3205). A closure
 that captured a reference into a parameter (`let r = &p.name`, then `{ r }`)
 does not leave the call at all (S3061). The
 closure's accesses to `self` are made during the call, so a call that changes
@@ -4196,7 +4203,7 @@ written into the program as a constant is. A parameter may be an
 
 | Attribute | Applies to | Effect |
 |---|---|---|
-| `@inline(always)` / `@inline(never)` | fn | Inlined at every call, or at none: SIL's inliner and LLVM's (`alwaysinline`, `noinline`); always does not inline a function into itself, nor one that throws |
+| `@inline(always)` / `@inline(never)` | fn | Inlined at every call, or at none: SIL's inliner and LLVM's (`alwaysinline`, `noinline`); always does not inline a function into itself: of one that calls itself, any other caller gets one level |
 | `@vectorized` | fn | Compiled for the wider vectors a processor may have as well as the target's own — for AVX2 on x86-64 — and whichever the program is running on can run called: the same results, sooner. For a loop over `SIMD` vectors, or one that LLVM makes one of. Not inlined where it is called, and compiled once, as any function is, if it gives a vector to a function that is not inlined in it |
 | `@reassociate` | fn | Its floating-point additions, subtractions, multiplications and divisions may be regrouped (LLVM's `reassoc`), so that a float sum or dot product vectorizes with lanes of partial sums: results may differ in their last bits from the order written. Not a BF16's, which is computed as an F32 and rounded back after each operation. Its own arithmetic only, not its closures' or its callees'; kept where it is inlined. Without it the order is the order written |
 | `@inline_layout` | struct, union | Contiguous pointer-free layout |

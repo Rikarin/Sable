@@ -763,3 +763,81 @@ fn aReleaseIsNotMovedOverWhatAnEarlierBlockBorrowed() throws(SilParseError) {
         %24 = load [trivial] %5
         """))))
 }
+
+/// '@inline(always)' copies a callee that throws, its 'throw' branching to
+/// the call's error block.
+@test
+fn aThrowingFunctionToInlineAlwaysIsInlined() {
+    let silModule = passInput("""
+        sil_struct M.Odd { code: $Int }
+
+        sil @half : $(Int) throws(M.Odd) -> Int inline(always) {
+        bb0(%0 : $Int):
+          %1 = integer_literal $Int, 2
+          %2 = builtin "rem_Int"(%0, %1) : $Int
+          %3 = integer_literal $Int, 0
+          %4 = builtin "cmp_ne_Int"(%2, %3) : $Bool
+          cond_br %4, bb1, bb2
+        bb1:
+          %5 = struct $M.Odd (%0)
+          throw %5
+        bb2:
+          %6 = builtin "div_Int"(%0, %1) : $Int
+          return %6
+        }
+
+        sil @use : $() -> Int {
+        bb0:
+          %0 = integer_literal $Int, 7
+          %1 = function_ref @half : $(Int) throws(M.Odd) -> Int
+          try_apply %1(%0) : $Int, normal bb1, error bb2
+        bb1(%2 : $Int):
+          return %2
+        bb2(%3 : $M.Odd):
+          %4 = struct_extract %3, #code
+          return %4
+        }
+        """)
+    expect(interpreted(silModule, "use") == 7)
+    run(silModule, [Inliner()])
+    expect(count(require(silModule.find("use"))) { $0 is TryApplyInst } == 0)
+    expect(interpreted(silModule, "use") == 7)
+}
+
+/// '@inline(always)' of a function that calls itself: itself it keeps as it
+/// is, and another caller gets one level of it, whose call stays.
+@test
+fn aRecursiveFunctionToInlineAlwaysIsInlinedOnceIntoItsOtherCallers() {
+    let silModule = passInput("""
+        sil @sum : $(Int) -> Int inline(always) {
+        bb0(%0 : $Int):
+          %1 = integer_literal $Int, 0
+          %2 = builtin "cmp_le_Int"(%0, %1) : $Bool
+          cond_br %2, bb1, bb2
+        bb1:
+          return %1
+        bb2:
+          %3 = integer_literal $Int, 1
+          %4 = builtin "sub_Int"(%0, %3) : $Int
+          %5 = function_ref @sum : $(Int) -> Int
+          %6 = apply %5(%4) : $Int
+          %7 = builtin "add_Int"(%0, %6) : $Int
+          return %7
+        }
+
+        sil @use : $() -> Int {
+        bb0:
+          %0 = integer_literal $Int, 4
+          %1 = function_ref @sum : $(Int) -> Int
+          %2 = apply %1(%0) : $Int
+          return %2
+        }
+        """)
+    run(silModule, [Inliner()])
+    let sum = require(silModule.find("sum"))
+    expect(count(sum) { $0 is ApplyInst } == 1)
+    let use = require(silModule.find("use"))
+    expect(count(use) { $0 is ApplyInst } == 1)
+    expect(count(use) { $0 is CondBranchInst } == 1)
+    expect(interpreted(silModule, "use") == 10)
+}

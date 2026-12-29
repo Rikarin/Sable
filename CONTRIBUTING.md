@@ -438,6 +438,15 @@ sable fuzz tools/fuzz/targets --replay                        # the saved inputs
 sable test tools/fuzz/targets                                 # the same, as tests
 ```
 
+[tools/fuzz/edits.sb](tools/fuzz/edits.sb) looks for builds that reuse what
+they must not: it edits a small package at random and compares each build
+with a clean one (docs/05 §5.4). Run it for longer after a change to what a
+build keeps, or to a key:
+
+```bash
+sable run tools/fuzz/edits.sb -- --compiler $SABLE --home target/edits/home --runs 20 --minutes 15
+```
+
 `gh workflow run "Nightly fuzz" --ref <branch> -f sable_fuzz_duration=30s`
 runs the nightly targets shortly on a branch.
 

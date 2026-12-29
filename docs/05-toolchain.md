@@ -3733,6 +3733,19 @@ registered with the runtime, or asked another unit for its tables, is not
 known: what one that is gone did lasts, unused, until the unit is next
 lowered whole, in a dev build too, and is all that the check lets differ.
 
+**Builds after edits, held to clean builds** (#6640,
+`tools/fuzz/edits.sb`). A package of three modules is made at random and
+edited many times over: bodies, fields, methods, superclasses, conformances,
+names, files, lines, and what does not compile, for a build. After each edit
+it is built with the cache there is, some of which is taken away now and
+then, and from nothing, dev or release by the seed, half of the runs with
+`SABLE_CHECK_FRONT` and `SABLE_CHECK_PARTS`. What the compiler says, what
+the program prints, both exit codes and each object that both have under one
+key must be the same. What differs is reduced to the fewest builds and
+declarations and written down with its seed. `edits-tests.sb` runs a few
+seeds for a few edits; with 0.29.0, seed 2 finds #6623 at the twelfth edit
+of a dev build.
+
 **A test harness in parts.** `sable test`, unoptimized, with no
 debug information, no coverage, no `--emit llvm-ir`, and for this machine
 (a harness for another is built once, to run there), still checks and

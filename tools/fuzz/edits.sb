@@ -1,0 +1,1395 @@
+module Edits
+
+// Builds after edits held to clean builds (#6640). A small package of three
+// modules is made at random and edited many times over; after each edit it is
+// built with the cache the builds before left, and once more from nothing,
+// and the two must say and give the same: the exit code and what the compiler
+// reports, what the program prints and its exit code, and the bytes of each
+// object both have under one key.
+//
+//     sable run tools/fuzz/edits.sb -- --compiler <sable> --work <directory> \
+//         --home <directory> --seed 1 --runs 4 --steps 40
+//
+// A run is given by its seed alone: the same edits each time, of the same
+// package. The seed says too, unless '--profile' and '--checks' do, whether
+// the builds are dev or release ones, and whether those with a cache run with
+// SABLE_CHECK_FRONT=1 and SABLE_CHECK_PARTS=1, which look for the same from
+// within. A difference is reduced to the fewest builds, then to the fewest
+// declarations, that still show it, and written to '<work>/found/<seed>':
+// the package at each of those builds, and what differs.
+//
+// '--home' is the SABLE_HOME of the builds, for a cache of the library that
+// is not the user's; what a clean build compiles of the package is in the
+// package's own 'target', which is put aside for it.
+
+import Sable.Collections
+import Sable.CommandLine
+import Sable.Concurrency
+import Sable.IO
+import Sable.Process
+import Sable.Text
+import Sable.Time
+
+// ---- The package ------------------------------------------------------------
+
+/// What a field holds.
+enum Kind: Equatable {
+    Number,
+    Text,
+    Flag,
+    Pair,
+    Lists,
+    List,
+    Maybe,
+    Small,
+    Real,
+    MaybeNumber
+}
+
+let kinds: Kind[] = [.Number, .Text, .Flag, .Pair, .Lists, .List, .Maybe, .Small, .Real, .MaybeNumber]
+
+/// The names there are for fields: few, so that a class often has one of its
+/// superclass's.
+let fieldNames: String[] = ["held", "count", "name", "size", "last"]
+let methodNames: String[] = ["sum", "area", "depth", "total", "weight", "rank"]
+let moduleNames: String[] = ["Low", "Mid", "App"]
+let fileNames: String[] = ["a", "b", "c"]
+
+struct Field {
+    var name: String
+    var kind: Kind
+    var seed: Int
+    var isPrivate: Bool
+}
+
+/// A use of another declaration: the 'member' of the one of the serial.
+struct Term {
+    var serial: Int
+    var member: String
+    var factor: Int
+}
+
+/// How a body is written.
+enum Shape: Equatable {
+    Arrow,
+    Lets,
+    Loop,
+    Closure,
+    Store,
+    Line
+}
+
+let shapes: Shape[] = [.Arrow, .Arrow, .Lets, .Loop, .Closure, .Store, .Line]
+
+struct Method {
+    var name: String
+    var constant: Int
+    var terms: Term[]
+    var shape: Shape
+
+    /// What of '@inline(always)' (1) and '@inline(never)' (2) it has.
+    var inline: Int
+
+    /// The default of its one parameter, or none.
+    var given: Int?
+}
+
+enum Form: Equatable {
+    Record,
+    Class,
+    Union,
+    Global,
+    Function,
+    Generic,
+    Box,
+    Extension,
+    Throwing,
+    Setter,
+    Marks
+}
+
+let forms: Form[] = [.Record, .Record, .Class, .Class, .Class, .Class, .Union, .Global, .Function, .Function, .Generic, .Box, .Extension, .Extension, .Throwing, .Setter]
+
+struct Decl {
+    var serial: Int
+    var form: Form
+    var layer: Int
+    var file: Int
+    var fields: Field[]
+    var methods: Method[]
+
+    /// A class's superclass, or what an extension is of.
+    var of: Int?
+
+    /// Whether it is Named, the protocol of the lowest module.
+    var isNamed: Bool
+
+    /// Lines of comment above it.
+    var lines: Int
+
+    /// The record a record or a class has a field of. No class: a cycle of
+    /// classes is warned of (S3460), and that warning, kept with the file it
+    /// was said of, outlasts a cycle that another file's change breaks.
+    var holds: Int? = none
+
+    /// How often it was renamed.
+    var renames: Int = 0
+
+    var name: String {
+        get {
+            let letter = match form {
+                case .Record    => "Record"
+                case .Class     => "Class"
+                case .Union     => "Union"
+                case .Global    => "global"
+                case .Function  => "function"
+                case .Generic   => "generic"
+                case .Box       => "Box"
+                case .Extension => "Extension"
+                case .Throwing  => "throwing"
+                case .Setter    => "setter"
+                case .Marks     => "Named"
+            }
+
+            return form == .Marks ? letter : "\(letter)\(serial)\(renames == 0 ? "" : "Named\(renames)")"
+        }
+    }
+
+    var isType: Bool => form == .Record || form == .Class || form == .Union
+}
+
+/// Something a package does not compile with, for one build.
+enum Break: Equatable {
+    None,
+    Type,
+    Name,
+    Syntax,
+    Import,
+    Override
+}
+
+struct Program {
+    var decls: Decl[]
+    var next: Int
+    var broken: Break
+    var brokenAt: Int
+
+    fn index(_ serial: Int) -> Int? => decls.firstIndex(where: { $0.serial == serial })
+
+    fn find(_ serial: Int) -> Decl? => index(serial).map({ decls[$0] })
+
+    /// The declaration and those it is of, itself first.
+    fn line(_ decl: Decl) -> Decl[] {
+        var found = [decl]
+        var at = decl
+        while let parent = at.of, let next = find(parent), next.serial < at.serial {
+            found.append(next)
+            at = next
+        }
+
+        return found
+    }
+
+    /// What of a declaration another may use, by the names of its members.
+    fn members(_ decl: Decl) -> String[] {
+        var names: String[] = []
+        for each in decl.form == .Class ? line(decl) : [decl] {
+            for method in each.methods where !names.contains(method.name) {
+                names.append(method.name)
+            }
+        }
+
+        if decl.isType && line(decl).contains(where: { $0.isNamed }) || decl.form == .Extension && decl.isNamed {
+            names.append("extra")
+        }
+
+        return names
+    }
+
+    /// An Int of a declaration's member, as another file writes it.
+    fn use(_ term: Term) -> String {
+        guard let decl = find(term.serial) else {
+            return "gone\(term.serial)"
+        }
+
+        return match decl.form {
+            case .Record, .Class => "\(decl.name)().\(term.member)()"
+            case .Union          => "\(decl.name).pair(\(term.factor), 2).\(term.member)()"
+            case .Global         => decl.name
+            case .Function       => "\(decl.name)(\(decl.methods[0].given == none || term.factor % 2 == 0 ? "\(term.factor)" : ""))"
+            case .Generic        => "\(decl.name)(\(decl.of.flatMap({ find($0) }).map({ value($0) }) ?? "\(term.factor)"))"
+            case .Box            => "\(decl.name)(\(term.factor % 2 == 0 ? "\(term.factor)" : "\"text\"")).\(term.member)()"
+            case .Extension      => "\(decl.of.flatMap({ find($0) }).map({ value($0) }) ?? "\(term.factor)").\(term.member)()"
+            case .Throwing       => "((try? \(decl.name)(\(term.factor))) ?? 5)"
+            case .Setter         => "\(decl.name)Set(\(term.factor))"
+            case .Marks          => "Marked().extra()"
+        }
+    }
+
+    /// A value of a type declared.
+    fn value(_ decl: Decl) -> String => decl.form == .Union ? "\(decl.name).dot(3)" : "\(decl.name)()"
+
+    /// Whether 'user' may use 'used', and so no two use each other.
+    fn sees(_ user: Decl, _ used: Decl) -> Bool => used.serial < user.serial && used.layer <= user.layer
+}
+
+// ---- Its text ---------------------------------------------------------------
+
+fn typeOf(_ kind: Kind) -> String => match kind {
+    case .Number      => "Int"
+    case .Text        => "String"
+    case .Flag        => "Bool"
+    case .Pair        => "(Int, Int)"
+    case .Lists       => "(Int[], Int[])"
+    case .List        => "Int[]"
+    case .Maybe       => "String?"
+    case .Small       => "U8"
+    case .Real        => "F64"
+    case .MaybeNumber => "Int?"
+}
+
+fn initial(_ kind: Kind, _ seed: Int) -> String => match kind {
+    case .Number      => "\(seed)"
+    case .Text        => "\"\("x".repeated(seed % 11 + 1))\""
+    case .Flag        => seed % 2 == 0 ? "true" : "false"
+    case .Pair        => "(\(seed), \(seed % 7))"
+    case .Lists       => seed % 2 == 0 ? "([1], [2, 3])" : "([1, 2, 3], [4])"
+    case .List        => "[\(seed), 2, 3]"
+    case .Maybe       => seed % 3 == 0 ? "none" : "\"\("y".repeated(seed % 5 + 1))\""
+    case .Small       => "\(seed % 200)"
+    case .Real        => "\(seed % 50).5"
+    case .MaybeNumber => seed % 3 == 0 ? "none" : "\(seed)"
+}
+
+/// An Int of a field's value.
+fn digest(_ name: String, _ kind: Kind) -> String => match kind {
+    case .Number      => name
+    case .Text        => "\(name).count"
+    case .Flag        => "(\(name) ? 3 : 5)"
+    case .Pair        => "\(name).0 * 2 + \(name).1"
+    case .Lists       => "\(name).0.count * 3 + \(name).1.count"
+    case .List        => "\(name)[0] + \(name).count"
+    case .Maybe       => "(\(name) ?? \"nothing\").count"
+    case .Small       => "Int(\(name))"
+    case .Real        => "Int(\(name) * 2.0)"
+    case .MaybeNumber => "(\(name) ?? 77)"
+}
+
+/// A program's files, by their paths.
+struct Writer {
+    let program: Program
+    let builder: TextBuilder = TextBuilder()
+
+    fn line(_ text: String) {
+        builder.append(text)
+        builder.append("\n")
+    }
+
+    /// What a declaration has a field of.
+    fn held(_ decl: Decl) -> Decl? => decl.form == .Record || decl.form == .Class ? decl.holds.flatMap({ program.find($0) }) : none
+
+    /// The sum a body gives.
+    fn sum(_ decl: Decl, _ method: Method) -> String {
+        var parts = decl.fields.map({ digest($0.name, $0.kind) })
+        if method.given != none {
+            parts.append("n")
+        }
+
+        if let inner = held(decl), let member = program.members(inner).first {
+            parts.append("inner.\(member)()")
+        }
+
+        for term in method.terms {
+            parts.append("\(program.use(term)) * \(term.factor)")
+        }
+
+        let broken = program.brokenAt == decl.serial && method.name == decl.methods[0].name
+        if broken && program.broken == .Type {
+            parts.append("\"text\"")
+        } else if broken && program.broken == .Name {
+            parts.append("nowhere")
+        }
+
+        parts.append("\(method.constant)")
+        return "(\(parts.joined(separator: " + "))) % 10007"
+    }
+
+    /// A function's or a method's body, after its result's type.
+    fn body(_ decl: Decl, _ method: Method, _ indent: String) {
+        let total = sum(decl, method)
+        let stored = decl.form == .Class ? decl.fields.first(where: { $0.kind == .Number }) : none
+        if method.shape == .Arrow || method.shape == .Store && stored == none {
+            line(" => \(total)")
+            return
+        }
+
+        line(" {")
+        if method.shape == .Lets {
+            line("\(indent)    let first = \(total)")
+            line("\(indent)    let second = \"\\(first)\"")
+            line("\(indent)    return first + second.count")
+        } else if method.shape == .Line {
+            line("\(indent)    let line = #line")
+            line("\(indent)    return \(total) + line")
+        } else if method.shape == .Loop {
+            line("\(indent)    var made = \(total)")
+            line("\(indent)    for x in [1, 2, 3] {")
+            line("\(indent)        made += x * \(method.constant % 5)")
+            line("\(indent)    }")
+            line("")
+            line("\(indent)    return made")
+        } else if method.shape == .Closure {
+            line("\(indent)    let base = \(total)")
+            line("\(indent)    return [1, 2, 3].map({ $0 * \(method.constant % 7) + base }).reduce(0, { $0 + $1 }) % 10007")
+        } else {
+            line("\(indent)    \(stored!.name) = \(stored!.name) + 1")
+            line("\(indent)    return \(total)")
+        }
+
+        line("\(indent)}")
+    }
+
+    fn method(_ decl: Decl, _ method: Method, _ indent: String, _ modifiers: String = "public ") {
+        if method.inline != 0 {
+            line("\(indent)@inline(\(method.inline == 1 ? "always" : "never"))")
+        }
+
+        builder.append("\(indent)\(modifiers)fn \(method.name)(\(method.given.map({ "_ n: Int = \($0)" }) ?? "")) -> Int")
+        body(decl, method, indent)
+    }
+
+    fn fields(_ decl: Decl) {
+        if let inner = held(decl) {
+            line("    private var inner: \(inner.name) = \(inner.name)()")
+        }
+
+        for field in decl.fields {
+            line("    \(field.isPrivate ? "private" : "public") var \(field.name): \(typeOf(field.kind)) = \(initial(field.kind, field.seed))")
+        }
+    }
+
+    fn write(_ decl: Decl) {
+        line("")
+        for i in 0..<decl.lines {
+            line("// \(i)")
+        }
+
+        let named = decl.isNamed ? ": Named" : ""
+        let parent = decl.form == .Class ? decl.of.flatMap({ program.find($0) }) : none
+        match decl.form {
+            case .Record => {
+                line("public struct \(decl.name)\(named) {")
+                fields(decl)
+                line("    public init() { }")
+                for each in decl.methods {
+                    method(decl, each, "    ")
+                }
+
+                marks(decl)
+                line("}")
+            }
+
+            case .Class => {
+                line("public open class \(decl.name)\(parent.map({ ": \($0.name)" }) ?? named) {")
+                fields(decl)
+                line(parent == none ? "    public init() { }" : "    public override init() { super.init() }")
+                let above = parent.map({ program.members($0) }) ?? []
+                for each in decl.methods {
+                    let overrides = above.contains(each.name) || program.broken == .Override && program.brokenAt == decl.serial
+                    method(decl, each, "    ", overrides ? "public open override " : "public open ")
+                }
+
+                if parent == none {
+                    marks(decl)
+                }
+
+                line("}")
+            }
+
+            case .Union => {
+                line("public union \(decl.name)\(named) {")
+                line("    dot(Int)")
+                line("    pair(Int, Int)")
+                for field in decl.fields {
+                    line("    \(field.name)(\(typeOf(field.kind)))")
+                }
+
+                for each in decl.methods {
+                    line("    public fn \(each.name)() -> Int => match self {")
+                    line("        case .dot(let x) => x + \(each.constant)")
+                    line("        case .pair(let x, let y) => x * \(each.constant % 9) + y")
+                    for field in decl.fields {
+                        line("        case .\(field.name)(let x) => \(digest("x", field.kind))")
+                    }
+
+                    line("    }")
+                }
+
+                marks(decl)
+                line("}")
+            }
+
+            case .Global => {
+                line("public let \(decl.name): Int = \(sum(decl, decl.methods[0]))")
+            }
+
+            case .Function => {
+                var each = decl.methods[0]
+                let given = each.given
+                each.given = given ?? 0
+                if each.inline != 0 {
+                    line("@inline(\(each.inline == 1 ? "always" : "never"))")
+                }
+
+                builder.append("public fn \(decl.name)(_ n: Int\(given.map({ " = \($0)" }) ?? "")) -> Int")
+                body(decl, each, "")
+            }
+
+            case .Generic => {
+                let bound = decl.of == none ? "Formattable" : "Named"
+                builder.append("public fn \(decl.name)<T: \(bound)>(_ x: T) -> Int")
+                line(" => (\(decl.of == none ? "\"\\(x)\".count" : "x.mark() * 2 + x.extra()") + \(sum(decl, decl.methods[0]))) % 10007")
+            }
+
+            case .Box => {
+                line("public struct \(decl.name)<T> {")
+                line("    public let value: T")
+                line("    public init(_ value: T) { self.value = value }")
+                for each in decl.methods {
+                    method(decl, each, "    ")
+                }
+
+                line("}")
+            }
+
+            case .Extension => {
+                let name = decl.of.flatMap({ program.find($0) })?.name ?? "Int"
+                line("extension \(name)\(named) {")
+                for each in decl.methods {
+                    method(decl, each, "    ")
+                }
+
+                marks(decl)
+                line("}")
+            }
+
+            case .Throwing => {
+                let each = decl.methods[0]
+                line("public fn \(decl.name)(_ n: Int) throws(Failed) -> Int {")
+                line("    if n % 3 == \(each.constant % 3) {")
+                line("        throw Failed()")
+                line("    }")
+                line("")
+                line("    return \(sum(decl, each))")
+                line("}")
+            }
+
+            case .Setter => {
+                let each = decl.methods[0]
+                line("public fn \(decl.name)(_ n: Int, _ to: out String, _ list: inout Int[]) {")
+                line("    list.append(\(sum(decl, each)))")
+                line("    to = \"\\(n) of \\(list.count)\"")
+                line("}")
+                line("")
+                line("public fn \(decl.name)Set(_ n: Int) -> Int {")
+                line("    var to: String")
+                line("    var list = [n]")
+                line("    \(decl.name)(n, out to, &list)")
+                line("    return to.count + list[1]")
+                line("}")
+            }
+
+            case .Marks => {
+                line("public protocol Named {")
+                line("    fn mark() -> Int")
+                line("    fn extra() -> Int")
+                line("}")
+                line("")
+                line("extension Named {")
+                line("    public fn extra() -> Int => (mark() + \(decl.methods[0].constant)) % 10007")
+                line("}")
+                line("")
+                line("public struct Marked: Named {")
+                line("    public init() { }")
+                line("    public fn mark() -> Int => 4")
+                line("}")
+                line("")
+                line("public struct Failed: Error { }")
+            }
+        }
+    }
+
+    /// What Named asks.
+    fn marks(_ decl: Decl) {
+        if decl.isNamed {
+            line("    public fn mark() -> Int => \(decl.serial * 7)")
+        }
+    }
+
+    fn take() -> String {
+        let text = builder.build()
+        builder.clear()
+        return text
+    }
+
+    static fn files(_ program: Program) -> [String: String] {
+        let writer = Writer(program: program)
+        var files = [
+            "package.sb": "import Sable.Build\n\nlet manifest = Package {\n    name: \"app\",\n    version: \"0.1.0\",\n    dependencies: [.path(\"low\", \"low\"), .path(\"mid\", \"mid\")],\n}\n",
+            "mid/package.sb": "import Sable.Build\n\nlet manifest = Package {\n    name: \"mid\",\n    version: \"0.1.0\",\n    dependencies: [.path(\"low\", \"../low\")],\n}\n",
+            "low/package.sb": "import Sable.Build\n\nlet manifest = Package { name: \"low\", version: \"0.1.0\" }\n",
+        ]
+        for m in 0..<moduleNames.count {
+            for f in 0..<fileNames.count {
+                writer.line("module \(moduleNames[m])")
+                writer.line("")
+                for lower in 0..<m {
+                    if !(program.broken == .Import && program.brokenAt % 3 == f && m > 0) {
+                        writer.line("import \(moduleNames[lower])")
+                    }
+                }
+
+                for decl in program.decls where decl.layer == m && decl.file == f {
+                    writer.write(decl)
+                }
+
+                if program.broken == .Syntax && program.brokenAt % 9 == m * 3 + f {
+                    writer.line("fn (")
+                }
+
+                files["\(["low/", "mid/", ""][m])src/\(fileNames[f]).sb"] = writer.take()
+            }
+        }
+
+        writer.line("module App")
+        writer.line("")
+        writer.line("import Low")
+        writer.line("import Mid")
+        writer.line("")
+        writer.line("fn main() {")
+        for decl in program.decls {
+            for member in program.members(decl) {
+                writer.line("    print(\"\(decl.name).\(member) \\(\(program.use(Term(serial: decl.serial, member: member, factor: 4))))\")")
+            }
+        }
+
+        writer.line("}")
+        files["src/main.sb"] = writer.take()
+        return files
+    }
+}
+
+// ---- Edits ------------------------------------------------------------------
+
+struct Editor {
+    var random: SeededRandomNumberGenerator
+
+    init(_ seed: Int) {
+        random = SeededRandomNumberGenerator(seed: U64(seed))
+    }
+
+    mutating fn below(_ count: Int) -> Int => Int(random.next(upperBound: U64(count)))
+
+    mutating fn chance(_ percent: Int) -> Bool => below(100) < percent
+
+    mutating fn field(_ program: Program, _ decl: Decl) -> Field? {
+        // A name a superclass's field has is free where that one is private.
+        var taken = decl.fields.map({ $0.name })
+        for above in program.line(decl) where above.serial != decl.serial {
+            taken.append(contentsOf: above.fields.filter({ !$0.isPrivate }).map({ $0.name }))
+        }
+
+        // And a public one of a name below it is not made.
+        let free = fieldNames.filter({ !taken.contains($0) })
+        if free.isEmpty {
+            return none
+        }
+
+        let isLeaf = !program.decls.contains(where: { $0.of == decl.serial })
+        return Field(name: free[below(free.count)], kind: kinds[below(kinds.count)], seed: below(90) + 1, isPrivate: !isLeaf || chance(75))
+    }
+
+    mutating fn terms(_ program: Program, _ decl: Decl) -> Term[] {
+        var terms: Term[] = []
+        for _ in 0..<[0, 0, 1, 1, 2][below(5)] {
+            let seen = program.decls.filter({ program.sees(decl, $0) && !program.members($0).isEmpty })
+            if !seen.isEmpty {
+                let used = seen[below(seen.count)]
+                let members = program.members(used)
+                terms.append(Term(serial: used.serial, member: members[below(members.count)], factor: below(9) + 1))
+            }
+        }
+
+        return terms
+    }
+
+    mutating fn method(_ program: Program, _ decl: Decl) -> Method? {
+        let taken = decl.methods.map({ $0.name })
+        var free = methodNames.filter({ !taken.contains($0) })
+        if decl.form == .Extension {
+            free = ["more\(decl.serial)", "less\(decl.serial)"].filter({ !taken.contains($0) })
+        }
+
+        if free.isEmpty {
+            return none
+        }
+
+        let isClass = decl.form == .Class
+        return Method(
+            name: free[below(free.count)], constant: below(900) + 1, terms: terms(program, decl), shape: shapes[below(shapes.count)],
+            inline: isClass || !chance(25) ? 0 : 1 + below(2), given: !isClass && decl.form != .Union && decl.form != .Global && decl.form != .Generic && chance(25) ? below(50) : none
+        )
+    }
+
+    /// Whether an extension may conform what it is of to Named: a type of
+    /// its module that neither is Named nor made so by another extension.
+    static fn mayConform(_ program: Program, _ decl: Decl) -> Bool {
+        guard let of = decl.of, let target = program.find(of), target.layer == decl.layer else {
+            return false
+        }
+
+        var related = program.line(target).map({ $0.serial })
+        related.append(contentsOf: program.decls.filter({ each in
+            program.line(each).contains(where: { $0.serial == of })
+        }).map({ $0.serial }))
+
+        return !program.decls.contains(where: { each in
+            each.isNamed && each.serial != decl.serial && (related.contains(each.serial) || each.form == .Extension && related.contains(each.of ?? -1))
+        })
+    }
+
+    /// A record for a field of 'decl'.
+    mutating fn held(_ program: Program, _ decl: Decl) -> Int? {
+        let types = program.decls.filter({ $0.form == .Record && program.sees(decl, $0) })
+        return types.isEmpty ? none : types[below(types.count)].serial
+    }
+
+    mutating fn decl(_ program: Program) -> Decl {
+        let form = forms[below(forms.count)]
+        var made = Decl(serial: program.next, form: form, layer: below(3), file: below(3), fields: [], methods: [], of: none, isNamed: false, lines: 0)
+        let seen = program.decls.filter({ program.sees(made, $0) })
+        if form == .Class {
+            let classes = seen.filter({ $0.form == .Class })
+            if !classes.isEmpty && chance(75) {
+                made.of = classes[below(classes.count)].serial
+            }
+        } else if form == .Extension || form == .Generic {
+            let types = seen.filter({ form == .Extension ? $0.isType : program.members($0).contains("extra") && $0.isType })
+            if !types.isEmpty {
+                made.of = types[below(types.count)].serial
+            }
+        }
+
+        made.isNamed = made.isType && made.of == none && chance(50) || form == .Extension && Editor.mayConform(program, made) && chance(50)
+        if (form == .Record || form == .Class) && chance(40) {
+            made.holds = held(program, made)
+        }
+
+        if made.isType {
+            for _ in 0..<below(4) {
+                if let each = field(program, made) {
+                    made.fields.append(each)
+                }
+            }
+        }
+
+        for _ in 0..<(made.isType || form == .Box ? 1 + below(3) : 1) {
+            if let each = method(program, made) {
+                made.methods.append(each)
+            }
+        }
+
+        return made
+    }
+
+    mutating fn start(_ count: Int) -> Program {
+        let mark = Method(name: "extra", constant: 5, terms: [], shape: .Arrow, inline: 0, given: none)
+        var program = Program(
+            decls: [Decl(serial: 0, form: .Marks, layer: 0, file: 0, fields: [], methods: [mark], of: none, isNamed: false, lines: 0)], next: 1, broken: .None, brokenAt: 0
+        )
+        for _ in 0..<count {
+            program.decls.append(decl(program))
+            program.next += 1
+        }
+
+        return program
+    }
+
+    /// One edit, and what it was.
+    mutating fn edit(_ program: inout Program) -> String {
+        if program.broken != .None {
+            program.broken = .None
+            return "what did not compile is undone"
+        }
+
+        let kind = below(100)
+        if kind < 7 || program.decls.count < 5 {
+            let made = decl(program)
+            program.decls.append(made)
+            program.next += 1
+            return "\(made.name) added"
+        }
+
+        let at = below(program.decls.count)
+        var decl = program.decls[at]
+        let said = change(&decl, program, kind)
+        if let what = said {
+            program.decls[at] = decl
+            Editor.mend(&program)
+            return "\(decl.name): \(what)"
+        }
+
+        if kind < 90 {
+            let which = below(decl.methods.count)
+            program.decls[at].methods[which].constant = below(900) + 1
+            return "\(decl.name): the constant of \(decl.methods[which].name)"
+        }
+
+        if kind < 93 && at > 0 {
+            program.decls.remove(at: at)
+            Editor.mend(&program)
+            return "\(decl.name) removed"
+        }
+
+        if kind < 95 {
+            let other = below(program.decls.count)
+            program.decls.swapAt(at, other)
+            return "\(decl.name) and \(program.decls[at].name) change places"
+        }
+
+        let breaks: Break[] = [.Type, .Name, .Syntax, .Import, .Override]
+        program.broken = breaks[below(breaks.count)]
+        program.brokenAt = decl.serial
+        return "\(decl.name) does not compile"
+    }
+
+    /// An edit of one declaration, by its number; none where it does not
+    /// apply.
+    mutating fn change(_ decl: inout Decl, _ program: Program, _ kind: Int) -> String? {
+        let which = below(decl.methods.count)
+        if kind < 13 && decl.isType {
+            guard let made = field(program, decl) else {
+                return none
+            }
+
+            decl.fields.insert(made, at: below(decl.fields.count + 1))
+            return "the field \(made.name) added"
+        }
+
+        if kind < 24 && !decl.fields.isEmpty {
+            let of = below(decl.fields.count)
+            let was = decl.fields[of].name
+            if kind < 15 {
+                decl.fields.remove(at: of)
+                return "the field \(was) removed"
+            }
+
+            if kind < 18 {
+                decl.fields[of].kind = kinds[below(kinds.count)]
+                return "the field \(was) of another type"
+            }
+
+            if kind < 20 {
+                decl.fields.swapAt(of, below(decl.fields.count))
+                return "its fields in another order"
+            }
+
+            if kind < 22 {
+                decl.fields[of].seed = below(90) + 1
+                return "another value of the field \(was)"
+            }
+
+            guard let made = field(program, decl) else {
+                return none
+            }
+
+            decl.fields[of].name = made.name
+            decl.fields[of].isPrivate = made.isPrivate
+            return "the field \(was) named \(made.name)"
+        }
+
+        if kind < 28 && (decl.isType || decl.form == .Box || decl.form == .Extension) {
+            guard let made = method(program, decl) else {
+                return none
+            }
+
+            decl.methods.append(made)
+            return "the method \(made.name) added"
+        }
+
+        if kind < 30 && decl.methods.count > 1 {
+            let was = decl.methods.remove(at: which)
+            return "the method \(was.name) removed"
+        }
+
+        if kind < 34 {
+            decl.methods[which].terms = terms(program, decl)
+            return "\(decl.methods[which].name) uses others"
+        }
+
+        if kind < 38 {
+            decl.methods[which].shape = shapes[below(shapes.count)]
+            return "\(decl.methods[which].name) is written otherwise"
+        }
+
+        if kind < 40 && decl.form != .Class && decl.form != .Union {
+            decl.methods[which].inline = below(3)
+            return "\(decl.methods[which].name) inlined otherwise"
+        }
+
+        if kind < 42 && (decl.form == .Record || decl.form == .Box || decl.form == .Function || decl.form == .Extension) {
+            decl.methods[which].given = chance(30) ? none : below(50)
+            return "another default of \(decl.methods[which].name)"
+        }
+
+        if kind < 45 {
+            decl.lines = below(4)
+            return "lines above it"
+        }
+
+        if kind < 47 && decl.form != .Marks {
+            decl.file = below(3)
+            return "in another file"
+        }
+
+        if kind < 49 && (decl.form == .Record || decl.form == .Union) {
+            decl.isNamed = !decl.isNamed
+            return decl.isNamed ? "Named" : "no longer Named"
+        }
+
+        if kind < 51 && decl.form == .Class {
+            let above = program.decls.filter({ $0.form == .Class && program.sees(decl, $0) })
+            decl.of = above.isEmpty || chance(30) ? none : above[below(above.count)].serial
+            decl.isNamed = decl.isNamed && decl.of == none
+            return "another superclass"
+        }
+
+        if kind < 53 && decl.form == .Extension && (decl.isNamed || Editor.mayConform(program, decl)) {
+            decl.isNamed = !decl.isNamed
+            return decl.isNamed ? "conforms what it is of to Named" : "conforms nothing any more"
+        }
+
+        if kind < 55 && (decl.form == .Record || decl.form == .Class) {
+            decl.holds = decl.holds == none || chance(50) ? held(program, decl) : none
+            return decl.holds == none ? "holds none" : "holds another"
+        }
+
+        if kind < 57 && decl.form != .Marks {
+            decl.renames += 1
+            return "renamed"
+        }
+
+        return none
+    }
+
+    /// Without what names a declaration or a member that is gone.
+    static fn mend(_ program: inout Program) {
+        var changed = true
+        while changed {
+            changed = false
+            for i in 0..<program.decls.count {
+                if let of = program.decls[i].of {
+                    let target = program.find(of)
+                    let fits = target.map({ found in program.decls[i].form != .Generic || program.members(found).contains("extra") }) ?? false
+                    if !fits {
+                        program.decls[i].of = none
+                        changed = true
+                    }
+                }
+
+                if let inner = program.decls[i].holds, program.find(inner) == none {
+                    program.decls[i].holds = none
+                    changed = true
+                }
+
+                if program.decls[i].form == .Extension && program.decls[i].isNamed && !mayConform(program, program.decls[i]) {
+                    program.decls[i].isNamed = false
+                    changed = true
+                }
+
+                // A class's field is not one its superclass shows.
+                var above: String[] = []
+                if program.decls[i].form == .Class {
+                    for each in program.line(program.decls[i]) where each.serial != program.decls[i].serial {
+                        above.append(contentsOf: each.fields.filter({ !$0.isPrivate }).map({ $0.name }))
+                    }
+                }
+
+                let kept = program.decls[i].fields.filter({ !above.contains($0.name) })
+                if kept.count != program.decls[i].fields.count {
+                    program.decls[i].fields = kept
+                    changed = true
+                }
+
+                for m in 0..<program.decls[i].methods.count {
+                    let terms = program.decls[i].methods[m].terms
+                    let left = terms.filter({ term in
+                        program.find(term.serial).map({ program.members($0).contains(term.member) }) ?? false
+                    })
+
+                    if left.count != terms.count {
+                        program.decls[i].methods[m].terms = left
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A path from this program's directory, whole.
+fn absolute(_ path: String) -> String => Path.isAbsolute(path) ? path : join(Process.currentDirectory() ?? ".", path)
+
+/// Paths joined.
+fn join(_ first: String, _ more: String...) -> String {
+    var path = first
+    for each in more {
+        path = Path.join(path, each)
+    }
+
+    return path
+}
+
+// ---- Builds -----------------------------------------------------------------
+
+struct Options {
+    let compiler: String
+    let work: String
+    let home: String
+    let isRelease: Bool
+    let checks: Bool
+    let objects: Bool
+
+    var profile: String => isRelease ? "release" : "dev"
+}
+
+/// What a build says and gives.
+struct Outcome {
+    let code: Int
+    let said: String
+    let ran: String
+}
+
+/// A state of the package, and what is taken from the cache before its build:
+/// none, or a seed to choose it by.
+struct State {
+    var program: Program
+    var drops: Int?
+    var edit: String
+}
+
+struct Difference {
+    /// What differs, the same for one found again.
+    let kind: String
+    let text: String
+}
+
+struct Bench {
+    let options: Options
+    let package: String
+    var written: [String: String] = [:]
+
+    /// How many objects were held to the clean build's.
+    var compared: Int = 0
+
+    init(_ options: Options) {
+        self.options = options
+        package = join(options.work, "package")
+    }
+
+    /// Begins again with nothing built.
+    mutating fn clear() async throws(IoError) {
+        written = [:]
+        try await Bench.remove(package)
+        try Directory.create(package, recursive: true)
+    }
+
+    /// A file or a directory taken away. Windows may hold a program just run
+    /// for a moment.
+    static fn remove(_ path: String) async throws(IoError) {
+        for i in 0..<20 {
+            do {
+                if Directory.exists(path) {
+                    try Directory.remove(path, recursive: true)
+                } else if File.exists(path) {
+                    try File.remove(path)
+                }
+
+                return
+            } catch {
+                if i == 19 {
+                    throw error
+                }
+
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+        }
+    }
+
+    static fn move(_ from: String, _ to: String) async throws(IoError) {
+        for i in 0..<20 {
+            do {
+                try File.rename(from: from, to: to)
+                return
+            } catch {
+                if i == 19 {
+                    throw error
+                }
+
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+        }
+    }
+
+    mutating fn write(_ program: Program) throws(IoError) {
+        let files = Writer.files(program)
+        for (path, text) in files where written[path] != text {
+            let full = join(package, path)
+            try Directory.create(Path.directory(full), recursive: true)
+            try File.write(full, text)
+        }
+
+        written = files
+    }
+
+    /// Takes away some of what the cache keeps: a third of its files, or
+    /// those of one kind.
+    fn drop(_ seed: Int) throws(IoError) {
+        var editor = Editor(seed)
+        let cache = join(package, "target", options.profile, "cache")
+        if !Directory.exists(cache) {
+            return
+        }
+
+        var files: String[] = []
+        for try entry in try Directory.walk(cache) where entry.isFile {
+            files.append("\(entry.path)")
+        }
+
+        files.sort()
+        let endings = Set(files.map({ Path.extension($0) })).sorted()
+        let ending = endings.isEmpty || editor.chance(50) ? none : endings[editor.below(endings.count)]
+        for file in files {
+            if ending.map({ $0 == Path.extension(file) }) ?? editor.chance(33) {
+                try? File.remove(file)
+            }
+        }
+    }
+
+    fn build(checked: Bool) async throws(ProcessError) -> Outcome {
+        var command = Command(options.compiler).arguments(["build", "-q", "-j", "2", "--profile", options.profile])
+            .workingDirectory(package).environment("SABLE_HOME", options.home).environment("SABLE_OPTIMIZED_PART_SIZE", "1")
+        if checked {
+            command = command.environment("SABLE_CHECK_FRONT", "1").environment("SABLE_CHECK_PARTS", "1")
+        }
+
+        let built = try await command.output()
+        let code = built.status.shellStatus
+        let said = (built.output + built.errors).replacing("\r\n", with: "\n")
+        if code != 0 {
+            return Outcome(code: code, said: said, ran: "")
+        }
+
+        let ran = try await Command(join(package, "target", options.profile, "app")).workingDirectory(package).output()
+        return Outcome(code: code, said: said, ran: "\(ran.output)\(ran.errors)exit \(ran.status.shellStatus)")
+    }
+
+    /// The objects of the cache by their names, which are their keys, and
+    /// the hash of each.
+    fn objects() throws(IoError) -> [String: U8[]] {
+        var found: [String: U8[]] = [:]
+        let cache = join(package, "target", options.profile, "cache", "objects")
+        if Directory.exists(cache) {
+            for try entry in try Directory.walk(cache) where entry.isFile && Path.extension("\(entry.path)") == "o" {
+                found[Path.fileName("\(entry.path)")] = try File.readBytes("\(entry.path)")
+            }
+        }
+
+        return found
+    }
+
+    /// Builds once more what was built from nothing, its units' objects and
+    /// its executable gone: a unit is compiled in parts, as those of the
+    /// builds after edits are, from its second compile on.
+    fn again() async throws {
+        let profile = join(package, "target", options.profile)
+        for name in try Directory.list(profile) where name == "app" || name == "app.exe" {
+            try await Bench.remove(join(profile, name))
+        }
+
+        let objects = join(profile, "cache", "objects")
+        for name in try Directory.list(objects) where Path.extension(name) == "o" {
+            try await Bench.remove(join(objects, name))
+        }
+
+        _ = try await build(checked: false)
+    }
+
+    /// Builds a state with the cache there is.
+    mutating fn step(_ state: State) async throws -> Outcome {
+        if let seed = state.drops {
+            try drop(seed)
+        }
+
+        try write(state.program)
+        return try await build(checked: options.checks)
+    }
+
+    /// Builds the state there is from nothing, and compares it with what the
+    /// cache gave; the cache is back after.
+    mutating fn compare(_ kept: Outcome) async throws -> (difference: Difference?, clean: Outcome) {
+        let target = join(package, "target")
+        let aside = join(options.work, "aside")
+        let objects = try self.objects()
+        try await Bench.remove(aside)
+        if Directory.exists(target) {
+            try await Bench.move(target, aside)
+        }
+
+        let clean = try await build(checked: false)
+        var difference: Difference? = none
+        if kept.said.contains("internal error") || kept.said.contains("fatal error") {
+            difference = Difference(kind: "error", text: kept.said)
+        } else if kept.code != clean.code {
+            difference = Difference(kind: "code", text: "exit \(kept.code):\n\(kept.said)\nfrom nothing, exit \(clean.code):\n\(clean.said)")
+        } else if kept.ran != clean.ran {
+            difference = Difference(kind: "output", text: Bench.lines(kept.ran, clean.ran))
+        } else if kept.said != clean.said {
+            difference = Difference(kind: "diagnostics", text: "\(kept.said)\nfrom nothing:\n\(clean.said)")
+        } else {
+            if kept.code == 0 && options.objects {
+                try await again()
+            }
+
+            for (name, bytes) in options.objects ? try self.objects() : [:] {
+                if let others = objects[name] {
+                    compared += 1
+                    if others != bytes {
+                        difference = Difference(kind: "object", text: "\(name): \(others.count) bytes, from nothing \(bytes.count)")
+                    }
+                }
+            }
+        }
+
+        try await Bench.remove(target)
+        if Directory.exists(aside) {
+            try await Bench.move(aside, target)
+        }
+
+        return (difference: difference, clean: clean)
+    }
+
+    /// The lines of two outputs that differ.
+    static fn lines(_ kept: String, _ clean: String) -> String {
+        let ours = kept.split("\n")
+        let theirs = clean.split("\n")
+        var text = ""
+        for i in 0..<(ours.count > theirs.count ? ours.count : theirs.count) {
+            let mine = i < ours.count ? ours[i] : "(nothing)"
+            let other = i < theirs.count ? theirs[i] : "(nothing)"
+            if mine != other {
+                text += "\(mine), from nothing \(other)\n"
+            }
+        }
+
+        return text
+    }
+
+    /// What the last of the states differs by, each built in turn from
+    /// nothing at first.
+    mutating fn replay(_ states: State[]) async throws -> Difference? {
+        try await clear()
+        var last: Outcome? = none
+        for state in states {
+            last = try await step(state)
+        }
+
+        return try await compare(last!).difference
+    }
+
+    /// The fewest of the states, then of their declarations, that differ as
+    /// 'found' does, the last of them always.
+    mutating fn reduce(_ states: State[], _ found: Difference) async throws -> (states: State[], found: Difference)? {
+        var least = states
+        var said = found
+        var isFound = false
+        var count = 2
+        while !isFound {
+            let tail = states.suffix(count).toArray()
+            if let again = try await replay(tail), again.kind == found.kind {
+                least = tail
+                said = again
+                isFound = true
+            } else if tail.count == states.count {
+                return none
+            }
+
+            count *= 2
+        }
+
+        var i = 0
+        while i < least.count - 1 {
+            var fewer = least
+            fewer.remove(at: i)
+            if let again = try await replay(fewer), again.kind == found.kind {
+                least = fewer
+                said = again
+            } else {
+                i += 1
+            }
+        }
+
+        var serials = Set<Int>()
+        for state in least {
+            for decl in state.program.decls where decl.serial != 0 {
+                serials.insert(decl.serial)
+            }
+        }
+
+        for serial in serials.sorted().reversed() {
+            var fewer = least
+            for s in 0..<fewer.count {
+                fewer[s].program.decls = fewer[s].program.decls.filter({ $0.serial != serial })
+                Editor.mend(&fewer[s].program)
+            }
+
+            if let again = try await replay(fewer), again.kind == found.kind {
+                least = fewer
+                said = again
+            }
+        }
+
+        return (states: least, found: said)
+    }
+}
+
+/// One run: whether nothing differed.
+fn run(_ seed: Int, _ steps: Int, _ options: Options, isReduced: Bool, isShown: Bool, _ until: Instant?) async throws -> Bool {
+    var editor = Editor(seed)
+    var bench = Bench(options)
+    try await bench.clear()
+    var states = [State(program: editor.start(10 + editor.below(8)), drops: none, edit: "the package")]
+    var good = states[0].program
+    var compiled = 0
+    print("seed \(seed): \(options.profile)\(options.checks ? ", checked" : "")")
+    for step in 0...steps {
+        if let end = until, Instant.now() > end {
+            print("seed \(seed): out of time after \(step) builds")
+            break
+        }
+
+        let state = states[step]
+        let kept = try await bench.step(state)
+        var (difference, clean) = try await bench.compare(kept)
+        if let once = difference, once.kind == "code" {
+            // A clean build may fail for want of memory, or a file held.
+            (difference, clean) = try await bench.compare(kept)
+            if difference == none {
+                print("seed \(seed), build \(step): a clean build failed once, and not again\n\(once.text)")
+            }
+        }
+
+        if let found = difference {
+            print("seed \(seed), build \(step), after \(state.edit): the \(found.kind) differs\n\(found.text)")
+            let place = join(options.work, "found", "\(seed)")
+            try await Bench.remove(place)
+            var least = states
+            if isReduced {
+                if let (fewer, said) = try await bench.reduce(states, found) {
+                    least = fewer
+                    print("reduced to \(fewer.count) builds\n\(said.text)")
+                } else {
+                    print("not found again from nothing")
+                }
+            }
+
+            for (i, each) in least.enumerated() {
+                print("\(i): \(each.edit)\(each.drops.map({ ", the cache dropped by \($0)" }) ?? "")")
+                for (path, text) in Writer.files(each.program) {
+                    let full = join(place, "\(i)", path)
+                    try Directory.create(Path.directory(full), recursive: true)
+                    try File.write(full, text)
+                }
+            }
+
+            print("its packages are in \(place); again: --seed \(seed) --steps \(step)\(options.checks ? " --checks on" : " --checks off") --profile \(options.profile)")
+            return false
+        }
+
+        // An edit that was to compile and did not is undone.
+        var program = state.program
+        var edit = ""
+        if clean.code == 0 {
+            good = program
+            compiled += 1
+        }
+
+        if clean.code != 0 && program.broken == .None {
+            if isShown {
+                print("\(step), after \(state.edit), does not compile:\n\(clean.said)")
+            }
+
+            // Where none compiled yet, another package.
+            program = compiled == 0 ? editor.start(8) : good
+            edit = "back to what compiled"
+        } else if step > 2 && editor.chance(8) {
+            let back = states[editor.below(states.count)]
+            program = back.program
+            edit = "back to: \(back.edit)"
+        } else {
+            edit = editor.edit(&program)
+        }
+
+        states.append(State(program: program, drops: editor.chance(6) ? editor.below(1000000) : none, edit: edit))
+    }
+
+    print("seed \(seed): nothing differed\n\(compiled) of \(states.count - 1) states compiled, \(bench.compared) objects compared")
+    return true
+}
+
+@main
+async fn main() -> Int {
+    let given = ArgumentParser("edits", about: "Builds a package made at random after each of many edits, and compares each build with a clean one.")
+        .option("compiler", help: "The sable to build with", isRequired: true)
+        .option("work", help: "Where the package is written and built", defaultValue: "target/edits")
+        .option("home", help: "The SABLE_HOME of the builds", defaultValue: "target/edits/home")
+        .option("seed", help: "The first run's seed", defaultValue: "1")
+        .option("runs", help: "How many runs, each of the next seed", defaultValue: "1")
+        .option("steps", help: "How many edits a run makes", defaultValue: "40")
+        .option("minutes", help: "Begin no build after so many", defaultValue: "0")
+        .option("profile", help: "The profile, else by the seed", choices: ["dev", "release"])
+        .option("checks", help: "Whether SABLE_CHECK_FRONT and SABLE_CHECK_PARTS are set, else by the seed", choices: ["on", "off"])
+        .flag("programs", help: "Do not compare the objects")
+        .flag("show", help: "Say what the compiler said of an edit that was to compile and did not")
+        .flag("whole", help: "Do not reduce what is found")
+        .parseOrExit()
+    let work = absolute(given.value("work")!)
+    let home = absolute(given.value("home")!)
+    let compiler = given.value("compiler")!
+    do {
+        let first = try given.value("seed", as: Int.self)!
+        let runs = try given.value("runs", as: Int.self)!
+        let steps = try given.value("steps", as: Int.self)!
+        let minutes = try given.value("minutes", as: Int.self)!
+        let until = minutes > 0 ? Instant.now() + Duration.minutes(minutes) : none
+        var found = 0
+        for seed in first..<(first + runs) {
+            if let end = until, Instant.now() > end {
+                print("out of time before seed \(seed)")
+                break
+            }
+
+            let isRelease = given.value("profile").map({ $0 == "release" }) ?? (seed % 2 == 0)
+            let checks = given.value("checks").map({ $0 == "on" }) ?? (seed % 4 >= 2)
+            let options = Options(compiler: compiler, work: work, home: home, isRelease: isRelease, checks: checks, objects: !given.flag("programs"))
+            if !(try await run(seed, steps, options, isReduced: !given.flag("whole"), isShown: given.flag("show"), until)) {
+                found += 1
+            }
+        }
+
+        return found == 0 ? 0 : 1
+    } catch {
+        print("edits: \(error)")
+        return 2
+    }
+}

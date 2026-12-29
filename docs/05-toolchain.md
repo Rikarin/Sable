@@ -249,6 +249,9 @@ sable refactor extract-local src/main.sb:7:11-7:30 --apply
 sable check --json                          diagnostics, with the edits that fix them
 ```
 
+Outside a package they read the loose `.sb` files in the current directory
+and below it, which a note says.
+
 A place is `file:line:column` as a diagnostic gives it (from 1, columns in
 UTF-16 units), a selection `file:line:column-line:column`, or a declaration's
 name with as much before it as tells it apart. A query of a name that

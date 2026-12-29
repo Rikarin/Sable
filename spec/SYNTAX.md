@@ -3484,7 +3484,8 @@ that value goes back to the caller, and there is no second one for the closure.
 A closure or a local function that only reads `self`
 shares it too, so it reads what the member has changed since it was made: after
 `let read = { n }` and `n += 1`, `read()` is the new `n`. One whose capture
-list names it, `[self]`, has a copy of it as it was. A local function is held to the same for an `inout`
+list names it, `[self]`, has a copy of it as it was. So it is in an initializer of a
+struct, an enum or a union, whose `self` a closure may read but not change (S3010). A local function is held to the same for an `inout`
 parameter where it is used as a value that may escape, or from a closure that
 may, and is not where it is only called; `self` it may not change even then, by
 an assignment to a field (S3010) or by a `mutating` member (S3205). A closure

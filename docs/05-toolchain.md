@@ -1251,7 +1251,11 @@ name (§5.2.18). `sable toolchain` installs
 toolchains side by side in `$SABLE_HOME/toolchains/<version>`, downloaded
 from the GitHub release of that version for this platform and checked
 against its `SHA256SUMS` (or from `$SABLE_RELEASES`, a URL or a directory
-laid out the same way), or from a build (`--from <directory or archive>`);
+laid out the same way), or from a build (`--from <directory or archive>`; of a
+directory's `cache/` only the entries a release carries prebuilt are copied,
+not the objects of the build that made it). The `sable` it installs is asked
+its `--version` first, and where that fails nothing is installed; one from a
+build that finds no LLVM library is, with a warning (#6249).
 `tools/release/install.sh` does the same from a shell, and
 `tools/release/install.ps1` from PowerShell on Windows, which has the
 installed `sable` write its default. `default <version>`

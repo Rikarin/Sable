@@ -484,7 +484,8 @@ struct Toolchains {
     }
 
     /// Installs the toolchain at 'source' — a build's directory, or a
-    /// '.tar' / '.tar.gz' of one — as 'version'; returns where.
+    /// '.tar' / '.tar.gz' of one — as 'version', once it has said its own
+    /// version; returns where.
     static fn install(_ home: String, _ version: String, _ source: String) throws(PackageError) -> String {
         try Toolchains.checkVersion(version)
         let target = Path.join(Toolchains.directory(home), version)
@@ -515,8 +516,7 @@ struct Toolchains {
 
         do {
             if isDirectory {
-                // Copied to where nothing is yet.
-                try Directory.copy(from: source, to: temporary)
+                try Toolchains.copyBuild(source, temporary)
             } else {
                 try Directory.create(temporary, recursive: true)
                 try Tar.extract(source, to: temporary)
@@ -536,14 +536,87 @@ struct Toolchains {
             root = inside[0]
         }
 
-        do {
-            try Directory.create(Toolchains.directory(home), recursive: true)
-            try File.move(from: root, to: target, overwrite: false)
-        } catch {
-            throw PackageError(ErrorText.of(error))
+        if let problem = Toolchains.unstarted(root, version) {
+            throw PackageError("the sable of '\(source)' does not start, so it was not installed: \(problem)")
+        }
+
+        // Tried again for a while: what just ran from there may be held yet.
+        if let reason = AtomicDirectory.publish(root, target) {
+            throw PackageError("could not put '\(target)' in place: \(reason)")
         }
 
         return target
+    }
+
+    /// Copies a build's directory to 'target', which is not there yet, as a
+    /// toolchain has it: without the cache of the build that made it, whose
+    /// objects no toolchain reads and which is many times the rest (#6249).
+    /// The entries a release carries prebuilt in 'cache/' are copied; what a
+    /// link leaves beside its program, named with a dot, is not.
+    static fn copyBuild(_ source: String, _ target: String) throws(IoError) {
+        try Directory.create(target, recursive: true)
+        for name in try Directory.list(source) where !name.hasPrefix(".") {
+            let (from, to) = (Path.join(source, name), Path.join(target, name))
+            if !Directory.exists(from) {
+                try File.copy(from: from, to: to)
+                continue
+            }
+
+            if name != "cache" {
+                try Directory.copy(from: from, to: to)
+                continue
+            }
+
+            for entry in try Directory.list(from) {
+                let inside = Path.join(from, entry)
+                if Directory.exists(inside) && (File.exists(Path.join(inside, BuildCache.entryFile)) || entry == LibraryCheck.checkedDirectory || entry == Library.symbolsDirectory) {
+                    try Directory.create(to, recursive: true)
+                    try Directory.copy(from: inside, to: Path.join(to, entry))
+                }
+            }
+        }
+    }
+
+    /// Why the toolchain in 'directory' does not run: what it says where
+    /// asked its version. None where it does, or where it is no program of
+    /// this system's ('sable.dll').
+    static fn unstarted(_ directory: String, _ version: String) -> String? {
+        guard let program = Toolchains.entry(directory), !program.hasSuffix(".dll") else {
+            return none
+        }
+
+        // Itself, whatever the current directory is pinned to.
+        let command = Command(NativeBuild.fullPath(program)).argument("--version").environment(Toolchains.activeVariable, version)
+        do {
+            let done = try Thread.blockOn {
+                try await command.output()
+            }
+
+            if done.succeeded {
+                return none
+            }
+
+            let said = (done.errors + done.output).trimmed()
+            return said.isEmpty ? "it ended with \(done.status.description())" : said
+        } catch {
+            return ErrorText.of(error, "could not run", program)
+        }
+    }
+
+    /// What a toolchain installed lacks to compile anything: LLVM's library,
+    /// beside it or where 'setting' (SABLE_LLVM_LIBRARY) or 'home' has it.
+    static fn lacksLlvm(_ directory: String, _ home: String, setting: String?) -> String? {
+        guard let program = Toolchains.entry(directory), !program.hasSuffix(".dll") else {
+            return none
+        }
+
+        // What it was built for may be another version than this one's.
+        let elsewhere = setting?.isEmpty ?? true ? Toolchains.subdirectories(Path.join(home, "llvm")) : []
+        if elsewhere.contains(where: { File.exists(Path.join($0, LlvmLibrary.fileName)) }) || LlvmLibrary.candidates(setting, beside: program, home: home).contains(where: { File.exists($0) }) {
+            return none
+        }
+
+        return "it has no \(LlvmLibrary.fileName) beside it, and there is none in \(Path.join(home, "llvm")): it compiles nothing until 'python -I tools/bootstrap/bootstrap.py fetch-llvm' has put it there, or SABLE_LLVM_LIBRARY names it"
     }
 
     /// Removes an installed toolchain. The default one is refused: removing

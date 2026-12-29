@@ -1084,6 +1084,11 @@ public open class Document: Node, Equatable {
 ```
 
 - Single inheritance, multiple protocol conformance.
+- A class has its superclass's nested types and aliases as it has its members,
+  by their names inside it and as `Dog.Kind` outside, where they can be seen; one of
+  its own hides the superclass's. Those of a generic superclass are of what the
+  class gives it: `D.Item` is Int where `class D: Base<Int>` and `Base<T>`
+  has `alias Item = T`.
 - `required init` is one every subclass has: a subclass that declares an
   initializer, and so inherits none, declares each of its superclass's
   `required` ones too, `required` again (S3145). Only a `required`

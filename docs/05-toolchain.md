@@ -2061,7 +2061,8 @@ min-os = "15"
 
 The minimum of a build is the first of: `--min-os <version>` (`sable build`,
 `run`, `check`, a single file's too); a version the `--target` triple
-names, `arm64-apple-macosx14.0`; the root manifest's `[targets."<triple>"]
+names, `arm64-apple-macosx14.0` (one that cannot be read, `macosx15.x`, is an
+error); the root manifest's `[targets."<triple>"]
 min-os`; its `[platforms]` entry for the system; and the system's default,
 macOS 13, Windows 10, iOS 17 and Android's API level 28 (§5.2.13). The
 default is also the oldest the standard library

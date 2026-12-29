@@ -6542,8 +6542,8 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   descriptor (`ServerEndpoint(descriptor:)`, `systemdSockets()` from
   `LISTEN_FDS`, or those of a name from `LISTEN_FDNAMES`) adopts a listening
   socket systemd opened, TCP's or a Unix one (`TcpListener.adopting`,
-  `UnixListener.adopting`; `UdpSocket` and `UnixDatagramSocket` have the same
-  for a service's own). Each leaves a socket of another kind open; Windows
+  `UnixListener.adopting`; `UdpSocket`, `UnixDatagramSocket`,
+  `TcpStream` and `UnixStream` have the same for a service's own). Each leaves a socket of another kind open; Windows
   and WASI hand none down so.
 - **Conformance.** h2spec and HTTP/1.1 suites are programs of their own that
   are not run here; the tests send their cases frame by frame and byte by

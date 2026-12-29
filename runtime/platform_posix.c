@@ -2573,13 +2573,14 @@ static bool socket_listens(int fd, const PlatformAddress *local) {
 
 static PlatformSocket socket_adopt(int fd, int kind) {
     bool datagrams = kind == NET_ADOPT_UDP || kind == NET_ADOPT_UNIX_DATAGRAM;
-    bool local = kind == NET_ADOPT_UNIX || kind == NET_ADOPT_UNIX_DATAGRAM;
+    bool connected = kind == NET_ADOPT_TCP_STREAM || kind == NET_ADOPT_UNIX_STREAM;
+    bool local = kind == NET_ADOPT_UNIX || kind == NET_ADOPT_UNIX_DATAGRAM || kind == NET_ADOPT_UNIX_STREAM;
     int type = 0;
     socklen_t typeSize = sizeof type;
-    PlatformAddress address;
+    PlatformAddress address, peer;
     if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &typeSize) != 0 || type != (datagrams ? SOCK_DGRAM : SOCK_STREAM)
         || !socket_name(fd, false, &address) || address.family == NET_NONE || (address.family == NET_UNIX) != local
-        || (!datagrams && !socket_listens(fd, &address))) {
+        || (connected && !socket_name(fd, true, &peer)) || (!datagrams && !connected && !socket_listens(fd, &address))) {
         return socket_fail_as(NET_ERROR_INVALID);
     }
 
@@ -2595,6 +2596,12 @@ static PlatformSocket socket_adopt(int fd, int kind) {
 
     if (!socket_prepare(fd)) {
         return socket_fail();
+    }
+
+    if (kind == NET_ADOPT_TCP_STREAM) {
+        // As one accepted, or connected.
+        int one = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     }
 
     return fd;

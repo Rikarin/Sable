@@ -888,11 +888,12 @@ static bool file_close(PlatformFile file, FileError *error);
 // no such call, or takes no such file or socket, and the caller copies.
 static int64_t socket_send_file(PlatformSocket socket, PlatformFile file, int64_t offset, int64_t count);
 // A socket the process was given open (systemd's socket activation, from
-// descriptor 3), nonblocking and closed on exec from now on: a listener of
-// IP or of a Unix domain socket, or a datagram socket of either. IO_FAILED
+// descriptor 3) or by another program, nonblocking and closed on exec from now
+// on: a listener of IP or of a Unix domain socket, a datagram socket of
+// either, or a connection of either, which is made already. IO_FAILED
 // with NET_ERROR_INVALID if it is not one of the kind, and it is left as it
 // was; NET_ERROR_UNSUPPORTED where sockets are not handed down so.
-enum { NET_ADOPT_TCP = 0, NET_ADOPT_UDP = 1, NET_ADOPT_UNIX = 2, NET_ADOPT_UNIX_DATAGRAM = 3 };
+enum { NET_ADOPT_TCP = 0, NET_ADOPT_UDP = 1, NET_ADOPT_UNIX = 2, NET_ADOPT_UNIX_DATAGRAM = 3, NET_ADOPT_TCP_STREAM = 4, NET_ADOPT_UNIX_STREAM = 5 };
 static PlatformSocket socket_adopt(int descriptor, int kind);
 // Bytes written to a Unix domain socket with descriptors beside them, which
 // go with the first of the bytes, or not at all where none went; or read with

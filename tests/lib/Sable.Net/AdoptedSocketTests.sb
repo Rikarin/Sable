@@ -75,6 +75,8 @@ fn aUnixListenerIsAdopted() async throws {
     let path = socketPath()
     let descriptor = opened(1, 1, unixName(path), listening: true)
     // The wrong kinds leave it open, for the right one to take.
+    expect(refuses { _ = try UnixStream.adopting(descriptor: descriptor) })
+    expect(refuses { _ = try TcpStream.adopting(descriptor: descriptor) })
     expect(refuses { _ = try TcpListener.adopting(descriptor: descriptor) })
     expect(refuses { _ = try UdpSocket.adopting(descriptor: descriptor) })
     expect(refuses { _ = try UnixDatagramSocket.adopting(descriptor: descriptor) })
@@ -137,9 +139,105 @@ fn aSocketThatDoesNotListenIsRefusedAndLeftOpen() throws {
 
     let listening = opened(2, 1, loopbackName(), listening: true)
     expect(refuses { _ = try UnixListener.adopting(descriptor: listening) })
+    expect(refuses { _ = try TcpStream.adopting(descriptor: listening) })
     expect(refuses { _ = try UdpSocket.adopting(descriptor: listening) })
     let listener = try TcpListener.adopting(descriptor: listening)
     expect(listener.localAddress.ip == .v4Loopback && listener.port != 0)
+}
+
+/// Two Unix sockets connected to each other: of streams (1) or datagrams (2).
+fn socketPair(_ type: Int) -> (OwnedFd, OwnedFd) {
+    unsafe {
+        let socketpair: (CInt, CInt, CInt, RawPtr<CInt>) -> CInt = try! DynamicLibrary.program.function("socketpair")
+        var ends: CInt[] = [-1, -1]
+        require(ends.withMutablePointer { socketpair(1, CInt(type), 0, $0) } == 0)
+        return (.taking(ends[0]), .taking(ends[1]))
+    }
+}
+
+/// The stream of a descriptor, which is given to it.
+fn stream(of end: consuming OwnedFd) throws(IoError) -> UnixStream {
+    var descriptor = end
+    let stream = try UnixStream.adopting(descriptor: Int(descriptor.descriptor))
+    _ = descriptor.release()
+    return stream
+}
+
+/// One end of a pair sent over another, and talked through where it came.
+@test(skip(if: handsNoneDown, "the system hands no socket down by descriptor"))
+fn aConnectedUnixSocketThatWasHandedOverIsAdopted() async throws {
+    let (over, other) = socketPair(1)
+    let sender = try stream(of: over)
+    let receiver = try stream(of: other)
+    let (near, far) = socketPair(1)
+    try await sender.write([1], descriptors: [far])
+    var descriptors: OwnedFd[] = []
+    assertEqual(try await receiver.read(upTo: 9, descriptors: &descriptors), [1])
+    require(descriptors.count == 1)
+    let here = try stream(of: near)
+    let there = try stream(of: descriptors.removeLast())
+    // It waits, so it is watched and does not block.
+    let echo = Task.spawn {
+        let bytes = try! await there.read(upTo: 9)
+        try! await there.write(bytes)
+        there.finishWriting()
+    }
+
+    try await here.write([2, 3])
+    assertEqual(try await here.readToEnd(), [2, 3])
+    await echo.value
+    // It is the stream's to close.
+    there.close()
+    assertEqual(try await here.read(upTo: 9), [])
+}
+
+@test(skip(if: handsNoneDown, "the system hands no socket down by descriptor"))
+fn aSocketThatIsNoConnectionIsNoStream() {
+    let (one, two) = socketPair(1)
+    let connected = Int(one.descriptor)
+    expect(refuses { _ = try TcpStream.adopting(descriptor: connected) })
+    expect(refuses { _ = try UnixDatagramSocket.adopting(descriptor: connected) })
+    let (datagrams, _) = socketPair(2)
+    let ofDatagrams = Int(datagrams.descriptor)
+    expect(refuses { _ = try UnixStream.adopting(descriptor: ofDatagrams) })
+    expect(two.isValid)
+    for family in [1, 2] {
+        // Of streams, and connected to nothing.
+        let path = socketPath()
+        let descriptor = opened(family, 1, family == 1 ? unixName(path) : loopbackName(), listening: false)
+        expect(refuses { _ = try UnixStream.adopting(descriptor: descriptor) })
+        expect(refuses { _ = try TcpStream.adopting(descriptor: descriptor) })
+        // Left open.
+        expect(closeDescriptor(descriptor))
+        try? File.remove(path)
+    }
+}
+
+@test(skip(if: handsNoneDown, "the system hands no socket down by descriptor"))
+fn aTcpConnectionIsAdopted() async throws {
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let descriptor = opened(2, 1, loopbackName(), listening: false)
+    // The listener's address as the C library takes it, its port in the
+    // network's order.
+    var name = loopbackName()
+    name[2] = U8(listener.port >> 8)
+    name[3] = U8(listener.port & 0xFF)
+    unsafe {
+        let connect: (CInt, RawPtr<U8>, U32) -> CInt = try! DynamicLibrary.program.function("connect")
+        require(name.withPointer { connect(CInt(descriptor), $0, U32(name.count)) } == 0)
+    }
+
+    expect(refuses { _ = try UnixStream.adopting(descriptor: descriptor) })
+    expect(refuses { _ = try TcpListener.adopting(descriptor: descriptor) })
+    let stream = try TcpStream.adopting(descriptor: descriptor)
+    let server = try await listener.accept()
+    assertEqual(stream.peerAddress, listener.localAddress)
+    assertEqual(stream.localAddress, server.peerAddress)
+    try await server.write([1, 2])
+    assertEqual(try await stream.read(upTo: 9), [1, 2])
+    try await stream.write([3])
+    stream.close()
+    assertEqual(try await server.readToEnd(), [3])
 }
 
 @test(arguments: [-1, 1 << 32, Int.max, Int.min])
@@ -147,6 +245,8 @@ fn aNumberThatIsNoDescriptorIsRefused(_ number: Int) {
     expect(refuses { _ = try TcpListener.adopting(descriptor: number) })
     expect(refuses { _ = try UnixListener.adopting(descriptor: number) })
     expect(refuses { _ = try UdpSocket.adopting(descriptor: number) })
+    expect(refuses { _ = try TcpStream.adopting(descriptor: number) })
+    expect(refuses { _ = try UnixStream.adopting(descriptor: number) })
     expect(refuses { _ = try UnixDatagramSocket.adopting(descriptor: number) })
 }
 
@@ -156,6 +256,7 @@ fn aFileIsNoSocket() {
     for error in [
         expectThrows(IoError.self) { _ = try TcpListener.adopting(descriptor: 0) }, expectThrows(IoError.self) { _ = try UnixListener.adopting(descriptor: 0) },
         expectThrows(IoError.self) { _ = try UdpSocket.adopting(descriptor: 0) }, expectThrows(IoError.self) { _ = try UnixDatagramSocket.adopting(descriptor: 0) },
+        expectThrows(IoError.self) { _ = try TcpStream.adopting(descriptor: 0) }, expectThrows(IoError.self) { _ = try UnixStream.adopting(descriptor: 0) },
     ] {
         match error {
             case .Some(.InvalidInput(_)) => expect(!handsNoneDown)

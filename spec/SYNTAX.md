@@ -4241,8 +4241,8 @@ written into the program as a constant is. A parameter may be an
 | `@autoclosure` | type of a param of type `() -> T` | The argument, written as a `T`, is the body of a closure the callee calls when it wants the value (§5, S3515) |
 | `@Sendable` | type of a param of function type, or of a function type's parameter, of a union case's closure payload, or of a stored closure property | Closure runs as a task: its captures are Sendable (§6, §9, §19) |
 | `@polymorphic` | generic fn | Single boxed instantiation |
-| `@deprecated("use X")` | any | Warning at use site |
-| `@available(macos, linux)`, `@available(macos: "14", *)` | any | Platform and version gate: a use in a build for another platform is S3096, and one from code built for an older version, unchecked by `#available`, S3668 (§22.1) |
+| `@deprecated("use X")` | any but a parameter or an accessor | Warning at use site |
+| `@available(macos, linux)`, `@available(macos: "14", *)` | any but a parameter or an accessor | Platform and version gate: a use in a build for another platform is S3096, and one from code built for an older version, unchecked by `#available`, S3668 (§22.1) |
 | `@expressionOnly("why")` | fn, computed property | Has a meaning only in a closure read while compiling (§21.2): a use anywhere else is S3217, with the message. A generator's attribute may say it of the member it is on (docs/08 §8.1) |
 | `@extern("c", "name")` | fn | Foreign import |
 | `@builtin("name")`, `@builtin` | fn, var | The standard library's alone: a body that is the SIL builtin named (a runtime call among them), or, with no name, one the compiler writes per type or call (`Sable.Core` and `Sable.Interop`) |

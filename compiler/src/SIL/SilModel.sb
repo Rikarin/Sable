@@ -798,7 +798,7 @@ public final class SilModule {
     /// What every array, slice, optional and structural union conforms to,
     /// where each type it is of conforms to each protocol required. Their
     /// metadata has no records: the runtime is given this list.
-    public var structuralConformances: (kind: MetadataKind, protocolName: String, requirements: String[])[] = []
+    public var structuralConformances: (kind: MetadataKind, protocolName: String, requirements: String[], pattern: String)[] = []
 
     /// Set once AsyncLowering has made the async functions coroutines: what
     /// runs the module — the interpreter, the code generator — needs it
@@ -987,6 +987,51 @@ public final class SilModule {
         return none
     }
 
+    /// What the registry knows the types a template serves by, from its
+    /// conformer: a sign for each array ('[]'), slice ('[:]') and optional
+    /// ('?') from the outermost in, and a generic type's name with '<', down to
+    /// the one type that may be any: '[]' for 'E[]', '[][]' for 'E[][]' and
+    /// '[]M.Box<' for 'Box<E>[]' (#6609). The runtime's 'matched' reads it.
+    public static fn patternOf(_ type: SilType) -> String? {
+        if type is OpaqueType {
+            return ""
+        }
+
+        if let element = SilModule.structuralElement(type) {
+            guard let rest = SilModule.patternOf(element) else {
+                return none
+            }
+
+            return "\(type is SliceType ? "[:]" : type is ArrayType ? "[]" : "?")\(rest)"
+        }
+
+        guard let nominal = type as? NominalType, nominal.typeArguments.count == 1, let rest = SilModule.patternOf(nominal.typeArguments[0]) else {
+            return none
+        }
+
+        return "\(TypeMetadata.declaredName(nominal))<\(rest)"
+    }
+
+    /// The type a pattern leaves open, in a type that is as it says; none in
+    /// one that is not.
+    public static fn matched(_ type: SilType, _ pattern: String) -> SilType? {
+        if pattern.isEmpty {
+            return type
+        }
+
+        if let element = SilModule.structuralElement(type) {
+            let sign = type is SliceType ? "[:]" : type is ArrayType ? "[]" : "?"
+            return pattern.hasPrefix(sign) ? SilModule.matched(element, String(pattern.dropFirst(sign.count))) : none
+        }
+
+        guard let nominal = type as? NominalType, nominal.typeArguments.count == 1 else {
+            return none
+        }
+
+        let name = "\(TypeMetadata.declaredName(nominal))<"
+        return pattern.hasPrefix(name) ? SilModule.matched(nominal.typeArguments[0], String(pattern.dropFirst(name.count))) : none
+    }
+
     /// Whether an array, a slice, an optional or a structural union conforms to the protocol.
     public fn hasStructuralConformance(_ type: SilType, _ protocolName: String) -> Bool {
         if TypeMetadata.isStructuralUnion(type) {
@@ -1004,7 +1049,11 @@ public final class SilModule {
 
         let kind: MetadataKind = type is SliceType ? .Slice : type is ArrayType ? .Array : .Optional
         return structuralConformances.contains(where: { c in
-            c.kind == kind && c.protocolName == protocolName && c.requirements.allSatisfy({ r in self.hasConformance(element, r) })
+            guard c.kind == kind && c.protocolName == protocolName, let inner = SilModule.matched(element, c.pattern) else {
+                return false
+            }
+
+            return c.requirements.allSatisfy({ r in self.hasConformance(inner, r) })
         })
     }
 

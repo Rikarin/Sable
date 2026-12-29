@@ -1071,8 +1071,11 @@ they are of does. Their metadata, made alike in every unit and as the program
 runs, has no records: a module that asks the registry gives it the list
 (`sable_register_structural`: the kind, the protocol, what is required of the
 one argument), which a lookup of such a type consults after its records.
+What an extension of arrays of others gives, `extension<E> E[][]: P`, has the
+pattern of the element besides (`[]`), and asks what it requires of the type
+that leaves open.
 Their tables are templates as a generic type's are, known by the kind (`[]`,
-`[:]`, `?`), and the one a program makes for a type it names is registered
+`[:]`, `?`) or the pattern (`[][]`), and the one a program makes for a type it names is registered
 for it, in a whole program as in units. A unit that casts to a protocol they
 conform to makes the templates, though nothing in it opens a type: another
 unit may box the array. Tuples, functions and enums conform

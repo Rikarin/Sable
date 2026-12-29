@@ -185,8 +185,23 @@ struct BuildSettings {
     /// Whether a file is of one of those (SilUnit.isElsewhere).
     var isElsewhere: ((SourceFile) -> Bool)? = none
 
+    /// Whether one of those has what the name is of (SilUnit.isMade).
+    var isMade: ((String) -> Bool)? {
+        get {
+            guard let names = images?.imports?.names else {
+                return none
+            }
+
+            return { name in names.contains(LlvmEmitter.symbol(name)) }
+        }
+    }
+
     /// The first unit alone is built, as a shared library.
     var makesShared: Bool = false
+
+    /// The units are libraries alone, of a package and of those it depends
+    /// on: what is built is the shared library of each, and no program.
+    var librariesAlone: Bool = false
 
     /// The shared library that has the unit of that name.
     fn sharing(_ unit: String) -> SharedLibrary? => shared.first(where: { $0.unit == unit })
@@ -400,6 +415,10 @@ struct BuildOutcome {
     /// now, and a unit's kept from when it was compiled, so that a build
     /// that reused it says them again (as '--deny-warnings' needs, #580).
     var warnings: String[] = []
+
+    /// The file name of the shared library made of the first unit, where
+    /// libraries alone are built (BuildSettings.librariesAlone).
+    var library: String? = none
 
     /// The IR of the program's own first unit, where BuildSettings.printsIr
     /// asked for it; nothing was compiled or linked.
@@ -1158,7 +1177,17 @@ struct IncrementalBuild {
         // The libraries it is linked against are beside it still.
         let libraries = (try? File.readLines(record + ".libraries")) ?? []
         let found = !settings.native.sharedLibraries || !libraries.isEmpty && libraries.allSatisfy { File.exists(Path.join(Path.directory(executable), $0)) }
-        if settings.session == none, !settings.makesShared, found, let kept = IncrementalBuild.isFresh(record, buildKey, executable) {
+        if settings.librariesAlone && found && (try? File.read(record)) == buildKey {
+            if steps.isShown {
+                steps.looked(CacheLookup(packageName: programName, unit: "", described: described, hit: true, key: buildKey))
+            }
+
+            var fresh = BuildOutcome(true, [], "fresh", 0, units.count + 1)
+            fresh.library = libraries.last
+            return fresh
+        }
+
+        if settings.session == none, !settings.makesShared, !settings.librariesAlone, found, let kept = IncrementalBuild.isFresh(record, buildKey, executable) {
             if steps.isShown {
                 steps.looked(CacheLookup(packageName: programName, unit: "", described: described, hit: true, key: buildKey))
             }
@@ -1232,6 +1261,9 @@ struct IncrementalBuild {
                     }
 
                     settings.shared = made
+                    if settings.librariesAlone {
+                        return SharedLibraries.putAlone(made, executable, record, buildKey)
+                    }
                 }
 
                 let names = SharedNames.joined(settings.shared.map { $0.names })
@@ -3800,6 +3832,7 @@ struct IncrementalBuild {
         unit.servesOthers = settings.images?.exports ?? false
         unit.sees = sees
         unit.isElsewhere = settings.isElsewhere
+        unit.isMade = settings.isMade
         unit.asked = asked
         unit.named = named
         unit.promised = promised

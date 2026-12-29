@@ -245,6 +245,32 @@ public final class Mark {
 
 public let mark: Mark = Mark("shapes")
 
+const fn sides() -> Int[] {
+    var made: Int[] = []
+    for i in 0..<4 {
+        made.append(i * 2 + 1)
+    }
+
+    return made
+}
+
+// Set up before what the program starts with of another image (#6577).
+const Sides: Int[] = sides()
+
+public const Corners: Int[] = Sides.map { $0 + 1 }
+
+public struct Table {
+    public let sum: Int
+
+    // Made as the program starts, as its initial value prints.
+    public static let initial: Table = Table()
+
+    init() {
+        self.sum = Sides.reduce(0, { $0 + $1 })
+        print("table of shapes: \(sum)")
+    }
+}
+
 public union Refused: Error {
     TooWide(by: Int),
 }
@@ -385,10 +411,12 @@ import Shapes
 import Widgets
 import Gadgets
 
+const Doubled: Int[] = Corners.map { $0 * 2 }
+
 let own: Int = first()
 
 fn first() -> Int {
-    print("global of app: \(unit) \(step)")
+    print("global of app: \(unit) \(step) \(Table.initial.sum) \(Doubled)")
     return unit + step
 }
 
@@ -463,6 +491,110 @@ fn run() {
 fn main() {
     run()
     print("done")
+}
+//=== a-package-starts-tasks-and-keeps-thread-locals
+// A task, an actor, a thread and what is a task's or a thread's own, made in a
+// package's library and met from the program and from another package's.
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("work", "libs/work"), .path("other", "libs/other")],
+}
+//--- libs/work/package.sb
+import Sable.Build
+
+let manifest = Package { name: "work", version: "1.0.0" }
+//--- libs/work/src/lib.sb
+module Work
+
+import Sable.Concurrency
+
+public union Failed: Error {
+    Odd(Int),
+}
+
+public let request: TaskLocal<String> = TaskLocal("none")
+public let seen: ThreadLocal<Int[]> = ThreadLocal { [] }
+
+public actor Counter {
+    var count: Int = 0
+
+    public init() { }
+
+    public fn add(_ more: Int) -> Int {
+        count += more
+        return count
+    }
+}
+
+public fn start<T: Sendable>(_ body: @escaping @Sendable async () -> T) -> Task<T> => Task.spawn { await body() }
+
+// What the group's tasks throw goes through the group, the library and out.
+public async fn made(_ values: Int[]) throws -> String[] {
+    return try await withThrowingTaskGroup(of: String.self) { group in
+        for value in values {
+            group.spawn {
+                if value % 2 == 1 {
+                    throw Failed.Odd(value)
+                }
+
+                return "\(request.value) \(value)"
+            }
+        }
+
+        var all: String[] = []
+        while let one = try await group.next() {
+            all.append(one)
+        }
+
+        return all.sorted()
+    }
+}
+
+public fn note(_ value: Int) -> Int => seen.withValue { kept in
+    kept.append(value)
+    return kept.count
+}
+//--- libs/other/package.sb
+import Sable.Build
+
+let manifest = Package { name: "other", version: "1.0.0", dependencies: [.path("work", "../work")] }
+//--- libs/other/src/lib.sb
+module Other
+
+import Work
+
+public async fn total(_ counter: Counter) -> Int {
+    _ = await counter.add(4)
+    return await counter.add(0)
+}
+
+public fn noted() -> Int => note(7)
+//--- src/main.sb
+module App
+
+import Other
+import Sable.Concurrency
+import Work
+
+@main
+async fn main() throws {
+    print("\(try await request.withValue("r-1") { try await made([2, 4]) })")
+    do {
+        print("\(try await made([3]))")
+    } catch let failed as Failed {
+        print("failed: \(failed)")
+    }
+
+    let counter = Counter()
+    print("\(await counter.add(1)) \(await total(counter))")
+    print("\(await start { await counter.add(5) }.value)")
+
+    // One list a thread, whichever image asks.
+    print("\(note(1)) \(noted()) \(Thread.spawn { note(9) + noted() }.join())")
 }
 //=== a-library-is-put-beside-the-program
 //@ steps
@@ -564,6 +696,82 @@ fn main() throws {
     print("\(priced(21)) \(priced(Deque([1, 2, 3]))) \(priced("text")) \(priced(Fruit(name: "fig", cost: 3)))")
     print(try Json.encode(Fruit(name: "fig", cost: 3)))
 }
+//=== a-library-package-alone-is-its-shared-library
+//@ steps
+// The one a program that depends on it has: built where the package is, or by
+// the program, and wherever the package is copied to.
+sable build --shared-libraries -p shapes | -
+files target/dev lib*.so | grep -o lib[a-z]+-
+sable build --shared-libraries -p app | -
+$ target/dev/app
+$ {python} -I same.py
+sable build --shared-libraries | -
+$ {python} -I same.py
+// Found again as it was; and made again where it is not there.
+sable build --shared-libraries -p shapes | -
+$ {python} -I -c "import glob, os; os.remove(glob.glob('target/dev/libshapes-*.so')[0])"
+sable build --shared-libraries -p shapes | -
+$ {python} -I same.py
+//--- workspace.sb
+import Sable.Build
+
+let workspace = Workspace { members: ["shapes", "tool", "app"] }
+//--- shapes/package.sb
+import Sable.Build
+
+let manifest = Package { name: "shapes", version: "1.0.0" }
+//--- shapes/src/lib.sb
+module Shapes
+
+public open class Shape {
+    public init() { }
+    public open fn sides() -> Int => 0
+}
+//--- tool/package.sb
+import Sable.Build
+
+// A library others use, with a program of its own, which uses it as they do.
+let manifest = Package {
+    name: "tool",
+    version: "2.0.0",
+    targets: [.library(path: "src/lib.sb"), .executable("tool", path: "src/bin/tool.sb")],
+    dependencies: [.path("shapes", "../shapes")],
+}
+//--- tool/src/lib.sb
+module Tool
+
+import Shapes
+
+public final class Square: Shape {
+    public init() { super.init() }
+    public override fn sides() -> Int => 4
+}
+//--- tool/src/bin/tool.sb
+module Main
+
+import Tool
+
+print("tool \(Square().sides())")
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0", dependencies: [.path("tool", "../tool"), .path("shapes", "../shapes")] }
+//--- app/src/main.sb
+module App
+
+import Shapes
+import Tool
+
+@main
+fn main() {
+    let shape: Shape = Square()
+    print("\(shape.sides()) \(shape is Square)")
+}
+//--- same.py
+import glob
+
+# One library of each package, whichever build put it there.
+print(sorted(name.replace("\\", "/").split("/")[-1].rsplit("-", 1)[0] for name in glob.glob("target/dev/lib*.so")))
 //=== a-package-that-cannot-be-shared-is-named
 //@ steps
 // None of a program's packages is linked into it instead, unsaid; and what

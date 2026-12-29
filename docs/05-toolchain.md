@@ -3373,7 +3373,8 @@ top-level declaration's print (a type's with its members' signatures, so a
 member's change reaches the bodies that use the type), the members of
 types and extensions with code another unit lowers, the members of
 extensions, and what each extension conforms its type to, under the type's
-name; each taken without its places (`DeclarationPrint.shape`). A global, a constant and a function `fn
+name; each taken without its places (`DeclarationPrint.shape`), and with the
+scope of its file (its module and imports; "Dependencies by name", below). A global, a constant and a function `fn
 Type.f` adds are under the name code uses them by (`DeclarationPrint.called`);
 imports are in their file's bodies' prints; what is left under everyone's
 name (an operator, a `comptime` block) every body uses. A name no
@@ -5012,6 +5013,15 @@ unit *d* it depends on (`UnitGraph`, as before):
   whose name a selected declaration mentions — a function's result type, the
   class a subclass names, a generic body's callees — across all of *u*'s
   dependencies, until nothing new is named.
+
+A declaration taken is taken with the scope of its file
+(`FileInterface.scope`): a hash of the file's module, its imports and what
+`public import`s hand on to them, in which the names it is written with are
+looked up. `struct U: Named` reads the same whichever module `Named` is of,
+and is another type (#6655): up to 0.29.0 a unit using `U` was reused, and the
+program was the old one. So an import added to a file compiles again the units
+that use what the file declares; one using other files of the module is
+reused. An extension's shape, and with it the conformances, has it too.
 
 The language calls some members with no name written: `for` calls
 `makeIterator` and `next`, a set `hash(into:)`, `"\(x)"` `format`, and a

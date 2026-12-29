@@ -20,33 +20,39 @@ import Sable.Collections
 /// whose box it makes, at most 'mostGuesses' of them: with more, the table
 /// decides as before. The test is of the box's class ('class_is', one
 /// comparison), so a guess is never wrong, and what the guesses miss goes
-/// through the table. Only a whole program knows its conformances; one unit
-/// of one compiled separately is left alone, as by Devirtualize.
+/// through the table. Only a whole program knows its conformances; in one
+/// unit of one compiled separately nothing is guessed, as by Devirtualize.
+///
+/// Where the function made the existential itself, of a type it knows,
+/// nothing is guessed: that type's witness is called, however many conform,
+/// in a unit and for size too (#6399). Simplify would make the call direct
+/// as well, but after Specialize, for which it has to be.
 public final class GuessWitnesses: SilPass {
     /// The most types one call guesses at.
     public static let mostGuesses: Int = SpeculativeDevirtualize.mostGuesses
 
-    public init() { }
+    /// Whether a type that is not known is guessed at.
+    let guessing: Bool
+
+    public init(guessing: Bool = true) {
+        self.guessing = guessing
+    }
 
     public var name: String => "guess-witnesses"
 
     public fn run(_ function: SilFunction) {
-        if let silModule = function.owningModule, silModule.unit == none {
-            GuessWitnesses.runFunction(function, silModule)
+        if let silModule = function.owningModule {
+            GuessWitnesses.runFunction(function, silModule, guessing: guessing && silModule.unit == none)
         }
     }
 
     public fn runModule(_ silModule: SilModule) {
-        if silModule.unit != none {
-            return
-        }
-
         for function in silModule.functions {
-            GuessWitnesses.runFunction(function, silModule)
+            GuessWitnesses.runFunction(function, silModule, guessing: guessing && silModule.unit == none)
         }
     }
 
-    static fn runFunction(_ function: SilFunction, _ silModule: SilModule) {
+    static fn runFunction(_ function: SilFunction, _ silModule: SilModule, guessing: Bool) {
         if function.isUnspecialized {
             return
         }
@@ -60,10 +66,25 @@ public final class GuessWitnesses: SilPass {
             }
         }
 
+        // Who uses what, worked out again only once a call was changed.
+        var uses: LiveUses? = none
         for (call, existential, index) in calls {
+            let current = uses ?? LiveUses(function)
+            uses = current
+            if let known = GuessWitnesses.known(function, existential, index, call, silModule, current) {
+                GuessWitnesses.speculate(function, call, [known], isKnown: true)
+                uses = none
+                continue
+            }
+
+            if !guessing {
+                continue
+            }
+
             let guesses = GuessWitnesses.guesses(existential, index, call, silModule)
             if !guesses.isEmpty {
                 GuessWitnesses.speculate(function, call, guesses)
+                uses = none
             }
         }
     }
@@ -119,6 +140,29 @@ public final class GuessWitnesses: SilPass {
         return !(held is ThickFunctionType) && SilType.holdsGenericClosure(held)
     }
 
+    /// The box of the existential, where the function made that itself of a
+    /// type it knows, with the witness of what it holds; none for any other.
+    static fn known(_ function: SilFunction, _ table: StructExtractInst, _ index: Int, _ call: SilInstruction, _ silModule: SilModule, _ uses: LiveUses) -> (box: ClassType, held: SilType, witness: SilFunction)? {
+        let dominators = DominatorsOnce(function)
+        guard let conformance = Simplify.knownTable(silModule, table, call, uses, { dominators.get() }, 0), !conformance.isTemplate,
+            let box = GuessWitnesses.boxOf(conformance.conformer, silModule), index < conformance.entries.count,
+            let name = conformance.entries[index].function, let witness = silModule.find(name), !witness.blocks.isEmpty, witness.type == call.operands[0].type else {
+            return none
+        }
+
+        return (box: box, held: conformance.conformer, witness: witness)
+    }
+
+    /// The class of the box that holds a value of the type in an existential,
+    /// where the program makes one.
+    static fn boxOf(_ held: SilType, _ silModule: SilModule) -> ClassType? {
+        guard let box = silModule.findType("any$box$of$\(SilGen.sanitize(held.description))") as? ClassType, box.fields.count == 1 else {
+            return none
+        }
+
+        return box
+    }
+
     /// The boxes the existential's could be, each with the witness of what
     /// it holds; none when there are too many, or one cannot be called.
     static fn guesses(_ table: StructExtractInst, _ index: Int, _ call: SilInstruction, _ silModule: SilModule) -> (box: ClassType, held: SilType, witness: SilFunction)[] {
@@ -138,7 +182,7 @@ public final class GuessWitnesses: SilPass {
                 return []
             }
 
-            guard let box = silModule.findType("any$box$of$\(SilGen.sanitize(conformance.conformer.description))") as? ClassType, box.fields.count == 1 else {
+            guard let box = GuessWitnesses.boxOf(conformance.conformer, silModule) else {
                 continue
             }
 
@@ -256,8 +300,9 @@ public final class GuessWitnesses: SilPass {
 
     /// The call made a test of the box for each guess in turn, each calling
     /// its witness with the value in the box and the metadata of its type,
-    /// and the call as it was where none holds.
-    static fn speculate(_ function: SilFunction, _ call: SilInstruction, _ guesses: (box: ClassType, held: SilType, witness: SilFunction)[]) {
+    /// and the call as it was where none holds; of a box known to be the one
+    /// given, that call alone.
+    static fn speculate(_ function: SilFunction, _ call: SilInstruction, _ guesses: (box: ClassType, held: SilType, witness: SilFunction)[], isKnown: Bool = false) {
         let location = call.location
         let wrapped = GuessWitnesses.wrapped(function, call)
         for each in wrapped {
@@ -300,11 +345,14 @@ public final class GuessWitnesses: SilPass {
         block.instructions.remove(at: at)
         var testing = block
         for (boxClass, held, witness) in guesses {
-            let isIt = testing.append(SilEdit.placed(BuiltinInst("class_is:\(boxClass.name)", .bool, [box]), none, location))
-            let direct = function.addBlock()
-            let next = function.addBlock()
-            _ = testing.append(SilEdit.placed(CondBranchInst(isIt, direct, [], next, []), none, location))
-            testing = next
+            var direct = testing
+            if !isKnown {
+                let isIt = testing.append(SilEdit.placed(BuiltinInst("class_is:\(boxClass.name)", .bool, [box]), none, location))
+                direct = function.addBlock()
+                let next = function.addBlock()
+                _ = testing.append(SilEdit.placed(CondBranchInst(isIt, direct, [], next, []), none, location))
+                testing = next
+            }
 
             let cast = direct.append(SilEdit.placed(UncheckedRefCastInst(box, boxClass), none, location))
             let field = direct.append(SilEdit.placed(RefElementAddrInst(cast, 0), none, location))
@@ -315,7 +363,9 @@ public final class GuessWitnesses: SilPass {
             GuessWitnesses.make(function, direct, call, rest, wrapped, callee, value, metadata, borrowed: value)
         }
 
-        GuessWitnesses.make(function, testing, call, rest, wrapped, call.operands[0], project, call.operands[call.operands.count - 1], borrowed: none)
+        if !isKnown {
+            GuessWitnesses.make(function, testing, call, rest, wrapped, call.operands[0], project, call.operands[call.operands.count - 1], borrowed: none)
+        }
     }
 
     /// The call made of 'callee' at the block's end, with this 'self' and

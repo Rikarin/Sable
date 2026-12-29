@@ -2311,8 +2311,10 @@ then each place is given its element, left to right, as by an assignment of
 its own: an element is converted to its place's type, and what the places
 are typed tells a tuple written out what its literals are (`(small, _) = (1,
 2)` with `small: U8`). The right side must be a tuple of the same shape
-(S3004), and only `=` takes a tuple apart (S3010). An element that is not
-such a place is named (S3010). A `let` declared with no value may be one of
+(S3004), and a place's label, `(x: a, y: b) = pair()`, is the element's where both
+have one: a label says nothing of the order, and is never changed (S3004). Only
+`=` takes a tuple apart (S3010). An element that is not such a place is named
+(S3010). A `let` declared with no value may be one of
 the places, and the rule of §3 holds: each place counts as its assignment.
 `_` is no expression anywhere else.
 

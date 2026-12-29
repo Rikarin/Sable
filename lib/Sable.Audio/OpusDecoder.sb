@@ -277,22 +277,38 @@ public struct OpusDecoder {
         return (4 * Int(packet[at + 1]) + first, 2)
     }
 
-    /// Conceals a packet lost, appending `frames` frames that carry on from
-    /// what came before: how many. A decoder that has had no packet gives
-    /// silence.
+    /// Conceals packets lost, appending `frames` frames that carry on from
+    /// what came before: how many. They are a multiple of 2.5 ms, a 400th of
+    /// `sampleRate`, as every packet's are: any other number stops the
+    /// program, so round a gap worked out from what a sender wrote, as RTP's
+    /// timestamps are. A decoder that has had no packet gives silence.
+    ///
+    /// ```sable
+    /// var decoder = try! OpusDecoder(sampleRate: 48000, channels: 1)
+    /// var samples: F32[] = []
+    /// _ = try! decoder.decode([0xFC, 0xFF], into: &samples)
+    /// // 7.6 ms lost, by the timestamps.
+    /// let lost = 365
+    /// assert(decoder.conceal(frames: lost / 120 * 120, into: &samples) == 360)
+    /// assert(samples.count == 960 + 360)
+    /// ```
     public mutating fn conceal(frames: Int, into samples: inout F32[]) -> Int {
         precondition(frames >= 0 && frames % (sampleRate / 400) == 0, "OpusDecoder.conceal: \(frames) frames are not a multiple of 2.5 ms")
         let first = samples.count
         samples.append(repeating: 0, count: frames * channels)
-        var done = 0
-        while done < frames {
-            // 20 ms at most at a time, as the packets would have had.
-            let step = (frames - done).min(other: sampleRate / 50)
-            let got = try! decodeFrame(packet: none, into: &samples, at: first + done * channels, frames: step)
-            done += got
+        return frames == 0 ? 0 : try! decodeFrame(packet: none, into: &samples, at: first, frames: frames)
+    }
+
+    // The part of `frames` lost ones to conceal at once: the sizes CELT has
+    // (20, 10, 5 and 2.5 ms) or SILK (20 and 10 ms, of whose 10 ms a gap that
+    // is shorter takes what it needs).
+    fn concealedAtOnce(_ frames: Int) -> Int {
+        let f10 = sampleRate / 100
+        if frames >= f10 {
+            return frames >= 2 * f10 ? 2 * f10 : f10
         }
 
-        return frames
+        return previousMode != 1 && frames > f10 / 2 ? f10 / 2 : frames
     }
 
     mutating fn decodeFrame(_ data: U8[:], into pcm: inout F32[], at: Int, frames: Int) throws(AudioError) -> Int {
@@ -328,6 +344,16 @@ public struct OpusDecoder {
                 return audioSize
             }
 
+            let step = concealedAtOnce(audioSize)
+            if step < audioSize {
+                var done = 0
+                while done < audioSize {
+                    done += try decodeFrame(packet: none, into: &pcm, at: at + done * channels, frames: (audioSize - done).min(other: step))
+                }
+
+                return audioSize
+            }
+
             frameMode = previousMode
         }
 
@@ -352,6 +378,7 @@ public struct OpusDecoder {
                 silk.reset()
             }
 
+            // SILK conceals no less than 10 ms.
             let payloadMs = 10.max(other: 1000 * audioSize / sampleRate)
             var internalRate = 16000
             if frameMode == 1 {

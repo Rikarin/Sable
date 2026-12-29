@@ -3838,8 +3838,23 @@ dump sil` writes of the examples, the corpus and smaller programs both ways,
 and `LibrarySymbolsTests` binds every body of the whole library against its
 own symbols.
 
-A program that instantiates the library's generics parses the files whose
-bodies it lowers, and no others.
+A body the program makes code of is still read from its file. What that is, and
+what it costs in a build that compiles the one unit (processor time of `sil`,
+the median of 7, of which the three-line program's is 8 ms; Windows, 29 Dec
+2026, #6260):
+
+| program | files parsed | `sil` | for |
+|---|---:|---:|---|
+| `x as? any Debug`, `x` an `any P` | 21 | 123 ms | the templates of `Debug` of the library's generic types, which what the cast finds may be of |
+| `["a": 1, "b": 2]` | 3 | 55 ms | `Dictionary`'s and `Array`'s functions, compiled for these types |
+| `T` given as a generic function's, cast `as? any Debug` | 3 | 14 ms | a witness a protocol's extension gives, the initial value of a field |
+| `print` of an array of a derived struct | 2 | 13 ms | the array's functions, compiled for the struct |
+| a class with `==`, `<` and `hash(into:)` of its own | 1 | 10 ms | the operators its protocols give it |
+| `throws` an error union of its own; `print` of an enum | 0 | 8 to 9 ms | |
+
+Only the first are bodies the program has no code of its own for: the library's
+archive could have those templates, as a shared library does
+(`SilGen.isServedElsewhere`), but a static build does not ask it yet.
 
 **Dependents only.** A unit depends on the units declaring a module it
 imports or names in full (`Shapes.Square` needs no import; read off the

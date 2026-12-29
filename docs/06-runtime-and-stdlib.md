@@ -3049,6 +3049,11 @@ leaves the result of its `sort()` open. Here they go last, behind the
 least and all that is asked for by rank. The sign is not looked at, as no
 program means anything by it, and which it is depends on the processor.
 
+`-x`, `abs()` and `copySign` change a NaN's sign bit alone, in every float
+type. The sign of a NaN that arithmetic makes (`inf - inf`, `nan * 2.0`) is
+left open, as IEEE 754 leaves it: a compiled program, whose constants LLVM
+folds, and the interpreter may give different ones.
+
 #### Frozen collections
 
 `FrozenDictionary` and `FrozenSet` are made once, from a sequence,

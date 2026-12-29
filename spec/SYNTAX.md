@@ -1759,7 +1759,9 @@ extension<Element, N: Int> Element[N] {
   refines Comparable, before `extension<E: Equatable> E[:]`. An array passed to
   an array's own member as a slice is not passed instead to a protocol's
   extension that takes any sequence: `xs.append(contentsOf: ys)` is the array's.
-- Each parameter must appear in the array type.
+- Each parameter must appear in the array type (S3083), and somewhere but in a
+  union: `extension<T> (T | String)[]` is an error, as the cases of an
+  `(Int | String)[]` do not say which of them is `T`.
 - An extension of the heap's array, `T[]`, may declare initializers, as such
   an array always has a value to begin from: `self` starts as `[]`.
   `Int[](repeating: 0, count: 3)` calls one. An

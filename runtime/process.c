@@ -672,8 +672,10 @@ void sable_signal_unwatch(int64_t handle) {
     free(watch);
 }
 
+// False of a number that is no int, and so no signal, rather than the signal
+// its low bits are.
 bool sable_signal_raise(int64_t signal) {
-    return signal_raise((int)signal);
+    return signal == (int)signal && signal_raise((int)signal);
 }
 
 // What the compiler asks, which catches the signals to end only to remove

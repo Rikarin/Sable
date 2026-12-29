@@ -4129,7 +4129,7 @@ Sable.CodeGen. `sable build` and `sable run` on a package go through it;
   thinks the superclass has no subclasses. An `open` class is dispatched
   dynamically by every unit, whatever subclasses it sees. So does a
   static stored property of a type declared in a body.) Objects are written to a temporary name and renamed into
-  place; past `max(256, 8 × units)` objects the least recently used go (an
+  place; past a size the least recently used go (docs/05 §5.4, `KeptSize`; an
   object's own time is left alone: lldb's debug map checks it).
 - **Parallel.** Files are read, hashed and parsed in parallel; the
   program's declarations are bound while its interface is fingerprinted;

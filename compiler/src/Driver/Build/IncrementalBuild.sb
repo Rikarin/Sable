@@ -919,6 +919,10 @@ final class BuildUnit {
 
     /// Its parts' objects, once they are known to be kept or compiled.
     var partObjects: String[]? = none
+
+    /// Of the unit the program starts in, what a link made of all units
+    /// beside their objects: what registers their types, a plugin's glue.
+    var tables: String[] = []
 }
 
 /// What lowering one unit came to: its IR and its record of the types it
@@ -2391,6 +2395,7 @@ struct IncrementalBuild {
 
         // A shared library's unit: linked by SharedLibraries, which made it.
         if settings.makesShared {
+            IncrementalBuild.collectObjects(own, units, standard, sources, library, settings, executable, cacheDirectory, partsContext, declared.files)
             var outcome = BuildOutcome(true, [], "library", stale.count + made.records.count, 0)
             outcome.warnings = warnings
             outcome.modules = settings.images?.modules ?? []
@@ -2419,7 +2424,12 @@ struct IncrementalBuild {
         var outcome = BuildOutcome(true, [], "incremental", stale.count + made.records.count, units.count - stale.count - made.records.count)
         outcome.warnings = warnings
         if settings.pluginManifest != none {
-            return IncrementalBuild.linkPlugin(units, own, standard, settings, executable, cacheDirectory, objects, outcome, timings)
+            let linked = IncrementalBuild.linkPlugin(units, own, standard, settings, executable, cacheDirectory, objects, outcome, timings)
+            if linked.succeeded {
+                IncrementalBuild.collectObjects(own, units, standard, sources, library, settings, executable, cacheDirectory, partsContext, declared.files)
+            }
+
+            return linked
         }
 
         if let failed = IncrementalBuild.link(units, own, sources, settings, executable, cacheDirectory, objects, runtime, cache, timings, progress, warnings) {
@@ -2428,8 +2438,7 @@ struct IncrementalBuild {
 
         IncrementalBuild.countParsed(own, standard, timings)
         started = BuildTimings.start(timings)
-        IncrementalBuild.collectObjects(own, units, standard, sources, library, settings, objects, partsContext)
-        IncrementalBuild.collectInterfaces(interfaces, declared.files)
+        IncrementalBuild.collectObjects(own, units, standard, sources, library, settings, executable, cacheDirectory, partsContext, declared.files)
 
         // The standard library's entry, with its symbols, for a program
         // that conforms no type of the library's by extension: proof that the
@@ -3036,6 +3045,7 @@ struct IncrementalBuild {
             return .failed(["the plugin did not link:\n\(compiledGlue.output)"])
         }
 
+        own[0].tables = [gluePath]
         var parts = [gluePath]
         for unit in units {
             if !settings.hotPatch || !unit.isLibrary {
@@ -3094,6 +3104,7 @@ struct IncrementalBuild {
         }
 
         linked.append(registering)
+        own[0].tables = [registering]
 
         // A library C links: a static one carries the units' objects and the
         // runtime's, a dynamic one links them as an executable does.
@@ -3168,26 +3179,33 @@ struct IncrementalBuild {
         timings?.count("kept dependencies' files parsed", by: keptParsed)
     }
 
-    /// Leaves of the units' objects, and their parts, those this build used.
-    static fn collectObjects(_ own: BuildUnit[], _ units: BuildUnit[], _ standard: BuildUnit, _ sources: ProgramSources, _ library: SourceFile[], _ settings: BuildSettings, _ objects: String, _ partsContext: UnitPartsContext?) {
+    /// Marks what this build used of what is kept, and holds the cache to a
+    /// size (KeptSize). 'interfaces': the '.sbi' files it read or wrote.
+    static fn collectObjects(_ own: BuildUnit[], _ units: BuildUnit[], _ standard: BuildUnit, _ sources: ProgramSources, _ library: SourceFile[], _ settings: BuildSettings, _ executable: String, _ cacheDirectory: String, _ partsContext: UnitPartsContext?, _ interfaces: String[]) {
         // A session's program is not the package's, whose build's objects stay.
         if let parts = settings.session {
             standard.cached = true
             parts.take(own, standard, sources, library, settings)
         } else {
-            IncrementalBuild.collect(objects, units)
+            IncrementalBuild.markUsed(units)
         }
 
-        if let context = partsContext {
-            var partsUsed: String[] = []
-            for unit in own {
-                if unit.partObjects != none, let keys = try? File.readLines(unit.partsPath) {
-                    partsUsed.append(contentsOf: keys.filter { !$0.isEmpty })
-                }
+        var used = interfaces
+        for unit in units where unit.library == none {
+            used.append(unit.abiPath)
+            used.append(contentsOf: unit.partObjects ?? [unit.objectPath])
+            if let context = partsContext, unit.partObjects != none, let keys = try? File.readLines(unit.partsPath) {
+                UnitParts.markUsed(context, keys.filter { !$0.isEmpty })
             }
-
-            UnitParts.collect(context, partsUsed)
         }
+
+        let now = UtcDateTime.now()
+        for path in interfaces where File.exists(path) {
+            _ = try? File.setModified(path, now)
+        }
+
+        used.append(contentsOf: own[0].tables)
+        KeptSize(cache: cacheDirectory, directories: ["objects", "objects/parts", "interfaces"]).note(settings.session == none ? NativeBuild.fullPath(executable) : "session", used)
     }
 
     /// The lines of a unit's '.roots' or '.relied' (BuildUnit.rootsPath):
@@ -4349,12 +4367,11 @@ struct IncrementalBuild {
         return errors
     }
 
-    /// Keeps the object cache from growing without end: each build marks
-    /// the objects it used (through their '.abi' files — an object's own
-    /// time is in the executable's debug map, and must not change), and past
-    /// a limit the least recently used go. A library's archive is the build
-    /// cache's, marked used there and pruned by 'sable cache'.
-    static fn collect(_ objects: String, _ used: BuildUnit[]) {
+    /// Marks the objects a build used, through their '.abi' files: an
+    /// object's own time is in the executable's debug map, and must not
+    /// change. A library's archive is the build cache's, marked used there
+    /// and pruned by 'sable cache'.
+    static fn markUsed(_ used: BuildUnit[]) {
         let now = UtcDateTime.now()
         for unit in used {
             if let kept = unit.library {
@@ -4362,70 +4379,6 @@ struct IncrementalBuild {
             } else {
                 _ = try? File.setModified(unit.abiPath, now)
             }
-        }
-
-        let limit = 256 > 8 * used.count ? 256 : 8 * used.count
-        IncrementalBuild.removeOldest(objects, ".abi", limit, { marker in
-            let stem = Path.withoutExtension(marker)
-            _ = try? File.remove(stem + ".o")
-            _ = try? File.remove(stem + ".reads")
-            _ = try? File.remove(stem + ".warnings")
-            _ = try? File.remove(stem + ".asks")
-            _ = try? File.remove(stem + ".asked")
-            _ = try? File.remove(stem + ".tried")
-            _ = try? File.remove(stem + ".roots")
-            _ = try? File.remove(stem + ".relied")
-            _ = try? File.remove(stem + ".parts")
-            _ = try? File.remove(marker)
-        })
-
-        IncrementalBuild.removeOldest(objects, ".registers.o", limit, { object in _ = try? File.remove(object) })
-    }
-
-    /// The same for the '.sbi' files: those this build used are marked, and
-    /// past a limit the least recently used go.
-    static fn collectInterfaces(_ interfaces: String, _ used: String[]) {
-        if !Directory.exists(interfaces) {
-            return
-        }
-
-        let now = UtcDateTime.now()
-        for path in used {
-            if File.exists(path) {
-                _ = try? File.setModified(path, now)
-            }
-        }
-
-        let limit = 256 > 8 * used.count ? 256 : 8 * used.count
-        IncrementalBuild.removeOldest(interfaces, ".sbi", limit, { file in
-            _ = try? File.remove(file)
-        })
-    }
-
-    /// Of the files in 'directory' ending in 'suffix', past the 'limit'
-    /// most recently written, each oldest first given to 'remove'.
-    static fn removeOldest(_ directory: String, _ suffix: String, _ limit: Int, _ remove: (String) -> ()) {
-        guard let names = try? Directory.list(directory) else {
-            return
-        }
-
-        var files: (path: String, time: Int)[] = []
-        for name in names {
-            if name.hasSuffix(suffix) {
-                let path = Path.join(directory, name)
-                if let info = try? File.metadata(path) {
-                    files.append((path: path, time: IncrementalBuild.ticks(info.modified)))
-                }
-            }
-        }
-
-        if files.count <= limit {
-            return
-        }
-
-        files.sort(by: { $0.time < $1.time })
-        for k in 0..<(files.count - limit) {
-            remove(files[k].path)
         }
     }
 

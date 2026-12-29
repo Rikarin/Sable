@@ -3501,8 +3501,22 @@ what its code depends on, and writes the IR it has now as `<key>.now.ll`.
 `incremental-tests.sb`'s case that builds the program again from nothing
 after each change (`fresh.py`) runs so, as a unit compiled again is in
 parts and one compiled from nothing whole.
-Markers are touched as they are used; past `max(1024, 4 × parts in use)`
-the least recently used parts go.
+Markers are touched as they are used, which the least recently used go by.
+
+**What is kept, and how long** (#6459, `KeptSize`). `cache/` keeps the
+objects, parts and interfaces of the last few builds, by their size: three
+times what the last build of each program built there used, together, or 64
+MB where that is less. Past it the least recently used go, until a quarter
+below, and so does, however little there is, what no build used for 14 days.
+What the last build of a program used, in those 14 days, stays, with the SIL
+its units' next compile takes bodies from. A build does not look at every
+file for it: it writes what it used, with the sizes, to
+`cache/objects-used/<program>`, and adds what it had not used the time
+before to the sum in `cache/objects-used/total`; only past the limit, or a
+day after the last time, are all the files looked at. One with nothing to do
+looks at nothing, and nothing goes where no build runs: `sable clean`
+removes the whole of `target/`. A test harness's parts,
+`target/test-parts/`, and a fuzz harness's are kept the same way.
 
 A unit compiled for the first time in a cache is compiled whole, as one
 object, or a large one of a program's own in a few groups (below), and in

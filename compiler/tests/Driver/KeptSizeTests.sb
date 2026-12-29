@@ -1,0 +1,144 @@
+module Main
+
+// How much a build keeps in its own cache (Driver/Build/KeptSize.sb), on a
+// folder of files that stand for objects; that a build after it is as quick
+// is tests/compiler/packages/build-cache-tests.sb's. Run from the
+// repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Sable.Collections
+import Sable.IO
+import Sable.Testing
+import Sable.Time
+
+/// A part of 100 bytes and its marker, used so many hours ago.
+fn keptPart(_ root: String, _ key: String, hours: Int) throws {
+    let directory = Path.join(Path.join(root, "objects"), "parts")
+    try Directory.create(directory, recursive: true)
+    try File.write(Path.join(directory, key + ".o"), "o".repeated(100))
+    try File.write(Path.join(directory, key + ".part"), "")
+    for suffix in [".o", ".part"] {
+        try File.setModified(Path.join(directory, key + suffix), UtcDateTime.now().adding(.hours(-hours)))
+    }
+}
+
+fn partObject(_ root: String, _ key: String) -> String => Path.join(Path.join(Path.join(root, "objects"), "parts"), key + ".o")
+
+fn keptSize(_ root: String) -> KeptSize => KeptSize(cache: root, directories: ["objects", "objects/parts"], least: 0)
+
+/// The parts whose object is there.
+fn partsLeft(_ root: String) throws -> String[] {
+    return try Directory.list(Path.join(Path.join(root, "objects"), "parts")).filter({ $0.hasSuffix(".o") }).map({ Path.withoutExtension($0) }).sorted()
+}
+
+/// Has the next build look at every file, as one a day later does.
+fn lookAgain(_ root: String) throws {
+    try File.remove(Path.join(Path.join(root, "objects-used"), "total"))
+}
+
+/// Three times what is in use is kept, and once there is more, the least
+/// recently used go until a quarter below that.
+@test
+fn pastTheLimitTheLeastRecentlyUsedGo() throws {
+    try withTemporaryDirectory({ root in
+        for i in 1...9 {
+            try keptPart(root, "p\(i)", hours: i)
+        }
+
+        // 200 bytes in use: 600 may be kept, and up to 450 are.
+        keptSize(root).note("app", [partObject(root, "p8"), partObject(root, "p9")])
+        expect(try partsLeft(root) == ["p1", "p2", "p8", "p9"])
+        expect(!File.exists(Path.join(Path.join(Path.join(root, "objects"), "parts"), "p5.part")))
+    })
+}
+
+/// Between two looks a build adds what it had not used before, and looks
+/// again only once that is past the limit.
+@test
+fn aBuildLooksAtEveryFileOnlyPastTheLimit() throws {
+    try withTemporaryDirectory({ root in
+        try keptPart(root, "a", hours: 1)
+        let kept = keptSize(root)
+        kept.note("app", [partObject(root, "a")])
+        // It is not known of, so it stays though it is the oldest.
+        try keptPart(root, "old", hours: 400)
+        try keptPart(root, "b", hours: 0)
+        kept.note("app", [partObject(root, "b")])
+        kept.note("app", [partObject(root, "b")])
+        try keptPart(root, "c", hours: 0)
+        kept.note("app", [partObject(root, "c")])
+        expect(try partsLeft(root) == ["a", "b", "c", "old"])
+
+        // 400 are past the 300 kept of a program of 100.
+        try keptPart(root, "d", hours: 0)
+        kept.note("app", [partObject(root, "d")])
+        expect(try partsLeft(root) == ["c", "d"])
+    })
+}
+
+/// What the last build of each program used stays, however long ago the
+/// others' were built, until no build of it was for two weeks.
+@test
+fn whatTheLastBuildOfEachProgramUsedStays() throws {
+    try withTemporaryDirectory({ root in
+        try keptPart(root, "first", hours: 200)
+        try keptPart(root, "second", hours: 100)
+        let kept = keptSize(root)
+        kept.note("first", [partObject(root, "first")])
+        kept.note("second", [partObject(root, "second")])
+        for i in 1...9 {
+            try keptPart(root, "p\(i)", hours: i)
+        }
+
+        try lookAgain(root)
+        kept.note("second", [partObject(root, "second")])
+        expect(try partsLeft(root) == ["first", "p1", "p2", "second"])
+
+        // Three weeks later the first is no program built there.
+        let lists = Path.join(root, "objects-used")
+        for name in try Directory.list(lists) where name != "total" {
+            if try File.read(Path.join(lists, name)).hasPrefix("first\n") {
+                try File.setModified(Path.join(lists, name), UtcDateTime.now().adding(.days(-21)))
+            }
+        }
+
+        try lookAgain(root)
+        kept.note("second", [partObject(root, "second")])
+        expect(try partsLeft(root) == ["p1", "second"])
+    })
+}
+
+/// What no build used for two weeks goes, however little there is.
+@test
+fn whatNoBuildUsedForTwoWeeksGoes() throws {
+    try withTemporaryDirectory({ root in
+        try keptPart(root, "now", hours: 500)
+        try keptPart(root, "lately", hours: 300)
+        try keptPart(root, "long-ago", hours: 400)
+        KeptSize(cache: root, directories: ["objects", "objects/parts"]).note("app", [partObject(root, "now")])
+        expect(try partsLeft(root) == ["lately", "now"])
+    })
+}
+
+/// The SIL a unit's next compile takes its bodies from is no part of what
+/// is linked, and stays with the unit it is of; another's goes, and the
+/// declarations no SIL left is read with.
+@test
+fn theSilAUnitIsCompiledAgainFromStays() throws {
+    try withTemporaryDirectory({ root in
+        let parts = Path.join(Path.join(root, "objects"), "parts")
+        try keptPart(root, "now", hours: 0)
+        try File.write(Path.join(Path.join(root, "objects"), "unit.abi"), "")
+        try Directory.create(Path.join(root, "fronts"))
+        try File.write(Path.join(Path.join(root, "fronts"), "lib.kept"), "kept\nkey\tunit\npart\ta.sb\tbody\twhole\t\t\nhead\tdeclared.head\n")
+        try File.write(Path.join(Path.join(root, "fronts"), "gone.kept"), "kept\nkey\tother\npart\ta.sb\tstale\twhole\t\t\nhead\tunread.head\n")
+        for name in ["body.raw", "stale.raw", "declared.head", "unread.head", "known.unit"] {
+            try File.write(Path.join(parts, name), "sil")
+            try File.setModified(Path.join(parts, name), UtcDateTime.now().adding(.days(-30)))
+        }
+
+        keptSize(root).note("app", [partObject(root, "now"), Path.join(Path.join(root, "objects"), "unit.abi")])
+        expect(try Directory.list(parts).sorted() == ["body.raw", "declared.head", "known.unit", "now.o", "now.part"])
+    })
+}

@@ -1,0 +1,290 @@
+module Main
+
+// How much a build keeps in its own cache, 'target/<profile>/cache', and for
+// how long (#6459, docs/05 §5.4): past a few times what the programs built
+// there use, the least recently used goes, and so does what no build has
+// used for two weeks.
+
+import Compiler.CodeGen
+import Sable.Collections
+import Sable.IO
+import Sable.Text
+import Sable.Time
+
+/// What a build keeps of one key, the files whose name begins with it: a
+/// part's object, its marker and its SIL, a unit's object and its records, or
+/// a unit's interface.
+struct KeptGroup {
+    let name: String
+    var paths: String[] = []
+    var bytes: Int = 0
+    var used: UtcDateTime = .unixEpoch
+}
+
+/// Holds a build's cache to a size. A build notes what it used in
+/// 'objects-used/<program>', a line each with its size, and in 'objects-used/total' how much
+/// there is, adding only what it had not used before: so that a build looks at
+/// the few files it wrote, not at all there are. Only past the limit, or a day
+/// after the last time, does it look at each ('sweep').
+struct KeptSize {
+    /// The cache, and its directories the kept files are in, from there.
+    let cache: String
+    let directories: String[]
+
+    var used: String => Path.join(cache, directories[0] + "-used")
+    var total: String => Path.join(used, "total")
+
+    /// What is kept however little the programs use, a test's less.
+    var least: Int = 64 << 20
+
+    /// How many times what the last builds of its programs used is kept.
+    static let share: Int = 3
+
+    /// The days after which what no build used goes.
+    static let days: Int = 14
+
+    /// 'program', by a name no other has in this cache, was built of the
+    /// files at 'paths'. What is no file any more is left out.
+    fn note(_ program: String, _ paths: String[]) {
+        if (try? Directory.create(used, recursive: true)) == none {
+            return
+        }
+
+        let list = Path.join(used, CacheKey.checksum(program).slice(from: 0, to: 32))
+        let before = KeptSize.read(list)
+        let text = TextBuilder()
+        text.append("\(program.replacing("\n", with: " "))\n")
+        var (mine, added) = (0, 0)
+        var seen = Set<String>()
+        for path in paths where seen.insert(path) {
+            let name = relative(path)
+            let known = before[name]
+            guard let size = known ?? (try? File.metadata(path))?.size else {
+                continue
+            }
+
+            mine += size
+            added += known == none ? size : 0
+            text.append("\(size)\t\(name)\n")
+        }
+
+        _ = try? File.replaceContents(list, text.build(), sync: false)
+
+        // The bytes there are, the limit and when each was looked at last.
+        let now = UtcDateTime.now()
+        let said = ((try? File.read(total)) ?? "").split(separator: ' ').map({ $0.toInt() ?? -1 })
+        if said.count == 3 && said[0] >= 0 {
+            let limit = said[1] > KeptSize.share * mine ? said[1] : KeptSize.share * mine
+            let since = now.secondsSinceEpoch - said[2]
+            if said[0] + added <= limit && since >= 0 && since < 86_400 {
+                if added > 0 {
+                    write(said[0] + added, limit, said[2])
+                }
+
+                return
+            }
+        }
+
+        sweep(list, now)
+    }
+
+    /// Looks at every file kept, and removes what no build used for so many
+    /// days, then the least recently used until a quarter below the limit, so
+    /// that the next build does not look again. What the last build of each
+    /// program used stays, that of 'list' among them, unless it was as long
+    /// ago.
+    fn sweep(_ list: String, _ now: UtcDateTime) {
+        let cutoff = now.adding(.days(-KeptSize.days))
+        var files: Dictionary<String, Int> = [:]
+        for name in (try? Directory.list(used)) ?? [] {
+            let path = Path.join(used, name)
+            if name.utf8Count != 32 {
+                continue
+            }
+
+            if path != list, let metadata = try? File.metadata(path), metadata.modified < cutoff {
+                _ = try? File.remove(path)
+                continue
+            }
+
+            for (file, size) in KeptSize.read(path) {
+                files[file] = size
+            }
+        }
+
+        var inUse = 0
+        var needed = Set<String>()
+        for (file, size) in files {
+            inUse += size
+            needed.insert(KeptSize.key(file))
+        }
+
+        let limit = KeptSize.share * inUse > least ? KeptSize.share * inUse : least
+        let bodies = bodiesNamed(needed)
+        var bytes = 0
+        var spare: KeptGroup[] = []
+        var heads: KeptGroup[] = []
+        var kept: KeptGroup[] = []
+        for directory in directories {
+            for (_, group) in groups(directory) {
+                bytes += group.bytes
+                if group.paths.first?.hasSuffix(".head") == true {
+                    heads.append(group)
+                } else if needed.contains(group.name) || bodies.contains(Path.fileName(group.name)) {
+                    kept.append(group)
+                } else {
+                    spare.append(group)
+                }
+            }
+        }
+
+        spare.sort(by: { $0.used < $1.used })
+        for group in spare {
+            if group.used < cutoff || bytes > limit - limit / 4 {
+                bytes -= KeptSize.remove(group)
+            } else {
+                kept.append(group)
+            }
+        }
+
+        // The declarations a part's SIL is read with, while there is one.
+        if !heads.isEmpty {
+            let read = bodies.union(KeptSize.headsNamed(kept))
+            for group in heads where !read.contains(Path.fileName(group.name)) {
+                bytes -= KeptSize.remove(group)
+            }
+        }
+
+        // Where what is in use is more than that by itself, not at each build.
+        write(bytes, limit > bytes + bytes / 4 ? limit : bytes + bytes / 4, now.secondsSinceEpoch)
+    }
+
+    fn write(_ bytes: Int, _ limit: Int, _ looked: Int) {
+        _ = try? File.replaceContents(total, "\(bytes) \(limit) \(looked)", sync: false)
+    }
+
+    /// The SIL a unit's next compile takes its bodies from (KeptUnit), and
+    /// the declarations it is read with: of the units as a program was last
+    /// built of them. It is no part of what is linked, so no list has it.
+    fn bodiesNamed(_ needed: Set<String>) -> Set<String> {
+        var named = Set<String>()
+        let fronts = Path.join(cache, "fronts")
+        for file in (try? Directory.list(fronts)) ?? [] where file.hasSuffix(".kept") {
+            guard let lines = try? File.readLines(Path.join(fronts, file)) else {
+                continue
+            }
+
+            var of = Set<String>()
+            var isBuilt = false
+            for line in lines {
+                if line.hasPrefix("part\t") {
+                    let fields = line.split("\t", maxSplits: 3)
+                    if fields.count > 2 {
+                        of.insert("\(fields[2])")
+                    }
+                } else if line.hasPrefix("head\t") {
+                    of.insert(Path.withoutExtension("\(line.dropFirst(5))"))
+                } else if line.hasPrefix("key\t") {
+                    isBuilt = needed.contains("objects/\(line.dropFirst(4))")
+                }
+            }
+
+            if isBuilt {
+                named = named.union(of)
+            }
+        }
+
+        return named
+    }
+
+    /// The declarations the SIL in the groups is read with: a part's names
+    /// them in its first line (KeptParts.writeSil).
+    static fn headsNamed(_ groups: KeptGroup[]) -> Set<String> {
+        var named = Set<String>()
+        for group in groups {
+            for path in group.paths where path.hasSuffix(".sil") {
+                if let file = try? File.open(path), let start = try? file.read(upTo: 64) {
+                    named.insert(.fromUtf8Lossy(start))
+                }
+            }
+        }
+
+        return named
+    }
+
+    /// The files of one of the directories, by what they are of. Not what
+    /// says that a unit was compiled before, which has no size.
+    fn groups(_ directory: String) -> Dictionary<String, KeptGroup> {
+        var found: Dictionary<String, KeptGroup> = [:]
+        do {
+            for try entry in try Directory.entries(Path.join(cache, directory)) {
+                let name = entry.name
+                if !entry.isFile || name.hasSuffix(".unit") {
+                    continue
+                }
+
+                guard let metadata = try? entry.metadata() else {
+                    continue
+                }
+
+                let key = KeptSize.key(directory + "/" + name)
+                var group = found.remove(key) ?? KeptGroup(name: key)
+                group.paths.append("\(entry.path)")
+                group.bytes += metadata.size
+                group.used = metadata.modified > group.used ? metadata.modified : group.used
+                found[key] = group
+            }
+        } catch {
+            // One that is not there keeps nothing.
+        }
+
+        return found
+    }
+
+    /// Removes a group's files, and gives the bytes that freed. A part with
+    /// no object or no marker is not taken for kept.
+    static fn remove(_ group: KeptGroup) -> Int {
+        var freed = 0
+        var left = false
+        for path in group.paths {
+            let size = (try? File.metadata(path))?.size ?? 0
+            if (try? File.remove(path)) == none {
+                left = true
+            } else {
+                freed += size
+            }
+        }
+
+        return left ? freed : group.bytes
+    }
+
+    /// The files a list has, each with its size.
+    static fn read(_ list: String) -> Dictionary<String, Int> {
+        var files: Dictionary<String, Int> = [:]
+        for line in ((try? File.readLines(list)) ?? []).dropFirst(1) {
+            if let (size, name) = line.splitOnce("\t"), let bytes = size.toInt() {
+                files["\(name)"] = bytes
+            }
+        }
+
+        return files
+    }
+
+    /// What a file is of: its name up to the first dot, in its directory.
+    static fn key(_ file: String) -> String {
+        let start = file.utf8Bytes().lastIndex(of: 0x2F).map({ $0 + 1 }) ?? 0
+        let bytes = file.utf8Bytes()
+        for at in start..<bytes.count where bytes[at] == 0x2E {
+            return .fromUtf8Lossy(bytes[0..<at])
+        }
+
+        return file
+    }
+
+    /// A file of the cache as a list names it, parted by '/'.
+    fn relative(_ path: String) -> String {
+        let inside = path.hasPrefix(cache) ? "\(path.dropFirst(cache.count))" : path
+        let parted = inside.replacing("\\", with: "/")
+        return parted.hasPrefix("/") ? "\(parted.dropFirst(1))" : parted
+    }
+}

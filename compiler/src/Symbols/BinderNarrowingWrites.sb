@@ -34,6 +34,62 @@ struct PossibleWrite {
     let function: TextSpan?
 }
 
+/// Those of a body, by the variable's name: what is asked of a variable
+/// goes through its own, and not through every other's (#6412).
+struct PossibleWrites {
+    /// Each, in the order they are written.
+    var all: Dictionary<String, PossibleWrite[]> = [:]
+
+    /// One of each kind there is, for what does not depend on where in a
+    /// function it is: those in a closure or a local function, and those of
+    /// the body itself.
+    var nested: Dictionary<String, PossibleWrite[]> = [:]
+    var direct: Dictionary<String, PossibleWrite[]> = [:]
+
+    mutating fn add(_ write: PossibleWrite) {
+        all[write.name, default: []].append(write)
+        if write.function == none {
+            PossibleWrites.addKind(write, &direct)
+        } else {
+            PossibleWrites.addKind(write, &nested)
+        }
+    }
+
+    static fn addKind(_ write: PossibleWrite, _ kinds: inout Dictionary<String, PossibleWrite[]>) {
+        // The latest is the likeliest to be alike, and a few say enough.
+        let known = kinds[write.name]
+        if !(known?.suffix(8).contains(where: { $0.function == write.function && $0.member == write.member && $0.isCompound == write.isCompound }) ?? false) {
+            kinds[write.name, default: []].append(write)
+        }
+    }
+
+    /// The writes of the name from one place to another, found by halving.
+    fn within(_ name: String, _ start: Int, _ end: Int) -> PossibleWrite[] {
+        guard let own = all[name] else {
+            return []
+        }
+
+        var low = 0
+        var high = own.count
+        while low < high {
+            let middle = (low + high) / 2
+            if own[middle].at.start < start {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        var found: PossibleWrite[] = []
+        while low < own.count && own[low].at.end <= end {
+            found.append(own[low])
+            low += 1
+        }
+
+        return found
+    }
+}
+
 extension Binder {
     // -----------------------------------------------------------------------
     // Writes that are here
@@ -212,12 +268,13 @@ extension Binder {
         }
     }
 
-    /// The variables tests said something of that may be written at all.
+    /// The variables tests said something of that may be written at all; one
+    /// that two frames know, twice.
     fn changeableKnown() -> Symbol[] {
         var known: Symbol[] = []
         for frame in narrowed where !frame.isEmpty {
             for (symbol, _) in frame {
-                if !Binder.isStableBinding(symbol) && !known.contains(where: { $0 === symbol }) {
+                if !Binder.isStableBinding(symbol) {
                     known.append(symbol)
                 }
             }
@@ -240,14 +297,25 @@ extension Binder {
             return false
         }
 
-        let declared = symbol.location?.start ?? 0
-        for write in possibleWrites() where write.name == symbol.name {
-            // The function around an async closure goes on beside it.
-            guard let function = write.function else {
-                if !isOwn && inAsyncContext && mayReplace(symbol, write) {
+        // The function around an async closure goes on beside it.
+        let writes = possibleWrites()
+        if !isOwn && inAsyncContext {
+            for write in writes.direct[symbol.name] ?? [] {
+                compilation.writesSeen += 1
+                if mayReplace(symbol, write) {
                     return true
                 }
+            }
+        }
 
+        guard let nested = writes.nested[symbol.name] else {
+            return false
+        }
+
+        let declared = symbol.location?.start ?? 0
+        for write in nested {
+            compilation.writesSeen += 1
+            guard let function = write.function else {
                 continue
             }
 
@@ -291,16 +359,16 @@ extension Binder {
     /// Every use in the body being bound, closures and local functions in it
     /// included, that may write a variable: looked for once, the first time
     /// it is asked.
-    fn possibleWrites() -> PossibleWrite[] {
+    fn possibleWrites() -> PossibleWrites {
         guard let root = writesRoot else {
-            return []
+            return PossibleWrites()
         }
 
         if let found = writesFound {
             return found
         }
 
-        var found: PossibleWrite[] = []
+        var found = PossibleWrites()
         Binder.addPossibleWrites(in: root, none, &found)
         writesFound = found
         return found
@@ -322,14 +390,14 @@ extension Binder {
         writesFound = none
     }
 
-    static fn addPossibleWrites(in node: SyntaxNode, _ function: TextSpan?, _ found: inout PossibleWrite[]) {
+    static fn addPossibleWrites(in node: SyntaxNode, _ function: TextSpan?, _ found: inout PossibleWrites) {
         for child in node.childNodes {
             var inside = function
             if ClosureExpressionSyntax.cast(child) != none || BraceClosureExpressionSyntax.cast(child) != none || FunctionDeclarationSyntax.cast(child) != none {
                 inside = child.span
             } else if let name = IdentifierNameSyntax.cast(child) {
                 if let write = Binder.possibleWrite(name, function) {
-                    found.append(write)
+                    found.add(write)
                 }
 
                 continue
@@ -418,12 +486,19 @@ extension Binder {
     fn enterLoop(_ loop: SyntaxNode) {
         loops.append(loop.span)
         for symbol in changeableKnown() {
-            if othersMayWrite(symbol) || possibleWrites().contains(where: { write in
-                write.name == symbol.name && loop.span.start <= write.at.start && write.at.end <= loop.span.end && self.mayReplaceKnown(symbol, write)
-            }) {
+            if othersMayWrite(symbol) || mayBeWritten(symbol, loop.span.start, loop.span.end) {
                 dropNarrowing(symbol)
             }
         }
+    }
+
+    /// Whether what is written from one place to another may put something
+    /// else in a variable than what it is known to hold.
+    fn mayBeWritten(_ symbol: Symbol, _ start: Int, _ end: Int) -> Bool {
+        return possibleWrites().within(symbol.name, start, end).contains(where: { write in
+            self.compilation.writesSeen += 1
+            return self.mayReplaceKnown(symbol, write)
+        })
     }
 
     fn exitLoop() {
@@ -457,9 +532,7 @@ extension Binder {
 
         let end = (block ?? deferred).span.end
         for symbol in changeableKnown() {
-            if othersMayWrite(symbol) || possibleWrites().contains(where: { write in
-                write.name == symbol.name && deferred.span.start <= write.at.start && write.at.end <= end && self.mayReplaceKnown(symbol, write)
-            }) {
+            if othersMayWrite(symbol) || mayBeWritten(symbol, deferred.span.start, end) {
                 for i in 0..<narrowed.count where narrowed[i][symbol] != none {
                     narrowed[i][symbol] = []
                 }

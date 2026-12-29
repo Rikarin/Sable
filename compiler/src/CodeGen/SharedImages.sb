@@ -251,6 +251,11 @@ public final class ElfLibrary {
     /// The words the loader fills with another image's address, by whose.
     var filled: Dictionary<Int, String> = [:]
 
+    /// Where the names of its dynamic symbols are, and what defines their
+    /// versions; 0 where nothing does.
+    var strings: Int = 0
+    var versions: Int = 0
+
     init(_ bytes: U8[]) {
         self.bytes = bytes
     }
@@ -287,6 +292,8 @@ public final class ElfLibrary {
                 table = header
             } else if kind == ElfLibrary.relocationTable {
                 relocations.append((offset: offset, count: length / 24))
+            } else if kind == ElfLibrary.versionDefinitions {
+                versions = offset
             }
         }
 
@@ -294,6 +301,7 @@ public final class ElfLibrary {
             return false
         }
 
+        self.strings = strings
         var byIndex: String[] = []
         for i in 0..<length / 24 {
             let at = offset + i * 24
@@ -324,6 +332,63 @@ public final class ElfLibrary {
 
         return true
     }
+
+    /// The library with another name of the same length in place of one its file
+    /// name and the version of its symbols have: what a library is called is
+    /// known once it is linked, by what it exports. The rest of the file is as
+    /// it was, but for the hash of the version's name, by which the loader
+    /// finds it.
+    public fn renamed(_ name: String, _ other: String) -> U8[] {
+        let was = name.utf8Bytes()
+        let now = other.utf8Bytes()
+        var made = bytes
+        var at = 0
+        while at + was.count <= made.count {
+            var length = 0
+            while length < was.count && made[at + length] == was[length] {
+                length += 1
+            }
+
+            if length == was.count {
+                for i in 0..<length {
+                    made[at + i] = now[i]
+                }
+            }
+
+            at += length == was.count ? length : 1
+        }
+
+        // 'Elf64_Verdef': its hash after four halves, the way to the names of the
+        // version and to the next.
+        var entry = versions
+        while entry > 0, let auxiliary = number(entry + 12, 4), let next = number(entry + 16, 4), let start = number(entry + auxiliary, 4) {
+            if text(strings + start) == name {
+                let hash = ElfLibrary.hash(now)
+                for i in 0..<4 {
+                    made[entry + 8 + i] = U8((hash >> (i * 8)) & 0xFF)
+                }
+            }
+
+            entry = next == 0 ? 0 : entry + next
+        }
+
+        return made
+    }
+
+    /// The System V hash of a name.
+    public static fn hash(_ name: U8[]) -> Int {
+        var hash = 0
+        for byte in name {
+            hash = (hash << 4) + Int(byte)
+            let high = hash & 0xF0000000
+            hash = (hash ^ (high >> 24)) & 0x0FFFFFFF
+        }
+
+        return hash
+    }
+
+    /// SHT_GNU_verdef.
+    static var versionDefinitions: Int => 0x6FFFFFFD
 
     /// SHT_NOBITS, SHT_DYNSYM and SHT_RELA.
     static var noBits: Int => 8

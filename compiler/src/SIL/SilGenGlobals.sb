@@ -85,7 +85,7 @@ extension SilGen {
             // where its code names it.
             if (!all || setUpOnFirstUse(field)) && !ownsOrWhole(tree) {
                 otherGlobals.insert(field)
-                if all && !patch && !SilGen.isStandardLibraryMember(field) && ofAnotherPackage(field) && startShows(field, model) {
+                if all && !patch && !SilGen.isStandardLibraryMember(field) && ofAnotherPackage(field) && (startsElsewhere(field, tree) ?? startShows(field, model)) {
                     startedGlobals.append(field)
                 }
 
@@ -104,6 +104,10 @@ extension SilGen {
                 if silModule.lazyGlobals.contains(name) {
                     if !patch {
                         firstUseGlobals.append((field: field, name: name, model: bodyModel(model, field.declarations[0])))
+                        if let owner = unit, owner.servesOthers, !SilGen.isStandardLibraryMember(field), startShows(field, model) {
+                            silModule.unit?.starts.insert(SilGen.storageName(field))
+                        }
+
                         // A library C links starts with its own unit
                         // (#1149), whose package's globals are set up on
                         // first use too, as no other unit can tell it
@@ -121,6 +125,16 @@ extension SilGen {
                 }
             }
         }
+    }
+
+    /// 'startShows' of a global of another image, which that image's unit
+    /// said; none for any other.
+    private fn startsElsewhere(_ field: FieldSymbol, _ tree: SourceFile) -> Bool? {
+        guard let owner = unit, owner.isElsewhere?(tree) == true else {
+            return none
+        }
+
+        return owner.starts.contains(SilGen.storageName(field))
     }
 
     /// Whether setting a global of a package up as the program starts, and
@@ -2565,12 +2579,28 @@ final class ProgramBodies: RunBodies {
 
     public fn bodies(of function: FunctionSymbol) -> BoundNode[]? {
         if let body = generator.bodyRun(by: function) {
+            // Another image's says nothing here of what it does, but for one
+            // its interface has.
+            if !SilGen.isStandardLibraryMember(function), generator.isUnseen(function), ProgramBodies.isBlank(body) {
+                return none
+            }
+
             return [body]
         }
 
         // A memberwise initializer and the like: no code but its type's
         // initial values, which making the type has walked.
         return function.functionKind == .Initializer && function.isSynthesized ? [] : none
+    }
+
+    /// Whether a body may be what an interface has for one it leaves out: no
+    /// statement, or the one of '=> 0'.
+    static fn isBlank(_ body: BoundNode) -> Bool {
+        if let block = body as? BoundBlock {
+            return block.statements.isEmpty || block.statements.count == 1 && block.statements[0].children.allSatisfy({ ProgramBodies.isBlank($0) })
+        }
+
+        return (body as? BoundConversion).map({ ProgramBodies.isBlank($0.operand) }) ?? (body is BoundLiteral)
     }
 
     public fn initialValues(of type: NamedTypeSymbol) -> BoundNode[] => generator.initialValuesRun(type)

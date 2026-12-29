@@ -185,6 +185,9 @@ struct BuildSettings {
     /// Whether a file is of one of those (SilUnit.isElsewhere).
     var isElsewhere: ((SourceFile) -> Bool)? = none
 
+    /// Which of their globals a program starts with (SilUnit.starts).
+    var starts: Set<String> = Set()
+
     /// Whether one of those has what the name is of (SilUnit.isMade).
     var isMade: ((String) -> Bool)? {
         get {
@@ -307,6 +310,16 @@ struct BuildSettings {
     /// (KeptParts): in parts with debug information, or optimized without.
     var keepsBodies: Bool => inParts ? debugDirectory != none : splitsOptimized && debugDirectory == none
 
+    /// How a file of the program's is parsed.
+    fn parseOptions(_ file: PlannedFile) -> ParseOptions {
+        let target = native.targetOrHost
+        var options = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set([debugAssertions ? "DEBUG" : "RELEASE"]), features: Set(file.features), minimumOs: target.minimumOs)
+        options.generatorAttributes = Set(file.generatorTypes)
+        options.generatorMemberAttributes = Set(file.generatorMembers)
+        options.generatorExpressionOnly = file.generatorExpressionOnly
+        return options
+    }
+
     /// The settings that change a library's compiled code, each
     /// 'name=value': what its build cache entry is keyed by besides its
     /// source, target and compiler.
@@ -424,6 +437,10 @@ struct BuildOutcome {
     /// asked for it; nothing was compiled or linked.
     var ir: String? = none
 
+    /// The interface of the shared library made (BuildSettings.makesShared):
+    /// what is compiled with it is compiled against that.
+    var interface: InterfaceFile? = none
+
     /// The modules of the shared library made (BuildSettings.makesShared).
     var modules: String[] = []
 
@@ -490,7 +507,13 @@ final class ProgramSources {
     var written: Dictionary<SourceFile, SourceFile> = [:]
     var notWritten: Set<SourceFile> = Set()
 
-    init(_ plans: UnitPlan[], _ texts: String[][], _ parseOptions: @escaping (PlannedFile) -> ParseOptions) {
+    /// The units whose texts are their interfaces' (InterfaceFile), and there
+    /// is no other: those of the shared libraries the program is linked
+    /// against.
+    let blanked: Set<Int>
+
+    init(_ plans: UnitPlan[], _ texts: String[][], _ parseOptions: @escaping (PlannedFile) -> ParseOptions, blanked: Set<Int> = Set()) {
+        self.blanked = blanked
         self.plans = plans
         self.texts = texts
         self.parseOptions = parseOptions
@@ -598,7 +621,7 @@ final class ProgramSources {
         }
 
         for i in 0..<plans.count {
-            if fromInterface[i], let j = trees[i].firstIndex(where: { $0 === tree }) {
+            if fromInterface[i] && !blanked.contains(i), let j = trees[i].firstIndex(where: { $0 === tree }) {
                 parsed += 1
                 let made = parse(plans[i].files[j], texts[i][j])
                 written[tree] = made
@@ -633,7 +656,7 @@ final class ProgramSources {
         var made: SourceFile[] = []
         for j in 0..<plans[unit].files.count {
             let file = plans[unit].files[j]
-            let tree = SourceFile(deferred: file.name, texts[unit][j], parseOptions(file), packageName: file.packageName, workspace: file.workspace, directory: file.directory, embedsWithin: file.embedsWithin)
+            let tree = SourceFile(deferred: file.name, texts[unit][j], parseOptions(file), packageName: file.packageName, workspace: file.workspace, directory: file.directory, embedsWithin: file.embedsWithin, bodiesBlanked: blanked.contains(unit))
             made.append(tree)
         }
 
@@ -1105,14 +1128,7 @@ struct IncrementalBuild {
         // ---- Read and hash every file ---------------------------------------
         started = BuildTimings.start(timings)
         let target = settings.native.targetOrHost
-        let symbol = settings.debugAssertions ? "DEBUG" : "RELEASE"
-        let optionsOf = { (file: PlannedFile) in
-            var options = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set([symbol]), features: Set(file.features), minimumOs: target.minimumOs)
-            options.generatorAttributes = Set(file.generatorTypes)
-            options.generatorMemberAttributes = Set(file.generatorMembers)
-            options.generatorExpressionOnly = file.generatorExpressionOnly
-            return options
-        }
+        let optionsOf = { (file: PlannedFile) in asked.parseOptions(file) }
 
         var texts: String[][] = []
         for unit in units {
@@ -1211,7 +1227,41 @@ struct IncrementalBuild {
             return .failed([missing])
         }
 
-        let sources = ProgramSources(units, texts, optionsOf)
+        // The libraries a program is linked against, made where they are not.
+        // What it is compiled against is the interface each has: its
+        // package's files as it was made of them, with no body that is not part
+        // of it, so that nothing else of them can be in the program.
+        var whole: (program: SourceFile, trees: SourceFile[])? = none
+        var interfaces: Dictionary<Int, InterfaceFile> = [:]
+        if settings.native.sharedLibraries {
+            let checked = SharedLibraries.everything(optionsOf(units[0].files[0]))
+            whole = checked
+            if !settings.makesShared {
+                let (made, errors) = SharedLibraries.all(units, fileHashes, checked, checked.program.options, settings, cache, cacheDirectory, timings)
+                if !errors.isEmpty {
+                    return .failed(errors)
+                }
+
+                settings.shared = made
+                if settings.librariesAlone {
+                    return SharedLibraries.putAlone(made, executable, record, buildKey)
+                }
+            }
+
+            for i in 0..<units.count {
+                if let shared = settings.sharing(units[i].name) {
+                    guard let file = InterfaceFile.read(shared.interface, units[i].name, units[i].files.map { $0.name }) else {
+                        return .failed(["error: '\(shared.interface)', the interface of \(shared.fileName), cannot be read"])
+                    }
+
+                    interfaces[i] = file
+                    texts[i] = file.files.map { $0.face.source }
+                    fileHashes[i] = SharedLibraries.hashes(shared, units[i])
+                }
+            }
+        }
+
+        let sources = ProgramSources(units, texts, optionsOf, blanked: Set(interfaces.keys))
 
         var fileCount = 0
         for unit in units {
@@ -1221,7 +1271,9 @@ struct IncrementalBuild {
         var known: InterfaceFile?[] = []
         let parsing = steps.begin(.Parse, counts: "files", total: fileCount)
         for i in 0..<units.count {
-            if settings.separate {
+            if let file = interfaces[i] {
+                known.append(file)
+            } else if settings.separate {
                 var names: String[] = []
                 for file in units[i].files {
                     names.append(file.name)
@@ -1249,23 +1301,10 @@ struct IncrementalBuild {
         started = BuildTimings.start(timings)
         let options = sources.trees[0][0].options
         var library: SourceFile[] = []
-        if settings.native.sharedLibraries {
+        if let checked = whole {
             if Library.brought(sources.program, options).entries.isEmpty {
-                let whole = SharedLibraries.everything(options)
-                library = whole.trees
+                library = checked.trees
                 BuildTimings.end(timings, "library source", started)
-                if !settings.makesShared {
-                    let (made, errors) = SharedLibraries.all(units, fileHashes, whole, options, settings, cache, cacheDirectory, timings)
-                    if !errors.isEmpty {
-                        return .failed(errors)
-                    }
-
-                    settings.shared = made
-                    if settings.librariesAlone {
-                        return SharedLibraries.putAlone(made, executable, record, buildKey)
-                    }
-                }
-
                 let names = SharedNames.joined(settings.shared.map { $0.names })
                 let modules = settings.makesShared ? SharedLibraries.modules(sources.trees[0]) : []
                 settings.images = SharedEdge(exports: false, imports: names, modules: modules)
@@ -1643,6 +1682,7 @@ struct IncrementalBuild {
         units.append(standard)
         if !settings.shared.isEmpty {
             settings.isElsewhere = IncrementalBuild.filesOf(units.filter({ settings.sharing($0.name) != none }).map { $0.trees })
+            settings.starts = IncrementalBuild.startsIn(settings.shared)
         }
 
         // ---- Each unit's interface ---------------------------------------------
@@ -2206,7 +2246,7 @@ struct IncrementalBuild {
                 if let kept = unit.library {
                     let abi = lowered.abi
                     let asks = lowered.asks
-                    let symbolBytes = IncrementalBuild.symbolsOf(lowered.copies, unit === standard ? library : none, program[0].options, lowered: compilation, dependency: unit === standard ? none : (compilation, unit.trees))
+                    let symbolBytes = IncrementalBuild.symbolsOf(lowered.copies, unit === standard ? library : none, program[0].options, lowered: compilation, dependency: unit === standard ? none : (compilation, unit.trees), shaped: settings.makesShared)
                     // What the passes after this one read of it.
                     let staged = LibraryUnit(cache, unit.entry!, settings.profile, unit.libraryName, target, records: records)
                     if staged.writeRecords(abi, asks, roots, symbolBytes, in: records) {
@@ -2332,6 +2372,7 @@ struct IncrementalBuild {
             var outcome = BuildOutcome(true, [], "library", stale.count + made.records.count, 0)
             outcome.warnings = warnings
             outcome.modules = settings.images?.modules ?? []
+            outcome.interface = InterfaceFile(own[0].name, [], faces[0].enumerated().map { (file: own[0].trees[$0.offset].path, face: $0.element) })
             return outcome
         }
 
@@ -2426,7 +2467,8 @@ struct IncrementalBuild {
 
             extended.sort()
             interfaceFiles.append(IncrementalBuild.interfacePath(interfaces, settingsKey, unit.name, fileHashes[i]))
-            if let file = known[i], file.assumed == extended {
+            // A shared library's is as the library was made.
+            if let file = known[i], file.assumed == extended || settings.sharing(unit.name) != none {
                 var unitFaces: FileInterface[] = []
                 for entry in file.files {
                     unitFaces.append(entry.face)
@@ -3832,6 +3874,7 @@ struct IncrementalBuild {
         unit.servesOthers = settings.images?.exports ?? false
         unit.sees = sees
         unit.isElsewhere = settings.isElsewhere
+        unit.starts = settings.starts
         unit.isMade = settings.isMade
         unit.asked = asked
         unit.named = named
@@ -4026,6 +4069,10 @@ struct IncrementalBuild {
 
             if describes {
                 abi.append("\(IncrementalBuild.describesLine)\ttrue")
+            }
+
+            for started in info.starts {
+                abi.append("\(IncrementalBuild.startsLine)\(started)\ttrue")
             }
         }
 
@@ -4344,6 +4391,10 @@ struct IncrementalBuild {
     static var registersLine: String => "registers "
     static var describesLine: String => "describes values"
 
+    /// The same for a global a program linked against the unit's shared library
+    /// starts with (SilUnitInfo.starts).
+    static var startsLine: String => "starts "
+
     /// The units' objects in the order the link takes them: the program's,
     /// then the libraries' archives ('archives'; each library's object
     /// otherwise, for a link that makes a library of them all).
@@ -4396,6 +4447,20 @@ struct IncrementalBuild {
         }
 
         return (lines: lines, describes: describes)
+    }
+
+    /// The globals the units of shared libraries say a program starts with.
+    static fn startsIn(_ shared: SharedLibrary[]) -> Set<String> {
+        var found = Set<String>()
+        for library in shared {
+            for line in (try? File.readLines(library.abi)) ?? [] {
+                if line.hasPrefix(IncrementalBuild.startsLine), let (said, _) = IncrementalBuild.splitAtTab(line, last: false) {
+                    found.insert(said.slice(from: IncrementalBuild.startsLine.count, to: said.count))
+                }
+            }
+        }
+
+        return found
     }
 
     /// The object that registers, as the program starts, what its units made
@@ -4529,7 +4594,7 @@ struct IncrementalBuild {
     /// files. Worked out before the unit's object is compiled. 'lowered':
     /// the compilation the unit was lowered in, whose constants' values the
     /// symbols carry. None for a unit that was not lowered without a word.
-    static fn symbolsOf(_ copies: String?, _ library: SourceFile[]?, _ options: ParseOptions, lowered: Compilation, dependency: (Compilation, SourceFile[])? = none) -> U8[]? {
+    static fn symbolsOf(_ copies: String?, _ library: SourceFile[]?, _ options: ParseOptions, lowered: Compilation, dependency: (Compilation, SourceFile[])? = none, shaped: Bool = false) -> U8[]? {
         guard let copied = copies else {
             return none
         }
@@ -4539,7 +4604,7 @@ struct IncrementalBuild {
         if let trees = library {
             kept = LibrarySymbols.of(trees, options, constants: constants)
         } else if let (compilation, trees) = dependency {
-            kept = LibrarySymbols.of(compilation, trees, constants: constants)
+            kept = LibrarySymbols.of(compilation, trees, constants: constants, shaped: shaped)
         }
 
         guard let held = kept else {

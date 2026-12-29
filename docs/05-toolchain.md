@@ -4719,9 +4719,12 @@ unit, compiled as a registry package's is in a static build
 linked against the libraries that have the rest, every name it uses defined by
 one of them (`-z defs`). The C libraries its manifest and its build script
 name are linked into it, not into the program. All of its modules are in it,
-whichever the program uses. Its entry has the library, `exports.txt` and the
-unit's records (`.abi`, `.symbols`, `.asks`, `.roots`), which with its source
-are all that a program is compiled against. Its files are named by the package
+whichever the program uses. Its entry has the library, `exports.txt`, the
+unit's records (`.abi`, `.symbols`, `.asks`, `.roots`) and the package's
+interface (`package.sbi`, as `.sbi` above), which are all that a program is
+compiled against: what is compiled is the interface's text, which has no body
+that is not part of it, so nothing else of the source can get into the program
+(`ProgramSources.blanked`). Its files are named by the package
 and its version (`shapes-1.0.0/src/lib.sb`), not by where they are, so that
 two workspaces that use one package have one library.
 
@@ -4756,17 +4759,44 @@ every instance the standard library has. What an
 image registers of its types with the runtime (docs/06 §6.3) stays its own.
 
 **What may be inlined over the edge** is what already crosses units: the
-bodies of generic functions and those with an autoclosure (`isCopied`), the
-layout of types, the values of constants. All of it is in the key.
+bodies of generic functions, those with an autoclosure (`isCopied`) and the
+others an interface has, the layout of types, the values of constants. All of
+it is in the key.
 
-**The key** is that of the library's cache entry: the compiler's identity,
-the target, the settings that change code (`codeOptions`), the library's
-source, the features turned on, the C libraries it links, and the keys of the
-libraries it is linked against; and it is part of the file's name and of its `soname`, so that a
-program names the one library it was built against. It is the ELF version of
+**The key** is of the library's interface, and of all that what is linked
+against it may have taken of its source (`SharedLibraries.interfaceKey`), so
+that a library whose other bodies changed is of the same key, and serves the
+programs that are there:
+
+- the compiler's identity, the target, the settings that change code
+  (`codeOptions`), and the features turned on;
+- every file's interface, token for token, with the bodies in it, and what those
+  embed; but not where in the file each thing is;
+- what the unit's records say: the layout of its types, the values of its
+  constants, what its functions were found to do that a caller is compiled by
+  (`.roots`), which of its globals a program starts with;
+- every name the library exports, and what its types' records say they conform to;
+- the C libraries it links, and the keys of the libraries it is linked against.
+
+Where there is doubt, it is in. So a key changes for more than what breaks a
+program: a function added, a private one too, since a body of the interface
+may call it; and a changed body that uses an instance of a generic type the
+library did not have. The package's version is not in it, so that a patch
+release can take the place of the one before. Nor is a line of its source: what
+a program has of those, in the traps and the debug information of a body it
+copied, is as of the version it was compiled against. The standard library's key
+is of its whole source, which is the compiler's.
+
+What an entry of the cache is found by is another key, of all the library is
+made of. A library is linked under that, what it exports read, and its own key
+then written over it (`ElfLibrary.renamed`), which takes no second link.
+
+The key is part of the file's name and of its `soname`, so that a
+program names the one library it was built against, and libraries of two keys
+are there side by side. It is the ELF version of
 every symbol the library exports as well, but for the types' records, so that
 another library put under that name is refused too. Either way the loader stops before any code runs,
-and says which library was wanted:
+and says which library was wanted, by its package and its key:
 
 ```text
 app: error while loading shared libraries: libsable-std-8d1f0c52a7b3e964.so: cannot open shared object file: No such file or directory
@@ -4774,7 +4804,7 @@ app: /usr/lib/libsable-std-8d1f0c52a7b3e964.so: version `sable-std-8d1f0c52a7b3e
 ```
 
 There is no other compatibility: a library and a program built by another
-compiler, or with other settings, do not go together, and are built again.
+compiler do not go together, and are built again.
 
 **What is refused besides** is a program that separate compilation cannot
 build. A static build compiles such a one whole, with the library's source; a

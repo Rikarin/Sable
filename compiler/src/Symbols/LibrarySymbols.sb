@@ -65,67 +65,10 @@ struct NotHeld: Error {
     }
 }
 
-/// A file's offsets in UTF-16 units, which the C# counts in, from the
-/// port's UTF-8 byte offsets and back. Kept by the file (SourceFile.offsets):
-/// a compilation reads the places of the library's declarations, whose files
-/// the process keeps.
-@immutable
-final class Utf16Offsets {
-    let ascii: Bool
-    let toUtf16: Int[]
-    let toUtf8: Int[]
-
-    init(_ text: String) {
-        ascii = text.isAscii
-        if ascii {
-            toUtf16 = []
-            toUtf8 = []
-            return
-        }
-
-        let bytes = text.utf8Bytes()
-        var units = 0
-        var there: Int[] = []
-        there.reserveCapacity(bytes.count + 1)
-        // Back: the byte each unit starts at.
-        var back: Int[] = []
-        back.reserveCapacity(bytes.count + 1)
-        var k = 0
-        while k < bytes.count {
-            let b = Int(bytes[k])
-            let width = b < 0x80 ? 1 : b < 0xE0 ? 2 : b < 0xF0 ? 3 : 4
-            for _ in 0..<width {
-                there.append(units)
-            }
-
-            back.append(k)
-            if width == 4 {
-                back.append(-1)
-            }
-
-            k += width
-            units += width == 4 ? 2 : 1
-        }
-
-        there.append(units)
-        back.append(k)
-        toUtf16 = there
-        toUtf8 = back
-    }
-
-    fn utf16(_ offset: Int) -> Int {
-        return ascii || offset >= toUtf16.count ? offset : toUtf16[offset]
-    }
-
-    fn utf8(_ offset: Int) -> Int {
-        return ascii || offset >= toUtf8.count || toUtf8[offset] < 0 ? offset : toUtf8[offset]
-    }
-}
-
 public final class LibrarySymbols {
     /// The format's version: bump when what is written, or what it means,
     /// changes.
-    static let version: Int = 8
+    static let version: Int = 9
 
     let symbols: U8[]
     let facts: U8[]
@@ -135,6 +78,12 @@ public final class LibrarySymbols {
     /// them: a unit that reaches one takes it from here, and reads none of
     /// the library's files for it (#1108). Empty for none.
     public var copies: String = ""
+
+    /// What the symbols say but for where each declaration is, as a hash: what
+    /// a program takes of a shared library's, whose file may have moved by a
+    /// body that changed (SharedLibraries). Empty for a library's that is not
+    /// one ('of').
+    public var shape: String = ""
 
     /// The library's files, in the order a compilation has them: last, the
     /// core's at the end.
@@ -211,9 +160,11 @@ public final class LibrarySymbols {
     /// program compiled with it, whose declarations it never names. What a
     /// build writes for a dependency it compiles, from the compilation it
     /// compiles the program with.
-    public static fn of(_ compilation: Compilation, _ library: SourceFile[], constants: Dictionary<String, U8[]>? = none) -> LibrarySymbols? => LibrarySymbols.of(compilation, library, standard: false, constants: constants)
+    /// 'shaped': with their 'shape'.
+    public static fn of(_ compilation: Compilation, _ library: SourceFile[], constants: Dictionary<String, U8[]>? = none, shaped: Bool = false) -> LibrarySymbols? =>
+        LibrarySymbols.of(compilation, library, standard: false, constants: constants, shaped: shaped)
 
-    static fn of(_ compilation: Compilation, _ trees: SourceFile[], standard: Bool, constants: Dictionary<String, U8[]>?) -> LibrarySymbols? {
+    static fn of(_ compilation: Compilation, _ trees: SourceFile[], standard: Bool, constants: Dictionary<String, U8[]>?, shaped: Bool = false) -> LibrarySymbols? {
         var files = Set<SourceFile>()
         for tree in trees {
             files.insert(tree)
@@ -267,7 +218,14 @@ public final class LibrarySymbols {
         let writer = SymbolWriter(modules, context: compilation.modules, roots: roots)
         let bytes = writer.writeBinary()
         do {
-            return LibrarySymbols(trees, bytes, try LibrarySymbols.writeFacts(compilation, trees, writer.table, constants))
+            let made = LibrarySymbols(trees, bytes, try LibrarySymbols.writeFacts(compilation, trees, writer.table, constants))
+            if shaped {
+                var said = bytes
+                said.append(contentsOf: try LibrarySymbols.writeFacts(compilation, trees, writer.table, constants, placed: false))
+                made.shape = "\(HashAlgorithm.Sha256.digest(of: said))"
+            }
+
+            return made
         } catch {
             return none
         }
@@ -342,7 +300,8 @@ public final class LibrarySymbols {
     static fn mayHaveValue(_ field: FieldSymbol) -> Bool =>
         !field.isMutable && !field.isComputed && field.hasInitializer && (field.isStatic || field.containingSymbol is ModuleSymbol)
 
-    static fn writeFacts(_ compilation: Compilation, _ files: SourceFile[], _ table: Symbol[], _ constants: Dictionary<String, U8[]>?) throws(NotHeld) -> U8[] {
+    /// 'placed': with where each declaration is.
+    static fn writeFacts(_ compilation: Compilation, _ files: SourceFile[], _ table: Symbol[], _ constants: Dictionary<String, U8[]>?, placed: Bool = true) throws(NotHeld) -> U8[] {
         let output = BinaryOutput()
         var trees: Dictionary<SourceFile, Int> = [:]
         for i in 0..<files.count {
@@ -364,7 +323,7 @@ public final class LibrarySymbols {
                 }
 
                 output.compact(file + 1)
-                LibrarySymbols.writePlace(output, declaration, tree.offsets)
+                LibrarySymbols.writePlace(output, declaration, placed)
                 output.bool(compilation.getDeclaredSymbol(declaration).map { $0 === symbol } ?? false)
             } else {
                 output.compact(0)
@@ -383,7 +342,7 @@ public final class LibrarySymbols {
                     output.bool(function.hasSetter)
                     output.int(function.setterAccessibility.map({ Int($0 as U8) }) ?? 255)
                     output.bool(function.isExpressionBodied)
-                    try LibrarySymbols.writeAccessors(output, compilation, function)
+                    try LibrarySymbols.writeAccessors(output, compilation, function, placed)
                 }
             } else if let field = symbol as? FieldSymbol {
                 if field.hiddenType != none || LibrarySymbols.isHidden(field.type) {
@@ -407,7 +366,7 @@ public final class LibrarySymbols {
                         output.bool(false)
                     }
                 } else {
-                    try LibrarySymbols.writeAccessors(output, compilation, field)
+                    try LibrarySymbols.writeAccessors(output, compilation, field, placed)
                     // Of a global that may be a constant as it is written,
                     // the value, or 0 for one that is not, or 2 where
                     // nothing lowered it to say.
@@ -628,15 +587,17 @@ public final class LibrarySymbols {
         return found
     }
 
-    static fn writePlace(_ output: BinaryOutput, _ node: SyntaxNode, _ offsets: Utf16Offsets) {
-        let start = offsets.utf16(node.span.start)
-        output.compact(start)
-        output.compact(offsets.utf16(node.span.start + node.span.length) - start)
+    static fn writePlace(_ output: BinaryOutput, _ node: SyntaxNode, _ placed: Bool) {
+        if placed {
+            output.compact(node.span.start)
+            output.compact(node.span.length)
+        }
+
         output.compact(SyntaxKindNumbers.of(node.kind))
     }
 
     /// A property's or a subscript's accessors, in the order written.
-    static fn writeAccessors(_ output: BinaryOutput, _ compilation: Compilation, _ owner: Symbol) throws(NotHeld) {
+    static fn writeAccessors(_ output: BinaryOutput, _ compilation: Compilation, _ owner: Symbol, _ placed: Bool) throws(NotHeld) {
         // A backing field is declared where its property is: the accessors are the property's.
         var accessors: AccessorSyntax[] = []
         let declarations = owner.declarations
@@ -675,7 +636,7 @@ public final class LibrarySymbols {
             }
 
             output.byte(Int((declared != none ? .Declared : AccessorKind.Requirement) as U8))
-            LibrarySymbols.writePlace(output, syntax.node, tree!.offsets)
+            LibrarySymbols.writePlace(output, syntax.node, placed)
             output.string(accessorFunction.name)
             output.bool(accessorFunction.isAsync)
             output.bool(accessorFunction.hasBody)
@@ -710,6 +671,7 @@ public final class LibrarySymbols {
         output.append(symbols)
         output.int(facts.count)
         output.append(facts)
+        output.string(shape)
         output.string(copies)
         let digest = HashAlgorithm.Sha256.digest(of: output.bytes).bytes
         for b in digest {
@@ -717,6 +679,29 @@ public final class LibrarySymbols {
         }
 
         return output.bytes
+    }
+
+    /// The 'shape' of what write wrote, whose files need not be there; none
+    /// for bytes of another version.
+    public static fn shape(of bytes: U8[]) -> String? {
+        let input = BinaryInput(bytes, 0, end: bytes.count)
+        do {
+            if try input.int() != LibrarySymbols.version || try input.int() != SymbolWriter.version {
+                return none
+            }
+
+            for _ in 0..<(try input.int()) {
+                _ = try input.string()
+            }
+
+            for _ in 0..<2 {
+                _ = try input.take(try input.int())
+            }
+
+            return try input.string()
+        } catch {
+            return none
+        }
     }
 
     /// What write wrote of these files, each the same text it was written
@@ -755,6 +740,7 @@ public final class LibrarySymbols {
 
             let symbols = try input.take(try input.int())
             let facts = try input.take(try input.int())
+            let shape = try input.string()
             let copies = try input.string()
             if !input.atEnd {
                 return none
@@ -762,6 +748,7 @@ public final class LibrarySymbols {
 
             let read = LibrarySymbols(trees, symbols, facts)
             read.copies = copies
+            read.shape = shape
             return read
         } catch {
             return none
@@ -818,12 +805,9 @@ public final class LibrarySymbols {
             }
 
             let tree = self.trees[file - 1]
-            let offsets = tree.offsets
             let start = try input.compact()
             let length = try input.compact()
-            let kind = try input.compact()
-            let from = offsets.utf8(start)
-            return SymbolSource(tree, from, offsets.utf8(start + length) - from, LibrarySymbols.portKind(kind))
+            return SymbolSource(tree, start, length, LibrarySymbols.portKind(try input.compact()))
         }
 
         for symbol in table {

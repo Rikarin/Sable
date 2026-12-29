@@ -116,7 +116,8 @@ final class OrderedTypes {
 
     init() { }
 
-    fn add(_ function: FunctionSymbol) {
+    /// 'ofProgram': whether a type is one of the program's (SilGen.hasOfProgram).
+    fn add(_ function: FunctionSymbol, _ ofProgram: (NamedTypeSymbol) -> Bool) {
         let key = SilGen.orderKey(function)
         members[key, default: []].append(function)
         guard let owner = SilGen.owner(function)?.originalDefinition else {
@@ -125,7 +126,7 @@ final class OrderedTypes {
 
         if owner.typeKind == .Protocol {
             given[key, default: []].append(function)
-        } else if SilGen.hasOfProgram(owner) {
+        } else if ofProgram(owner) {
             owned.modify(key, default: [:]) { types in
                 types[owner, default: []].append(function)
             }
@@ -191,11 +192,11 @@ extension SilGen {
 
             gatherTypeMembers(type.members, gathered)
             let isProtocol = type.typeKind == .Protocol
-            if !isProtocol && SilGen.hasOfProgram(type) {
+            if !isProtocol && hasOfProgram(type) {
                 gathered.types.append(type)
                 gathered.hasDeinits = gathered.hasDeinits || SilGen.deinitOf(type) != none
                 var superclass = type.superclassDefinition
-                while let at = superclass, !SilGen.isStandardLibraryMember(at) {
+                while let at = superclass, !isUnseen(at) {
                     superclass = at.superclassDefinition
                 }
 
@@ -212,15 +213,15 @@ extension SilGen {
                 }
 
                 for function in functionsOf(member) {
-                    gathered.add(function)
+                    gathered.add(function, { self.hasOfProgram($0) })
                 }
             }
         }
     }
 
     /// Whether a type is the program's, or has an extension of its.
-    static fn hasOfProgram(_ type: NamedTypeSymbol) -> Bool =>
-        type.extendedArray != none || !SilGen.isStandardLibraryMember(type) || !type.extensions.allSatisfy({ SilGen.isStandardLibraryMember($0) })
+    fn hasOfProgram(_ type: NamedTypeSymbol) -> Bool =>
+        type.extendedArray != none || !isUnseen(type) || !type.extensions.allSatisfy({ isUnseen($0) })
 
     /// The functions a member is: itself, or its accessors.
     fn functionsOf(_ member: Symbol) -> FunctionSymbol[] {
@@ -322,7 +323,7 @@ extension SilGen {
 
         let declared = typesBelow(wanted)
         var found = declared
-        if SilGen.isStandardLibraryMember(wanted) || !wanted.arrayConformers.isEmpty {
+        if isUnseen(wanted) || !wanted.arrayConformers.isEmpty {
             silModule.lookedForOrder += types.types.count
             let known = Set(declared)
             found = types.types.filter { known.contains($0) || SilGen.isA($0, wanted) }
@@ -335,7 +336,7 @@ extension SilGen {
     /// Those that conform to every one of the protocols.
     fn typesConforming(_ wanted: NamedTypeSymbol[]) -> NamedTypeSymbol[] {
         // Few conform to one of the program's.
-        guard let first = wanted.first(where: { !SilGen.isStandardLibraryMember($0) }) ?? wanted.first else {
+        guard let first = wanted.first(where: { !isUnseen($0) }) ?? wanted.first else {
             return orderedTypes.types
         }
 
@@ -452,7 +453,7 @@ extension SilGen {
         }
 
         types.meet(type, wanted, [])
-        guard SilGen.isStandardLibraryMember(wanted), SilGen.hasOfProgram(type), SilGen.isA(type, wanted) else {
+        guard isUnseen(wanted), hasOfProgram(type), SilGen.isA(type, wanted) else {
             return []
         }
 
@@ -464,7 +465,7 @@ extension SilGen {
         }
 
         for supertype in Conversions.supertypes(type) {
-            if let refining = (supertype as? NamedTypeSymbol)?.originalDefinition, refining.typeKind == .Protocol, SilGen.isStandardLibraryMember(refining), !protocols.contains(refining),
+            if let refining = (supertype as? NamedTypeSymbol)?.originalDefinition, refining.typeKind == .Protocol, isUnseen(refining), !protocols.contains(refining),
                 SilGen.supertypeOf(refining, wanted) != none {
                 protocols.append(refining)
             }
@@ -488,7 +489,7 @@ extension SilGen {
                     candidates.append(contentsOf: (types.given[requirement.key] ?? []).filter { SilGen.isA(type, SilGen.owner($0)!) })
                     silModule.lookedForOrder += candidates.count
                     for candidate in candidates {
-                        guard candidate.functionKind == .Initializer || candidate.parameters.count == requirement.parameters, !SilGen.isStandardLibraryMember(candidate), !found.contains(candidate) else {
+                        guard candidate.functionKind == .Initializer || candidate.parameters.count == requirement.parameters, !isUnseen(candidate), !found.contains(candidate) else {
                             continue
                         }
 
@@ -594,7 +595,7 @@ extension SilGen {
         }
 
         // One of the program's own is not the library's to ask (meeting).
-        let asked = protocols.filter { SilGen.isStandardLibraryMember($0.originalDefinition) }
+        let asked = protocols.filter { isUnseen($0.originalDefinition) }
 
         // Which type it is is known only as the code runs: any that conforms.
         if type is TypeParameterSymbol || type is DependentMemberTypeSymbol || type is ExistentialTypeSymbol || type is OpaqueTypeSymbol {
@@ -739,7 +740,7 @@ extension SilGen {
             return true
         }
 
-        guard let named = (type as? NamedTypeSymbol)?.originalDefinition, SilGen.isStandardLibraryMember(named) else {
+        guard let named = (type as? NamedTypeSymbol)?.originalDefinition, isUnseen(named) else {
             return false
         }
 
@@ -767,7 +768,7 @@ extension SilGen {
     /// Adds the members of a class of the program's that override one of a
     /// class of the standard library's, which may call them.
     fn overrides(_ type: TypeSymbol, _ found: inout GlobalReferences) {
-        guard let named = (type as? NamedTypeSymbol)?.originalDefinition, named.typeKind == .Class, !SilGen.isStandardLibraryMember(named) || inherited.contains(named) else {
+        guard let named = (type as? NamedTypeSymbol)?.originalDefinition, named.typeKind == .Class, !isUnseen(named) || inherited.contains(named) else {
             return
         }
 
@@ -856,7 +857,7 @@ extension SilGen {
             goes(part, &found)
         }
 
-        if let named = (type as? NamedTypeSymbol)?.originalDefinition, !SilGen.isStandardLibraryMember(named) {
+        if let named = (type as? NamedTypeSymbol)?.originalDefinition, !isUnseen(named) {
             found.looks.append(TypeLook(.Goes, [named]))
         }
     }
@@ -871,7 +872,7 @@ extension SilGen {
                 if let setter = setterOf(access.field) {
                     if let owner = access.field.containingSymbol as? NamedTypeSymbol, owner.typeKind == .Protocol {
                         dispatch(setter, setter, SilGen.orderKey(setter), 1, access.receiver, &found)
-                    } else if SilGen.isStandardLibraryMember(access.field) {
+                    } else if isUnseen(access.field) {
                         calls(library: setter, access.substitution, access.receiver, [], access.type, &found)
                     } else {
                         dispatch(setter, setter, SilGen.orderKey(setter), setter.parameters.count, access.receiver, &found)
@@ -883,7 +884,7 @@ extension SilGen {
                 }
             } else if let index = here as? BoundIndexAccess {
                 if let function = index.subscriptFunction {
-                    if SilGen.isStandardLibraryMember(function) {
+                    if isUnseen(function) {
                         calls(library: function, index.substitution, index.receiver, index.indices, index.type, &found)
                     } else {
                         for accessor in [subscriptSetter(function), subscriptModifies[function]] {
@@ -915,7 +916,7 @@ extension SilGen {
         var isOpen = type is TypeParameterSymbol || type is ExistentialTypeSymbol || type is OpaqueTypeSymbol || type is DependentMemberTypeSymbol
         var seen = Set<NamedTypeSymbol>()
         while let each = named.popLast()?.originalDefinition {
-            if !seen.insert(each) || SilGen.isStandardLibraryMember(each) && each.typeKind != .Protocol {
+            if !seen.insert(each) || isUnseen(each) && each.typeKind != .Protocol {
                 continue
             }
 

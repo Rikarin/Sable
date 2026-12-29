@@ -718,6 +718,8 @@ void sable_process_become(const char *program) {
 _Noreturn void sable_process_exit(int64_t status) {
     exiting_status = (int)(status & 0xFFFFFFFF);
     __atomic_store_n(&process_exiting, true, __ATOMIC_RELEASE);
+    // And so what is given to atexit is run, and on Windows the code of the
+    // libraries loaded as each is let go of: as at any program's end.
     exit((int)(status & 0xFFFFFFFF));
 }
 

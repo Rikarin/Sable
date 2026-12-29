@@ -85,6 +85,7 @@ __attribute__((unused)) static void serves_tool(bool serves) {
     (void)serves;
 }
 
+// _Exit is all there is, and enough: no thread, and no library loaded.
 _Noreturn static void stop_at_once(int status) {
     _Exit(status);
 }

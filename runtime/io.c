@@ -921,7 +921,9 @@ static void output_finish(void) {
     fprintf(stderr, "sable: standard output could not be written%s%s\n", code == 0 ? "" : ": ", code == 0 ? "" : strerror(code));
     fflush(stderr);
     terminal_restore();
-    _Exit(exiting_status == 0 ? 1 : exiting_status);
+    // Not a loaded library's code, which may wait for a thread that is gone
+    // (#6561), nor the rest of what runs at exit.
+    stop_at_once(exiting_status == 0 ? 1 : exiting_status);
 }
 
 // ---- Mapped files ----------------------------------------------------------

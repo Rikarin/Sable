@@ -1610,7 +1610,9 @@ static bool signal_raise(int number) {
         fflush(stdout);
         fflush(stderr);
         terminal_restore();
-        ExitProcess(128 + (UINT)number);
+        // As a signal does on POSIX, at once: ExitProcess would run the code
+        // of the libraries loaded, which may wait for ever (#6561).
+        stop_at_once(128 + number);
     }
 
     return false;
@@ -1622,11 +1624,12 @@ static bool signal_ignored(int number) {
     return false;
 }
 
-// As the system's own handler ends a process at any of the console's events.
+// With the status the system's own handler ends a process with at any of the
+// console's events, but none of the code of the libraries loaded (#6561).
 static void signal_end(int number) {
     (void)number;
     terminal_restore();
-    ExitProcess((UINT)STATUS_CONTROL_C_EXIT);
+    stop_at_once((int)STATUS_CONTROL_C_EXIT);
 }
 
 // ---- Service managers ------------------------------------------------------

@@ -527,7 +527,9 @@ static void session_listen(void *argument) {
             fflush(stdout);
             fflush(stderr);
             terminal_restore();
-            _Exit(0);
+            // In the midst of whatever the program does, and so with none of
+            // a loaded library's code (#6561).
+            stop_at_once(0);
         }
 
         for (int64_t i = 0; i < got; i++) {

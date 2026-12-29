@@ -2,7 +2,7 @@
 // The Test Explorer: each package's tests, under their suites — a module, or
 // a @suite type — as `sable test --list --json` describes them, run by
 // `sable test <names> --exact --json`, whose events say how each went,
-// debugged one at a time in the harness `sable test -g --harness-out` builds,
+// debugged one at a time in the harness `sable test -g --output` builds,
 // or run with `--coverage` to show what of the package they ran (coverage.js).
 "use strict";
 
@@ -252,7 +252,7 @@ async function debugTests(controller, packages, request, token) {
 
       const harness = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "sable-debug-")), "harness");
       run.appendOutput(`Building the tests of ${root} with debug information...\r\n`);
-      const built = await sable.run(["test", "-g", "--harness-out", harness], { cwd: root, token });
+      const built = await sable.run(["test", "-g", "--output", harness], { cwd: root, token });
       if (built.code !== 0) {
         const message = new vscode.TestMessage((built.stderr || built.stdout).trim() || `sable test exited with ${built.code}`);
         tests.forEach((test) => run.errored(test, message));

@@ -45,7 +45,7 @@ if [ "$1" = "test" ] && [ "$2" = "--list" ]; then
   printf '%s\\n' '{"type":"testList","filteredOut":0}'
   exit 0
 fi
-if [ "$1" = "test" ] && [ "$2" = "-g" ] && [ "$3" = "--harness-out" ]; then
+if [ "$1" = "test" ] && [ "$2" = "-g" ] && [ "$3" = "--output" ]; then
   echo "harness" > "$4"
   exit 0
 fi

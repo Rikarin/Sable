@@ -16,9 +16,9 @@ sable run [-- args...]             build and execute
 sable test [filter] [--filter expr] [--doc] [-j n] [--timeout s] [--coverage]  run @test functions and doc examples
 sable test --affected <base> [--list [--json]]  run only the tests a change since <base> reaches (§5.2.17)
 sable bench [filter] [--filter expr] [--compare ref] [--job how] [--json]  run @bench functions; compare with a baseline, a commit or another build
-sable fuzz [target] [--duration 8h] fuzz a @fuzz function with libFuzzer; --replay, --minimize, --status, --clean, --harness-out
+sable fuzz [target] [--duration 8h] fuzz a @fuzz function with libFuzzer; --replay, --minimize, --status, --clean, --output
 sable check [--deny-warnings] [--json]  type-check and lint, no codegen (fast)
-sable fix [--check]                apply the fixes the lints suggest
+sable fix [--check | --dry-run]    apply the fixes the lints suggest
 sable fmt [--check]                format; no options, ever
 sable doc [--open] [--json]        generate documentation + symbol graph
 sable add <pkg>[@<ver>] [--dev] [--path|--git] add a dependency, update the lock
@@ -122,6 +122,25 @@ a script can be added to: `--color`, `--message-format`, `-j` and `-O`. An
 option that adds up (`-p` where a command goes over members, `--features`,
 `--filter`, `--allow`) is given as often as wanted, as each command's help
 says.
+
+**One name for each thing** (#6187, #6191). An option that several commands
+have is of one name and means one thing in all of them, a letter is short for
+one name whichever the command, and a command's help names both forms:
+
+| Option | In every command that has it |
+|---|---|
+| `-o`, `--output <path>` | where what the command makes is written: a program, a harness (`test`, `bench`, `fuzz`), documentation, a trace, the entries of `cache warm` |
+| `-p`, `--package <member>` | a member of the workspace |
+| `-F`, `--features <a,b>` | features turned on, beside `--no-default-features` and `--all-features` |
+| `-g`, `--debug` | with debug information |
+| `-c`, `--command <command>` | of `debug`, a command of the debugger's |
+| `--dry-run` | says what would change, and changes nothing: exit status 0 |
+| `--check` | the same, and exit status 1 where anything would |
+| `--locked` | fails rather than changes the lock file |
+| `--json` | the answer as JSON ("`--json` and files" below) |
+
+What a command does not declare it refuses, and each option it declares is in
+its help (`compiler/tests/Driver/CliTests.sb` holds both).
 
 **A program run for an editor** (#1175). With `--message-format json`,
 `sable run` writes the object `{"type":"run","executable":<path>,
@@ -589,7 +608,7 @@ a package). A package without executables builds nothing more.
 A package with no library and no `tests/` or `benches/` files (one of
 executables alone) has nothing to test: `sable test` says so, naming the
 package and its directory, and exits 0, as `cargo test` and `dotnet test`
-do with no tests (#915); only `--harness-out`, which asks for a harness
+do with no tests (#915); only `--output`, which asks for a harness
 there is none of, fails then. A library with no tests, `--doc` with no doc
 examples, and a filter that matches no test run a harness of none and
 pass as well: `test result: ok. 0 passed`.
@@ -679,7 +698,7 @@ whole harness:
   the run passes, saying how many tests it did not build. A run with no
   filter, and `sable check`, check them all.
 - The package's `src/` and the files no test is in are built as before.
-- With `--coverage`, `--harness-out` or `--emit`, everything is built. Where
+- With `--coverage`, `--output` or `--emit`, everything is built. Where
   the whole harness is up to date already, it is run, and nothing is built.
 
 `--junit <path>` and `--trx <path>` write the results as JUnit's XML and as
@@ -762,8 +781,8 @@ file under it, built as one program — so the library's tests are run as
 `sable bench` builds the `@bench` functions, at `-O2` as `sable build` does
 (`-O0` to `-Oz` for another level), and runs each in a process of its own.
 They are selected and discovered as tests are: names, `--filter` with
-`TestFilter`'s expressions, `@bench(tags:)`, `--list`, and `--describe`'s lines
-for a tool. How a benchmark is measured (`Sable.Testing.BenchSchedule`; docs/06
+`TestFilter`'s expressions, `@bench(tags:)`, `--list`, and `-- --describe`'s
+lines for a tool. How a benchmark is measured (`Sable.Testing.BenchSchedule`; docs/06
 has the API):
 
 1. *Pilot.* The body is run once, then twice, four times ..., until that takes
@@ -831,7 +850,7 @@ compiled to, and its instructions with it. Apart, a benchmark's instructions
 change only with its own code and what it calls: a `--history` or a baseline of
 a package's benchmarks is best kept so. It costs one more build for each
 benchmark; the harness that lists and runs them is built as before, its
-programs beside it (`<harness>.apart/<name>`, with `--harness-out` too), and a
+programs beside it (`<harness>.apart/<name>`, with `--output` too), and a
 job or a commit compared with is built the same way. `--emit`, which prints
 what is in one program, is not given with it.
 
@@ -854,7 +873,7 @@ is an error, and in the assembly may be one inlined into each of its callers.
 Names with no filter are printed alone, without the benchmarks. `sable test`
 takes the same `--emit sil|asm` and `--function` for its tests (`sable test
 --emit sil --function Shapes.squares`), as its options build them, and
-`--emit llvm-ir`, which with `--harness-out` writes the whole harness's IR
+`--emit llvm-ir`, which with `--output` writes the whole harness's IR
 there instead. A function
 of a package that no test or benchmark calls is printed by `sable dump
 sil|ir|asm [-p <member>] --function <name>`, with no file: the package's
@@ -898,7 +917,7 @@ reach of the program and of the standard library is lowered and compiled
 (#1129): the program is checked whole, but what lowering alone finds wrong
 with a function no target reaches is `sable check`'s to say. Its SIL is
 optimized as a release build's, for the inputs run in the time (#934), but
-for `--harness-out -g`. The compiler instruments the harness itself, as clang's `-fsanitize=fuzzer,address` would
+for `--output -g`. The compiler instruments the harness itself, as clang's `-fsanitize=fuzzer,address` would
 (§5.8), and clang compiles the runtime and the shim with
 `-fsanitize=address,undefined`: SanitizerCoverage counts every edge of
 the Sable code with no rewriting, and none of the runtime's C, whose edges
@@ -1020,7 +1039,7 @@ members) and `fuzzFinished` once the failures are replayed and minimized
 failure, and `stopped`, whether a signal ended it). `--message-format json`
 asks for the same of each.
 
-*Under a debugger.* `sable fuzz <target> --harness-out <path>` builds a program
+*Under a debugger.* `sable fuzz <target> --output <path>` builds a program
 of that one target and runs nothing (#1222): `<path> <input>...` runs those
 inputs once each, in this process, saying `Running: <input>` before each, and
 ends where one fails. With `-g` it is not optimized and has debug information,
@@ -3853,7 +3872,7 @@ record that the library checks: `$SABLE_HOME/cache/library-symbols/<identity>/`,
 named as that record is, by the library's files, the target and the profile,
 and by the files' order (`Library.keepSymbols`). A release has both beside
 the compiler, in its `cache/`, for the programs that import nothing beyond Sable.Core, and the
-runtime a file built by itself links (`sable cache warm --into`,
+runtime a file built by itself links (`sable cache warm --output`,
 `LibraryCheck.kept`), so that the first build on a machine checks no library
 and compiles no runtime. The compile made again after it, and every later
 compile of a program whose library is those files, which reaches into none
@@ -4147,7 +4166,7 @@ needs. `-Os` runs as fast as `-O2` and is smaller.
 *The cost: a library's first build* takes longer than an unoptimized one
 would. It is paid once per compiler, target and settings, and every later
 build links the entry; a release of the compiler carries the dev and release
-entries prebuilt (`sable cache warm --into`), so a user's first build does not
+entries prebuilt (`sable cache warm --output`), so a user's first build does not
 pay it. A release build of the compiler verifies the library's SIL once, after
 the passes ("When the SIL is verified", below).
 
@@ -4327,7 +4346,7 @@ an error of `clean`, which then exits with 1 (#2313). `sable cache warm [--targe
 [--profile dev|release]` makes the entries a build for that target and
 profile needs now: the runtime, and the standard library alone and with each
 module a program may import (`--import <Module>` for one set). With
-`--into <dir>` it writes them to `<dir>` instead: a release of the compiler
+`--output <dir>` it writes them to `<dir>` instead: a release of the compiler
 carries the host's library alone (an entry per module set is 5–25 MB, too
 many to ship) in a `cache/` directory beside `sable`, which is read as
 prebuilt and never written (`tools/release/package.sh`), so a first build
@@ -5952,7 +5971,7 @@ ELF, the target's flags), one module a profile (minimal, standard, full), so
 that the front end emits what an optimized build needs (lifetimes, type-based
 alias information, no `optnone`) and every variant is made from it. They are
 entries of the release's prebuilt build cache (`cache/` beside `sable`), warmed
-by `sable cache warm --into` as `tools/release/package.sh` packages it, with
+by `sable cache warm --output` as `tools/release/package.sh` packages it, with
 the dev and release profiles' runtimes and a single file's (`-O2`, joined
 whole) compiled from them, and the standard library's archive
 (`NativeBuild.runtimeBitcode`, kind `runtime-bitcode`). Their key is the

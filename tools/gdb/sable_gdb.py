@@ -8,7 +8,7 @@ directory is one it trusts:
 
 (or the line in ~/.config/gdb/gdbinit; `sable debug --gdb` passes it). It
 can also be loaded by hand, `source sable_gdb.py`, which
-`sable debug --write-plugin --gdb <path.py>` writes out.
+`sable debug --write-plugin --gdb -o <path.py>` writes out.
 
 It is the lldb plugin's port (tools/lldb/sable_lldb.py): the same DWARF, the
 same runtime layouts, read the same way, so what the two show of a value

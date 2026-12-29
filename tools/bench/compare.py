@@ -234,10 +234,16 @@ def machine():
     return f"{name}, {os.cpu_count()} cores, {platform.system()} {platform.machine()}"
 
 
+def harness_option(sable):
+    """How the compiler is told where to write a harness: 0.29's and those before say '--harness-out', which a base's may be."""
+    helped = subprocess.run([str(sable), "bench", "--help"], cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+    return "--harness-out" if "--harness-out" in helped.stdout else "--output"
+
+
 def build_harness(sable, scratch, folder):
     """The folder's harness, and the benchmarks it describes: a program of its own, as what the optimizer makes of one depends on what else it has in it."""
     harness = scratch / f"{folder.parent.name}-{folder.name}-harness"
-    run_command([sable, "bench", folder, "--harness-out", harness], cwd=ROOT)
+    run_command([sable, "bench", folder, harness_option(sable), harness], cwd=ROOT)
     benchmarks = []
     for line in run_command([harness, "--describe"]).stdout.splitlines():
         name, *_, tags = line.split("\t")
@@ -659,7 +665,7 @@ def build_side(sable, scratch, side, folder, environment):
     """The folder's benchmarks as one harness, by one side's compiler; None when they do not build."""
     harness = scratch / f"{side}-{folder.parent.name}-{folder.name}-harness"
     try:
-        subprocess.run([str(sable), "bench", str(folder), "--harness-out", str(harness)], cwd=ROOT, env=environment,
+        subprocess.run([str(sable), "bench", str(folder), harness_option(sable), str(harness)], cwd=ROOT, env=environment,
                        check=True, capture_output=True, text=True, encoding="utf-8", errors="replace")
     except subprocess.CalledProcessError as error:
         print(f"the {side}'s compiler does not build {folder.parent.name}/{folder.name}:\n{error.stdout or ''}{error.stderr or ''}", file=sys.stderr)

@@ -717,7 +717,7 @@ their stamps and link inputs), `[lib] kind` native libraries, git
 dependencies from `file://` repositories (`Packages/GitSource.sb`: fetched
 into `$SABLE_HOME/cache/git`, locked by commit, named
 `(<url>#<commit>)`), a package's tests run before publishing, and the
-prebuilt cache entries a release carries (`sable cache warm --into`, read
+prebuilt cache entries a release carries (`sable cache warm --output`, read
 from `cache/` beside the compiler), a package's tools (`ToolBuilder.sb`:
 built for this machine with the release profile into `target/tools/`, run
 by `sable tool` and by the build scripts whose `allowExec` names them;
@@ -1957,7 +1957,7 @@ beside the compiler; but the release's cache was of no use to it:
   for in `$SABLE_HOME/cache` only, so every body of the library was bound
   and lowered (about 1 s).
 
-`sable cache warm --into` makes all three now (`IncrementalBuild.warmChecked`),
+`sable cache warm --output` makes all three now (`IncrementalBuild.warmChecked`),
 and they are read from the release's cache too (`LibraryCheck.kept`). The
 job measures the compiler packaged as a release is, as the C#'s rows were.
 Three rounds in turn of `baseline.py --runs 3`, both compilers packaged as a

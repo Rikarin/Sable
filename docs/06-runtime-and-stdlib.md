@@ -4409,13 +4409,15 @@ imports nothing and reads its zones through `Sable.Core`'s `Runtime`.
   `DiskFileSystem` has none of its own. An empty root is the current
   directory, as an empty path that another is joined to is everywhere in
   the library, never the disk's root; one that ends in a separator, as "/",
-  gets no second one, as "//name" is another machine on Windows. A
-  provider's change tokens (`Watch(filter)`) are not on `FileSystem`
-  (#608): the disk's changes are `FileWatcher`'s, which configuration's
-  reload already uses, and memory and what is embedded do not change but
-  by the program's own writes; a cache's entry that goes with a change
-  takes a `CancellationToken` (`CacheEntryOptions.expiresWhen`), which a
-  watcher's events cancel.
+  gets no second one, as "//name" is another machine on Windows.
+  `FileSystem.watch(filter)` returns a `CancellationToken` canceled on the
+  first matching change. `DiskFileSystem` uses a `FileWatcher` on the
+  directory before the first pattern or the final file name. A `.Rescan`
+  also counts as a change. `InMemoryFileSystem` watches its own changes,
+  including writes to files loaded from embedded resources.
+  `CompositeFileSystem` links the tokens from all its layers, so a match
+  in any layer cancels the token. Call `watch` again for the next change.
+  A cache entry can expire on that token (`CacheEntryOptions.expiresWhen`).
 
 ### Processes and signals
 

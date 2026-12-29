@@ -710,6 +710,29 @@ int64_t sable_net_adopt(int64_t given) {
     return net_open(socket_adopt((int)(given & 0x7FFFFFFF), (int)(given >> 32)), REACTOR_READABLE | REACTOR_WRITABLE);
 }
 
+// The socket's descriptor, the caller's to close, and its handle closed as by
+// sable_net_close: nonblocking still, and closed on exec. Or -1, with
+// net_error saying why: NET_ERROR_UNSUPPORTED, the socket left as it was,
+// where sable_net_adopt takes none.
+int64_t sable_net_give(int64_t handle) {
+#if defined(_WIN32) || defined(__wasi__)
+    (void)handle;
+    net_last_status = NET_FAILED;
+    net_last_failure.kind = NET_ERROR_UNSUPPORTED;
+    net_last_failure.code = 0;
+    return -1;
+#else
+    PlatformSocket given = io_source_end(handle, true);
+    if (given < 0) {
+        net_closed();
+        return -1;
+    }
+
+    net_last_status = NET_DONE;
+    return given;
+#endif
+}
+
 // No more written: the other end reads to its end. Or no more read.
 void sable_net_shutdown(int64_t handle, bool writing) {
     PlatformSocket at;

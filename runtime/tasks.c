@@ -2116,10 +2116,13 @@ bool sable_net_close_held_for_tests(int64_t held, bool go_on) {
 // another thread, which itself waits for no task and runs none of the
 // program's code: for calls on the socket, none of which waits, for the
 // pipe's callback, which only queues tasks, and for the system.
-static void io_source_close(int64_t handle) {
+//
+// With 'gives' the socket itself is left open, the caller's from now on, and
+// given; -1 where another closed it, or took it, first.
+static PlatformSocket io_source_end(int64_t handle, bool gives) {
     IoSource *source = source_at(handle);
     if (source == NULL) {
-        return;
+        return -1;
     }
 
     spin_lock(&source->lock);
@@ -2129,7 +2132,7 @@ static void io_source_close(int64_t handle) {
             io_close_wait(spins);
         }
 
-        return;
+        return -1;
     }
 
     PlatformSocket socket = source->socket;
@@ -2156,11 +2159,19 @@ static void io_source_close(int64_t handle) {
         io_close_wait(spins);
     }
 
-    source_close(socket, kind);
+    if (!gives) {
+        source_close(socket, kind);
+    }
+
     __atomic_store_n(&source->closing, 0, __ATOMIC_RELEASE);
     io_resume_all(readers);
     io_resume_all(writers);
     io_source_free(source);
+    return gives ? socket : -1;
+}
+
+static void io_source_close(int64_t handle) {
+    io_source_end(handle, false);
 }
 
 // The call found the socket would block: not ready that way, unless the

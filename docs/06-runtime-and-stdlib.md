@@ -7226,6 +7226,40 @@ other libraries, differ:
 
 `IoError` says why, in cases the systems' codes are sorted into.
 
+*A connection handed to another process.* `takeDescriptor()` takes a socket's
+descriptor out of it, `UnixStream.write(_:descriptors:)` sends it, and
+`adopting(descriptor:)` makes a socket of the one that came (SCM_RIGHTS:
+Linux and macOS). Here a server accepts, and a worker process, connected to it
+over a Unix socket, answers:
+
+```sable
+// Has the worker answer every client that comes.
+fn serve(_ listener: TcpListener, by worker: UnixStream) async throws {
+    while true {
+        let connection = try await listener.accept()
+        // Closed here once it is sent; the worker has its own.
+        try await worker.write([1], descriptors: [try connection.takeDescriptor()])
+    }
+}
+
+// The worker, a process of its own: until the server is gone.
+fn work(for server: UnixStream) async throws {
+    var descriptors: OwnedFd[] = []
+    while !(try await server.read(upTo: 1, descriptors: &descriptors)).isEmpty {
+        var descriptor = descriptors.removeLast()
+        let connection = try TcpStream.adopting(descriptor: Int(descriptor.descriptor))
+        _ = descriptor.release()
+        let request = try await connection.read(upTo: 100)
+        try await connection.write("\(Process.id()) read \(request.count) bytes".utf8Bytes())
+    }
+}
+```
+
+Bytes the client has sent already are not lost by it: the sockets keep none
+of their own, so what no read has given is in the system's buffer, and goes
+with the connection. `AdoptedSocketTests.aWorkerProcessAnswersTheClientsTheServerAccepts`
+runs it as it stands here.
+
 **Ping, raw sockets, changes and statistics** (#226):
 
 - *Ping* sends an ICMP echo by the socket of ICMP datagrams that macOS gives

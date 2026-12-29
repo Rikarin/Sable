@@ -22,9 +22,9 @@ VB and C# share a layer that neither quite fits.
 ### Swift Intermediate Language
 `github.com/swiftlang/swift`, `docs/SIL/` (formerly `docs/SIL.rst`).
 
-The single most important document for Phase 2–3. SIL exists precisely because
-ARC optimization and ownership checking cannot be done on LLVM IR, which is the
-same reason Sable needs it.
+The single most important document for the middle of the compiler. SIL exists
+precisely because ARC optimization and ownership checking cannot be done on
+LLVM IR, which is the same reason Sable needs it.
 
 **Take:** the ownership model (`@owned` / `@guaranteed` / `@trivial`), the
 ownership verifier, textual SIL as a testing format, and the pass pipeline
@@ -47,9 +47,8 @@ and `llvm.org/docs/CodeGenerator.html`.
 high-level language actually lowers — particularly how they model value
 witnesses and dynamic layout.
 
-### LLVMSharp
-`github.com/dotnet/LLVMSharp` — the C# bindings for the LLVM-C API, which is
-what Phase 2 builds against. Check the LLVM version it tracks before committing.
+The compiler uses LLVM through its C API, called from Sable: the headers of
+`llvm/include/llvm-c/` are its reference, and `05-toolchain.md §5.8` says how.
 
 ### Books
 - **Cooper & Torczon, *Engineering a Compiler* (3rd ed.)** — the standard
@@ -57,7 +56,7 @@ what Phase 2 builds against. Check the LLVM version it tracks before committing.
   ones you will actually reread.
 - **Nystrom, *Crafting Interpreters*** (`craftinginterpreters.com`, free) —
   the best explanation of recursive-descent parsing and error recovery written.
-  Read Part II before writing the Phase 0 parser.
+  Read Part II before changing the parser.
 - **Appel, *Modern Compiler Implementation in ML*** — for SSA construction and
   dataflow framing, which is what the SIL passes are built on.
 
@@ -76,7 +75,7 @@ what Phase 2 builds against. Check the LLVM version it tracks before committing.
 - **Maranget, "Warnings for pattern matching" (JFP 17(3), 2007)** — the
   exhaustiveness and usefulness algorithm, including witness generation. This
   is what Rust implements. Also **"Compiling pattern matching to good decision
-  trees" (ML Workshop 2008)** for the lowering in Phase 2.
+  trees" (ML Workshop 2008)** for the lowering.
 - **Swift's generics implementation** — `docs/Generics/` in the Swift
   repository, which covers the requirement machine, associated-type inference,
   and conditional conformance. The only serious public treatment of
@@ -137,7 +136,7 @@ Sable's design is least settled.
   language that achieves memory safety with no reference counting and no
   lifetime annotations, using subscripts and projections instead of references.
   The most intellectually serious alternative to Sable's whole approach, and
-  the one to read if root inference fails in Phase 3.
+  the one to read if root inference fails.
 - **Vale** — `vale.dev`. Generational references: a cheap runtime check in
   place of static lifetime proof. A fallback design if the static analysis
   proves too restrictive in practice.
@@ -198,14 +197,14 @@ Sable's design is least settled.
   and `github.com/dart-lang/pub` — the resolver algorithm, and specifically
   its ability to *explain* a failure.
 - **Salsa** (`github.com/salsa-rs/salsa`) — the incremental-computation
-  framework extracted from rustc's query system. The model for Phase 5.
+  framework extracted from rustc's query system. The model for `05-toolchain.md §5.4`.
 - **Language Server Protocol** (`microsoft.github.io/language-server-protocol/`)
   — and `rust-analyzer` as the best-engineered open implementation, especially
   for how it handles incompleteness and cancellation.
 - **gofmt's rationale** — Rob Pike's "Go: Ten years and climbing" and the
   original gofmt discussions, for why the formatter must have no options.
 - **Reproducible Builds** (`reproducible-builds.org`) — required reading
-  before Phase 7's release engineering.
+  for release engineering.
 
 ---
 
@@ -226,14 +225,15 @@ repository before repeating them anywhere.
 
 ---
 
-## 7.7 A suggested reading order for Phase 0
+## 7.7 Where to start
 
-1. *Crafting Interpreters*, Part II — one week
-2. Roslyn's `GreenNode` and `SyntaxNode` sources — one week
-3. Maranget's pattern-matching papers — two days
-4. Dunfield & Krishnaswami — two days
-5. Swift's SIL documentation — one week
-6. The Goose README, carefully, with notes — one day
-7. Hylo's mutable-value-semantics papers — two days, as the control group
+Before changing a part of the compiler (`compiler/src/`):
 
-Then write the lexer.
+- the lexer or the parser (`Syntax/`): *Crafting Interpreters*, Part II, then
+  Roslyn's `GreenNode` and `SyntaxNode`
+- patterns: Maranget's papers
+- type inference: Dunfield & Krishnaswami
+- SIL and its passes (`SIL/`): Swift's SIL documentation
+- roots, regions and inline layout: the Goose README, then Hylo's papers on
+  mutable value semantics for the other way
+- the emitter (`CodeGen/`): LLVM's language reference

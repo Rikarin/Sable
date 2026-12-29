@@ -181,8 +181,8 @@ others. Mistakes that have broken CI before:
 - `Fixes #N` only when every "Done when" item of the issue is truly met;
   otherwise `Part of #N`.
 - A report or issue says what was not run or not verified, plainly.
-- The issues are the roadmap: #1 (standard library parity) and #328 (what
-  the Vixen port needs).
+- The open issues are the roadmap: by their labels `compiler`, `stdlib` and
+  `runtime`, an `area: ...` and a `priority: ...`.
 
 ## Several issues at once
 

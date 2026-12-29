@@ -47,8 +47,8 @@ every box is at rest
 ```
 
 `build.sb` links what `bind-jolt.sh` left in `native/`: the shim, Jolt, and the
-C++ library. With `JOLT_SOURCE` and `JOLT_BUILD` set, the repository's
-`JoltExampleTests` does all of this in a copy of the example.
+C++ library. No test of the repository builds this example, as it needs Jolt;
+the example's own (`sable test`) holds it where Jolt is.
 
 ## What the bindings leave out
 

@@ -1335,6 +1335,7 @@ extension Binder {
     }
 
     fn lookupMemberCore(_ type: TypeSymbol, _ name: String, _ outer: TypeSubstitution, _ visited: inout TypeSymbol[], _ selfType: TypeSymbol, _ wanted: ((Symbol) -> Bool)?) -> MemberLookup? {
+        compilation.typesLookedIn += 1
         if !Binder.visit(type, &visited) {
             return none
         }
@@ -1437,36 +1438,27 @@ extension Binder {
             }
 
             // A base is read with this type's arguments first.
-            var bases: TypeSymbol[] = []
+            let given = Binder.mostRefinedFirst(basesHere(named))
+            let read = given.map { Conversions.refined($0, by: named, substitution, of: selfType) }
             var heldBack: String? = none
-            for base in Binder.mostRefinedFirst(basesHere(named)) {
-                let read = Conversions.refined(base, by: named, substitution, of: selfType)
-                if named.conditionOf(base) != none {
-                    // Its condition is asked only where the member is there.
-                    var seen = visited
-                    if lookupMemberCore(read, name, substitution, &seen, selfType, wanted) == none {
-                        continue
-                    }
-
-                    if let missing = withheld(named, base, selfType) {
-                        heldBack = heldBack ?? missing
-                        continue
-                    }
+            for i in 0..<given.count {
+                // Its condition is asked only where the member is there, and
+                // that is looked for once: with a second time for each, a
+                // chain of them doubles the work at every level (#6411).
+                let before = named.conditionOf(given[i]) == none ? none : visited
+                guard let inherited = lookupMemberCore(read[i], name, substitution, &visited, selfType, wanted) else {
+                    continue
                 }
 
-                bases.append(read)
-            }
-
-            for i in 0..<bases.count {
-                if let inherited = lookupMemberCore(bases[i], name, substitution, &visited, selfType, wanted) {
-                    // And the overloads the protocols after it add.
-                    var rest: TypeSymbol[] = []
-                    for j in (i + 1)..<bases.count {
-                        rest.append(bases[j])
-                    }
-
-                    return withProtocolOverloads(inherited, rest, name, substitution, &visited, selfType, wanted)
+                if let unvisited = before, let missing = withheld(named, given[i], selfType) {
+                    heldBack = heldBack ?? missing
+                    visited = unvisited
+                    continue
                 }
+
+                // And the overloads the protocols after it add.
+                let next = i + 1
+                return withProtocolOverloads(inherited, read.dropFirst(next).toArray(), name, substitution, &visited, selfType, wanted, isConditional: { named.conditionOf(given[next + $0]) != none }, isHeld: { self.withheld(named, given[next + $0], selfType) == none })
             }
 
             // It is there where the type meets what an extension asks of it.
@@ -1606,17 +1598,35 @@ extension Binder {
     /// superclass) give that none of them hides: overloads, told apart by
     /// their labels, and what two protocols that have nothing to do with
     /// each other both give, which a call finds ambiguous (#2505).
-    fn withProtocolOverloads(_ found: MemberLookup, _ bases: TypeSymbol[], _ name: String, _ outer: TypeSubstitution, _ visited: inout TypeSymbol[], _ selfType: TypeSymbol, _ wanted: ((Symbol) -> Bool)?) -> MemberLookup {
+    /// Of a base that is there under a condition ('isConditional', by its
+    /// index), whether that is met ('isHeld') is asked once it has the member.
+    fn withProtocolOverloads(
+        _ found: MemberLookup,
+        _ bases: TypeSymbol[],
+        _ name: String,
+        _ outer: TypeSubstitution,
+        _ visited: inout TypeSymbol[],
+        _ selfType: TypeSymbol,
+        _ wanted: ((Symbol) -> Bool)?,
+        isConditional: (Int) -> Bool = { _ in false },
+        isHeld: (Int) -> Bool = { _ in true }
+    ) -> MemberLookup {
         var members = found.members
         var replacedAny = false
         var substitution = found.substitution
         var instances = substitution.instances
-        for baseType in bases {
-            guard let base = baseType as? NamedTypeSymbol, base.typeKind == .Protocol || base.typeKind == .Class else {
+        for i in 0..<bases.count {
+            guard let base = bases[i] as? NamedTypeSymbol, base.typeKind == .Protocol || base.typeKind == .Class else {
                 continue
             }
 
-            guard let inherited = lookupMemberCore(baseType, name, outer, &visited, selfType, wanted) else {
+            let before = isConditional(i) ? visited : none
+            guard let inherited = lookupMemberCore(base, name, outer, &visited, selfType, wanted) else {
+                continue
+            }
+
+            if let unvisited = before, !isHeld(i) {
+                visited = unvisited
                 continue
             }
 

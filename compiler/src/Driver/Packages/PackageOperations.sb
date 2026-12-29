@@ -138,14 +138,7 @@ struct PackageOperations {
 
         let original = try Scaffold.original(member.manifestPath)
         let edited = try SableManifestEditor.set(original, member.manifestPath, SableManifestEditor.fieldFor(dev), name, element)
-        try PackageOperations.saveSable(member.manifestPath, original, edited)
-
-        do {
-            _ = try PackageGraph.resolve(try Workspace.load(member.directory))
-        } catch {
-            try Scaffold.writeText(member.manifestPath, original)
-            throw error
-        }
+        try PackageOperations.change(member, original, edited)
 
         var what = requirement?.text ?? ""
         if let repository = git {
@@ -158,27 +151,27 @@ struct PackageOperations {
     }
 
     /// 'sable remove <pkg>': takes the dependency out of the manifest and
-    /// the lock file.
+    /// the lock file. Undone when what is left does not resolve.
     static fn remove(_ member: LocalPackage, _ name: String) throws(PackageError) {
         let original = try Scaffold.original(member.manifestPath)
         guard let edited = try SableManifestEditor.remove(original, member.manifestPath, name) else {
             throw PackageError("\(member.name) has no dependency called '\(name)'")
         }
 
-        try PackageOperations.saveSable(member.manifestPath, original, edited)
-
-        _ = try PackageGraph.resolve(try Workspace.load(member.directory))
+        try PackageOperations.change(member, original, edited)
         GlobalOptions.status("    Removing \(name) from \(member.name)")
     }
 
-    /// Writes an edited 'package.sb', and puts the original back if it no
-    /// longer evaluates.
-    static fn saveSable(_ path: String, _ original: String, _ edited: String) throws(PackageError) {
-        try Scaffold.writeText(path, edited)
+    /// Writes a member's edited 'package.sb' and brings the lock file up to
+    /// date, and puts the original back if it no longer evaluates, or its
+    /// dependencies do not resolve.
+    static fn change(_ member: LocalPackage, _ original: String, _ edited: String) throws(PackageError) {
+        try Scaffold.writeText(member.manifestPath, edited)
         do {
-            _ = try ManifestFiles.load(Path.directory(path))
+            _ = try ManifestFiles.load(member.directory)
+            _ = try PackageGraph.resolve(try Workspace.load(member.directory))
         } catch {
-            try Scaffold.writeText(path, original)
+            try Scaffold.writeText(member.manifestPath, original)
             throw error
         }
     }
@@ -755,7 +748,8 @@ struct PackageOperations {
                 do {
                     try Directory.create(temporary, recursive: true)
                     try File.copy(from: Path.join(source, SourceStore.checksumFile), to: Path.join(temporary, SourceStore.checksumFile), overwrite: false)
-                    try PackageOperations.copy(source, temporary)
+                    // When a build last used the cache's copy says nothing here.
+                    try PackageOperations.copy(source, temporary, but: SourceStore.usedFile)
                     if Directory.exists(target) {
                         try Directory.remove(target, recursive: true)
                     }
@@ -808,9 +802,10 @@ struct PackageOperations {
         return metadata.kind == .Directory
     }
 
-    static fn copy(_ source: String, _ target: String) throws(IoError) {
+    /// Copies a folder's files, but one directly in it of the name 'left'.
+    static fn copy(_ source: String, _ target: String, but left: String? = none) throws(IoError) {
         try Directory.create(target, recursive: true)
-        for name in try Directory.list(source) {
+        for name in try Directory.list(source) where name != left {
             let from = Path.join(source, name)
             let to = Path.join(target, name)
             if Directory.exists(from) {

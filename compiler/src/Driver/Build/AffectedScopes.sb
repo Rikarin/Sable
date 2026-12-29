@@ -224,6 +224,7 @@ struct AffectedScopes {
     static fn of(_ root: String, _ workspaceRoot: String, _ packages: LocalPackage[]) throws(PackageError) -> AffectedScope {
         var units: AffectedUnit[] = []
         var dependencies: Dictionary<String, String[]> = [:]
+        var handedOn: Dictionary<String, String[]> = [:]
         var generatorInputs: (packageName: String, patterns: PathPatterns)[] = []
         var reaches: ReachScope[] = []
         var generating: Set<String>? = none
@@ -307,6 +308,9 @@ struct AffectedScopes {
             var direct: String[] = []
             for dependency in owner.manifest.dependencies {
                 direct.append(dependency.name)
+                if dependency.isPublic {
+                    handedOn[owner.name, default: []].append(dependency.name)
+                }
             }
 
             for dependency in owner.manifest.devDependencies {
@@ -331,10 +335,35 @@ struct AffectedScopes {
         }
 
         var scope = AffectedScope(units: units, inputs: inputs, packages: packages.map { AffectedScopes.relative(root, $0.directory) })
-        scope.dependencies = dependencies
+        scope.dependencies = AffectedScopes.withHandedOn(dependencies, handedOn)
         scope.generatorInputs = generatorInputs
         scope.reaches = reaches
         return scope
+    }
+
+    /// What each package depends on, with what those hand on to it
+    /// ('isPublic: true', docs/08 §8.2), whose generators run over it too.
+    static fn withHandedOn(_ dependencies: Dictionary<String, String[]>, _ handedOn: Dictionary<String, String[]>) -> Dictionary<String, String[]> {
+        if handedOn.isEmpty {
+            return dependencies
+        }
+
+        var all = dependencies
+        for (name, direct) in dependencies {
+            var given = direct
+            var at = 0
+            while at < given.count {
+                for next in handedOn[given[at]] ?? [] where !given.contains(next) {
+                    given.append(next)
+                }
+
+                at += 1
+            }
+
+            all[name] = given
+        }
+
+        return all
     }
 
     /// A package's generators, a unit of the attributes they answer to, and
@@ -351,17 +380,7 @@ struct AffectedScopes {
 
         var found: AffectedUnit[] = []
         let generators = try AffectedScopes.unit(root, owner, SourceGenerators.directoryName, .Generators, generatorSet.files.map { $0.path }, none, [])
-        let (types, members, _) = generatorSet.attributes
-        var answered = Set<String>()
-        for name in types {
-            answered.insert(name)
-        }
-
-        for name in members {
-            answered.insert(name)
-        }
-
-        generators.attributes = answered
+        generators.attributes = Set(generatorSet.attributes.names)
         generators.always = generatorSet.generators.contains(where: { $0.kind == .Package && $0.always })
         found.append(generators)
 

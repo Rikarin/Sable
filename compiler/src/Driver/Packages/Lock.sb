@@ -98,14 +98,32 @@ final class LockFile {
         builder.append("]\n")
     }
 
-    /// The strings of a package's list; none of what is not one.
-    static fn strings(_ table: TomlValue, _ key: String) -> String[] {
-        guard let listed = table.get(key), listed.isArray else {
+    /// The strings of a package's list; none where it has no such list, and
+    /// an error for one that is not a list of strings.
+    static fn strings(_ table: TomlValue, _ key: String, _ file: String) throws(PackageError) -> String[] {
+        guard let listed = table.get(key) else {
             return []
         }
 
-        return listed.items.filter { $0.isString }.map { $0.text }
+        guard listed.isArray else {
+            throw LockFile.damaged(file, table.keyPosition(key).line, "'\(key)' is a list of strings, not \(listed.kindName)")
+        }
+
+        var strings: String[] = []
+        for item in listed.items {
+            guard item.isString else {
+                throw LockFile.damaged(file, item.position.line, "'\(key)' is a list of strings, and has \(item.kindName) in it")
+            }
+
+            strings.append(item.text)
+        }
+
+        return strings
     }
+
+    /// A lock file that says what sable never writes, at that line.
+    static fn damaged(_ file: String, _ line: Int, _ what: String) -> PackageError =>
+        PackageError("\(file):\(line): the lock file is damaged: \(what); take it back from where it was right, or delete it, and the next build chooses every version again")
 
     /// The lock file 'text' says; or that it cannot be read.
     static fn parse(_ text: String, _ file: String = "sable.lock") throws(PackageError) -> LockFile {
@@ -121,7 +139,11 @@ final class LockFile {
         }
 
         var packages: LockedPackage[] = []
-        if let array = root.get("package"), array.isArray && array.isArrayOfTables {
+        if let array = root.get("package") {
+            if !array.isArray || !array.isArrayOfTables {
+                throw LockFile.damaged(file, root.keyPosition("package").line, "each package is a '[[package]]', and this 'package' is \(array.kindName)")
+            }
+
             for table in array.items {
                 let name = try LockFile.required(table, "name", file)
                 let versionText = try LockFile.required(table, "version", file)
@@ -133,11 +155,15 @@ final class LockFile {
                     throw PackageError("\(file): the lock file is damaged: '\(versionText)' is not a version: \(error.description())")
                 }
 
+                if let sum = table.get("checksum"), !sum.isString {
+                    throw LockFile.damaged(file, table.keyPosition("checksum").line, "'checksum' is a string, not \(sum.kindName)")
+                }
+
                 if let problem = LockFile.problem(name, source, table.string("checksum")) {
                     throw PackageError("\(file):\(table.position.line): the lock file is damaged: \(problem); take this [[package]] out of it, and the next build chooses again")
                 }
 
-                packages.append(LockedPackage(name: name, version: packageVersion, source: source, checksum: table.string("checksum"), dependencies: LockFile.strings(table, "dependencies"), owners: LockFile.strings(table, "owners")))
+                packages.append(LockedPackage(name: name, version: packageVersion, source: source, checksum: table.string("checksum"), dependencies: try LockFile.strings(table, "dependencies", file), owners: try LockFile.strings(table, "owners", file)))
             }
         }
 

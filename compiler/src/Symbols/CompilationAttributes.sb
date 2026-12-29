@@ -55,8 +55,9 @@ struct AttributeTargets {
 
     /// What '@deprecated' and '@available' may be written on: what is used by
     /// its name, or gives what is, as an extension does. An accessor is used
-    /// by its property's (#2579).
-    static let named: Int = AttributeTargets.declarations & ~AttributeTargets.accessor
+    /// by its property's (#2579), and a parameter by its function's, which
+    /// has it on every platform (#6419).
+    static let named: Int = AttributeTargets.declarations & ~AttributeTargets.accessor & ~AttributeTargets.parameter
 
     /// What '@MainActor' may be written on: what has code or state of its own
     /// that others reach by its name. An accessor is reached by its property's,
@@ -536,6 +537,8 @@ extension Compilation {
                     instead = "; write it on the property or the subscript, whose every use then runs there"
                 } else if target == AttributeTargets.accessor && (name == "deprecated" || name == "available") {
                     instead = "; write it on the property or the subscript, whose every use it then speaks of"
+                } else if target == AttributeTargets.parameter && (name == "deprecated" || name == "available") {
+                    instead = ", which every call of its function has: write it on the function, or on an overload that has the parameter"
                 }
 
                 reportDeclaration(.ERR_AttributeDoesNotApply, attribute.node.span, "'@\(name)' applies to \(known.1), not to \(noun)\(instead)")
@@ -545,7 +548,7 @@ extension Compilation {
             // A generator is run by the program the compiler makes of a
             // package's generators/ directory (docs/08 §8.1); a function
             // anywhere else would be compiled and never run.
-            if name == "generator" && !Compilation.isInGeneratorsDirectory(tree.path) {
+            if name == "generator" && !Compilation.isOfGeneratorProgram(tree) {
                 reportDeclaration(
                     .ERR_AttributeDoesNotApply,
                     attribute.node.span,
@@ -1008,6 +1011,10 @@ extension Compilation {
             }
 
             var message = "there is no attribute '@\(name)'"
+            if let package = tree.options.generatorsElsewhere[name] {
+                message += ": the package '\(package)' has it, whose generators this one does not see; add it to the dependencies, or have the dependency that uses it hand it on with 'isPublic: true' (docs/08 §8.2)"
+            }
+
             if let other = attributeType(attribute, scope) as? NamedTypeSymbol, core.attribute != none {
                 message = "'\(other.toDisplayString())' is not an attribute: an attribute of the program's own is a struct conforming to 'Attribute'"
             }
@@ -1495,9 +1502,25 @@ extension Compilation {
         return none
     }
 
-    /// Whether a file is part of a package's generator program: under a
-    /// 'generators/' directory, but not its 'tests/', whose cases are
-    /// compiled as the package's other files are.
+    /// Whether a file is part of a package's generator program, the files
+    /// under the 'generators/' directory beside its 'src/'. What parsed it
+    /// says so where it knows (ParseOptions.isGeneratorProgram), and a file
+    /// compiled as a package's is not one, whatever its directories are
+    /// called (#6416). The standard library's are in their module's directory.
+    static fn isOfGeneratorProgram(_ tree: SourceFile) -> Bool {
+        if tree.options.isGeneratorProgram == true {
+            return true
+        }
+
+        if (tree.options.isGeneratorProgram != none || tree.packageName != none) && !CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(tree)) {
+            return false
+        }
+
+        return Compilation.isInGeneratorsDirectory(tree.path)
+    }
+
+    /// Whether a path is under a 'generators/' directory, but not its
+    /// 'tests/', whose cases are compiled as the package's other files are.
     static fn isInGeneratorsDirectory(_ fileName: String) -> Bool {
         var parts: String[] = []
         var part = ""
@@ -1599,6 +1622,11 @@ extension Compilation {
 
         if name == "logMessage" && !(arguments.count == 2 && arguments[0].nameToken == none && arguments[1].nameToken == none && Compilation.isString(arguments[1].expression)) {
             reportDeclaration(.ERR_MalformedAttribute, span, "'@logMessage' takes a level and a template, as a string: '@logMessage(.Info, \"Order {id} shipped\")'")
+            return
+        }
+
+        if name == "derive" || name == "align" || name == "inline" || name == "reflectable", let label = arguments.first(where: { $0.nameToken != none })?.nameToken {
+            reportDeclaration(.ERR_MalformedAttribute, span, "'@\(name)' takes no label '\(label.name):' on what it is given: leave it out")
             return
         }
 

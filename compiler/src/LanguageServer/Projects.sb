@@ -38,25 +38,17 @@ final class LanguageProjectFile {
     let path: String
     let features: String[]
 
-    /// The attributes its package's generators answer to on types (docs/08).
-    let generatorAttributes: String[]
+    /// The attributes of the generators its package sees (docs/08).
+    let generatorAttributes: GeneratorAttributes
 
-    /// The attributes its package's generators read on fields and cases.
-    let generatorMemberAttributes: String[]
-
-    /// Those of them that say '@expressionOnly' of what they are on.
-    let generatorExpressionOnly: Dictionary<String, String>
-
-    init(_ path: String, _ features: String[], _ generatorAttributes: String[], _ generatorMemberAttributes: String[], _ generatorExpressionOnly: Dictionary<String, String>) {
+    init(_ path: String, _ features: String[], _ generatorAttributes: GeneratorAttributes) {
         self.path = path
         self.features = features
         self.generatorAttributes = generatorAttributes
-        self.generatorMemberAttributes = generatorMemberAttributes
-        self.generatorExpressionOnly = generatorExpressionOnly
     }
 
     /// The same file elsewhere, or another beside it.
-    fn at(_ path: String) -> LanguageProjectFile => LanguageProjectFile(path, features, generatorAttributes, generatorMemberAttributes, generatorExpressionOnly)
+    fn at(_ path: String) -> LanguageProjectFile => LanguageProjectFile(path, features, generatorAttributes)
 }
 
 /// A package as the server compiles it, which the driver works out from its
@@ -108,18 +100,17 @@ final class LanguageProject {
     /// directory is then the entry file's path.
     var package: LanguageProject? = none
 
-    /// The attributes its generators answer to on types, which its files may write (docs/08).
-    var generatorAttributes: String[] = []
-
-    /// The attributes its generators read on fields and cases.
-    var generatorMemberAttributes: String[] = []
-
-    /// Those of them that say '@expressionOnly' of what they are on.
-    var generatorExpressionOnly: Dictionary<String, String> = [:]
+    /// The attributes of the generators it sees, which its files may write (docs/08).
+    var generatorAttributes: GeneratorAttributes = GeneratorAttributes()
 
     /// The generator programs its files may use, its own and its
     /// dependencies': what completion offers as attributes (#1240).
     var generatorSets: GeneratorSet[] = []
+
+    /// Whether it is a package's generator program, whose functions alone
+    /// '@generator' is for (docs/08 §8.1); none where a file's path says it,
+    /// as in the standard library, whose modules each have their own.
+    var isGeneratorProgram: Bool? = none
 
     /// A package the workspace's depend on, or the standard library's copy
     /// the editor is shown (#1172): not the workspace's own. A file of it
@@ -161,9 +152,8 @@ final class LanguageProject {
         project.programs = programs
         project.package = package
         project.generatorAttributes = generatorAttributes
-        project.generatorMemberAttributes = generatorMemberAttributes
-        project.generatorExpressionOnly = generatorExpressionOnly
         project.generatorSets = generatorSets
+        project.isGeneratorProgram = isGeneratorProgram
         project.isDependency = isDependency
         project.generatorInputs = generatorInputs
         project.claims = claims
@@ -247,7 +237,8 @@ final class ProjectLayout {
             let directory = LspWorkspace.trimmedSeparator(LspWorkspace.fullPath(project.directory))
             let package = project.package.map { LspWorkspace.trimmedSeparator(LspWorkspace.fullPath($0.directory)) }
             let target = targets[package ?? directory] ?? AnalysisTarget()
-            var options = target.applied(to: ProjectLayout.optionsWith(project.features, project.generatorAttributes, project.generatorMemberAttributes, project.generatorExpressionOnly))
+            var options = target.applied(to: ProjectLayout.optionsWith(project.features, project.generatorAttributes))
+            options.isGeneratorProgram = project.isGeneratorProgram
             if let held = project.minimumOs {
                 options.minimumOs = held(options.targetOs, options.targetArch)
             }
@@ -398,20 +389,14 @@ final class ProjectLayout {
 
     /// What a package's file is parsed with: its features, and the
     /// attributes its generators take (docs/08), for the machine given.
-    static fn optionsWith(
-        _ features: String[], _ generatorAttributes: String[], _ generatorMemberAttributes: String[], _ generatorExpressionOnly: Dictionary<String, String>,
-        _ base: ParseOptions = LspWorkspace.options
-    ) -> ParseOptions {
-        // An attribute with a message is one of the members'.
-        if features.isEmpty && generatorAttributes.isEmpty && generatorMemberAttributes.isEmpty {
+    static fn optionsWith(_ features: String[], _ generatorAttributes: GeneratorAttributes, _ base: ParseOptions = LspWorkspace.options) -> ParseOptions {
+        if features.isEmpty && generatorAttributes.isEmpty {
             return base
         }
 
         var options = base
         options.features = Set(features)
-        options.generatorAttributes = Set(generatorAttributes)
-        options.generatorMemberAttributes = Set(generatorMemberAttributes)
-        options.generatorExpressionOnly = generatorExpressionOnly
+        generatorAttributes.apply(to: &options)
         return options
     }
 
@@ -420,7 +405,8 @@ final class ProjectLayout {
     static fn sameOptions(_ a: ParseOptions, _ b: ParseOptions) -> Bool {
         return a.targetOs == b.targetOs && a.targetArch == b.targetArch && a.minimumOsVersion == b.minimumOsVersion && ProjectLayout.sameSet(a.symbols, b.symbols)
             && ProjectLayout.sameSet(a.features, b.features) && ProjectLayout.sameSet(a.generatorAttributes, b.generatorAttributes)
-            && ProjectLayout.sameSet(a.generatorMemberAttributes, b.generatorMemberAttributes) && a.generatorExpressionOnly == b.generatorExpressionOnly
+            && ProjectLayout.sameSet(a.generatorMemberAttributes, b.generatorMemberAttributes) && a.generatorExpressionOnly == b.generatorExpressionOnly && a.generatorsElsewhere == b.generatorsElsewhere
+            && a.isGeneratorProgram == b.isGeneratorProgram
     }
 
     static fn sameSet(_ a: Set<String>, _ b: Set<String>) -> Bool {
@@ -456,8 +442,10 @@ final class DependencyTrees {
         let machine = ParseOptions(targetOs: target.targetOs, targetArch: target.targetArch, minimumOs: target.minimumOs)
         var found: SourceFile[] = []
         for file in project.dependencies {
-            let options = ProjectLayout.optionsWith(file.features, file.generatorAttributes, file.generatorMemberAttributes, file.generatorExpressionOnly, machine)
+            var options = ProjectLayout.optionsWith(file.features, file.generatorAttributes, machine)
             let document = snapshot.documents[LspWorkspace.fullPath(file.path)]
+            // Its own package's project says whether it is a generator's.
+            options.isGeneratorProgram = document?.file.options.isGeneratorProgram
             if let known = document, ProjectLayout.sameOptions(known.file.options, options) {
                 found.append(known.file)
                 continue
@@ -477,7 +465,7 @@ final class DependencyTrees {
 
             var features = file.features
             features.sort(by: { compareText($0, $1) < 0 })
-            let key = "\(file.path)\n\(machine.targetOs) \(machine.targetArch) \(machine.minimumOsVersion.map({ OsVersions.display($0) }) ?? "")\n\(features.joined(separator: ","));\(file.generatorAttributes.joined(separator: ","));\(file.generatorMemberAttributes.joined(separator: ","));\(ParseOptions.text(ofMessages: file.generatorExpressionOnly))"
+            let key = "\(file.path)\n\(machine.targetOs) \(machine.targetArch) \(machine.minimumOsVersion.map({ OsVersions.display($0) }) ?? "")\n\(features.joined(separator: ","));\(file.generatorAttributes.text)"
             if let kept = trees[key], kept.parsed.text == text {
                 found.append(kept)
                 continue

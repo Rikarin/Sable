@@ -1154,7 +1154,25 @@ def optional_summary(valobj, internal_dict):
     case, payload = _active_case(valobj)
     if case is None:
         return "<invalid case>"
-    return "none" if case != "Some" else _describe(payload)
+    return "none" if case != "Some" else _some_text(payload)
+
+
+def _ends_in_none(value):
+    """Whether an optional is none, or holds one that is, however deep."""
+    try:
+        while isinstance(value, _Optional) or isinstance(value, lldb.SBValue) and _is_optional(value):
+            value = _held(value, "it")
+            if value is None:
+                return True
+    except SableExpressionError:
+        pass
+    return False
+
+
+def _some_text(payload):
+    """What an optional that is not none shows: what it holds, and of a none there that it is held, 'some(none)'."""
+    text = _describe(payload)
+    return "some(%s)" % text if payload is not None and _ends_in_none(payload) else text
 
 
 # ---------------------------------------------------------------------------
@@ -1871,7 +1889,7 @@ class DynamicView(object):
         if held is not None and held.size > 0:
             self.payload = _value_at(self.valobj, self.case, self.address + layout[1], held)
         if info.kind == OPTIONAL:
-            self.text = "none" if self.case != "Some" else _describe(self.payload) if self.payload is not None else "()"
+            self.text = "none" if self.case != "Some" else _some_text(self.payload) if self.payload is not None else "()"
             self.children = _children(self.payload)
         elif self.payload is None:
             self.text = self.case
@@ -3112,6 +3130,8 @@ def _shown(value, text):
             return "(%s) %s = none" % (value.type, text)
         if not isinstance(value.held, lldb.SBValue):
             return "(%s) %s" % (value.type, _shown_literal(value.held))
+        if _ends_in_none(value.held):
+            return "(%s) %s = %s" % (value.type, text, _some_text(value.held))
     held = value.held if isinstance(value, _Optional) else value
     if isinstance(held, lldb.SBValue):
         stream = lldb.SBStream()
@@ -3175,7 +3195,7 @@ def _count_of(value):
 def _value_text(value):
     """A value in a line: a summary, a scalar, or its fields'."""
     if isinstance(value, _Optional):
-        return "none" if value.held is None else _value_text(value.held)
+        return "none" if value.held is None else _some_text(value.held) if isinstance(value.held, lldb.SBValue) else _value_text(value.held)
     return _describe(value) if isinstance(value, lldb.SBValue) else _shown_literal(value)
 
 

@@ -187,8 +187,19 @@ extension FunctionLowering {
 
     /// Whether the function's 'self', where it is at an address, stays as
     /// it is while the function runs: a method that does not change it,
-    /// and no initializer; or a 'deinit' that does not.
-    var selfIsUnchanging: Bool => !symbol.isMutating && symbol.functionKind != .Initializer || leavesSelf
+    /// and no initializer; or a 'deinit' that does not. Not the one a
+    /// closure shares in a box with others, which may change it (#6619).
+    var selfIsUnchanging: Bool => selfBox == none && !symbol.isMutating && symbol.functionKind != .Initializer || leavesSelf
+
+    /// Whether the 'self' a closure shares stays as it is through a call that
+    /// only reads it: the arguments neither change it nor give the call a
+    /// closure, which might. It is lent to such a call, and copied for others.
+    fn leavesSharedSelf(_ arguments: BoundExpression[]) -> Bool {
+        return closure != none && selfBox != none && arguments.allSatisfy({ argument in
+            let given = (argument.type as? OptionalTypeSymbol)?.underlyingType ?? argument.type
+            return FunctionLowering.quiet(argument) && !(given is FunctionTypeSymbol)
+        })
+    }
 
     /// The self at the address, lent: borrowed until the statement ends,
     /// or loaded if trivial.
@@ -410,7 +421,7 @@ extension FunctionLowering {
 
         // One at an address that nothing here can change (a witness's,
         // read where its caller has it): lent where it is, not copied.
-        if expression is BoundSelfAccess, let selfAt = selfAddress, selfIsUnchanging {
+        if expression is BoundSelfAccess, let selfAt = selfAddress, selfIsUnchanging || selfBox != none && ((selfAt.type as? AddressType).map({ SilGen.isMoveOnly($0.pointee) }) ?? false) {
             return lendSelf(selfAt)
         }
 
@@ -1220,16 +1231,7 @@ extension FunctionLowering {
             return none
         }
 
-        let members = TypeSubstitution.forType(target)
-        var fromFunction: FunctionSymbol? = none
-        for member in target.originalDefinition.members(named: "from") {
-            if let candidate = member as? FunctionSymbol, candidate.isStatic, candidate.parameters.count == 1, candidate.typeParameters.isEmpty, members.apply(candidate.parameters[0].type).equals(errorSource), members.apply(candidate.returnType).equals(target) {
-                fromFunction = candidate
-                break
-            }
-        }
-
-        guard let conversion = fromFunction else {
+        guard let (conversion, members) = FunctionLowering.fromFunction(target, errorSource) else {
             return none
         }
 
@@ -1262,6 +1264,52 @@ extension FunctionLowering {
         }
 
         return converted
+    }
+
+    /// The static 'from' that makes a type of an error, and what its type
+    /// parameters are for it: the type's own, else one a superclass or a
+    /// protocol's extension gives it, of its Self.
+    static fn fromFunction(_ target: NamedTypeSymbol, _ source: TypeSymbol) -> (function: FunctionSymbol, members: TypeSubstitution)? {
+        var levels: TypeSymbol[] = [target]
+        levels.append(contentsOf: Conversions.supertypes(target))
+        for level in levels {
+            guard let named = level as? NamedTypeSymbol else {
+                continue
+            }
+
+            var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+            for given in [TypeSubstitution.forType(named), target.dynamicSelves(target)] {
+                for parameter in given.parameters {
+                    map[parameter] = given.lookup(parameter)
+                }
+            }
+
+            if let own = named.originalDefinition.selfTypeParameter {
+                map[own] = target
+            }
+
+            let members = TypeSubstitution(map)
+            for member in named.originalDefinition.members(named: "from") {
+                if let candidate = member as? FunctionSymbol, candidate.isStatic, candidate.parameters.count == 1, candidate.typeParameters.isEmpty,
+                    named.typeKind != .Protocol || candidate.containingSymbol is ExtensionSymbol,
+                    members.apply(candidate.parameters[0].type).equals(source), members.apply(candidate.returnType).equals(target),
+                    FunctionLowering.isGiven(candidate, target, named, members) {
+                    return (function: candidate, members: members)
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// Whether a type has a member an extension of it, or of what it inherits
+    /// from or conforms to, may give only under a condition.
+    static fn isGiven(_ member: FunctionSymbol, _ target: NamedTypeSymbol, _ through: NamedTypeSymbol, _ members: TypeSubstitution) -> Bool {
+        guard let ext = member.containingSymbol as? ExtensionSymbol, ext.isConstrained else {
+            return true
+        }
+
+        return (through.typeKind == .Protocol ? ext.unmet(by: target, through: through, none) : ext.unmet(members, none)) == none
     }
 
     /// An error leaving the program's 'main', sync or async, which nothing

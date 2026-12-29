@@ -67,6 +67,11 @@ public final class SilTrap {
     /// trapped, when it has a place.
     public var site: String? = none
 
+    /// The line and column of the file the interpreter watches
+    /// (SilInterpreter.watched) that it was at: of the instruction that
+    /// trapped, or of the innermost call that led there.
+    public var watched: (line: Int, column: Int)? = none
+
     /// The status the program ends with: 134, as an abort is reported, or 1
     /// for an error main threw.
     public var exitStatus: Int = 134
@@ -261,6 +266,10 @@ public final class SilInterpreter {
     /// (docs/05 §5.6); none for everything, as a native program may.
     public var sandbox: SilSandbox? = none
 
+    /// The file, by its tree's path, whose place each trap is to have
+    /// (SilTrap.watched), wherever in what the file calls it stopped.
+    public var watched: String? = none
+
     /// The path a runtime call is to use, once the sandbox, if there is one,
     /// allows it.
     fn pathFor(_ operand: AnyValue, _ access: SilAccess) throws(SilTrap) -> String => try checked((try text(operand)).value, access)
@@ -268,7 +277,7 @@ public final class SilInterpreter {
     /// The path, once the sandbox, if there is one, allows it.
     fn checked(_ path: String, _ access: SilAccess) throws(SilTrap) -> String {
         if let within = sandbox {
-            return try within.check(path, access)
+            return SilInterpreter.ended(try within.check(path, access), as: path)
         }
 
         return path
@@ -2578,6 +2587,12 @@ extension SilInterpreter {
                 error.site = frame.current?.trapSite(function)
             }
 
+            // What sets a program's globals up is in no file by itself, and in
+            // a manifest is the manifest's alone: the library's are lazy.
+            if let file = watched, error.watched == none, function.sourceFile == file || function.name == SilGen.globalsInit, let at = frame.current?.location {
+                error.watched = (line: at.line, column: at.column)
+            }
+
             throw error
         }
     }
@@ -3505,13 +3520,16 @@ extension SilInterpreter {
             // What it interprets has no terminal: its output is kept.
             case .TerminalIs, .TerminalStyles, .PtyAttach => return false
 
-            case .TerminalSize, .PtyOpen, .PtyCall => return 0
+            case .TerminalSize, .PtyOpen => return 0
+
+            // A read of the pseudoterminal there is none of is at its end.
+            case .PtyCall => return SilInterpreter.integer(operands[1]) == 1 ? -1 : 0
 
             case .TerminalMode, .TerminalRead => return -1
 
             case .TerminalShow => return none
 
-            case .PtyName => return ""
+            case .PtyName => return allocate(HeapString(""))
 
             case .MemoryAllocations => return allocations
 
@@ -4068,7 +4086,26 @@ extension SilInterpreter {
             case .Trunc     => return Answer(SilInterpreter.realOf(x.truncated(), type))
             case .Round     => return Answer(SilInterpreter.realOf(x.rounded(), type))
             case .RoundEven => return Answer(SilInterpreter.realOf(x.roundedToNearestOrEven(), type))
-            case .Copysign  => return Answer(SilInterpreter.realOf(x.copySign(y), type))
+            // In the type itself, as native code does it, for a signaling
+            // NaN to stay one; a BF16's of its bits, whatever the compiler
+            // that built this one makes of its 'copySign'.
+            case .Copysign => {
+                if let h = operands[0] as? F16 {
+                    return Answer(h.copySign(operands[1]! as! F16))
+                }
+
+                if let f = operands[0] as? F32 {
+                    return Answer(f.copySign(operands[1]! as! F32))
+                }
+
+                if let b = operands[0] as? BF16 {
+                    let sign = operands[1]! as! BF16
+                    return Answer(BF16.fromBits(b.bits & 0x7FFF | sign.bits & 0x8000))
+                }
+
+                return Answer(SilInterpreter.realOf(x.copySign(y), type))
+            }
+
             case .Minimum   => return Answer(SilInterpreter.realOf(x.minimum(y), type))
             case .Maximum   => return Answer(SilInterpreter.realOf(x.maximum(y), type))
             case .Remainder => return Answer(SilInterpreter.realOf(x.remainder(dividingBy: y), type))
@@ -4240,6 +4277,28 @@ extension SilInterpreter {
         }
 
         if type == .f32 || type == .f16 || type == .bf16 {
+            // A sign alone is changed in the type itself: a NaN made wider and
+            // narrow again would come back a quiet one.
+            if let h = operands[0] as? F16 {
+                if op == .Neg {
+                    return Answer(-h)
+                }
+
+                if op == .Abs {
+                    return Answer(h.abs())
+                }
+            }
+
+            if let b = operands[0] as? BF16 {
+                if op == .Neg {
+                    return Answer(BF16.fromBits(b.bits ^ 0x8000))
+                }
+
+                if op == .Abs {
+                    return Answer(BF16.fromBits(b.bits & 0x7FFF))
+                }
+            }
+
             // An F16 or a BF16 is computed as a float and rounded back, which
             // gives the value each operation would: a float has room enough
             // that the two roundings never disagree.
@@ -4335,14 +4394,16 @@ extension SilInterpreter {
         return value! as! F32
     }
 
-    /// An F32 as the type it is computed for, rounded once.
+    /// An F32 as the type it is computed for, rounded once. A NaN keeps its
+    /// sign and what a BF16 has room for of its payload, made quiet, as
+    /// native code narrows it (FunctionEmitter.floatToBf16).
     static fn singleOf(_ value: F32, _ type: SilType) -> AnyValue {
         if type == .f16 {
             return F16(value)
         }
 
         if type == .bf16 {
-            return BF16(value)
+            return value.isNaN ? BF16.fromBits(U16(value.bits >> 16) | 0x0040) : BF16(value)
         }
 
         return value
@@ -4622,6 +4683,11 @@ extension SilInterpreter {
             }
 
             throw failed
+        }
+
+        // Straight to the float it widens to, a NaN with it.
+        if to == .f32 && (from == .f16 || from == .bf16) {
+            return SilInterpreter.single(value)
         }
 
         return SilInterpreter.realOf(real, to)

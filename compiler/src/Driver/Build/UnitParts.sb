@@ -178,7 +178,7 @@ struct UnitGroup {
 
 struct UnitParts {
     /// The format of the keys: bump when what a part is keyed by changes.
-    static var version: String => "sable-unit-parts-3"
+    static var version: String => "sable-unit-parts-4"
 
     /// The unit's parts, the shared one first, then a part a file in the
     /// order of their names: the same on every build of the same input. A
@@ -195,7 +195,10 @@ struct UnitParts {
     /// unit instead ('groups'). 'reached': of a unit lowered where a change
     /// reached it (KeptParts.emit), the parts of those files alone, the
     /// module having no more than what they need: keyed apart from the whole
-    /// unit's, whose module says more of itself.
+    /// unit's, whose module says more of itself. Where the unit is the whole
+    /// program, and what its code does not reach is not written
+    /// (SilUnitInfo.reached), that is in the keys too, wherever a part
+    /// writes the function or its place in a table (#6564).
     static fn plan(_ silModule: SilModule, _ context: UnitPartsContext, _ facts: ModuleFacts, described: Bool, jobs: Int, groups: UnitGroup[] = [], reached: Set<String>? = none) -> UnitPart[] {
         var (byFile, files) = groups.isEmpty ? UnitParts.byFile(silModule, reached) : (Dictionary<String, SilFunction[]>(), String[]())
         for group in groups {
@@ -234,6 +237,23 @@ struct UnitParts {
                 text.append("entry file \(found.sourceFile ?? "")\n")
             }
 
+            // It has the globals, and says where each is declared.
+            var declaring = Set<String>()
+            if file.isEmpty && described {
+                for global in silModule.globals {
+                    if let place = silModule.globalPlaces[global.name] {
+                        text.append("global \(global.name) \(place.file):\(place.line)\n")
+                        declaring.insert(place.file)
+                    }
+                }
+            }
+
+            // It registers what structural types conform to, where code of
+            // any part asks.
+            if file.isEmpty && LlvmEmitter.asksRegistry(silModule, silModule.unit?.reached) {
+                text.append("structural\n")
+            }
+
             // Of a group with debug information, that of each of its files.
             for own in groups.isEmpty ? [file] : described ? UnitParts.files(of: members) : [] {
                 if !own.isEmpty, let hash = context.fileHashes[own] {
@@ -244,14 +264,14 @@ struct UnitParts {
             for function in members {
                 text.append(printOf[function.name]!)
                 text.append(UnitParts.linkage(silModule, function.name))
-                text.append("\n")
+                text.append(UnitParts.isWritten(silModule, function.name) ? "\n" : "unwritten\n\n")
             }
 
             let copies = UnitParts.copies(silModule, members, inPart, facts)
             var written = members
             var writes = inPart
             for name in copies {
-                text.append("copy \(printOf[name]!)\n")
+                text.append("copy \(printOf[name]!)\(UnitParts.isWritten(silModule, name) ? "" : "unwritten")\n")
                 written.append(silModule.find(name)!)
                 writes.insert(name)
             }
@@ -262,7 +282,7 @@ struct UnitParts {
             }
 
             if !context.embedded.isEmpty {
-                for named in UnitParts.files(written).sorted() {
+                for named in UnitParts.files(written).union(declaring).sorted() {
                     if let hash = context.embedded[named] {
                         text.append("embeds \(named) \(hash)\n")
                     }
@@ -517,6 +537,11 @@ struct UnitParts {
         return unit.copied.contains(name) ? "linkage copied\n" : unit.owned.contains(name) ? "linkage owned\n" : "linkage once\n"
     }
 
+    /// Whether the function's code is written, by the part it is in: all
+    /// are, but in a unit that is the whole program, what its code does not
+    /// reach.
+    static fn isWritten(_ silModule: SilModule, _ name: String) -> Bool => silModule.unit?.reached?.contains(name) ?? true
+
     /// What every part of the module is keyed by: its text without its
     /// functions and its types — globals, externs, exports, registrations,
     /// witness tables — and its flags and constant tables. The types are
@@ -534,6 +559,18 @@ struct UnitParts {
 
         for (name, value) in silModule.constantTables where named.contains(name) {
             tables.append("table \(name) \(value)")
+        }
+
+        // The functions the tables name that are not written, whose places
+        // in them are empty.
+        for name in types.tabled where !UnitParts.isWritten(silModule, name) {
+            tables.append("unwritten \(name)")
+        }
+
+        // Those an extension names, which are kept and registered with none
+        // to ask for them (#6546).
+        for table in silModule.witnessTables where silModule.isExtendedTable(table) {
+            tables.append("extended \(table.conformer.description) \(table.protocolName)")
         }
 
         tables.sort()
@@ -872,11 +909,27 @@ struct ModuleTypes {
     let index: Dictionary<String, Int>
     let names: Set<String>[]
 
+    /// The functions 'rest' names in a table: witnesses, and those made for
+    /// a type or a class. None where every function is written.
+    let tabled: Set<String>
+
     init(_ silModule: SilModule) {
         let text = TextBuilder()
         var lines: String[] = []
         var index: Dictionary<String, Int> = [:]
         var names: Set<String>[] = []
+        // Of each type, the functions its metadata names that are not
+        // written, whose places in it are empty.
+        var unwritten: Dictionary<String, String> = [:]
+        if silModule.unit?.reached != none {
+            for (type, functions) in SilPrinter.typeFunctions(silModule) {
+                let left = functions.filter({ !UnitParts.isWritten(silModule, $0) })
+                if !left.isEmpty {
+                    unwritten[type] = left.joined(separator: " ")
+                }
+            }
+        }
+
         for line in SilPrinter.print(silModule, keepBlockOrder: false, include: { _ in false }).split(separator: '\n') {
             if line.hasPrefix("sil_struct ") || line.hasPrefix("sil_enum ") || line.hasPrefix("sil_class ") {
                 let words = line.split(separator: ' ')
@@ -884,7 +937,8 @@ struct ModuleTypes {
                 var named = Set<String>()
                 UnitParts.names(line, &named)
                 names.append(named)
-                lines.append(line)
+                let left = words.count > 1 ? unwritten[words[1]] : none
+                lines.append(left.map({ "\(line) unwritten \($0)" }) ?? line)
             } else {
                 text.append(line)
                 text.append("\n")
@@ -895,6 +949,7 @@ struct ModuleTypes {
         self.lines = lines
         self.index = index
         self.names = names
+        self.tabled = silModule.unit?.reached == none ? Set() : SilPrinter.tableFunctions(silModule)
     }
 
     /// The lines of the types named, and of those they name, in an order that does not hang on which types

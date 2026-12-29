@@ -20,22 +20,44 @@ import Sable.Syntax
 import Sable.Text
 
 struct LibraryGenerators {
-    // Read alone, once made: any thread's.
-    static let loaded: OnceCell<Shared<(moduleName: String, generatorSet: GeneratorSet)[]>> = OnceCell()
+    /// A module's generators, made once, by whichever thread asks first; read
+    /// alone, once made: any thread's.
+    @immutable
+    final class Made {
+        let moduleName: String
+        let cell: OnceCell<Shared<GeneratorSet>> = OnceCell()
 
-    /// The generators, by the module they are part of: made once, by
-    /// whichever thread asks first.
-    static var all: (moduleName: String, generatorSet: GeneratorSet)[] {
-        get {
-            return LibraryGenerators.loaded.getOrInit {
-                var sets: (moduleName: String, generatorSet: GeneratorSet)[] = []
-                for (moduleName, files) in LibraryGenerators.files() {
-                    sets.append((moduleName: moduleName, generatorSet: .ofLibrary(moduleName, files)))
-                }
-
-                return unsafe { Shared(sets) }
-            }.value
+        init(_ moduleName: String) {
+            self.moduleName = moduleName
         }
+
+        var generatorSet: GeneratorSet => cell.getOrInit {
+            let files = LibraryGenerators.files().first(where: { $0.0 == moduleName })!.1
+            return unsafe { Shared(.ofLibrary(moduleName, files)) }
+        }.value
+    }
+
+    static let found: OnceCell<Made[]> = OnceCell()
+
+    /// The modules that have generators, by the paths of the library's files
+    /// alone: asked of every file of every program, nearly none of which has
+    /// a use for the generators themselves, whose parsing took a fifth of a
+    /// small build.
+    static var modules: Made[] => LibraryGenerators.found.getOrInit {
+        var modules: Made[] = []
+        for embedded in Library.files {
+            if let name = LibraryGenerators.moduleOfGenerator(embedded.path), modules.last?.moduleName != name {
+                modules.append(Made(name))
+            }
+        }
+
+        return modules
+    }
+
+    /// The module a file of the library is a generator of, by its path, 'Module/generators/File.sb'; none of any other.
+    static fn moduleOfGenerator(_ path: String) -> String? {
+        let parts = path.split(separator: '/')
+        return parts.count == 3 && parts[1] == "generators" ? String(parts[0]) : none
     }
 
     /// What a module's generators are compiled with besides their own files:
@@ -58,12 +80,10 @@ struct LibraryGenerators {
     static fn files() -> (String, (name: String, text: String)[])[] {
         var modules: (String, (name: String, text: String)[])[] = []
         for embedded in Library.files {
-            let parts = embedded.path.split(separator: '/')
-            if parts.count != 3 || parts[1] != "generators" {
+            guard let moduleName = LibraryGenerators.moduleOfGenerator(embedded.path) else {
                 continue
             }
 
-            let moduleName = parts[0]
             let file = (name: "lib/" + embedded.path, text: embedded.text)
             if !modules.isEmpty && modules[modules.count - 1].0 == moduleName {
                 modules[modules.count - 1].1.append(file)
@@ -111,18 +131,11 @@ struct LibraryGenerators {
             }
         }
 
-        var visible: GeneratorSet[] = []
-        for g in LibraryGenerators.all {
-            if imported.contains(g.moduleName) {
-                visible.append(g.generatorSet)
-            }
-        }
-
-        return visible
+        return LibraryGenerators.modules.filter { imported.contains($0.moduleName) }.map { $0.generatorSet }.toArray()
     }
 
     /// Whether a file's text may import a module with generators: what is asked before anything is parsed.
-    static fn mayImport(_ text: String) -> Bool => LibraryGenerators.all.contains(where: { text.contains($0.moduleName) })
+    static fn mayImport(_ text: String) -> Bool => LibraryGenerators.modules.contains(where: { text.contains($0.moduleName) })
 
     /// The modules a file imports, off its header: a file not parsed yet
     /// is parsed only where its text does not plainly say (SourceHeader).

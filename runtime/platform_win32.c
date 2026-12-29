@@ -303,15 +303,23 @@ static void name_frame_placed(void *frame, char *text, size_t size, FramePlace *
         memset(parts, 0, sizeof *parts);
     }
 
-    static bool started, symbols;
+    static bool symbols;
     static SRWLOCK lock = SRWLOCK_INIT;
     AcquireSRWLockExclusive(&lock);
     HANDLE process = GetCurrentProcess();
-    if (!started) {
-        started = true;
+    if (!symbols) {
+        // It lists the process's libraries, and fails now and then where
+        // another thread loads or unloads one meanwhile: tried again, now and
+        // for the next frame.
         SymSetOptions(SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES);
         wchar_t *path = symbol_path();
-        symbols = SymInitializeW(process, path, TRUE) != FALSE;
+        for (int tries = 0; !symbols && tries < 8; tries++) {
+            symbols = SymInitializeW(process, path, TRUE) != FALSE;
+            if (!symbols) {
+                SymCleanup(process);
+            }
+        }
+
         free(path);
     }
 

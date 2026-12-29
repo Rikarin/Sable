@@ -63,17 +63,17 @@ module's internals: `sable test compiler/fuzz compiler/src compiler/tests`,
 run from the repository's root, builds the compiler and the tests as one
 program, unoptimized (a few minutes), and runs the compiler's `@fuzz`
 targets on their seeds as well (compiler/fuzz comes first: its directory
-has them). Not in package mode, whose tests see a library's public API
-alone, and compiler/ is an executable.
+has them). Not as the package's tests, `sable test` in compiler/: those are of
+`src/` and `tests/` without `fuzz/`, and run where the command does, while many
+read files by their paths from the repository's root.
 
 [tests/compiler/README.md](tests/compiler/README.md) says how a case is
 written. `--emit sil` and `--emit llvm-ir` print a stage's output instead of
 building, and `-g` builds with DWARF debug information for lldb.
 
-The C# compiler (`src/`, released last as 0.9.3) was deleted once the
-compiler in Sable replaced it; its xUnit tests not yet expressed as
-`tests/compiler` cases are ported from tag v0.9.3, tracked in #695 (#690
-to #694): those that call the compiler's functions to `compiler/tests`.
+The first compiler was in C# (`src/`, released last as 0.9.3).
+[docs/selfhost.md](docs/selfhost.md) says how it was replaced, and where each of
+its tests went.
 
 ## Spelling
 
@@ -127,6 +127,17 @@ generated from the commits:
 ```bash
 git tag v<version> && git push origin v<version>
 ```
+
+Before the tag, look at each issue the documents for users link to. What is said
+of one that is closed goes; a closed issue is not a gap:
+
+```bash
+git grep -noE 'Rikarin/Sable/issues/[0-9]+' -- README.md docs spec ':!docs/04-*' ':!docs/selfhost.md'
+gh issue view <number>
+```
+
+Measure the table of docs/10 §10.10 again where the release changes what loops,
+closures or allocations cost.
 
 [release.yml](.github/workflows/release.yml) then builds the compiler on
 Linux x64, Linux arm64, macOS arm64 and Windows x64, each stage with
@@ -335,6 +346,18 @@ sable bench benchmarks/library/map-int --job "before=sable=$BEFORE/sable" --job 
 sable bench benchmarks/library sha --job O2=-O2 --job O3=-O3
 ```
 
+What the compiler's own commands cost, in the situations they are run in all
+day (`check` after an edit, a build with nothing to do, a test), is
+
+```bash
+tools/bench/commands.py --compiler "$SABLE" --against "$BASE" --stages   # two compilers, in turn
+tools/bench/commands.py --full --program ../Engine                       # the rest, and a program of your own
+```
+
+wall time, processor time and memory; [docs/selfhost.md](docs/selfhost.md)
+has a table of them. `tools/bench/sample.py` is a profiler for Windows, for
+what `--timings` has no line for.
+
 ## The syntax tree
 
 Node classes are generated from [compiler/src/Syntax/Syntax.xml](compiler/src/Syntax/Syntax.xml).
@@ -420,9 +443,12 @@ runs the nightly targets shortly on a branch.
 
 ## Design documents
 
-[docs/04-implementation-plan.md](docs/04-implementation-plan.md) is the build
-plan, with each phase as built, its measurements, and the exit criteria still
-open. [docs/07-references.md](docs/07-references.md) is the annotated reading
+[docs/05-toolchain.md](docs/05-toolchain.md) and
+[docs/06-runtime-and-stdlib.md](docs/06-runtime-and-stdlib.md) say what the
+toolchain, the runtime and the library are.
+[docs/04-implementation-plan.md](docs/04-implementation-plan.md) is the plan
+that the first compiler, in C#, was built by: history, not kept up.
+[docs/07-references.md](docs/07-references.md) is the annotated reading
 list behind the design.
 [docs/11-shared-libraries.md](docs/11-shared-libraries.md) says how a
 distribution builds and installs the standard library and packages as shared

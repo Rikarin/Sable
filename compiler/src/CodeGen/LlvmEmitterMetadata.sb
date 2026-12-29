@@ -1318,16 +1318,16 @@ extension LlvmEmitter {
 
     /// A constructor that gives the registry what arrays, slices and
     /// optionals, and structural unions, conform to
-    /// ('sable_register_structural'), in a module that asks it. None for
-    /// another.
+    /// ('sable_register_structural'), in a module that asks it, and what the
+    /// one an extension names does, 'Int[]', in the module with its table.
+    /// None for another.
     fn structuralRegistration(_ silModule: SilModule) -> String? {
-        if silModule.structuralConformances.isEmpty {
+        let named = silModule.witnessTables.filter({ !$0.isTemplate && SilModule.structuralElement($0.conformer) != none && silModule.isExtendedTable($0) })
+        if named.isEmpty && silModule.structuralConformances.isEmpty {
             return none
         }
 
-        if !silModule.witnessTables.contains(where: { $0.isTemplate }) && !silModule.functions.contains(where: { f in
-            (self.reachable?.contains(f.name) ?? true) && LlvmEmitter.asksRegistry(f)
-        }) {
+        if named.isEmpty && !silModule.witnessTables.contains(where: { $0.isTemplate }) && !LlvmEmitter.asksRegistry(silModule, reachable) {
             return none
         }
 
@@ -1345,8 +1345,10 @@ extension LlvmEmitter {
             conforming.append((protocolName: protocolDescriptorName(protocolName), requirements: requiredList))
         }
 
+        // Written before the list they are named in.
+        let each = named.map({ table in (protocolName: self.protocolDescriptorName(table.protocolName), type: self.typeMetadataName(table.conformer), kind: TypeMetadata.kindOf(table.conformer)) })
         let name = "\"sable.structural\""
-        let list = llvm.constant(name, .array(structural.count, records.structural), linkage: .Internal)
+        let list = llvm.constant(name, .array(structural.count + named.count, records.structural), linkage: .Internal)
         list.open()
         for i in 0..<structural.count {
             list.open()
@@ -1355,12 +1357,24 @@ extension LlvmEmitter {
             list.integer(structural[i].kind.value)
             list.integer(structural[i].requirements.count)
             refer(list, conforming[i].requirements)
+            refer(list, none)
+            list.close()
+        }
+
+        for conformance in each {
+            list.open()
+            refer(list, conformance.protocolName)
+            list.zero()
+            list.integer(conformance.kind.value)
+            list.integer(0)
+            refer(list, none)
+            refer(list, conformance.type)
             list.close()
         }
 
         list.close()
         return constructor("structural") { body in
-            body.call("sable_register_structural", .void, [body.named(name), body.integer(.i64, structural.count)])
+            body.call("sable_register_structural", .void, [body.named(name), body.integer(.i64, structural.count + named.count)])
         }
     }
 
@@ -1384,6 +1398,14 @@ extension LlvmEmitter {
 
                 return false
             })
+        })
+    }
+
+    /// Whether a function of the module asks it: of those 'reached', where
+    /// only they are written.
+    public static fn asksRegistry(_ silModule: SilModule, _ reached: Set<String>?) -> Bool {
+        return silModule.functions.contains(where: { f in
+            (reached?.contains(f.name) ?? true) && LlvmEmitter.asksRegistry(f)
         })
     }
 
@@ -1546,7 +1568,7 @@ extension LlvmEmitter {
         for t in silModule.witnessTables {
             // One a cast asks for by the instance of a generic protocol is for
             // the same type made at run time too (castTables).
-            if !t.isTemplate && (inUnit || (silModule.isCastTable(t) || SilModule.structuralElement(t.conformer) != none) && emitted.contains("\"sable.type.\(LlvmEmitter.mangled(t.conformer))\"")) {
+            if !t.isTemplate && (inUnit || silModule.isExtendedTable(t) || (silModule.isCastTable(t) || SilModule.structuralElement(t.conformer) != none) && emitted.contains("\"sable.type.\(LlvmEmitter.mangled(t.conformer))\"")) {
                 registered.append(t)
             }
         }

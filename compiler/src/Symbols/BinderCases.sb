@@ -131,6 +131,33 @@ extension Binder {
             }
         }
 
+        // What the constraints of a type parameter, or of an associated type
+        // of one, give: '.named(1)' where a T is wanted is 'T.named(1)'. A
+        // parameter of what is being called has nothing to say yet.
+        if let type = wanted, AssociatedTypes.isAbstract(type), let parameter = Binder.rootParameter(type), isInScope(parameter), !openTypeParameters.contains(where: { $0 === parameter }) {
+            unmetRequirement = none
+            if let onType = lookupMemberOfKind(type, name, instance: false) {
+                let statics = onType.members.filter { Binder.isStaticMember($0) }
+                if !statics.isEmpty {
+                    guard let seen = accessible(statics, syntax.name.node) else {
+                        return BoundError(node)
+                    }
+
+                    // Of a T that is a class, one of the class T is.
+                    let ofClass = name == "init" && onType.owner.typeKind == .Class
+                    return bindMemberGroup(node, ofClass ? BoundTypeExpression(node, type) : none, seen, onType.owner, onType.substitution)
+                }
+            }
+
+            if let unmet = unmetRequirement {
+                error(.ERR_DoesNotConform, syntax.name.node.span, "'\(type.toDisplayString())' has '\(name)' only where \(unmet)")
+            } else if !reportUnseen(type, name, syntax.name.node) {
+                error(.ERR_NameNotFound, syntax.name.node.span, "'\(type.toDisplayString())' has no static member named '\(name)'")
+            }
+
+            return BoundError(node)
+        }
+
         // An optional of an optional: '.some(.some(3))' where an 'Int??' is
         // wanted is Swift's '.Some(.Some(3))'.
         if let inner = wanted as? OptionalTypeSymbol, name == "some" || name == "none" {
@@ -140,6 +167,17 @@ extension Binder {
 
         error(.ERR_NoContextualType, node.span, "cannot infer what '.\(name)' refers to here")
         return BoundError(node)
+    }
+
+    /// The type parameter a type is, or that it is an associated type of:
+    /// the T of 'T.Item.Key'.
+    static fn rootParameter(_ type: TypeSymbol) -> TypeParameterSymbol? {
+        var at = type
+        while let member = at as? DependentMemberTypeSymbol {
+            at = member.baseType
+        }
+
+        return at as? TypeParameterSymbol
     }
 
     /// '.Some(x)' where an optional is wanted, and what it wraps has no
@@ -163,6 +201,60 @@ extension Binder {
         let given = bindExpression(argument.expression, expectedType: optional.underlyingType)
         let value = marked(given, argument.expression, .None, "what '.Some' holds")
         return convert(convert(value, optional.underlyingType, argument.expression.node), optional, syntax.node)
+    }
+
+    /// 'Optional<Int>.None' and the 'Optional<Int>.Some' of a call, written
+    /// with the type as any union's cases are: the compiler's own, as an
+    /// optional's declaration has none (CoreTypes). Of 'Optional' named bare
+    /// the context says what it wraps, and for '.Some' the value it is given
+    /// does where that does not. None for any other member or type.
+    fn optionalCase(_ node: SyntaxNode, _ type: TypeSymbol, _ name: String, _ expectedType: TypeSymbol?) -> BoundExpression? {
+        guard name == "Some" || name == "None", isOptionalType(type) else {
+            return none
+        }
+
+        if name == "Some" {
+            return BoundOptionalSome(node, type)
+        }
+
+        let known = (type as? OptionalTypeSymbol) ?? (expectedType as? OptionalTypeSymbol)
+        return BoundLiteral(node, known ?? OptionalTypeSymbol(ErrorTypeSymbol.instance), none)
+    }
+
+    /// 'Int?', or 'Optional' with nothing said of what it wraps.
+    fn isOptionalType(_ type: TypeSymbol) -> Bool => type is OptionalTypeSymbol || (type as? NamedTypeSymbol)?.originalDefinition === core.optional
+
+    /// What to write for Swift's 'Optional.some' and 'Optional.none'.
+    fn optionalCaseHint(_ type: TypeSymbol, _ name: String) -> String {
+        return (name == "some" || name == "none") && isOptionalType(type) ? ": an optional's cases are '.Some' and '.None'" : ""
+    }
+
+    /// 'Optional<Int>.Some(x)': 'x', wrapped.
+    fn bindTypedSome(_ node: SyntaxNode, _ callee: BoundOptionalSome, _ arguments: BoundExpression[], _ labels: String?[], _ syntaxes: ExpressionSyntax[], _ expectedType: TypeSymbol?) -> BoundExpression {
+        if arguments.count != 1 || labels[0] != none {
+            error(.ERR_NoMatchingOverload, node.span, "'.Some' takes one value, the one the optional holds, with no label")
+            return BoundError(node, bindUnbound(arguments))
+        }
+
+        // What waited for a context has one now: what the optional wraps.
+        let wrapped = ((callee.type as? OptionalTypeSymbol) ?? (expectedType as? OptionalTypeSymbol))?.underlyingType
+        var given = arguments[0]
+        if given is BoundUnboundClosure || removeSpeculated(syntaxes[0]) {
+            given = bindExpression(syntaxes[0], expectedType: wrapped)
+        }
+
+        if wrapped == none, let group = given as? BoundFunctionGroup {
+            given = materialize(group, none)
+        }
+
+        let value = marked(given, syntaxes[0], .None, "what '.Some' holds")
+        if wrapped == none && !value.hasError && TypeSubstitution.containsError(value.type) {
+            error(.ERR_CannotInferTypeArgument, node.span, "cannot infer 'Wrapped' of 'Optional' from 'Some': give it a type, as in 'Optional<Int>.Some'")
+            return BoundError(node, [value])
+        }
+
+        let held = wrapped ?? value.type
+        return convert(convert(value, held, syntaxes[0].node), OptionalTypeSymbol(held), node)
     }
 
     /// True when 'expression' is what a call calls: the 'E.Bad' of
@@ -193,8 +285,11 @@ extension Binder {
             // What the context wants settles the parameters the payload does
             // not mention: 'Outcome.Ok(value: 1)' where 'Outcome<Int, AppError>'
             // is expected has nothing else to say what 'E' is.
+            // They were checked where that type was written.
+            var givenByContext = false
             let wanted = Binder.expand(expectedType)
             if let expected = Binder.expand(wanted) as? NamedTypeSymbol, expected.isConstructed, expected.originalDefinition === definition.originalDefinition {
+                givenByContext = true
                 for i in 0..<definition.typeParameters.count {
                     map[definition.typeParameters[i]] = expected.typeArguments[i]
                 }
@@ -224,7 +319,7 @@ extension Binder {
                 }
 
                 unionType = definition.construct(typeArguments)
-                if !diagnosticBag.isSuppressed && expectedType == none {
+                if !diagnosticBag.isSuppressed && !givenByContext {
                     compilation.typeBinder.checkUnions(definition, substitution, node.span, containingSymbol, node)
                 }
             }
@@ -258,7 +353,7 @@ extension Binder {
 
             // A '@Sendable' payload may be run by a task: what it captures crosses.
             if field.isSendable {
-                checkSendableClosure(converted[i], "'\(unionCase.name)'")
+                checkSendableClosure(converted[i], .payload(of: unionCase.name))
             }
         }
 

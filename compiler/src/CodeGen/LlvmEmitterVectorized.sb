@@ -71,6 +71,12 @@ extension LlvmEmitter {
 
     fn function(_ function: SilFunction) {
         guard hasBuilds(function), let copies = buildCopies(function) else {
+            if function.vectorized && arch == "x86_64" {
+                let place = function.sourceFile.map({ "\($0):\(function.line): " }) ?? ""
+                let reason = dispatched(function) ? "a vector crosses a call, of it or of what it calls, to what cannot be compiled for them too" : "a value it takes, gives or throws is held in memory"
+                narrow.append("\(place)'\(function.displayName ?? function.name)' is @vectorized, and has no build for wider vectors: \(reason)")
+            }
+
             if chosenByInstructions(function) {
                 return
             }
@@ -338,11 +344,50 @@ extension LlvmEmitter {
             return false
         }
 
-        // While it is asked, a call back to it is to its chooser.
-        buildsKnown[function.name] = false
-        let has = buildCopies(function) != none
-        buildsKnown[function.name] = has
-        return has
+        // Functions that give one another vectors, itself among them, have
+        // their builds together, each build calling the others' of the same
+        // width (#6403): every one reached and not yet known is asked, and
+        // those that reach one with none have none either. So whichever of
+        // them is asked first, the answers are the same.
+        var group = [function]
+        var places = [function.name: 0]
+        var callers: Int[][] = [[]]
+        var without: Int[] = []
+        var i = 0
+        while i < group.count {
+            if let (_, called) = buildCalls(group[i], builds: true) {
+                for other in called {
+                    if let known = buildsKnown[other.name] {
+                        if !known {
+                            without.append(i)
+                        }
+                    } else if let at = places[other.name] {
+                        callers[at].append(i)
+                    } else {
+                        places[other.name] = group.count
+                        group.append(other)
+                        callers.append([i])
+                    }
+                }
+            } else {
+                without.append(i)
+            }
+
+            i += 1
+        }
+
+        for each in group {
+            buildsKnown[each.name] = true
+        }
+
+        while let at = without.popLast() {
+            if buildsKnown[group[at].name] == true {
+                buildsKnown[group[at].name] = false
+                without.append(contentsOf: callers[at])
+            }
+        }
+
+        return buildsKnown[function.name]!
     }
 
     /// Whether a vector crosses the function's signature: taken, given
@@ -414,7 +459,19 @@ extension LlvmEmitter {
     /// code, and a callee with builds a vector crosses to is as one without
     /// a body, as its chooser is compiled for the baseline.
     fn buildCopies(_ function: SilFunction, builds: Bool = true) -> SilFunction[]? {
+        guard let (copies, called) = buildCalls(function, builds: builds), called.allSatisfy({ hasBuilds($0) }) else {
+            return none
+        }
+
+        return copies
+    }
+
+    /// 'buildCopies', and the functions a vector crosses a call to that are
+    /// compiled for each width themselves where they can be ('dispatched'),
+    /// of which whether they can is not asked.
+    fn buildCalls(_ function: SilFunction, builds: Bool) -> (copies: SilFunction[], called: SilFunction[])? {
         var found: SilFunction[] = []
+        var dispatching: SilFunction[] = []
         var seen = Set([function.name])
         var work = [function]
         while !work.isEmpty {
@@ -448,15 +505,19 @@ extension LlvmEmitter {
                             work.append(called)
                         }
                     } else if vectors {
-                        guard builds, let called = callee, hasBuilds(called) else {
+                        guard builds, let called = callee, dispatched(called), !called.blocks.isEmpty else {
                             return none
+                        }
+
+                        if !dispatching.contains(where: { $0 === called }) {
+                            dispatching.append(called)
                         }
                     }
                 }
             }
         }
 
-        return found
+        return (copies: found, called: dispatching)
     }
 
     /// The name a build or a copy with 'suffix' calls 'callee' by: its own

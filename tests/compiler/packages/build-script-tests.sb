@@ -293,6 +293,89 @@ fn main() {
 }
 //--- src/lib.sb
 module Gen
+//=== the-network-is-the-scripts-only-with-allow-net
+//@ steps
+//@ env: SABLE_HOME={case}/home
+// #6245: a listener on loopback and what connects to it, both the script's.
+// Without 'allowNet' the refusal says what to add.
+sable check -q
+copy edits/package.sb package.sb
+sable check -q
+sable run -q
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "gen", version: "0.1.0", build: .script("build.sb") }
+//--- edits/package.sb
+import Sable.Build
+
+let manifest = Package { name: "gen", version: "0.1.0", build: .script("build.sb", allowNet: true) }
+//--- build.sb
+module Build
+
+import Sable.IO
+import Sable.Net
+import Sable.Text
+
+async fn main() throws {
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let client = try await TcpStream.connect(listener.localAddress)
+    let served = try await listener.accept()
+    try await client.write("42".utf8Bytes()[0...])
+    client.finishWriting()
+    let said = String.fromUtf8Lossy((try await served.readToEnd())[0...])
+    try File.write(Path.join(Environment.variable("OUT_DIR")!, "g.sb"), "module Generated\n\npublic fn answer() -> Int {\n    return \(said)\n}\n")
+}
+//--- src/main.sb
+module Main
+
+import Generated
+
+fn main() {
+    print(answer())
+}
+//=== a-local-socket-is-made-only-where-the-script-may-write
+//@ run: check -q
+//@ no-file
+// With the network allowed too: its address is a file.
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "gen", version: "0.1.0", build: .script("build.sb", allowNet: true) }
+//--- build.sb
+module Build
+
+import Sable.Net
+
+fn main() throws {
+    _ = try UnixListener.bind("../outside.sock")
+}
+//--- src/lib.sb
+module Gen
+//=== it-runs-again-with-another-library
+//@ steps
+//@ env: SABLE_HOME={case}/home
+// #6247: a library read from a checkout is part of the compiler's identity:
+// a script is run again when the one it is run with changed.
+copy {root}/lib checkout/lib
+copy {root}/runtime checkout/runtime
+env SABLE_LIBRARY_SOURCE={case}/checkout
+sable check | grep Running build script
+sable check | grep Running build script
+write checkout/lib/Sable.Core/Another.sb "module Sable.Core\n\nfn another() -> Int => 1\n"
+sable check | grep Running build script
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "gen", version: "0.1.0", build: .script("build.sb") }
+//--- build.sb
+module Build
+
+fn main() {
+    print("sable:warning=run")
+}
+//--- src/lib.sb
+module Gen
 //=== a-link-that-leads-nowhere-cannot-lead-out-of-what-it-may-write
 //@ steps
 //@ requires: os:linux|macos
@@ -371,6 +454,88 @@ module Build
 fn main() {
     let removed = Runtime.removeFile(path: "own/link")
     print("sable:warning=removed \(removed), link \(Runtime.pathMetadata("own/link", false).count > 0), file \(Runtime.fileExists(path: "own/kept.txt"))")
+}
+//--- gen/src/lib.sb
+module Gen
+//=== a-backslash-at-a-names-end-is-of-the-name
+//@ steps
+//@ requires: os:linux|macos
+// #6390: it was cut off as Windows' separator, so the link of the name
+// without it was removed; and a link named with one was followed.
+cd gen
+$ mkdir own
+$ ln -s kept.txt own/a
+$ ln -s kept.txt own/b\\
+sable check -q
+//--- gen/package.sb
+import Sable.Build
+
+let manifest = Package { name: "gen", version: "0.1.0", build: .script("build.sb", allowWrite: ["own"]) }
+//--- gen/build.sb
+module Build
+
+import Sable.IO
+import Sable.Text
+
+fn isThere(_ path: String) -> Bool => Runtime.pathMetadata(path, false).count > 0
+
+fn main() {
+    try! File.write("own/kept.txt", "Kept.")
+    try! File.write("own/a\\", "A file.")
+    try! File.remove("own/a\\")
+    print("sable:warning=link \(isThere("own/a")), file \(isThere("own/a\\"))")
+    try! File.rename(from: "own/b\\", to: "own/c\\")
+    print("sable:warning=link \(isThere("own/b\\")), renamed \(String.fromUtf8Lossy(Runtime.readLink("own/c\\")))")
+    try! File.remove("own/c\\")
+    print("sable:warning=link \(isThere("own/c\\")), target \(isThere("own/kept.txt"))")
+}
+//--- gen/src/lib.sb
+module Gen
+//=== a-separator-at-a-paths-end-asks-for-a-directory
+//@ steps
+//@ requires: os:linux|macos
+// The build script's path was given to the system without it, so that a file
+// was found, read and removed by a name that is no file's, and a link was
+// not followed. It says what the same program says when it is built.
+cd gen
+$ mkdir -p own/kept
+$ ln -s kept own/link
+sable check -q
+$ mkdir -p run/own/kept
+$ ln -s kept run/own/link
+sable build build.sb -o run/program | -
+cd gen/run
+$ ./program
+//--- gen/package.sb
+import Sable.Build
+
+let manifest = Package { name: "gen", version: "0.1.0", build: .script("build.sb", allowWrite: ["own"]) }
+//--- gen/build.sb
+module Build
+
+import Sable.IO
+
+fn say(_ what: String, _ answer: Bool) {
+    print("sable:warning=\(what) \(answer)")
+}
+
+fn isLink(_ path: String) -> Bool {
+    let read = Runtime.pathMetadata(path, false)
+    return read.count > 1 && read[1] == 2
+}
+
+fn main() {
+    try! File.write("own/file", "A file.")
+    say("the file is there", Runtime.fileExists(path: "own/file/"))
+    say("the file is read", Runtime.readFile(path: "own/file/") != none)
+    say("the file has metadata", !Runtime.pathMetadata("own/file/", false).isEmpty)
+    say("the file is removed", Runtime.removePath("own/file/", false))
+    say("the directory is there", Runtime.isDirectory(path: "own/kept/"))
+    say("a directory is made", Runtime.createDirectory("own/made/", 0o777))
+    say("the link is one", isLink("own/link"))
+    say("what it leads to is one", isLink("own/link/"))
+    say("what it leads to is read as one", !Runtime.readLink("own/link/").isEmpty)
+    say("the link is there still", isLink("own/link"))
 }
 //--- gen/src/lib.sb
 module Gen

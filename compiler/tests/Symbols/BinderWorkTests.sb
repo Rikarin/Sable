@@ -1,0 +1,94 @@
+module Main
+
+// How much the binder does for a program of a size, counted and not timed:
+// twice the program is twice the work, or little more.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Testing
+
+/// The files compiled with the library, their bodies bound: none has an error.
+fn boundWithoutErrors(_ sources: String[]) -> Compilation {
+    var trees: SourceFile[] = []
+    for (i, source) in sources.enumerated() {
+        trees.append(parsedFile("m\(i).sb", source))
+    }
+
+    let compilation = kept(compiledWithLibrary(trees))
+    let own = Set(trees)
+    var errors: String[] = []
+    for (diagnostic, _) in compilation.getAllDiagnosticsByFile(bodiesOf: { own.contains($0) }) where diagnostic.severity == .Error {
+        errors.append(diagnostic.message)
+    }
+
+    expect(errors.isEmpty, "\(errors)")
+    return compilation
+}
+
+/// A call of a member the last of 'levels' protocols gives, each given the
+/// next by an extension with a condition.
+fn conditionalChain(levels: Int) -> String {
+    var text = "module M\nprotocol P0 { associatedtype Item }\n"
+    for i in 1...levels {
+        text += "protocol P\(i) { }\n"
+    }
+
+    text += "extension P\(levels) { fn deep() -> Int => 1 }\nextension P0: P1 where Item: Equatable { }\n"
+    for i in 1..<levels {
+        text += "extension P\(i): P\(i + 1) where Self: Equatable { }\n"
+    }
+
+    return text + "struct S: P0, Equatable {\n    alias Item = Int\n    operator == (a: S, b: S) -> Bool => true\n}\nfn use(_ s: S) -> Int => s.deep()\n"
+}
+
+// (#6411) Each level was looked in twice: 24 were sixteen million lookups.
+// The library's own are counted too, the same for both.
+@test
+fn aMemberThroughConditionalProtocolsIsLookedForOnceALevel() {
+    let looked = [12, 24].map { boundWithoutErrors([conditionalChain(levels: $0)]).typesLookedIn }
+    expect(looked[1] - looked[0] < 100, "\(looked)")
+}
+
+/// 'narrowed' variables tested before a loop of 'calls' calls, and written
+/// after it.
+fn narrowedBeforeALoop(_ narrowed: Int, calls: Int) -> String {
+    var text = "module M\nfn f(_ n: Int) -> Int? => n\nfn use() -> Int {\n    var t = 0\n"
+    for i in 0..<narrowed {
+        text += "    var x\(i) = f(0)\n    guard x\(i) != none else { return 0 }\n"
+    }
+
+    text += "    for i in 0..<2 {\n"
+    for i in 0..<calls {
+        text += "        t = f(i &+ \(i)) ?? 0\n"
+    }
+
+    text += "    }\n"
+    for i in 0..<narrowed {
+        text += "    x\(i) = t\n"
+    }
+
+    return text + "    return t\n}\n"
+}
+
+// (#6412) Each call in the loop went through every write in the function for
+// each variable tested: 10 and 1,000 calls were thirty million.
+@test
+fn aCallInALoopGoesThroughNoOtherVariablesWrites() {
+    let seen = [250, 1000].map { boundWithoutErrors([narrowedBeforeALoop(10, calls: $0)]).writesSeen }
+    expect(seen[1] < 100 && seen[0] == seen[1], "\(seen)")
+}
+
+// (#6415) What the module hands on was worked out for each name imported.
+@test
+fn whatAModuleHandsOnIsWorkedOutOnceForAllTheNamesImported() {
+    let names = (0..<200).map { "S\($0)" }
+    let listed = names.joined(separator: ", ")
+    let compilation = boundWithoutErrors([
+        "module C\nimport A.{ \(listed) }\nfn use(_ s: S0) { }\n",
+        "module D\nimport A.{ \(listed) }\nfn use(_ s: S1) { }\n",
+        "module A\npublic import B.{ \(listed) }\n",
+        "module B\n" + names.map { "public struct \($0) { }\n" }.joined(),
+    ])
+    expect(compilation.scopesMade == 1, "\(compilation.scopesMade)")
+}

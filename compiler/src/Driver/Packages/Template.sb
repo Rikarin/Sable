@@ -1,0 +1,317 @@
+module Main
+
+// 'sable new --template' (#6582): a package made from another, which is
+// somebody else's. A template is a package, whose name has two words or
+// more; it is copied with the new package's name where its own is written.
+// Nothing of it is run, its manifest not evaluated either: its name is read
+// where the manifest writes it. Only files and directories are copied, each
+// under the name it has there, so nothing is written outside the new
+// package's directory; a link is refused.
+
+import Compiler.CodeGen
+import Sable.Collections
+import Sable.IO
+import Sable.Syntax
+import Sable.Text
+
+/// What 'sable new' was told of a template: a folder or a git repository's
+/// URL, the commit of the repository, and which of the packages in it.
+struct TemplateChoice {
+    let place: String
+    let reference: GitReference?
+    let pkg: String?
+}
+
+/// A template found: where it is, its name, and where its manifest writes it.
+struct Template {
+    let directory: String
+    let name: String
+    let manifest: String
+    let written: TextSpan
+
+    /// A file or a directory of it: where it goes below the new package,
+    /// and a file's bytes as they are there.
+    struct Entry {
+        let to: String
+        let bytes: U8[]?
+        let isExecutable: Bool
+    }
+
+    /// The template chosen: fetched, where it is in a repository, into the
+    /// cache as a dependency is.
+    static fn find(_ choice: TemplateChoice) throws(PackageError) -> Template {
+        var top = NativeBuild.fullPath(choice.place)
+        if GitSource.isUrl(choice.place) {
+            let git = GitCheckouts(PackageEnvironment.cacheDirectory, none, none, of: "template")
+            top = (try git.checkout(choice.pkg ?? choice.place, choice.place, choice.reference)).directory
+        } else if !Directory.exists(top) {
+            throw PackageError("template '\(choice.place)': there is no such directory, and it is no git repository's URL")
+        }
+
+        guard let wanted = choice.pkg else {
+            if !File.exists(Path.join(top, ManifestFiles.packageFile)) {
+                var text = "template '\(choice.place)' is not a package: it has no \(ManifestFiles.packageFile)"
+                let below = Template.packages(top).map({ $0.name })
+                if !below.isEmpty {
+                    text += "; below it are \(below.map({ "'\($0)'" }).joined(separator: ", ")), one of which --package names"
+                }
+
+                throw PackageError(text)
+            }
+
+            return try Template(top)
+        }
+
+        for (name, directory) in Template.packages(top) where name == wanted {
+            return try Template(directory)
+        }
+
+        throw PackageError("template '\(choice.place)' has no package '\(wanted)'")
+    }
+
+    /// The packages in the directory and below it, the nearest first, as
+    /// a git dependency's is looked for (Workspace.gitPackageDirectory), but
+    /// that no manifest is evaluated and no link followed.
+    static fn packages(_ top: String) -> (name: String, directory: String)[] {
+        var found: (name: String, directory: String)[] = []
+        var queue = [(directory: top, depth: 0)]
+        var next = 0
+        while next < queue.count {
+            let (directory, depth) = queue[next]
+            next += 1
+            if let (_, name, _) = try? Template.nameIn(directory) {
+                found.append((name: name, directory: directory))
+            }
+
+            if depth < 4, let names = try? Directory.list(directory) {
+                for leaf in names.sorted() where !leaf.hasPrefix(".") && leaf != "target" && leaf != "vendor" && leaf != "node_modules" {
+                    let child = Path.join(directory, leaf)
+                    if (try? File.metadata(child, followLinks: false))?.kind == .Directory {
+                        queue.append((directory: child, depth: depth + 1))
+                    }
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// The text of a directory's manifest, the package's name as it writes
+    /// it, and where. The manifest is parsed, never evaluated.
+    static fn nameIn(_ directory: String) throws(PackageError) -> (text: String, name: String, written: TextSpan) {
+        let path = Path.join(directory, ManifestFiles.packageFile)
+        if (try? File.metadata(path, followLinks: false))?.kind != .File {
+            throw PackageError("'\(directory)' has no \(ManifestFiles.packageFile)")
+        }
+
+        let text = try Scaffold.original(path)
+        guard let record = SableManifestEditor.record(in: SableManifestEditor.tree(text, path), "manifest"), let expression = SableManifestEditor.field(record, "name")?.expression, let name = ManifestEvaluator.textOf(expression) else {
+            throw PackageError("\(path) does not write the package's name as text, `let manifest = Package { name: \"...\" }`, so it cannot be a template's")
+        }
+
+        return (text: text, name: name, written: expression.node.span)
+    }
+
+    /// The template in a directory; an error where its name could be
+    /// anything else its files write.
+    init(_ directory: String) throws(PackageError) {
+        let (text, name, written) = try Template.nameIn(directory)
+        if let problem = Manifest.packageNameProblem(name) {
+            throw PackageError("template '\(directory)': \(problem)")
+        }
+
+        if Template.words(name).count < 2 {
+            throw PackageError("template '\(directory)' is called '\(name)', and a template's name has two words or more, as 'my-app' has: a word alone is written where the package is not meant")
+        }
+
+        self.directory = directory
+        self.name = name
+        self.manifest = text
+        self.written = written
+    }
+
+    static fn words(_ name: String) -> String[] =>
+        LocalPackage.binaryName(name).replacing("_", with: "-").split(separator: '-').filter({ !$0.isEmpty })
+
+    /// How a template writes its name, and what is put there for a package
+    /// called 'name', the longest first: the package's name ('my-app', and
+    /// 'org/my-app'), with '_', as a C name or a file's has it ('my_app'),
+    /// its module's, which a type's is too ('MyApp'), and a function's or a
+    /// variable's ('myApp'). 'isCased': a capital starts its next word.
+    fn forms(_ name: String) -> (from: U8[], to: U8[], isCased: Bool)[] {
+        let (old, new) = (LocalPackage.binaryName(self.name), LocalPackage.binaryName(name))
+        var forms: (from: U8[], to: U8[], isCased: Bool)[] = []
+        if old != self.name {
+            forms.append((from: self.name.utf8Bytes(), to: name.utf8Bytes(), isCased: false))
+        }
+
+        forms.append((from: old.utf8Bytes(), to: new.utf8Bytes(), isCased: false))
+        let snake = old.replacing("-", with: "_")
+        if snake != old {
+            forms.append((from: snake.utf8Bytes(), to: new.replacing("-", with: "_").utf8Bytes(), isCased: false))
+        }
+
+        let (type, newType) = (Scaffold.moduleName(old), Scaffold.moduleName(new))
+        forms.append((from: type.utf8Bytes(), to: newType.utf8Bytes(), isCased: true))
+        forms.append((from: Template.uncapitalized(type).utf8Bytes(), to: Template.uncapitalized(newType).utf8Bytes(), isCased: true))
+        return forms
+    }
+
+    static fn uncapitalized(_ name: String) -> String => String(name.prefix(1)).lowercased() + String(name.dropFirst(1))
+
+    /// The text with the name put where the template's is written as a word:
+    /// 'MyAppTests' has it and 'MyApple' does not, nor 'my-apple'.
+    static fn renamed(_ text: U8[:], _ forms: (from: U8[], to: U8[], isCased: Bool)[]) -> U8[] {
+        var made: U8[] = []
+        made.reserveCapacity(text.count)
+        var at = 0
+        while at < text.count {
+            var found = false
+            for form in forms where Template.isWritten(text, at, form.from, form.isCased) {
+                made.append(contentsOf: form.to)
+                at += form.from.count
+                found = true
+                break
+            }
+
+            if !found {
+                made.append(text[at])
+                at += 1
+            }
+        }
+
+        return made
+    }
+
+    static fn isWritten(_ text: U8[:], _ at: Int, _ form: U8[], _ isCased: Bool) -> Bool {
+        if at + form.count > text.count || text[at] != form[0] {
+            return false
+        }
+
+        for i in 0..<form.count where text[at + i] != form[i] {
+            return false
+        }
+
+        // A capital starts a word of its own, wherever: 'someMyApp'.
+        let startsWord = form[0] <= 0x5A || at == 0 || !Template.isWordByte(text[at - 1])
+        let after = at + form.count < text.count ? text[at + form.count] : 0
+        return startsWord && (isCased ? !(after >= 0x61 && after <= 0x7A) : !Template.isWordByte(after))
+    }
+
+    static fn isWordByte(_ b: U8) -> Bool => (b >= 0x61 && b <= 0x7A) || (b >= 0x41 && b <= 0x5A) || (b >= 0x30 && b <= 0x39)
+
+    /// What the new package is made of, all read before any of it is
+    /// written: every file and directory of the template, but what a build
+    /// or git keeps there and the lock file, which a package has its own of.
+    fn entries(_ name: String) throws(PackageError) -> Entry[] {
+        let forms = self.forms(name)
+        var entries: Entry[] = []
+        var taken = Set<String>()
+        var pending = [(from: "", to: "")]
+        while let (from, to) = pending.popLast() {
+            let directory = from.isEmpty ? self.directory : Path.join(self.directory, from)
+            var names: String[] = []
+            do {
+                names = (try Directory.list(directory)).sorted()
+            } catch {
+                throw PackageError(ErrorText.of(error, at: directory))
+            }
+
+            let isPackage = names.contains(ManifestFiles.packageFile) || names.contains(ManifestFiles.workspaceFile)
+            for leaf in names {
+                if leaf == ".git" || leaf == Workspace.lockName || isPackage && leaf == "target" {
+                    continue
+                }
+
+                let path = Path.join(directory, leaf)
+                let own = from.isEmpty ? leaf : Path.join(from, leaf)
+                let put = String.fromUtf8Lossy(Template.renamed(leaf.utf8Bytes()[0...], forms)[0...])
+                let goal = to.isEmpty ? put : Path.join(to, put)
+                // A system that takes 'A' and 'a' for one file has room for one.
+                if !taken.insert(goal.lowercased()) {
+                    throw PackageError("template '\(self.directory)': '\(own)' would be '\(goal)' in the new package, and so would another of its files")
+                }
+
+                let (kind, bytes, isExecutable) = try Template.read(path)
+                if kind == .Directory {
+                    entries.append(Entry(to: goal, bytes: none, isExecutable: false))
+                    pending.append((from: own, to: goal))
+                } else if kind == .File {
+                    entries.append(Entry(to: goal, bytes: own == ManifestFiles.packageFile ? manifestOf(name, forms) : Template.contents(bytes, forms), isExecutable: isExecutable))
+                } else {
+                    throw PackageError("template '\(self.directory)': '\(own)' is \(kind == .SymbolicLink ? "a link" : "neither a file nor a directory"), and a template has files and directories alone")
+                }
+            }
+        }
+
+        return entries
+    }
+
+    /// What is at a path, no link followed, with a file's bytes.
+    static fn read(_ path: String) throws(PackageError) -> (kind: FileKind, bytes: U8[], isExecutable: Bool) {
+        do {
+            let metadata = try File.metadata(path, followLinks: false)
+            let bytes = metadata.kind == .File ? try File.readBytes(path) : []
+            return (kind: metadata.kind, bytes: bytes, isExecutable: metadata.permissions.isExecutable)
+        } catch {
+            throw PackageError(ErrorText.of(error, at: path))
+        }
+    }
+
+    /// The manifest, whose package's name is put whole, 'org/' too.
+    fn manifestOf(_ name: String, _ forms: (from: U8[], to: U8[], isCased: Bool)[]) -> U8[] {
+        let bytes = manifest.utf8Bytes()
+        var made = Template.renamed(bytes[..<written.start], forms)
+        made.append(contentsOf: SableManifestEditor.quote(name).utf8Bytes())
+        made.append(contentsOf: Template.renamed(bytes[written.end...], forms))
+        return made
+    }
+
+    /// A file's contents: a text's with the name put in it, any other as it is.
+    static fn contents(_ bytes: U8[], _ forms: (from: U8[], to: U8[], isCased: Bool)[]) -> U8[] {
+        if bytes.contains(0) || (try? String.fromUtf8(bytes[0...])) == none {
+            return bytes
+        }
+
+        return Template.renamed(bytes[0...], forms)
+    }
+
+    /// Writes the new package into 'directory', which has nothing in it, or
+    /// is not there; what was written is taken away again where a part of it
+    /// cannot be.
+    static fn write(_ entries: Entry[], _ directory: String) throws(PackageError) {
+        let isNew = !Directory.exists(directory)
+        var at = directory
+        do {
+            try Directory.create(directory, recursive: true)
+            for entry in entries {
+                at = Path.join(directory, entry.to)
+                guard let bytes = entry.bytes else {
+                    try Directory.create(at, recursive: true)
+                    continue
+                }
+
+                try File.writeBytes(at, bytes[0...])
+                if entry.isExecutable {
+                    let mode = (try File.metadata(at)).permissions.mode
+                    try File.setPermissions(at, FilePermissions(mode: mode | (mode & 0o444) >> 2))
+                }
+            }
+        } catch {
+            for leaf in (try? Directory.list(directory)) ?? [] {
+                let made = Path.join(directory, leaf)
+                if Directory.exists(made) {
+                    _ = try? Directory.remove(made, recursive: true)
+                } else {
+                    _ = try? File.remove(made)
+                }
+            }
+
+            if isNew {
+                _ = try? Directory.remove(directory)
+            }
+
+            throw PackageError(ErrorText.of(error, at: at))
+        }
+    }
+}

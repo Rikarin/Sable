@@ -60,14 +60,21 @@ extension Compilation {
         return syntax.node.text.trimmed()
     }
 
+    /// The arguments written after a named type's name.
+    fn writtenArguments(_ syntax: TypeSyntax) -> TypeArgumentListSyntax? {
+        return SimpleNameTypeSyntax.cast(syntax.node)?.typeArgumentList ?? QualifiedNameSyntax.cast(syntax.node)?.right.typeArgumentList
+    }
+
     fn isArrayExtension(_ declaration: ExtensionDeclarationSyntax) -> Bool {
         let node = unparenthesized(declaration.type).node
         return FixedSizeArrayTypeSyntax.cast(node) != none || InlineArrayTypeSyntax.cast(node) != none || SliceTypeSyntax.cast(node) != none
     }
 
-    /// 'extension<T: D> W<T>: D' as it is written for a named type: the names
-    /// after the type's, and what they are held to in the 'where' clause,
-    /// 'extension W<T>: D where T: D'.
+    /// How 'extension<T: D> W<T>: D' is written for a named type: with the
+    /// arguments it has, or, where it has none, the parameters' names, and
+    /// what the parameters are held to in the 'where' clause, 'extension
+    /// W<T>: D where T: D'. A parameter there is a whole argument, so none
+    /// can be written for 'W<T[]>' (#6417).
     fn extensionAfterName(_ declaration: ExtensionDeclarationSyntax, _ type: TypeSyntax, _ typeParameters: GenericParameterListSyntax) -> String {
         var names: String[] = []
         var constraints: String[] = []
@@ -85,9 +92,21 @@ extension Compilation {
             }
         }
 
+        var arguments = names
+        if let written = writtenArguments(type) {
+            for argument in written.arguments {
+                let isName = SimpleNameTypeSyntax.cast(argument.node).map({ $0.typeArgumentList == none }) ?? false
+                if !isName, let inside = argument.node.descendantTokens().first(where: { names.contains($0.text) }) {
+                    return "stand after its name, each for a whole argument, so '\(inside.text)' cannot be a part of one, '\(argument.node.text.trimmed())'"
+                }
+            }
+
+            arguments = written.arguments.map { $0.node.text.trimmed() }
+        }
+
         let bases = declaration.baseTypes.map({ "\($0.node.text.trimmed())" }) ?? ""
         let condition = constraints.isEmpty ? "" : " where \(constraints.joined(separator: ", "))"
-        return "extension \(writtenName(type))<\(names.joined(separator: ", "))>\(bases)\(condition)"
+        return "are written after its name: 'extension \(writtenName(type))<\(arguments.joined(separator: ", "))>\(bases)\(condition)'"
     }
 
     /// The 'T' of 'extension<T> T?', which extends Optional.
@@ -238,6 +257,12 @@ extension Compilation {
                     .ERR_MalformedArrayExtension,
                     parameter.declaringSyntax[0].span,
                     "'\(parameter.name)' is not in '\(syntax.node.text.trimmed())', so nothing could say what it is"
+                )
+            } else if !Compilation.settles(extended, parameter) {
+                reportDeclaration(
+                    .ERR_MalformedArrayExtension,
+                    parameter.declaringSyntax[0].span,
+                    "nothing in '\(syntax.node.text.trimmed())' says what '\(parameter.name)' is: it is only in a union, whose cases do not say which of them it is, or in what another type makes of it"
                 )
             }
         }
@@ -587,6 +612,14 @@ extension Compilation {
             return none
         }
 
+        // A union says nothing of a parameter, nor is what a function type
+        // says of how it takes and throws compared as it is walked: the
+        // element is to be the pattern's with all that was found put in.
+        let isPlain = pattern.elementType is TypeParameterSymbol || (pattern.elementType as? NamedTypeSymbol)?.isConstructed == false
+        if !isPlain && !TypeSubstitution(map).apply(pattern.elementType).equals(array.elementType) {
+            return none
+        }
+
         // An inline array's extension: its capacity is this array's, a
         // number or the value parameter it is written with.
         if let capacity = pattern.capacityParameter {
@@ -660,6 +693,69 @@ extension Compilation {
             return true
         }
 
+        if let function = pattern as? FunctionTypeSymbol, let other = actual as? FunctionTypeSymbol, other.parameterTypes.count == function.parameterTypes.count {
+            for i in 0..<function.parameterTypes.count {
+                if !Compilation.unify(function.parameterTypes[i], other.parameterTypes[i], carrier, &map) {
+                    return false
+                }
+            }
+
+            if let thrown = function.thrownType {
+                guard let otherThrown = other.thrownType, Compilation.unify(thrown, otherThrown, carrier, &map) else {
+                    return false
+                }
+            }
+
+            return Compilation.unify(function.returnType, other.returnType, carrier, &map)
+        }
+
+        if let existential = pattern as? ExistentialTypeSymbol, let other = actual as? ExistentialTypeSymbol {
+            return Compilation.unify(existential.constraint, other.constraint, carrier, &map)
+        }
+
+        if let composition = pattern as? CompositionTypeSymbol, let other = actual as? CompositionTypeSymbol, other.parts.count == composition.parts.count {
+            for i in 0..<composition.parts.count {
+                if !Compilation.unify(composition.parts[i], other.parts[i], carrier, &map) {
+                    return false
+                }
+            }
+
+            return true
+        }
+
+        if let metatype = pattern as? MetatypeTypeSymbol, let other = actual as? MetatypeTypeSymbol {
+            return Compilation.unify(metatype.instanceType, other.instanceType, carrier, &map)
+        }
+
+        if let reference = pattern as? ReferenceTypeSymbol, let other = actual as? ReferenceTypeSymbol {
+            return Compilation.unify(reference.referencedType, other.referencedType, carrier, &map)
+        }
+
+        // Which case is the parameter's a union does not say: matchArray
+        // compares it once the rest has said what the parameter is.
+        if pattern is StructuralUnionTypeSymbol && carrier.typeParameters.contains(where: { TypeSubstitution.mentions(pattern, $0) }) {
+            return true
+        }
+
         return pattern.equals(actual)
+    }
+
+    /// Whether matching a type with 'pattern' says what the parameter is
+    /// (unify): somewhere in it but in a union, or in the associated type of
+    /// another, which many types may give.
+    static fn settles(_ pattern: TypeSymbol, _ parameter: TypeParameterSymbol) -> Bool {
+        if pattern === parameter {
+            return true
+        }
+
+        if pattern is StructuralUnionTypeSymbol || pattern is DependentMemberTypeSymbol {
+            return false
+        }
+
+        if let array = pattern as? ArrayTypeSymbol, let count = array.capacityParameter, count === parameter {
+            return true
+        }
+
+        return pattern.componentTypes.contains(where: { Compilation.settles($0, parameter) })
     }
 }

@@ -119,8 +119,14 @@ struct SharedLibraries {
             "link=\(native.key)",
             "llvm=\(LlvmLibrary.identity)",
         ], dependencies: [unit.key.hash, Path.fileName(Path.directory(runtime.archive))])
-        let fileName = NativeBuild.libraryFileName(SharedLibraries.named(SharedLibraries.standardName, key.hash), .Dynamic, target)
-        let held = cache.existing(key) == none ? SharedLibraries.turn(cache, SharedLibraries.named(SharedLibraries.standardName, key.hash)) : none
+        // The entry's, of the C library too that it is linked with, which no
+        // program's code goes by: its own key is not of that.
+        let ownKey = cache.key("shared interface", SharedLibraries.standardName, CompilerIdentity.version, CacheKey.checksum(NativeBuild.runtimeSource), target.triple, [
+            "link=\(native.sharedKey)",
+            "llvm=\(LlvmLibrary.identity)",
+        ], dependencies: [unit.key.hash]).hash
+        let provisional = SharedLibraries.named(SharedLibraries.standardName, key.hash)
+        let held = cache.existing(key) == none ? SharedLibraries.turn(cache, provisional) : none
         defer {
             held?.close()
         }
@@ -135,8 +141,9 @@ struct SharedLibraries {
         }
 
         let (directory, made) = cache.getOrCreate(key, settings.profile, { temporary in
-            let linked = SharedLibraries.link(unit, runtime.objects, [], own, Path.join(temporary, fileName), temporary)
-            return linked.succeeded ? SharedLibraries.write(key.hash, in: temporary) ?? linked : linked
+            let output = Path.join(temporary, NativeBuild.libraryFileName(provisional, .Dynamic, target))
+            let linked = SharedLibraries.link(unit, runtime.objects, [], own, output, temporary)
+            return linked.succeeded ? SharedLibraries.write(ownKey, in: temporary) ?? SharedLibraries.rename(output, provisional, SharedLibraries.named(SharedLibraries.standardName, ownKey), target) ?? linked : linked
         })
 
         if !made.succeeded {
@@ -300,13 +307,13 @@ struct SharedLibraries {
         // A folder C libraries are in is where this machine has them, and
         // says nothing of which they are, as 'linkInputs' does.
         let links = [
-            "link=\(native.key)",
             "arguments=\(owner.linkArguments.filter({ !$0.hasPrefix("-L") }).joined(separator: " "))",
             "llvm=\(LlvmLibrary.identity)",
         ]
         // The entry's, of all the library is made of; its own is known once it is
         // ('interfaceKey').
-        let key = cache.key("shared", owner.name, owner.version, entry.sourceChecksum, target.triple, links, dependencies: dependencies)
+        let key = cache.key("shared", owner.name, owner.version, entry.sourceChecksum, target.triple, [["link=\(native.key)"], links].flatMap { $0 }, dependencies: dependencies)
+        let ownLinks = [["link=\(native.sharedKey)"], links].flatMap { $0 }
         native.linkArguments = owner.linkArguments
         native.installedLibraries = folder
         own.nativeGiven = native
@@ -333,7 +340,7 @@ struct SharedLibraries {
             let outcome = IncrementalBuild.build(plans, own, unit, Path.join(Path.join(cacheDirectory, "shared"), owner.name), timings: timings, cache: cache)
             if !outcome.succeeded {
                 failed = outcome.errors
-                isWrong = outcome.isWrong
+                isWrong = outcome.isWrong || outcome.isOfCode
                 return NativeBuildResult(false, outcome.errors.joined(separator: "\n"))
             }
 
@@ -347,7 +354,7 @@ struct SharedLibraries {
             }
 
             interface.writeTo(Path.join(temporary, SharedLibraries.interfaceFile))
-            let ownKey = SharedLibraries.interfaceKey(owner, plans[0], interface, own, records, entry, needs, links, temporary, target, cache)
+            let ownKey = SharedLibraries.interfaceKey(owner, plans[0], interface, own, records, entry, needs, ownLinks, temporary, target, cache)
             return SharedLibraries.write(ownKey, in: temporary) ?? SharedLibraries.rename(output, provisional, SharedLibraries.named(owner.name, ownKey), target) ?? linked
         })
 

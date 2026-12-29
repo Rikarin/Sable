@@ -1047,7 +1047,9 @@ conforms to `Sable.Core`'s `InlineLayout`, whose one requirement is
 `static fn fromBytes(_ bytes: U8[]) -> Decoded<Self>`, and the compiler
 writes the body for the struct's layout, as `@derive` writes `==`. Generic
 code asks for it by name (`fn load<T: InlineLayout>(…)`), and `Bytes.of`
-takes only a `T: InlineLayout`.
+takes only a `T: InlineLayout`. A struct may declare a `fromBytes` that takes
+something else beside the made one, as any overload; one of the same signature is
+S2000.
 
 ### Variant-sized unions
 

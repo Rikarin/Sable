@@ -325,6 +325,7 @@ extension Parser {
         let variable = declared == .LetKeyword || declared == .VarKeyword
         var modifiers: GreenNode[] = []
         var asyncKeyword: GreenNode? = none
+        var overridable: SableKind? = none
         while !at(declared) && !at(.EndOfFile) {
             if isSealedClass(0) {
                 modifiers.append(eatSealed())
@@ -340,6 +341,11 @@ extension Parser {
             let written = peekKind(1) == .OpenParenToken && peekKind(3) == .CloseParenToken ? 4 : 1
             if let why = Parser.localModifierRefusal(kind, variable) {
                 skipModifier(written, why)
+                continue
+            }
+
+            if let why = finalRefusal(&overridable) {
+                skipModifier(1, why)
                 continue
             }
 
@@ -647,7 +653,12 @@ extension Parser {
 
     fn parseRegionStatement() -> GreenNode {
         let regionKeyword = eatToken(.RegionKeyword)
-        let identifier = SyntaxFacts.canName(currentKind) ? eatToken() : none
+        // What is made in a region is allocated by its name.
+        if at(.OpenBraceToken) || at(.EqualsToken) {
+            reportMissing(.ERR_ExpectedIdentifier, "a region needs a name, by which values are allocated in it: 'region arena { … }'")
+        }
+
+        let identifier = eatIdentifier()
         var equals: GreenNode? = none
         var source: GreenNode? = none
         if at(.EqualsToken) {
@@ -1044,10 +1055,16 @@ extension Parser {
 
         let declared = peekKind(declaredAt)
         var items: GreenNode[] = []
+        var overridable: SableKind? = none
         while atModifier() {
             let length = modifierLength(0)
             if let why = Parser.operatorModifierRefusal(currentKind, declared, takesArgument: length == 4) {
                 skipModifier(length, why)
+                continue
+            }
+
+            if let why = finalRefusal(&overridable) {
+                skipModifier(1, why)
                 continue
             }
 
@@ -1061,6 +1078,39 @@ extension Parser {
         }
 
         return .list(items)
+    }
+
+    /// Why the 'final' at the parser does not apply (#6244): an 'open' or an
+    /// 'abstract' of the same run of modifiers, before or after it, says the
+    /// contrary. None at any other modifier; 'overridable' keeps the one of
+    /// the two met before.
+    fn finalRefusal(_ overridable: inout SableKind?) -> String? {
+        if at(.OpenKeyword) || at(.AbstractKeyword) {
+            overridable = currentKind
+        }
+
+        if !at(.FinalKeyword) {
+            return none
+        }
+
+        var offset = 1
+        while overridable == none {
+            let kind = peekKind(offset)
+            if kind == .OpenKeyword || kind == .AbstractKeyword {
+                overridable = kind
+            }
+
+            let length = kind == .UnsafeKeyword || kind == .ConstKeyword ? 1 : modifierLength(offset)
+            if length == 0 {
+                return none
+            }
+
+            offset += length
+        }
+
+        return overridable == .AbstractKeyword
+            ? "'final' does not apply beside 'abstract': what is 'abstract' is left to subclasses, and 'final' allows none"
+            : "'final' does not apply beside 'open': 'open' lets other modules subclass or override it, and 'final' lets none"
     }
 
     /// 'const fn', 'const init', 'const subscript' and, of a computed
@@ -1292,9 +1342,13 @@ extension Parser {
             accessors = parseExpressionBodiedProperty()
         }
 
-        // One-line type bodies separate their fields with commas.
-        let separator = currentKind == .CommaToken || currentKind == .SemicolonToken ? eatToken() : none
-        return FieldDeclarationSyntax.make(attributes: attributes, modifiers: modifiers, letOrVarKeyword: keyword, declarator: declarator, accessors: accessors, separatorToken: separator)
+        return FieldDeclarationSyntax.make(attributes: attributes, modifiers: modifiers, letOrVarKeyword: keyword, declarator: declarator, accessors: accessors, separatorToken: eatMemberSeparator())
+    }
+
+    /// What separates the fields and the cases of a type's one-line body:
+    /// ',' or ';' (spec/SYNTAX.md §6).
+    fn eatMemberSeparator() -> GreenNode? {
+        return at(.CommaToken) || at(.SemicolonToken) ? eatToken() : none
     }
 
     fn parseFunctionDeclaration(_ attributes: GreenNode, _ modifiers: GreenNode, isFree: Bool = false) -> GreenNode {
@@ -1757,8 +1811,7 @@ extension Parser {
                 payload = UnionCasePayloadListSyntax.make(openParenToken: openToken, fields: fields, closeParenToken: close)
             }
 
-            let comma = tryEatToken(.CommaToken)
-            return UnionCaseDeclarationSyntax.make(attributes: attributes, identifier: identifier, payload: payload, commaToken: comma)
+            return UnionCaseDeclarationSyntax.make(attributes: attributes, identifier: identifier, payload: payload, separatorToken: eatMemberSeparator())
         }
 
         return parseMemberDeclaration(attributes)
@@ -1781,15 +1834,15 @@ extension Parser {
     }
 
     /// Whether a reserved keyword here is written as a case's name, as no
-    /// member's beginning is: 'default,', 'default' closing the body, or
-    /// alone on its line.
+    /// member's beginning is: 'default,', 'default;', 'default' closing the
+    /// body, or alone on its line.
     fn atKeywordCase() -> Bool {
         if !current.isKeywordToken || SyntaxFacts.isSoftKeyword(currentKind) {
             return false
         }
 
         let next = peekKind(1)
-        return next == .CommaToken || next == .EqualsToken || next == .CloseBraceToken || hasNewLineAfterCurrent && !Parser.beginsMember(currentKind)
+        return next == .CommaToken || next == .SemicolonToken || next == .EqualsToken || next == .CloseBraceToken || hasNewLineAfterCurrent && !Parser.beginsMember(currentKind)
     }
 
     /// The keywords a member of a type is written after.
@@ -1849,8 +1902,7 @@ extension Parser {
         let identifier = atKeywordCase() ? eatKeywordAsName() : eatDeclaredName()
         let equals = tryEatToken(.EqualsToken)
         let value = equals == none ? none : parseExpression()
-        let comma = tryEatToken(.CommaToken)
-        return EnumCaseDeclarationSyntax.make(attributes: attributes, identifier: identifier, equalsToken: equals, value: value, commaToken: comma)
+        return EnumCaseDeclarationSyntax.make(attributes: attributes, identifier: identifier, equalsToken: equals, value: value, separatorToken: eatMemberSeparator())
     }
 
     fn parseExtensionDeclaration(_ attributes: GreenNode, _ modifiers: GreenNode) -> GreenNode {

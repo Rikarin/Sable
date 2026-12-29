@@ -527,26 +527,33 @@ extension FunctionEmitter {
     /// the whole vector. A BF16's are computed in wider floats and rounded
     /// back, as the scalar's are: an F32 for the arithmetic, a double for the
     /// IEEE operations, so that each rounds as the interpreter's lane does.
-    /// So are an F16's on wasm32, whose lanes are their bits too
-    /// (LlvmEmitter.halfBits).
     fn laneWise(_ op: String, _ vector: VectorType, _ operands: LlvmValue[]) -> LlvmValue {
         let builder = self.builder
         let element = vector.element
-        let half = element == .f16 && LlvmEmitter.halfBits
-        if element == .bf16 || half {
-            let arithmetic = op == "add" || op == "sub" || op == "mul" || op == "div" || op == "rem" || op == "neg" || op == "abs" || op == "min" || op == "max" || op.hasPrefix("cmp_")
-            let wide: LlvmType = arithmetic ? .float : .double
-            var widened: LlvmValue[] = []
-            for o in operands {
-                widened.append(half ? halfLanesWidened(wide, o) : arithmetic ? bf16LanesToFloat(o) : bf16LanesToDouble(o))
+        if element == .bf16 {
+            // The sign bit alone is changed, a NaN's too, as the scalar's is.
+            if op == "neg" {
+                return builder.binary(.Xor, operands[0], everyLane(operands[0], -32768), as: builder.name())
             }
+
+            if op == "abs" || op == "copysign" {
+                let magnitude = builder.binary(.And, operands[0], everyLane(operands[0], 32767))
+                if op == "abs" {
+                    return magnitude
+                }
+
+                return builder.binary(.Or, magnitude, builder.binary(.And, operands[1], everyLane(operands[1], -32768)), as: builder.name())
+            }
+
+            let arithmetic = op == "add" || op == "sub" || op == "mul" || op == "div" || op == "rem" || op == "min" || op == "max" || op.hasPrefix("cmp_")
+            let widened = operands.map { arithmetic ? bf16LanesToFloat($0) : bf16LanesToDouble($0) }
 
             let computed = laneWise(op, VectorType(arithmetic ? .f32 : .f64, vector.count), widened)
             if op.hasPrefix("cmp_") {
                 return computed
             }
 
-            return half ? halfLanesNarrowed(computed) : arithmetic ? floatLanesToBf16(computed) : doubleLanesToBf16(computed)
+            return arithmetic ? floatLanesToBf16(computed) : doubleLanesToBf16(computed)
         }
 
         // The result's, though a checked operation or an intrinsic leaves
@@ -708,7 +715,7 @@ extension FunctionEmitter {
         let type = LlvmEmitter.llvmType(to)
 
         // An integer kept as it is; a BF16's lanes, an i16 each, are not an
-        // I16's, nor an F16's on wasm32.
+        // I16's.
         if a == b || !SilType.isFloat(a) && !SilType.isFloat(b) && builder.type(of: value) == type {
             return value
         }
@@ -722,15 +729,6 @@ extension FunctionEmitter {
 
         if b == .bf16 {
             return doubleLanesToBf16(convertLanes(from, wide, value))
-        }
-
-        // An F16 on wasm32 the same way, a lane at a time.
-        if LlvmEmitter.halfBits && a == .f16 {
-            return convertLanes(wide, to, halfLanesWidened(.double, value))
-        }
-
-        if LlvmEmitter.halfBits && b == .f16 {
-            return halfLanesNarrowed(convertLanes(from, wide, value))
         }
 
         if b == .f16 && SilType.isInteger(a) {
@@ -785,34 +783,6 @@ extension FunctionEmitter {
         let isBelow = builder.compareFloats(.Less, source, bound(least))
         let raised = builder.select(isBelow, builder.vector(type, every: builder.integer(type.element, least)), converted)
         return builder.select(isAbove, greatest, raised, as: name)
-    }
-
-    /// F16 lanes on wasm32, their bits (LlvmEmitter.halfBits), widened
-    /// exactly to floats or doubles, as 'wide' says, a lane at a time as the
-    /// scalar is: wasm32 has no vector of halves.
-    fn halfLanesWidened(_ wide: LlvmType, _ value: LlvmValue) -> LlvmValue {
-        let type = LlvmType.vector(builder.type(of: value).count, wide)
-        var built = builder.poison(type)
-        for i in 0..<type.count {
-            let lane = builder.lane(value, at: i)
-            let name = builder.name()
-            built = builder.setLane(built, at: i, wide == .double ? halfToDouble(lane) : halfToFloat(lane), as: name)
-        }
-
-        return built
-    }
-
-    /// Floats or doubles each rounded once to the nearest F16's bits, as the
-    /// scalar is.
-    fn halfLanesNarrowed(_ value: LlvmValue) -> LlvmValue {
-        let wide = builder.type(of: value)
-        var built = builder.poison(.vector(wide.count, .i16))
-        for i in 0..<wide.count {
-            let lane = builder.lane(value, at: i)
-            built = builder.setLane(built, at: i, wide.element == .double ? doubleToHalf(lane) : floatToHalf(lane))
-        }
-
-        return built
     }
 
     // A BF16 lane is its bits, an i16, as a scalar BF16 is (LlvmEmitter's

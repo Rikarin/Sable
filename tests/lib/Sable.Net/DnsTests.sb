@@ -5,6 +5,7 @@ module DnsTests
 //     tools/stdlib-coverage.sh Sable.Net
 
 import NetSupport
+import Sable.Concurrency
 import Sable.IO
 import Sable.Net
 import Sable.Testing
@@ -100,6 +101,87 @@ fn aNameLookupWithNoTimeTimesOutOrIsDone() async {
         _ = try await Dns.hostName(of: .v4Loopback, timeout: .zero)
     }
     expect(said == "" || said == "it took too long", said)
+}
+
+// What the next lookup this thread begins comes to, with nothing asked of the
+// system: how long it takes, and what it says, is not a test's to choose
+// otherwise (#6578).
+@extern("c", "sable_net_answer_lookup_for_tests")
+fn answerLookup(_ answer: Int)
+
+const neverDone = -1
+const findsNone = -2
+const findsOne = -3
+
+/// What the lookup of a name, and of an address's name, say where the system
+/// answers so.
+async fn answered(_ answer: Int, timeout: Duration? = none) -> (String, String) {
+    let name = await thrown {
+        answerLookup(answer)
+        _ = try await Dns.resolve("a.example", timeout: timeout)
+    }
+
+    let address = await thrown {
+        answerLookup(answer)
+        _ = try await Dns.hostName(of: IpAddress(192, 0, 2, 1), timeout: timeout)
+    }
+
+    return (name, address)
+}
+
+@test(skip(if: interpreted(), "the interpreter has no reverse lookup"))
+fn aLookupThatIsNotDoneInItsTimeTimesOut() async {
+    let said = await answered(neverDone, timeout: .zero)
+    assertEqual(said.0, "it took too long")
+    assertEqual(said.1, "it took too long")
+}
+
+@test(arguments: [none, .seconds(3600)], skip(if: interpreted(), "the interpreter has no reverse lookup"))
+fn aLookupThatIsNotDoneIsCanceled(_ timeout: Duration?) async {
+    for reverse in [false, true] {
+        let begun = Channel<Bool>(capacity: 1)
+        let task = Task.spawn { await thrown {
+            begun.trySend(true)
+            answerLookup(neverDone)
+            if reverse {
+                _ = try await Dns.hostName(of: IpAddress(192, 0, 2, 1), timeout: timeout)
+            } else {
+                _ = try await Dns.resolve("a.example", timeout: timeout)
+            }
+        } }
+
+        _ = await begun.receive()
+        await Task.settle()
+        task.cancel()
+        assertEqual(await task.value, "the task was canceled while it waited")
+    }
+}
+
+// 6 is a lookup that is not allowed, 7 one the system gave up on, 11 a host
+// there is none of.
+@test(skip(if: interpreted(), "the interpreter has no reverse lookup"))
+fn aLookupThatFailsSaysHow() async {
+    let missing = await answered(11)
+    assertEqual(missing.0, "'a.example' has no address")
+    assertEqual(missing.1, "'192.0.2.1' has no address")
+    let late = await answered(7)
+    assertEqual(late.0, "it took too long")
+    assertEqual(late.1, "it took too long")
+    let refused = await answered(6)
+    expect(refused.0.contains("a.example"), refused.0)
+    expect(refused.1.contains("192.0.2.1"), refused.1)
+}
+
+@test(skip(if: interpreted(), "the interpreter has no reverse lookup"))
+fn anAddressFoundTwiceIsGivenOnce() async throws {
+    answerLookup(findsOne)
+    assertEqual(try await Dns.resolve("a.example"), [IpAddress(192, 0, 2, 1)])
+    let nothing = await answered(findsNone)
+    assertEqual(nothing.0, "'a.example' has no address")
+    assertEqual(nothing.1, "'192.0.2.1' has no address")
+    // Found, with no name of it to read.
+    answerLookup(findsOne)
+    await expectThrows(saying: "'192.0.2.1' has no address") { _ = try await Dns.hostName(of: IpAddress(192, 0, 2, 1)) }
 }
 
 @extern("c", "sable_net_resolver_kind_for_tests")

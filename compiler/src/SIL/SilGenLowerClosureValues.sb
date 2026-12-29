@@ -103,7 +103,7 @@ extension FunctionLowering {
             return opaqueAsExistential(conversion)
         }
 
-        if isHeldHere(conversion.operand.type, orClass: true) {
+        if isHeldHere(conversion.operand.type, toErase: true) {
             return heldAsExistential(conversion, layout)
         }
 
@@ -318,10 +318,10 @@ extension FunctionLowering {
 
         // In unspecialized code, one over a type parameter's values is compiled with it (#297).
         if !genericMetadata.isEmpty && generator.unspecialized[function.name]?.symbol != none && mentionsOpaqueHere(closureExpression) {
-            return genericClosure(closureExpression, thick, generator.capturesOf(closureExpression, selfLowered: { self.lowerType($0) }), generator.closureName(function.name))
+            return genericClosure(closureExpression, thick, generator.capturesOf(closureExpression, lowered: { self.lowerType($0) }), generator.closureName(function.name))
         }
 
-        return closureOf(closureExpression, closureExpression.symbol, closureExpression.body, thick, generator.capturesOf(closureExpression, selfLowered: { self.lowerType($0) }), generator.closureName(function.name))
+        return closureOf(closureExpression, closureExpression.symbol, closureExpression.body, thick, generator.capturesOf(closureExpression, lowered: { self.lowerType($0) }), generator.closureName(function.name))
     }
 
     /// Code and a context: a closure's, or a local function's that
@@ -330,7 +330,8 @@ extension FunctionLowering {
         _ closureExpression: BoundNode, _ codeSymbol: FunctionSymbol, _ codeBody: BoundBlock, _ thick: ThickFunctionType, _ captures: Capture[], _ name: String,
         _ standIns: Dictionary<BoundExpression, BoundExpression>? = none
     ) -> SilValue? {
-        if outlivesLent(captures, closureExpression) {
+        // What a 'modify' yields to is over with the call.
+        if outlivesLent(captures, closureExpression, standIns == none ? codeSymbol : none) {
             return none
         }
 
@@ -540,19 +541,45 @@ extension FunctionLowering {
 
     /// Whether a closure that may outlive the call captures a @noncopy
     /// parameter, or self, that this function only borrows; reported, before
-    /// the closure's code is lowered, which would report it again.
-    fn outlivesLent(_ captures: Capture[], _ at: BoundNode) -> Bool {
-        for capture in captures where !capture.lent && !capture.boxed && capture.initializer == none {
+    /// the closure's code is lowered, which would report it again. Or, of
+    /// 'code', a @noncopy 'inout' parameter, or a mutating member's self: its
+    /// value is moved back to the caller as the call ends (#6620).
+    fn outlivesLent(_ captures: Capture[], _ at: BoundNode, _ code: FunctionSymbol?) -> Bool {
+        for capture in captures where !capture.lent && capture.initializer == none {
+            if capture.boxed {
+                if case .Of(let captured) = capture.key, let parameter = captured as? ParameterSymbol, let kept = code, let owner = parameter.containingSymbol,
+                    lowerType(capture.type).map({ SilGen.isMoveOnly($0) }) ?? false, !generator.staysInCall(kept, of: owner) {
+                    reportKept(parameter.name, sub(parameter.type), at)
+                    return true
+                }
+
+                continue
+            }
+
             if case .Of(let captured) = capture.key {
                 if let parameter = captured as? ParameterSymbol, let value = parameters[parameter], outlivesLent(parameter.name, sub(parameter.type), value, at) {
                     return true
                 }
-            } else if let value = selfValue, outlivesLent("self", sub(capture.type), value, at) {
+            } else if let value = selfValue {
+                if outlivesLent("self", sub(capture.type), value, at) {
+                    return true
+                }
+            } else if let address = selfAddress, let pointer = address.type as? AddressType, SilGen.isMoveOnly(pointer.pointee), symbol.functionKind != .Initializer, capture.kind == .Default {
+                reportKept("self", sub(capture.type), at)
                 return true
             }
         }
 
         return false
+    }
+
+    fn reportKept(_ name: String, _ type: TypeSymbol, _ at: BoundNode) {
+        generator.report(
+            .ERR_CopyOfNoncopyable,
+            at.syntax.span,
+            "'\(name)' is of @noncopy type '\(type.toDisplayString())' and the caller's again when the call ends, which this closure may outlive, so it cannot capture it: give the closure what it needs of '\(name)' instead"
+        )
+        failQuietly(at.syntax, "capturing '\(name)'")
     }
 
     fn outlivesLent(_ name: String, _ type: TypeSymbol, _ value: SilValue, _ at: BoundNode) -> Bool {

@@ -29,6 +29,11 @@ struct LibraryInstall {
     let installed: String?
     let profile: String
     let features: FeatureRequest
+
+    /// What they are for ('--target'), none for this machine, and where its C
+    /// library is ('--sysroot').
+    var target: NativeTarget? = none
+    var sysroot: String? = none
 }
 
 struct Installer {
@@ -190,8 +195,14 @@ struct Installer {
         request.features = into.features
         request.sharedLibraries = true
         request.installedLibraries = into.installed
+        request.target = into.target
+        request.sysroot = into.sysroot
         let graph = try PackageBuilder.resolve(workspace, request, tests: false)
         request.target = graph.builds
+        if let problem = InstalledLibrary.problem(into.folder, for: request.target ?? NativeTarget.host) {
+            throw PackageError(problem)
+        }
+
         let profile = try workspace.rootManifest.profileNamed(request.profile)
         let generated = PackageGenerators.run(graph, member.name, optimize: !profile.debugAssertions)
         PackageBuilder.report(generated.warnings)
@@ -207,7 +218,7 @@ struct Installer {
 
         settings.librariesAlone = true
         settings.installsLibraries = true
-        let output = Path.join(workspace.targetDirectory, profile.name)
+        let output = PackageBuilder.output(workspace, profile, request.target)
         // A program's own is nothing for others: those it depends on are.
         let units = try PackageUnits.libraryUnits(graph, member.name, generated, shared: true, alone: !graph.librarySources(graph.packages[member.name]!).isEmpty).filter { $0.packageUnit != none && !$0.files.isEmpty }.map { $0 }
         if units.isEmpty {
@@ -243,12 +254,18 @@ struct Installer {
         var settings = BuildSettings(profile.name, profile.optimize, none, profile.exclusivity)
         var native = profile.native
         native.sharedLibraries = true
+        native.target = into.target
+        native.sysroot = into.sysroot
         settings.nativeGiven = native
         settings.arcChecks = profile.arcChecks
         settings.debugAssertionsGiven = profile.debugAssertions
         settings.overflowChecks = profile.overflowChecks
-        if let refusal = SharedLibraries.refusal(settings) {
+        if let refusal = SharedLibraries.refusal(settings) ?? InstalledLibrary.problem(into.folder, for: native.targetOrHost) {
             throw PackageError(refusal)
+        }
+
+        if let problem = NativeBuild.missingRuntimeCompiler(settings.native) {
+            throw PackageError("\(problem)")
         }
 
         settings = SharedLibraries.settings(settings)

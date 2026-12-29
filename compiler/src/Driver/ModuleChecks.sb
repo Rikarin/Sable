@@ -21,7 +21,8 @@ struct ModulePlan: Sendable {
     let standard: SourceFile[]
 
     /// Each module's files, by their places in the program, a module after
-    /// those it imports.
+    /// those it imports; of many small modules, those of several together
+    /// (ModuleChecks.together).
     let modules: Int[][]
 
     /// The declarations of each module that a later one takes from its
@@ -115,6 +116,48 @@ final class ModuleChecks {
     /// cores, up to the four that a chain of modules has use for.
     static var threads: Int => GlobalOptions.current.jobs ?? Thread.availableParallelism.min(other: 4)
 
+    /// The most modules checked apart. Each check declares what the modules
+    /// before it have again, so the work grows with the program times how
+    /// many there are: 200 small ones took nine times what the whole did.
+    static var most: Int => 16
+
+    /// The modules, each after those it imports, as they are checked: by
+    /// themselves where there are no more than 'most', else those that follow
+    /// each other together, until they are a sixteenth of the program.
+    static fn together<File>(_ modules: File[][], size: (File) -> Int) -> File[][] {
+        if modules.count <= ModuleChecks.most {
+            return modules
+        }
+
+        let sizes = modules.map { files in
+            var all = 0
+            for file in files {
+                all += size(file)
+            }
+
+            return all
+        }
+
+        var whole = 0
+        for part in sizes {
+            whole += part
+        }
+
+        var groups: File[][] = []
+        var held = 0
+        for (i, files) in modules.enumerated() {
+            if groups.isEmpty || held * ModuleChecks.most >= whole {
+                groups.append(files)
+                held = sizes[i]
+            } else {
+                groups[groups.count - 1].append(contentsOf: files)
+                held += sizes[i]
+            }
+        }
+
+        return groups
+    }
+
     /// The files as they were parsed, without the nodes a compilation made
     /// of them.
     static fn unread(_ trees: SourceFile[]) -> SourceFile[] {
@@ -127,7 +170,8 @@ final class ModuleChecks {
     /// of them, or a declaration is wrong: it is to be checked whole.
     static fn planned(_ compilation: Compilation, _ program: SourceFile[], _ standard: SourceFile[], _ whole: LintProgram, _ configuration: LintConfiguration, asking parts: SourceFile[][], timed: Bool) -> ModulePlan? {
         let library = Set(standard)
-        let (modules, cyclic) = SilGen.modulesInOrder(compilation, { library.contains($0) })
+        let (each, cyclic) = SilGen.modulesInOrder(compilation, { library.contains($0) })
+        let modules = ModuleChecks.together(each) { $0.length }
         if cyclic || modules.count < 2 || !compilation.isAgainstInterface || compilation.getDiagnostics().contains(where: { $0.severity == .Error }) {
             return none
         }

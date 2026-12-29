@@ -826,7 +826,7 @@ enum {
     FILE_ATTRIBUTES_SETTABLE = 0x1 | 0x2 | 0x4 | 0x20 | 0x100 | 0x1000 | 0x2000,
 };
 
-// Given to the library as it is, an array of its eighteen integers
+// Given to the library as it is, an array of its twenty integers
 // (Sable.IO's FileMetadata reads it). A time is seconds since 1970, UTC, and
 // the nanoseconds into that second.
 typedef struct FileMetadata {
@@ -850,6 +850,9 @@ typedef struct FileMetadata {
     int64_t uid;
     int64_t gid;
     int64_t has_owner;
+    // What it takes on the disk, in bytes, where the system says.
+    int64_t allocated;
+    int64_t has_allocated;
 } FileMetadata;
 
 // Opened as the flags say, a file made with the permissions (POSIX's mode

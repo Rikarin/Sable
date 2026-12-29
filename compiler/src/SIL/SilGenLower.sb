@@ -131,12 +131,12 @@ extension FunctionLowering {
 
         current = entryBlock
         carryGiven()
-        boxed = generator.boxedLocals(symbol, body)
+        boxed = generator.boxedLocals(symbol, body, lowered: { self.lowerType($0) })
 
         // An inout parameter a closure captures is copied in to a box the
         // closures share, and is that box's value for the rest of the
         // call; the exits copy it back out to the caller's storage.
-        let boxedInout = generator.boxedInoutParameters(symbol, body)
+        let boxedInout = generator.boxedInoutParameters(symbol, body, lowered: { self.lowerType($0) })
         for parameter in boxedInout {
             guard let original = parameters[parameter], let boxedType = lowerType(parameter.type) else {
                 continue
@@ -176,8 +176,9 @@ extension FunctionLowering {
                 selfAddress = emit(RefElementAddrInst(box, 0))
             }
         } else if let selfAt = selfAddress, let selfPointer = selfAt.type as? AddressType, SilGen.sharesSelf(symbol, selfPointer.pointee) {
-            // A closure inside changes self: for the call, self is a box
-            // the closures share, moved in now and back out to the
+            // A closure inside changes self, or reads it where it is
+            // changed after the closure is made: for the call, self is a
+            // box the closures share, moved in now and back out to the
             // caller's storage at every exit: moved, not copied, so that
             // what it holds has no second reference a change would have
             // to copy for, and a move-only self may be.
@@ -283,8 +284,13 @@ extension FunctionLowering {
         // Falling off the end: fine for a function returning nothing, and
         // for an initializer, which returns what it built. For one with a
         // result the binder has said every path returns, so the end
-        // cannot be reached.
+        // cannot be reached. What the end lets go of is said to be at the
+        // closing brace, not at the last statement written, which may be a
+        // loop's (#6154).
+        let end = endLocation(body.syntax)
+        function.end = end
         if current != none {
+            location = end ?? location
             if initializing {
                 returnValue(none)
             } else if symbol.functionKind == .Initializer {
@@ -299,7 +305,7 @@ extension FunctionLowering {
         // The exits, built last, so that they free every slot the body made.
         if let returnAt = returnBlock {
             current = returnAt
-            location = none
+            location = end
             writeBackInoutParameters()
             destroyOwnedParameters()
             deallocate()
@@ -328,6 +334,7 @@ extension FunctionLowering {
 
         if let throwAt = throwBlock {
             current = throwAt
+            location = end
             if initializing {
                 leaveUnmade()
             }
@@ -659,8 +666,8 @@ extension FunctionLowering {
         return value
     }
 
-    /// Copies each boxed inout parameter's value back out to the caller's
-    /// storage, and lets go of the box.
+    /// Copies each boxed inout parameter's value, and a boxed self's, back out
+    /// to the caller's storage, and lets go of the box.
     fn writeBackInoutParameters() {
         for (address, type) in reconvenedInPlace {
             _ = reconveneHere(address, type, none, toKnown: true)
@@ -677,8 +684,12 @@ extension FunctionLowering {
 
         if let box = selfBox {
             if let original = selfOriginal {
-                let trivial = (original.type as! AddressType).pointee.isTrivial
-                let kind = trivial ? none : LoadKind.Take
+                // Copied where a closure may outlive the call, which then
+                // reads the value the call ended with. A move-only one is
+                // shared with none that does.
+                let own = (original.type as! AddressType).pointee
+                let trivial = own.isTrivial
+                let kind = trivial || generator.selfKept.contains(symbol) && !SilGen.isMoveOnly(own) ? none : LoadKind.Take
                 _ = emit(StoreInst(emit(LoadInst(emit(RefElementAddrInst(box, 0)), kind)), original, trivial ? .Assign : .Init))
             }
 

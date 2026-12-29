@@ -1,0 +1,123 @@
+module Compiler.SIL
+
+// The instances extensions name: 'extension Int[]: P', 'extension String?: P',
+// 'extension Pair<Int>: P' (#6546). Code compiled once may make an 'Int[]' no
+// code names, and a cast of it asks the registry for its table for P: there is
+// one, as the extension names the type, made by whoever makes those of the
+// types declared to conform.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Syntax
+
+/// A type an extension conforms to something, with the extension.
+struct ExtendedInstance {
+    let type: TypeSymbol
+    let by: Symbol
+}
+
+extension SilGen {
+    /// The arrays, slices, optionals and instances of generic types that
+    /// extensions conform to something by naming them whole.
+    var extendedInstances: ExtendedInstance[] {
+        get {
+            if let known = ownExtendedInstances {
+                return known
+            }
+
+            var found: ExtendedInstance[] = []
+            for carrier in compilation.arrayCarriers where carrier.typeParameters.isEmpty && !carrier.baseTypes.isEmpty {
+                guard let extended = carrier.extendedArray else {
+                    continue
+                }
+
+                found.append(ExtendedInstance(type: extended, by: carrier))
+
+                // A slice's extension is an array's too.
+                if extended.arrayKind == .Slice {
+                    found.append(ExtendedInstance(type: ArrayTypeSymbol(extended.elementType, .Grow), by: carrier))
+                }
+            }
+
+            for extending in declaredTypes.extensionsOfInstances {
+                if let type = SilGen.instanceExtended(extending) {
+                    found.append(ExtendedInstance(type: type, by: extending))
+                }
+            }
+
+            ownExtendedInstances = found
+            return found
+        }
+    }
+
+    /// The one instance an extension is of, 'Pair<Int>' or 'String?': none
+    /// where it leaves an argument open.
+    static fn instanceExtended(_ extending: ExtensionSymbol) -> TypeSymbol? {
+        let definition = extending.extendedType.originalDefinition
+        let parameters = definition.typeParameters
+        var arguments: TypeSymbol[] = []
+        for parameter in parameters {
+            var argument: TypeSymbol? = none
+            for requirement in extending.sameTypeRequirements {
+                let other = requirement.left === parameter ? requirement.right : requirement.right === parameter ? requirement.left : none
+                if let given = other, !SilGen.mentions(given, parameters) {
+                    argument = given
+                }
+            }
+
+            guard let known = argument else {
+                return none
+            }
+
+            arguments.append(known)
+        }
+
+        return definition.extendedOptional != none ? OptionalTypeSymbol(arguments[0]) : definition.construct(arguments)
+    }
+
+    /// Makes for each such instance that conforms to a protocol what a cast to
+    /// it, or a call that opens a type as it, asks of the types declared to:
+    /// of the extensions 'answers' says are this unit's to answer for.
+    fn serveExtended(_ key: ServedKey, _ answers: (SourceFile) -> Bool) {
+        guard key.what == .Cast || key.what == .Opened else {
+            return
+        }
+
+        for each in extendedInstances where Conversions.satisfies(each.type, key.type) {
+            guard let tree = compilation.fileOf(each.by), answers(tree), let value = lower(each.type), !SilType.mentionsOpaque(value), !isTabledElsewhere(metadataType(each.type, value), key.type) else {
+                continue
+            }
+
+            let at = each.by.declarations[0]
+            if key.what == .Opened {
+                noteOpening()
+            }
+
+            _ = witnessTable(each.type, value, key.type, at)
+            noteExtended(each.type, value)
+            if key.what == .Opened {
+                if key.boxes {
+                    describesBoxedOpened(each.type, value, at)
+                    boxer(metadataType(each.type, value))
+                } else if key.describes {
+                    describer(each.type, metadataType(each.type, value), at, debug: true)
+                }
+            }
+        }
+    }
+
+    /// Lowers those a cast to an instance of a generic protocol finds, which
+    /// have their tables for it as any the code names (castTables).
+    fn lowerExtended(_ protocolType: NamedTypeSymbol, _ answers: (SourceFile) -> Bool) {
+        for each in extendedInstances where isCast(each.type, protocolType) {
+            if let tree = compilation.fileOf(each.by), answers(tree), let value = lower(each.type) {
+                noteExtended(each.type, value)
+            }
+        }
+    }
+
+    fn noteExtended(_ type: TypeSymbol, _ value: SilType) {
+        let conformer = metadataType(type, value)
+        silModule.extendedConformers[conformer.description] = conformer
+    }
+}

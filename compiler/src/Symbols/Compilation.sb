@@ -118,6 +118,19 @@ public final class Compilation {
     /// The files with a 'public import', once asked for.
     var handingFiles: SourceFile[]? = none
 
+    /// What each module asked about hands on (scopeGiven); those being worked
+    /// out, and whether one of them was asked about meanwhile.
+    var scopesGiven: Dictionary<ModuleSymbol, FileScope> = [:]
+    var scopesPending = Set<ModuleSymbol>()
+    var asksPendingScope: Bool = false
+
+    /// How often what a module hands on was worked out, how many types were
+    /// looked in for a member, and how many possible writes were gone through
+    /// for what tests said of a variable: for a test to count.
+    public internal(set) var scopesMade: Int = 0
+    public internal(set) var typesLookedIn: Int = 0
+    public internal(set) var writesSeen: Int = 0
+
     /// The types whose conformances are checked for an extension's sake, no
     /// declaration of theirs asking: Optional, which the compiler declares,
     /// and those taken from a library's symbols, checked there without it.
@@ -615,7 +628,7 @@ public final class Compilation {
                 return true
             }
 
-            for node in tree.root.descendantNodes() {
+            for node in tree.extending {
                 if ExtensionDeclarationSyntax.cast(node) != none {
                     guard let declared = getDeclaredSymbol(node) as? ExtensionSymbol else {
                         return true
@@ -807,7 +820,9 @@ public final class Compilation {
 
         currentScope = none
 
-        // Imports resolve against the finished module set.
+        // Imports resolve against the finished module set, which has more
+        // than when a library's interface resolved its own.
+        scopesGiven = [:]
         for tree in syntaxTrees {
             if isFromInterface(tree) {
                 continue
@@ -865,6 +880,12 @@ public final class Compilation {
                     if found.isEmpty {
                         reportDeclaration(.ERR_NameNotFound, item.nameToken.span, "'\(moduleSymbol.name)' has no member named '\(item.nameToken.name)'")
                         continue
+                    }
+
+                    // Said here whether or not it is used, where the use
+                    // finds it and says so too (#6239).
+                    if !found.contains(where: { Visibility.isVisible($0, scope, self) }) {
+                        reportDeclaration(.ERR_NotAccessible, item.nameToken.span, "'\(item.nameToken.name)' is \(Visibility.describe(found[0], found[0].declaredAccessibility))")
                     }
 
                     let aliasSymbol = item.aliasName?.name ?? item.nameToken.name
@@ -947,7 +968,7 @@ public final class Compilation {
     /// on to one that imports the whole of it.
     fn membersGiven(by giver: ModuleSymbol, named name: String) -> Symbol[] {
         let own = giver.members(named: name)
-        if !own.isEmpty || !(handingFiles ?? []).contains(where: { $0.moduleName == giver.name }) {
+        if !own.isEmpty {
             return own
         }
 
@@ -955,11 +976,36 @@ public final class Compilation {
         return (named.isEmpty ? whole : named).filter { $0.declaredAccessibility == .Public }
     }
 
-    /// What a file has from a module it imports, beyond the module itself.
+    /// What a file has from a module it imports, beyond the module itself:
+    /// worked out once and kept, as each name of an 'import A.{ … }' asks
+    /// (#6415). A module that hands on what it has from itself, through
+    /// another, has nothing more by that way.
     fn scopeGiven(by giver: ModuleSymbol) -> FileScope {
+        if let known = scopesGiven[giver] {
+            return known
+        }
+
         let scope = FileScope(syntaxTrees[0], giver)
+        if !scopesPending.insert(giver) {
+            asksPendingScope = true
+            return scope
+        }
+
+        scopesMade += 1
         var handed = Set<String>()
         handOn(giver, scope, true, Set(), &handed)
+        scopesPending.remove(giver)
+
+        // One worked out within another that it asked about lacks what that
+        // one turns out to have, and is not kept.
+        if scopesPending.isEmpty {
+            asksPendingScope = false
+        }
+
+        if !asksPendingScope {
+            scopesGiven[giver] = scope
+        }
+
         return scope
     }
 
@@ -1353,6 +1399,14 @@ public final class Compilation {
         }
 
         let modifiers = declaration.modifiers
+
+        // A call by the name would find the function, and never what makes
+        // the type (#6414).
+        if let existing = Compilation.findType(container, name, Compilation.accessibilityOf(modifiers, container)) {
+            reportDuplicate(declaration.identifier, name, existing, in: container)
+            return
+        }
+
         let function = FunctionSymbol(name, container, declaration.node, Compilation.accessibilityOf(modifiers, container), .Ordinary)
         function.isStatic = Symbol.hasModifier(modifiers, .StaticKeyword)
         function.isAsync = declaration.asyncKeyword != none || Symbol.hasModifier(modifiers, .AsyncKeyword)
@@ -3046,7 +3100,7 @@ public final class Compilation {
                 reportDeclaration(
                     .ERR_MalformedArrayExtension,
                     typeParameters.node.span,
-                    "parameters after 'extension' are an array's or an optional's extension's; a named type's are written after its name: '\(extensionAfterName(declaration, bare, typeParameters))'"
+                    "parameters after 'extension' are an array's or an optional's extension's; a named type's \(extensionAfterName(declaration, bare, typeParameters))"
                 )
             }
         }
@@ -3501,7 +3555,8 @@ public final class Compilation {
 
     /// The declaration of a name that another in 'container', seen at
     /// 'accessibility', would repeat. Functions may be overloaded, so they
-    /// are not looked at here (checkRedeclaration).
+    /// are looked at here only for a type or an alias, which they would hide
+    /// in calls, and against one another in checkRedeclaration.
     /// 'declaration': a type's or an alias's, which repeats one in a body
     /// only in the same block.
     /// 'butConditional': not a computed property of another constrained
@@ -3529,12 +3584,26 @@ public final class Compilation {
                 continue
             }
 
-            if !(member is FunctionSymbol) && Compilation.repeats(member, container, accessibility) {
+            let isRepeated = (member as? FunctionSymbol).map({ declaration != none && $0.functionKind == .Ordinary }) ?? true
+            if isRepeated && Compilation.repeats(member, container, accessibility) {
                 return member
             }
         }
 
         return none
+    }
+
+    /// The type or the alias that a function declared in 'container', a
+    /// module or a type, would have the name of.
+    static fn findType(_ container: Symbol, _ name: String, _ accessibility: Accessibility) -> Symbol? {
+        var members: Symbol[] = []
+        if let moduleSymbol = container as? ModuleSymbol {
+            members = moduleSymbol.members(named: name)
+        } else if let type = (container as? ExtensionSymbol)?.extendedType ?? container as? NamedTypeSymbol {
+            members = type.members(named: name)
+        }
+
+        return members.first(where: { ($0 is NamedTypeSymbol || $0 is AliasSymbol) && Compilation.repeats($0, container, accessibility) })
     }
 
     /// Whether a member is a computed property that only a constrained

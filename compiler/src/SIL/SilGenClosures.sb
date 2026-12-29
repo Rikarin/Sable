@@ -481,8 +481,8 @@ extension SilGen {
     /// What a closure captures, in order of first use: the locals of the
     /// functions around it by reference, through boxes; their parameters,
     /// 'self', and what its capture list names, by value.
-    public fn capturesOf(_ closure: BoundClosure, selfLowered: ((TypeSymbol) -> SilType?)? = none) -> Capture[] =>
-        capturesOf(closure.symbol, closure.body, closure.captures, closure: true, selfLowered: selfLowered)
+    public fn capturesOf(_ closure: BoundClosure, lowered: ((TypeSymbol) -> SilType?)? = none) -> Capture[] =>
+        capturesOf(closure.symbol, closure.body, closure.captures, closure: true, lowered: lowered)
 
     /// What a closure, or a local function, captures. A local function that
     /// captures is itself captured, as its closure, by what calls it. A
@@ -493,13 +493,13 @@ extension SilGen {
     /// function is declared, and so made; one declared before a 'let' it
     /// reads has its value reads it through a box.
     ///
-    /// Whether a @noncopy self is shared in its box is asked of its type as
-    /// 'selfLowered' lowers it: the function lowering the closure gives its
-    /// own, through its type arguments, so that a generic type's self, which
-    /// lowers to nothing without them, is shared as a non-generic one's is
-    /// (#1148).
+    /// Whether a 'let' can be copied, or a @noncopy self is shared in its box,
+    /// is asked of its type as 'lowered' lowers it: the function lowering the
+    /// closure gives its own, through its type arguments, as a type that names
+    /// a type parameter lowers to nothing without them (#1148, #6388). Who
+    /// asks what is boxed gives it too, or finds another answer.
     public fn capturesOf(
-        _ symbol: FunctionSymbol, _ body: BoundBlock, _ listedCaptures: BoundCapture[], closure: Bool = false, selfLowered: ((TypeSymbol) -> SilType?)? = none
+        _ symbol: FunctionSymbol, _ body: BoundBlock, _ listedCaptures: BoundCapture[], closure: Bool = false, lowered: ((TypeSymbol) -> SilType?)? = none
     ) -> Capture[] {
         let nodes = SilGen.descendants(body)
         var inner = Set<Symbol>()
@@ -533,16 +533,19 @@ extension SilGen {
         let isGenerator = compilation.getGenerator(symbol) != none
         let isContained = symbol.isLentBorrowed && !isGenerator
 
-        fn isMoveOnlyHere(_ type: TypeSymbol) -> Bool {
-            var lowered: SilType? = none
-            if let given = selfLowered {
-                lowered = given(type)
-            } else {
-                lowered = self.lower(type)
+        fn lowerHere(_ type: TypeSymbol) -> SilType? {
+            if let given = lowered {
+                return given(type)
             }
 
-            return lowered.map({ SilGen.isMoveOnly($0) }) ?? false
+            return self.lower(type)
         }
+
+        fn isMoveOnlyHere(_ type: TypeSymbol) -> Bool => lowerHere(type).map({ SilGen.isMoveOnly($0) }) ?? false
+
+        // What a capture by value needs: a type that lowers, to one that can
+        // be copied.
+        fn isCopiedHere(_ type: TypeSymbol) -> Bool => lowerHere(type).map({ !SilGen.isMoveOnly($0) }) ?? false
 
         for node in nodes {
             if let call = node as? BoundCall {
@@ -553,10 +556,9 @@ extension SilGen {
                     // A member called with no receiver written, 'bump(n)' in
                     // a local function of a method: its receiver is self,
                     // which the call reads as a captured self.
-                    // A @noncopy one shared in its box, as below (#1113).
-                    let selfType = SilGen.selfType(SilGen.outermostFunction(symbol), .empty)
                     let outer = SilGen.outermostFunction(symbol)
-                    let shared = symbol.isContainedClosure && outer.isMutating && outer.selfReadInClosure && isMoveOnlyHere(selfType)
+                    let selfType = SilGen.selfType(outer, .empty)
+                    let shared = sharesSelf(symbol, outer, selfType, isMoveOnlyHere)
                     let lent = isContained && SilGen.borrowsSelf(outer) && isMoveOnlyHere(selfType)
                     add(.SelfKey, selfType, shared, none, .Default, lent: lent)
                 }
@@ -573,7 +575,7 @@ extension SilGen {
 
                 if let listedCapture = listed[local] {
                     add(.Of(local), local.type, false, listedCapture.initializer, listedCapture.captureKind)
-                } else if (closure || SilGen.hasValueBefore(local, symbol)) && !local.isMutable && !local.isAsyncLet && isCapturedByValue(local.type) {
+                } else if (closure || SilGen.hasValueBefore(local, symbol)) && !local.isMutable && !local.isAsyncLet && isCopiedHere(local.type) {
                     add(.Of(local), local.type, false, BoundLocalAccess(access.syntax, local, narrowed: local.type), .Default)
                 } else {
                     add(.Of(local), local.type, true, none, .Default)
@@ -593,14 +595,10 @@ extension SilGen {
                     add(.Of(parameter), parameter.type, parameter.modifier == .InOut, none, .Default, lent: lent)
                 }
             } else if let selfAccess = node as? BoundSelfAccess {
-                // A mutating member's self, which some closure changes, is
-                // shared in a box with those that cannot outlive the call;
-                // any other closure, which only reads it, holds a copy. So
-                // is a @noncopy one a closure reads, which it cannot copy; one
-                // of a member that changes nothing is lent to it.
+                // A mutating member's self may be shared in a box; one of a
+                // member that changes nothing is lent to the closure.
                 let outer = SilGen.outermostFunction(symbol)
-                let shared = symbol.isContainedClosure && selfAccess.isMutable && !selfAccess.type.isReferenceType
-                    && (outer.selfChangedInClosure || outer.selfReadInClosure && isMoveOnlyHere(selfAccess.type))
+                let shared = sharesSelf(symbol, outer, selfAccess.type, isMoveOnlyHere)
                 let lent = isContained && !selfAccess.isMutable && SilGen.borrowsSelf(outer) && isMoveOnlyHere(selfAccess.type)
                 add(.SelfKey, selfAccess.type, shared, none, .Default, lent: lent)
             }
@@ -628,33 +626,84 @@ extension SilGen {
         return false
     }
 
-    /// Whether a member only borrows its self: it changes nothing of it, and
-    /// does not make it.
-    static fn borrowsSelf(_ member: FunctionSymbol) -> Bool => !member.isMutating && member.functionKind != .Initializer
+    /// Whether a closure or a local function is over before the call of
+    /// 'owner', a function around it, whose 'inout' parameter it captures:
+    /// one a 'let' names is where it is only called too.
+    fn staysInCall(_ code: FunctionSymbol, of owner: Symbol) -> Bool {
+        var current: Symbol = code
+        while current !== owner {
+            guard let function = current as? FunctionSymbol, compilation.getGenerator(function) == none, let around = function.containingSymbol else {
+                return false
+            }
 
-    /// Whether a mutating member's self is, for the call, in a box the
-    /// closures inside share: one changes it, or one reads it and it is
-    /// @noncopy, which a closure cannot copy (#1113).
-    static fn sharesSelf(_ member: FunctionSymbol, _ selfType: SilType) -> Bool {
-        return member.selfChangedInClosure || member.selfReadInClosure && SilGen.isMoveOnly(selfType)
-    }
+            current = around
+        }
 
-    /// Whether a local's type lowers, to one that is not move-only: what a
-    /// capture by value needs (the C#'s 'Lower(type) is { } held &&
-    /// !IsMoveOnly(held)').
-    fn isCapturedByValue(_ type: TypeSymbol) -> Bool {
-        if let held = lower(type) {
-            return !SilGen.isMoveOnly(held)
+        var at: Symbol = code
+        for _ in 0..<code.stayingLevels {
+            guard let around = at.containingSymbol else {
+                return false
+            }
+
+            if around === owner {
+                return true
+            }
+
+            at = around
         }
 
         return false
     }
 
+    /// Whether a member only borrows its self: it changes nothing of it, and
+    /// does not make it.
+    static fn borrowsSelf(_ member: FunctionSymbol) -> Bool => !member.isMutating && member.functionKind != .Initializer
+
+    /// Whether a mutating member's self is, for the call, in a box the
+    /// closures inside share: one changes it, or it is changed while one that
+    /// reads it may still run (#6602), or one reads it and it is @noncopy,
+    /// which a closure cannot copy (#1113).
+    static fn sharesSelf(_ member: FunctionSymbol, _ selfType: SilType) -> Bool {
+        return member.selfChangedInClosure || member.selfChangesLater || member.selfReadInClosure && SilGen.isMoveOnly(selfType)
+    }
+
+    /// Whether a closure or a local function has a mutating member's self in
+    /// that box. One that only reads it holds a copy where nothing changes
+    /// self after it is made. A @noncopy self, which is moved back to the
+    /// caller as the call ends, is shared with those over by then alone.
+    fn sharesSelf(_ code: FunctionSymbol, _ member: FunctionSymbol, _ selfType: TypeSymbol, _ isMoveOnly: (TypeSymbol) -> Bool) -> Bool {
+        guard member.isMutating, !selfType.isReferenceType, !code.copiesSelf else {
+            return false
+        }
+
+        if isMoveOnly(selfType) {
+            return (member.selfChangedInClosure || member.selfReadInClosure) && (code.isContainedClosure || staysInCall(code))
+        }
+
+        return member.selfChangesLater || member.selfChangedInClosure && code.isContainedClosure
+    }
+
+    /// Whether a closure or a local function cannot outlive the call it is
+    /// made in: nothing keeps it, and neither it nor one around it yields.
+    fn staysInCall(_ code: FunctionSymbol) -> Bool {
+        var current: FunctionSymbol? = code
+        while let function = current, function.functionKind != .Accessor, let outer = function.containingSymbol as? FunctionSymbol {
+            if !function.staysInFrame || compilation.getGenerator(function) != none {
+                return false
+            }
+
+            current = outer
+        }
+
+        return true
+    }
+
     /// The function a closure or local function is written in, through any
-    /// around it.
+    /// around it: a subscript's accessor, whose 'self' it is, not the
+    /// subscript.
     static fn outermostFunction(_ function: FunctionSymbol) -> FunctionSymbol {
         var current = function
-        while let outer = current.containingSymbol as? FunctionSymbol {
+        while current.functionKind != .Accessor, let outer = current.containingSymbol as? FunctionSymbol {
             current = outer
         }
 
@@ -685,14 +734,14 @@ extension SilGen {
     /// The inout parameters of a function that some closure inside it
     /// captures: each is copied into a box when the call begins, and the
     /// box's value back into the caller's storage at every exit.
-    public fn boxedInoutParameters(_ function: FunctionSymbol, _ body: BoundNode) -> ParameterSymbol[] {
+    public fn boxedInoutParameters(_ function: FunctionSymbol, _ body: BoundNode, lowered: @escaping (TypeSymbol) -> SilType?) -> ParameterSymbol[] {
         var boxed: ParameterSymbol[] = []
         for node in SilGen.descendants(body) {
             var found: Capture[] = []
             if let closure = node as? BoundClosure {
-                found = capturesOf(closure)
+                found = capturesOf(closure, lowered: lowered)
             } else if let local = node as? BoundLocalFunction, let localBody = local.body, captures(local.symbol) {
-                found = capturesOf(local.symbol, localBody, [])
+                found = capturesOf(local.symbol, localBody, [], lowered: lowered)
             }
 
             for capture in found {
@@ -712,7 +761,7 @@ extension SilGen {
     /// The locals of a function that some closure inside it captures by
     /// reference: they live in boxes. Which of the boxes may be made in the
     /// frame, a parameter's and self's among them, is noted (inFrame).
-    public fn boxedLocals(_ function: Symbol, _ body: BoundNode) -> Set<LocalSymbol> {
+    public fn boxedLocals(_ function: Symbol, _ body: BoundNode, lowered: @escaping (TypeSymbol) -> SilType?) -> Set<LocalSymbol> {
         var nested: BoundNode[] = []
         for node in SilGen.descendants(body) {
             if node is BoundClosure {
@@ -735,10 +784,10 @@ extension SilGen {
             var found: Capture[] = []
             var code: FunctionSymbol? = none
             if let closure = node as? BoundClosure {
-                found = capturesOf(closure)
+                found = capturesOf(closure, lowered: lowered)
                 code = closure.symbol
             } else if let local = node as? BoundLocalFunction, captures(local.symbol) {
-                found = capturesOf(local.symbol, local.body!, [])
+                found = capturesOf(local.symbol, local.body!, [], lowered: lowered)
                 code = local.symbol
             }
 
@@ -752,6 +801,9 @@ extension SilGen {
                     shared.append(variable)
                 } else {
                     kept.append(variable)
+                    if variable === function {
+                        selfKept.insert(function)
+                    }
                 }
             }
 

@@ -1,8 +1,11 @@
 # 4. Implementation Plan
 
-> The plan was carried out by the C# compiler, deleted after 0.10.0 (#496).
-> The paths and test classes below are the C# compiler's, at tag v0.9.3;
-> the compiler is now `compiler/`, in Sable (docs/selfhost.md).
+> This is history. The plan was carried out by the C# compiler, deleted after
+> 0.10.0 (#496). The paths and test classes below are the C# compiler's, at tag
+> v0.9.3; the compiler is now `compiler/`, in Sable (docs/selfhost.md). What a
+> section headed "as implemented" describes, a "not yet" and an open exit
+> criterion are of the time they were written and are not kept up: what there is
+> now, [docs/05](05-toolchain.md) and [docs/06](06-runtime-and-stdlib.md) say.
 
 Seven phases. Roughly 30 months to a self-hosted 1.0 with 2–4 engineers, or
 proportionally longer solo. Each phase ends in a **shippable artifact** and a
@@ -1513,20 +1516,17 @@ Written so far (`tests/compiler/codegen/library-tests.sb`):
   Pointer, Merge Patch, comparing, measuring and transforming documents. The
   program's own 237-case suite runs against the module as well
   (`json-program-tests.sb`). Its text helpers are internal, so that it imports
-  cleanly beside Sable.Text and Sable.Collections. Not yet: the `Encoder` and
-  `Decoder` protocols, binary formats, and namespacing the free functions
-  (`parse`, `render`) under a type.
+  cleanly beside Sable.Text and Sable.Collections.
 - `Sable.Diagnostics`: `Logger` writes one structured line per event to
   standard error, as `LEVEL name: message key=value`. It has a level
   threshold (or `SABLE_LOG`), context fields that `with` carries to child
   loggers, optional UTC timestamps, and quotes values where they would be
-  misread. Not yet: tracing spans and metrics.
+  misread.
 - `Sable.Concurrency`, written in Sable over the core's `Task` and
   `WaitList`: `Channel`, an actor (unbounded, closable, of `Sendable`
   values; `receive` parks until a value comes) and a `sleep` that lets
   other tasks run meanwhile. Task groups are the core's (`withTaskGroup`;
-  see "Async, as implemented"). Not yet: bounded channels, `Mutex` and
-  `Atomic`.
+  see "Async, as implemented").
 
 What it took from the compiler: `forward-copies` no longer folds a copy into
 its source when the copy is consumed while the source is still in use (a
@@ -2401,8 +2401,9 @@ other leaks nothing.
   releases are kept only under `SABLE_STATS`, so cores share no counter.
 - *The rest of the runtime is thread-safe:* each thread keeps free blocks
   per size class and takes batches from a slab it owns without a lock,
-  giving back those of slabs another thread owns under the class's lock; the weak references' table, the leak set, the string
-  cursor cache and coverage counters are under locks; the exclusivity
+  giving back those of slabs another thread owns under the class's lock; the weak references' table, the leak set and the string
+  cursor cache are under locks; each thread counts coverage by itself, and
+  the counts are added up at the end; the exclusivity
   checks, the trap site and the last I/O failure are per thread. A
   `print` writes its line whole.
 - *The interpreter stays on one thread*, the single executor's order
@@ -2436,18 +2437,16 @@ spawns and awaits cannot win back.
 
 - *The reactor* is the platform layer's (`platform.h`): kqueue on macOS and
   the BSDs, epoll on Linux, an I/O completion port on Windows told of
-  sockets' readiness by `ProcessSocketNotifications` — the same shape on
-  each: a socket added once, edge-triggered for both directions, with a
-  key; a wait until one is ready, a wake, or a deadline. (The Windows one
-  is written to match and not yet built.) It is opened as the pool starts,
+  sockets' readiness by `ProcessSocketNotifications` — the same shape on each:
+  a socket added once, edge-triggered for both directions, with a key; a wait
+  until one is ready, a wake, or a deadline. It is opened as the pool starts,
   or as the first socket is. One parked thread at a time waits in it — a
   worker, or with no pool the main thread — until the earliest sleeper's
-  deadline, so sockets and timers are served by one wait; the other
-  parked workers wait on their conditions, and a task queued while only
-  the reactor's thread is parked wakes it (`EVFILT_USER`, an eventfd, a
-  posted completion). A worker kept busy looks at the reactor, without
-  waiting, every 64th task, so that sockets ready are heard of while no
-  worker parks.
+  deadline, so sockets and timers are served by one wait; the other parked
+  workers wait on their conditions, and a task queued while only the reactor's
+  thread is parked wakes it (`EVFILT_USER`, an eventfd, a posted completion). A
+  worker kept busy looks at the reactor, without waiting, every 64th task, so
+  that sockets ready are heard of while no worker parks.
 - *Sockets* (`runtime/net.c`) are nonblocking, each an `IoSource` that
   keeps what the reactor has said: a bit per direction, set as it reports
   readiness and cleared only when a call finds the socket would block with
@@ -3174,10 +3173,9 @@ and a `debug` level short of full. A dependency's `package =` and
 nothing, and every dependency comes from the workspace's one registry. Cargo's
 `[target.'cfg(...)'.dependencies]` is refused in favor of `when`. Every
 manifest warning is printed by `check`, `build`, `run`, `test` and `bench`.
-`publish` checks neither for a tag nor for passing tests; `org/name`
-packages are accepted but unprefixed names are not reserved; module names
-are not namespaced by package, so two packages declaring the same module
-merge; the cache has no garbage collection; there is no network registry.
+Module names are not namespaced by package; two packages that declare the same
+module are refused (S2090). `sable cache prune` removes what no build has used
+for a time.
 
 ### The language server, as implemented
 
@@ -3283,7 +3281,8 @@ member at a time.
   (`workspace/executeCommand`, applied through `workspace/applyEdit`) take
   every first fix at once. Code lenses count each type's and function's
   references in the workspace (resolved when shown; `sable.showReferences` is the client's
-  command that lists them), and document links take an import to its
+  command that lists them, given where its `initializationOptions` say `references`, and
+  an empty command where they do not), and document links take an import to its
   module's first file and a URL in a comment to its page.
   `completionItem/resolve` adds a symbol's doc comment to the item shown.
 - Completion: members after `.` and `?.` (statics after a type name: after a
@@ -3553,8 +3552,8 @@ loaded in any test.
   every link resolves. In a package, with no paths, it documents the
   package's library as a build compiles it — with its dependencies, not its
   `tests/` — into `target/doc` at the workspace root; `--open` opens it in
-  `$BROWSER` or the system's browser. Not yet: doc tests, search beyond the
-  index.
+  `$BROWSER` or the system's browser. `sable test --doc` runs the examples of
+  the doc comments.
 - **`sable repl`** (#1185, #1179; docs/05 §5.2.1 says what a session does):
   the session's program is one of the build's, `SableSession`
   (`Driver/Repl/SessionBuild.sb`): the package's units, the library's and the
@@ -3646,8 +3645,7 @@ loaded in any test.
   broke the program; `--check` says what it would do. The language server
   offers each lint's fix as its preferred quick fix. Plugins (.NET
   assemblies of lints, S3397 and S3398) were removed with the C# compiler
-  (#496): the lints are built in. Not yet: `_ = f()` (SYNTAX.md's discard)
-  does not parse, so the fix writes `_ =`.
+  (#496): the lints are built in.
 
 ### Debugging, as implemented
 
@@ -4275,8 +4273,8 @@ generates, compiles the case with the output, and compares both with
 Every command of docs/05 §5.1 exists (with `debug`, `lint`, `yank` and
 `completions` beside them). `sable bindgen` binds what the foreign-function
 interface passes — integers, floats, `Bool`, pointers, C functions and structs
-of them, by `Sable.Interop`'s names — and lists the rest. `sable toolchain` installs from a build, as
-there are no released toolchains to download. Build scripts (§5.6) run in
+of them, by `Sable.Interop`'s names — and lists the rest. `sable toolchain`
+installs a released toolchain, or one from a build. Build scripts (§5.6) run in
 the interpreter's sandbox; the network registry has a reference server, not
 a deployment.
 
@@ -4366,7 +4364,8 @@ unspecialized went with `GenericsMode` (#651), and the port has no compile
 of one file against the library's interface to compare with.
 
 ### Exit criteria
-- [ ] Stage 6 fixed point reached
+- [x] Stage 6 fixed point reached: a release is refused unless its stage 2 and
+  stage 3 are the same program (docs/selfhost.md, "Bootstrapping")
 - [ ] Self-hosted compiler within 1.5× the C# compiler's speed
 - [ ] Both compilers agree on SIL for the entire corpus
 

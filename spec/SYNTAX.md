@@ -322,7 +322,9 @@ Never                  // the empty type; a function returning Never does not re
 
 The literal `none` is the optional's case `.None` and is only valid where an
 optional is expected. `Optional<T>` is a `@frozen union { Some(T), None }`, so
-`.Some(x)` and `.None` are also spellable; `none` is the idiomatic form.
+`.Some(x)` and `.None` are also spellable, with the type before them too:
+`Optional<Int>.Some(4)`, `Int?.None`, and `Optional.None` where the context
+says what is optional. `none` is the idiomatic form.
 
 A value converts implicitly to an optional of its type, and an optional to an
 optional of it at any depth, wrapped as many times as it takes, as Swift's
@@ -549,6 +551,9 @@ for an `Int[:]` and a `P&` for an `any Q`. `.A` where a `U&` is wanted is a
 case of `U`. `&value!`, of a `T&?` or of any other optional, is no
 reference (S3060): what the optional holds is read out as a copy. As an
 `inout` argument `&x!` is a place, and the call writes what `x` holds.
+A test alone narrows no reference (docs/03 §3.5): after `if q != none` of an
+`Int?&`, `q` is still an `Int?`, as another name may write what it refers to, and
+`if let v = q` gives the value.
 
 What an `&` argument names must be a place an assignment could write — a
 `var`, a field or an element of one, a property or a subscript with a setter
@@ -841,6 +846,8 @@ Overloading on parameter types, counts and labels is allowed. Overloading on
 return type alone is not. Two functions, methods, initializers, subscripts or
 operators of one scope that take the same, of generic ones under the same
 constraints, are one declared twice (S2000), and a type has one `deinit`.
+Only functions overload one another: one with the name of a type or an alias of
+its scope would hide what makes the type, and is S2000 too.
 Functions of one name of several modules a file imports overload one another as
 if one module had them, in whatever order they are imported; those of the
 file's own module are found before any (§1). Resolution order: exact match →
@@ -911,7 +918,18 @@ The types a closure's header writes choose as an argument's type does: of
 `each { (s: String) in s.utf8Count }` is the second, since the closure cannot
 be an `(Int) -> Int`, and one whose function type is the closure's exactly
 comes before one it converts to. With no types written, that call is
-ambiguous (S3008): a closure's body is not read to choose.
+ambiguous (S3008): of a closure's body no more is read to choose than whether
+it awaits or throws, and the `$0`, `$1` it uses.
+
+A closure with no parameter list is for an overload that gives it as many
+parameters as its highest `$n` asks for: beside `each(_ f: (Int) -> Int)` and
+`each(_ f: (Int, Int) -> Int)`, `each { $0 + $1 }` is the second, never the
+first, and `each { $0 + 1 }` the first, though the second could take it. One
+that uses no `$n`, `each { 1 }`, says nothing of it, and the call is ambiguous.
+
+Which overload is called never depends on the order they are declared in: it
+is the one no other that fits is better than, and where two are so, the call is
+ambiguous.
 
 ---
 
@@ -1111,6 +1129,12 @@ public open class Document: Node, Equatable {
 - A stored `let` is set once on every path, as a local one is (§3): a second
   assignment, one a loop runs again, and one to a `let` with an initial value
   are errors (S3010).
+- A field's initial value, a `let`'s too, is its default and no fixed value:
+  with `let version: Int = 1`, `Header(size: 2)` and `Header { size: 2 }` have a
+  `version` of 1, and `Header(version: 6, size: 2)` and
+  `Header { version: 6, size: 2 }` one of 6. Only an initializer that the struct
+  declares cannot set it. What is the same for every value is a
+  `static let version = 1`, or a property computed: `var version: Int => 1`.
 - In an expression, `Self` is the enclosing type: `Self(x: 3)` makes one,
   `Self.zero` reads a static member.
 - A method named alone, `f()`, is the type's own. A type may have an instance
@@ -1165,7 +1189,8 @@ public open class Document: Node, Equatable {
   (S3043), a stored property, which overrides nothing either (S3116; a computed,
   observed or `lazy` one does both), and a member of an extension that has no
   part in the class's vtable (S3116, §11).
-- `final` seals a single member.
+- `final` seals a single member, or a class. Beside `open` or `abstract` it is
+  an error (S1016), as they say the contrary.
 
 ### Explicit protocol implementation
 
@@ -1740,7 +1765,9 @@ extension<Element, N: Int> Element[N] {
   refines Comparable, before `extension<E: Equatable> E[:]`. An array passed to
   an array's own member as a slice is not passed instead to a protocol's
   extension that takes any sequence: `xs.append(contentsOf: ys)` is the array's.
-- Each parameter must appear in the array type.
+- Each parameter must appear in the array type (S3083), and somewhere but in a
+  union: `extension<T> (T | String)[]` is an error, as the cases of an
+  `(Int | String)[]` do not say which of them is `T`.
 - An extension of the heap's array, `T[]`, may declare initializers, as such
   an array always has a value to begin from: `self` starts as `[]`.
   `Int[](repeating: 0, count: 3)` calls one. An
@@ -3012,7 +3039,9 @@ the parameter's elements, as `let p: (F32, F32) = (0, 1)` does: `remap(x, from:
 
 A leading dot is for the overload whose parameter's type has a member of that
 name, a built-in one's too: `grid[.All]` is the subscript of a union with an
-`All`, not one of an Int. Of two members of extensions of one type that fit
+`All`, not one of an Int. A type parameter of the code around has the members
+its constraints give, and no other: where a `T: Named` is wanted, `.named(1)` is
+`T.named(1)`, and so it is of an associated type, `T.Item`. Of two members of extensions of one type that fit
 alike, the one whose extension says what a type parameter is (`where T == F32`)
 is chosen over one that says what it conforms to (`where T: Numeric`).
 
@@ -3450,9 +3479,15 @@ the call, `self` is shared with such closures as a captured `inout`
 parameter is, and written back to the caller however the call ends. A
 closure that may escape may read either but not change it (S3205): after the
 call a change would reach no caller, and what the closure reads then is the
-value the call ended with. A local function is held to the same where it is
-used as a value that may escape, or from a closure that may, and is not
-where it is only called. A closure
+value the call ended with. One of a `@noncopy` type it may not read either (S3058):
+that value goes back to the caller, and there is no second one for the closure.
+A closure or a local function that only reads `self`
+shares it too, so it reads what the member has changed since it was made: after
+`let read = { n }` and `n += 1`, `read()` is the new `n`. One whose capture
+list names it, `[self]`, has a copy of it as it was. A local function is held to the same for an `inout`
+parameter where it is used as a value that may escape, or from a closure that
+may, and is not where it is only called; `self` it may not change even then, by
+an assignment to a field (S3010) or by a `mutating` member (S3205). A closure
 that captured a reference into a parameter (`let r = &p.name`, then `{ r }`)
 does not leave the call at all (S3061). The
 closure's accesses to `self` are made during the call, so a call that changes
@@ -3585,6 +3620,9 @@ leave as `throw` does: `case .Some(let r) => return r` is `=> { return r }`.
       static fn from(_ error: IoError) -> AppError => .Io(error)
   }
   ```
+  A generic error's is that of its instance: `extension Wrap: From<T>` converts
+  an `IoError` to a `Wrap<IoError>`, and `extension Wrap<IoError>:
+  From<IoError>` to that instance and no other.
 - `defer` blocks run on the throwing path.
 
 ### Throwing iteration
@@ -3996,6 +4034,7 @@ destroyed and `pool` is where it was. Until then `pool.alloc(…)` is refused
 (S3061), and an allocation in the same region by another name, a struct's
 field or a function that has it traps, in a release build too.
 
+A region has a name, by which values are allocated in it: `region { … }` is S1004.
 A region is a value of the type `Region`, passed on (`in: arena`) and put in a
 struct, a tuple, an optional or an array as any other; what holds one, and what
 is allocated through it, is held to the region as a reference into it is
@@ -4156,7 +4195,9 @@ written into the program as a constant is. A parameter may be an
 `Expression<(T) -> Bool>` itself.
 
 - **The body is one expression** (S3216): no statements, `try`, `await`,
-  `match`, assignment or cast.
+  `match`, assignment or cast, and no union case with a payload or record
+  literal of the closure's parameters. An initializer's call is one:
+  `Pair(a: $0.id, b: 2)`, not `Pair { a: $0.id, b: 2 }`.
 - **A value the closure captures** reaches the initializer as a `Captured`
   node. It may be kept, converted with `as` and passed on; reading it is S3214,
   since only the program has it. Each is evaluated once for each time it is
@@ -4196,8 +4237,8 @@ written into the program as a constant is. A parameter may be an
 
 | Attribute | Applies to | Effect |
 |---|---|---|
-| `@inline(always)` / `@inline(never)` | fn | Inlined at every call, or at none: SIL's inliner and LLVM's (`alwaysinline`, `noinline`); always does not inline a function into itself, nor one that throws |
-| `@vectorized` | fn | Compiled for the wider vectors a processor may have as well as the target's own — for AVX2 on x86-64 — and whichever the program is running on can run called: the same results, sooner. For a loop over `SIMD` vectors, or one that LLVM makes one of. Not inlined where it is called, and compiled once, as any function is, if it gives a vector to a function that is not inlined in it |
+| `@inline(always)` / `@inline(never)` | fn | Inlined at every call, or at none: SIL's inliner and LLVM's (`alwaysinline`, `noinline`); always does not inline a function into itself: of one that calls itself, any other caller gets one level |
+| `@vectorized` | fn | Compiled for the wider vectors a processor may have as well as the target's own — for AVX2 on x86-64 — and whichever the program is running on can run called: the same results, sooner. For a loop over `SIMD` vectors, or one that LLVM makes one of. Not inlined where it is called. A function it gives a vector to is compiled for each width with it. Where there is no code of one to compile here (a closure called, a protocol's member, an `async` or a C function), or a value it takes or gives is one held in memory, it is compiled once, as any function is, and `--vectorize-report` names it |
 | `@reassociate` | fn | Its floating-point additions, subtractions, multiplications and divisions may be regrouped (LLVM's `reassoc`), so that a float sum or dot product vectorizes with lanes of partial sums: results may differ in their last bits from the order written. Not a BF16's, which is computed as an F32 and rounded back after each operation. Its own arithmetic only, not its closures' or its callees'; kept where it is inlined. Without it the order is the order written |
 | `@inline_layout` | struct, union | Contiguous pointer-free layout |
 | `@noncopy` | struct, union | Move-only |
@@ -4211,8 +4252,8 @@ written into the program as a constant is. A parameter may be an
 | `@autoclosure` | type of a param of type `() -> T` | The argument, written as a `T`, is the body of a closure the callee calls when it wants the value (§5, S3515) |
 | `@Sendable` | type of a param of function type, or of a function type's parameter, of a union case's closure payload, or of a stored closure property | Closure runs as a task: its captures are Sendable (§6, §9, §19) |
 | `@polymorphic` | generic fn | Single boxed instantiation |
-| `@deprecated("use X")` | any | Warning at use site |
-| `@available(macos, linux)`, `@available(macos: "14", *)` | any | Platform and version gate: a use in a build for another platform is S3096, and one from code built for an older version, unchecked by `#available`, S3668 (§22.1) |
+| `@deprecated("use X")` | any but a parameter or an accessor | Warning at use site |
+| `@available(macos, linux)`, `@available(macos: "14", *)` | any but a parameter or an accessor | Platform and version gate: a use in a build for another platform is S3096, and one from code built for an older version, unchecked by `#available`, S3668 (§22.1) |
 | `@expressionOnly("why")` | fn, computed property | Has a meaning only in a closure read while compiling (§21.2): a use anywhere else is S3217, with the message. A generator's attribute may say it of the member it is on (docs/08 §8.1) |
 | `@extern("c", "name")` | fn | Foreign import |
 | `@builtin("name")`, `@builtin` | fn, var | The standard library's alone: a body that is the SIL builtin named (a runtime call among them), or, with no name, one the compiler writes per type or call (`Sable.Core` and `Sable.Interop`) |

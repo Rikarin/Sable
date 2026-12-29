@@ -286,10 +286,7 @@ struct PackageGenerators {
             options.minimumOs = target.minimumOs
         }
 
-        let (types, members, expressionOnly) = PackageGenerators.attributesFor(graph, pkg)
-        options.generatorAttributes = Set(types)
-        options.generatorMemberAttributes = Set(members)
-        options.generatorExpressionOnly = expressionOnly
+        PackageGenerators.attributesFor(graph, pkg).apply(to: &options)
         return options
     }
 
@@ -322,29 +319,39 @@ struct PackageGenerators {
     static fn fileName(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ file: String) -> String =>
         pkg.filePrefix.map({ "\($0)/\(Workspace.relativePath(file, pkg.pkg.directory))" }) ?? graph.workspace.relative(file)
 
-    /// The attributes a package's files may write for its generators and
-    /// its dependencies' and dev-dependencies' (docs/08 §8.2), which the
-    /// compiler accepts as it does its own: each list distinct, in ordinal
-    /// order.
-    static fn attributesFor(_ graph: PackageGraph, _ pkg: ResolvedPackage) -> (types: String[], members: String[], expressionOnly: Dictionary<String, String>) {
-        var names = [pkg.name]
-        for name in pkg.dependencies {
-            if !names.contains(name) {
-                names.append(name)
-            }
+    /// The attributes a package's files may write for the generators it and
+    /// its tests see (PackageGraph.seenGenerators), which the compiler accepts
+    /// as it does its own: each list distinct, in ordinal order; and those of
+    /// the generators of the other packages it depends on, by the package.
+    /// Asked for each file, and so worked out once.
+    static fn attributesFor(_ graph: PackageGraph, _ pkg: ResolvedPackage) -> GeneratorAttributes {
+        if let known = graph.generatorAttributes.withLock({ $0[pkg.name] }) {
+            return known
         }
 
-        for name in pkg.devDependencies {
-            if !names.contains(name) {
-                names.append(name)
+        let names = graph.seenGenerators(pkg, dev: true)
+        var made = PackageGenerators.attributesOf(graph, names)
+        let mine = Set([made.types, made.members].flatMap { $0 })
+        var all = names
+        var seen = Set(names)
+        var at = 0
+        while at < all.count {
+            for next in graph.packages[all[at]]?.dependencies ?? [] where seen.insert(next) {
+                all.append(next)
+                for name in PackageGenerators.attributesOf(graph, [next]).names where !mine.contains(name) && made.elsewhere[name] == none {
+                    made.elsewhere[name] = next
+                }
             }
+
+            at += 1
         }
 
-        return PackageGenerators.attributesOf(graph, names)
+        _ = graph.generatorAttributes.withLock({ $0.updateValue(made, forKey: pkg.name) })
+        return made
     }
 
     /// The attributes the generators of those packages answer to.
-    static fn attributesOf(_ graph: PackageGraph, _ names: String[]) -> (types: String[], members: String[], expressionOnly: Dictionary<String, String>) {
+    static fn attributesOf(_ graph: PackageGraph, _ names: String[]) -> GeneratorAttributes {
         var distinctTypes: String[] = []
         var distinctMembers: String[] = []
         var messages: Dictionary<String, String> = [:]
@@ -353,28 +360,28 @@ struct PackageGenerators {
                 continue
             }
 
-            let (types, members, expressionOnly) = generatorSet.attributes
-            for type in types {
+            let answers = generatorSet.attributes
+            for type in answers.types {
                 if !distinctTypes.contains(type) {
                     distinctTypes.append(type)
                 }
             }
 
-            for member in members {
+            for member in answers.members {
                 if !distinctMembers.contains(member) {
                     distinctMembers.append(member)
                 }
             }
 
             // Of two generators that read one attribute, the nearer's.
-            for (name, message) in expressionOnly where messages[name] == none {
+            for (name, message) in answers.expressionOnly where messages[name] == none {
                 messages[name] = message
             }
         }
 
         distinctTypes.sort()
         distinctMembers.sort()
-        return (types: distinctTypes, members: distinctMembers, expressionOnly: messages)
+        return GeneratorAttributes(types: distinctTypes, members: distinctMembers, expressionOnly: messages)
     }
 
     /// The files the package's manifest lists for its generators; a listed
@@ -489,7 +496,7 @@ struct PackageGenerators {
         }
 
         var visible: GeneratorSet[] = []
-        for name in pkg.buildDependencies {
+        for name in graph.withHandedOn(pkg.buildDependencies) {
             if let generatorSet = PackageGenerators.setOf(graph, graph.packages[name]!) {
                 visible.append(generatorSet)
             }
@@ -712,25 +719,10 @@ final class GeneratorEngine {
             trees.append(file.tree)
         }
 
-        var names = [name]
-        for dependency in pkg.dependencies {
-            if !names.contains(dependency) {
-                names.append(dependency)
-            }
-        }
-
-        if own && dev {
-            for dependency in pkg.devDependencies {
-                if !names.contains(dependency) {
-                    names.append(dependency)
-                }
-            }
-        }
-
         // What an installed package's wrote is among its files.
         let isInstalled = pkg.pkg.installed != none
         var visible: GeneratorSet[] = []
-        for each in isInstalled ? [] : names {
+        for each in isInstalled ? [] : graph.seenGenerators(pkg, dev: own && dev) {
             if let generatorSet = setOf(each) {
                 visible.append(generatorSet)
             }

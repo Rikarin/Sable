@@ -1,6 +1,6 @@
 module Compiler.CodeGen
 
-// Stage 7 of docs/05 §5.8 (#1199): a unit's module built through LLVM's API
+// (docs/05 §5.8, #1199) A unit's module built through LLVM's API
 // is optimized and written as an object or as bitcode in this process, and
 // a program is linked by lld in it, never printed for clang. What clang
 // decides for IR it is given without being told is decided here explicitly
@@ -25,8 +25,13 @@ public final class EmittedIr {
     /// their names in SIL: of a unit's or a part's.
     public let names: String[]
 
-    init(_ native: LlvmNative, names: String[] = []) {
+    /// What '--vectorize-report' says of its functions rather than of their
+    /// loops (LlvmEmitter.narrow).
+    public let narrow: String[]
+
+    init(_ native: LlvmNative, names: String[] = [], narrow: String[] = []) {
         self.names = names
+        self.narrow = narrow
         native.handOver()
         // The emitter's alone, which uses it no more once it is handed over.
         held = Mutex(unsafe { native })
@@ -101,12 +106,11 @@ public struct LlvmCompileSettings {
     /// target's triple here but WebAssembly's, whose code is static.
     public let positionIndependent: Bool
 
-    /// The instruction selectors clang chooses otherwise than LLVM would
+    /// The instruction selector clang chooses otherwise than LLVM would
     /// (NativeTarget.irFlags): AArch64 macOS's SelectionDAG for unoptimized
-    /// code, not GlobalISel ('-fno-global-isel'), and WebAssembly's
-    /// ('-mllvm -fast-isel=false').
+    /// code, not GlobalISel ('-fno-global-isel'). WebAssembly's is the
+    /// process's to say (LlvmCompile.prepareProcess).
     public let globalIsel: Bool?
-    public let fastIsel: Bool
 
     /// What clang sets that only the shim's machine takes
     /// (SableLlvmTargetMachine2): address-significance tables on ELF and
@@ -144,7 +148,6 @@ public struct LlvmCompileSettings {
             sections: !NativeBuild.sectionFlags(target).isEmpty,
             positionIndependent: target.arch != "wasm32",
             globalIsel: target.family == .MacOS && target.arch == "arm64" ? false : none,
-            fastIsel: target.arch != "wasm32",
             addressSignificance: target.family == .Linux || target.family == .Windows,
             debuggerTuning: 2
         )
@@ -154,7 +157,7 @@ public struct LlvmCompileSettings {
     /// pipeline of a build that writes no bitcode ('default<On>').
     fn writing(_ output: LlvmOutput) -> LlvmCompileSettings {
         let pipeline = output == .Assembly && !passes.hasPrefix("default<") ? "default<" + passes.split("<", maxSplits: 1, omittingEmpty: false)[1] : passes
-        return LlvmCompileSettings(passes: pipeline, codeGen: codeGen, loopVectorization: loopVectorization, slpVectorization: slpVectorization, loopUnrolling: loopUnrolling, mergeFunctions: mergeFunctions, output: output, sections: sections, positionIndependent: positionIndependent, globalIsel: globalIsel, fastIsel: fastIsel, addressSignificance: addressSignificance, debuggerTuning: debuggerTuning)
+        return LlvmCompileSettings(passes: pipeline, codeGen: codeGen, loopVectorization: loopVectorization, slpVectorization: slpVectorization, loopUnrolling: loopUnrolling, mergeFunctions: mergeFunctions, output: output, sections: sections, positionIndependent: positionIndependent, globalIsel: globalIsel, addressSignificance: addressSignificance, debuggerTuning: debuggerTuning)
     }
 
     /// The same for modules joined into one before any link
@@ -162,10 +165,10 @@ public struct LlvmCompileSettings {
     /// link runs ('lto<On>'), written as an object.
     fn joining() -> LlvmCompileSettings {
         let level = passes.split("<", maxSplits: 1, omittingEmpty: false)[1]
-        return LlvmCompileSettings(passes: "lto<" + level, codeGen: codeGen, loopVectorization: loopVectorization, slpVectorization: slpVectorization, loopUnrolling: loopUnrolling, mergeFunctions: mergeFunctions, output: .Object, sections: sections, positionIndependent: positionIndependent, globalIsel: globalIsel, fastIsel: fastIsel, addressSignificance: addressSignificance, debuggerTuning: debuggerTuning)
+        return LlvmCompileSettings(passes: "lto<" + level, codeGen: codeGen, loopVectorization: loopVectorization, slpVectorization: slpVectorization, loopUnrolling: loopUnrolling, mergeFunctions: mergeFunctions, output: .Object, sections: sections, positionIndependent: positionIndependent, globalIsel: globalIsel, addressSignificance: addressSignificance, debuggerTuning: debuggerTuning)
     }
 
-    init(passes: String, codeGen: Int, loopVectorization: Bool, slpVectorization: Bool, loopUnrolling: Bool, mergeFunctions: Bool, output: LlvmOutput, sections: Bool, positionIndependent: Bool, globalIsel: Bool?, fastIsel: Bool, addressSignificance: Bool, debuggerTuning: Int) {
+    init(passes: String, codeGen: Int, loopVectorization: Bool, slpVectorization: Bool, loopUnrolling: Bool, mergeFunctions: Bool, output: LlvmOutput, sections: Bool, positionIndependent: Bool, globalIsel: Bool?, addressSignificance: Bool, debuggerTuning: Int) {
         self.passes = passes
         self.codeGen = codeGen
         self.loopVectorization = loopVectorization
@@ -176,7 +179,6 @@ public struct LlvmCompileSettings {
         self.sections = sections
         self.positionIndependent = positionIndependent
         self.globalIsel = globalIsel
-        self.fastIsel = fastIsel
         self.addressSignificance = addressSignificance
         self.debuggerTuning = debuggerTuning
     }
@@ -229,7 +231,9 @@ public struct LlvmCompile {
     /// aligns code ('-falign-loops', LLVM's '-align-loops'). That reaches
     /// the target options of a link's LTO in this process (lld reads LLVM's
     /// code generation flags), not a target machine the C API makes, whose
-    /// loops are marked instead (alignLoops). What could not be, or none.
+    /// loops are marked instead (alignLoops). And for x86-64 Linux, calls
+    /// whose arguments are stored in the frame, not pushed
+    /// (NativeBuild.callFrameOption), for either. What could not be, or none.
     static fn prepareProcess(_ c: LlvmApi, _ options: NativeOptions) -> String? {
         if let problem = LlvmCompile.initialize(c, options.targetOrHost.arch) {
             return problem
@@ -238,6 +242,23 @@ public struct LlvmCompile {
         return ready.withLock({ (done: inout Set<String>) in
             if NativeBuild.alignsLoops(options) && done.insert("-align-loops") {
                 let arguments = ["sable", "-align-loops=\(NativeBuild.loopAlignment)"]
+                arguments.withCStrings { strings in
+                    "".withCString { c.parseCommandLineOptions(CInt(arguments.count), strings, $0.pointer) }
+                }
+            }
+
+            // LLVM selects unoptimized code with FastISel whatever a target
+            // machine is told: only this keeps it from WebAssembly's
+            // (NativeTarget.irFlags).
+            if options.targetOrHost.arch == "wasm32" && done.insert("-fast-isel") {
+                let arguments = ["sable", "-fast-isel=false"]
+                arguments.withCStrings { strings in
+                    "".withCString { c.parseCommandLineOptions(CInt(arguments.count), strings, $0.pointer) }
+                }
+            }
+
+            if let option = NativeBuild.callFrameOption(options.targetOrHost), done.insert(option) {
+                let arguments = ["sable", option]
                 arguments.withCStrings { strings in
                     "".withCString { c.parseCommandLineOptions(CInt(arguments.count), strings, $0.pointer) }
                 }
@@ -355,10 +376,6 @@ public struct LlvmCompile {
             c.setTargetMachineGlobalIsel(machine, global ? 1 : 0)
         }
 
-        if !settings.fastIsel {
-            c.setTargetMachineFastIsel(machine, 0)
-        }
-
         return (machine: machine, problem: "")
     }
 
@@ -381,6 +398,11 @@ public struct LlvmCompile {
     /// runtime's functions and the library's ('callBlocks'): two thousand
     /// objects made in a row and held to the end are one block written, and
     /// took the register allocator half of 33 seconds (#5413).
+    ///
+    /// A block that only leads from one other to the next, as the one that
+    /// unpacks a case's payload does, counts as beside the block that goes to
+    /// it: it is written at the function's end, and what a thousand of them
+    /// take of the switches before was counted live to there (#6542).
     static fn work(_ n: LlvmNative, _ function: LlvmRef) -> Int {
         let c = n.c
         var size = 0
@@ -405,8 +427,7 @@ public struct LlvmCompile {
         var places: Dictionary<Int, Int> = [:]
         var intrinsics: Dictionary<Int, Bool> = [:]
         var here = 0
-        block = c.getFirstBasicBlock(function)
-        while !block.isNull {
+        for block in LlvmCompile.blocksAsTheyRun(c, function) {
             var instruction = c.getFirstInstruction(block)
             while !instruction.isNull {
                 places[instruction.address] = here
@@ -422,7 +443,6 @@ public struct LlvmCompile {
             }
 
             here += 1
-            block = c.getNextBasicBlock(block)
         }
 
         // Each value from where it is made to the last that uses it, in the
@@ -463,6 +483,52 @@ public struct LlvmCompile {
 
     /// The functions said to be left unoptimized, by their names: several
     /// units may each have a copy of one.
+    /// A function's blocks as they are written, but for each that has one
+    /// block before it and one after: that follows the one before it.
+    static fn blocksAsTheyRun(_ c: LlvmApi, _ function: LlvmRef) -> LlvmRef[] {
+        var written: LlvmRef[] = []
+        var leadingTo: Dictionary<Int, Int> = [:]
+        var block = c.getFirstBasicBlock(function)
+        while !block.isNull {
+            written.append(block)
+            for next in LlvmCompile.successors(c, block) {
+                leadingTo[next.address, default: 0] += 1
+            }
+
+            block = c.getNextBasicBlock(block)
+        }
+
+        var ordered: LlvmRef[] = []
+        ordered.reserveCapacity(written.count)
+        for (i, first) in written.enumerated() {
+            if i > 0 && leadingTo[first.address] == 1 && LlvmCompile.successors(c, first).count == 1 {
+                continue
+            }
+
+            // No such block leads back to 'first', which is none.
+            var next = [first]
+            while let following = next.popLast() {
+                ordered.append(following)
+                for successor in LlvmCompile.successors(c, following) {
+                    if leadingTo[successor.address] == 1 && LlvmCompile.successors(c, successor).count == 1 {
+                        next.append(successor)
+                    }
+                }
+            }
+        }
+
+        return ordered
+    }
+
+    static fn successors(_ c: LlvmApi, _ block: LlvmRef) -> LlvmRef[] {
+        let end = c.getBasicBlockTerminator(block)
+        if end.isNull {
+            return []
+        }
+
+        return (0..<Int(c.getNumSuccessors(end))).map { c.getSuccessor(end, CUnsignedInt($0)) }
+    }
+
     static let saidUnoptimized: Mutex<Set<String>> = Mutex(Set())
 
     /// Says once a process that the function is compiled as at '-O0', and

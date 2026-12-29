@@ -26,20 +26,91 @@ public enum Crossing {
     Actor
 }
 
+/// Who is given a '@Sendable' closure, as the messages about what it captures
+/// name it: a function of the library that runs it as a task, or a place that
+/// keeps it, or a program's function that calls it, for whichever task does
+/// (#6243).
+struct ClosureTaker {
+    /// 'spawn', in quotes; or "the property 'run'".
+    let name: String
+
+    /// What of it is '@Sendable': a property, a payload, a parameter. None of
+    /// one that runs a task.
+    let sendable: String?
+
+    static let asyncLet: ClosureTaker = ClosureTaker(name: "'async let'", sendable: none)
+
+    static fn property(_ name: String) -> ClosureTaker => ClosureTaker(name: "the property '\(name)'", sendable: "property")
+
+    static fn payload(of unionCase: String) -> ClosureTaker => ClosureTaker(name: "the case '\(unionCase)'", sendable: "payload")
+
+    static fn parameter(_ name: String, of function: String) -> ClosureTaker {
+        return ClosureTaker(name: name.isEmpty ? "a parameter of \(function)" : "the parameter '\(name)' of \(function)", sendable: "parameter")
+    }
+
+    /// A function's parameter. One of the library's own that does not let the
+    /// closure escape, 'Task.spawn', 'parallelFor', runs it alongside the
+    /// caller; those that keep it, 'CancellationToken.register', do not.
+    static fn argument(_ parameter: ParameterSymbol, of function: FunctionSymbol) -> ClosureTaker {
+        var owner = function.containingSymbol
+        while let around = owner, !(around is ModuleSymbol) {
+            owner = around.containingSymbol
+        }
+
+        // An initializer is called by its type's name.
+        let made = function.functionKind == .Initializer ? function.containingSymbol as? NamedTypeSymbol : none
+        let called = made?.name ?? function.name
+        let runs = !parameter.isEscaping && (owner?.name == "Sable.Core" || owner?.name == "Sable.Concurrency")
+        return runs ? ClosureTaker(name: "'\(function.name)'", sendable: none) : .parameter(parameter.name, of: function.functionKind == .Subscript ? "the subscript" : "'\(called)'")
+    }
+
+    /// The closure, as what captures and shares.
+    var closure: String => sendable == none ? "the task \(name) makes" : alongside + ","
+
+    /// The same where the sentence goes on with why that matters.
+    var alongside: String {
+        get {
+            guard let what = sendable else {
+                return "the task \(name) makes, which runs alongside the code around it"
+            }
+
+            return "the closure given to \(name), which may run on another task, as the \(what) is '@Sendable'"
+        }
+    }
+
+    /// The closure, and where it runs: 'must be written here'.
+    var running: String => sendable == none ? "the closure \(name) runs alongside the code around it" : closure
+
+    /// Why it cannot be a function of an actor's.
+    var refusesActor: String {
+        get {
+            return sendable == none
+                ? "it cannot be the closure \(name) runs alongside the code around it, which would not wait for the actor"
+                : "it cannot be given to \(name), which any task may call without waiting for the actor"
+        }
+    }
+
+    /// Where its code runs.
+    var runsOnNoActor: String => sendable == none ? "the task \(name) makes runs it on no actor" : "the closure given to \(name) runs on no actor"
+
+    /// What to do instead of changing a variable around it.
+    var instead: String => sendable == none ? "have the task return the value, or keep it in a 'Mutex' or an 'Atomic'" : "keep it in a 'Mutex' or an 'Atomic'"
+}
+
 /// A local function a task's closure calls, or is: what it captures is
 /// checked once every body is bound, as it may be declared after the task or
 /// call one that is (#1603).
 struct TaskUse {
     let function: FunctionSymbol
     let at: SyntaxNode
-    let spawner: String
+    let taker: ClosureTaker
 }
 
 /// Looks in a local function's body for what a task that runs it would share
 /// with the code around it, and for the local functions it calls.
 struct SharedCapture {
     let function: FunctionSymbol
-    let spawner: String
+    let taker: ClosureTaker
     let context: TypeEquivalence?
 
     /// The function, and the closures and local functions inside it: what is
@@ -52,10 +123,10 @@ struct SharedCapture {
     /// What is wrong, once something is.
     var found: (ErrorCode, String)? = none
 
-    init(_ function: FunctionSymbol, _ spawner: String, _ context: TypeEquivalence?) {
+    init(_ function: FunctionSymbol, _ taker: ClosureTaker, _ context: TypeEquivalence?) {
         self.function = function
         self.context = context
-        self.spawner = spawner
+        self.taker = taker
         inner.insert(function)
     }
 
@@ -113,7 +184,8 @@ struct SharedCapture {
                 hold(access.parameter.name, access.parameter.type)
             }
         } else if let access = node as? BoundSelfAccess {
-            if access.isMutable && !access.type.isReferenceType {
+            // A local function may not change it, and shares it all the same.
+            if !access.type.isReferenceType && (access.isMutable || Binder.isInMutatingMember(function)) {
                 share("'self', the value a 'mutating' member changes")
             } else {
                 hold("self", access.type)
@@ -124,6 +196,12 @@ struct SharedCapture {
             reach(called, access.receiver, awaited, access.indices, access.type)
         } else if let call = node as? BoundCall {
             use(call.function)
+            let called = call.function
+            if call.receiver == none && !called.isStatic && called.functionKind == .Ordinary && (called.containingSymbol is NamedTypeSymbol || called.containingSymbol is ExtensionSymbol) && Binder.isInMutatingMember(function) {
+                share("'self', the value a 'mutating' member changes")
+                return
+            }
+
             if !Binder.isLocalFunction(call.function) && (call.function.functionKind == .Ordinary || call.function.functionKind == .Initializer && call.function.isOnMainActor || call.function.isIsolatedOperator) {
                 reach(call.function, call.receiver, awaited, call.arguments, call.type)
             }
@@ -150,7 +228,7 @@ struct SharedCapture {
     }
 
     mutating fn share(_ what: String) {
-        found = (.ERR_TaskCaptureNotSendable, "'\(function.name)' uses \(what), which the task \(spawner) makes would share with it, each changing what the other reads; pass it what it needs, and return what it makes")
+        found = (.ERR_TaskCaptureNotSendable, "'\(function.name)' uses \(what), which \(taker.closure) would share with it, each changing what the other reads; pass it what it needs, and return what it makes")
     }
 
     mutating fn hold(_ name: String, _ type: TypeSymbol) {
@@ -158,7 +236,7 @@ struct SharedCapture {
         if let reason = Sendability.why(type, &walked) {
             found = (
                 .ERR_TaskCaptureNotSendable,
-                "'\(function.name)' uses '\(name)', which the task \(spawner) makes would share with the code around it, so it must be Sendable, and '\(type.toDisplayString())' is not: \(reason)"
+                "'\(function.name)' uses '\(name)', which \(taker.closure) would share with the code around it, so it must be Sendable, and '\(type.toDisplayString())' is not: \(reason)"
             )
         }
     }
@@ -185,7 +263,7 @@ struct SharedCapture {
         if !awaited {
             found = (
                 .ERR_IsolatedStateInSendableClosure,
-                "'\(function.name)' reaches '\(member.name)', isolated to \(Binder.isolation(member)), without waiting for it, and the task \(spawner) makes runs it on no actor; make it async, so that it waits, or a method, and call that"
+                "'\(function.name)' reaches '\(member.name)', isolated to \(Binder.isolation(member)), without waiting for it, and \(taker.runsOnNoActor); make it async, so that it waits, or a method, and call that"
             )
             return
         }
@@ -201,7 +279,7 @@ struct SharedCapture {
             if let reason = Sendability.why(type, &walked) {
                 found = (
                     .ERR_NotSendable,
-                    "'\(function.name)' passes a '\(type.toDisplayString())' to or from '\(member.name)', isolated to \(Binder.isolation(member)), and the task \(spawner) makes runs it on no actor, so it must be Sendable: \(reason)"
+                    "'\(function.name)' passes a '\(type.toDisplayString())' to or from '\(member.name)', isolated to \(Binder.isolation(member)), and \(taker.runsOnNoActor), so it must be Sendable: \(reason)"
                 )
                 return
             }
@@ -694,7 +772,7 @@ extension Binder {
     /// 'label' is what the argument is written after in the call's
     /// parentheses, 'body: ' or nothing, which the fix of S3236 writes when
     /// it moves a trailing closure into them.
-    fn checkSendableClosure(_ argument: BoundExpression, _ spawner: String, scoped: Bool = false, label: String = "") {
+    fn checkSendableClosure(_ argument: BoundExpression, _ taker: ClosureTaker, scoped: Bool = false, label: String = "") {
         // '&run' given to an 'inout' '@Sendable' parameter: the closure it has.
         var unconverted = argument
         while let inside = (unconverted as? BoundConversion)?.operand ?? Binder.lentPlace(unconverted) {
@@ -703,12 +781,12 @@ extension Binder {
 
         // A thunk that converts a function is as Sendable as the function.
         if let closure = unconverted as? BoundClosure, let wrapped = closure.wrapped {
-            checkSendableClosure(wrapped, spawner, scoped: scoped, label: label)
+            checkSendableClosure(wrapped, taker, scoped: scoped, label: label)
             return
         }
 
         if let closure = unconverted as? BoundClosure {
-            checkTaskCaptures(closure, spawner, scoped: scoped, label: label)
+            checkTaskCaptures(closure, taker, scoped: scoped, label: label)
             return
         }
 
@@ -717,7 +795,7 @@ extension Binder {
         }
 
         if let reference = unconverted as? BoundFunctionReference {
-            checkSendableReference(reference, spawner)
+            checkSendableReference(reference, taker)
             return
         }
 
@@ -737,7 +815,7 @@ extension Binder {
             error(
                 .ERR_TaskCaptureNotSendable,
                 argument.syntax.span,
-                "the closure \(spawner) runs alongside the code around it must be written here, or be a named function or a '@Sendable' parameter, so that what it captures can be seen to be Sendable"
+                "\(taker.running) must be written here, or be a named function or a '@Sendable' parameter, so that what it captures can be seen to be Sendable"
             )
         }
     }
@@ -765,7 +843,7 @@ extension Binder {
     /// the object of 'box.inc' (#1600) and what a local function captures, is
     /// checked as a closure's captures are; and one that is an actor's cannot
     /// be, as whoever calls it would not wait for the actor (#1612).
-    fn checkSendableReference(_ reference: BoundFunctionReference, _ spawner: String) {
+    fn checkSendableReference(_ reference: BoundFunctionReference, _ taker: ClosureTaker) {
         let function = reference.function
         if ScopeChecker.inUnsafe(reference.syntax) {
             return
@@ -775,13 +853,13 @@ extension Binder {
             error(
                 .ERR_IsolatedWitness,
                 reference.syntax.span,
-                "'\(function.name)' is isolated to \(Binder.isolation(function)), so it cannot be the closure \(spawner) runs alongside the code around it, which would not wait for the actor; call it in an async closure instead, which waits"
+                "'\(function.name)' is isolated to \(Binder.isolation(function)), so \(taker.refusesActor); call it in an async closure instead, which waits"
             )
             return
         }
 
         if Binder.isLocalFunction(function) {
-            useInTask(function, reference.syntax, spawner)
+            useInTask(function, reference.syntax, taker)
             return
         }
 
@@ -794,7 +872,7 @@ extension Binder {
             error(
                 .ERR_TaskCaptureNotSendable,
                 reference.syntax.span,
-                "'\(function.name)' is taken with what it is called on, which the task \(spawner) makes shares with the code around it, so that must be Sendable, and '\(receiver.type.toDisplayString())' is not: \(reason)"
+                "'\(function.name)' is taken with what it is called on, which \(taker.closure) shares with the code around it, so that must be Sendable, and '\(receiver.type.toDisplayString())' is not: \(reason)"
             )
         }
     }
@@ -806,9 +884,9 @@ extension Binder {
     /// Notes that a task's closure runs a local function of the code around
     /// it. One of the main actor's is run there, as any call to it hops, and
     /// what it captures stays there.
-    fn useInTask(_ function: FunctionSymbol, _ at: SyntaxNode, _ spawner: String) {
+    fn useInTask(_ function: FunctionSymbol, _ at: SyntaxNode, _ taker: ClosureTaker) {
         if !diagnosticBag.isSuppressed && !function.isOnMainActor && !taskUses.contains(where: { $0.at == at }) {
-            taskUses.append(TaskUse(function: function, at: at, spawner: spawner))
+            taskUses.append(TaskUse(function: function, at: at, taker: taker))
         }
     }
 
@@ -828,7 +906,7 @@ extension Binder {
                     continue
                 }
 
-                var problem = SharedCapture(function, use.spawner, conversions.equivalence)
+                var problem = SharedCapture(function, use.taker, conversions.equivalence)
                 problem.find(body)
                 if let (code, message) = problem.found {
                     let through = function === use.function ? "" : "'\(use.function.name)' calls "
@@ -849,7 +927,7 @@ extension Binder {
     /// an argument to a '@Sendable' parameter is, since a task may run it.
     fn checkSendableStore(_ target: BoundExpression, _ value: BoundExpression) {
         if let field = Binder.sendableProperty(target) {
-            checkSendableClosure(value, "'\(field.name)'")
+            checkSendableClosure(value, field is ParameterSymbol ? .parameter(field.name, of: "'\(containingSymbol.name)'") : .property(field.name))
         }
     }
 
@@ -921,7 +999,7 @@ extension Binder {
     /// the other reads: it is captured by value, '[x = x]', or not at all. A
     /// thread of a 'Thread.scope' may, where it is the thread's alone, which
     /// ScopeChecker sees to.
-    fn checkTaskCaptures(_ closure: BoundClosure, _ spawner: String, scoped: Bool = false, label: String = "") {
+    fn checkTaskCaptures(_ closure: BoundClosure, _ taker: ClosureTaker, scoped: Bool = false, label: String = "") {
         var inner = Set<Symbol>()
         inner.insert(closure.symbol)
         var listed = Set<Symbol>()
@@ -930,7 +1008,7 @@ extension Binder {
             if let value = capture.initializer {
                 var walked = HeldTypes(in: conversions.equivalence)
                 if let listedReason = Sendability.why(value.type, &walked) {
-                    reportTaskCapture(capture.syntax, capture.symbol.name, value.type, listedReason, spawner)
+                    reportTaskCapture(capture.syntax, capture.symbol.name, value.type, listedReason, taker)
                 }
             }
         }
@@ -962,7 +1040,7 @@ extension Binder {
 
             // A local function of the code around it brings what it captures.
             if let function = (node as? BoundCall)?.function ?? (node as? BoundFunctionReference)?.function, Binder.isLocalFunction(function), !inner.contains(function) {
-                useInTask(function, node.syntax, spawner)
+                useInTask(function, node.syntax, taker)
                 continue
             }
 
@@ -983,12 +1061,12 @@ extension Binder {
                         error(
                             .ERR_TaskCaptureNotSendable,
                             access.syntax.span,
-                            "'\(local.name)' is a 'var' the task made by \(spawner) would share with the code around it, each changing what the other reads; have the task return the value, or keep it in a 'Mutex' or an 'Atomic'"
+                            "'\(local.name)' is a 'var' \(taker.closure) would share with the code around it, each changing what the other reads; \(taker.instead)"
                         )
                         continue
                     }
 
-                    let shared = "'\(local.name)' is a 'var' the task made by \(spawner) would share with the code around it, each changing what the other reads; copy it into a 'let' to capture"
+                    let shared = "'\(local.name)' is a 'var' \(taker.closure) would share with the code around it, each changing what the other reads; copy it into a 'let' to capture"
                     guard let (advice, fix) = Binder.captureListAdvice(closure.syntax, local.name, label) else {
                         error(.ERR_TaskCaptureNotSendable, access.syntax.span, shared)
                         continue
@@ -1001,7 +1079,7 @@ extension Binder {
 
                     diagnosticBag.add(diagnostic)
                 } else if !local.isSendable, let reason = Sendability.why(local.type, &walked) {
-                    reportTaskCapture(access.syntax, local.name, local.type, reason, spawner)
+                    reportTaskCapture(access.syntax, local.name, local.type, reason, taker)
                 }
             } else if let access = node as? BoundParameterAccess {
                 let parameter = access.parameter
@@ -1011,7 +1089,7 @@ extension Binder {
 
                 reported.insert(parameter)
                 if parameter.modifier == .InOut && !listed.contains(parameter) && !scoped {
-                    reportSharedStorage(access, parameter.name, "an 'inout' parameter", spawner)
+                    reportSharedStorage(access, parameter.name, "an 'inout' parameter", taker)
                     continue
                 }
 
@@ -1019,18 +1097,19 @@ extension Binder {
                 // written.
                 var walked = HeldTypes(in: conversions.equivalence)
                 if !parameter.isSendable, let reason = Sendability.why(parameter.type, &walked) {
-                    reportTaskCapture(access.syntax, parameter.name, parameter.type, reason, spawner)
+                    reportTaskCapture(access.syntax, parameter.name, parameter.type, reason, taker)
                 }
             } else if let access = node as? BoundSelfAccess, !selfReported {
                 selfReported = true
-                if access.isMutable && !access.type.isReferenceType {
-                    reportSharedStorage(access, "self", "the value a 'mutating' member changes", spawner)
+                let copies = closure.captures.contains(where: { $0.symbol is NamedTypeSymbol })
+                if !access.type.isReferenceType && (access.isMutable || !copies && Binder.isInMutatingMember(containingSymbol)) {
+                    reportSharedStorage(access, "self", "the value a 'mutating' member changes", taker)
                     continue
                 }
 
                 var walked = HeldTypes(in: conversions.equivalence)
                 if let reason = Sendability.why(access.type, &walked) {
-                    reportTaskCapture(access.syntax, "self", access.type, reason, spawner)
+                    reportTaskCapture(access.syntax, "self", access.type, reason, taker)
                 }
             }
         }
@@ -1126,11 +1205,26 @@ extension Binder {
         return (advice, DiagnosticFix(title, [TextChange(span, opening), TextChange(TextSpan(start: closure.end, length: 0), ")")]))
     }
 
-    fn reportSharedStorage(_ access: BoundExpression, _ name: String, _ what: String, _ spawner: String) {
+    /// Whether a function is a 'mutating' member, or is written in one, through
+    /// any closures and local functions: its 'self' is shared with them all.
+    static fn isInMutatingMember(_ start: Symbol) -> Bool {
+        var at = start
+        while let function = at as? FunctionSymbol {
+            guard function.functionKind != .Accessor, let outer = function.containingSymbol as? FunctionSymbol else {
+                return function.isMutating
+            }
+
+            at = outer
+        }
+
+        return false
+    }
+
+    fn reportSharedStorage(_ access: BoundExpression, _ name: String, _ what: String, _ taker: ClosureTaker) {
         error(
             .ERR_TaskCaptureNotSendable,
             access.syntax.span,
-            "'\(name)' is \(what), which the task made by \(spawner) would share with the code around it, each changing what the other reads; copy it into a 'let' to capture"
+            "'\(name)' is \(what), which \(taker.closure) would share with the code around it, each changing what the other reads; copy it into a 'let' to capture"
         )
     }
 
@@ -1146,11 +1240,11 @@ extension Binder {
         return Binder.onMainActor(member)
     }
 
-    fn reportTaskCapture(_ at: SyntaxNode, _ name: String, _ type: TypeSymbol, _ reason: String, _ spawner: String) {
+    fn reportTaskCapture(_ at: SyntaxNode, _ name: String, _ type: TypeSymbol, _ reason: String, _ taker: ClosureTaker) {
         error(
             .ERR_TaskCaptureNotSendable,
             at.span,
-            "'\(name)' is captured by the task \(spawner) makes, which runs alongside the code around it, so it must be Sendable, and '\(type.toDisplayString())' is not: \(reason)"
+            "'\(name)' is captured by \(taker.alongside), so it must be Sendable, and '\(type.toDisplayString())' is not: \(reason)"
         )
     }
 

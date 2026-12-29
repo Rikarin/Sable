@@ -141,10 +141,14 @@ extension Binder {
                 return BoundError(node, [receiver])
             }
 
+            if let ofOptional = optionalCase(node, typeExpression.referencedType, name, expectedType) {
+                return ofOptional
+            }
+
             if let unmetOnType = unmetRequirement {
                 error(.ERR_DoesNotConform, syntax.name.node.span, "'\(typeExpression.referencedType.toDisplayString())' has '\(name)' only where \(unmetOnType)")
             } else if !reportUnseen(typeExpression.referencedType, name, syntax.name.node) {
-                error(.ERR_NameNotFound, syntax.name.node.span, "'\(typeExpression.referencedType.toDisplayString())' has no member named '\(name)'\(explicitHint(typeExpression.referencedType, name))")
+                error(.ERR_NameNotFound, syntax.name.node.span, "'\(typeExpression.referencedType.toDisplayString())' has no member named '\(name)'\(optionalCaseHint(typeExpression.referencedType, name))\(explicitHint(typeExpression.referencedType, name))")
             }
 
             return BoundError(node, [receiver])
@@ -243,6 +247,7 @@ extension Binder {
             let throughChain = isChain || Binder.continuesChain(syntax.expression, receiver, core.optional)
 
             // The optional's own members are reached with '.'.
+            unmetRequirement = none
             if !throughChain, let own = lookupMember(optional, name) {
                 let ownMembers = own.members.filter { !Binder.isStaticMember($0) }
                 if !ownMembers.isEmpty {
@@ -256,7 +261,17 @@ extension Binder {
 
             // Reaching through an optional is written down: 'p?.x'.
             if !throughChain {
-                error(.ERR_NotOptional, syntax.operatorToken.span, "'\(receiverType.toDisplayString())' may hold nothing, so reach through it with '?.' or unwrap it first")
+                // One that Optional has where a condition is met is not there
+                // to be reached, unless what it holds has one of its own.
+                let unmet = unmetRequirement
+                let held = unmet == none ? none : lookupMemberOfKind(Binder.reachedThrough(optional), name, instance: true)
+                if let condition = unmet, !(held?.members.contains(where: { !Binder.isStaticMember($0) }) ?? false) {
+                    error(.ERR_DoesNotConform, syntax.name.node.span, "'\(receiverType.toDisplayString())' has '\(name)' only where \(condition), which the extension of 'Optional' that gives it asks")
+                    return BoundError(node, [receiver])
+                }
+
+                let owned = unmet.map { "; the '\(name)' of 'Optional' itself is there only where \($0), which its extension asks" } ?? ""
+                error(.ERR_NotOptional, syntax.operatorToken.span, "'\(receiverType.toDisplayString())' may hold nothing, so reach through it with '?.' or unwrap it first\(owned)")
                 return BoundError(node, [receiver])
             }
 

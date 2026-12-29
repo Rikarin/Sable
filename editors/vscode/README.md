@@ -125,7 +125,7 @@ plugin: `name == other` compares two Strings, and `box.items.count > 2` counts a
 | `sable.inlayHints.closureTypes` | `true` | A closure's parameter and result types, where they are inferred. |
 | `sable.inlayHints.parameterNames` | `true` | The parameter an argument without a label is for, unless the argument already says it. |
 | `sable.inlayHints.roots` | `true` | What a reference a local holds, or a function returns, may refer into. |
-| `sable.lints.enable` | `true` | Report `sable check`'s lints as you type, at the package's `[lints]` levels. |
+| `sable.lints.enable` | `true` | Report `sable check`'s lints as you type, at the levels of `lints:` in `package.sb`. |
 | `sable.diagnostics.workspace` | `true` | Report the problems of every file in the workspace, not only of the open ones. |
 | `sable.dependencies.resolveOnSave` | `true` | Resolve the dependencies again when a saved manifest leaves `sable.lock` out of date. |
 | `sable.codeLens.enable` | `true` | Run and Debug above `main`. |

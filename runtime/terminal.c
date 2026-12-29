@@ -79,15 +79,20 @@ int64_t sable_pty_open(void) {
 }
 
 // The file a program's streams are to be, for it to be the program's
-// terminal.
+// terminal: none, "", for the handle 0.
 SableString *sable_pty_name(int64_t pty) {
-    return make_ctext(pty_name((Pty *)(intptr_t)pty));
+    return make_ctext(pty == 0 ? "" : pty_name((Pty *)(intptr_t)pty));
 }
 
 enum { PTY_CALL_CLOSE, PTY_CALL_READ, PTY_CALL_WRITE, PTY_CALL_RESIZE, PTY_CALL_MODE, PTY_CALL_TERMINAL };
 
 int64_t sable_pty_call(int64_t pty, int64_t call, int64_t argument) {
     Pty *one = (Pty *)(intptr_t)pty;
+    // Where there is none, nothing is written to it, and the rest is 0.
+    if (one == NULL) {
+        return call == PTY_CALL_READ ? TERMINAL_ENDED : 0;
+    }
+
     switch (call) {
     case PTY_CALL_CLOSE:
         pty_close(one);

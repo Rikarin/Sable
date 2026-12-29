@@ -38,9 +38,8 @@ runtime that is not C, written beside every module built for it (docs/05
 | `full` | + the tools: backtraces named by the source's lines (`lines.c`), coverage, call profiles |
 
 **Choosing one.** `--runtime minimal|standard|full` (`sable build` and
-`run`, for a file or a package), or `runtime = "minimal"` in a manifest's
-`[targets.<triple>]` (`.target("wasm32-wasi", runtime: .minimal)` in
-package.sb); the flag wins. Without either, the full runtime, compiled as it
+`run`, for a file or a package), or `targetSettings: [.target("wasm32-wasi", runtime: .minimal)]` in
+`package.sb`; the flag wins. Without either, the full runtime, compiled as it
 always was: every existing program and test links what it did.
 `--profile-generate` needs the full runtime. `minimal` plus
 `--deny-reflection` is the embedded story.
@@ -339,8 +338,8 @@ accessors.
   object: the builtin `class_conforms:M.Named`, a call of `sable_conforms`
   with the descriptor.
 - **`--deny-reflection`** (`sable build`/`run`/`check`, for a file or a package; or
-  `[targets.<triple>] reflection = false` in a manifest): the field descriptors carry
-  no names, and `Mirror`, `TypeInfo` and the `Reflect` questions are refused
+  `targetSettings: [.target("<triple>", reflection: false)]` in `package.sb`):
+  the field descriptors carry no names, and `Mirror`, `TypeInfo` and the `Reflect` questions are refused
   (S3450). Printing values is not reflection and still works. A type's
   metadata keeps its name: a trap message has it anyway.
 
@@ -1131,7 +1130,13 @@ tables of those it names that a box may hold: what it boxes, or gives the
 metadata of, and what such a value is made of. One that is only the type of a
 local, a field or a result has none, as no cast ever meets it. The unit the
 program starts in makes those of what the units not told so box; a cast of one
-that has none, made as the program runs, is a trap that says so (#6537).
+that has none, made as the program runs, is a trap that says so (#6537). The
+standard library's unit says what its own boxes may hold too, for the unit the
+program starts in (#6567).
+An extension of a type with its arguments given (`Int[]`, `String?`,
+`Pair<Int>`) names an instance: whoever makes, for a cast or a call that opens a
+type, the tables of the types declared to conform makes that one's, whether or
+not any code names the type (compiler/src/SIL/SilGenExtendedInstances.sb, #6546).
 
 Inside such code, a type made of a type parameter as a value — `T[].self`,
 `T?.self`, `(T, Int).self`, `Box<T>.self` — is its metadata made at run
@@ -1152,7 +1157,8 @@ array of any kind, a tuple, a closure, an optional or a union (`x as? U8[]`,
 `x is (Int | String)`): the box is asked by the cast function an `any Any`'s
 is, an optional asked for of the value whole, any other of what an optional
 holds (FunctionLowering.opaqueAsked, #2207). A value of a struct, a class, a union or a
-tuple made of them, laid out at run time (`Box<T>`, `(T, String)`), is erased
+tuple made of them, laid out at run time (`Box<T>`, `(T, String)`), and an
+array, a slice or an optional of them (`T[]`, `T[:]`, `T?`) is erased
 the same way, its metadata made at run time and boxed as a value of the type
 known is, so `as? Box<Int[]>` where the types are known finds it; for `any P`
 each table is the registry's, of the conformance's template, and a type with
@@ -3044,6 +3050,11 @@ leaves the result of its `sort()` open. Here they go last, behind the
 least and all that is asked for by rank. The sign is not looked at, as no
 program means anything by it, and which it is depends on the processor.
 
+`-x`, `abs()` and `copySign` change a NaN's sign bit alone, in every float
+type. The sign of a NaN that arithmetic makes (`inf - inf`, `nan * 2.0`) is
+left open, as IEEE 754 leaves it: a compiled program, whose constants LLVM
+folds, and the interpreter may give different ones.
+
 #### Frozen collections
 
 `FrozenDictionary` and `FrozenSet` are made once, from a sequence,
@@ -3705,7 +3716,7 @@ are copied in and out of it a run at a time, while they are in the cache
 (`NativeMemory.copy`, to and from a `U8[:]`). What keeps every access in that
 memory is the code around it: margins at both ends of a buffer, every length
 and distance checked against them. The interpreter, which checks each access,
-runs the codecs in `CompressionTests`.
+runs the codecs in `tests/compiler/codegen/compression-tests.sb`.
 
 - **Inflate** decodes by tables of eleven bits of a literal's or length's
   code and eight of a distance's, with subtables for longer codes, from a
@@ -4225,7 +4236,7 @@ the machine sleeps:
 | `SuspendingClock` | `CLOCK_UPTIME_RAW` | `CLOCK_MONOTONIC` | `QueryUnbiasedInterruptTime`, to the tick | `CLOCK_MONOTONIC` |
 | `SystemClock` | `CLOCK_REALTIME` | `CLOCK_REALTIME` | `GetSystemTimePreciseAsFileTime` | `CLOCK_REALTIME` |
 
-Interpreted programs have one clock for the first two, .NET's `Stopwatch`.
+Interpreted programs have one clock for the first two, the monotonic one.
 The runtime's timers are on the monotonic clock; the other two clocks sleep
 on it and look again.
 
@@ -4401,9 +4412,7 @@ imports nothing and reads its zones through `Sable.Core`'s `Runtime`.
   does not, so on macOS it is a removal and a making. What the system drops,
   or 16384 events not taken, is one `.Rescan`. A task waiting does not keep a program
   going once main has returned.
-- **The interpreter** makes the same calls on POSIX, through the C library;
-  on Windows it makes .NET's, whose recursive removal follows no reparse
-  point but is by path.
+- **The interpreter** makes the same calls of the runtime as a built program.
 - **File providers.** .NET's `IFileProvider` is `FileSystem`: its physical
   provider `DiskFileSystem`, its embedded one an `InMemoryFileSystem` made
   of what the program carries (`InMemoryFileSystem(embedded:
@@ -5889,7 +5898,7 @@ string catalogs, with Project Fluent's syntax for the files (issue #135).
   as in .NET.
 - **Typed accessors.** `@localizable(defaultLocale: "en")` on an empty
   struct or enum, with the resource directory in the package's
-  `[generators] inputs`, has the module's generator write a static function
+  `generatorInputs:`, has the module's generator write a static function
   for each message and attribute of the default locale, taking its
   variables by name and the locale, and embeds the files. What a message
   does with a variable, wherever it does, is its type: chosen by as a number
@@ -7573,7 +7582,8 @@ fn main() {
 
 The package names the library, `linkedLibraries: [.library("z")]` (docs/05
 §5.2.18), or its build script finds it (§5.6); or there is no library at the link, and `DynamicLibrary.open("libz.so.1")` looks the
-functions up. `InteropTests` builds and runs the example as it stands here.
+functions up. `tests/compiler/codegen/interop-tests.sb` builds and runs the
+example as it stands here.
 
 What holds it together:
 
@@ -7640,8 +7650,9 @@ UTF-16 as WTF-8, which the runtime converts both ways without loss
 and `Command` passes them on as they are.
 
 Not here: C functions with `va_list`; unions, bit-fields and arrays inside
-structs passed by value; blocks; `long double`. The interpreter calls no C
-(S7000 at compile time, a trap when run).
+structs passed by value; blocks; `long double`. The interpreter calls no
+C: a program it runs stops at the call, and a `comptime` block calls only a
+`const fn` (S3220).
 
 ### Calling JavaScript
 
@@ -7787,8 +7798,9 @@ async fn readme() throws(JavaScriptError) -> String {
   `withContinuation` is for code that calls back on the program's side;
   only the page settles a call of its, between its calls into the program.
 
-`BrowserTests` builds the example and runs it under Node with a stand-in for
-`requestAnimationFrame`; `InteropTests` (Sable.Symbols) checks the names.
+`tests/compiler/cli/browser-tests.sb` builds the example and runs it under Node
+with a stand-in for `requestAnimationFrame`;
+`tests/compiler/symbols/interop-symbols.sb` checks the names.
 A binding of the DOM, WebGPU or Web Audio is a library of `@extern("js")`
 functions and the imports its loader gives (SableLang/Platform#13, #14, #16).
 

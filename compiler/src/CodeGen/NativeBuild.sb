@@ -115,13 +115,18 @@ public struct NativeOptions {
 
     /// The settings as text, every one of them: what a cache of builds made
     /// with them is keyed by.
-    public var key: String {
-        get {
-            let runtimeKey = runtime == .Full ? "" : "|runtime=" + RuntimeProfiles.name(runtime)
-            let hostKey = pluginHostManifest.map { "|plugin-host=" + CacheKey.checksum($0) } ?? ""
-            let sharedKey = sharedLibraries ? "|shared-libraries" + (installedLibraries.map { "=" + $0 } ?? "") : ""
-            return "\(optLevel)|\(NativeOptions.capital(debugInfo))|\(NativeOptions.ltoName(lto))|\(NativeOptions.stripName(strip))|\(NativeOptions.capital(rpath))|\(target?.triple ?? "")|\(NativeBuild.sysrootFor(self) ?? "")|\(linkArguments.joined(separator: " "))|\(linkInputs)|\(NativeOptions.capital(positionIndependent))\(runtimeKey)\(hostKey)\(sharedKey)"
-        }
+    public var key: String => keyed("\(target?.triple ?? "")|\(NativeBuild.sysrootFor(self) ?? "")", NativeBuild.sysrootStamp(self).map { "|sysroot-files=" + $0 } ?? "")
+
+    /// Of the same, what the own key of a shared library linked with them has
+    /// (docs/05 §5.4, "Shared libraries"): all but where the C library is, and
+    /// which, that no program linked against it is compiled by.
+    public var sharedKey: String => keyed(targetOrHost.triple, "")
+
+    private fn keyed(_ target: String, _ stamp: String) -> String {
+        let runtimeKey = runtime == .Full ? "" : "|runtime=" + RuntimeProfiles.name(runtime)
+        let hostKey = pluginHostManifest.map { "|plugin-host=" + CacheKey.checksum($0) } ?? ""
+        let sharing = sharedLibraries ? "|shared-libraries" + (installedLibraries.map { "=" + $0 } ?? "") : ""
+        return "\(optLevel)|\(NativeOptions.capital(debugInfo))|\(NativeOptions.ltoName(lto))|\(NativeOptions.stripName(strip))|\(NativeOptions.capital(rpath))|\(target)|\(linkArguments.joined(separator: " "))|\(linkInputs)|\(NativeOptions.capital(positionIndependent))\(runtimeKey)\(hostKey)\(sharing)\(stamp)"
     }
 
     /// A Bool as .NET writes it.
@@ -297,7 +302,7 @@ public struct NativeBuild {
     public static var compilerVersion: (major: Int, apple: Bool)? {
         get {
             return NativeBuild.versionFound.getOrInit({
-                if let (exitCode, output) = NativeBuild.run(NativeBuild.compilerPath, ["--version"]), exitCode == 0 {
+                if let (exitCode, output) = NativeBuild.askCompiler(["--version"]), exitCode == 0 {
                     return NativeBuild.parseVersion(output)
                 }
 
@@ -350,7 +355,7 @@ public struct NativeBuild {
 
     /// True when a C compiler can be run here.
     public static fn isAvailable() -> Bool {
-        if let (exitCode, _) = NativeBuild.run(NativeBuild.compilerPath, ["--version"]) {
+        if let (exitCode, _) = NativeBuild.askCompiler(["--version"]) {
             return exitCode == 0
         }
 
@@ -409,7 +414,7 @@ public struct NativeBuild {
         let directory = "\(made.path)"
         let objectName = "program" + (target.platform == .Windows ? ".obj" : ".o")
         var inputs: String[] = []
-        // Compiled whole, in this process (docs/05 §5.8, stage 7).
+        // Compiled whole, in this process (docs/05 §5.8).
         let object = Path.join(directory, objectName)
         let compiled = LlvmCompile.compile(emitted, object, options, unit: "program", namesFrames: !options.optimize)
         if !compiled.succeeded {
@@ -485,7 +490,9 @@ public struct NativeBuild {
         }
 
         if exitCode == 0 && assembly.isEmpty {
-            NativeBuild.shipBrowserLoader(outputPath, target)
+            if let refused = NativeBuild.shipBrowserLoader(outputPath, target) {
+                return refused
+            }
         }
 
         return NativeBuild.explained(NativeBuildResult(exitCode == 0, output, setup: exitCode == NativeBuild.notMoved), options)
@@ -768,6 +775,48 @@ public struct NativeBuild {
         return options.sysroot ?? options.targetOrHost.findSysroot()
     }
 
+    /// The file 'sable target add' leaves in a sysroot, which says what it
+    /// was made from (Sysroots, in the driver).
+    public static let sysrootStampFile: String = "sable-sysroot"
+
+    /// What tells the sysroot a build uses ('sysrootFor') from another put at
+    /// the same path since: the stamp 'sable target add' leaves in it, or
+    /// else the size and time of a few files that change with a release of
+    /// the C library or of the SDK. Not every header's content, which would
+    /// be read by every build. None for a build with no sysroot.
+    static fn sysrootStamp(_ options: NativeOptions) -> String? {
+        guard let sysroot = NativeBuild.sysrootFor(options) else {
+            return none
+        }
+
+        if let made = try? File.read(Path.join(sysroot, NativeBuild.sysrootStampFile)) {
+            return CacheKey.checksum(made)
+        }
+
+        let triple = options.targetOrHost.triple
+        var directories = ["usr/include", "usr/include/" + triple, "usr/include/" + triple.replacing("-unknown", with: ""), "include", "include/" + triple]
+        if options.targetOrHost.arch == "wasm32" {
+            directories.append(contentsOf: ["include/wasm32-wasi", "include/wasm32-wasip1"])
+        }
+
+        // An Apple SDK's version; what 'xwin' splats.
+        var files = ["SDKSettings.json", "Windows Kits/10/Include", "VC/Tools/MSVC"]
+        for directory in directories {
+            for header in ["features.h", "stdio.h", "stdlib.h", "unistd.h", "bits/alltypes.h", "wasi/api.h", "linux/version.h", "android/api-level.h"] {
+                files.append(directory + "/" + header)
+            }
+        }
+
+        var seen: String[] = []
+        for file in files {
+            if let info = try? File.metadata(Path.join(sysroot, file)) {
+                seen.append("\(file) \(info.size) \(info.modified)")
+            }
+        }
+
+        return CacheKey.checksum(seen.joined(separator: "\n"))
+    }
+
     /// clang's '--sysroot', when the options give one or one is found
     /// ('sysrootFor'). iOS's SDK is '-isysroot', which Apple's clang takes
     /// headers from as well as libraries; Android's brings the NDK's clang
@@ -971,11 +1020,18 @@ public struct NativeBuild {
     /// library's development files ('noHostLibrary'); for another, or with a
     /// sysroot given, the target's C library ('noSysroot'), or its linker;
     /// and one for Windows, this machine too, as the compiler-rt builtins it
-    /// lacks. Any other failure is left as it is.
+    /// lacks. One of a tool that said nothing is said as that. Any other
+    /// failure is left as it is.
     public static fn explained(_ result: NativeBuildResult, _ options: NativeOptions) -> NativeBuildResult {
         let target = options.targetOrHost
         if result.succeeded || result.setup {
             return result
+        }
+
+        // A tool that ended without a word, or was ended ('said'): nothing of
+        // what this compiler gave it.
+        if !result.output.contains("\n") && (result.output.hasSuffix(NativeBuild.wroteNothing) || result.output.contains(NativeBuild.wasEnded)) {
+            return NativeBuildResult(false, "the native build failed: \(result.output)", setup: true)
         }
 
         if target.platform == .Windows, let symbol = NativeBuild.missingBuiltin(result.output), NativeBuild.windowsBuiltins(target, NativeBuild.sysrootFor(options)) == none {
@@ -1146,7 +1202,7 @@ public struct NativeBuild {
         fn ask() -> String? {
             var arguments = target.clangFlags
             arguments.append(contentsOf: ["--rtlib=compiler-rt", "-print-libgcc-file-name"])
-            guard let (exitCode, output) = NativeBuild.run(NativeBuild.compilerPath, arguments), exitCode == 0 else {
+            guard let (exitCode, output) = NativeBuild.askCompiler(arguments), exitCode == 0 else {
                 return none
             }
 
@@ -1234,10 +1290,20 @@ public struct NativeBuild {
     public static var browserLoaderName: String => "sable.mjs"
 
     /// For a browser module, its loader written beside it ('browserLoader').
-    public static fn shipBrowserLoader(_ program: String, _ target: NativeTarget) {
-        if target.platform == .Browser {
-            let directory = Path.directory(NativeBuild.fullPath(program))
-            _ = try? File.write(Path.join(directory, NativeBuild.browserLoaderName), NativeBuild.browserLoader)
+    /// None when it is there, or the target has none; else the build's
+    /// failure, as when the module itself cannot be put in its place
+    /// ('notMoved').
+    public static fn shipBrowserLoader(_ program: String, _ target: NativeTarget) -> NativeBuildResult? {
+        guard target.platform == .Browser else {
+            return none
+        }
+
+        let loader = Path.join(Path.directory(NativeBuild.fullPath(program)), NativeBuild.browserLoaderName)
+        do {
+            try File.write(loader, NativeBuild.browserLoader)
+            return none
+        } catch {
+            return NativeBuildResult(false, "the page's loader was not written beside the module: \(ErrorText.of(error, "cannot write", loader))", setup: true)
         }
     }
 
@@ -1416,7 +1482,8 @@ public struct NativeBuild {
     /// given, not by that clang: where those match, no C compiler is run.
     /// Otherwise — for a target nothing was shipped for, or where
     /// SABLE_LIBRARY_SOURCE names a checkout whose runtime/ differs — clang
-    /// makes it once, kept in the build cache under a key that names it.
+    /// makes it once, kept in the build cache under a key that names it and
+    /// tells the sysroot its headers are from ('sysrootStamp').
     /// Its path and its entry's key, or why there is none.
     public static fn runtimeBitcode(_ options: NativeOptions, _ profile: RuntimeProfile, _ cache: BuildCache) -> (path: String?, key: String, result: NativeBuildResult) {
         let target = options.targetOrHost
@@ -1432,6 +1499,7 @@ public struct NativeBuild {
         let key = cache.shipping ? shipped : cache.key("runtime-bitcode", "sable-runtime", CompilerIdentity.version, source, target.triple, [
             "flags=" + flags.joined(separator: " "),
             "cc=" + CacheKey.checksum(NativeObjects.compilerIdentity),
+            "sysroot=" + (NativeBuild.sysrootStamp(options) ?? ""),
         ])
         let (directory, built) = cache.getOrCreate(key, "", { temporary in
             if !NativeObjects.compilerAvailable {
@@ -1650,9 +1718,33 @@ public struct NativeBuild {
     /// (NativeTarget.irFlags, LlvmCompileSettings.globalIsel). LLVM uses it
     /// at every level for a function marked 'optnone', as one too large to
     /// optimize is, and it puts small arguments on the stack where the
-    /// optimized function called does not read them (#1760).
+    /// optimized function called does not read them (#1760). And one for
+    /// x86-64 Linux 'callFrameOption', as what it is not handed as bitcode.
     public static fn selectionLinkFlags(_ target: NativeTarget, _ lto: String[]) -> String[] {
-        return target.family == .MacOS && target.arch == "arm64" && !lto.isEmpty ? ["-Wl,-mllvm,-global-isel=0"] : []
+        if lto.isEmpty {
+            return []
+        }
+
+        if target.family == .MacOS && target.arch == "arm64" {
+            return ["-Wl,-mllvm,-global-isel=0"]
+        }
+
+        return NativeBuild.callFrameOption(target).map { ["-Wl,-mllvm," + $0] } ?? []
+    }
+
+    /// LLVM's option that has a call's stack arguments stored in the frame
+    /// the function made once, not pushed, for x86-64 Linux. A push moves the
+    /// stack pointer and so, in unwind tables right at every instruction
+    /// ('uwtable'), the frame's address; and where the two sides of a branch
+    /// each push, LLVM's BranchFolding takes their first 'subq' before the
+    /// branch and leaves its CFI directive in each: a debugger or a sampling
+    /// profiler that stops between finds no caller (#6519). LLVM's own, up to
+    /// 23 at least. An option of the whole pass, as neither has a function's
+    /// attribute. It costs 1% of a program's code and unwind tables: the
+    /// code grows by 2.6%, the tables are smaller by a quarter. Elsewhere
+    /// LLVM pushes none, or gives no such tables.
+    static fn callFrameOption(_ target: NativeTarget) -> String? {
+        return target.family == .Linux && target.arch == "x86_64" ? "-no-x86-call-frame-opt" : none
     }
 
     /// A section per function and per datum, on ELF and COFF: their linkers
@@ -1781,10 +1873,8 @@ public struct NativeBuild {
         if options.rpath {
             if platform == .Linux {
                 flags.append("-Wl,-rpath,$ORIGIN")
-                if let folder = options.installedLibraries {
-                    // Under the target's root, where it is this machine's.
-                    let root = NativeBuild.sysrootFor(options).map { NativeBuild.fullPath($0) } ?? ""
-                    flags.append("-Wl,-rpath," + (!root.isEmpty && root != "/" && folder.hasPrefix(root + "/") ? folder.slice(from: root.count, to: folder.count) : folder))
+                if let folder = options.installedLibraries, let place = NativeBuild.placeInTarget(folder, options) {
+                    flags.append("-Wl,-rpath," + place)
                 }
             } else if platform == .MacOS {
                 flags.append("-Wl,-rpath,@executable_path")
@@ -1793,6 +1883,19 @@ public struct NativeBuild {
 
         flags.append(contentsOf: options.linkArguments)
         return flags
+    }
+
+    /// Where a folder of this machine is for a Linux program built with these
+    /// options, as it runs: one under the sysroot, without that. None where it
+    /// has no path there: one of Windows that is not under the sysroot.
+    static fn placeInTarget(_ folder: String, _ options: NativeOptions) -> String? {
+        let root = NativeBuild.sysrootFor(options).map { NativeBuild.fullPath($0) } ?? ""
+        let separator = NativeBuild.host == .Windows ? "\\" : "/"
+        if !root.isEmpty && root != "/" && folder.hasPrefix(root + separator) {
+            return folder.slice(from: root.count, to: folder.count).replacing(separator, with: "/")
+        }
+
+        return NativeBuild.host == .Windows ? none : folder
     }
 
     /// Whether this machine's link takes LLVM bitcode (linksBitcodeFor).
@@ -2033,17 +2136,91 @@ public struct NativeBuild {
         return plain ? text : "'" + text.replacing("'", with: "'\\''") + "'"
     }
 
-    /// A program run to its end: its exit code, and its output then its
-    /// errors; none when it cannot be started.
+    /// What a tool a build ran said, its output then its errors; for one that
+    /// failed without a word, which it was and how it ended: a compiler the
+    /// system ended for want of memory says nothing.
+    static fn said(_ program: String, _ done: Completed) -> String {
+        let text = done.output + done.errors
+        if done.status.success || !text.trimmed().isEmpty {
+            return text
+        }
+
+        let name = Path.fileName(program)
+        return done.status.signal != none
+            ? name + NativeBuild.wasEnded + done.status.description()
+            : "\(name) ended with \(done.status.description())" + NativeBuild.wroteNothing
+    }
+
+    static let wasEnded: String = " was ended by "
+    static let wroteNothing: String = " and wrote nothing"
+
+    /// A program run to its end: its exit code, and what it said ('said');
+    /// none when it cannot be started.
     static fn run(_ program: String, _ arguments: String[]) -> (Int, String)? {
         NativeBuild.logCommand(program, arguments)
         do {
             let done = try Process.run(program, arguments)
-            return (done.status.code ?? -1, done.output + done.errors)
+            return (done.status.code ?? -1, NativeBuild.said(program, done))
         } catch {
             return none
         }
     }
+
+    /// What the C compiler answers to 'arguments', a question about itself:
+    /// as 'run'. On Windows, where starting it takes a third of the time of a
+    /// build with nothing to do, an answer is kept beside the compiler's
+    /// identities ('CompilerIdentity.keptDirectory') for as long as the
+    /// executable is the same file in a directory nothing was put in; a
+    /// system whose 'clang' may be a script or a stand-in for another (macOS's
+    /// is) is asked each time.
+    static fn askCompiler(_ arguments: String[]) -> (Int, String)? {
+        #if os(windows)
+        if let place = NativeBuild.compilerPlace() {
+            let name = CacheKey.checksum("answer-of-the-c-compiler\n\(place)\n\(arguments.joined(separator: "\n"))").slice(from: 0, to: 32)
+            let kept = Path.join(Path.join(Path.join(NativeBuild.sableHome, "cache"), CompilerIdentity.keptDirectory), name)
+            if let text = try? File.read(kept), !text.isEmpty {
+                return (0, text)
+            }
+
+            let answer = NativeBuild.run(NativeBuild.compilerPath, arguments)
+            if let (exitCode, text) = answer, exitCode == 0 {
+                _ = try? Directory.create(Path.directory(kept), recursive: true)
+                try? File.replaceContents(kept, text, sync: false)
+            }
+
+            return answer
+        }
+        #endif
+        return NativeBuild.run(NativeBuild.compilerPath, arguments)
+    }
+
+    #if os(windows)
+    /// Which file 'compilerPath' runs, how big and since when, and since when
+    /// its directory is as it is; none where that is not plain.
+    static fn compilerPlace() -> String? {
+        let given = NativeBuild.compilerPath
+        var candidates = [given, given + ".exe"]
+        if !given.contains("/") && !given.contains("\\") {
+            // As CreateProcess looks for it.
+            var directories = Environment.executablePath.map({ [Path.directory("\($0)")] }) ?? []
+            directories.append(".")
+            directories.append(contentsOf: (Environment.variable("PATH") ?? "").split(separator: ';').map { String($0) })
+            candidates = directories.flatMap { [Path.join($0, given + ".exe"), Path.join($0, given)] }
+        }
+
+        for path in candidates {
+            if let file = try? File.metadata(path), file.isFile {
+                guard path.lowercased().hasSuffix(".exe"), let directory = try? File.metadata(Path.directory(path)) else {
+                    return none
+                }
+
+                return "\(path)\n\(file.size)\n\(file.modified)\n\(directory.modified)"
+            }
+        }
+
+        return none
+    }
+    #endif
 
     /// As 'run', started in 'directory', from which the paths its
     /// arguments give are read. What a tool writes of where it ran and of
@@ -2060,7 +2237,7 @@ public struct NativeBuild {
                 try await started.output()
             }
 
-            return (done.status.code ?? -1, done.output + done.errors)
+            return (done.status.code ?? -1, NativeBuild.said(program, done))
         } catch {
             return none
         }

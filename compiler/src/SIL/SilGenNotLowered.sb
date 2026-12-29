@@ -85,7 +85,7 @@ extension SilGen {
         }
 
         let position = textOf(tree).linePosition(at.span.start)
-        message += ", in '\(SilGen.enclosingFunction(at))' of the standard library (\(tree.path):\(position.line):\(position.column))"
+        message += ", in '\(SilGen.enclosingFunction(at))' of the standard library (\(tree.path):\(position.line):\(position.column))\(instanceSaid())"
         var span = at.span
         var anchor = at
         if let used = usedByProgram() {
@@ -101,9 +101,63 @@ extension SilGen {
         }
 
         let before = diagnosticBag.items.count
-        addAnchored(.error(.ERR_NotLoweredYet, span, message), anchor)
+        var diagnostic = SableDiagnostic.error(.ERR_NotLoweredYet, span, message)
+        if let table = tableAskedFor(), let asked = protocolsAskedAt[table.protocolType.originalDefinition], let asking = compilation.treeOf(asked), !SilGen.isStandardLibrary(asking) {
+            diagnostic.related.append(.at(asked, "what conforms to '\(table.protocolType.name)' is asked for here"))
+        }
+
+        addAnchored(diagnostic, anchor)
         if diagnosticBag.items.count > before && files[before] == none {
             files[before] = tree
+        }
+    }
+
+    /// What the instance being lowered is of, for a message about the generic
+    /// code it is an instance of: what its type parameters stand for, and the
+    /// table whose witnesses led to it, which no expression of the program
+    /// names. Nothing for a function compiled once that code calls.
+    fn instanceSaid() -> String {
+        var said = ""
+        if let instance = loweringInstance, let origin = instanceOrigins[instance] {
+            var stands: String[] = []
+            for parameter in SilGen.typeParametersOf(origin.symbol) {
+                if let argument = origin.substitution.lookup(parameter), !(argument is TypeParameterSymbol) {
+                    stands.append("\(parameter.name) = '\(argument.toDisplayString())'")
+                }
+            }
+
+            if !stands.isEmpty {
+                said = ", with \(stands.joined(separator: ", "))"
+            }
+        }
+
+        if let table = tableAskedFor() {
+            said += ", for \("'\(table.type.toDisplayString())'".withArticle()) as \("'\(table.protocolType.toDisplayString())'".withArticle())"
+        }
+
+        return said
+    }
+
+    /// The conformance whose table led to the instance being lowered, through
+    /// others or itself.
+    fn tableAskedFor() -> (type: TypeSymbol, protocolType: NamedTypeSymbol)? {
+        var instance = loweringInstance
+        while let asking = instance, let origin = instanceOrigins[asking] {
+            if let table = tablesAsking[asking] {
+                return table
+            }
+
+            instance = origin.requester
+        }
+
+        return tablesInMaking.last
+    }
+
+    /// Notes where the code first asks for what conforms to a protocol: a cast
+    /// to it, or a call that opens a type as it.
+    fn noteAskedAt(_ protocolType: NamedTypeSymbol, _ at: SyntaxNode) {
+        if protocolsAskedAt[protocolType.originalDefinition] == none {
+            protocolsAskedAt[protocolType.originalDefinition] = at
         }
     }
 

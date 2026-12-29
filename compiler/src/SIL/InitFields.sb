@@ -19,15 +19,25 @@ import Sable.Collections
 /// A value already stored there may be read, and the rest of the object
 /// still holds nothing (it is made empty), so what runs if the object is
 /// dropped part-way is unchanged.
+/// So it is of a struct made a field at a time in a variable's memory, as
+/// its initializer makes it: that memory starts empty, and an initializer
+/// stores most fields once, however many blocks come before. Counting and
+/// freeing the nothing that was there was half of the code of a table of a
+/// thousand functions, each looked up and stored (#6542).
 public final class InitFields: SilFunctionPass {
     public init() { }
 
     public var name: String => "init-fields"
 
     public fn run(_ function: SilFunction) {
+        var slots: Dictionary<SilValue, SilBlock> = [:]
         for block in function.blocks {
             var i = 0
             while i < block.instructions.count {
+                if let slot = block.instructions[i] as? AllocStackInst, slot.elementType is StructType, !slot.unmanaged, !slot.elementType.isTrivial, !SilType.isIndirect(slot.elementType) {
+                    slots[slot] = block
+                }
+
                 // Not one whose field holds a type parameter's value where it
                 // is, as unspecialized code lays it out at run time; a box of
                 // a closure that takes such values is laid out as any is (#519).
@@ -36,6 +46,81 @@ public final class InitFields: SilFunctionPass {
                 }
 
                 i += 1
+            }
+        }
+
+        if !slots.isEmpty {
+            InitFields.initialize(slots, function)
+        }
+    }
+
+    /// What is known of the fields of a variable's struct.
+    private final class SlotFields {
+        /// Where each field is stored, in the order written.
+        var stores: Dictionary<Int, (block: SilBlock, at: Int)[]> = [:]
+
+        /// The fields something else may write, or take what they hold from.
+        var others = Set<Int>()
+
+        /// Whether the whole may be written.
+        var whole: Bool = false
+    }
+
+    /// Of the variables' fields, each store that is the first initializes
+    /// it: a field's one store, where no block of a loop makes it, and of the
+    /// stores in the variable's own block the first. Not of a field, nor of a
+    /// variable, whose address is used for more than to read and to store.
+    static fn initialize(_ slots: Dictionary<SilValue, SilBlock>, _ function: SilFunction) {
+        var known: Dictionary<SilValue, SlotFields> = [:]
+        for slot in slots.keys {
+            known[slot] = SlotFields()
+        }
+
+        for block in function.blocks {
+            for (i, instruction) in block.instructions.enumerated() {
+                if instruction is StructElementAddrInst && instruction.operands[0] is AllocStackInst {
+                    continue
+                }
+
+                for operand in instruction.operands {
+                    if operand is AllocStackInst {
+                        let reads = instruction is LoadInst || instruction is DestroyAddrInst || instruction is DeallocStackInst
+                        if !reads {
+                            known[operand]?.whole = true
+                        }
+                    } else if let element = operand as? StructElementAddrInst, let fields = known[element.operands[0]] {
+                        if let store = instruction as? StoreInst, store.address === element, store.value !== element {
+                            fields.stores[element.fieldIndex, default: []].append((block: block, at: i))
+                        } else if let load = instruction as? LoadInst, load.kind != .Take {
+                            // Read, and left as it is.
+                        } else {
+                            fields.others.insert(element.fieldIndex)
+                        }
+                    }
+                }
+            }
+        }
+
+        let loops = LoopBlocks(function)
+        for (slot, block) in slots {
+            let fields = known[slot]!
+            if fields.whole {
+                continue
+            }
+
+            for (index, stores) in fields.stores {
+                if fields.others.contains(index) {
+                    continue
+                }
+
+                let first = stores.first(where: { $0.block === block }) ?? (stores.count == 1 && !loops.contains(stores[0].block) ? stores[0] : none)
+                if let place = first, let store = place.block.instructions[place.at] as? StoreInst, store.kind == .Assign {
+                    let made = StoreInst(store.value, store.address, .Init)
+                    made.block = place.block
+                    made.location = store.location
+                    made.intoFresh = store.intoFresh
+                    place.block.instructions[place.at] = made
+                }
             }
         }
     }

@@ -554,7 +554,7 @@ extension FunctionLowering {
     /// context in its sequence (or iterator), whose parts are lowered as a
     /// generator function's are — from the closure's body.
     fn generatorClosure(_ closureExpression: BoundClosure, _ yielding: GeneratorSymbols) -> SilValue? {
-        let captures = generator.capturesOf(closureExpression, selfLowered: { self.lowerType($0) })
+        let captures = generator.capturesOf(closureExpression, lowered: { self.lowerType($0) })
         return generatorValue(
             closureExpression, closureExpression.body, captures, generator.closureName(function.name), yielding,
             { self.lowerType(closureExpression.type) as? ThickFunctionType }
@@ -565,7 +565,7 @@ extension FunctionLowering {
     /// captures: what its call is, code and a context, of the type
     /// 'typed' gives once its body can be found.
     fn generatorValue(_ closureExpression: BoundNode, _ closureBody: BoundBlock, _ captures: Capture[], _ name: String, _ yielding: GeneratorSymbols, _ typed: () -> ThickFunctionType?) -> SilValue? {
-        if outlivesLent(captures, closureExpression) {
+        if outlivesLent(captures, closureExpression, yielding.function) {
             return none
         }
 
@@ -699,6 +699,7 @@ extension FunctionLowering {
         let resume = function.addBlock()
         state.resumes.append(resume)
         storeState(state.resumes.count)
+        letGoOfSharedSelf()
         jump(ReturnInst(element))
 
         if state.boxed {
@@ -709,6 +710,28 @@ extension FunctionLowering {
         }
 
         current = resume
+    }
+
+    /// Lets go of the box of the 'self' its closures share, which each call
+    /// for an element holds, as it begins, until it returns.
+    fn letGoOfSharedSelf() {
+        if let box = selfBox {
+            _ = emit(DestroyValueInst(box))
+        }
+    }
+
+    /// Whether an instruction gets what every state uses: the context, and
+    /// the shared 'self' in its box.
+    fn isForEveryState(_ instruction: SilInstruction) -> Bool {
+        if let cast = instruction as? UncheckedRefCastInst, let argument = cast.value as? SilArgument {
+            return argument.block === entry!
+        }
+
+        guard let box = selfBox as? LoadInst else {
+            return false
+        }
+
+        return instruction === box || instruction === box.address || selfAddress! === instruction
     }
 
     /// Makes the lowered body resumable: each slot becomes its field of the
@@ -761,8 +784,8 @@ extension FunctionLowering {
 
         entry.instructions.removeLast(moved.count)
         for instruction in moved {
-            // A cast of the context stays where every state can use it.
-            if let cast = instruction as? UncheckedRefCastInst, let argument = cast.value as? SilArgument, argument.block === entry {
+            // What every state uses stays where each can.
+            if isForEveryState(instruction) {
                 _ = entry.append(instruction)
                 continue
             }
@@ -796,6 +819,7 @@ extension FunctionLowering {
     /// no more, however often it is asked.
     fn dispatch(_ state: SilValue, _ targets: SilBlock[], _ first: Int) {
         current = CoroutineSplit.dispatch(function, current!, state, targets, first)
+        letGoOfSharedSelf()
         jump(ReturnInst(noMoreElements()))
     }
 

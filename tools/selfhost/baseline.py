@@ -6,7 +6,9 @@
     tools/selfhost/baseline.py --hold [--tolerance T] [--memory-tolerance M]
 
 Measures a compiler's wall time and peak memory (the process's largest
-resident set, or working set on Windows) on what a user waits for:
+resident set, or working set on Windows) on what a user waits for, and holds
+them to a bar. tools/bench/commands.py has more commands and situations, with
+processor time and what each stage takes, and compares two compilers.
 
     check-<Module>      sable check lib/<Module>: a module's own files, bound
                         and checked whole (front end only)
@@ -44,8 +46,8 @@ tag's. CI's Benchmarks workflow so measures the last C# release
 --record appends a row per measure to benchmarks/selfhost/history.tsv: the
 date, the commit measured (the tree's; `+` for uncommitted changes), which
 compiler, the OS and architecture, the measure, milliseconds and peak
-megabytes, and, of a check-*, the lines of the module checked ("-" of any
-other measure, and where they are not known). The compiler's rows are compared with the C# one's of the same OS
+megabytes, and, of a check-*, the lines of the module checked and of those it
+imports ("-" of any other measure, and where they are not known). The compiler's rows are compared with the C# one's of the same OS
 (csharp-r2r, the C# compiler as it was released until 0.9.3, kept as the
 bar): no slower and no bigger (#496, "No slower, no bigger").
 
@@ -58,7 +60,10 @@ measure, and exits 1 if one is slower by more than --tolerance (default
 has a row of a measure this commit has none of: an older commit's number is
 not this one's. A check-* is held for each line of its library: the C#'s row
 is of v0.9.3's library, so its time is taken as many times over as this one's
-module has more lines, or fewer, and a library that grew is no slower compiler.
+module and those it imports have more lines, or fewer, and a library that grew
+is no slower compiler. A small module's check is mostly what it imports: held
+for its own lines, Sable.Serialize was over the bar for having lost four fifths
+of them to other modules (#6510).
 Its memory is held as it is, most of which does not grow with the module.
 A measure the C# has no row of is named and not held, nor is
 an OS with none of its rows (the Benchmarks workflow's `compiler` job runs
@@ -75,13 +80,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
-import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-sys.path.append(str(ROOT / "tools"))
+sys.path[:0] = [str(ROOT / "tools"), str(ROOT / "tools" / "bench")]
 import git_environment  # noqa: E402
 import sable_executable  # noqa: E402
+import spent  # noqa: E402
 
 git_environment.leave_repository()
 
@@ -92,34 +96,25 @@ MODULES = ["Sable.Core", "Sable.Collections", "Sable.Text", "Sable.Serialize", "
 
 
 def lines_of(tree, module):
-    """How many lines the files of a library module have."""
-    return sum(file.read_bytes().count(b"\n") for file in (tree / "lib" / module).rglob("*.sb"))
+    """How many lines a check of a library module reads: those of its files,
+    and of the modules it imports, one through another, and Sable.Core's."""
+    lines, seen, pending = 0, set(), [module, "Sable.Core"]
+    while pending:
+        name = pending.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        for file in (tree / "lib" / name).rglob("*.sb"):
+            text = file.read_bytes()
+            lines += text.count(b"\n")
+            pending += [each.decode() for each in re.findall(rb"^(?:public )?import (Sable(?:\.\w+)*)", text, re.MULTILINE)]
+    return lines
 
 
 def commit(tree):
     head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=tree, capture_output=True, text=True).stdout.strip()
     dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=tree, capture_output=True, text=True).stdout.strip()
     return head + ("+" if dirty else "")
-
-
-def peak_of_windows(handle):
-    import ctypes
-    from ctypes import wintypes
-
-    class Counters(ctypes.Structure):
-        _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
-                    ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
-                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-                    ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
-
-    counters = Counters()
-    counters.cb = ctypes.sizeof(Counters)
-    psapi = ctypes.WinDLL("psapi")
-    psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
-    if not psapi.GetProcessMemoryInfo(wintypes.HANDLE(int(handle)), ctypes.byref(counters), counters.cb):
-        return 0.0
-    return counters.PeakWorkingSetSize / (1024 * 1024)
 
 
 # The longest one command may take: one that hangs fails the run, naming it,
@@ -130,32 +125,11 @@ LIMIT = 1200
 def run(arguments, cwd, environment):
     """Runs a command to its end: (milliseconds, peak megabytes, exit code, output)."""
     print(f"  running {' '.join(str(a) for a in arguments)}", flush=True)
-    start = time.perf_counter()
-    process = subprocess.Popen(arguments, cwd=cwd, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    # The output is read on a thread, so that the limit holds while the
-    # command writes nothing.
-    timer = threading.Timer(LIMIT, process.kill)
-    timer.start()
     try:
-        return finish(process, start)
-    finally:
-        if not timer.is_alive():
-            sys.exit(f"baseline: killed after {LIMIT} s: {' '.join(str(a) for a in arguments)}")
-        timer.cancel()
-
-
-def finish(process, start):
-    if os.name == "nt":
-        output, _ = process.communicate()
-        elapsed = (time.perf_counter() - start) * 1000
-        return elapsed, peak_of_windows(process._handle), process.returncode, output
-    # POSIX: wait4 says the child's own peak (kilobytes on Linux, bytes on macOS).
-    output = process.stdout.read()
-    _, status, usage = os.wait4(process.pid, 0)
-    elapsed = (time.perf_counter() - start) * 1000
-    process.returncode = os.waitstatus_to_exitcode(status)
-    scale = 1024 * 1024 if sys.platform == "darwin" else 1024
-    return elapsed, usage.ru_maxrss / scale, process.returncode, output
+        cost = spent.run(arguments, cwd=cwd, environment=environment, limit=LIMIT)
+    except TimeoutError as error:
+        sys.exit(f"baseline: {error}")
+    return cost.wall, cost.peak, cost.code, cost.output
 
 
 class Measures:

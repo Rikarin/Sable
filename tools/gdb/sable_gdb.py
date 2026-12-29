@@ -825,7 +825,43 @@ class OptionalPrinter(_Printer):
         case, payload = _active_case(self.value)
         if case is None:
             return "<invalid case>"
-        return "none" if case != "Some" else _describe(payload)
+        return "none" if case != "Some" else _some_text(payload)
+
+
+def _is_optional(value):
+    """Whether a value of the program's is an optional."""
+    if _is_dynamic(value):
+        info = _dynamic_info(value)
+        return info is not None and info.kind == OPTIONAL
+    canonical, name = _canonical_name(value), value.type.name or ""
+    if canonical.endswith(("$optional", "$some")):
+        return True
+    # '() -> Int?' is a closure; '(() -> Int)?' is an optional one.
+    return name.endswith("?") and (not canonical.endswith("$closure") or re.match(r"^\(.* -> .*\)\?$", name) is not None)
+
+
+def _ends_in_none(value):
+    """Whether an optional is none, or holds one that is, however deep."""
+    while value is not None and _is_optional(value):
+        canonical = _canonical_name(value)
+        if canonical.endswith("$some"):
+            return _unsigned(value["$some"]) == 0
+        if value.type.strip_typedefs().code == gdb.TYPE_CODE_PTR:
+            return _unsigned(value) == 0
+        if canonical.endswith("$ref"):
+            return _object_address(value) == 0
+        if canonical.endswith("$closure"):
+            return _unsigned(value["$function"]) == 0
+        case, value = _active_case(value)
+        if case is not None and case != "Some":
+            return True
+    return False
+
+
+def _some_text(payload):
+    """What an optional that is not none shows: what it holds, and of a none there that it is held, 'some(none)'."""
+    text = _describe(payload)
+    return "some(%s)" % text if _ends_in_none(payload) else text
 
 
 class NichePrinter(_Printer):
@@ -1339,7 +1375,7 @@ class DynamicView(object):
         if held is not None and held.size > 0:
             self.payload = _value_at(self.address + layout[1], held)
         if info.kind == OPTIONAL:
-            self.text = "none" if self.case != "Some" else _describe(self.payload) if self.payload is not None else "()"
+            self.text = "none" if self.case != "Some" else _some_text(self.payload) if self.payload is not None else "()"
         elif self.payload is None:
             self.text = self.case
         elif len(_labels(fields[index][1])) > 1:

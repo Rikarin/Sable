@@ -53,9 +53,9 @@ compile-time exhaustiveness checking that reports the missing cases by name.
 
 ### Pillar 3 — A tiered memory model, with ARC as the default
 
-This is where the design earns its keep, and where your four requirements
-(ARC, borrow checking, Goose's layout model, runtime reflection) genuinely
-conflict. The resolution is in [02-memory-model.md](02-memory-model.md); the
+This is where the design earns its keep, and where four aims (ARC, borrow
+checking, Goose's layout model, runtime reflection) genuinely conflict. The
+resolution is in [02-memory-model.md](02-memory-model.md); the
 short version:
 
 | Tier | Declared as | Cost | Reflection |
@@ -101,7 +101,13 @@ disk and read back without a parse step).
 Sable adopts this as an opt-in layout attribute rather than a whole-language
 mandate:
 
-```sable
+```sable whole
+@inline_layout
+struct Line {
+    sku: U8[..16]
+    qty: U32
+}
+
 @inline_layout
 struct Order {
     id:     U64
@@ -115,9 +121,9 @@ An `@inline_layout` struct is a single contiguous block containing no absolute
 pointers. It may be serialized with `Bytes.of(order)` and revived with
 `Order.fromBytes(buf)` — which validates framing, tags, lengths and every
 relative link before returning, exactly as Goose does, so hostile input yields
-`None` rather than a wild reference.
+`.Invalid` with the reason rather than a wild reference.
 
-See [02-memory-model.md §5](02-memory-model.md) for the array family and the
+See [02-memory-model.md §2.5](02-memory-model.md) for the array family and the
 restrictions (variable-size elements are iterable but not indexable,
 etc.). Variant-sized unions, whose case cannot be reassigned in place, are
 planned.
@@ -129,12 +135,11 @@ Sable's model:
 
 - Every type has **static metadata** — size, alignment, field offsets, name,
   protocol conformances. Always present, used by the runtime itself, cheap.
-- **Full reflection** (member enumeration, dynamic invoke, attribute reading,
-  dynamic construction) requires the type to be `@reflectable`, or to be reached
-  from a `@reflectable` root, or to be named in a `reflect` block in the
-  manifest.
-- A **whole-program reflection graph** is computed at link time. `sable build`
-  prints what reflection pulled in and what it cost, in bytes.
+- **Full reflection** is asked for in the code, on the type: `@reflectable`
+  for its members and attributes (`TypeInfo`), `@reflectable(callable)` to
+  make values of it and call its members. The manifest has no say in it.
+- What a program never asks for is not generated, and `--deny-reflection`
+  refuses all of it (docs/06 §6.3).
 
 This keeps the "serialize any object", "bind a UI to a view model", "load a
 plugin" stories alive while keeping hello-world under a megabyte.
@@ -143,8 +148,8 @@ plugin" stories alive while keeping hello-world under a megabyte.
 
 | From | What is taken | What is rejected |
 |---|---|---|
-| **C#** | Syntax shape, `namespace`/`using`, properties, `async`/`await`, LINQ-shaped query methods, nullable reference types, Roslyn's compiler architecture | GC, IL, AppDomains, class-first design |
-| **TypeScript** | Structural unions, `type` aliases, flow-sensitive narrowing, `satisfies`, declaration-merging-free module model | Structural typing everywhere, `any` |
+| **C#** | Syntax shape, properties, `async`/`await`, LINQ-shaped query methods, nullable reference types, Roslyn's compiler architecture | GC, IL, AppDomains, class-first design |
+| **TypeScript** | Structural unions, `type` aliases, flow-sensitive narrowing, declaration-merging-free module model | Structural typing everywhere, `any` |
 | **Swift** | Protocols with associated types, `some`/`any`, ARC, value semantics, extensions, labeled arguments, `guard`, typed `throws` | Objective-C interop baggage, source-breaking evolution, whole-module optimization as a correctness crutch |
 | **Rust** | Move semantics for `@noncopy` types, exhaustive matching, `Result`-shaped errors, Cargo's manifest/lock/workspace design, trait coherence rules | Lifetime annotations, affine-by-default, `unsafe` as the universal escape hatch |
 | **Goose** | Inline recursive data layout, relative references, variant-sized unions (planned), root inference for borrow checking, in-place construction, zero-copy load | The no-heap mandate, the single-resizable-value-per-stack constraint, C as the only backend |
@@ -178,20 +183,21 @@ vtables, and type pointers.
 A language that mandates both gets the worst of each. So Sable does not mandate
 either. It makes Tier 0 (`struct`, inline, headerless) the *default for data*
 and Tier 2 (`class`, ARC, reflectable) the *default for identity*, and it makes
-crossing between them explicit and visible. The thing to get right in the
-implementation is the **promotion analysis** — the pass that notices a `class`
-never escapes and demotes it to a stack-allocated, refcount-free value. That
-pass is where the performance story actually lives, and it should be built in
-Phase 3, not deferred.
+crossing between them explicit and visible. Much of the performance rests on
+the **promotion analysis** — the pass that notices that an object never escapes
+and makes it in the frame, with no allocation and no counts (docs/02 §2.2,
+"ARC elimination").
 
 ## 1.6 Explicit non-goals
 
-- **No implicit numeric conversion** that can lose information. `Int → I64` yes;
-  `I64 → I32` requires `as` and is checked in debug builds.
+- **No implicit numeric conversion**, not even one that loses nothing: `Int` to
+  `I64` is written `x as I64` or `I64(x)`. A conversion that does not fit traps
+  in every build, and `x unchecked as I32` wraps instead.
 - **No null by default.** `T` cannot be null; `T?` can. Flow analysis narrows.
 - **No exceptions for control flow.** `throws(E)` is a typed, checked effect
-  compiled to a return-value discriminant, not to unwinding tables. Panics
-  (`abort`) are separate, unrecoverable, and used for invariant violations.
+  compiled to a return-value discriminant, not to unwinding tables. A trap, or
+  a call of `fatalError`, is separate: it ends the program, cannot be caught,
+  and is for invariant violations.
 - **No macros, ever.** This is a decision, not a deferral. Compile-time
   code execution (`const fn`, `comptime` blocks) computes values. `@derive`
   writes the built-in conformances. Source generators (docs/08) cover what
@@ -210,7 +216,7 @@ A program's entry file may hold statements at its top level, among its
 declarations, as Swift's `main.swift` and C#'s top-level statements do
 (#845). This is a whole program:
 
-```sable
+```sable whole
 print("hello")
 ```
 
@@ -245,7 +251,7 @@ print("hello")
 - **Arguments.** `Environment.arguments()` and the rest of `Sable.IO` work as
   they do from `fn main()`; no `args` binding is implied.
 
-```sable
+```sable whole
 struct Point {
     x: Int
     y: Int

@@ -312,6 +312,89 @@ unsafe fn main() {
 // #2798: every read of 'limit' is its value, so that a linker which drops what
 // is not used (macOS's '-dead_strip', a Windows '/OPT:REF') dropped 'limit', and
 // the debugger found no such global. What holds the types says where each is.
+//=== a-global-is-described-where-it-is-declared
+//@ run: build {file} --shared other.sb --emit llvm-ir -g --target x86_64-unknown-linux-gnu
+//@ view: grep -o (?m)DIGlobalVariable\(name: "(limit|label|powersOfTen)", scope: !\d+, file: !\d+(, line: \d+)?|^!\d+ = !DIFile\(filename: "[^"]*(a-global-is-described-where-it-is-declared|other|PowersOfTen)\.sb"
+//@ check: clean
+// #6410: each global's file and line: they were all said to be in the unit's
+// first file, with no line. The standard library's table of a file the program
+// has no code of is left out, as it alone would bring that file's text along.
+module Main
+
+@inline(never)
+fn made(_ i: Int) -> String => "value \(i)"
+
+let limit: Int = made(3).count
+
+fn main() {
+    print(limit)
+    print(label)
+    print(F64(made(1).count) / 3)
+}
+//--- other.sb
+module Main
+
+// The second file.
+
+let label: String = made(4)
+//=== what-leaves-a-function-is-at-its-closing-brace-and-last
+//@ run: build {file} --emit llvm-ir -g --target x86_64-unknown-linux-gnu
+//@ view: grep -o (?m)^  ret i64 %t\d+, !dbg !\d+\n}(?=\n\ndefine internal void @sable\.Main\.main\()|^!\d+ = !DILocation\(line: 1[34], column: (9|13),
+//@ check: clean
+// #6154: the 'ret' is the last of its function's code and has the closing
+// brace's line, not the 'return's, on which a breakpoint would stop there.
+module Main
+
+struct Outer {
+    struct Inner {
+        static fn afterALoop(_ n: Int) -> Int {
+            var sum = 0
+            for i in 0..<n {
+                sum += i
+            }
+
+            return sum + n
+        }
+    }
+}
+
+fn main() {
+    print(Outer.Inner.afterALoop(3))
+}
+//=== a-breakpoint-on-the-return-after-a-loop-stops-with-the-locals-whole
+//@ run: debug {file} --batch -o "b a-breakpoint-on-the-return-after-a-loop-stops-with-the-locals-whole.sb:14" -o "b a-breakpoint-on-the-return-after-a-loop-stops-with-the-locals-whole.sb:23" -o run -o "frame variable table list text" -o continue -o "frame variable numbers n" -o kill
+//@ requires: lldb:python
+//@ stderr: grep -o Traceback.*
+//@ view: grep -o (?m)^\((?!lldb)[^\n]* (table|list|text|numbers|n) = [^\n]*|Traceback
+// #6154: the code that leaves a function had the last statement's line and
+// stood before the code after the loop, so a breakpoint on that 'return'
+// stopped there, with the locals released.
+module Tables
+
+fn tables(_ n: Int) -> Int {
+    var table: [Int: Int] = [:]
+    for i in 0..<n {
+        table[i] = i
+    }
+
+    let list = [1, 2, 3]
+    let text = "abc"
+    return table.count + list.count + text.count
+}
+
+fn downTo(_ from: Int) -> Int {
+    var n = from
+    let numbers = [1, 2, 3, 4]
+    while n > 2 {
+        n -= 1
+    }
+    return numbers.count + n
+}
+
+@main
+fn main() {
+    print(tables(3) + downTo(5))
+}
 //=== generic-instances-are-named-as-sable-writes-them
 //@ run: build {file} --emit llvm-ir -g --target x86_64-unknown-linux-gnu
 //@ view: grep DISubprogram\(name: "(Gen\.describe|Sable\.Collections\.PriorityQueue\.push)", linkageName: 
@@ -829,11 +912,11 @@ fn main() {
     print(numbers.count)
 }
 //=== a-dev-build-stops-in-the-optimized-library-and-shows-the-programs-values
-//@ run: debug --batch -o "br set -r mappingScalars" -o run -o "script t = lldb.thread; f = [f for f in t if (f.GetFunctionName() or '').endswith('.mappingScalars')]; print('a breakpoint stop: %s; mappingScalars in String+Case.sb: %s' % (t.GetStopReason() == lldb.eStopReasonBreakpoint, bool(f) and (f[0].GetLineEntry().GetFileSpec().GetFilename() or '').endswith('String+Case.sb')))" -o bt -o "script [lldb.thread.SetSelectedFrame(f.GetFrameID()) for f in lldb.thread if f.GetFunctionName() == 'Library.main']" -o "frame variable words" -o kill
+//@ run: debug --batch -o "br set -r mappingCase" -o run -o "script t = lldb.thread; f = [f for f in t if (f.GetFunctionName() or '').endswith('.mappingCase')]; print('a breakpoint stop: %s; mappingCase in String+Case.sb: %s' % (t.GetStopReason() == lldb.eStopReasonBreakpoint, bool(f) and (f[0].GetLineEntry().GetFileSpec().GetFilename() or '').endswith('String+Case.sb')))" -o bt -o "script [lldb.thread.SetSelectedFrame(f.GetFrameID()) for f in lldb.thread if f.GetFunctionName() == 'Library.main']" -o "frame variable words" -o kill
 //@ requires: lldb:python os:linux|macos
 //@ no-file
 //@ stderr: grep -o Traceback.*
-//@ view: grep -o a breakpoint stop: True; mappingScalars in String\+Case\.sb: True|Library\.main at main\.sb:6|\[0\] = "pear"|Traceback
+//@ view: grep -o a breakpoint stop: True; mappingCase in String\+Case\.sb: True|Library\.main at main\.sb:6|\[0\] = "pear"|Traceback
 // From DebuggerFormatterTests.ADevBuildStopsInTheOptimizedLibraryAndShowsTheProgramsValues:
 // a package's dev build links the standard library's archive compiled
 // optimized, with its line tables: a breakpoint in the library's code stops
@@ -843,11 +926,11 @@ fn main() {
 // lldb resolves the breakpoint to the closure's out-of-line function alone,
 // which is never called.
 // The text has a letter that is not ASCII's: one of ASCII alone is changed
-// without mappingScalars.
-// Not mappingCase, which calls it: LLVM merges the instruction that both of
-// its branches begin with and not what the unwind tables say of it, so for
-// one instruction, where a breakpoint stops, no debugger finds its callers.
-// The frame the stop is in need not be mappingScalars': its first instruction
+// without mappingCase.
+// The breakpoint is after mappingCase's prologue, between it and a branch
+// whose sides both make a call with arguments on the stack: what LLVM merged
+// of the two had its unwind tables name no caller there (#6519).
+// The frame the stop is in need not be mappingCase': its first instruction
 // may be the code of a function inlined in it, and lldb may stop in that
 // inlined frame (#741). Its frame is found by name, and its
 // line's file is String+Case.sb, whose name lldb may give as that of the
@@ -1924,6 +2007,27 @@ fn show(_ flag: Bool?, _ no: Bool?, _ off: Bool?, _ letter: Char?, _ blank: Char
 @main
 fn main() {
     show(true, false, none, 'q', none, .Blue, none, .Sized(width: 2, height: 3), none, .On(bright: true), .Out)
+}
+//=== an-optional-of-an-optional-shows-which-of-them-is-none
+//@ run: debug {file} --batch -o "b an-optional-of-an-optional-shows-which-of-them-is-none.sb:10" -o "run" -o "frame variable" -o "p outer == none" -o "p gone == none" -o "p full == none" -o "sable-eval outer"
+//@ requires: lldb:python
+//@ stderr: grep -o Traceback.*
+//@ view: grep -o (?m)^\(lldb\) (?:p |frame variable|sable-eval )[^\n]*(?:\n(?!\(lldb\)|Process|lldb-server)[^\n]+)+|Traceback
+// #6118: 'some(none)' showed as 'none', which 'none' itself does.
+module Nested
+
+class Node {
+    init() {
+    }
+}
+
+fn show(_ outer: Int??, _ gone: Int??, _ full: Int??, _ flag: Bool??, _ deep: Bool???, _ text: String??, _ node: Node??, _ noNode: Node??) {
+    print("shown") // stop
+}
+
+@main
+fn main() {
+    show(.Some(none), none, .Some(.Some(5)), .Some(none), .Some(.Some(none)), .Some(none), .Some(none), none)
 }
 //=== a-union-that-holds-itself-shows-as-a-tree
 //@ run: debug {file} --batch -o "b a-union-that-holds-itself-shows-as-a-tree.sb:15" -o "run" -o "frame variable e n pair" -o "p e.right" -o "p e.right.of.value" -o "sable-eval n" -o "frame variable big"

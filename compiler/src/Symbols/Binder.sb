@@ -108,7 +108,11 @@ public final class Binder {
     /// The body being bound, the outermost, and every use in it that may
     /// write a variable, once those were looked for.
     var writesRoot: SyntaxNode? = none
-    var writesFound: PossibleWrite[]? = none
+    var writesFound: PossibleWrites? = none
+
+    /// How many parameters the '$n' of each closure asked about ask for
+    /// (positionalCount).
+    var positionalCounts: Dictionary<SyntaxNode, Int> = [:]
 
     /// The loops around what is being bound, outermost first.
     var loops: TextSpan[] = []
@@ -729,10 +733,11 @@ public final class Binder {
     }
 
     /// What may not outlive the call, does not. A local function's body is
-    /// checked with the function around it, which sees what it captures.
+    /// checked with the function around it, which sees what it captures; a
+    /// subscript's accessor has none around it.
     fn checkEscapes(_ body: BoundBlock, _ function: FunctionSymbol) {
         checkGivenStrings(body, function)
-        if !(function.containingSymbol is FunctionSymbol) {
+        if function.functionKind == .Accessor || !(function.containingSymbol is FunctionSymbol) {
             checkWhole(body, function, body.syntax)
         }
     }
@@ -1471,7 +1476,7 @@ public final class Binder {
         if let initSyntax = declarator.initializer {
             if isAsyncLet {
                 let child = bindAsyncLetChild(initSyntax.value, declaredType)
-                checkTaskCaptures(child, "'async let'")
+                checkTaskCaptures(child, .asyncLet)
                 checkChildResult(child, initSyntax.value.node)
                 initializer = child
             } else {
@@ -1589,8 +1594,9 @@ public final class Binder {
             return !conversion.wrapsAnOptional && Binder.isNone(conversion.operand)
         }
 
+        // 'Optional.None' where nothing says what it wraps is as 'none' is.
         guard let literal = LiteralExpressionSyntax.cast(expression.syntax) else {
-            return false
+            return expression is BoundLiteral && Binder.isUntypedOptional(expression.type)
         }
 
         return literal.token.kind == SableKind.NoneKeyword.raw
@@ -1914,6 +1920,11 @@ public final class Binder {
         // not a value of the union, whatever the context expects.
         if let unionCase = result as? BoundUnionCaseGroup, unionCase.unionCase.hasPayload, !Binder.isCallee(expression) {
             error(.ERR_WrongPayloadCount, expression.node.span, "'\(unionCase.unionCase.name)' carries \(unionCase.unionCase.payload.count) value(s), so it needs them here")
+            result = BoundError(expression.node)
+        }
+
+        if result is BoundOptionalSome, !Binder.isCallee(expression) {
+            error(.ERR_WrongPayloadCount, expression.node.span, "'Some' carries 1 value(s), so it needs them here")
             result = BoundError(expression.node)
         }
 

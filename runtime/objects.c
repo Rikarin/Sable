@@ -909,6 +909,7 @@ typedef struct SableStructuralConformance {
     int64_t kind;
     int64_t requirement_count; // of each type argument
     SableRef requirements;     // SableRef[]: each const SableProtocol *
+    SableRef type;             // const SableTypeMetadata *: the one an extension names, 'Int[]' (#6546), or null for every one
 } SableStructuralConformance;
 
 typedef struct SableStructuralRecord {
@@ -962,7 +963,7 @@ static const SableConformance *structural_conformance(const SableTypeMetadata *t
                 continue;
             }
 
-            bool holds = true;
+            bool holds = SABLE_REF(each->type) == NULL || sable_metadata_equal(SABLE_REF(each->type), type);
             for (int64_t k = 0; k < each->requirement_count && holds; k++) {
                 for (int64_t m = 0; m < (is_union ? type->argument_count : 1) && holds; m++) {
                     holds = sable_type_conformance(type_argument(type, m), sable_ref((const SableRef *)SABLE_REF(each->requirements) + k)) != NULL;

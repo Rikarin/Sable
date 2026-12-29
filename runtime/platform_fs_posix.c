@@ -43,10 +43,15 @@ static void metadata_of(const struct stat *info, FileMetadata *metadata) {
 #if defined(__wasi__)
     // No user owns a file WASI shows.
     metadata->uid = metadata->gid = metadata->has_owner = 0;
+    // Nor does it say what a file takes on the disk.
+    metadata->allocated = metadata->has_allocated = 0;
 #else
     metadata->uid = (int64_t)info->st_uid;
     metadata->gid = (int64_t)info->st_gid;
     metadata->has_owner = 1;
+    // In 512 bytes, whatever the file system's own blocks are.
+    metadata->allocated = (int64_t)info->st_blocks * 512;
+    metadata->has_allocated = 1;
 #endif
 #if defined(__APPLE__)
     metadata->attributes = (info->st_flags & UF_HIDDEN) ? FILE_ATTRIBUTES_HIDDEN : 0;
@@ -95,6 +100,8 @@ static int statx_metadata(int fd, const char *name, int flags, FileMetadata *met
     metadata->uid = (int64_t)info.stx_uid;
     metadata->gid = (int64_t)info.stx_gid;
     metadata->has_owner = 1;
+    metadata->has_allocated = (info.stx_mask & STATX_BLOCKS) != 0;
+    metadata->allocated = metadata->has_allocated ? (int64_t)info.stx_blocks * 512 : 0;
     return 1;
 }
 #endif

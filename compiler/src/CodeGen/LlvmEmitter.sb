@@ -113,6 +113,10 @@ public final class LlvmEmitter {
     /// (LlvmEmitterVectorized.sb's hasBuilds).
     var buildsKnown: Dictionary<String, Bool> = [:]
 
+    /// The '@vectorized' functions written that have no build for wider
+    /// vectors, a line each: 'sable build --vectorize-report's.
+    var narrow: String[] = []
+
     /// The features of the copies a function compiled for its instructions'
     /// features calls, by their suffix (LlvmEmitterVectorized.sb's
     /// featureCopies).
@@ -154,18 +158,6 @@ public final class LlvmEmitter {
         native = LlvmNative(LlvmLibrary.chosen(), target, name: LlvmEmitter.moduleDescription)
         llvm = LlvmModule(native: native)
     }
-
-    /// Whether this thread's module carries an F16 as its bits, an i16,
-    /// converted to a float for each operation and back (#625): on wasm32,
-    /// whose backend in LLVM 19 and 20 (wasi-sdk 25's) promotes a half to
-    /// a float and cannot promote every operation LLVM makes of one (a
-    /// FREEZE, which an '&&' of comparisons, a frozen load or a bitcast
-    /// becomes: "Do not know how to promote this operator's result").
-    /// The module then has no half but at C's calls, which pass one as C
-    /// does. Set by emitModule, as TypeLayout.pointerBytes is.
-    static let halfBitsSet: ThreadLocal<Bool> = ThreadLocal { false }
-
-    static var halfBits: Bool => LlvmEmitter.halfBitsSet.value
 
     // Fields other parts added.
 }
@@ -335,7 +327,6 @@ extension LlvmEmitter {
 
         inherited = none
         TypeLayout.pointerBytes = arch == "wasm32" ? 4 : 8
-        LlvmEmitter.halfBitsSet.value = arch == "wasm32"
         relative = !windows && arch != "wasm32"
         checkExclusivity = silModule.checkExclusivity
         debug?.begin(silModule, part: part)
@@ -375,7 +366,7 @@ extension LlvmEmitter {
         if part?.shared == false {
             emitPartRest(silModule)
             native.takeImports()
-            return EmittedIr(native, names: namedElsewhere)
+            return EmittedIr(native, names: namedElsewhere, narrow: narrow)
         }
 
         if let anchor = part?.anchor {
@@ -514,7 +505,8 @@ extension LlvmEmitter {
                 let defined = apart == true ? .Hidden : linkage
                 let inComdat = inComdat(name, defined)
                 let align = LlvmEmitter.storageAlign(globalType)
-                let variable = debug?.globalVariable(globalName, globalType, local: silModule.unit == none)
+                // Another image's says where it is declared there, with that file's text.
+                let variable = native.isImported(native.key(name)) ? none : debug?.globalVariable(globalName, globalType, at: silModule.globalPlaces[globalName], local: silModule.unit == none)
                 if let constant = staticObjects.constants[globalName]?.named(self) {
                     constant.write(llvm.constant(name, type, linkage: defined, align: align, inComdat: inComdat, debug: variable), numbers)
                 } else {
@@ -579,7 +571,7 @@ extension LlvmEmitter {
         }
 
         native.takeImports()
-        return EmittedIr(native, names: namedElsewhere)
+        return EmittedIr(native, names: namedElsewhere, narrow: narrow)
     }
 
     /// A 'declare' for every function the unit refers to and does not
@@ -888,14 +880,11 @@ extension LlvmEmitter {
         llvm.declare("llvm.smax.i64", .i64, [.i64, .i64])
         llvm.declare("llvm.expect.i1", .i1, [.i1, .i1])
 
-        // No half's on wasm32, where an F16 is its bits (halfBits).
-        if !LlvmEmitter.halfBits {
-            llvm.declare("llvm.fabs.f16", .half, [.half])
-            llvm.declare("llvm.minimumnum.f16", .half, [.half, .half])
-            llvm.declare("llvm.maximumnum.f16", .half, [.half, .half])
-        }
+        llvm.declare("llvm.fabs.f16", .half, [.half])
+        llvm.declare("llvm.minimumnum.f16", .half, [.half, .half])
+        llvm.declare("llvm.maximumnum.f16", .half, [.half, .half])
 
-        let floats: LlvmType[] = LlvmEmitter.halfBits ? [.float, .double] : [.half, .float, .double]
+        let floats: LlvmType[] = [.half, .float, .double]
         for t in floats {
             let suffix = t == .half ? "f16" : t == .float ? "f32" : "f64"
             for op in ["sqrt", "floor", "ceil", "trunc", "round", "nearbyint"] {

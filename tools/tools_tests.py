@@ -45,6 +45,8 @@ def load(path):
 library_tests = load("library-tests.py")
 affected_tests = load("affected-tests.py")
 baseline = load("selfhost/baseline.py")
+spent = load("bench/spent.py")
+commands = load("bench/commands.py")
 lsp_bench = load("lsp-bench.py")
 select = load("ci/select.py")
 compiler_tests = load("compiler-tests.py")
@@ -442,6 +444,19 @@ class TheCompilerHeldToTheCSharp(unittest.TestCase):
         self.assertTrue(bars and all(lines.isdigit() for lines in bars.values()), bars)
         self.assertGreater(baseline.lines_of(baseline.ROOT, "Sable.Core"), 10000)
 
+    def test_the_lines_of_a_module_are_those_its_check_reads(self):
+        files = {"Sable.Core/A.sb": "module Sable.Core\n", "Sable.A/A.sb": "module Sable.A\n\nimport Sable.B\n",
+                 "Sable.B/B.sb": "module Sable.B\npublic import Sable.B.C\nimport Sable.A\n", "Sable.B.C/C.sb": "module Sable.B.C\n\n\n", "Sable.D/D.sb": "module Sable.D\n" * 100}
+        with tempfile.TemporaryDirectory() as directory:
+            for name, text in files.items():
+                file = pathlib.Path(directory) / "lib" / name
+                file.parent.mkdir(parents=True)
+                file.write_bytes(text.encode())
+            self.assertEqual(baseline.lines_of(pathlib.Path(directory), "Sable.Core"), 1)
+            self.assertEqual(baseline.lines_of(pathlib.Path(directory), "Sable.B.C"), 4)
+            # Its own three, what it imports, what that imports, and Sable.Core.
+            self.assertEqual(baseline.lines_of(pathlib.Path(directory), "Sable.A"), 3 + 3 + 3 + 1)
+
     def test_each_module_checked_has_a_row_of_the_csharp(self):
         rows = [line.split("\t") for line in baseline.HISTORY.read_text(encoding="utf-8").splitlines()]
         self.assertLessEqual({f"check-{module}" for module in baseline.MODULES}, {row[4] for row in rows if row[2] == "csharp-r2r"})
@@ -666,6 +681,34 @@ class AnHttpReportWithNothingInIt(unittest.TestCase):
         self.assertEqual(self.redbot(good)[0], 0)
         self.assertEqual(self.redbot(good, 1)[0], 1)
         self.assertEqual(self.redbot([{"_red_messages": [{"level": "BAD", "note_id": "x"}]}])[0], 1)
+
+
+class WhatACommandCosts(unittest.TestCase):
+    """tools/bench/spent.py and commands.py (#6586)."""
+
+    def test_a_child_of_the_command_counts(self):
+        busy = "import time\nend = time.process_time() + 0.3\nwhile time.process_time() < end: pass"
+        cost = spent.run([sys.executable, "-c", f"import subprocess, sys\nprint('said')\nsys.exit(subprocess.run([sys.executable, '-c', {busy!r}]).returncode + 3)"])
+        self.assertEqual((cost.code, cost.output.split()), (3, [b"said"]))
+        self.assertGreaterEqual(cost.processor, 250)
+        self.assertGreater(cost.peak, 1)
+
+    def test_each_situation_is_another_edit_of_the_same_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = pathlib.Path(directory)
+            file = folder / "a.sb"
+            text = "module A\n\npublic fn one() -> Int {\n    return 1\n}\n\nfn two() {\n}\n"
+            file.write_text(text, encoding="utf-8", newline="\n")
+            program = commands.Program(folder, file)
+            for situation, holds in (("nothing", ""), ("comment", "// 2\n"), ("body", "    _ = 3\n"), ("error", 'let wrong: Int = "4"'), ("signature", "addedByTheBenchmark5()")):
+                program.restore()
+                program.make(situation, folder / "home")
+                self.assertIn(holds, file.read_text(encoding="utf-8"))
+                self.assertEqual(file.read_text(encoding="utf-8") == text, situation == "nothing")
+            program.make("file", folder / "home")
+            self.assertTrue(program.added.read_text(encoding="utf-8").startswith("module A\n"))
+            program.restore()
+            self.assertEqual(([each.name for each in folder.iterdir()], file.read_text(encoding="utf-8")), (["a.sb"], text))
 
 
 if __name__ == "__main__":

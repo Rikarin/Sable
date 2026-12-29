@@ -5255,8 +5255,8 @@ bodies after lowering.
 **A check's SIL, a module at a time, as built** (#997). The checks that run
 on SIL (moves, exclusivity, roots: `Pipeline.errorsOf`) lower and check a
 program of several modules one module at a time
-(`SilGen.checkByModule`), as a build lowers units: each module is a
-`SilUnit` of the one compilation, lowered after the modules it imports
+(`SilGen.checkByModule`), as a build lowers units: each module (or those that
+import one another, together) is a `SilUnit` of the one compilation, lowered after the modules it imports
 (the standard library's as one module, where its bodies are checked at all),
 and checked against what root inference found of the functions of those
 before it — the `CheckedFunctions` it was given, as a check of a package's
@@ -5310,15 +5310,13 @@ directory, or with `SABLE_CHECK_LIBRARY` set.
 
 A module by itself sees less than the whole, so what it finds is not what
 is said: a module that finds an error is checked once more after the
-others, against what they found — modules that import one another cannot
-each come after the other, and the one checked first takes the worst of
-the other's functions (#996) — and where one still finds one, the program
+others, against what they found, and where one still finds one, the program
 is checked whole (`SilGen.check`), which says what is wrong. A program that
 checks clean module by module is taken to check clean whole, as a build
 takes its units that lower clean: a module takes the worst of what it does
 not see. What it lowered is kept for a later check
-(`CheckedProgram`) only where no module was checked before one it imports,
-nor checked again, whose summaries may be the worst. A program of one
+(`CheckedProgram`) only where no module was checked again, whose summaries
+may be the worst. A program of one
 module is checked whole. `tests/compiler/sil/check-by-module.sb` holds it
 to what the whole says: roots and moves across modules, two modules that
 import each other, a generic function's instances and what one keeps of

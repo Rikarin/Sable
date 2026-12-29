@@ -1816,6 +1816,9 @@ extension<Element, N: Int> Element[N] {
 An optional is extended the same way: `extension<T: Debug> T?: P { }` is
 `extension Optional: P where Wrapped: Debug { }`, with `T` for `Wrapped`, and
 `extension Int? { }` is for the optionals of one type, `where Wrapped == Int`.
+Extensions of different optionals may each give a member of one name, as those
+of different arrays may: a use means the one for its value, and of two that
+are, the one that asks more, `extension Int?` before `extension<T> T?`.
 
 ### Views of a slice's bytes
 

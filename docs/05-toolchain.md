@@ -5773,7 +5773,7 @@ for the IR they are given:
 | Relocation model | PIC for every triple here but WebAssembly's (static) | `SableLlvmTargetMachine2` |
 | Sections per function and datum | `-ffunction-sections -fdata-sections` on Linux and Windows | `SableLlvmTargetMachine2` |
 | Processor and features | the driver's default for the triple | the same (`NativeTarget.describe`) |
-| Instruction selection | `-fno-global-isel` (AArch64 macOS), `-mllvm -fast-isel=false` (WebAssembly) | `LLVMSetTargetMachineGlobalISel`, `LLVMSetTargetMachineFastISel` |
+| Instruction selection | `-fno-global-isel` (AArch64 macOS), `-mllvm -fast-isel=false` (WebAssembly) | `LLVMSetTargetMachineGlobalISel`; LLVM's own option, once a process (`LlvmCompile.prepareProcess`): at -O0 LLVM turns FastISel on again whatever the target machine says |
 | Loop alignment | `-falign-loops=32` at -O2, -O3 | each loop's latch given `llvm.loop.align` 32 (`LlvmCompile.alignLoops`) |
 | ThinLTO's summary | `-flto=thin` | `SableLlvmThinBitcode` |
 | Code model | the target's default (small) | the same, unset |

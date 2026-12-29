@@ -106,12 +106,11 @@ public struct LlvmCompileSettings {
     /// target's triple here but WebAssembly's, whose code is static.
     public let positionIndependent: Bool
 
-    /// The instruction selectors clang chooses otherwise than LLVM would
+    /// The instruction selector clang chooses otherwise than LLVM would
     /// (NativeTarget.irFlags): AArch64 macOS's SelectionDAG for unoptimized
-    /// code, not GlobalISel ('-fno-global-isel'), and WebAssembly's
-    /// ('-mllvm -fast-isel=false').
+    /// code, not GlobalISel ('-fno-global-isel'). WebAssembly's is the
+    /// process's to say (LlvmCompile.prepareProcess).
     public let globalIsel: Bool?
-    public let fastIsel: Bool
 
     /// What clang sets that only the shim's machine takes
     /// (SableLlvmTargetMachine2): address-significance tables on ELF and
@@ -149,7 +148,6 @@ public struct LlvmCompileSettings {
             sections: !NativeBuild.sectionFlags(target).isEmpty,
             positionIndependent: target.arch != "wasm32",
             globalIsel: target.family == .MacOS && target.arch == "arm64" ? false : none,
-            fastIsel: target.arch != "wasm32",
             addressSignificance: target.family == .Linux || target.family == .Windows,
             debuggerTuning: 2
         )
@@ -159,7 +157,7 @@ public struct LlvmCompileSettings {
     /// pipeline of a build that writes no bitcode ('default<On>').
     fn writing(_ output: LlvmOutput) -> LlvmCompileSettings {
         let pipeline = output == .Assembly && !passes.hasPrefix("default<") ? "default<" + passes.split("<", maxSplits: 1, omittingEmpty: false)[1] : passes
-        return LlvmCompileSettings(passes: pipeline, codeGen: codeGen, loopVectorization: loopVectorization, slpVectorization: slpVectorization, loopUnrolling: loopUnrolling, mergeFunctions: mergeFunctions, output: output, sections: sections, positionIndependent: positionIndependent, globalIsel: globalIsel, fastIsel: fastIsel, addressSignificance: addressSignificance, debuggerTuning: debuggerTuning)
+        return LlvmCompileSettings(passes: pipeline, codeGen: codeGen, loopVectorization: loopVectorization, slpVectorization: slpVectorization, loopUnrolling: loopUnrolling, mergeFunctions: mergeFunctions, output: output, sections: sections, positionIndependent: positionIndependent, globalIsel: globalIsel, addressSignificance: addressSignificance, debuggerTuning: debuggerTuning)
     }
 
     /// The same for modules joined into one before any link
@@ -167,10 +165,10 @@ public struct LlvmCompileSettings {
     /// link runs ('lto<On>'), written as an object.
     fn joining() -> LlvmCompileSettings {
         let level = passes.split("<", maxSplits: 1, omittingEmpty: false)[1]
-        return LlvmCompileSettings(passes: "lto<" + level, codeGen: codeGen, loopVectorization: loopVectorization, slpVectorization: slpVectorization, loopUnrolling: loopUnrolling, mergeFunctions: mergeFunctions, output: .Object, sections: sections, positionIndependent: positionIndependent, globalIsel: globalIsel, fastIsel: fastIsel, addressSignificance: addressSignificance, debuggerTuning: debuggerTuning)
+        return LlvmCompileSettings(passes: "lto<" + level, codeGen: codeGen, loopVectorization: loopVectorization, slpVectorization: slpVectorization, loopUnrolling: loopUnrolling, mergeFunctions: mergeFunctions, output: .Object, sections: sections, positionIndependent: positionIndependent, globalIsel: globalIsel, addressSignificance: addressSignificance, debuggerTuning: debuggerTuning)
     }
 
-    init(passes: String, codeGen: Int, loopVectorization: Bool, slpVectorization: Bool, loopUnrolling: Bool, mergeFunctions: Bool, output: LlvmOutput, sections: Bool, positionIndependent: Bool, globalIsel: Bool?, fastIsel: Bool, addressSignificance: Bool, debuggerTuning: Int) {
+    init(passes: String, codeGen: Int, loopVectorization: Bool, slpVectorization: Bool, loopUnrolling: Bool, mergeFunctions: Bool, output: LlvmOutput, sections: Bool, positionIndependent: Bool, globalIsel: Bool?, addressSignificance: Bool, debuggerTuning: Int) {
         self.passes = passes
         self.codeGen = codeGen
         self.loopVectorization = loopVectorization
@@ -181,7 +179,6 @@ public struct LlvmCompileSettings {
         self.sections = sections
         self.positionIndependent = positionIndependent
         self.globalIsel = globalIsel
-        self.fastIsel = fastIsel
         self.addressSignificance = addressSignificance
         self.debuggerTuning = debuggerTuning
     }
@@ -245,6 +242,16 @@ public struct LlvmCompile {
         return ready.withLock({ (done: inout Set<String>) in
             if NativeBuild.alignsLoops(options) && done.insert("-align-loops") {
                 let arguments = ["sable", "-align-loops=\(NativeBuild.loopAlignment)"]
+                arguments.withCStrings { strings in
+                    "".withCString { c.parseCommandLineOptions(CInt(arguments.count), strings, $0.pointer) }
+                }
+            }
+
+            // LLVM selects unoptimized code with FastISel whatever a target
+            // machine is told: only this keeps it from WebAssembly's
+            // (NativeTarget.irFlags).
+            if options.targetOrHost.arch == "wasm32" && done.insert("-fast-isel") {
+                let arguments = ["sable", "-fast-isel=false"]
                 arguments.withCStrings { strings in
                     "".withCString { c.parseCommandLineOptions(CInt(arguments.count), strings, $0.pointer) }
                 }
@@ -367,10 +374,6 @@ public struct LlvmCompile {
 
         if let global = settings.globalIsel {
             c.setTargetMachineGlobalIsel(machine, global ? 1 : 0)
-        }
-
-        if !settings.fastIsel {
-            c.setTargetMachineFastIsel(machine, 0)
         }
 
         return (machine: machine, problem: "")

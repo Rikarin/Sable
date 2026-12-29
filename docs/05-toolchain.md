@@ -11,7 +11,7 @@ the formatter" discipline and .NET's workspace/solution ergonomics.
 ```
 sable new <name> [--lib|--bin|--template <dir|git url>]  scaffold a package, or copy a template (§5.2.3)
 sable init                         scaffold in the current directory
-sable build [--release] [--target] compile
+sable build [--release] [-O<level>] [-g] [--target] compile
 sable run [-- args...]             build and execute
 sable test [filter] [--filter expr] [--doc] [-j n] [--timeout s] [--coverage]  run @test functions and doc examples
 sable test --affected <base> [--list [--json]]  run only the tests a change since <base> reaches (§5.2.17)
@@ -118,6 +118,25 @@ refusal names the two: `'--list' does not go with '--target'`.
 `sable run`, `sable tool run`, `sable debug` and a package's command end with
 the program's own code; `sable run` ends with 1 too for a program that does not
 compile, which `sable build` before it tells apart.
+
+**What a program is built at** (#6185). `build`, `run`, `test` and `bench`
+take the same four, and they mean the same with a file as in a package:
+`--release` and `--profile <name>` choose the profile, one of the two, and
+`-O<level>` and `-g` are over what it says. `RELEASE` or `DEBUG` is defined
+for the level this comes to (`RELEASE` for any but `-O0`), unless a
+manifest's profile has `debug-assertions` of its own. A file has no manifest,
+and so the two profiles every package has: `--release` is `-O3`, `--profile
+dev` `-O0` with debug information; it goes where it would without them, as a
+file has no `target/`.
+
+What is built without any of them differs, by what it is for:
+
+| | Default |
+|---|---|
+| `build`, `run` in a package | the dev profile: built again and again as it is changed, and debugged, so what matters is the time a build takes |
+| `build`, `run` of a file | `-O2`: a program run or handed on as it is, as a script is, and with no `target/` to keep a build of its parts; with `-g` alone, `-O0`, where every variable is where the debugger looks |
+| `test` | the dev profile's level, of a file `-O0` |
+| `bench` | `-O2`, of a package too: a dev build's times say nothing of the program's; with `-g` alone, `-O0` |
 
 **An option that takes one value is given once** (#4264). A second value is
 refused, whichever the command, with both named: `'--bin' takes one value, and
@@ -605,7 +624,7 @@ cannot change it. A path dependency's warnings are, as a member's.
 
 `sable test` of a package builds its executables first, as `sable build`
 does and incrementally (`target/dev/`, or `target/release/` with
-`--release`), so that a test that runs one, to see what a user sees, runs
+`--release`, at the level the tests are built at), so that a test that runs one, to see what a user sees, runs
 what the sources are now: `TestContext.executable("name")` is its path (none
 for a name the package has no executable of, or for files named rather than
 a package). A package without executables builds nothing more.
@@ -784,7 +803,8 @@ file under it, built as one program — so the library's tests are run as
 (what `tools/stdlib-coverage.sh` does, CONTRIBUTING.md).
 
 `sable bench` builds the `@bench` functions, at `-O2` as `sable build` does
-(`-O0` to `-Oz` for another level), and runs each in a process of its own.
+a file (`-O0` to `-Oz` for another level, `--release` or `--profile` for a
+profile's), and runs each in a process of its own.
 They are selected and discovered as tests are: names, `--filter` with
 `TestFilter`'s expressions, `@bench(tags:)`, `--list`, and `-- --describe`'s
 lines for a tool. How a benchmark is measured (`Sable.Testing.BenchSchedule`; docs/06
@@ -1962,8 +1982,9 @@ act on is a warning the build prints, never taken silently.
 A package may have profiles of its own, as Cargo's custom profiles:
 `.named("profiling", inherits: .release, debug: true)` (or `.dev`) starts
 from that profile's settings as the manifest has them and changes what it
-writes. `sable build --profile profiling` (and `run`, `check`,
-`debug`) uses it, and the build goes to `target/profiling/`. A name is
+writes. `sable build --profile profiling` (and `run`, `check`, `test`,
+`bench`) uses it, and the build goes to `target/profiling/`; `-O` and `-g`
+are over what it says, and leave the build where the profile's goes. A name is
 lower-case, and not one of target/'s own directories (`check`, `doc`,
 `harness`, `coverage`, `bench`, `generated`); a profile of the package's
 own that inherits nothing, or `--profile` naming one there is not, is an
@@ -2049,7 +2070,7 @@ below it, which a plugin may derive from. The types a generic function's body
 declares are made by each unit that makes an instance of the function, with
 all their members (#6305). A dev build with debug information, compiled so, runs
 none. A single file's `sable build` takes the same levels as `-O0` to
-`-O3`, `-Os` and `-Oz` (`-O2` by default), and `-g` alone builds at `-O0`.
+`-O3`, `-Os` and `-Oz` (§5.1, "What a program is built at").
 
 A single file's optimized build compiles its module whole, to one object.
 The split of #742, which dealt such a module's functions into parts

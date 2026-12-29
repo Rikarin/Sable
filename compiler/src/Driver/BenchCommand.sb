@@ -27,11 +27,18 @@ import Sable.Time
 struct BenchOptions {
     var files: String[] = []
     var harnessArguments: String[] = []
-    var optimize: Bool = true
+
+    /// '--release', '--profile', '-O' and '-g', and the level they come to:
+    /// a file's as the command line is read, a package's once its manifest
+    /// is.
+    var level: BuildLevel = BuildLevel()
+    var optLevel: String = "2"
+
+    /// Whether 'RELEASE' is defined rather than 'DEBUG'.
+    var isRelease: Bool = true
     var debug: Bool = false
     var exclusivity: Bool? = none
     var output: String? = none
-    var optLevel: String? = none
     var vectorizeReport: Bool = false
 
     /// The workspace member '-p' names, once.
@@ -44,15 +51,13 @@ struct BenchOptions {
     /// '--profile-use': the profile calls' callees are guessed from.
     var profileUse: String? = none
 
+    var optimize: Bool => optLevel != "0"
+
     /// What clang is asked for.
     var native: NativeOptions {
         get {
-            guard let level = optLevel else {
-                return .of(optimize, debug)
-            }
-
             var options = NativeOptions()
-            options.optLevel = level
+            options.optLevel = optLevel
             options.debugInfo = debug
             return options
         }
@@ -276,13 +281,8 @@ struct BenchCommand {
             options.harnessArguments.append("--events")
         }
 
-        let level = parsed.value("opt-level")
-        options.optimize = level != "0"
+        options.level = BuildLevel(parsed)
         options.vectorizeReport = parsed.flag("vectorize-report")
-        if options.vectorizeReport || parsed.flag("release") {
-            options.optimize = true
-        }
-
         options.debug = parsed.flag("debug")
         options.apart = parsed.flag("apart")
         // A harness has its programs beside it to run, not to print.
@@ -331,16 +331,34 @@ struct BenchCommand {
 
         options.harnessArguments.append(contentsOf: parsed.values("harness"))
 
-        // A benchmark is of the code 'sable build' makes: every pass of its level.
-        options.optLevel = level ?? (options.optimize && !options.debug ? "2" : "0")
+        // Optimized unless told otherwise, a package's too, whose dev profile
+        // would be measured for nothing. A package's own profile, where one
+        // is named, is its manifest's (runHarness).
+        var asked = options.level
+        if !options.files.isEmpty || asked.profile == none {
+            if options.vectorizeReport && asked.profile == none {
+                asked.optLevel = asked.optLevel ?? "2"
+            }
+
+            let (found, problem) = asked.ofFile(otherwise: "2")
+            guard let level = found else {
+                Lines.fail(problem ?? "")
+                return none
+            }
+
+            options.optLevel = level.optLevel
+            options.isRelease = options.optimize
+        }
+
         return options
     }
 
     /// HarnessCommand.Run: the files named, or the package (one: a
     /// benchmark is of one package).
-    static fn runHarness(_ options: BenchOptions) -> Int {
+    static fn runHarness(_ given: BenchOptions) -> Int {
+        var options = given
         if !options.files.isEmpty {
-            guard let program = HarnessPrograms.ofFiles(options.files, optimize: options.optimize) else {
+            guard let program = HarnessPrograms.ofFiles(options.files, optimize: options.isRelease) else {
                 return 1
             }
 
@@ -365,7 +383,13 @@ struct BenchCommand {
                 return 0
             }
 
-            guard let program = try HarnessPrograms.ofPackage(members[0], optimize: options.optimize, directories: ["benches"], locked: options.locked) else {
+            if let named = options.level.profile {
+                let profile = options.level.over(try workspace.rootManifest.profileNamed(named))
+                options.optLevel = profile.optLevel
+                options.isRelease = !profile.debugAssertions
+            }
+
+            guard let program = try HarnessPrograms.ofPackage(members[0], optimize: options.isRelease, directories: ["benches"], locked: options.locked) else {
                 return 1
             }
 
@@ -511,7 +535,7 @@ struct BenchCommand {
         if let cache = program.cache, !options.debug && !options.vectorizeReport && options.profileUse == none && BenchCommand.keepsHarness {
             let file = only == none ? Path.join(cache, "bench") : Path.join(Path.join(cache, "bench" + BenchCommand.apartSuffix), only!)
             let exclusivity = options.exclusivity == none ? "" : (options.exclusivity! ? "True" : "False")
-            let harness = KeptHarness(base: file, key: ResultCache.key(program.trees, "bench|Bench|\(only == none ? "" : "only=\(only!)|")doc=False|opt=\(options.optimize ? "True" : "False")\(options.optLevel ?? "")|exclusivity=\(exclusivity)|link=\(program.link.joined(separator: " "))\(program.linkInputs)|\(options.optimize && SilPassManager.verificationAsked != none ? "verified|" : "")"))
+            let harness = KeptHarness(base: file, key: ResultCache.key(program.trees, "bench|Bench|\(only == none ? "" : "only=\(only!)|")doc=False|opt=\(options.optLevel)|release=\(options.isRelease)|exclusivity=\(exclusivity)|link=\(program.link.joined(separator: " "))\(program.linkInputs)|\(options.optimize && SilPassManager.verificationAsked != none ? "verified|" : "")"))
             kept = harness
             if let warnings = harness.take(executable) {
                 for warning in warnings {
@@ -711,7 +735,7 @@ struct BenchCommand {
                 build.append(job.reference == none ? file : (Path.relative(NativeBuild.fullPath(file), to: current) ?? file))
             }
 
-            build.append(contentsOf: BenchCommand.buildArguments(options))
+            build.append(contentsOf: BenchCommand.buildArguments(options, beside: job.buildFlags))
             build.append(contentsOf: job.buildFlags)
             build.append(contentsOf: ["--output", executable])
             if !isBuilt {
@@ -731,7 +755,9 @@ struct BenchCommand {
         return HarnessPrograms.execute(first, harness)
     }
 
-    static fn buildArguments(_ options: BenchOptions) -> String[] {
+    /// The options of the build, for each job's, whose own flags ('own') are
+    /// over them: a profile of its own takes the place of theirs.
+    static fn buildArguments(_ options: BenchOptions, beside own: String[]) -> String[] {
         var arguments: String[] = []
         for name in options.packageNames {
             arguments.append(contentsOf: ["-p", name])
@@ -741,7 +767,12 @@ struct BenchCommand {
             arguments.append("--locked")
         }
 
-        if let level = options.optLevel {
+        let hasProfile = own.contains(where: { $0 == "--release" || $0 == "-r" || $0 == "--profile" || $0.hasPrefix("--profile=") })
+        if let profile = options.level.profile, !hasProfile {
+            arguments.append(profile == "release" ? "--release" : "--profile=" + profile)
+        }
+
+        if let level = options.level.optLevel {
             arguments.append("-O" + level)
         }
 

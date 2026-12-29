@@ -95,7 +95,12 @@ A command line that a command cannot take is answered with what is wrong with
 it and where its options are, "see 'sable build --help'", on standard error,
 and exit status 2; not with the help itself, which is longer than a screen
 (#2895). So are options that do not go together, rather than one of them being
-dropped (#2892).
+dropped (#2892): one that gives a list or a key (`lint --list`, `explain
+--list`, `install --list`, `owner --key`) goes with nothing else of its
+command's, `--lib` not with `--bin`, `--limit` not with `--versions`
+(#6186). Each command declares which (`compiler/src/Driver/Commands.sb`,
+with `alone`, `excluding` and `requiring` of an `ArgumentParser`), and the
+refusal names the two: `'--list' does not go with '--target'`.
 
 **Exit codes** (#4270). Every command ends with one of three:
 

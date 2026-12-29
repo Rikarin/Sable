@@ -30,7 +30,8 @@ sable publish [--dry-run]          publish to the registry
 sable search <query> [--json]      search the registry; --versions: a package's every version
 sable login / logout               keep or forget a network registry's token
 sable owner [<pkg>] [--add|--remove <key>]  who may publish a package
-sable install <pkg>[@<ver>]|--path <dir>  build a package's binaries into ~/.sable/bin
+sable install <pkg>[@<ver>]|--path <dir>  build a package's binaries into ~/.sable/bin, or with --libraries <dir> its shared libraries there (§5.4)
+sable libraries <program>          the shared libraries of Sable's a program needs, and where each is (§5.4)
 sable workspace <init|add|remove>  make a workspace, add a member, take one out (§5.2.3)
 sable tool <run|list>              run or list the package's tools, built at their locked versions
 sable cache <list|prune|clean|warm> the package and build cache: list, collect, fill
@@ -319,6 +320,7 @@ given another meaning is, and is said in the release's notes. The types:
 | `fuzzFunction` | `fuzz --list` | `name`, `file`, `line` |
 | `fuzzTarget` | `fuzz --status` | "For a program to read" below |
 | `packageTree` | `tree` | below |
+| `sharedLibrary` | `libraries` | `library` (its file's name), `package`, `key`, `version` and `path` (null where not known, and not found), `others` (those of the package there are, of one not found) |
 | `searchResult` | `search` | `name`, `version`, `description` (or null) |
 | `packageVersion` | `search --versions` | `name`, `version`, `yanked` |
 | `symbolGraph` | `doc --json` | `formatVersion`, `modules`, `symbols`, `relationships` |
@@ -4803,8 +4805,39 @@ app: error while loading shared libraries: libsable-std-8d1f0c52a7b3e964.so: can
 app: /usr/lib/libsable-std-8d1f0c52a7b3e964.so: version `sable-std-8d1f0c52a7b3e964' not found (required by app)
 ```
 
+`sable libraries <program>` says the rest: every library a program needs, where
+it is, and of one that is not there which others of its package are.
+
 There is no other compatibility: a library and a program built by another
 compiler do not go together, and are built again.
+
+**Installed libraries.** `sable install --libraries <dir>` puts a package's
+library in a folder of the system, with those of the packages it depends on, and
+`sable build --installed-libraries <dir>` builds a program against what is there,
+with none of the packages' sources (`InstalledLibrary`). That option is the one
+thing that says where they are: no variable, no folder looked in besides, no file
+of the machine's. The program is given the folder to find them in as it runs
+(`RUNPATH`, after its own; without the `--sysroot` it is under), and nothing is
+put beside it but the library of a package that is not there. The folder has
+
+- `lib<package>-<key>.so`, what a program needs to run, of any number of keys;
+- `interfaces/<package>/`, what it needs to be built, one of each package, the
+  last installed: `library.json` (the version, the library and its key, the
+  compiler, the target, the features, the packages it depends on and the key of
+  each), the package's files as its interface has them, with their bodies blank,
+  what its generators wrote among them, its `generators/`, what those files embed
+  and generators read, and the records of its unit.
+
+A dependency is taken from there by its name, wherever the manifest says its
+source is — a path, git, a registry — which is then not looked at, nor
+fetched; a member of the workspace never is. It has to be a version the manifest
+takes and to have the features asked for; that is an error, not a reason to build
+another. No lock file is written, as what the system has is no one's to lock. The
+program is held to what it shares with its libraries: the compiler, the
+target, and of its profile `debug-assertions`, `deny-reflection` and
+`arc-checks`; how else each is built is its own. Each library names the keys of
+those it was linked against, and one of them being another now is an error that
+says which package is to be installed again.
 
 **What is refused besides** is a program that separate compilation cannot
 build. A static build compiles such a one whole, with the library's source; a

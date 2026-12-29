@@ -258,6 +258,7 @@ features, build profiles and build scripts are all described in
 | `sable tool` | run or list the package's tools, at their locked versions |
 | `sable publish`, `yank`, `search`, `owner`, `login`, `logout` | work with a registry |
 | `sable install`, `uninstall` | install a published package's binaries in `~/.sable/bin`, or remove them |
+| `sable libraries` | the shared libraries of Sable's a program needs, and where each is |
 | `sable registry` | serve a registry of your own, and issue its tokens |
 | `sable toolchain` | install, list, choose and pin toolchain versions (see Install) |
 | `sable target` | add the C library of another machine, for `--target` |

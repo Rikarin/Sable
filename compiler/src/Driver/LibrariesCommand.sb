@@ -1,0 +1,148 @@
+module Main
+
+// 'sable libraries' (#6554, docs/05 §5.4, "Installed libraries"): which of
+// Sable's shared libraries a program needs, with the package and the key of each
+// and where it is; and which a folder has.
+
+import Compiler.CodeGen
+import Sable.Collections
+import Sable.CommandLine
+import Sable.IO
+
+/// A library one of the files needs, or a folder has.
+struct ListedLibrary {
+    let fileName: String
+    let package: String
+    let key: String
+
+    /// The package's version, where the library's interface is beside it.
+    var version: String? = none
+
+    /// Where it is; none where it was not found.
+    var path: String? = none
+
+    /// Of one not found, those of the same package where it was looked for.
+    var others: String[] = []
+}
+
+struct LibrariesCommand {
+    static fn run(_ parsed: ParsedArguments) -> Int {
+        let files = parsed.values("files")
+        let folder = parsed.value("installed-libraries").map { NativeBuild.fullPath($0) }
+        if files.isEmpty && folder == none {
+            return ToolCommands.badUsage("libraries", "there is nothing to list: name a program, or a folder with --installed-libraries")
+        }
+
+        let json = parsed.flag("json") || GlobalOptions.current.messageFormat == "json"
+        do {
+            let found = files.isEmpty ? try LibrariesCommand.installed(folder!) : try LibrariesCommand.needed(files, folder)
+            for library in found {
+                Lines.out(json ? LibrariesCommand.json(library) : LibrariesCommand.line(library))
+            }
+
+            return found.allSatisfy({ $0.path != none }) ? 0 : 1
+        } catch {
+            Lines.writeError(error.reported)
+            return 1
+        }
+    }
+
+    /// The libraries in a folder, by name.
+    static fn installed(_ folder: String) throws(PackageError) -> ListedLibrary[] {
+        guard let names = try? Directory.list(folder) else {
+            throw PackageError("there is no folder '\(folder)'")
+        }
+
+        var found: ListedLibrary[] = []
+        for name in names.sorted() {
+            if let (package, key) = SharedLibraries.nameOf(name) {
+                found.append(ListedLibrary(fileName: name, package: package, key: key, version: try LibrariesCommand.version(package, key, in: folder), path: Path.join(folder, name)))
+            }
+        }
+
+        return found
+    }
+
+    /// What the files need of Sable's libraries, those that need one another
+    /// too, each once: looked for where the loader does, and in the folder.
+    static fn needed(_ files: String[], _ folder: String?) throws(PackageError) -> ListedLibrary[] {
+        var found: ListedLibrary[] = []
+        var seen = Set<String>()
+        for file in files {
+            var pending = [NativeBuild.fullPath(file)]
+            var searched = folder.map { [$0] } ?? []
+            var next = 0
+            while next < pending.count {
+                let path = pending[next]
+                next += 1
+                guard let bytes = try? File.readBytes(path), let (needed, folders) = ElfLibrary.needs(bytes) else {
+                    throw PackageError("'\(path)' is no program or shared library of Linux")
+                }
+
+                for one in folders {
+                    let at = Path.normalized(one.replacing("$ORIGIN", with: Path.directory(path)))
+                    if !searched.contains(at) {
+                        searched.append(at)
+                    }
+                }
+
+                for name in needed {
+                    guard let (package, key) = SharedLibraries.nameOf(name), seen.insert(name) else {
+                        continue
+                    }
+
+                    var library = ListedLibrary(fileName: name, package: package, key: key)
+                    if let place = searched.first(where: { File.exists(Path.join($0, name)) }) {
+                        library.path = Path.join(place, name)
+                        library.version = try LibrariesCommand.version(package, key, in: place)
+                        pending.append(Path.join(place, name))
+                    } else {
+                        for place in searched {
+                            library.version = library.version ?? (try LibrariesCommand.version(package, key, in: place))
+                        }
+
+                        library.others = searched.flatMap { place in
+                            InstalledLibrary.libraries(of: package, in: place).map { Path.join(place, $0) }
+                        }
+                    }
+
+                    found.append(library)
+                }
+            }
+        }
+
+        found.sort(by: { $0.fileName < $1.fileName })
+        return found
+    }
+
+    /// The version of the package whose library of that key a folder has, as its
+    /// interface says.
+    static fn version(_ package: String, _ key: String, in folder: String) throws(PackageError) -> String? {
+        guard let described = try InstalledLibrary.read(folder, package), described.key.hasPrefix(key) else {
+            return none
+        }
+
+        return described.version
+    }
+
+    static fn line(_ library: ListedLibrary) -> String {
+        let named = "\(library.fileName)  \(library.package)\(library.version.map { " " + $0 } ?? "")"
+        if let path = library.path {
+            return "\(named)  \(path)"
+        }
+
+        return "\(named)  not found\(library.others.isEmpty ? "" : ": there \(library.others.count == 1 ? "is" : "are") \(library.others.joined(separator: ", "))")"
+    }
+
+    static fn json(_ library: ListedLibrary) -> String {
+        let line = JsonLine()
+        line.string("type", "sharedLibrary")
+        line.string("library", library.fileName)
+        line.string("package", library.package)
+        line.string("key", library.key)
+        PackageOperations.optional(line, "version", library.version)
+        PackageOperations.optional(line, "path", library.path)
+        line.strings("others", library.others)
+        return line.build()
+    }
+}

@@ -19,9 +19,13 @@ final class LocalPackage {
     let directory: String
     let manifest: Manifest
 
-    init(_ directory: String, _ manifest: Manifest) {
+    /// The library it is installed as, where its source is not there.
+    let installed: InstalledLibrary?
+
+    init(_ directory: String, _ manifest: Manifest, installed: InstalledLibrary? = none) {
         self.directory = NativeBuild.fullPath(directory)
         self.manifest = manifest
+        self.installed = installed
     }
 
     /// The package in 'directory'; or that its manifest is a virtual
@@ -207,6 +211,11 @@ final class LocalPackage {
     /// (BinaryFolders) and 'src/bin/', sorted, so a package of many files is
     /// compiled the same way every time.
     fn librarySources() -> String[] {
+        // What it generated among them.
+        if let library = installed {
+            return library.files.map { NativeBuild.fullPath(Path.join(directory, $0)) }
+        }
+
         let source = Path.join(directory, "src")
         var files: String[] = []
         if Directory.exists(source) {
@@ -279,6 +288,11 @@ final class Workspace {
     /// (PackageGraph.embedsWithin): one fetched to be installed, which is
     /// not the user's own, and one to be published.
     var held: String? = none
+
+    /// The folder of the system's shared libraries ('--installed-libraries'):
+    /// a dependency installed there is taken from there, wherever its manifest
+    /// says its source is, but for a member of the workspace.
+    var installedLibraries: String? = none
 
     /// Of 'current', where it is a member no command can work on.
     let currentProblem: UnusableMember?
@@ -868,6 +882,16 @@ final class Workspace {
             }
 
             for dependency in dependencies {
+                if let found = try installed(dependency, of: pkg, locals) {
+                    if locals[found.name] == none {
+                        locals[found.name] = found
+                        order.append(found.name)
+                        pending.append((pkg: found, member: false))
+                    }
+
+                    continue
+                }
+
                 if dependency.path == none && (dependency.git == none || git == none) {
                     continue
                 }
@@ -915,6 +939,38 @@ final class Workspace {
         }
 
         return (names: order, packages: locals)
+    }
+
+    /// The dependency as the system's libraries have it (installedLibraries);
+    /// none where they do not, or it is a member. One of an installed package
+    /// is installed too, or cannot be had.
+    private fn installed(_ dependency: DependencySpec, of pkg: LocalPackage, _ known: Dictionary<String, LocalPackage>) throws(PackageError) -> LocalPackage? {
+        guard let folder = installedLibraries else {
+            return none
+        }
+
+        if let there = known[dependency.name] {
+            return pkg.installed != none || there.installed != none ? there : none
+        }
+
+        guard let library = try InstalledLibrary.read(folder, dependency.name) else {
+            if let needing = pkg.installed {
+                throw PackageError("'\(needing.path)' (\(needing.name) \(needing.version)) needs \(dependency.name), which is not installed in '\(folder)'")
+            }
+
+            return none
+        }
+
+        let found = try library.package()
+        if !dependency.requirement.matches(found.version) {
+            throw PackageError("\(dependency.place(pkg.manifestPath)): dependency '\(dependency.name)': '\(library.path)' is of version \(found.version), and \(pkg.name) wants \(dependency.requirement.text)")
+        }
+
+        for feature in dependency.features where !library.features.contains(feature) {
+            throw PackageError("\(dependency.place(pkg.manifestPath)): dependency '\(dependency.name)': '\(library.path)' was built without the feature '\(feature)', which \(pkg.name) wants")
+        }
+
+        return found
     }
 
     /// The member called 'name'; or the error of its manifest.

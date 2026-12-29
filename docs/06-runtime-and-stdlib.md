@@ -1133,6 +1133,10 @@ program starts in makes those of what the units not told so box; a cast of one
 that has none, made as the program runs, is a trap that says so (#6537). The
 standard library's unit says what its own boxes may hold too, for the unit the
 program starts in (#6567).
+An extension of a type with its arguments given (`Int[]`, `String?`,
+`Pair<Int>`) names an instance: whoever makes, for a cast or a call that opens a
+type, the tables of the types declared to conform makes that one's, whether or
+not any code names the type (compiler/src/SIL/SilGenExtendedInstances.sb, #6546).
 
 Inside such code, a type made of a type parameter as a value — `T[].self`,
 `T?.self`, `(T, Int).self`, `Box<T>.self` — is its metadata made at run

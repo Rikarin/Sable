@@ -856,7 +856,10 @@ static bool thread_waits(const char *id) {
 }
 #endif
 
+// One caller at a time, as there is one place for an answer: a trace's thread
+// and the one that answers "threads" may both be here.
 static void each_thread_frames(void (*told)(void **frames, int count, bool waits)) {
+    static pthread_mutex_t asking = PTHREAD_MUTEX_INITIALIZER;
     struct sigaction action, before;
     memset(&action, 0, sizeof action);
     action.sa_sigaction = tell_frames;
@@ -869,6 +872,7 @@ static void each_thread_frames(void (*told)(void **frames, int count, bool waits
         return;
     }
 
+    pthread_mutex_lock(&asking);
 #if defined(__APPLE__)
     thread_act_array_t threads;
     mach_msg_type_number_t count = 0;
@@ -915,6 +919,7 @@ static void each_thread_frames(void (*told)(void **frames, int count, bool waits
 
     // Not put back: one that answers late is not to find another handler.
     __atomic_store_n(&told_state, 0, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&asking);
 }
 
 // ---- Stack overflow ------------------------------------------------------

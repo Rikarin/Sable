@@ -7,6 +7,7 @@ module Compiler.Symbols
 
 import Compiler.Syntax
 import Sable.Collections
+import Sable.Crypto
 import Sable.Syntax
 import Sable.Text
 
@@ -823,6 +824,12 @@ final class RedundantTypesLint: Lint {
             searches.append(RedundantTypeSearch(member, own))
         }
 
+        // Of one an earlier run looked at, what came of it.
+        let settled = context.kept.map { KeptMembers(context.tree, $0) }
+        for search in searches {
+            settled?.take(search)
+        }
+
         while true {
             let asking = searches.filter({ !$0.isDone })
             if asking.isEmpty {
@@ -835,6 +842,7 @@ final class RedundantTypesLint: Lint {
             }
         }
 
+        settled?.keep(searches)
         var accepted: (spot: RedundantTypeSpot, edit: RedundantTypeEdit)[] = []
         for search in searches {
             for (i, spot) in search.spots.enumerated() {
@@ -1276,6 +1284,72 @@ struct RedundantTypeText {
 
             return builders.mapValues({ $0.build() })
         }
+    }
+}
+
+/// What 'redundant_types' settled of a file's members (KeptLints): of each
+/// spot of a member, in the order they are tried, the edit that is kept, or
+/// -1.
+///
+/// It holds while the member reads the same, and what is around it does: the
+/// record it is kept in is of one compiler, one set of levels and settings,
+/// and all that the program's files hold outside such bodies (LintsRecord),
+/// this file's own too. So a member is known by which of its file's it is,
+/// counted from the first, and by its text.
+final class KeptMembers {
+    let path: String
+    let kept: KeptLints
+    let known: Dictionary<String, String>
+
+    /// Which of the file's each is, by where it starts.
+    var places: Dictionary<Int, Int> = [:]
+
+    init(_ tree: SourceFile, _ kept: KeptLints) {
+        path = tree.path
+        self.kept = kept
+        known = kept.members[tree.path] ?? [:]
+        count(tree.root)
+    }
+
+    fn count(_ node: SyntaxNode) {
+        if SemanticModel.isBindableMember(node) {
+            places[node.span.start] = places.count
+            return
+        }
+
+        for child in node.children {
+            if let inner = child.node {
+                count(inner)
+            }
+        }
+    }
+
+    fn key(_ search: RedundantTypeSearch) -> String? {
+        return places[search.member.span.start].map { "\($0) \(HashAlgorithm.Sha256.digest(of: search.member.text.utf8Bytes()))" }
+    }
+
+    /// Settles the search as it was, where its member is known.
+    fn take(_ search: RedundantTypeSearch) {
+        guard let words = key(search).flatMap({ known[$0] })?.split(separator: ' ') else {
+            return
+        }
+
+        let edits = words.compactMap { try? Int.parse($0) }
+        if edits.count == search.spots.count && edits.enumerated().allSatisfy({ $0.element < search.spots[$0.offset].edits.count }) {
+            search.kept = edits
+            search.isDone = true
+        }
+    }
+
+    fn keep(_ searches: RedundantTypeSearch[]) {
+        var found: Dictionary<String, String> = [:]
+        for search in searches {
+            if let key = key(search) {
+                found[key] = search.kept.map({ "\($0)" }).joined(separator: " ")
+            }
+        }
+
+        kept.settle(path, found)
     }
 }
 

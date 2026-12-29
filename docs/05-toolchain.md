@@ -5273,6 +5273,14 @@ lint's level or of the compiler runs every lint over every file.
 `--timings` counts the files linted and those whose lints were kept. The
 bodies are bound and lowered as before.
 
+Of a file that is linted again, `redundant_types` is not asked of each member
+again (#6586), as it binds one several times: the record has, of each function,
+initializer and property with a type that might go, which of them do
+(`KeptMembers`), under which member of the file it is and its text. What is
+around it is in the record's key, the file's own declarations too. The reports
+are made anew from that, so their places and levels are those of the file as it
+is.
+
 ---
 
 ### When the SIL is verified

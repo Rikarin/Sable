@@ -9,10 +9,11 @@ import Sable.Testing
 import Sable.Text
 
 /// How often the members of the text are bound, and the types reported, each as the text it is.
-fn redundantTypes(_ text: String) -> (bound: Int, reported: String[]) {
+fn redundantTypes(_ text: String, kept: KeptLints? = none) -> (bound: Int, reported: String[]) {
     let source = "module M\n\(text)"
     let compilation = Compilation([SourceFile("m.sb", .parse(source, .host))], .host)
     let context = LintContext(compilation, compilation.syntaxTrees[0])
+    context.kept = kept
     let dumps = RedundantTypeDumps()
     let utf8 = source.utf8Bytes()
     var reported: String[] = []
@@ -74,4 +75,39 @@ fn aStatementIsJudgedByTheTypesThatStay() {
 
         """)
     expect(found.reported == [": Box<F64>", ": F64", ": F32"], "\(found.reported)")
+}
+
+// After an edit of one body, only the member it is in is bound again: the
+// lint was a tenth of a package's check (#6586).
+@test
+fn aMemberThatReadsAsItDidIsNotBoundAgain() {
+    let member = { (name: String, body: String) in "fn \(name)() -> Int {\n    \(body)\n}\n" }
+    let long = member("a", "let x: Int = 1; return x") + member("b", "let y: Int = 2; return y")
+    let first = KeptLints([:])
+    let found = redundantTypes(long, kept: first)
+    expect(found.reported == [": Int", ": Int"] && found.bound > 0, "\(found)")
+
+    // Nothing changed, but for where the second is.
+    let second = KeptLints([:], members: first.allMembers)
+    let again = redundantTypes(member("a", "let x: Int = 1;     return x") + member("b", "let y: Int = 2; return y"), kept: second)
+    expect(again.reported == found.reported, "\(again)")
+    expect(again.bound < found.bound && again.bound > 0, "\(again.bound) of \(found.bound)")
+    let last = redundantTypes(long, kept: KeptLints([:], members: first.allMembers))
+    expect(last.reported == found.reported && last.bound == 0, "\(last)")
+}
+
+// Two members that read the same are told apart by which they are, and one
+// whose text changed is looked at anew.
+@test
+fn whatWasSettledOfAMemberIsNotAnothers() {
+    let shape = { (value: String) in
+        "struct A {\n    fn f() -> F64 { let v: F64 = one(); return v }\n    fn one() -> F64 => \(value)\n}\n"
+            + "struct B {\n    fn f() -> F64 { let v: F64 = one(); return v }\n    fn one() -> Int => 1\n    fn one() -> F64 => 1.0\n}\n"
+    }
+
+    let first = KeptLints([:])
+    let found = redundantTypes(shape("1.0"), kept: first)
+    expect(found.reported == [": F64"], "\(found.reported)")
+    let again = redundantTypes(shape("2.0"), kept: KeptLints([:], members: first.allMembers))
+    expect(again.reported == [": F64"] && again.bound == 0, "\(again)")
 }

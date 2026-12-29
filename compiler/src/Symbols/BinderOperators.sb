@@ -199,6 +199,12 @@ extension Binder {
                 error(.ERR_NotAssignable, left.node.span, Binder.unwrappedChainMessage(unwrapped))
             } else if let reading = Binder.throughReadingReference(target) {
                 error(.ERR_NotAssignable, left.node.span, "\(reading) only reads: a reference writes where it is '&' of a place that may be written, or what a 'mutating' member returns")
+            } else if let function = changesSelfInLocalFunction(target) {
+                error(
+                    .ERR_NotAssignable,
+                    left.node.span,
+                    Binder.localChangesSelf(function)
+                )
             } else if let named = element {
                 error(.ERR_NotAssignable, left.node.span, "'\(named)' cannot be assigned: each element of a tuple on the left of '=' must be a mutable binding or '_'\(Binder.partOfLet(target))")
             } else {
@@ -555,6 +561,56 @@ extension Binder {
         let advice = isArgument ? "write" : "write '?' for the '!', to change nothing where there is no value, or"
         return "nothing can be changed through '\(unwrapped.syntax.text.trimmed())': its '!' unwraps the value the whole chain gives, not the place it was read from; "
             + "\(advice) '!' for each '?' before it"
+    }
+
+    /// The local function a store is in, of a 'mutating' member whose 'self' a
+    /// place is, or is in, where the member itself could store there (#2115).
+    fn changesSelfInLocalFunction(_ place: BoundExpression) -> FunctionSymbol? {
+        guard let own = EscapeWalker.changedRoot(place) as? BoundSelfAccess, !own.isMutable, !own.type.isReferenceType else {
+            return none
+        }
+
+        var local: FunctionSymbol? = none
+        var around = containingSymbol
+        while let function = around as? FunctionSymbol, function.functionKind != .Accessor, let outer = function.containingSymbol as? FunctionSymbol {
+            if Binder.isLocalFunction(function) {
+                local = function
+            }
+
+            around = outer
+        }
+
+        guard let member = around as? FunctionSymbol, member.isMutating else {
+            return none
+        }
+
+        // A 'let' on the way is one for the member too.
+        var at = place
+        while !(at is BoundSelfAccess) {
+            if let access = at as? BoundFieldAccess, let receiver = access.receiver {
+                if !access.field.isMutable && !access.field.isComputed {
+                    return none
+                }
+
+                at = receiver
+            } else if let index = at as? BoundIndexAccess {
+                at = index.receiver
+            } else if let part = at as? BoundTupleElementAccess {
+                at = part.receiver
+            } else if let conversion = at as? BoundConversion {
+                at = conversion.operand
+            } else {
+                break
+            }
+        }
+
+        return local
+    }
+
+    /// What a change of the member's self in a local function is told.
+    static fn localChangesSelf(_ function: Symbol) -> String {
+        return "the local function '\(function.name)' cannot change 'self': the mutating member's 'self' is the caller's value only for the length of the call; "
+            + "give the function an 'inout' parameter, or change a copy of 'self' and assign it back"
     }
 
     /// Whether what a place holds may be changed there, by an assignment, a

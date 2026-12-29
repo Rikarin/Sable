@@ -7899,7 +7899,8 @@ What crosses:
 - **An enum is a Sable enum** of its underlying integer, `@flags` when the
   headers give it an `operator|`.
 - **At the edge**, `std::string` and `const char *` are `String`, and a
-  `std::vector` of numbers is an array, copied each way.
+  `std::vector` of numbers is an array, copied each way. A `const char *` that
+  C++ returns is a `String?`, `none` where it is null.
 - **Static data members** are a function to read and one to write; a static
   object is named where it is, not copied.
 - **Exceptions never cross.** Each shim function catches what C++ throws and

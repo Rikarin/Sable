@@ -4996,7 +4996,11 @@ Its trees' nodes, bodies and SIL are let go of once it is checked, and
 several modules are checked at once, each on a thread of its own: as many as
 `-j` says, or up to four. (`-j 2` checks the whole on one thread and lints it
 on the other, which is faster there.) Compilations share only the parsed
-files, which nothing changes, so binding needs no lock.
+files, which nothing changes, so binding needs no lock. Of more than sixteen
+modules, those that follow each other are checked together until they are a
+sixteenth of the program (`ModuleChecks.together`, #6552): each compilation
+declares what comes before it again, so one for each of many small modules
+would do work that grows with their number times the program.
 
 1. *The plan.* The program's declarations are bound once, whole, for what
    only the whole says: the modules in the order of their imports, each

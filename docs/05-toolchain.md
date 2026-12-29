@@ -1871,7 +1871,9 @@ removed or changed, except at an edition boundary, where the old spelling
 keeps working for manifests of the old edition. This is what Swift needs
 `// swift-tools-version:` for; here `edition:` serves. A field the running
 toolchain does not have is an error at its place, `'Package' has no field named
-'…'`, whether it is misspelled or newer than the toolchain.
+'…'`, whether it is misspelled or newer than the toolchain, so a note after it
+says which toolchain this is: `this is sable 0.25.0; a later version may have
+it`.
 
 ### 5.2.9 The canonical TOML
 

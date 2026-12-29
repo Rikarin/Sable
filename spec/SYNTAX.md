@@ -3468,7 +3468,10 @@ the call, `self` is shared with such closures as a captured `inout`
 parameter is, and written back to the caller however the call ends. A
 closure that may escape may read either but not change it (S3205): after the
 call a change would reach no caller, and what the closure reads then is the
-value the call ended with. A local function is held to the same for an `inout`
+value the call ended with. A closure or a local function that only reads `self`
+shares it too, so it reads what the member has changed since it was made: after
+`let read = { n }` and `n += 1`, `read()` is the new `n`. One whose capture
+list names it, `[self]`, has a copy of it as it was. A local function is held to the same for an `inout`
 parameter where it is used as a value that may escape, or from a closure that
 may, and is not where it is only called; `self` it may not change even then, by
 an assignment to a field (S3010) or by a `mutating` member (S3205). A closure

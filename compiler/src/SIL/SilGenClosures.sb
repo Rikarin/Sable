@@ -553,10 +553,9 @@ extension SilGen {
                     // A member called with no receiver written, 'bump(n)' in
                     // a local function of a method: its receiver is self,
                     // which the call reads as a captured self.
-                    // A @noncopy one shared in its box, as below (#1113).
-                    let selfType = SilGen.selfType(SilGen.outermostFunction(symbol), .empty)
                     let outer = SilGen.outermostFunction(symbol)
-                    let shared = symbol.isContainedClosure && outer.isMutating && outer.selfReadInClosure && isMoveOnlyHere(selfType)
+                    let selfType = SilGen.selfType(outer, .empty)
+                    let shared = sharesSelf(symbol, outer, selfType, isMoveOnlyHere)
                     let lent = isContained && SilGen.borrowsSelf(outer) && isMoveOnlyHere(selfType)
                     add(.SelfKey, selfType, shared, none, .Default, lent: lent)
                 }
@@ -593,14 +592,10 @@ extension SilGen {
                     add(.Of(parameter), parameter.type, parameter.modifier == .InOut, none, .Default, lent: lent)
                 }
             } else if let selfAccess = node as? BoundSelfAccess {
-                // A mutating member's self, which some closure changes, is
-                // shared in a box with those that cannot outlive the call;
-                // any other closure, which only reads it, holds a copy. So
-                // is a @noncopy one a closure reads, which it cannot copy; one
-                // of a member that changes nothing is lent to it.
+                // A mutating member's self may be shared in a box; one of a
+                // member that changes nothing is lent to the closure.
                 let outer = SilGen.outermostFunction(symbol)
-                let shared = symbol.isContainedClosure && selfAccess.isMutable && !selfAccess.type.isReferenceType
-                    && (outer.selfChangedInClosure || outer.selfReadInClosure && isMoveOnlyHere(selfAccess.type))
+                let shared = sharesSelf(symbol, outer, selfAccess.type, isMoveOnlyHere)
                 let lent = isContained && !selfAccess.isMutable && SilGen.borrowsSelf(outer) && isMoveOnlyHere(selfAccess.type)
                 add(.SelfKey, selfAccess.type, shared, none, .Default, lent: lent)
             }
@@ -633,10 +628,42 @@ extension SilGen {
     static fn borrowsSelf(_ member: FunctionSymbol) -> Bool => !member.isMutating && member.functionKind != .Initializer
 
     /// Whether a mutating member's self is, for the call, in a box the
-    /// closures inside share: one changes it, or one reads it and it is
-    /// @noncopy, which a closure cannot copy (#1113).
+    /// closures inside share: one changes it, or it is changed while one that
+    /// reads it may still run (#6602), or one reads it and it is @noncopy,
+    /// which a closure cannot copy (#1113).
     static fn sharesSelf(_ member: FunctionSymbol, _ selfType: SilType) -> Bool {
-        return member.selfChangedInClosure || member.selfReadInClosure && SilGen.isMoveOnly(selfType)
+        return member.selfChangedInClosure || member.selfChangesLater || member.selfReadInClosure && SilGen.isMoveOnly(selfType)
+    }
+
+    /// Whether a closure or a local function has a mutating member's self in
+    /// that box. One that only reads it holds a copy where nothing changes
+    /// self after it is made. A @noncopy self, which is moved back to the
+    /// caller as the call ends, is shared with those over by then alone.
+    fn sharesSelf(_ code: FunctionSymbol, _ member: FunctionSymbol, _ selfType: TypeSymbol, _ isMoveOnly: (TypeSymbol) -> Bool) -> Bool {
+        guard member.isMutating, !selfType.isReferenceType, !code.copiesSelf else {
+            return false
+        }
+
+        if isMoveOnly(selfType) {
+            return (member.selfChangedInClosure || member.selfReadInClosure) && (code.isContainedClosure || staysInCall(code))
+        }
+
+        return member.selfChangesLater || member.selfChangedInClosure && code.isContainedClosure
+    }
+
+    /// Whether a closure or a local function cannot outlive the call it is
+    /// made in: nothing keeps it, and neither it nor one around it yields.
+    fn staysInCall(_ code: FunctionSymbol) -> Bool {
+        var current: FunctionSymbol? = code
+        while let function = current, function.functionKind != .Accessor, let outer = function.containingSymbol as? FunctionSymbol {
+            if !function.staysInFrame || compilation.getGenerator(function) != none {
+                return false
+            }
+
+            current = outer
+        }
+
+        return true
     }
 
     /// Whether a local's type lowers, to one that is not move-only: what a
@@ -651,10 +678,11 @@ extension SilGen {
     }
 
     /// The function a closure or local function is written in, through any
-    /// around it.
+    /// around it: a subscript's accessor, whose 'self' it is, not the
+    /// subscript.
     static fn outermostFunction(_ function: FunctionSymbol) -> FunctionSymbol {
         var current = function
-        while let outer = current.containingSymbol as? FunctionSymbol {
+        while current.functionKind != .Accessor, let outer = current.containingSymbol as? FunctionSymbol {
             current = outer
         }
 
@@ -752,6 +780,9 @@ extension SilGen {
                     shared.append(variable)
                 } else {
                     kept.append(variable)
+                    if variable === function {
+                        selfKept.insert(function)
+                    }
                 }
             }
 

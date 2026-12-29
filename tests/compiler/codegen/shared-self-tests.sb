@@ -1,0 +1,419 @@
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// A 'mutating' member's self is shared with the closures that read it, as an
+// 'inout' parameter is, wherever it is changed once they are made (#6602).
+//=== a-closure-reads-self-as-the-member-changed-it
+module Test
+
+fn each(_ n: Int, _ f: (Int) -> Void) { for i in 0..<n { f(i) } }
+fn two(_ a: () -> Int, _ b: Int) -> Int => a() * 10 + b
+final class Kept { var all: (() -> Int)[] = [] }
+
+struct C {
+    var n = 4
+    var s = ["a"]
+
+    mutating fn named() -> Int {
+        let read = { () -> Int in n }
+        n += 1
+        return read()
+    }
+    mutating fn local() -> Int {
+        fn read() -> Int => n
+        n += 1
+        return read()
+    }
+    mutating fn returned() -> () -> Int {
+        let read = { () -> Int in n + s.count }
+        n += 1
+        s.append("b")
+        return read
+    }
+    mutating fn mixed(_ kept: Kept) -> Int {
+        kept.all.append({ n })
+        each(3) { i in n += i }
+        return kept.all[0]()
+    }
+    mutating fn arguments() -> Int => two({ n }, bump())
+    mutating fn bump() -> Int { n += 1; return n }
+    mutating fn nested(_ kept: Kept) {
+        each(2) { i in
+            n += 1
+            kept.all.append({ n })
+        }
+    }
+    mutating fn nestedInLent(_ kept: Kept) {
+        each(1) { i in kept.all.append({ n }) }
+        n += 1
+    }
+    mutating fn looped(_ kept: Kept) {
+        for _ in 0..<2 {
+            n += 1
+            kept.all.append({ n })
+        }
+    }
+    mutating fn deferred() -> () -> Int {
+        defer { n += 1 }
+        return { n }
+    }
+    mutating fn listed() -> Int {
+        let read = [self] { () -> Int in n }
+        let value = [n = n] { () -> Int in n }
+        n += 1
+        return read() * 10 + value()
+    }
+    mutating fn referred() -> Int {
+        let r = &n
+        let read = { () -> Int in n }
+        r = 9
+        return read()
+    }
+    mutating fn elements() -> Int {
+        let read = { () -> Int in s[0].count }
+        for i in s.indices { s[i] += "bc" }
+        return read()
+    }
+    mutating fn whole() -> Int {
+        let read = { () -> Int in total() }
+        self = C(n: 7)
+        return read()
+    }
+    fn total() -> Int => n + s.count
+    mutating fn implicitly() -> Int {
+        fn read() -> Int => total()
+        fn twice() -> Int => read() * 2
+        n += 1
+        return twice()
+    }
+    mutating fn fails(_ kept: Kept) throws {
+        kept.all.append({ n })
+        n += 1
+        if n > 0 { throw Bad.A }
+    }
+    var half: Int {
+        get => n / 2
+        set {
+            let read = { () -> Int in n }
+            n = newValue * 2
+            print("set \(read())")
+        }
+    }
+    subscript(_ at: Int) -> Int {
+        get => n
+        set { n = newValue }
+        modify {
+            let read = { () -> Int in n }
+            yield &n
+            print("lent \(read())")
+        }
+    }
+    mutating fn waits() async -> Int {
+        let read = { () -> Int in n }
+        await Task.yield()
+        n += 1
+        await Task.yield()
+        return read()
+    }
+    mutating fn numbers() -> Int {
+        fn all() -> some Sequence<Int> { yield n; yield n + 1 }
+        n += 1
+        return all().reduce(0, { $0 + $1 })
+    }
+    mutating fn caught(_ kept: Kept) -> Int {
+        do {
+            kept.all.append({ n })
+            try fail()
+            return 0
+        } catch {
+            n += 1
+        }
+        return kept.all[0]()
+    }
+    fn fail() throws { throw Bad.A }
+    mutating fn auto() -> Int {
+        let read = { () -> Int in n }
+        n += 1
+        precondition(read() == 5 && n == 5, "n is \(n)")
+        return read()
+    }
+}
+union Bad: Error { A }
+
+struct G<T> {
+    var item: T
+    var count = 0
+    mutating fn put(_ next: T) -> T {
+        let read = { () -> T in item }
+        item = next
+        count += 1
+        return read()
+    }
+    mutating fn local(_ next: T) -> T {
+        fn read() -> T => item
+        item = next
+        return read()
+    }
+}
+
+@noncopy struct N {
+    var n: Int
+    var s: String[] = ["a"]
+    mutating fn named() -> Int {
+        let read = { () -> Int in n + s.count }
+        n += 1
+        return read()
+    }
+    mutating fn local() -> Int {
+        fn read() -> Int => n + s.count
+        n += 1
+        s.append("b")
+        return read()
+    }
+}
+
+@noncopy struct NG<T> {
+    var item: T
+    mutating fn named(_ next: T) -> T {
+        let read = { () -> T in item }
+        item = next
+        return read()
+    }
+}
+
+extension Int {
+    mutating fn after() -> Int {
+        let read = { () -> Int in self }
+        self += 1
+        return read()
+    }
+}
+extension<Element> Element[] {
+    mutating fn grown(_ x: Element) -> Int {
+        let read = { () -> Int in self.count }
+        append(x)
+        return read()
+    }
+}
+protocol Counts { var n: Int { get set } }
+extension Counts {
+    mutating fn viaProtocol() -> Int {
+        let read = { () -> Int in n }
+        n += 1
+        return read()
+    }
+}
+extension C: Counts { }
+
+fn times(_ n: Int, _ f: () -> Void) { for _ in 0..<n { f() } }
+
+@noncopy struct Places {
+    var n: Int
+    subscript(_ at: Int) -> Int {
+        get => n
+        set {
+            let read = { () -> Int in n }
+            n = newValue
+            print("set \(read())")
+            fn again() -> Int => n
+            n += 1
+            print("set \(again())")
+        }
+    }
+}
+
+struct Adds {
+    var n = 4
+    subscript(_ at: Int) -> Int {
+        get => n
+        set { times(at) { n += newValue } }
+    }
+}
+
+fn all(_ kept: Kept) -> String => kept.all.map({ "\($0())" }).joined(separator: " ")
+
+fn main() async {
+    var c = C()
+    print("named \(c.named()) \(c.n)")
+    c = C()
+    print("local \(c.local())")
+    c = C()
+    let f = c.returned()
+    c.n = 100
+    c.s.append("z")
+    print("returned \(f()) \(c.s.count)")
+    c = C()
+    print("mixed \(c.mixed(Kept())) \(c.n)")
+    c = C()
+    print("arguments \(c.arguments())")
+    c = C()
+    var k = Kept()
+    c.nested(k)
+    print("nested \(all(k))")
+    c = C()
+    k = Kept()
+    c.nestedInLent(k)
+    print("nestedInLent \(all(k))")
+    c = C()
+    k = Kept()
+    c.looped(k)
+    print("looped \(all(k))")
+    c = C()
+    print("deferred \(c.deferred()()) \(c.n)")
+    c = C()
+    print("listed \(c.listed())")
+    c = C()
+    print("referred \(c.referred())")
+    c = C()
+    print("elements \(c.elements())")
+    c = C()
+    print("whole \(c.whole()) \(c.n)")
+    c = C()
+    print("implicitly \(c.implicitly())")
+    c = C()
+    k = Kept()
+    do { try c.fails(k) } catch { print("fails \(all(k)) \(c.n)") }
+    c = C()
+    c.half = 7
+    c = C()
+    c[0] += 3
+    c = C()
+    print("waits \(await c.waits())")
+    c = C()
+    print("numbers \(c.numbers())")
+    c = C()
+    print("caught \(c.caught(Kept()))")
+    c = C()
+    print("auto \(c.auto())")
+    c = C()
+    print("protocol \(c.viaProtocol())")
+    var g = G(item: "x")
+    print("generic \(g.put("y")) \(g.local("z")) \(g.item)")
+    var gi = G(item: 1)
+    print("generic \(gi.put(2)) \(gi.local(3))")
+    var n = N(n: 4)
+    print("noncopy \(n.named()) \(n.local()) \(n.n) \(n.s.count)")
+    var ng = NG(item: "a")
+    print("noncopy \(ng.named("b")) \(ng.item)")
+    var i = 4
+    print("extension \(i.after())")
+    var xs = [1]
+    print("extension \(xs.grown(2)) \(xs.count)")
+    var p = Places(n: 1)
+    p[0] = 5
+    var a = Adds()
+    a[2] = 3
+    print("subscript \(p.n) \(a.n)")
+}
+//=== nothing-is-shared-where-nothing-changes-self-after
+module Test
+
+struct Item { let n: Int }
+
+struct Box {
+    var items: Int[] = [1, 2, 3, 4]
+    var limit = 2
+    var count = 0
+
+    mutating fn lentThenChange() -> Int {
+        let n = items.filter({ $0 > limit }).count
+        count += 1
+        return n
+    }
+    mutating fn changeInCall() { items.removeAll(where: { $0 > limit }) }
+    mutating fn changeBefore() -> Int {
+        count += 1
+        let f = { () -> Int in limit }
+        return f() + f()
+    }
+    mutating fn arms(_ b: Bool) -> () -> Int {
+        if b { return { limit } } else { count += 1 }
+        return { count }
+    }
+    mutating fn byValue() -> Int {
+        let f = [limit = limit] { () -> Int in limit }
+        count += 1
+        return f()
+    }
+    mutating fn scoped() -> Int {
+        var r = 0
+        do {
+            let f = { () -> Int in limit }
+            r = f() + f()
+        }
+        count += 1
+        return r
+    }
+    mutating fn sums() { items.forEach { count += $0 } }
+    mutating fn makes() -> () -> Item {
+        let make = { () -> Item in Item(n: 3) }
+        count += 1
+        return make
+    }
+}
+fn main() {
+    var b = Box()
+    print(b.lentThenChange())
+    b.changeInCall()
+    print(b.changeBefore() + b.arms(true)() + b.arms(false)() + b.byValue() + b.scoped())
+    b.sums()
+    print(b.count)
+    print(b.makes()().n)
+}
+//=== nothing-is-shared-where-nothing-changes-self-after-in-sil
+//@ run: dump sil -O0
+//@ view: grep ^sil @Test\.Box|alloc_ref \$Box
+module Test
+
+struct Item { let n: Int }
+
+struct Box {
+    var items: Int[] = [1, 2, 3, 4]
+    var limit = 2
+    var count = 0
+
+    mutating fn lentThenChange() -> Int {
+        let n = items.filter({ $0 > limit }).count
+        count += 1
+        return n
+    }
+    mutating fn changeInCall() { items.removeAll(where: { $0 > limit }) }
+    mutating fn changeBefore() -> Int {
+        count += 1
+        let f = { () -> Int in limit }
+        return f() + f()
+    }
+    mutating fn arms(_ b: Bool) -> () -> Int {
+        if b { return { limit } } else { count += 1 }
+        return { count }
+    }
+    mutating fn byValue() -> Int {
+        let f = [limit = limit] { () -> Int in limit }
+        count += 1
+        return f()
+    }
+    mutating fn scoped() -> Int {
+        var r = 0
+        do {
+            let f = { () -> Int in limit }
+            r = f() + f()
+        }
+        count += 1
+        return r
+    }
+    mutating fn sums() { items.forEach { count += $0 } }
+    mutating fn makes() -> () -> Item {
+        let make = { () -> Item in Item(n: 3) }
+        count += 1
+        return make
+    }
+}
+fn main() {
+    var b = Box()
+    print(b.lentThenChange())
+    b.changeInCall()
+    print(b.changeBefore() + b.arms(true)() + b.arms(false)() + b.byValue() + b.scoped())
+    b.sums()
+    print(b.count)
+    print(b.makes()().n)
+}

@@ -22,6 +22,11 @@ module Compiler.Symbols
 // function may change it, unless it is used as a value that may escape or
 // from a closure that may.
 //
+// A 'mutating' member's 'self' is shared the same way, but in a box only where
+// that can be seen: the walk notes on the member whether a closure changes it
+// ('selfChangedInClosure'), or reads it and may run after a later change
+// ('selfChangesLater', #6602). Every other reader is given a copy.
+//
 // The C#'s identity sets of nodes and symbols are lists searched with '==='.
 
 import Compiler.Syntax
@@ -46,6 +51,50 @@ struct EscapeFrame {
     /// A closure that may run after the call it is given to, though its
     /// parameter does not say '@escaping' (EscapeWalker.kept).
     var isKept: Bool = false
+
+    /// A closure whose capture list names 'self', which it then has a copy of.
+    var copiesSelf: Bool = false
+
+    /// Where in EscapeWalker.selfReaders this one is, in a member that may
+    /// change its 'self'.
+    var reader: Int? = none
+
+    /// Whether the walk is in its capture list, whose values are read around
+    /// it.
+    var isListing: Bool = false
+}
+
+/// Where a closure of a 'mutating' member is, seen from the code the walk
+/// has come to: whether that may run while the closure still may.
+enum ReaderPlace {
+    /// It may be run here.
+    InScope
+
+    /// Its block has ended: it may be run here if something keeps it.
+    OutOfScope
+
+    /// Made on a path that has left the member by now, or in another arm:
+    /// only what a 'defer' does is to come.
+    Left
+
+    /// Given to a call, for the call, which is over.
+    Over
+}
+
+/// A closure or a local function of a 'mutating' member, and what changes of
+/// 'self' it may see (#6602).
+struct SelfReader {
+    let function: FunctionSymbol
+
+    /// Given to a call that does not keep it.
+    let isLent: Bool
+
+    var place: ReaderPlace = .InScope
+    var reads: Bool = false
+
+    /// Whether self is changed while it is in scope, and once it is not.
+    var isChanged: Bool = false
+    var isChangedAfter: Bool = false
 }
 
 /// An 'inout' parameter changed in local functions, which is refused if one
@@ -67,9 +116,14 @@ public struct EscapeChecker {
             walker.takes(taken.value, taken.parameter, function)
         }
 
+        if let member = owner as? FunctionSymbol, member.isMutating {
+            walker.followsSelf = true
+        }
+
         walker.visit(body)
         walker.reportChangesInEscapingLocals()
         walker.findLent()
+        walker.shareSelf()
     }
 
     /// A closure parameter that is not '@escaping': of a function, a closure
@@ -207,6 +261,30 @@ final class EscapeWalker {
     /// 'let k = { … }': the closures a 'let' names.
     var namedClosures: (local: LocalSymbol, closure: BoundClosure)[] = []
 
+    /// Whether it is the body of a 'mutating' member, whose self its closures
+    /// and it may share.
+    var followsSelf: Bool = false
+
+    /// The closures and local functions of such a member, in the order they
+    /// are made in.
+    var selfReaders: SelfReader[] = []
+
+    /// How many changes of self there were so far, and how many of them in a
+    /// 'defer' of a block the walk is in.
+    var selfChanges: Int = 0
+    var deferredChanges: Int = 0
+
+    /// How many places so far may leave a statement before its end: a
+    /// 'break', a 'try'.
+    var exits: Int = 0
+
+    /// A reference to self, or to a part of it, is taken and may be written
+    /// through: anything after it may change self.
+    var isSelfReferred: Bool = false
+
+    /// '&n' of a 'return &n': nothing in the member is after it.
+    var returned: BoundExpression? = none
+
     init(_ report: BodyReport) {
         self.report = report
     }
@@ -250,7 +328,7 @@ final class EscapeWalker {
                 if let receiver = call.receiver {
                     changes = changesSelf(receiver)
                 } else {
-                    changes = isInstanceMemberOfSelf(call.function)
+                    changes = frames.count >= 2 && isInstanceMemberOfSelf(call.function)
                 }
 
                 if changes {
@@ -314,7 +392,8 @@ final class EscapeWalker {
                 escapes: escapes,
                 isTask: tasks.contains(where: { $0 === closure }),
                 isNamed: namedClosures.contains(where: { $0.closure === closure }),
-                isKept: kept.contains(where: { $0 === closure })
+                isKept: kept.contains(where: { $0 === closure }),
+                copiesSelf: closure.captures.contains(where: { $0.symbol is NamedTypeSymbol })
             ))
             return
         } else if let local = node as? BoundLocalFunction {
@@ -335,7 +414,8 @@ final class EscapeWalker {
             // only one that does not escape, which runs during the call if it
             // runs at all, reaches the caller's value.
             selfChanged(assignment.target)
-        } else if let selfAccess = node as? BoundSelfAccess, selfAccess.isMutable, !selfAccess.type.isReferenceType {
+        } else if let selfAccess = node as? BoundSelfAccess, !selfAccess.type.isReferenceType {
+            // A local function's own is not one it may change.
             selfRead()
         }
 
@@ -345,12 +425,27 @@ final class EscapeWalker {
             parameterWritten(firstRead, firstRead)
         }
 
+        if followsSelf {
+            visitFollowingSelf(node)
+            return
+        }
+
         for child in node.children {
             visit(child)
         }
     }
 
-    fn nested(_ node: BoundNode, _ frame: EscapeFrame) {
+    fn nested(_ node: BoundNode, _ given: EscapeFrame) {
+        var frame = given
+        let changesBefore = selfChanges
+        if followsSelf, let function = frame.owner as? FunctionSymbol {
+            frame.reader = selfReaders.count
+            selfReaders.append(SelfReader(function: function, isLent: !frame.escapes && !frame.isKept && !frame.isTask))
+            function.copiesSelf = frame.copiesSelf || frames.last?.copiesSelf == true
+            frame.copiesSelf = function.copiesSelf
+        }
+
+        let madeInside = selfReaders.count
         frames.append(frame)
         if let function = frame.owner as? FunctionSymbol, !anyEscapesAfter(0) {
             function.isContainedClosure = true
@@ -368,10 +463,231 @@ final class EscapeWalker {
         }
 
         for child in node.children {
+            frames[frames.count - 1].isListing = node is BoundClosure && child is BoundExpression
             visit(child)
         }
 
         frames.removeLast()
+
+        // It may run any number of times, as a loop's body.
+        if selfChanges != changesBefore {
+            keptOverChange(madeInside)
+        }
+    }
+
+    // MARK: What changes 'self' while a closure that reads it may run (#6602)
+
+    /// Visits what is in a node of a 'mutating' member, then follows what
+    /// the node does: it changes self, or leaves the closures made in it
+    /// where nothing after it, or not all of it, may run them.
+    fn visitFollowingSelf(_ node: BoundNode) {
+        let first = selfReaders.count
+        let changesBefore = selfChanges
+        let deferredBefore = deferredChanges
+        let exitsBefore = exits
+        if let leaving = node as? BoundReturn, frames.count == 1 {
+            returned = leaving.value.map({ EscapeChecker.unwrapped($0) })
+        } else if node is BoundTry || node is BoundThrow || node is BoundBreak || node is BoundContinue {
+            exits += 1
+        }
+
+        if node is BoundIf || node is BoundConditional || node is BoundMatch {
+            visitArms(node)
+        } else {
+            for child in node.children {
+                visit(child)
+            }
+        }
+
+        // The closures a call was lent are over with it, so that what it
+        // changes itself, which overlaps nothing they use (S3062), is after them.
+        if node is BoundCall || node is BoundIndirectCall {
+            for i in first..<selfReaders.count where selfReaders[i].isLent {
+                selfReaders[i].place = .Over
+            }
+        }
+
+        if mayChangeSelf(node) {
+            selfTouched()
+        }
+
+        if node is BoundWhile || node is BoundRepeat || node is BoundForEach {
+            if selfChanges != changesBefore {
+                keptOverChange(first)
+            }
+        } else if node is BoundDefer {
+            deferredChanges += selfChanges - changesBefore
+        } else if let block = node as? BoundBlock {
+            if deferredChanges != deferredBefore {
+                selfTouched(deferred: true)
+                deferredChanges = deferredBefore
+            }
+
+            leave(first, block.statements.last is BoundReturn && frames.count == 1 && exits == exitsBefore ? .Left : .OutOfScope)
+        } else if node is BoundReturn && frames.count == 1 && exits == exitsBefore {
+            leave(first, .Left)
+        }
+    }
+
+    /// Visits what chooses between arms: of what is made in one, the others
+    /// see nothing.
+    fn visitArms(_ node: BoundNode) {
+        let children = node.children
+        visit(children[0])
+        var hidden: (reader: Int, place: ReaderPlace)[] = []
+        for arm in children[1...] {
+            let first = selfReaders.count
+            visit(arm)
+            for i in first..<selfReaders.count where selfReaders[i].place != .Over {
+                hidden.append((reader: i, place: selfReaders[i].place))
+                selfReaders[i].place = .Left
+            }
+        }
+
+        for (reader, place) in hidden {
+            selfReaders[reader].place = place
+        }
+    }
+
+    /// Whether a node, once what is in it is done, may change self: by an
+    /// assignment, a call, the first read of a lazy property, a reference
+    /// written through, or what a 'modify' lends its caller.
+    fn mayChangeSelf(_ node: BoundNode) -> Bool {
+        if let assignment = node as? BoundAssignment {
+            return reachesSelf(assignment.target)
+        }
+
+        if let call = node as? BoundCall {
+            var changes = false
+            if call.function.isMutating {
+                changes = call.receiver.map({ self.reachesSelf($0) }) ?? isInstanceMemberOfSelf(call.function)
+                // What it gives may refer to a part of what it is called on.
+                isSelfReferred = isSelfReferred || changes && EscapeWalker.mayRefer(call.type)
+            }
+
+            for (parameter, argument) in zip(call.function.parameters, call.arguments) where parameter.modifier == .InOut || parameter.modifier == .Out {
+                changes = changes || reachesSelf(argument)
+            }
+
+            return changes
+        }
+
+        if let call = node as? BoundIndirectCall, let called = call.callee.type as? FunctionTypeSymbol {
+            for (i, argument) in call.arguments.enumerated() where called.isInOut(i) && reachesSelf(argument) {
+                return true
+            }
+
+            return false
+        }
+
+        if let firstRead = node as? BoundFieldAccess {
+            return firstRead.field.isLazy && reachesSelf(firstRead)
+        }
+
+        if let unary = node as? BoundUnaryOperator, let method = unary.method {
+            return (method.isMutating || method.parameters.contains(where: { $0.modifier == .InOut })) && reachesSelf(unary.operand)
+        }
+
+        if let yielding = node as? BoundYield {
+            return reachesSelf(yielding.value)
+        }
+
+        return false
+    }
+
+    /// Whether a place is in the member's self, or is reached by a reference,
+    /// which may be to a part of it.
+    fn reachesSelf(_ start: BoundExpression) -> Bool {
+        var place = start
+        while true {
+            if let unary = place as? BoundUnaryOperator, unary.operatorKind == .AddressOf {
+                place = unary.operand
+            } else if place.type is ReferenceTypeSymbol {
+                return true
+            } else if let conversion = place as? BoundConversion {
+                place = conversion.operand
+            } else if let access = place as? BoundFieldAccess, let receiver = access.receiver, !access.field.isStatic, !access.writesObject {
+                place = receiver
+            } else if let element = place as? BoundTupleElementAccess {
+                place = element.receiver
+            } else if let index = place as? BoundIndexAccess, !index.writesObject {
+                place = index.receiver
+            } else {
+                return place is BoundSelfAccess && !place.type.isReferenceType
+            }
+        }
+    }
+
+    /// Whether a value of a type may be a reference, or hold one.
+    static fn mayRefer(_ type: TypeSymbol) -> Bool {
+        if let optional = type as? OptionalTypeSymbol {
+            return EscapeWalker.mayRefer(optional.underlyingType)
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            return tuple.elementTypes.contains(where: { EscapeWalker.mayRefer($0) })
+        }
+
+        if let named = type as? NamedTypeSymbol, named.typeKind == .Struct {
+            return named.originalDefinition.members.contains(where: { member in
+                (member as? FieldSymbol).map({ !$0.isStatic && !$0.isComputed && $0.type is ReferenceTypeSymbol }) ?? false
+            })
+        }
+
+        return type is ReferenceTypeSymbol
+    }
+
+    /// Self is changed here, or, by a 'defer', where the walk is.
+    fn selfTouched(deferred: Bool = false) {
+        selfChanges += 1
+        for i in 0..<selfReaders.count {
+            // One around this is lent to a call, as it changes self, and
+            // shares it for that.
+            if frames.contains(where: { $0.reader == i }) {
+                continue
+            }
+
+            match selfReaders[i].place {
+                case .InScope    => selfReaders[i].isChanged = true
+                case .OutOfScope => selfReaders[i].isChangedAfter = true
+                case .Left       => selfReaders[i].isChangedAfter = selfReaders[i].isChangedAfter || deferred
+                case .Over       => { }
+            }
+        }
+    }
+
+    /// The closures from 'first' on are made where self is changed too, again
+    /// and again: one that is kept sees the change of the next time.
+    fn keptOverChange(_ first: Int) {
+        for i in first..<selfReaders.count where selfReaders[i].place == .InScope || selfReaders[i].place == .OutOfScope {
+            selfReaders[i].isChangedAfter = true
+        }
+    }
+
+    /// The closures from 'first' on are no longer in scope.
+    fn leave(_ first: Int, _ place: ReaderPlace) {
+        for i in first..<selfReaders.count where selfReaders[i].place == .InScope || selfReaders[i].place == .OutOfScope {
+            selfReaders[i].place = place
+        }
+    }
+
+    /// Notes whether the member's self is shared, in a box, with the
+    /// closures and local functions that read it.
+    fn shareSelf() {
+        guard followsSelf, let member = frames[0].owner as? FunctionSymbol else {
+            return
+        }
+
+        for reader in selfReaders where reader.reads {
+            let stays = reader.function.staysInFrame
+            if stays || reader.function.isContainedClosure {
+                member.selfReadInClosure = true
+            }
+
+            if reader.isChanged || reader.isChangedAfter && !stays || isSelfReferred && reader.place != .Over {
+                member.selfChangesLater = true
+            }
+        }
     }
 
     /// Whether any frame after the one at 'index' escapes.
@@ -664,6 +980,10 @@ final class EscapeWalker {
             return
         }
 
+        if followsSelf && !reference.onlyReads && !(returned === reference) && reachesSelf(reference) {
+            isSelfReferred = true
+        }
+
         if let what = EscapeChecker.withoutPlace(reference.operand) {
             report.error(
                 .ERR_ReferenceNeedsPlace,
@@ -692,7 +1012,7 @@ final class EscapeWalker {
     /// A mutating method called with no receiver written, on the value self
     /// is.
     fn isInstanceMemberOfSelf(_ function: FunctionSymbol) -> Bool {
-        guard frames.count >= 2, !function.isStatic else {
+        guard !function.isStatic && function.functionKind != .Initializer && function.functionKind != .Operator else {
             return false
         }
 
@@ -707,17 +1027,34 @@ final class EscapeWalker {
         return outer.isMutating
     }
 
-    /// A mutating member's self, read from a closure inside it that cannot
-    /// outlive the call.
+    /// A mutating member's self, read here: from each closure and local
+    /// function around this, up to one whose capture list copies it.
     fn selfRead() {
-        if frames.count >= 2, let owner = frames[0].owner as? FunctionSymbol, owner.isMutating, !anyEscapesAfter(0) {
-            owner.selfReadInClosure = true
+        for frame in frames[1...] {
+            if frame.isListing {
+                continue
+            }
+
+            if frame.copiesSelf {
+                return
+            }
+
+            if let reader = frame.reader {
+                selfReaders[reader].reads = true
+            }
         }
     }
 
     fn selfChanged(_ at: BoundNode) {
         if let owner = frames[0].owner as? FunctionSymbol, owner.isMutating, !anyEscapesAfter(0) {
             owner.selfChangedInClosure = true
+
+            // What it changes is the member's, whatever its list says.
+            for i in 1..<frames.count {
+                frames[i].copiesSelf = false
+                (frames[i].owner as! FunctionSymbol).copiesSelf = false
+            }
+
             return
         }
 

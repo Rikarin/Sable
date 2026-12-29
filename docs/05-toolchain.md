@@ -1837,9 +1837,9 @@ known (not locked, not reached, a path's), and `reference` (`tag=…`,
 with it. Its API only grows: a field or case is added with a default, never
 removed or changed, except at an edition boundary, where the old spelling
 keeps working for manifests of the old edition. This is what Swift needs
-`// swift-tools-version:` for; here `edition:` serves, and a manifest using a
-field newer than the running toolchain gets an error naming the toolchain
-version that has it.
+`// swift-tools-version:` for; here `edition:` serves. A field the running
+toolchain does not have is an error at its place, `'Package' has no field named
+'…'`, whether it is misspelled or newer than the toolchain.
 
 ### 5.2.9 The canonical TOML
 

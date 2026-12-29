@@ -60,6 +60,7 @@ typedef struct SableThread {
     int64_t release_deferred_count, release_deferred_capacity;
     struct SableObject **release_deferred;
     int64_t release_base; // how many were put off outside it
+    struct CoverageCounts *coverage; // of the blocks it ran, in a coverage build (coverage.c)
 } SableThread;
 
 static SableThread *all_threads;
@@ -84,7 +85,7 @@ static void make_thread_key(void) {
     __atomic_store_n(&thread_key_made, true, __ATOMIC_RELEASE);
 }
 
-static inline SableThread *this_thread_get(void) {
+__attribute__((always_inline)) static inline SableThread *this_thread_get(void) {
     if (__builtin_expect(!__atomic_load_n(&thread_key_made, __ATOMIC_ACQUIRE), 0)) {
         static pthread_once_t once = PTHREAD_ONCE_INIT;
         pthread_once(&once, make_thread_key);
@@ -107,7 +108,7 @@ static inline void this_thread_set(SableThread *thread) {
 #else
 static _Thread_local SableThread *this_thread;
 
-static inline SableThread *this_thread_get(void) {
+__attribute__((always_inline)) static inline SableThread *this_thread_get(void) {
     return this_thread;
 }
 

@@ -350,12 +350,14 @@ extension LanguageServer {
     }
 
     /// A class's stored properties, for what is written of them: those of
-    /// the classes above it first (#3202).
+    /// the classes above it first (#3202). Not the 'weak' and 'unowned' ones:
+    /// they lead back to what holds the object, which would then be compared,
+    /// hashed or shown without end (#4308).
     static fn storedNames(_ place: RefactoringPlace, _ parts: TypeDeclarationParts, of type: NamedTypeSymbol) throws(LspError) -> String[] {
         var names: String[] = []
         var above = type.superclass
         while let base = above {
-            let fields = base.members.compactMap({ $0 as? FieldSymbol }).filter { !$0.isStatic && !$0.isConstant && !$0.isAbstract && !$0.isLazy && (!$0.isComputed || $0.backingField != none) && $0.backedProperty == none }
+            let fields = base.members.compactMap({ $0 as? FieldSymbol }).filter { !$0.isStatic && !$0.isConstant && !$0.isAbstract && !$0.isLazy && (!$0.isComputed || $0.backingField != none) && $0.backedProperty == none && $0.referenceKind == .Strong }
             let isElsewhere = !LanguageServer.isInModule(base.originalDefinition, of: place.document)
             for field in fields where field.declaredAccessibility == .Private || isElsewhere && field.declaredAccessibility != .Public {
                 throw place.no("'\(base.name)', which it derives from, stores '\(field.name)', which '\(type.name)' cannot read")
@@ -365,7 +367,11 @@ extension LanguageServer {
             above = base.superclass
         }
 
-        names.append(contentsOf: parts.members.filter({ LanguageServer.isStored(place.analysis, $0) }).map { LanguageServer.memberName(place.analysis, $0) }.filter { !names.contains($0) })
+        let isOwn = { (member: SyntaxNode) in
+            LanguageServer.isStored(place.analysis, member) && (place.analysis.compilation.getDeclaredSymbol(member) as? FieldSymbol)?.referenceKind == .Strong
+        }
+
+        names.append(contentsOf: parts.members.filter(isOwn).map { LanguageServer.memberName(place.analysis, $0) }.filter { !names.contains($0) })
         return names
     }
 
@@ -418,7 +424,9 @@ extension LanguageServer {
                 let same = stored.isEmpty ? "a === b" : stored.map { "a.\($0) == b.\($0)" }.joined(separator: " && ")
                 written.append("\(access)operator == (a: \(shown), b: \(shown)) -> Bool => \(same)")
             } else if each == "Hashable" {
-                written.append("\(access)fn hash(into hasher: inout Hasher) {\n\(stored.map { "    hasher.combine(\($0))\n" }.joined(separator: ""))}")
+                // The hash of an object that is equal to itself alone.
+                let hashed = stored.isEmpty ? ["ObjectIdentity(self)"] : stored
+                written.append("\(access)fn hash(into hasher: inout Hasher) {\n\(hashed.map { "    hasher.combine(\($0))\n" }.joined(separator: ""))}")
             } else {
                 let fields = stored.map { "\($0): \\(\($0))" }.joined(separator: ", ")
                 written.append("\(access)fn debugDescription() -> String => \"\(type.name)(\(fields))\"")

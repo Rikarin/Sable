@@ -3599,7 +3599,11 @@ before to the sum in `cache/objects-used/total`; only past the limit, or a
 day after the last time, are all the files looked at. One with nothing to do
 looks at nothing, and nothing goes where no build runs: `sable clean`
 removes the whole of `target/`. A test harness's parts,
-`target/test-parts/`, and a fuzz harness's are kept the same way.
+`target/test-parts/`, and a fuzz harness's are kept the same way. So is what
+a link's ThinLTO keeps in `cache/thinlto` (#6624), to a limit of its own:
+three times what the last link of each program used, by when an entry was
+last read, or 64 MB, and 14 days; the lists are in `cache/thinlto-used/`.
+Which entries a link used is asked of the folder after it, a look at each.
 
 A unit compiled for the first time in a cache is compiled whole, as one
 object, or a large one of a program's own in a few groups (below), and in
@@ -4068,8 +4072,8 @@ whose profile has `lto = "thin"` — the default — or `"off"`: each unit's SIL
 passes run on the unit — assuming the worst of what another unit defines —
 its object is LLVM bitcode, and the link optimizes across units with
 ThinLTO, keeping ThinLTO's own cache beside the objects (`cache/thinlto`;
-lld prunes it to as many entries as the build keeps objects, Apple's
-linker by its own policy). A unit changed links again with ThinLTO's
+kept to a size and an age as the objects are, *What is kept, and how long*).
+A unit changed links again with ThinLTO's
 backend run for it and for the units that import from it: those that call
 its small functions. The link takes the standard library's object first,
 each package's after those of what it depends on and the entry's last, so

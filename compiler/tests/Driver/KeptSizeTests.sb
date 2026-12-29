@@ -142,3 +142,49 @@ fn theSilAUnitIsCompiledAgainFromStays() throws {
         expect(try Directory.list(parts).sorted() == ["body.raw", "declared.head", "known.unit", "now.o", "now.part"])
     })
 }
+
+/// An entry of ThinLTO's of 100 bytes, written and read so many hours ago.
+fn linkedEntry(_ root: String, _ name: String, written: Int, read: Int) throws {
+    let directory = Path.join(root, "thinlto")
+    try Directory.create(directory, recursive: true)
+    let path = Path.join(directory, "llvmcache-" + name)
+    try File.write(path, "o".repeated(100))
+    try File.setModified(path, UtcDateTime.now().adding(.hours(-written)))
+    try File.setAccessed(path, UtcDateTime.now().adding(.hours(-read)))
+}
+
+fn entriesLeft(_ root: String) throws -> String[] => try Directory.list(Path.join(root, "thinlto")).map({ "\($0.dropFirst(10))" }).sorted()
+
+/// What ThinLTO keeps is held to three times what the last link of each
+/// program used, by when each was last read (#6624): a link right after it
+/// finds all it had, whatever its age, and another program's too.
+@test
+fn whatALinkKeepsIsHeldToASizeOfItsOwn() throws {
+    try withTemporaryDirectory({ root in
+        try linkedEntry(root, "other", written: 200, read: 100)
+        KeptSize.noteLink(root, "other", since: UtcDateTime.now().adding(.hours(-101)), least: 0)
+        for i in 1...9 {
+            try linkedEntry(root, "e\(i)", written: 50, read: i + 1)
+        }
+
+        // Read from the cache, and written: 200 bytes, and 100 of the other's.
+        try linkedEntry(root, "read", written: 300, read: 0)
+        try linkedEntry(root, "written", written: 0, read: 0)
+        try linkedEntry(root, "old", written: 500, read: 400)
+        // As a day later.
+        try File.remove(Path.join(Path.join(root, "thinlto-used"), "total"))
+        KeptSize.noteLink(root, "app", since: UtcDateTime.now().adding(.minutes(-1)), least: 0)
+        expect(try entriesLeft(root) == ["e1", "e2", "e3", "other", "read", "written"])
+        KeptSize.noteLink(root, "app", since: UtcDateTime.now().adding(.minutes(-1)), least: 0)
+        expect(try entriesLeft(root) == ["e1", "e2", "e3", "other", "read", "written"])
+    })
+}
+
+/// A link that kept nothing leaves nothing.
+@test
+fn aLinkWithoutThinLtoIsNotNoted() throws {
+    try withTemporaryDirectory({ root in
+        KeptSize.noteLink(root, "app", since: .now())
+        expect(try Directory.list(root).isEmpty)
+    })
+}

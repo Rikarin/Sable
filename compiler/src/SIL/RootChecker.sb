@@ -900,12 +900,8 @@ public struct RootChecker {
                     } else {
                         escaped = true
                     }
-                } else if let apply = user as? ApplyInst {
+                } else if let apply = user.call {
                     if RootChecker.keeps(apply.arguments, apply.lent, holder) {
-                        escaped = true
-                    }
-                } else if let tryApply = user as? TryApplyInst {
-                    if RootChecker.keeps(tryApply.arguments, tryApply.lent, holder) {
                         escaped = true
                     }
                 } else {
@@ -1406,13 +1402,7 @@ public struct RootChecker {
 
     /// The function a call calls by name, or by a slot of its class's table.
     static fn calledName(_ instruction: SilInstruction) -> String? {
-        var callee: SilValue? = none
-        if let apply = instruction as? ApplyInst {
-            callee = apply.callee
-        } else if let tryApply = instruction as? TryApplyInst {
-            callee = tryApply.callee
-        }
-
+        let callee = instruction.call?.callee
         if let reference = callee as? FunctionRefInst {
             return reference.function
         }
@@ -2187,21 +2177,22 @@ public struct RootChecker {
                 return add(view, of(view.name == "inline_next" ? view.operands[1] : view.operands[0]))
             }
 
-            if let apply = instruction as? ApplyInst {
+            // The result of one that may throw is on to the normal block.
+            if let call = instruction.call {
                 var grew = false
-                if RootChecker.holdsReference(apply.type) && add(apply, given(apply.callee, apply.arguments, apply.type)) {
+                if let result = call.result, RootChecker.holdsReference(result.type) && add(result, given(call.callee, call.arguments, result.type)) {
                     grew = true
                 }
 
-                if lent(apply, apply.arguments) {
+                if lent(instruction, call.arguments) {
                     grew = true
                 }
 
-                if placed(apply, apply.arguments) {
+                if placed(instruction, call.arguments) {
                     grew = true
                 }
 
-                if genericResults(apply, apply.callee, apply.arguments) {
+                if genericResults(instruction, call.callee, call.arguments) {
                     grew = true
                 }
 
@@ -2252,31 +2243,6 @@ public struct RootChecker {
                     }
 
                     i += 1
-                }
-
-                return grew
-            }
-
-            // As an apply: its result, on to the normal block.
-            if let tryApply = instruction as? TryApplyInst {
-                var grew = false
-                if tryApply.normal.arguments.count == 1 && RootChecker.holdsReference(tryApply.normal.arguments[0].type) {
-                    let result = tryApply.normal.arguments[0]
-                    if add(result, given(tryApply.callee, tryApply.arguments, result.type)) {
-                        grew = true
-                    }
-                }
-
-                if lent(tryApply, tryApply.arguments) {
-                    grew = true
-                }
-
-                if placed(tryApply, tryApply.arguments) {
-                    grew = true
-                }
-
-                if genericResults(tryApply, tryApply.callee, tryApply.arguments) {
-                    grew = true
                 }
 
                 return grew
@@ -2533,15 +2499,7 @@ public struct RootChecker {
 
     /// What a call gives the function it calls; nothing for another instruction.
     static fn argumentsOf(_ instruction: SilInstruction) -> SilValue[] {
-        if let apply = instruction as? ApplyInst {
-            return apply.arguments
-        }
-
-        if let tryApply = instruction as? TryApplyInst {
-            return tryApply.arguments
-        }
-
-        return []
+        return instruction.call?.arguments ?? []
     }
 
     /// Whether the function a call calls may put a reference in what an
@@ -2553,12 +2511,8 @@ public struct RootChecker {
             return false
         }
 
-        if let apply = call as? ApplyInst {
+        if let apply = call.call {
             return !apply.reads.contains(index)
-        }
-
-        if let tryApply = call as? TryApplyInst {
-            return !tryApply.reads.contains(index)
         }
 
         return false
@@ -2750,22 +2704,13 @@ public struct RootChecker {
             return (keeper: "its body keeps what it captured past its call", arguments: [context])
         }
 
-        var found: SilValue? = none
-        var arguments: SilValue[] = []
-        var lent: Int[] = []
-        if let apply = instruction as? ApplyInst {
-            found = apply.callee
-            arguments = apply.arguments
-            lent = apply.lent
-        } else if let tryApply = instruction as? TryApplyInst {
-            found = tryApply.callee
-            arguments = tryApply.arguments
-            lent = tryApply.lent
-        }
-
-        guard let callee = found else {
+        guard let call = instruction.call else {
             return (keeper: none, arguments: [])
         }
+
+        let callee = call.callee
+        let arguments = call.arguments
+        let lent = call.lent
 
         if let reference = callee as? FunctionRefInst, RootChecker.isKnown(reference.function, function) {
             guard let keeps = escapes[reference.function] else {
@@ -3246,14 +3191,7 @@ public struct RootChecker {
                     continue
                 }
 
-                var callee: SilValue? = none
-                if let apply = instruction as? ApplyInst {
-                    callee = apply.callee
-                } else if let tryApply = instruction as? TryApplyInst {
-                    callee = tryApply.callee
-                }
-
-                guard let type = callee?.type as? FunctionType, type.parameters.contains(where: { SilType.mentionsOpaque($0) }) else {
+                guard let type = instruction.call?.callee.type as? FunctionType, type.parameters.contains(where: { SilType.mentionsOpaque($0) }) else {
                     continue
                 }
 
@@ -3344,19 +3282,11 @@ public struct RootChecker {
 
         for block in function.blocks {
             for instruction in block.instructions {
-                var found: SilValue? = none
-                var arguments: SilValue[] = []
-                if let apply = instruction as? ApplyInst {
-                    found = apply.callee
-                    arguments = apply.arguments
-                } else if let tryApply = instruction as? TryApplyInst {
-                    found = tryApply.callee
-                    arguments = tryApply.arguments
-                }
-
-                guard let callee = found, let reference = callee as? FunctionRefInst, let root = localResults[reference.function] else {
+                guard let call = instruction.call, let reference = call.callee as? FunctionRefInst, let root = localResults[reference.function] else {
                     continue
                 }
+
+                let arguments = call.arguments
 
                 var metadata: MetadataInst? = none
                 for argument in arguments {
@@ -3641,19 +3571,12 @@ public struct RootChecker {
     /// callee named.
     static fn givenTheHeap(_ instruction: SilInstruction, _ function: SilFunction, _ stores: Dictionary<String, Set<Int>>)
         -> (argument: SilValue, callee: String?, parameter: String)[] {
-        var found: SilValue? = none
-        var arguments: SilValue[] = []
-        if let apply = instruction as? ApplyInst {
-            found = apply.callee
-            arguments = apply.arguments
-        } else if let tryApply = instruction as? TryApplyInst {
-            found = tryApply.callee
-            arguments = tryApply.arguments
-        }
-
-        guard let callee = found else {
+        guard let call = instruction.call else {
             return []
         }
+
+        let callee = call.callee
+        let arguments = call.arguments
 
         var all: (argument: SilValue, callee: String?, parameter: String)[] = []
         if let reference = callee as? FunctionRefInst, RootChecker.isKnown(reference.function, function) {
@@ -3937,14 +3860,7 @@ public struct RootChecker {
         var found: (reference: SilValue, into: SilValue[])[] = []
         for block in arrivals.function.blocks {
             for instruction in block.instructions {
-                var result: SilValue? = none
-                if instruction is ApplyInst {
-                    result = instruction
-                } else if let tryApply = instruction as? TryApplyInst, tryApply.normal.arguments.count == 1 {
-                    result = tryApply.normal.arguments[0]
-                }
-
-                guard let given = result, RootChecker.holdsReference(given.type, closures: false) else {
+                guard let given = instruction.call?.result, RootChecker.holdsReference(given.type, closures: false) else {
                     continue
                 }
 
@@ -4109,19 +4025,13 @@ public struct RootChecker {
         var found: (reference: SilValue, into: SilValue[], by: SilInstruction?)[] = []
         for block in function.blocks {
             for instruction in block.instructions {
-                var result: SilValue? = none
-                var reads: Int[] = []
-                if let apply = instruction as? ApplyInst {
-                    result = apply
-                    reads = apply.reads
-                } else if let tryApply = instruction as? TryApplyInst {
-                    result = tryApply.normal.arguments.count == 1 ? tryApply.normal.arguments[0] : none
-                    reads = tryApply.reads
-                } else {
+                guard let call = instruction.call else {
                     continue
                 }
 
-                let arguments = RootChecker.argumentsOf(instruction)
+                let result = call.result
+                let reads = call.reads
+                let arguments = call.arguments
                 fn lending(_ referred: SilType[], _ holder: SilType, except: Int) -> SilValue[] {
                     var into: SilValue[] = []
                     for (i, argument) in arguments.enumerated() where i != except {
@@ -4252,12 +4162,8 @@ public struct RootChecker {
         }
 
         // The callee's value is the first operand.
-        if let apply = instruction as? ApplyInst {
+        if let apply = instruction.call {
             return !apply.reads.contains(operand - 1)
-        }
-
-        if let tryApply = instruction as? TryApplyInst {
-            return !tryApply.reads.contains(operand - 1)
         }
 
         return instruction is StoreWeakInst || instruction is StoreUnownedInst
@@ -4424,10 +4330,8 @@ public struct RootChecker {
 
                         i += 1
                     }
-                } else if let apply = user as? ApplyInst {
-                    give(apply, apply.callee, apply, holder)
-                } else if let tryApply = user as? TryApplyInst {
-                    give(tryApply, tryApply.callee, tryApply.normal.arguments.count == 1 ? tryApply.normal.arguments[0] : none, holder)
+                } else if let call = user.call {
+                    give(user, call.callee, call.result, holder)
                 } else if user is ReturnInst {
                     keep(user)
                 }

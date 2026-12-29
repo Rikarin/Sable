@@ -5397,7 +5397,8 @@ finds it of those too that are no members, or of which nothing is known. Of
 the files of a package that is known no body is bound, lowered or checked
 again, nor are its generic functions' instances that its own check had; what
 the package above makes of them, an instance for a type of its own, is lowered
-with it. `--timings` counts the `bodies checked` and those `checked before`.
+with it. `--timings` counts the `bodies checked`, those `checked before` and the
+`functions lowered`, the instances and what the compiler makes among them.
 
 What is known of a package is in `target/<profile>/cache/checked/<package>.known`:
 what the compiler warned of in it, the lints aside, and of each of its functions

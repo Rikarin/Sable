@@ -551,6 +551,9 @@ for an `Int[:]` and a `P&` for an `any Q`. `.A` where a `U&` is wanted is a
 case of `U`. `&value!`, of a `T&?` or of any other optional, is no
 reference (S3060): what the optional holds is read out as a copy. As an
 `inout` argument `&x!` is a place, and the call writes what `x` holds.
+A test alone narrows no reference (docs/03 §3.5): after `if q != none` of an
+`Int?&`, `q` is still an `Int?`, as another name may write what it refers to, and
+`if let v = q` gives the value.
 
 What an `&` argument names must be a place an assignment could write — a
 `var`, a field or an element of one, a property or a subscript with a setter

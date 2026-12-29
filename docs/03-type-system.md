@@ -871,6 +871,11 @@ parameter passed by value never are. Of any other binding it ends:
   or a closure run nothing. A variable that no closure, local function or reference
   writes stays narrowed across any call.
 
+**A test of a reference narrows nothing** (#6267). `if q != none` of a `let q = &p` asks
+of `p`, which may be written as `p` or through any other reference to it while `q` is as
+it was. What it holds is taken out by a binding of its own: `if let v = q`, `if let d = q
+as? Dog`, or a `match`.
+
 So a later part of a condition that writes what an earlier part tested ends that:
 `if x != none && clear(&x)` says nothing of `x`; nor does an `if` that leaves on one side
 where the other writes it, or an arm of a `match` for those after it, whose `where` did.

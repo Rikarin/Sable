@@ -278,10 +278,20 @@ whose COFF relocates such a difference only within a section, and on WASI,
 which has no load-time fixups to save, it holds the address. It is read with
 `sable_ref`, and a record holding one is never copied as it is. Pointers to
 code — the requirements of a witness table, a vtable, value witnesses,
-destroy and visit functions — and a type's value-witness table stay
-absolute everywhere, so a call through one costs what it did; so do a
-vtable's slots in a shape, a shape's superclass accessor and templates'
-accessors.
+destroy and visit functions — and a type's value-witness table are
+addresses in a program that is one file, so a call through one is a load and
+a jump; so are a vtable's slots in a shape, a shape's superclass accessor,
+templates' accessors and what an image registers of a type. In a program on
+shared libraries (docs/05 §5.4), and in those, all of them are distances as
+well, in the same words (#6587): a library has the tables of every type a
+program might ask about, and the loader would write to each page of them in
+every process. The runtime, compiled once for both, reads one with `SABLE_AT`,
+by a constant (`linked_images`) that is false, and folded away, in a program
+of one file; the compiler makes its own tables and the runtime's so
+(`LlvmNative.placing`, `placeTables`). Compiled code adds the distance to where
+it read it, one more addition a call, and asks nothing else: a function of
+another image, which no distance reaches, is reached through one of the table's
+own image that jumps to it (`sable.through.<name>`).
 
 - **Layout**: size, alignment and stride as the value is stored —
   natively LLVM's own numbers for the type the code uses, in the
@@ -1456,8 +1466,8 @@ try plugin.unload()     // PluginError.InUse while any of its objects is alive
   function it calls is a thunk that jumps through a slot it fills, the
   first time, by asking the program for the function by name
   (`sable_plugin_lookup`); each runtime variable it reads is read where the
-  program's is, and the few a constant record points at (a string literal's
-  metadata, the trivial types' value witnesses) are copied as it starts
+  program's is, and the few a constant record points at (the trivial
+  types' value witnesses) are copied as it starts
   (compiler/src/CodeGen/LlvmEmitterPlugins.sb). So one allocator, one
   executor and one set of registries serve both, and a value made on either
   side is freed on the other. Its types are its own: the program knows them

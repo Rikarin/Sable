@@ -77,11 +77,11 @@ void sable_array_refuse_copy(void *destination, const void *source) {
 }
 
 static void element_copy(const SableMetadata *type, void *destination, const void *source) {
-    if (type->copy_element == witnessed_element_copy) {
+    if (SABLE_AT(type->copy_element) == witnessed_element_copy) {
         const SableTypeMetadata *element = witnessed_element(type);
-        element->witnesses->initialize_with_copy(destination, (void *)source, element);
-    } else if (type->copy_element != NULL) {
-        type->copy_element(destination, source);
+        SABLE_WITNESS(element, initialize_with_copy)(destination, (void *)source, element);
+    } else if (SABLE_AT(type->copy_element) != NULL) {
+        SABLE_AT(type->copy_element)(destination, source);
     } else {
         memcpy(destination, source, (size_t)type->element_size);
     }
@@ -91,8 +91,8 @@ static void element_copy(const SableMetadata *type, void *destination, const voi
 // copied by its bits, whether the array's type says so or its element's does.
 static void elements_copy(const SableMetadata *type, char *destination, const char *source, int64_t count) {
     int64_t size = type->element_size;
-    bool bits = type->copy_element == NULL
-                || (type->copy_element == witnessed_element_copy && (witnessed_element(type)->flags & SABLE_TYPE_TRIVIAL) != 0);
+    bool bits = SABLE_AT(type->copy_element) == NULL
+                || (SABLE_AT(type->copy_element) == witnessed_element_copy && (witnessed_element(type)->flags & SABLE_TYPE_TRIVIAL) != 0);
     if (bits) {
         if (count > 0 && size > 0) {
             memcpy(destination, source, (size_t)(count * size));
@@ -123,20 +123,20 @@ static void elements_take(const SableMetadata *type, char *destination, SableArr
 }
 
 static void element_destroy(const SableMetadata *type, void *element) {
-    if (type->destroy_element == witnessed_element_destroy) {
+    if (SABLE_AT(type->destroy_element) == witnessed_element_destroy) {
         const SableTypeMetadata *of = witnessed_element(type);
-        of->witnesses->destroy(element, of);
-    } else if (type->destroy_element != NULL) {
-        type->destroy_element(element);
+        SABLE_WITNESS(of, destroy)(element, of);
+    } else if (SABLE_AT(type->destroy_element) != NULL) {
+        SABLE_AT(type->destroy_element)(element);
     }
 }
 
 static void element_visit(const SableMetadata *type, void *element) {
-    if (type->visit == witnessed_element_visit) {
+    if (SABLE_AT(type->visit) == witnessed_element_visit) {
         const SableTypeMetadata *of = witnessed_element(type);
-        of->witnesses->visit(element, of);
-    } else if (type->visit != NULL) {
-        type->visit(element);
+        SABLE_WITNESS(of, visit)(element, of);
+    } else if (SABLE_AT(type->visit) != NULL) {
+        SABLE_AT(type->visit)(element);
     }
 }
 
@@ -180,14 +180,14 @@ static SableArrayInstance *array_instance(const SableTypeMetadata *element) {
 
     bool trivial = (element->flags & SABLE_TYPE_TRIVIAL) != 0;
     made->element = element;
-    made->elements.destroy = sable_array_destroy;
-    made->elements.name = name;
+    SABLE_PUT(made->elements.destroy, sable_array_destroy);
+    SABLE_PUT(made->elements.name, name);
     made->elements.element_size = element->stride;
-    made->elements.copy_element = trivial ? NULL : witnessed_element_copy;
-    made->elements.destroy_element = trivial ? NULL : witnessed_element_destroy;
+    SABLE_PUT(made->elements.copy_element, trivial ? NULL : witnessed_element_copy);
+    SABLE_PUT(made->elements.destroy_element, trivial ? NULL : witnessed_element_destroy);
     made->elements.size = (int64_t)sizeof(SableArray);
     made->elements.alignment = (int64_t)_Alignof(SableArray);
-    made->elements.visit = trivial ? NULL : witnessed_element_visit;
+    SABLE_PUT(made->elements.visit, trivial ? NULL : witnessed_element_visit);
     made->argument = element;
     sable_set_ref(&made->argument_ref, element);
     made->type.kind = SABLE_KIND_ARRAY;
@@ -196,7 +196,7 @@ static SableArrayInstance *array_instance(const SableTypeMetadata *element) {
     made->type.size = (int64_t)sizeof(void *);
     made->type.alignment = (int64_t)_Alignof(void *);
     made->type.stride = (int64_t)sizeof(void *);
-    made->type.witnesses = &sable_reference_witnesses;
+    SABLE_PUT(made->type.witnesses, &sable_reference_witnesses);
     made->type.argument_count = 1;
     sable_set_ref(&made->type.arguments, &made->argument_ref);
     made->slice.kind = SABLE_KIND_SLICE;
@@ -204,7 +204,7 @@ static SableArrayInstance *array_instance(const SableTypeMetadata *element) {
     made->slice.size = (int64_t)sizeof(SableSlice);
     made->slice.alignment = (int64_t)_Alignof(SableSlice);
     made->slice.stride = (int64_t)sizeof(SableSlice);
-    made->slice.witnesses = &slice_witnesses;
+    SABLE_PUT(made->slice.witnesses, &slice_witnesses);
     made->slice.argument_count = 1;
     sable_set_ref(&made->slice.arguments, &made->argument_ref);
 
@@ -315,7 +315,7 @@ static void foreign_array_destroy(void *pointer) {
 }
 
 static bool is_foreign(const SableArray *array) {
-    return array->header.type->destroy == foreign_array_destroy;
+    return SABLE_AT(array->header.type->destroy) == foreign_array_destroy;
 }
 
 // The runtime's own room for a foreign array's elements, C's let go of:
@@ -359,9 +359,9 @@ void sable_array_foreign(int64_t at, int64_t start, int64_t count, int64_t size,
         foreign_array_destroy, "[foreign]", 1, NULL, NULL, sizeof(ForeignArray), _Alignof(ForeignArray), NULL, NULL,
     };
     ForeignArray *foreign = sable_alloc(&foreign_metadata, (int64_t)sizeof(ForeignArray));
-    foreign->metadata = (SableMetadata){
-        foreign_array_destroy, "[foreign]", size, NULL, NULL, sizeof(ForeignArray), _Alignof(ForeignArray), NULL, NULL,
-    };
+    foreign->metadata = (SableMetadata){ .element_size = size, .size = sizeof(ForeignArray), .alignment = _Alignof(ForeignArray) };
+    SABLE_PUT(foreign->metadata.destroy, foreign_array_destroy);
+    SABLE_PUT(foreign->metadata.name, "[foreign]");
     foreign->array.header.type = &foreign->metadata;
     foreign->array.elements = elements;
     foreign->array.count = count;
@@ -497,7 +497,7 @@ static void region_arrays_give(SableRegion *region, SableRegion *to) {
 // A region array about to be reached by another thread: on the heap first.
 // (tasks.c's, which a minimal runtime leaves out.)
 __attribute__((unused)) static void region_array_share(SableObject *object) {
-    if ((object_flags(object) & SABLE_REGION_ELEMENTS) && object->type->destroy == sable_array_destroy) {
+    if ((object_flags(object) & SABLE_REGION_ELEMENTS) && SABLE_AT(object->type->destroy) == sable_array_destroy) {
         RegionArray *held = (RegionArray *)(void *)object;
         region_array_move_out(held);
         region_array_forget(held);
@@ -696,7 +696,7 @@ static bool uniquely_held(const SableArray *array) {
 void sable_array_destroy(void *pointer) {
     SableArray *array = pointer;
     const SableMetadata *type = array->header.type;
-    if (type->destroy_element != NULL) {
+    if (SABLE_AT(type->destroy_element) != NULL) {
         for (int64_t i = 0; i < array->count; i++) {
             element_destroy(type, array->elements + i * type->element_size);
         }
@@ -704,7 +704,7 @@ void sable_array_destroy(void *pointer) {
 
     // Out of sight of a walk of the heap before they are freed.
     char *elements = array->elements;
-    if (__builtin_expect(tracking && type->visit != NULL, 0)) {
+    if (__builtin_expect(tracking && SABLE_AT(type->visit) != NULL, 0)) {
         array->count = 0;
         walks_passed();
     }
@@ -744,7 +744,7 @@ void *sable_array_element(const SableArray *array, int64_t index) {
 static void share_run(const SableMetadata *type, char *elements, int64_t count);
 
 static inline void share_stored(const SableArray *array, const SableMetadata *type, char *elements, int64_t count) {
-    if ((object_flags(&array->header) & SABLE_SHARED) != 0 && type->visit != NULL) {
+    if ((object_flags(&array->header) & SABLE_SHARED) != 0 && SABLE_AT(type->visit) != NULL) {
         share_run(type, elements, count);
     }
 }
@@ -787,7 +787,7 @@ __attribute__((noinline, cold)) static void array_resize_walked(SableArray *arra
 
 // The array's buffer given room for 'capacity' elements.
 static inline void array_resize(SableArray *array, int64_t capacity, int64_t size) {
-    if (__builtin_expect(tracking && array->header.type->visit != NULL, 0)) {
+    if (__builtin_expect(tracking && SABLE_AT(array->header.type->visit) != NULL, 0)) {
         array_resize_walked(array, capacity, size);
         return;
     }
@@ -947,7 +947,7 @@ void sable_frame_array_truncate(SableArray *array, const SableMetadata *type, in
         trap_here("array index out of range");
     }
 
-    if (type->destroy_element != NULL) {
+    if (SABLE_AT(type->destroy_element) != NULL) {
         for (int64_t i = count; i < array->count; i++) {
             element_destroy(type, array->elements + i * type->element_size);
         }
@@ -1018,7 +1018,7 @@ void sable_frame_array_append_holes(SableArray **slot, const SableMetadata *type
 
     frame_array_make_room(slot, type, frame, room, count);
     SableArray *array = *slot;
-    if (type->copy_element != NULL) {
+    if (SABLE_AT(type->copy_element) != NULL) {
         memset(array->elements + array->count * size, 0, (size_t)(count * size));
     }
 
@@ -1097,7 +1097,7 @@ void sable_array_truncate(SableArray **slot, const SableMetadata *type, int64_t 
         return;
     }
 
-    if (type->destroy_element != NULL) {
+    if (SABLE_AT(type->destroy_element) != NULL) {
         for (int64_t i = count; i < array->count; i++) {
             element_destroy(type, array->elements + i * type->element_size);
         }
@@ -1192,7 +1192,7 @@ void sable_array_append_holes(SableArray **slot, const SableMetadata *type, int6
     }
 
     SableArray *array = with_room(slot, type, count);
-    if (type->copy_element != NULL) {
+    if (SABLE_AT(type->copy_element) != NULL) {
         memset(array->elements + array->count * size, 0, (size_t)(count * size));
     }
 
@@ -1221,7 +1221,7 @@ void sable_array_append_raw(SableArray **slot, const SableMetadata *type, const 
 // doubling memcpy — and any other by its copy witness, once for each.
 static void fill_copies(const SableMetadata *type, char *start, const void *value, int64_t count) {
     int64_t size = type->element_size;
-    if (type->copy_element != NULL) {
+    if (SABLE_AT(type->copy_element) != NULL) {
         for (int64_t i = 0; i < count; i++) {
             element_copy(type, start + i * size, value);
         }
@@ -1269,7 +1269,7 @@ void sable_array_append_repeating(SableArray **slot, const SableMetadata *type, 
 
     char *start = array->elements + array->count * size;
     fill_copies(type, start, value, count);
-    if (type->copy_element != NULL) {
+    if (SABLE_AT(type->copy_element) != NULL) {
         share_stored(array, type, start, 1);
     }
 
@@ -1459,7 +1459,7 @@ void *sable_slice_mutable_element(SableSlice *slice, const SableMetadata *type, 
 // only reference to it, so the two runs are not one buffer's.
 static void store_run(char *destination, const SableMetadata *type, const SableArray *buffer, int64_t start, int64_t count) {
     int64_t size = type->element_size;
-    if (type->copy_element == NULL && type->destroy_element == NULL) {
+    if (SABLE_AT(type->copy_element) == NULL && SABLE_AT(type->destroy_element) == NULL) {
         if (count > 0 && size > 0) {
             memmove(destination, buffer->elements + start * size, (size_t)(count * size));
         }
@@ -1543,7 +1543,7 @@ void sable_array_lend_range(SableArray **slot, const SableMetadata *type, int64_
 // What the last release of a lent buffer does instead of destroying it:
 // hands the mark back, for the lender to take the buffer up again.
 static bool array_kept_for_lender(SableObject *object) {
-    void (*destroy)(void *) = object->type->destroy;
+    void (*destroy)(void *) = SABLE_AT(object->type->destroy);
     if (destroy != sable_array_destroy && destroy != foreign_array_destroy) {
         return false;
     }

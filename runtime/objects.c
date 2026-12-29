@@ -331,8 +331,9 @@ struct SableTypeMetadata;
 // null either way, as no field points at itself. The runtime makes its own
 // records' the same way (sable_set_ref), any distance apart. Read with
 // sable_ref; a record holding one is never copied as it is, since a
-// distance means something only where it is. Pointers to code stay
-// absolute: a call through one is as quick as ever.
+// distance means something only where it is. Pointers to code are absolute
+// in a program that is one file, where a call through one is as quick as
+// ever, and SABLE_AT's elsewhere.
 typedef struct SableRef {
     uintptr_t bits;
 } SableRef;
@@ -370,6 +371,36 @@ static inline void sable_set_ref(SableRef *ref, const void *pointer) {
 
 // What a field points at, read: SABLE_REF(type->name).
 #define SABLE_REF(field) sable_ref(&(field))
+
+// What is called through, and the metadata an object's first word points at: a
+// type's value witnesses and those themselves, a witness table's requirements,
+// a class's vtable, and SableMetadata's own pointers. Addresses, for a load
+// and a call; but where images are linked (linked_images) as SableRefs are,
+// so that the loader writes to none of a library's tables, which every
+// process then shares (#6587). The compiler makes those of the tables it
+// emits distances, and of the runtime's own (LlvmNative.placeTables). In
+// compiled code a call through one adds the distance and does not look for
+// another image's: such a function is reached through one of the table's own
+// image, which only jumps to it.
+static inline const void *sable_at(const void *place) {
+    return linked_images ? sable_ref(place) : *(const void *const *)place;
+}
+
+#define SABLE_AT(field) ((__typeof__(field))(uintptr_t)sable_at(&(field)))
+
+// A value witness of the type's: SABLE_WITNESS(type, destroy)(value, type).
+#define SABLE_WITNESS(of, witness) SABLE_AT(SABLE_AT((of)->witnesses)->witness)
+
+// Makes a table's pointer, 'field', to 'pointer'.
+static inline void sable_put(void *field, const void *pointer) {
+    if (linked_images) {
+        sable_set_ref(field, pointer);
+    } else {
+        *(const void **)field = pointer;
+    }
+}
+
+#define SABLE_PUT(field, pointer) sable_put(&(field), (const void *)(uintptr_t)(pointer))
 
 // An array of SableRefs to each of 'count' records, made where it stays.
 static SableRef *sable_ref_array(const void *const *pointers, int64_t count) {
@@ -492,6 +523,11 @@ typedef struct SableMetadata {
 // An inline block in a frame that one slot holds all its life (inline_layout.c).
 extern const SableMetadata sable_frame_block_metadata;
 
+// The class of an object that has one: its metadata's.
+static inline const SableTypeMetadata *object_type(const void *object) {
+    return SABLE_AT((*(const SableMetadata *const *)object)->type);
+}
+
 // The records' pointers, read (SableRef).
 static inline const char *type_name_of(const SableTypeMetadata *type) {
     return SABLE_REF(type->name);
@@ -568,8 +604,8 @@ static const SableTypeMetadata *superclass_of(const SableTypeMetadata *type) {
     }
 
     // A class keeps its superclass where an array keeps its element copier.
-    const SableMetadata *super = (const SableMetadata *)(const void *)type_object(type)->copy_element;
-    return super == NULL ? NULL : super->type;
+    const SableMetadata *super = (const SableMetadata *)(const void *)SABLE_AT(type_object(type)->copy_element);
+    return super == NULL ? NULL : SABLE_AT(super->type);
 }
 
 // The witness tables a program built in units registers as it starts: a
@@ -645,8 +681,8 @@ static void entries_come(const SableTypeEntry *first, const SableTypeEntry *last
 // the protocol's; or null.
 static const void *made_in(const SableRegistered *made, int64_t kind, const SableProtocol *protocol) {
     for (int64_t i = 0; made != NULL && i < made->count; i++) {
-        if (made->each[i].kind == kind && (protocol == NULL || same_protocol(table_protocol(made->each[i].what), protocol))) {
-            return made->each[i].what;
+        if (made->each[i].kind == kind && (protocol == NULL || same_protocol(table_protocol(SABLE_AT(made->each[i].what)), protocol))) {
+            return SABLE_AT(made->each[i].what);
         }
     }
 
@@ -850,11 +886,15 @@ static const SableWitnessTable *template_instance(const SableTypeMetadata *type,
     sable_set_ref(&table->protocol, table_protocol(of));
     sable_set_ref(&table->associated_conformances, table_associated_conformances(of));
     for (int64_t i = 0; i < of->associated_type_count; i++) {
-        sable_set_ref(&types[i], associated[i](type));
+        sable_set_ref(&types[i], SABLE_AT(associated[i])(type));
     }
 
     for (int64_t i = 0; i < of->base_count; i++) {
         sable_set_ref(&bases[i], table_base(of, i) == NULL ? NULL : sable_witness_table(type, table_protocol(table_base(of, i))));
+    }
+
+    for (int64_t i = 0; i < of->requirement_count; i++) {
+        SABLE_PUT(table->requirements[i], SABLE_AT(of->requirements[i]));
     }
 
     sable_set_ref(&table->associated_types, types);
@@ -1102,7 +1142,7 @@ const SableConformance *sable_type_conformance(const SableTypeMetadata *type, co
 
 // The same, for a class by its object metadata.
 const SableConformance *sable_conformance(const SableMetadata *type, const SableProtocol *protocol) {
-    return type == NULL ? NULL : sable_type_conformance(type->type, protocol);
+    return type == NULL ? NULL : sable_type_conformance(SABLE_AT(type->type), protocol);
 }
 
 // Whether a protocol is the instance of a generic one a cast is to.
@@ -1203,19 +1243,19 @@ static bool type_conforms(const SableTypeMetadata *type, const SableProtocol *pr
 // Whether the object's dynamic type conforms to the protocol: 'x is P' on a class reference.
 bool sable_conforms(const void *object, const SableProtocol *protocol) {
     const SableMetadata *metadata = object == NULL ? NULL : *(const SableMetadata *const *)object;
-    return metadata != NULL && type_conforms(metadata->type, protocol);
+    return metadata != NULL && type_conforms(SABLE_AT(metadata->type), protocol);
 }
 
 // The field of the object's type that holds 'target' at 'object', or null:
 // what names the edges of a reported reference cycle. Its superclasses'
 // fields are the class's own, at the same offsets.
 static const SableField *field_holding(const SableMetadata *type, const void *object, const void *target) {
-    if (type == NULL || type->type == NULL) {
+    if (type == NULL || SABLE_AT(type->type) == NULL) {
         return NULL;
     }
 
-    for (int64_t i = 0; i < type->type->field_count; i++) {
-        const SableField *field = &type_fields(type->type)[i];
+    for (int64_t i = 0; i < SABLE_AT(type->type)->field_count; i++) {
+        const SableField *field = &type_fields(SABLE_AT(type->type))[i];
         if (field->kind == SABLE_FIELD_STRONG && *(const void *const *)((const char *)object + field->offset) == target) {
             return field;
         }
@@ -1224,7 +1264,8 @@ static const SableField *field_holding(const SableMetadata *type, const void *ob
     return NULL;
 }
 
-// The header of docs/06 §6.2: metadata, the strong count, and a word of
+// The header of docs/06 §6.2: metadata (null in a string literal, which never
+// goes: nothing asks), the strong count, and a word of
 // flags in its low byte with the unowned count above them.
 typedef struct SableObject {
     const SableMetadata *type;

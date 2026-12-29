@@ -87,8 +87,11 @@ extension LlvmEmitter {
     // be read-only. Mach-O and ELF relocate such a difference in 64 bits;
     // COFF does only within a section, and WebAssembly has no fixups to
     // save, so those keep addresses, as the runtime built for them reads
-    // them. Pointers to code — witnesses, vtables, value witnesses — stay
-    // absolute everywhere: a call through one is as quick as before.
+    // them. Pointers to code — witnesses, vtables, value witnesses — are
+    // addresses, so that a call through one takes a load, but where images
+    // are linked: a shared library has the tables of all it might be asked
+    // for, which the loader would write to in every process
+    // (LlvmNative.placing).
 
     /// The records' types on the target.
     var records: MetadataRecords => relative ? .relative : .addressed
@@ -1812,6 +1815,27 @@ extension FunctionEmitter {
         return false
     }
 
+    /// A function a table has: its address there or, where images are linked,
+    /// how far from there it is ('LlvmNative.placing', SABLE_AT in
+    /// runtime/objects.c), which one addition more makes the address.
+    fn loadCode(_ address: LlvmValue) -> LlvmValue {
+        if emitter.native.edge == none {
+            return builder.load(.pointer, address, facts: LoadFacts.unchanging)
+        }
+
+        return builder.call(LlvmNative.code, .pointer, [address])
+    }
+
+    /// A record that such a pointer of a table is to, which may be another
+    /// image's.
+    fn loadPlaced(_ address: LlvmValue, as name: LlvmName = .Next) -> LlvmValue {
+        if emitter.native.edge == none {
+            return builder.load(.pointer, address, facts: LoadFacts.unchanging, as: name)
+        }
+
+        return builder.call(LlvmNative.reference, .pointer, [address])
+    }
+
     /// What the 'SableRef' at the address points at: a load, and where
     /// records are relative, the distance's decoding. Each reads metadata or
     /// a witness table, which never changes ('LoadFacts.unchanging').
@@ -1861,8 +1885,8 @@ extension FunctionEmitter {
         let builder = self.builder
         let name = builder.name()
         let field = builder.partAddress(metadata, emitter.records.type, [LlvmEmitter.metadataWitnessesField])
-        let table = builder.load(.pointer, field, facts: LoadFacts.unchanging, as: name)
-        return builder.load(.pointer, builder.partAddress(table, RuntimeRecord.valueWitnesses, [witness]), facts: LoadFacts.unchanging)
+        let table = loadPlaced(field, as: name)
+        return loadCode(builder.partAddress(table, RuntimeRecord.valueWitnesses, [witness]))
     }
 
     /// Memory of a value's own, for a witness to work on, made anew each
@@ -1925,7 +1949,7 @@ extension FunctionEmitter {
             case "object_metadata" => {
                 let header = builder.load(.pointer, given(0))
                 let field = builder.partAddress(header, RuntimeRecord.objectMetadataHead, [LlvmEmitter.objectMetadataTypeField])
-                define(builtin, builder.load(.pointer, field, facts: LoadFacts.unchanging))
+                define(builtin, loadPlaced(field))
             }
 
             // A copy of the value, made by the metadata's initializeWithCopy (or moved by its initializeWithTake).
@@ -2096,7 +2120,7 @@ extension FunctionEmitter {
             case "witness_generic" => {
                 // The requirements are pointers: 4 bytes each on wasm32 (#483).
                 let offset = builder.integer(.i64, LlvmEmitter.witnessTableEntries + LlvmEmitter.pointerBytes * asked.toInt()!)
-                define(builtin, builder.load(.pointer, builder.advance(given(), by: offset, .i8), facts: LoadFacts.unchanging))
+                define(builtin, loadCode(builder.advance(given(), by: offset, .i8)))
             }
 
             // An opaque type's metadata, found where the function starts.

@@ -37,9 +37,9 @@ static bool laid_out_alike(const SableTypeMetadata *a, const SableTypeMetadata *
 // the target: a class of its name. A value type is one by the class of the
 // box that holds it, whose record's argument is the value's own type.
 SABLE_SLOW static bool class_is_named(const SableMetadata *type, const SableMetadata *target) {
-    for (; type != NULL; type = (const SableMetadata *)(const void *)type->copy_element) {
-        const SableTypeMetadata *a = type->type, *b = target->type;
-        if (type->size != target->size || type->name == NULL || target->name == NULL || strcmp(type->name, target->name) != 0 || a == NULL || b == NULL
+    for (; type != NULL; type = (const SableMetadata *)(const void *)SABLE_AT(type->copy_element)) {
+        const SableTypeMetadata *a = SABLE_AT(type->type), *b = SABLE_AT(target->type);
+        if (type->size != target->size || SABLE_AT(type->name) == NULL || SABLE_AT(target->name) == NULL || strcmp(SABLE_AT(type->name), SABLE_AT(target->name)) != 0 || a == NULL || b == NULL
             || !laid_out_alike(a, b)) {
             continue;
         }
@@ -60,7 +60,7 @@ SABLE_SLOW static bool class_is_named(const SableMetadata *type, const SableMeta
 // more. The compiler compares in place, with no call, where the class has no
 // subclass and the program can have no other image.
 bool sable_class_is(const SableMetadata *type, const SableMetadata *target) {
-    for (const SableMetadata *at = type; at != NULL; at = (const SableMetadata *)(const void *)at->copy_element) {
+    for (const SableMetadata *at = type; at != NULL; at = (const SableMetadata *)(const void *)SABLE_AT(at->copy_element)) {
         if (at == target) {
             return true;
         }

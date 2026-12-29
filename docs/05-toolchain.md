@@ -4840,12 +4840,12 @@ belongs to the process alone while one runs, then while two do
 
 | | file | private memory, one | of each of two | whole run |
 |---|---|---|---|---|
-| hello, static | 155,040 | 0.5 MB | 0.2 MB | 0.4 ms |
-| hello, shared | 9,944 | 17.0 MB | 6.2 MB | 4.8 ms |
+| hello, static | 158,360 | 0.5 MB | 0.2 MB | 0.8 ms |
+| hello, shared | 12,064 | 14.4 MB | 1.4 MB | 4.2 ms |
 | edge, static | 1,157,840 | 8.2 MB | 7.3–9.3 MB | 1.8 ms |
-| edge, shared | 149,152 | 27.8 MB | 14.5 MB | 6.3 ms |
+| edge, shared, before the tables were distances (#6587) | 149,152 | 27.8 MB | 14.5 MB | 6.3 ms |
 
-The library is 112.0 MB, 96.7 MB stripped: every module, as no one program
+The library is 93.8 MB stripped: every module, as no one program
 decides which are left out. So sharing the standard library alone saves room
 only where many programs, or large ones, are installed: about a hundred like
 *edge*. Making it took about three to four minutes and 9.8 GB of memory
@@ -4854,43 +4854,62 @@ optimized (`-j 6`), two and a half minutes for `dev`.
 It is with packages that it pays. *window* lays out, draws and encodes an
 Anbu document of a text and a button. *Den* is an IDE on Anbu, its own
 library, and thirteen packages of Platform, without a line of any of them
-changed; *its tests* are a second program, which drives it with no window.
+changed; *its tests* are a second program, which drives it with no window. Those of
+Den were measured before #6587, which takes 3 to 5 % off a library.
 
 | stripped | static | shared |
 |---|---|---|
-| window | 30.7 MB | 0.4 MB |
+| window | 29.3 MB | 0.6 MB |
 | Den | 135.6 MB | 0.9 MB |
 | its tests | 142.0 MB | 1.5 MB |
-| the standard library | | 96.7 MB |
-| Anbu | | 84.9 MB |
+| the standard library | | 93.8 MB |
+| Anbu | | 83.2 MB |
 | Den's own library | | 50.1 MB |
 | thirteen packages of Platform | | 53.9 MB |
-| all | 308.2 MB | 288.3 MB |
+| all | 306.9 MB | 284.0 MB |
 
 | | static | shared |
 |---|---|---|
-| window, whole run | 6.1 ms | 16.6 ms |
-| window, private memory of each of two | 6.9 MB | 20.9 MB |
+| window, whole run, the least of 150 | 6.7 ms | 22.0 ms |
+| window, private memory of each of two | 4 to 5 MB | 10 to 12 MB |
 | its tests, started to list their names | 10.6 ms | 22.7 ms |
 | its tests, two of them at once, private memory | 320 MB | 345 MB |
 
-What is private though the file is shared, and most of the start, is
-relocations: addresses in metadata and tables, 124,000 in the standard library
-and 158,000 in Anbu, which the loader writes into 16 MB of pages as it loads
-them. They are the same for every program, however little of a library it uses.
+Most of the start, and of what is private though the file is shared, was
+relocations: addresses in metadata and tables, which the loader writes as it
+loads a library, the same for every program however little of it it uses. Those of
+tables and records are distances now, which it has nothing to write for (#6587,
+docs/06 §6.3). By the `release` profile:
+
+| relocations in the standard library | before | now |
+|---|---:|---:|
+| witness tables, value witnesses, metadata, conformances, what is registered | 88,794 | 0 |
+| constants with no name (a string literal's metadata, arrays, pointers to records) | 31,544 | 5,578 |
+| globals and the runtime's own | 4,390 | 3,333 |
+| all | 124,728 | 8,911 |
+| pages written | 1,384 | 48 |
+| all in Anbu | 160,790 | 14,527 |
+| pages written there | 1,370 | 84 |
+
+What the loader does for *window* is under a third of what it was (0.8 against 2.8 million
+cycles). What is left of the difference to a static program is mostly the program's: it
+sets up every global of its packages as it starts, where a static one has only those it
+reaches (148 against 35 million instructions).
 
 A call over the edge, of 200 million in a loop that each wait for the one before, the
 least of 7 runs, `release`; both functions multiply, add and mask:
 
 | | static | shared |
 |---|---|---|
-| a function that is not inlined | 0.82 ns | 0.80 ns |
-| the same, called inside its library | 0.81 ns | 0.82 ns |
-| an `open` method of a class of the library | 0.78 ns | 0.91 ns |
-| a function that a static program inlines | 0.23 ns | 0.80 ns |
+| a function that is not inlined | 0.78 ns | 0.77 ns |
+| the same, called inside its library | 0.78 ns | 0.77 ns |
+| an `open` method of a class of the library | 0.89 ns | 0.87 ns |
+| a function that a static program inlines | 0.22 ns | 0.76 ns |
 
 So the jump through the loader's table costs nothing that can be measured beside a
-call; not to be inlined does, of a function that does next to nothing.
+call; not to be inlined does, of a function that does next to nothing. (The `open`
+method's code is the same as before the tables of a shared library were distances; where
+the linker puts it moves its time by a tenth of a nanosecond either way.)
 
 A library is one unit, so a change to a package makes all of it again, where a
 static build cuts a workspace's package into several; the program itself is

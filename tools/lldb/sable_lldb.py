@@ -181,15 +181,19 @@ def _read_cstring(process, address, limit=NAME_LIMIT):
 
 _name_cache = {}
 
+# The counts of a string literal, two and immortal, whose metadata is null
+# (LlvmEmitter.stringConstantName).
+LITERAL = 1 << 32 | 2
+
 
 def _metadata_name(process, object_address):
     """The type name in an object's metadata: what it dynamically is; None when it is no object."""
     metadata = _word(process, object_address)
     if metadata == 0:
-        return None
+        return "String" if _word(process, object_address + 8) == LITERAL else None
     key = (process.GetUniqueID(), metadata)
     if key not in _name_cache:
-        name = _read_cstring(process, _word(process, metadata + 8))
+        name = _read_cstring(process, _placed(process, metadata + 8))
         if name is None:
             return None
         _name_cache[key] = name
@@ -336,10 +340,22 @@ SPARE_TAG, WIDE_TAG, SPARE_SHIFT = 512, 1024, 32
 _absolute_refs = False
 
 
-def _ref(field_address, bits):
-    """A record's pointer to data (SableRef, runtime/objects.c), read: the distance from its field, as macOS and Linux keep it, or the address, as Windows does; 0 for none."""
+ELSEWHERE = 1 << 62
+
+
+def _placed(process, address):
+    """A pointer of an object's metadata, read: an address, but a distance in a program on Sable's shared libraries (SABLE_AT, runtime/objects.c)."""
+    target = process.GetTarget()
+    linked = any((module.GetFileSpec().GetFilename() or "").startswith("libsable-std-") for module in (target.GetModuleAtIndex(i) for i in range(target.GetNumModules())))
+    return _ref(process, address, _word(process, address)) if linked else _word(process, address)
+
+
+def _ref(process, field_address, bits):
+    """A record's pointer to data (SableRef, runtime/objects.c), read: the distance from its field, as macOS and Linux keep it, or to a word that has the address of another image's record, or the address, as Windows does; 0 for none."""
     if not bits:
         return 0
+    if ELSEWHERE >> 1 < bits < ELSEWHERE << 1:
+        return _word(process, field_address + bits - ELSEWHERE)
     return bits if _absolute_refs else (field_address + bits) & 0xFFFFFFFFFFFFFFFF
 
 
@@ -349,10 +365,10 @@ class TypeInfo(object):
     def __init__(self, process, address, record, name):
         (self.kind, self.field_count, fields, _, _, _, self.size, self.alignment,
          self.stride, self.flags, _, self.argument_count, arguments, obj) = record
-        self._fields = _ref(address + 16, fields)
-        self._arguments = _ref(address + 96, arguments)
-        self.object = _ref(address + 104, obj)
         self.process = process
+        self._fields = _ref(process, address + 16, fields)
+        self._arguments = _ref(self.process, address + 96, arguments)
+        self.object = _ref(self.process, address + 104, obj)
         self.address = address
         self.name = name
         self._field_list = None
@@ -367,7 +383,7 @@ class TypeInfo(object):
             for i in range(self.field_count if data is not None else 0):
                 name, type_name, offset, _, sbtype = struct.unpack_from("<QQqqQ", data, 40 * i)
                 at = self._fields + 40 * i
-                name, type_name, sbtype = _ref(at, name), _ref(at + 8, type_name), _ref(at + 32, sbtype)
+                name, type_name, sbtype = _ref(self.process, at, name), _ref(self.process, at + 8, type_name), _ref(self.process, at + 32, sbtype)
                 fields.append((_read_cstring(self.process, name) or str(i), _read_cstring(self.process, type_name) or "", offset, sbtype))
             self._field_list = fields if all(0 <= f[2] < SIZE_LIMIT for f in fields) else []
         return self._field_list
@@ -375,7 +391,7 @@ class TypeInfo(object):
     def arguments(self):
         if self._argument_list is None:
             data = _read(self.process, self._arguments, 8 * self.argument_count) if self.argument_count else b""
-            self._argument_list = [_ref(self._arguments + 8 * i, bits) for i, bits in enumerate(struct.unpack("<%dQ" % self.argument_count, data))] if data is not None else []
+            self._argument_list = [_ref(self.process, self._arguments + 8 * i, bits) for i, bits in enumerate(struct.unpack("<%dQ" % self.argument_count, data))] if data is not None else []
         return self._argument_list
 
     def argument(self, index):
@@ -476,7 +492,7 @@ def _type_info(process, address):
     if not (1 <= kind <= 15 and 0 <= field_count <= FIELD_LIMIT and 0 <= argument_count <= FIELD_LIMIT
             and 0 <= size <= SIZE_LIMIT and 0 <= stride <= SIZE_LIMIT and 0 <= alignment <= 65536 and alignment & (alignment - 1) == 0):
         return None
-    text = _read_cstring(process, _ref(address + 40, name))
+    text = _read_cstring(process, _ref(process, address + 40, name))
     if text is None:
         return None
     info = TypeInfo(process, address, record, text)
@@ -487,7 +503,7 @@ def _type_info(process, address):
 def _object_info(process, object_address):
     """The type metadata of an object's class; None for no object, and for the runtime's own objects."""
     metadata = _word(process, object_address)
-    info = _type_info(process, _word(process, metadata + 64)) if metadata else None
+    info = _type_info(process, _placed(process, metadata + 64)) if metadata else None
     return info if info is not None and info.kind == CLASS else None
 
 

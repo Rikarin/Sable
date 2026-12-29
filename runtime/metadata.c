@@ -17,7 +17,7 @@ void sable_vw_assign_with_take(void *destination, void *source, const SableTypeM
         return;
     }
 
-    type->witnesses->destroy(destination, type);
+    SABLE_WITNESS(type, destroy)(destination, type);
     memcpy(destination, source, (size_t)type->size);
 }
 
@@ -30,8 +30,8 @@ void sable_vw_assign_with_copy(void *destination, void *source, const SableTypeM
         sable_trap("out of memory");
     }
 
-    type->witnesses->initialize_with_copy(copy, source, type);
-    type->witnesses->destroy(destination, type);
+    SABLE_WITNESS(type, initialize_with_copy)(copy, source, type);
+    SABLE_WITNESS(type, destroy)(destination, type);
     memcpy(destination, copy, (size_t)type->size);
     if (copy != small) {
         free(copy);
@@ -167,7 +167,7 @@ static inline const SableTypeMetadata *box_object_type(const void *box, const Sa
     }
 
     const void *object = *(const void *const *)((const char *)box + fields[0].offset);
-    return (*(const SableMetadata *const *)object)->type;
+    return object_type(object);
 }
 
 // What a box's value is, where its type, 'held', is opaque, or its object's
@@ -184,7 +184,7 @@ __attribute__((noinline)) static const SableTypeMetadata *box_other_type(const v
 // and its object is a box too, of a class that has an argument: an object of a
 // class with none is not one, which says so without a name being read.
 const SableTypeMetadata *sable_box_value_metadata(const void *box) {
-    const SableTypeMetadata *box_type = (*(const SableMetadata *const *)box)->type;
+    const SableTypeMetadata *box_type = object_type(box);
     if (box_type->argument_count == 0) {
         return box_type;
     }
@@ -207,7 +207,7 @@ const SableTypeMetadata *sable_box_value_metadata(const void *box) {
 // witnesses convert what the other's give (#1399).
 void *sable_box_innermost(const void *box) {
     for (;;) {
-        const SableTypeMetadata *box_type = (*(const SableMetadata *const *)box)->type;
+        const SableTypeMetadata *box_type = object_type(box);
         if (box_type->argument_count != 1 || type_argument(box_type, 0)->kind != SABLE_KIND_EXISTENTIAL) {
             return (void *)box;
         }
@@ -221,7 +221,7 @@ void *sable_box_innermost(const void *box) {
 // (#948).
 static void *box_opened(const void *box) {
     box = sable_box_innermost(box);
-    const SableTypeMetadata *box_type = (*(const SableMetadata *const *)box)->type;
+    const SableTypeMetadata *box_type = object_type(box);
     if (box_type->argument_count == 1 && is_any_error(type_argument(box_type, 0))) {
         return *(void *const *)((const char *)box + type_fields(box_type)[0].offset);
     }
@@ -232,7 +232,7 @@ static void *box_opened(const void *box) {
 // The type of what an existential's box or an 'any Error' holds, the error's
 // own for an 'any Error' a box holds; and where it is.
 const SableTypeMetadata *sable_box_dynamic_type(const void *box) {
-    const SableTypeMetadata *box_type = (*(const SableMetadata *const *)box)->type;
+    const SableTypeMetadata *box_type = object_type(box);
     const SableTypeMetadata *held = box_type->argument_count == 1 ? type_argument(box_type, 0) : NULL;
     if (held != NULL && held->kind == SABLE_KIND_CLASS) {
         const SableTypeMetadata *type = box_object_type(box, box_type);
@@ -246,7 +246,7 @@ const SableTypeMetadata *sable_box_dynamic_type(const void *box) {
 
 void *sable_box_held(const void *box) {
     char *opened = box_opened(box);
-    return opened + type_fields((*(const SableMetadata *const *)opened)->type)[0].offset;
+    return opened + type_fields(object_type(opened))[0].offset;
 }
 
 // ---- Types as values --------------------------------------------------------
@@ -420,7 +420,7 @@ const SableTypeMetadata *sable_opaque_type(const void *value, const SableTypeMet
                 return sable_box_value_metadata(object);
             }
 
-            return (*(const SableMetadata *const *)object)->type;
+            return object_type(object);
         }
     }
 
@@ -733,7 +733,7 @@ void *sable_opaque_erase_error(void *value, const SableTypeMetadata *type) {
         sable_trap("an error with no way to box it as 'any Error'");
     }
 
-    type->witnesses->destroy(value, type);
+    SABLE_WITNESS(type, destroy)(value, type);
     return boxed;
 }
 
@@ -774,7 +774,7 @@ static void *error_made(void *value, const SableTypeMetadata *type) {
 // What a box holds as an 'any Error' ('e as? any Error', #945), or null:
 // the box itself, where it is an error's.
 void *sable_box_error(void *box) {
-    const SableTypeMetadata *box_type = (*(const SableMetadata *const *)box)->type;
+    const SableTypeMetadata *box_type = object_type(box);
     if (is_error_object(box_type)) {
         sable_retain(box);
         return box;
@@ -1131,7 +1131,7 @@ void *sable_opaque_box(void *buffer, const SableTypeMetadata *type) {
     while ((type->flags & SABLE_TYPE_STRUCTURAL) != 0) {
         const SableTypeMetadata *held = sable_union_case_metadata(buffer, type);
         void *own = sable_opaque_alloc(held);
-        held->witnesses->initialize_with_take(own, sable_union_case_payload(buffer, type), held);
+        SABLE_WITNESS(held, initialize_with_take)(own, sable_union_case_payload(buffer, type), held);
         free(buffer);
         buffer = own;
         type = held;
@@ -1149,7 +1149,7 @@ void *sable_opaque_box(void *buffer, const SableTypeMetadata *type) {
     SableBoxer box = (SableBoxer)function_for(&boxers, type, &entered);
     void *boxed = box != NULL ? box(buffer, type) : box_made(buffer, type);
     function_done(entered);
-    type->witnesses->destroy(buffer, type);
+    SABLE_WITNESS(type, destroy)(buffer, type);
     free(buffer);
     return boxed;
 }
@@ -1173,7 +1173,7 @@ void *sable_opaque_box_unwrapped(void *buffer, const SableTypeMetadata *type) {
         }
 
         void *held = sable_opaque_alloc(wrapped);
-        wrapped->witnesses->initialize_with_take(held, sable_enum_payload(buffer, optional), wrapped);
+        SABLE_WITNESS(wrapped, initialize_with_take)(held, sable_enum_payload(buffer, optional), wrapped);
         free(buffer);
         buffer = held;
         type = wrapped;
@@ -1187,7 +1187,7 @@ void *sable_opaque_box_unwrapped(void *buffer, const SableTypeMetadata *type) {
 // no optional, or 'none'. The 'none' of an 'Int??' is an 'Int?' too, its 'none'.
 void *sable_box_unwrapped(const void *box) {
     box = sable_box_innermost(box);
-    const SableTypeMetadata *box_type = (*(const SableMetadata *const *)box)->type;
+    const SableTypeMetadata *box_type = object_type(box);
     const SableTypeMetadata *type = box_type->argument_count == 1 ? type_argument(box_type, 0) : NULL;
     if (type == NULL || type->kind != SABLE_KIND_OPTIONAL || type->argument_count != 1) {
         return NULL;
@@ -1203,7 +1203,7 @@ void *sable_box_unwrapped(const void *box) {
     const SableTypeMetadata *optional = optional_made(wrapped, &some);
     if (sable_enum_tag(value, optional) == some) {
         void *held = sable_opaque_alloc(wrapped);
-        wrapped->witnesses->initialize_with_copy(held, sable_enum_payload(value, optional), wrapped);
+        SABLE_WITNESS(wrapped, initialize_with_copy)(held, sable_enum_payload(value, optional), wrapped);
         void *outer = sable_opaque_box(held, wrapped);
 
         // Of an existential made of another instance's (#1399), that one's box.
@@ -1230,7 +1230,7 @@ void *sable_box_unwrapped(const void *box) {
 // optional a cast asks for (#1518).
 bool sable_box_holds_none(const void *box) {
     box = sable_box_innermost(box);
-    const SableTypeMetadata *box_type = (*(const SableMetadata *const *)box)->type;
+    const SableTypeMetadata *box_type = object_type(box);
     const SableTypeMetadata *type = box_type->argument_count == 1 ? type_argument(box_type, 0) : NULL;
     if (type == NULL || type->kind != SABLE_KIND_OPTIONAL || type->argument_count != 1) {
         return false;
@@ -1393,7 +1393,7 @@ static bool box_cast(void *box, const SableTypeMetadata *to, void *into) {
         return false;
     }
 
-    to->witnesses->initialize_with_copy(into, (char *)box + box_offset(to), to);
+    SABLE_WITNESS(to, initialize_with_copy)(into, (char *)box + box_offset(to), to);
     return true;
 }
 
@@ -1411,7 +1411,7 @@ void *sable_box_unique(void **slot, const SableTypeMetadata *type) {
     }
 
     SableObject *fresh = sable_alloc(box->type, box->type->size);
-    type->witnesses->initialize_with_copy((char *)fresh + offset, (char *)box + offset, type);
+    SABLE_WITNESS(type, initialize_with_copy)((char *)fresh + offset, (char *)box + offset, type);
     *slot = fresh;
     sable_release(box);
     return (char *)fresh + offset;
@@ -1500,7 +1500,7 @@ typedef struct SableShapeConformance {
 } SableShapeConformance;
 
 // Its pointers to data are SableRefs, as the metadata's are; what it points
-// to code with — its vtable's slots, its superclass's accessor — is absolute.
+// to code with (its vtable's slots, its superclass's accessor) SABLE_AT reads.
 typedef struct SableAggregateShape {
     int64_t kind;              // SABLE_KIND_OPTIONAL, _ENUM, _UNION or _STRUCT
     int64_t flags;             // SABLE_TYPE_SENDABLE, of an instance whose type arguments are
@@ -1695,7 +1695,7 @@ static void aggregate_copy(void *destination, void *source, const SableTypeMetad
         for (int64_t i = 0; i < instance->part_count; i++) {
             const SableTypeMetadata *part = instance->parts[i];
             int64_t offset = type_fields(type)[i].offset;
-            part->witnesses->initialize_with_copy((char *)destination + offset, (char *)source + offset, part);
+            SABLE_WITNESS(part, initialize_with_copy)((char *)destination + offset, (char *)source + offset, part);
         }
 
         return;
@@ -1704,7 +1704,7 @@ static void aggregate_copy(void *destination, void *source, const SableTypeMetad
     const SableTypeMetadata *payload = instance->parts[sable_enum_tag(source, type)];
     if (payload != NULL) {
         int64_t offset = instance->payload_offset;
-        payload->witnesses->initialize_with_copy((char *)destination + offset, (char *)source + offset, payload);
+        SABLE_WITNESS(payload, initialize_with_copy)((char *)destination + offset, (char *)source + offset, payload);
     }
 }
 
@@ -1713,7 +1713,7 @@ static void aggregate_destroy(void *value, const SableTypeMetadata *type) {
     if (instance->layout == LAYOUT_FIELDS) {
         for (int64_t i = 0; i < instance->part_count; i++) {
             const SableTypeMetadata *part = instance->parts[i];
-            part->witnesses->destroy((char *)value + type_fields(type)[i].offset, part);
+            SABLE_WITNESS(part, destroy)((char *)value + type_fields(type)[i].offset, part);
         }
 
         return;
@@ -1721,7 +1721,7 @@ static void aggregate_destroy(void *value, const SableTypeMetadata *type) {
 
     const SableTypeMetadata *payload = instance->parts[sable_enum_tag(value, type)];
     if (payload != NULL) {
-        payload->witnesses->destroy((char *)value + instance->payload_offset, payload);
+        SABLE_WITNESS(payload, destroy)((char *)value + instance->payload_offset, payload);
     }
 }
 
@@ -1730,7 +1730,7 @@ static void aggregate_visit(void *value, const SableTypeMetadata *type) {
     if (instance->layout == LAYOUT_FIELDS) {
         for (int64_t i = 0; i < instance->part_count; i++) {
             const SableTypeMetadata *part = instance->parts[i];
-            part->witnesses->visit((char *)value + type_fields(type)[i].offset, part);
+            SABLE_WITNESS(part, visit)((char *)value + type_fields(type)[i].offset, part);
         }
 
         return;
@@ -1738,7 +1738,7 @@ static void aggregate_visit(void *value, const SableTypeMetadata *type) {
 
     const SableTypeMetadata *payload = instance->parts[sable_enum_tag(value, type)];
     if (payload != NULL) {
-        payload->witnesses->visit((char *)value + instance->payload_offset, payload);
+        SABLE_WITNESS(payload, visit)((char *)value + instance->payload_offset, payload);
     }
 }
 
@@ -1898,7 +1898,7 @@ static void lay_out_enum(SableAggregateInstance *made) {
     if (made->part_count == 2 && payloads == 1 && (payload->flags & SABLE_TYPE_NULLABLE) != 0) {
         made->layout = LAYOUT_NULLABLE;
         type->size = type->alignment = (int64_t)sizeof(void *);
-        type->witnesses = &sable_reference_witnesses;
+        SABLE_PUT(type->witnesses, &sable_reference_witnesses);
         return;
     }
 
@@ -1907,7 +1907,7 @@ static void lay_out_enum(SableAggregateInstance *made) {
         made->spare = 2;
         type->size = type->alignment = 1;
         type->flags |= SABLE_TYPE_TRIVIAL;
-        type->witnesses = &sable_bits_witnesses;
+        SABLE_PUT(type->witnesses, &sable_bits_witnesses);
         return;
     }
 
@@ -1916,7 +1916,7 @@ static void lay_out_enum(SableAggregateInstance *made) {
         made->spare = 0x110000;
         type->size = type->alignment = 4;
         type->flags |= SABLE_TYPE_TRIVIAL;
-        type->witnesses = &sable_bits_witnesses;
+        SABLE_PUT(type->witnesses, &sable_bits_witnesses);
         return;
     }
 
@@ -1934,7 +1934,7 @@ static void lay_out_enum(SableAggregateInstance *made) {
             type->alignment = payload->alignment;
             bool trivial = (payload->flags & SABLE_TYPE_TRIVIAL) != 0;
             type->flags |= trivial ? SABLE_TYPE_TRIVIAL : 0;
-            type->witnesses = trivial ? &sable_bits_witnesses : &aggregate_witnesses;
+            SABLE_PUT(type->witnesses, trivial ? &sable_bits_witnesses : &aggregate_witnesses);
             spare_tag(made, first + empties);
             return;
         }
@@ -1968,7 +1968,7 @@ static void lay_out_enum(SableAggregateInstance *made) {
     type->size = round_up(end, align);
     type->alignment = align;
     type->flags |= trivial ? SABLE_TYPE_TRIVIAL : 0;
-    type->witnesses = trivial ? &sable_bits_witnesses : &aggregate_witnesses;
+    SABLE_PUT(type->witnesses, trivial ? &sable_bits_witnesses : &aggregate_witnesses);
     if (made->part_count > 0) {
         spare_tag(made, made->part_count);
     }
@@ -1992,7 +1992,7 @@ static void lay_out_fields(SableAggregateInstance *made) {
     type->size = round_up(end, align);
     type->alignment = align;
     type->flags |= trivial ? SABLE_TYPE_TRIVIAL : 0;
-    type->witnesses = trivial ? &sable_bits_witnesses : &aggregate_witnesses;
+    SABLE_PUT(type->witnesses, trivial ? &sable_bits_witnesses : &aggregate_witnesses);
 }
 
 static bool aggregate_matches(const SableAggregateInstance *at, const SableAggregateShape *shape, int64_t count, const SableTypeMetadata *const *parts) {
@@ -2026,7 +2026,7 @@ static bool holds_boxed_union(const SableTypeMetadata *type, const char *name) {
         }
     }
 
-    if (type->witnesses != &aggregate_witnesses) {
+    if (SABLE_AT(type->witnesses) != &aggregate_witnesses) {
         return false;
     }
 
@@ -2364,7 +2364,7 @@ static SableFunctionInstance *function_make(const SableTypeMetadata *like, int64
     made->type.alignment = like->alignment;
     made->type.stride = like->stride;
     made->type.flags = like->flags;
-    made->type.witnesses = like->witnesses;
+    SABLE_PUT(made->type.witnesses, SABLE_AT(like->witnesses));
     made->type.argument_count = count + 1;
     sable_set_ref(&made->type.arguments, sable_ref_array((const void *const *)kept, count + 1));
     return made;
@@ -2709,8 +2709,8 @@ static SableString *described_as_made(void *value, const SableTypeMetadata *type
     }
 
     const SableWitnessTable *table = table_by_name(type, "Sable.Core.Debug");
-    if (table != NULL && table->requirement_count >= 1 && table->requirements[0] != NULL) {
-        return ((SableDescriber)table->requirements[0])(value, type);
+    if (table != NULL && table->requirement_count >= 1 && SABLE_AT(table->requirements[0]) != NULL) {
+        return ((SableDescriber)SABLE_AT(table->requirements[0]))(value, type);
     }
 
     const SableField *fields = class_fields(type);
@@ -2823,7 +2823,7 @@ static bool class_arguments_are(const SableTypeMetadata *type, int64_t count, co
 }
 
 static const SableClassInstance *class_instance_of(const void *object) {
-    return (const SableClassInstance *)(const void *)(*(const SableMetadata *const *)object)->type;
+    return (const SableClassInstance *)(const void *)object_type(object);
 }
 
 // Runs an object's deinit, unless its initializer threw, and destroys its
@@ -2838,7 +2838,7 @@ static void class_destroy(void *object) {
 
     for (int64_t i = instance->shape->part_count - 1; i >= 0; i--) {
         const SableTypeMetadata *part = instance->parts[i];
-        part->witnesses->destroy((char *)object + instance->fields[i].offset, part);
+        SABLE_WITNESS(part, destroy)((char *)object + instance->fields[i].offset, part);
     }
 }
 
@@ -2846,7 +2846,7 @@ static void class_visit(void *object) {
     const SableClassInstance *instance = class_instance_of(object);
     for (int64_t i = 0; i < instance->shape->part_count; i++) {
         const SableTypeMetadata *part = instance->parts[i];
-        part->witnesses->visit((char *)object + instance->fields[i].offset, part);
+        SABLE_WITNESS(part, visit)((char *)object + instance->fields[i].offset, part);
     }
 }
 
@@ -2886,7 +2886,7 @@ static const SableField *class_fields(const SableTypeMetadata *type) {
         return NULL;
     }
 
-    if (type_object(type) != NULL && type_object(type)->destroy == class_destroy) {
+    if (type_object(type) != NULL && SABLE_AT(type_object(type)->destroy) == class_destroy) {
         return type_fields(type);
     }
 
@@ -2903,7 +2903,7 @@ static const SableField *class_fields(const SableTypeMetadata *type) {
 
 // The shape of a class whose fields 'class_fields' has.
 static const SableAggregateShape *class_shape(const SableTypeMetadata *type) {
-    if (type_object(type) != NULL && type_object(type)->destroy == class_destroy) {
+    if (type_object(type) != NULL && SABLE_AT(type_object(type)->destroy) == class_destroy) {
         return ((const SableClassInstance *)(const void *)type)->shape;
     }
 
@@ -2933,7 +2933,11 @@ static SableClassInstance *class_make(const SableAggregateShape *shape, const Sa
     made->parts = kept;
     made->fields = fields;
     if (shape->vtable_count > 0) {
-        memcpy(&made->object + 1, SABLE_REF(shape->vtable), (size_t)shape->vtable_count * sizeof(void *));
+        void **slots = (void **)(void *)(&made->object + 1);
+        void *const *methods = SABLE_REF(shape->vtable);
+        for (int64_t i = 0; i < shape->vtable_count; i++) {
+            SABLE_PUT(slots[i], SABLE_AT(methods[i]));
+        }
     }
 
     int64_t deinit_count;
@@ -2950,7 +2954,7 @@ static SableClassInstance *class_make(const SableAggregateShape *shape, const Sa
     sable_set_ref(&type->fields, fields);
     type->size = type->alignment = type->stride = (int64_t)sizeof(void *);
     type->flags = SABLE_TYPE_NULLABLE | SABLE_TYPE_FIELDS | SABLE_TYPE_FIELD_TYPES | (shape->flags & all_sendable(kept + field_count, shape->argument_count));
-    type->witnesses = &sable_reference_witnesses;
+    SABLE_PUT(type->witnesses, &sable_reference_witnesses);
     type->argument_count = shape->argument_count;
     sable_set_ref(&type->arguments, sable_ref_array((const void *const *)(kept + field_count), type->argument_count));
     sable_set_ref(&type->object, &made->object);
@@ -2969,13 +2973,13 @@ static SableClassInstance *class_make(const SableAggregateShape *shape, const Sa
     free(before);
 
     SableMetadata *object = &made->object;
-    object->destroy = class_destroy;
-    object->copy_element = superclass == NULL ? NULL : (void (*)(void *, const void *))(void *)type_object(superclass);
-    object->name = type_name_of(type);
+    SABLE_PUT(object->destroy, class_destroy);
+    SABLE_PUT(object->copy_element, superclass == NULL ? NULL : type_object(superclass));
+    SABLE_PUT(object->name, type_name_of(type));
     object->size = round_up(end, align);
     object->alignment = align;
-    object->visit = class_visit;
-    object->type = type;
+    SABLE_PUT(object->visit, class_visit);
+    SABLE_PUT(object->type, type);
     return made;
 }
 
@@ -2994,13 +2998,13 @@ const SableTypeMetadata *sable_class_type(void **cache, const SableAggregateShap
 
     // Its superclass's, read from its own arguments, as they will be in its record.
     const SableTypeMetadata *superclass = NULL;
-    if (shape->superclass != NULL) {
+    if (SABLE_AT(shape->superclass) != NULL) {
         SableTypeMetadata own = {0};
         own.kind = SABLE_KIND_CLASS;
         own.argument_count = shape->argument_count;
         SableRef *refs = sable_ref_array((const void *const *)arguments, shape->argument_count);
         sable_set_ref(&own.arguments, refs);
-        superclass = shape->superclass(&own);
+        superclass = SABLE_AT(shape->superclass)(&own);
         free(refs);
     }
 
@@ -3050,7 +3054,7 @@ const SableTypeMetadata *sable_class_type(void **cache, const SableAggregateShap
 // its type arguments from.
 const SableTypeMetadata *sable_object_ancestor(const void *object, const char *name) {
     size_t length = strlen(name);
-    for (const SableTypeMetadata *type = (*(const SableMetadata *const *)object)->type; type != NULL; type = superclass_of(type)) {
+    for (const SableTypeMetadata *type = object_type(object); type != NULL; type = superclass_of(type)) {
         if (type_name_of(type) != NULL && strncmp(type_name_of(type), name, length) == 0 && type_name_of(type)[length] == '<') {
             return type;
         }
@@ -3088,7 +3092,7 @@ static void *box_made(void *value, const SableTypeMetadata *type) {
     const SableTypeMetadata *parts[] = {type, type};
     const SableTypeMetadata *made = sable_class_type(&cache, &shape, parts);
     void *box = sable_alloc(type_object(made), type_object(made)->size);
-    type->witnesses->initialize_with_copy((char *)box + type_fields(made)[0].offset, value, type);
+    SABLE_WITNESS(type, initialize_with_copy)((char *)box + type_fields(made)[0].offset, value, type);
     return box;
 }
 
@@ -3103,9 +3107,9 @@ typedef struct SableGenericRecord {
 
 void sable_register_generic(int64_t kind, const SableGenericRecord *made) {
     if (kind == SABLE_REGISTERS_TEMPLATE) {
-        sable_register_template(made->name, made->what, made->associated);
+        sable_register_template(SABLE_AT(made->name), SABLE_AT(made->what), SABLE_AT(made->associated));
     } else {
-        sable_register_generic_deinit(made->name, (void (*)(void *))(uintptr_t)made->what);
+        sable_register_generic_deinit(SABLE_AT(made->name), (void (*)(void *))(uintptr_t)SABLE_AT(made->what));
     }
 }
 
@@ -3168,7 +3172,7 @@ void sable_register_types(const SableTypeEntry *at, const SableTypeEntry *end) {
 
         const SableRegistered *made = SABLE_REF(at->registered);
         for (int64_t i = 0; made != NULL && i < made->count; i++) {
-            register_made(type, made->each[i].kind, made->each[i].what);
+            register_made(type, made->each[i].kind, SABLE_AT(made->each[i].what));
         }
     }
 }

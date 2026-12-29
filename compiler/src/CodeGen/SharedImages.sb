@@ -44,6 +44,86 @@ extension LlvmNative {
         c.setVisibility(global, images.exports && !SharedEdge.isOwn(name) ? 2 : 1)
     }
 
+    /// What a pointer in a constant of this name is, as SABLE_AT of
+    /// runtime/objects.c reads it: where images are linked, those of the tables
+    /// that every type, class and conformance has, and of the lists of them,
+    /// are distances as SableRefs are, so that the loader has nothing to write
+    /// there (#6587). A class's
+    /// 'vtable' and other functions called by compiled code are at a plain
+    /// distance; what else is read is told apart by who has it ('redirect').
+    fn placing(_ name: String, vtable: Bool) -> LlvmPlacing {
+        if edge == none {
+            return .None
+        }
+
+        let given = LlvmNative.unquoted(name)
+        if given.hasPrefix("sable.vwt.") || given.hasPrefix("sable.witnesses.") {
+            // What a template is registered by (LlvmEmitter.genericRecord).
+            return given.hasSuffix(".template") ? .Data : .Code
+        }
+
+        if given.hasPrefix("sable.meta.") {
+            return vtable ? .Code : .Data
+        }
+
+        return ["sable.type.", "sable.shape.", "sable.registered.", "sable.shaped.", "sable.generic."].contains(where: { given.hasPrefix($0) }) ? .Data : .None
+    }
+
+    /// The function of this image that a table's distance is to: the one of
+    /// the name, or what jumps to another image's.
+    fn reached(_ name: String) -> String {
+        let key = self.key(name)
+        if !isImported(key) {
+            return name
+        }
+
+        let through = "\"sable.through.\(key)\""
+        if globals[self.key(through)] == none {
+            reaching.append((name: through, function: name))
+            _ = global(name)
+            globals[self.key(through)] = c.addGlobal(llvmModule, i8, unnamed)
+        }
+
+        return through
+    }
+
+    /// Defines them, once what they jump to is declared.
+    fn defineReaching() {
+        for (name, function) in reaching {
+            let target = global(function)
+            let type = c.globalGetValueType(target)
+            let stand = globals[key(name)]!
+            let made = key(name).withCString { self.c.addFunction(self.llvmModule, $0.pointer, type) }
+            c.replaceAllUsesWith(stand, made)
+            c.deleteGlobal(stand)
+            globals[key(name)] = made
+            c.setLinkage(made, LlvmCompile.privateLinkage)
+            let given = (0..<c.countParams(made)).map { self.c.getParam(made, $0) }
+            let block = "".withCString { self.c.createBasicBlockInContext(self.context, $0.pointer) }
+            c.appendExistingBasicBlock(made, block)
+            let builder = c.createBuilderInContext(context)
+            c.positionBuilderAtEnd(builder, block)
+            let call = c.buildCall2(builder, type, target, list(given), CUnsignedInt(given.count), unnamed)
+            c.setTailCall(call, 1)
+            // How what it is given and gives is passed: the result's first.
+            for index in 0...given.count {
+                for attribute in ["sret", "byval", "zeroext", "signext"] {
+                    let known = c.getEnumAttributeAtIndex(target, CUnsignedInt(index), kind(attribute))
+                    if !known.isNull {
+                        c.addAttributeAtIndex(made, CUnsignedInt(index), known)
+                        c.addCallSiteAttribute(call, CUnsignedInt(index), known)
+                    }
+                }
+            }
+
+            // LLVMVoidTypeKind.
+            _ = c.getTypeKind(c.typeOf(call)) == 0 ? c.buildRetVoid(builder) : c.buildRet(builder, call)
+            c.disposeBuilder(builder)
+        }
+
+        reaching = []
+    }
+
     /// Once the module is built: what it has a definition of that another
     /// image exports is that image's. A function keeps its body, which LLVM
     /// may inline and does not write ('available_externally'); a variable is
@@ -55,6 +135,7 @@ extension LlvmNative {
             return
         }
 
+        defineReaching()
         var taken: LlvmRef[] = []
         var function = c.getFirstFunction(llvmModule)
         while !function.isNull {
@@ -123,6 +204,11 @@ extension LlvmNative {
         var slot = LlvmRef.null
         for number in LlvmEmitter.users(self, global) where !c.isAConstantExpr(number).isNull && c.getConstOpcode(number) == LlvmNative.pointerToInteger {
             for distance in LlvmEmitter.users(self, number) where !c.isAConstantExpr(distance).isNull && c.getConstOpcode(distance) == LlvmNative.subtraction && c.getOperand(distance, 0).address == number.address {
+                // Not one from this global's own first field, as made below.
+                if c.isAConstantExpr(c.getOperand(distance, 1)).isNull {
+                    continue
+                }
+
                 if slot.isNull {
                     slot = ".elsewhere.\(index)".withCString { self.c.addGlobal(self.llvmModule, self.pointer, $0.pointer) }
                     c.setInitializer(slot, global)
@@ -176,21 +262,91 @@ extension LlvmNative {
             variable = c.getNextGlobal(variable)
         }
 
+        placeTables()
         return known ? none : "the runtime has no 'linked_images' to be told of other images by"
+    }
+
+    /// The runtime's own tables with distances for addresses, as the emitter
+    /// writes the others' ('placing'): its constants of the types whose fields
+    /// SABLE_AT reads.
+    fn placeTables() {
+        var variable = c.getFirstGlobal(llvmModule)
+        while !variable.isNull {
+            let type = c.globalGetValueType(variable)
+            // LLVMStructTypeKind.
+            if c.isDeclaration(variable) == 0 && c.getTypeKind(type) == 10, isTable(type) {
+                let value = c.getOperand(variable, 0)
+                let count = Int(c.getNumOperands(value))
+                var parts: LlvmRef[] = []
+                for i in 0..<count {
+                    let part = c.getOperand(value, CUnsignedInt(i))
+                    // LLVMPointerTypeKind; a null one stays so.
+                    if c.getTypeKind(c.typeOf(part)) == 12 && !(c.isAGlobalValue(part).isNull && c.isAConstantExpr(part).isNull) {
+                        let here = c.constInBoundsGep2(type, variable, list([c.constInt(i32, 0, 0), c.constInt(i32, U64(i), 0)]), 2)
+                        parts.append(c.constIntToPtr(c.constSub(c.constPtrToInt(part, i64), c.constPtrToInt(here, i64)), pointer))
+                    } else {
+                        parts.append(part)
+                    }
+                }
+
+                // One that is all zeros has no parts.
+                if count > 0 {
+                    c.setInitializer(variable, c.constNamedStruct(type, list(parts), CUnsignedInt(count)))
+                }
+            }
+
+            variable = c.getNextGlobal(variable)
+        }
+    }
+
+    fn isTable(_ type: LlvmRef) -> Bool {
+        let name = c.getStructName(type)
+        return !name.isNull && ["struct.SableMetadata", "struct.SableValueWitnesses", "struct.SableTypeMetadata"].contains(unsafe { CStr.viewing(name).string })
     }
 
     /// The function code reads such a reference with, inlined wherever it is
     /// called: the module's own.
     static var reference: String => "\"sable.ref\""
 
-    fn defineReference() {
-        let made = function(LlvmNative.reference, functionType(.pointer, [.pointer], variadic: false))
-        c.setLinkage(made, 8)
-        for name in ["alwaysinline", "nounwind"] {
-            c.addAttributeAtIndex(made, .truncating(-1), c.createEnumAttribute(context, kind(name), 0))
-        }
+    /// And what it reads a function of a table with, which is never null nor
+    /// another image's.
+    static var code: String => "\"sable.code\""
 
-        writeReference(made)
+    fn defineReferences() {
+        for name in [LlvmNative.reference, LlvmNative.code] {
+            let made = function(name, functionType(.pointer, [.pointer], variadic: false))
+            c.setLinkage(made, 8)
+            for attribute in ["alwaysinline", "nounwind"] {
+                c.addAttributeAtIndex(made, .truncating(-1), c.createEnumAttribute(context, kind(attribute), 0))
+            }
+
+            if name == LlvmNative.reference {
+                writeReference(made)
+            } else {
+                writeCode(made)
+            }
+        }
+    }
+
+    /// The parameter, where the word it points at is not worked out as code is
+    /// compiled, of a table that is known: the distance would be written into
+    /// the code, where neither end of it is, which no object file can say.
+    fn unknown(_ function: LlvmRef, _ builder: LlvmRef) -> LlvmRef {
+        let type = functionType(.pointer, [.pointer], variadic: false)
+        return c.buildCall2(builder, type, self.function("llvm.strip.invariant.group.p0", type), list([c.getParam(function, 0)]), 1, unnamed)
+    }
+
+    fn writeCode(_ function: LlvmRef) {
+        let block = "".withCString { self.c.createBasicBlockInContext(self.context, $0.pointer) }
+        c.appendExistingBasicBlock(function, block)
+        let builder = c.createBuilderInContext(context)
+        c.positionBuilderAtEnd(builder, block)
+        let from = unknown(function, builder)
+        let bits = c.buildLoad2(builder, i64, from, unnamed)
+        c.setAlignment(bits, 8)
+        attach(bits, LoadFacts.unchanging)
+        _ = c.buildRet(builder, c.buildGep2(builder, i8, from, list([bits]), 1, unnamed))
+        c.disposeBuilder(builder)
     }
 
     /// LLVMInitialExecTLSModel.
@@ -211,8 +367,8 @@ extension LlvmNative {
         let here = block("here")
         let absent = block("absent")
         let builder = c.createBuilderInContext(context)
-        let from = c.getParam(function, 0)
         c.positionBuilderAtEnd(builder, start)
+        let from = unknown(function, builder)
         let bits = c.buildLoad2(builder, i64, from, unnamed)
         c.setAlignment(bits, 8)
         attach(bits, LoadFacts.unchanging)
@@ -233,6 +389,15 @@ extension LlvmNative {
         _ = c.buildRet(builder, nullPointer)
         c.disposeBuilder(builder)
     }
+}
+
+/// What a pointer in a constant is (LlvmNative.placing): an address; a
+/// distance that may be to a word with another image's; or a distance to a
+/// function of this one's.
+enum LlvmPlacing {
+    None
+    Data
+    Code
 }
 
 /// What a shared library defines for others, read from the file the linker

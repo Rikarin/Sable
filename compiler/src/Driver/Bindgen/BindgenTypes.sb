@@ -272,20 +272,28 @@ extension Bindgen {
         return (head, parameters)
     }
 
-    /// A struct's field: as a parameter is, or an inline array, 'CFloat[4]', of C's array.
-    static fn mapField(_ field: ClangNode, _ context: BindgenContext, _ unbindable: [String: String]) -> Mapped {
-        let spelled = Bindgen.strip(Bindgen.qualType(field))
-        guard let (elementSpelling, dimensions) = Bindgen.arrayType(spelled) else {
-            return Bindgen.mapSpelling(spelled, context, unbindable, 0)
+    /// An array's element, and how many of it every dimension makes.
+    static fn arrayOf(_ spelled: String, _ context: BindgenContext) -> (String, Int)? {
+        guard let (element, dimensions) = Bindgen.arrayType(spelled) else {
+            return none
         }
 
-        // The elements of every dimension, as a C# long multiplies them.
         var count = 1
         for part in dimensions.split(omittingEmpty: true, where: { $0 == '[' || $0 == ']' }) {
             count = count &* ((try? Int.parse(part)) ?? 0)
         }
 
-        let element = Bindgen.mapSpelling(Bindgen.strip(elementSpelling), context, unbindable, 0)
+        return (Bindgen.strip(element), count)
+    }
+
+    /// A struct's field: as a parameter is, or an inline array, 'CFloat[4]', of C's array.
+    static fn mapField(_ field: ClangNode, _ context: BindgenContext, _ unbindable: [String: String]) -> Mapped {
+        let spelled = Bindgen.strip(Bindgen.qualType(field))
+        guard let (elementSpelling, count) = Bindgen.arrayOf(spelled, context) else {
+            return Bindgen.mapSpelling(spelled, context, unbindable, 0)
+        }
+
+        let element = Bindgen.mapSpelling(elementSpelling, context, unbindable, 0)
         guard let sable = element.sable else {
             return element
         }
@@ -696,13 +704,8 @@ extension Bindgen {
             return CLayout(size: 0, align: 1, scalars: "int")
         }
 
-        if let (elementSpelling, dimensions) = Bindgen.arrayType(spelled) {
-            var count = 1
-            for part in dimensions.split(omittingEmpty: true, where: { $0 == '[' || $0 == ']' }) {
-                count = count &* ((try? Int.parse(part)) ?? 0)
-            }
-
-            var element = Bindgen.layout(Bindgen.strip(elementSpelling), context, depth + 1)
+        if let (elementSpelling, count) = Bindgen.arrayOf(spelled, context) {
+            var element = Bindgen.layout(elementSpelling, context, depth + 1)
             element.size = element.size &* count
             return element
         }
@@ -771,7 +774,7 @@ extension Bindgen {
     /// A struct's or union's layout as C makes it: fields in order, each at its alignment; a union's members over each other.
     static fn recordLayout(_ record: ClangNode, _ context: BindgenContext, _ depth: Int) -> CLayout {
         if let laidOut = context.ownLayouts[ClangJson.id(record)], laidOut.attribute != none {
-            return CLayout(size: laidOut.size, align: laidOut.align, scalars: "mixed")
+            return CLayout(size: laidOut.size, align: laidOut.align, scalars: "record")
         }
 
         return Bindgen.placed(record, context, depth).layout
@@ -785,7 +788,6 @@ extension Bindgen {
         var end = 0
         var size = 0
         var align = 1
-        var scalars: String? = none
 
         // Microsoft's: the bytes of the type the last bit-field was declared of, and the bits its unit has left.
         var unit = 0
@@ -836,14 +838,12 @@ extension Bindgen {
                     align = align.max(other: bytes)
                 }
 
-                scalars = scalars == none || scalars == "int" ? "int" : "mixed"
                 offsets.append(at)
                 continue
             }
 
             unit = 0
             let layout = Bindgen.layout(Bindgen.strip(Bindgen.qualType(field)), context, depth + 1)
-            scalars = scalars == none || scalars == layout.scalars ? layout.scalars : "mixed"
             align = align.max(other: layout.align)
             if isUnion {
                 offsets.append(0)
@@ -856,7 +856,7 @@ extension Bindgen {
         }
 
         size = size.max(other: (end + 7) / 8)
-        return (layout: CLayout(size: Bindgen.round(size, align), align: align, scalars: scalars ?? "int"), offsets: offsets)
+        return (layout: CLayout(size: Bindgen.round(size, align), align: align, scalars: "record"), offsets: offsets)
     }
 
     /// What clang spells as part of a function's type, after it or before,

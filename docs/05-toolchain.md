@@ -1185,7 +1185,13 @@ array in a struct is an inline array (`CFloat[4]`), a union its storage with a
 property for each member, and bit-fields the units C packs them in, each by
 value: where the target clang reads the header for has them (`-- --target=`, or
 the host's), so a module with bit-fields is one for Windows, or one for the
-other systems. An enum is a struct of its integer, the type it is fixed to (`enum Heat :
+other systems. A union's storage is as large and as aligned as C's, `@align(16)`
+where a member is, and of what C passes the union in by value: a float for
+eight bytes where every member has floats alone (x86-64's System V), but an
+integer on 64-bit Arm where they are of two types, by `#if arch(arm64)`. A
+module for WebAssembly is made with `-- --target=wasm32-wasi`: its C passes a
+union of two members through memory, and a struct or union that holds an
+address, which has 32 bits there, is not bound. An enum is a struct of its integer, the type it is fixed to (`enum Heat :
 long`, `NS_ENUM`) or as wide as clang says it is: C's `int`, or a `long` where
 its constants do not fit in one (`{ A = -1, B = 0xFFFFFFFFu }`, but on Windows,
 #2879). One of a header only included is that

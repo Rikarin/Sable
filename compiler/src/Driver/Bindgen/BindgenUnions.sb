@@ -1,0 +1,260 @@
+module Main
+
+// How C passes a union, and so what its storage in Sable is of.
+//
+// Sable has no fields one over the other, so a union is a struct of storage,
+// which the compiler passes as C passes that struct. The storage has to be
+// what each target's C classes as it does the union: System V's x86-64 looks
+// at every eight bytes, whose register is a float's only where no member has
+// anything else there; Arm's 64-bit C passes one to four floats of one type
+// in float registers, and anything else in general ones; WebAssembly's passes
+// a struct of one scalar as the scalar, but a union of two members through
+// memory; Microsoft's looks at the size alone.
+
+import Sable.Collections
+
+/// A number, an address or a bit-field's bytes in a record, where C has it.
+struct CScalar {
+    let offset: Int
+    let size: Int
+    let align: Int
+    let isFloat: Bool
+}
+
+/// The fields a union's storage is of, one after the other.
+struct UnionStorage {
+    var parts: (element: String, count: Int)[]
+
+    /// Those on 64-bit Arm, where 'parts' would go in float registers and
+    /// the union does not.
+    var onArm: (element: String, count: Int)[] = []
+
+    /// '@packed' or '@align(n)', each on a line.
+    var attributes: String = ""
+
+    /// Why no storage is passed as C passes the union.
+    var reason: String? = none
+}
+
+extension Bindgen {
+    /// The struct or union a type is, through its typedefs.
+    static fn record(of spelled: String, _ context: BindgenContext, _ depth: Int = 0) -> ClangNode? {
+        if depth > 32 || Bindgen.builtin(spelled) != none || Bindgen.fixedWidth(spelled) != none {
+            return none
+        }
+
+        if let nested = context.recordBySpelling[spelled] {
+            return nested
+        }
+
+        if spelled.hasPrefix("struct ") || spelled.hasPrefix("union ") {
+            for (_, record) in context.records where !Bindgen.nameOf(record).isEmpty && Bindgen.tagSpelling(record) == spelled {
+                return record
+            }
+
+            return none
+        }
+
+        guard let typedef = context.typedefs[spelled] else {
+            return none
+        }
+
+        if let declared = Bindgen.taggedId(typedef), let record = context.records[declared] {
+            return record
+        }
+
+        let underlying = Bindgen.strip(Bindgen.underlying(typedef))
+        return underlying == spelled ? none : Bindgen.record(of: underlying, context, depth + 1)
+    }
+
+    /// The scalars of a type at an offset, those of a union's members over each other.
+    static fn scalars(_ spelled: String, at: Int, _ context: BindgenContext, _ into: inout CScalar[]) {
+        let layout = Bindgen.layout(spelled, context, 0)
+        if layout.size == 0 {
+            return
+        }
+
+        if let (element, count) = Bindgen.arrayOf(spelled, context) {
+            let stride = layout.size / count.max(other: 1)
+            for i in 0..<count {
+                Bindgen.scalars(element, at: at + i * stride, context, &into)
+            }
+        } else if let record = Bindgen.record(of: spelled, context) {
+            Bindgen.scalars(record, at: at, context, &into)
+        } else {
+            into.append(CScalar(offset: at, size: layout.size, align: layout.align, isFloat: layout.scalars != "int"))
+        }
+    }
+
+    static fn scalars(_ record: ClangNode, at: Int, _ context: BindgenContext, _ into: inout CScalar[]) {
+        let isUnion = ClangJson.string(record, "tagUsed") == "union"
+        let packed = context.ownLayouts[ClangJson.id(record)]?.attribute == "@packed"
+        let offsets = Bindgen.placed(record, context, 0).offsets
+        var end = 0
+        for (i, field) in Bindgen.fields(record).enumerated() {
+            if Bindgen.isBitfield(field) {
+                let width = Bindgen.bitWidth(field)
+                if width > 0 && !Bindgen.nameOf(field).isEmpty {
+                    let first = offsets[i] / 8
+                    into.append(CScalar(offset: at + first, size: (offsets[i] + width + 7) / 8 - first, align: 1, isFloat: false))
+                }
+
+                continue
+            }
+
+            let spelled = Bindgen.strip(Bindgen.qualType(field))
+            Bindgen.scalars(spelled, at: at + (packed ? end : offsets[i] / 8), context, &into)
+            if packed && !isUnion {
+                end += Bindgen.layout(spelled, context, 0).size
+            }
+        }
+    }
+
+    /// The one float type a type is made of and how many it has, a union as
+    /// many as the member with the most, with nothing between or after them:
+    /// what 64-bit Arm's C calls a homogeneous aggregate, where there are
+    /// four at most.
+    static fn floats(_ spelled: String, _ context: BindgenContext, _ depth: Int = 0) -> (element: String, count: Int)? {
+        if depth > 32 {
+            return none
+        }
+
+        if let (element, count) = Bindgen.arrayOf(spelled, context) {
+            guard count > 0, let each = Bindgen.floats(element, context, depth + 1) else {
+                return none
+            }
+
+            return (element: each.element, count: each.count * count)
+        }
+
+        if let record = Bindgen.record(of: spelled, context) {
+            return Bindgen.floats(record, context, depth + 1)
+        }
+
+        return match Bindgen.layout(spelled, context, 0).scalars {
+            case "f32" => (element: "F32", count: 1)
+            case "f64" => (element: "F64", count: 1)
+            default    => none
+        }
+    }
+
+    static fn floats(_ record: ClangNode, _ context: BindgenContext, _ depth: Int = 0) -> (element: String, count: Int)? {
+        let isUnion = ClangJson.string(record, "tagUsed") == "union"
+        var all: (element: String, count: Int)? = none
+        for field in Bindgen.fields(record) {
+            guard !Bindgen.isBitfield(field), let each = Bindgen.floats(Bindgen.strip(Bindgen.qualType(field)), context, depth + 1) else {
+                return none
+            }
+
+            guard let before = all else {
+                all = each
+                continue
+            }
+
+            if before.element != each.element {
+                return none
+            }
+
+            all = (element: each.element, count: isUnion ? before.count.max(other: each.count) : before.count + each.count)
+        }
+
+        guard let found = all, found.count * (found.element == "F32" ? 4 : 8) == Bindgen.recordLayout(record, context, 0).size else {
+            return none
+        }
+
+        return found
+    }
+
+    /// Whether a record is of one member, and that of one, down to a
+    /// scalar: what WebAssembly's C passes as the scalar.
+    static fn isOneScalar(_ record: ClangNode, _ context: BindgenContext, _ depth: Int = 0) -> Bool {
+        let fields = Bindgen.fields(record)
+        if fields.count != 1 || depth > 32 {
+            return false
+        }
+
+        var spelled = Bindgen.strip(Bindgen.qualType(fields[0]))
+        if let (element, count) = Bindgen.arrayOf(spelled, context) {
+            if count != 1 {
+                return false
+            }
+
+            spelled = element
+        }
+
+        return Bindgen.record(of: spelled, context).map({ Bindgen.isOneScalar($0, context, depth + 1) }) ?? true
+    }
+
+    /// The storage of a union: as large and as aligned as C's, and passed as
+    /// C passes the union.
+    static fn unionStorage(_ node: ClangNode, _ context: BindgenContext) -> UnionStorage {
+        let layout = Bindgen.recordLayout(node, context, 0)
+        var slot = layout.align.min(other: 8)
+        let align = layout.align == 1 ? "" : "@align(\(layout.align))\n"
+        let byMemory = context.target.wasm && !Bindgen.isOneScalar(node, context)
+
+        if let (element, count) = Bindgen.floats(node, context), count <= 4 {
+            let size = element == "F32" ? 4 : 8
+            if count > 1 || !byMemory {
+                return UnionStorage(parts: [(element: element, count: count)], attributes: layout.align > size ? align : layout.align < size ? "@packed\n" + align : "")
+            }
+        }
+
+        let integers = "U\(slot * 8)"
+        let plain = UnionStorage(parts: [(element: integers, count: (layout.size / slot).max(other: 1))], attributes: layout.align > slot ? align : "")
+        if layout.size > 16 || layout.size == 0 {
+            return plain // through memory, whatever it is of
+        }
+
+        if byMemory && layout.size <= 8 {
+            if layout.size == 1 {
+                return UnionStorage(parts: [], reason: "WebAssembly's C passes a union of one byte through memory, and a struct of one in a register")
+            }
+
+            return UnionStorage(parts: [(element: "U8", count: layout.size)], attributes: align)
+        }
+
+        var scalars: CScalar[] = []
+        Bindgen.scalars(node, at: 0, context, &scalars)
+        if scalars.contains(where: { $0.offset % $0.align != 0 }) {
+            // System V passes what has a field C does not align through memory, so the storage has one.
+            return UnionStorage(
+                parts: [(element: "U8", count: 1), (element: "U16", count: 1), (element: "U8", count: layout.size - 3)].filter({ $0.count > 0 }),
+                attributes: "@packed\n" + align
+            )
+        }
+
+        // Floats of a packed union, which takes them where any byte is.
+        var attributes = layout.align > slot ? align : ""
+        if slot < 4 && scalars.contains(where: { $0.isFloat }) {
+            if layout.size % 4 != 0 {
+                return UnionStorage(parts: [], reason: "it is packed, with floats and what is none in it, which no storage is passed as")
+            }
+
+            slot = 4
+            attributes = "@packed\n" + align
+        }
+
+        // Of the slots nothing is in, those at the end are the alignment's to add.
+        var kinds: (element: String, count: Int)[] = []
+        var end = 0
+        for at in stride(from: 0, to: layout.size, by: slot) {
+            let inside = scalars.filter({ $0.offset < at + slot && at < $0.offset + $0.size })
+            if inside.isEmpty && at > 0 && Bindgen.round(end, layout.align) == layout.size {
+                break
+            }
+
+            let element = !inside.isEmpty && inside.allSatisfy({ $0.isFloat }) ? "F\(slot * 8)" : "U\(slot * 8)"
+            if let last = kinds.last, last.element == element {
+                kinds[kinds.count - 1].count += 1
+            } else {
+                kinds.append((element: element, count: 1))
+            }
+
+            end = at + slot
+        }
+
+        let homogeneous = kinds.count == 1 && kinds[0].element.hasPrefix("F") && kinds[0].count <= 4 && end == layout.size
+        return UnionStorage(parts: kinds, onArm: homogeneous ? [(element: "U\(slot * 8)", count: kinds[0].count)] : [], attributes: attributes)
+    }
+}

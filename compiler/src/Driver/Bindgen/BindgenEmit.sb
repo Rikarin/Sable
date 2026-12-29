@@ -21,46 +21,25 @@ struct BitField {
 }
 
 extension Bindgen {
-    /// A union: storage as large and as aligned as C's — of floats when
-    /// every member is floats of one kind, as C passes it then — and a
-    /// property and an initializer for each member.
+    /// A union: storage as large and as aligned as C's, which C passes as it
+    /// does the union (unionStorage), and a property and an initializer for
+    /// each member.
     static fn emitUnion(_ body: TextBuilder, _ node: ClangNode, _ name: String, _ context: BindgenContext, _ unbindable: [String: String]) {
-        let layout = Bindgen.recordLayout(node, context, 0)
-        var element = "U64"
-        var size = 8
-        if layout.scalars == "f32" {
-            element = "F32"
-            size = 4
-        } else if layout.scalars == "f64" {
-            element = "F64"
-            size = 8
-        } else if layout.align == 1 {
-            element = "U8"
-            size = 1
-        } else if layout.align == 2 {
-            element = "U16"
-            size = 2
-        } else if layout.align == 4 {
-            element = "U32"
-            size = 4
+        let storage = Bindgen.unionStorage(node, context)
+        let fields = { (parts: (element: String, count: Int)[]) in
+            parts.enumerated().map({ "    public var storage\($0.offset == 0 ? "" : "\($0.offset)"): \($0.element.element)[\($0.element.count)] = \(Bindgen.zero("\($0.element.element)[\($0.element.count)]", context))\n" }).joined(separator: "")
         }
 
-        let count = (layout.size / size).max(other: 1)
-        var zeros: String[] = []
-        for _ in 0..<count {
-            zeros.append(element == "F32" || element == "F64" ? "0.0" : "0")
+        body.append("\n/// C's union '\(name)': its storage, and each member's view of it.\n\(storage.attributes)public struct \(name) {\n")
+        if storage.onArm.isEmpty {
+            body.append(fields(storage.parts))
+        } else {
+            // Floats of two types: 64-bit Arm's C passes them in a general register, x86-64's in a float's.
+            body.append("    #if arch(arm64)\n\(fields(storage.onArm))    #else\n\(fields(storage.parts))    #endif\n")
         }
 
-        let zero = "[" + zeros.joined(separator: ", ") + "]"
-        // A member may be aligned to more than an element of the storage is.
-        var attribute = layout.align > size ? "@align(\(layout.align))\n" : ""
-        if let own = context.ownLayouts[ClangJson.id(node)], let given = own.attribute {
-            attribute = given + "\n"
-        }
-
-        body.append("\n/// C's union '\(name)': its storage, and each member's view of it.\n\(attribute)public struct \(name) {\n")
-        body.append("    public var storage: \(element)[\(count)]\n\n    public init() {\n        storage = \(zero)\n    }\n")
-        Bindgen.unionBitFields(body, Bindgen.fields(node).filter { Bindgen.isBitfield($0) }, zero, context, unbindable)
+        body.append("\n    public init() { }\n")
+        Bindgen.unionBitFields(body, Bindgen.fields(node).filter { Bindgen.isBitfield($0) }, context, unbindable)
         for field in Bindgen.fields(node) {
             if Bindgen.isBitfield(field) {
                 continue
@@ -68,7 +47,7 @@ extension Bindgen {
 
             let member = Bindgen.fieldName(field, context)
             let type = Bindgen.mapField(field, context, unbindable).sable ?? ""
-            body.append("\n    public init(\(member): \(type)) {\n        storage = \(zero)\n        self.\(member) = \(member)\n    }\n")
+            body.append("\n    public init(\(member): \(type)) {\n        self.\(member) = \(member)\n    }\n")
             var getter = ""
             var setter = ""
             if type.hasSuffix("]") {
@@ -160,7 +139,7 @@ extension Bindgen {
     /// A union's bit-fields, each from the union's first bit: a view of the
     /// storage as each unit they are declared of, and a property and an
     /// initializer for each.
-    static fn unionBitFields(_ body: TextBuilder, _ fields: ClangNode[], _ zero: String, _ context: BindgenContext, _ unbindable: [String: String]) {
+    static fn unionBitFields(_ body: TextBuilder, _ fields: ClangNode[], _ context: BindgenContext, _ unbindable: [String: String]) {
         var viewed: Set<String> = Set()
         for field in fields {
             let given = Bindgen.nameOf(field)
@@ -188,7 +167,7 @@ extension Bindgen {
 
             let member = Bindgen.identifier(given)
             let type = Bindgen.bitFieldType(field, unit, context, unbindable)
-            body.append("\n    public init(\(member): \(type)) {\n        storage = \(zero)\n        self.\(member) = \(member)\n    }\n")
+            body.append("\n    public init(\(member): \(type)) {\n        self.\(member) = \(member)\n    }\n")
             let bytes = Bindgen.bitFieldBytes(field, context)
             Bindgen.bitField(body, BitField(node: field, offset: 0, width: Bindgen.bitWidth(field), bytes: bytes), [(name: view, at: 0, bytes: bytes)], context, unbindable)
         }

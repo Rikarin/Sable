@@ -85,3 +85,293 @@ struct holds { char c; void *p; };
 union either { void (*call)(int); long long wide; };
 struct outer { union either e; };
 void take(struct sizes s, const struct holds *h);
+//=== a-union-is-passed-as-each-targets-c-passes-it
+//@ steps
+// #3033: a union of a float and a double was in a general register on x86-64 but for Windows, where C has
+// it in a float's. The IR of a call is held to clang's for each target. The binding is the same for all but
+// WebAssembly, whose C passes a union of two members through memory.
+sable bindgen lib.h --module Lib -o lib.sb | -
+file lib.sb | grep ^@(align|packed)|^public struct|storage|#|^//  
+sable bindgen lib.h --module Lib -o wasm.sb -- --target=wasm32-wasi | -
+$ {python} -I calls.py
+sable build --emit llvm-ir --target x86_64-unknown-linux-gnu calls.sb -o x86_64-unknown-linux-gnu.ll | -
+sable build --emit llvm-ir --target x86_64-apple-darwin calls.sb -o x86_64-apple-darwin.ll | -
+sable build --emit llvm-ir --target x86_64-pc-windows-msvc calls.sb -o x86_64-pc-windows-msvc.ll | -
+sable build --emit llvm-ir --target aarch64-unknown-linux-gnu calls.sb -o aarch64-unknown-linux-gnu.ll | -
+sable build --emit llvm-ir --target aarch64-apple-darwin calls.sb -o aarch64-apple-darwin.ll | -
+sable build --emit llvm-ir --target aarch64-pc-windows-msvc calls.sb -o aarch64-pc-windows-msvc.ll | -
+sable build --emit llvm-ir --target wasm32-wasi wasmcalls.sb -o wasm32-wasi.ll | -
+$ {python} -I registers.py x86_64-unknown-linux-gnu x86_64-apple-darwin x86_64-pc-windows-msvc aarch64-unknown-linux-gnu aarch64-apple-darwin aarch64-pc-windows-msvc wasm32-wasi
+//--- lib.h
+struct __attribute__((aligned(16))) V { float v[4]; };
+struct __attribute__((aligned(16))) One { float one; };
+struct __attribute__((packed)) Tight { char c; int i; };
+union fd { float f; double d; };
+union dl { double d[2]; struct { double a; long long b; } s; };
+union fdd { double d[2]; struct { float a; double b; } s; };
+union f4 { float f[4]; struct { float x, y; } s; };
+union fi { float f[2]; struct { float x; int y; } s; };
+struct nest { float z; union fi u; };
+union vi { struct V v; int i; };
+union vf { struct V v; float f; };
+union pad { struct One one; float f; };
+union tight { struct Tight t; char c; };
+union wide { struct Tight t; int i; };
+union four { int i; float f; };
+union two { float f, g; };
+union one { int i; };
+union bits { double d; unsigned low : 3; };
+union big { int a[8]; double d[4]; };
+union floats { float a[8]; double d[4]; };
+union doubles { double d[4]; double x; };
+#define BOTH(kind, name) void take_##name(kind name v); kind name give_##name(void); double check_##name(kind name v, double after);
+BOTH(union, fd) BOTH(union, dl) BOTH(union, fdd) BOTH(union, f4) BOTH(union, fi) BOTH(struct, nest) BOTH(union, vi) BOTH(union, vf) BOTH(union, pad)
+BOTH(union, tight) BOTH(union, wide) BOTH(union, four) BOTH(union, two) BOTH(union, one) BOTH(union, bits) BOTH(union, big) BOTH(union, floats) BOTH(union, doubles)
+//--- calls.py
+import re
+names = re.findall(r"BOTH\(\w+, (\w+)\)", open("lib.h").read().split("after);")[1])
+for binding, to in [("lib.sb", "calls.sb"), ("wasm.sb", "wasmcalls.sb")]:
+    with open(to, "w", newline="\n") as calls:
+        calls.write(open(binding).read() + '\n@export("go")\npublic fn go() {\n')
+        calls.write("".join(f"    take_{n}({n}())\n    _ = give_{n}()\n" for n in names) + "}\n\nfn main() { }\n")
+//--- registers.py
+# What each target's C passes the unions in, by clang's IR of the header and Sable's of its binding: 'x' a float's
+# register, 'i' a general one, 'pair' two of those from an even one, or memory.
+import re, subprocess, sys
+NAMES = re.findall(r"BOTH\((\w+), (\w+)\)", open("lib.h").read().split("after);")[1])
+def split(text):
+    parts, depth, start = [], 0, 0
+    for i, c in enumerate(text + ","):
+        depth += 1 if c in "([{<" else -1 if c in ")]}>" else 0
+        if c == "," and depth == 0:
+            parts.append(text[start:i].strip())
+            start = i + 1
+    return [p for p in parts if p]
+def registers(type, structs, arm):
+    type = type.strip()
+    if type.startswith("ptr"):
+        return ["memory"]
+    if m := re.match(r"\[(\d+) x (.*)\]", type):
+        return registers(m[2], structs, arm) * int(m[1])
+    if m := re.match(r"%[\w.]+", type):
+        return registers(structs[m[0]], structs, arm)
+    if type.startswith("{"):
+        return [r for p in split(type[1:type.rindex("}")]) for r in registers(p, structs, arm)]
+    if m := re.match(r"i(\d+)", type):
+        return ["i"] if int(m[1]) <= 64 else ["pair"] if arm else ["i", "i"]
+    return ["x"] if re.match(r"float|double|<", type) else []
+def read(ir, arm):
+    structs = dict(re.findall(r"^(%[\w.]+) = type (.*)$", ir, re.M))
+    found = {}
+    for m in re.finditer(r'^declare (?:dso_local )?(.*?) ?@"?((?:take|give)_\w+)"?\((.*)\)', ir, re.M):
+        types = split(re.sub(r"\bnoundef ", "", m[3])) if m[1].endswith("void") else [m[1]]
+        found[m[2]] = " ".join(r for t in types for r in registers(t, structs, arm))
+    return found
+with open("calls.c", "w") as calls:
+    calls.write('#include "lib.h"\n' + "".join(f"void call_{n}({k} {n} *p) {{ take_{n}(*p); *p = give_{n}(); }}\n" for k, n in NAMES))
+for target in sys.argv[1:]:
+    arm = target.startswith("aarch64")
+    wasm = target.startswith("wasm32")
+    def run(*command):
+        return subprocess.run(command, capture_output=True, text=True, check=True).stdout
+    given = run("clang", "-O1", "-w", "-S", "-emit-llvm", "--target=" + target, "-o", "-", "calls.c")
+    c, ours = read(given, arm), read(open(f"{target}.ll").read(), arm)
+    print(target)
+    for _, n in NAMES:
+        for way in ("take_" + n, "give_" + n):
+            if c[way] != ours.get(way):
+                print(f"  {way}: C {c[way]}, Sable {ours.get(way)}")
+    print("  " + ", ".join(f"{n} {c['take_' + n]}" for _, n in NAMES))
+//=== a-union-webassemblys-c-passes-as-no-struct-is-not-bound
+//@ steps
+// #3033: a union of two members goes through memory there, and a struct of one byte cannot.
+sable bindgen lib.h --module Lib -o lib.sb -- --target=wasm32-wasi | -
+file lib.sb | grep ^@align|^public|storage|^//  
+//--- lib.h
+union byte { char c; unsigned char u; };
+union single { unsigned char u[1]; };
+union inside { union { short s; int i; } in; };
+void take(union byte b, union single s, union inside i);
+//=== a-union-given-by-value-arrives
+//@ steps
+// #3033: the same unions, given to C and back on the machine the test runs on, each with a number after
+// it, whose register the union's own may take.
+sable bindgen lib.h --module Lib -o src/lib.sb | -
+$ {python} -I native.py
+sable run -q
+//--- lib.h
+struct __attribute__((aligned(16))) V { float v[4]; };
+struct __attribute__((aligned(16))) One { float one; };
+struct __attribute__((packed)) Tight { char c; int i; };
+union fd { float f; double d; };
+union dl { double d[2]; struct { double a; long long b; } s; };
+union fdd { double d[2]; struct { float a; double b; } s; };
+union f4 { float f[4]; struct { float x, y; } s; };
+union fi { float f[2]; struct { float x; int y; } s; };
+struct nest { float z; union fi u; };
+union vi { struct V v; int i; };
+union vf { struct V v; float f; };
+union pad { struct One one; float f; };
+union tight { struct Tight t; char c; };
+union wide { struct Tight t; int i; };
+union four { int i; float f; };
+union two { float f, g; };
+union one { int i; };
+union bits { double d; unsigned low : 3; };
+union big { int a[8]; double d[4]; };
+union floats { float a[8]; double d[4]; };
+union doubles { double d[4]; double x; };
+#define BOTH(kind, name) void take_##name(kind name v); kind name give_##name(void); double check_##name(kind name v, double after);
+BOTH(union, fd) BOTH(union, dl) BOTH(union, fdd) BOTH(union, f4) BOTH(union, fi) BOTH(struct, nest) BOTH(union, vi) BOTH(union, vf) BOTH(union, pad)
+BOTH(union, tight) BOTH(union, wide) BOTH(union, four) BOTH(union, two) BOTH(union, one) BOTH(union, bits) BOTH(union, big) BOTH(union, floats) BOTH(union, doubles)
+//--- lib.c
+#include "lib.h"
+#include <string.h>
+void take_fd(union fd v) { (void)v; }
+union fd give_fd(void) { union fd v; memset(&v, 0, sizeof v); v.d = 1.5; return v; }
+double check_fd(union fd v, double after) { return (v.d == 1.5) * 1000 + after; }
+void take_dl(union dl v) { (void)v; }
+union dl give_dl(void) { union dl v; memset(&v, 0, sizeof v); v.s.b = 7; return v; }
+double check_dl(union dl v, double after) { return (v.s.b == 7) * 1000 + after; }
+void take_fdd(union fdd v) { (void)v; }
+union fdd give_fdd(void) { union fdd v; memset(&v, 0, sizeof v); v.d[1] = 2.5; return v; }
+double check_fdd(union fdd v, double after) { return (v.d[1] == 2.5) * 1000 + after; }
+void take_f4(union f4 v) { (void)v; }
+union f4 give_f4(void) { union f4 v; memset(&v, 0, sizeof v); v.f[3] = 3.5; return v; }
+double check_f4(union f4 v, double after) { return (v.f[3] == 3.5) * 1000 + after; }
+void take_fi(union fi v) { (void)v; }
+union fi give_fi(void) { union fi v; memset(&v, 0, sizeof v); v.s.y = 9; return v; }
+double check_fi(union fi v, double after) { return (v.s.y == 9) * 1000 + after; }
+void take_nest(struct nest v) { (void)v; }
+struct nest give_nest(void) { struct nest v; memset(&v, 0, sizeof v); v.u.s.y = 11; return v; }
+double check_nest(struct nest v, double after) { return (v.u.s.y == 11) * 1000 + after; }
+void take_vi(union vi v) { (void)v; }
+union vi give_vi(void) { union vi v; memset(&v, 0, sizeof v); v.v.v[3] = 4.5; return v; }
+double check_vi(union vi v, double after) { return (v.v.v[3] == 4.5) * 1000 + after; }
+void take_vf(union vf v) { (void)v; }
+union vf give_vf(void) { union vf v; memset(&v, 0, sizeof v); v.v.v[2] = 5.5; return v; }
+double check_vf(union vf v, double after) { return (v.v.v[2] == 5.5) * 1000 + after; }
+void take_pad(union pad v) { (void)v; }
+union pad give_pad(void) { union pad v; memset(&v, 0, sizeof v); v.one.one = 6.5; return v; }
+double check_pad(union pad v, double after) { return (v.one.one == 6.5) * 1000 + after; }
+void take_tight(union tight v) { (void)v; }
+union tight give_tight(void) { union tight v; memset(&v, 0, sizeof v); v.t.i = 70000; return v; }
+double check_tight(union tight v, double after) { return (v.t.i == 70000) * 1000 + after; }
+void take_wide(union wide v) { (void)v; }
+union wide give_wide(void) { union wide v; memset(&v, 0, sizeof v); v.t.i = -70000; return v; }
+double check_wide(union wide v, double after) { return (v.t.i == -70000) * 1000 + after; }
+void take_four(union four v) { (void)v; }
+union four give_four(void) { union four v; memset(&v, 0, sizeof v); v.f = 7.5; return v; }
+double check_four(union four v, double after) { return (v.f == 7.5) * 1000 + after; }
+void take_two(union two v) { (void)v; }
+union two give_two(void) { union two v; memset(&v, 0, sizeof v); v.g = 8.5; return v; }
+double check_two(union two v, double after) { return (v.g == 8.5) * 1000 + after; }
+void take_one(union one v) { (void)v; }
+union one give_one(void) { union one v; memset(&v, 0, sizeof v); v.i = 12; return v; }
+double check_one(union one v, double after) { return (v.i == 12) * 1000 + after; }
+void take_bits(union bits v) { (void)v; }
+union bits give_bits(void) { union bits v; memset(&v, 0, sizeof v); v.d = 9.5; return v; }
+double check_bits(union bits v, double after) { return (v.d == 9.5) * 1000 + after; }
+void take_big(union big v) { (void)v; }
+union big give_big(void) { union big v; memset(&v, 0, sizeof v); v.a[7] = 13; return v; }
+double check_big(union big v, double after) { return (v.a[7] == 13) * 1000 + after; }
+void take_floats(union floats v) { (void)v; }
+union floats give_floats(void) { union floats v; memset(&v, 0, sizeof v); v.a[7] = 10.5; return v; }
+double check_floats(union floats v, double after) { return (v.a[7] == 10.5) * 1000 + after; }
+void take_doubles(union doubles v) { (void)v; }
+union doubles give_doubles(void) { union doubles v; memset(&v, 0, sizeof v); v.d[3] = 11.5; return v; }
+double check_doubles(union doubles v, double after) { return (v.d[3] == 11.5) * 1000 + after; }
+//--- native.py
+import os, shutil, subprocess
+os.makedirs("c", exist_ok=True)
+subprocess.run(["clang", "-O1", "-w", "-I.", "-c", "lib.c", "-o", "lib.o"], check=True)
+made = "c/lib_c.lib" if os.name == "nt" else "c/liblib_c.a"
+subprocess.run([shutil.which("llvm-ar") or "ar", "rcs", made, "lib.o"], check=True, stdout=subprocess.DEVNULL)
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    linkedLibraries: [.library("lib_c", paths: ["c"])],
+}
+//--- src/main.sb
+module Main
+
+import Lib
+import Sable.Interop
+
+fn main() {
+    var of_fd = give_fd()
+    print("fd \(of_fd.d) \(check_fd(of_fd, 0.5))")
+    of_fd.d = 0
+    print(check_fd(of_fd, 0.25))
+    var of_dl = give_dl()
+    print("dl \(of_dl.s.b) \(check_dl(of_dl, 0.5))")
+    of_dl.s.b = 0
+    print(check_dl(of_dl, 0.25))
+    var of_fdd = give_fdd()
+    print("fdd \(of_fdd.d[1]) \(check_fdd(of_fdd, 0.5))")
+    of_fdd.d[1] = 0
+    print(check_fdd(of_fdd, 0.25))
+    var of_f4 = give_f4()
+    print("f4 \(of_f4.f[3]) \(check_f4(of_f4, 0.5))")
+    of_f4.f[3] = 0
+    print(check_f4(of_f4, 0.25))
+    var of_fi = give_fi()
+    print("fi \(of_fi.s.y) \(check_fi(of_fi, 0.5))")
+    of_fi.s.y = 0
+    print(check_fi(of_fi, 0.25))
+    var of_nest = give_nest()
+    print("nest \(of_nest.u.s.y) \(check_nest(of_nest, 0.5))")
+    of_nest.u.s.y = 0
+    print(check_nest(of_nest, 0.25))
+    var of_vi = give_vi()
+    print("vi \(of_vi.v.v[3]) \(check_vi(of_vi, 0.5))")
+    of_vi.v.v[3] = 0
+    print(check_vi(of_vi, 0.25))
+    var of_vf = give_vf()
+    print("vf \(of_vf.v.v[2]) \(check_vf(of_vf, 0.5))")
+    of_vf.v.v[2] = 0
+    print(check_vf(of_vf, 0.25))
+    var of_pad = give_pad()
+    print("pad \(of_pad.one.one) \(check_pad(of_pad, 0.5))")
+    of_pad.one.one = 0
+    print(check_pad(of_pad, 0.25))
+    var of_tight = give_tight()
+    print("tight \(of_tight.t.i) \(check_tight(of_tight, 0.5))")
+    of_tight.t.i = 0
+    print(check_tight(of_tight, 0.25))
+    var of_wide = give_wide()
+    print("wide \(of_wide.t.i) \(check_wide(of_wide, 0.5))")
+    of_wide.t.i = 0
+    print(check_wide(of_wide, 0.25))
+    var of_four = give_four()
+    print("four \(of_four.f) \(check_four(of_four, 0.5))")
+    of_four.f = 0
+    print(check_four(of_four, 0.25))
+    var of_two = give_two()
+    print("two \(of_two.g) \(check_two(of_two, 0.5))")
+    of_two.g = 0
+    print(check_two(of_two, 0.25))
+    var of_one = give_one()
+    print("one \(of_one.i) \(check_one(of_one, 0.5))")
+    of_one.i = 0
+    print(check_one(of_one, 0.25))
+    var of_bits = give_bits()
+    print("bits \(of_bits.d) \(check_bits(of_bits, 0.5))")
+    of_bits.d = 0
+    print(check_bits(of_bits, 0.25))
+    var of_big = give_big()
+    print("big \(of_big.a[7]) \(check_big(of_big, 0.5))")
+    of_big.a[7] = 0
+    print(check_big(of_big, 0.25))
+    var of_floats = give_floats()
+    print("floats \(of_floats.a[7]) \(check_floats(of_floats, 0.5))")
+    of_floats.a[7] = 0
+    print(check_floats(of_floats, 0.25))
+    var of_doubles = give_doubles()
+    print("doubles \(of_doubles.d[3]) \(check_doubles(of_doubles, 0.5))")
+    of_doubles.d[3] = 0
+    print(check_doubles(of_doubles, 0.25))
+}

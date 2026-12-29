@@ -22,21 +22,40 @@ import Sable.Syntax
 extension SilGen {
     /// The instance property of a type that meets a protocol's: its own, or
     /// a superclass's.
-    static fn findField(_ concrete: NamedTypeSymbol, meeting requirement: FieldSymbol) -> FieldSymbol? {
+    static fn findField(_ concrete: NamedTypeSymbol, meeting requirement: FieldSymbol) -> FieldSymbol? => ownProperty(concrete, requirement, isStatic: false)
+
+    /// A type's own property, instance or static, or a superclass's, that
+    /// meets a protocol's.
+    static fn ownProperty(_ concrete: NamedTypeSymbol, _ requirement: FieldSymbol, isStatic: Bool) -> FieldSymbol? {
         var sight = ConformanceSight(concrete, meeting: requirement)
         let rule = WitnessRule(concrete, requirement)
         var type: NamedTypeSymbol? = concrete.originalDefinition
         while let at = type {
+            var best: FieldSymbol? = none
             for member in at.members {
-                if let found = member as? FieldSymbol, found.name == requirement.name && !found.isStatic && sight.counts(found) && rule.allows(found) {
-                    return found
+                if let found = member as? FieldSymbol, found.name == requirement.name, found.isStatic == isStatic, sight.counts(found), rule.allows(found) {
+                    best = SilGen.moreAsked(found, than: best)
                 }
+            }
+
+            if best != none {
+                return best
             }
 
             type = at.superclassDefinition
         }
 
         return none
+    }
+
+    /// Of a member and the best so far, the one whose extension asks more
+    /// of the type, or else the one found first (#2596, #6643).
+    static fn moreAsked<Member: Symbol>(_ member: Member, than best: Member?) -> Member {
+        guard let earlier = best else {
+            return member
+        }
+
+        return Binder.moreAsked(member, earlier) === member ? member : earlier
     }
 
     /// The protocol a property is a requirement of, or whose extension gives
@@ -344,11 +363,16 @@ extension SilGen {
     /// a protocol gives, where the array's own indexing of its elements does
     /// not meet it; none where that does.
     public fn arraySubscript(_ array: ArrayTypeSymbol, _ requirement: FunctionSymbol) -> FunctionSymbol? {
+        var best: FunctionSymbol? = none
         for member in compilation.arrayMembersMeeting(array, requirement, SilGen.owner(requirement)) {
             if let f = member as? FunctionSymbol, f.functionKind == .Subscript, !f.isStatic, SilGen.sameLabels(f, requirement), SilGen.parametersFit(f, requirement),
                 SilGen.parameterFits(f.returnType, requirement.returnType) {
-                return f
+                best = SilGen.moreAsked(f, than: best)
             }
+        }
+
+        if best != none {
+            return best
         }
 
         guard let fallback = arrayImplementation(array, requirement), fallback.functionKind == .Subscript, fallback.containingSymbol is ExtensionSymbol,
@@ -375,29 +399,24 @@ extension SilGen {
 
     /// The instance property an array extension gives arrays of this kind
     /// that meets a protocol's.
-    public fn arrayProperty(_ array: ArrayTypeSymbol, _ requirement: FieldSymbol) -> FieldSymbol? {
-        let rule = compilation.arrayRule(array, requirement, ConformanceSight.protocolOf(requirement))
-        for member in compilation.arrayMembersMeeting(array, requirement, ConformanceSight.protocolOf(requirement)) {
-            if let f = member as? FieldSymbol, !f.isStatic, rule?.allows(f) ?? true {
-                return f
+    public fn arrayProperty(_ array: ArrayTypeSymbol, _ requirement: FieldSymbol) -> FieldSymbol? => arrayProperty(array, requirement, isStatic: false)
+
+    private fn arrayProperty(_ array: ArrayTypeSymbol, _ requirement: FieldSymbol, isStatic: Bool) -> FieldSymbol? {
+        let proto = ConformanceSight.protocolOf(requirement)
+        let rule = compilation.arrayRule(array, requirement, proto)
+        var best: FieldSymbol? = none
+        for member in compilation.arrayMembersMeeting(array, requirement, proto) {
+            if let f = member as? FieldSymbol, f.isStatic == isStatic, rule?.allows(f) ?? true {
+                best = SilGen.moreAsked(f, than: best)
             }
         }
 
-        return none
+        return best
     }
 
     /// The static property an array extension gives arrays of this kind that
     /// meets a protocol's.
-    public fn arrayStaticProperty(_ array: ArrayTypeSymbol, _ requirement: FieldSymbol) -> FieldSymbol? {
-        let rule = compilation.arrayRule(array, requirement, ConformanceSight.protocolOf(requirement))
-        for member in compilation.arrayMembersMeeting(array, requirement, ConformanceSight.protocolOf(requirement)) {
-            if let f = member as? FieldSymbol, f.isStatic, rule?.allows(f) ?? true {
-                return f
-            }
-        }
-
-        return none
-    }
+    public fn arrayStaticProperty(_ array: ArrayTypeSymbol, _ requirement: FieldSymbol) -> FieldSymbol? => arrayProperty(array, requirement, isStatic: true)
 
     /// Whether the method is another requirement's, told apart from this
     /// one by its labels or, where the labels are alike, by its parameters'

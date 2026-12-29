@@ -1812,6 +1812,11 @@ extension<Element, N: Int> Element[N] {
 - A subscript it gives arrays is reached by its label, `xs[at: 1]`, by another
   number of indices, `xs[1, 2]`, or by one that is no integer: of its own type,
   a closure or an implicit member. `xs[1]` is always the array's own.
+- Extensions of different arrays may each give a member of one name: a use
+  means the one for its value, and of two that are, the one that asks more,
+  `extension Int[]` before `extension<T> T[]`, for a method, a property and a
+  subscript alike. A use of two of which neither asks all that the other does
+  is ambiguous (S3008).
 
 An optional is extended the same way: `extension<T: Debug> T?: P { }` is
 `extension Optional: P where Wrapped: Debug { }`, with `T` for `Wrapped`, and

@@ -13,11 +13,12 @@ import Sable.Syntax
 extension Binder {
     /// Of what two extensions of one type, or of one protocol, give, the one
     /// whose extension asks more: 'extension N where Self: K' over a plain
-    /// 'extension N'. None where neither asks all that the other does, or
-    /// both ask the same.
+    /// 'extension N'. Two of arrays are two of one type, 'extension Int[]'
+    /// and 'extension<T> T[]', where they are of one kind (#6643). None where
+    /// neither asks all that the other does, or both ask the same.
     public static fn moreAsked(_ first: Symbol, _ second: Symbol) -> Symbol? {
         guard let one = first.containingSymbol as? ExtensionSymbol, let other = second.containingSymbol as? ExtensionSymbol,
-            one !== other, one.extendedType.originalDefinition === other.extendedType.originalDefinition else {
+            one !== other, one.extendedType.originalDefinition === other.extendedType.originalDefinition || Binder.areOfOneArrayKind(one, other) else {
             return none
         }
 
@@ -25,9 +26,24 @@ extension Binder {
         return firstAsks == Binder.asksAll(of: one, other) ? none : firstAsks ? first : second
     }
 
+    /// Whether two extensions are of arrays of one kind. Each has a type of
+    /// its own that holds its members, with its own type parameters.
+    static fn areOfOneArrayKind(_ one: ExtensionSymbol, _ other: ExtensionSymbol) -> Bool {
+        guard let first = one.extendedType.extendedArray, let second = other.extendedType.extendedArray else {
+            return false
+        }
+
+        return first.arrayKind == second.arrayKind
+    }
+
     /// Whether what meets the one extension's 'where' clause meets the
-    /// other's.
+    /// other's; of two of arrays, whether every array of the one is of the
+    /// other.
     static fn asksAll(of other: ExtensionSymbol, _ one: ExtensionSymbol) -> Bool {
+        if one.extendedType !== other.extendedType, Binder.areOfOneArrayKind(one, other) {
+            return Binder.asksAll(of: other.extendedType, one.extendedType)
+        }
+
         if !other.isConstrained {
             return true
         }
@@ -38,6 +54,42 @@ extension Binder {
             && other.copyingParameters.allSatisfy({ parameter in
                 one.copyableParameters.contains(where: { $0 === parameter })
             })
+    }
+
+    /// Whether the array extension 'one' is of is for nothing that the
+    /// other's is not for.
+    private static fn asksAll(of other: NamedTypeSymbol, _ one: NamedTypeSymbol) -> Bool {
+        guard let array = one.extendedArray else {
+            return false
+        }
+
+        // 'extension<T> T[] where T == Int' is of the Int[].
+        let known = TypeEquivalence.forRequirements(one.sameTypeRequirements, one.conformanceRequirements)
+        let extended = ArrayTypeSymbol(known.canonical(array.elementType), array.arrayKind, capacity: array.capacity, capacityParameter: array.capacityParameter)
+        guard let found = Compilation.matchArray(other, extended), Compilation.unmet(other, found, known) == none else {
+            return false
+        }
+
+        return Binder.takesMoveOnly(other, found, known) == none
+    }
+
+    /// The type parameter of an array extension that is to be copyable and
+    /// is given a move-only type, if one is.
+    private static fn takesMoveOnly(_ carrier: NamedTypeSymbol, _ given: TypeSubstitution, _ known: TypeEquivalence?) -> TypeParameterSymbol? {
+        return carrier.typeParameters.first(where: { parameter in
+            !parameter.allowsNoncopyable && (given.lookup(parameter).map { Copyability.isNoncopyable($0, in: known) } ?? false)
+        })
+    }
+
+    /// Whether an extension that gives a member holds for what the member is
+    /// used on. An array's is known to, but for a '~Copyable' element, which
+    /// is not what an extension that does not say so is written for.
+    private fn holds(_ ext: ExtensionSymbol, _ arguments: TypeSubstitution) -> Bool {
+        if ext.extendedType.extendedArray != none {
+            return Binder.takesMoveOnly(ext.extendedType, arguments, conversions.equivalence) == none
+        }
+
+        return ext.unmet(arguments, conversions.equivalence) == none
     }
 
     /// The members of a name with one alone of the computed properties that
@@ -51,7 +103,10 @@ extension Binder {
         }
 
         let arguments = substitution.parameters.isEmpty ? type.map({ TypeSubstitution.forType($0) }) ?? substitution : substitution
-        let met = given.filter { ($0.containingSymbol as? ExtensionSymbol)?.unmet(arguments, conversions.equivalence) == none }
+        let met = given.filter { member in
+            (member.containingSymbol as? ExtensionSymbol).map({ self.holds($0, arguments) }) ?? true
+        }
+
         guard var chosen = met.first else {
             return members
         }
@@ -67,11 +122,10 @@ extension Binder {
                     continue
                 }
 
-                let name = one.extendedType.name
                 var diagnostic = SableDiagnostic.error(
                     .ERR_AmbiguousOverload,
                     at.span,
-                    "'\(chosen.name)' is ambiguous between that of 'extension \(name)\(ConformanceChecker.asked(one))' and that of 'extension \(name)\(ConformanceChecker.asked(two))': "
+                    "'\(chosen.name)' is ambiguous between that of '\(Binder.written(one))' and that of '\(Binder.written(two))': "
                     + "both hold here, and neither asks all that the other does"
                 )
                 for contender in [chosen, other] {
@@ -90,6 +144,19 @@ extension Binder {
         return members.filter { member in
             member === chosen || !given.contains(where: { $0 === member }) || Binder.sameCondition(member, chosen)
         }
+    }
+
+    /// An extension as it is written: 'extension Optional where Wrapped ==
+    /// Int', 'extension<T: Debug> T[]'.
+    static fn written(_ ext: ExtensionSymbol) -> String {
+        let type = ext.extendedType
+        if type.extendedArray == none {
+            return "extension \(type.name)\(ConformanceChecker.asked(ext))"
+        }
+
+        let text = DeclarationText()
+        let parameters = text.typeParameters(type.typeParameters.filter { $0.name != TypeParameterSymbol.capacityName })
+        return "extension\(parameters) \(ConformanceChecker.written(type))\(text.clause(type.sameTypeRequirements, type.conformanceRequirements, []))"
     }
 
     /// Whether two members are of constrained extensions that ask the same.

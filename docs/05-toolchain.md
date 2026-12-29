@@ -6003,7 +6003,8 @@ and every target machine is made by it: sections, `UseInitArray`, `EmitAddrsig`
 tuning (`llvm::DebuggerKind`: LLDB on every target, as clang's `-glldb`, where
 clang's driver would choose GDB off Apple's systems; CodeView is not tuned, and
 Windows is given the same) and `ObjectFilenameForDebug` (CodeView's
-`S_OBJNAME`: the unit's name, not the object's path, which would make the same
+`S_OBJNAME`: the unit's name, or a part's file, which its key has (#6640), not
+the object's path, which would make the same
 unit another object in every folder, nor its file's name, which is a hash of
 how it was made). The command line clang leaves out of CodeView
 (`-gno-codeview-command-line`) is left out here. Without `UseInitArray` LLVM

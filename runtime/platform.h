@@ -894,6 +894,17 @@ static int64_t socket_send_file(PlatformSocket socket, PlatformFile file, int64_
 // was; NET_ERROR_UNSUPPORTED where sockets are not handed down so.
 enum { NET_ADOPT_TCP = 0, NET_ADOPT_UDP = 1, NET_ADOPT_UNIX = 2, NET_ADOPT_UNIX_DATAGRAM = 3 };
 static PlatformSocket socket_adopt(int descriptor, int kind);
+// Bytes written to a Unix domain socket with descriptors beside them, which
+// go with the first of the bytes, or not at all where none went; or read with
+// the descriptors that came with them, 'room' at most, which are the caller's
+// to close, and closed on exec: how many they are, and in 'lost' whether more
+// were sent. As socket_write and socket_read else; NET_ERROR_UNSUPPORTED where
+// the system has no SCM_RIGHTS.
+// MOST is Linux's SCM_MAX_FD, and what macOS takes in one call is more: as
+// many as fit in 2,048 bytes (MCLBYTES), which ROOM is enough for.
+enum { NET_DESCRIPTORS_MOST = 253, NET_DESCRIPTORS_ROOM = 512 };
+static int64_t socket_write_descriptors(PlatformSocket socket, const void *bytes, int64_t size, const int32_t *descriptors, int count);
+static int64_t socket_read_descriptors(PlatformSocket socket, void *bytes, int64_t size, int32_t *descriptors, int room, int *count, bool *lost);
 // A descriptor of the C library's closed, or made another of; -1 for failure.
 static bool descriptor_close(int descriptor, FileError *error);
 static int descriptor_duplicate(int descriptor, FileError *error);

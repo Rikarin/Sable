@@ -6,6 +6,7 @@ module UnixSocketTests
 import NetSupport
 import Sable.Concurrency
 import Sable.Diagnostics
+import Sable.Interop
 import Sable.IO
 import Sable.Net
 import Sable.Process
@@ -463,3 +464,344 @@ fn aSocketsPathNeedNotBeUtf8() async throws {
     // Said as text.
     expectThrows(saying: "'\(path)' is in use") { _ = try UnixListener.bind(path) }
 }
+
+// Descriptors beside the bytes (SCM_RIGHTS).
+
+/// The two ends of a connection at the path.
+fn connection(at path: String) async throws -> (UnixStream, UnixStream) {
+    let listener = try UnixListener.bind(path)
+    let client = try await UnixStream.connect(path)
+    return (client, try await listener.accept())
+}
+
+#if os(windows)
+@test
+fn thereAreNoDescriptorsBesideTheBytes(socket: SocketPath) async throws {
+    let (client, server) = try await connection(at: socket.path)
+    try await client.write([1, 2], descriptors: [])
+    var descriptors: OwnedFd[] = []
+    await expectThrows(saying: "'the socket' is not supported here") {
+        _ = try await server.read(upTo: 9, descriptors: &descriptors)
+    }
+    assertEqual(try await server.read(upTo: 9), [1, 2])
+    unsafe {
+        // Of no file: nothing is asked of it.
+        var one = [OwnedFd.taking(1 << 20)]
+        await expectThrows(saying: "'the socket' is not supported here") { try await client.write([1], descriptors: one) }
+        _ = one[0].release()
+    }
+}
+#else
+@extern("c", "pipe")
+unsafe fn cPipe(_ ends: RawPtr<CInt>) -> CInt
+
+// With no third argument, as F_GETFD has none.
+@extern("c", "fcntl")
+unsafe fn cFcntl(_ fd: CInt, _ command: CInt) -> CInt
+
+/// A pipe's end to read from, and its end to write to.
+fn pipe() -> (FileHandle, OwnedFd) {
+    var ends: CInt[] = [-1, -1]
+    unsafe {
+        require(ends.withMutablePointer { cPipe($0) } == 0)
+        return (.owning(.taking(ends[0]), path: "a pipe"), .taking(ends[1]))
+    }
+}
+
+/// The byte written to the pipe whose end the descriptor is, which is closed.
+fn write(_ byte: U8, to end: consuming OwnedFd) throws {
+    try FileHandle.owning(end, path: "a pipe").write([byte])
+}
+
+fn isClosedOnExec(_ descriptor: OwnedFd) -> Bool {
+    unsafe {
+        // F_GETFD, FD_CLOEXEC
+        return cFcntl(descriptor.descriptor, 1) == 1
+    }
+}
+
+/// What is sent stays the sender's to close, here before anything is read;
+/// what is received is another descriptor, the receiver's.
+@test
+fn aDescriptorIsHandedOver(socket: SocketPath) async throws {
+    let (client, server) = try await connection(at: socket.path)
+    let (from, to) = pipe()
+    try await client.write([1, 2], descriptors: [to])
+    var descriptors: OwnedFd[] = []
+    assertEqual(try await server.read(upTo: 9, descriptors: &descriptors), [1, 2])
+    require(descriptors.count == 1)
+    expect(isClosedOnExec(descriptors[0]))
+    try write(7, to: descriptors.removeLast())
+    assertEqual(try from.read(upTo: 9), [7])
+    // Every one that writes to it is closed: its end.
+    assertEqual(try from.read(upTo: 9), [])
+}
+
+@test
+fn severalDescriptorsKeepTheirOrder(socket: SocketPath) async throws {
+    let (client, server) = try await connection(at: socket.path)
+    let (first, toFirst) = pipe()
+    let (second, toSecond) = pipe()
+    let (third, toThird) = pipe()
+    try await client.write([1], descriptors: [toFirst, toSecond])
+    try await client.write([2], descriptors: [toThird])
+    client.finishWriting()
+    // Added to those that are there.
+    var descriptors: OwnedFd[] = []
+    var bytes: U8[] = [0, 0, 0]
+    var got = 0
+    while true {
+        let count = try await server.read(into: &bytes[got...], descriptors: &descriptors)
+        if count == 0 {
+            break
+        }
+
+        got += count
+    }
+
+    assertEqual(bytes, [1, 2, 0])
+    require(descriptors.count == 3)
+    try write(30, to: descriptors.removeLast())
+    try write(20, to: descriptors.removeLast())
+    try write(10, to: descriptors.removeLast())
+    assertEqual(try first.read(upTo: 9), [10])
+    assertEqual(try second.read(upTo: 9), [20])
+    assertEqual(try third.read(upTo: 9), [30])
+}
+
+/// Writes with descriptors and without, read by up to so many bytes: which
+/// descriptors came with which byte.
+@test(arguments: [1, 2, 3, 100])
+fn descriptorsComeWithTheFirstByteOfTheirWrite(_ most: Int, socket: SocketPath) async throws {
+    let (client, server) = try await connection(at: socket.path)
+    let (_, end) = pipe()
+    try await client.write([1, 2])
+    try await client.write([3, 4, 5], descriptors: [try end.duplicate()])
+    try await client.write([6, 7], descriptors: [try end.duplicate(), try end.duplicate()])
+    try await client.write([8])
+    client.finishWriting()
+    var all: U8[] = []
+    var descriptors: OwnedFd[] = []
+    while true {
+        let before = descriptors.count
+        let bytes = try await server.read(upTo: most, descriptors: &descriptors)
+        if bytes.isEmpty {
+            break
+        }
+
+        // Never those of two writes with one read.
+        let expected = bytes.contains(3) ? 1 : bytes.contains(6) ? 2 : 0
+        assertEqual(descriptors.count - before, expected, "with \(bytes)")
+        expect(!(bytes.contains(3) && bytes.contains(6)))
+        all.append(contentsOf: bytes)
+    }
+
+    assertEqual(all, [1, 2, 3, 4, 5, 6, 7, 8])
+    assertEqual(descriptors.count, 3)
+}
+
+/// More than the system holds: written in many turns, its descriptors once.
+@test
+fn aLargeWriteSendsItsDescriptorsOnce(socket: SocketPath) async throws {
+    let (client, server) = try await connection(at: socket.path)
+    let writing = Task.spawn { await thrown {
+        let (_, end) = pipe()
+        try await client.write(U8[](repeating: 5, count: 1_000_000), descriptors: [try end.duplicate(), end])
+        client.finishWriting()
+    } }
+
+    var descriptors: OwnedFd[] = []
+    var total = 0
+    while true {
+        let bytes = try await server.read(upTo: 1 << 20, descriptors: &descriptors)
+        if bytes.isEmpty {
+            break
+        }
+
+        assertEqual(descriptors.count, 2)
+        total += bytes.count
+    }
+
+    assertEqual(await writing.value, "")
+    assertEqual(total, 1_000_000)
+}
+
+/// Closed by the system, and not left open with no one to know of them.
+@test
+fn descriptorsNotAskedForAreClosed(socket: SocketPath) async throws {
+    let (client, server) = try await connection(at: socket.path)
+    let (from, to) = pipe()
+    try await client.write([1], descriptors: [to])
+    assertEqual(try await server.read(upTo: 9), [1])
+    assertEqual(try from.read(upTo: 9), [])
+    let (again, toAgain) = pipe()
+    try await client.write([2], descriptors: [toAgain])
+    do {
+        var descriptors: OwnedFd[] = []
+        assertEqual(try await server.read(upTo: 9, descriptors: &descriptors), [2])
+        assertEqual(descriptors.count, 1)
+    }
+
+    assertEqual(try again.read(upTo: 9), [])
+}
+
+@test
+fn descriptorsThatCannotGoAreRefused(socket: SocketPath) async throws {
+    let (client, server) = try await connection(at: socket.path)
+    let (_, end) = pipe()
+    await expectThrows(saying: "'descriptors with no byte to go with' was given something the system does not take") {
+        try await client.write([], descriptors: [try! end.duplicate()])
+    }
+    var gone = try end.duplicate()
+    try gone.close()
+    let closed = [gone]
+    await expectThrows(saying: "'a descriptor given away' was given something the system does not take") {
+        try await client.write([1], descriptors: closed)
+    }
+    unsafe {
+        // The same one many times over, each let go of below.
+        var many: OwnedFd[] = []
+        for _ in 0...UnixStream.mostDescriptors {
+            many.append(.taking(end.descriptor))
+        }
+
+        await expectThrows(saying: "'254 descriptors in one write, which takes 253' was given something the system does not take") {
+            try await client.write([1], descriptors: many)
+        }
+        for i in 0..<many.count {
+            _ = many[i].release()
+        }
+    }
+
+    // Nothing of any of them was sent, and no descriptor is no error.
+    try await client.write([], descriptors: [])
+    try await client.write([9], descriptors: [])
+    var descriptors: OwnedFd[] = []
+    assertEqual(try await server.read(upTo: 0, descriptors: &descriptors), [])
+    var nothing: U8[] = []
+    assertEqual(try await server.read(into: &nothing[0...], descriptors: &descriptors), 0)
+    assertEqual(try await server.read(upTo: 9, descriptors: &descriptors), [9])
+    expect(descriptors.isEmpty)
+}
+
+@test
+fn aReadGivenUpLosesNoDescriptor(socket: SocketPath) async throws {
+    let (client, server) = try await connection(at: socket.path)
+    let canceled = Task.spawn { await thrown {
+        var descriptors: OwnedFd[] = []
+        _ = try await server.read(upTo: 9, descriptors: &descriptors)
+    } }
+
+    await Task.yield()
+    canceled.cancel()
+    assertEqual(await canceled.value, "the task was canceled while it waited")
+    let (from, to) = pipe()
+    try await client.write([1], descriptors: [to])
+    var descriptors: OwnedFd[] = []
+    assertEqual(try await server.read(upTo: 9, descriptors: &descriptors), [1])
+    require(descriptors.count == 1)
+    try write(2, to: descriptors.removeLast())
+    assertEqual(try from.read(upTo: 9), [2])
+    client.close()
+    await expectThrows(saying: "the connection failed or was closed") {
+        _ = try await client.read(upTo: 9, descriptors: &descriptors)
+    }
+    await expectThrows(saying: "the connection failed or was closed") {
+        let (_, end) = pipe()
+        try await client.write([1], descriptors: [end])
+    }
+}
+
+/// With the system's room full, a write given up as it waits has sent neither
+/// a byte nor a descriptor.
+@test
+fn aWriteGivenUpBeforeItsFirstByteSendsNoDescriptor(socket: SocketPath) async throws {
+    let (client, server) = try await connection(at: socket.path)
+    let filling = Task.spawn { await thrown { try await client.write(U8[](repeating: 1, count: 1 << 24)) } }
+    filling.cancel()
+    assertEqual(await filling.value, "the task was canceled while it waited")
+    let (_, end) = pipe()
+    let sending = Task.spawn { await thrown {
+        try await client.write([2], descriptors: [try end.duplicate()])
+    } }
+    sending.cancel()
+    assertEqual(await sending.value, "the task was canceled while it waited")
+    client.finishWriting()
+    var descriptors: OwnedFd[] = []
+    while true {
+        let bytes = try await server.read(upTo: 65536, descriptors: &descriptors)
+        if bytes.isEmpty {
+            break
+        }
+
+        expect(!bytes.contains(2))
+    }
+
+    expect(descriptors.isEmpty)
+}
+
+/// From a thread that blocks, as from a task.
+@test
+fn descriptorsAreHandedOverByAThreadThatBlocks(socket: SocketPath) throws {
+    let path = socket.path
+    let (client, server) = try Thread.blockOn { try await connection(at: path) }
+    let (from, to) = pipe()
+    try Thread.blockOn { try await client.write([1], descriptors: [try to.duplicate()]) }
+    let isWritten = try Thread.blockOn {
+        var descriptors: OwnedFd[] = []
+        let bytes = try await server.read(upTo: 9, descriptors: &descriptors)
+        require(bytes == [1] && descriptors.count == 1)
+        try write(3, to: descriptors.removeLast())
+        return true
+    }
+
+    expect(isWritten)
+    assertEqual(try from.read(upTo: 9), [3])
+}
+
+#if os(linux)
+/// As many as one write takes, all received; and with too few descriptors
+/// left, by a limit the shell sets that runs the test again, the read says so,
+/// and those that came are given.
+@test(skip(if: Runtime.executablePath().isEmpty, "no program to run again: the interpreter"), timeout: .seconds(60))
+fn aReadWithNoRoomForEveryDescriptorSaysSo(socket: SocketPath) async throws {
+    let isLimited = Runtime.environment("SABLE_TEST_LIMITED") == "1"
+    let (client, server) = try await connection(at: socket.path)
+    let (from, end) = pipe()
+    var to = end
+    let sent = isLimited ? 60 : UnixStream.mostDescriptors
+    unsafe {
+        var many: OwnedFd[] = []
+        for _ in 0..<sent {
+            many.append(.taking(to.descriptor))
+        }
+
+        try await client.write([1], descriptors: many)
+        for i in 0..<many.count {
+            _ = many[i].release()
+        }
+    }
+
+    try to.close()
+    var descriptors: OwnedFd[] = []
+    if !isLimited {
+        assertEqual(try await server.read(upTo: 9, descriptors: &descriptors), [1])
+        assertEqual(descriptors.count, sent)
+        let done = try await Command("sh")
+            .arguments(["-c", "ulimit -n 64; exec \"$0\" --run-test UnixSocketTests.aReadWithNoRoomForEveryDescriptorSaysSo", Runtime.executablePath()])
+            .environment("SABLE_TEST_LIMITED", "1")
+            .output()
+        expect(done.status.success, "\(done.output)\(done.errors)")
+        return
+    }
+
+    await expectThrows(saying: "the message is too long") {
+        _ = try await server.read(upTo: 9, descriptors: &descriptors)
+    }
+    expect(descriptors.count > 0 && descriptors.count < sent, "\(descriptors.count)")
+    // None is open but those: the pipe ends with them.
+    descriptors = []
+    assertEqual(try from.read(upTo: 9), [])
+}
+#endif
+#endif

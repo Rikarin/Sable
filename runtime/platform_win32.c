@@ -1699,6 +1699,27 @@ static PlatformSocket socket_adopt(int descriptor, int kind) {
     return socket_fail_as(NET_ERROR_UNSUPPORTED);
 }
 
+// Windows' Unix sockets have no SCM_RIGHTS.
+static int64_t socket_write_descriptors(PlatformSocket socket, const void *bytes, int64_t size, const int32_t *descriptors, int count) {
+    (void)socket;
+    (void)bytes;
+    (void)size;
+    (void)descriptors;
+    (void)count;
+    return socket_fail_as(NET_ERROR_UNSUPPORTED);
+}
+
+static int64_t socket_read_descriptors(PlatformSocket socket, void *bytes, int64_t size, int32_t *descriptors, int room, int *count, bool *lost) {
+    (void)socket;
+    (void)bytes;
+    (void)size;
+    (void)descriptors;
+    (void)room;
+    *count = 0;
+    *lost = false;
+    return socket_fail_as(NET_ERROR_UNSUPPORTED);
+}
+
 static PlatformSocket socket_listen(const PlatformAddress *address, int backlog, int flags) {
     SOCKET handle = socket_open(address, SOCK_STREAM);
     if (handle == INVALID_SOCKET) {

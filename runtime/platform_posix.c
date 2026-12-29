@@ -2930,6 +2930,101 @@ static int64_t socket_write(PlatformSocket socket, const void *bytes, int64_t si
     }
 }
 
+static int64_t socket_write_descriptors(PlatformSocket socket, const void *bytes, int64_t size, const int32_t *descriptors, int count) {
+    if (size <= 0 || count <= 0 || count > NET_DESCRIPTORS_MOST) {
+        return socket_fail_as(NET_ERROR_INVALID);
+    }
+
+    struct iovec part = { .iov_base = (void *)bytes, .iov_len = (size_t)size };
+    struct msghdr message = { 0 };
+    union {
+        struct cmsghdr align;
+        char bytes[CMSG_SPACE(sizeof(int32_t) * NET_DESCRIPTORS_MOST)];
+    } control;
+    size_t length = sizeof(int32_t) * (size_t)count;
+    memset(&control, 0, sizeof control);
+    message.msg_iov = &part;
+    message.msg_iovlen = 1;
+    message.msg_control = control.bytes;
+    message.msg_controllen = CMSG_SPACE(length);
+    struct cmsghdr *data = CMSG_FIRSTHDR(&message);
+    data->cmsg_level = SOL_SOCKET;
+    data->cmsg_type = SCM_RIGHTS;
+    data->cmsg_len = CMSG_LEN(length);
+    memcpy(CMSG_DATA(data), descriptors, length);
+    for (;;) {
+        ssize_t sent = sendmsg((int)socket, &message, SOCKET_SEND_FLAGS);
+        if (sent >= 0) {
+            return sent;
+        }
+
+        if (errno != EINTR) {
+            return socket_blocks() ? IO_WOULD_BLOCK : socket_fail();
+        }
+    }
+}
+
+// Closed on exec from the start on Linux; elsewhere at once after, and a
+// program the runtime starts inherits none anyway.
+#ifdef MSG_CMSG_CLOEXEC
+#define SOCKET_RECEIVE_CLOEXEC MSG_CMSG_CLOEXEC
+#else
+#define SOCKET_RECEIVE_CLOEXEC 0
+#endif
+
+static int64_t socket_read_descriptors(PlatformSocket socket, void *bytes, int64_t size, int32_t *descriptors, int room, int *count, bool *lost) {
+    *count = 0;
+    *lost = false;
+    for (;;) {
+        struct iovec part = { .iov_base = bytes, .iov_len = (size_t)size };
+        struct msghdr message = { 0 };
+        // Room for all that any system sends at once, whatever the caller
+        // has: macOS makes descriptors also of those it then has no room to
+        // tell of.
+        union {
+            struct cmsghdr align;
+            char bytes[CMSG_SPACE(sizeof(int32_t) * NET_DESCRIPTORS_ROOM)];
+        } control;
+        message.msg_iov = &part;
+        message.msg_iovlen = 1;
+        message.msg_control = control.bytes;
+        message.msg_controllen = sizeof control.bytes;
+        ssize_t got = recvmsg((int)socket, &message, SOCKET_RECEIVE_CLOEXEC);
+        if (got < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+
+            return socket_blocks() ? IO_WOULD_BLOCK : socket_fail();
+        }
+
+        *lost = (message.msg_flags & MSG_CTRUNC) != 0;
+        for (struct cmsghdr *data = CMSG_FIRSTHDR(&message); data != NULL; data = CMSG_NXTHDR(&message, data)) {
+            if (data->cmsg_level != SOL_SOCKET || data->cmsg_type != SCM_RIGHTS) {
+                continue;
+            }
+
+            size_t held = ((size_t)data->cmsg_len - CMSG_LEN(0)) / sizeof(int32_t);
+            for (size_t i = 0; i < held; i++) {
+                int32_t descriptor;
+                memcpy(&descriptor, CMSG_DATA(data) + i * sizeof descriptor, sizeof descriptor);
+                if (*count >= room) {
+                    close(descriptor);
+                    *lost = true;
+                    continue;
+                }
+
+#ifndef MSG_CMSG_CLOEXEC
+                fcntl(descriptor, F_SETFD, FD_CLOEXEC);
+#endif
+                descriptors[(*count)++] = descriptor;
+            }
+        }
+
+        return got;
+    }
+}
+
 // Linux's segmentation offload (4.18 and later), named here for older headers.
 #if defined(__linux__)
 #ifndef SOL_UDP

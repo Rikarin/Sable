@@ -1,0 +1,189 @@
+module Sable.Net
+
+import Sable.Interop
+import Sable.IO
+
+// Descriptors sent beside a Unix socket's bytes, and received with them
+// (SCM_RIGHTS).
+
+extension UnixStream {
+    /// The most descriptors one write takes with it, on every system: as many
+    /// as Linux does.
+    public static var mostDescriptors: Int => 253
+
+    /// Every one of the bytes written, as `write` writes them, and with the
+    /// first of them the descriptors: open files, pipes, sockets or shared
+    /// memory handed to the program at the other end, which gets descriptors
+    /// of its own for them (SCM_RIGHTS). It reads them with
+    /// `read(upTo:descriptors:)`.
+    ///
+    /// The descriptors given stay the caller's, and may be closed once this
+    /// returns, even if the other end has read nothing yet. They go once,
+    /// however many turns the bytes take: a write that throws, as when the task
+    /// is canceled while it waits, sent them if any byte went, and not if none
+    /// did.
+    ///
+    /// Descriptors go with a byte, so InvalidInput is thrown for some with no
+    /// bytes, for more than `mostDescriptors`, and for one that was given
+    /// away; nothing is sent then. Linux also bounds how many of a user's are
+    /// on their way, unread, by the limit on a process's open files, and an
+    /// error of the system's (ETOOMANYREFS) is thrown past it. Windows and WASI
+    /// have no such thing: Unsupported is thrown there, unless there are no
+    /// descriptors.
+    ///
+    /// ```sable
+    /// import Sable.Interop
+    ///
+    /// #if !os(windows)
+    /// // Opens a file for a program that may not.
+    /// async fn hand(_ path: String, to client: UnixStream) throws(IoError) {
+    ///     let file = try File.open(path, options: .reading)
+    ///     try await client.write([1], descriptors: [try file.takeDescriptor()])
+    /// }   // closed here; the client has its own
+    /// #endif
+    /// ```
+    public fn write(_ bytes: U8[:], descriptors: OwnedFd[]) async throws(IoError) {
+        if descriptors.isEmpty {
+            try await writeTo(handle, bytes)
+            return
+        }
+
+        if bytes.isEmpty {
+            throw .InvalidInput(path: "descriptors with no byte to go with")
+        }
+
+        if descriptors.count > UnixStream.mostDescriptors {
+            throw .InvalidInput(path: "\(descriptors.count) descriptors in one write, which takes \(UnixStream.mostDescriptors)")
+        }
+
+        var numbers: CInt[] = []
+        numbers.reserveCapacity(descriptors.count)
+        for i in 0..<descriptors.count {
+            if !descriptors[i].isValid {
+                throw .InvalidInput(path: "a descriptor given away")
+            }
+
+            numbers.append(descriptors[i].descriptor)
+        }
+
+        while true {
+            let sent = writeOnce(handle, bytes, numbers)
+            if Runtime.socketStatus() == 0 {
+                // The descriptors have gone: the rest is bytes alone.
+                try await writeTo(handle, bytes[sent...])
+                return
+            }
+
+            try await waitForSocket(handle, writable: true)
+        }
+    }
+
+    /// Up to 'count' bytes, as `read(upTo:)` gives them, and at the end of
+    /// 'descriptors' those that came with them (SCM_RIGHTS): this program's
+    /// from now on, closed as they are let go of, and closed on exec, so that no
+    /// program started meanwhile inherits them.
+    ///
+    /// The descriptors of a write come with the read that gives its first byte,
+    /// and those of two writes never with one read. That read may still have
+    /// bytes of other writes, before that one's or after: which descriptor
+    /// belongs to what is the protocol's to say, by their order and number, as
+    /// D-Bus's messages and Wayland's do. So they are added to those that are
+    /// there, for a reader to keep until it has the whole of a message:
+    ///
+    /// ```sable
+    /// import Sable.Interop
+    ///
+    /// #if !os(windows)
+    /// async fn opened(by server: UnixStream) throws -> FileHandle? {
+    ///     var descriptors: OwnedFd[] = []
+    ///     let bytes = try await server.read(upTo: 1, descriptors: &descriptors)
+    ///     if bytes.isEmpty || descriptors.count != 1 {
+    ///         return none   // and any that came are closed
+    ///     }
+    ///
+    ///     return .owning(descriptors.removeLast(), path: "the server's file")
+    /// }
+    /// #endif
+    /// ```
+    ///
+    /// A read that is not asked for descriptors has the system close those that
+    /// come with its bytes. One that could not take all that were sent, as this
+    /// program has no descriptor left, throws MessageTooLong: those that could
+    /// be taken are in 'descriptors', the bytes are lost, and closing the
+    /// connection is the only use left. A task canceled while it waits throws
+    /// Canceled, and no byte and no descriptor is lost. Unsupported on Windows
+    /// and WASI.
+    public fn read(upTo count: Int, descriptors: inout OwnedFd[]) async throws(IoError) -> U8[] {
+        if count <= 0 {
+            return []
+        }
+
+        while true {
+            let bytes = readOnce(handle, upTo: count, &descriptors)
+            if Runtime.socketStatus() == 0 {
+                return bytes
+            }
+
+            try await waitForSocket(handle, writable: false)
+        }
+    }
+
+    /// As `read(upTo:descriptors:)`, the bytes read into the slice's start
+    /// with no array made for them: how many. None once the other end has
+    /// finished writing, or when the slice is empty.
+    public fn read(into bytes: inout U8[:], descriptors: inout OwnedFd[]) async throws(IoError) -> Int {
+        if bytes.isEmpty {
+            return 0
+        }
+
+        while true {
+            let got = readOnce(handle, into: &bytes, &descriptors)
+            if Runtime.socketStatus() == 0 {
+                return got
+            }
+
+            try await waitForSocket(handle, writable: false)
+        }
+    }
+}
+
+// One call each, whose outcome is 'Runtime.socketStatus' to say.
+
+fn writeOnce(_ handle: Int, _ bytes: U8[:], _ descriptors: CInt[]) -> Int {
+    return bytes.withPointer { from in
+        return descriptors.withPointer { numbers in
+            unsafe {
+                return writeWithDescriptors(handle, from.address, bytes.count, numbers.address, descriptors.count)
+            }
+        }
+    }
+}
+
+fn readOnce(_ handle: Int, into bytes: inout U8[:], _ descriptors: inout OwnedFd[]) -> Int {
+    let count = bytes.count
+    let got = bytes.withMutablePointer { into in
+        unsafe {
+            return readWithDescriptors(handle, into.address, count)
+        }
+    }
+
+    // Also where the read failed for some it had to leave: those that came
+    // are to be closed by someone.
+    while true {
+        let next = takeReceivedDescriptor()
+        if next < 0 {
+            return got
+        }
+
+        unsafe {
+            descriptors.append(.taking(CInt(next)))
+        }
+    }
+}
+
+// The room is made for the call alone, and not held while a read waits.
+fn readOnce(_ handle: Int, upTo count: Int, _ descriptors: inout OwnedFd[]) -> U8[] {
+    var room = U8[](repeating: 0, count: count < 65536 ? count : 65536)
+    let got = readOnce(handle, into: &room[0...], &descriptors)
+    return got == room.count ? room : room[0..<got].toArray()
+}

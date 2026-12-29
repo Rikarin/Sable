@@ -1353,6 +1353,27 @@ static PlatformSocket socket_adopt(int descriptor, int kind) {
     return socket_unsupported();
 }
 
+// Nor has it Unix sockets.
+static int64_t socket_write_descriptors(PlatformSocket socket, const void *bytes, int64_t size, const int32_t *descriptors, int count) {
+    (void)socket;
+    (void)bytes;
+    (void)size;
+    (void)descriptors;
+    (void)count;
+    return socket_unsupported();
+}
+
+static int64_t socket_read_descriptors(PlatformSocket socket, void *bytes, int64_t size, int32_t *descriptors, int room, int *count, bool *lost) {
+    (void)socket;
+    (void)bytes;
+    (void)size;
+    (void)descriptors;
+    (void)room;
+    *count = 0;
+    *lost = false;
+    return socket_unsupported();
+}
+
 static int interfaces_list(PlatformInterface **interfaces) {
     *interfaces = NULL;
     return socket_unsupported();

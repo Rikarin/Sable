@@ -51,6 +51,10 @@ vim.lsp.config("sable", {
 })
 ```
 
+Each type and function has a lens with how many places refer to it. Ask for
+them with `vim.lsp.codelens.refresh()`; `vim.lsp.codelens.run()` on one lists
+the places in the quickfix window, as `vim.lsp.buf.references()` does.
+
 On older versions, start it from an autocommand:
 
 ```lua

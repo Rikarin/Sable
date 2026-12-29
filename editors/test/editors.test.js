@@ -151,6 +151,24 @@ test("Neovim's language server configuration is a table that runs 'sable lsp'", 
     assert(config.filetypes[1] == "sable", "filetypes")
     assert(config.init_options.lints.enable == true, "lints")
     assert(config.init_options.inlayHints.enable == true, "inlay hints")
+
+    -- The server names the command of a references lens to a client that says it has it.
+    assert(config.init_options.references == true, "references")
+    local listed, shown
+    vim = {
+      lsp = {
+        get_client_by_id = function(id) return id == 7 and { offset_encoding = "utf-16" } or nil end,
+        util = { locations_to_items = function(locations, encoding) return { { filename = locations[1].uri, text = encoding } } end },
+      },
+      fn = { setqflist = function(_, _, what) listed = what end },
+      cmd = function(text) shown = text end,
+    }
+    local show = config.commands["sable.showReferences"]
+    show({ arguments = { "file:///a.sb", { line = 0, character = 0 }, {} } }, { client_id = 7 })
+    assert(listed == nil and shown == nil, "no references, no list")
+    show({ arguments = { "file:///a.sb", { line = 0, character = 0 }, { { uri = "file:///b.sb" } } } }, { client_id = 7 })
+    assert(listed.items[1].filename == "file:///b.sb" and listed.items[1].text == "utf-16", "the places")
+    assert(shown == "botright copen", "the list is opened")
   `], { encoding: "utf8" });
   assert.equal(run.status, 0, run.stderr);
 });

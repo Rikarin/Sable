@@ -114,6 +114,8 @@ function serverSettings(context) {
     targets: targets.stored(context),
     // refactor.js has the commands that ask what a refactoring needs.
     prompts: true,
+    // commands.js has 'sable.showReferences', which a references lens runs.
+    references: true,
   };
 }
 

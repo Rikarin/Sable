@@ -12,6 +12,22 @@ return {
   init_options = {
     inlayHints = { enable = true },
     lints = { enable = true },
+    -- 'commands' below has what a references lens runs.
+    references = true,
+  },
+  commands = {
+    -- A references lens, run with `vim.lsp.codelens.run()`: its places, in
+    -- the list `vim.lsp.buf.references()` shows them in.
+    ["sable.showReferences"] = function(command, context)
+      local client = vim.lsp.get_client_by_id(context.client_id)
+      local locations = command.arguments[3]
+      if not client or #locations == 0 then
+        return
+      end
+      local items = vim.lsp.util.locations_to_items(locations, client.offset_encoding)
+      vim.fn.setqflist({}, " ", { title = "References", items = items })
+      vim.cmd("botright copen")
+    end,
   },
   settings = {
     sable = {

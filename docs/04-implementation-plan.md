@@ -3281,7 +3281,8 @@ member at a time.
   (`workspace/executeCommand`, applied through `workspace/applyEdit`) take
   every first fix at once. Code lenses count each type's and function's
   references in the workspace (resolved when shown; `sable.showReferences` is the client's
-  command that lists them), and document links take an import to its
+  command that lists them, given where its `initializationOptions` say `references`, and
+  an empty command where they do not), and document links take an import to its
   module's first file and a URL in a comment to its page.
   `completionItem/resolve` adds a symbol's doc comment to the item shown.
 - Completion: members after `.` and `?.` (statics after a type name: after a

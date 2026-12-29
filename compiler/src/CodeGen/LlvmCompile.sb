@@ -395,6 +395,11 @@ public struct LlvmCompile {
     /// runtime's functions and the library's ('callBlocks'): two thousand
     /// objects made in a row and held to the end are one block written, and
     /// took the register allocator half of 33 seconds (#5413).
+    ///
+    /// A block that only leads from one other to the next, as the one that
+    /// unpacks a case's payload does, counts as beside the block that goes to
+    /// it: it is written at the function's end, and what a thousand of them
+    /// take of the switches before was counted live to there (#6542).
     static fn work(_ n: LlvmNative, _ function: LlvmRef) -> Int {
         let c = n.c
         var size = 0
@@ -419,8 +424,7 @@ public struct LlvmCompile {
         var places: Dictionary<Int, Int> = [:]
         var intrinsics: Dictionary<Int, Bool> = [:]
         var here = 0
-        block = c.getFirstBasicBlock(function)
-        while !block.isNull {
+        for block in LlvmCompile.blocksAsTheyRun(c, function) {
             var instruction = c.getFirstInstruction(block)
             while !instruction.isNull {
                 places[instruction.address] = here
@@ -436,7 +440,6 @@ public struct LlvmCompile {
             }
 
             here += 1
-            block = c.getNextBasicBlock(block)
         }
 
         // Each value from where it is made to the last that uses it, in the
@@ -477,6 +480,52 @@ public struct LlvmCompile {
 
     /// The functions said to be left unoptimized, by their names: several
     /// units may each have a copy of one.
+    /// A function's blocks as they are written, but for each that has one
+    /// block before it and one after: that follows the one before it.
+    static fn blocksAsTheyRun(_ c: LlvmApi, _ function: LlvmRef) -> LlvmRef[] {
+        var written: LlvmRef[] = []
+        var leadingTo: Dictionary<Int, Int> = [:]
+        var block = c.getFirstBasicBlock(function)
+        while !block.isNull {
+            written.append(block)
+            for next in LlvmCompile.successors(c, block) {
+                leadingTo[next.address, default: 0] += 1
+            }
+
+            block = c.getNextBasicBlock(block)
+        }
+
+        var ordered: LlvmRef[] = []
+        ordered.reserveCapacity(written.count)
+        for (i, first) in written.enumerated() {
+            if i > 0 && leadingTo[first.address] == 1 && LlvmCompile.successors(c, first).count == 1 {
+                continue
+            }
+
+            // No such block leads back to 'first', which is none.
+            var next = [first]
+            while let following = next.popLast() {
+                ordered.append(following)
+                for successor in LlvmCompile.successors(c, following) {
+                    if leadingTo[successor.address] == 1 && LlvmCompile.successors(c, successor).count == 1 {
+                        next.append(successor)
+                    }
+                }
+            }
+        }
+
+        return ordered
+    }
+
+    static fn successors(_ c: LlvmApi, _ block: LlvmRef) -> LlvmRef[] {
+        let end = c.getBasicBlockTerminator(block)
+        if end.isNull {
+            return []
+        }
+
+        return (0..<Int(c.getNumSuccessors(end))).map { c.getSuccessor(end, CUnsignedInt($0)) }
+    }
+
     static let saidUnoptimized: Mutex<Set<String>> = Mutex(Set())
 
     /// Says once a process that the function is compiled as at '-O0', and

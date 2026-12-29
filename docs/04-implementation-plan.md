@@ -2972,7 +2972,7 @@ Full design in [05-toolchain.md](05-toolchain.md).
   (`TestRunner.cs`) from what the harness's `--describe` says: several at
   once (`-j`, one per processor by default), each line as its test
   finishes, failures reported in declaration order, the same text the
-  harness's own runner prints; `--timeout <s>` stops and fails a test that
+  harness's own runner prints; `--timeout <time>` stops and fails a test that
   runs longer, and one running over 60 s with no limit is said to be.
   `--output <path>` (with `-g`) builds the harness and runs nothing, so
   the VS Code Test Explorer's Debug profile starts `<harness> --run-test

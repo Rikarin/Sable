@@ -13,7 +13,7 @@ sable new <name> [--lib|--bin|--template <dir|git url>]  scaffold a package, or 
 sable init                         scaffold in the current directory
 sable build [--release] [-O<level>] [-g] [--target] compile
 sable run [-- args...]             build and execute
-sable test [filter] [--filter expr] [--doc] [-j n] [--timeout s] [--coverage]  run @test functions and doc examples
+sable test [filter] [--filter expr] [--doc] [-j n] [--timeout 5s] [--coverage]  run @test functions and doc examples
 sable test --affected <base> [--list [--json]]  run only the tests a change since <base> reaches (§5.2.17)
 sable bench [filter] [--filter expr] [--compare ref] [--job how] [--json]  run @bench functions; compare with a baseline, a commit or another build
 sable fuzz [target] [--duration 8h] fuzz a @fuzz function with libFuzzer; --replay, --minimize, --status, --clean, --output
@@ -162,6 +162,15 @@ one name whichever the command, and a command's help names both forms:
 | `--check` | the same, and exit status 1 where anything would |
 | `--locked` | fails rather than changes the lock file |
 | `--json` | the answer as JSON ("`--json` and files" below) |
+
+**A time** (#6188), of `test --timeout`, `fuzz --duration`, `bench --sample`,
+`--warm-up` and `--budget`, `diag`'s `--refresh`, `--duration`, `--interval`
+and `--sample-every`, and `cache prune --max-age`, is numbers with a unit
+each, `ms`, `s`, `m`, `h` or `d`, a fraction if wanted: `500ms`, `1.5s`,
+`1h30m`. A number alone is in the option's own unit: seconds, but
+milliseconds of `bench`'s and `--sample-every`, and days of `--max-age`,
+which counts a part of a day as one. A negative one, one past 10,000 days,
+and 0 where it means nothing are refused.
 
 What a command does not declare it refuses, and each option it declares is in
 its help (`compiler/tests/Driver/CliTests.sb` holds both).
@@ -811,14 +820,14 @@ lines for a tool. How a benchmark is measured (`Sable.Testing.BenchSchedule`; do
 has the API):
 
 1. *Pilot.* The body is run once, then twice, four times ..., until that takes
-   an eighth of a sample's time (`--sample-ms`, 10 ms): how many iterations
+   an eighth of a sample's time (`--sample`, 10 ms): how many iterations
    make a sample.
-2. *Warm-up*, for `--warm-up-ms` (100 ms), and on until two runs have been no
+2. *Warm-up*, for `--warm-up` (100 ms), and on until two runs have been no
    faster than the one before, for at most three times that.
 3. *Overhead.* An empty body is run as often, five times, when an iteration
    takes under a microsecond; the median is taken from every sample.
 4. *Samples.* 15 at least and 100 at most, until half the mean's 99.9 %
-   confidence interval is within 2 % of it, or `--budget-ms` (3 s) is up,
+   confidence interval is within 2 % of it, or `--budget` (3 s) is up,
    which it may be from the eighth on; `--samples n` asks for a number. Where a
    setup before each iteration (`iterate(setup:)`) takes longer than the body,
    its time is part of the budget: a sample has fewer iterations than its time
@@ -840,7 +849,7 @@ half interquartile ranges; quartiles interpolated, R's type 7) are left out;
 thread and of the processes waited for, in place of the clock's; Windows keeps
 no time of the processes waited for, so there theirs is left out. A sample is
 then twenty times as long as the least step that time moves in, where that is
-more than `--sample-ms`: Windows's own moves in ticks of 15.6 ms, and is
+more than `--sample`: Windows's own moves in ticks of 15.6 ms, and is
 worked out from the processor's cycles on x64, a few microseconds fine (#4179).
 
 `--save-baseline <name>` keeps the samples, and `--baseline` compares with
@@ -4350,7 +4359,7 @@ that other builds of the compiler made. With `-v` it shows each entry, and
 where two are of the same package, target and profile, what tells each from
 the others: a version, a flag, a module, a feature, as in `(release, -flto)`
 (#1412). Its JSON has each entry either way. `sable cache
-prune [--max-age <days>]` removes the entries another build of the compiler
+prune [--max-age 30d]` removes the entries another build of the compiler
 wrote, its records that a library checks cleanly and its library symbols
 (`library-checked/` and `library-symbols/`, below), the entries, packages
 and evaluated manifests no build has used in that many days (default 30; a

@@ -275,36 +275,8 @@ public struct HeldStorage {
     /// does so for anything but to put the array back in the place.
     static fn viewed(_ store: StoreInst, _ place: SilValue) -> (between: SilInstruction[], ends: LoadInst[])? {
         var between: SilInstruction[] = []
-        var ends: LoadInst[] = []
-        var seen = Set<SilBlock>()
-        var pending = [store.block!]
-        var from = SilEdit.indexOf(store.block!.instructions, store) + 1
-        while let block = pending.popLast() {
-            var ended = false
-            for i in from..<block.instructions.count {
-                let instruction = block.instructions[i]
-                if let taken = instruction as? LoadInst, taken.kind == .Take, taken.address === store.address {
-                    if !HeldStorage.putsBack(taken, place) {
-                        return none
-                    }
-
-                    ends.append(taken)
-                    ended = true
-                    break
-                }
-
-                between.append(instruction)
-            }
-
-            from = 0
-            if !ended {
-                for successor in block.successors where seen.insert(successor) {
-                    pending.append(successor)
-                }
-            }
-        }
-
-        return (between: between, ends: ends)
+        let ends = HeldStorage.walk(from: store, until: { HeldStorage.takes($0, store.address) }, { between.append($0) }).map({ $0 as! LoadInst })
+        return ends.allSatisfy({ HeldStorage.putsBack($0, place) }) ? (between: between, ends: ends) : none
     }
 
     /// Whether the view is made the array again, and stored in the place, in
@@ -341,43 +313,73 @@ public struct HeldStorage {
     static fn ends(of hold: BuiltinInst, _ writes: ObjectWrites) -> (ends: BuiltinInst[], reached: Bool) {
         let place = hold.operands[0]
         let closing = hold.name == HeldStorage.hold ? HeldStorage.putBack : HeldStorage.putBackWhole
-        var ends: BuiltinInst[] = []
         var reached = false
-        var seen = Set<SilBlock>()
-        var pending = [hold.block!]
-        var from = SilEdit.indexOf(hold.block!.instructions, hold) + 1
-        while !pending.isEmpty {
-            let block = pending.removeLast()
-            var ended = false
-            for i in from..<block.instructions.count {
-                let instruction = block.instructions[i]
-                if let marker = instruction as? BuiltinInst, SharedStorage.isMarker(marker.name) {
-                    if marker.name == closing && marker.operands[0] === place {
-                        ends.append(marker)
-                        ended = true
-                        break
-                    }
+        let ends = HeldStorage.walk(from: hold, until: { HeldStorage.closes($0, closing, place) }, { instruction in
+            if !HeldStorage.isAnyMarker(instruction) {
+                reached = reached || writes.may(instruction, reach: place, whole: hold.name == HeldStorage.holdWhole)
+            }
+        })
 
-                    continue
+        return (ends: ends.map({ $0 as! BuiltinInst }), reached: reached)
+    }
+
+    /// The instructions on every path from after 'start', each given to
+    /// 'each' once, until one that ends the stretch; those are the answer. A
+    /// path that comes back to the block of 'start' goes on from its top, and
+    /// no further than 'start' again.
+    static fn walk(from start: SilInstruction, until isEnd: (SilInstruction) -> Bool, _ each: (SilInstruction) -> Void) -> SilInstruction[] {
+        let first = start.block!
+        let at = SilEdit.indexOf(first.instructions, start)
+        var ends: SilInstruction[] = []
+        var seen = Set<SilBlock>()
+        var pending = [first]
+        var from = at + 1
+        while let block = pending.popLast() {
+            let isBack = from == 0 && block === first
+            var ended = false
+            for i in from..<(isBack ? at : block.instructions.count) {
+                let instruction = block.instructions[i]
+                if isEnd(instruction) {
+                    ends.append(instruction)
+                    ended = true
+                    break
                 }
 
-                reached = reached || writes.may(instruction, reach: place, whole: hold.name == HeldStorage.holdWhole)
+                each(instruction)
             }
 
             from = 0
-            if ended {
+            if ended || isBack {
                 continue
             }
 
-            for successor in block.successors {
-                if seen.insert(successor) {
-                    pending.append(successor)
-                }
+            for successor in block.successors where seen.insert(successor) {
+                pending.append(successor)
             }
         }
 
-        return (ends: ends, reached: reached)
+        return ends
     }
+
+    /// Whether the instruction moves out what is in the slot.
+    static fn takes(_ instruction: SilInstruction, _ slot: SilValue) -> Bool {
+        if let taken = instruction as? LoadInst {
+            return taken.kind == .Take && taken.address === slot
+        }
+
+        return false
+    }
+
+    /// Whether the instruction is the marker of that name of the place.
+    static fn closes(_ instruction: SilInstruction, _ closing: String, _ place: SilValue) -> Bool {
+        if let marker = instruction as? BuiltinInst {
+            return marker.name == closing && marker.operands[0] === place
+        }
+
+        return false
+    }
+
+    static fn isAnyMarker(_ instruction: SilInstruction) -> Bool => (instruction as? BuiltinInst).map({ SharedStorage.isMarker($0.name) }) ?? false
 
     /// The array moved out of its place at 'hold', and back at each of 'ends'.
     /// What the call stored in it is shared once it is back, if what holds it
@@ -578,35 +580,11 @@ public struct HeldStorage {
     /// The instructions from 'hold' until its place is put back, on every path.
     static fn between(_ hold: BuiltinInst, _ closing: String) -> SilInstruction[] {
         var found: SilInstruction[] = []
-        var seen = Set<SilBlock>()
-        var pending = [hold.block!]
-        var from = SilEdit.indexOf(hold.block!.instructions, hold) + 1
-        while !pending.isEmpty {
-            let block = pending.removeLast()
-            var ended = false
-            for i in from..<block.instructions.count {
-                let instruction = block.instructions[i]
-                if let marker = instruction as? BuiltinInst, SharedStorage.isMarker(marker.name) {
-                    if marker.name == closing && marker.operands[0] === hold.operands[0] {
-                        ended = true
-                        break
-                    }
-
-                    continue
-                }
-
+        _ = HeldStorage.walk(from: hold, until: { HeldStorage.closes($0, closing, hold.operands[0]) }, { instruction in
+            if !HeldStorage.isAnyMarker(instruction) {
                 found.append(instruction)
             }
-
-            from = 0
-            if !ended {
-                for successor in block.successors {
-                    if seen.insert(successor) {
-                        pending.append(successor)
-                    }
-                }
-            }
-        }
+        })
 
         return found
     }
@@ -616,35 +594,13 @@ public struct HeldStorage {
     static fn lentSlots(_ function: SilFunction) -> Dictionary<SilValue, (place: SilValue, within: Set<SilInstruction>)> {
         var found: Dictionary<SilValue, (place: SilValue, within: Set<SilInstruction>)> = [:]
         for lending in function.blocks {
-            for (k, instruction) in lending.instructions.enumerated() {
+            for instruction in lending.instructions {
                 guard let store = instruction as? StoreInst, let held = store.value as? LoadInst, held.isHeld, store.address is AllocStackInst else {
                     continue
                 }
 
                 var within = Set<SilInstruction>()
-                var seen = Set<SilBlock>()
-                var pending = [lending]
-                var from = k + 1
-                while let block = pending.popLast() {
-                    var ended = false
-                    for i in from..<block.instructions.count {
-                        let each = block.instructions[i]
-                        if let taken = each as? LoadInst, taken.kind == .Take, taken.address === store.address {
-                            ended = true
-                            break
-                        }
-
-                        within.insert(each)
-                    }
-
-                    from = 0
-                    if !ended {
-                        for successor in block.successors where seen.insert(successor) {
-                            pending.append(successor)
-                        }
-                    }
-                }
-
+                _ = HeldStorage.walk(from: store, until: { HeldStorage.takes($0, store.address) }, { within.insert($0) })
                 found[store.address] = (place: held.address, within: within)
             }
         }
@@ -705,38 +661,16 @@ public struct HeldStorage {
     static fn lentAtSuspensions(_ function: SilFunction) -> Dictionary<SilInstruction, StoreInst[]> {
         var found: Dictionary<SilInstruction, StoreInst[]> = [:]
         for lending in function.blocks {
-            for k in 0..<lending.instructions.count {
-                guard let store = lending.instructions[k] as? StoreInst, let held = store.value as? LoadInst, held.isHeld, store.address is AllocStackInst else {
+            for made in lending.instructions {
+                guard let store = made as? StoreInst, let held = store.value as? LoadInst, held.isHeld, store.address is AllocStackInst else {
                     continue
                 }
 
-                var seen = Set<SilBlock>()
-                var pending = [lending]
-                var from = k + 1
-                while !pending.isEmpty {
-                    let block = pending.removeLast()
-                    var ended = false
-                    for i in from..<block.instructions.count {
-                        let instruction = block.instructions[i]
-                        if let taken = instruction as? LoadInst, taken.kind == .Take, taken.address === store.address {
-                            ended = true
-                            break
-                        }
-
-                        if AsyncLowering.isSuspension(instruction) {
-                            found[instruction, default: []].append(store)
-                        }
+                _ = HeldStorage.walk(from: store, until: { HeldStorage.takes($0, store.address) }, { instruction in
+                    if AsyncLowering.isSuspension(instruction) {
+                        found[instruction, default: []].append(store)
                     }
-
-                    from = 0
-                    if !ended {
-                        for successor in block.successors {
-                            if seen.insert(successor) {
-                                pending.append(successor)
-                            }
-                        }
-                    }
-                }
+                })
             }
         }
 

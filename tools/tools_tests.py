@@ -442,6 +442,19 @@ class TheCompilerHeldToTheCSharp(unittest.TestCase):
         self.assertTrue(bars and all(lines.isdigit() for lines in bars.values()), bars)
         self.assertGreater(baseline.lines_of(baseline.ROOT, "Sable.Core"), 10000)
 
+    def test_the_lines_of_a_module_are_those_its_check_reads(self):
+        files = {"Sable.Core/A.sb": "module Sable.Core\n", "Sable.A/A.sb": "module Sable.A\n\nimport Sable.B\n",
+                 "Sable.B/B.sb": "module Sable.B\npublic import Sable.B.C\nimport Sable.A\n", "Sable.B.C/C.sb": "module Sable.B.C\n\n\n", "Sable.D/D.sb": "module Sable.D\n" * 100}
+        with tempfile.TemporaryDirectory() as directory:
+            for name, text in files.items():
+                file = pathlib.Path(directory) / "lib" / name
+                file.parent.mkdir(parents=True)
+                file.write_bytes(text.encode())
+            self.assertEqual(baseline.lines_of(pathlib.Path(directory), "Sable.Core"), 1)
+            self.assertEqual(baseline.lines_of(pathlib.Path(directory), "Sable.B.C"), 4)
+            # Its own three, what it imports, what that imports, and Sable.Core.
+            self.assertEqual(baseline.lines_of(pathlib.Path(directory), "Sable.A"), 3 + 3 + 3 + 1)
+
     def test_each_module_checked_has_a_row_of_the_csharp(self):
         rows = [line.split("\t") for line in baseline.HISTORY.read_text(encoding="utf-8").splitlines()]
         self.assertLessEqual({f"check-{module}" for module in baseline.MODULES}, {row[4] for row in rows if row[2] == "csharp-r2r"})

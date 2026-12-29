@@ -1927,10 +1927,14 @@ has no row of, slower by more than 20% and 10 ms, or bigger by more than 10% and
 16 MB, fails the job (`--tolerance`, `--memory-tolerance`); a platform with
 no C# rows passes, saying so. The table is in the job's summary.
 
-A `check-<Module>` is held for each line of its library (#6510): the C#'s
+A `check-<Module>` is held for each line it reads (#6510): the C#'s
 rows are of v0.9.3's, and Sable.Core has half as many lines again since. Each
-row says how many lines its module had, and the C#'s time is taken as many
-times over as there are more now. It is so that the time goes: this compiler
+row says how many lines its module, those it imports, one through another, and
+Sable.Core had, and the C#'s time is taken as many times over as there are
+more now. A module's own lines alone do not say what its check costs:
+Sable.Serialize has a fifth of those it had, as its formats are modules of
+their own now, and reads 174,617 where it read 127,961; held for its own, it was
+over the bar four times on every platform with a check that had become faster. It is so that the time goes: this compiler
 checked v0.9.3's Sable.Core, 29,529 lines, in 853 ms on the Windows runner and
 c014b5544's, 42,287, in 1,212. The slack is what it was, so a compiler that
 takes longer over a line still fails. Memory is not held by the line, as most

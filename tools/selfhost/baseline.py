@@ -44,8 +44,8 @@ tag's. CI's Benchmarks workflow so measures the last C# release
 --record appends a row per measure to benchmarks/selfhost/history.tsv: the
 date, the commit measured (the tree's; `+` for uncommitted changes), which
 compiler, the OS and architecture, the measure, milliseconds and peak
-megabytes, and, of a check-*, the lines of the module checked ("-" of any
-other measure, and where they are not known). The compiler's rows are compared with the C# one's of the same OS
+megabytes, and, of a check-*, the lines of the module checked and of those it
+imports ("-" of any other measure, and where they are not known). The compiler's rows are compared with the C# one's of the same OS
 (csharp-r2r, the C# compiler as it was released until 0.9.3, kept as the
 bar): no slower and no bigger (#496, "No slower, no bigger").
 
@@ -58,7 +58,10 @@ measure, and exits 1 if one is slower by more than --tolerance (default
 has a row of a measure this commit has none of: an older commit's number is
 not this one's. A check-* is held for each line of its library: the C#'s row
 is of v0.9.3's library, so its time is taken as many times over as this one's
-module has more lines, or fewer, and a library that grew is no slower compiler.
+module and those it imports have more lines, or fewer, and a library that grew
+is no slower compiler. A small module's check is mostly what it imports: held
+for its own lines, Sable.Serialize was over the bar for having lost four fifths
+of them to other modules (#6510).
 Its memory is held as it is, most of which does not grow with the module.
 A measure the C# has no row of is named and not held, nor is
 an OS with none of its rows (the Benchmarks workflow's `compiler` job runs
@@ -92,8 +95,19 @@ MODULES = ["Sable.Core", "Sable.Collections", "Sable.Text", "Sable.Serialize", "
 
 
 def lines_of(tree, module):
-    """How many lines the files of a library module have."""
-    return sum(file.read_bytes().count(b"\n") for file in (tree / "lib" / module).rglob("*.sb"))
+    """How many lines a check of a library module reads: those of its files,
+    and of the modules it imports, one through another, and Sable.Core's."""
+    lines, seen, pending = 0, set(), [module, "Sable.Core"]
+    while pending:
+        name = pending.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        for file in (tree / "lib" / name).rglob("*.sb"):
+            text = file.read_bytes()
+            lines += text.count(b"\n")
+            pending += [each.decode() for each in re.findall(rb"^(?:public )?import (Sable(?:\.\w+)*)", text, re.MULTILINE)]
+    return lines
 
 
 def commit(tree):

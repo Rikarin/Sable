@@ -34,6 +34,16 @@ struct NetworkCommands {
         return try PackageEnvironment.open(PackageEnvironment.registryLocation(try NetworkCommands.workspaceHere()))
     }
 
+    /// What is wrong with the '--tag', '--branch' and '--rev' given: more
+    /// than one, or one of no repository, which 'missing' says.
+    static fn referenceProblem(_ references: (name: String, value: String?)[], isGit: Bool, _ missing: String) -> String? {
+        if references.count > 1 {
+            return "--\(references[0].name) and --\(references[1].name) each say which commit: give one of them"
+        }
+
+        return references.isEmpty || isGit ? none : "--\(references[0].name) is of \(missing)"
+    }
+
     static fn workspaceHere() throws(PackageError) -> Workspace? {
         if Workspace.findManifestDirectory(NativeBuild.fullPath(".")) == none {
             return none
@@ -50,7 +60,25 @@ struct NetworkCommands {
         let location = parsed.value("registry")
         if name == "new" {
             let chosen = parsed.value("name") ?? ""
-            return NetworkCommands.guarded { _ = try Scaffold.create(NativeBuild.fullPath("."), chosen, library) }
+            let references = parsed.occurrences(["tag", "branch", "rev"])
+            if let problem = NetworkCommands.referenceProblem(references, isGit: parsed.value("template").map({ GitSource.isUrl($0) }) ?? false, "a template's repository, and there is no --template <git url>") {
+                return ToolCommands.badUsage(name, problem)
+            }
+
+            guard let place = parsed.value("template") else {
+                if member != none {
+                    return ToolCommands.badUsage(name, "--package is one of a template's, and there is no --template")
+                }
+
+                return NetworkCommands.guarded { _ = try Scaffold.create(NativeBuild.fullPath("."), chosen, library) }
+            }
+
+            if let kind = parsed.occurrences(["lib", "bin"]).last?.name {
+                return ToolCommands.badUsage(name, "what the package is, its template says: not with --\(kind)")
+            }
+
+            let template = TemplateChoice(place: place, reference: references.first.map { GitReference(kind: $0.name, value: $0.value ?? "") }, pkg: member)
+            return NetworkCommands.guarded { _ = try Scaffold.create(NativeBuild.fullPath("."), chosen, library, from: template) }
         }
 
         if name == "init" {
@@ -64,8 +92,8 @@ struct NetworkCommands {
             let path = parsed.value("path")
             // '--tag', '--branch' or '--rev': one, and only with '--git'.
             let references = parsed.occurrences(["tag", "branch", "rev"])
-            if references.count > 1 || (!references.isEmpty && !parsed.contains("git")) {
-                return ToolCommands.badUsage(name, references.count > 1 ? "--\(references[0].name) and --\(references[1].name) each say which commit: give one of them" : "--\(references[0].name) is of a repository, and there is no --git")
+            if let problem = NetworkCommands.referenceProblem(references, isGit: parsed.contains("git"), "a repository, and there is no --git") {
+                return ToolCommands.badUsage(name, problem)
             }
 
             let reference = references.first.map { GitReference(kind: $0.name, value: $0.value ?? "") }

@@ -9,7 +9,7 @@ the formatter" discipline and .NET's workspace/solution ergonomics.
 ## 5.1 The CLI
 
 ```
-sable new <name> [--lib|--bin]     scaffold a package
+sable new <name> [--lib|--bin|--template <dir|git url>]  scaffold a package, or copy a template (§5.2.3)
 sable init                         scaffold in the current directory
 sable build [--release] [--target] compile
 sable run [-- args...]             build and execute
@@ -1680,6 +1680,31 @@ themselves, which have no lock file.
 `members`, unless a glob already covers it or `exclude` names it; where
 `members` is computed rather than a literal list, they say what to add
 instead of editing it.
+
+`sable new my-app --template <directory>` makes the package from another
+(#6582); `--template <git url>` from one in a repository, at the tip of its
+default branch or at `--tag`, `--branch` or `--rev`, as `sable add --git` has
+them, fetched into the same cache. `-p, --package <name>` says which package
+of the directory or the repository, where it is below the top. A template is
+a package like any other, so that it can be built and tested where it is;
+nothing says it is one. The new package's name is put where the template's
+own is written, in the text of its files and in their names, in each form of
+it: the package's (`hello-kit` becomes `my-app`), the module's, which a type's
+is too (`HelloKit` and `HelloKitView` become `MyApp` and `MyAppView`), a
+function's (`helloKit` becomes `myApp`), and with `_` (`hello_kit` becomes
+`my_app`); not where it is a part of another word
+(`hello-kitten`). A template's name therefore has two words or more: `hello`
+alone would be written where the package is not meant. Everything else is as
+the template has it, its version and dependencies among it, so a path
+dependency of a template leads nowhere, but one inside it. The lock file is
+not copied, nor what git and a build keep (`.git`, `target/`).
+
+A template is somebody else's code. Nothing of it is run, its manifest not
+evaluated either, so its name is to be written there as text; what it
+declares, a build script among it, runs once the new package is built, as any
+package's does. Only files and directories are copied, each below the new
+package's directory; one with a link in it is refused. What is wrong is said
+before anything is written.
 
 `sable workspace` does it by hand (#1206). `sable workspace init` writes a
 `workspace.sb` here, with `members: ["."]` where the directory has a package

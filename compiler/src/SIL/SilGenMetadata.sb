@@ -330,9 +330,35 @@ extension SilGen {
     /// yet — or none when every one has. A table being made is taken to
     /// have them all.
     public fn missingWitness(_ table: SilWitnessTable, _ protocolType: NamedTypeSymbol) -> String? {
-        if filling.contains(SilModule.witnessKey(table.conformer, table.protocolName)) {
+        var seen = Set<String>()
+        var metFilling = false
+        if let missing = missingWitness(table, protocolType, &seen, &metFilling) {
+            return missing
+        }
+
+        // Nor does any it came to, each of whose own were all gone through.
+        if !metFilling {
+            for key in seen {
+                completeTables.insert(key)
+            }
+        }
+
+        return none
+    }
+
+    /// Goes through each table once, however many ways of refining lead to it: 'seen', by its key.
+    private fn missingWitness(_ table: SilWitnessTable, _ protocolType: NamedTypeSymbol, _ seen: inout Set<String>, _ metFilling: inout Bool) -> String? {
+        let key = SilModule.witnessKey(table.conformer, table.protocolName)
+        if completeTables.contains(key) || seen.contains(key) {
             return none
         }
+
+        if filling.contains(key) {
+            metFilling = true
+            return none
+        }
+
+        seen.insert(key)
 
         let requirements = genericRequirements(protocolType)
         var i = 0
@@ -360,7 +386,7 @@ extension SilGen {
             let name = table.bases[j]
             j += 1
             let instance = TypeSubstitution.forType(protocolType).apply(refined) as! NamedTypeSymbol
-            if let baseTable = silModule.findWitnessTable(table.conformer, name), let missing = missingWitness(baseTable, instance) {
+            if let baseTable = silModule.findWitnessTable(table.conformer, name), let missing = missingWitness(baseTable, instance, &seen, &metFilling) {
                 return missing
             }
         }
@@ -374,12 +400,25 @@ extension SilGen {
     /// initializer is reached through a metatype, not a value boxed.)
     fn trappingWitnesses(_ table: SilWitnessTable, _ protocolType: NamedTypeSymbol) -> (text: String, requirement: FunctionSymbol)[] {
         var found: (text: String, requirement: FunctionSymbol)[] = []
+        var seen = Set<String>()
+        gatherTraps(table, protocolType, &seen, &found)
+        return found
+    }
+
+    private fn gatherTraps(_ table: SilWitnessTable, _ protocolType: NamedTypeSymbol, _ seen: inout Set<String>, _ found: inout (text: String, requirement: FunctionSymbol)[]) {
+        if !seen.insert(SilModule.witnessKey(table.conformer, table.protocolName)) {
+            return
+        }
+
         let requirements = genericRequirements(protocolType)
         var i = 0
         while i < table.entries.count && i < requirements.count {
             if let witness = table.entries[i].function, witness.hasPrefix("$generic$witness$trap$"), let member = requirements[i].member as? FunctionSymbol, !member.isStatic,
                 member.functionKind != .Initializer {
-                found.append((text: "'\(member.name)' of '\(protocolType.originalDefinition.toDisplayString())'", requirement: member))
+                let text = "'\(member.name)' of '\(protocolType.originalDefinition.toDisplayString())'"
+                if seen.count == 1 || !found.contains(where: { $0.text == text }) {
+                    found.append((text: text, requirement: member))
+                }
             }
 
             i += 1
@@ -396,15 +435,9 @@ extension SilGen {
             j += 1
             let instance = TypeSubstitution.forType(protocolType).apply(refined) as! NamedTypeSymbol
             if let baseTable = silModule.findWitnessTable(table.conformer, name) {
-                for each in trappingWitnesses(baseTable, instance) {
-                    if !found.contains(where: { $0.text == each.text }) {
-                        found.append(each)
-                    }
-                }
+                gatherTraps(baseTable, instance, &seen, &found)
             }
         }
-
-        return found
     }
 
     /// A type put in an existential whose table has a witness that traps

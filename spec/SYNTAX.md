@@ -3018,7 +3018,8 @@ the parameter's elements, as `let p: (F32, F32) = (0, 1)` does: `remap(x, from:
 
 A leading dot is for the overload whose parameter's type has a member of that
 name, a built-in one's too: `grid[.All]` is the subscript of a union with an
-`All`, not one of an Int. Of two members of extensions of one type that fit
+`All`, not one of an Int. A type parameter of the code around has the members
+its constraints give, and no other. Of two members of extensions of one type that fit
 alike, the one whose extension says what a type parameter is (`where T == F32`)
 is chosen over one that says what it conforms to (`where T: Numeric`).
 

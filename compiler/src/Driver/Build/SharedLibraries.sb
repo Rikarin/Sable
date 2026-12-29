@@ -344,11 +344,11 @@ struct SharedLibraries {
                 return NativeBuildResult(false, outcome.errors.joined(separator: "\n"))
             }
 
-            let library = LibraryUnit(cache, entry, settings.profile, records, target)
-            var edged = own.forLibrary
+            let library = LibraryUnit(cache, entry, settings.profile, records, target, records: outcome.parts?.records)
+            var edged = own.compiling(isLocal: owner.isLocal)
             edged.images = SharedEdge(exports: true, imports: .joined(needs.map { $0.names }), modules: outcome.modules)
             let output = Path.join(temporary, NativeBuild.libraryFileName(provisional, .Dynamic, target))
-            let linked = SharedLibraries.link(library, [], needs, edged, output, temporary)
+            let linked = SharedLibraries.link(library, [], needs, edged, output, temporary, parts: outcome.parts?.objects)
             guard linked.succeeded, let interface = outcome.interface else {
                 return linked
             }
@@ -403,11 +403,21 @@ struct SharedLibraries {
     static fn rename(_ path: String, _ provisional: String, _ name: String, _ target: NativeTarget) -> NativeBuildResult? {
         let final = Path.join(Path.directory(path), NativeBuild.libraryFileName(name, .Dynamic, target))
         do {
-            guard let library = ElfLibrary.read(try File.readBytes(path)) else {
+            let mapped = try MappedFile.open(path)
+            let changes = ElfLibrary.read(mapped.bytes)?.renamed(provisional, name)
+            mapped.close()
+            guard let written = changes else {
                 return NativeBuildResult(false, "'\(path)' is no shared library")
             }
 
-            try File.writeBytes(path, library.renamed(provisional, name))
+            var writing = OpenOptions()
+            writing.write = true
+            let file = try File.open(path, options: writing)
+            for (offset, bytes) in written {
+                try file.write(at: offset, bytes[0..<bytes.count])
+            }
+
+            file.close()
             try File.rename(from: path, to: final)
             return none
         } catch {
@@ -459,9 +469,10 @@ struct SharedLibraries {
 
     /// Links a library's unit, and the runtime's objects where it has that,
     /// into the shared library 'output', linked against 'needs', with what it
-    /// exports beside it and the unit's records.
-    static fn link(_ unit: LibraryUnit, _ runtime: String[], _ needs: SharedLibrary[], _ settings: BuildSettings, _ output: String, _ directory: String) -> NativeBuildResult {
-        var inputs = unit.objects
+    /// exports beside it and the unit's records. 'parts': the unit's objects,
+    /// where they are not in its entry.
+    static fn link(_ unit: LibraryUnit, _ runtime: String[], _ needs: SharedLibrary[], _ settings: BuildSettings, _ output: String, _ directory: String, parts: String[]? = none) -> NativeBuildResult {
+        var inputs = parts ?? unit.objects
         let registrations = IncrementalBuild.registrationsIn(unit.abi).lines
         for record in [unit.abi, unit.asksPath, unit.rootsPath, unit.symbols] {
             // Its declarations are not kept where they cannot be written.
@@ -489,6 +500,14 @@ struct SharedLibraries {
 
         var options = settings.native
         options.linkArguments.append("-Wl,-z,defs")
+        // Each part has its own copy of what several have alike, a type's
+        // functions among it, of which the linker takes one: in a debug build
+        // too (NativeBuild.linkFlags) the others are left out here, two thirds
+        // of a large library, and what they say to a debugger is of no address.
+        if parts != none && options.debugInfo {
+            options.linkArguments.append(contentsOf: ["-Wl,--gc-sections", "-Wl,-z,dead-reloc-in-nonalloc=.debug_*=0xffffffffffffffff"])
+        }
+
         // Every name it exports is of one version, the library's key, which a
         // program linked against it records: the loader refuses another
         // library in its place, by name, before any of its code runs. But for
@@ -508,7 +527,7 @@ struct SharedLibraries {
             return linked
         }
 
-        guard let bytes = try? File.readBytes(output), let library = ElfLibrary.read(bytes) else {
+        guard let mapped = try? MappedFile.open(output), let library = ElfLibrary.read(mapped.bytes) else {
             return NativeBuildResult(false, "'\(output)' has no symbols to read")
         }
 

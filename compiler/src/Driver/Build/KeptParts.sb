@@ -383,6 +383,10 @@ final class KeptPlan {
     /// they moved: the first and last line, then the lines.
     var shifts: Dictionary<String, (line: Int, end: Int, by: Int)[]> = [:]
 
+    /// The files written as they were, in which no line moved: a closure in a
+    /// field's initial value, which is in no body, among them.
+    var asWritten = Set<String>()
+
     /// The instances that name a type declared otherwise now: lowered
     /// again, their SIL kept is not theirs.
     var stale = Set<String>()
@@ -555,7 +559,9 @@ final class KeptPlan {
             shifted.append((line: was.line, end: was.end, by: body.line - was.line))
         }
 
-        shifts[tree.path] = shifted
+        if !asWritten.contains(tree.path) {
+            shifts[tree.path] = shifted
+        }
     }
 
     /// Says what was kept and what reached, once the unit is lowered so.
@@ -827,6 +833,8 @@ struct KeptParts {
             trees[file.tree.path] = file.tree
             if text != file.text {
                 changed.append(file.tree)
+            } else {
+                plan.asWritten.insert(file.tree.path)
             }
         }
 
@@ -2478,6 +2486,8 @@ struct KeptParts {
         unit.isElsewhere = settings.isElsewhere
         unit.starts = settings.starts
         unit.isMade = settings.isMade
+        unit.compilesGenerics = settings.makesShared
+        unit.servesOthers = settings.makesShared
         unit.asked = asked
         unit.named = named
         unit.promised = promised
@@ -2494,6 +2504,7 @@ struct KeptParts {
             whole.fieldDescriptors = true
         }
 
+        whole.images = settings.images
         whole.checkExclusivity = settings.exclusivity
         whole.checkArc = settings.arcChecks
         if !settings.overflowChecks {
@@ -2793,6 +2804,12 @@ struct KeptParts {
     static fn emit(_ plan: KeptPlan, _ silModule: SilModule, _ context: UnitPartsContext, debugDirectory: String?, target: NativeTarget, sources: Dictionary<String, String>?, jobs: Int, timings: BuildTimings?) -> (parts: (part: UnitPart, ir: EmittedIr?)[], problem: String?) {
         var started = BuildTimings.start(timings)
         let facts = ModuleFacts(silModule)
+        // A library's shared part is kept (IncrementalBuild.keptPlan), with the
+        // records of types it has for the others.
+        if silModule.images?.exports == true {
+            facts.tables = Set(context.tablesOf(plan.record.keys[""] ?? ""))
+        }
+
         var written: Dictionary<String, UnitPart> = [:]
         for part in UnitParts.plan(silModule, context, facts, described: debugDirectory != none, jobs: jobs, reached: plan.reached) {
             written[part.file] = part
@@ -2948,6 +2965,20 @@ extension IncrementalBuild {
             return (lowered: none, why: why)
         }
 
+        // What others copy of a shared library is as the last build left it,
+        // where nothing lowered now is of it.
+        var copies: String? = none
+        if settings.makesShared {
+            copies = LibraryInterface.copiesSil(silModule, silModule.unit!).isEmpty ? try? File.read(plan.base + ".copies") : none
+            if copies == none {
+                for (_, ir) in parts {
+                    ir?.discard()
+                }
+
+                return (lowered: none, why: "what other units copy of it was reached")
+            }
+        }
+
         KeptParts.writeSil(context.directory, texts, emitted)
         let info = silModule.unit!
         let sharedKey = parts.first(where: { $0.part.file.isEmpty })?.part.key ?? ""
@@ -2976,12 +3007,19 @@ extension IncrementalBuild {
             abi.append("\(IncrementalBuild.describesLine)\ttrue")
         }
 
+        for line in settings.makesShared ? (try? File.readLines(plan.base + ".abi")) ?? [] : [] {
+            if line.hasPrefix(IncrementalBuild.startsLine) {
+                abi.append(line)
+            }
+        }
+
         var lowered = LoweredUnit(none, abi.joined(separator: "\n"), [])
         IncrementalBuild.record(silModule, plan, &lowered)
         lowered.calls = calls
         lowered.keptParts = true
         lowered.parts = parts
         lowered.readForOrder = unit.readForOrder
+        lowered.copies = copies
         lowered.unit = info
         if !plan.reached.contains("") {
             lowered.shared = plan.record.shared
@@ -3015,6 +3053,7 @@ extension IncrementalBuild {
         unit.isMade = settings.isMade
         unit.asked = asked
         unit.named = named
+        unit.compilesGenerics = settings.makesShared
         // What root inference said of the functions kept, for the calls to
         // them to be checked against, as other units' are (#1057).
         var mine = promised
@@ -3051,6 +3090,8 @@ extension IncrementalBuild {
             silModule.fieldDescriptors = true
         }
 
+        // What a shared library has is not this unit's to name as its own.
+        silModule.images = settings.images
         silModule.unit!.layouts = KeptParts.layoutsOf(silModule)
         return (silModule: silModule, unit: unit, why: "")
     }
@@ -3149,7 +3190,13 @@ extension IncrementalBuild {
             return (plan: none, why: why)
         }
 
-        for written in [".roots", ".asks", ".abi"] {
+        // A shared library's has what any program may ask of its types, made
+        // of all of them and in no body.
+        if unit.isLibrary && made.reached.contains("") {
+            return (plan: none, why: made.why[""] ?? "what it has for other images changed")
+        }
+
+        for written in unit.isLibrary ? [".roots", ".asks", ".abi", ".copies"] : [".roots", ".asks", ".abi"] {
             if !File.exists(base + written) {
                 return (plan: none, why: "its last build's '\(written)' is gone")
             }

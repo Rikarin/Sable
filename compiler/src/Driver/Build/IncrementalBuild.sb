@@ -115,6 +115,11 @@ struct PackageUnit {
 
     /// The library installed on the system, where it is not made of the source.
     var installed: InstalledLibrary? = none
+
+    /// Of a shared library, whether the package, or one it depends on, is on
+    /// disk, where it is changed: compiled as the program's own code is
+    /// (BuildSettings.compiling).
+    var isLocal: Bool = false
 }
 
 /// How a program is built: the profile's settings that change what comes
@@ -402,18 +407,35 @@ struct BuildSettings {
 }
 
 extension BuildSettings {
+    /// What a library's unit is compiled with: 'forLibrary', but the program's
+    /// own settings where it is the shared library of a package on disk, which
+    /// is changed and debugged as the program is.
+    fn compiling(isLocal: Bool) -> BuildSettings {
+        if !isLocal || optimize {
+            return forLibrary
+        }
+
+        var made = self
+        if let edge = images {
+            made.images = SharedEdge(exports: true, imports: edge.imports, modules: edge.modules)
+        }
+
+        return made
+    }
+
+    /// 'compiling', as the library's entry is keyed by it ('keyingLibraries').
+    fn keying(isLocal: Bool) -> BuildSettings {
+        var made = compiling(isLocal: isLocal)
+        if native.sharedLibraries {
+            made.images = SharedEdge(exports: true, imports: none)
+        }
+
+        return made
+    }
+
     /// 'forLibrary', as a library's entry is keyed by it: a shared one's says
     /// which it is linked against by their entries.
-    var keyingLibraries: BuildSettings {
-        get {
-            var made = forLibrary
-            if native.sharedLibraries {
-                made.images = SharedEdge(exports: true, imports: none)
-            }
-
-            return made
-        }
-    }
+    var keyingLibraries: BuildSettings => keying(isLocal: false)
 }
 
 /// What a build did: 'kind' is 'fresh' (nothing to do), 'incremental',
@@ -446,6 +468,10 @@ struct BuildOutcome {
     /// The interface of the shared library made (BuildSettings.makesShared):
     /// what is compiled with it is compiled against that.
     var interface: InterfaceFile? = none
+
+    /// Its parts' objects, where it was compiled in parts (UnitParts), and the
+    /// folder its records are in; none where both are in the unit's entry.
+    var parts: (objects: String[], records: String)? = none
 
     /// The modules of the shared library made (BuildSettings.makesShared).
     var modules: String[] = []
@@ -752,8 +778,16 @@ final class LibrariesMade {
     /// The directory of the records of each library made, by the unit's name.
     var records: Dictionary<String, String> = [:]
 
+    /// The objects of the parts of each that is linked of them, and has no
+    /// entry in the cache (BuildOutcome.parts).
+    var objects: Dictionary<String, String[]> = [:]
+
     /// What was said of each dependency made as it was checked.
     var warnings: Dictionary<String, String[]> = [:]
+
+    /// The units' interfaces, which the first pass worked out: no other
+    /// changes them.
+    var interfaces: UnitInterfaces? = none
 
     init(_ pool: CodegenPool, _ staging: String) {
         self.pool = pool
@@ -845,6 +879,9 @@ final class BuildUnit {
     /// package's name.
     var libraryName: String = "std"
 
+    /// PackageUnit.isLocal.
+    var isLocal: Bool = false
+
     init(_ name: String, _ trees: SourceFile[], _ contentHash: String, library: Bool = false) {
         self.name = name
         self.trees = trees
@@ -868,6 +905,11 @@ final class BuildUnit {
     /// still say so, and compiles it again where one says otherwise
     /// (IncrementalBuild.misled).
     var reliedPath: String => Path.withoutExtension(objectPath) + ".relied"
+
+    /// What a shared library's unit left of its records for the next build to
+    /// keep its parts by (KeptUnit.key), where one of the program's own has
+    /// them all.
+    fn lastRecord(_ objects: String, _ kind: String) -> String => Path.join(objects, key + kind)
 
     /// For a unit of the program's own, beside its object: the warnings
     /// about its files, as a JSON array.
@@ -1512,6 +1554,34 @@ struct IncrementalBuild {
         return Path.join(interfaces, IncrementalBuild.hash("\(settingsKey)\ninterface \(unit)\n\(IncrementalBuild.unitContent(fileHashes))") + ".sbi")
     }
 
+    /// Where it is said which '.sbi' of a unit was the last written: its name,
+    /// each of its files' hashes, then each one's name.
+    static fn lastInterfacePath(_ interfaces: String, _ settingsKey: String, _ unit: String) -> String => Path.join(interfaces, IncrementalBuild.hash("\(settingsKey)\nlast interface \(unit)") + ".last")
+
+    /// The interface of each file of a unit when it was last worked out, by the
+    /// file's hash: one is worked out of its file alone, and of which types the
+    /// unit extends are the program's ('InterfaceFile.assumed'), so that after a
+    /// change only the changed files' are worked out again. Nothing where that is
+    /// another, or the '.sbi' is gone.
+    static fn lastInterface(_ interfaces: String, _ settingsKey: String, _ unit: String, assumed: String[]) -> Dictionary<String, FileInterface> {
+        var found: Dictionary<String, FileInterface> = [:]
+        guard let lines = try? File.readLines(IncrementalBuild.lastInterfacePath(interfaces, settingsKey, unit)), let name = lines.first else {
+            return found
+        }
+
+        let rest = lines.dropFirst(1).filter({ !$0.isEmpty })
+        let count = rest.count / 2
+        guard rest.count == 2 * count, let file = InterfaceFile.read(Path.join(interfaces, name), unit, rest[count...].toArray()), file.assumed == assumed else {
+            return found
+        }
+
+        for k in 0..<count {
+            found[rest[k]] = file.files[k].face
+        }
+
+        return found
+    }
+
     static fn unitContent(_ fileHashes: String[]) -> String => IncrementalBuild.hash(fileHashes.joined(separator: "\n"))
 
     // =========================================================================
@@ -1703,6 +1773,7 @@ struct IncrementalBuild {
             unit.packageName = IncrementalBuild.packageOf(plans[i])
             if let owner = plans[i].packageUnit {
                 unit.libraryName = IncrementalBuild.libraryName(owner)
+                unit.isLocal = owner.isLocal
             }
 
             own.append(unit)
@@ -1729,7 +1800,8 @@ struct IncrementalBuild {
         // .sbi written.
         let interfaces = Path.join(cacheDirectory, "interfaces")
         var started = BuildTimings.start(timings)
-        let declared = IncrementalBuild.interfacesOf(own, standard, sources, known, fileHashes, settings, settingsKey, interfaces, cache, timings)
+        let declared = made.interfaces ?? IncrementalBuild.interfacesOf(own, standard, sources, known, fileHashes, settings, settingsKey, interfaces, cache, timings)
+        made.interfaces = declared
         BuildTimings.end(timings, "interface", started)
         let faces = declared.faces
 
@@ -1876,11 +1948,11 @@ struct IncrementalBuild {
                     let unit = own[k]
                     // One that tries each type that conforms to a protocol has
                     // what every unit declares in its code (#953).
-                    if unit.cached || unit.waits || unit.isLibrary || !context.seen(unit.name) || unit.triesEach {
+                    if unit.cached || unit.waits || unit.isLibrary && !(settings.makesShared && settings.inParts) || !context.seen(unit.name) || unit.triesEach {
                         continue
                     }
 
-                    let (plan, why) = IncrementalBuild.keptPlan(unit, entry: k == 0, plans[k].files.map { $0.name }, fileHashes[k], objects, frontsDirectory, fronts, context, joins: settings.splitsOptimized)
+                    let (plan, why) = IncrementalBuild.keptPlan(unit, entry: k == 0 && !unit.isLibrary, plans[k].files.map { $0.name }, fileHashes[k], objects, frontsDirectory, fronts, context, joins: settings.splitsOptimized)
                     if let made = plan {
                         keeping[unit.name] = made
                     } else if timings != none && GlobalOptions.current.verbosity == .Verbose {
@@ -2102,24 +2174,31 @@ struct IncrementalBuild {
                 // A library's parts are compiled as they are written, its
                 // records beside their objects until its entry is made.
                 let records = unit.isLibrary ? Path.join(made.staging, unit.entry!.hash) : ""
+                let compiling = unit.isLibrary ? settings.compiling(isLocal: unit.isLocal) : settings
+                // A shared library's of a package on disk is in parts too,
+                // kept as the program's are: a changed line of it compiles the
+                // parts it reaches (#6588).
+                let keepsParts = !unit.isLibrary || settings.makesShared && unit.isLocal && (settings.inParts || settings.splitsOptimized && !settings.debug)
                 var compiler: LibraryCompiler? = none
                 if let library = unit.library {
                     _ = try? Directory.create(records, recursive: true)
-                    compiler = LibraryCompiler(library, settings.forLibrary.native, target, unit: unit.name, records, pool)
+                    if !keepsParts || partsContext == none {
+                        compiler = LibraryCompiler(library, compiling.native, target, unit: unit.name, records, pool)
+                    }
                 }
 
                 // One of the program's own, in parts, is too: but for those
                 // written of what a change reached, which is done again where
                 // it reached more. The first time, in groups of files, or
                 // whole where it is small.
-                let context = unit.isLibrary ? none : partsContext
+                let context = keepsParts ? partsContext : none
                 let isFirst = context.map { !$0.seen(unit.name) } ?? false
                 let parts = settings.inParts && !isFirst ? context : none
-                let split = settings.splitsOptimized && !isFirst ? context : none
+                let split = settings.splitsOptimized && (!isFirst || unit.isLibrary) ? context : none
                 let taking = context.map { PartsCompiler($0, settings.native, unit.packageName, unit.name, pool, isFirst: isFirst) }
 
                 var lowered = IncrementalBuild.lower(
-                    compilation, index, unit.trees, unit.isLibrary, unit.isLibrary ? settings.forLibrary : settings, embedded, timings,
+                    compilation, index, unit.trees, unit.isLibrary, compiling, embedded, timings,
                     sees: entry && !unit.isLibrary ? none : IncrementalBuild.filesSeen(unit, own, plans, standard), asked: IncrementalBuild.asksOf(unit, own, plans, standard),
                     named: entry && !unit.isLibrary ? IncrementalBuild.namedByOthers(own, plans, standard) : [], written: entry ? sources : none,
                     leads: leads, pluginUnit: settings.plugin && !(settings.hotPatch && unit.isLibrary) ? unit.name : none, libraryName: unit.libraryName,
@@ -2161,12 +2240,12 @@ struct IncrementalBuild {
                     }
 
                     lowered = IncrementalBuild.lower(
-                        compilation, index, unit.trees, unit.isLibrary, unit.isLibrary ? settings.forLibrary : settings, embedded, timings,
+                        compilation, index, unit.trees, unit.isLibrary, compiling, embedded, timings,
                         sees: entry && !unit.isLibrary ? none : IncrementalBuild.filesSeen(unit, own, plans, standard), asked: IncrementalBuild.asksOf(unit, own, plans, standard),
                         named: entry && !unit.isLibrary ? IncrementalBuild.namedByOthers(own, plans, standard) : [], written: entry ? sources : none,
                         leads: leads, pluginUnit: settings.plugin && !(settings.hotPatch && unit.isLibrary) ? unit.name : none, libraryName: unit.libraryName,
                         hot: unit.isLibrary ? none : settings.hotManifest, patch: settings.hotPatch && !unit.isLibrary, promised: promised,
-                        parts: parts, split: split, kept: tries > 2 ? none : plan, settles: settles
+                        parts: parts, split: split, kept: tries > 2 ? none : plan, settles: settles, takingParts: unit.isLibrary ? taking : none
                     )
                 }
 
@@ -2300,10 +2379,32 @@ struct IncrementalBuild {
                         made.warnings[name] = IncrementalBuild.inOrder(unit.trees, fileWarnings[name] ?? [:])
                     }
 
-                    if let whole = ir {
-                        kept.compile(whole, settings.forLibrary.native, abi, asks, roots, target, symbolBytes, unit: name, pool)
+                    if let compiled = taking, compiled.began || !lowered.parts.isEmpty {
+                        // Linked of its parts' objects, with no entry of its own.
+                        if !compiled.began {
+                            compiled.takeAll(lowered.parts, registers: lowered.unit?.registers)
+                        }
+
+                        made.objects[name] = compiled.paths
+                        if settings.keepsBodies && !lowered.parts.isEmpty {
+                            let written = BuildUnit.writeRecords([
+                                (path: unit.lastRecord(objects, ".abi"), text: abi), (path: unit.lastRecord(objects, ".asks"), text: asks.map({ $0 + "\n" }).joined()), (path: unit.lastRecord(objects, ".roots"), text: roots),
+                                (path: unit.lastRecord(objects, ".relied"), text: IncrementalBuild.rootLines(lowered.unit?.relied)), (path: unit.lastRecord(objects, ".copies"), text: lowered.copies ?? ""),
+                            ])
+                            if written == none {
+                                IncrementalBuild.writeKept(KeptParts.path(frontsDirectory, unit.name), unit, fileHash, lowered.keptParts ? keeping[unit.name] : none, fileWarnings[unit.name] ?? [:], warningStarts[unit.name] ?? [:], lowered, declared.types.concrete.union(declared.types.generic).union(declared.types.abstracted), fronts)
+                            }
+                        }
+                    } else if let whole = ir {
+                        kept.compile(whole, compiling.native, abi, asks, roots, target, symbolBytes, unit: name, pool)
                     } else {
                         compiler!.finish(LibraryRecords(abi: abi, asks: asks, roots: roots, declared: symbolBytes))
+                    }
+
+                    // Compiled now, whole where it is small, so in parts from
+                    // its next compile on.
+                    if keepsParts, let context = partsContext {
+                        _ = try? File.write(context.seenPath(name), name + "\n")
                     }
                 } else {
                     let (asks, relied) = (lowered.asks.map({ $0 + "\n" }).joined(), IncrementalBuild.rootLines(lowered.unit?.relied))
@@ -2331,16 +2432,16 @@ struct IncrementalBuild {
                         _ = try? File.write(context.seenPath(name), name + "\n")
                     }
 
-                    if let compiling = taking, compiling.began || !lowered.parts.isEmpty {
+                    if let compiled = taking, compiled.began || !lowered.parts.isEmpty {
                         // Each part written compiled to its object, beside
                         // those kept, now or as it was written; the unit's
                         // list of them after.
-                        if !compiling.began {
-                            compiling.takeAll(lowered.parts, registers: lowered.unit?.registers)
+                        if !compiled.began {
+                            compiled.takeAll(lowered.parts, registers: lowered.unit?.registers)
                         }
 
-                        _ = try? File.write(unit.partsPath, compiling.keys.map({ $0 + "\n" }).joined())
-                        unit.partObjects = compiling.paths
+                        _ = try? File.write(unit.partsPath, compiled.keys.map({ $0 + "\n" }).joined())
+                        unit.partObjects = compiled.paths
                     } else {
                         unit.partObjects = none
                         let making = pool.unit(unit.packageName, name, objects: 1)
@@ -2419,6 +2520,15 @@ struct IncrementalBuild {
             var outcome = BuildOutcome(true, [], "library", stale.count + made.records.count, 0)
             outcome.warnings = warnings
             outcome.modules = settings.images?.modules ?? []
+            if let parts = made.objects[own[0].name], let staged = made.records[own[0].name] {
+                let kept = Path.join(objects, "library")
+                if let problem = IncrementalBuild.copyFiles(from: staged, to: kept) {
+                    return .failed([problem])
+                }
+
+                outcome.parts = (objects: parts, records: kept)
+            }
+
             outcome.interface = InterfaceFile(own[0].name, [], faces[0].enumerated().map { (file: own[0].trees[$0.offset].path, face: $0.element) })
             return outcome
         }
@@ -2533,9 +2643,10 @@ struct IncrementalBuild {
             unit.trees = sources.full(i)
             var unitFaces: FileInterface[] = []
             var named: (file: String, face: FileInterface)[] = []
+            let last = IncrementalBuild.lastInterface(interfaces, settingsKey, unit.name, assumed: extended)
             for j in 0..<unit.trees.count {
                 let tree = unit.trees[j]
-                let face = InterfaceFingerprint.of(tree, concrete)
+                let face = last[fileHashes[i][j]] ?? InterfaceFingerprint.of(tree, concrete)
                 unitFaces.append(face)
                 named.append((file: tree.path, face: face))
             }
@@ -2543,6 +2654,7 @@ struct IncrementalBuild {
             faces.append(unitFaces)
             let written = InterfaceFile(unit.name, extended, named)
             written.writeTo(interfaceFiles[i])
+            _ = try? File.write(IncrementalBuild.lastInterfacePath(interfaces, settingsKey, unit.name), "\(Path.fileName(interfaceFiles[i]))\n\(fileHashes[i].joined(separator: "\n"))\n\(named.map({ $0.file }).joined(separator: "\n"))\n")
             if let owner = sources.plans[i].packageUnit {
                 // For every project that uses the dependency: written
                 // whole, once, as the cache's entries are.
@@ -2736,7 +2848,7 @@ struct IncrementalBuild {
                     }
                 }
 
-                var options = settings.keyingLibraries.codeOptions
+                var options = settings.keying(isLocal: owner.isLocal).codeOptions
                 options.append("conformances=\(conformances[i])")
                 var entries = [standardEntry.hash]
                 for dependency in owner.dependencies {
@@ -2845,7 +2957,9 @@ struct IncrementalBuild {
             let starts = k > 0 && startsLater && own[k].trees.contains(where: { Compilation.mayStart(in: $0, first: own[0].trees[0]) }) && Compilation.anyStarts(own[k].trees) ? "\nstarts" : ""
             let seen = IncrementalBuild.dependencyKey(k, dependencies[k], own, modules.facts, faces, prints.interfaces, prints.shapes, prints.extensionShapes, named.declared, named.placed, visible, moduleSees, &used)
             own[k].key = IncrementalBuild.hash("\(settingsKey)\nunit \(own[k].name)\n\(own[k].contentHash)\n\(k == 0 ? prints.extensions : prints.conformances[k])\n\(standard.contentHash)\n\(seen)\n\(dependencyEntries)\n\(modules.handedTo[k])\(fields)\(starts)")
-            own[k].around = IncrementalBuild.hash("\(settingsKey)\nunit \(own[k].name)\n\(standard.contentHash)\n\(dependencyEntries)\n\(modules.handedTo[k])\(fields)\(starts)")
+            // Its own entry is of its files, where it is a shared library's.
+            let entries = settings.makesShared && k == 0 ? dependencyEntries.split(separator: ',').filter({ $0 != own[k].entry?.hash }).joined(separator: ",") : dependencyEntries
+            own[k].around = IncrementalBuild.hash("\(settingsKey)\nunit \(own[k].name)\n\(standard.contentHash)\n\(entries)\n\(modules.handedTo[k])\(fields)\(starts)")
             own[k].sees = IncrementalBuild.hash("\(k == 0 ? prints.extensions : prints.conformances[k])\n\(seen)")
             if !own[k].isLibrary {
                 own[k].fields = IncrementalBuild.settingFields(settingsKey)
@@ -2897,6 +3011,21 @@ struct IncrementalBuild {
                 unit.cached = (File.exists(unit.objectPath) || unit.partObjects != none) && File.exists(unit.abiPath) && File.exists(unit.warningsPath) && File.exists(unit.asksPath)
                     && File.exists(unit.rootsPath) && File.exists(unit.reliedPath)
             }
+        }
+    }
+
+    /// Copies the files of a folder into another, made where it is not there:
+    /// the problem, where one cannot be.
+    static fn copyFiles(from: String, to: String) -> String? {
+        do {
+            try Directory.create(to, recursive: true)
+            for name in try Directory.list(from) {
+                try File.copy(from: Path.join(from, name), to: Path.join(to, name))
+            }
+
+            return none
+        } catch {
+            return "cannot copy '\(from)' to '\(to)': \(ErrorText.of(error))"
         }
     }
 
@@ -3895,7 +4024,9 @@ struct IncrementalBuild {
         // Only the files a change reached (KeptParts): as before where what
         // that lowers is not what the parts kept lack.
         if let plan = kept, let context = parts {
-            let (made, why) = IncrementalBuild.lowerReached(compilation, index, trees, settings, embedded, timings, sees: sees, asked: asked, named: named, written: written, promised: promised, context, plan)
+            var own = settings
+            own.debugDirectory = library ? LibraryUnit.debugDirectory : settings.debugDirectory
+            let (made, why) = IncrementalBuild.lowerReached(compilation, index, trees, own, embedded, timings, sees: sees, asked: asked, named: named, written: written, promised: promised, context, plan)
             if let lowered = made {
                 return lowered
             }
@@ -3988,13 +4119,14 @@ struct IncrementalBuild {
         silModule.hotManifest = hot
         silModule.hotPatch = patch
         silModule.sessionEntry = session
-        if settings.keepsBodies && !library && whole == none, let info = silModule.unit {
+        let keepsBodies = settings.keepsBodies && (!library || settings.makesShared && settings.inParts)
+        if keepsBodies && whole == none, let info = silModule.unit {
             info.layouts = KeptParts.layoutsOf(silModule)
         }
 
         // What the next build keeps of an optimized unit's bodies.
         var said = whole?.said ?? LoweredUnit(none, "", [])
-        if let context = split, settings.keepsBodies, whole == none, lowering.isEmpty, silModule.profileSites == none {
+        if let context = split, settings.keepsBodies, !library, whole == none, lowering.isEmpty, silModule.profileSites == none {
             KeptParts.inAnyOrder(silModule)
             KeptParts.keepRaw(silModule, none, context.directory, &said)
             IncrementalBuild.record(silModule, none, &said)
@@ -4094,7 +4226,7 @@ struct IncrementalBuild {
         var shared: Dictionary<String, String> = [:]
         var wholeKeys: Dictionary<String, String> = [:]
         if let context = parts, silModule.unit != none, silModule.profileSites == none {
-            let (emitted, problem) = UnitParts.emit(silModule, context, debugDirectory: debugDirectory, target: target, optimized: settings.optimize, sources: embedded, jobs: jobs, timings: timings, keepsSil: !library && debugDirectory != none && !settings.optimize, compiling: takingParts)
+            let (emitted, problem) = UnitParts.emit(silModule, context, debugDirectory: debugDirectory, target: target, optimized: settings.optimize, sources: embedded, jobs: jobs, timings: timings, keepsSil: keepsBodies && debugDirectory != none && !settings.optimize, compiling: takingParts)
             if let wrong = problem {
                 return LoweredUnit(none, "", ["internal error: \(wrong)"])
             }

@@ -4704,10 +4704,9 @@ it is optimized; it is made again only for another compiler, target or
 profile. Of several builds at once that need the same one, the first makes it
 and the others wait for it.
 
-Each package's follows, after those it depends on (`SharedLibraries.all`): one
-unit, compiled as a registry package's is in a static build
-(`IncrementalBuild.build`, of its files and its dependencies' alone), and
-linked against the libraries that have the rest, every name it uses defined by
+Each package's follows, after those it depends on (`SharedLibraries.all`),
+compiled by itself (`IncrementalBuild.build`, of its files and its dependencies'
+alone) and linked against the libraries that have the rest, every name it uses defined by
 one of them (`-z defs`). The C libraries its manifest and its build script
 name are linked into it, not into the program. All of its modules are in it,
 whichever the program uses. Its entry has the library, `exports.txt`, the
@@ -4718,6 +4717,27 @@ that is not part of it, so nothing else of the source can get into the program
 (`ProgramSources.blanked`). Its files are named by the package
 and its version (`shapes-1.0.0/src/lib.sb`), not by where they are, so that
 two workspaces that use one package have one library.
+
+A registry's or git's package, with none on disk among those it depends on, is
+compiled as it is in a static build: whole, and optimized in `dev` too. One on
+disk is compiled as the program's own code is (#6588): in `dev` unoptimized, to be
+debugged, and in both profiles in parts (*Parts*, above), which are kept for
+the next build in the project's `target/<profile>/cache/shared/<package>`. After a
+change the parts it reached are compiled, and the library is linked of all of them.
+In `dev` only the bodies it reached are checked and lowered, as of the program's own
+code (`KeptParts`), where it reached nothing the library has for other images:
+the tables of its types, which are made of its declarations, and the bodies others
+copy. Where it did, and in `release`, the unit is checked and lowered whole. What the
+parts of an optimized one inline of each other is what a workspace's do.
+Like any unit, one is compiled whole the first time, and in its parts from the
+first change on, which so takes the longest.
+Of a library's parts in `dev`, the shared one has the records of the types and
+classes the package declares, and every other declares those it names
+(`ModuleFacts.tables`); a program's parts write each what they name, as the linker keeps
+of it what is reached. A record leads to those of its type's fields, and so to
+most of a package's types. A part kept that takes one the shared part has no more is
+written again. What several parts have, an instance of a generic, the link keeps once,
+and `--gc-sections` drops what only the others used.
 
 **How a program binds to it.** A program's units are compiled as in any
 separate build, optimized ones too: nothing of a library is compiled whole
@@ -4926,15 +4946,19 @@ call; not to be inlined does, of a function that does next to nothing. (The `ope
 method's code is the same as before the tables of a shared library were distances; where
 the linker puts it moves its time by a tenth of a nanosecond either way.)
 
-A library is one unit, so a change to a package makes all of it again, where a
-static build cuts a workspace's package into several; the program itself is
-built again faster. In `dev`, of *window* (`-j` of 8 cores):
+A program on shared libraries is built again faster after a change to it, as it is
+linked with nothing of theirs. A change to a package costs what it does in a static
+build and the package's library linked again, which in `dev` has all its debug information.
+A static build cuts a workspace's package into several units, 17 of Anbu, and a library is
+one, so more is read back of what the last build kept. In `dev`, of *window*'s program
+without the wait (#6588, `-j` of 24 on a machine with other work, processor time beside):
 
-| | static | shared |
-|---|---|---|
-| Anbu and the program | 122 s | 192 s |
-| after a line of the program | 24.3 s | 5.6 s |
-| after a line of Anbu | 98 s | 229 s |
+| | static | shared | shared, compiled whole (before) |
+|---|---|---|---|
+| Anbu and the program | 131 s, 354 s | 153 s, 464 s | 192 s |
+| after a line of the program | 18.5 s, 45 s | 5.1 s, 7 s | 5.6 s |
+| after the first line of Anbu | 140 to 190 s, 394 to 527 s | 127 s, 281 s | 229 s |
+| after the next ones | 10 to 11 s, 12 s | 17.6 s, 21 s | 229 s |
 
 ### Dependencies by name (#182, stage 9)
 

@@ -1,0 +1,87 @@
+//@ requires: clang
+// The storage 'sable bindgen' gives a C union: as large and as aligned as C's, and passed by value
+// as each target's C passes the union.
+//=== a-union-of-a-member-aligned-to-16-is-aligned-so
+//@ steps
+// #3032: the union was aligned to 8, so what holds it had another size and other offsets than C's.
+sable bindgen lib.h --module Lib -o src/lib.sb | -
+file src/lib.sb | grep ^@align|^public struct
+$ {python} -I native.py
+sable run -q
+//--- lib.h
+#include <stddef.h>
+struct __attribute__((aligned(16))) V { float v[4]; };
+struct __attribute__((aligned(16))) One { int one; };
+union U { struct V v; int i; };
+struct S { int a; union U u; };
+union F { struct V v; float f; };
+struct T { char c; union F f; char last; };
+union P { struct One one; short s[3]; };
+struct Q { char c; union P p[2]; char last; };
+#ifdef __SIZEOF_INT128__
+union W { __int128 whole; long long half[2]; };
+#else
+union W { struct V whole; long long half[2]; };
+#endif
+struct R { char c; union W w; };
+union __attribute__((aligned(16))) X { int i; float f; };
+struct Y { char c; union X x; struct { char d; union { struct V v; double e; } in; } z; };
+size_t shape(int which);
+//--- lib.c
+#include "lib.h"
+size_t shape(int which) {
+    switch (which) {
+    case 0: return sizeof(struct S) * 1000 + offsetof(struct S, u) * 10 + _Alignof(struct S) / 8;
+    case 1: return sizeof(struct T) * 1000 + offsetof(struct T, f) * 10 + _Alignof(struct T) / 8;
+    case 2: return sizeof(struct Q) * 1000 + offsetof(struct Q, p) * 10 + _Alignof(struct Q) / 8;
+    case 3: return sizeof(struct R) * 1000 + offsetof(struct R, w) * 10 + _Alignof(struct R) / 8;
+    case 4: return sizeof(struct Y) * 1000 + offsetof(struct Y, z) * 10 + _Alignof(struct Y) / 8;
+    }
+    return 0;
+}
+//--- native.py
+import os, shutil, subprocess
+os.makedirs("c", exist_ok=True)
+subprocess.run(["clang", "-O1", "-w", "-I.", "-c", "lib.c", "-o", "lib.o"], check=True)
+made = "c/lib_c.lib" if os.name == "nt" else "c/liblib_c.a"
+subprocess.run([shutil.which("llvm-ar") or "ar", "rcs", made, "lib.o"], check=True, stdout=subprocess.DEVNULL)
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    linkedLibraries: [.library("lib_c", paths: ["c"])],
+}
+//--- src/main.sb
+module Main
+
+import Lib
+import Sable.Interop
+
+fn hold<T, F>(_ which: CInt, _ field: FieldPath<T, F>) {
+    let ours = MemoryLayout<T>.size * 1000 + MemoryLayout<T>.offset(of: field) * 10 + MemoryLayout<T>.alignment / 8
+    print("\(which): \(ours as CSize == shape(which) ? "as C has it" : "\(ours), C's \(shape(which))")")
+}
+
+fn main() {
+    hold(0, \S.u)
+    hold(1, \T.f)
+    hold(2, \Q.p)
+    hold(3, \R.w)
+    hold(4, \Y.z)
+}
+//=== a-struct-or-union-with-an-address-is-not-bound-where-c-has-32-bits-for-it
+//@ steps
+// #3032: laid out as on a 64-bit target, WebAssembly's structs had their fields where C has none of them.
+sable bindgen lib.h --module Lib -o lib.sb -- --target=wasm32-wasi | -
+file lib.sb | grep ^public|^    public var|^//  
+sable check lib.sb --target wasm32-wasi | -
+//--- lib.h
+typedef __SIZE_TYPE__ size_t;
+typedef __PTRDIFF_TYPE__ ptrdiff_t;
+struct sizes { size_t n; long l; ptrdiff_t d; long long wide; };
+struct holds { char c; void *p; };
+union either { void (*call)(int); long long wide; };
+struct outer { union either e; };
+void take(struct sizes s, const struct holds *h);

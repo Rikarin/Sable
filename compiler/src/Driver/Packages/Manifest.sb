@@ -137,6 +137,10 @@ struct DependencySpec {
     var reference: GitReference? = none
     var executables: String[]? = none
 
+    /// Whether who depends on the package sees this one's generators as if
+    /// it depended on it itself (PackageGraph.withHandedOn).
+    var isPublic: Bool = false
+
     /// Where 'file' writes it, as an error names it.
     fn place(_ file: String) -> String => ManifestError.place(file, line, column)
 
@@ -1387,14 +1391,14 @@ final class ManifestReader {
 
             let detail = value
             if let flag = detail.get("workspace"), flag.isBoolean && flag.boolean && fullName != "workspace.dependencies" {
-                if let inherited = inherit(dependencyTable, name, path, detail, at) {
+                if let inherited = inherit(dependencyTable, name, path, detail, at, in: fullName) {
                     result.append(inherited)
                 }
 
                 continue
             }
 
-            var known = ["version", "path", "git", "tag", "branch", "rev", "optional", "default-features", "features", "when"]
+            var known = ["version", "path", "git", "tag", "branch", "rev", "optional", "default-features", "features", "when", "is-public"]
             if tools {
                 known.append("executables")
             }
@@ -1472,19 +1476,32 @@ final class ManifestReader {
                 }
             }
 
-            result.append(DependencySpec(name: name, version: version, path: dependencyPath, git: git, optional: optional, defaultFeatures: defaultFeatures, features: features, line: at.line, column: at.column, when: when, reference: reference, executables: executables))
+            let isPublic = readPublic(detail, path, fullName)
+            result.append(DependencySpec(name: name, version: version, path: dependencyPath, git: git, optional: optional, defaultFeatures: defaultFeatures, features: features, line: at.line, column: at.column, when: when, reference: reference, executables: executables, isPublic: isPublic))
         }
 
         return result
     }
 
+    /// Whether a dependency is handed on ('is-public'), which only one a
+    /// package's library has can be: whoever depends on the package has none
+    /// of its others.
+    fn readPublic(_ detail: TomlValue, _ path: String, _ section: String) -> Bool {
+        let isPublic = bool(detail, "is-public", "\(path).is-public") ?? false
+        if isPublic && section != "dependencies" {
+            error(detail, "is-public", "\(path).is-public", "only one of a package's 'dependencies' is handed on to who depends on the package, and this is one of its '\(section)', which only the package has")
+        }
+
+        return isPublic
+    }
+
     /// 'name = { workspace = true }': the workspace's dependency of that
     /// name, its path made relative to this manifest. The member may add
-    /// features, say it is optional, and say when it applies.
-    fn inherit(_ table: TomlValue, _ name: String, _ path: String, _ detail: TomlValue, _ at: TomlPosition) -> DependencySpec? {
+    /// features, say it is optional, say when it applies, and hand it on.
+    fn inherit(_ table: TomlValue, _ name: String, _ path: String, _ detail: TomlValue, _ at: TomlPosition, in section: String) -> DependencySpec? {
         inherits = true
         for key in detail.keys {
-            if key != "workspace" && key != "features" && key != "optional" && key != "when" {
+            if key != "workspace" && key != "features" && key != "optional" && key != "when" && key != "is-public" {
                 error(detail, key, "\(path).\(key)", "comes from the workspace, which says '\(key)' for it")
             }
         }
@@ -1525,6 +1542,7 @@ final class ManifestReader {
         made.line = at.line
         made.column = at.column
         made.when = when
+        made.isPublic = readPublic(detail, path, section)
         return made
     }
 

@@ -1459,6 +1459,11 @@ let manifest = Package {
   as they do where it is built itself; any other package from git is, like a
   registry package, a workspace of its own. A published package cannot depend
   on git alone.
+- `isPublic: true` on one of the `dependencies:` hands it on: whoever depends on
+  the package has its source generators, as if it had named it itself, as a
+  `public import` hands on a module (docs/08 §8.2). On one of the
+  `devDependencies:`, `buildDependencies:` or `tools:`, which only the package
+  has, it is an error.
 - `tools:` are packages whose executables the build runs, as .NET's local
   tools and SwiftPM's build-tool plugins are: `.package(dependency,
   executables: [...])`, where the dependency is written as any other

@@ -120,11 +120,13 @@ package's own is taken, then its dependencies' in the order of the manifest.
 
 ## 8.2 Which declarations a generator sees
 
-A generator runs over two kinds of package:
+A generator runs over three kinds of package:
 
-- the package that has it, and
+- the package that has it,
 - every package that depends on that package directly. The package's tests
-  also count when it is a dev-dependency.
+  also count when it is a dev-dependency, and
+- every package that one of those is handed on to: whose dependency depends on
+  it with `isPublic: true`.
 
 The standard library's modules have generators too, in
 `lib/<Module>/generators/`, embedded in the compiler (`LibraryGenerators`).
@@ -147,6 +149,29 @@ So writing `@json` in your package takes one thing: depending on the package
 whose generator answers to `json`. A transitive dependency's generators do not
 apply. If they did, adding a dependency deep in the graph could change what a
 package compiles to.
+
+A package written over others, such as an SDK whose module hands on theirs with
+`public import`, hands on their generators too by saying so of the dependency:
+
+```sable
+// sdk/package.sb
+let manifest = Package {
+    name: "sdk",
+    version: "1.0.0",
+    dependencies: [.registry("ui", "2.1", isPublic: true)],
+}
+```
+
+Whoever depends on `sdk` then has the generators of `ui`, and of what `ui` hands
+on, as if it had named `ui` itself: its attributes, in its library, its tests,
+its doc examples and the editor, and its own `generatorInputs` given to them.
+What each generator may do is the same (§8.5), whoever brought it. Only one of a
+package's `dependencies` is handed on; `isPublic` on a dev-dependency, a build
+dependency or a tool is an error of the manifest. A package's build script sees
+the generators of its build-dependencies and of what those hand on.
+
+The error of an attribute no generator the package sees answers to (S3092) names
+the package it depends on, however far down, that has one.
 
 A generator is given the declarations that carry its attribute:
 
@@ -209,6 +234,7 @@ not the compiler's symbols:
 | `returnType`, `returned` | A function's return type, as written and resolved |
 | `isAsync`, `throws` | A function's effects |
 | `imports` | The imports of the file it is in, each as written after `import`, on one line and without comments: `Sable.Text as Words`, `Sable.Collections.{Deque as Line}` |
+| `importedModules` | The modules that file imports, by name: those `imports` names, and what each hands on by `public import`, through any number of modules, a dependency's and the standard library's too. Output that depends on whether the file has a library asks this |
 | `file` | That file's name, for messages |
 | `location` | Where it is, for messages (§8.4) |
 

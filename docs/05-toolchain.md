@@ -3591,7 +3591,12 @@ so that the error is the program's own, or where the program has something of
 the harness's name (#1257). Then the harness is written as the one unit of a
 program compiled separately (`HarnessParts.sb`): every function and global is
 the unit's, and what its code does not reach is left out as a program
-compiled whole leaves it (`SilUnitInfo.reached`). Its parts are a dev build's
+compiled whole leaves it (`SilUnitInfo.reached`). That is decided over the
+whole program, so a part's key says which of its functions are left out, and
+which of those the tables and metadata name: the parts of two fuzz targets,
+or of two builds that reach something else of a file, are apart (#6564). The
+other units of a build, optimized ones too, write all they have, and their
+keys have nothing of it. Its parts are a dev build's
 — one a file, the standard library's files the harness has among them, and a
 shared one, keyed in the same way, with each file's text — kept in
 `target/test-parts/objects` (beside the program's `target`, or the

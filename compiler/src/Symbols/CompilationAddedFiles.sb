@@ -235,6 +235,7 @@ final class AddedFiles {
             }
         }
 
+        var within: Dictionary<String, Set<String>> = [:]
         for tree in compilation.syntaxTrees {
             if known.contains(tree) {
                 continue
@@ -246,11 +247,11 @@ final class AddedFiles {
                 return false
             }
 
-            // 'A.B', beside a module 'A' with a type 'B' perhaps.
+            // 'A.B', beside a module 'A' that declares a 'B' perhaps.
             var parts = name.split(separator: '.')
             let last = parts.removeLast()
-            if knownModules.contains(parts.joined(separator: ".")) {
-                unseen.insert(last)
+            if (0..<parts.count).contains(where: { self.knownModules.contains(parts[0...$0].joined(separator: ".")) }) {
+                within[last, default: Set<String>()].insert(parts.last!)
             }
 
             if let ext = (extensionsIn[tree] ?? []).first(where: { !self.conformsNothingKnown($0) }) {
@@ -259,12 +260,43 @@ final class AddedFiles {
             }
         }
 
-        if let (tree, token) = unseen.isEmpty ? none : AddedFiles.tokens(unseen, files, first: true).first {
-            why = "\(tree.path) writes \(token.text), a module's last name"
+        if let (tree, name) = within.isEmpty ? none : namedAsModule(within) {
+            why = "\(tree.path) writes \(name), which is a module's name too"
             return false
         }
 
         return true
+    }
+
+    /// The first place in the known files where 'A.B' is written that may
+    /// name a module (Compilation.resolveModule), of each last name 'B' in
+    /// 'within' with those before it: of the module's own name, or of an
+    /// alias the file imports one by. Any other 'x.B' or '.B' names none.
+    fn namedAsModule(_ within: Dictionary<String, Set<String>>) -> (tree: SourceFile, name: String)? {
+        var hashes = Set<Int>()
+        for (last, _) in within {
+            hashes.insert(AddedFiles.hash(last))
+        }
+
+        for tree in files where AddedFiles.mayWrite(tree.text, hashes) {
+            let aliases = compilation.hasFileScope(tree) ? compilation.getFileScope(tree).importAliases : [:]
+            var (outer, isAfterDot) = ("", false)
+            for token in tree.root.descendantTokens() {
+                if token.kind == SableKind.DotToken.raw {
+                    isAfterDot = true
+                    continue
+                }
+
+                let name = token.name
+                if isAfterDot, let before = within[name], before.contains(outer) || aliases[outer] != none {
+                    return (tree: tree, name: "\(outer).\(name)")
+                }
+
+                (outer, isAfterDot) = (name, false)
+            }
+        }
+
+        return none
     }
 
     /// Keeps the known files' classes that a file beyond them derives from;
@@ -356,14 +388,20 @@ final class AddedFiles {
     /// Whether the known files conform a type of theirs to a protocol of
     /// theirs, whatever its type arguments: 'extension Int: Measurable', of a
     /// protocol that is 'Comparable' too, says nothing of Int that they do
-    /// not know. Of a type or a protocol with type parameters, no.
+    /// not know, nor 'extension Complex: Entry where T == F64', of one that
+    /// is 'SignedNumeric', as every Complex is. Of a protocol with type
+    /// parameters, no.
     fn conformsByKnown(_ type: NamedTypeSymbol, to proto: NamedTypeSymbol) -> Bool {
-        if !type.typeParameters.isEmpty || !proto.typeParameters.isEmpty || type.extendedArray != none || type.extendedOptional != none {
+        if !proto.typeParameters.isEmpty || type.extendedArray != none || type.extendedOptional != none {
             return false
         }
 
         var pending = type.baseTypes
-        pending.append(contentsOf: type.derivedConformances.map { $0 as TypeSymbol })
+        // What is derived of a type with parameters may hold for some alone.
+        if type.typeParameters.isEmpty {
+            pending.append(contentsOf: type.derivedConformances.map { $0 as TypeSymbol })
+        }
+
         for given in type.extensions {
             if let tree = given.file, known.contains(tree), given.conformanceRequirements.isEmpty, given.sameTypeRequirements.isEmpty {
                 pending.append(contentsOf: given.conformances)

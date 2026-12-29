@@ -128,6 +128,17 @@ generated from the commits:
 git tag v<version> && git push origin v<version>
 ```
 
+Before the tag, look at each issue the documents for users link to. What is said
+of one that is closed goes; a closed issue is not a gap:
+
+```bash
+git grep -noE 'Rikarin/Sable/issues/[0-9]+' -- README.md docs spec ':!docs/04-*' ':!docs/selfhost.md'
+gh issue view <number>
+```
+
+Measure the table of docs/10 §10.10 again where the release changes what loops,
+closures or allocations cost.
+
 [release.yml](.github/workflows/release.yml) then builds the compiler on
 Linux x64, Linux arm64, macOS arm64 and Windows x64, each stage with
 `--release`: stage 1 by the pinned release, as above, and the shipped

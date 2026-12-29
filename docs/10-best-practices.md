@@ -538,23 +538,23 @@ async fn main() {
 
 ## 10.10 Speed: write it plainly, then measure
 
-Measured with 0.17.0 on Windows x64: the same work over 1,000 elements, with
+Measured with 0.28.0 on Windows x64: the same work over 1,000 elements, with
 `sable bench --counters`. Read them as proportions; they change with the
 machine, the release and the body of the loop.
 
 | | Time |
 |---|---:|
-| `while` with a counter | 376 ns |
-| `for x in xs` | 391 ns |
-| `for x in xs where …` | 406 ns |
-| `while` with a counter, and a call to a closure in it | 1,510 ns |
-| `for x in xs`, and the same call | 1,050 ns |
-| a counter in a `while` | 248 ns |
-| a generator that yields the same numbers | 227 ns |
-| `<S: Shape>` over an array of structs | 455 ns |
-| the same through `any Shape` | 2,450 ns |
-| a list of 1,000 class objects | 14,300 ns |
-| the same list in a region | 2,290 ns |
+| `while` with a counter | 170 ns |
+| `for x in xs` | 170 ns |
+| `for x in xs where …` | 280 ns |
+| `while` with a counter, and a call to a closure in it | 1,250 ns |
+| `for x in xs`, and the same call | 1,280 ns |
+| a counter in a `while` | 570 ns |
+| a generator that yields the same numbers | 560 ns |
+| `<S: Shape>` over an array of structs | 380 ns |
+| the same through `any Shape` | 1,470 ns |
+| a list of 1,000 class objects | 9,800 ns |
+| the same list in a region | 3,900 ns |
 
 So the plain form is not the slow one. Nor is `for (i, x) in xs.enumerated()`
 of an array, which costs what `for i in 0..<xs.count` does, or a `reduce` with
@@ -571,17 +571,11 @@ profile points at.
   the toolchain is raised. A closed issue means the workaround goes, once
   the benchmark agrees.
 
-One gap is open in 0.18.0, and a workaround for it is still right where a
-benchmark shows it: a large struct bound with `let` from an object's array is
-copied whole where all of it is lent to a function the compiler does not
-inline, which reads more of it than plain fields or lends it on, after a call
-that may have changed the array
-([#1061](https://github.com/Rikarin/Sable/issues/1061)). Pass the fields, or
-make that call first.
-
-The body of a closure is not checked for a reference to what is gone once it
-returns ([#1116](https://github.com/Rikarin/Sable/issues/1116)), as a
-function's is: return a value from it.
+One gap is open in 0.28.0: a large struct bound with `let` from an object's
+array costs more for its fields that hold references than for as many bytes of
+plain data, where calls between may change the array
+([#6562](https://github.com/Rikarin/Sable/issues/6562)). Where a benchmark
+shows it, keep the fields that few elements need in an array of one or none.
 
 ## 10.11 Modules and tests
 

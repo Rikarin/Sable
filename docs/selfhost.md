@@ -2660,6 +2660,106 @@ it was (6,776 MB and 4,264 MB). `compiler/tests/SIL/GlobalOrderTests.sb` and
 `CheckWorkTests.sb` hold what is looked at and made for a generated program
 of 10, 20 and 40 modules to so much a module.
 
+### What the commands cost (#6586)
+
+`tools/bench/commands.py` runs the commands of `sable` in the situations they
+are run in all day, each made anew before each run: nothing changed, a comment
+more, a statement more in one body, a new function, an error, nothing kept. It
+says the wall time, the processor time and the peak memory, the processor time
+that of the processes a command starts too, and compares two compilers in turn.
+Its names are `<command>/<program>/<situation>`, and `--help` says what they
+are. The programs are generated: a package of 3,600 lines with tests, and a
+workspace of 16 packages of 1,100 lines each; and modules of `lib/`.
+
+The table is of the compiler before its first findings were mended and after:
+the least of three runs, the two in turn, of release builds, on Windows (an
+i7-13700K, 24 threads, 32 GB), on 29 December 2026. The machine was shared and
+busy with other builds all the while, so the processor time says more than the
+wall time. It has not been run on Linux or macOS.
+
+| | wall before | after | processor before | after | peak MB before | after |
+|---|---:|---:|---:|---:|---:|---:|
+| `version/-/start` | 27 ms | 27 ms | 22 ms | 22 ms | 14 | 14 |
+| `check/file/nothing` | 172 ms | 99 ms | 166 ms | 94 ms | 85 | 62 |
+| `build/file/nothing` | 1.17 s | 888 ms | 1.12 s | 884 ms | 151 | 128 |
+| `run/file/nothing` | 1.22 s | 892 ms | 1.16 s | 871 ms | 153 | 130 |
+| `check/file/import` | 19.61 s | 3.97 s | 30.71 s | 5.13 s | 1407 | 942 |
+| `check/file/unknown` | 8.13 s | 1.12 s | 8.32 s | 2.04 s | 807 | 470 |
+| `check/package/cold` | 1.85 s | 1.50 s | 2.10 s | 1.78 s | 328 | 220 |
+| `check/package/nothing` | 130 ms | 61 ms | 125 ms | 58 ms | 54 | 32 |
+| `check/package/comment` | 1.86 s | 1.51 s | 2.11 s | 1.75 s | 327 | 219 |
+| `check/package/body` | 1.64 s | 1.35 s | 1.86 s | 1.55 s | 313 | 207 |
+| `check/package/error` | 475 ms | 510 ms | 476 ms | 384 ms | 160 | 138 |
+| `build/package/cold` | 1.48 s | 1.47 s | 1.52 s | 1.38 s | 273 | 248 |
+| `build/package/nothing` | 180 ms | 59 ms | 157 ms | 62 ms | 63 | 39 |
+| `build/package/body` | 633 ms | 474 ms | 697 ms | 550 ms | 223 | 200 |
+| `build/package/signature` | 667 ms | 485 ms | 737 ms | 572 ms | 222 | 201 |
+| `build-release/package/body` | 1.45 s | 1.32 s | 1.47 s | 1.34 s | 229 | 206 |
+| `run/package/nothing` | 199 ms | 80 ms | 192 ms | 79 ms | 63 | 39 |
+| `test/package/cold` | 6.37 s | 4.28 s | 6.17 s | 4.02 s | 584 | 366 |
+| `test/package/nothing` | 487 ms | 295 ms | 467 ms | 252 ms | 64 | 42 |
+| `test/package/body` | 4.99 s | 3.69 s | 7.41 s | 5.15 s | 564 | 377 |
+| `lint/package/body` | 1.67 s | 1.34 s | 1.87 s | 1.42 s | 313 | 206 |
+| `fmt/package/nothing` | 74 ms | 72 ms | 69 ms | 67 ms | 17 | 17 |
+| `check/workspace/body` | 4.18 s | 3.55 s | 4.73 s | 4.13 s | 456 | 332 |
+| `build/workspace/body` | 3.32 s | 2.72 s | 3.98 s | 3.44 s | 295 | 269 |
+| `build-app/workspace/body` | 882 ms | 713 ms | 1.02 s | 858 ms | 269 | 249 |
+| `check/Sable.Core/nothing` | 2.05 s | 2.02 s | 2.70 s | 2.60 s | 221 | 198 |
+| `check/Sable.Text/nothing` | 2.57 s | 1.82 s | 3.39 s | 2.43 s | 287 | 225 |
+| `check/Sable.Net.Http/nothing` | 8.44 s | 8.67 s | 15.60 s | 15.88 s | 791 | 769 |
+| `test/Sable.RateLimiting/cold` | 6.24 s | 4.48 s | 9.76 s | 7.42 s | 625 | 437 |
+| `test/Sable.RateLimiting/nothing` | 5.97 s | 3.60 s | 9.46 s | 4.29 s | 602 | 320 |
+
+What the stages of `--timings` claim, and what none does (a stage that holds
+others is named beside them):
+
+| after | processor | in no stage | the largest stages |
+|---|---:|---:|---|
+| `check/package/nothing` | 60 ms | 39 ms | generate 11 ms, result cache 4 ms, read 4 ms, generate: read 3 ms, resolve 2 ms, output 1 ms |
+| `check/package/body` | 1.68 s | 120 ms | sil checks 1.13 s, sil: lowering 668 ms, sil: roots 285 ms, bind: bodies 176 ms, bind: declare 87 ms, sil: declarations 69 ms |
+| `build/package/nothing` | 60 ms | 52 ms | toolchain 3 ms, generate 2 ms, resolve 2 ms, fingerprint 1 ms |
+| `build/package/body` | 561 ms | 103 ms | link 163 ms, codegen (units, waited for) 81 ms, bind 65 ms, bind: declare 50 ms, interface 36 ms, sil 25 ms |
+| `build-release/package/body` | 1.36 s | 114 ms | codegen (units, waited for) 592 ms, passes 209 ms, link 148 ms, emit 91 ms, bind 60 ms, bind: declare 47 ms |
+| `check/workspace/body` | 4.31 s | 850 ms | sil checks 1.20 s, parse 471 ms, sil: lowering 411 ms, bind: bodies 396 ms, bind: declare 366 ms, lints 351 ms |
+| `build/workspace/body` | 3.67 s | 2.10 s | sil checks 829 ms, bind: bodies 387 ms, bind: declare 358 ms, sil: lowering 309 ms, sil: roots 305 ms, sil: declarations 217 ms |
+
+What none claims was found with a profiler, `tools/bench/sample.py`: it stops
+each thread that ran every 2 ms and counts the cycles it used for the stack it
+is in. (The `profiling` profile of `compiler/package.sb` builds a compiler with
+the names it needs.) What it found, by the share of the processor cycles of the
+command it was found in:
+
+- 73 % of a check with nothing to do, 61 % of such a build: all the library's
+  source generators were parsed, to ask whether the program imports a module
+  that has some (`LibraryGenerators.modules`).
+- Most of the rest of such a build on Windows: clang, started twice to say what
+  it is (`NativeBuild.askCompiler`).
+- 12.5 % of a check after an edit: Sable.Testing and all it imports were parsed
+  to see that they change nothing of the package beside them
+  (`Compilation.standAlone`).
+- 29 % of a `sable test` after an edit: the library was declared from its
+  source for the program and again for its harness, and the tests looked for in
+  every node of it (`TestHarness.lower`, `Compilation.getTestFunctions`).
+- 7.4 % of a check of the workspace: each package asked anew of every file
+  whether it extends the library's types (`SourceFile.extending`).
+- 6.9 % of a `sable test`: what ended compilers left was looked for in each `sable-*`
+  of a temporary directory that has thousands (`Scratch.removeAbandoned`).
+
+And by the table alone: a program that imports two modules never imported
+together had the whole library checked again, and one with an error had it each
+time (docs/05 §5.4, `LibraryCheck.isCovered`).
+
+What is left, the largest first, of a check of the package after an edit
+(6.6 billion cycles):
+
+- 31 % lowers the library's functions the program reaches, and all they reach,
+  for what root inference says of them (`SilGen.lowerReached` in a check).
+- 15 % is lints, more than half of it `redundant_types`, which binds each body
+  again without each type it would leave out.
+
+A cold release build of `compiler/` took 1,890 s of processor time there, 960 of
+them the linker's link-time optimization.
+
 ## What the C# compiler uses from .NET
 
 From reading `src/` (bin/ and obj/ left out), not from running it; counts

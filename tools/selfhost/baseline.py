@@ -6,7 +6,9 @@
     tools/selfhost/baseline.py --hold [--tolerance T] [--memory-tolerance M]
 
 Measures a compiler's wall time and peak memory (the process's largest
-resident set, or working set on Windows) on what a user waits for:
+resident set, or working set on Windows) on what a user waits for, and holds
+them to a bar. tools/bench/commands.py has more commands and situations, with
+processor time and what each stage takes, and compares two compilers.
 
     check-<Module>      sable check lib/<Module>: a module's own files, bound
                         and checked whole (front end only)
@@ -78,13 +80,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
-import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-sys.path.append(str(ROOT / "tools"))
+sys.path[:0] = [str(ROOT / "tools"), str(ROOT / "tools" / "bench")]
 import git_environment  # noqa: E402
 import sable_executable  # noqa: E402
+import spent  # noqa: E402
 
 git_environment.leave_repository()
 
@@ -116,26 +117,6 @@ def commit(tree):
     return head + ("+" if dirty else "")
 
 
-def peak_of_windows(handle):
-    import ctypes
-    from ctypes import wintypes
-
-    class Counters(ctypes.Structure):
-        _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
-                    ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
-                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-                    ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
-
-    counters = Counters()
-    counters.cb = ctypes.sizeof(Counters)
-    psapi = ctypes.WinDLL("psapi")
-    psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
-    if not psapi.GetProcessMemoryInfo(wintypes.HANDLE(int(handle)), ctypes.byref(counters), counters.cb):
-        return 0.0
-    return counters.PeakWorkingSetSize / (1024 * 1024)
-
-
 # The longest one command may take: one that hangs fails the run, naming it,
 # rather than running into the CI job's time limit, which loses the log.
 LIMIT = 1200
@@ -144,32 +125,11 @@ LIMIT = 1200
 def run(arguments, cwd, environment):
     """Runs a command to its end: (milliseconds, peak megabytes, exit code, output)."""
     print(f"  running {' '.join(str(a) for a in arguments)}", flush=True)
-    start = time.perf_counter()
-    process = subprocess.Popen(arguments, cwd=cwd, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    # The output is read on a thread, so that the limit holds while the
-    # command writes nothing.
-    timer = threading.Timer(LIMIT, process.kill)
-    timer.start()
     try:
-        return finish(process, start)
-    finally:
-        if not timer.is_alive():
-            sys.exit(f"baseline: killed after {LIMIT} s: {' '.join(str(a) for a in arguments)}")
-        timer.cancel()
-
-
-def finish(process, start):
-    if os.name == "nt":
-        output, _ = process.communicate()
-        elapsed = (time.perf_counter() - start) * 1000
-        return elapsed, peak_of_windows(process._handle), process.returncode, output
-    # POSIX: wait4 says the child's own peak (kilobytes on Linux, bytes on macOS).
-    output = process.stdout.read()
-    _, status, usage = os.wait4(process.pid, 0)
-    elapsed = (time.perf_counter() - start) * 1000
-    process.returncode = os.waitstatus_to_exitcode(status)
-    scale = 1024 * 1024 if sys.platform == "darwin" else 1024
-    return elapsed, usage.ru_maxrss / scale, process.returncode, output
+        cost = spent.run(arguments, cwd=cwd, environment=environment, limit=LIMIT)
+    except TimeoutError as error:
+        sys.exit(f"baseline: {error}")
+    return cost.wall, cost.peak, cost.code, cost.output
 
 
 class Measures:

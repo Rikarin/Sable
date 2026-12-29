@@ -346,6 +346,18 @@ sable bench benchmarks/library/map-int --job "before=sable=$BEFORE/sable" --job 
 sable bench benchmarks/library sha --job O2=-O2 --job O3=-O3
 ```
 
+What the compiler's own commands cost, in the situations they are run in all
+day (`check` after an edit, a build with nothing to do, a test), is
+
+```bash
+tools/bench/commands.py --compiler "$SABLE" --against "$BASE" --stages   # two compilers, in turn
+tools/bench/commands.py --full --program ../Engine                       # the rest, and a program of your own
+```
+
+wall time, processor time and memory; [docs/selfhost.md](docs/selfhost.md)
+has a table of them. `tools/bench/sample.py` is a profiler for Windows, for
+what `--timings` has no line for.
+
 ## The syntax tree
 
 Node classes are generated from [compiler/src/Syntax/Syntax.xml](compiler/src/Syntax/Syntax.xml).

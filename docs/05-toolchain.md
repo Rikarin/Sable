@@ -4495,14 +4495,18 @@ average about 10); a first server, with the library not yet known, lowers
 it whole in 1.7 s. A build's records are not the server's: its files are
 parsed with `DEBUG` or `RELEASE`, so the server learns its own.
 
-Beside a record is `<name>.functions` (#6586, `LibraryFunctions.sb`): what root
-inference said of each function of the library that a check with those files
-lowered. A check needs no more of a function of a library known to check, so
-the next, of any program with the same modules, lowers none of them, where they
+Where only some of the files are on the list, `sable check` binds and lowers the
+bodies of the others alone (`LibraryCheck.skippedInPart`, #6615): of a workspace
+whose packages import ever more of the library, each module is checked once.
+
+Beside the list is `<name>.functions` (#6586, `LibraryFunctions.sb`): what root
+inference said of each function of the library that a check lowered. A check needs no more of a function of a library known to check, so
+the next, of any program, lowers none of them, where they
 and what they are generic over are the library's own. An instance of a type of
 the program's is not kept, as another program may have another of its name. The
-file has the key of the record, so of one compiler with one library, target,
-profile and set of files. It is written after a check that found nothing wrong
+file has the key of the list, so of one compiler with one library, target and
+profile; what is found of a function does not hang on which other modules a
+program imports. It is written after a check that found nothing wrong
 of a program that cannot change how the library lowers, holds with each function
 all those it calls, names how many it has, and is not read where that is not so.
 It grows to 40,000 functions, and no further. The SIL checks of a package of

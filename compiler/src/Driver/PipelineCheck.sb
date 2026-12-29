@@ -259,6 +259,9 @@ extension Pipeline {
         var started = BuildTimings.start(timings)
         let library = LibraryCheck.checkFor(compilation, program, closely: true)
         let standard = library?.skipped
+        // Where a module of the library is not known to check, the rest are
+        // left alone all the same.
+        let clean = standard ?? library?.skippedInPart
         BuildTimings.end(timings, "library checked", started)
         started = BuildTimings.start(timings)
         var kept = Set<SourceFile>()
@@ -275,8 +278,8 @@ extension Pipeline {
         let said = Set(kept.map { $0.path })
         warnings.append(contentsOf: held.warnings.filter { !said.contains($0.path) })
         kept.formUnion(held.files)
-        let skipped = kept.isEmpty ? standard : { tree in
-            kept.contains(tree) || standard.map({ $0(tree) }) == true
+        let skipped = kept.isEmpty ? clean : { tree in
+            kept.contains(tree) || clean.map({ $0(tree) }) == true
         }
 
         BuildTimings.end(timings, "checked before", started)
@@ -336,7 +339,7 @@ extension Pipeline {
         // A module at a time, the SIL of one held at once (#997); the whole,
         // where that says anything or there is one module.
         let jobs = GlobalOptions.current.jobs ?? 0
-        let known = standard == none ? none : library?.functions
+        let known = clean == none ? none : library?.functions
         if !LibraryCheck.isAsked {
             compilation.asked = Set(program)
         }
@@ -374,10 +377,14 @@ extension Pipeline {
         // check need not bind its bodies nor lower them again (#703), as
         // the language server learns it (InlayHints.sb) and a build does.
         if let whole = library, standard == none, checked.isEmpty {
-            whole.constants = SilGen.constantValues(compilation)
             whole.passed()
-            let own = Set(program)
-            Library.keepSymbols(program, compilation.syntaxTrees.filter { !own.contains($0) }, program[0].options, whole.constants)
+            // Of one lowered in part not all its constants are known:
+            // 'Library.symbolsFor' keeps its symbols without.
+            if clean == none {
+                whole.constants = SilGen.constantValues(compilation)
+                let own = Set(program)
+                Library.keepSymbols(program, compilation.syntaxTrees.filter { !own.contains($0) }, program[0].options, whole.constants)
+            }
         }
 
         return (errors: Pipeline.formatted(checked, program, among: compilation.syntaxTrees), kept: kept, warnings: warnings, held: held.names, functions: library == none ? none : lowered)

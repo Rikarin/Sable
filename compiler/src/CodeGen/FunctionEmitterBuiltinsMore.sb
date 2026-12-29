@@ -626,6 +626,10 @@ extension FunctionEmitter {
             at = inlineElement(array, index, (builtin.operands[0].type as! ArrayType).element, check: !builtin.inBounds)
         }
 
+        if readsParts(builtin, at) {
+            return
+        }
+
         // Held in memory: borrowed where it is, or copied into a buffer of its own.
         if LlvmEmitter.held(element) {
             if borrowed {
@@ -651,6 +655,57 @@ extension FunctionEmitter {
         define(builtin, read)
         if !borrowed {
             own(true, element, read)
+        }
+    }
+
+    /// Reads of a large element with nothing counted in it only the fields
+    /// taken out of it, where it is, as of a variable (SilType.isReadByPart,
+    /// #6647): '-O0' would copy the whole of it. They are read here, for
+    /// what comes between may let go of the array. False where something
+    /// else uses the element, and nothing is read.
+    fn readsParts(_ read: BuiltinInst, _ at: LlvmValue) -> Bool {
+        if !read.type.isTrivial || SilType.isIndirect(read.type) || !SilType.isReadByPart(read.type) || !onlyParts(read) {
+            return false
+        }
+
+        var facts = FunctionEmitter.elementFacts(LlvmEmitter.llvmType(read.type))
+        if read.aliasScope > 0 {
+            facts.append(contentsOf: noAlias(read))
+        }
+
+        readParts(read, at, facts)
+        return true
+    }
+
+    fn onlyParts(_ value: SilValue) -> Bool {
+        let users = uses.of(value)
+        return !users.isEmpty && users.allSatisfy({ $0 is StructExtractInst || $0 is TupleExtractInst })
+    }
+
+    fn readParts(_ value: SilValue, _ at: LlvmValue, _ facts: LlvmFact[]) {
+        for user in uses.of(value) {
+            folded.insert(user)
+            if user.type == SilType.unit {
+                define(user, builder.zero(.empty))
+                continue
+            }
+
+            var part = at
+            if let extract = user as? StructExtractInst {
+                let type = value.type as! StructType
+                part = builder.partAddress(at, LlvmEmitter.llvmType(type), [LlvmEmitter.fieldSlot(type, extract.fieldIndex)])
+            } else if let extract = user as? TupleExtractInst {
+                let layout = LlvmEmitter.layoutOf(value.type as! TupleType)
+                part = builder.partAddress(at, layout.llvm, [layout.slots[extract.element]])
+            }
+
+            if onlyParts(user) {
+                readParts(user, part, facts)
+            } else if LlvmEmitter.held(user.type) {
+                define(user, readElement(user.type, part, false))
+            } else {
+                define(user, builder.load(LlvmEmitter.llvmType(user.type), part, facts: facts))
+            }
         }
     }
 

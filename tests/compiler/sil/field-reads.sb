@@ -81,3 +81,110 @@ fn main() {
 //@ source: large
 //@ run: dump sil -O0
 //@ view: sil sil:M.small sil:M.variable sil:M.given sil:M.held sil:M.element sil:M.Many.sum
+
+//=== elements
+//@ run: interpret
+//@ agree: run -O0
+//@ agree: run -O2
+// A field of a large element is read where the element is (#6647).
+module M
+
+struct Four {
+    var a: Int = 1
+    var b: Int = 2
+    var c: Int = 3
+    var d: Int = 4
+}
+
+struct Many {
+    var one: Four = Four()
+    var pair: (Int, Four) = (5, Four())
+    var on: Bool = true
+    var nothing: () = ()
+    var small: I8 = -3
+    var three: Four = Four()
+
+    fn sum() -> Int => one.a + three.d
+}
+
+@inline(never)
+fn made(_ n: Int) -> Many[] {
+    var all: Many[] = []
+    for i in 0..<n {
+        var each = Many()
+        each.one.b = i * 10
+        each.pair.1.c = i * 100
+        each.on = i % 2 == 0
+        all.append(each)
+    }
+
+    return all
+}
+
+@inline(never)
+fn element(_ all: Many[], _ i: Int) -> Int => all[i].pair.1.c
+
+@inline(never)
+fn viewed(_ all: Many[:], _ i: Int) -> Int => all[i].one.b
+
+// Read before the array it is in is let go of.
+@inline(never)
+fn temporary(_ i: Int) -> String => "\(made(3)[i].on) \(made(3)[i].small)"
+
+// Read before what changes it runs.
+fn change(_ all: inout Many[]) -> Int {
+    all[1].one.b = 1000
+    return 1
+}
+
+@inline(never)
+fn changed(_ all: inout Many[]) -> Int => all[1].one.b + change(&all)
+
+@inline(never)
+fn both(_ all: Many[], _ i: Int) -> Int {
+    let each = all[i]
+    return each.one.b + each.pair.0 + each.sum()
+}
+
+@inline(never)
+fn inlined(_ i: Int) -> Int {
+    var all: Many[2] = [Many(), Many()]
+    all[1].three.b = 9
+    return all[i].three.b
+}
+
+// One larger still, which code holds in memory: no copy of it either.
+struct Row {
+    var a: Many = Many()
+    var b: Many = Many()
+    var c: Many = Many()
+    var d: Many = Many()
+    var e: Many = Many()
+    var f: Many = Many()
+}
+
+struct Table {
+    var key: Int = 6
+    var first: Row = Row()
+    var second: Row = Row()
+}
+
+@inline(never)
+fn cell(_ all: Table[], _ i: Int) -> Int => all[i].second.f.one.b + all[i].key
+
+@inline(never)
+fn row(_ all: Table[], _ i: Int) -> Row => all[i].second
+
+fn main() {
+    var table = Table()
+    table.second.f.one.b = 70
+    print("\(cell([Table(), table], 1)) \(row([Table(), table], 1).f.one.b) \(cell([Table(), table], 0))")
+    var all = made(4)
+    print("\(element(all, 3)) \(viewed(all[1..<4], 1)) \(temporary(1)) \(temporary(2))")
+    print("\(changed(&all)) \(both(all, 1)) \(inlined(1)) \(inlined(0))")
+}
+
+//=== elements-loads
+//@ source: elements
+//@ run: dump ir -O0 --function M.element --function M.viewed --function M.both --function M.inlined --function M.cell
+//@ view: grep -o define [^@]*@"?[\w.]*|= load .*|@llvm\.memmove

@@ -1071,8 +1071,11 @@ they are of does. Their metadata, made alike in every unit and as the program
 runs, has no records: a module that asks the registry gives it the list
 (`sable_register_structural`: the kind, the protocol, what is required of the
 one argument), which a lookup of such a type consults after its records.
+What an extension of arrays of others gives, `extension<E> E[][]: P`, has the
+pattern of the element besides (`[]`), and asks what it requires of the type
+that leaves open.
 Their tables are templates as a generic type's are, known by the kind (`[]`,
-`[:]`, `?`), and the one a program makes for a type it names is registered
+`[:]`, `?`) or the pattern (`[][]`), and the one a program makes for a type it names is registered
 for it, in a whole program as in units. A unit that casts to a protocol they
 conform to makes the templates, though nothing in it opens a type: another
 unit may box the array. Tuples, functions and enums conform
@@ -1769,7 +1772,10 @@ Sable.IO            Reader Writer Seekable (and async ones, both of which with a
                     synced, renamed, with the old file's permissions),
                     replaced with a backup, linked, metadata — FileAttributes, inode,
                     device, links, owner — permissions, attributes and
-                    times, made time too), DriveInfo (a path's file
+                    times, made time too), the name of a user or a group by
+                    its number and the number by the name, as the system's
+                    NSS has them (Platform.userName(of:), groupName(of:),
+                    userId(named:), groupId(named:)), DriveInfo (a path's file
                     system, or all of them: space, root, format and
                     DriveKind), Directory (create, list, lazy entries,
                     walk with attributes to skip, glob, copy, remove,
@@ -3742,7 +3748,12 @@ runs the codecs in `tests/compiler/codegen/compression-tests.sb`.
   below 0, and their parameters: hash tables (1 to 4), rows of the last places
   with a hash and eight more bits of it beside each (5 to 13), a tree of
   places and the parse of least bits over a whole block (14 to 22). It does
-  not split blocks by their content, nor write several at once.
+  not split blocks by their content, nor write several at once. An encoder that
+  is `reset` keeps its tables and does not clear them: the next frame's places
+  are counted on from the last's, so that every one in them is out of reach.
+  One told its content's length chooses smaller tables, and writes it in the
+  frame, where `Zstd.frameHeader(of:)` reads it, with the window's size and
+  the dictionary's number.
 - **Brotli** decodes by tables of eight bits, the bits in variables across a
   whole run of commands. The static dictionary, its transforms and its context
   tables are RFC 7932's, made into a source file by
@@ -4561,7 +4572,9 @@ console's and the kitty protocol's.
   for each signal that ends a program and has no handler of the program's
   (`Signals` keep theirs; one let go gets the runtime's again): the handler
   undoes, and sends the signal again to do what it did. SIGTSTP undoes, stops,
-  and on going on does it all again. On Windows the console handler does it
+  and on going on does it all again; in the background (`bg`, or started with
+  `&`) only once the shell gives the program the terminal, which stops it
+  till then (SIGTTOU). On Windows the console handler does it
   for Ctrl+C, Ctrl+Break and the window closed that the program does not
   catch, and an unhandled exception's filter for a crash.
 - **What a package does to the terminal** in ways `Console` does not know

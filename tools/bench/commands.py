@@ -410,6 +410,10 @@ def stages_table(results, most=6):
         # A check has no 'bind': its bodies are what is left without the rest.
         outer = [stage for stage in each["stages"] if ": " not in stage[0] or not names.intersection(holds.get(stage[0].split(": ")[0], (stage[0].split(": ")[0],)))]
         claimed = sum(stage[2] for stage in outer)
+        # A build's 'bind' is its units', and the members it only checks have
+        # the parts of it alone.
+        bind = sum(stage[2] for stage in each["stages"] if stage[0] == "bind")
+        claimed += max(0, sum(stage[2] for stage in each["stages"] if stage[0].startswith("bind: ")) - bind) if bind else 0
         largest = sorted(each["stages"], key=lambda stage: stage[2], reverse=True)[:most]
         rows.append([f"`{name}`", time_of(each["staged"]), time_of(max(0, each["staged"] - claimed)),
                      ", ".join(f"{stage[0]} {time_of(stage[2])}" for stage in largest)])

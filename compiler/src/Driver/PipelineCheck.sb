@@ -69,20 +69,30 @@ extension Pipeline {
 
     /// Type-checks a program: its errors, and the warnings about its own
     /// files. Pipeline.Diagnose.
-    static fn diagnose(_ given: SourceFile[]) -> (errors: String[], warnings: String[]) {
+    static fn diagnose(_ given: SourceFile[], timings: BuildTimings? = none) -> (errors: String[], warnings: String[]) {
+        var started = BuildTimings.start(timings)
         let (program, reported, warned) = LibraryGenerators.expand(given)
+        BuildTimings.end(timings, "library generators", started)
         if !reported.isEmpty {
             return (errors: reported, warnings: warned)
         }
 
-        let compilation = Pipeline.compilationOf(program)
-        var errors = Pipeline.errorsOf(compilation, program).errors
+        started = BuildTimings.start(timings)
+        let standard = Library.forProgram(program, program[0].options)
+        let symbols = Library.symbolsFor(program, standard, program[0].options)
+        BuildTimings.end(timings, "library source", started)
+        let compilation = Pipeline.declared(program, standard, symbols, timings: timings)
+        var errors = Pipeline.errorsOf(compilation, program, timings: timings).errors
+        started = BuildTimings.start(timings)
         if errors.isEmpty {
             errors = Pipeline.constantErrors(compilation, program)
         }
 
+        BuildTimings.end(timings, "constants", started)
+        started = BuildTimings.start(timings)
         var warnings = warned
         warnings.append(contentsOf: Pipeline.warningsOf(compilation, program))
+        BuildTimings.end(timings, "warnings", started)
         return (errors: errors, warnings: warnings)
     }
 
@@ -94,7 +104,8 @@ extension Pipeline {
     /// 'before': a program checked already whose files this one has, with
     /// others: what it found of them is not worked out again where the
     /// others cannot change it. 'checked' is this program as the next such
-    /// 'before', when it is clean.
+    /// 'before', when it is clean. 'packages': those the program depends on,
+    /// and what is known of them, whose files are left alone likewise.
     ///
     /// 'asking': some of the program's files each, programs too: what a
     /// check of one alone would say is in 'parts', where it is all said
@@ -102,7 +113,7 @@ extension Pipeline {
     ///
     /// The lints may be worked out beside the check, on a thread of their
     /// own (LintsAside.start says where), and say the same.
-    static fn checkAndLint(_ whole: LintProgram, _ configuration: LintConfiguration, before: CheckedProgram? = none, asking parts: SourceFile[][] = [], timings: BuildTimings? = none)
+    static fn checkAndLint(_ whole: LintProgram, _ configuration: LintConfiguration, before: CheckedProgram? = none, packages: KnownPackages? = none, asking parts: SourceFile[][] = [], timings: BuildTimings? = none)
         -> ProgramCheck {
         let given = whole.files
         let unanswered: CheckedProgram?[] = parts.map { _ in none }
@@ -122,13 +133,13 @@ extension Pipeline {
         parsing.end(timings, "parse")
         // A large program's modules, each by itself; the whole, where that
         // finds anything wrong, to say it.
-        if before == none, let said = Pipeline.checkModules(whole, program, standard, symbols, configuration, asking: parts, warned: warned, timings: timings) {
+        if before == none && packages?.known.isEmpty != false, let said = Pipeline.checkModules(whole, program, standard, symbols, configuration, asking: parts, warned: warned, timings: timings) {
             return said
         }
 
         let aside = LintsAside.start(whole, program, standard, configuration, timed: timings != none)
         let compilation = Pipeline.declared(program, standard, symbols, timings: timings)
-        let found = Pipeline.errorsOf(compilation, program, before: before, timings: timings)
+        let found = Pipeline.errorsOf(compilation, program, before: before, packages: packages, timings: timings)
         var errors = found.errors
         if errors.isEmpty {
             started = BuildTimings.start(timings)
@@ -142,7 +153,7 @@ extension Pipeline {
 
         var warnings = warned
         started = BuildTimings.start(timings)
-        let placed = Pipeline.placedWarnings(compilation, program, found.kept, before: found.kept.isEmpty ? [] : before?.warnings ?? [])
+        let placed = Pipeline.placedWarnings(compilation, program, found.kept, before: found.warnings)
         for warning in placed {
             warnings.append(warning.text)
         }
@@ -171,13 +182,13 @@ extension Pipeline {
                         continue
                     }
 
-                    alone[i] = CheckedProgram(part, library: needed, warnings: placed.filter { paths.contains($0.path) }, functions: functions, others: program.filter { !paths.contains($0.path) })
+                    alone[i] = CheckedProgram(part, library: needed, warnings: placed.filter { paths.contains($0.path) }, functions: functions, others: program.filter { !paths.contains($0.path) }, held: found.held)
                 }
 
                 BuildTimings.end(timings, "checked together", started)
             }
 
-            checked = CheckedProgram(program, library: standard, warnings: placed, functions: functions)
+            checked = CheckedProgram(program, library: standard, warnings: placed, functions: functions, held: found.held)
         }
 
         let linted = BuildSteps.current.begin(.Lint, counts: "files", total: whole.linted.count)
@@ -233,12 +244,14 @@ extension Pipeline {
     /// 'timings', binding the bodies is timed apart from the checks each
     /// bound body is given (Compilation.phaseSink).
     ///
-    /// 'kept': the files that are 'before''s, left as they are, which are
-    /// not checked again. 'functions': what the SIL checks lowered, when
+    /// 'packages': those the program depends on, some of them known.
+    /// 'kept': the files that are 'before''s or theirs, left as they are, which
+    /// are not checked again; 'warnings', what was said of them, and 'held' the
+    /// packages among them. 'functions': what the SIL checks lowered, when
     /// there is nothing to say and the next check may go by it.
     /// Pipeline.Errors.
-    static fn errorsOf(_ compilation: Compilation, _ program: SourceFile[], before: CheckedProgram? = none, timings: BuildTimings? = none)
-        -> (errors: String[], kept: Set<SourceFile>, functions: CheckedFunctions?) {
+    static fn errorsOf(_ compilation: Compilation, _ program: SourceFile[], before: CheckedProgram? = none, packages: KnownPackages? = none, timings: BuildTimings? = none)
+        -> (errors: String[], kept: Set<SourceFile>, warnings: PlacedWarning[], held: Set<String>, functions: CheckedFunctions?) {
         let steps = BuildSteps.current
         let binding = steps.begin(.Bind, counts: "files", total: compilation.syntaxTrees.count)
         compilation.typeBinder.forceAll()
@@ -246,6 +259,9 @@ extension Pipeline {
         var started = BuildTimings.start(timings)
         let library = LibraryCheck.checkFor(compilation, program, closely: true)
         let standard = library?.skipped
+        // Where a module of the library is not known to check, the rest are
+        // left alone all the same.
+        let clean = standard ?? library?.skippedInPart
         BuildTimings.end(timings, "library checked", started)
         started = BuildTimings.start(timings)
         var kept = Set<SourceFile>()
@@ -253,14 +269,26 @@ extension Pipeline {
             kept = same
         }
 
-        let skipped = kept.isEmpty ? standard : { tree in
-            kept.contains(tree) || standard.map({ $0(tree) }) == true
+        // What 'before' lowered: of its files, and of nothing else.
+        let functions = kept.isEmpty ? none : before?.functions
+        var warnings = kept.isEmpty ? [] : before?.warnings ?? []
+        // Known with the library's files that each has, whatever is known of
+        // the others the program has.
+        let held = packages?.held(compilation, program) ?? HeldPackages()
+        let said = Set(kept.map { $0.path })
+        warnings.append(contentsOf: held.warnings.filter { !said.contains($0.path) })
+        kept.formUnion(held.files)
+        let skipped = kept.isEmpty ? clean : { tree in
+            kept.contains(tree) || clean.map({ $0(tree) }) == true
         }
 
         BuildTimings.end(timings, "checked before", started)
         if let owner = timings {
             owner.count("bodies checked", by: compilation.bodyCount(program.filter { !kept.contains($0) }))
             owner.count("bodies checked before", by: compilation.bodyCount(kept.map { $0 }))
+            for (name, why) in held.changed {
+                owner.count("known, and checked again: \(name): \(why)")
+            }
         }
 
         // The bodies' own time is what is left of binding them when the
@@ -283,7 +311,7 @@ extension Pipeline {
 
         let errors = Pipeline.formatted(found, program, among: compilation.syntaxTrees)
         if !errors.isEmpty {
-            return (errors: errors, kept: kept, functions: none)
+            return (errors: errors, kept: kept, warnings: warnings, held: held.names, functions: none)
         }
 
         // Its steps are timed too, their time what 'sil checks' is made of:
@@ -301,7 +329,6 @@ extension Pipeline {
         }
 
         started = BuildTimings.start(timings)
-        let functions = kept.isEmpty ? none : before?.functions
         if let earlier = before, let given = functions {
             given.files = kept
             for tree in earlier.library {
@@ -312,14 +339,30 @@ extension Pipeline {
         // A module at a time, the SIL of one held at once (#997); the whole,
         // where that says anything or there is one module.
         let jobs = GlobalOptions.current.jobs ?? 0
+        let known = clean == none ? none : library?.functions
         if !LibraryCheck.isAsked {
             compilation.asked = Set(program)
         }
 
         let lowering = steps.begin(.Sil, counts: "functions")
         compilation.meter = lowering.meter
-        let (checked, lowered) = SilGen.checkByModule(compilation, onDemand: skipped, before: functions, jobs: jobs)
-            ?? SilGen.check(compilation, onDemand: skipped, before: functions, jobs: jobs)
+        let packaged = held.names.isEmpty ? none : held.functions
+        var (checked, lowered) = SilGen.checkByModule(compilation, onDemand: skipped, before: functions, jobs: jobs, library: known, packages: packaged)
+            ?? SilGen.check(compilation, onDemand: skipped, before: functions, jobs: jobs, library: known, packages: packaged, dispatchesOpen: true)
+        if let made = lowered {
+            timings?.count("functions lowered", by: made.added)
+        }
+
+        // Where an open class has none derived from it, a call of its method
+        // may have been said to keep more than it does, here or by the check
+        // that a known function is from: what is wrong is said by what is
+        // lowered of the program as it is. The next goes by none of that.
+        if checked.contains(where: { $0.diagnostic.severity == .Error }) {
+            timings?.count("sil checked again, with nothing known")
+            checked = SilGen.check(compilation, onDemand: skipped, jobs: jobs).found
+            lowered = none
+        }
+
         compilation.meter = none
         lowering.end()
         functions?.files = Set()
@@ -330,18 +373,26 @@ extension Pipeline {
 
         BuildTimings.end(timings, "sil checks", started)
 
+        if let before = known, let more = lowered, checked.isEmpty {
+            library!.keep(more, before)
+        }
+
         // Bound and lowered whole with the program, and nothing to say: the
         // library checks cleanly with any program like it, so the next
         // check need not bind its bodies nor lower them again (#703), as
         // the language server learns it (InlayHints.sb) and a build does.
         if let whole = library, standard == none, checked.isEmpty {
-            whole.constants = SilGen.constantValues(compilation)
             whole.passed()
-            let own = Set(program)
-            Library.keepSymbols(program, compilation.syntaxTrees.filter { !own.contains($0) }, program[0].options, whole.constants)
+            // Of one lowered in part not all its constants are known:
+            // 'Library.symbolsFor' keeps its symbols without.
+            if clean == none {
+                whole.constants = SilGen.constantValues(compilation)
+                let own = Set(program)
+                Library.keepSymbols(program, compilation.syntaxTrees.filter { !own.contains($0) }, program[0].options, whole.constants)
+            }
         }
 
-        return (errors: Pipeline.formatted(checked, program, among: compilation.syntaxTrees), kept: kept, functions: library == none ? none : lowered)
+        return (errors: Pipeline.formatted(checked, program, among: compilation.syntaxTrees), kept: kept, warnings: warnings, held: held.names, functions: library == none ? none : lowered)
     }
 
     /// The diagnostics of the files 'picked' picks, and of every

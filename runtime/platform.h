@@ -803,6 +803,14 @@ typedef struct FileError {
     int64_t code;
 } FileError;
 
+// The name of the user, or of the group ('of_group'), of the number that
+// FileMetadata's 'uid' and 'gid' are, which the caller frees: NULL where the
+// system has no such one, and always on Windows and WASI, whose files have no
+// such numbers. False where the system could not say.
+static bool account_name(bool of_group, int64_t id, char **name, FileError *error);
+// And the number of the one of the name; -1 where there is none.
+static bool account_id(bool of_group, const char *name, int64_t *id, FileError *error);
+
 // What something is: Sable.IO's FileKind, by number.
 enum {
     FILE_KIND_FILE = 0,

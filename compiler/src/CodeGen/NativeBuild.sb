@@ -16,6 +16,7 @@ module Compiler.CodeGen
 // FunctionsOf ('sable bench --emit asm') in NativeAssembly.sb.
 
 import Compiler.Symbols
+import Compiler.Syntax
 import Sable.Collections
 import Sable.Concurrency
 import Sable.IO
@@ -862,7 +863,7 @@ public struct NativeBuild {
     /// A path from the root, '.' and '..' taken out: .NET's
     /// Path.GetFullPath.
     public static fn fullPath(_ path: String) -> String {
-        return Path.normalized("\((try? FilePath(path).absolute()) ?? FilePath(path))")
+        return SourcePath.full(path)
     }
 
     /// A full path with the one spelling of its drive that keys and debug
@@ -1579,16 +1580,22 @@ public struct NativeBuild {
     /// anything is compiled: the runtime's bitcode is neither shipped nor
     /// cached, and there is no C compiler to make it. None when it can.
     public static fn missingRuntimeCompiler(_ options: NativeOptions, _ cache: BuildCache? = none) -> String? {
+        if NativeBuild.hasRuntimeShipped(options, cache) || NativeObjects.compilerAvailable {
+            return none
+        }
+
+        return NativeBuild.runtimeNeedsCompiler(options.targetOrHost)
+    }
+
+    /// Whether the runtime's bitcode for the options' target is in the cache:
+    /// shipped, or compiled before.
+    public static fn hasRuntimeShipped(_ options: NativeOptions, _ cache: BuildCache? = none) -> Bool {
         let used = cache ?? BuildCache.standard
         let target = options.targetOrHost
         let flags = NativeBuild.runtimeBitcodeFlags(options, options.runtime)
         let source = CacheKey.checksum(NativeBuild.runtimeSource)
         let shipped = used.key("runtime-bitcode", "sable-runtime", CompilerIdentity.version, source, target.triple, ["flags=" + flags.joined(separator: " "), "shipped"])
-        if used.existing(shipped) != none || NativeObjects.compilerAvailable {
-            return none
-        }
-
-        return NativeBuild.runtimeNeedsCompiler(target)
+        return used.existing(shipped) != none
     }
 
     /// What makes an object the same bytes wherever it is compiled, beside
@@ -1795,15 +1802,16 @@ public struct NativeBuild {
     /// unit changed runs the backend only for the modules whose key moved:
     /// that one and those that import from it. lld (ELF, COFF, WebAssembly)
     /// is given a policy too: past 'files' entries the least recently used
-    /// go, and every link looks rather than one in 20 minutes; the rest is
-    /// LLVM's (a week unused, 75 % of the free space). Apple's linker takes
-    /// no policy string ('-prune_*_lto' are its own), so it keeps its own.
+    /// go, as does what no link used for 14 days, and every link looks rather
+    /// than one in 20 minutes. Apple's linker takes no policy string
+    /// ('-prune_*_lto' are its own), so it keeps its own. How many bytes
+    /// there are is the build's to hold (KeptSize), whichever linker it was.
     public static fn thinLtoCacheFlags(_ directory: String, _ target: NativeTarget, files: Int) -> String[] {
         if target.family == .MacOS {
             return ["-Wl,-cache_path_lto," + directory]
         }
 
-        let policy = "prune_interval=0s:cache_size_files=\(files)"
+        let policy = "prune_interval=0s:prune_after=336h:cache_size_files=\(files)"
         if target.platform == .Windows {
             return ["-Wl,/lldltocache:" + directory, "-Wl,/lldltocachepolicy:" + policy]
         }
@@ -2290,7 +2298,7 @@ public struct NativeBuild {
     /// where it can be, so that the link writes no path of the build's
     /// (lld-link writes its command line into the PDB); as it is where not.
     static fn relativeTo(_ directory: String, _ path: String) -> String {
-        return Path.relative(NativeBuild.fullPath(path), to: directory) ?? path
+        return SourcePath.relative(path, to: directory) ?? path
     }
 
     /// Runs a link in a directory of its own, so that what it writes is the

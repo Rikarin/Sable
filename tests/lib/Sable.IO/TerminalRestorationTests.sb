@@ -303,4 +303,140 @@ fn eightPartsOfAProgramMayAskEachForAShortText() async throws {
     expect(run.output.contains("more than 512 bytes") && run.output.contains("more than 8 parts"), run.output)
     expect(run.output.contains("|<again><7><6><5><4><2><1>" + "y".repeated(512)), run.output)
 }
+
+@extern("c", "getpgid")
+unsafe fn groupOf(_ process: CInt) -> CInt
+
+@extern("c", "tcgetpgrp")
+unsafe fn foregroundOf(_ descriptor: CInt) -> CInt
+
+@extern("c", "tcsetpgrp")
+unsafe fn setForeground(_ descriptor: CInt, _ group: CInt) -> CInt
+
+@extern("c", "signal")
+unsafe fn setSignal(_ signal: CInt, _ action: Int) -> Int
+
+// SIGTTOU: of a program in the background that changes its terminal.
+let changeStops = CInt(22)
+
+// A program that is a shell's job, in a group of its own: raw mode, and in it
+// or around it the rest, stopped once in the midst of it by itself as Ctrl+Z
+// stops it.
+fn job(_ kind: String) {
+    fn run() {
+        let note = try! Console.restoreAtEnd("<undone>", resuming: "<again>")
+        Console.write("<running>")
+        try! Console.flush()
+        _ = Runtime.raiseSignal(Platform.os == "macos" ? 18 : 20)
+        Console.write("<resumed>")
+        _ = try? Console.readKey()
+        note.restore()
+    }
+
+    if kind == "caught" {
+        // A handler of the program's would let the change go on for ever.
+        let caught = try! Signals.on(.Other(Int(changeStops)))
+        Console.withRawMode(run)
+        _ = caught.makeAsyncIterator()
+    } else if kind == "mode" {
+        Console.withRawMode { Console.withAlternateScreen(run) }
+    } else {
+        Console.withAlternateScreen { Console.withRawMode(run) }
+    }
+}
+
+// The shell of the job: started with '&', stopped, 'fg', Ctrl+Z, 'bg', 'fg'.
+// It says what the job is stopped by, and whether the terminal's mode is as
+// it left it.
+fn shell(_ kind: String) async throws {
+    let mode = terminalMode()
+    let test = "TerminalRestorationTests.aProgramInTheBackgroundLeavesTheTerminalToTheShell(\"\(kind)\")"
+    let child = try Command(Runtime.executablePath()).arguments(["--run-test", test]).environment("SABLE_TEST_JOB", "1").processGroup(0).spawn()
+    // For the shell to take the terminal back from the background.
+    unsafe {
+        _ = setSignal(changeStops, 1)
+    }
+
+    let id = CInt(child.id)
+    fn stopped() -> Int {
+        var status = [CInt(0)]
+        status.withMutablePointer { at in
+            unsafe {
+                // WUNTRACED.
+                require(waitProcess(id, at.address, 2) == id)
+            }
+        }
+
+        return (Int(status[0]) & 0xFF) == 0x7F ? Int(status[0]) >> 8 : -1
+    }
+
+    fn give(_ group: CInt) {
+        unsafe {
+            require(setForeground(0, group) == 0)
+        }
+    }
+
+    fn say(_ what: String, _ signal: Int) {
+        Console.write("[\(what) \(signal) \(terminalMode() == mode)]")
+        try! Console.flush()
+    }
+
+    say("started", stopped())
+    give(id)
+    try child.signal(.Continue)
+    let byCtrlZ = stopped()
+    unsafe {
+        give(groupOf(0))
+    }
+
+    say("suspended", byCtrlZ == (Platform.os == "macos" ? 18 : 20) ? 1 : 0)
+    try child.signal(.Continue)
+    say("bg", stopped())
+    give(id)
+    try child.signal(.Continue)
+    let status = try await child.wait()
+    unsafe {
+        give(groupOf(0))
+    }
+
+    say("ended", status.shellStatus)
+}
+
+fn terminalMode() -> U8[] {
+    var mode = U8[](repeating: 0, count: 128)
+    mode.withMutablePointer { at in
+        unsafe {
+            require(getMode(0, at) == 0)
+        }
+    }
+
+    return mode
+}
+
+// Going on in the background it made the shell's terminal raw, and wrote to it
+// (#2018). It is stopped before either, until it is in the foreground.
+@test(arguments: ["mode", "caught", "screen"], skip(if: noTerminal(), "no pseudoterminal that is a file: none on Windows, on WASI or in the interpreter"))
+fn aProgramInTheBackgroundLeavesTheTerminalToTheShell(_ kind: String) async throws {
+    if Runtime.environment("SABLE_TEST_JOB") != none {
+        job(kind)
+        return
+    }
+
+    if isUnderTerminal() {
+        try await shell(kind)
+        return
+    }
+
+    let test = "TerminalRestorationTests.aProgramInTheBackgroundLeavesTheTerminalToTheShell(\"\(kind)\")"
+    let run = try runUnderTerminal(test, controlling: true)
+    expect(run.waitFor("<resumed>"), run.output)
+    expect(run.isRaw)
+    run.type("q")
+    expect((await run.finish()).success, run.output)
+    let output = run.output.replacing("\u{1B}[?1049h", with: "<screen>").replacing("\u{1B}[?1049l", with: "<main>")
+    let (screen, main) = kind == "caught" ? ("", "") : ("<screen>", "<main>")
+    let started = kind == "screen" ? "<screen>[started 22 true]" : "[started 22 true]\(screen)"
+    let whole = "\(started)<running><undone>\(main)[suspended 1 true][bg 22 true]\(screen)<again><resumed><undone>\(main)[ended 0 true]"
+    expect(output.contains(whole), output)
+}
 #endif

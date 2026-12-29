@@ -218,3 +218,104 @@ fn bytesAtRandomAreDecodedOrRefusedNeverMore() {
         }
     }
 }
+
+// A decoder that has had the excerpt's first `count` packets, and what the
+// last of them gave.
+fn after(_ name: String, _ count: Int, sampleRate: Int = 48000, channels: Int = 1) throws(AudioError) -> (OpusDecoder, F32[]) {
+    var decoder = try OpusDecoder(sampleRate: sampleRate, channels: channels)
+    var samples: F32[] = []
+    for (packet, _) in packets(name)[0..<count] {
+        samples = []
+        _ = try decoder.decode(packet, into: &samples)
+    }
+
+    return (decoder, samples)
+}
+
+// The root mean square of each `length` samples.
+fn levels(_ samples: F32[], _ length: Int) -> F32[] {
+    var all: F32[] = []
+    for part in 0..<samples.count / length {
+        var sum: F32 = 0
+        for sample in samples[part * length..<(part + 1) * length] {
+            sum += sample * sample
+        }
+
+        all.append((sum / F32(length)).squareRoot())
+    }
+
+    return all
+}
+
+@test(arguments: ["tone", "hybrid", "silk-nb"], [48000, 24000, 16000, 12000, 8000])
+fn aGapOfAnyMultipleOf2500MicrosecondsIsConcealed(_ name: String, _ rate: Int) throws(AudioError) {
+    let (given, _) = try after(name, 10, sampleRate: rate)
+    let step = rate / 400
+    for count in 1...24 {
+        var decoder = given
+        var samples: F32[] = []
+        expect(decoder.conceal(frames: count * step, into: &samples) == count * step)
+        expect(samples.count == count * step)
+        // Every part of the gap has sound, to its end.
+        expect(levels(samples, step).allSatisfy { $0 > 0.00001 && $0 < 1 }, "\(count): \(levels(samples, step))")
+    }
+}
+
+@test
+fn anEmptyFrameLongerThanCeltsIsConcealedToItsEnd() throws(AudioError) {
+    var (decoder, _) = try after("tone", 10)
+    var samples: F32[] = []
+    // 60 ms of SILK by its TOC, and no byte of it.
+    expect(try decoder.decode([0x18], into: &samples) == 2880)
+    expect(levels(samples, 120).allSatisfy { $0 > 0.00001 }, "\(levels(samples, 120))")
+}
+
+@test
+fn aToneGoesOnAsLoudWhereAPacketIsLost() throws(AudioError) {
+    let (decoder, before) = try after("tone", 6)
+    let tone = levels(before, 960)[0]
+    expect(tone > 0.17 && tone < 0.18, "\(tone)")
+    var going = decoder
+    var samples: F32[] = []
+    _ = going.conceal(frames: 960, into: &samples)
+    // 2.5 ms are 1.1 periods of 440 Hz: what a part of the tone itself has
+    // differs by a tenth from another.
+    let parts = levels(samples, 120)
+    expect(parts.allSatisfy { $0 > 0.8 * tone && $0 < 1.2 * tone }, "\(tone): \(parts)")
+
+    // The packet after it is decoded as loud.
+    samples = []
+    _ = try going.decode(packets("tone")[7].0, into: &samples)
+    expect(levels(samples, 120).allSatisfy { $0 > 0.7 * tone && $0 < 1.2 * tone }, "\(tone): \(levels(samples, 120))")
+}
+
+@test(arguments: [5, 6, 11])
+fn theOldSignalGoesOnIntoACeltPacketAsItWas(_ count: Int) throws(AudioError) {
+    // Narrowband SILK, whose rate the CELT packet's bandwidth is not.
+    let (decoder, _) = try after("silk-nb", count)
+    var lost = decoder
+    var concealed: F32[] = []
+    _ = lost.conceal(frames: 240, into: &concealed)
+    var switched = decoder
+    var samples: F32[] = []
+    expect(try switched.decode([0xFC, 0xFF, 0xFF], into: &samples) == 960)
+    expect(samples[0..<120].toArray() == concealed[0..<120].toArray())
+    expect(levels(concealed, 120)[0] > 0.001)
+}
+
+@test(arguments: [("silk-nb", 5, 0x08), ("silk-nb", 11, 0x08), ("silk-stereo", 30, 0x4C)], [1, 2])
+fn anEmptyFrameOfAnotherBandwidthOrChannelCountCarriesTheSignalOn(_ excerpt: (String, Int, Int), _ channels: Int) throws(AudioError) {
+    let (name, count, own) = excerpt
+    let (decoder, _) = try after(name, count, channels: channels)
+    var same = decoder
+    var expected: F32[] = []
+    // 20 ms of SILK in the bandwidth and the channels it has been in.
+    expect(try same.decode([U8(own)], into: &expected) == 960)
+    expect(levels(expected, 960 * channels)[0] > 0.0001)
+    for toc in [0x08, 0x28, 0x48, 0x0C, 0x2C, 0x4C, 0x68, 0x78, 0x7C] {
+        var other = decoder
+        var samples: F32[] = []
+        expect(try other.decode([U8(toc)], into: &samples) == 960)
+        expect(samples == expected, "\(toc:x)")
+    }
+}

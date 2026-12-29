@@ -7,8 +7,8 @@ debug information, and the rest (symbols, relocations and headers). Most
 builds are objects ('--emit obj'), which need no linker, no C library and no
 more than seconds, and are the same on every machine.
 
-What is read here is ELF, COFF, PE and wasm, by hand: a runner has clang but
-not each target's tools. The symbols say what kind of thing grew, by their
+What is read here is ELF, COFF, PE and wasm, by hand: a runner has not each
+target's tools. The symbols say what kind of thing grew, by their
 names (docs/05 §5.4, "Symbols"): '$debugdescribe', '$boxer', 'witnesses'.
 """
 
@@ -43,6 +43,8 @@ BUILDS = {
     "wasm32 -O2": ["--emit", "obj", "--target", WASM, "-O2"],
     # With the C runtime, which no object has.
     "linux linked -O2": ["--target", LINUX, "-O2"],
+    # Linked, though it is the program's own part that is looked at: that is
+    # what the library, linked, does not export (#6630).
     "linux shared -O0 -g": ["--shared-libraries", "--target", LINUX, "-O0", "-g"],
 }
 LINKED = ("linux linked -O2", "linux shared -O0 -g")

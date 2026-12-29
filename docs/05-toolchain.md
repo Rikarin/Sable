@@ -17,7 +17,7 @@ sable test [filter] [--filter expr] [--doc] [-j n] [--timeout 5s] [--coverage]  
 sable test --affected <base> [--list [--json]]  run only the tests a change since <base> reaches (§5.2.17)
 sable bench [filter] [--filter expr] [--compare ref] [--job how] [--json]  run @bench functions; compare with a baseline, a commit or another build
 sable fuzz [target] [--duration 8h] fuzz a @fuzz function with libFuzzer; --replay, --minimize, --status, --clean, --output
-sable check [--deny-warnings] [--json]  type-check and lint, no codegen (fast)
+sable check [--deny-warnings] [--json] [path...]  type-check and lint, no codegen (fast)
 sable fix [--check | --dry-run]    apply the fixes the lints suggest
 sable fmt [--check]                format; no options, ever
 sable doc [--open] [--json]        generate documentation + symbol graph
@@ -101,6 +101,22 @@ command's, `--lib` not with `--bin`, `--limit` not with `--versions`
 (#6186). Each command declares which (`compiler/src/Driver/Commands.sb`,
 with `alone`, `excluding` and `requiring` of an `ArgumentParser`), and the
 refusal names the two: `'--list' does not go with '--target'`.
+
+**A file and its name**. A command that takes a file says of it the path from
+the current directory, with `/` on every system and no `./` before it
+(`src/a.sb`), or for a file elsewhere the path given (#6199). `sable check`,
+`lint`, `run`, `interpret` and `fmt` take `-` for one, a program on standard
+input, which they call `<stdin>`; what it `#embed`s is found from the current
+directory (#6189). A command that works on a package and is run in none says
+that there is no `package.sb`, and exits 1; loose files are taken where they
+or their folder are named (`sable lint .`, `sable doc .`), by `sable fmt`,
+and by `query` and `refactor` (#6198). A line ends with LF on every system
+(#6200).
+
+**An empty answer** (#6197). A command that finds nothing to list, or nothing
+to do, says so in a line on standard error (`note: nothing is installed`,
+`Nothing to format`) and exits 0. `-q` leaves it out; with `--message-format
+json` it is an object of type `message`.
 
 **Exit codes** (#4270). Every command ends with one of three:
 
@@ -249,6 +265,9 @@ sable refactor extract-local src/main.sb:7:11-7:30 --apply
 sable check --json                          diagnostics, with the edits that fix them
 ```
 
+Outside a package they read the loose `.sb` files in the current directory
+and below it, which a note says.
+
 A place is `file:line:column` as a diagnostic gives it (from 1, columns in
 UTF-16 units), a selection `file:line:column-line:column`, or a declaration's
 name with as much before it as tells it apart. A query of a name that
@@ -256,8 +275,8 @@ overloads share is of all of them; a refactoring's has to be of one, and says
 the places there are. An answer is a line `file:line:column: <source line>`,
 the file from the current directory, in the order of files and lines; with
 `--json` (or `--message-format json`) an object to a line. A question with no
-answer says so on standard error and exits 0; one that cannot be asked (no
-such name, file or place) exits 1. The uses and callers of a method are also
+answer says so (*An empty answer*, below) and exits 0; one that cannot be
+asked (no such name, file or place) exits 1. The uses and callers of a method are also
 those of what it is bound to by name: a protocol's requirement, what meets
 it, an override.
 
@@ -2039,7 +2058,7 @@ The SIL passes each opt-level runs (`SilPassManager.ForLevel`):
 |---|---|
 | `0` | the ARC passes (slot promotion, copy forwarding, borrowing, stack promotion); none at all with debug information, so every local stays in its slot |
 | `1` | devirtualization and block merging, then the ARC passes: nothing inlined or duplicated, every call a frame |
-| `2`, `3` | all of them: devirtualization, speculative devirtualization (a vtable call that can reach one or two small overrides, or a call of a generic requirement through an existential that one or two types conform for, tests for each and inlines it), inlining, the ARC passes, iterator loops brought to a counted shape (an array a loop appends to every turn given its count first), loop versioning; `3` differs in LLVM's passes only |
+| `2`, `3` | all of them: devirtualization, speculative devirtualization (a vtable call that can reach one or two small overrides, or a call of a generic requirement through an existential that one or two types conform for, tests for each and inlines it; one of an existential the function made, of a type known there, needs no test), inlining, the ARC passes, iterator loops brought to a counted shape (an array a loop appends to every turn given its count first), loop versioning; `3` differs in LLVM's passes only |
 | `s` | devirtualization, inlining, the ARC passes and overflow proofs; generic code is specialized only where it is small or called in a loop, and copies that differ only in the classes they hold share one body. Unlike `2`, nothing that copies code (loop versioning, loops brought to a counted shape for it, speculative devirtualization, guesses at an existential's type, a function for a closure) or takes a value apart (splitting of slots, arguments taken apart), and no parameters borrowed or dropped, which gains nothing here |
 | `z` | devirtualization, block merging, small views made where they are called, shared bodies and the ARC passes. Unlike `s`, no specialization, inlining (of closures too), early borrowing of loads, overflow proofs or lending of choices |
 
@@ -3599,7 +3618,11 @@ before to the sum in `cache/objects-used/total`; only past the limit, or a
 day after the last time, are all the files looked at. One with nothing to do
 looks at nothing, and nothing goes where no build runs: `sable clean`
 removes the whole of `target/`. A test harness's parts,
-`target/test-parts/`, and a fuzz harness's are kept the same way.
+`target/test-parts/`, and a fuzz harness's are kept the same way. So is what
+a link's ThinLTO keeps in `cache/thinlto` (#6624), to a limit of its own:
+three times what the last link of each program used, by when an entry was
+last read, or 64 MB, and 14 days; the lists are in `cache/thinlto-used/`.
+Which entries a link used is asked of the folder after it, a look at each.
 
 A unit compiled for the first time in a cache is compiled whole, as one
 object, or a large one of a program's own in a few groups (below), and in
@@ -4068,8 +4091,8 @@ whose profile has `lto = "thin"` — the default — or `"off"`: each unit's SIL
 passes run on the unit — assuming the worst of what another unit defines —
 its object is LLVM bitcode, and the link optimizes across units with
 ThinLTO, keeping ThinLTO's own cache beside the objects (`cache/thinlto`;
-lld prunes it to as many entries as the build keeps objects, Apple's
-linker by its own policy). A unit changed links again with ThinLTO's
+kept to a size and an age as the objects are, *What is kept, and how long*).
+A unit changed links again with ThinLTO's
 backend run for it and for the units that import from it: those that call
 its small functions. The link takes the standard library's object first,
 each package's after those of what it depends on and the entry's last, so
@@ -4471,6 +4494,24 @@ changes. Since a unit binds only the members of other files it reaches
 average about 10); a first server, with the library not yet known, lowers
 it whole in 1.7 s. A build's records are not the server's: its files are
 parsed with `DEBUG` or `RELEASE`, so the server learns its own.
+
+Where only some of the files are on the list, `sable check` binds and lowers the
+bodies of the others alone (`LibraryCheck.skippedInPart`, #6615): of a workspace
+whose packages import ever more of the library, each module is checked once.
+
+Beside the list is `<name>.functions` (#6586, `LibraryFunctions.sb`): what root
+inference said of each function of the library that a check lowered. A check needs no more of a function of a library known to check, so
+the next, of any program, lowers none of them, where they
+and what they are generic over are the library's own. An instance of a type of
+the program's is not kept, as another program may have another of its name. The
+file has the key of the list, so of one compiler with one library, target and
+profile; what is found of a function does not hang on which other modules a
+program imports. It is written after a check that found nothing wrong
+of a program that cannot change how the library lowers, holds with each function
+all those it calls, names how many it has, and is not read where that is not so.
+It grows to 40,000 functions, and no further. The SIL checks of a package of
+3,600 lines after an edit of a body went from 1.18 s of processor time to 0.26
+(docs/selfhost.md, "What the commands cost").
 
 Measured (#182), `sable` built Release, on a machine under a load average
 of 10–35, so the times are rough:
@@ -5211,18 +5252,46 @@ at once (docs/selfhost.md, "A module at a time", has the numbers).
 `--timings` says, beside each phase's times, the most memory the process
 had held when the phase ended.
 
-**A dependency checked once** (#4299). `sable check` and `sable lint` of a
-workspace's members check each after those it depends on, and a member goes
-by what its dependency's library was found to be (`MemberChecks`,
-Driver/CheckedProgram.sb), as a package's binary goes by its library's: of
-the dependency's files no body is bound, lowered or checked again, but where
-what the member adds may change what is said of it, and where the standard
-library's modules it uses are first checked, with it. `sable build` does so
-for its members that are a library alone. `--timings` counts the bodies
-checked and those checked before. What a member's check found is held only
-while a later one needs it, and is not kept from one command to the next: a
-dependency whose answer is read from `target/check/` is bound again by a
-member that is not.
+**A dependency checked once** (#4299, #6615). The bodies of a package's
+library are bound, lowered and checked by the first check that has them, and
+by no other: `sable check`, `sable lint` and `sable build` of a package go by
+what a check found of each package it depends on (`KnownPackages`,
+Driver/KnownPackages.sb), of this command or of one before it, a member of the
+workspace or not. A member is checked after those it depends on, and its check
+finds it of those too that are no members, or of which nothing is known. Of
+the files of a package that is known no body is bound, lowered or checked
+again, nor are its generic functions' instances that its own check had; what
+the package above makes of them, an instance for a type of its own, is lowered
+with it. `--timings` counts the `bodies checked` and those `checked before`.
+
+What is known of a package is in `target/<profile>/cache/checked/<package>.known`:
+what the compiler warned of in it, the lints aside, and of each of its functions
+what root inference said, which the callers' checks need. It is under a key
+that holds the compiler, the target and, of the package and of each that it
+depends on, every file's path and text, what `#embed` reads and what it is
+parsed with (its features, `#if` symbols, profile and generators' attributes):
+a change of any of these, and the package is checked again, with all that depend
+on it. A record that is cut short, or of another format, is none.
+
+The rest of what an answer hangs on is the program above, and is asked of each
+one, once its declarations are bound. A module sees nothing of one that it does
+not import (SE-0444), so what is declared after a package's modules changes them
+in one way only (`Compilation.standBefore`): by a conformance of a type they
+know to a protocol they know. Then, or where a file of the program is of one of
+their modules and `Compilation.leavesAsTheyAre` finds that it may be seen, the
+package is checked with the program, as if nothing was known, and `--timings`
+says which and why. A class derived from one of the package's makes the calls
+of its methods dispatch: in a check those of an open class do in any case
+(`SilGen.check`'s `dispatchesOpen`), which may find an error that is none, and
+hides none. So an error found on SIL is looked for again with the program
+lowered as it is and nothing known: what is said is what a check of the whole
+says.
+
+A build only checks a member that is a library, with its files and its
+dependencies' alone. `sable check` writes the answer of that beside its own
+(`PackageBuilder.libraryAnswer`), as it checked the same files, together with
+the tests and the binaries where those change nothing of it: a `sable build`
+after it checks no library again.
 
 **The lints of a file, kept** (#4300). `target/check/<package>.lints` has, of
 each linted file, what the lints that look at one file by itself said
@@ -5235,6 +5304,14 @@ and `union_without_payload`) run over all. A change of a declaration, of a
 lint's level or of the compiler runs every lint over every file.
 `--timings` counts the files linted and those whose lints were kept. The
 bodies are bound and lowered as before.
+
+Of a file that is linted again, `redundant_types` is not asked of each member
+again (#6586), as it binds one several times: the record has, of each function,
+initializer and property with a type that might go, which of them do
+(`KeptMembers`), under which member of the file it is and its text. What is
+around it is in the record's key, the file's own declarations too. The reports
+are made anew from that, so their places and levels are those of the file as it
+is.
 
 ---
 
@@ -5549,6 +5626,11 @@ the declarations but cannot read, write or run anything.
   that edits source (`fix`, `refactor --apply`, `add`, `remove`, `workspace`):
   the bytes that are not text would not come back. So is one that would not
   parse as formatted, which is a bug of the formatter's (#2841).
+- `sable check <path>...` checks files and directories by themselves, each as a
+  program of its own, in the order given (#6586): one that has an error or is
+  not there keeps none after it from being checked, and what two of them say
+  alike is said once. It takes of a package's options `--target`, those that
+  refuse code and `--timings`, whose one table is of all of them.
 - `sable check` runs the lint set over every file of a package that a command
   builds: its library's, its binaries' entry files and those under `tests/`
   and `benches/`, not what a generator or a build script wrote. Lints are in three tiers: `error` (always
@@ -5575,7 +5657,7 @@ the declarations but cannot read, write or run anything.
   and never checks the bodies of a library those cannot change:
   inside a package its own files are compiled with it and have its manifest's
   levels (`sable lint tests`), and files outside one, or run from outside it,
-  are a program of their own.
+  or standard input (`-`), are a program of their own.
 - The library, the binaries and the tests are linted as one program, so what
   only the tests or one binary uses is not unused. A binary that declares a
   name another binary or a test of its module declares (two with a `main`),

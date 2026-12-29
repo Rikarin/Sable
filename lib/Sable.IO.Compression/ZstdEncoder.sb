@@ -12,20 +12,19 @@ import Sable.IO.Hashing
 /// encoder.finish(into: &packed)
 /// assert(try! Zstd.decompress(packed.bytes) == [1, 2, 3])
 /// ```
+///
+/// One frame after another costs less with one encoder that is `reset`
+/// between them than with an encoder each: its tables, megabytes of them at the
+/// higher levels, are made and cleared once.
 public final class ZstdEncoder: Compressor {
     let level: Int
-    let parameters: ZstdLevel
-
-    /// How many bytes a block has at most: no more than the window.
-    let blockSize: Int
-
-    /// How many bytes a block here has at most: no more than there are to be.
-    let mostInBlock: Int
+    let windowLog: Int?
     let hasChecksum: Bool
     let dictionary: ZstdDictionary?
 
     /// How many bytes there are to be in all, or -1.
-    let contentSize: Int
+    var contentSize: Int
+    var shape: ZstdFrameShape
     var window: Block
 
     /// The first byte that may be matched, the first not compressed, the end.
@@ -33,14 +32,18 @@ public final class ZstdEncoder: Compressor {
     var next: Int
     var end: Int
     var base: Int
-    let parser: ZstdParser
+    var parser: ZstdParser
 
     /// What the dictionary keeps for it, given back with it; none once the
     /// window has moved on from the dictionary.
     var prepared: ZstdPrepared?
-    let writer: ZstdBlockWriter
-    let sequenceRoom: Block
-    let target: Block
+
+    /// How many bytes a block has at most for which there is room in the next
+    /// three.
+    var roomInBlock: Int
+    var writer: ZstdBlockWriter
+    var sequenceRoom: Block
+    var target: Block
     var offset1: Int
     var offset2: Int
     var offset3: Int
@@ -51,65 +54,50 @@ public final class ZstdEncoder: Compressor {
 
     /// At level 3, with a checksum.
     public convenience init() {
-        self.init(level: 3, checksum: true, dictionary: none, windowLog: none, contentSize: -1)
+        self.init(level: 3)
     }
 
     /// At a level from 1 to 22, the smallest, or below 0, faster the lower;
     /// with a checksum, or not; with a dictionary that the decoder is given
     /// too, if with one; with a window of 2 to a power from 10 to 27 bytes, or
     /// the level's own.
-    public convenience init(level: Int, checksum: Bool = true, dictionary: ZstdDictionary? = none, windowLog: Int? = none) {
-        self.init(level: level, checksum: checksum, dictionary: dictionary, windowLog: windowLog, contentSize: -1)
-    }
-
-    init(level: Int, checksum: Bool, dictionary: ZstdDictionary?, windowLog: Int?, contentSize: Int) {
+    ///
+    /// Of a frame whose content's length is known beforehand, `contentSize`
+    /// says it: a short one then costs less, by smaller tables, and the frame
+    /// says it to its decoder (`Zstd.frameHeader`). It is to be compressed to
+    /// just so many bytes: more, or an end before them, stops the program.
+    ///
+    /// ```sable
+    /// let encoder = ZstdEncoder(level: 9, contentSize: 3)
+    /// var packed = ByteBuffer()
+    /// encoder.compress([1, 2, 3], into: &packed)
+    /// encoder.finish(into: &packed)
+    /// assert((try! Zstd.frameHeader(of: packed.bytes))!.contentSize == 3)
+    /// ```
+    public init(level: Int, checksum: Bool = true, dictionary: ZstdDictionary? = none, windowLog: Int? = none, contentSize: Int? = none) {
         precondition(level >= -100 && level <= ZstdLevel.most && level != 0, "a zstd level of \(level)")
+        precondition(windowLog == none || windowLog! >= 10 && windowLog! <= 27, "a zstd window of 2 to the \(windowLog ?? 0) bytes")
+        precondition(contentSize == none || contentSize! >= 0, "a frame of \(contentSize ?? 0) bytes")
         self.level = level
-        self.contentSize = contentSize
+        self.windowLog = windowLog
         self.dictionary = dictionary
         hasChecksum = checksum
-        let known = dictionary == none ? 0 : dictionary!.content.count
-        var made = ZstdLevel(level: level, expecting: contentSize < 0 ? .max : contentSize + known)
-        if let log = windowLog {
-            precondition(log >= 10 && log <= 27, "a zstd window of 2 to the \(log) bytes")
-            made.windowLog = contentSize < 0 || log < made.windowLog ? log : made.windowLog
-            made.reach = 1 << made.windowLog
-        } else if contentSize < 0 && known > 1 << made.windowLog {
-            // The whole dictionary in reach of the first bytes at least.
-            while made.windowLog < 27 && 1 << made.windowLog < known {
-                made.windowLog += 1
-            }
-
-            made.reach = 1 << made.windowLog
-        }
-
-        // Of a small message after a dictionary each match counts: the first
-        // found is not taken before the next place is looked at.
-        if made.strategy == .Greedy && contentSize >= 0 && contentSize < known {
-            made.strategy = .Lazy
-        }
-
-        parameters = made
-        blockSize = made.reach < ZstdBlocks.maxBlock ? made.reach : ZstdBlocks.maxBlock
-        let reach = 1 << made.windowLog
-        mostInBlock = contentSize >= 0 && contentSize < blockSize ? contentSize : blockSize
-        // What all of is in reach is never moved on: it has room for itself. A
-        // dictionary's window has room for all that its level is used for.
-        let isInReach = contentSize >= 0 && contentSize + known <= reach
-        let spare = (reach > 524288 ? reach : 524288) + (known > 0 ? blockSize : mostInBlock)
-        let size = 64 + (isInReach ? (known > 0 ? reach : contentSize) : (known > reach ? known : reach) + spare)
-        let kept = dictionary?.stock.take(made, window: size, content: dictionary!.content)
+        let size = contentSize ?? -1
+        self.contentSize = size
+        let made = ZstdFrameShape(level: level, windowLog: windowLog, known: dictionary?.content.count ?? 0, contentSize: size)
+        shape = made
+        let kept = dictionary?.stock.take(made.parameters, window: made.windowSize, content: dictionary!.content)
         prepared = kept
-        window = kept?.window ?? Block(count: size)
+        window = kept?.window ?? Block(count: made.windowSize)
         low = window.address
         next = low
         end = low
-        base = low - reach - 1
-        parser = ZstdParser(level: made, block: mostInBlock, tables: kept?.tables, restoredAfter: kept == none ? 0 : (contentSize < 0 ? .max : contentSize + 8))
-        parser.inserted = low - base
-        writer = ZstdBlockWriter(maxSequences: mostInBlock / 3 + 1)
-        sequenceRoom = Block(count: 16 * (mostInBlock / 3 + 2) + mostInBlock + 64)
-        target = Block(count: 2 * mostInBlock + 2048)
+        base = low - made.parameters.reach - 1
+        parser = ZstdParser(level: made.parameters, block: made.mostInBlock, tables: kept?.tables, restoredAfter: kept == none ? 0 : made.places)
+        roomInBlock = made.mostInBlock
+        writer = ZstdBlockWriter(maxSequences: made.mostInBlock / 3 + 1)
+        sequenceRoom = Block(count: ZstdEncoder.sequenceBytes(made.mostInBlock))
+        target = Block(count: 2 * made.mostInBlock + 2048)
         offset1 = 1
         offset2 = 4
         offset3 = 8
@@ -117,11 +105,126 @@ public final class ZstdEncoder: Compressor {
         hasBegun = false
         isFinished = false
         length = 0
+        self.begin()
+    }
+
+    deinit {
+        if let found = self.takeBack() {
+            dictionary!.stock.give(found)
+        }
+    }
+
+    /// Ready for another frame, as an encoder just made is, by the same level,
+    /// dictionary and the rest, and for so many bytes if they are known: the
+    /// frame is the one that encoder would write. A frame that was not finished
+    /// is dropped. The memory is kept, and is as much as the largest frame
+    /// took.
+    ///
+    /// ```sable
+    /// let encoder = ZstdEncoder(level: 9)
+    /// for message in [[1, 2, 3], [4, 5, 6, 7]] as U8[][] {
+    ///     var packed = ByteBuffer()
+    ///     encoder.reset(contentSize: message.count)
+    ///     encoder.compress(message, into: &packed)
+    ///     encoder.finish(into: &packed)
+    ///     assert(try! Zstd.decompress(packed.bytes) == message)
+    /// }
+    /// ```
+    public fn reset(contentSize: Int? = none) {
+        precondition(contentSize == none || contentSize! >= 0, "a frame of \(contentSize ?? 0) bytes")
+        self.contentSize = contentSize ?? -1
+        let made = ZstdFrameShape(level: level, windowLog: windowLog, known: dictionary?.content.count ?? 0, contentSize: self.contentSize)
+        // The places in the tables, but for a dictionary's, which are as they
+        // were again.
+        let last = end - base
+        var kept = self.takeBack()
+        // Whether the window and the tables are its own, and not a
+        // dictionary's, that another encoder may get.
+        let isOwn = kept == none
+        if let given = dictionary, kept == none || shape.parameters != made.parameters || shape.windowSize != made.windowSize {
+            if let found = kept {
+                given.stock.give(found)
+            }
+
+            kept = given.stock.take(made.parameters, window: made.windowSize, content: given.content)
+        }
+
+        prepared = kept
+        shape = made
+        if let found = kept {
+            window = found.window
+        } else if !isOwn || window.count < made.windowSize {
+            window = Block(count: made.windowSize)
+        }
+
+        low = window.address
+        next = low
+        end = low
+        base = low - made.parameters.reach - 1
+        let places = kept == none ? 0 : made.places
+        let hasTables = kept == none ? isOwn : parser.hashes === kept!.tables.hashes
+        if hasTables && parser.fits(made.parameters, block: made.mostInBlock, restoredAfter: places) {
+            parser.begin()
+            // Its own have the last frame's places, that this one's come after:
+            // to clear the tables of a high level takes milliseconds. They are
+            // cleared once half the places of 32 bits are used, so that a frame
+            // of less than the other half never runs out of them midway.
+            if kept == none {
+                if last < 1 << 31 && last + made.windowSize < 1 << 32 {
+                    base = low - last - 1
+                } else {
+                    parser.forget()
+                }
+            }
+        } else {
+            parser = ZstdParser(level: made.parameters, block: made.mostInBlock, tables: kept?.tables, restoredAfter: places, after: isOwn ? parser : none)
+        }
+
+        if made.mostInBlock > roomInBlock {
+            roomInBlock = made.mostInBlock
+            writer = ZstdBlockWriter(maxSequences: roomInBlock / 3 + 1)
+            sequenceRoom = Block(count: ZstdEncoder.sequenceBytes(roomInBlock))
+            target = Block(count: 2 * roomInBlock + 2048)
+        } else {
+            writer.begin()
+        }
+
+        offset1 = 1
+        offset2 = 4
+        offset3 = 8
+        hash = XxHash64()
+        hasBegun = false
+        isFinished = false
+        length = 0
+        self.begin()
+    }
+
+    /// How much memory the sequences and the literals of a block take.
+    static fn sequenceBytes(_ block: Int) -> Int => 16 * (block / 3 + 2) + block + 64
+
+    /// The dictionary's window and tables, as they were before the frame, if
+    /// it has them still.
+    fn takeBack() -> ZstdPrepared? {
+        guard let found = prepared else {
+            return none
+        }
+
+        unsafe {
+            parser.restore(found.master, from: low + dictionary!.content.count, to: end, base: base)
+        }
+
+        prepared = none
+        return found
+    }
+
+    /// The dictionary put before the frame's first byte, if there is one.
+    fn begin() {
+        parser.inserted = low - base
         if let given = dictionary {
             unsafe {
-                end = end + known
+                end = end + given.content.count
                 next = end
-                if let found = kept {
+                if let found = prepared {
                     parser.inserted = found.master.inserted
                 } else {
                     NativeMemory.copy(from: given.content, to: RawPtr(address: low))
@@ -142,25 +245,16 @@ public final class ZstdEncoder: Compressor {
         }
     }
 
-    deinit {
-        if let found = prepared {
-            unsafe {
-                parser.restore(found.master, from: low + dictionary!.content.count, to: end, base: base)
-            }
-
-            dictionary!.stock.give(found)
-        }
-    }
-
-    var limit: Int => window.address + window.count - 64
+    var limit: Int => window.address + shape.windowSize - 64
 
     public fn compress<W: BufferWriter>(_ source: U8[:], into output: inout W) {
         precondition(!isFinished, "compressing after the end of the stream")
+        precondition(contentSize < 0 || source.count <= contentSize - length, "a frame of more bytes than was said")
         var at = 0
         while at < source.count {
             // A whole block is compressed when there is more than it, so that
             // the last one is never empty but of nothing.
-            if end - next == blockSize {
+            if end - next == shape.blockSize {
                 self.begin(into: &output)
                 self.writeBlock(isLast: false, into: &output)
             }
@@ -169,7 +263,7 @@ public final class ZstdEncoder: Compressor {
                 self.slide()
             }
 
-            let room = least(limit - end, blockSize - (end - next))
+            let room = least(limit - end, shape.blockSize - (end - next))
             let taken = least(source.count - at, room)
             unsafe {
                 NativeMemory.copy(from: source[at..<at + taken], to: RawPtr(address: end))
@@ -200,7 +294,7 @@ public final class ZstdEncoder: Compressor {
 
     public fn finish<W: BufferWriter>(into output: inout W) {
         precondition(!isFinished, "the stream is finished already")
-        precondition(contentSize < 0 || length == contentSize, "a frame of another length than was said")
+        precondition(contentSize < 0 || length == contentSize, "a frame of fewer bytes than was said")
         isFinished = true
         self.begin(into: &output)
         self.writeBlock(isLast: true, into: &output)
@@ -219,12 +313,12 @@ public final class ZstdEncoder: Compressor {
         output.write(bytes: [0x28, 0xB5, 0x2F, 0xFD])
         let id: U32 = dictionary == none ? 0 : dictionary!.id
         let idFlag = id == 0 ? 0 : (id < 256 ? 1 : (id < 65536 ? 2 : 3))
-        let reach = 1 << parameters.windowLog
+        let reach = 1 << shape.parameters.windowLog
         let isSingle = contentSize >= 0 && contentSize <= reach
         let sizeFlag = contentSize < 256 ? 0 : (contentSize < 65792 ? 1 : (contentSize <= 0xFFFF_FFFF ? 2 : 3))
         output.writeU8(U8(sizeFlag << 6 | (isSingle ? 0x20 : 0) | (hasChecksum ? 4 : 0) | idFlag))
         if !isSingle {
-            output.writeU8(U8((parameters.windowLog - 10) << 3))
+            output.writeU8(U8((shape.parameters.windowLog - 10) << 3))
         }
 
         var shift = 0
@@ -248,7 +342,7 @@ public final class ZstdEncoder: Compressor {
     /// The window moved on: what may be matched kept, before what is not
     /// compressed.
     fn slide() {
-        let reach = 1 << parameters.windowLog
+        let reach = 1 << shape.parameters.windowLog
         let keep = next - low < reach ? next - low : reach
         let from = next - keep
         let moved = from - window.address
@@ -266,7 +360,7 @@ public final class ZstdEncoder: Compressor {
 
         // The parser's tables have places in 32 bits, 0 for none: before they
         // run out, every 4 GiB, they are counted from the window again.
-        if window.address + window.count - base > 0xFFFF_FFFF {
+        if window.address + shape.windowSize - base > 0xFFFF_FFFF {
             base = low - reach - 1
             parser.forget()
             parser.inserted = next - base
@@ -289,9 +383,9 @@ public final class ZstdEncoder: Compressor {
             } else if count > 7 {
                 var sequences = ZstdSequences(
                     sequences: sequenceRoom.address,
-                    literals: sequenceRoom.address + 16 * (mostInBlock / 3 + 2),
+                    literals: sequenceRoom.address + 16 * (roomInBlock / 3 + 2),
                     count: 0,
-                    literalEnd: sequenceRoom.address + 16 * (mostInBlock / 3 + 2),
+                    literalEnd: sequenceRoom.address + 16 * (roomInBlock / 3 + 2),
                     offset1: offset1,
                     offset2: offset2,
                     offset3: offset3,

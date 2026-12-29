@@ -50,6 +50,12 @@ extension Compilation {
     /// the files have alone, said of the others' class. With none said, there
     /// is none without those.
     public fn standAlone(_ files: SourceFile[], library: SourceFile[], cycles: Bool) -> Bool {
+        // Modules after theirs, which they do not import, they name nothing of.
+        let after = AddedFiles(self, files, library)
+        if after.areOnlyAfter() && after.gatherInherited() {
+            return !(cycles && after.derives)
+        }
+
         let added = AddedFiles(self, files, library)
         return added.changeNothing() && !(cycles && added.derives) && added.areUnnamed()
     }
@@ -59,6 +65,11 @@ extension Compilation {
     /// that no file of 'files' is to mean by them ('leavesUnnamed', asked
     /// where their bodies are bound); none where 'files' do not stand alone.
     public fn namesBeside(_ files: SourceFile[], library: SourceFile[], cycles: Bool) -> Set<String>? {
+        let after = AddedFiles(self, files, library)
+        if after.areOnlyAfter() && after.gatherInherited() {
+            return cycles && after.derives ? none : Set()
+        }
+
         let added = AddedFiles(self, files, library)
         return added.changeNothing() && !(cycles && added.derives) ? added.givenNames : none
     }
@@ -143,6 +154,9 @@ final class AddedFiles {
     /// The classes of the known files that others derive from.
     var inherited: NamedTypeSymbol[] = []
 
+    /// What 'areOnlyAfter' found that kept it from being so.
+    var why: String = ""
+
     /// The members extensions give known types.
     var given: (type: NamedTypeSymbol, name: String)[] = []
 
@@ -207,6 +221,7 @@ final class AddedFiles {
     fn areOnlyAfter() -> Bool {
         for tree in known {
             guard let name = tree.moduleName else {
+                why = "\(tree.path) is of no module"
                 return false
             }
 
@@ -214,11 +229,13 @@ final class AddedFiles {
         }
 
         for tree in known {
-            if tree.header.imports.contains(where: { !self.knownModules.contains($0) }) {
+            if let missing = tree.header.imports.first(where: { !self.knownModules.contains($0) }) {
+                why = "\(tree.path) imports \(missing)"
                 return false
             }
         }
 
+        var within: Dictionary<String, Set<String>> = [:]
         for tree in compilation.syntaxTrees {
             if known.contains(tree) {
                 continue
@@ -226,22 +243,60 @@ final class AddedFiles {
 
             let name = tree.header.moduleName ?? Compilation.impliedEntryModule
             if knownModules.contains(name) {
+                why = "\(tree.path) is of its module \(name)"
                 return false
             }
 
-            // 'A.B', beside a module 'A' with a type 'B' perhaps.
+            // 'A.B', beside a module 'A' that declares a 'B' perhaps.
             var parts = name.split(separator: '.')
             let last = parts.removeLast()
-            if knownModules.contains(parts.joined(separator: ".")) {
-                unseen.insert(last)
+            if (0..<parts.count).contains(where: { self.knownModules.contains(parts[0...$0].joined(separator: ".")) }) {
+                within[last, default: Set<String>()].insert(parts.last!)
             }
 
-            if !(extensionsIn[tree] ?? []).allSatisfy({ self.conformsNothingKnown($0) }) {
+            if let ext = (extensionsIn[tree] ?? []).first(where: { !self.conformsNothingKnown($0) }) {
+                why = "\(tree.path) conforms \(ext.extendedType.name) to a protocol it knows"
                 return false
             }
         }
 
-        return unseen.isEmpty || AddedFiles.tokens(unseen, files, first: true).isEmpty
+        if let (tree, name) = within.isEmpty ? none : namedAsModule(within) {
+            why = "\(tree.path) writes \(name), which is a module's name too"
+            return false
+        }
+
+        return true
+    }
+
+    /// The first place in the known files where 'A.B' is written that may
+    /// name a module (Compilation.resolveModule), of each last name 'B' in
+    /// 'within' with those before it: of the module's own name, or of an
+    /// alias the file imports one by. Any other 'x.B' or '.B' names none.
+    fn namedAsModule(_ within: Dictionary<String, Set<String>>) -> (tree: SourceFile, name: String)? {
+        var hashes = Set<Int>()
+        for (last, _) in within {
+            hashes.insert(AddedFiles.hash(last))
+        }
+
+        for tree in files where AddedFiles.mayWrite(tree.text, hashes) {
+            let aliases = compilation.hasFileScope(tree) ? compilation.getFileScope(tree).importAliases : [:]
+            var (outer, isAfterDot) = ("", false)
+            for token in tree.root.descendantTokens() {
+                if token.kind == SableKind.DotToken.raw {
+                    isAfterDot = true
+                    continue
+                }
+
+                let name = token.name
+                if isAfterDot, let before = within[name], before.contains(outer) || aliases[outer] != none {
+                    return (tree: tree, name: "\(outer).\(name)")
+                }
+
+                (outer, isAfterDot) = (name, false)
+            }
+        }
+
+        return none
     }
 
     /// Keeps the known files' classes that a file beyond them derives from;
@@ -316,6 +371,10 @@ final class AddedFiles {
                 }
 
                 if isKnown(named) {
+                    if conformsByKnown(type, to: named) {
+                        continue
+                    }
+
                     return false
                 }
 
@@ -324,6 +383,51 @@ final class AddedFiles {
         }
 
         return true
+    }
+
+    /// Whether the known files conform a type of theirs to a protocol of
+    /// theirs, whatever its type arguments: 'extension Int: Measurable', of a
+    /// protocol that is 'Comparable' too, says nothing of Int that they do
+    /// not know, nor 'extension Complex: Entry where T == F64', of one that
+    /// is 'SignedNumeric', as every Complex is. Of a protocol with type
+    /// parameters, no.
+    fn conformsByKnown(_ type: NamedTypeSymbol, to proto: NamedTypeSymbol) -> Bool {
+        if !proto.typeParameters.isEmpty || type.extendedArray != none || type.extendedOptional != none {
+            return false
+        }
+
+        // A type's base types are its extensions' too, whoever wrote those and
+        // for whichever of its instances.
+        var said: TypeSymbol[] = []
+        for given in type.extensions where given.isConstrained || !(given.file.map { self.known.contains($0) } ?? false) {
+            said.append(contentsOf: given.conformances)
+        }
+
+        var pending = type.baseTypes.filter { base in
+            !said.contains(where: { $0.equals(base) })
+        }
+
+        // What is derived of a type with parameters may hold for some alone.
+        if type.typeParameters.isEmpty {
+            pending.append(contentsOf: type.derivedConformances.map { $0 as TypeSymbol })
+        }
+
+        var seen = Set<NamedTypeSymbol>()
+        while let next = pending.popLast() {
+            for part in CompositionTypeSymbol.partsOf(next) {
+                guard let base = (part as? NamedTypeSymbol)?.originalDefinition, isKnown(base), seen.insert(base) else {
+                    continue
+                }
+
+                if base === proto {
+                    return true
+                }
+
+                pending.append(contentsOf: base.baseTypes)
+            }
+        }
+
+        return false
     }
 
     /// What a file beyond the known ones declares that they may see; false

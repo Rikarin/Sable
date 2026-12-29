@@ -1,0 +1,108 @@
+module Sable.IO.Compression
+
+/// What a zstd frame says of itself before its first block (RFC 8878, 3.1.1.1),
+/// as `Zstd.frameHeader(of:)` reads it: how much room to make, and which
+/// dictionary to fetch, before it is decompressed.
+///
+/// ```sable
+/// let packed = Zstd.compress([1, 2, 3], checksum: false)
+/// let header = (try! Zstd.frameHeader(of: packed))!
+/// assert(header.contentSize == 3 && header.dictionaryId == 0 && !header.hasChecksum)
+/// ```
+@derive(Equatable, Debug)
+public struct ZstdFrameHeader {
+    /// How many bytes the frame is decompressed to, or none where it does not
+    /// say, as one that was written as its bytes came does not. Whoever made
+    /// the frame wrote it, and it may lie: a decoder finds that out only as it
+    /// goes, so make no more room for it than is allowed of any frame.
+    public let contentSize: Int?
+
+    /// How many of the last bytes its decoder must keep: `ZstdDecoder`'s
+    /// `maximumWindow` is the most it does.
+    public let windowSize: Int
+
+    /// The `ZstdDictionary.id` of the dictionary it needs, or 0 where it names
+    /// none: it was made with none, or with one that is only bytes.
+    public let dictionaryId: U32
+
+    /// Whether a checksum of its bytes is at its end.
+    public let hasChecksum: Bool
+
+    /// How a frame starts.
+    @derive(Equatable)
+    enum Kind {
+        Zstd
+        Skippable
+    }
+
+    /// The most bytes a header has.
+    static var most: Int => 18
+
+    /// What the first bytes start, of which there may be less than four: none
+    /// where that is no frame. Four may be read.
+    unsafe static fn kind(_ at: Int, _ count: Int) -> Kind? {
+        // As much of a magic number as there is, and more than that only where
+        // it is one.
+        let have = count < 4 ? count : 4
+        let mask = have == 4 ? 0xFFFF_FFFF : (1 << (8 * have)) - 1
+        let word = (load32(at) unchecked as Int) & mask
+        if word == (0xFD2F_B528 & mask) {
+            return .Zstd
+        }
+
+        return (word & ~0xF) == (0x184D_2A50 & mask & ~0xF) ? .Skippable : none
+    }
+
+    /// The header of the frame that starts there, and how many bytes it has;
+    /// none where there are fewer than that.
+    unsafe static fn read(_ at: Int, _ count: Int) throws(CompressionError) -> (ZstdFrameHeader, Int)? {
+        if count < 5 {
+            return none
+        }
+
+        let descriptor = load8(at + 4)
+        let isSingle = (descriptor & 0x20) != 0
+        let idSize = (descriptor & 3) == 3 ? 4 : descriptor & 3
+        let sizeFlag = descriptor >> 6
+        let sizeSize = sizeFlag == 0 ? (isSingle ? 1 : 0) : 1 << sizeFlag
+        let size = 5 + (isSingle ? 0 : 1) + idSize + sizeSize
+        if count < size {
+            return none
+        }
+
+        if (descriptor & 8) != 0 {
+            throw .Corrupt("a frame header of no known kind")
+        }
+
+        var from = at + 5
+        var windowSize = 0
+        if !isSingle {
+            let code = load8(from)
+            from += 1
+            let base = 1 << (10 + (code >> 3))
+            windowSize = base + base / 8 * (code & 7)
+        }
+
+        let id = idSize == 0 ? 0 : (idSize == 1 ? load8(from) : (idSize == 2 ? load16(from) : load32(from) unchecked as Int))
+        from += idSize
+        let contentSize = match sizeSize {
+            case 0 => -1
+            case 1 => load8(from)
+            case 2 => load16(from) + 256
+            case 4 => load32(from) unchecked as Int
+            case _ => load64(from) unchecked as Int
+        }
+
+        if sizeSize == 8 && contentSize < 0 {
+            throw .Corrupt("a frame of more bytes than there are")
+        }
+
+        let header = ZstdFrameHeader {
+            contentSize: contentSize < 0 ? none : contentSize,
+            windowSize: isSingle ? contentSize : windowSize,
+            dictionaryId: id unchecked as U32,
+            hasChecksum: (descriptor & 4) != 0
+        }
+        return (header, size)
+    }
+}

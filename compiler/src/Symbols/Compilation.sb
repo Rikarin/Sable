@@ -1590,17 +1590,15 @@ public final class Compilation {
     /// So too an initializer, a subscript and an operator, and any 'deinit'
     /// after the first (#2583). 'at' is what the declaration is named by.
     ///
-    /// Generic functions may differ in their constraints too. Functions in a
-    /// constrained extension may differ in its, which this does not compare;
-    /// they are left alone. So are a protocol's requirement and the default
-    /// an extension of it gives, which are meant to match.
+    /// Generic functions may differ in their constraints too, and those of
+    /// extensions in what the extensions ask: under one condition they are
+    /// one declared twice, whatever order it is written in (#6637), and under
+    /// others, or beside one that has none, they are overloads. A protocol's
+    /// requirement and the default an extension of it gives are meant to
+    /// match.
     fn checkRedeclaration(_ function: FunctionSymbol, _ at: SyntaxToken, _ container: Symbol, _ tree: SourceFile?) {
         if let carrier = (container as? ExtensionSymbol)?.extendedType, carrier.extendedArray != none {
             checkArrayRedeclaration(function, at, container, carrier, tree)
-            return
-        }
-
-        if Compilation.isConstrained(container) {
             return
         }
 
@@ -1622,7 +1620,7 @@ public final class Compilation {
                 continue
             }
 
-            if Compilation.isConstrained(earlier.containingSymbol) || !Compilation.sameSignature(earlier, function) {
+            if !Compilation.askAlike(earlier.containingSymbol, container) || !Compilation.sameSignature(earlier, function) {
                 continue
             }
 
@@ -1630,7 +1628,7 @@ public final class Compilation {
                 continue
             }
 
-            if Compilation.protocolOf(earlierContainer) != none && !(earlierContainer === container) {
+            if Compilation.protocolOf(earlierContainer) != none && !(earlierContainer === container) && !(earlierContainer is ExtensionSymbol && container is ExtensionSymbol) {
                 continue
             }
 
@@ -1707,19 +1705,72 @@ public final class Compilation {
         return none
     }
 
+    /// Whether what two scopes declare is for the same instances of a type:
+    /// neither is an extension with a condition, or both have the same one,
+    /// which is known once the conditions are read.
+    static fn askAlike(_ first: Symbol?, _ second: Symbol) -> Bool {
+        if first === second {
+            return true
+        }
+
+        if !Compilation.isConstrained(first) && !Compilation.isConstrained(second) {
+            return true
+        }
+
+        guard let one = first as? ExtensionSymbol, let other = second as? ExtensionSymbol, Compilation.isConstrained(one), Compilation.isConstrained(other) else {
+            return false
+        }
+
+        // 'where T: ~Copyable' asks nothing: it lifts what is asked unsaid.
+        let lifted = one.liftedParameters.count == other.liftedParameters.count
+            && one.liftedParameters.allSatisfy({ parameter in
+                other.liftedParameters.contains(where: { $0 === parameter })
+            })
+
+        return lifted && Binder.asksAll(of: one, other) && Binder.asksAll(of: other, one)
+    }
+
+    /// Whether the members of an extension are for some instances of the type
+    /// alone, as it is written: before what it asks has been read.
     static fn isConstrained(_ container: Symbol?) -> Bool {
         guard let ext = container as? ExtensionSymbol else {
             return false
         }
 
         if !ext.declaringSyntax.isEmpty {
-            if let syntax = ExtensionDeclarationSyntax.cast(ext.declaringSyntax[0]), syntax.whereClause != none || ext.saysArguments {
+            if let syntax = ExtensionDeclarationSyntax.cast(ext.declaringSyntax[0]), syntax.whereClause != none || ext.saysArguments || Compilation.extendsSomeOptionals(syntax) {
                 return true
             }
+        } else if ext.isConstrained {
+            // Read from an interface, with what it asks.
+            return true
         }
 
         return ext.extendedType.extendedArray != none
     }
+
+    /// 'extension Int?' and 'extension<T: P> T?', which are for some
+    /// optionals as 'extension Int[]' is for some arrays (#6638).
+    static fn extendsSomeOptionals(_ declaration: ExtensionDeclarationSyntax) -> Bool {
+        var type = declaration.type
+        while let parenthesized = ParenthesizedTypeSyntax.cast(type.node) {
+            type = parenthesized.type
+        }
+
+        guard OptionalTypeSyntax.cast(type.node) != none else {
+            return false
+        }
+
+        return declaration.typeParameters.map({ list in
+            list.parameters.contains(where: { $0.constraint != none })
+        }) ?? true
+    }
+
+    /// Whether another extension may give a property a member of this one
+    /// has, and a use means the one whose condition holds: a constrained one,
+    /// and any of the optionals, as of the arrays.
+    static fn mayRepeat(_ container: Symbol?) -> Bool =>
+        Compilation.isConstrained(container) || (container as? ExtensionSymbol)?.extendedType.extendedOptional != none
 
     /// True when two functions take the same thing the same way: as both
     /// static or both not, the same parameters under the same labels,
@@ -1975,7 +2026,7 @@ public final class Compilation {
         }
 
         let accessibility = Compilation.accessibilityOf(declaration.modifiers, container)
-        let conditional = declaration.accessors != none && Compilation.isConstrained(container)
+        let conditional = declaration.accessors != none && Compilation.mayRepeat(container)
         if let existing = Compilation.findExisting(container, name, accessibility, butConditional: conditional), !Compilation.isPropertyDefault(declaration, container, existing) {
             reportDuplicate(binding.identifier, name, existing, in: container)
             return
@@ -3741,8 +3792,8 @@ public final class Compilation {
     }
 
     /// Whether a member is a computed property that only a constrained
-    /// extension gives.
-    static fn isConditionalProperty(_ member: Symbol) -> Bool => (member as? FieldSymbol)?.isComputed == true && Compilation.isConstrained(member.containingSymbol)
+    /// extension gives, or one of the optionals.
+    static fn isConditionalProperty(_ member: Symbol) -> Bool => (member as? FieldSymbol)?.isComputed == true && Compilation.mayRepeat(member.containingSymbol)
 
     /// Two constrained extensions may each give a computed property of one
     /// name, as they may a method: a use means the one whose condition

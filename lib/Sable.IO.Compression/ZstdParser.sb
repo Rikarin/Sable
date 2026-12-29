@@ -97,8 +97,9 @@ final class ZstdParser {
     var changeCount: Int
 
     /// For blocks of at most so many bytes, with tables of its own, or those
-    /// given, which `restore` puts back after about so many places.
-    init(level: ZstdLevel, block: Int, tables: ZstdTables? = none, restoredAfter places: Int = 0) {
+    /// given, which `restore` puts back after about so many places. The memory
+    /// of a parser that is used no more is used again, where it is enough.
+    init(level: ZstdLevel, block: Int, tables: ZstdTables? = none, restoredAfter places: Int = 0, after last: ZstdParser? = none) {
         self.level = level
         self.block = level.strategy == .Best ? block : .max
         rowLog = level.rowLog
@@ -107,18 +108,58 @@ final class ZstdParser {
             chains = given.chains
             hashes3 = given.hashes3
         } else {
-            hashes = Block(count: level.hashBytes, zeroed: true)
-            chains = Block(count: level.chainBytes, zeroed: true)
-            hashes3 = Block(count: level.hash3Bytes, zeroed: true)
+            hashes = ZstdParser.cleared(level.hashBytes, last?.hashes)
+            chains = ZstdParser.cleared(level.chainBytes, last?.chains)
+            hashes3 = ZstdParser.cleared(level.hash3Bytes, last?.hashes3)
         }
 
-        let most = places < 2048 ? 32 * (places + 8) : 65536
-        changeRoom = places > 0 && level.strategy == .Best ? most : 0
-        changes = changeRoom > 0 ? Block(count: 8 * changeRoom) : none
+        changeRoom = ZstdParser.changeRoom(level, after: places)
+        let noted = last?.changes
+        changes = changeRoom == 0 ? none : (noted != none && noted!.count >= 8 * changeRoom ? noted : Block(count: 8 * changeRoom))
         changeAddress = changes?.address ?? 0
         changeCount = 0
         inserted = 0
-        best = level.strategy == .Best ? ZstdBestParse(block: block) : none
+        if level.strategy != .Best {
+            best = none
+        } else if let kept = last?.best, last!.block >= block {
+            kept.isPriced = false
+            best = kept
+        } else {
+            best = ZstdBestParse(block: block)
+        }
+    }
+
+    /// A table of so many bytes, all zero, in the memory of the last if there
+    /// is one that has as many.
+    static fn cleared(_ count: Int, _ last: Block?) -> Block {
+        guard let kept = last, kept.count >= count else {
+            return Block(count: count, zeroed: true)
+        }
+
+        unsafe {
+            fillBytes(kept.address, with: 0, count)
+        }
+
+        return kept
+    }
+
+    /// How many changes of the tables have room to be noted, where `restore`
+    /// puts them back after so many places, or 0 where it does not.
+    static fn changeRoom(_ level: ZstdLevel, after places: Int) -> Int {
+        return places > 0 && level.strategy == .Best ? (places < 2048 ? 32 * (places + 8) : 65536) : 0
+    }
+
+    /// Whether it does for a frame of the level, with blocks of so many bytes,
+    /// as one made for it does.
+    fn fits(_ other: ZstdLevel, block count: Int, restoredAfter places: Int) -> Bool {
+        return level == other && block >= count && changeRoom >= ZstdParser.changeRoom(other, after: places)
+    }
+
+    /// Ready for another frame, whose places are after all there are in the
+    /// tables: those are farther back than its first byte, and so none of its.
+    fn begin() {
+        changeCount = 0
+        best?.isPriced = false
     }
 
     var rowTags: Int => chains.address

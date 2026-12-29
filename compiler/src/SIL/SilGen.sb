@@ -159,6 +159,23 @@ public final class SilGen {
     /// not lowered again; none for none.
     var checkedBefore: CheckedFunctions? = none
 
+    /// The library's functions other programs' checks lowered, which this one
+    /// does not; none where the program may change them, or nothing is kept
+    /// of a check.
+    var libraryFunctions: LibraryFunctions? = none
+
+    /// Of what this check lowers, those it may leave to the checks after it
+    /// ('homeOf').
+    var homes: Dictionary<String, String> = [:]
+
+    /// 'check''s.
+    var dispatchesOpen: Bool = false
+
+    /// The functions of packages checked before this program, which it does
+    /// not lower, and what those and 'libraryFunctions' say of the ones it took.
+    var packageFunctions: PackageFunctions? = none
+    var takenOfLibrary: RootSummaries = .empty
+
     /// The instances of the library's functions a check lowers one of (SilGenAlike.sb).
     var instancesAlike = AlikeInstances()
 
@@ -991,9 +1008,10 @@ public final class SilGen {
                 requirements.append(SilGen.qualifiedName(wanted))
             }
 
-            addStructural(.Array, SilGen.qualifiedName(arrayProtocol.protocolType), requirements)
+            let pattern = SilGen.patternOf(arrayProtocol.carrier.extendedArray!.elementType) ?? ""
+            addStructural(.Array, SilGen.qualifiedName(arrayProtocol.protocolType), requirements, pattern)
             if arrayProtocol.carrier.extendedArray!.arrayKind == .Slice {
-                addStructural(.Slice, SilGen.qualifiedName(arrayProtocol.protocolType), requirements)
+                addStructural(.Slice, SilGen.qualifiedName(arrayProtocol.protocolType), requirements, pattern)
             }
         }
 
@@ -1025,15 +1043,16 @@ public final class SilGen {
         }
     }
 
-    /// Records what every value of a kind conforms to, once.
-    fn addStructural(_ kind: MetadataKind, _ protocolName: String, _ requirements: String[]) {
+    /// Records what every value of a kind conforms to, once: of the arrays of
+    /// 'extension<E> E[][]', those whose element is as 'pattern' says.
+    fn addStructural(_ kind: MetadataKind, _ protocolName: String, _ requirements: String[], _ pattern: String = "") {
         for existing in silModule.structuralConformances {
-            if existing.kind == kind && existing.protocolName == protocolName && existing.requirements == requirements {
+            if existing.kind == kind && existing.protocolName == protocolName && existing.requirements == requirements && existing.pattern == pattern {
                 return
             }
         }
 
-        silModule.structuralConformances.append((kind: kind, protocolName: protocolName, requirements: requirements))
+        silModule.structuralConformances.append((kind: kind, protocolName: protocolName, requirements: requirements, pattern: pattern))
     }
 
     var core: CoreTypes => compilation.core
@@ -1041,12 +1060,12 @@ public final class SilGen {
     /// The protocols array extensions make arrays conform to, with the
     /// extension: those of every array whose element meets what the
     /// extension asks, 'extension<E: Hashable> E[:]: Hashable', and what
-    /// more 'requirements' says.
+    /// more 'requirements' says. Of an array of others, 'extension<E> E[][]',
+    /// both are asked of what those are of (patternOf).
     fn arrayProtocols() -> (protocolType: NamedTypeSymbol, carrier: NamedTypeSymbol, requirements: NamedTypeSymbol[])[] {
         var found: (protocolType: NamedTypeSymbol, carrier: NamedTypeSymbol, requirements: NamedTypeSymbol[])[] = []
         for carrier in compilation.arrayCarriers {
-            guard let extended = carrier.extendedArray, let element = extended.elementType as? TypeParameterSymbol, carrier.typeParameters.count == 1,
-                element === carrier.typeParameters[0] else {
+            guard let extended = carrier.extendedArray, carrier.typeParameters.count == 1, SilGen.patternOf(extended.elementType) != none else {
                 continue
             }
 
@@ -1348,8 +1367,19 @@ public final class SilGen {
     /// 'turn': for a module checked in a compilation of its own beside those
     /// it imports, by its place among them: what they lowered is waited for
     /// and not lowered again (ModuleTurns).
-    public static fn check(_ compilation: Compilation, onDemand: ((SourceFile) -> Bool)? = none, before: CheckedFunctions? = none, jobs: Int = 1, unit: SilUnit? = none, program: SilProgram? = none, turn: (turns: ModuleTurns, at: Int)? = none)
-        -> (found: (diagnostic: SableDiagnostic, tree: SourceFile?)[], functions: CheckedFunctions?) {
+    ///
+    /// 'library': the library's functions other programs' checks lowered,
+    /// where the program cannot change what they found: not lowered here,
+    /// and those that are here are noted for the next. 'packages': those of
+    /// packages it depends on, which it leaves as they are.
+    ///
+    /// 'dispatchesOpen': a call of an open class's method dispatches, derived
+    /// from here or not, as it does in a module checked by itself: what is
+    /// found holds in any program with classes derived from it. The checks
+    /// go by the method's type then, and may find an error more, never one
+    /// less: one it finds is to be asked for again without.
+    public static fn check(_ compilation: Compilation, onDemand: ((SourceFile) -> Bool)? = none, before: CheckedFunctions? = none, jobs: Int = 1, unit: SilUnit? = none, program: SilProgram? = none, turn: (turns: ModuleTurns, at: Int)? = none,
+        library: LibraryFunctions? = none, packages: PackageFunctions? = none, dispatchesOpen: Bool = false) -> (found: (diagnostic: SableDiagnostic, tree: SourceFile?)[], functions: CheckedFunctions?) {
         // What is none of the steps timed: letting go of the SIL, above all.
         let started = compilation.phaseStart()
         defer {
@@ -1368,6 +1398,9 @@ public final class SilGen {
         generator.onDemand = onDemand
         generator.checkedBefore = before
         generator.turn = turn
+        generator.libraryFunctions = library
+        generator.packageFunctions = packages
+        generator.dispatchesOpen = dispatchesOpen
         generator.checking = true
         generator.jobs = jobs
         generator.lowerAll()
@@ -1385,7 +1418,7 @@ public final class SilGen {
         }
 
         if let all = before, all.isAddedTo {
-            all.add(generator.silModule, summaries)
+            all.add(generator.silModule, summaries, homes: generator.homes)
             if !kept.contains(where: { $0.diagnostic.severity == .Error }) {
                 generator.noteServed()
             }
@@ -1393,7 +1426,7 @@ public final class SilGen {
             return (found: kept, functions: all)
         }
 
-        return (found: kept, functions: CheckedFunctions(generator.silModule, summaries, generator.checkedBefore))
+        return (found: kept, functions: CheckedFunctions(generator.silModule, summaries, generator.checkedBefore, homes: turn?.turns.homes.withLock({ $0 }) ?? generator.homes, library: library))
     }
 
     /// Lowers every function, starting the program at the one given rather
@@ -2626,7 +2659,7 @@ public final class SilGen {
 
         started = compilation.phaseStart()
         let adding = checkedBefore.flatMap { $0.isAddedTo ? $0 : none }
-        let summaries = RootChecker.summarize(silModule, before: turn == none && adding == none ? checkedBefore?.summaries ?? promised : promised, adding: adding)
+        let summaries = RootChecker.summarize(silModule, before: turn == none && adding == none ? checkedBefore?.summaries ?? promised : promised, adding: adding, taken: takenOfLibrary)
         self.summaries = summaries
         if let mine = turn {
             mine.turns.tell(mine.at, found: summaries)
@@ -2677,6 +2710,12 @@ public final class SilGen {
     /// root inference found of those before it: of what a function here
     /// calls without its body, theirs.
     fn tellLowered(_ turns: ModuleTurns, _ at: Int) -> RootSummaries? {
+        turns.homes.withLock({ all in
+            for (name, home) in homes {
+                all[name] = home
+            }
+        })
+
         let before = checkedBefore?.functions ?? [:]
         var all = before
         _ = CheckedFunctions.add(silModule, to: &all)

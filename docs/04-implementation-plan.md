@@ -1851,7 +1851,9 @@ loop versioning, simplification again (#179, #228).
   function for every type, its values opaque and a closure given it wrapped;
   each guess calls the witness for the type arguments the call gives, with
   the closure as it was, and the test is `class_is` of the existential's box,
-  for the one or two types the program puts in one. A protocol requirement on
+  for the one or two types the program puts in one. One made in the function,
+  of a type known there, is not tested: that type's witness is called, however
+  many conform, in a unit and at `-Os` too (#6399). A protocol requirement on
   a generic is already direct (generics are specialized). A call through an
   existential made in the function (#179) calls the witness directly: the
   closure the existential holds has no context, so it is found through the

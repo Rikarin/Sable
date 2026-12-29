@@ -30,19 +30,27 @@ struct ProgramCheck {
     var parts: CheckedProgram?[] = []
 }
 
-/// What a command that checks several members of a workspace keeps of each
-/// for those after it that depend on it: a dependency's files, and those of
-/// what it depends on, are checked once, and not again in the program of each
-/// member that has them (#4299).
+/// What a command that checks several members of a workspace knows of the
+/// packages they depend on, from the checks before this one and from those of
+/// earlier commands: a package's files are checked once, and not again in the
+/// program of each member that has them (#4299, #6615).
 final class MemberChecks {
     let graph: PackageGraph
 
+    /// Where what is known is kept from one command to the next.
+    let cache: String
+
     /// The members still to be checked, in order.
     var left: String[]
-    var known: Dictionary<String, CheckedProgram> = [:]
+    var known: Dictionary<String, KnownPackage> = [:]
 
-    init(_ graph: PackageGraph, _ members: LocalPackage[]) {
+    /// The files read for the members checked so far that one after them
+    /// has too.
+    let reads: PackageReads = PackageReads()
+
+    init(_ graph: PackageGraph, _ members: LocalPackage[], cache: String) {
         self.graph = graph
+        self.cache = cache
         left = members.map { $0.name }
     }
 
@@ -60,27 +68,82 @@ final class MemberChecks {
         return ordered
     }
 
-    /// What to go by for a member: of the members it depends on, the one
-    /// whose check had the most files.
-    fn before(_ member: String) -> CheckedProgram? {
-        var most: CheckedProgram? = none
-        for pkg in graph.closure(member, dev: true) {
-            if let checked = known[pkg.name], checked.files.count > (most?.files.count ?? 0) {
-                most = checked
+    /// The packages of a member's program, and what is known of them:
+    /// 'program' has its library's files 'own', and may have its others.
+    fn packages(_ member: String, _ program: SourceFile[], own: SourceFile[]) -> KnownPackages {
+        var here = KnownPackages(graph, member, program, own: Set(own.map { $0.path }))
+        for (name, key) in here.keys {
+            if let package = known[name], package.key == key {
+                here.add(package)
+            } else if let package = KnownPackage.read(cache, name, key) {
+                known[name] = package
+                here.add(package)
             }
         }
 
-        return most
+        return here
     }
 
-    /// The member is checked: what its library's check found is kept while
-    /// a member after it needs it, and what none does is let go of.
-    fn checked(_ member: String, _ library: CheckedProgram?) {
-        left.removeAll(where: { $0 == member })
-        if let found = library {
-            known[member] = found
+    /// What a check that found no error, 'whole', says of the packages of its
+    /// program: those of 'names' that were not known, each of which is a
+    /// program by itself where 'programs' has it, are from now on.
+    fn learn(_ whole: CheckedProgram?, _ names: String[], _ programs: CheckedProgram?[], _ here: inout KnownPackages) {
+        guard let checked = whole else {
+            return
         }
 
+        var held = checked.held
+        for (i, name) in names.enumerated() {
+            guard let program = programs[i], let key = here.keys[name] else {
+                continue
+            }
+
+            let package = KnownPackage(name, key: key, warnings: program.warnings, holds: checked.held.intersection(here.closures[name]!))
+            known[name] = package
+            here.add(package)
+            held.insert(name)
+        }
+
+        share(checked.functions, held, here)
+    }
+
+    /// Gives each function a check that found no error lowered to the
+    /// smallest package that has all it is made of, of those the check left
+    /// as they are or learned. One with a type of a test's, say, is none's.
+    private fn share(_ functions: CheckedFunctions, _ held: Set<String>, _ here: KnownPackages) {
+        var candidates: (package: KnownPackage, paths: Set<String>)[] = []
+        for package in here.known.reversed() where held.contains(package.name) {
+            candidates.append((package: package, paths: Set(here.program(package.name).map { $0.path })))
+        }
+
+        var owners: Dictionary<String, KnownPackage?> = [:]
+        for (name, home) in functions.homes where !home.isEmpty {
+            var owner: KnownPackage? = none
+            if let found = owners[home] {
+                owner = found
+            } else {
+                let files = home.split(separator: '\n')
+                owner = candidates.first(where: { candidate in
+                    files.allSatisfy({ candidate.paths.contains($0) })
+                })?.package
+
+                owners[home] = owner
+            }
+
+            guard let package = owner, package.functions[name] == none, let line = functions.line(name) else {
+                continue
+            }
+
+            package.functions[name] = line
+            package.isNew = true
+        }
+    }
+
+    /// The member is checked: what is known is kept here while a member after
+    /// it needs it. It is on the disk once it is known, for a command that is
+    /// stopped, and written again at the end if it has grown.
+    fn checked(_ member: String) {
+        left.removeAll(where: { $0 == member })
         var needed = Set<String>()
         for other in left {
             for pkg in graph.closure(other, dev: true) {
@@ -88,8 +151,23 @@ final class MemberChecks {
             }
         }
 
-        for name in known.keys.filter({ !needed.contains($0) }) {
-            known[name] = none
+        for (name, package) in known {
+            if package.isNew && (!needed.contains(name) || !package.isWritten) {
+                package.write(cache)
+            }
+
+            if !needed.contains(name) {
+                known[name] = none
+            }
+        }
+
+        reads.keep(of: needed)
+    }
+
+    /// Keeps on the disk what is not there yet.
+    fn write() {
+        for (_, package) in known where package.isNew {
+            package.write(cache)
         }
     }
 }
@@ -109,16 +187,21 @@ struct CheckedProgram {
     /// The functions its SIL checks lowered.
     let functions: CheckedFunctions
 
+    /// The packages it depends on that its check left as they were
+    /// (KnownPackages.held).
+    let held: Set<String>
+
     /// What the files lowered with the program's declare, when they are not
     /// its own ('Compilation.declaredNames'): 'functions' has theirs too.
     let others: Set<String>
 
     /// 'program''s files are kept without the nodes the check made of them.
-    init(_ program: SourceFile[], library: SourceFile[], warnings: PlacedWarning[], functions: CheckedFunctions, others: SourceFile[] = []) {
+    init(_ program: SourceFile[], library: SourceFile[], warnings: PlacedWarning[], functions: CheckedFunctions, others: SourceFile[] = [], held: Set<String> = Set()) {
         files = program.map { $0.unread() }
         self.library = library
         self.warnings = warnings
         self.functions = functions
+        self.held = held
         self.others = Compilation.declaredNames(others)
     }
 
@@ -147,8 +230,8 @@ struct CheckedProgram {
             return none
         }
 
-        let isLeft = compilation.leavesAsTheyAre(same, library: library, calls: { functions.reach($0) })
-        if !isLeft && !compilation.standBefore(same, library: library, calls: { functions.reach($0) }) {
+        let calls = { (type: NamedTypeSymbol) in functions.reach(type) }
+        if !compilation.leavesAsTheyAre(same, library: library, calls: calls) && !compilation.standBefore(same, library: library) {
             return none
         }
 

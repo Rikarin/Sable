@@ -3125,6 +3125,20 @@ static char *user_name(void) {
     return GetUserNameW(name, &size) ? from_wide(name) : NULL;
 }
 
+// Windows knows users and groups by their security identifiers, which are no
+// numbers a file's metadata gives: no number is anyone's.
+static bool account_name(bool of_group, int64_t id, char **name, FileError *error) {
+    (void)of_group, (void)id, (void)error;
+    *name = NULL;
+    return true;
+}
+
+static bool account_id(bool of_group, const char *name, int64_t *id, FileError *error) {
+    (void)of_group, (void)name, (void)error;
+    *id = -1;
+    return true;
+}
+
 static char *user_locale(void) {
     wchar_t name[LOCALE_NAME_MAX_LENGTH];
     return GetUserDefaultLocaleName(name, LOCALE_NAME_MAX_LENGTH) > 0 ? from_wide(name) : NULL;

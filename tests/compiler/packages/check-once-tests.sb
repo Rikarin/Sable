@@ -654,6 +654,7 @@ fn theBytesAreTheTexts() {
 sable check -q | grep nothing
 $ {python} -I -c "import shutil; shutil.rmtree('target')"
 sable check --timings | grep bodies checked|^warning|Checking [a-z]
+$ {python} -I -c "import shutil; shutil.rmtree('target')"
 sable build --timings | grep bodies checked|^warning
 $ {python} -I -c "import shutil; shutil.rmtree('target')"
 sable check -p top --timings | grep bodies checked|^warning
@@ -819,3 +820,193 @@ const name: String = table(Order.self)
 fn main() {
     print(name)
 }
+//=== a-build-of-a-library-goes-by-its-check
+//@ steps
+//@ env: SABLE_HOME={case}/home
+// A build only checks a member that is a library, and says what 'sable check'
+// found of the same files (#6586), tests that import Sable.Testing beside it
+// or not: here from the answer kept, planted to see that it is read. A build
+// with nothing kept says the same, one after an edit checks again, and one of
+// another profile keeps its own.
+sable check -q | grep S3095|return
+files target/dev/cache/checked
+$ {python} -I -c "p = 'target/dev/cache/checked/notes.json'; t = open(p, encoding='utf-8').read(); open(p, 'w', encoding='utf-8', newline='').write(t.replace('S3095', 'S3095 (kept)'))"
+sable build -q | grep S3095|return
+sable build -q --release | grep S3095|return
+copy edits/notes.sb src/notes.sb
+sable build -q | grep S3095|return
+$ {python} -I -c "import shutil; shutil.rmtree('target')"
+sable build -q | grep S3095|return
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "notes", version: "0.1.0" }
+//--- src/notes.sb
+module Notes
+
+@deprecated("use 'titled'")
+public fn name(_ n: Int) -> String => "\(n)"
+
+public fn both(_ n: Int) -> String {
+    return name(n)
+}
+//--- edits/notes.sb
+module Notes
+
+@deprecated("use 'titled'")
+public fn name(_ n: Int) -> String => "\(n)"
+
+public fn both(_ n: Int) -> String {
+    return name(n + 1)
+}
+//--- tests/notes.sb
+module NotesTests
+
+import Notes
+import Sable.Testing
+
+@test fn names() {
+    expect(both(1) == "1")
+}
+//=== a-dependency-an-earlier-check-found-clean-is-not-bound-again
+//@ steps
+//@ env: SABLE_HOME={case}/home
+// #6586: after an edit of a member, the bodies of the one it depends on, which
+// is as it was, are not checked again: not in a check and not in a build. What
+// is said, of a borrow the dependency hands back, a class derived from its own
+// and a member given its type, is what a check with nothing kept says. A
+// dependency that changed is checked anew.
+sable check -q
+copy edits/clean.sb top/src/top.sb
+sable check --timings | grep bodies checked|^error
+copy edits/more.sb top/src/top.sb
+sable build --timings | grep bodies checked|^error
+copy edits/wrong.sb top/src/top.sb
+sable check -q
+sable build -q
+$ {python} -I -c "import shutil; shutil.rmtree('target')"
+sable check -q
+copy edits/clean.sb top/src/top.sb
+copy edits/base.sb base/src/base.sb
+sable check --timings | grep bodies checked|^error
+//--- workspace.sb
+import Sable.Build
+
+let workspace = Workspace { members: ["top", "base"] }
+//--- base/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "base",
+    version: "0.1.0",
+}
+//--- base/src/base.sb
+module Base
+
+public struct Note {
+    public var title: String
+
+    public init(_ title: String) {
+        self.title = title
+    }
+}
+
+public fn titleOf(_ note: Note&) -> String& {
+    return &note.title
+}
+
+public open class Shape {
+    public init() { }
+
+    public open fn area() -> Int => 0
+}
+
+public fn areaOf(_ shape: Shape) -> Int => shape.area()
+
+public fn apply<T>(_ item: T, _ body: (T) -> Int) -> Int => body(item)
+//--- edits/base.sb
+module Base
+
+public struct Note {
+    public var title: String
+
+    public init(_ title: String) {
+        self.title = title
+    }
+}
+
+public fn titleOf(_ note: Note&) -> String& {
+    let shown = &note.title
+    return shown
+}
+
+public open class Shape {
+    public init() { }
+
+    public open fn area() -> Int => 0
+}
+
+public fn areaOf(_ shape: Shape) -> Int => shape.area()
+
+public fn apply<T>(_ item: T, _ body: (T) -> Int) -> Int => body(item)
+//--- top/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "top",
+    version: "0.1.0",
+    dependencies: [.path("base", "../base")],
+}
+//--- top/src/top.sb
+module Top
+
+import Base
+
+public fn all() -> Int => areaOf(Shape())
+//--- edits/clean.sb
+module Top
+
+import Base
+
+public fn all() -> Int {
+    let note = Note("a")
+    return areaOf(Shape()) + titleOf(note).count
+}
+//--- edits/more.sb
+module Top
+
+import Base
+
+public fn all() -> Int {
+    let note = Note("ab")
+    return areaOf(Shape()) + titleOf(note).count + apply(2, { $0 })
+}
+//--- edits/wrong.sb
+module Top
+
+import Base
+
+final class Square: Shape {
+    override fn area() -> Int => 4
+}
+
+extension Note {
+    fn count() -> Int => title.count
+}
+
+@noncopy struct Handle {
+    let id: Int
+}
+
+fn dangling() -> String& {
+    let note = Note("a")
+    return titleOf(note)
+}
+
+fn twice() -> Int {
+    let handle = Handle { id: 1 }
+    let other = handle
+    return handle.id + other.id
+}
+
+public fn all() -> Int => areaOf(Square()) + Note("a").count() + apply(twice(), { $0 })

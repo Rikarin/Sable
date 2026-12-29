@@ -212,6 +212,38 @@ struct KeptSize {
         return named
     }
 
+    /// What ThinLTO keeps beside a build's objects: an entry a module, which
+    /// a link reads again where nothing of it changed.
+    static let linked: String = "thinlto"
+
+    /// Holds what ThinLTO keeps in 'cache' to a size of its own, as the
+    /// objects are, once 'program' was linked, from 'started' on: an entry it
+    /// used is one it wrote or, having read it, marked as read then (LLVM's
+    /// cache does, wherever the file system does not itself). Nothing for a
+    /// link that keeps none.
+    static fn noteLink(_ cache: String, _ program: String, since started: UtcDateTime, least: Int = 64 << 20) {
+        var used: String[] = []
+        // A file system may keep whole seconds.
+        let from = UtcDateTime.fromUnix(started.secondsSinceEpoch)
+        do {
+            for try entry in try Directory.entries(Path.join(cache, KeptSize.linked)) where entry.isFile {
+                if let metadata = try? entry.metadata(), KeptSize.lastUse(metadata) >= from {
+                    used.append("\(entry.path)")
+                }
+            }
+        } catch {
+            // One that is not there keeps nothing.
+            return
+        }
+
+        if !used.isEmpty {
+            KeptSize(cache: cache, directories: [KeptSize.linked], least: least).note(program, used)
+        }
+    }
+
+    /// When a file was last written or read.
+    static fn lastUse(_ metadata: FileMetadata) -> UtcDateTime => metadata.accessed > metadata.modified ? metadata.accessed : metadata.modified
+
     /// The files of one of the directories, by what they are of. Not what
     /// says that a unit was compiled before, which has no size.
     fn groups(_ directory: String) -> Dictionary<String, KeptGroup> {
@@ -231,7 +263,9 @@ struct KeptSize {
                 var group = found.remove(key) ?? KeptGroup(name: key)
                 group.paths.append("\(entry.path)")
                 group.bytes += metadata.size
-                group.used = metadata.modified > group.used ? metadata.modified : group.used
+                // An object is marked by its time, one of ThinLTO's as it is read.
+                let used = directory == KeptSize.linked ? KeptSize.lastUse(metadata) : metadata.modified
+                group.used = used > group.used ? used : group.used
                 found[key] = group
             }
         } catch {

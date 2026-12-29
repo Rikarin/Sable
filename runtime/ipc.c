@@ -71,6 +71,7 @@ bool sable_ipc_pipe(int64_t children, int64_t *ends) {
 }
 
 void sable_ipc_handle_close(int64_t handle) {
+    close_hold();
     handle_close((PlatformHandle)handle);
 }
 

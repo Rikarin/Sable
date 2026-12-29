@@ -1,0 +1,291 @@
+module Main
+
+// What checks found of the packages a program depends on, for the checks of
+// the packages above them (#6615): the bodies of a package's library are
+// bound, lowered and checked once, by the first check that has them, and not
+// again by the check of each package that depends on it, of this command or
+// of a later one.
+//
+// A package is known by its library's files and those of all it depends on
+// (KnownPackages.keys): what a check says of those, as a program by
+// themselves, is the same in any program that cannot change how they bind or
+// lower, which is asked of each program once its declarations are bound
+// (Compilation.standBefore, leavesAsTheyAre). A package's check finds it of
+// the packages it depends on too, those of no member of the workspace among
+// them, where they stand alone in it (Compilation.standAlone).
+
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+
+/// A package's library, with those of all it depends on, that a check found
+/// no error in.
+final class KnownPackage {
+    let name: String
+
+    /// Of all the files, and of the compiler (KnownPackages.keys).
+    let key: String
+
+    /// What the compiler warned of in the files, the lints aside.
+    let warnings: PlacedWarning[]
+
+    /// The packages it depends on that were known when it was checked, and
+    /// left as they were by it: what is known of their functions holds where
+    /// this package does.
+    let holds: Set<String>
+
+    /// The functions lowered of the package, and those of what it depends on
+    /// for types of its own, each with what a check found of it
+    /// (CheckedFunctions.line).
+    var functions: Dictionary<String, String> = [:]
+
+    /// Whether 'functions' has some that are not on the disk.
+    var isNew: Bool = true
+
+    /// Whether there is anything of it on the disk.
+    var isWritten: Bool = false
+
+    init(_ name: String, key: String, warnings: PlacedWarning[], holds: Set<String>) {
+        self.name = name
+        self.key = key
+        self.warnings = warnings
+        self.holds = holds
+    }
+
+    /// Bumped when what is kept, or how, changes meaning.
+    static var format: String => "sable-known-package-1"
+
+    static fn path(_ cache: String, _ name: String) -> String => Path.join(Path.join(cache, "checked"), ResultCache.fileName(name) + ".known")
+
+    /// Keeps it for the commands after this one, whole or not at all.
+    fn write(_ cache: String) {
+        isNew = false
+        isWritten = true
+        var lines = ["\(KnownPackage.format) \(key) \(warnings.count) \(holds.count) \(functions.count)"]
+        for (path, start, text) in warnings {
+            lines.append("\(start)\t\(JsonText.quoted(path))\t\(JsonText.quoted(text))")
+        }
+
+        lines.append(contentsOf: holds.sorted())
+        for (name, text) in functions {
+            lines.append(name + "\t" + text)
+        }
+
+        let file = KnownPackage.path(cache, name)
+        _ = try? Directory.create(Path.directory(file), recursive: true)
+        // One that cannot be written is only slower next time.
+        try? File.replaceContents(file, lines.joined(separator: "\n"), sync: false)
+    }
+
+    /// What was kept of the package of that name, where it is of that key and
+    /// whole.
+    static fn read(_ cache: String, _ name: String, _ key: String) -> KnownPackage? {
+        let file = KnownPackage.path(cache, name)
+        guard File.exists(file), let text = try? File.read(file) else {
+            return none
+        }
+
+        let lines = text.split(separator: '\n')
+        let head = lines[0].split(separator: ' ')
+        guard head.count == 5, head[0] == KnownPackage.format, head[1] == key else {
+            return none
+        }
+
+        let counts = head[2...].compactMap { try? Int.parse($0) }
+        guard counts.count == 3, lines.count == 1 + counts.reduce(0, { $0 + $1 }) else {
+            return none
+        }
+
+        var warnings: PlacedWarning[] = []
+        var at = 1
+        for line in lines[at..<(at + counts[0])] {
+            let parts = line.split(separator: '\t')
+            guard parts.count == 3, let start = try? Int.parse(parts[0]), let place = KnownPackage.unquoted(parts[1]), let said = KnownPackage.unquoted(parts[2]) else {
+                return none
+            }
+
+            warnings.append((path: place, start: start, text: said))
+        }
+
+        at += counts[0]
+        let holds = Set(lines[at..<(at + counts[1])])
+        at += counts[1]
+        let known = KnownPackage(name, key: key, warnings: warnings, holds: holds)
+        known.functions.reserveCapacity(counts[2])
+        for line in lines[at...] {
+            guard let (function, found) = line.splitOnce("\t") else {
+                return none
+            }
+
+            known.functions[function] = found
+        }
+
+        known.isNew = false
+        known.isWritten = true
+        return known.functions.count == counts[2] ? known : none
+    }
+
+    static fn unquoted(_ text: String) -> String? {
+        var reader = JsonStrings("{\"text\":" + text + "}")
+        return reader.object()?["text"]?.first
+    }
+}
+
+/// The packages whose libraries a program has, and which of them are known.
+struct KnownPackages {
+    /// Those known, the one with the most packages below it first.
+    var known: KnownPackage[] = []
+
+    /// Of each package, itself and all it depends on.
+    let closures: Dictionary<String, Set<String>>
+
+    /// The library's files of each, in the program's order.
+    let files: Dictionary<String, SourceFile[]>
+
+    /// Of each, its files and those of all it depends on, the options each is
+    /// parsed with and the compiler.
+    let keys: Dictionary<String, String>
+
+    /// The packages of a program that is 'member''s library, or has it with
+    /// others of the member's files: 'own' are the library's.
+    init(_ graph: PackageGraph, _ member: String, _ program: SourceFile[], own: Set<String>) {
+        var files: Dictionary<String, SourceFile[]> = [:]
+        for tree in program {
+            if let name = tree.packageName, name != member || own.contains(tree.path) {
+                files[name, default: []].append(tree)
+            }
+        }
+
+        var printed: Dictionary<String, String> = [:]
+        for (name, trees) in files {
+            printed[name] = ResultCache.key(trees, KnownPackage.format)
+        }
+
+        var closures: Dictionary<String, Set<String>> = [:]
+        var keys: Dictionary<String, String> = [:]
+        for pkg in graph.closure(member, dev: true) where files[pkg.name] != none {
+            let all = graph.closure(pkg.name).map { $0.name }.sorted()
+            closures[pkg.name] = Set(all)
+            // One without files of its own in the program is so in its key.
+            var parts = [KnownPackage.format, graph.builds?.triple ?? "host", pkg.name]
+            for name in all {
+                parts.append("\(name) \(printed[name] ?? "-")")
+            }
+
+            keys[pkg.name] = IncrementalBuild.hash(parts.joined(separator: "\n"))
+        }
+
+        self.files = files
+        self.closures = closures
+        self.keys = keys
+    }
+
+    /// The files a package's library is a program of, itself first.
+    fn program(_ name: String) -> SourceFile[] {
+        return (closures[name] ?? Set()).sorted().flatMap { files[$0] ?? [] }
+    }
+
+    /// Those files as 'trees' has them, a program with others beside.
+    fn program(_ name: String, in trees: SourceFile[]) -> SourceFile[] => PackageBuilder.part(of: trees, program(name))
+
+    /// The packages of which nothing is known yet, each after those it
+    /// depends on.
+    var unknown: String[] {
+        get {
+            let names = Set(known.map { $0.name })
+            return keys.keys.filter({ !names.contains($0) }).sorted(by: { a, b in
+                let (first, second) = (closures[a]!.count, closures[b]!.count)
+                return first != second ? first < second : a < b
+            })
+        }
+    }
+
+    mutating fn add(_ more: KnownPackage) {
+        known.append(more)
+        known.sort(by: { a, b in
+            let (first, second) = (closures[a.name]!.count, closures[b.name]!.count)
+            return first != second ? first > second : a.name < b.name
+        })
+    }
+
+    /// The packages known that a compilation of 'program' leaves as they
+    /// are, its declarations bound: their files, which need not be checked
+    /// again, and what is known of their functions there.
+    ///
+    /// One that is not left so may depend on some that are.
+    fn held(_ compilation: Compilation, _ program: SourceFile[]) -> HeldPackages {
+        var held = HeldPackages()
+        if known.isEmpty {
+            return held
+        }
+
+        var byPackage: Dictionary<String, SourceFile[]> = [:]
+        var paths = Set<String>()
+        for (_, trees) in files {
+            paths.formUnion(Set(trees.map { $0.path }))
+        }
+
+        for tree in program {
+            if let name = tree.packageName, paths.contains(tree.path) {
+                byPackage[name, default: []].append(tree)
+            }
+        }
+
+        let trees = Set(compilation.syntaxTrees)
+        var covered = Set<String>()
+        var said = Set<String>()
+        for package in known {
+            if !covered.contains(package.name) {
+                let all = closures[package.name]!.sorted().flatMap { byPackage[$0] ?? [] }
+                // A program without the package, as one of a binary is without
+                // those only the tests need, does not check it at all.
+                if byPackage[package.name] == none {
+                    continue
+                }
+
+                if all.count != self.program(package.name).count {
+                    held.changed.append((name: package.name, why: "the program has not all its files"))
+                    continue
+                }
+
+                // The standard library's files are parsed once and kept.
+                let library = Library.forProgram(all, all[0].options)
+                let own = Set(all)
+                let isThere = library.allSatisfy { trees.contains($0) }
+                if let why = isThere ? compilation.changes(all, library: library, calls: { !$0.isOpen }) : "the standard library is not the same" {
+                    held.changed.append((name: package.name, why: why))
+                    continue
+                }
+
+                held.files.formUnion(own)
+                covered.formUnion(closures[package.name]!)
+                held.names.formUnion(package.holds)
+                held.names.insert(package.name)
+                for warning in package.warnings {
+                    if said.insert("\(warning.path)\n\(warning.start)\n\(warning.text)") {
+                        held.warnings.append(warning)
+                    }
+                }
+            }
+
+            if held.names.contains(package.name) {
+                held.functions.add(package.functions)
+            }
+        }
+
+        return held
+    }
+}
+
+/// The packages of a program that need not be checked with it.
+struct HeldPackages {
+    var files: Set<SourceFile> = Set()
+    var names: Set<String> = Set()
+    var warnings: PlacedWarning[] = []
+    let functions: PackageFunctions = PackageFunctions()
+
+    /// Those known that the program may change, and by what.
+    var changed: (name: String, why: String)[] = []
+}

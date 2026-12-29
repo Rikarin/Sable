@@ -23,11 +23,11 @@ struct FmtCommand {
         var paths = parsed.values("paths")
         // '-' alone is standard input.
         if paths.contains("-") {
-            if paths.count == 1 && !check {
-                return FmtCommand.formatStandardInput()
+            if paths.count == 1 {
+                return FmtCommand.formatStandardInput(check)
             }
 
-            return ToolCommands.badUsage("fmt", "'-' is standard input, which goes with no file and not with --check")
+            return ToolCommands.badUsage("fmt", "'-' is standard input, which goes with no file")
         }
 
         if paths.isEmpty {
@@ -81,22 +81,20 @@ struct FmtCommand {
 
             unformatted += 1
             if check {
-                if GlobalOptions.current.messageFormat == "json" {
-                    let line = JsonLine()
-                    line.string("type", "unformatted")
-                    line.string("file", file)
-                    Lines.out(line.build())
-                } else {
-                    Lines.out(file)
-                }
+                FmtCommand.sayUnformatted(file)
             } else {
                 do {
                     try FileChanges.write(file, formatted)
                 } catch {
                     Lines.fail("cannot write '\(file)': \(error.reason)")
                     failed = true
+                    unformatted -= 1
                 }
             }
+        }
+
+        if !check && (unformatted > 0 || !failed) {
+            GlobalOptions.status(unformatted == 0 ? "    Nothing to format" : "    Formatted \(unformatted) file\(unformatted == 1 ? "" : "s")")
         }
 
         return failed || (check && unformatted > 0) ? 1 : 0
@@ -145,39 +143,49 @@ struct FmtCommand {
         return formatted
     }
 
-    static fn formatStandardInput() -> Int {
-        var bytes: U8[] = []
-        do {
-            let input = Console.standardInput
-            while true {
-                let more = try input.read(upTo: 65536)
-                if more.isEmpty {
-                    break
-                }
+    /// A file that is not formatted, as '--check' lists it.
+    static fn sayUnformatted(_ file: String) {
+        if GlobalOptions.current.messageFormat == "json" {
+            let line = JsonLine()
+            line.string("type", "unformatted")
+            line.string("file", file)
+            Lines.out(line.build())
+        } else {
+            Lines.out(file)
+        }
+    }
 
-                bytes.append(contentsOf: more)
-            }
-        } catch {
-            Lines.fail("cannot read standard input")
+    /// Standard input formatted, on standard output; with 'check' its name
+    /// alone, where it is not formatted, and 1.
+    static fn formatStandardInput(_ check: Bool) -> Int {
+        guard let bytes = StandardInputSource.bytes() else {
             return 1
         }
 
         // A byte order mark is kept, as in a file, and refused (S0018).
         var text = ""
         do {
-            text = try Library.editable("<stdin>", bytes)
+            text = try Library.editable(StandardInputSource.name, bytes)
         } catch {
             Lines.fail("\(error.message)")
             return 1
         }
 
         let parsed = ParsedFile.parse(text, FmtCommand.options)
-        if FmtCommand.reportErrors(parsed, "<stdin>") {
+        if FmtCommand.reportErrors(parsed, StandardInputSource.name) {
             return 1
         }
 
-        guard let formatted = FmtCommand.format(parsed, "<stdin>") else {
+        guard let formatted = FmtCommand.format(parsed, StandardInputSource.name) else {
             return 1
+        }
+
+        if check {
+            if formatted != text {
+                FmtCommand.sayUnformatted(StandardInputSource.name)
+            }
+
+            return formatted == text ? 0 : 1
         }
 
         Lines.write(formatted)
@@ -197,16 +205,15 @@ struct FmtCommand {
         return missing
     }
 
-    /// The files the paths given name, those under the current
-    /// directory for no path; none, having said which, when a path names
-    /// nothing or a folder cannot be read.
+    /// The files the paths given name; none, having said which, when a path
+    /// names nothing or a folder cannot be read.
     static fn sourceFiles(named paths: String[]) -> String[]? {
         if FmtCommand.saysMissing(paths) {
             return none
         }
 
         var unread: String[] = []
-        let files = FmtCommand.sourceFiles(paths.isEmpty ? ["."] : paths, &unread)
+        let files = FmtCommand.sourceFiles(paths, &unread)
         for problem in unread {
             Lines.fail("\(problem)")
         }
@@ -214,16 +221,17 @@ struct FmtCommand {
         return unread.isEmpty ? files : none
     }
 
-    /// The files the paths name: a file as given, and every '.sb' file under
+    /// The files the paths name: a file given, and every '.sb' file under
     /// a directory, skipping 'target/' and hidden directories, in a stable
-    /// order; and in 'unread' why, for each directory that cannot be read.
+    /// order, each as every command names it (BuildCommand.shown, #6199);
+    /// and in 'unread' why, for each directory that cannot be read.
     static fn sourceFiles(_ paths: String[:], _ unread: inout String[]) -> String[] {
         var files: String[] = []
         for path in paths {
             if Directory.exists(path) {
                 FmtCommand.walk(path, &files, &unread)
             } else if File.exists(path) {
-                files.append(path)
+                files.append(BuildCommand.shown(path))
             }
         }
 
@@ -251,8 +259,9 @@ struct FmtCommand {
 
         names.sort()
         directories.sort()
+        let shown = BuildCommand.shown(directory)
         for name in names {
-            files.append(FmtCommand.combine(directory, name))
+            files.append(shown == "." ? name : shown.hasSuffix("/") ? shown + name : "\(shown)/\(name)")
         }
 
         for name in directories {

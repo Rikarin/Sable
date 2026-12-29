@@ -2912,6 +2912,14 @@ static int socket_connect_datagram(PlatformSocket socket, const PlatformAddress 
 }
 
 static int64_t socket_read(PlatformSocket socket, void *bytes, int64_t size) {
+#if defined(__APPLE__)
+    // Descriptors that come with the bytes of a Unix domain socket are closed,
+    // as the other systems' kernels do where a read has no room for them:
+    // macOS's leaves them open, with no one to know of them.
+    int none;
+    bool lost;
+    return socket_read_descriptors(socket, bytes, size, NULL, 0, &none, &lost);
+#else
     for (;;) {
         ssize_t got = recv((int)socket, bytes, (size_t)size, 0);
         if (got >= 0) {
@@ -2922,6 +2930,7 @@ static int64_t socket_read(PlatformSocket socket, void *bytes, int64_t size) {
             return socket_blocks() ? IO_WOULD_BLOCK : socket_fail();
         }
     }
+#endif
 }
 
 static int64_t socket_write(PlatformSocket socket, const void *bytes, int64_t size) {
@@ -2964,6 +2973,16 @@ static int64_t socket_write_descriptors(PlatformSocket socket, const void *bytes
         if (sent >= 0) {
             return sent;
         }
+
+#if defined(__APPLE__)
+        // What the other end has not read yet is taken from the most that one
+        // message may have, so a full socket is EMSGSIZE for descriptors.
+        // NET_DESCRIPTORS_MOST of them are fewer bytes than a socket has free
+        // when it is told to be writable, so this is never said for good.
+        if (errno == EMSGSIZE) {
+            return IO_WOULD_BLOCK;
+        }
+#endif
 
         if (errno != EINTR) {
             return socket_blocks() ? IO_WOULD_BLOCK : socket_fail();

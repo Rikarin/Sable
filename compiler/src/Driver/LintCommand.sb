@@ -97,8 +97,9 @@ struct LintCommand {
 
         let target = request.target
         let paths = parsed.values("paths")
-        // '-p' where there is no package is refused for that.
-        if paths.isEmpty && (PackageCommand.gives(parsed, PackageCommand.selectionOptions) || Workspace.findManifestDirectory(".") != none) {
+        // The package's own; a folder's loose files are linted where it is
+        // named (#6198).
+        if paths.isEmpty {
             return PackageCommand.guard({ try LintCommand.lintPackage(request, levels) })
         }
 
@@ -106,7 +107,16 @@ struct LintCommand {
             return ToolCommands.badUsage("lint", refused)
         }
 
-        guard let files = FmtCommand.sourceFiles(named: paths) else {
+        let isRead = paths.contains(StandardInputSource.given)
+        if isRead && paths.count > 1 {
+            return ToolCommands.badUsage("lint", "'-' is standard input, which goes with no file")
+        }
+
+        if isRead && !StandardInputSource.take() {
+            return 1
+        }
+
+        guard let files = isRead ? paths : FmtCommand.sourceFiles(named: paths) else {
             return 1
         }
 
@@ -116,7 +126,7 @@ struct LintCommand {
         }
 
         // Files of the package here are compiled as it is.
-        if Workspace.findManifestDirectory(".") != none {
+        if !isRead && Workspace.findManifestDirectory(".") != none {
             var code: Int? = none
             let failure = PackageCommand.guard({
                 code = try LintCommand.lintIn(files, request, levels)
@@ -129,13 +139,13 @@ struct LintCommand {
         }
 
         if let option = PackageCommand.firstGiven(parsed, PackageCommand.selectionOptions) {
-            return ToolCommands.badUsage("lint", "'\(option)' is for a package, and '\(paths.first ?? ".")' is linted by itself")
+            return ToolCommands.badUsage("lint", "'\(option)' is for a package, and '\(paths[0])' is linted by itself")
         }
 
         var trees: SourceFile[] = []
         for file in files {
             do {
-                trees.append(try LintCommand.parse(file, file, target))
+                trees.append(try LintCommand.parse(file, BuildCommand.shown(file), target))
             } catch {
                 return PackageCommand.report(error)
             }
@@ -206,7 +216,11 @@ struct LintCommand {
         var found = 0
         var failed = 0
         let selected = MemberChecks.dependenciesFirst(graph, try PackageBuilder.selected(workspace, request.packageNames))
-        let checks = MemberChecks(graph, selected)
+        let checks = MemberChecks(graph, selected, cache: PackageBuilder.checkCache(workspace, graph))
+        defer {
+            checks.write()
+        }
+
         for member in selected {
             guard let (reported, errors) = try LintCommand.lintMember(workspace, graph, member, levels, checks) else {
                 return 1
@@ -257,8 +271,8 @@ struct LintCommand {
             return none
         }
 
-        let checked = try PackageBuilder.checkMember(workspace, graph, member, generated.library ?? .nothing, none, tests: generated.tests, levels: levels, before: checks.before(member.name))
-        checks.checked(member.name, checked.library)
+        let checked = try PackageBuilder.checkMember(workspace, graph, member, generated.library ?? .nothing, none, tests: generated.tests, levels: levels, checks: checks)
+        checks.checked(member.name)
         let failing = Set(checked.errors)
         var failed = 0
         for lint in checked.lints {
@@ -447,9 +461,8 @@ struct FixCommand {
         }
 
         // No paths in a package: its own files, at its levels with the
-        // command line's over them, as 'sable lint' takes them (#805: with a
-        // level given, they were the directory's loose files).
-        if paths.isEmpty && (PackageCommand.gives(parsed, PackageCommand.selectionOptions) || Workspace.findManifestDirectory(".") != none) {
+        // command line's over them, as 'sable lint' takes them.
+        if paths.isEmpty {
             return PackageCommand.guard({ try PackageBuilder.fix(try PackageCommand.loadWorkspace(), request, mode, levels) })
         }
 
@@ -461,7 +474,7 @@ struct FixCommand {
             return 1
         }
 
-        let files = named.map { FixCommand.fullPath($0) }
+        let files = named.map { SourcePath.full($0) }
 
         if files.isEmpty {
             Lines.fail("no .sb files")
@@ -482,15 +495,14 @@ struct FixCommand {
         }
 
         if let option = PackageCommand.firstGiven(parsed, PackageCommand.selectionOptions) {
-            return ToolCommands.badUsage("fix", "'\(option)' is for a package, and '\(paths.first ?? ".")' is fixed by itself")
+            return ToolCommands.badUsage("fix", "'\(option)' is for a package, and '\(paths[0])' is fixed by itself")
         }
 
         // Named as the user would write them; written back by their full path.
-        let current = FixCommand.fullPath(".")
         var names: String[] = []
         var byName: Dictionary<String, String> = [:]
         for file in files {
-            let name = FixCommand.relative(current, file)
+            let name = BuildCommand.shown(file)
             if byName[name] == none {
                 names.append(name)
             }
@@ -512,30 +524,6 @@ struct FixCommand {
 
             return LintProgram(files: trees, linted: trees)
         }, { byName[$0.path]! }, LintConfiguration.`default`.with(levels), mode, target: request.target) ?? 1
-    }
-
-    /// Path.GetFullPath: the system's separators.
-    static fn fullPath(_ path: String) -> String {
-        let full = NativeBuild.fullPath(path)
-        #if os(windows)
-        return full.replacing("/", with: "\\")
-        #else
-        return full
-        #endif
-    }
-
-    /// Path.GetRelativePath: '.' for the directory itself.
-    static fn relative(_ base: String, _ path: String) -> String {
-        guard let found = Path.relative(path, to: base) else {
-            return path
-        }
-
-        let text = found.isEmpty ? "." : found
-        #if os(windows)
-        return text.replacing("/", with: "\\")
-        #else
-        return text
-        #endif
     }
 }
 

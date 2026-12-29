@@ -78,8 +78,8 @@ struct BuildScripts {
         let workspace = graph.workspace
         let spec = pkg.pkg.manifest.build!
         let directory = pkg.pkg.directory
-        let script = BuildScripts.fullPath(spec.script, directory)
-        if !script.hasPrefix(BuildScripts.withoutTrailingSeparator(directory) + Workspace.separator) || !File.exists(script) {
+        let script = SourcePath.full(spec.script, from: directory)
+        if !SourcePath.isInside(script, directory) || !File.exists(script) {
             throw PackageError("\(pkg.name): the build script '\(spec.script)' is not a file in the package")
         }
 
@@ -229,12 +229,12 @@ struct BuildScripts {
             if directive == "link-lib" && !value.isEmpty && BuildScripts.isLibraryName(value) {
                 link.append("-l" + value)
             } else if directive == "link-search" && !value.isEmpty {
-                link.append("-L" + BuildScripts.fullPath(value, directory))
+                link.append("-L" + SourcePath.full(value, from: directory))
             } else if directive == "rerun-if-changed" && !value.isEmpty {
-                rerun.append(BuildScripts.fullPath(value, directory))
+                rerun.append(SourcePath.full(value, from: directory))
             } else if directive == "warning" {
                 if !quietly {
-                    Lines.writeError("warning: \(pkg.name): \(value)\(Platform.newline)")
+                    Lines.writeError("warning: \(pkg.name): \(value)\n")
                 }
             } else {
                 throw PackageError("\(name) printed '\(line)', which the build does not understand: it takes sable:link-lib=, sable:link-search=, sable:rerun-if-changed= and sable:warning= (docs/05 §5.6)")
@@ -248,7 +248,7 @@ struct BuildScripts {
         var read = sandbox.read
         read.append(contentsOf: rerun)
         for path in read {
-            if !BuildScripts.isUnder(path, realOut) {
+            if !SourcePath.isInside(path, realOut) {
                 inputs[path] = BuildScripts.fingerprint(path)
             }
         }
@@ -495,7 +495,7 @@ struct BuildScripts {
         files.sort()
         var lines: String[] = []
         for file in files {
-            let relative = BuildScripts.systemSeparators(Path.relative(file, to: outDirectory) ?? file)
+            let relative = SourcePath.shown(file, from: outDirectory)
             lines.append("\(relative)=\(BuildScripts.fingerprint(file))")
         }
 
@@ -536,14 +536,6 @@ struct BuildScripts {
 
         return true
     }
-
-    static fn isUnder(_ path: String, _ root: String) -> Bool =>
-        path == root || path.hasPrefix(BuildScripts.withoutTrailingSeparator(root) + Workspace.separator)
-
-    /// Path.GetFullPath(path, base): 'path' taken from 'base' unless it is
-    /// absolute, normalized, with this system's separators.
-    static fn fullPath(_ path: String, _ base: String) -> String =>
-        BuildScripts.systemSeparators(Path.normalized(Path.isAbsolute(path) ? path : Path.join(base, path)))
 
     static fn systemSeparators(_ path: String) -> String {
         #if os(windows)
@@ -602,12 +594,12 @@ final class BuildSandbox: SilSandbox {
         let output = BuildSandbox.realPath(outDirectory)
         var writable = [output]
         for entry in spec.allowWrite {
-            writable.append(BuildSandbox.realPath(BuildScripts.fullPath(entry.replacing("$OUT_DIR", with: outDirectory), packageDirectory)))
+            writable.append(BuildSandbox.realPath(SourcePath.full(entry.replacing("$OUT_DIR", with: outDirectory), from: packageDirectory)))
         }
 
         var readable = writable
         for entry in spec.allowRead {
-            readable.append(BuildSandbox.realPath(BuildScripts.fullPath(entry.replacing("$OUT_DIR", with: outDirectory), packageDirectory)))
+            readable.append(BuildSandbox.realPath(SourcePath.full(entry.replacing("$OUT_DIR", with: outDirectory), from: packageDirectory)))
         }
 
         self.writable = writable
@@ -665,7 +657,7 @@ final class BuildSandbox: SilSandbox {
 
     public override fn check(_ path: String, _ access: SilAccess) throws(SilTrap) -> String {
         let roots = access == .Write ? writable : readable
-        guard let full = BuildSandbox.followed(BuildScripts.fullPath(path, directory)), roots.contains(where: { BuildScripts.isUnder(full, $0) }) else {
+        guard let full = BuildSandbox.followed(SourcePath.full(path, from: directory)), roots.contains(where: { SourcePath.isInside(full, $0) }) else {
             let verb = access == .Write ? "write" : "read"
             var list = spec.allowWrite
             var field = "allowWrite"
@@ -697,9 +689,9 @@ final class BuildSandbox: SilSandbox {
         // build's directory, or the one the program is started in.
         var started = program
         if program.contains("/") || program.contains(Workspace.separator) {
-            let wanted = BuildScripts.fullPath(program, directory)
+            let wanted = SourcePath.full(program, from: directory)
             started = wanted
-            allowed = spec.allowExec.contains(where: { ($0.contains("/") || $0.contains(Workspace.separator)) && BuildScripts.fullPath($0, packageDirectory) == wanted })
+            allowed = spec.allowExec.contains(where: { ($0.contains("/") || $0.contains(Workspace.separator)) && SourcePath.full($0, from: packageDirectory) == wanted })
         } else {
             allowed = spec.allowExec.contains(program)
         }
@@ -768,7 +760,7 @@ final class BuildSandbox: SilSandbox {
                     return none
                 }
 
-                return followed(BuildSandbox.path(BuildScripts.fullPath(FilePath(target).withoutVerbatimPrefix().string ?? target, parent), rest), links: links - 1)
+                return followed(BuildSandbox.path(SourcePath.full(FilePath(target).withoutVerbatimPrefix().string ?? target, from: parent), rest), links: links - 1)
             }
 
             if parent == existing || parent.isEmpty {

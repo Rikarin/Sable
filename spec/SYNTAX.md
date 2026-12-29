@@ -1812,10 +1812,21 @@ extension<Element, N: Int> Element[N] {
 - A subscript it gives arrays is reached by its label, `xs[at: 1]`, by another
   number of indices, `xs[1, 2]`, or by one that is no integer: of its own type,
   a closure or an implicit member. `xs[1]` is always the array's own.
+- Extensions of different arrays may each give a member of one name: a use
+  means the one for its value, and of two that are, the one that asks more,
+  `extension Int[]` before `extension<T> T[]`, for a method, a property and a
+  subscript alike. A use of two of which neither asks all that the other does
+  is ambiguous (S3008).
 
 An optional is extended the same way: `extension<T: Debug> T?: P { }` is
 `extension Optional: P where Wrapped: Debug { }`, with `T` for `Wrapped`, and
 `extension Int? { }` is for the optionals of one type, `where Wrapped == Int`.
+Extensions of different optionals may each give a member of one name, as those
+of different arrays may: a use means the one for its value, and of two that
+are, the one that asks more, `extension Int?` before `extension<T> T?`.
+A subscript it gives optionals is the optional's own, as a method is: `a[at: 1]`
+is it where one takes the indices written, and `a?[at: 1]` is always that of what
+`a` holds. Where none fits, `a[1]` is refused, as the value may be none (S3011).
 
 ### Views of a slice's bytes
 
@@ -2152,7 +2163,11 @@ subscript(key: Key) -> Value? {
 
 What it yields may be what another such subscript gives, or a part of it:
 `modify { yield &map[key] }` lends the value where `map` keeps it, and copies
-nothing.
+nothing. So does `modify { yield &map[key, default: x] }`, of a subscript whose
+`modify` returns a reference, where the place is part of the `self` of a
+struct, which its caller holds until the `modify` is done; in an object, which
+what the caller does may reach and change, the value is read with `get` and
+stored with `set`.
 
 It yields once, as a statement of its body — not in a branch or a loop —
 and does not `return` (S3669). A compound assignment goes through it

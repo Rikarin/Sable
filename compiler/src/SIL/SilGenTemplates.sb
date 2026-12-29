@@ -559,7 +559,7 @@ extension SilGen {
     /// one, as what a unit names of them is said. The runtime is told of each
     /// kind: a cast of one with no table, made as the program runs, is a trap
     /// that says so.
-    fn noteUntemplatedStructural(_ type: TypeSymbol, _ protocolType: NamedTypeSymbol) {
+    fn noteUntemplatedStructural(_ type: TypeSymbol, _ protocolType: NamedTypeSymbol, _ pattern: String) {
         if type is OptionalTypeSymbol && !optionalsConform(protocolType) {
             return
         }
@@ -568,7 +568,7 @@ extension SilGen {
         untemplated.insert(SilGen.templateKey(SilUnitInfo.structural, protocolName))
         if !SilGen.isMarker(protocolType), let family = SilGen.familyOf(type) {
             let kind = family == "slice" ? "[:]" : family == "array" ? "[]" : "?"
-            silModule.untemplated.append((type: kind, protocolName: protocolName))
+            silModule.untemplated.append((type: kind + pattern, protocolName: protocolName))
         }
     }
 
@@ -715,13 +715,19 @@ extension SilGen {
             return false
         }
 
-        if let array = type as? ArrayTypeSymbol, !protocolType.arrayConformers.contains(where: { Compilation.matchArray($0, array) != none }) {
-            return false
+        var pattern = ""
+        if let array = type as? ArrayTypeSymbol {
+            let carriers = protocolType.arrayConformers.filter({ Compilation.matchArray($0, array) != none })
+            if carriers.isEmpty {
+                return false
+            }
+
+            pattern = carriers.compactMap({ SilGen.patternOf($0.extendedArray!.elementType) }).first ?? ""
         }
 
         // Asked again while it is made, from a witness of its own: as it
         // will be.
-        let key = FamilyKey(kind, protocolType)
+        let key = FamilyKey(kind + pattern, protocolType)
         if let has = structuralAsked[key] {
             return has
         }
@@ -730,10 +736,48 @@ extension SilGen {
         let has = makeStructuralTemplate(type, kind, protocolType)
         structuralAsked[key] = has
         if !has {
-            noteUntemplatedStructural(type, protocolType)
+            noteUntemplatedStructural(type, protocolType, pattern)
         }
 
         return has
+    }
+
+    /// What the element of an extension's arrays is, down to its one type
+    /// parameter, as the registry reads it (SilModule.patternOf): '' for
+    /// 'E[]', '[]' for 'E[][]' and 'M.Box<' for 'Box<E>[]'. None for one that
+    /// is not so made, '(E, E)[]' or 'Int[][]'.
+    static fn patternOf(_ type: TypeSymbol) -> String? {
+        if let parameter = type as? TypeParameterSymbol {
+            return parameter.isValue ? none : ""
+        }
+
+        guard let inner = SilGen.innerOf(type), let rest = SilGen.patternOf(inner) else {
+            return none
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return array.arrayKind == .Slice ? "[:]\(rest)" : "[]\(rest)"
+        }
+
+        if let named = type as? NamedTypeSymbol {
+            return "\(SilGen.qualifiedName(named.originalDefinition))<\(rest)"
+        }
+
+        return "?\(rest)"
+    }
+
+    /// The one type an array, a slice, an optional or an instance of a generic
+    /// type is of.
+    static fn innerOf(_ type: TypeSymbol) -> TypeSymbol? {
+        if let array = type as? ArrayTypeSymbol {
+            return array.arrayKind == .Grow || array.arrayKind == .Slice ? array.elementType : none
+        }
+
+        if let named = type as? NamedTypeSymbol, named.isConstructed, named.typeArguments.count == 1, SilGen.isMadeAtRunTime(named.typeKind) {
+            return named.typeArguments[0]
+        }
+
+        return (type as? OptionalTypeSymbol)?.underlyingType
     }
 
     /// The family of an array, a slice or an optional, each with templates of
@@ -834,11 +878,12 @@ extension SilGen {
         var requiredTables: (parameter: TypeParameterSymbol, protocolType: NamedTypeSymbol)[] = []
         if let array = type as? ArrayTypeSymbol {
             // The first that declares it of one type parameter's elements,
-            // whatever they are: 'extension<Element> Element[:]: Collection';
+            // whatever they are: 'extension<Element> Element[:]: Collection',
+            // or 'extension<Element> Element[][]: P';
             // or of those that meet the condition of a protocol's extension.
             var found: NamedTypeSymbol? = none
             for carrier in protocolType.arrayConformers {
-                if Compilation.matchArray(carrier, array) != none, let extended = carrier.extendedArray, extended.elementType is TypeParameterSymbol, carrier.typeParameters.count == 1,
+                if Compilation.matchArray(carrier, array) != none, let extended = carrier.extendedArray, SilGen.patternOf(extended.elementType) != none, carrier.typeParameters.count == 1,
                     Conversions.gives(carrier.baseTypes, protocolType, of: extended, .empty, none) {
                     found = carrier
                     break
@@ -857,7 +902,7 @@ extension SilGen {
             }
 
             definition = carrier
-            concrete = ArrayTypeSymbol(carrier.typeParameters[0], array.arrayKind == .Slice ? .Slice : .Grow)
+            concrete = ArrayTypeSymbol(carrier.extendedArray!.elementType, array.arrayKind == .Slice ? .Slice : .Grow)
         } else {
             definition = core.optional
             concrete = definition.extendedOptional!
@@ -886,7 +931,23 @@ extension SilGen {
             }
         }
 
-        let element = OpaqueType("Element")
+        // An array's element by one name whatever the extension calls it, as
+        // the table of what a protocol refines may be another's: in an array
+        // of others, by the optional's.
+        var element: SilType = OpaqueType("Element")
+        if let array = concrete as? ArrayTypeSymbol, !(array.elementType is TypeParameterSymbol) {
+            var named: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+            named[definition.typeParameters[0]] = core.optional.typeParameters[0]
+            let restore = enterOpaque(GenericShape(core.optional.typeParameters, []))
+            let loweredElement = lower(TypeSubstitution(named).apply(array.elementType))
+            leaveOpaque(restore)
+            guard let made = loweredElement else {
+                return false
+            }
+
+            element = made
+        }
+
         var instance: SilType? = none
         if family == "array" {
             instance = ArrayType(element)
@@ -1299,8 +1360,9 @@ extension SilGen {
         while let i = templatesWaiting.firstIndex(where: { $0.table.conformer == instance && $0.table.bases.contains(protocolName) }) {
             let dropped = templatesWaiting.remove(at: i)
             if let family = SilGen.familyOf(dropped.concrete) {
-                structuralAsked[FamilyKey(family, dropped.protocolType)] = false
-                noteUntemplatedStructural(dropped.concrete, dropped.protocolType)
+                let pattern = (dropped.concrete as? ArrayTypeSymbol).flatMap({ SilGen.patternOf($0.elementType) }) ?? ""
+                structuralAsked[FamilyKey(family + pattern, dropped.protocolType)] = false
+                noteUntemplatedStructural(dropped.concrete, dropped.protocolType, pattern)
             } else {
                 templatesAsked[TypePairKey(dropped.definition, dropped.protocolType)] = false
                 noteUntemplated(dropped.definition, dropped.protocolType)
@@ -1595,7 +1657,7 @@ extension SilGen {
         let accessor = SilFunction(stem, FunctionType([.metadata], .metadata))
         accessor.parameterNames.append("$metadata.Self")
         let entry = accessor.addBlock()
-        let arguments = SilGen.templateArguments(entry, entry.addArgument(.metadata), shape)
+        let arguments = SilGen.templateArguments(entry, entry.addArgument(.metadata), shape, concrete)
         _ = entry.append(ReturnInst(entry.append(ApplyInst(entry.append(FunctionRefInst(body.name, body.type)), .metadata, arguments))))
         if silModule.find(stem) == none {
             _ = silModule.add(body)
@@ -1609,13 +1671,21 @@ extension SilGen {
 
     /// What a template's thunk gives the code compiled once for the generic
     /// type: its arguments' metadata, read from Self's, and their tables,
-    /// the registry's.
-    static fn templateArguments(_ entry: SilBlock, _ selfMetadata: SilValue, _ shape: GenericShape) -> SilValue[] {
+    /// the registry's. Those of an array of others, 'E[][]', are read from
+    /// what holds them: its element's, down to the type of 'E'.
+    static fn templateArguments(_ entry: SilBlock, _ selfMetadata: SilValue, _ shape: GenericShape, _ concrete: TypeSymbol) -> SilValue[] {
+        var holder = selfMetadata
+        var element = (concrete as? ArrayTypeSymbol)?.elementType
+        while let each = element, !(each is TypeParameterSymbol) {
+            holder = entry.append(BuiltinInst("metadata_argument", .metadata, [holder, entry.append(IntegerLiteralInst(.int, 0))]))
+            element = SilGen.innerOf(each)
+        }
+
         var arguments: SilValue[] = []
         var metadata: Dictionary<TypeParameterSymbol, SilValue> = [:]
         for i in 0..<shape.parameters.count {
             let position = entry.append(IntegerLiteralInst(.int, i))
-            let read = entry.append(BuiltinInst("metadata_argument", .metadata, [selfMetadata, position]))
+            let read = entry.append(BuiltinInst("metadata_argument", .metadata, [holder, position]))
             metadata[shape.parameters[i]] = read
             arguments.append(read)
         }
@@ -1736,7 +1806,7 @@ extension SilGen {
             givenValues.append(entry.addArgument(parameter))
         }
 
-        let read = SilGen.templateArguments(entry, givenValues[givenValues.count - 1], definitionShape)
+        let read = SilGen.templateArguments(entry, givenValues[givenValues.count - 1], definitionShape, concrete)
         let readCount = definitionShape.parameters.count
         var arguments = SilGen.clampedSlice(givenValues, 0, before)
         arguments.append(contentsOf: SilGen.clampedSlice(read, 0, readCount))

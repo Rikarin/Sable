@@ -5,3 +5,7 @@ vector's packets as the vector has them: a big-endian length, the encoder's
 final range, the packet. The vectors are distributed by the Xiph.Org
 Foundation with the reference implementation, whose code RFC 6716 publishes
 under the Simplified BSD License.
+
+`tone.bit` is no vector's: 200 ms of a sine of 440 Hz in one channel, as the
+reference implementation codes it in CELT packets of 20 ms, written the same
+way by `tools/conformance/audio/opus_tone.py`.

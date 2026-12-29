@@ -143,9 +143,7 @@ struct BenchCommand {
         native.debugInfo = false
         let remarks = NativeBuild.remarks(emitted, native)
         if !remarks.succeeded {
-            var errors = StandardError()
-            errors.write("internal error: the native build failed:\(Platform.newline)")
-            errors.write(remarks.output)
+            Lines.fail(remarks.report.trimmedEnd())
             return 1
         }
 
@@ -641,15 +639,7 @@ struct BenchCommand {
         }
 
         if !build.succeeded {
-            if build.setup {
-                Lines.fail(build.output)
-            } else {
-                Lines.error("internal error: the native build failed:")
-            }
-
-            if !build.setup {
-                Lines.writeError(build.output)
-            }
+            Lines.fail(build.report.trimmedEnd())
 
             return 1
         }
@@ -724,6 +714,7 @@ struct BenchCommand {
         var harness = options.harnessArguments
         var first = ""
         var builds: Dictionary<String, String> = [:]
+        var outputOptions: Dictionary<String, String> = [:]
         let current = NativeBuild.fullPath(".")
         for i in 0..<jobs.count {
             let job = jobs[i]
@@ -751,13 +742,19 @@ struct BenchCommand {
 
             var build = ["bench"]
             for file in options.files {
-                build.append(job.reference == none ? file : (Path.relative(NativeBuild.fullPath(file), to: current) ?? file))
+                build.append(job.reference == none ? file : (SourcePath.relative(file, to: current) ?? file))
             }
 
             build.append(contentsOf: BenchCommand.buildArguments(options, beside: job.buildFlags))
             build.append(contentsOf: job.buildFlags)
-            build.append(contentsOf: ["--output", executable])
             if !isBuilt {
+                var outputOption = "--output"
+                if let compiler = job.compiler {
+                    outputOption = outputOptions[compiler] ?? BenchCommand.outputOption(of: compiler)
+                    outputOptions[compiler] = outputOption
+                }
+
+                build.append(contentsOf: [outputOption, executable])
                 let failed = BenchCommand.runSable(job.compiler, build, place, job.variables)
                 if failed != 0 {
                     Lines.fail("the job '\(job.name)' could not be built")
@@ -812,6 +809,16 @@ struct BenchCommand {
         }
 
         return arguments
+    }
+
+    /// How another compiler is told where to write a harness: 0.29's and
+    /// those before call it '--harness-out', as their help says.
+    static fn outputOption(of compiler: String) -> String {
+        let helped = Thread.blockOn {
+            try? await Command(compiler).arguments(["bench", "--help"]).stderr(.Null).output()
+        }
+
+        return helped?.output.contains("--harness-out") == true ? "--harness-out" : "--output"
     }
 
     /// This compiler, or the one given, run in a process of its own: each
@@ -891,7 +898,7 @@ struct BenchCommand {
             }
 
             let path = NativeBuild.fullPath(Path.join(root, entry.name))
-            if !BenchCommand.inside(root, path) {
+            if !SourcePath.isInside(path, root) {
                 continue
             }
 
@@ -915,14 +922,14 @@ struct BenchCommand {
             made = false
             var left: (path: String, target: String)[] = []
             for link in links {
-                if !BenchCommand.inside(root, link.target) || !(File.exists(link.target) || Directory.exists(link.target)) {
+                if !SourcePath.isInside(link.target, root) || !(File.exists(link.target) || Directory.exists(link.target)) {
                     left.append(link)
                     continue
                 }
 
                 _ = try? Directory.create(Path.directory(link.path), recursive: true)
                 if Directory.exists(link.target) {
-                    BenchCommand.copyDirectory(link.target, link.path)
+                    SourcePath.copyDirectory(link.target, to: link.path)
                 } else {
                     _ = try? File.copy(from: link.target, to: link.path)
                 }
@@ -931,30 +938,6 @@ struct BenchCommand {
             }
 
             links = left
-        }
-    }
-
-    static fn inside(_ root: String, _ path: String) -> Bool {
-        #if os(windows)
-        return path.hasPrefix(root + "\\")
-        #else
-        return path.hasPrefix(root + "/")
-        #endif
-    }
-
-    static fn copyDirectory(_ from: String, _ to: String) {
-        _ = try? Directory.create(to, recursive: true)
-        guard let names = try? Directory.list(from) else {
-            return
-        }
-
-        for name in names {
-            let source = Path.join(from, name)
-            if Directory.exists(source) {
-                BenchCommand.copyDirectory(source, Path.join(to, name))
-            } else {
-                _ = try? File.copy(from: source, to: Path.join(to, name))
-            }
         }
     }
 

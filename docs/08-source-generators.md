@@ -240,7 +240,7 @@ not the compiler's symbols:
 | `imports` | The imports of the file it is in, each as written after `import`, on one line and without comments: `Sable.Text as Words`, `Sable.Collections.{Deque as Line}` |
 | `importedModules` | The modules that file imports, by name: those `imports` names, and what each hands on by `public import`, through any number of modules, a dependency's and the standard library's too. Output that depends on whether the file has a library asks this |
 | `file` | That file's name, for messages |
-| `location` | Where it is, for messages (§8.4) |
+| `location` | Where it is, for messages (§8.4): its name, or its keyword where it has none (`init`, `subscript`). A `Member`'s is the same; one a refined protocol requires, or the memberwise initializer, is at the name of the type given |
 
 Each type is given twice. `type` is the type as it is written in the source
 (`String?`, `Int[]`, `Pair<A, B>`). `resolved` is a `TypeRef`, what the

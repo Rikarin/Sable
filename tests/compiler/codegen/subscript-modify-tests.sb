@@ -1236,3 +1236,153 @@ fn main() {
     print("\(t.items.count) \(t.items["a"]!.n)")
     t.items.removeAll()
 }
+//=== a-modify-that-yields-what-a-reference-gives-lends-the-value-in-place
+//@ agree: run -O0
+//@ env: SABLE_STATS=1
+//@ stderr: none
+// #6440: the '[key, default:]' of a Dictionary returns a reference, and
+// 'yield' of it read the value and stored it.
+module Test
+
+struct Item {
+    var tags: Int[] = []
+}
+
+struct Table {
+    var map: [String: Int[]] = [:]
+    var items: [String: Item] = [:]
+
+    subscript(key: String) -> Int[] {
+        get => map[key] ?? []
+        set { map[key] = newValue }
+        modify { yield &map[key, default: []] }
+    }
+
+    subscript(tags key: String) -> Int[] {
+        get => items[key]?.tags ?? []
+        set { items[key, default: Item()].tags = newValue }
+        modify { yield &self.items[key, default: Item()].tags }
+    }
+}
+
+final class Outer {
+    var table: Table = Table()
+}
+
+fn room() -> Int[] {
+    var list: Int[] = [0]
+    list.reserveCapacity(4000)
+    return list
+}
+
+fn cost(_ what: String, _ body: () -> Void) {
+    let before = MemoryStatistics.current()
+    for _ in 0..<100 {
+        body()
+    }
+
+    let after = MemoryStatistics.current()
+    let blocks = after.allocations - before.allocations
+    let retains = after.retains - before.retains
+    print("\(what): \(blocks < 20 && retains < 20 ? "in place" : "\(blocks) allocations, \(retains) retains")")
+}
+
+@main
+fn main() {
+    var table = Table()
+    table.map["a"] = room()
+    table.items["a"] = Item { tags: room() }
+    let outer = Outer()
+    outer.table.map["a"] = room()
+
+    cost("whole") { table["a"].append(1) }
+    cost("part") { table[tags: "a"].append(1) }
+    cost("in an object") { outer.table["a"].append(1) }
+    print("\(table.map["a"]!.count) \(table.items["a"]!.tags.count) \(outer.table.map["a"]!.count)")
+
+    table["b"].append(7)
+    table[tags: "b"].append(8)
+    print("\(table.map["b"]!) \(table.items["b"]!.tags)")
+}
+//=== a-dictionary-in-an-object-changed-from-inside-what-its-modify-yields-traps
+//@ run: run --exclusivity=checked
+//@ agree: interpret
+//@ stderr: grep fatal error
+// What the change ends adds keys to the very dictionary, whose entries move.
+module Test
+
+final class Shelf {
+    var map: [String: Entry[]] = [:]
+
+    subscript(key: String) -> Entry[] {
+        get => map[key] ?? []
+        set { map[key] = newValue }
+        modify { yield &map[key, default: []] }
+    }
+}
+
+final class Entry {
+    let shelf: Shelf
+    let id: Int
+
+    init(_ shelf: Shelf, _ id: Int) {
+        self.shelf = shelf
+        self.id = id
+    }
+
+    deinit {
+        for i in 0..<50 {
+            shelf.map["\(id) \(i)"] = []
+        }
+    }
+}
+
+@main
+fn main() {
+    let shelf = Shelf()
+    shelf.map["a"] = [Entry(shelf, 1), Entry(shelf, 2)]
+    shelf["a"].removeAll()
+    print("not reached")
+}
+
+//=== a-value-in-an-object-changed-from-inside-what-its-modify-yields-traps
+//@ run: run --exclusivity=checked
+//@ agree: interpret
+//@ stderr: grep fatal error
+module Test
+
+struct Table {
+    var map: [String: Entry[]] = [:]
+
+    subscript(key: String) -> Entry[] {
+        get => map[key] ?? []
+        set { map[key] = newValue }
+        modify { yield &map[key, default: []] }
+    }
+}
+
+final class Shelf {
+    var table: Table = Table()
+}
+
+final class Entry {
+    let shelf: Shelf
+
+    init(_ shelf: Shelf) {
+        self.shelf = shelf
+    }
+
+    deinit {
+        for i in 0..<50 {
+            shelf.table.map["\(i)"] = []
+        }
+    }
+}
+
+@main
+fn main() {
+    let shelf = Shelf()
+    shelf.table.map["a"] = [Entry(shelf)]
+    shelf.table["a"].removeAll()
+    print("not reached")
+}

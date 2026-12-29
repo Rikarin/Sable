@@ -114,6 +114,9 @@ static void coverage_write(void) {}
 #endif
 #include "watchdog.c"
 #include "net.c"
+#else
+// tasks.c's, for the tests of two threads that close: there is one here.
+static void close_hold(void) {}
 #endif
 #include "io.c"
 #if SABLE_RUNTIME_STANDARD

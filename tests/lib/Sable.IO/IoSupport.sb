@@ -2,6 +2,7 @@ module IoSupport
 
 // What several files of Sable.IO's tests use.
 
+import Sable.Concurrency
 import Sable.IO
 import Sable.Testing
 
@@ -39,4 +40,46 @@ public fn pattern(_ count: Int) -> U8[] {
     }
 
     return bytes
+}
+
+@extern("c", "sable_net_hold_closes_for_tests")
+fn holdCloses(_ held: Int)
+
+@extern("c", "sable_net_close_held_for_tests")
+fn closeIsHeld(_ held: Int, _ goOn: Bool) -> Bool
+
+/// Whether, of two threads that close, the second's `close` returned while the
+/// first's, held in the midst of it, had not closed anything yet.
+public fn returnsBeforeItIsClosed(_ close: @Sendable () -> ()) -> Bool {
+    unsafe {
+        let held = RawPtr<I32>.allocate(count: 1)
+        held.initialize(to: 1)
+        let gate = held.address
+        let first = Thread.spawn {
+            holdCloses(gate)
+            close()
+            holdCloses(0)
+        }
+
+        while !closeIsHeld(gate, false) {
+            Thread.yield()
+        }
+
+        let second = Thread.spawn(close)
+        // Were it not to wait for the first, it would be done long before.
+        for _ in 0..<100_000 {
+            if second.isFinished {
+                break
+            }
+
+            Thread.yield()
+        }
+
+        let isDone = second.isFinished
+        _ = closeIsHeld(gate, true)
+        second.join()
+        first.join()
+        held.deallocate()
+        return isDone
+    }
 }

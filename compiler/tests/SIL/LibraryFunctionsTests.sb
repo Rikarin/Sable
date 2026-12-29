@@ -1,0 +1,101 @@
+module Main
+
+// What checks keep of the standard library's functions for those after them
+// (SIL/LibraryFunctions.sb, #6586): a check with them says what one without
+// them does, and lowers none of them again.
+
+import Compiler.SIL
+import Compiler.Symbols
+import Sable.Collections
+import Sable.Testing
+
+/// What a check of the program says, how many functions it lowered, and the
+/// library's it leaves to the next, given what is known of them: none where it
+/// says anything.
+fn checkedWith(_ text: String, _ library: LibraryFunctions) -> (said: String[], lowered: Int, next: LibraryFunctions?) {
+    let (compilation, standard) = withLibrary([parsedFile("main.sb", "module App\nimport Sable.Collections\n" + text)])
+    let bound = compilation.getAllDiagnosticsByFile(bodiesOf: { !standard($0) })
+    expect(bound.isEmpty, "\(bound.first?.diagnostic.message ?? "")")
+    let (found, functions) = SilGen.check(compilation, onDemand: standard, library: library)
+    return (said: found.map { "\($0.diagnostic.id) \($0.diagnostic.span.start) \($0.diagnostic.message)" }, lowered: functions?.count ?? 0, next: functions.flatMap { library.adding($0) })
+}
+
+let usesTheLibrary: String = """
+    struct Held { var n: Int = 0 }
+    fn counts(_ words: String[]) -> Dictionary<String, Int> {
+        var found: Dictionary<String, Int> = [:]
+        for word in words.filter({ !$0.isEmpty }) {
+            found[word, default: 0] += 1
+        }
+
+        var held = [Held()]
+        held.append(Held())
+        return found.filter { (_, count) in count > held.count }
+    }
+
+    fn main() {
+        print(counts(["a", "b"]).keys.sorted())
+    }
+
+    """
+
+@test
+fn aFunctionOfTheLibraryIsLoweredByOneCheckOfMany() {
+    let first = checkedWith(usesTheLibrary, .empty)
+    let known = require(first.next)
+    expect(first.said.isEmpty && known.count > 50, "\(first.said) \(known.count)")
+    let second = checkedWith(usesTheLibrary, known)
+    expect(second.said.isEmpty, "\(second.said)")
+    // What is left is what is the program's own, the instances of its types among it.
+    expect(second.lowered <= first.lowered - known.count / 2, "\(second.lowered) functions lowered, \(first.lowered) with nothing known, \(known.count) known")
+    expect(second.next == none, "more was found of the library by the same program")
+}
+
+// Root inference asks what a function of the library gives back, keeps and
+// fills: the same is found with what was kept of it.
+@test(arguments: [
+    "fn put(_ items: inout Int&[], _ n: Int&) { items.append(n) }\nfn first() -> Int&[] {\n    let own = 1\n    var items: Int&[] = []\n    put(&items, own)\n    return items\n}\nfn main() { print(first().count) }\n",
+    "fn put(_ held: inout Deque<Int&>, _ n: Int&) { held.append(n) }\nfn main() {\n    var held: Deque<Int&> = Deque()\n    if held.count == 0 {\n        let own = 1\n        put(&held, own)\n    }\n\n    print(held.count)\n}\n",
+])
+fn whatIsKeptOfTheLibrarySaysTheSameOfAProgram(_ text: String) {
+    let more = "fn more() -> Int {\n    let one = 1\n    var items: Int&[] = []\n    items.append(one)\n    var held: Deque<Int&> = Deque()\n    held.append(one)\n    return items.count + held.count\n}\n"
+    let known = require(checkedWith(usesTheLibrary + more, .empty).next)
+    let alone = checkedWith(text, .empty)
+    let after = checkedWith(text, known)
+    expect(alone.said.count == 1, "\(alone.said)")
+    expect(after.said == alone.said, "\(after.said) with what was kept, \(alone.said) without")
+}
+
+// Two programs may each have a type of one name: what is made of the
+// library for it is neither's to keep.
+@test
+fn anInstanceOfTheProgramsOwnTypeIsNotKept() {
+    let known = require(checkedWith(usesTheLibrary, .empty).next)
+    let text = known.write()
+    expect(text.contains("\n") && !text.contains("Held"), "a function of the program's type is kept")
+    expect(!text.contains("App."), "a function of the program is kept")
+}
+
+@test
+fn whatIsKeptReadsBackWhole() {
+    let known = require(checkedWith(usesTheLibrary, .empty).next)
+    let text = known.write()
+    expect(LibraryFunctions.read(text)?.write() == text)
+    expect(LibraryFunctions.empty.write().isEmpty == false && LibraryFunctions.read(LibraryFunctions.empty.write())?.count == 0)
+    // Cut short, of another format, or with a line that is none.
+    expect(LibraryFunctions.read(text.slice(from: 0, to: text.count * 2 / 3)) == none)
+    expect(LibraryFunctions.read(text.replacing("sable-library-functions-3", with: "sable-library-functions-0")) == none)
+    expect(LibraryFunctions.read(text + "\nmore") == none)
+    expect(LibraryFunctions.read("") == none)
+}
+
+// Of two checks at once both stay, each function with all it calls.
+@test
+fn whatTwoChecksKeptIsJoined() {
+    let first = require(checkedWith(usesTheLibrary, .empty).next)
+    let second = require(checkedWith("fn main() { print([1: 2].count + Set([1, 2]).union(Set([3])).count) }\n", .empty).next)
+    let both = first.joined(second)
+    expect(both.count > first.count && both.count > second.count)
+    expect(both.write() == second.joined(first).write())
+    expect(checkedWith(usesTheLibrary, both).next == none)
+}

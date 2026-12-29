@@ -4,7 +4,6 @@
 // raw sockets, changes and statistics". Part of platform_posix.c, after
 // platform_process_posix.c, whose pipes these are.
 
-#include <grp.h>
 #include <semaphore.h>
 #include <sys/file.h>
 #include <termios.h>
@@ -127,37 +126,16 @@ static char *local_directory(bool any) {
     return copy_text(path);
 }
 
-// The number of the group of the name, or IO_FAILED. Its record names every
-// member, which of a directory service's group are hundreds, so the room for
-// it grows while there is too little, to 1 MiB; it starts at 'room', of
-// which the tests give a few bytes, or for 0 at what the system says is
-// usual. Not static, for them (LocalStreamTests).
-#define GROUP_ROOM_MOST ((size_t)1 << 20)
-
+// The number of the group of the name, or IO_FAILED. The room for its record
+// starts at 'room', of which the tests give a few bytes, or for 0 at what the
+// system says is usual, and grows (account_find). Not static, for them
+// (LocalStreamTests).
 int64_t sable_ipc_group_id(const char *name, int64_t room) {
     long usual = room > 0 ? (long)room : sysconf(_SC_GETGR_R_SIZE_MAX);
-    for (size_t size = usual > 0 ? (size_t)usual : 4096;; size *= 2) {
-        struct group entry, *found = NULL;
-        char *names = malloc(size);
-        if (names == NULL) {
-            return ipc_fail_with(ENOMEM);
-        }
-
-        int code;
-        do {
-            code = getgrnam_r(name, &entry, names, size, &found);
-        } while (code == EINTR);
-        int64_t id = code == 0 && found != NULL ? (int64_t)found->gr_gid : -1;
-        free(names);
-        if (id >= 0) {
-            return id;
-        }
-
-        // Too little room, which is no failure of the group's.
-        if (code != ERANGE || size >= GROUP_ROOM_MOST) {
-            return ipc_fail_with(code != 0 && code != ENOENT && code != ESRCH ? code : ENXIO);
-        }
-    }
+    Account account;
+    int code = account_find(true, name, -1, usual > 0 ? (size_t)usual : 4096, &account);
+    free(account.name);
+    return account.id >= 0 ? account.id : ipc_fail_with(code != 0 ? code : ENXIO);
 }
 
 static bool local_share(const char *path, const char *group) {

@@ -1810,10 +1810,24 @@ extension FunctionLowering {
 
         let pointee = addressType.pointee
         beginDeferred(borrows)
-        let currentValue = emit(LoadInst(targetAddress, pointee.isTrivial ? .Trivial : .Copy))
-        evaluated[target] = hold(currentValue)
-        heldNodes.append(target)
+        // Borrowed where it cannot be copied, until the operator has read it,
+        // whose one use of it ends the borrow (#6382).
+        let isLent = SilGen.isMoveOnly(pointee)
+        let currentValue = hold(isLent ? looked(targetAddress) : emit(LoadInst(targetAddress, pointee.isTrivial ? .Trivial : .Copy)))
+        evaluated[target] = currentValue
+        if !isLent {
+            heldNodes.append(target)
+        }
+
         let combined = expression(assigning.value)
+        if isLent, evaluated.remove(target) != none {
+            if combined == none {
+                _ = unhold(currentValue)
+            } else {
+                end(currentValue)
+            }
+        }
+
         if let made = combined {
             _ = emit(StoreInst(asFunction(owned(made), pointee), targetAddress, .Assign))
         }
@@ -2832,12 +2846,13 @@ extension FunctionLowering {
         }
 
         // A field of something in memory, read without copying the whole of it.
-        if !isTrivialType(receiver.type) && !isBorrowable(access), let found = place(access) {
+        let isReadByPart = lowerType(receiver.type).map({ SilType.isReadByPart($0) }) ?? false
+        if !isTrivialType(receiver.type) || isReadByPart, !isBorrowable(access), let found = place(access) {
             return readField(found, access)
         }
 
         // A field of a struct in an object: that field alone, where it is.
-        if let fieldType = lowerType(access.type), !fieldType.isTrivial, readsInObject(receiver), let found = fieldInObject(access) {
+        if let fieldType = lowerType(access.type), !fieldType.isTrivial || isReadByPart, readsInObject(receiver), let found = fieldInObject(access) {
             let read = readField(found.address, access)
             end(found.reference)
             return read
@@ -3083,7 +3098,8 @@ extension FunctionLowering {
     }
 
     /// What 'evaluate' gives with an opened place (OpenedPlace) read where
-    /// it is, a copy for the getter's call; with an object, that object.
+    /// it is, a copy for the getter's call, or a borrow of what cannot be
+    /// copied (#6382); with an object, that object.
     fn readOnOpened<T>(_ place: BoundExpression?, _ at: SilValue?, _ evaluate: () -> T) -> T {
         guard let receiver = place, let receiverAddress = at else {
             return evaluate()
@@ -3093,11 +3109,14 @@ extension FunctionLowering {
             return onHeld(receiver, receiverAddress, evaluate)
         }
 
-        let value = hold(emit(LoadInst(receiverAddress, addressType.pointee.isTrivial ? .Trivial : .Copy)))
+        let isLent = SilGen.isMoveOnly(addressType.pointee)
+        let value = hold(isLent ? looked(receiverAddress) : emit(LoadInst(receiverAddress, addressType.pointee.isTrivial ? .Trivial : .Copy)))
         evaluated[receiver] = value
         defer {
-            evaluated.remove(receiver)
-            end(value)
+            // The one use of what is lent has ended it.
+            if evaluated.remove(receiver) != none {
+                end(value)
+            }
         }
 
         return evaluate()

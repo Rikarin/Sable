@@ -17,9 +17,23 @@ const { load, context, Uri } = require("./vscode-mock");
 const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8"));
 const posix = process.platform !== "win32";
 
+const made = [];
+process.on("exit", () => {
+  for (const directory of made) {
+    fs.rmSync(directory, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
+/** An empty directory, removed when the tests end. */
+function scratch(prefix) {
+  const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+  made.push(directory);
+  return directory;
+}
+
 /** A directory of files, made fresh: `{ "a/b.sb": "text" }`. */
 function tree(files) {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "sable-vscode-")));
+  const root = scratch("sable-vscode-");
   for (const [file, text] of Object.entries(files)) {
     fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
     fs.writeFileSync(path.join(root, file), text);
@@ -429,7 +443,7 @@ test("the language status item shows the file's package and the server's state; 
 });
 
 test("Collect Logs traces the server while asked, then writes one file and opens its folder", async () => {
-  const storage = fs.mkdtempSync(path.join(os.tmpdir(), "sable-logs-"));
+  const storage = scratch("sable-logs-");
   const { modules, recorded } = load({
     folders: [tree({})],
     settings: { "sable.lints.enable": false },
@@ -454,7 +468,7 @@ test("Collect Logs traces the server while asked, then writes one file and opens
 
   // Canceled: nothing written.
   const canceled = load({ folders: [tree({})] });
-  await canceled.modules.extension.activate(context(fs.mkdtempSync(path.join(os.tmpdir(), "sable-logs-"))));
+  await canceled.modules.extension.activate(context(scratch("sable-logs-")));
   assert.equal(await canceled.recorded.commands.get("sable.collectLogs")(), undefined);
 });
 

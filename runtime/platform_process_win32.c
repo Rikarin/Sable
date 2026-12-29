@@ -792,6 +792,7 @@ static bool create_process(const ProcessSpec *spec, const wchar_t *program, wcha
     process->id = (int64_t)child.dwProcessId;
     process->process = child.hProcess;
     process->job = job;
+    process->other_console = spec->session || spec->has_terminal || spec->no_window;
     process->group = spec->session || spec->has_terminal || spec->group == PROCESS_GROUP_OWN ? process->id : 0;
     return true;
 }
@@ -964,10 +965,50 @@ _Noreturn static void process_end_killed(bool tree) {
     }
 }
 
+// Ctrl+Break to the process group the child leads, the one event the system
+// sends to a group that is not the whole console's: it reaches those of the
+// group on this program's console. A program that has none, as one with
+// windows, is on the child's while it sends it; one that has another than the
+// child does not leave its own, and cannot (3).
+static int process_break_group(const PlatformProcess *process) {
+    static SRWLOCK sending = SRWLOCK_INIT;
+    if (process->group == 0) {
+        return 3;
+    }
+
+    AcquireSRWLockExclusive(&sending);
+    DWORD some;
+    int result = 3;
+    if (GetConsoleProcessList(&some, 1) == 0) {
+        // Attached, a program that was given no streams would have the
+        // console's.
+        static const DWORD names[] = { STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE };
+        HANDLE streams[3];
+        for (int i = 0; i < 3; i++) {
+            streams[i] = GetStdHandle(names[i]);
+        }
+
+        if (AttachConsole((DWORD)process->id)) {
+            result = GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, (DWORD)process->group) ? 0 : 1;
+            FreeConsole();
+        }
+
+        for (int i = 0; i < 3; i++) {
+            SetStdHandle(names[i], streams[i]);
+        }
+    } else if (!process->other_console) {
+        result = GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, (DWORD)process->group) ? 0 : 1;
+    }
+
+    ReleaseSRWLockExclusive(&sending);
+    return result;
+}
+
 // Its group is its job's: it, what it started, and they did, those that run
-// after it has ended too.
+// after it has ended too. An interrupt is the console's Ctrl+Break, as a quit
+// is: no Ctrl+C is sent to a group, nor heard by one started in its own.
 static int process_signal_group(const PlatformProcess *process, int signal) {
-    if (signal != 9 && signal != 15) {
+    if (signal != 9 && signal != 15 && signal != 2 && signal != 3) {
         return 3;
     }
 
@@ -979,7 +1020,7 @@ static int process_signal_group(const PlatformProcess *process, int signal) {
         }
     }
 
-    return process_kill_tree(process);
+    return signal == 2 || signal == 3 ? process_break_group(process) : process_kill_tree(process);
 }
 
 // Whether an application opens the file, URL or directory by the verb (NULL

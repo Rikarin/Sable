@@ -1108,6 +1108,7 @@ typedef struct PlatformProcess {
 #ifdef _WIN32
     HANDLE process;
     HANDLE job; // the child and what it starts, till process_let_go; NULL if it could not be put in one
+    bool other_console; // it was started on a console of its own, or on none
 #endif
 } PlatformProcess;
 

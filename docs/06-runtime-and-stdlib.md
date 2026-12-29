@@ -4495,7 +4495,8 @@ place.
   of a job this program is in where the job lets it, its unsaid streams
   `Null`; `processGroup` in a group (`setpgid`, `CREATE_NEW_PROCESS_GROUP`),
   which `Child.signalGroup` signals (`kill(-group)`; on Windows its job
-  ended, `sable_process_signal_group`); `noWindow` with
+  ended, or for `.Interrupt` and `.Quit` the group sent Ctrl+Break, from the
+  child's console where this program has none, `sable_process_signal_group`); `noWindow` with
   `CREATE_NO_WINDOW`; `userId`, `groupId` (POSIX; a user root gives a
   program without a group brings the one the user database has for it, and
   one that is not there is refused, `ProcessError.NoUser`), `user(_:password:)`

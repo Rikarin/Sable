@@ -25,6 +25,14 @@ struct UnitPart {
     let functions: String[]
     let key: String
 
+    /// What of its key a part kept has as the whole unit's now, where
+    /// SABLE_CHECK_FRONT compares them: all but its file's text, which may be
+    /// another unit's and say otherwise what the part has nothing of; where
+    /// the globals are declared, which 'KeptParts.missed' compares; and of
+    /// the unit's globals, their tables and the C functions, those it does
+    /// not name.
+    var like: String = ""
+
     /// The functions always inlined that its code calls and another part
     /// has, copied in (EmitPart.copies).
     var copies: String[] = []
@@ -223,6 +231,8 @@ struct UnitParts {
         let types = ModuleTypes(silModule)
         let shared = "\(UnitParts.version)\n\(context.salt)\n\(reached == none ? "" : "reached\n")\(UnitParts.context(silModule, types))"
         let common = CacheKey.checksum(shared)
+        let (declarations, others) = UnitParts.declarations(shared)
+        let held = CacheKey.checksum(others)
         var parts: UnitPart[] = []
         for file in files {
             let members = byFile[file] ?? []
@@ -234,18 +244,19 @@ struct UnitParts {
             }
 
             let text = TextBuilder()
-            text.append("\(common)\npart \(file)\n")
+            text.append("part \(file)\n")
             // The shared part's compile unit is in the entry point's file.
             if file.isEmpty, let entry = silModule.entryPoint, let found = silModule.find(entry) {
                 text.append("entry file \(found.sourceFile ?? "")\n")
             }
 
             // It has the globals, and says where each is declared.
+            var texts = ""
             var declaring = Set<String>()
             if file.isEmpty && described {
                 for global in silModule.globals {
                     if let place = silModule.globalPlaces[global.name] {
-                        text.append("global \(global.name) \(place.file):\(place.line)\n")
+                        texts += "global \(global.name) \(place.file):\(place.line)\n"
                         declaring.insert(place.file)
                     }
                 }
@@ -260,7 +271,7 @@ struct UnitParts {
             // Of a group with debug information, that of each of its files.
             for own in groups.isEmpty ? [file] : described ? UnitParts.files(of: members) : [] {
                 if !own.isEmpty, let hash = context.fileHashes[own] {
-                    text.append("file \(hash)\n")
+                    texts += "file \(hash)\n"
                 }
             }
 
@@ -297,16 +308,19 @@ struct UnitParts {
             // those that text names.
             var named = Set<String>()
             UnitParts.names(text.build(), &named)
+            let declared = named.filter({ declarations[$0] != none }).sorted().flatMap({ declarations[$0]! })
             if file.isEmpty {
                 UnitParts.names(types.rest, &named)
             }
 
             text.append(types.named(named))
             let keyed = text.build()
-            var part = UnitPart(file: file, functions: names, key: CacheKey.checksum(keyed))
+            let own = CacheKey.checksum(keyed)
+            let like = CacheKey.checksum("\(held)\n\(declared.joined(separator: "\n"))\n\(own)")
+            var part = UnitPart(file: file, functions: names, key: CacheKey.checksum("\(common)\n\(texts)\(own)"), like: like)
             if UnitParts.checking {
                 // What the key is of, to compare with another build's.
-                _ = try? File.write(Path.join(context.directory, part.key + ".key"), shared + "\n" + keyed)
+                _ = try? File.write(Path.join(context.directory, part.key + ".key"), shared + "\n" + texts + keyed)
             }
 
             part.copies = copies
@@ -584,6 +598,43 @@ struct UnitParts {
 
         return text.build()
     }
+
+    /// What every part is keyed by ('plan'), apart: the lines that declare a
+    /// global, its table or a C function, by its name, and those that say
+    /// which function describes a type, boxes it and the like, by the names
+    /// in the type: only a part that names it depends on them; and the others.
+    static fn declarations(_ shared: String) -> (named: Dictionary<String, String[]>, others: String) {
+        var named: Dictionary<String, String[]> = [:]
+        let others = TextBuilder()
+        for line in shared.split(separator: '\n') {
+            var name: String? = none
+            var typeNames = Set<String>()
+            if line.hasPrefix("sil_global ") || line.hasPrefix("sil_extern ") {
+                name = line.split(separator: ' ').first(where: { $0.hasPrefix("@") }).map({ $0.trimmingPrefix("@") })
+            } else if line.hasPrefix("table ") {
+                name = line.split(separator: ' ').dropFirst(1).first
+            } else if UnitParts.ofTypes.contains(where: { line.hasPrefix($0) }), let (type, _) = line.splitOnce(" = @") {
+                UnitParts.names(String(type.dropFirst(type.splitOnce("$")?.0.count ?? 0)), &typeNames)
+            }
+
+            if let declared = name {
+                named[declared, default: []].append(line)
+            } else if !typeNames.isEmpty {
+                for typeName in typeNames {
+                    named[typeName, default: []].append(line)
+                }
+            } else {
+                others.append(line)
+                others.append("\n")
+            }
+        }
+
+        return (named: named, others: others.build())
+    }
+
+    /// What the lines begin with that register a function for a type
+    /// (SilPrinter.registered).
+    static let ofTypes: String[] = ["sil_describer $", "sil_debug_describer $", "sil_error_eraser $", "sil_boxer $", "sil_reconvener $", "sil_caster $", "sil_callable $"]
 
     /// The names SIL text writes: each run of letters, digits, '_', '$' and
     /// '.', and of bytes past ASCII, which only a name has ('Größe', #2941),

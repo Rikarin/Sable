@@ -94,6 +94,10 @@ final class KeptUnit {
     /// one ("") first: each one's key, functions and copies.
     var order: String[] = []
     var keys: Dictionary<String, String> = [:]
+
+    /// What each part of the whole unit had of its key when it was last
+    /// lowered whole (UnitPart.like), for SABLE_CHECK_FRONT; "" where it was
+    /// not since the part was written.
     var wholeKeys: Dictionary<String, String> = [:]
     var functions: Dictionary<String, String[]> = [:]
     var copies: Dictionary<String, String[]> = [:]
@@ -2452,19 +2456,7 @@ struct KeptParts {
 
         // What only a body gone had the shared part register, which is kept
         // as it is: that part is more than the whole unit's (saidOtherwise).
-        // A global the unit has since the last build is no part's that is
-        // kept: the unit that sets it up has its memory ('missed'). So a part
-        // kept has the key the whole unit's would without it.
-        var keptKeys: Dictionary<String, String> = [:]
-        let everyGlobal = whole.globals
-        whole.globals = everyGlobal.filter({ plan.record.globals[$0.name] != none })
-        if whole.globals.count != everyGlobal.count {
-            for part in UnitParts.plan(whole, context, ModuleFacts(whole), described: settings.debugDirectory != none, jobs: GlobalOptions.current.jobs ?? 0) {
-                keptKeys[part.file] = part.key
-            }
-        }
-
-        whole.globals = everyGlobal
+        let uncalled = KeptParts.uncalled(whole)
         let registers = Set(LlvmEmitter.registered(whole))
         let leftover = !plan.reached.contains("") && plan.record.registered.contains(where: { !registers.contains($0) })
         let target = settings.native.targetOrHost
@@ -2476,13 +2468,15 @@ struct KeptParts {
                 return "SABLE_CHECK_FRONT: the part of '\(shown)' is not one of the whole unit's"
             }
 
+            // But for what a unit may have or lack.
+            let functions = Set(full.functions.filter({ !uncalled.contains($0) || part.functions.contains($0) }))
             if plan.reached.contains(part.file) {
-                if Set(full.functions) != Set(part.functions) || full.copies != part.copies {
+                if functions != Set(part.functions) || full.copies != part.copies {
                     return "SABLE_CHECK_FRONT: the part of '\(shown)' written has other functions than the whole unit's"
                 }
 
                 let mine = LlvmEmitter.emitUnit(reached, debugDirectory: settings.debugDirectory, target: target, optimized: false, sources: embedded, part: EmitPart(part.file, Set(part.functions), copies: Set(part.copies)), facts: facts).text
-                let theirs = LlvmEmitter.emitUnit(whole, debugDirectory: settings.debugDirectory, target: target, optimized: false, sources: embedded, part: EmitPart(full.file, Set(full.functions), copies: Set(full.copies)), facts: wholeFacts).text
+                let theirs = LlvmEmitter.emitUnit(whole, debugDirectory: settings.debugDirectory, target: target, optimized: false, sources: embedded, part: EmitPart(full.file, functions, copies: Set(full.copies)), facts: wholeFacts).text
                 if KeptParts.used(mine) != KeptParts.used(theirs) {
                     let hashed = CacheKey.checksum(part.file)
                     _ = try? File.write(Path.join(context.directory, hashed + ".reached.ll"), mine)
@@ -2490,16 +2484,16 @@ struct KeptParts {
                     return "SABLE_CHECK_FRONT: the part of '\(shown)' written is not what the whole unit writes (\(hashed).reached.ll and .whole.ll in \(context.directory))"
                 }
             } else if !leftover {
-                if let was = plan.record.wholeKeys[part.file], !was.isEmpty, was != (keptKeys[part.file] ?? full.key) {
+                if let was = plan.record.wholeKeys[part.file], !was.isEmpty, was != full.like {
                     return "SABLE_CHECK_FRONT: the part of '\(shown)' is kept, but the whole unit keys it otherwise now"
                 }
 
-                if Set(full.functions) != Set(plan.record.functions[part.file] ?? []) {
+                if functions != Set((plan.record.functions[part.file] ?? []).filter({ !uncalled.contains($0) || functions.contains($0) })) {
                     return "SABLE_CHECK_FRONT: the part of '\(shown)' is kept, but the whole unit's has other functions"
                 }
             }
 
-            lowered.wholeKeys[part.file] = full.key
+            lowered.wholeKeys[part.file] = full.like
         }
 
         for part in planned {
@@ -2509,7 +2503,7 @@ struct KeptParts {
         }
 
         for (name, print) in KeptParts.sharedPrints(whole) {
-            if !plan.reached.contains("") && plan.record.shared[name] != print {
+            if !plan.reached.contains("") && plan.record.shared[name] != print && (!uncalled.contains(name) || plan.record.shared[name] != none) {
                 return "SABLE_CHECK_FRONT: the shared part's \(name) is not what was kept"
             }
         }
@@ -2629,10 +2623,19 @@ struct KeptParts {
         return none
     }
 
+    /// The functions of the class of 'any Error' itself, made with the class
+    /// (SilGen.anyErrorType): a unit has them where its code names 'any
+    /// Error', if only in a body kept, and no code calls them, as no object
+    /// is of that class.
+    static fn uncalled(_ silModule: SilModule) -> Set<String> => Set((silModule.findType("any$Error") as? ClassType)?.vTable.map({ $0.function }) ?? [])
+
     /// A part's IR without the declarations nothing in it uses: each part
     /// declares every global and C function its module names (LlvmEmitter's
     /// 'emitPartRest'), and the module of the files reached names fewer than
     /// the whole unit's. LLVM writes no symbol for a declaration not used.
+    /// Nor the tokens the shared part has of globals only the parts kept
+    /// name ('$once'): the linker keeps one unit's of each, and the unit that
+    /// sets the global up has one.
     static fn used(_ ir: String) -> String {
         let lines = ir.split(separator: '\n')
         var counts: Dictionary<String, Int> = [:]
@@ -2642,13 +2645,18 @@ struct KeptParts {
 
         var kept: String[] = []
         for line in lines {
-            if line.hasPrefix("declare ") || line.contains(" = external ") {
-                if let first = KeptParts.declared(line), counts[first] == 1 {
+            let isToken = line.contains("$once") && (line.contains(" = linkonce_odr ") || line.hasSuffix(" = comdat any"))
+            if isToken || line.hasPrefix("declare ") || line.contains(" = external ") {
+                // A comdat is named as its symbol is, after a '$'.
+                let named = isToken && line.hasPrefix("$") ? "@\(line.trimmingPrefix("$"))" : line
+                if let first = KeptParts.declared(named), counts[first] == 1 {
                     continue
                 }
             }
 
-            kept.append(line)
+            if !line.isEmpty {
+                kept.append(line)
+            }
         }
 
         return kept.joined(separator: "\n")

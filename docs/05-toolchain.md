@@ -3517,7 +3517,8 @@ checked and lowered whole in the same process: each file is checked and
 its warnings compared with those kept and said now; each part written has
 the functions and the IR the whole unit's has; each part kept has the
 functions it had and the key the whole unit's lowering gives it, but for
-the globals the unit has since; the shared part's functions are as kept;
+the globals and the C functions it does not name and the text of its file,
+which may be another unit's (`UnitPart.like`); the shared part's functions are as kept;
 and the unit's roots and types are the same, what it relied on of other
 units, and what it asks, but for what a body that is gone asked before. An
 internal error says which, and writes the IR of a part that differs

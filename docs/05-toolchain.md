@@ -784,7 +784,13 @@ The run's header says both (`running 12 tests (seed 1, cases scale 15)`), and
 a failure gives both to make its case again. SABLE_TEST_TRACE_CASES=1 says
 each case on standard error before it runs, for one that hangs or ends the
 process. `--bless`,
-or SABLE_UPDATE_SNAPSHOTS=1, writes the snapshots the tests compare with. The
+or SABLE_UPDATE_SNAPSHOTS=1, writes the snapshots the tests compare with. A
+run of every test, with no filter, none skipped and none failed, says which
+snapshots beside the tests' files none of them came to, as one of a test that
+was renamed; with `--bless` it removes them. It leaves, and says so, those of a
+file or module with an `#if`, which may have a test for another system or
+build; one that a test compares only where something holds as it runs is taken
+for unused, so read what is removed before committing it. The
 editor's Test Explorer shows each suite, its tests, and each case under its
 function, with their tags and why one is skipped. What a test is
 written with is Sable.Testing's (docs/06 §6.4).

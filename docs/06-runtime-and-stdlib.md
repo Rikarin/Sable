@@ -2810,7 +2810,8 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
   test's suite and function in it whichever function asks; a name is given
   once in a test.
   SABLE_UPDATE_SNAPSHOTS=1 (`sable test --bless`) writes it; one that is not
-  there is a failure.
+  there is a failure. `sable test` says which no test uses any more, and
+  `--bless` removes them (docs/05 §5.1).
 - `forAll { (xs: Int[]) in … }` tries a body with a hundred arbitrary values,
   small to large, the same each run unless a seed is given (docs/05 §5.1), and
   shows the simplest it does not hold of, with the seed that makes it again. A value is made from `Choices`, numbers drawn at random

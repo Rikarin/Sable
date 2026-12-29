@@ -23,10 +23,18 @@ import Sable.Concurrency
 import Sable.Crypto
 import Sable.IO
 import Sable.IO.Archives
+import Sable.Interop
 import Sable.Net.Http
 import Sable.Process
 import Sable.Text
 import Sable.Time
+
+#if !os(windows)
+/// This process is the program at the path from then on, with this one's
+/// arguments and environment; returns only where it cannot be.
+@extern("c", "sable_process_become")
+unsafe fn becomeProgram(_ path: RawPtr<CChar>)
+#endif
 
 /// An installed toolchain: its version and the directory holding its 'sable'.
 struct InstalledToolchain {
@@ -919,10 +927,26 @@ struct Toolchains {
             return 1
         }
 
+        // This process is the pinned 'sable' from here on, and its signals that
+        // one's: one more process between would have to hand each on, and
+        // cannot tell which was sent to both (#6616). Windows has nothing like
+        // it, nor has an old toolchain of .NET's a program to become.
+        #if !os(windows)
+        if !program.hasSuffix(".dll") {
+            unsafe {
+                Environment.set(Toolchains.activeVariable, version)
+                program.withCString { becomeProgram($0.pointer) }
+                Environment.remove(Toolchains.activeVariable)
+            }
+        }
+        #endif
+
         var command = program.hasSuffix(".dll") ? Command("dotnet").argument(program) : Command(program)
         command = command.arguments(arguments).environment(Toolchains.activeVariable, version)
         do {
-            // As the program of 'sable run': it ends with this one (#3023).
+            // As the program of 'sable run': it ends with this one (#3023),
+            // which waits for it whatever the command where Ctrl+C reaches both.
+            Interrupts.watch()
             return try Interrupts.run(command).shellStatus
         } catch {
             Lines.fail(ErrorText.of(error, "could not run", program))

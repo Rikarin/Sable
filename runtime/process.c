@@ -690,6 +690,29 @@ void sable_signal_end(int64_t signal) {
 
 // ---- This process ---------------------------------------------------------------
 
+#if !defined(_WIN32) && !defined(__wasi__)
+// This process is the program at the path from now on, with this one's
+// arguments and environment, and so whoever sends it a signal, waits for it or
+// ends it does so to that program: what the compiler does where a toolchain is
+// pinned (compiler/src/Driver/Toolchains.sb). Returns only where it cannot be.
+void sable_process_become(const char *program) {
+    char **arguments = calloc((size_t)saved_argc + 2, sizeof *arguments);
+    if (arguments == NULL) {
+        return;
+    }
+
+    arguments[0] = (char *)program;
+    for (int i = 1; i < saved_argc; i++) {
+        arguments[i] = saved_argv[i];
+    }
+
+    parent_hand_on();
+    fflush(NULL);
+    process_become(program, arguments);
+    free(arguments);
+}
+#endif
+
 // The program ended here, as main returning the status would end it, but
 // for what is still alive, which is no leak.
 _Noreturn void sable_process_exit(int64_t status) {

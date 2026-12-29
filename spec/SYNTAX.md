@@ -911,7 +911,14 @@ The types a closure's header writes choose as an argument's type does: of
 `each { (s: String) in s.utf8Count }` is the second, since the closure cannot
 be an `(Int) -> Int`, and one whose function type is the closure's exactly
 comes before one it converts to. With no types written, that call is
-ambiguous (S3008): a closure's body is not read to choose.
+ambiguous (S3008): of a closure's body no more is read to choose than whether
+it awaits or throws, and the `$0`, `$1` it uses.
+
+A closure with no parameter list is for an overload that gives it as many
+parameters as its highest `$n` asks for: beside `each(_ f: (Int) -> Int)` and
+`each(_ f: (Int, Int) -> Int)`, `each { $0 + $1 }` is the second, never the
+first, and `each { $0 + 1 }` the first, though the second could take it. One
+that uses no `$n`, `each { 1 }`, says nothing of it, and the call is ambiguous.
 
 Which overload is called never depends on the order they are declared in: it
 is the one no other that fits is better than, and where two are so, the call is

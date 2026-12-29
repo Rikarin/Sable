@@ -355,7 +355,12 @@ extension Binder {
                 return false
             }
 
-            if let header = brace.header, header.parameters.count != function.parameterTypes.count {
+            // One that uses '$1' is given two parameters at least.
+            if let header = brace.header {
+                if header.parameters.count != function.parameterTypes.count {
+                    return true
+                }
+            } else if positionalCount(brace) > function.parameterTypes.count {
                 return true
             }
 
@@ -489,6 +494,61 @@ extension Binder {
         }
 
         return none
+    }
+
+    /// Of two overloads that differ in how many parameters they give a
+    /// closure written without a parameter list, the one that gives as many
+    /// as its highest '$n' says. None where neither does, where they do not
+    /// differ so, and for a closure that uses no '$n'.
+    fn byPositional(_ first: FunctionSymbol, _ second: FunctionSymbol, _ arguments: BoundExpression[], _ labels: String?[]) -> FunctionSymbol? {
+        for i in 0..<arguments.count {
+            guard arguments[i] is BoundUnboundClosure, let syntax = ExpressionSyntax.cast(arguments[i].syntax), let brace = BraceClosureExpressionSyntax.cast(Binder.unparenthesized(syntax).node), brace.header == none else {
+                continue
+            }
+
+            let used = positionalCount(brace)
+            guard used > 0,
+                let a = Binder.takenBy(first, Binder.align(first, labels, arguments.count)[i]),
+                let b = Binder.takenBy(second, Binder.align(second, labels, arguments.count)[i]),
+                (a.parameterTypes.count == used) != (b.parameterTypes.count == used) else {
+                continue
+            }
+
+            return a.parameterTypes.count == used ? first : second
+        }
+
+        return none
+    }
+
+    /// How many parameters the '$0', '$1' and so on of a closure ask for:
+    /// one more than the highest, 0 where it uses none. A closure within it
+    /// has its own. Read once, as each overload asks.
+    fn positionalCount(_ closure: BraceClosureExpressionSyntax) -> Int {
+        if let known = positionalCounts[closure.node] {
+            return known
+        }
+
+        let count = Binder.positionalCount(in: closure.node)
+        positionalCounts[closure.node] = count
+        return count
+    }
+
+    static fn positionalCount(in node: SyntaxNode) -> Int {
+        var count = 0
+        for child in node.childNodes {
+            var asked = 0
+            if let positional = ImplicitParameterExpressionSyntax.cast(child) {
+                asked = ((try? Int.parse(positional.numberToken.text)) ?? 0) + 1
+            } else if ClosureExpressionSyntax.cast(child) == none && BraceClosureExpressionSyntax.cast(child) == none {
+                asked = Binder.positionalCount(in: child)
+            }
+
+            if asked > count {
+                count = asked
+            }
+        }
+
+        return count
     }
 
     static fn takenBy(_ function: FunctionSymbol, _ slot: Int) -> FunctionTypeSymbol? {
@@ -2454,6 +2514,11 @@ extension Binder {
         // 'measure { await work() }' the one whose body is async.
         if let suspending = Binder.byAwaiting(first, second, arguments, labels) {
             return of(suspending)
+        }
+
+        // '{ $0 + 1 }' is written for one parameter.
+        if let counted = byPositional(first, second, arguments, labels) {
+            return of(counted)
         }
 
         // '{ (s: Shape) in ... }' fits a '(Circle) -> Int' as well as a

@@ -31,15 +31,6 @@ extension Pipeline {
         return { tree in !skipped(tree) }
     }
 
-    /// The standard library's files whose bodies are left alone, being
-    /// known to check cleanly with a program that cannot change that
-    /// (Library.CheckFor, LibraryCheck.Skipped); none when every body is
-    /// to be checked: a program that reaches into the library, one with
-    /// no library besides its own files, or $SABLE_CHECK_LIBRARY set.
-    static fn libraryChecked(_ compilation: Compilation, _ own: SourceFile[]) -> ((SourceFile) -> Bool)? {
-        return LibraryCheck.checkFor(compilation, own)?.skipped
-    }
-
     /// A compilation of the program with the standard library it uses
     /// (Pipeline.CompilationOf), as 'declared' makes it.
     static fn compilationOf(_ program: SourceFile[]) -> Compilation {
@@ -283,7 +274,7 @@ extension Pipeline {
         }
 
         started = BuildTimings.start(timings)
-        let found = Pipeline.bodiesChecked(compilation, Pipeline.bodiesOf(skipped))
+        let found = Pipeline.bodiesChecked(compilation, Pipeline.bodiesOf(skipped), after: standard == none ? library?.files : none)
         if let owner = timings, let from = started {
             let now = PhaseStart.now()
             owner.add("bind: bodies", nanoseconds: now.wall.durationSince(from.wall).totalNanoseconds - nested.wall, processor: now.processor - from.processor - nested.processor)
@@ -355,7 +346,14 @@ extension Pipeline {
 
     /// The diagnostics of the files 'picked' picks, and of every
     /// declaration: the step that checks bodies, of how many.
-    static fn bodiesChecked(_ compilation: Compilation, _ picked: @escaping (SourceFile) -> Bool) -> (diagnostic: SableDiagnostic, tree: SourceFile?)[] {
+    ///
+    /// 'after': the files of a library not known yet to check cleanly, which
+    /// the program cannot change (LibraryCheck). Their bodies are bound once
+    /// the rest has no error: a program that has one, which its author runs
+    /// again until it has none, would have the whole library bound each time
+    /// and never found to check. What is said is then as where it is known.
+    static fn bodiesChecked(_ compilation: Compilation, _ picked: @escaping (SourceFile) -> Bool, after: ((SourceFile) -> Bool)? = none)
+        -> (diagnostic: SableDiagnostic, tree: SourceFile?)[] {
         let steps = BuildSteps.current
         let bodies = steps.isShown ? compilation.bodyCount(compilation.syntaxTrees.filter { picked($0) }) : 0
         let checking = steps.begin(.Check, counts: "bodies", total: bodies)
@@ -363,6 +361,13 @@ extension Pipeline {
         defer {
             compilation.meter = none
             checking.end()
+        }
+
+        if let last = after {
+            let found = compilation.getAllDiagnosticsByFile(bodiesOf: { picked($0) && !last($0) })
+            if found.contains(where: { $0.diagnostic.severity == .Error }) {
+                return found
+            }
         }
 
         return compilation.getAllDiagnosticsByFile(bodiesOf: picked)

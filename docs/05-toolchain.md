@@ -4284,14 +4284,24 @@ target and profile — bind and lower without a word: the build that finds or
 writes it (and `sable cache warm`) records them in
 `$SABLE_HOME/cache/library-checked/<compiler identity>/`
 (`LibraryCheck.markChecked`), as a build or a `sable check` that checked the
-library whole with nothing to say does (`LibraryCheck.passed`). A fresh process then checks none of it again for a
+library whole with nothing to say does (`LibraryCheck.passed`). A record is of
+one set of modules, and beside them is a list of all the files found to check,
+of any set (`LibraryCheck.isCovered`): a module sees none it does not import,
+so a set that is new, as a program's that imports one module more, is known
+where each of its modules is there whole, with all it imports, and every file
+is on the list. A fresh process then checks none of it again for a
 program that cannot change how it binds or lowers
 (`Compilation.reachesIntoLibrary`): a build of one file and `sable check`
 bind only the program's bodies, and lower only the library functions it
 reaches. `sable check` looks further at a program that does extend the
 library's types: where no body of the library can see what it gives them,
-the library is left alone as well (`LibraryCheck.checkFor`, `closely`); a
-build, which makes code for those types, does not. The build that checks the library whole, the first in a cache (or
+the library is left alone as well (`LibraryCheck.checkFor`, `closely`), and so
+are the modules a module of the library imports, where that one is checked from
+its files (`sable check lib/Sable.Text`); a
+build, which makes code for those types, does not. Where the library is not
+known, its bodies are checked after the program's, and only once those have no
+error (`Pipeline.bodiesChecked`, `after`): a program with one would have the
+library checked each time, and never found to check. The build that checks the library whole, the first in a cache (or
 each, with `SABLE_CHECK_LIBRARY` set), then compiles the program again
 that way before any pass, so that it builds the same program as every build
 after it (#750): lowered whole, the passes met the library's functions in
@@ -5407,7 +5417,8 @@ the declarations but cannot read, write or run anything.
   shares the work between the package's programs and keeps its answer in
   `target/check/` as the check does, each for the other (#3099). So a package
   with an error of any kind is not linted. Levels given on the command line
-  are worked out anew. `sable lint <paths>` runs the lints over some files:
+  are worked out anew. `sable lint <paths>` runs the lints over some files,
+  and never checks the bodies of a library those cannot change:
   inside a package its own files are compiled with it and have its manifest's
   levels (`sable lint tests`), and files outside one, or run from outside it,
   are a program of their own.

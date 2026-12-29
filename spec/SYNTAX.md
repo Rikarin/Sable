@@ -847,7 +847,12 @@ return type alone is not. Two functions, methods, initializers, subscripts or
 operators of one scope that take the same, of generic ones under the same
 constraints, are one declared twice (S2000), and a type has one `deinit`.
 Only functions overload one another: one with the name of a type or an alias of
-its scope would hide what makes the type, and is S2000 too.
+its scope would hide what makes the type, and is S2000 too. A function that takes
+nothing and a value of its name, a global, a property or a case, are one declared
+twice as well, as are a `static fn` and a case that take as many arguments. One
+that takes arguments may share the name of a value, `first` and `first(where:)`,
+and a `static fn` that of a property of the type's values; an explicit
+implementation, `fn Named.name()`, is of the protocol's name and repeats none.
 Functions of one name of several modules a file imports overload one another as
 if one module had them, in whatever order they are imported; those of the
 file's own module are found before any (§1). Resolution order: exact match →

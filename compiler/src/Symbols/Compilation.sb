@@ -1462,6 +1462,9 @@ public final class Compilation {
         }
 
         function.parameters = parameters
+        if reportValueAndFunction(function, declaration.identifier, container) {
+            return
+        }
 
         // A module's 'main' is where the program starts, and nothing calls
         // it with anything (#1191). An '@main' one says so itself.
@@ -1932,6 +1935,10 @@ public final class Compilation {
         let isLet = declaration.letOrVarKeyword?.kind == SableKind.LetKeyword.raw
         let field = FieldSymbol(name, container, declaration.node, Compilation.accessibilityOf(modifiers, container), isVar)
         field.isStatic = Symbol.hasModifier(modifiers, .StaticKeyword)
+        if reportValueAndFunction(field, binding.identifier, container) {
+            return
+        }
+
         field.isOverride = Symbol.hasModifier(modifiers, .OverrideKeyword)
         field.isOpen = Symbol.hasModifier(modifiers, .OpenKeyword)
         field.isFinal = Symbol.hasModifier(modifiers, .FinalKeyword)
@@ -2575,6 +2582,10 @@ public final class Compilation {
         field.isStatic = true
         field.hasInitializer = true
         field.isConstant = true
+        if reportValueAndFunction(field, declaration.identifier, container) {
+            return
+        }
+
         typeBinder.bindConstantType(field, declaration)
         recordDeclaration(declaration.node, field)
         Compilation.addTo(container, field)
@@ -2645,6 +2656,10 @@ public final class Compilation {
             unionCase.payload = fields
         }
 
+        if reportValueAndFunction(unionCase, declaration.identifier, unionType) {
+            return
+        }
+
         unionType.addMember(unionCase)
         recordDeclaration(declaration.node, unionCase)
     }
@@ -2662,6 +2677,10 @@ public final class Compilation {
 
         let enumCase = EnumCaseSymbol(name, enumType, declaration.node)
         enumCase.hasExplicitValue = declaration.value != none
+        if reportValueAndFunction(enumCase, declaration.identifier, enumType) {
+            return
+        }
+
         enumType.addMember(enumCase)
         recordDeclaration(declaration.node, enumCase)
     }
@@ -3591,6 +3610,59 @@ public final class Compilation {
         }
 
         return none
+    }
+
+    /// Whether a value, a property or a case, and a function of one name are
+    /// two declarations of it: the function takes nothing, or as many
+    /// arguments as the case, and is reached as the value is, on the type or
+    /// on a value of it. Arguments tell another from the value, as 'first'
+    /// from 'first(where:)' (#6614), and so does the protocol in the name of
+    /// an explicit implementation, 'fn Named.name()'.
+    static fn repeatsValue(_ value: Symbol, _ function: FunctionSymbol) -> Bool {
+        guard function.functionKind == .Ordinary, let written = function.declaringSyntax.first, let declaration = FunctionDeclarationSyntax.cast(written), declaration.explicitProtocol == none else {
+            return false
+        }
+
+        let isMember = !(function.containingSymbol is ModuleSymbol)
+        if let field = value as? FieldSymbol {
+            return function.parameters.isEmpty && (!isMember || field.isStatic == function.isStatic)
+        }
+
+        if let unionCase = value as? UnionCaseSymbol {
+            return function.isStatic && function.parameters.count == unionCase.payload.count
+        }
+
+        return value is EnumCaseSymbol && function.isStatic && function.parameters.isEmpty
+    }
+
+    /// Reports the value or the function 'later', declared in 'container',
+    /// where an earlier one of its name is the other of the two. A
+    /// constrained extension's is left alone: it may meet none of the type's.
+    @discardable
+    fn reportValueAndFunction(_ later: Symbol, _ identifier: SyntaxToken, _ container: Symbol) -> Bool {
+        var members: Symbol[] = []
+        if let moduleSymbol = container as? ModuleSymbol {
+            members = moduleSymbol.members(named: later.name)
+        } else if let type = (container as? ExtensionSymbol)?.extendedType ?? container as? NamedTypeSymbol {
+            members = type.members(named: later.name)
+        }
+
+        for member in members {
+            var repeated = false
+            if let function = later as? FunctionSymbol {
+                repeated = !(member is FunctionSymbol) && Compilation.repeatsValue(member, function)
+            } else if let function = member as? FunctionSymbol {
+                repeated = Compilation.repeatsValue(later, function)
+            }
+
+            if repeated && (member.containingSymbol === container || !Compilation.isConstrained(container) && !Compilation.isConstrained(member.containingSymbol))
+                && Compilation.repeats(member, container, later.declaredAccessibility) {
+                reportDuplicate(identifier, later.name, member, in: container)
+                return true
+            }
+        }
+
+        return false
     }
 
     /// The type or the alias that a function declared in 'container', a

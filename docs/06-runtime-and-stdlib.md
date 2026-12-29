@@ -2746,7 +2746,7 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
   property is `on.name` and `on.setName(_:)`. Where the protocol has a
   property `on`, the mock's is `on_`, and where it has that very method
   `setName(_:)`, or a property of that name, the writes are
-  `on.setName_(_:)`; one with a property `recorder` cannot be mocked. A loose mock (the default)
+  `on.setName_(_:)`; one with a property `recorder` or a method `recorder()` cannot be mocked. A loose mock (the default)
   answers what no stub does with the empty value of its type, where it has
   one; `.Strict` fails the test. A mock is `@immutable`, so Sendable, and may
   be called from any task, by several at once: each call is kept and

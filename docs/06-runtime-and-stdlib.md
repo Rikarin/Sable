@@ -1598,7 +1598,7 @@ copy of a library file, and `#if os(...)`/`#if DEBUG`, which decide what the
 library holds for a target and profile. The format is tied to the exact
 compiler that made it, through its identity in every key; nothing is
 promised across compilers, and there are no binary-only packages. A release
-carries the host's archives prebuilt (`sable cache warm --into`); another
+carries the host's archives prebuilt (`sable cache warm --output`); another
 target's are built on first use. An optimized single-file build still
 compiles the library with the program, whole, so that the SIL optimizer sees
 its bodies; a package's release build (ThinLTO) links the archive and lets
@@ -6847,6 +6847,12 @@ the usage and a pointer to `--help` to the standard error with 2.
 - **Fallbacks.** An option not given is its environment variable's value,
   then its default; `isRequired` makes it an error to have neither.
   `choices` limits its values.
+- **What goes together.** `alone("list", with: ["json"])` refuses anything
+  of the command's beside an option but those named, `excluding(["lib",
+  "bin"])` two of a set (or, `with:` another, one of each), and `requiring("lcov", oneOf: ["coverage"])` an
+  option without what it speaks of: clap's `exclusive`, `conflicts_with` and
+  `requires`. The error names both, as they were given on the command line;
+  defaults and the environment do not count.
 - **Errors.** An unknown option or command suggests the nearest by edits,
   within a third of its length.
 - **Response files.** With `responseFiles()`, `@path` is the file's words,

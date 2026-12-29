@@ -1130,7 +1130,9 @@ tables of those it names that a box may hold: what it boxes, or gives the
 metadata of, and what such a value is made of. One that is only the type of a
 local, a field or a result has none, as no cast ever meets it. The unit the
 program starts in makes those of what the units not told so box; a cast of one
-that has none, made as the program runs, is a trap that says so (#6537).
+that has none, made as the program runs, is a trap that says so (#6537). The
+standard library's unit says what its own boxes may hold too, for the unit the
+program starts in (#6567).
 
 Inside such code, a type made of a type parameter as a value — `T[].self`,
 `T?.self`, `(T, Int).self`, `Box<T>.self` — is its metadata made at run

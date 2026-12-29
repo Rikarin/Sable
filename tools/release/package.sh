@@ -15,7 +15,7 @@
 # build-cache entries into <output-directory>/cache with `sable cache warm
 # --into`: the runtime's bitcode in each profile (minimal, standard, full),
 # which clang on this machine makes and every build compiles its runtime
-# from in process (docs/05 §5.8, stage 9), the runtime of the dev and
+# from in process (docs/05 §5.8), the runtime of the dev and
 # release profiles and of a file built by itself, the standard library's
 # archive for the dev profile, and for both that the library checks, with
 # its symbols (#703). The compiler reads cache/ beside itself as prebuilt, never

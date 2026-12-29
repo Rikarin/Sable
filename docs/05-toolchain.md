@@ -896,7 +896,7 @@ reach of the program and of the standard library is lowered and compiled
 with a function no target reaches is `sable check`'s to say. Its SIL is
 optimized as a release build's, for the inputs run in the time (#934), but
 for `--harness-out -g`. The compiler instruments the harness itself, as clang's `-fsanitize=fuzzer,address` would
-(§5.8, stage 9), and clang compiles the runtime and the shim with
+(§5.8), and clang compiles the runtime and the shim with
 `-fsanitize=address,undefined`: SanitizerCoverage counts every edge of
 the Sable code with no rewriting, and none of the runtime's C, whose edges
 said more of an input's length than of what the target made of it (#1234). The
@@ -1861,10 +1861,9 @@ it was to bring has gone and what it would cost has not:
   need; the compiler, written in Sable, could link the library's instead,
   and may, when what it reads grows.
 
-What matters is that the two never read one file differently. The C#
-compiler's `TomlAgreementTests` held them to the same texts being TOML and
-to the same values; its successor is among the tests ported after the C#
-went (#695).
+What matters is that the two never read one file differently:
+`TomlAgreementTests` holds them to the same texts being TOML and to the same
+values.
 
 ### 5.2.10 Not built yet
 
@@ -2190,7 +2189,7 @@ on). The packages are the release pocket's, which is never changed, from
 `pool/main/…`). Linking is lld's, in the compiler's process (§5.8).
 
 A library's archive is written by the compiler itself, for every target
-from every host (§5.8, stage 8): no `ar`, `llvm-ar` or `llvm-lib` is looked
+from every host (§5.8): no `ar`, `llvm-ar` or `llvm-lib` is looked
 for or run, and `AR` is not read (#844). A WebAssembly module, WASI's or the
 browser's, is linked in the process too, so clang needs no `wasm-ld` beside
 it. What that link takes of a wasi-sdk besides its sysroot is compiler-rt's
@@ -2776,7 +2775,10 @@ entry in the cache is made of the entries of those it depends on. So is a
 dev-dependency that depends on the package whose tests it is for; the tests of
 two members of a workspace may each use the other member.
 
-### Query-based incrementality
+### The design: a query engine
+
+This section and the two after it are the design. *As built*, below, says what
+there is, and *The query engine: what is left* what is not.
 
 A demand-driven query engine (Salsa / `rustc` query model):
 
@@ -2823,19 +2825,18 @@ therefore does not invalidate downstream modules.
 - Function-level: SIL passes and IRGen are embarrassingly parallel.
 - Target: linear scaling to 16 cores on a 100-module build.
 
-### As built (Phase 5)
+### As built
 
-The first implementation (docs/04, "Incremental builds, as implemented")
-is a fingerprint-keyed cache rather than the query engine: the unit is the
-package's library (and a binary's entry file) — a workspace package's cut
-into runs of its files of about 1 MB of source each, as clang's memory and
-stack on a unit grow with it (the compiler in Sable's 9.6 MB as one unit
-was 450 MB of IR at `-O0 -g`, which took clang about 10 GB), and so does
-the time a change to it takes to compile and link again — each compiled to an object
-from a compilation of the whole program and cached in
-`target/<profile>/cache` under `(toolchain, profile, target, fingerprint)`,
-where the fingerprint is the unit's content and the interfaces of the units
-it depends on. An interface is a hash of each file's public surface —
+What there is (docs/04, "Incremental builds, as implemented") is a
+fingerprint-keyed cache rather than the query engine: the unit is the package's
+library (and a binary's entry file) — a workspace package's cut into runs of
+its files of about 1 MB of source each, as LLVM's memory and stack on a unit
+grow with it, and so does the time a change to it takes to compile and link
+again — each compiled to an object from a compilation of the whole program and
+cached in `target/<profile>/cache` under `(toolchain, profile, target,
+fingerprint)`, where the fingerprint is the unit's content and the interfaces
+of the units it depends on. An interface is a hash of each file's public
+surface —
 declarations, signatures and the bodies other units lower (generic
 functions, `const fn`s, defaults). Each unit's is written to a binary
 `.sbi` in `cache/interfaces/`, keyed by the unit's content (`SBI`, a
@@ -3676,42 +3677,18 @@ compiled, in under 40 ms (Windows). The build before it, the second of
 all, makes every part, once: 9.9 s. (`a-line-changed-in-a-program-of-a-librarys-instances-compiles-its-own-part`
 of `unit-parts-tests.sb`.)
 
-**Declarations as symbols: what stands in the way.** Measured on
-`examples/ssg` built as a package (one 636-line unit and the standard
-library's, 186 files and 15.7k lines of it imported; `sable` built Release,
-load average about 10): a no-op build is fresh in 0.06 s (0.12 s with the
-process), and a body edit 2.7–3.0 s, of which bind is 0.62–0.69 s, SIL
-1.3–1.5 s, clang 0.3 s and link 0.05 s. Of bind, declaring the program
-(`Compilation.Create`) is 130–180 ms in a fresh process and 45–65 ms warm,
-binding every signature 125–135 ms fresh and 45–55 ms warm, and checking the
-edited unit's bodies the rest (390–450 ms fresh, 110–150 ms warm), much of
-the fresh times being JIT. Symbols read from a `.sbi` in place of declaring
-and binding the kept units would save at most the first two, about 0.25 s of
-the 2.8 s fresh and less warm; binding the kept units' signatures lazily
-instead saves nothing, since checking the bodies binds nearly all of them
-(0.54–0.62 s against 0.52–0.58 s eagerly). The standard library was not
-read from a `.sbi` at all: it was the embedded source, parsed whole (every
-module's, 247 files) on each build — which this left out, and which by the
-time `lib/` had 100k lines was the largest part of a small build (below,
-"Declarations from the interface").
-
-Loading symbols without their source was blocked by what reads the source
-behind a symbol, not by the binder's tables alone. What lowering and binding
-read of another unit's declaration is now a fact on its symbol (#182, stage
-2): `Symbol.IsSynthesized` (an implicit initializer, a flags type's
-`contains`) rather than an empty `DeclaringSyntax`; `Symbol.Attributes`,
+**What a symbol says without its source** (#182). What lowering and binding
+read of another unit's declaration is a fact on its symbol, so that one read
+from the build cache serves as one that was declared: `Symbol.isSynthesized`
+(an implicit initializer, a flags type's `contains`); `Symbol.attributes`,
 each attribute's name and argument list as written, with those of the
-extension a member is declared in — `@inline(always|never)`, `@main`,
-`@builtin`, `@indirect`, `@MainActor` and a type's reflected attribute
-names are read there; `IsNonisolated`; `FunctionSymbol.HasBody`; and a
-type's const-generic predicates, bound once as `ValuePredicate`s that are
-evaluated without syntax. Enum raw values were facts already. Lowering's
-index of what another unit can see (`SilProgram.Index`) is built from the
-compilation's symbols — every module's members, every type's, extensions'
-among them, and properties' accessors — not by walking the other files'
-syntax (stage 3); a unit still walks its own files whole, for the
-declarations in its bodies. `SilProgramTests` holds the two to the same
-declarations in the same order.
+extension a member is declared in; `isNonisolated`; `FunctionSymbol.hasBody`;
+an enum's raw values; and a type's const-generic predicates, bound once as
+`ValuePredicate`s that are evaluated without syntax. Lowering's index of what
+another unit can see (`SilProgram.index`) is built from the compilation's
+symbols, not by walking the other files' syntax; a unit walks its own files
+whole, for the declarations in its bodies. `SilProgramTests` holds the two to
+the same declarations in the same order.
 
 What still reads another unit's source is the bodies another unit lowers: a
 generic function's instances, `@inline` bodies, default arguments, `const
@@ -3740,12 +3717,6 @@ other units copy rather than call (`LibraryInterface.copiesSil`, #1108). The
 `interface` fuzz target holds the symbol reader to refusing what it cannot read
 and to writing what it reads back the same.
 
-A library unit had a file of its own for this once, `<unit>.sbi`, with its symbols,
-its files' hashes and the SIL of its inlinable generic code, for a program to
-be compiled against; since the libraries are made in passes before the program's
-(#1707) no build read it, and it is no longer written: 1.6 MB of an entry for a
-program that imports ten of the library's modules.
-
 **Declarations from the interface** (#182). A build whose standard library
 unit is in the build cache takes the library's declarations from there
 rather than declaring them: its entry keeps `std.symbols`
@@ -3759,19 +3730,19 @@ the library declared alone — the same for every program — and refused
 unless its SHA-256, version and files are right; the entry's key holds the
 compiler's identity, so a changed compiler has another.
 
-`Compilation.Create(trees, library: symbols)` reads the modules (fresh symbols
+`Compilation.create(trees, options, libraries: [symbols])` reads the modules (fresh symbols
 for each compilation) and declares only the program's files. Nothing of the
-library is parsed: its trees are `SyntaxTree.Deferred`, whose text is parsed
+library is parsed: its trees are deferred ones, whose text is parsed
 when something first asks for a node, and whose module and imports are read
 off the lines before its declarations (`SourceHeader`). What only a file says
-is found when asked for: `Symbol.DeclaringSyntax` parses the file and finds
-the declaration where the interface says it is (`SymbolSource`; `IsDeclared`
-answers without), `GetDeclaredSymbol` gives a parsed file's declarations
-their symbols, `GetFileScope` resolves its imports — so an instance bound from
+is found when asked for: `Symbol.declaringSyntax` parses the file and finds
+the declaration where the interface says it is (`SymbolSource`; `isDeclared`
+answers without), `getDeclaredSymbol` gives a parsed file's declarations
+their symbols, `getFileScope` resolves its imports — so an instance bound from
 source, a default argument, a non-literal constant, a place a diagnostic points
 at come out as they do when the file was declared. Lowering lists the library's
 functions, accessors, globals and `@builtin`s from the symbols
-(`Compilation.InterfaceDeclarations`) rather than from the outline of its
+(`Compilation.interfaceDeclarations`) rather than from the outline of its
 files. `--timings` says how many of the library's files a build parsed
 (`library files parsed`): for the program below, none. A build of one file
 takes `--timings` as a package's does (`sable build --timings main.sb`): an
@@ -3842,7 +3813,7 @@ dependencies' — by module and path, and the facts that name one of theirs (a
 protocol a member is derived for, an initializer a class inherits) the same
 way. A program given them reads the standard library's first, then each
 dependency's after those it depends on, against those read before it
-(`Compilation.Create(trees, libraries: [...])`), each over the dependency's
+(`Compilation.create(trees, options, libraries: [...])`), each over the dependency's
 files deferred as the standard library's are. As far as each is kept and has
 them: a dependency compiled now, or with none, is declared from its source,
 and so is every one after it, which may name it; without the standard
@@ -3850,7 +3821,7 @@ library's, none is used. `--timings` says how many of the kept dependencies'
 files a build parsed (`kept dependencies' files parsed`). The generators'
 run over a kept dependency's files is kept as well (docs/08 §8.6), so a
 second project using it parses none of them
-(`BuildCacheTests.AWarmBuildParsesNoFileOfAKeptDependency`).
+(`a-warm-build-parses-no-file-of-a-kept-dependency` of `build-cache-tests.sb`).
 `SABLE_LIBRARY_SYMBOLS=source` turns them off, and `=interface` gives them to
 every compilation, made in the process: what the tests hold the two to each
 other with. `tests/compiler/cli/library-interface.sb` compares what `sable
@@ -3858,39 +3829,8 @@ dump sil` writes of the examples, the corpus and smaller programs both ways,
 and `LibrarySymbolsTests` binds every body of the whole library against its
 own symbols.
 
-Measured on a package of the three-line program (`print("hi \(name) \(1 + 2)")`),
-warm cache, its `target/` removed before each build, `sable` built Release on an
-M1 Max under a load average of 10–150 from other builds, best of 7, fresh
-processes (so most of each phase is JIT):
-
-| Phase | Before | Files parsed as needed | Declarations from the interface |
-|---|---:|---:|---:|
-| the library's source: loading, parsing | 614 ms | 10 ms | 10 ms |
-| interface phase (names its extensions extend) | 16 ms | 13 ms | 15 ms |
-| bind: declare (parsing Core, in the second) | 131 ms | 202 ms | 37 ms |
-| bind: signatures | 90 ms | 91 ms | 2.5 ms |
-| bind: the program's bodies | 56 ms | 35 ms | 41 ms |
-| index | 13 ms | 13 ms | 1.5 ms |
-| SIL, verify, emit | 176 ms | 176 ms | 180 ms |
-| the whole build | 1.4–1.6 s | 0.82 s | 0.65 s |
-| user CPU time | 1.55 s | 1.07 s | 0.56 s |
-
-So of the 0.85 s a warm build spent on the library, about 0.05 s is left:
-reading its text (which the cache's key hashes) and its symbols. Parsing it
-was most: every module of `lib/`, 100k lines, one file after another, for a
-program that imports none. A program that instantiates the library's generics
-parses the files whose bodies it lowers: sorting, mapping and joining an array
-parses 4 built specialized and 3 built unspecialized; `examples/ssg` as a
-package (which imports three modules) 50.
-
-That package's warm build, its `target/` removed, the same machine at a load
-average of 15: 7.6 s before, 2.9 s with the library declared from source, and
-2.3 s from the interface (user CPU 10.3, 3.5 and 2.3 s). Declaring and binding
-signatures fell from 0.57 s to 0.08 s; the rest of the difference, 4.2 s, was
-compile-time evaluation, which a program importing a library constant that is
-computed runs: it bound every body of the library's files that have a property
-to name their accessors. It names those of a file it does not check from their
-declarations, as lowering a unit does.
+A program that instantiates the library's generics parses the files whose
+bodies it lowers, and no others.
 
 **Dependents only.** A unit depends on the units declaring a module it
 imports or names in full (`Shapes.Square` needs no import; read off the
@@ -3974,8 +3914,8 @@ that no library imports from the program that uses it: ThinLTO takes a
 constant several units have a copy of, as a type's metadata, from the
 first (#927). `lto = "fat"`, and
 an optimized build with debug information, compile the program whole. A
-package's native library (`[lib] kind`) is built the same way, its own
-unit leading in place of an entry file (§5.2.2).
+package's native library (a `.library` with `native:`, §5.2.2) is built the same way, its own
+unit leading in place of an entry file.
 The standard library's unit is compiled to an archive (`libsable_std.a`) and
 the runtime to another (`libsable_runtime.a`), each kept in the shared build
 cache below; a program's link takes its units' objects, then those archives.
@@ -4013,38 +3953,18 @@ check`, a single-file build and the language server do — binds another
 file's body only where it reaches it: a generic function's instance, a
 function lowered on demand, a global's or a field's initial value, a
 constant. Each is bound by a model of the one member it is in
-(`SemanticModel.GetMemberModel`, which shares the file's accessor
+(`SemanticModel.getMemberModel`, which shares the file's accessor
 functions, so a setter's `newValue` is the parameter declaring it gave),
-not by binding every body of its file (`SilGen.BodyModel`); a file the
+not by binding every body of its file (`SilGen.bodyModel`); a file the
 lowering checks, or has bound already, is read as it is. Compile-time
 evaluation searches a file's text for `const` and `comptime` before
 walking its tree, and finding the generators searches a function's text for
-`yield`. Measured on `examples/ssg` as a package (a one-body edit in its
-636-line unit, the standard library's archive and `.sbi` cached, `sable`
-built Release, load average 5–10): the build falls from 2.03–2.05 s to
-1.58–1.67 s; lowering from 0.77–0.82 s to 0.37–0.50 s, of which
-instantiating the 70 instances of the library's generics the unit uses fell
-from 0.41 s to 0.19 s (they were binding all of `Dictionary.sb`, the string
-extensions and `Array.sb`), compile-time evaluation from 0.10 s to 0.01 s
-and finding generators from 38 ms to 3 ms. Of the rest: binding 0.41 s
-(declaring the program from source 0.12 s, its signatures 0.08 s, the
-unit's bodies 0.22 s), clang 0.30 s, link 0.05 s.
+`yield`.
 
-*A library's generic code, compiled once* (#297 stage 7). Built specialized
-(the default), what a unit lowers of the library is the instances of its
-generics, which no `.sbi` can carry: of the 70 `examples/ssg` uses, the
-library's own unit had made none. Built unspecialized (`-generics=unspecialized`),
-the library's unit compiles every generic function of its files that can be
-compiled once into its archive and records them
-(docs/06 §6.2); the build lowers the library
-units first, and every unit after calls that code in the archive, neither
-binding nor lowering its bodies. Only the generic functions the library
-left specialized are still instantiated from its source. (That build is
-gone since #651, and with it the inlinable part of that code an optimized
-unit copied in.) The library's
-archive is one object, which a linker otherwise takes whole: on macOS a
-program is linked with `-dead_strip`; on Linux and Windows every unit and
-the runtime are compiled with a section per function and datum
+*What a link leaves out.* The library's archive holds a few large objects,
+of which a program reaches little. On macOS a program is linked with
+`-dead_strip`; on Linux and Windows every unit and the runtime are compiled
+with a section per function and datum
 (`-ffunction-sections -fdata-sections`) and linked with `--gc-sections` (but
 not a debug build, whose debug information GNU ld would leave at address 0) and
 `/OPT:REF`, which folds functions of the same code into one as well (ICF;
@@ -4059,60 +3979,20 @@ each type of its that is one and is not generic — are its units' too
 reads neither the error's file nor those of `Error`'s defaults.
 
 What the units' constructors register (the templates of arrays and
-optionals; no longer what is made for a type of its own, #4323) stays, as `.init_array` and `.CRT$XCU` are roots, and so does the
+optionals) stays, as `.init_array` and `.CRT$XCU` are roots, and so does the
 debugger's table of types (`llvm.used`, `SHF_GNU_RETAIN`). Linux programs
-no longer link `-rdynamic`, whose exported symbols would all be roots; a
-trap's backtrace names their frames from `.symtab`. Reckoned from the
-`examples/ssg` dev build's objects for x86_64 Linux and Windows (cross-
-compiled, reachability over their relocations as the linkers walk it), the
-code and data the link takes fall from 1.92 MB to 1.07 MB on Linux and
-1.97 MB to 0.85 MB on Windows unspecialized, and from 1.13 MB to 0.79 MB
-and 1.14 MB to 0.65 MB specialized; the standard library's share from
-1.57 MB to 0.71 MB (Linux, unspecialized).
-
-Measured with `sable` built Release, a package's dev build (debug
-information, units) on an M1 Max under a load average of 10–30; "before"
-is master just before this, cold is an empty `$SABLE_HOME` and `target/`,
-warm a warm cache and an empty `target/`, edit one body changed after a
-warm build; sizes are the executable's:
-
-| Build | Before, specialized | Before, unspecialized | After, specialized | After, unspecialized |
-|---|---:|---:|---:|---:|
-| three-line, cold | 2.7–3.0 s | 2.8–2.9 s | 2.7–2.8 s | 3.55 s |
-| three-line, warm / edit | 0.85–0.88 s | 0.85–0.87 s | 0.86–0.89 s | 0.86–0.90 s |
-| three-line, size | 195 KB | 195 KB | 94 KB | 94 KB |
-| `examples/ssg`, cold | 3.75–3.77 s | 4.0 s | 3.6 s | 4.68 s |
-| `examples/ssg`, warm / edit | 1.69–1.72 s | 1.93–1.95 s | 1.69–1.70 s | 1.54–1.57 s |
-| `examples/ssg`, lowering (warm) | 0.38–0.39 s | 0.54 s | 0.38–0.39 s | 0.25 s |
-| `examples/ssg`, size | 1.45 MB | 1.62 MB | 0.82 MB | 1.21 MB |
-
-An unspecialized one-body edit of `examples/ssg` is now 9% quicker than a
-specialized one and 20% quicker than before; its first build, which
-compiles the library's every generic function into the cache, is 17%
-slower, once per target and profile. The binary is half again a
-specialized one's. The benchmarks, each built as a package in the release
-profile (ThinLTO, units), run as before in both modes (within the 2–3 ms
-the runs vary by), and
-`words`, whose dictionary code is copied from the interface, as fast as
-specialized; an unspecialized one is up to 3.1× the size (`words`, 279 KB
-against 90 KB).
-
-What is still not met of #182: a warm three-line build binds for 0.2 s,
-much of it declaring Sable.Core from its source (`Compilation.Create`).
-Declaring it from the `.sbi`'s symbols would need every body a unit may
-lower of the library — the generic functions still specialized, `@inline`
-bodies, default arguments, `const fn`s, constants, initial values — in a
-form other than source.
+are not linked with `-rdynamic`, whose exported symbols would all be roots; a
+trap's backtrace names their frames from `.symtab`.
 
 *Libraries compiled optimized* (#298). A library's unit — the standard
 library's, and each registry or git dependency's — is compiled optimized
 in every profile, as Swift ships its standard library: a dev build calls
 optimized library code, and only the program's own units are unoptimized
 and fully debuggable. An optimized build compiles its libraries with its
-own settings, as before. An unoptimized one compiles them with
-`BuildSettings.ForLibrary`: the SIL passes of opt-level `s` (the
+own settings. An unoptimized one compiles them with
+`BuildSettings.forLibrary`: the SIL passes of opt-level `s` (the
 specialization pass for size, devirtualization, borrowing, the inliner,
-closures, simplification and the ARC passes) and clang's `-Os`, to a plain
+closures, simplification and the ARC passes) and LLVM's for `-Os`, to a plain
 object (no bitcode: an unoptimized link does no link-time optimization),
 with the build's debug information. Its cache entry is keyed by those
 settings (`option optimize=True`, `option sil=s`, `option clang=-g -Os …`),
@@ -4161,7 +4041,7 @@ checks, overflow traps and ARC checks are as the profile says.
 library is built once, in release mode, and so keeps only its
 preconditions: Sable compiles the library for the build's settings anyway,
 so a dev program loses no trap by its library being optimized
-(`IncrementalTests.ADevBuildLinksTheStandardLibraryOptimizedWithTheProfilesChecks`).
+(`a-dev-build-links-the-standard-library-optimized` of `incremental-tests.sb`).
 
 *Debugging.* The archive keeps its line tables and debug information, its
 compile unit marked optimized: lldb shows its frames with `[opt]` and says
@@ -4169,153 +4049,27 @@ once that the program "was compiled with optimization". A breakpoint in
 the library's code stops there, the backtrace names its frames and the
 program's, and the formatters show the program's values; in a library
 frame some variables may be unavailable, and stepping inside it is coarse
-(`DebuggerFormatterTests.ADevBuildStopsInTheOptimizedLibraryAndShowsTheProgramsValues`).
+(`a-dev-build-stops-in-the-optimized-library-and-shows-the-programs-values`
+of `debugger-formatter-tests.sb`).
 
-*Why `-Os`, and why all three optimizers.* Measured with the library at
-each level (the three-line program's cold build, its library's `__text`,
-and `words`, the benchmark that runs the most library code, at `-O0`,
-unspecialized):
+*Why both optimizers, and why for size.* The SIL passes are what make the
+library's generic code fast: LLVM alone cannot see through value witnesses and
+metadata. The specialization pass makes the instances the library's own code
+needs. `-Os` runs as fast as `-O2` and is smaller.
 
-| Library built with | Cold build | Library `__text` | `words` |
-|---|---:|---:|---:|
-| `-O0`, no SIL passes (before) | 3.55 s | 1074 KB | 333 ms |
-| clang `-O2`, no SIL passes | 6.30 s | 649 KB | 278 ms |
-| SIL `2` without the specialization pass, clang `-O2` | 7.07 s | 520 KB | — |
-| SIL `2`, clang `-O2` | 6.92 s | 527 KB | 176 ms |
-| SIL `s`, clang `-Os` | 6.61 s | 477 KB | 174 ms |
+*The cost: a library's first build* takes longer than an unoptimized one
+would. It is paid once per compiler, target and settings, and every later
+build links the entry; a release of the compiler carries the dev and release
+entries prebuilt (`sable cache warm --into`), so a user's first build does not
+pay it. A release build of the compiler verifies the library's SIL once, after
+the passes ("When the SIL is verified", below).
 
-The SIL passes are what make the library's generic code fast (LLVM alone
-cannot see through value witnesses and metadata); the specialization pass
-costs nothing measurable and makes the instances the library's own code
-needs; `-Os` ran as fast as `-O2` on every benchmark and is 9% smaller.
-
-*The cost: a library's first build.* The library's passes and clang's
-`-Os` take longer than its `-O0`: an empty cache's three-line build goes
-from 3.55 s to 6.6 s unspecialized and from 2.6 s to 4.0 s specialized. It
-is paid once per compiler, target and settings — a release of the compiler
-carries the dev and release entries prebuilt (`sable cache warm --into`),
-so a user's first build does not pay it — and every later build links the
-entry. To keep it down, a release build of the compiler verifies SIL once
-after the passes rather than after each (docs/04 §2.1): verifying after
-every pass was 2.4 s of the 3.6 s the standard library's passes took. (An
-optimized program's is not verified at all since #923: "When the SIL is
-verified", below.)
-
-*Why a cold unspecialized `-O0` build was 1 s slower than specialized.*
-Not stage 6 (run-time class metadata): stage 7 (#297, a library's generic
-code compiled once into its archive) is where the gap grew, from 0.3 s to
-1.1 s on `examples/ssg` (the stage-7 table above: 4.0 s to 4.68 s). Before
-it, the standard library's unit compiled none of its generic functions;
-since, it compiles every one that can be compiled once — 767 of them, 624
-KB of the unit's 1074 KB of `-O0` code — on its first build. On the
-three-line program the difference is all in that unit: SIL lowering +290
-ms, verifying +65 ms, emitting +110 ms and clang +475 ms. That is the work
-stage 7 moves into the cache, not a regression in any one step, and later
-builds do not repeat it. Now that nearly all of the library's generic code
-is compiled once (1324 functions, docs/06 §6.2), and its array searches by
-vectors are made for every SIMD scalar, the gap is larger, and of the same
-kind: `examples/ssg` with an empty cache takes 24 s specialized and 31 s
-unspecialized on a loaded M1 Max (clang 10 s and 19 s of it, the passes 4 s
-and 6 s; 4 s is the prepared searches), and each build after it 2.6 s and
-2.0 s.
-
-*Why an unspecialized `-O0` binary was larger* (2.6 MB of `examples/ssg`,
-0.67 MB specialized; tables and describers are dropped with their types since
-#4323): what each unit registers as it starts — witness
-tables, templates, boxers, describers — is named by its constructor, so the
-linker keeps every table of the library's units, and with them the entries
-(1,300 witnesses, 610 template functions), the code those call and its
-metadata, whether or not a lookup can ask for one: 1.0 MB of code for 0.44,
-0.4 MB of constants, and their symbols (1 MB). Keeping only what a program
-can look up needs the linker to drop a record whose type or protocol is
-dropped (Mach-O's `live_support`, ELF's link order), which the constructors
-do not let it. An optimized build has none of this.
-
-*Before and after*, measured with `sable` built Release on an M1 Max
-(load average 5–8), each a package's dev build: cold is an empty
-`$SABLE_HOME` and `target/`, warm a warm cache (as a release's prebuilt
-one is) and an empty `target/`, edit one body changed after a build; sizes
-are the executable's:
-
-| Build | Before, specialized | Before, unspecialized | After, specialized | After, unspecialized |
-|---|---:|---:|---:|---:|
-| three-line, cold | 2.61–2.65 s | 3.54–3.56 s | 4.04 s | 6.57–6.60 s |
-| three-line, warm / edit | 0.83–0.85 s | 0.83–0.85 s | 0.83–0.84 s | 0.83–0.87 s |
-| three-line, size | 94 KB | 94 KB | 94 KB | 94 KB |
-| `examples/ssg`, cold | 3.50–3.61 s | 4.56–4.60 s | 5.08–5.35 s | 7.99–8.06 s |
-| `examples/ssg`, warm | 1.64–1.68 s | 1.51–1.52 s | 1.64–1.65 s | 1.57–1.58 s |
-| `examples/ssg`, edit | 1.65–1.69 s | 1.50 s | 1.63 s | 1.50–1.51 s |
-| `examples/ssg`, size | 818 KB | 1214 KB | 677 KB | 943 KB |
-
-The benchmarks, each a single file's `sable build -O0 -g` (the program's
-unit unoptimized, the library's archive from the cache), fastest of three
-runs in ms, and the executable's size:
-
-| Benchmark | Before, specialized | Before, unspecialized | After, specialized | After, unspecialized |
-|---|---:|---:|---:|---:|
-| binary-trees | 767 | 765 | 770 | 766 |
-| nbody | 246 | 246 | 245 | 245 |
-| orders | 424 | 425 | 423 | 424 |
-| shapes | 19 | 18 | 19 | 19 |
-| sort | 117 | 176 | 117 | 177 |
-| words | 142 | 333 (601 KB) | 118 | 174 (451 KB) |
-| json | 17 (531 KB) | 17 (932 KB) | 17 (515 KB) | 19 (812 KB) |
-
-Most benchmarks spend their time in their own `-O0` code, which is as it
-was; `words`, which runs dictionary and string code of the library's, is
-17% faster specialized and 48% faster unspecialized. At `-O2` (compiled
-whole) nothing changed: every benchmark within a millisecond or two of
-before, in both modes, at the same sizes.
-
-*Unspecialized as the debug default (#297), revisited.* With the library
-optimized, unspecialized generics in a dev build give an edit of
-`examples/ssg` 8% quicker than specialized (1.50 s against 1.63 s) and a
-warm first build about as quick, but an executable 39% larger (943 KB
-against 677 KB; it was 48%), and the program's own generic code at `-O0`
-is still 1.5× slower (`sort`, `words`); a cold build without a prebuilt
-cache is 2.9 s slower, once. (The program's own generic frames showed
-opaque values in a debugger then; since stage 9 they show their values and
-types, docs/04 "Debugging, as implemented".) So debug builds stay specialized for now: the
-edit gain is small next to the size and `-O0` run time, and the choice is to
-be made again once the binary-size follow-ups (#299, #300) land.
-
-*The switch removed (#651).* It was not made again: the switch
-(`-generics=unspecialized`, `SABLE_GENERICS`) went, with the whole-program
-compile-once paths only it reached — generic class hierarchies' slot
-thunks, one task class for every result, stored functions in the generic
-convention, and a library's generics compiled into its archive for other
-units to call. Every build specializes, and compiles a generic function
-once only where a call opens a `Type` or recurses polymorphically (#650,
-docs/06 §6.2). The measurements of unspecialized builds in this section are
-history.
-
-*One witness-table convention (#299).* Existentials became Swift's
+*One witness-table convention (#299).* An existential has Swift's
 layout, always boxed — the box, the value's metadata and a table pointer
-per protocol — and every witness table one inline list of entries in the
-generic calling convention, with the existential-convention slots and every
-thunk between the two conventions deleted (docs/06 §6.2). Measured with
-`sable` built Release on an M1 Max (loaded), each a single file's `sable
-build`, fastest of five runs in ms, before (b801d3c) and after:
-
-| Build | Before, specialized | After, specialized | Before, unspecialized | After, unspecialized |
-|---|---:|---:|---:|---:|
-| `examples/ssg` `-O0`, size | 529,400 B | 529,400 B | 920,584 B | 727,928 B |
-| `examples/ssg` `-O0`, `__LINKEDIT` | 70,648 B | 70,648 B | 314,376 B | 236,408 B |
-| shapes `-O0` / `-O2` | 31 / 28 | 31 / 26 | 29 / 25 | 30 / 24 |
-| 1000 existentials × 20,000 rounds, `-O0` | 410 | 260 | 407 | 264 |
-| the same, `-O2` | 122 | 109 | 121 | 108 |
-
-The other benchmarks (binary-trees, nbody, orders, sort, words, json) are
-within noise at both levels in both modes, with the same allocation counts;
-unspecialized `-O0` executables shrink where they box or call generic code
-(`words` 510 KB to 336 KB, json 821 KB to 668 KB). An unspecialized ssg is
-21% smaller and its `__LINKEDIT` 25%: one entry per requirement, and no
-thunks or bridges to relocate. A specialized ssg makes almost no tables and
-is unchanged. A call through an existential is now two dependent loads (the
-table, then the entry) where it was one, but an existential of one
-protocol is three words, not one plus two per requirement, so copying one
-— what iterating an array of them does — is cheaper, and the existential
-benchmark is faster at both levels.
+per protocol — and every witness table is one inline list of entries in the
+generic calling convention (docs/06 §6.2). A call through an existential is two
+dependent loads, the table and then the entry, and an existential of one
+protocol is three words, so copying one is cheap.
 
 *The inline buffer (#299 step 2)* is not built. A value of up to three
 words kept in the existential itself rather than in a box would save the
@@ -4340,9 +4094,7 @@ with them, and needed by nothing at run time:
   by name as the program loads, and in the executable every one is a local
   symbol. C reaches a library through the functions it exports
   (`@export`), which stay visible, and a Sable shared library has records
-  of its own (docs/06 §6.2). Before, each `linkonce_odr` record was a weak
-  definition the loader coalesced across images by name: a bind for every
-  pointer to one, and an entry in the export trie.
+  of its own (docs/06 §6.2).
 - **An extension's member says its module** where the type is another
   module's: `Sable.Core.Int.tag$in$Two.A` is what `extension Int` of `Two.A`
   gives, beside `Sable.Core.Int.tag$in$Two.B`, so two modules that do not see
@@ -4385,54 +4137,6 @@ with them, and needed by nothing at run time:
   the static linker resolves: no rebase at load time, and records that hold
   nothing else are read-only data. Pointers to code stay absolute.
 
-Measured on `examples/ssg`, a single file's `sable build -O0` with the
-library's archive from the cache (`sable` built Debug, an M1 Max, macOS
-arm64), before (6cef6ce) and after; fixups are the rebases and binds
-`dyld_info -fixups` lists, the symbol table's string table is `strsize`:
-
-| | Before, specialized | After, specialized | Before, unspecialized | After, unspecialized |
-|---|---:|---:|---:|---:|
-| executable | 681,944 B | 622,936 B | 3,088,680 B | 2,378,968 B |
-| `__LINKEDIT` | 124,888 B | 82,264 B | 1,302,824 B | 593,112 B |
-| chained fixups (`LC_DYLD_CHAINED_FIXUPS`) | 19,176 B | 1,784 B | 367,336 B | 2,120 B |
-| export trie | 582 symbols | 111 | 5,851 symbols | 177 |
-| fixups | 1,151 | 685 | 11,519 | 5,562 |
-| of which binds | 541 | 114 | 8,217 | 133 |
-| string table | 53,688 B | 43,808 B | 559,496 B | 391,136 B |
-| `__DATA_CONST` | 65,536 B | 49,152 B | 475,136 B | 425,984 B |
-
-Each step on its own, unspecialized: hidden symbols took `__LINKEDIT` from
-1,302,824 to 762,152 bytes (the binds become rebases, 8,217 to 133, and the
-export trie and the chained fixups' import table all but go); the
-substitutions took the string table from 559,496 to 390,528 bytes (30%;
-19% specialized, whose names are mostly the program's); relative pointers
-took the rebases from 9,808 to 5,429 (44%; specialized 862 to 571).
-
-Shapes and the structural list relative too (the records the compiler
-gives only the runtime to build from), measured later on the same file,
-whose program had grown meanwhile:
-
-| | Before, specialized | After, specialized | Before, unspecialized | After, unspecialized |
-|---|---:|---:|---:|---:|
-| fixups | 776 | 691 | 6,057 | 4,851 |
-| of which binds | 116 | 116 | 135 | 135 |
-| `__LINKEDIT` | 109,024 B | 109,024 B | 660,528 B | 660,704 B |
-| chained fixups (`LC_DYLD_CHAINED_FIXUPS`) | 1,816 B | 1,816 B | 2,144 B | 2,136 B |
-| `__DATA_CONST` | 114,688 B | 114,688 B | 442,368 B | 409,600 B |
-
-The fixups go (20% unspecialized, 11% specialized), and with them a
-shape's records from `__DATA_CONST` to read-only text; `__LINKEDIT` all
-but stays, since a chained fixup is kept in the pointer it fixes, not
-there. What is left is pointers
-to code — witnesses, vtables, value witnesses, accessors.
-
-`strip = "local"`, measured on `examples/ssg` as a package's dev build,
-whose debug map — the entries by which the debugger finds the objects'
-DWARF — stays: the symbol table from 4,887 entries to 3,489 specialized and
-from 37,325 to 27,206 unspecialized, `__LINKEDIT` from 131,312 to 101,584
-bytes and from 1,019,744 to 846,784, the executable from 852,208 to 822,480
-and from 2,985,824 to 2,812,864 bytes.
-
 ### The build cache
 
 What a build makes that does not depend on the program — the C runtime's
@@ -4468,18 +4172,19 @@ The key is a SHA-256 over:
 - the package's name and version, and its source checksum — every file's
   name and text (the standard library's: Sable.Core's and the modules the
   program imports, parsed for the target and profile);
-- the **compiler's identity** (`CompilerIdentity`): not its version string but
-  a hash of its own build — every assembly of it, every resource they embed
-  (`lib/`'s source and the runtime's among them) and the version — so a
+- the **compiler's identity** (`CompilerIdentity`): a hash of its version and of
+  its executable's bytes, which embed `lib/`'s source and the runtime's, and of
+  the files `SABLE_LIBRARY_SOURCE` has it read instead — so a
   compiler rebuilt with any change, even under the same version number, finds
   none of the entries an earlier build of it wrote;
 - the target triple;
-- the settings the library is compiled with (`BuildSettings.ForLibrary`),
+- the settings the library is compiled with (`BuildSettings.forLibrary`),
   which are not the program's in an unoptimized build: the opt-level and
   the SIL passes it picks (`s` for every unoptimized profile), debug
   information, link-time optimization (bitcode or not), exclusivity,
   overflow and ARC checks, `debug-assertions`, reflection,
-  position-independence, and the C compiler's identity. The profile's name
+  position-independence, and the LLVM library's version (`llvm=sable-llvm
+  23.1.5`). No C compiler's is among them (§5.8). The profile's name
   is recorded, not keyed, so two profiles that compile the library the same
   way share its entries;
 - the enabled features, and the keys of the entries it was compiled
@@ -4536,8 +4241,16 @@ module a program may import (`--import <Module>` for one set). With
 carries the host's library alone (an entry per module set is 5–25 MB, too
 many to ship) in a `cache/` directory beside `sable`, which is read as
 prebuilt and never written (`tools/release/package.sh`), so a first build
-on a fresh machine with the same clang compiles only the program. Another target's entries are
+on a fresh machine compiles only the program. Another target's entries are
 made in the user's cache on first use.
+
+**The same bytes.** A release build of a package is the same, byte for byte,
+in whatever folder it is made and whatever the cache held: the program, its PDB
+and a library alike (#686). A dev build made again from nothing in the same
+folder, with the same `$SABLE_HOME`, is the same too; in another folder it
+differs, since its debug information names its source files by where they are.
+This is of one compiler, one target and one system's libraries and SDK.
+`reproducible-build-tests.sb` holds it.
 
 **The library, known to check cleanly.** A standard library unit in the
 cache with its symbols, made for a program that extends nothing, is proof
@@ -4545,10 +4258,10 @@ that the library's files — Sable.Core and the modules imported, for that
 target and profile — bind and lower without a word: the build that finds or
 writes it (and `sable cache warm`) records them in
 `$SABLE_HOME/cache/library-checked/<compiler identity>/`
-(`Library.MarkChecked`), as a build or a `sable check` that checked the
-library whole with nothing to say does (`LibraryCheck.Passed`). A fresh process then checks none of it again for a
+(`LibraryCheck.markChecked`), as a build or a `sable check` that checked the
+library whole with nothing to say does (`LibraryCheck.passed`). A fresh process then checks none of it again for a
 program that cannot change how it binds or lowers
-(`Compilation.ReachesIntoLibrary`): a build of one file and `sable check`
+(`Compilation.reachesIntoLibrary`): a build of one file and `sable check`
 bind only the program's bodies, and lower only the library functions it
 reaches. `sable check` looks further at a program that does extend the
 library's types: where no body of the library can see what it gives them,
@@ -4560,7 +4273,7 @@ after it (#750): lowered whole, the passes met the library's functions in
 another order and numbered what they made otherwise. The **language
 server** checks no more than a build does: its SIL checks — use after move,
 overlapping accesses, roots — lower the package with the library on demand
-(`LanguageServerOptions.LibraryCheck`), and a server that checked the
+(`LibraryKnowledge.of`), and a server that checked the
 library whole with nothing to say records it for the next. Its compilation
 still declares the library from its source, so go-to-definition and hover
 land in the library's files as before. The editor's files are parsed with
@@ -4572,7 +4285,7 @@ complete ones, with the SIL checks, 5.3–5.6 s after with the library
 checked whole (lowering 4.6–4.9 s), 2.6–2.9 s once it is known (lowering
 1.9–2.1 s). A dependency's files read from disk are library files to
 these checks: the package's own are its documents and what its generators
-write (`Analysis.IsOwn`), and `Library.CheckFor` records any library file
+write (`Analysis.isOwn`), and `LibraryCheck.checkFor` records any library file
 that is not the standard library's by its name, features and text, so a
 dependency known to check cleanly with the package — a server that checked
 it whole found nothing — has its bodies left alone too, until its text
@@ -4630,10 +4343,8 @@ as long as before, 14–16 min).
 
 ### The library of a checkout: `SABLE_LIBRARY_SOURCE`
 
-A compiler carries its standard library and runtime, as `#embed` constants
-(the C# compiler, up to 0.9.3, as resources of its assemblies). With
-`SABLE_LIBRARY_SOURCE=<root>` set, it reads a checkout's instead (the C#
-did too, from 0.9.3):
+A compiler carries its standard library and runtime, as `#embed` constants.
+With `SABLE_LIBRARY_SOURCE=<root>` set, it reads a checkout's instead:
 `<root>/lib/**` (the library's source, `lib/package.sb` among it, and its
 generators) and `<root>/runtime/*` (the C, and `runtime/browser/`'s modules),
 from disk, under the names the embedded copies have. One place
@@ -4646,9 +4357,7 @@ is used with it, and two runs over the same files share their entries.
 without.) Among
 them the library's own unit: a build that finds it kept declares the library
 from the symbols beside it (`std.symbols`), as with the embedded one, and the
-first build of a library changed declares it from its source (until 0.24.0
-every one did, and computed its constants again: 1.4 s of binding and 0.5 s
-of lowering in each rebuild of `compiler/`, #1406). A root that
+first build of a library changed declares it from its source. A root that
 is not a directory, has no `lib/package.sb`, `lib/Sable.Core` or
 `runtime/sable_runtime.c`, or cannot be read is an error (exit status 2),
 never the embedded library instead. It is what lets a released compiler
@@ -4930,7 +4639,7 @@ dependency tracking of a query engine, recorded where the interface is
 worked out rather than by a long-lived process.
 
 *What is recorded.* With each file's interface (`FileInterface`, kept in
-the unit's `.sbi`, format 4), `InterfaceFingerprint.Interface` writes:
+the unit's `.sbi`), `InterfaceFingerprint.of` writes:
 
 - for each top-level declaration other than an extension, a
   `DeclarationPrint`: the name it declares, the fingerprint of its own part
@@ -4947,7 +4656,7 @@ the unit's `.sbi`, format 4), `InterfaceFingerprint.Interface` writes:
   `Words.region()`); a name a part of the interface mentions is counted the
   same way.
 
-*The key.* `IncrementalBuild.DependencyKey` takes, for unit *u* and each
+*The key.* `IncrementalBuild.dependencyKey` takes, for unit *u* and each
 unit *d* it depends on (`UnitGraph`, as before):
 
 - *d*'s whole interface when *u* holds the entry point (it sets up every
@@ -5002,8 +4711,8 @@ series' items 1–3 in both):
 | A used function's signature (pkg0's `run0_0`, called by 6 units) | 101 | 8 | — | 3.3 s |
 
 The key computation (`unit graph`) takes 33 ms against 28 ms before.
-`IncrementalTests.AnInterfaceChangeRecompilesOnlyTheUnitsThatUseWhatChanged`
-holds the counts.
+`edits-compile-again-only-the-units-they-reach` of `incremental-tests.sb` holds
+the counts.
 
 ### Hot reload (#324)
 
@@ -5068,7 +4777,7 @@ call on; one running finishes in its old body.
   the save to the program printing what the new body returns): 514–576 ms
   with `sable run --hot -g`, of which the patch's build is about 500 ms,
   and 575–649 ms with lldb attached to the program;
-  946–970 ms without `-g`, where clang optimizes the unit. `sable run --hot`
+  946–970 ms without `-g`, where LLVM optimizes the unit. `sable run --hot`
   keeps the compiler in its process, so a patch costs the unit's lowering,
   compile and link alone: the libraries are the program's, compiled once,
   and a patch lowers no global's initializer (`SilGen`'s `patch`), which
@@ -5098,19 +4807,19 @@ against the code that exists, so that it can be built one query at a time.
 
 | Query | Value | Reads | Today |
 |---|---|---|---|
-| `parse(file)` | syntax tree | `text`, `options` | `SyntaxTree.Parse` |
-| `declared_types(file)` | concrete and other type names | `parse` | part of `ConcreteTypeNames` |
-| `concrete(program)` | the concrete type names | `declared_types` of every file | `ConcreteTypeNames` |
-| `file_interface(file)` | `FileInterface` | `parse`, `concrete` ∩ the file's `ExtendedNames` | `InterfaceFingerprint.Interface`, `.sbi` |
-| `unit_facts(unit)` | modules, imports, dotted names | `parse` heads, `file_interface.References` | `UnitFacts` |
-| `unit_graph(program)` | each unit's dependencies | `unit_facts` of every unit | `UnitGraph.Dependencies` |
+| `parse(file)` | syntax tree | `text`, `options` | `SyntaxTree.parse` |
+| `declared_types(file)` | concrete and other type names | `parse` | part of `concreteTypeNames` |
+| `concrete(program)` | the concrete type names | `declared_types` of every file | `InterfaceFingerprint.concreteTypeNames` |
+| `file_interface(file)` | `FileInterface` | `parse`, `concrete` ∩ the file's `extendedNames` | `InterfaceFingerprint.of`, `.sbi` |
+| `unit_facts(unit)` | modules, imports, dotted names | `parse` heads, `file_interface`'s references | `UnitFacts` |
+| `unit_graph(program)` | each unit's dependencies | `unit_facts` of every unit | `UnitGraph.dependencies` |
 | `unit_interface(unit)` | hash of its files' fingerprints | `file_interface` | `unitInterfaces` |
 | `conformances(program)` | hash of the extensions that conform a type, and of what may meet them | `file_interface` | `conformances` |
-| `declarations(program)` | bound declarations (a `Compilation`) | the compiled units' `parse`, the others' interface trees | `Compilation.Create` |
-| `check(unit)` | diagnostics | `declarations`, the unit's trees | `Diagnostics` |
-| `lower(unit)` | SIL, IR and ABI records | `declarations`, `unit_graph`, `unit_interface` of its dependencies, `conformances` | `SilGen.LowerUnit` |
-| `object(unit)` | `.o` | `lower` | `NativeObjects.CompileIr` |
-| `link(program)` | executable | every `object`, every ABI record | `NativeObjects.Link` |
+| `declarations(program)` | bound declarations (a `Compilation`) | the compiled units' `parse`, the others' interface trees | `Compilation.create` |
+| `check(unit)` | diagnostics | `declarations`, the unit's trees | `IncrementalBuild.diagnostics` |
+| `lower(unit)` | SIL, IR and ABI records | `declarations`, `unit_graph`, `unit_interface` of its dependencies, `conformances` | `SilGen.lowerUnit` |
+| `object(unit)` | `.o` | `lower` | `LlvmCompile.compile` |
+| `link(program)` | executable | every `object`, every ABI record | `NativeObjects.link` |
 
 **Memo entries.** Each holds the value, the fingerprint of the value, the
 revision at which it was last verified, and the list of queries it read in
@@ -5406,7 +5115,7 @@ release's package is a user's: the release profile's units unverified.
   ecosystem.
 
 **As built.** A registry is a directory or a URL (`$SABLE_REGISTRY`, a
-manifest's `[registry] path`, or `--registry`). A directory registry is a
+manifest's `registry:`, or `--registry`). A directory registry is a
 private or local one: `index/<name>.json` (the owners' keys, every key that
 ever owned it, the signed changes of the owners, and each version with its checksum, dependencies and ECDSA
 P-256 signature) and `blobs/<sha256>.tar`. Who writes to it holds the system's
@@ -5603,6 +5312,10 @@ the declaration is enforced, not trusted:
 - A refusal stops the build, naming the path or program and the list to add it
   to; so does a trap or a type error in the script, with what it wrote to
   standard error.
+- It runs for at most 1,000,000,000 steps of the interpreter and in at most 1 GB
+  of memory; past either the build stops with an error. Nothing raises the
+  limits: work that takes more is for a program the script runs (`allowExec`,
+  `tools:`).
 
 What it leaves: the `.sb` files it writes under `$OUT_DIR` are compiled into
 the package's library, and what it prints as `sable:link-lib=NAME`,
@@ -5695,94 +5408,28 @@ the declarations but cannot read, write or run anything.
   a package too.
 - The lints are built into the compiler. Third-party lints, as packages
   implementing a `Lint` protocol against the `SemanticModel` API, are not
-  offered: the .NET plugins the C# compiler loaded went with it (#496).
+  offered.
 - `sable fix` applies the fixes lints carry (`var` to `let`, an unused import
   removed, ...), and `sable fix --check` says what it would change. A file it
   cannot write is as it was, said with the reason, and the exit status is 1.
 
-## 5.8 LLVM in the compiler (a design, its stages 2 to 9 built)
+## 5.8 LLVM in the compiler
 
-*Issue #926. Since stage 8 the compiler builds every module through LLVM's
-C API, in memory, and optimizes, writes and links it in its own process
-through sable-llvm (below, "Stage 8"); since stage 9 a release ships the
-runtime as bitcode, and clang compiles only a package's own C, a runtime
-for a target nothing was shipped for, and the C of a fuzz build (below,
-"Stage 9"). What follows "Stage 8" in this section
-describes the stages that led there; where it speaks of the text
-implementation, of `SABLE_LLVM`, of `NativeSplit`, of the prototype or of
-`tools/llvm/compare-ir.py`, those are gone. Numbers are from one
-Windows machine (i7-13700K, 24 threads, LLVM 23.1.6) that other builds were
-using; what is an estimate says so.*
-
-The end: a release carries a pinned LLVM and lld, the compiler builds
-modules in memory through LLVM's API, optimizes and links them in its own
-process, and no code writes IR as text. Decided by the owner: clang is not
-shipped, the runtime ships compiled, a C compiler is needed only for a
-package's own C sources, and there is no stage that parses text in process.
-
-### What it saves
-
-`compiler/`, release, `-j 2` (four runs, 350–476 s): emit 64–76 s of
-processor time for some 840 MB of text, clang on the units 268–337 s summed,
-the link 91–126 s, peak 4.6–4.8 GB.
-
-One of its units (`sable-compiler-0.1.0 #4`: 8,737 functions, 947,470
-instructions, 59.5 MB of text), the same module built again through the C API
-from Sable, three rounds interleaved:
-
-| Step | Text and clang | The API |
-|---|---:|---:|
-| the module: parsed / built | 2.6–2.7 s, 456 MB | 0.10–0.19 s, 170–200 MB |
-| verify | in the above | 0.20–0.27 s |
-| to ThinLTO bitcode, `-O3` | 27.2–27.3 s, 978 MB | 24.1–26.2 s, 764 MB |
-| to an object, `-O3` | 56.7–62.4 s, 940 MB | 52.9–56.4 s, 760 MB |
-
-The API's two last rows also read the unit's bitcode and build the module
-twice. Optimizing and generating code cost the same either way: the API
-saves the parse (about 2.5 s a unit of this size, 30 s of processor time
-over `compiler/`) and the making of the text.
-
-With `sable-llvm.dll` in place of LLVM's own library, three rounds more (the
-machine 76–85% busy): to bitcode 20.7–23.0 s by clang and 20.3–21.4 s here,
-to an object 43.9–50.2 s and 43.7–48.9 s. The same within the noise.
-
-A small program, whole, in one process: module built, optimized, written as
-ThinLTO bitcode, linked with the runtime's bitcode by lld and its ThinLTO,
-then run. Nine rounds interleaved with clang doing the same, medians: 0.56 s
-(0.52–0.71) against 0.66 s (0.63–0.71). Nearly all of either is ThinLTO
-optimizing the runtime; what is saved is some 45 ms of starting clang and
-reading text and some 55 ms around the link.
-
-The same program in one process on Linux (Ubuntu 24.04 in a container of two
-processors, seven rounds): 0.87 s (0.74–1.39) against 1.27 s (1.15–1.33).
-That clang and lld are Ubuntu's 18, not 23, so the two LLVMs differ as well.
-
-How much of the emitter's time is the making of text, the prototype's second
-half measures: it emits from SIL, both ways, the functions made only of
-integer and boolean arithmetic, comparisons, fields and branches. In
-`compiler/`'s nine units that is 4,512 functions of 80,869: 47–49 ms as
-text, 24–28 ms through the API. After LLVM's own clean-up passes 4,509 are
-identical; the other three lack a `nsw` the prototype does not set. Before
-it 3,288 are: LLVM's builder folds constants as it goes.
-
-At the subset's 36 MB/s the whole 843 MB would take 24 s, so some 45 of the
-emitter's 70 s go to something else: heavier instructions, and passes over
-the finished text (names mangled, lifetimes marked, declarations found with
-a regular expression), which end with the text. **An estimate, not a
-measurement:** emit falls from about 70 s to 20–40 s and clang's parse from
-30 s to nothing, 60–80 s of some 800 s of processor time. The issue is worth
-doing for what a user no longer installs and for the same code on every
-machine; speed is the smaller half.
+The compiler builds every module in memory through LLVM's C API, and
+optimizes, writes and links it in its own process, through one shared library,
+`sable-llvm` (#926). No code writes IR as text. A release ships the C runtime
+as bitcode, so that clang compiles only a package's own C, a runtime for a
+target nothing was shipped for, and the C of a fuzz build.
 
 ### What is shipped
 
-One shared library of our own, `sable-llvm` (`.dll`, `.so`, `.dylib`),
-beside `sable`: LLVM with the X86, AArch64 and WebAssembly backends, its C
-API, lld's four linkers, and a C++ shim for what the C API lacks. The
-compiler opens it as the prototype does (`DynamicLibrary`) when it first
-needs it, so `sable fmt` and `sable check` never load it.
+`sable-llvm` (`.dll`, `.so`, `.dylib`), about 60 MB, is beside `sable`: LLVM
+with the X86, AArch64 and WebAssembly backends, its C API, lld's four linkers,
+and a C++ shim (`tools/llvm/shim.cpp`) for what the C API lacks. The compiler
+opens it (`DynamicLibrary`) when it first emits code, so `sable fmt` never
+loads it.
 
-Not static libraries linked into `sable`, as the issue first said:
+It is not linked into `sable`:
 
 - LLVM's Windows archive is built `/MT` with its own allocator; `sable.exe`
   is `/MD`. Behind a library's C interface each keeps its own.
@@ -5791,134 +5438,49 @@ Not static libraries linked into `sable`, as the issue first said:
   to the link of every build of `compiler/`.
 - A contributor needs no C++ compiler.
 
-**Size**, with the three backends, lld's four linkers, the shim and the C API
-but for its JIT and disassembler (1,061 functions):
-
-| | Raw | xz | zstd | gzip |
-|---|---:|---:|---:|---:|
-| `sable-llvm.dll` | 61.2 MB | 17.7 MB | 18.9 MB | 24.6 MB |
-| `sable-llvm.so`, with libstdc++, zlib and zstd in it | 60.6 MB | 17.6 MB | 18.7 MB | 24.1 MB |
-
-LLVM's own `LLVM-C.dll`, seven backends and no lld, is 74 MB. The release, a
-`.tar.gz` of 29–34 MB today, becomes some 55–60 MB with the host's runtimes.
-
-**Linking it** (`tools/llvm/link.sh`) takes ten seconds at most, the shim
-compiled. What LLVM's archives are:
-
-| | Windows x64 | Linux x64 |
-|---|---|---|
-| Static libraries, C++ headers, lld's too | yes | yes |
-| Objects | COFF, `/MT`, LLVM's allocator in them | ELF, position-independent, not bitcode; the system's allocator |
-| Assertions, RTTI, exceptions | none | none |
-| C++ library | MSVC's (links with 14.44's) | libstdc++, its new ABI |
-| Backends | 7 | 20 |
-| Pass plugins built in | none | Polly |
-| Called and not there | zlib, zstd, libxml2 | the same |
-
-- zlib and zstd are linked in, since another's objects may have compressed
-  debug sections. The trial took Ubuntu's static ones on Linux, and on
-  Windows stand-ins that fail; the packaging builds both from pinned source.
-  libxml2 only merges Windows manifests, which Sable does not ask for: a
-  stand-in.
-- lld's linkers name every backend's initializer and LTO every built-in
-  plugin. Empty ones, made from LLVM's `Targets.def` and `Extension.def`,
-  keep the other backends and Polly out.
-- On Linux only our 1,065 names are exported and libstdc++ is inside, so a
-  program or a plugin with a C++ library of its own does not meet it.
-
-**glibc.** Made on Ubuntu 24.04, where the release is, `sable-llvm.so` needs
-glibc 2.38, and so does Sable's own runtime built there (`__isoc23_strtol` and
-its like): the library asks for no more than Sable does. It is the building
-machine that asks: LLVM's objects need 2.34, so on Ubuntu 22.04 it should come
-out at 2.35 (not tried), if ever the release is made to run there.
+On Linux only the names of `tools/llvm/exports.txt` are exported and libstdc++
+is inside, so a program or a plugin with a C++ library of its own does not meet
+it.
 
 ### Where the library comes from
 
-**The version** is the newest release of LLVM with an archive for every host
-we ship for, the same on all four, normally at most about a month old.
-In December 2026 that is 23.1.5 (2026-11-03); 23.1.8 (2026-12-15) so far has
-Linux only.
+[SableLang/LLVM](https://github.com/SableLang/LLVM), a packaging repository and
+no fork, holds the shim's source, LLVM's version and the archives' checksums. It
+links `sable-llvm` for each host from LLVM's own release archives, and on macOS,
+where LLVM publishes one for only some of its releases, from LLVM's unmodified
+source. `tools/llvm/release.txt` pins one of its releases, with the checksum of
+each archive.
 
-Whether LLVM's own archives are enough, host by host (from the releases'
-metadata; the two x64 ones were opened, and link):
+`tools/bootstrap/bootstrap.py fetch-llvm` fetches the pinned library, checks it
+and unpacks it into `$SABLE_HOME/llvm/<version>/`; `bootstrap.py pin-llvm
+<version>` writes the pin of another.
 
-| Host | 23.1.5's archive (`.zst` / `.xz`) | Missing, of 21.x–23.x's 27 releases | Enough |
-|---|---:|---:|---|
-| linux-x64 | 1.2 / 2.0 GB | 0 | yes, linked |
-| linux-arm64 | 1.1 / 1.8 GB | 0 | by its metadata |
-| win-x64 | 276 / 901 MB | 0, up to 40 h late | yes, linked |
-| osx-arm64 | 871 MB / 1.6 GB | 11 (7 of 21.x, none of 22.x, 4 of 23.x) | **no** |
+**Where the library is.** `LlvmLibrary` looks for `sable-llvm.dll`,
+`sable-llvm.so` or `sable-llvm.dylib` (SableLang/LLVM's archives' names):
+where `SABLE_LLVM_LIBRARY` says, if set; else beside the running `sable`
+(a link to it followed, off Windows); else in
+`$SABLE_HOME/llvm/<version>/`, the version `tools/llvm/release.txt` pins
+(`LlvmLibrary.pinned`, a test holds the two equal). Without it the
+compiler says where it looked and how to get it, and stops when it first
+emits code. A release carries the library beside `sable`
+(`tools/release/package.sh --llvm`, its licenses in `licenses/llvm/`), and CI
+copies it beside each compiler it builds. One of another major than the compiler
+is for, whose C API may differ, is refused.
 
-LLVM explains some of macOS's gaps: 23.1.0's job ran into GitHub's 6 hours
-once flang was built again; several of 21.x failed in flang's tests. For
-23.1.6–23.1.8 no reason was found.
-
-How old the newest usable release was, each day since 21.1.0:
-
-| Archives | Median | 90% of days | Longest | Days over a month |
-|---|---:|---:|---:|---:|
-| LLVM's for all four hosts | 18 d | 85 d | 133 d | 40% |
-| LLVM's, and our own for macOS | 10 d | 47 d | 70 d | 17% |
-
-The 17% is the gap between a series' last release and the next major's
-first, when LLVM releases nothing at all: no arrangement does better. So
-LLVM's archives alone don't meet the rule, and macOS is the only reason.
-
-Three ways were compared:
-
-1. *LLVM's archives only.* Nothing to build, but the rule is broken 40% of
-   the time, and somebody must still link the shim and lld on each host.
-2. *Our own builds for every host.* It fits GitHub's standard runners
-   (6 hours, 4 processors and 16 GB; macOS 3 and 7 GB). Others' published
-   builds there: numba's llvmdev 104–231 min, wasi-sdk's clang and lld
-   80–189 min. One recipe and full choice of options (assertions, zlib and
-   zstd, the C runtime, LTO), but four hosts' builds to keep going for the
-   sake of one.
-3. *The middle way:* LLVM's archives for Linux and Windows, our own build
-   for macOS.
-
-**Recommended: the middle way, and no fork.** A small packaging repository
-holds the shim's source, the version and the archives' checksums, and a
-workflow with a job a host: download and check LLVM's archive, or on macOS
-build LLVM's unmodified source at the same tag (three backends, lld, no
-clang, no flang, no tests), then link `sable-llvm`. It publishes four
-libraries, their checksums and GitHub's attestations, which is what
-`compiler/` pins; nobody downloads gigabytes but that workflow. A host whose
-archive turns out not to link is moved to the macOS recipe, a line there.
-A fork proper, LLVM with patches, is for who has patches: Rust and Swift
-keep one and say what following LLVM costs them; Julia builds its own and
-loads it as a shared library, as here (75–116 MB packed, more backends).
-LLVM's license (Apache 2.0 with the LLVM exception) asks for its notice in
-the release.
-
-**Following it.** A point release, every two weeks or so, is a new version
-and checksums and a run of the tests. A major, twice a year, also changes
-the API: of the C API's some 1,050 functions 9 went in 19, 2 in 20, 7 in
-21 and none in 22 and 23, 34 were deprecated in 22, and of the 221 that
-rebuilding the unit above calls LLVM 21 lacks one and 20 three. What bites is what the compiler does not
-see: 23 reordered a conditional branch's operands, and `LLVMGetCondition`
-crashes there on a switch. The release notes list 6, 7 and 15 changes of
-the IR for 21, 22 and 23. The text has no promise of compatibility at all,
-so this is paid today too (23 deprecated the hexadecimal floats the emitter
-writes); the C API is kept as best LLVM can.
-
-**CI and contributors.** `tools/bootstrap/bootstrap.py fetch` fetches the
-pinned library as it fetches the pinned release, checked against a checksum
-in `tools/bootstrap/`, into the same cache; `SABLE_LLVM=<path>` uses
-another. A build of `compiler/` is then what it is today. Once a release
-carries the library, the pinned release's own copy may serve where the two
-versions agree.
+**Following LLVM.** A point release is a new pin and a run of the tests. A
+major also changes the C API, and what its passes and its printer do: the tests
+that read IR follow the printer.
 
 ### What the C API lacks
 
-Found by running it (LLVM 23), not only by reading its headers:
+Of LLVM 23:
 
 | Need | The C API | So |
 |---|---|---|
-| a part of a part of an aggregate (`extractvalue`, `insertvalue` of several indices, as the emitter writes for a union's payload) | one index a call | an instruction a step, or two functions in the shim |
+| a part of a part of an aggregate (`extractvalue`, `insertvalue` of several indices) | one index a call | an instruction a step |
 | functions, blocks, instructions, flags, atomics, COMDATs, inline and module assembly, operand bundles | yes | calls |
 | attributes; metadata kinds, nodes that name themselves; module flags | yes (`captures(none)` and its like take an integer encoding) | calls |
-| debug information | yes, `DIBuilder`; not tried by the prototype | calls |
+| debug information | yes, `DIBuilder` | calls |
 | a file's source text in its `DIFile`, which the line table carries where asked (`DebugInfo`'s `sources`) | `LLVMDIBuilderCreateFile` takes no source; `LLVMDIBuilderCreateFileWithChecksum` does, with a checksum | calls (the checksum is the text's MD5) |
 | a function's `targetFuncName` (a trampoline's: what it hands on to) | `LLVMDIBuilderCreateFunction` takes none | shim (`SableLlvmDIBuilderCreateTrampoline`) |
 | `dso_local`, of an exported global of a program not in units | no setter | not set: `.External`, so an object for Linux reads it through the global offset table, a load the linker takes out of a program |
@@ -5932,20 +5494,11 @@ Found by running it (LLVM 23), not only by reading its headers:
 | lld | no | shim (`lld::lldMain`) |
 | UBSan | not an LLVM pass: clang inserts it | only for C |
 
-Four functions of C++ with a C interface, a hundred lines, tried on Windows
-and Linux: a target machine with its sections, ThinLTO's bitcode, its link, and
-lld. Only the packaging repository compiles them. From one process they made
-objects for x86-64 and arm64 Linux, arm64 macOS and Windows and wasm32, and
-linked ELF, Mach-O, COFF and wasm, and a link that failed did not stop the
-next.
-
 **One link at a time.** lld keeps its state in globals: two links at once
-crash the process. The shim holds a lock, with which four threads' 400 links,
-and 400 links and optimizations mixed, came out each time, three times on
-Windows and once on Linux. Optimizing in several threads needs no lock, each
-module in a context of its own. So a process that links several programs at
-once, as a test run may, waits here where it does not today; ThinLTO inside a
-link still uses every thread it is given.
+crash the process, so the shim holds a lock, and a process that links several
+programs at once waits here. ThinLTO inside a link still uses every thread it
+is given. Optimizing in several threads needs no lock, each module in a context
+of its own.
 
 Three things that end the process rather than report an error, so that the
 builder must not let them happen:
@@ -5954,29 +5507,12 @@ builder must not let them happen:
   it is always set.
 - Bitcode with a summary is written only after the pre-link passes, which
   name what has no name; without them LLVM stops.
-- `LLVMGetCondition` on a switch, as above.
-
-### The two ways side by side
-
-Not two emitters. The emitter's 20,000 lines first stop joining strings and
-call a *builder* (`add`, `load`, `call`, `branch`, typed values and types)
-whose only implementation writes today's text, byte for byte. Files go over
-one at a time, and the proof of each is that the text of `compiler/`'s
-units, the library and the IR tests does not change by a byte. Only when no
-file writes text does the builder get its second implementation, LLVM's
-API; the text one, about a thousand lines, is then deleted whole.
-
-So no function is ever emitted by two pieces of code, a fix goes in once,
-and both implementations exist for three stages (6 to 8 below) instead of
-the whole port. The two are compared function by function after the same
-clean-up passes, blocks in the order branches name them and constants by
-their contents, as was done for the prototype: 10,273 of the unit's 10,347
-functions and 4,509 of the subset's 4,512 came out identical that way.
+- `LLVMGetCondition` on a switch crashes.
 
 ### The builder
 
 `compiler/src/CodeGen/LlvmBuilder.sb`. The emitter says in calls what it
-wants, and no file that uses it knows that text is written:
+wants, and `LlvmBuilderApi.sb` does it:
 
 ```
 let sum = builder.binary(.Add, left, right, wraps: .NoSigned)
@@ -5988,27 +5524,24 @@ builder.branch(if: builder.compare(.Equal, held, builder.null()), absent, presen
   intrinsics called and its variables. **`LlvmBuilder`**, one a function: its
   definition, constants, arithmetic, vectors and aggregates, memory, calls,
   blocks, places in the source and a debugger's variables. Each method's
-  comment names the C function that will do it, and `LlvmBuilderTests.sb` checks that
+  comment names the C function that does it, and `LlvmBuilderTests.sb` checks that
   `tools/llvm/exports.txt` has it.
-- **`LlvmValue`, `LlvmBlock`, `LlvmMetadata`** are a word each, which only
-  the builder that gave it can read: an index into its table now, LLVM's own
-  pointer in stage 6. No class and no string is made for a value, and passing
-  one counts no references. A value knows its type, so the emitter gives a
-  type only where LLVM asks for one (a load, a call's result, a constant).
+- **`LlvmValue`, `LlvmBlock`, `LlvmMetadata`** are a word each, which only the
+  builder that gave it can read, so passing one counts no references. A value
+  knows its type, so the emitter gives a type only where LLVM asks for one (a
+  load, a call's result, a constant).
 - **`LlvmType`** (`compiler/src/SIL/LlvmType.sb`) says what a type is made of
   and belongs to no module, since a SIL type keeps its layout for every
   thread. `LlvmEmitter.llvmType(_:)` gives a SIL type's. LLVM's own types
-  belong to a context: the second implementation keeps a table from these to
-  those.
+  belong to a context: `LlvmNative` keeps a table from these to those.
 - **`LlvmDebugBuilder`** (`LlvmBuilderDebug.sb`) is a module's debug
   information, `LLVMCreateDIBuilder`'s: files, the unit, functions, scopes,
   places, variables and types, each an `LlvmMetadata`, and the module's flags.
   A type that refers to itself is `reserve`d first and made `as:` what was
   reserved.
 - **`LlvmFact`** is an instruction's metadata and **`LlvmAttribute`** a
-  function's, a result's or a parameter's promise: enums, not text.
-- **`LlvmName`** is only for the order the text numbers its temporaries in
-  (see below); LLVM needs none.
+  function's, a result's or a parameter's promise.
+- **`LlvmName`** is what a value is called where the IR is printed.
 
 A function is built in this order:
 
@@ -6041,8 +5574,7 @@ builder.complete(attributes: [.NoInline], inComdat: true)
 - `sizeOf(type)`, `offsetOf(type, path)` and `difference(a, b)` are constants
   the target settles. `difference` takes two sizes or offsets, or two
   addresses. An alignment is `offsetOf(.structure([.i8, type]), [1])`.
-- `clear(address, type)` leaves storage all zeros. Not `store(zero(type), ...)`,
-  which the text spells `null` or `0` where it has `zeroinitializer`.
+- `clear(address, type)` leaves storage all zeros.
 
 A variable of the module is begun with its name, its type and what is said of
 it, and is complete with its value, which is said part by part:
@@ -6062,698 +5594,89 @@ record.close()                      // and the variable is done
   has, `function` by its SIL name, `sizeOf`, `alignOf`, `offsetOf`, `string`,
   `distance`, and `value`, a constant that a function's builder made (`array`
   makes one of several).
-- Nothing is made of a part, so a table of a thousand entries costs no object
-  and no string but its text's. The other way, a value for each part and an
-  array of them for each struct, as the C API has it, would keep them all till
-  the module is done. Over that API the parts are words in one array, of which
-  a `close` makes one.
+- No object is made of a part, so a table of a thousand entries costs none: the
+  parts are words in one array, of which a `close` makes one.
 - What a value refers to is made **before** its variable is begun: there is one
   `LlvmInitializer`, and a variable begun within another stops the compiler.
 - `open` and `close` know where in the variable they are, so `distance(to:)`,
   a reference relative to its own place, is given the target alone.
 - `Appending` is a linkage, for `llvm.global_ctors`
-  (`LlvmEmitter.constructors`) and `Debug`'s lists. A section
-  (`LLVMSetSection`, for `Debug`) is not there yet: it is to be a parameter of
-  `constant`, written before `comdat`.
+  (`LlvmEmitter.constructors`) and `Debug`'s lists.
 
-`LlvmModule` also defines a struct by its name (`define(_:)`), declares a
-constant of the runtime's (`declareConstant`) and gives a small module as text
-(`text(_:)`: `LlvmEmitter.registrationsUnit`'s, which the build compiles alone).
-`slotHere(type)` is storage made where it is asked for, anew each time: only
-the value witnesses' builtins have it, as they had, and it belongs at the
-entry once the IR may change.
+`LlvmModule` also defines a struct by its name (`define(_:)`) and declares a
+constant of the runtime's (`declareConstant`).
 
-There is no way in for text. What has no method yet gets one, with its C
-function's name, by the file that first needs it ("The files left", below).
+There is no way in for text: what has no method yet gets one, with its C
+function's name.
 
-What it costs, emit's processor time and the objects it makes, of `compiler/`
-in release (rounds in turn, the best of each; a stage's two rows are of one
-run and one tree):
-
-| | Time | Objects |
-|---|---:|---:|
-| Before stage 2 | 45.0 s | 600 million |
-| Stage 2 | 40.4 s | 539 million |
-| Stage 2, measured again | 37.9 s | 541 million |
-| With `FunctionEmitter` | 37.3 s | 531 million |
-| The same, measured again | 43.6 s | 531 million |
-| With `FunctionEmitterNumeric` | 43.1 s | 517 million |
-| `FunctionEmitter` alone, on a busier machine | 43.1 s | 531 million |
-| With `FunctionEmitterInstructions`, without `Numeric` | 41.5 s | 503 million |
-| The same, on a machine with other work | 67.9 s | 532 million |
-| With `LlvmEmitterWitnesses` | 66.6 s | 530 million |
-| Both, built by 0.17.0, on a busier machine still | 54.8 s | 458 million |
-| With `FunctionEmitterBuiltins` | 54.5 s | 456 million |
-| The same, measured again | 65.2 s | 451.0 million |
-| With `LlvmEmitterMetadata` | 64.6 s | 450.9 million |
-| The same with `LlvmEmitterWitnesses`, on a busier machine | 63.7 s | 449 million |
-| With `FunctionEmitterBuiltinsMore` | 64.1 s | 444 million |
-
-On a machine others use, the time of one build moves by a fifth from run to
-run, more than a file's move does (the objects do not move at all): the rounds of
-each pair of rows overlap, the last pair's 65.2–69.5 s and 64.6–69.8 s. A
-program of `FunctionEmitterNumeric`'s own work, emitted in a second and some
-twenty times by each compiler in turn, says more: 1,500 functions of arrays,
-slices and numbers took 1.55 s with `FunctionEmitterNumeric` and 1.60 s before
-(medians of 22; the best of each, 1.17 s and 1.14 s), and 26.4 million objects
-against 28.3.
-As many that append to arrays, set their elements and slice them took 2.31 s
-with `FunctionEmitterBuiltinsMore` and before (medians of 40), and 25.6 million
-objects against 25.9.
-`LlvmEmitterCAbi` made 49,000 fewer of `compiler/`'s 517 million, and 1% fewer
-of a program of C functions, whose emitting took as long.
-`Vectorized`, `Plugins` and `Hot` made 15,000 fewer of 450.9 million. Their
-time is not settled: two rounds on a machine full of other work gave 68.7 and
-69.4 s before, 77.9 and 58.2 s after, and the SIL passes, which did not
-change, moved the same way (151.7 and 153.3 s, 159.9 and 135.8 s).
-`LlvmEmitterSimd` with `LlvmEmitterInlineArrays` made 5% fewer of a program of
-vectors and inline arrays (3.89 million against 4.11) in the same time (197 ms
-and 195, medians of 18), and took no longer over `compiler/`.
-
-Stage 2's gain was the types: `llvmType` keeps a union's as a struct's was
-kept already, and asking for one makes no text. Of the objects left, 55% are
-made after a function's last instruction, where `LlvmLifetimes` goes over its
-text, so stage 5 has the next gain.
-
-The builder was measured beside the emitter's old way on its own too, four
-common instructions over and over: 45 ns an instruction against 40 (stage 2:
-47 against 43), and 0.2 objects against 1.9. So keep it lean: the text
-implementation writes pieces together where it can and reads its output once a
-method; written piece by piece it took 1.7 times as long as text. And keep the
-bridge lean: the move first came out slower than stage 2, by
-
-- asking a SIL type's LLVM type for values that only pass through (`llvmType`
-  asks a dozen questions): where text is turned into a value, its type is
-  found only where something reads it;
-- facts and attributes made into text for one instruction: the two loads that
-  all have them are the builder's already (`loaded`);
-- arrays growing from nothing in every function: `define` makes room at once;
-- a name that the bridge puts the `@` before, at each instruction that can trap
-  (`trapMessage`, 5 million strings): what is asked so often calls the typed
-  helper in the file that is not moved yet, too.
-- a builder for each of many small functions: one builds them one after
-  another (`define` after `complete`), as `LlvmEmitter.cFunctions` does.
-
-There is one class and no protocol: stage 6 has two implementations to look
-at and can choose; now a protocol would be a call through a table, for one.
-
-### Moving a file
-
-1. Build the compiler from the sources as they are and keep it: the *old*.
-2. Go through the file function by function, from those that call the fewest
-   others. `name(value)` becomes `value(value)`; `let x = fresh()` and the
-   `line("\(x) = ...")` that follows become one call; `line("\(result()) =
-   ...")` becomes `define(instruction, builder....)`, the last thing done;
-   `LlvmEmitter.type` becomes `llvmType`, `accessAlignText` `accessAlign`;
-   `newLabel`, `br` and `continueAt` become `block`, `branch` and `start`.
-   A helper takes and gives `LlvmValue`; for callers in files not moved it has
-   a form of the same name over text in the bridge, or of its name and `Text`
-   where only the result would tell them apart.
-3. Build the new compiler and compare, from the repository's root:
-
-   ```bash
-   python -I -X utf8 tools/llvm/compare-ir.py <old sable> <new sable>
-   ```
-
-   `--only targets --wide Sable.Crypto` and the like is enough while working;
-   before committing, all of it. It names the first line that differs. Its
-   part `c` (four minutes) is for C's conventions, where a mistake on a target
-   not at hand stays hidden: a program it makes, of some sixty structs and the
-   scalars, each alone, after others, past the registers, before `...` and as
-   the result, of functions called by name and by address, exported and given
-   to C, as a program and, but on WebAssembly, as a library, for twelve targets.
-   Its part `plugins` is for `--emit plugin`, `--hot` and `--emit patch`, with
-   and without `-g`, on every target but WebAssembly: each unit clang is given,
-   the standard library's and what starts a plugin among them.
-4. Drop from the bridge what has no caller left, the text forms of helpers
-   first: calling one from a moved file is the sign that it was missed.
-
-**The bridge**, `LlvmBuilderBridge.sb`, was all that text and builder
-shared while files moved: a value as text and back, the builder's output and
-counters under the names the text files knew, helpers over text, and names
-with their `@` (`classMetadata`, `stringConstant`) beside the moved ones
-(`classMetadataName`, `stringConstantName`). Stage 5 took nearly all of it
-out (#1166): `FunctionEmitter.names` holds `LlvmValue`s, and `value`,
-`pointer`, `incoming`, `define` and `own` are typed, in `FunctionEmitter.sb`;
-a moved file writes `builder.named(emitter.classMetadataName(type))`. What is
-left serves the passes that stay on text until stage 6 (below), and says so
-where it is:
-
-- `LlvmBuilder.text(of:)`, a value as the text writes it, and
-  `bridgedInteger`/`bridgedName`: `hotStubs` and `pluginImports` build what
-  they add with the builder over values they read in the text, and one
-  comparison of `FunctionEmitterInstructions` asks whether two values are
-  written alike (LLVM's are one `LLVMValueRef`).
-- `LlvmSignature`: what a function takes and gives, read from its text's
-  declaration, for `hotStubs` and `pluginImports`.
-- `LlvmEmitter.building(_:)`, a builder whose output is the text those two
-  passes write into, and `checksum(of:)`, the describers' checksum.
-- `LlvmEmitter.bridgedType` and `type(_:)`, a SIL type's LLVM type as text:
-  the prototype (`LlvmPrototype.sb`) reads it.
-
-What surprised:
-
-- **The order of names.** The text numbers a temporary when its name is
-  asked for, often before its operands' instructions are written: `let x =
-  fresh()`, then a helper that writes lines, then `x`'s own. Built in order
-  the numbers would differ. `builder.name()` takes the number early and
-  `as:` gives it to the instruction. Five places of `LlvmEmitterInstructions`
-  needed it. Watch for a `result()` or `fresh()` left of a call in the same
-  string.
-- **A value in a string.** `"... \(opaqueSize(type)) ..."` still compiles
-  when `opaqueSize` gives an `LlvmValue`, and writes `LlvmValue(handle: 7)`.
-  So a helper whose result changes gets another name for its text, and
-  `grep -r 'Llvm[A-Z][A-Za-z]*(' ` over the IR finds any left.
-- **Places.** Text added to `entryAllocas` and `extra` had no place in the
-  source and `line`'s had one: `atEntry` sets none, `atEnd` keeps it unless
-  `placed: false`, as do `branch` and `unreachable`, and the text's `loadRef`
-  had none where the builder's has one.
-- **A value that only passes through** keeps its name, `names[cast] =
-  name(cast.value)`: making a value of it to take its text again costs time.
-  `value(_:_:)` and `pointer(_:)` are for where its type is known already.
-- **Constants.** `integerValue(_:)` is how code asks whether an operand is
-  known as it is compiled, instead of parsing its name. LLVM's builder folds
-  more than the emitter does, so in stage 6 more values will be constants.
-- **What a name's order costs to keep.** Where an early name is a helper's
-  result, the helper takes `as:` (`elementAddress`, `convert`, `checked`).
-  Where the order differs on one path only (a half's `exponent`, widened
-  first and numbered last), the names are all taken first, on every path.
-- **Half constants.** The emitter writes a half's infinity by its bits,
-  `0xHFC00` (`half(bits:)`), in one place and as a double's in the others
-  (`float(_:_:)`). LLVM has one constant for both.
-- **Types made again and again.** `.structure([.i64, .i1])` is an object and
-  a string each time. One asked for by a common instruction is an `@immortal
-  static let` in a struct of its own (`NumericTypes`, `RuntimeRecord`), since
-  an extension of `FunctionEmitter` can keep none. Facts are made once too,
-  but not `@immortal` (`LoadFacts.header`, `headerLength`, `reference`).
-- **Names of their own.** The functions `LlvmEmitterWitnesses` makes call their
-  temporaries `%live`, `%w0`, `%a3`: each is given, `as: .Given("live")`, and a
-  loop's phi too. Their blocks are `placed` and opened (the entry, a block with
-  a phi) or `start`ed, and a helper that another needs is built by a builder of
-  its own in the midst of the first. It is printed where it is *complete*, so
-  two that were one text (an object's destroy and visit) are both built, then
-  both kept.
-- **Where a variable is printed.** A profile's tables stood among the
-  functions, and so does the list of constructors; the declarations of what
-  metadata calls stand between two lists of text. The module is printed in
-  **parts** (`LlvmModule.part()`): each a module of its own, sharing the
-  whole's names, whose variables and declarations are printed in turn, so a
-  variable made among the functions is printed there.
-- **A name made of the text.** A unit's registration of its describers is
-  named by the checksum of what it registers, and that was its text: the
-  bridge's `checksum(of:)` builds it once more, as text alone. Stage 5 takes
-  the names instead, and the symbols change once.
-- **A function of one block whose slots are among its code** (a C function's
-  thunk): `slot` goes where the function starts, before all the rest, so the
-  whole of it is built in `atEntry`, where a slot comes in its turn
-  (`LlvmEmitter.inEntry`). Its values have names, all `.Given`.
-- **A reserved type, replaced.** A type that refers to itself is reserved,
-  and the node made of it is copied into the reserved one, as the text did:
-  the text keeps both, the second never named again. LLVM's
-  `LLVMMetadataReplaceAllUsesWith` leaves one, so stage 6 numbers them
-  otherwise.
-- **The runtime's declarations as a table.** They were one string, searched
-  for `@name(` to see whether the runtime declares a C function; they are a
-  module made once a process, whose names are a set. The intrinsics LLVM
-  declares itself (`llvm.dbg.declare`, `llvm.dbg.value`) are
-  `declareDebugger()`.
-- **Spellings LLVM treats alike** but the text does not: a zero is `0`,
-  `null` or `zeroinitializer` by its type (`zero(_:)`), a splat's mask is
-  `zeroinitializer` and another's a list (`splat`, `shuffle`), and a struct of
-  nothing is `{}` as a part and `{  }` as a type.
-
-### The files left
-
-`LlvmEmitterDebug` has moved (#1166). `DebugInfo` keeps its caches, now of
-`LlvmMetadata`, and asks `LlvmDebugBuilder` for each node; the numbering is
-the text's (in the order made, one node for those alike that are not
-distinct), and the escaping of a name is the builder's. The global that keeps
-the types a debugger is told of, `sable.debug.types` (of a unit compiled in
-parts, in each part the classes its code makes), and gdb's scripts are
-variables of a module, `section:` and `debug:` new to `variable` and
-`constant`; `LlvmModule.use` is `llvm.used`.
-
-Of `LlvmEmitter` (#1166): the runtime's declarations, once 300 lines of text,
-are `declareRuntime` and `declareRuntimeEffects`, `llvm.declare` with the
-attributes the table had (`NoFree`, `NoSync`, `AllocationSize`,
-`ReadsMemory`, `ReadsArguments`, `Immediate`, new) and
-`declareVariable(threadLocal:)`, `declareConstant`; whether the runtime
-declares a function is a set of names (`RuntimeNames`), no longer a search of
-the text. I128's checked multiply, the intrinsics, the calls of the runtime,
-the retain and release the module defines (`buildCounting`), the storage types
-and alias scopes (`LlvmModule.storageTypes`, `aliasScope()`), `main`'s shim, a
-library's start, the globals' registration, the named types
-(`LlvmModule.define`), the globals and their tokens, the objects laid out for
-`@immortal` globals (`StaticObjects`, whose constants are `StaticConstant`s
-written into a variable's value) and the COMDATs (`LlvmModule.comdat`) are the
-builder's. A global's zero is `zeroes()`, which the text spells `zeroinitializer` whatever the type.
-
-The module's parts are put together by the module too (#1166):
-`emitModule` makes them up front in the order they are printed (the header,
-the variables, the runtime's declarations, metadata's, the intrinsics, the
-declarations, the calls of the runtime, retain and release, the functions,
-the alias scopes, the C functions, the helpers, what is called and not
-defined, the COMDATs, the debugger's nodes), and each is built where it was
-written: `LlvmModule(description:)` is the comment the module starts with,
-`printing(variables:declarations:scopes:)` sends what is made to a part,
-`add(_:spaced:)` keeps a complete function, `space()` is a blank line, and
-`print()` the module's text. `printBlank`, `printComment`, `inOrder`,
-`printing(into:)`, `printing(at:)`, `text(of:)` and the bridge's helpers over
-text are gone; the plugin glue, a hot program's stubs and a plugin's imports
-are modules of their own, with parts. LLVM orders a module's globals and
-functions itself, so in stage 6 the parts are one module and their order is
-LLVM's printer's. Left on text are the passes below, and `LlvmLifetimes`.
-
-`FunctionEmitterNumeric` has moved (#1028), and what it is called for is
-typed: a slice's part is `builder.part(slice, [0])`, its buffer, its start 1
-and its count 2, with no helper; `overflowing` is `checked(_:_:_:_:as:)`; an
-array's elements are `elements(_:)`; the rest has the name it had, and gives
-its value where it took a result's name. `numeric`, `numericIntrinsic` and
-`inline` take the builtin alone and define what it gives.
-
-`FunctionEmitterBuiltins` has moved (#1039). One of the runtime's functions is
-called by `callRuntime(_:_:_:as:)`, which extends a `Bool` it is given or gives
-as C does: no `zeroext` is written at a call. `callRuntime(builtin, name,
-arguments)` defines what it gives as the builtin's value too, and
-`callForAddress` the same of an address, an Int to Sable. A string's length and
-bytes are `textLength` and `textBytes`.
-
-`FunctionEmitterBuiltinsMore` has moved (#1040), the last of stage 3. Most of it
-is calls of the runtime, and one arm has all that are the builtin's name and
-what it is given: `runtimeArguments(builtin, making:)` gives those as C takes
-them, a slice as its three parts (`partsOf(_:)`, for `InlineArrays` too) and the
-metadata of an array to make. A float spelled in decimal is `float(_:decimal:)`:
-the text of a bound was, and `float(_:_:)` writes it by its bits; LLVM has one
-constant for both.
-
-`LlvmEmitterCAbi` has moved (#1036). `byval` is the attribute `.ByValue(type)`
-and `dllexport` the linkage `.Exported`, for `Plugins` and `Hot` too, whose
-functions a Windows DLL exports; `declare(variadic:)` and `callVariadic` are
-C's `...`, and `keep` is `llvm.compiler.used`. What it says of a C function is
-one value, `CFunctionType`, of which its declaration, its calls and its
-definition are made. `cEntry` gives a name as it did. `runtimeType` is
-`runtimeCallType` typed; only `Builtins` and `LlvmEmitter` ask for the text.
-
-`LlvmEmitterSimd` and `LlvmEmitterInlineArrays` have moved (#1041). A lane-wise
-helper takes the value alone and asks the builder for its type
-(`type(of:)`): only `laneWise`, `reduce` and `convertLanes` are still given
-the SIL type, which says whether a lane is signed, or a BF16 and not an I16.
-`builder.vector(type, every: constant)` is a constant vector
-(`LLVMConstVector`), and no table here had said that it was needed;
-`everyLane(value, 7)` is an integer's, of a value's type, and `picked(value,
-mask)` a shuffle of one vector. `simd(_:)` and `fixedBuiltin(_:)` take the
-builtin alone. `lendHeader(elements, count)` is typed, for a string's bytes
-too. `laneWise` and `convertLanes` take a name for their result that some
-paths leave unused, as the text did: stage 5 drops it, and the numbers change
-once.
-
-`LlvmEmitterMetadata` has moved (#1056). What makes a record gives its name:
-`typeMetadataName`, `aggregateShapeName`, `protocolDescriptorName`,
-`witnessTableName`, `runtimeCacheName`. The records' types, whose pointers to
-data are addresses on some targets and distances on others, are
-`emitter.records` (`MetadataRecords`), made once for each of the two; a part
-that is such a pointer is `refer(record, name)`, null for no name, and a
-constant that other units may have the like of is begun by
-`sharedConstant(name, type)`. `metadataBuiltin(_:)` takes the builtin alone,
-says whether it is one of its own, and has then defined what it gives; the
-bridge has it with the operands' text too, for `builtinMore`, which is to drop
-them. What is called as the image is loaded is one function of calls,
-`constructor(_:_:)`.
-
-`LlvmEmitterVectorized`, `Plugins` and `Hot` have moved (#1082). A call that
-may leave its caller's frame to what it calls is `call(..., tail: true)`, and
-a variable has `align:` and `inComdat:`, for what every unit of a plugin makes
-and the linker keeps one of. `LlvmEmitter.begin(module, name, result,
-parameters)` starts a small function in any module, as `helper` does in the
-emitter's, and `LlvmEmitter.handOn` ends one that stands in for another: calls
-that with what it was given and returns what it gives. A global's storage and
-token have their names, `globalStorageName` and `globalTokenName`.
-`hotStubs` and `pluginImports` still go over a unit's text once it is written:
-they read in it what is defined and declared, rename a function to `$hot` and
-put a loaded value where a runtime variable's name was. What they **add** (the
-loads, slots, names, thunks, stubs, a hot program's table) the builder makes,
-in a module of its own whose variables are printed among its functions
-(a part of it). What a function takes and gives is read from the text once,
-into an `LlvmSignature`, the bridge's: its declaration is all they have of it.
-Stage 6 asks the module instead (`LLVMGlobalGetValueType`, `LLVMGetFirstUse`),
-and these go.
-
-`ownership` is the one helper nearly all share, and is moved: `ownership(builder,
-what, type, value)`; `share` and `FunctionEmitter.own` call it with the
-value as SIL's type has it (`retyped`).
-
-**Side by side, in three rounds:**
-
-1. `Instructions`, `Numeric` and `Witnesses`, by three. They call each other
-   least and the rest call them most: 140 calls of the second round would be
-   converted twice if `Numeric` came after it.
-2. After `Numeric` and `Instructions`: `Simd` with `InlineArrays` (done). After
-   `Witnesses`: `Vectorized` with `Plugins` and `Hot` (done).
-3. Stage 5: `LlvmEmitter`, `Debug` and `LlvmLifetimes`, by one.
-
-Two would add the same methods in these places, so each has an owner, and the
-other waits for it or takes it from the owner's branch:
-
-| Method | Owner | Also needs it |
-|---|---|---|
-| variables and constants of the module (`LLVMAddGlobal`, `LLVMSetInitializer`), their linkage and COMDAT | there | `Debug` |
-
-Inline assembly (`LLVMGetInlineAsm`) is there, `callAssembly`, and so are `tail`
-calls (`LLVMSetTailCall`).
-`memset` and `memcpy` need no method: they are `call`s, whose attributes say
-an address's alignment. Attributes seen only in `LlvmEmitter`'s declarations
-(`allockind` and its like) are stage 5's; `nocapture` and `returned` are there,
-since a plugin's thunk promises what the runtime's function does.
-
-### What else reads or writes the text
-
-| Today | Instead |
-|---|---|
-| `SymbolNames.mangleIr` over the whole text | names mangled as a symbol is made |
-| `LlvmLifetimes.mark` | from the builder's own record of slots and uses |
-| `LlvmEmitter.externalDeclarations`' regular expression | the builder declares what is called |
-| `NativeBuild.forTarget`: header, processor attributes, `define internal` made `define` | set on the module and its functions |
-| `hotStubs` and `pluginImports`: what is defined, declared and named, and its renaming (what they add is the builder's already) | linkage and names given to the builder, a declaration's type asked of it |
-| `NativeSplit`, a file's parts for parallel clangs | ThinLTO's partitions in process; kept as a split of the module if those measure slower |
-| `NativeTarget.probe`, `clang -emit-llvm` for a data layout | the target machine's |
-| `NativeBuild.compileAbsent`, `NativeBuildPlugins`' small modules | the builder |
-| `NativeAssembly` (`--emit asm`, optimized IR) | the target machine; LLVM's printer |
-| `VectorizationReport` (`-Rpass`) | the diagnostic handler |
-| `FuzzBuild`'s harness | the builder; see below |
-| the build cache's key over the describers' text | the hash of its input |
-
-Stage 5 leaves these on the text, each for a reason of its own. Stage 6
-moves the first three onto the module built through the API; the text
-implementation keeps them as they are (*Stage 6* below says what moved and
-what did not):
-
-- **`SymbolNames.mangleIr`** shortens every name once the text is whole, and
-  `hotStubs`, `pluginImports` and `externalDeclarations` before it find names
-  by their `sable.` prefix: it moves with them, in stage 6, to where the
-  builder sets a name (`LLVMSetValueName2`).
-- **`LlvmLifetimes.mark`** finds a function's slots and their uses in its
-  text. The text implementation keeps no instructions to ask, only what it
-  wrote; LLVM's module has them (`LLVMGetFirstUse`), so the pass moves onto
-  the module in stage 6.
-- **`externalDeclarations`** declares what a unit calls and does not define,
-  found by a regular expression. A function the text calls by name needs no
-  declaration until the text is read; LLVM needs one before the call
-  (`LLVMGetNamedFunction`), so in stage 6 the builder declares it as it is
-  called, from the unit's signatures, and the pass goes.
-- **`hotStubs` and `pluginImports`** rename and reroute what is defined and
-  declared in a unit already written; what they add is the builder's. The
-  renaming is `LLVMSetValueName2` and the rerouting `LLVMReplaceAllUsesWith`
-  on the module. Not moved in stage 6: a hot program's, a plugin's and a
-  patch's units are written as text with the library loaded, and these
-  passes run over that text as before; their move is left for stage 7,
-  where those units are compiled in process too.
-- **`NativeBuild.forTarget`**, **`NativeTarget.probe`**,
-  **`compileAbsent`** and `RuntimeProfiles.absentStubs`, **`NativeSplit`**,
-  **`NativeAssembly`**, **`VectorizationReport`**, **`FuzzBuild`**: what
-  clang is given or gives back. They go when clang does, in stages 6 and 7:
-  the target machine's layout and attributes, LLVM's printer and diagnostic
-  handler, ThinLTO's partitions.
-- **The describers' checksum** names a unit's registration by the checksum of
-  its text (`checksum(of:)`). Taking the names instead changes the symbols,
-  which the byte-for-byte comparison of this stage forbids: stage 6, where
-  the numbers change once anyway.
-
-**`--emit llvm-ir` and `sable dump ir`** print the module through LLVM's
-printer, and nothing reads what they print. Of some 49,800 cases of
-`tests/compiler`, 303 in 49 files show IR. Their IR was read and printed
-again by LLVM and shown through each case's own `grep`. Of the 193 whose IR is
-a whole module, 84 show the same and 109 change: in 104 a function's
-attributes have become a group's number or LLVM spells something its own way
-(`nocapture` as `captures(none)`, predecessors beside a label), in 5 only
-metadata's numbers or a name's quotes. The other 101 show one function cut
-from its module, which LLVM cannot read alone; at the same rate some 60 of
-them change, so about 170 in all. A view that puts a group's attributes back
-in its place would spare many. The expected texts are written again once, in stage 8, and follow LLVM's
-printer at a major from then on.
-
-### What changes for the rest
-
-- **Coverage and profiles** are Sable's own instrumentation: no change but
-  the builder's calls.
-- **Sanitizers and fuzzing.** Only `sable fuzz` uses LLVM's sanitizers. It
-  compiles a C shim and the runtime with `-fsanitize=fuzzer,address,undefined`
-  and links compiler-rt, which `sable-llvm` does not carry: it keeps needing
-  clang, and says so.
-- **Hot reload** and **plugins** gain most from a module in memory, a patch
-  having no process to start; both still link a library, with lld in process.
-- **Memory.** A unit's 760 MB moves from clang's process into the
-  compiler's, for as many units as are compiled at once: `-j` is bounded by
-  memory as well as processors.
-- **A crash in LLVM** ends the compiler, not a child. The unit's name is
-  noted before each step, so that the report can name it.
-
-### The runtime, compiled
-
-Measured with the runtime's one C file, `-O3` unless said (KB, packed with
-xz in brackets):
-
-| Variant | win-x64 | linux-x64 |
-|---|---:|---:|
-| `-O0 -g` | 2,261 (448) | 1,773 (387) |
-| optimized, full profile | 837 (231) | 944 (213) |
-| optimized, minimal profile | 388 (117) | 420 (104) |
-| `-Oz` | 714 (187) | 764 (168) |
-| ThinLTO bitcode | 760 (402) | 836 (448) |
-| LTO bitcode | 752 (401) | 831 (447) |
-| address and undefined sanitizers | not compilable there (#909) | 7,130 (1,197) |
-
-Compiling one takes 2–5 s. The standard profile is within 1% of the full
-one. With ThinLTO in process for every link, full LTO's bitcode goes: per
-target 1.4 MB packed, 2.5 with the sanitizers' (which only fuzzing uses).
-For the documented targets (some fourteen, the browser's and the simulator's among them) all in one
-release would be 20–35 MB. **Recommended:** the release carries its host's,
-and `sable target add <triple>` brings another's with the sysroot it brings
-already. macOS's, iOS's and Android's were not measured: no SDK here.
-Bitcode is tied to LLVM's version, and is made by the release that pins it.
-
-### Stage 6: the switch and the library
-
-`SABLE_LLVM` asks for the module to be built through LLVM's library
-(`CodeGen/LlvmLibrary.sb`, #1171). Unset, empty or `0`: text, as always, and
-nothing is loaded. `1`: the library beside the running `sable`
-(`sable-llvm.dll`, `libsable-llvm.so`, `libsable-llvm.dylib`). Anything else:
-the library at that path, a relative one from the current directory, never
-where the system looks for libraries. It is opened once a process, the first
-time a module is emitted (`DynamicLibrary.open`), never linked into `sable`.
-What cannot be used stops the build with the reason and status 1:
-
-- `there is no LLVM library at '<path>'`, and what it is and where it comes
-  from;
-- `'<path>' could not be loaded: <the system's reason>`;
-- `'<path>' is not sable-llvm: it has no '<symbol>'`: a library without the
-  C API, or LLVM's own `LLVM-C` without the shim
-  (`SableLlvmTargetMachine`);
-- `'<path>' is LLVM <version>, not 23`: another major, whose C API may
-  differ (`LLVMGetVersion`).
-
-`compiler/tests/CodeGen/LlvmBuilderTests.sb` and
-`tests/compiler/cli/llvm-library-tests.sb` check these with no library at
-hand, and that every function of the C API the builder's files name is one
-sable-llvm exports (`tools/llvm/exports.txt`).
-
-**The second implementation** (`CodeGen/LlvmBuilderApi.sb`, #1171). With
-a library loaded, `LlvmModule`, `LlvmInitializer`, `LlvmBuilder` and
-`LlvmDebugBuilder` each go, at the top of a method, to `LlvmNative` (the
+**How the module is made** (`LlvmBuilderApi.sb`): `LlvmModule`,
+`LlvmInitializer`, `LlvmBuilder` and `LlvmDebugBuilder` go to `LlvmNative` (the
 module, its context, the types made, the globals by the emitter's name, the
-metadata by `LlvmMetadata`'s handle) or a function's `LlvmNativeFunction`
-(two IR builders, and LLVM's value and block of each handle). What the
-emitter asks of a value (its type, its name) is answered as before. Without
-the library nothing of this runs, and the text is the same to the byte
-(below).
+metadata by `LlvmMetadata`'s handle) or a function's `LlvmNativeFunction`. What
+the emitter asks of a value (its type, its name) is answered without LLVM.
 
-- Only the emitter's module is built through the API, its parts one module
-  (`LlvmModule.part()` is the module). A hot program's stubs, a plugin's
-  imports and glue, and a patch, which are passes over text until their own
-  move, stay text: such a unit is written as text with the library loaded.
-- A name is mangled as it is set (`"sable." + SymbolNames.mangle`); other
-  quoted names are unquoted, `\XX` and all. `mangleIr` does not run.
+- A name is mangled as it is set (`"sable." + SymbolNames.mangle`).
 - What is called before it is declared is declared by the call, of the
   call's type (`LLVMAddFunction`); what is named before it is made (a
-  variable's address in another's value) stands in as an unnamed `i8`
+  variable's address in another's value) stands in as an unnamed
   global. Where the name is declared or defined, a declaration of the same
   type is kept, and anything else is replaced (`LLVMReplaceAllUsesWith`) and
   deleted. What a unit never defines is declared from its signatures
-  (`externalDeclarations` over the names left, not a regular expression);
-  something named and never made stops the compiler.
+  (`externalDeclarations`); something named and never made stops the compiler.
 - Types are made once each; a named struct by `LLVMStructCreateNamed`, its
-  body with it. The data layout and triple are the target's, as clang gives
-  them, so that LLVM's builder aligns as clang reads the text.
+  body with it. The data layout and triple are the target's.
 - A slot is made where the function starts, before an instruction that
   stands in for the entry's own code (a `freeze`, erased when the function is
-  complete); what is built there before the entry is placed waits in a block
-  of its own and moves into it. A block placed at the end (`atEnd`) is in
-  the function from the start, as LLVM's builder asks a block's module for
-  the data layout, and moved to the end, in order, when it is complete.
+  complete). A block placed at the end (`atEnd`) is in the function from the
+  start, as LLVM's builder asks a block's module for the data layout, and moved
+  to the end, in order, when it is complete.
 - A path of more than one step is an `extractvalue` or `insertvalue` a step
   (the C API takes one index), the steps named after the instruction's own
   name: `t5.e1`, `t5.i1`.
-- `LlvmLifetimes.mark` is on the module (`LlvmNativeLifetimes`): the same
-  analysis, over each instruction's uses (`LLVMGetFirstUse`) and each block's
-  successors instead of the text's lines, the same markers in the same
-  places. What empties a slot where its life starts is built in a block that
-  is never run, copied (`LLVMInstructionClone`) to each start and deleted.
-  LLVM 23's markers take the slot alone, as it reads the text's.
+- `LlvmNativeLifetimes` marks where each slot is live, over each instruction's
+  uses (`LLVMGetFirstUse`) and each block's successors. What empties a slot
+  where its life starts is built in a block that is never run, copied
+  (`LLVMInstructionClone`) to each start and deleted.
 - A module flag is a node added to `llvm.module.flags` by hand:
-  `LLVMAddModuleFlag` has no `Max`. DIBuilder lists every enumeration in the
-  unit's `enums`; the builder empties the list, as the text has none.
-- The describers' checksum is still of text: `checksum(of:)` writes its
-  function with a module of text of its own, so the names stay what they
-  were.
-- The module is printed (`LLVMPrintModuleToString`) and clang is given that
-  text until stage 7. In a debug build of the compiler it is first verified
-  (`LLVMVerifyModule`): what breaks a rule is said as the compiler's error
-  (`error: the module built through LLVM's API breaks its rules (a fault of
-  the compiler's)` and LLVM's reasons), status 1, before LLVM can crash on
-  it. Release builds do not verify.
-- `NativeBuild.withHostAttributes` reads a function's features from its
-  line or, as LLVM prints them, from a group the line names; the group of
-  the function's and the target's goes after it.
-
-**What differs, and why.** Each is the C API's, and none changes what the
-program does:
-
+  `LLVMAddModuleFlag` has no `Max`.
 - What LLVM's builder folds as it builds (an operation of constants) is a
-  constant; the text leaves it to the optimizer.
-- A path of more than one step, above.
+  constant.
 - Nothing is `dso_local`: the C API has no setter.
-- A pointer type says `dwarfAddressSpace: 0` and a subrange `lowerBound: 0`,
-  which DWARF says as the text's absence does not: the first adds
-  `DW_AT_address_class 0`.
-- `captures(none)` for `nocapture`, attribute groups, and the other
-  spellings of LLVM's printer: printing alone.
-- Where a slot's life ends at the same place as another's starts, and the
-  text has an instruction between the two that LLVM's builder folded away,
-  the two markers come in the other order: the functions counted below.
-- An address of a constant base folded as it is built stays a constant
-  expression, which simplifying the module after does not fold again:
-  where the text's `getelementptr inbounds %SableArrayHeader, ptr null, i32
-  0, i32 3` is an instruction, which `instsimplify` makes `inttoptr (i64 32
-  to ptr)`, the API's is the `getelementptr` as an operand of the `load`.
-  The two are the same address. Both are the SIL's, not the builder's: an
-  element read of an array known to be nil, after a check of its count that
-  always traps, so never run; in `-g` builds alone, where the SIL is not
-  optimized enough to drop it (four functions below).
 
-**The comparison.** `tools/llvm/compare-ir.py --api <library> <sable>
-<sable>` builds each part both ways with the same compiler, the new side with
-`SABLE_LLVM`. Each module is read by the library, `instsimplify` run (for
-the builder's folding) and printed; a path of several steps in the text is
-written as the builder's steps first. The two are compared by what they
-define and declare, function by function, each attribute group and node
-written out in the place of its number. A function still unlike is compared
-again after `instcombine`, and counted apart if that makes it alike. The
-address space, the lower bound, a file's source and a trampoline's target
-are normalized away.
+`--emit llvm-ir` and `sable dump ir` print the module through LLVM's printer,
+and `SABLE_IR_OUT=<directory>` writes each unit's there before its passes, to
+read or to compare two builds. No code reads what they print.
 
-**Emit time** (`--timings`, the release build of the compiler, Windows
-x64, an otherwise idle machine, wall time):
+A crash in LLVM ends the compiler, not a child; a fatal error it reports is said
+with the function it was compiling (`LlvmFatal.sb`).
 
-| Built | Text: emit | API: emit | Text: peak | API: peak |
-|---|---:|---:|---:|---:|
-| `examples/06-shop.sb` (4,488 functions), three runs | 88–92 ms | 148–154 ms | 219 MB | 226 MB |
-| `examples/05-worker.sb` (23,052) | 569–590 ms | 754–776 ms | 781 MB | 788 MB |
-| `examples/11-openapi.sb` (62,806) | 6.15–6.26 s | 4.52–4.56 s | 1.48 GB | 1.59 GB |
-| `compiler/`, `--release -j 1` (15 units) | 37.0 s | 38.0 s | | |
+### Optimizing and writing objects
 
-Building through the API costs some 30–70% more where the module is small,
-and less where it is large: there the text's own passes over the whole text
-(`mangleIr`, the lifetimes, the declarations) cost more than the calls. Of
-the 38 s of `compiler/`, printing the modules for clang
-(`LLVMPrintModuleToString`) is 8.4 s and marking lifetimes 5.0 s; printing
-goes in stage 7, where nothing is printed. The printed text is copied once
-and not checked: LLVM's printer escapes every byte that is not printable
-ASCII, so it is UTF-8 as it is (the first measurement, through `CStr.string`'s
-checked copy and a second copy to drop the module's heading, was 87 s). The
-estimate in the table of stages (emit to 20–40 s) was of building alone with
-nothing printed, and stands for stage 7.
+The emitter hands its module over (`EmittedIr`, `LlvmEmitter.emitUnit`), and a
+task compiles it in the compiler's process (`CodeGen/LlvmCompile.sb`): a unit, a
+whole program, an object (`--emit obj`), a test or benchmark harness, a library,
+a plugin's, a hot program's or a patch's unit. `--emit asm` and `sable bench
+--emit asm` (`LlvmOutput.Assembly`) and `dump ir --after-llvm`
+(`LlvmOutput.Text`) are made the same way. So is the vectorization report,
+whose remarks come through a diagnostic handler
+(`LLVMContextSetDiagnosticHandler`).
 
-**What it found** (`compare-ir.py --api`, Windows x64, on the final
-build of this stage): `compiler/` built dev and release (15 units each) differs
-in one function and three functions, each the order of two lifetime markers
-above; the library's modules (`modules` and `targets`, each module's tests on
-all seven targets) in three functions, the same; the examples, as text and
-through the API, in none. Of `debug`, `c` and `plugins` (release build), 274
-files are alike and 4 differ, in six functions of 1.2 million: the
-library's tests built with `-g` of `Sable.Core` and `Sable.Text` in one
-function each, the order of two lifetime markers, and of
-`Sable.Concurrency` and `Sable.Configuration` in three and one, the address
-of a constant base above. The C conventions on all twelve targets, every
-example with debug information on all seven, and the hot, plugin and patch
-units (text either way) are alike. A debug build of the compiler, whose
-`LLVMVerifyModule` runs, built through the API each example for every target
-with and without `-g`, and each library module's tests for the host with and
-without `-g` (336 modules): LLVM found nothing broken.
-
-Run again on stage 7's build, rebased on 0.19.0 (Windows x64): `compiler/` differs
-in one function dev and three release, the library's modules (to
-`Sable.Time`, where that run was stopped; the rest run module by module) in
-three, `targets` in one on each of the seven targets, `debug` in six of 1.1
-million, each the order of two lifetime markers or the address of a constant
-base above; the examples (each alone, 105 files), `c` and `plugins` are alike.
-The other differences of `debug`, in `Sable.Audio` and `Sable.Drawing`, were
-a phi first in a block started by name (an inline array's repeating loop,
-master's since), which the API gave no place in the source and the text
-does; now only a phi first in a block placed and opened has none, and both
-modules are alike, as text and through the API.
-
-The `tests/compiler` files that write IR (64, `tools/compiler-tests.py`
-run with each `sable` that writes IR to its output run again with the
-switch, the two compared as `--api` compares): of 303 modules, 200 alike,
-and the 103 others each `dump ir --function`, a fragment LLVM cannot read
-alone. Dumped whole instead (121 modules), 98 are alike and 23 differ, each
-`dump ir --after-llvm`: the module optimized by LLVM, whose passes, handed a
-module that differs as above (a constant folded, a step named), name what
-they make and order the blocks they move otherwise. Each of the 23's
-functions has the same instructions; only the names of values and blocks,
-the order of blocks in one (`a-vector-search-loop-checks-no-load`) and the
-numbers of attribute groups differ. Without the switch, every part is
-the same to the byte as before this stage (`compare-ir.py`, 523 files), and
-emit of `compiler/` the same (39.2 and 39.7 s dev, 37.4 and 36.5 s release).
-
-What the comparison found, and was fixed on the way: a C function declared
-under two spellings became `cbrt.1` and did not link; an unsigned type was
-`DW_ATE_unsigned_char`, so debuggers showed no unsigned values; every unit had
-LLVM's `source_filename` (the module's name), which merged a split build's
-parts into one file; phis had a place in the source the text does not give
-them; what the text puts after an instruction went after the next one's
-`#dbg_declare`.
-
-
-### Stage 7: optimizing, objects and the link in process
-
-With `SABLE_LLVM`, a unit's module is no longer printed (#1199,
-`CodeGen/LlvmCompile.sb`). The emitter hands it over as it is
-(`EmittedIr`, `LlvmEmitter.emitUnit`), and the task that compiled it with
-clang compiles it in the compiler's process: a separately compiled unit
-(`IncrementalBuild`), a whole program (`NativeBuild.build`, the module
-compiled whole), an object (`--emit obj`), a test, benchmark or
-package-test harness. Where the text is asked for (`--emit llvm-ir`, a
-vectorization report, `sable bench --emit asm`, a library, the debugger's
-and the fuzzers' builds) it is printed as in stage 6, and clang compiles
-it. So does a build whose IR a comparison keeps
-(`SABLE_IR_OUT`, `compare-ir.py`'s stand-in for clang), which compares what
-stage 6 hands clang.
-
-**What clang did to the text, done to the module** (`LlvmCompile.prepare`):
-the target's processor and features on each function it defines where the
-runtime may be inlined into it (a function with features of its own keeps
-them, before the target's), `uwtable` on Linux and Windows,
-Apple's frame pointers as clang 23's driver asks (`"frame-pointer"`
-`"non-leaf-no-reserve"` on arm64, `"all"` on x86_64), `optsize` and `minsize` at `-Os` and
-`-Oz`, a function's alignment where the build aligns code, the `PIC Level`
-module flag where the build is `-fPIC`, `source_filename` the unit's name,
-and an unoptimized Windows program's functions external, which a backtrace
-names. The module is verified (`LLVMVerifyModule`) as clang verifies what it
-reads: what breaks LLVM's rules, debug information among it, is the
-compiler's error rather than an object with no debug information.
+**What is set on the module** (`LlvmCompile.prepare`): the target's processor
+and features on each function it defines where the runtime may be inlined into
+it (a function with features of its own keeps them, before the target's),
+`uwtable` on Linux and Windows, Apple's frame pointers as clang 23's driver
+asks (`"frame-pointer"` `"non-leaf-no-reserve"` on arm64, `"all"` on x86_64),
+`optsize` and `minsize` at `-Os` and `-Oz`, a function's alignment where the
+build aligns code, the `PIC Level` module flag where the build is `-fPIC`,
+`source_filename` the unit's name, and an unoptimized Windows program's
+functions external, which a backtrace names. The module is verified
+(`LLVMVerifyModule`) before its passes: what breaks LLVM's rules, debug
+information among it, is the compiler's error rather than an object with no
+debug information.
 
 **What clang sets without being asked, set explicitly**
-(`LlvmCompileSettings`; clang 23's driver and `EmitAssemblyHelper`):
+(`LlvmCompileSettings`), as clang 23's driver and `EmitAssemblyHelper` set it
+for the IR they are given:
 
 | | clang | in process |
 |---|---|---|
@@ -6763,38 +5686,39 @@ compiler's error rather than an object with no debug information.
 | Unrolling, interleaving | above -O1 | `…SetLoopUnrolling`, `…SetLoopInterleaving` |
 | Merging functions | `-Xclang -fmerge-functions` at -Os, -Oz | `…SetMergeFunctions` |
 | Code generator's level | None at -O0, Less at -O1, Default at -O2, -Os, -Oz, Aggressive at -O3 | the target machine's |
-| Relocation model | PIC for every triple here but WebAssembly's (static) | the shim's machine (PIC) on Linux and Windows, `LLVMTargetMachineOptionsSetRelocMode` elsewhere |
-| Sections per function and datum | `-ffunction-sections -fdata-sections` on Linux and Windows | the shim's `SableLlvmTargetMachine` |
-| Processor and features | the driver's default for the triple | the same, as `NativeTarget.describe` reads them from clang |
+| Relocation model | PIC for every triple here but WebAssembly's (static) | `SableLlvmTargetMachine2` |
+| Sections per function and datum | `-ffunction-sections -fdata-sections` on Linux and Windows | `SableLlvmTargetMachine2` |
+| Processor and features | the driver's default for the triple | the same (`NativeTarget.describe`) |
 | Instruction selection | `-fno-global-isel` (AArch64 macOS), `-mllvm -fast-isel=false` (WebAssembly) | `LLVMSetTargetMachineGlobalISel`, `LLVMSetTargetMachineFastISel` |
-| Loop alignment | `-falign-loops=32` at -O2, -O3 | `-align-loops=32` through `LLVMParseCommandLineOptions`, once a process |
+| Loop alignment | `-falign-loops=32` at -O2, -O3 | each loop's latch given `llvm.loop.align` 32 (`LlvmCompile.alignLoops`) |
 | ThinLTO's summary | `-flto=thin` | `SableLlvmThinBitcode` |
 | Code model | the target's default (small) | the same, unset |
 | Frame pointers | Apple's: `-mframe-pointer=non-leaf-no-reserve` on arm64, `all` on x86_64 | `"frame-pointer"` the same on macOS's and iOS's functions (`LlvmCompile.appleFramePointers`) |
 
-What the C API has no setter for, the shim's `SableLlvmTargetMachine2`
-sets, and every target machine is made by it: sections, `UseInitArray`,
-`EmitAddrsig` (on ELF and COFF, as clang's `-faddrsig`), the relocation
-model, the debugger tuning (`llvm::DebuggerKind`: LLDB on every target, as
-clang's `-glldb`, where clang's driver would choose GDB off Apple's
-systems; CodeView is not tuned, and Windows is given the same) and
-`ObjectFilenameForDebug` (CodeView's `S_OBJNAME`: the unit's name, not the
-object's path, which would make the same unit another object in every folder,
-nor its file's name, which is a hash of how it was made). The command line clang leaves out of CodeView (`-gno-codeview-command-line`) is
-left out here. Without `UseInitArray` LLVM writes an ELF object's
-constructors to `.ctors` and its destructors to `.dtors`, which neither
-glibc's start-up nor lld runs, and COFF's and Mach-O's in reverse: the first
-sable-llvm (23.1.5-1) could not set it, and until 23.1.5-2 the compiler
-moved or reversed the lists itself (#1224).
+What the C API has no setter for, the shim's `SableLlvmTargetMachine2` sets,
+and every target machine is made by it: sections, `UseInitArray`, `EmitAddrsig`
+(on ELF and COFF, as clang's `-faddrsig`), the relocation model, the debugger
+tuning (`llvm::DebuggerKind`: LLDB on every target, as clang's `-glldb`, where
+clang's driver would choose GDB off Apple's systems; CodeView is not tuned, and
+Windows is given the same) and `ObjectFilenameForDebug` (CodeView's
+`S_OBJNAME`: the unit's name, not the object's path, which would make the same
+unit another object in every folder, nor its file's name, which is a hash of
+how it was made). The command line clang leaves out of CodeView
+(`-gno-codeview-command-line`) is left out here. Without `UseInitArray` LLVM
+writes an ELF object's constructors to `.ctors` and its destructors to
+`.dtors`, which neither glibc's start-up nor lld runs, and COFF's and Mach-O's
+in reverse.
 
-**The link.** A Windows program or DLL is linked by lld in the process
+### The link
+
+A Windows program or DLL is linked by lld in the process
 (`SableLlvmLink`, `LlvmCompile.link`): the arguments clang's driver is given
 are made lld-link's as clang 23 makes them (`clang -###`: the output, the
 static C runtime's and `oldnames` default libraries, `-nologo`, `-debug`
 for `-g`, `-dll` and its import library, `-Wl,` taken off), and lld-link
 finds Visual Studio's libraries and the Windows SDK itself. Any argument it
 does not know leaves the link to clang. ThinLTO's link is lld's own, in
-the process. The link runs in its directory as before: one at a time, the
+the process. The link runs in its directory: one at a time, the
 process's directory changed for it and back, since lld reads relative paths
 from it and a PDB names it (#686).
 
@@ -6812,159 +5736,53 @@ and `libc`. What it needs is found as clang finds it
 architecture under `usr/lib/gcc` or `usr/lib64/gcc`, the start files in
 the multiarch directory or `lib64`, and the dynamic linker; where any is
 missing (musl's systems among them), or an argument is one it does not
-know (`-static`), clang links as before. A distribution's clang may add
+know (`-static`), clang links. A distribution's clang may add
 options of its own (Ubuntu's `-z relro --build-id`); upstream's are what
 it follows.
 
-Tried in a container (`ubuntu:24.04`, its clang 18 and lld 18, the
-Linux `sable-llvm` of the release, the compiler built from this checkout
-in it): with every linker of the system moved away (GNU ld, gold, lld),
-`02-shapes`, `06-shop` and `12-mediator` built and linked in process,
-unoptimized and `-O2`, and print what their text builds print, byte for
-byte; a new package's dev and release builds (units, the standard
-library's archive, the link) build and run. With lld back, `-O2` programs link through
-ThinLTO in process; the system's `ld.lld` ran only for the probe that asks
-whether clang can link through it. There, with the switch,
-`codegen/native-tests.sb`, `codegen/arc-tests.sb` and
-`cli/llvm-library-tests.sb` fail only where the expected text is the text
-implementation's IR (13 of `arc-tests.sb`'s, 9 of them on Windows: the kind below). A
-package's release build with lld there stops: its library units are ThinLTO bitcode of LLVM 23, which the
-system's `llvm-ar` (Ubuntu's 18) cannot read to archive, and so do the
-release builds of `packages/`'s cases with the switch there. The archive
-stays the system's until stage 9.
-
 A macOS link is written the same way (`ld64.lld`,
-`LlvmCompile.ld64LldArguments`), from clang's Darwin toolchain and its
-`-###` on Windows, and has never run: the architecture, `-platform_version
-macos` with the oldest version built for and the SDK's (its
-`SDKSettings.json`), `-syslibroot`, `-dylib` or `-r`, `-lSystem` and
-compiler-rt's builtins. The SDK is the one given, SDKROOT's, or the Command
+`LlvmCompile.ld64LldArguments`), from clang's Darwin toolchain: the
+architecture, `-platform_version macos` with the oldest version built for and
+the SDK's (its `SDKSettings.json`), `-syslibroot`, `-dylib` or `-r`, `-lSystem`
+and compiler-rt's builtins. The SDK is the one given, SDKROOT's, or the Command
 Line Tools' or Xcode's (`AppleLinkFiles.find`); with none, with `-g` (after
 which clang's driver runs dsymutil), or with an argument it does not know,
-clang links. It is used only on a Mac host. WebAssembly's link stays
-clang's.
+clang links. It is used only on a Mac host. A static library's units are joined
+otherwise, as ld64.lld has no `-r`: objects by Apple's linker through clang,
+bitcode in the process (`LlvmCompile.joinBitcode`). ld64.lld writes the debug
+map only for the symbols it keeps, so a macOS program with debug information
+and `strip = "local"` is stripped by `strip -x` after its `.dSYM` is made.
 
-**Still clang's with the switch** (stage 9): the runtime's C, compiled once
-and cached; `clang --version`, which keys the cache; the probe that gives
-the target's data layout and processor (`NativeTarget.describe`); the
-builtins' path; a hot program's, a plugin's and a patch's units, whose text
-the passes of stage 5 still go over (they are not moved onto the module
-yet); archives (`llvm-ar`); WebAssembly's link, and Linux's and macOS's
-where what they need is not found.
+**WebAssembly's link.** A module of WASI's preview 1, with threads or
+without, and the browser's are linked by lld's wasm flavor in the process
+(`LlvmCompile.wasmLdArguments`, #844), given what clang 23's driver gives
+`wasm-ld`: wasi-libc's start file, a command's or for the browser a
+reactor's, its libraries, the threads' where the target has them, and
+compiler-rt's builtins (`WasiLinkFiles`). It is handed objects still:
+`wasm-ld` sees no name an `@export("js", …)` function is exported by in
+bitcode before it is optimized. Where clang's driver runs Binaryen's
+`wasm-opt` after an optimized link if one is on the path, this link does
+not, so that a module does not depend on it.
 
-**Measured** (the release build of `compiler/` from nothing, `-j 8`,
-`--timings`, Windows x64, i7-13700K, runs interleaved, wall time):
+**Bitcode only for the compiler's lld.** ThinLTO's or LTO's bitcode, and the
+runtime as bitcode, are written only where lld links in the process
+(`NativeBuild.linksBitcodeFor`, which asks what `LlvmCompile.lldArguments`
+does): Windows' link from any machine, Linux's where its start files are found
+(on a Linux machine or in the sysroot), macOS's on a Mac with its SDK. Any
+other link is another LLVM's, which cannot read LLVM 23's bitcode: Android's
+through the NDK's clang (LLVM 21 in r30), a `wasm32-wasip2` component's through
+wasi-sdk's `wasm-component-ld`, iOS's through Xcode's, a Linux link without its
+start files through the system's clang. Those are handed objects, the runtime
+compiled to one, and an optimized build has no link-time optimization there (a
+manifest that asks for it is warned). Moving Android's into the process would
+need its driver logic written as `ldLldArguments` is, the NDK's builtins and
+libunwind among it, and is not done.
 
-| | text (two runs) | in process (two runs) |
-|---|---:|---:|
-| Whole build | 193.5, 193.6 s | 189.8, 189.7 s |
-| emit | 36.4, 36.5 s | 27.5, 27.5 s |
-| compiling the units (summed over tasks) | 213.0, 212.9 s | 195.3, 195.6 s |
-| link (ThinLTO, lld) | 57.8, 57.7 s | 60.0, 60.2 s |
-| peak memory of `sable` | 4.76, 4.77 GB | 9.48, 9.57 GB |
-
-Each build makes the same `sable.exe` to the byte as the other of its kind.
-Emit is 9 s shorter (nothing printed); compiling 17 s less summed, the
-parse gone; the link 2 s longer in process.
-
-**Where the memory goes.** The peak that seemed to double does not: the
-text build's figure is `sable`'s alone, and leaves out the clangs and
-lld-link it starts. Measured again on 0.20.0 with every process of the
-build counted (a job object sampled every 200 ms, its peak working set and
-commit), `-j 8`, interleaved, with a comparison of IR running beside them:
-
-| | text | in process, before | in process, now |
-|---|---:|---:|---:|
-| Whole build | 244.2, 225.4 s | 225.3, 219.0 s | 224.2, 219.2 s |
-| emit | 45.3, 43.4 s | 32.6, 31.4 s | 33.3, 32.2 s |
-| link | 68.4, 67.6 s | 71.9, 70.0 s | 70.4, 70.8 s |
-| peak of `sable` alone | 4.61, 4.43 GB | 9.50, 9.64 GB | 9.43, 9.39 GB |
-| peak of all its processes | 9.38, 9.53 GB | 9.50, 9.64 GB | 9.43, 9.39 GB |
-| peak commit of all of them | 9.23, 9.34 GB | 9.44, 9.55 GB | 9.36, 9.33 GB |
-
-The peak, both ways, is the link: ThinLTO's backends, one a core (16
-here), each with a module and what it imports, 6.3 GB in process and
-7.2 GB in lld-link's and clang's processes, over the 2.2 to 3 GB `sable`
-holds then. While the units are compiled, `sable` in process peaks at 6.1
-GB where the text build's processes together reach 7.2 GB: a unit's module
-in LLVM's memory is no bigger than clang's of its text, and the text is
-not made. What `sable` holds as the link starts is 0.8 GB more in process
-(3.0 against 2.2 GB); it is not free heap (`HeapCompact` gives nothing
-back), and was not found. A module handed over now lets go of its builders
-and its tables of names, nodes and types (`LlvmNative.handOver`), which
-`sable` held until its task ran: 0.1 to 0.25 GB off the peak. The link's
-peak would fall with fewer ThinLTO backends (lld's `/opt:lldltojobs`), at
-the link's time, which the text build does not do either.
-
-**The tests with the switch** (the `tests/compiler` files that read IR or
-debug information, and `cli/llvm-library-tests.sb`): what fails is what
-fails with stage 6's switch, 112 cases, each one whose expected text is
-the text implementation's IR (LLVM's printer names, orders and groups
-otherwise), to be written again in stage 8; and one more,
-`native-tests.sb`'s `a-big-programs-module-is-compiled-in-parts`, since a
-whole program's module is compiled whole in process, not split into parts
-for clangs (`NativeSplit` works on text). The programs those files run
-give the same output.
-
-**Benchmarks** (`sable bench --counters`, each built with and without the
-switch, interleaved twice; Windows gives cycles, not instructions): the
-same allocations, bytes, retains and releases, and times within the runs'
-spread: `sort` 69.2 and 70.9 ms without, 69.1 and 72.1 ms with;
-`base64` 43.9 and 43.2 ms, 43.2 and 43.1 ms; `binary-search` 196.4 and
-197.8 ms, 195.3 and 196.5 ms.
-
-
-### Stage 8: LLVM's API is the only way
-
-Built (#926). The compiler has one way to make code: the builder over
-LLVM's C API, `LlvmCompile` optimizing and writing each module in the
-process, lld linking in it (Windows and Linux; macOS's link is written
-and never run). There is no switch.
-
-**What was deleted.** The builder's text implementation (about 2,800
-lines of `LlvmBuilder.sb` and `LlvmBuilderDebug.sb`), `LlvmLifetimes`'
-text half (`LlvmNativeLifetimes` stays), `LlvmPrototype.sb`, `NativeSplit`
-and `SABLE_LLVM_PARTS` (a module is compiled whole, in process, not cut
-for clangs), `SymbolNames.mangleIr`, the text halves of the hot, plugin,
-patch, glue and describer units, `NativeBuild`'s rewrites of IR text
-(`forTarget`, `withPicLevel`, `withSourceFileName`, `withHostAttributes`
-and the rest: the platform's function attributes and the fuzz harness's
-are added to the module in `LlvmCompile.prepare`), `NativeObjects.compileIr`
-(clang given IR), and `tools/llvm/compare-ir.py` with its stand-in for
-clang, which compared the two ways. About 7,200 lines in all.
-`SABLE_IR_OUT` stays: each unit's module, as LLVM prints it, is written
-there before its passes, to read or to compare two builds. The
-describers' key is a hash of what they register, not of their text.
-
-**What moved in process with it (#1166).** A hot program's, a plugin's
-and a patch's units are changed on their modules once built: the hot
-stubs, slots and table (`hotStubs`); the plugin's runtime reached through
-slots, copies and thunks, a constant pointing at a runtime variable
-rebuilt to point at its copy (`pluginImports`); the patch's exports and
-its bind. The glue and the registrations' unit are built through the API.
-A static library's object, `sable debug`'s build, `--emit asm` and `sable
-bench --emit asm` (`LlvmOutput.Assembly`), `dump ir --after-llvm`
-(`LlvmOutput.Text`) and the vectorization report are made in process: the
-report's remarks come through a diagnostic handler
-(`LLVMContextSetDiagnosticHandler`, a C callback), `-pass-remarks*` set
-for the process, and only the loop vectorizer's are kept (the C API
-gives neither a remark's pass nor its kind; both are read from its
-words). The report is the same as clang's was, line for line, on the
-vectorization tests' program.
-
-**Where the library is.** `LlvmLibrary` looks for `sable-llvm.dll`,
-`sable-llvm.so` or `sable-llvm.dylib` (SableLang/LLVM's archives' names):
-where `SABLE_LLVM_LIBRARY` says, if set; else beside the running `sable`
-(a link to it followed, off Windows); else in
-`$SABLE_HOME/llvm/<version>/`, the version `tools/llvm/release.txt` pins
-(`LlvmLibrary.pinned`, a test holds the two equal). Without it the
-compiler says where it looked and how to get it, and stops when it first
-emits code. A release carries the library beside `sable`
-(`tools/release/package.sh --llvm`, its licenses in `licenses/llvm/`); CI
-fetches it into `~/.sable/llvm/` (`bootstrap.py fetch-llvm`, checked
-against the pin's SHA256s) and copies it beside each compiler it builds;
-the bootstrap builds `compiler/` with a pinned release that has no library
-(0.20.0), and puts the library beside each stage's compiler.
+**lld's fatal errors.** A fatal error of lld's (a damaged archive, a COFF
+link with no entry point) returns with what lld said (#1646):
+`SableLlvmLink` runs it under LLVM's `CrashRecoveryContext`, enabled for the
+link alone. The compiler says the link failed, and leaves any later link of
+the process to clang, as lld cannot run again after one.
 
 **Archives.** A static library is written in the process: a Windows
 target's by lld's `llvm-lib` (`lld-link /lib` through `SableLlvmLink`),
@@ -6975,21 +5793,17 @@ WebAssembly object's is in its `linking` section) or, for bitcode, by
 what LLVM itself reads of the module (`LLVMGetBitcodeModuleInContext2`:
 every definition that is not local or LLVM's, `_` before it on Mach-O).
 A Linux or WebAssembly library of objects is the same bytes as `llvm-ar
-rcsD` writes. No archiver need read the compiler's LLVM's bitcode, and none
-is run for any target (#844): Apple's `ar`, which a build for WebAssembly
-from a Mac fell back to, left its objects out.
+rcsD` writes. No archiver is run for any target (#844).
+
+### Debug information
 
 **The debugger's tuning.** The target machine tunes DWARF for LLDB on every
 target (where clang's driver tunes it for GDB off Apple's systems), as
-`sable debug` runs LLDB first; CodeView is not tuned. A build of the shim
-against Debian's LLVM 23.1.8 in a container passed the debugger tests
-with LLDB 18 and GDB 15 (`gdb-tests.sb` 7 of 7) as well tuned for LLDB as
-for GDB.
+`sable debug` runs LLDB first; CodeView is not tuned.
 
 **The unit's language.** Sable has no code of DWARF's, and the unit says C's
-(`DW_LANG_C`). One of the range DWARF leaves to users (`0x8053`, Sable's for a
-day) is not taken by the debuggers in use: with it, measured on one program
-that differs in nothing else, Ubuntu 24.04's LLDB 18 says it has "no plugin
+(`DW_LANG_C`). One of the range DWARF leaves to users is not taken by the
+debuggers in use: with it, Ubuntu 24.04's LLDB 18 says it has "no plugin
 for the language" and shows no local variable, and no global's value; GDB 15
 and LLDB 23 show them. What a debugger does not know of Sable from the
 language it learns from the types' names, by the formatters.
@@ -6999,51 +5813,40 @@ file whose text goes in the line table (the standard library's) is made by
 `LLVMDIBuilderCreateFileWithChecksum` with the text's MD5, as clang
 describes a C file, so a debugger shows a library frame's source.
 
-**lld's fatal errors.** A fatal error of lld's (a damaged archive, a COFF
-link with no entry point) returns with what lld said (#1646):
-`SableLlvmLink` runs it under LLVM's `CrashRecoveryContext`, enabled for the
-link alone. The compiler says the link failed, and leaves any later link of
-the process to clang, as lld cannot run again after one.
+**Trampolines (#1233).** `SableLlvmDIBuilderCreateTrampoline` in the shim
+is `LLVMDIBuilderCreateFunction` with a trampoline's target
+(`targetFuncName`, `DW_AT_trampoline`), which no C API sets and which
+cannot be set after: a subprogram without one is made without the
+operand, and a definition's is distinct. Each witness thunk's subprogram
+is made with it, and lldb steps through the thunk into the method. Ubuntu
+24.04's LLDB 18 does not read the attribute, and steps through by the
+thunk's lines (docs/04, *Debugging*). GDB 15 steps over the call: `break
+Demo.Dog.name` stops in the method there.
 
-**The tests' IR.** The tests that read IR were written again for LLVM's
-printer (names quoted only where needed, attribute groups, `captures`,
-`splat`, the order of declarations): 118 cases in 35 files, each checked
-to differ in spelling only; a check of an attribute on a `define` now
-reads its group. `native-tests.sb`'s case of a module in four parts
-checks instead that no clang is handed IR.
+### The runtime shipped, clang only for C
 
-**Not done.** CI's fuzz job handed the printed harness to Ubuntu's clang
-18, which cannot read LLVM 23's IR (done in stage 9, #1234). The link's
-`-v` no longer shows lld's arguments. macOS's link and archives have not
-been run.
-
-### Stage 9: the runtime shipped, clang only for C
-
-Built (#926). A program with no C of its own is built, at every level and
+A program with no C of its own is built, at every level and
 profile, with no C compiler on the machine.
 
-**What the release ships.** The runtime's C is compiled once, on the
-machine that packages the release, into bitcode before any of LLVM's
-passes (`clang -c -emit-llvm -O2 -Xclang -disable-llvm-passes
--fvisibility=hidden`, `-fPIC` for ELF, the target's flags), one module a
-profile (minimal, standard, full), so that the front end emits what an
-optimized build needs (lifetimes, type-based alias information, no
-`optnone`) and every variant is made from it. They are entries of the
-release's prebuilt build cache (`cache/` beside `sable`), warmed by `sable
-cache warm --into` as `tools/release/package.sh` packages it, with the
-dev and release profiles' runtimes and a single file's (`-O2`, joined
+**What the release ships.** The runtime's C is compiled once, on the machine
+that packages the release, into bitcode before any of LLVM's passes (`clang -c
+-emit-llvm -O2 -Xclang -disable-llvm-passes -fvisibility=hidden`, `-fPIC` for
+ELF, the target's flags), one module a profile (minimal, standard, full), so
+that the front end emits what an optimized build needs (lifetimes, type-based
+alias information, no `optnone`) and every variant is made from it. They are
+entries of the release's prebuilt build cache (`cache/` beside `sable`), warmed
+by `sable cache warm --into` as `tools/release/package.sh` packages it, with
+the dev and release profiles' runtimes and a single file's (`-O2`, joined
 whole) compiled from them, and the standard library's archive
-(`NativeBuild.runtimeBitcode`, kind `runtime-bitcode`).
-Their key is the runtime's source and the flags, not the clang that made
-them (`shipped`): bitcode is read by its LLVM or a newer one, so the
-packaging machine's clang must be of LLVM 23 or older. On Windows,
-compiler-rt's builtins (`clang_rt.builtins-<arch>.lib`, 128-bit division,
-F16) are copied from that clang into `lib/` beside `sable`, where a link
-takes them from (`NativeBuild.windowsBuiltins`). On win-x64 the three
-profiles' bitcode is 2.3 MB (433, 937 and 945 KB), the dev and release
-runtimes 1.7 and 2.0 MB, the cache in all 13 MB. The install scripts no
-longer ask for clang: they say where the system's C library is missing
-(glibc's start files, macOS's SDK, the Windows SDK), which a link needs.
+(`NativeBuild.runtimeBitcode`, kind `runtime-bitcode`). Their key is the
+runtime's source and the flags, not the clang that made them (`shipped`):
+bitcode is read by its LLVM or a newer one, so the packaging machine's clang
+must be of LLVM 23 or older. On Windows, compiler-rt's builtins
+(`clang_rt.builtins-<arch>.lib`, 128-bit division, F16) are copied from that
+clang into `lib/` beside `sable`, where a link takes them from
+(`NativeBuild.windowsBuiltins`). The install scripts say where the system's C
+library is missing (glibc's start files, macOS's SDK, the Windows SDK), which a
+link needs.
 
 **How the compiler uses it.** Every runtime a build links (each level,
 `-Os`/`-Oz`, ThinLTO or LTO bitcode, sections, alignment, a profile's
@@ -7062,8 +5865,7 @@ built through the API (`NativeBuild.pluginHostModule`).
 **Xcode's bitcode.** The runtime's bitcode made locally on a Mac is Apple
 clang's, which asks a function with a big frame to probe its stack by
 calling `__chkstk_darwin` (`"probe-stack"="__chkstk_darwin"`). LLVM's own
-AArch64 cannot ("LLVM ERROR: Unsupported stack probing method", CI's first
-macOS run); LLVM's clang 23 asks for no probe on any target but with
+AArch64 cannot; LLVM's clang 23 asks for no probe on any target but with
 `-fstack-clash-protection` (`"inline-asm"`), so `prepareForeign` drops a
 probe by call from every function it reads, as clang 23 compiles C.
 
@@ -7077,45 +5879,16 @@ anything (`NativeBuild.missingRuntimeCompiler`): "the runtime is not
 shipped compiled for <triple> with this compiler …, and compiling it
 needs a C compiler".
 
-**What no longer asks clang.** The target's description
-(`NativeTarget.describe`): its triple normalized by LLVM
-(`LLVMNormalizeTargetTriple`) and, for Apple's systems, written as
-clang's driver writes it (`arm64`, the version in three parts,
-`NativeTarget.asClangWritesIt`), its data layout from a target machine
-(`LLVMCreateTargetDataLayout`), and its processor and features from a
-table of what clang 23's driver gives each target by default, checked
-against `clang -###` for each. The host's triple is the compiler's own.
-`clang --version` keys no cache but those of what clang compiles (a
-package's C, the runtime made locally, a fuzz build), nor decides a
-thunk's prologue (LLVM 23 is the compiler's). `requires: clang:<major>`
-is gone from the compiler tests' runner: the LLVM that optimizes is the
-compiler's. Linux's link finds glibc's start files itself (`LinuxLinkFiles`).
-
-**Bitcode only for the compiler's lld.** ThinLTO's or LTO's bitcode, and
-the runtime as bitcode, are written only where lld links in the process
-(`NativeBuild.linksBitcodeFor`, which asks what `LlvmCompile.lldArguments`
-does): Windows' link from any machine, Linux's where its start files are
-found (on a Linux machine or in the sysroot), macOS's on a Mac with its SDK.
-Any other link is another LLVM's, which cannot read LLVM 23's bitcode
-("Unknown attribute kind (105)", CI's first run): Android's through the
-NDK's clang (LLVM 21 in r30), a `wasm32-wasip2` component's through
-wasi-sdk's `wasm-component-ld`, iOS's through Xcode's, a Linux link without
-its start files through the system's clang. Those are handed objects, the
-runtime compiled to one, and an optimized build has no link-time
-optimization there (a manifest that asks for it is warned). Moving Android's
-into the process would need its driver logic written as `ldLldArguments` is,
-the NDK's builtins and libunwind among it, and is left for later.
-
-**WebAssembly's link.** A module of WASI's preview 1, with threads or
-without, and the browser's are linked by lld's wasm flavor in the process
-(`LlvmCompile.wasmLdArguments`, #844), given what clang 23's driver gives
-`wasm-ld`: wasi-libc's start file, a command's or for the browser a
-reactor's, its libraries, the threads' where the target has them, and
-compiler-rt's builtins (`WasiLinkFiles`). It is handed objects still:
-`wasm-ld` sees no name an `@export("js", …)` function is exported by in
-bitcode before it is optimized. Where clang's driver runs Binaryen's
-`wasm-opt` after an optimized link if one is on the path, this link does
-not, so that a module does not depend on it.
+**What asks no clang.** The target's description (`NativeTarget.describe`): its
+triple normalized by LLVM (`LLVMNormalizeTargetTriple`) and, for Apple's
+systems, written as clang's driver writes it (`arm64`, the version in three
+parts, `NativeTarget.asClangWritesIt`), its data layout from a target machine
+(`LLVMCreateTargetDataLayout`), and its processor and features from a table of
+what clang 23's driver gives each target by default, checked against `clang
+-###` for each. The host's triple is the compiler's own. `clang --version` keys
+no cache but those of what clang compiles (a package's C, the runtime made
+locally, a fuzz build), nor decides a thunk's prologue (LLVM 23 is the
+compiler's). Linux's link finds glibc's start files itself (`LinuxLinkFiles`).
 
 **`sable fuzz` (#1234).** The harness is compiled in the process at `-O1`
 with what clang's `-fsanitize=fuzzer,address` adds: `sanitize_address`
@@ -7128,117 +5901,16 @@ checked), their options given to LLVM once a process
 compiles the runtime and the shim with AddressSanitizer and UBSan, and
 links them with libFuzzer's and the sanitizers' runtimes: it reads no IR,
 so Ubuntu's clang 18 links what LLVM 23 compiled. The runtime's C is not
-instrumented for coverage: filling an array with the input reached new
-edges and new counts of them with each length, four fifths of what
-libFuzzer kept inputs for, and it spent its time on those.
+instrumented for coverage: filling an array with the input would reach
+new edges and new counts of them with each length, and libFuzzer would spend its
+time on those.
 
-**ThreadSanitizer.** `tools/tsan/run.sh` (CI's tsan job) handed the
-printed program to Ubuntu's clang 18 too. `sable build --emit obj
+**ThreadSanitizer** (`tools/tsan/run.sh`, CI's tsan job). `sable build --emit obj
 --sanitize thread` writes the object with what clang's
 `-fsanitize=thread` adds: `sanitize_thread` on each function and, after
 the pipeline, `tsan-module` and `function(tsan)`
 (`LlvmCompile.compileForThreadSanitizer`); clang compiles the runtime with
 the sanitizer and links the two.
 
-**What CI's first run found.** No test hands printed IR to a clang any
-more: CI's are older than LLVM 23 (Ubuntu's 18, Windows' 20), which cannot
-read `captures(none)`. The `-O2` cases of `llvm-facts-tests.sb` read
-`dump ir -O2 --after-llvm`, and `slot-lifetimes-tests.sb`'s frames are read
-from `sable dump asm -O2`, the module compiled to assembly in process as an
-object of it is. On wasm32 an F16 is still its bits, but widened and
-narrowed through a `half` (`bitcast`, then `fpext`, or `fptrunc`, then
-`bitcast`): LLVM 23's API has no `llvm.convert.from.fp16` or
-`.to.fp16`, and a module built through it called functions of those names,
-which wasm-ld could not find. lld in process links a Linux library too:
-`-fPIC`, which a library's link is given with its compile's flags, is the
-compile's, where before it sent the link to a clang that has no lld.
-
-**What macOS's first run found** (run 50479119022, macos-15 arm64; fixed
-on Windows by reading lld's and LLVM's sources against the failures, and
-by unit tests of what could be checked there; not yet run on a Mac).
-ld64.lld has no `-r`: its driver warns that it is not implemented and
-links a program, which wants `_main`, so a static library's units did not
-join (a dev build fell back to compiling the program whole) and a release
-one stopped with an abort. `ld64LldArguments` now gives no `-r`, which
-Apple's linker does through clang for objects, and a release library's
-bitcode is joined in process (`LlvmCompile.joinBitcode`:
-`LLVMLinkModules2`, the `lto<On>` pipeline, one object), as a relocatable
-link that optimizes them would. No target machine made through the C API is told clang's
-`-falign-loops` (`TargetOptions::LoopAlignment`; LLVM's `-align-loops`
-reaches only lld's LTO, which reads LLVM's code generation flags), so a
-module compiled in process gives each loop's latch `llvm.loop.align` 32
-(`LlvmCompile.alignLoops`; LLVM 23's branches are `LLVMUncondBr` and
-`LLVMCondBr`, 70 and 71); its assembly is verbose
-(`LLVMSetTargetMachineAsmVerbosity`), as clang's is, for `sable bench
---emit asm`'s functions to end and its loops to be named where the IR is
-compiled whole (macOS). ld64.lld writes the debug map only for the symbols
-it keeps, so with `-x` dsymutil found none of a program's own functions:
-a macOS program with debug information and `strip = "local"` is stripped
-by `strip -x` after its `.dSYM` is made. The arm64 loop of 64-bit products
-that Xcode's clang vectorized is not vectorized by LLVM 23, in process or
-by clang 23. A case that fails now shows what its steps said and did not
-compare (`| -`, `stderr: none`).
-
-**Trampolines (#1233).** `SableLlvmDIBuilderCreateTrampoline` in the shim
-is `LLVMDIBuilderCreateFunction` with a trampoline's target
-(`targetFuncName`, `DW_AT_trampoline`), which no C API sets and which
-cannot be set after: a subprogram without one is made without the
-operand, and a definition's is distinct. Each witness thunk's subprogram
-is made with it, and lldb steps through the thunk into the method. Ubuntu
-24.04's LLDB 18 does not read the attribute, and steps through by the
-thunk's lines (docs/04, *Debugging*). GDB 15 steps over the call: `break
-Demo.Dog.name` stops in the method there.
-
-**Tried.** On Windows, a package made by `package.sh` built a program
-at every level, profile, `--plugin-host`, a static library and a DLL with
-no clang on `PATH` and `CC` naming none. On Linux, in an Ubuntu 24.04
-container with glibc's and GCC's start files and no C compiler, linker or
-archiver at all (none of `clang`, `gcc`, `cc`, `ld`, `ar` there), the
-package installed by `install.sh` built and ran `sable new`'s package in
-the dev and release profiles and built each of `examples/`' fifteen
-single-file programs at `-g`, `-O2` and `-O3`. A 20-second `sable fuzz`
-found a planted four-byte input on Windows (clang 23); in an Ubuntu
-container with its clang 18, as `fuzz.yml` has it, the build linked and
-ran (libFuzzer loaded the harness's counters and table, 750,000 runs,
-coverage 122) but found no input in its 20 seconds. Nothing was wrong with
-the harness: it found the input in two runs of five in 40 seconds each, at
-up to 1.4 million inputs, and with the runtime's C no longer counted in
-five of five, in 3 to 6 seconds, at a quarter to half a million.
-
-**Not done.** macOS's runtime is shipped by the macOS package as the
-others are, but no Mac ran it. A release for another host's targets
-(`sable target add`) still needs clang to make their runtime.
-
-### Stages
-
-Each is an issue. Since stage 8 a build, CI and a release use LLVM's
-library; since stage 9 a release ships the runtime, and clang compiles
-only C a package brings.
-
-| # | What | Risk | Gain | Done when |
-|---|---|---|---|---|
-| 1 | The packaging repository, shim and four libraries (all four made and checked by github.com/SableLang/LLVM's CI; no release made yet) | none left | none yet | each host's library loads and compiles a module in CI |
-| 2 (done) | The builder with the text implementation; `LlvmEmitterMath`, `Layout`, `Instructions` on it | the builder's shape, cheap to change here | none | text unchanged by a byte; emit no slower |
-| 3 (done) | `FunctionEmitter`, `Numeric`, `Instructions`, `Builtins`, `BuiltinsMore`, an issue a file | size | none | as 2 |
-| 4 (done) | `LlvmEmitterWitnesses`, `Metadata`, `CAbi`, `Vectorized`, `Plugins`, `Hot`, `Simd`, `InlineArrays` | size | none | as 2 |
-| 5 (built but for the passes over the text, each of which says above why it waits for 6) | `LlvmEmitterDebug` and `LlvmEmitter` (2,900), and the passes over the text of the table above | debug information is the C API's weakest part | part of the 45 s: measure | no code but the builder writes IR |
-| 6 (built; hot programs, plugins and patches stay text) | The builder over LLVM's API, behind `SABLE_LLVM` | a rule of the API broken crashes | emit to 20–40 s (estimate) | every function of `compiler/`, `lib/` and the tests the same as the text's, or the difference explained |
-| 7 (built but for WebAssembly's link; Linux's link tried only in Docker, macOS's written and never run) | Optimizing, objects, ThinLTO and lld in process, behind the same switch | options clang set silently; memory | 30 s of parsing; the link not measured | the tests pass on every platform with the switch; no benchmark worse |
-| 8 (built; macOS untried) | The default; the text implementation, the switch, `NativeSplit` and the prototype deleted; the tests' IR written again | none left to hide | the same LLVM everywhere | nothing in `compiler/` writes IR as text |
-| 9 (built; macOS untried) | The runtime compiled in the release; a C compiler only for C sources, said plainly; `requires: clang:<major>` gone | variants missed | no clang to install | programs build on a clean Windows, Linux and macOS |
-
-Stages 2–5 can be done without 1, and are worth keeping if 1 fails.
-
-### Decided by the owner
-
-In December 2026, each as recommended above:
-
-1. A library loaded beside `sable`, not LLVM linked into it.
-2. The middle way: LLVM's archives, and macOS's built in a packaging
-   repository of our own. No fork.
-3. The Windows archive downloaded and tried first, then Linux x64's. Both
-   link. Linux arm64's (1.1 GB) and LLVM's source for macOS are not
-   downloaded yet.
-4. The builder first, with the text unchanged, not a second emitter.
-5. Other targets' runtimes with `sable target add`.
-6. `sable fuzz` keeps needing clang.
+**Not done.** A release carries no runtime for another host's targets: `sable
+target add` still needs clang to make one.

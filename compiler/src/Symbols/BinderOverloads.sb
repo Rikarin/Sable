@@ -32,6 +32,20 @@ struct OpenedTypeEntry {
     }
 }
 
+/// A candidate that fits a call, and what taking it asks.
+struct ScoredOverload {
+    let function: FunctionSymbol
+
+    /// What its arguments' conversions cost.
+    let cost: Int
+
+    /// How many arrays it takes as slices.
+    let views: Int
+
+    /// How much of what the closures' headers write is converted.
+    let conversions: Int
+}
+
 extension Binder {
     // -----------------------------------------------------------------------
     // Two candidates that fit alike
@@ -2179,14 +2193,12 @@ extension Binder {
         use: SubscriptUse = .None,
         supertypes: Bool = false
     ) -> FunctionSymbol? {
-        var best: FunctionSymbol? = none
-        var bestCost = Int.max
-        var bestViews = 0
-        var bestConversions = 0
-        var ambiguous = false
+        // The candidates that fit and none seen so far is better than, and
+        // those that one was better than for another reason than its cost.
+        var standing: ScoredOverload[] = []
+        var beaten: ScoredOverload[] = []
         var rejectedCandidates: FunctionSymbol[] = []
         var rejectedReasons: String[] = []
-        var tied: FunctionSymbol[] = []
 
         // The candidates the closures' headers rule out: one of them is
         // chosen only when nothing else fits better, and is then refused
@@ -2216,191 +2228,53 @@ extension Binder {
                 cost += Binder.readOnlySubscriptCost
             }
 
-            // An array passed to an array's own member as the slice it takes
-            // costs nothing beside a protocol's extension that takes it as any
-            // sequence: 'xs.append(contentsOf: ys)' is the array's, which
-            // copies its elements at once.
-            let views = arrayViews
-            let converts = headerConversions
+            let own = ScoredOverload(function: candidate, cost: cost, views: arrayViews, conversions: headerConversions)
             if let why = misfit {
                 misfits.append(candidate)
                 misfitReasons.append(why)
             }
 
-            var against = bestCost
-            var own = cost
-            if let current = best {
-                if Binder.isArraysOwn(candidate) && Binder.isProtocols(current) {
-                    own -= views
-                } else if Binder.isArraysOwn(current) && Binder.isProtocols(candidate) {
-                    against -= bestViews
+            var isBeaten = false
+            for k in (0..<standing.count).reversed() {
+                let byCost = Binder.cheaper(standing[k], own)
+                switch byCost == .Neither ? better(standing[k], own, arguments, labels, outer, use) : byCost {
+                    case .First:
+                        isBeaten = true
+                        if byCost == .Neither {
+                            beaten.append(own)
+                        }
+                    case .Second:
+                        let worse = standing.remove(at: k)
+                        if byCost == .Neither {
+                            beaten.append(worse)
+                        }
+                    case .Neither: break
                 }
             }
 
-            if own < against {
-                best = candidate
-                bestCost = cost
-                bestViews = views
-                bestConversions = converts
-                ambiguous = false
-                tied = []
-                continue
+            if !isBeaten {
+                standing.append(own)
             }
-
-            guard own == against, let current = best else {
-                continue
-            }
-
-            // Of two generic ones with more or fewer type parameters, the one
-            // that asks more: 'show<K, V>(_: [K: V])' before 'show<T>(_: T)'.
-            let ownCount = candidate.ownTypeParameters.count
-            let currentCount = current.ownTypeParameters.count
-            if ownCount != currentCount && ownCount > 0 && currentCount > 0,
-                let specific = Binder.asksMore(current, Binder.align(current, labels, arguments.count), candidate, Binder.align(candidate, labels, arguments.count), arguments.count) {
-                if specific === candidate {
-                    best = candidate
-                    bestCost = cost
-                    bestViews = views
-                    bestConversions = converts
-                    ambiguous = false
-                    tied = []
-                }
-
-                continue
-            }
-
-            // A concrete overload beats one that had to infer a parameter:
-            // 'both(aPoint)' means the one written for Point. A 'some P'
-            // parameter is one inferred (#1580).
-            if ownCount < currentCount {
-                best = candidate
-                bestCost = cost
-                bestViews = views
-                bestConversions = converts
-                ambiguous = false
-                tied = []
-                continue
-            }
-
-            if ownCount > currentCount {
-                continue
-            }
-
-            // A protocol's requirement and the default an extension of it
-            // gives are one method: the requirement, which dispatch resolves
-            // to the conforming type's own, or to the default.
-            if let requirement = Binder.requirementAndDefault(current, candidate) {
-                best = requirement
-                continue
-            }
-
-            // The type's own method beats what a protocol's extension gives
-            // every conformer, and a more refined protocol's beats the one
-            // it refines: an array's 'contains(element:)' is the one for it.
-            if let specific = Binder.moreSpecific(current, candidate, outer) {
-                if specific === candidate {
-                    bestCost = cost
-                    bestViews = views
-                    bestConversions = converts
-                }
-
-                best = specific
-                continue
-            }
-
-            // Two subscripts of unrelated protocols' extensions, one of which
-            // can store as well: 'xs[^1]' on an array is RandomAccessCollection's
-            // and MutableCollection's. Either reads the same element; a read
-            // takes the one that only reads, which is written for reading.
-            if use == .Read, let reader = Binder.readOnlyOfTwo(current, candidate) {
-                best = reader
-                continue
-            }
-
-            // 'find(x)' is 'find(_ x: T)', which takes no label, rather than
-            // 'find(at: T)', which lets it be left out.
-            let fewer = Binder.labelsLeftOut(candidate, labels) - Binder.labelsLeftOut(current, labels)
-            if fewer != 0 {
-                if fewer < 0 {
-                    best = candidate
-                    bestCost = cost
-                    bestViews = views
-                    bestConversions = converts
-                    ambiguous = false
-                    tied = []
-                }
-
-                continue
-            }
-
-            // 'measure { work() }' is the overload whose body is synchronous,
-            // 'measure { await work() }' the one whose body is async.
-            if let suspending = Binder.byAwaiting(current, candidate, arguments, labels) {
-                best = suspending
-                continue
-            }
-
-            // '{ (s: Shape) in ... }' fits a '(Circle) -> Int' as well as a
-            // '(Shape) -> Int', and is the second: what needs no conversion
-            // comes first, as with any argument.
-            if converts != bestConversions {
-                if converts < bestConversions {
-                    best = candidate
-                    bestCost = cost
-                    bestViews = views
-                    bestConversions = converts
-                    ambiguous = false
-                    tied = []
-                }
-
-                continue
-            }
-
-            // Two modules each give the type one: this file's own module's.
-            if let own = Visibility.ownOf(current, candidate, scope, compilation) {
-                if own === candidate {
-                    best = candidate
-                    ambiguous = false
-                    tied = []
-                }
-
-                continue
-            }
-
-            // Only a bare name finds both kinds: 'f()' in an instance member
-            // is 'self.f()' before a static 'f' (#1585).
-            if current.isStatic != candidate.isStatic && current.functionKind == .Ordinary && candidate.functionKind == .Ordinary {
-                if current.isStatic {
-                    best = candidate
-                    bestCost = cost
-                    bestViews = views
-                    bestConversions = converts
-                    ambiguous = false
-                    tied = []
-                }
-
-                continue
-            }
-
-            // 'name<T: Dog>(_ t: T)' before 'name<T: Animal>(_ t: T)', and
-            // before 'name<T>(_ t: T)'. One that comes before the best so far
-            // may still be as good as another that did not (#1360).
-            if let closer = Binder.closer(current, candidate, arguments, labels) {
-                if closer === candidate {
-                    best = candidate
-                    bestCost = cost
-                    bestViews = views
-                    bestConversions = converts
-                    tied = tied.filter { Binder.closer($0, candidate, arguments, labels) !== candidate }
-                    ambiguous = !tied.isEmpty
-                }
-
-                continue
-            }
-
-            ambiguous = true
-            tied.append(candidate)
         }
+
+        // One that was out before another came may still be better than that:
+        // which one is called does not depend on the order they are declared
+        // in (#6413).
+        if standing.count > 1 && !beaten.isEmpty {
+            let unbeaten = standing.filter { held in
+                !beaten.contains(where: { other in
+                    Binder.cheaper(other, held) == .Neither && self.better(other, held, arguments, labels, outer, use) == .First
+                })
+            }
+
+            if !unbeaten.isEmpty {
+                standing = unbeaten
+            }
+        }
+
+        let best = standing.first?.function
+        let tied = standing.dropFirst(1).map { $0.function }
+        let ambiguous = !tied.isEmpty
 
         // Set here, as scoring can resolve a call of its own.
         isGuess = false
@@ -2497,6 +2371,116 @@ extension Binder {
         }
 
         return chosen
+    }
+
+    /// Which of two candidates that fit needs less converted. An array
+    /// passed to an array's own member as the slice it takes costs nothing
+    /// beside a protocol's extension that takes it as any sequence:
+    /// 'xs.append(contentsOf: ys)' is the array's, which copies its elements
+    /// at once.
+    static fn cheaper(_ one: ScoredOverload, _ other: ScoredOverload) -> NearerMember {
+        var first = one.cost
+        var second = other.cost
+        if one.views > 0 && Binder.isArraysOwn(one.function) && Binder.isProtocols(other.function) {
+            first -= one.views
+        } else if other.views > 0 && Binder.isArraysOwn(other.function) && Binder.isProtocols(one.function) {
+            second -= other.views
+        }
+
+        return first == second ? .Neither : first < second ? .First : .Second
+    }
+
+    /// Which of two candidates that cost a call the same it means, or
+    /// neither where nothing tells them apart. It is asked of each two, in
+    /// either order, and so says the same of both orders.
+    fn better(
+        _ one: ScoredOverload,
+        _ other: ScoredOverload,
+        _ arguments: BoundExpression[],
+        _ labels: String?[],
+        _ outer: TypeSubstitution,
+        _ use: SubscriptUse
+    ) -> NearerMember {
+        let first = one.function
+        let second = other.function
+        let of = { (chosen: Symbol) -> NearerMember in chosen === first ? .First : .Second }
+
+        // Of two generic ones with more or fewer type parameters, the one
+        // that asks more: 'show<K, V>(_: [K: V])' before 'show<T>(_: T)'.
+        let firstCount = first.ownTypeParameters.count
+        let secondCount = second.ownTypeParameters.count
+        if firstCount != secondCount && firstCount > 0 && secondCount > 0,
+            let specific = Binder.asksMore(first, Binder.align(first, labels, arguments.count), second, Binder.align(second, labels, arguments.count), arguments.count) {
+            return of(specific)
+        }
+
+        // A concrete overload beats one that had to infer a parameter:
+        // 'both(aPoint)' means the one written for Point. A 'some P'
+        // parameter is one inferred (#1580).
+        if firstCount != secondCount {
+            return firstCount < secondCount ? .First : .Second
+        }
+
+        // A protocol's requirement and the default an extension of it
+        // gives are one method: the requirement, which dispatch resolves
+        // to the conforming type's own, or to the default.
+        if let requirement = Binder.requirementAndDefault(first, second) {
+            return of(requirement)
+        }
+
+        // The type's own method beats what a protocol's extension gives
+        // every conformer, and a more refined protocol's beats the one
+        // it refines: an array's 'contains(element:)' is the one for it.
+        if let specific = Binder.moreSpecific(first, second, outer) {
+            return of(specific)
+        }
+
+        // Two subscripts of unrelated protocols' extensions, one of which
+        // can store as well: 'xs[^1]' on an array is RandomAccessCollection's
+        // and MutableCollection's. Either reads the same element; a read
+        // takes the one that only reads, which is written for reading.
+        if use == .Read, let reader = Binder.readOnlyOfTwo(first, second) {
+            return of(reader)
+        }
+
+        // 'find(x)' is 'find(_ x: T)', which takes no label, rather than
+        // 'find(at: T)', which lets it be left out.
+        let fewer = Binder.labelsLeftOut(first, labels) - Binder.labelsLeftOut(second, labels)
+        if fewer != 0 {
+            return fewer < 0 ? .First : .Second
+        }
+
+        // 'measure { work() }' is the overload whose body is synchronous,
+        // 'measure { await work() }' the one whose body is async.
+        if let suspending = Binder.byAwaiting(first, second, arguments, labels) {
+            return of(suspending)
+        }
+
+        // '{ (s: Shape) in ... }' fits a '(Circle) -> Int' as well as a
+        // '(Shape) -> Int', and is the second: what needs no conversion
+        // comes first, as with any argument.
+        if one.conversions != other.conversions {
+            return one.conversions < other.conversions ? .First : .Second
+        }
+
+        // Two modules each give the type one: this file's own module's.
+        if let own = Visibility.ownOf(first, second, scope, compilation) {
+            return of(own)
+        }
+
+        // Only a bare name finds both kinds: 'f()' in an instance member
+        // is 'self.f()' before a static 'f' (#1585).
+        if first.isStatic != second.isStatic && first.functionKind == .Ordinary && second.functionKind == .Ordinary {
+            return second.isStatic ? .First : .Second
+        }
+
+        // 'name<T: Dog>(_ t: T)' before 'name<T: Animal>(_ t: T)', and
+        // before 'name<T>(_ t: T)' (#1360).
+        if let closer = Binder.closer(first, second, arguments, labels) {
+            return of(closer)
+        }
+
+        return .Neither
     }
 
     /// What to say of a call no candidate takes: why each does not.

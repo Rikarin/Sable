@@ -913,6 +913,10 @@ be an `(Int) -> Int`, and one whose function type is the closure's exactly
 comes before one it converts to. With no types written, that call is
 ambiguous (S3008): a closure's body is not read to choose.
 
+Which overload is called never depends on the order they are declared in: it
+is the one no other that fits is better than, and where two are so, the call is
+ambiguous.
+
 ---
 
 ## 6. Structs

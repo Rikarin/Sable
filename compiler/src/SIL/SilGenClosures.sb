@@ -481,8 +481,8 @@ extension SilGen {
     /// What a closure captures, in order of first use: the locals of the
     /// functions around it by reference, through boxes; their parameters,
     /// 'self', and what its capture list names, by value.
-    public fn capturesOf(_ closure: BoundClosure, selfLowered: ((TypeSymbol) -> SilType?)? = none) -> Capture[] =>
-        capturesOf(closure.symbol, closure.body, closure.captures, closure: true, selfLowered: selfLowered)
+    public fn capturesOf(_ closure: BoundClosure, lowered: ((TypeSymbol) -> SilType?)? = none) -> Capture[] =>
+        capturesOf(closure.symbol, closure.body, closure.captures, closure: true, lowered: lowered)
 
     /// What a closure, or a local function, captures. A local function that
     /// captures is itself captured, as its closure, by what calls it. A
@@ -493,13 +493,13 @@ extension SilGen {
     /// function is declared, and so made; one declared before a 'let' it
     /// reads has its value reads it through a box.
     ///
-    /// Whether a @noncopy self is shared in its box is asked of its type as
-    /// 'selfLowered' lowers it: the function lowering the closure gives its
-    /// own, through its type arguments, so that a generic type's self, which
-    /// lowers to nothing without them, is shared as a non-generic one's is
-    /// (#1148).
+    /// Whether a 'let' can be copied, or a @noncopy self is shared in its box,
+    /// is asked of its type as 'lowered' lowers it: the function lowering the
+    /// closure gives its own, through its type arguments, as a type that names
+    /// a type parameter lowers to nothing without them (#1148, #6388). Who
+    /// asks what is boxed gives it too, or finds another answer.
     public fn capturesOf(
-        _ symbol: FunctionSymbol, _ body: BoundBlock, _ listedCaptures: BoundCapture[], closure: Bool = false, selfLowered: ((TypeSymbol) -> SilType?)? = none
+        _ symbol: FunctionSymbol, _ body: BoundBlock, _ listedCaptures: BoundCapture[], closure: Bool = false, lowered: ((TypeSymbol) -> SilType?)? = none
     ) -> Capture[] {
         let nodes = SilGen.descendants(body)
         var inner = Set<Symbol>()
@@ -533,16 +533,19 @@ extension SilGen {
         let isGenerator = compilation.getGenerator(symbol) != none
         let isContained = symbol.isLentBorrowed && !isGenerator
 
-        fn isMoveOnlyHere(_ type: TypeSymbol) -> Bool {
-            var lowered: SilType? = none
-            if let given = selfLowered {
-                lowered = given(type)
-            } else {
-                lowered = self.lower(type)
+        fn lowerHere(_ type: TypeSymbol) -> SilType? {
+            if let given = lowered {
+                return given(type)
             }
 
-            return lowered.map({ SilGen.isMoveOnly($0) }) ?? false
+            return self.lower(type)
         }
+
+        fn isMoveOnlyHere(_ type: TypeSymbol) -> Bool => lowerHere(type).map({ SilGen.isMoveOnly($0) }) ?? false
+
+        // What a capture by value needs: a type that lowers, to one that can
+        // be copied.
+        fn isCopiedHere(_ type: TypeSymbol) -> Bool => lowerHere(type).map({ !SilGen.isMoveOnly($0) }) ?? false
 
         for node in nodes {
             if let call = node as? BoundCall {
@@ -572,7 +575,7 @@ extension SilGen {
 
                 if let listedCapture = listed[local] {
                     add(.Of(local), local.type, false, listedCapture.initializer, listedCapture.captureKind)
-                } else if (closure || SilGen.hasValueBefore(local, symbol)) && !local.isMutable && !local.isAsyncLet && isCapturedByValue(local.type) {
+                } else if (closure || SilGen.hasValueBefore(local, symbol)) && !local.isMutable && !local.isAsyncLet && isCopiedHere(local.type) {
                     add(.Of(local), local.type, false, BoundLocalAccess(access.syntax, local, narrowed: local.type), .Default)
                 } else {
                     add(.Of(local), local.type, true, none, .Default)
@@ -666,17 +669,6 @@ extension SilGen {
         return true
     }
 
-    /// Whether a local's type lowers, to one that is not move-only: what a
-    /// capture by value needs (the C#'s 'Lower(type) is { } held &&
-    /// !IsMoveOnly(held)').
-    fn isCapturedByValue(_ type: TypeSymbol) -> Bool {
-        if let held = lower(type) {
-            return !SilGen.isMoveOnly(held)
-        }
-
-        return false
-    }
-
     /// The function a closure or local function is written in, through any
     /// around it: a subscript's accessor, whose 'self' it is, not the
     /// subscript.
@@ -713,14 +705,14 @@ extension SilGen {
     /// The inout parameters of a function that some closure inside it
     /// captures: each is copied into a box when the call begins, and the
     /// box's value back into the caller's storage at every exit.
-    public fn boxedInoutParameters(_ function: FunctionSymbol, _ body: BoundNode) -> ParameterSymbol[] {
+    public fn boxedInoutParameters(_ function: FunctionSymbol, _ body: BoundNode, lowered: @escaping (TypeSymbol) -> SilType?) -> ParameterSymbol[] {
         var boxed: ParameterSymbol[] = []
         for node in SilGen.descendants(body) {
             var found: Capture[] = []
             if let closure = node as? BoundClosure {
-                found = capturesOf(closure)
+                found = capturesOf(closure, lowered: lowered)
             } else if let local = node as? BoundLocalFunction, let localBody = local.body, captures(local.symbol) {
-                found = capturesOf(local.symbol, localBody, [])
+                found = capturesOf(local.symbol, localBody, [], lowered: lowered)
             }
 
             for capture in found {
@@ -740,7 +732,7 @@ extension SilGen {
     /// The locals of a function that some closure inside it captures by
     /// reference: they live in boxes. Which of the boxes may be made in the
     /// frame, a parameter's and self's among them, is noted (inFrame).
-    public fn boxedLocals(_ function: Symbol, _ body: BoundNode) -> Set<LocalSymbol> {
+    public fn boxedLocals(_ function: Symbol, _ body: BoundNode, lowered: @escaping (TypeSymbol) -> SilType?) -> Set<LocalSymbol> {
         var nested: BoundNode[] = []
         for node in SilGen.descendants(body) {
             if node is BoundClosure {
@@ -763,10 +755,10 @@ extension SilGen {
             var found: Capture[] = []
             var code: FunctionSymbol? = none
             if let closure = node as? BoundClosure {
-                found = capturesOf(closure)
+                found = capturesOf(closure, lowered: lowered)
                 code = closure.symbol
             } else if let local = node as? BoundLocalFunction, captures(local.symbol) {
-                found = capturesOf(local.symbol, local.body!, [])
+                found = capturesOf(local.symbol, local.body!, [], lowered: lowered)
                 code = local.symbol
             }
 

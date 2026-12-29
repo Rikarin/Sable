@@ -10,27 +10,27 @@ import Sable.Collections
 import Sable.Testing
 
 /// What a check of the program says, how many functions it lowered, and the
-/// library's it leaves to the next, given what is known of them.
+/// library's it leaves to the next, given what is known of them: none where it
+/// says anything.
 fn checkedWith(_ text: String, _ library: LibraryFunctions) -> (said: String[], lowered: Int, next: LibraryFunctions?) {
     let (compilation, standard) = withLibrary([parsedFile("main.sb", "module App\nimport Sable.Collections\n" + text)])
     let bound = compilation.getAllDiagnosticsByFile(bodiesOf: { !standard($0) })
     expect(bound.isEmpty, "\(bound.first?.diagnostic.message ?? "")")
     let (found, functions) = SilGen.check(compilation, onDemand: standard, library: library)
-    let checked = require(functions)
-    return (said: found.map { "\($0.diagnostic.id) \($0.diagnostic.span.start) \($0.diagnostic.message)" }, lowered: checked.count, next: library.adding(checked))
+    return (said: found.map { "\($0.diagnostic.id) \($0.diagnostic.span.start) \($0.diagnostic.message)" }, lowered: functions?.count ?? 0, next: functions.flatMap { library.adding($0) })
 }
 
 let usesTheLibrary: String = """
     struct Held { var n: Int = 0 }
-    fn counts(_ words: [String]) -> [String: Int] {
-        var found: [String: Int] = [:]
+    fn counts(_ words: String[]) -> Dictionary<String, Int> {
+        var found: Dictionary<String, Int> = [:]
         for word in words.filter({ !$0.isEmpty }) {
             found[word, default: 0] += 1
         }
 
         var held = [Held()]
         held.append(Held())
-        return found.filter { $0.value > held.count }
+        return found.filter { (_, count) in count > held.count }
     }
 
     fn main() {
@@ -54,14 +54,15 @@ fn aFunctionOfTheLibraryIsLoweredByOneCheckOfMany() {
 // Root inference asks what a function of the library gives back, keeps and
 // fills: the same is found with what was kept of it.
 @test(arguments: [
-    // An iterator's borrow of a local, given back.
-    "fn first() -> Span<Int> {\n    let own = [1, 2, 3]\n    return own.span\n}\nfn main() { print(first().count) }\n",
-    "fn main() {\n    var held: Span<Int> = [1].span\n    if held.count == 1 {\n        let own = [1, 2, 3]\n        held = own.span[1..<2]\n    }\n\n    print(held.count)\n}\n",
+    "fn put(_ items: inout Int&[], _ n: Int&) { items.append(n) }\nfn first() -> Int&[] {\n    let own = 1\n    var items: Int&[] = []\n    put(&items, own)\n    return items\n}\nfn main() { print(first().count) }\n",
+    "fn put(_ held: inout Deque<Int&>, _ n: Int&) { held.append(n) }\nfn main() {\n    var held: Deque<Int&> = Deque()\n    if held.count == 0 {\n        let own = 1\n        put(&held, own)\n    }\n\n    print(held.count)\n}\n",
 ])
 fn whatIsKeptOfTheLibrarySaysTheSameOfAProgram(_ text: String) {
-    let known = require(checkedWith(usesTheLibrary + "fn more() -> Int => [1, 2].span[0..<1].count + \"a\".utf8.count\n", .empty).next)
+    let more = "fn more() -> Int {\n    let one = 1\n    var items: Int&[] = []\n    items.append(one)\n    var held: Deque<Int&> = Deque()\n    held.append(one)\n    return items.count + held.count\n}\n"
+    let known = require(checkedWith(usesTheLibrary + more, .empty).next)
     let alone = checkedWith(text, .empty)
     let after = checkedWith(text, known)
+    expect(alone.said.count == 1, "\(alone.said)")
     expect(after.said == alone.said, "\(after.said) with what was kept, \(alone.said) without")
 }
 
@@ -92,7 +93,7 @@ fn whatIsKeptReadsBackWhole() {
 @test
 fn whatTwoChecksKeptIsJoined() {
     let first = require(checkedWith(usesTheLibrary, .empty).next)
-    let second = require(checkedWith("fn main() { print([1: 2].count, Set([1, 2]).union([3]).count) }\n", .empty).next)
+    let second = require(checkedWith("fn main() { print([1: 2].count + Set([1, 2]).union(Set([3])).count) }\n", .empty).next)
     let both = first.joined(second)
     expect(both.count > first.count && both.count > second.count)
     expect(both.write() == second.joined(first).write())

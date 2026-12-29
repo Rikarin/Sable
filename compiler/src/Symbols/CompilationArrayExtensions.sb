@@ -32,6 +32,26 @@ struct ArrayMemberLookup {
     }
 }
 
+/// The type parameters a function or an array extension declares, and what
+/// it asks of them and of the types around it.
+struct Asked {
+    let typeParameters: TypeParameterSymbol[]
+    let conformanceRequirements: ConformanceRequirement[]
+    let sameTypeRequirements: SameTypeRequirement[]
+
+    init(_ function: FunctionSymbol) {
+        self.typeParameters = function.typeParameters
+        self.conformanceRequirements = function.conformanceRequirements
+        self.sameTypeRequirements = function.sameTypeRequirements
+    }
+
+    init(_ carrier: NamedTypeSymbol) {
+        self.typeParameters = carrier.typeParameters
+        self.conformanceRequirements = carrier.conformanceRequirements
+        self.sameTypeRequirements = carrier.sameTypeRequirements
+    }
+}
+
 extension Compilation {
     /// The types array extensions declare their members on, one for each
     /// 'extension T[]': no module lists them among its members, so what
@@ -284,6 +304,91 @@ extension Compilation {
             if !(growable && InitDeclarationSyntax.cast(member) != none) && rejectInExtension(member) {
                 continue
             }
+    /// The array extensions of this one's module declared up to it, itself
+    /// among them, that have a member of the name.
+    fn arrayCarriers(having name: String, upTo carrier: NamedTypeSymbol) -> NamedTypeSymbol[] {
+        var found: NamedTypeSymbol[] = []
+        for other in arrayExtensions {
+            if other.containingSymbol === carrier.containingSymbol && !other.members(named: name).isEmpty {
+                found.append(other)
+            }
+
+            if other === carrier {
+                break
+            }
+        }
+
+        return found
+    }
+
+    /// What the type parameters of an array extension's carrier are in
+    /// another's, where the two extend the same arrays and ask the same of
+    /// them; none where they do not.
+    static fn renaming(_ other: NamedTypeSymbol, as carrier: NamedTypeSymbol) -> TypeSubstitution? {
+        if other === carrier {
+            return .empty
+        }
+
+        guard let theirs = other.extendedArray, let mine = carrier.extendedArray, theirs.arrayKind == mine.arrayKind,
+            other.typeParameters.count == carrier.typeParameters.count, let renamed = Compilation.matchArray(other, mine) else {
+            return none
+        }
+
+        var used: TypeParameterSymbol[] = []
+        for parameter in other.typeParameters {
+            guard let stands = renamed.lookup(parameter) as? TypeParameterSymbol, stands.containingSymbol === carrier, !used.contains(where: { $0 === stands }) else {
+                return none
+            }
+
+            used.append(stands)
+        }
+
+        return Compilation.asksSame(Asked(carrier), Asked(other), renamed) ? renamed : none
+    }
+
+    /// An array extension's function that repeats one of another for the
+    /// same arrays: each has a carrier of its own, so that no type has both
+    /// among its members, and every call would mean either (#2575).
+    fn checkArrayRedeclaration(_ function: FunctionSymbol, _ at: SyntaxToken, _ container: Symbol, _ carrier: NamedTypeSymbol, _ tree: SourceFile?) {
+        for other in arrayCarriers(having: function.name, upTo: carrier) {
+            guard let renamed = Compilation.renaming(other, as: carrier) else {
+                continue
+            }
+
+            for member in other.members(named: function.name) {
+                if member === function {
+                    return
+                }
+
+                if let earlier = member as? FunctionSymbol, earlier.functionKind == function.functionKind, Compilation.sameSignature(function, earlier, renamed) {
+                    reportRedeclared(function, earlier, at, container, tree)
+                    return
+                }
+            }
+        }
+    }
+
+    /// An array extension's property that repeats one of another for the
+    /// same arrays, known once what each asks is.
+    fn checkArrayRepeats(_ name: String, _ identifier: SyntaxToken, _ ext: ExtensionSymbol) {
+        let carrier = ext.extendedType
+        if carrier.extendedArray == none {
+            return
+        }
+
+        for other in arrayCarriers(having: name, upTo: carrier) where other !== carrier {
+            guard let earlier = other.members(named: name).first(where: { $0 is FieldSymbol }) else {
+                continue
+            }
+
+            typeBinder.deferLate(about: earlier, [unowned self] {
+                if Compilation.renaming(other, as: carrier) != none {
+                    self.reportDuplicate(identifier, name, earlier, in: ext)
+                }
+            })
+        }
+    }
+
 
             declareMember(member, ext)
         }

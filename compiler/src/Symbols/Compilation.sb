@@ -1595,6 +1595,11 @@ public final class Compilation {
             if !Compilation.repeats(earlier, container, function.declaredAccessibility) {
                 continue
             }
+        if let carrier = (container as? ExtensionSymbol)?.extendedType, carrier.extendedArray != none {
+            checkArrayRedeclaration(function, at, container, carrier, tree)
+            return
+        }
+
 
             if function.functionKind == .Deinitializer {
                 var second = SableDiagnostic.error(.ERR_DuplicateDeclaration, at.span, "'\(container.name)' has a 'deinit' already, and a type has one: put what both do in it")
@@ -1606,38 +1611,41 @@ public final class Compilation {
                 return
             }
 
-            let labels = TextBuilder()
-            if function.functionKind != .Operator {
-                labels.append("(")
-                for parameter in function.parameters {
-                    labels.append(parameter.acceptedLabel + ":")
-                }
-
-                labels.append(")")
-            }
-
-            let shown = function.name + labels.build()
-            if reportSeenByEarlier(earlier, shown, at, container, " with the same parameters") {
-                return
-            }
-
-            let labeled = function.functionKind == .Operator ? "types" : "types or labels"
-            var diagnostic = SableDiagnostic.error(
-                .ERR_DuplicateDeclaration,
-                at.span,
-                "'\(shown)' is already declared in this scope with the same parameters; "
-                + "overloads differ in their parameter \(labeled), not in their result type alone"
-            )
-            if let related = earlier.declaredHere("declared first here") {
-                diagnostic.related.append(related)
-            }
-
-            if let library = Compilation.libraryOf(earlier, tree) {
-                diagnostic = .error(.ERR_DuplicateDeclaration, at.span, "'\(shown)' is already declared by '\(library)', whose type this extends, with the same parameters")
-            }
-
-            reportDeclaration(diagnostic, tree)
+            reportRedeclared(function, earlier, at, container, tree)
             return
+        }
+    }
+
+    /// Reports a function that takes what an earlier one takes.
+    fn reportRedeclared(_ function: FunctionSymbol, _ earlier: FunctionSymbol, _ at: SyntaxToken, _ container: Symbol, _ tree: SourceFile?) {
+        let labels = TextBuilder()
+        if function.functionKind != .Operator {
+            labels.append("(")
+            for parameter in function.parameters {
+                labels.append(parameter.acceptedLabel + ":")
+            }
+
+            labels.append(")")
+        }
+
+        let shown = function.name + labels.build()
+        if reportSeenByEarlier(earlier, shown, at, container, " with the same parameters") {
+            return
+        }
+
+        let labeled = function.functionKind == .Operator ? "types" : "types or labels"
+        var diagnostic = SableDiagnostic.error(
+            .ERR_DuplicateDeclaration,
+            at.span,
+            "'\(shown)' is already declared in this scope with the same parameters; "
+            + "overloads differ in their parameter \(labeled), not in their result type alone"
+        )
+        if let related = earlier.declaredHere("declared first here") {
+            diagnostic.related.append(related)
+        }
+
+        if let library = Compilation.libraryOf(earlier, tree) {
+            diagnostic = .error(.ERR_DuplicateDeclaration, at.span, "'\(shown)' is already declared by '\(library)', whose type this extends, with the same parameters")
         }
     }
 
@@ -1676,12 +1684,17 @@ public final class Compilation {
 
     /// True when two functions take the same thing the same way: as both
     /// static or both not, the same parameters under the same labels,
+
+        reportDeclaration(diagnostic, tree)
     /// passed alike, implementing the same protocol, if either names one,
     /// and asking the same of as many type parameters. An operator's
     /// parameters have no labels, and its fixity tells it apart. A
     /// subscript's index may be labeled by its name, 't[row: 1]', which
     /// tells 'subscript(row: Int)' from 'subscript(column: Int)'.
-    static fn sameSignature(_ a: FunctionSymbol, _ b: FunctionSymbol) -> Bool {
+    ///
+    /// 'around': what the type parameters around 'b' are around 'a', where
+    /// the two are not one type's.
+    static fn sameSignature(_ a: FunctionSymbol, _ b: FunctionSymbol, _ around: TypeSubstitution = .empty) -> Bool {
         if a.isStatic != b.isStatic || a.parameters.count != b.parameters.count || a.fixity != b.fixity || a.typeParameters.count != b.typeParameters.count {
             return false
         }
@@ -1693,7 +1706,7 @@ public final class Compilation {
         }
 
         let renamed = TypeSubstitution(names)
-        if !Compilation.asksSame(a, b, renamed) {
+        if !Compilation.asksSame(Asked(a), Asked(b), renamed) {
             return false
         }
 
@@ -1720,11 +1733,16 @@ public final class Compilation {
         return true
     }
 
-    /// Whether two functions ask the same of their type parameters and of
-    /// the types around them: '<T: P>' and 'where T: P' do.
-    static fn asksSame(_ a: FunctionSymbol, _ b: FunctionSymbol, _ renamed: TypeSubstitution) -> Bool {
+    /// Whether two functions, or the extensions of two arrays, ask the same
+    /// of their type parameters and of the types around them: '<T: P>' and
+    /// 'where T: P' do.
+    static fn asksSame(_ a: Asked, _ b: Asked, _ renamed: TypeSubstitution) -> Bool {
         for (mine, theirs) in zip(a.typeParameters, b.typeParameters) {
             if mine.allowsNoncopyable != theirs.allowsNoncopyable || TypeBinder.isValueParameter(mine) != TypeBinder.isValueParameter(theirs) {
+        for parameter in around.parameters {
+            names[parameter] = around.lookup(parameter)
+        }
+
                 return false
             }
         }
@@ -1738,9 +1756,9 @@ public final class Compilation {
         return asked.allSatisfy({ holds(other, $0) }) && other.allSatisfy({ holds(asked, $0) })
     }
 
-    /// What a function asks: each type and what it conforms to, or, where
+    /// What a declaration asks: each type and what it conforms to, or, where
     /// the last is true, is the same as.
-    static fn asked(of function: FunctionSymbol, _ renamed: TypeSubstitution) -> (TypeSymbol, TypeSymbol, Bool)[] {
+    static fn asked(of function: Asked, _ renamed: TypeSubstitution) -> (TypeSymbol, TypeSymbol, Bool)[] {
         var found: (TypeSymbol, TypeSymbol, Bool)[] = []
         for parameter in function.typeParameters {
             for constraint in parameter.constraints {
@@ -1969,6 +1987,7 @@ public final class Compilation {
                 }
 
                 if accessor.keyword.kind == SableKind.SetKeyword.raw {
+            checkArrayRepeats(name, binding.identifier, ext)
                     setter = true
                 }
             }

@@ -192,6 +192,92 @@ struct HeldDeinits {
     var mayBeLocal: Bool = false
 
     init() { }
+
+    /// Adds what another may do, but for its functions.
+    mutating fn add(_ other: HeldDeinits) {
+        anything = anything || other.anything
+        callsHeld = callsHeld || other.callsHeld
+        mayBeLocal = mayBeLocal || other.mayBeLocal
+    }
+}
+
+/// What the types of a program hold, each found once: a place for each type
+/// declared, and for each protocol or more that a value conforms to, which
+/// leads to those it is made of or may be. Those that lead to each other hold
+/// the same, and are one group. Each global's type walked all of them (#6597).
+final class HeldByTypes {
+    var places: Dictionary<TypeLook, Int> = [:]
+    var looks: TypeLook[] = []
+
+    /// What each place holds itself, and leads to; and the group it is of,
+    /// once known.
+    var own: HeldDeinits[] = []
+    var leads: Int[][] = []
+    var groups: Int?[] = []
+    var held: HeldDeinits[] = []
+
+    init() { }
+
+    fn place(of look: TypeLook) -> Int {
+        if let known = places[look] {
+            return known
+        }
+
+        let place = looks.count
+        places[look] = place
+        looks.append(look)
+        own.append(HeldDeinits())
+        leads.append([])
+        groups.append(none)
+        return place
+    }
+
+    /// Makes a group of a place and those pending since: what they hold, with
+    /// that of the groups they lead to.
+    fn group(_ first: Int, _ pending: inout Int[]) {
+        let number = held.count
+        var all = HeldDeinits()
+        var members: Int[] = []
+        while let member = pending.popLast() {
+            groups[member] = number
+            members.append(member)
+            all.functions.append(contentsOf: own[member].functions)
+            all.add(own[member])
+            if member == first {
+                break
+            }
+        }
+
+        var others: Int[] = []
+        for member in members {
+            for next in leads[member] where groups[next]! != number {
+                others.append(groups[next]!)
+            }
+
+            leads[member] = []
+        }
+
+        held.append(together(all, others))
+    }
+
+    /// What is held, with that of the groups.
+    fn together(_ own: HeldDeinits, _ groups: Int[]) -> HeldDeinits {
+        if groups.isEmpty {
+            return own
+        }
+
+        var all = own
+        var seen = Set<Int>()
+        var functions = Set(own.functions)
+        for each in groups where seen.insert(each) {
+            all.add(held[each])
+            for function in held[each].functions where functions.insert(function) {
+                all.functions.append(function)
+            }
+        }
+
+        return all
+    }
 }
 
 extension SilGen {
@@ -324,13 +410,29 @@ extension SilGen {
     /// where a program not seen here may have types of its own that conform
     /// or inherit.
     fn deinitsHeld(by type: TypeSymbol, open: Bool = false) -> HeldDeinits {
-        var held = HeldDeinits()
-        var seen = Set<NamedTypeSymbol>()
-        gatherHeld(type, open, &seen, &held)
-        return held
+        let types = orderedTypes
+        // A body followed may declare more types, which others then may be.
+        let made = (types: types.types.count, deinits: localDeinits.count)
+        if types.heldAsOf != made {
+            types.heldAsOf = made
+            types.held = HeldByTypes()
+            types.heldOpen = HeldByTypes()
+        }
+
+        let known = open ? types.heldOpen : types.held
+        var own = HeldDeinits()
+        var leads: Int[] = []
+        gatherHeld(type, open, known, &own, &leads)
+        for place in leads {
+            answerHeld(place, open, known)
+        }
+
+        return known.together(own, leads.map { known.groups[$0]! })
     }
 
-    private fn gatherHeld(_ type: TypeSymbol, _ open: Bool, _ seen: inout Set<NamedTypeSymbol>, _ held: inout HeldDeinits) {
+    /// Adds what a value of the type holds itself, and the places of the
+    /// types and the protocols it is made of, whose own is found apart.
+    private fn gatherHeld(_ type: TypeSymbol, _ open: Bool, _ known: HeldByTypes, _ held: inout HeldDeinits, _ leads: inout Int[]) {
         if type is FunctionTypeSymbol {
             held.anything = true
             return
@@ -346,51 +448,118 @@ extension SilGen {
             }
 
             held.mayBeLocal = true
-            for each in typesConforming(wanted) where !seen.contains(each) {
-                gatherHeld(each, open, &seen, &held)
-            }
-
+            leads.append(known.place(of: TypeLook(.GoesAny, wanted.map { $0 as Symbol })))
             return
         }
 
         for part in type.componentTypes {
-            gatherHeld(part, open, &seen, &held)
+            gatherHeld(part, open, known, &held, &leads)
         }
 
-        guard let named = (type as? NamedTypeSymbol)?.originalDefinition, seen.insert(named) else {
-            return
+        if let named = (type as? NamedTypeSymbol)?.originalDefinition {
+            leads.append(known.place(of: TypeLook(.Goes, [named])))
+        }
+    }
+
+    /// What a place says itself, and those it leads to: a declared type's
+    /// parts and what derives from it, or the types that conform.
+    private fn heldAt(_ look: TypeLook, _ open: Bool, _ known: HeldByTypes) -> (own: HeldDeinits, leads: Int[]) {
+        var own = HeldDeinits()
+        var leads: Int[] = []
+        if look.kind == .GoesAny {
+            for each in typesConforming(look.of.map { $0 as! NamedTypeSymbol }) {
+                leads.append(known.place(of: TypeLook(.Goes, [each])))
+            }
+
+            return (own: own, leads: leads)
+        }
+
+        let named = look.of[0] as! NamedTypeSymbol
+        for part in SilGen.partTypes(named) {
+            gatherHeld(part, open, known, &own, &leads)
         }
 
         if isUnseen(named) {
             if mayHoldClosure(named) {
-                held.anything = true
-                held.callsHeld = held.callsHeld || SilGen.deinitOf(named) != none
+                own.anything = true
+                own.callsHeld = SilGen.deinitOf(named) != none
             }
 
-            for part in SilGen.partTypes(named) {
-                gatherHeld(part, open, &seen, &held)
-            }
-
-            return
+            return (own: own, leads: leads)
         }
 
         if let written = SilGen.deinitOf(named) {
-            held.functions.append(written)
-        }
-
-        for part in SilGen.partTypes(named) {
-            gatherHeld(part, open, &seen, &held)
+            own.functions.append(written)
         }
 
         if named.typeKind == .Class && !named.isFinal {
-            held.anything = held.anything || open
-            held.mayBeLocal = true
+            own.anything = own.anything || open
+            own.mayBeLocal = true
         }
 
         if inherited.contains(named) {
-            held.anything = held.anything || !localDeinits.isEmpty
-            for each in subclasses(of: named) where !seen.contains(each) {
-                gatherHeld(each, open, &seen, &held)
+            own.anything = own.anything || !localDeinits.isEmpty
+            for each in subclasses(of: named) {
+                leads.append(known.place(of: TypeLook(.Goes, [each])))
+            }
+        }
+
+        return (own: own, leads: leads)
+    }
+
+    /// Finds what a place holds, and every one it leads to: those that lead
+    /// to each other hold the same, and are one group (Tarjan's, without
+    /// recursion).
+    private fn answerHeld(_ start: Int, _ open: Bool, _ known: HeldByTypes) {
+        if known.groups[start] != none {
+            return
+        }
+
+        var way: (place: Int, leads: Int[], followed: Int)[] = []
+        // The number each was come to by, the lowest that a way from it leads back to, and those of no group yet.
+        var numbers: Dictionary<Int, Int> = [:]
+        var lowest: Dictionary<Int, Int> = [:]
+        var pending: Int[] = []
+        var entering: Int? = start
+        while true {
+            if let place = entering {
+                entering = none
+                let (own, leads) = heldAt(known.looks[place], open, known)
+                silModule.lookedForOrder += 1 + leads.count
+                numbers[place] = numbers.count
+                lowest[place] = numbers[place]!
+                pending.append(place)
+                known.own[place] = own
+                known.leads[place] = leads
+                way.append((place: place, leads: leads, followed: 0))
+            }
+
+            guard let last = way.indices.last else {
+                return
+            }
+
+            let at = way[last].place
+            if way[last].followed < way[last].leads.count {
+                let next = way[last].leads[way[last].followed]
+                way[last].followed += 1
+                if let number = numbers[next] {
+                    if known.groups[next] == none {
+                        lowest[at] = lowest[at]!.min(other: number)
+                    }
+                } else if known.groups[next] == none {
+                    entering = next
+                }
+
+                continue
+            }
+
+            way.removeLast()
+            if let before = way.last?.place {
+                lowest[before] = lowest[before]!.min(other: lowest[at]!)
+            }
+
+            if lowest[at] == numbers[at] {
+                known.group(at, &pending)
             }
         }
     }

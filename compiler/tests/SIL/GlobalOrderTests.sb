@@ -401,6 +401,78 @@ fn whatAValueMayRunIsLookedForOnceForItsType() {
     expect(many - double <= (double - few) * 2 * 11 / 10, "\(few) looked at for 10 modules, \(double) for 20, \(many) for 40")
 }
 
+/// How many types, and what they hold, were looked at for the order in which
+/// a program's globals end: one of each of 'count' classes, which hold any of
+/// those of ten protocols, two of them at once among it, and so each other.
+fn heldAtEnd(_ count: Int) -> Int {
+    var text = """
+        module Main
+
+        @immutable
+        final class Last {
+            deinit { print("gone") }
+        }
+
+        """
+    for i in 0..<10 {
+        text += "protocol P\(i): Sendable { fn go(_ n: Int) -> Int }\n"
+    }
+
+    for i in 0..<count {
+        text += """
+            @immutable
+            final class C\(i): P\(i % 10), P\((i + 1) % 10) {
+                let last: Last = Last()
+                let next: (any P\((i + 3) % 10))? = none
+                let both: (any P\((i + 6) % 10) & P\((i + 7) % 10))? = none
+                fn go(_ n: Int) -> Int => n == 0 ? \(i) : (next?.go(n - 1) ?? 0) + (both?.go(n - 1) ?? 0)
+            }
+            let global\(i): C\(i) = C\(i)()
+
+            """
+    }
+
+    return loweredFiles([text + "fn main() { print(global0.go(3)) }"])?.silModule.lookedForOrder ?? 0
+}
+
+@test
+fn whatATypeHoldsAsItEndsIsLookedForOnce() {
+    // Each global's type walked every type it may hold, for each field again: 400 took ten times as long as 100 (#6597).
+    let few = heldAtEnd(20)
+    let double = heldAtEnd(40)
+    let many = heldAtEnd(80)
+    expect(few > 0, "nothing was looked at")
+    expect(many - double <= (double - few) * 2 * 11 / 10, "\(few) looked at for 20 classes, \(double) for 40, \(many) for 80")
+}
+
+@test
+fn typesThatHoldEachOtherGoWithTheSameDeinits() {
+    // 'One' and 'Two' may hold each other, and so what either's 'deinit' reads goes after both, whichever is asked first.
+    let said = printed([
+        """
+        protocol Part: Sendable { }
+        @immutable
+        final class One: Part {
+            let next: (any Part)?
+            init(_ next: (any Part)?) { self.next = next }
+            deinit { print("one \\(first)") }
+        }
+        @immutable
+        final class Two: Part {
+            let next: (any Part)?
+            init(_ next: (any Part)?) { self.next = next }
+            deinit { print("two \\(second)") }
+        }
+        let one: One = One(Two(none))
+        let two: Two = Two(One(none))
+        let first: String = "first".uppercased()
+        let second: String = "second".uppercased()
+        fn main() { print(one.next != none && two.next != none) }
+        """,
+    ])
+    expect(said == "true\ntwo SECOND\none FIRST\none FIRST\ntwo SECOND\n", said)
+}
+
 let earlyFile = "struct Early {\n    static let name: String = \"a\".uppercased()\n}"
 let wordFile = """
     // A comment, so that what is chosen is further down than the others are

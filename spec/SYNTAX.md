@@ -1184,7 +1184,8 @@ public open class Document: Node, Equatable {
   (S3043), a stored property, which overrides nothing either (S3116; a computed,
   observed or `lazy` one does both), and a member of an extension that has no
   part in the class's vtable (S3116, §11).
-- `final` seals a single member.
+- `final` seals a single member, or a class. Beside `open` or `abstract` it is
+  an error (S1016), as they say the contrary.
 
 ### Explicit protocol implementation
 

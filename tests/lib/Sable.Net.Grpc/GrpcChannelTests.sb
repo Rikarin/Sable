@@ -888,6 +888,48 @@ fn anAddressThatDoesNotAnswerInTimeIsPassedOver(_ policy: GrpcLoadBalancing) asy
     await a.stop()
 }
 
+/// Calls that wait for one that connects to an address go past it with that
+/// one once it cannot, and none tries it again by itself: each that did would
+/// wait for its whole `connectTimeout`, one after the other (#6592).
+@test(timeout: .seconds(60))
+fn anAddressIsTriedOnceForAllTheCallsThatWaitForIt() async throws {
+    let a = await serve(named: "a")
+    let refused = SocketAddress(.v4Loopback, port: 1)
+    for _ in 0..<200 {
+        let tried = Atomic(0)
+        let refusal = Channel<()>()
+        var options = GrpcChannelOptions()
+        options.security = .Plaintext
+        options.resolver = GrpcStaticResolver([refused, address(a)])
+        options.connection.connect = HttpConnector { (host, port) in
+            if port != refused.port {
+                return try await TcpStream.connect(host: host, port: port)
+            }
+
+            tried.add(1)
+            _ = await refusal.receive()
+            throw .ConnectionRefused(address: "\(refused)")
+        }
+
+        let channel = try GrpcChannel("http://orders:1", options: options)
+        let calls = (0..<8).map { _ in
+            Task.spawn { (try? await who(channel)) ?? "none" }
+        }
+
+        // Each has come to wait: for the refusal, or for the call that does.
+        await Task.settle()
+        refusal.close()
+        for call in calls {
+            assertEqual(await call.value, "a")
+        }
+
+        assertEqual(tried.load(), 1)
+        channel.close()
+    }
+
+    await a.stop()
+}
+
 /// An address that is left as the call's deadline passes, after a second or
 /// more, does not answer either: the next call goes past it.
 @test(timeout: .seconds(60))

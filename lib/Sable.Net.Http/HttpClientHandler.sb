@@ -576,6 +576,9 @@ public final class HttpClientHandler: HttpHandler {
         do {
             opened = try await open(request, key, proxy)
         } catch {
+            // Counted before the next is let in, which goes by it: it would
+            // try the same again, for its whole `connectTimeout`.
+            let failure = unconnected(error)
             if isOpening {
                 pool.leaveOpening(key)
             }
@@ -584,7 +587,7 @@ public final class HttpClientHandler: HttpHandler {
                 pool.release(key)
             }
 
-            throw unconnected(error)
+            throw failure
         }
 
         if let http2 = opened.http2 {
@@ -604,6 +607,7 @@ public final class HttpClientHandler: HttpHandler {
             return try await sendOnce(HttpClientHandler.replayed(request), attempt: attempt + 1)
         }
 
+        let refusal = request.version >= .Http2 && request.versionPolicy != .OrLower ? unconnected(.VersionUnavailable(.Http2)) : none
         if isOpening {
             pool.leaveOpening(key)
         }
@@ -612,9 +616,9 @@ public final class HttpClientHandler: HttpHandler {
             pool.count(key, opened.http1!)
         }
 
-        if request.version >= .Http2 && request.versionPolicy != .OrLower {
+        if let failure = refusal {
             opened.http1!.close()
-            throw unconnected(.VersionUnavailable(.Http2))
+            throw failure
         }
 
         guard let response = try await sendHttp1(opened.http1!, request, key, proxy, repeats: false) else {

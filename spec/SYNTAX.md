@@ -133,6 +133,11 @@ private   // visible within the enclosing declaration (and its extensions in-mod
 
 One before `extension` is what each member that has none of its own is (§11).
 
+At the top level the enclosing declaration is the file: a `private` one is seen
+only there. Its name is still the module's, which its symbols, its interface
+and a debugger write it by, so two files of a module cannot each have one of
+the same name (S2000).
+
 Inheritance/override control, Swift-style:
 
 ```sable whole

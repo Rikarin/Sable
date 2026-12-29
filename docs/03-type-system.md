@@ -271,10 +271,9 @@ Four words. Values of three words or fewer with trivial copy semantics live
 inline; anything else is boxed on the heap with ARC. This is Swift's layout and
 the three-word threshold is the right one empirically.
 
-**Variable-size types cannot be existentials.** An `@inline_layout` struct with
-a `T[]` field has no statically known size, so it cannot go in the inline
-buffer and cannot be boxed without copying to a fixed layout. This is a
-restriction the programmer sees as a diagnostic, and it is the price of Pillar 5.
+**Variable-size types can be existentials.** An `@inline_layout` struct with
+a `T[]` field has no statically known size, but a value of it is one counted
+object holding its bytes (docs/02 §2.5), and the existential holds that object.
 
 ### An existential as a type argument
 

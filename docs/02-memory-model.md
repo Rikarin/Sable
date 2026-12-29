@@ -1385,7 +1385,7 @@ unset.
 
 ---
 
-## 2.8 Open questions to settle before Phase 3
+## 2.8 Design questions, and how each was settled
 
 1. **Is `region` a type or a declaration?** Treating it as a value (`in r: region`)
    is more flexible and composes with root inference; treating it as a lexical
@@ -1397,12 +1397,14 @@ unset.
    no `List<T>`; `T[]` has its members, and is a value, not a box
    (§2.5, #1168).*
 3. **Does `@inline_layout` compose with generics?** A `Box<T>` where `T` is
-   variable-size needs layout to be computed per instantiation. Monomorphization
-   handles it, but `any P` cannot hold a variable-size value. *Restriction:
-   variable-size types are not existential-compatible.*
-4. **Atomic vs non-atomic refcounts.** Decide whether to carry the flag bit
-   (runtime branch, Objective-C-style) or to require `@shared`/`@local`
-   annotation. *Settled: the flag bit (SABLE_SHARED, in the header's flag
+   variable-size needs layout to be computed per instantiation, and `any P`
+   has no room for a value of no fixed size. *Settled: it does, as every
+   build specializes generics (docs/06 §6.2); and a value with fields of
+   variable size is one counted object holding its bytes, which an `any P`
+   holds as any other.*
+4. **Atomic vs non-atomic refcounts.** Either a flag bit is carried (a
+   runtime branch, Objective-C-style), or the source is to have a
+   `@shared`/`@local` annotation. *Settled: the flag bit (SABLE_SHARED, in the header's flag
    word), tested inline on every retain and release; the compiler sets it,
    on an object and what it reaches, where a value crosses tasks — a
    spawned closure, a task's result, an actor call's arguments and result

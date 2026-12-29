@@ -1590,17 +1590,15 @@ public final class Compilation {
     /// So too an initializer, a subscript and an operator, and any 'deinit'
     /// after the first (#2583). 'at' is what the declaration is named by.
     ///
-    /// Generic functions may differ in their constraints too. Functions in a
-    /// constrained extension may differ in its, which this does not compare;
-    /// they are left alone. So are a protocol's requirement and the default
-    /// an extension of it gives, which are meant to match.
+    /// Generic functions may differ in their constraints too, and those of
+    /// extensions in what the extensions ask: under one condition they are
+    /// one declared twice, whatever order it is written in (#6637), and under
+    /// others, or beside one that has none, they are overloads. A protocol's
+    /// requirement and the default an extension of it gives are meant to
+    /// match.
     fn checkRedeclaration(_ function: FunctionSymbol, _ at: SyntaxToken, _ container: Symbol, _ tree: SourceFile?) {
         if let carrier = (container as? ExtensionSymbol)?.extendedType, carrier.extendedArray != none {
             checkArrayRedeclaration(function, at, container, carrier, tree)
-            return
-        }
-
-        if Compilation.isConstrained(container) {
             return
         }
 
@@ -1622,7 +1620,7 @@ public final class Compilation {
                 continue
             }
 
-            if Compilation.isConstrained(earlier.containingSymbol) || !Compilation.sameSignature(earlier, function) {
+            if !Compilation.askAlike(earlier.containingSymbol, container) || !Compilation.sameSignature(earlier, function) {
                 continue
             }
 
@@ -1630,7 +1628,7 @@ public final class Compilation {
                 continue
             }
 
-            if Compilation.protocolOf(earlierContainer) != none && !(earlierContainer === container) {
+            if Compilation.protocolOf(earlierContainer) != none && !(earlierContainer === container) && !(earlierContainer is ExtensionSymbol && container is ExtensionSymbol) {
                 continue
             }
 
@@ -1707,6 +1705,33 @@ public final class Compilation {
         return none
     }
 
+    /// Whether what two scopes declare is for the same instances of a type:
+    /// neither is an extension with a condition, or both have the same one,
+    /// which is known once the conditions are read.
+    static fn askAlike(_ first: Symbol?, _ second: Symbol) -> Bool {
+        if first === second {
+            return true
+        }
+
+        if !Compilation.isConstrained(first) && !Compilation.isConstrained(second) {
+            return true
+        }
+
+        guard let one = first as? ExtensionSymbol, let other = second as? ExtensionSymbol, Compilation.isConstrained(one), Compilation.isConstrained(other) else {
+            return false
+        }
+
+        // 'where T: ~Copyable' asks nothing: it lifts what is asked unsaid.
+        let lifted = one.liftedParameters.count == other.liftedParameters.count
+            && one.liftedParameters.allSatisfy({ parameter in
+                other.liftedParameters.contains(where: { $0 === parameter })
+            })
+
+        return lifted && Binder.asksAll(of: one, other) && Binder.asksAll(of: other, one)
+    }
+
+    /// Whether the members of an extension are for some instances of the type
+    /// alone, as it is written: before what it asks has been read.
     static fn isConstrained(_ container: Symbol?) -> Bool {
         guard let ext = container as? ExtensionSymbol else {
             return false
@@ -1716,6 +1741,9 @@ public final class Compilation {
             if let syntax = ExtensionDeclarationSyntax.cast(ext.declaringSyntax[0]), syntax.whereClause != none || ext.saysArguments {
                 return true
             }
+        } else if ext.isConstrained {
+            // Read from an interface, with what it asks.
+            return true
         }
 
         return ext.extendedType.extendedArray != none

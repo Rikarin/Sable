@@ -888,12 +888,24 @@ static bool file_close(PlatformFile file, FileError *error);
 // no such call, or takes no such file or socket, and the caller copies.
 static int64_t socket_send_file(PlatformSocket socket, PlatformFile file, int64_t offset, int64_t count);
 // A socket the process was given open (systemd's socket activation, from
-// descriptor 3), nonblocking and closed on exec from now on: a listener of
-// IP or of a Unix domain socket, or a datagram socket of either. IO_FAILED
+// descriptor 3) or by another program, nonblocking and closed on exec from now
+// on: a listener of IP or of a Unix domain socket, a datagram socket of
+// either, or a connection of either, which is made already. IO_FAILED
 // with NET_ERROR_INVALID if it is not one of the kind, and it is left as it
 // was; NET_ERROR_UNSUPPORTED where sockets are not handed down so.
-enum { NET_ADOPT_TCP = 0, NET_ADOPT_UDP = 1, NET_ADOPT_UNIX = 2, NET_ADOPT_UNIX_DATAGRAM = 3 };
+enum { NET_ADOPT_TCP = 0, NET_ADOPT_UDP = 1, NET_ADOPT_UNIX = 2, NET_ADOPT_UNIX_DATAGRAM = 3, NET_ADOPT_TCP_STREAM = 4, NET_ADOPT_UNIX_STREAM = 5 };
 static PlatformSocket socket_adopt(int descriptor, int kind);
+// Bytes written to a Unix domain socket with descriptors beside them, which
+// go with the first of the bytes, or not at all where none went; or read with
+// the descriptors that came with them, 'room' at most, which are the caller's
+// to close, and closed on exec: how many they are, and in 'lost' whether more
+// were sent. As socket_write and socket_read else; NET_ERROR_UNSUPPORTED where
+// the system has no SCM_RIGHTS.
+// MOST is Linux's SCM_MAX_FD, and what macOS takes in one call is more: as
+// many as fit in 2,048 bytes (MCLBYTES), which ROOM is enough for.
+enum { NET_DESCRIPTORS_MOST = 253, NET_DESCRIPTORS_ROOM = 512 };
+static int64_t socket_write_descriptors(PlatformSocket socket, const void *bytes, int64_t size, const int32_t *descriptors, int count);
+static int64_t socket_read_descriptors(PlatformSocket socket, void *bytes, int64_t size, int32_t *descriptors, int room, int *count, bool *lost);
 // A descriptor of the C library's closed, or made another of; -1 for failure.
 static bool descriptor_close(int descriptor, FileError *error);
 static int descriptor_duplicate(int descriptor, FileError *error);
@@ -1108,6 +1120,7 @@ typedef struct PlatformProcess {
 #ifdef _WIN32
     HANDLE process;
     HANDLE job; // the child and what it starts, till process_let_go; NULL if it could not be put in one
+    bool other_console; // it was started on a console of its own, or on none
 #endif
 } PlatformProcess;
 

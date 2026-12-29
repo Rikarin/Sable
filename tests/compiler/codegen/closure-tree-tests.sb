@@ -881,3 +881,166 @@ fn main() {
 //@ run: dump sil {file} -O0
 //@ agree:
 //@ view: sil Main.withClosure Main.withValue
+//=== a-chain-s-closure-captures-a-let-as-it-does-a-parameter
+//@ run: run
+// (#6625) The `let`s of a generic step, one of them the closure of the step
+// before: a chain of such steps is still one constant.
+module Main
+
+import Sable.Diagnostics
+
+struct Order {
+    var id: Int
+    var customer: Int
+}
+
+struct Name: FromExpression {
+    alias Function = (Order) -> Int
+
+    let name: String
+
+    const init(_ expression: Expression<(Order) -> Int>) throws(ExpressionError) {
+        guard case .Member(_, let name, _) = expression.body.kind else {
+            throw ExpressionError("a field is wanted here", at: expression.body)
+        }
+
+        self.name = name
+    }
+}
+
+struct Condition: FromExpression {
+    alias Function = (Order) -> Bool
+
+    let value: any Any
+
+    const init(_ expression: Expression<(Order) -> Bool>) throws(ExpressionError) {
+        guard case .Binary(_, _, let right) = expression.body.kind, case .Captured(let held) = right.kind else {
+            throw ExpressionError("a value is wanted here", at: expression.body)
+        }
+
+        value = held
+    }
+}
+
+struct Plan {
+    var values: (any Any)[] = []
+    var includes: String[] = []
+
+    const fn including(_ name: String) -> Plan {
+        var plan = self
+        plan.includes.append(name)
+        return plan
+    }
+}
+
+enum Bad: Error { Row }
+
+fn cell(_ row: Int[], _ number: Int, _ place: Int) throws(Bad) -> Int {
+    if number >= row.count {
+        throw Bad.Row
+    }
+
+    return row[number] + place
+}
+
+struct Query<R> {
+    let plan: Plan
+    let read: (Int[], Int) throws(Bad) -> R
+
+    const init(_ plan: Plan, _ read: @escaping (Int[], Int) throws(Bad) -> R) {
+        self.plan = plan
+        self.read = read
+    }
+
+    const fn filter(_ condition: Condition) -> Query<R> {
+        var plan = self.plan
+        plan.values.append(condition.value)
+        return Query<R>(plan, read)
+    }
+
+    const fn byLets(_ path: Name) -> Query<(R, Int)> {
+        let plan = self.plan.including(path.name)
+        let first = read
+        let number = plan.includes.count - 1
+        return Query<(R, Int)>(plan) { (row, place) throws(Bad) in (try first(row, place), try cell(row, number, place)) }
+    }
+
+    const fn byParameters(_ path: Name) -> Query<(R, Int)> {
+        let plan = self.plan.including(path.name)
+        return joined(plan, read, plan.includes.count - 1)
+    }
+}
+
+const fn joined<R>(_ plan: Plan, _ first: @escaping (Int[], Int) throws(Bad) -> R, _ number: Int) -> Query<(R, Int)> {
+    return Query<(R, Int)>(plan) { (row, place) throws(Bad) in (try first(row, place), try cell(row, number, place)) }
+}
+
+protocol Part<V> {
+    fn read(_ row: Int[], _ place: Int) throws(Bad) -> V
+}
+
+struct Whole: Part<Int> {
+    const init() { }
+    fn read(_ row: Int[], _ place: Int) throws(Bad) -> Int => row[0]
+}
+
+struct With<R>: Part<(R, Int)> {
+    let first: any Part<R>
+    let number: Int
+
+    const init(_ first: any Part<R>, _ number: Int) {
+        self.first = first
+        self.number = number
+    }
+
+    fn read(_ row: Int[], _ place: Int) throws(Bad) -> (R, Int) => (try first.read(row, place), try cell(row, number, place))
+}
+
+struct Structs<R> {
+    let plan: Plan
+    let part: any Part<R>
+
+    const init(_ plan: Plan, _ part: any Part<R>) {
+        self.plan = plan
+        self.part = part
+    }
+
+    const fn filter(_ condition: Condition) -> Structs<R> {
+        var plan = self.plan
+        plan.values.append(condition.value)
+        return Structs<R>(plan, part)
+    }
+
+    const fn including(_ path: Name) -> Structs<(R, Int)> {
+        let plan = self.plan.including(path.name)
+        return Structs<(R, Int)>(plan, With<R>(part, plan.includes.count - 1))
+    }
+}
+
+const orders = Query<Int>(Plan()) { (row, place) throws(Bad) in row[0] }
+const structs = Structs<Int>(Plan(), Whole())
+
+@inline(never)
+fn lets(_ id: Int) -> Query<((Int, Int), Int)> => orders.filter { $0.id == id }.byLets { $0.id }.byLets { $0.customer }
+
+@inline(never)
+fn parameters(_ id: Int) -> Query<((Int, Int), Int)> => orders.filter { $0.id == id }.byParameters { $0.id }.byParameters { $0.customer }
+
+@inline(never)
+fn ofStructs(_ id: Int) -> Structs<((Int, Int), Int)> => structs.filter { $0.id == id }.including { $0.id }.including { $0.customer }
+
+fn allocations<R>(_ make: () -> R) -> Int {
+    let before = MemoryStatistics.current().allocations
+    let made = make()
+    let after = MemoryStatistics.current().allocations
+    blackBox(made)
+    return after - before
+}
+
+fn main() {
+    let id = blackBox(7)
+    let (kept, given, plain) = (allocations { lets(id) }, allocations { parameters(id) }, allocations { ofStructs(id) })
+    print("\(kept == given) \(kept <= plain)")
+    print("\(try! lets(id).read([40, 50], 2)) \(try! parameters(id).read([40, 50], 2)) \(try! ofStructs(id).part.read([40, 50], 2))")
+    print("\(lets(id).plan.includes) \(lets(id).plan.values.count)")
+}

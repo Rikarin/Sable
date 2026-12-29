@@ -286,6 +286,48 @@ static bool as_another_user(const ProcessSpec *spec) {
     return spec->has_user && (geteuid() == 0 || (spec->user != (int64_t)getuid() && spec->user != (int64_t)geteuid()));
 }
 
+// What a program that is about to be another one leaves of its own: called
+// between a fork and an exec too, and so with calls alone that are safe there.
+static void forget_signals(void) {
+    // This program's handlers are not the new one's, and are not to run
+    // here: signals are blocked until they are all gone. A signal it
+    // ignores stays ignored, as nohup has it, but for SIGPIPE, which a
+    // program counts on. A default with flags left on it is made plain:
+    // macOS keeps SA_SIGINFO and SA_NODEFER on a handler an exec reset, and
+    // hands them on through the next.
+    for (int number = 1; number < NSIG; number++) {
+        struct sigaction action;
+        if (sigaction(number, NULL, &action) == 0 && (action.sa_handler != SIG_DFL || action.sa_flags != 0)
+            && (action.sa_handler != SIG_IGN || number == SIGPIPE)) {
+            memset(&action, 0, sizeof action);
+            action.sa_handler = SIG_DFL;
+            sigaction(number, &action, NULL);
+        }
+    }
+
+    sigset_t none;
+    sigemptyset(&none);
+    sigprocmask(SIG_SETMASK, &none, NULL);
+}
+
+static void close_rest_on_exec(void) {
+    // Whatever else is open, the runtime's or not: 5.11's close_range,
+    // where the kernel has it, marks it all closed on exec.
+#if defined(__linux__)
+#ifndef SYS_close_range
+#define SYS_close_range 436
+#endif
+    syscall(SYS_close_range, 3u, ~0u, 4u /* CLOSE_RANGE_CLOEXEC */);
+#elif defined(__APPLE__)
+    // macOS has no close_range: each that may be open marked, one by one,
+    // as far as a program may open them by default.
+    int last = getdtablesize();
+    for (int fd = 3; fd < (last < 65536 ? last : 65536); fd++) {
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+#endif
+}
+
 #if PROCESS_CAN_FORK
 // Where the child stopped — its exec, its directory, or becoming what it was
 // asked to be — and why, for the parent.
@@ -318,26 +360,7 @@ typedef struct StartFailure {
 __attribute__((noinline)) _Noreturn static void child_start(const ProcessSpec *spec, const char *program, char **environment, const int streams[3],
     const void *processors, int failed) {
     StartFailure failure = { START_AT_SETUP, 0 };
-
-    // This program's handlers are not the new one's, and are not to run
-    // here: signals are blocked until they are all gone. A signal it
-    // ignores stays ignored, as nohup has it, but for SIGPIPE, which a
-    // program counts on. A default with flags left on it is made plain:
-    // macOS keeps SA_SIGINFO and SA_NODEFER on a handler an exec reset, and
-    // hands them on through the next.
-    for (int number = 1; number < NSIG; number++) {
-        struct sigaction action;
-        if (sigaction(number, NULL, &action) == 0 && (action.sa_handler != SIG_DFL || action.sa_flags != 0)
-            && (action.sa_handler != SIG_IGN || number == SIGPIPE)) {
-            memset(&action, 0, sizeof action);
-            action.sa_handler = SIG_DFL;
-            sigaction(number, &action, NULL);
-        }
-    }
-
-    sigset_t none;
-    sigemptyset(&none);
-    sigprocmask(SIG_SETMASK, &none, NULL);
+    forget_signals();
 
     // Its session or group, and its priority and processors, while it is
     // still this program's user, who may have more of them than it will.
@@ -402,21 +425,7 @@ __attribute__((noinline)) _Noreturn static void child_start(const ProcessSpec *s
         }
     }
 
-    // Whatever else is open, the runtime's or not: 5.11's close_range,
-    // where the kernel has it, marks it all closed on exec.
-#if defined(__linux__)
-#ifndef SYS_close_range
-#define SYS_close_range 436
-#endif
-    syscall(SYS_close_range, 3u, ~0u, 4u /* CLOSE_RANGE_CLOEXEC */);
-#elif defined(__APPLE__)
-    // macOS has no close_range: each that may be open marked, one by one,
-    // as far as a program may open them by default.
-    int last = getdtablesize();
-    for (int fd = 3; fd < (last < 65536 ? last : 65536); fd++) {
-        fcntl(fd, F_SETFD, FD_CLOEXEC);
-    }
-#endif
+    close_rest_on_exec();
 
     if (spec->directory != NULL && chdir(spec->directory) != 0) {
         failure.at = START_AT_DIRECTORY;
@@ -659,6 +668,16 @@ static bool user_group(uid_t user, gid_t *group) {
     char *name = user_record(user, false, group);
     free(name);
     return name != NULL;
+}
+
+// This process is the program from now on, with the arguments; returns only
+// where it cannot be.
+static void process_become(const char *program, char **arguments) {
+    pthread_mutex_lock(&spawn_lock);
+    forget_signals();
+    close_rest_on_exec();
+    execv(program, arguments);
+    pthread_mutex_unlock(&spawn_lock);
 }
 
 static bool process_start(const ProcessSpec *asked, PlatformProcess *process, PlatformPipe pipes[3], ProcessError *error) {

@@ -90,7 +90,7 @@ public final class VersionLoops: SilFunctionPass {
 
     /// The summary, made of the bodies as they are before any is run.
     public fn prepare(_ silModule: SilModule) {
-        _ = summaryOf(silModule)
+        _ = summaries.of(silModule)
     }
 
     /// The most instructions a loop may have to be copied: a copy is all code size, and a big body gains little from vectorizing.
@@ -99,20 +99,7 @@ public final class VersionLoops: SilFunctionPass {
     /// The fewest turns for which a loop whose overflow is checked after it runs as the copy rather than as written.
     static let shortLoop: Int = 16
 
-    var summaries: (silModule: SilModule, writes: FieldWrites)[] = []
-
-    /// The summary of what each function of the module may write, made once for this pass.
-    fn summaryOf(_ silModule: SilModule) -> FieldWrites {
-        for known in summaries {
-            if known.silModule === silModule {
-                return known.writes
-            }
-        }
-
-        let writes = BorrowFields.summarize(silModule)
-        summaries.append((silModule: silModule, writes: writes))
-        return writes
-    }
+    let summaries = FieldSummaries()
 
     /// An array a loop indexes, and how: at an offset above or below the
     /// index, scaled, or at a U8's or U16's span.
@@ -139,6 +126,9 @@ public final class VersionLoops: SilFunctionPass {
         let arrays: Indexed[]
         let offsets: BuiltinInst[]
         let liveOut: SilValue[]
+
+        /// The blocks past the loop that its copy has a copy of too: a trap's, entered with a slot of the loop's live.
+        var ends: SilBlock[] = []
 
         /// The appends whose room is checked before the loop, and each
         /// local array they append to with how many of them a turn makes.
@@ -202,7 +192,7 @@ public final class VersionLoops: SilFunctionPass {
                 instructions.append(contentsOf: block.instructions)
             }
 
-            return BorrowFields.mayWrite(silModule, instructions, self.summaryOf(silModule), ignoring: none)
+            return BorrowFields.mayWrite(silModule, instructions, self.summaries.of(silModule), ignoring: none)
         }
 
         // One loop at a time, what is known of the others kept as each copy changes the function.
@@ -600,7 +590,25 @@ public final class VersionLoops: SilFunctionPass {
             return none
         }
 
+        // A way out taken with a slot of the loop's live is for one of the two alone: a trap's gets a copy of its
+        // own, and with any other the loop stays as it is.
+        var ends = body.leftWithSlots()
+        if !ends.isEmpty {
+            let last = Set(VersionWrites.ends(body, nest.predecessors))
+            if ends.contains(where: { $0 === leave || !last.contains($0) }) {
+                return none
+            }
+
+            var known = Set(ends)
+            var i = 0
+            while i < ends.count {
+                ends.append(contentsOf: ends[i].successors.filter({ known.insert($0) }))
+                i += 1
+            }
+        }
+
         let loop = Loop(header, body, preheader, test, index, bound, accesses, arrays, offsets, liveOut)
+        loop.ends = ends
         loop.appends = appends
         loop.appended = appended
         loop.descending = descending
@@ -1648,7 +1656,9 @@ public final class VersionLoops: SilFunctionPass {
         var blocks: Dictionary<SilBlock, SilBlock> = [:]
         var copies = Set<SilBlock>()
         var values: Dictionary<SilValue, SilValue> = [:]
-        let originals = nest.inOrder(body.blocks)
+        var copying = body.blocks
+        copying.append(contentsOf: loop.ends)
+        let originals = nest.inOrder(copying)
 
         for original in originals {
             let copy = function.addBlock()

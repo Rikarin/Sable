@@ -1,173 +1,41 @@
 module Main
 
-// src/Sable.Driver/Commands/CompletionsCommand.cs: 'sable completions
-// <bash|zsh|fish>', a script that completes sable's commands and each
-// command's subcommands and options in that shell, made from what the
-// commands declare they take (Commands.sb, ArgumentParser.switches), and
-// the names of the packages' commands found where it is run
-// (ExternalCommands.sb).
+// 'sable completions <bash|zsh|fish|powershell>': the library's script for
+// that shell (ArgumentParser.completionScript), of the parser that reads
+// the command line (Commands.sb), so that each command and subcommand
+// completes to what it takes and no more (#6190), with the names of the
+// packages' commands found where it is run (ExternalCommands.sb).
 
 import Sable.CommandLine
-import Sable.Text
 
 struct CompletionsCommand {
-    /// The switches every command takes: 'sable''s own.
-    static var globalFlags: String[] => Commands.sable.switches()
-
     /// 'sable completions <shell>' (Commands.sb).
     static fn run(_ parsed: ParsedArguments) -> Int {
-        let shell = parsed.value("shell") ?? ""
-        if shell == "bash" {
-            Lines.write(CompletionsCommand.bash())
-        } else if shell == "zsh" {
-            Lines.write(CompletionsCommand.zsh())
-        } else if shell == "fish" {
-            Lines.write(CompletionsCommand.fish())
-        } else {
-            return ToolCommands.badUsage("completions", "there are completions for bash, zsh and fish, not for '\(shell)'")
+        let named = parsed.value("shell") ?? ""
+        guard let shell = try? CompletionShell.parse(named) else {
+            return ToolCommands.badUsage("completions", "there are completions for bash, zsh, fish and powershell, not for '\(named)'")
         }
 
+        Lines.write(CompletionsCommand.script(shell, ExternalCommands.names()))
         return 0
     }
 
-    /// The switches a command and its subcommands take, each once, but
-    /// those every command takes.
-    static fn optionsOf(_ command: ArgumentParser) -> String[] {
-        let global = CompletionsCommand.globalFlags
-        var all = command.switches()
-        for subcommand in command.subcommands {
-            all.append(contentsOf: subcommand.switches())
-        }
-
-        var found: String[] = []
-        for option in all {
-            if !found.contains(option) && !global.contains(option) {
-                found.append(option)
-            }
-        }
-
-        return found
-    }
-
-    /// What a command's arguments complete to: its subcommands, its
-    /// options, then those every command takes.
-    static fn wordsOf(_ command: ArgumentParser) -> String {
-        var words = command.subcommands.map { $0.name }
-        words.append(contentsOf: CompletionsCommand.optionsOf(command))
-        words.append(contentsOf: CompletionsCommand.globalFlags)
-        return words.joined(separator: " ")
-    }
-
-    /// The commands' names, then those of packages found here
-    /// (ExternalCommands).
-    static fn names(_ external: String[]) -> String {
-        var names = Commands.all.map({ $0.name })
-        names.append(contentsOf: external)
-        return names.joined(separator: " ")
-    }
-
-    static fn bash() -> String {
-        let external = ExternalCommands.names()
-        let builder = TextBuilder()
-        builder.append("# sable completions for bash: eval \"$(sable completions bash)\"\n")
-        builder.append("_sable() {\n")
-        builder.append("    local cur=\"${COMP_WORDS[COMP_CWORD]}\" command=\"\" i\n")
-        builder.append("    for ((i = 1; i < COMP_CWORD; i++)); do\n")
-        builder.append("        case \"${COMP_WORDS[i]}\" in -*) ;; *) command=\"${COMP_WORDS[i]}\"; break ;; esac\n")
-        builder.append("    done\n")
-        builder.append("    local words\n")
-        builder.append("    case \"$command\" in\n")
-        builder.append("        \"\") words=\"\(CompletionsCommand.names(external)) help \(CompletionsCommand.globalFlags.joined(separator: " "))\" ;;\n")
+    /// The shell's script, with the commands of packages named.
+    static fn script(_ shell: CompletionShell, _ external: String[]) -> String {
+        // 'help' takes any command's name.
+        var help = ArgumentParser("help", about: "show a command's arguments")
+        var parser = GlobalOptions.declare(ArgumentParser("sable")).version("", short: 'V')
         for command in Commands.all {
-            builder.append("        \(command.name)) words=\"\(CompletionsCommand.wordsOf(command))\" ;;\n")
-        }
-
-        builder.append("        help) words=\"" + CompletionsCommand.names(external) + "\" ;;\n")
-        builder.append("    esac\n")
-        builder.append("    COMPREPLY=($(compgen -W \"$words\" -- \"$cur\"))\n")
-        builder.append("    case \"$cur\" in -*) ;; *) [[ -n \"$command\" ]] && COMPREPLY+=($(compgen -f -- \"$cur\")) ;; esac\n")
-        builder.append("}\n")
-        builder.append("complete -F _sable sable\n")
-        return builder.build()
-    }
-
-    static fn zsh() -> String {
-        let external = ExternalCommands.names()
-        let builder = TextBuilder()
-        builder.append("#compdef sable\n")
-        builder.append("# sable completions for zsh: sable completions zsh > \"${fpath[1]}/_sable\"\n")
-        builder.append("_sable() {\n")
-        builder.append("    local -a commands\n")
-        builder.append("    commands=(\n")
-        for command in Commands.all {
-            let summary = command.about.replacing("'", with: "'\\''").replacing(":", with: "\\:")
-            builder.append("        '\(command.name):\(summary)'\n")
+            parser = parser.subcommand(command)
+            help = help.subcommand(ArgumentParser(command.name, about: command.about))
         }
 
         for name in external {
-            builder.append("        '\(name):\(ExternalCommands.executable(name))'\n")
+            let about = ExternalCommands.executable(name)
+            parser = parser.subcommand(ArgumentParser(name, about: about).passThrough("arguments"))
+            help = help.subcommand(ArgumentParser(name, about: about))
         }
 
-        builder.append("        'help:show a command'\"'\"'s arguments'\n")
-        builder.append("    )\n")
-        builder.append("    if (( CURRENT == 2 )); then\n")
-        builder.append("        _describe 'command' commands; compadd -- \(CompletionsCommand.globalFlags.joined(separator: " "))\n")
-        builder.append("        return\n")
-        builder.append("    fi\n")
-        builder.append("    case \"${words[2]}\" in\n")
-        for command in Commands.all {
-            builder.append("        \(command.name)) compadd -- \(CompletionsCommand.wordsOf(command)); _files ;;\n")
-        }
-
-        builder.append("        help) _describe 'command' commands ;;\n")
-        builder.append("    esac\n")
-        builder.append("}\n")
-        builder.append("_sable \"$@\"\n")
-        return builder.build()
-    }
-
-    static fn fish() -> String {
-        let external = ExternalCommands.names()
-        let builder = TextBuilder()
-        builder.append("# sable completions for fish: sable completions fish > ~/.config/fish/completions/sable.fish\n")
-        builder.append("complete -c sable -f\n")
-        for command in Commands.all {
-            let summary = command.about.replacing("'", with: "\\'")
-            builder.append("complete -c sable -n '__fish_use_subcommand' -a '\(command.name)' -d '\(summary)'\n")
-        }
-
-        for name in external {
-            builder.append("complete -c sable -n '__fish_use_subcommand' -a '\(name)' -d '\(ExternalCommands.executable(name))'\n")
-        }
-
-        builder.append("complete -c sable -n '__fish_seen_subcommand_from help' -a '\(CompletionsCommand.names(external))'\n")
-        for command in Commands.all {
-            if !command.subcommands.isEmpty {
-                builder.append("complete -c sable -n '__fish_seen_subcommand_from \(command.name)' -a '\(command.subcommands.map({ $0.name }).joined(separator: " "))'\n")
-            }
-
-            for option in CompletionsCommand.optionsOf(command) {
-                // fish's -l is a long option, -s a one-letter one, -o one
-                // dash and several letters (-O0).
-                var flag = ""
-                if option.hasPrefix("--") {
-                    flag = "-l '\(option.slice(from: 2, to: option.count))'"
-                } else if option.count == 2 {
-                    flag = "-s '\(option.slice(from: 1, to: option.count))'"
-                } else {
-                    flag = "-o '\(option.slice(from: 1, to: option.count))'"
-                }
-
-                builder.append("complete -c sable -n '__fish_seen_subcommand_from \(command.name)' \(flag) -F\n")
-            }
-        }
-
-        for option in CompletionsCommand.globalFlags {
-            if option.hasPrefix("--") {
-                builder.append("complete -c sable -l '\(option.slice(from: 2, to: option.count))'\n")
-            }
-        }
-
-        return builder.build()
+        return parser.subcommand(help).completionScript(for: shell)
     }
 }

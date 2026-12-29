@@ -5,7 +5,9 @@ module Compiler.Syntax
 // with the file's imports. A block whose info string says 'ignore'
 // ('```sable ignore'), and one of another language, is not one. What else
 // the info string says after 'sable' is the example's: the systems it is
-// for, and when it is skipped (DocExamples, #665).
+// for, and when it is skipped (DocExamples, #665). And the text of a
+// declaration's doc comment, which hover, completion and 'sable doc' show:
+// the lines of both are read here, by one rule (#6226).
 
 import Sable.Syntax
 import Sable.Text
@@ -33,6 +35,32 @@ public struct DocComment {
 
     /// Where it ends in the file.
     public let end: Int
+
+    /// What the doc comments right before a node say, without their markers;
+    /// none where there is none. One after another are read as one, and an
+    /// ordinary comment after them has them be of something else.
+    public static fn text(before node: SyntaxNode) -> String? {
+        guard let first = node.firstToken else {
+            return none
+        }
+
+        var lines: String[] = []
+        for trivia in first.green.leadingTrivia {
+            if trivia.kind == SableKind.DocCommentTrivia.raw {
+                let isBlock = trivia.text.hasPrefix("/*")
+                let read = isBlock ? DocExampleBlocks.blockLines(trivia.text, 1, 0) : [DocExampleBlocks.line(1, trivia.text, 0, 3)]
+                lines.append(contentsOf: read.map { $0.text.trimmedEnd() })
+            } else if trivia.kind == SableKind.LineCommentTrivia.raw || trivia.kind == SableKind.BlockCommentTrivia.raw {
+                lines = []
+            }
+        }
+
+        guard let start = lines.firstIndex(where: { !$0.isEmpty }), let end = lines.lastIndex(where: { !$0.isEmpty }) else {
+            return none
+        }
+
+        return lines[start...end].joined(separator: "\n")
+    }
 }
 
 /// The examples of doc comments.
@@ -114,7 +142,8 @@ public struct DocExampleBlocks {
 
     /// The lines of a '/** */', which starts on a line and at a column of
     /// it. A '*' that every line after the first begins with is the
-    /// comment's, not the text's.
+    /// comment's, not the text's; nor, where they have none, is the
+    /// indentation all of them share.
     static fn blockLines(_ comment: String, _ first: Int, _ column: Int) -> DocLine[] {
         let closed = comment.hasSuffix("*/") && comment.utf8Count >= 5
         let inner = Lexer.slice(comment, 0, comment.utf8Count - (closed ? 2 : 0))
@@ -128,6 +157,13 @@ public struct DocExampleBlocks {
             return !text.isEmpty && !text.hasPrefix("*")
         })
 
+        var shared: U8[]? = none
+        for line in written.dropFirst(1) where !isStarred && !line.trimmed().isEmpty {
+            let blanks = line.utf8Bytes().prefix(while: { $0 == 0x20 || $0 == 0x09 })
+            shared = shared.map { $0.prefix($0.commonPrefixLength(with: blanks)) } ?? blanks
+        }
+
+        let margin = shared?.count ?? 0
         var lines: DocLine[] = []
         for (i, line) in written.enumerated() {
             let indented = line.utf8Count - line.trimmedStart().utf8Count
@@ -136,7 +172,8 @@ public struct DocExampleBlocks {
             } else if isStarred && indented < line.utf8Count {
                 lines.append(DocExampleBlocks.line(first + i, line, 0, indented + 1))
             } else {
-                lines.append(DocLine(line: first + i, prefix: 0, text: line))
+                let cut = indented < margin ? indented : margin
+                lines.append(DocLine(line: first + i, prefix: cut, text: Lexer.slice(line, cut, line.utf8Count)))
             }
         }
 

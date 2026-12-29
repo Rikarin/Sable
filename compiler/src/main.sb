@@ -1,11 +1,12 @@
 module Main
 
-// The Sable compiler written in Sable (#496), as far as it is ported:
+// The Sable compiler, 'sable': its entry point, and 'sable dump', which writes
+// each layer's output as text for the compiler's own tests
+// (tests/compiler/README.md):
 //
 //     sable dump tokens|tree <file.sb|directory>... [-O]
 //
-// writes what 'sable dump' of the C# compiler writes, byte for byte, which
-// tools/selfhost/compare.py checks.
+// the tokens and the tree of each file, then its syntax diagnostics.
 //
 //     sable dump symbols <file.sb|directory>... [-O]
 //
@@ -27,8 +28,7 @@ module Main
 //
 //     sable dump interface <module>... [-O]
 //
-// a module of the standard library's interface, as the C# compiler's
-// 'sable dump interface' writes it (InterfaceDump.sb).
+// a module of the standard library's interface (InterfaceDump.sb).
 //
 //     sable dump reparse <file.sb|directory>... [-O]
 //
@@ -37,67 +37,20 @@ module Main
 //
 //     sable dump sil <file.sb> [--each-pass] [-O<level>]
 //
-// the SIL the program lowers to, as the C# compiler's 'sable dump sil'
-// writes it: after the passes of the opt-level (-O0, the default, to -Oz;
-// -O is -O2), or after lowering and after each pass.
+// the SIL the program lowers to: after the passes of the opt-level (-O0,
+// the default, to -Oz; -O is -O2), or after lowering and after each pass.
 //
-//     sable dump ir <file.sb> [-O<level>]
+//     sable dump ir <file.sb> [--after-llvm] [-O<level>]
+//     sable dump asm <file.sb> [-O<level>]
 //
-// the LLVM IR the program compiles to for this machine, as the C#
-// compiler's 'sable dump ir' writes it.
+// the LLVM IR the program compiles to for this machine, and its assembly.
 //
-//     sable build <file.sb> [-o <output>] [--emit sil|llvm-ir|obj|staticlib|dylib] [-O<level>] [-g] [--target <triple>] ...
-//     sable run <file.sb> [-O<level>] [-g] [-- <arguments>]
-//
-// the program built (by default at -O2, for this machine) with the
-// runtime, and run (BuildCommand.sb); without a file, the package in this
-// directory or the nearest above it (PackageCommand.sb).
-//
-//     sable test [--bless]
-//
-// the generator snapshot cases of the package in this directory or the
-// nearest above it (TestCommand.sb); its tests are not run yet.
-//
-//     sable interpret <file.sb> [--steps <limit>] [-- <arguments>]
-//
-// the program run in the SIL interpreter (InterpretCommand.sb).
-//
-//     sable bindgen [--objc] <header.h>... [-o <file.sb>] [--module <name>] ...
-//     sable bindgen --cpp <header>... [-o <file.sb>] [--shim <file.cpp>] ...
-//
-// Sable declarations for C (or C++) headers, as clang reads them
-// (Driver/Bindgen).
-//
-//     sable fmt|explain|completions|doc|lint|fix|diag|tree ...
-//
-// the source tools, the lints and their fixes (LintCommand.sb), a running
-// program's diagnostics (DiagCommand.sb) and the package graph
-// (ToolCommands.sb), and 'sable --help', 'sable help <command>' and 'sable
-// --version' as the C#'s Program.cs answers them. The command line is read
-// once, by the parser of every command (Commands.sb), which takes the
-// options every command takes (-q, -v, --color, --message-format, -j,
-// --offline) from anywhere (GlobalOptions.sb, ConsoleOutput.sb).
-//
-//     sable lsp [--stdio]
-//
-// the language server, over standard input and output (LanguageServer/).
-//
-//     sable cache list|prune [--max-age <days>]|clean|warm ...
-//     sable clean
-//
-// the package and build cache, and the package's target directory
-// (CacheCommand.sb).
-//
-//     sable check [<file.sb>|<directory>] [-p <member>]
-//
-// type-checks a file, a directory's files as one program, or the package
-// in this directory, as the C# compiler's 'sable check' does (CheckCommand.sb).
-//
-//     sable repl|debug|toolchain|target|tool ...
-//
-// the session (Driver/Repl), lldb on a program (DebugCommand.sb), the
-// toolchains and sysroots installed (ToolchainCommand.sb, TargetCommand.sb)
-// and a package's tools (ToolCommand.sb).
+// The command line is read once, by the parser of every command
+// (Driver/Commands.sb, which has their help too), and takes the options every
+// command takes (-q, -v, --color, --message-format, -j, --offline) from
+// anywhere (GlobalOptions.sb, ConsoleOutput.sb). 'runCommand' below names
+// where each command is; those of the source tools and of packages are
+// ToolCommands.sb's.
 
 import Compiler.CodeGen
 import Compiler.SIL
@@ -113,7 +66,7 @@ import Sable.Text
 /// Tells the runtime the compiler is a tool (runtime/leaks.c): its own
 /// objects are not tracked for SABLE_CHECK_LEAKS nor counted for
 /// SABLE_STATS, which are the programs' it builds and runs, and which they
-/// are given. The C# driver is .NET, which neither reaches.
+/// are given.
 @extern("c", "sable_runtime_tool")
 fn runtimeIsTool()
 
@@ -142,8 +95,7 @@ fn command() -> Int {
     // read from disk; one that cannot be is an error, never the embedded
     // ones, whatever the command line asks.
     if let problem = LibrarySource.problem() {
-        Lines.fail("\(problem)")
-        return 2
+        return refuse(problem, given)
     }
 
     // The command line, read once: the options every command takes, from
@@ -161,8 +113,7 @@ fn command() -> Int {
 
     let (global, badOption) = GlobalOptions.read(parsed)
     guard let globalOptions = global else {
-        Lines.fail(badOption ?? "")
-        return 2
+        return refuse(badOption ?? "", given)
     }
 
     GlobalOptions.apply(globalOptions)
@@ -181,8 +132,17 @@ fn command() -> Int {
     LlvmCompile.finish()
     // Ended as an exit, not a return: what the compiler still holds is no
     // leak, and SABLE_CHECK_LEAKS, which a test sets for the program 'sable
-    // run' starts, is not the compiler's to report (the C# driver's is not).
+    // run' starts, is not the compiler's to report.
     Runtime.exit(code)
+}
+
+/// Why no command is run, said in the format the command line asks for,
+/// which has not been read whole; 2.
+fn refuse(_ problem: String, _ given: String[]) -> Int {
+    GlobalOptions.installFormat(of: given)
+    Lines.fail(problem)
+    GlobalOptions.finish()
+    return 2
 }
 
 fn runCommand(_ parsed: ParsedArguments) -> Int {
@@ -236,6 +196,13 @@ fn dump(_ parsed: ParsedArguments) -> Int {
 
     if !ofPackage, let option = PackageCommand.firstGiven(parsed, ["package", "bin", "locked"]) {
         return ToolCommands.badUsage("dump", "'\(option)' is for a package, and '\(parsed.values("inputs")[0])' is dumped by itself")
+    }
+
+    // A program is lowered from one file, or from a package's.
+    let given = parsed.values("inputs")
+    let isLowered = layer == "sil" || layer == "ir" || layer == "asm"
+    if isLowered && !ofPackage && (given.count > 1 || Directory.exists(given[0])) {
+        return ToolCommands.badUsage("dump", "'sable dump \(layer)' takes one file, and was given \(given.count > 1 ? "'\(given[0])' and '\(given[1])'" : "the directory '\(given[0])'")")
     }
 
     let level = parsed.value("opt-level")
@@ -310,7 +277,7 @@ fn dump(_ parsed: ParsedArguments) -> Int {
             target = held
             options.minimumOs = held.minimumOs
         }
-    } else if inputs.count == 1 && (layer == "sil" || layer == "ir" || layer == "asm") {
+    } else if inputs.count == 1 && isLowered {
         let path = inputs[0]
         program.trees = [SourceFile(path.replacing("\\", with: "/"), .parse(texts[path]!, options), directory: BuildCommand.directoryOf(path))]
     }

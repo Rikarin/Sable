@@ -545,7 +545,9 @@ holds — an object's own class, which may be a subclass of the one boxed
 (`sable_box_value_metadata`) — is asked for Q's witness table
 (`sable_witness_table`, each part's for `any A & B`), and the existential is
 the same box, shared, with that metadata and the tables. `animal as? any
-Named` boxes the object as its static class and asks the same. An instance
+Named` asks the object's own class the same, and boxes the object, as its
+static class, only where it conforms: one that does not costs no allocation
+(#6383). Only a cast to an instance of a generic protocol boxes it first. An instance
 of a generic protocol, `any Producer<Animal>`, which a conformer to
 `Producer<Dog>` may fill by variance, is cast by trying each conforming
 type of the program in turn, with its own table. Where the two instances hold
@@ -666,8 +668,7 @@ so it is held indirectly, and nothing is allocated on the heap for it.
   passes after it treat as any other; what cannot be copied stays generic
   and is called as before, and the generic functions nothing calls any more
   are dropped. `-Os` copies only small functions and calls in loops;
-  `SABLE_SPECIALIZE=0` turns the pass off, and `SABLE_SPECIALIZE_TRACE=1`
-  says why a copy was not made.
+  `SABLE_SPECIALIZE_TRACE=1` says why a copy was not made.
 - A build for size (`-Os`, `-Oz`) then keeps one body of a generic
   function's copies that differ only in the classes they hold references
   to (#639, `ShareLayouts` in compiler/src/SIL/ShareLayouts.sb), as .NET
@@ -1599,7 +1600,7 @@ copy of a library file, and `#if os(...)`/`#if DEBUG`, which decide what the
 library holds for a target and profile. The format is tied to the exact
 compiler that made it, through its identity in every key; nothing is
 promised across compilers, and there are no binary-only packages. A release
-carries the host's archives prebuilt (`sable cache warm --into`); another
+carries the host's archives prebuilt (`sable cache warm --output`); another
 target's are built on first use. An optimized single-file build still
 compiles the library with the program, whole, so that the SIL optimizer sees
 its bodies; a package's release build (ThinLTO) links the archive and lets
@@ -1840,7 +1841,8 @@ Sable.Net           Url (WHATWG URL parsing, as browsers do: WPT's
                     TcpListener TcpStream, UdpSocket (multicast, ECN:
                     EcnCodepoint),
                     UnixListener UnixStream UnixDatagramSocket
-                    (PeerCredentials); Dns, HappyEyeballs (RFC 8305),
+                    (PeerCredentials; a stream's descriptors sent and
+                    received); Dns, HappyEyeballs (RFC 8305),
                     NetworkInterface (below); Ping (PingOptions PingReply
                     PingStatus), RawSocket (IpProtocol), IcmpMessage
                     Ipv4Header Ipv6Header InternetChecksum, NetworkChange
@@ -2476,9 +2478,9 @@ Sable.Diagnostics   Logger (structured, with the current span's ids;
                     category; Sable.Configuration's from `Logging:LogLevel`),
                     LogMessage (a template read once, nothing made below
                     its level; a literal one checked as the program is
-                    compiled, and `@logMessage` functions, whose
-                    placeholders are their parameters, `@sensitive` ones
-                    redacted),
+                    compiled, and `@logMessage` functions, whose level
+                    is a constant and whose placeholders are their
+                    parameters, `@sensitive` ones redacted),
                     Backtrace, Panic, Task.catchingPanic, Debugger; tracing: Tracer (withSpan,
                     startSpan, a parent a SpanParent), Span (made current
                     by withCurrent),
@@ -2744,7 +2746,7 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
   property is `on.name` and `on.setName(_:)`. Where the protocol has a
   property `on`, the mock's is `on_`, and where it has that very method
   `setName(_:)`, or a property of that name, the writes are
-  `on.setName_(_:)`; one with a property `recorder` cannot be mocked. A loose mock (the default)
+  `on.setName_(_:)`; one with a property `recorder` or a method `recorder()` cannot be mocked. A loose mock (the default)
   answers what no stub does with the empty value of its type, where it has
   one; `.Strict` fails the test. A mock is `@immutable`, so Sendable, and may
   be called from any task, by several at once: each call is kept and
@@ -2808,7 +2810,8 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
   test's suite and function in it whichever function asks; a name is given
   once in a test.
   SABLE_UPDATE_SNAPSHOTS=1 (`sable test --bless`) writes it; one that is not
-  there is a failure.
+  there is a failure. `sable test` says which no test uses any more, and
+  `--bless` removes them (docs/05 §5.1).
 - `forAll { (xs: Int[]) in … }` tries a body with a hundred arbitrary values,
   small to large, the same each run unless a seed is given (docs/05 §5.1), and
   shows the simplest it does not hold of, with the seed that makes it again. A value is made from `Choices`, numbers drawn at random
@@ -4496,7 +4499,8 @@ place.
   of a job this program is in where the job lets it, its unsaid streams
   `Null`; `processGroup` in a group (`setpgid`, `CREATE_NEW_PROCESS_GROUP`),
   which `Child.signalGroup` signals (`kill(-group)`; on Windows its job
-  ended, `sable_process_signal_group`); `noWindow` with
+  ended, or for `.Interrupt` and `.Quit` the group sent Ctrl+Break, from the
+  child's console where this program has none, `sable_process_signal_group`); `noWindow` with
   `CREATE_NO_WINDOW`; `userId`, `groupId` (POSIX; a user root gives a
   program without a group brings the one the user database has for it, and
   one that is not there is refused, `ProcessError.NoUser`), `user(_:password:)`
@@ -6539,8 +6543,8 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   descriptor (`ServerEndpoint(descriptor:)`, `systemdSockets()` from
   `LISTEN_FDS`, or those of a name from `LISTEN_FDNAMES`) adopts a listening
   socket systemd opened, TCP's or a Unix one (`TcpListener.adopting`,
-  `UnixListener.adopting`; `UdpSocket` and `UnixDatagramSocket` have the same
-  for a service's own). Each leaves a socket of another kind open; Windows
+  `UnixListener.adopting`; `UdpSocket`, `UnixDatagramSocket`,
+  `TcpStream` and `UnixStream` have the same for a service's own). Each leaves a socket of another kind open; Windows
   and WASI hand none down so.
 - **Conformance.** h2spec and HTTP/1.1 suites are programs of their own that
   are not run here; the tests send their cases frame by frame and byte by
@@ -6847,6 +6851,12 @@ the usage and a pointer to `--help` to the standard error with 2.
 - **Fallbacks.** An option not given is its environment variable's value,
   then its default; `isRequired` makes it an error to have neither.
   `choices` limits its values.
+- **What goes together.** `alone("list", with: ["json"])` refuses anything
+  of the command's beside an option but those named, `excluding(["lib",
+  "bin"])` two of a set (or, `with:` another, one of each), and `requiring("lcov", oneOf: ["coverage"])` an
+  option without what it speaks of: clap's `exclusive`, `conflicts_with` and
+  `requires`. The error names both, as they were given on the command line;
+  defaults and the environment do not count.
 - **Errors.** An unknown option or command suggests the nearest by edits,
   within a third of its length.
 - **Response files.** With `responseFiles()`, `@path` is the file's words,
@@ -7216,6 +7226,40 @@ other libraries, differ:
   `wasm32-wasip1-threads`) opens no socket at all.
 
 `IoError` says why, in cases the systems' codes are sorted into.
+
+*A connection handed to another process.* `takeDescriptor()` takes a socket's
+descriptor out of it, `UnixStream.write(_:descriptors:)` sends it, and
+`adopting(descriptor:)` makes a socket of the one that came (SCM_RIGHTS:
+Linux and macOS). Here a server accepts, and a worker process, connected to it
+over a Unix socket, answers:
+
+```sable
+// Has the worker answer every client that comes.
+fn serve(_ listener: TcpListener, by worker: UnixStream) async throws {
+    while true {
+        let connection = try await listener.accept()
+        // Closed here once it is sent; the worker has its own.
+        try await worker.write([1], descriptors: [try connection.takeDescriptor()])
+    }
+}
+
+// The worker, a process of its own: until the server is gone.
+fn work(for server: UnixStream) async throws {
+    var descriptors: OwnedFd[] = []
+    while !(try await server.read(upTo: 1, descriptors: &descriptors)).isEmpty {
+        var descriptor = descriptors.removeLast()
+        let connection = try TcpStream.adopting(descriptor: Int(descriptor.descriptor))
+        _ = descriptor.release()
+        let request = try await connection.read(upTo: 100)
+        try await connection.write("\(Process.id()) read \(request.count) bytes".utf8Bytes())
+    }
+}
+```
+
+Bytes the client has sent already are not lost by it: the sockets keep none
+of their own, so what no read has given is in the system's buffer, and goes
+with the connection. `AdoptedSocketTests.aWorkerProcessAnswersTheClientsTheServerAccepts`
+runs it as it stands here.
 
 **Ping, raw sockets, changes and statistics** (#226):
 

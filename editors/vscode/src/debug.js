@@ -135,7 +135,7 @@ class Provider {
     }
 
     const plugin = path.join(this.context.globalStorageUri.fsPath, "sable_lldb.py");
-    const written = await sable.run(["debug", "--write-plugin", plugin]);
+    const written = await sable.run(["debug", "--write-plugin", "--output", plugin]);
     const initCommands = [
       // A macOS .dSYM carries the same plugin; it is loaded here instead, and once.
       "settings set target.load-script-from-symbol-file false",

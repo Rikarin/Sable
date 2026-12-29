@@ -303,7 +303,7 @@ struct FuzzCommand {
         options.cobertura = parsed.value("cobertura").map { NativeBuild.fullPath($0) }
         options.debug = parsed.flag("debug")
         options.locked = parsed.flag("locked")
-        options.output = parsed.value("harness-out").map { NativeBuild.fullPath($0) }
+        options.output = parsed.value("output").map { NativeBuild.fullPath($0) }
         options.json = parsed.flag("json") || GlobalOptions.current.messageFormat == "json"
         if let problem = PackageCommand.notAFile(parsed, ["lcov", "cobertura"]) {
             return (options: none, error: problem)
@@ -317,13 +317,12 @@ struct FuzzCommand {
             options.runs = count
         }
 
-        if let value = parsed.value("duration") {
-            guard let duration = FuzzCommand.parseDuration(value) else {
-                return (options: none, error: "--duration takes a time such as 90s, 30m or 8h, not '\(value)'")
-            }
-
-            options.duration = duration
+        let (duration, problem) = TimeOption(name: "duration", unit: "s").of(parsed)
+        if let refused = problem {
+            return (options: none, error: refused)
         }
+
+        options.duration = duration?.totalMilliseconds
 
         for argument in parsed.values("inputs") {
             // After its target, '--replay' takes inputs: a directory's files.
@@ -350,45 +349,6 @@ struct FuzzCommand {
             return (options: none, error: problem)
         }
 
-        var commands = 0
-        for asked in [options.list, options.replay, options.minimize != none, options.status, options.clean, options.output != none] {
-            if asked {
-                commands += 1
-            }
-        }
-
-        if commands > 1 {
-            return (options: none, error: "--list, --replay, --minimize, --status, --clean and --harness-out are each a command of their own")
-        }
-
-        if (options.duration != none || options.runs != none || !options.seeds.isEmpty || options.dictionary != none) && commands > 0 {
-            return (options: none, error: "--duration, --runs, --seeds and --dict say how to fuzz, so they go with fuzzing alone")
-        }
-
-        if options.debug && options.output == none {
-            return (options: none, error: "-g builds a harness to debug, so it goes with --harness-out")
-        }
-
-        if parsed.flag("json") && (options.replay || options.minimize != none || options.clean || options.coverage || options.output != none) {
-            return (options: none, error: "--json goes with fuzzing, --list and --status")
-        }
-
-        if options.coverage && !options.status {
-            return (options: none, error: "--coverage goes with --status: what the saved inputs reach")
-        }
-
-        if (options.lcov != none || options.cobertura != none || !parsed.values("cover").isEmpty) && !options.coverage {
-            return (options: none, error: "--cover, --lcov and --cobertura go with --status --coverage")
-        }
-
-        if (options.crashes || options.fixed) && !options.clean {
-            return (options: none, error: "--crashes and --fixed say what --clean clears, so they go with it")
-        }
-
-        if options.crashes && options.fixed {
-            return (options: none, error: "--clean --crashes clears every failing input, and --clean --fixed those that pass now: one or the other")
-        }
-
         return (options: options, error: none)
     }
 
@@ -409,31 +369,6 @@ struct FuzzCommand {
         }
 
         return value
-    }
-
-    /// A duration, in milliseconds: a whole number with 'ms', 's', 'm' or
-    /// 'h', or none for seconds. FuzzCommand.ParseDuration.
-    static fn parseDuration(_ text: String) -> Int? {
-        var number = text
-        var scale = 1000
-        if text.hasSuffix("ms") {
-            number = String(text.dropLast(2))
-            scale = 1
-        } else if text.hasSuffix("s") {
-            number = String(text.dropLast(1))
-        } else if text.hasSuffix("m") {
-            number = String(text.dropLast(1))
-            scale = 60_000
-        } else if text.hasSuffix("h") {
-            number = String(text.dropLast(1))
-            scale = 3_600_000
-        }
-
-        guard let count = FuzzCommand.digits(number), count > 0, count <= 1_000_000_000 else {
-            return none
-        }
-
-        return count * scale
     }
 
     /// A path as libFuzzer's fork mode can be given it: it starts itself
@@ -610,7 +545,7 @@ struct FuzzCommand {
         }
 
         // Said before anything is compiled: fuzzing and minimizing are
-        // libFuzzer's. '--harness-out' runs inputs alone, for a debugger.
+        // libFuzzer's. '--output' runs inputs alone, for a debugger.
         let engine: FuzzEngine = options.output == none && FuzzBuild.hasLibFuzzer ? .LibFuzzer : .Replay
         if engine == .Replay && !options.list && !options.replay && !options.fixed && options.output == none {
             Lines.fail(FuzzBuild.missingLibFuzzer(NativeBuild.compilerPath, NativeBuild.compilerVersion, NativeBuild.host))
@@ -645,7 +580,7 @@ struct FuzzCommand {
         }
 
         if !options.replay && !options.fixed && chosen.count > 1 && (options.minimize != none || options.output != none || (options.duration == none && options.runs == none)) {
-            let what = options.output != none ? "--harness-out" : options.minimize == none ? "fuzzing with no --duration" : "minimizing"
+            let what = options.output != none ? "--output" : options.minimize == none ? "fuzzing with no --duration" : "minimizing"
             let named = options.target == none ? "there are" : "'\(options.target!)' names"
             Lines.fail("\(what) takes one target, and \(named) \(chosen.count): \(chosen.map { $0.target.name }.joined(separator: ", "))")
             return 1

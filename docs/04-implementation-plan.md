@@ -2972,9 +2972,9 @@ Full design in [05-toolchain.md](05-toolchain.md).
   (`TestRunner.cs`) from what the harness's `--describe` says: several at
   once (`-j`, one per processor by default), each line as its test
   finishes, failures reported in declaration order, the same text the
-  harness's own runner prints; `--timeout <s>` stops and fails a test that
+  harness's own runner prints; `--timeout <time>` stops and fails a test that
   runs longer, and one running over 60 s with no limit is said to be.
-  `--harness-out <path>` (with `-g`) builds the harness and runs nothing, so
+  `--output <path>` (with `-g`) builds the harness and runs nothing, so
   the VS Code Test Explorer's Debug profile starts `<harness> --run-test
   <name>` under the debugger.
 - `sable test --coverage` counts lines with counters in the code
@@ -3469,7 +3469,7 @@ the toolchain:
 - The Test Explorer, from `sable test --list`. A run is one `sable test <names>
   --exact` per package, read as it prints; a failure carries the differing
   values as expected and actual output.
-  A Debug profile builds the package's harness with `-g --harness-out` and
+  A Debug profile builds the package's harness with `-g --output` and
   debugs each selected test in it, one after another.
 - A `sable` debug type. It builds the package (its dev profile has debug
   information) or a lone file with `-g`. It writes the formatter plugin with
@@ -3544,7 +3544,7 @@ loaded in any test.
   `test`, `bench` and `debug` ends with a note naming `sable explain` and the
   codes in it that have a page, as rustc's does; `sable lint` points at it
   under each warning.
-- **`sable doc [paths] [--std] [-p member] [--out dir] [--json] [--open]`**: HTML (index with a
+- **`sable doc [paths] [--std] [-p member] [-o dir] [--json] [--open]`**: HTML (index with a
   filter box, a page per module and per type, signatures rendered from the
   symbols with type names linked, `///` and `//!` comments as light Markdown)
   or a JSON symbol graph (symbols, `memberOf`/`conformsTo`/`extends` edges).
@@ -3745,11 +3745,11 @@ reading the runtime's layouts with loops and checks, are well beyond, and
 CI's lldb 18 has none. There `sable debug --lldbinit >> ~/.lldbinit` keeps
 the plugin in `$SABLE_HOME/lldb/` and adds the line that loads it into every
 lldb (run again after an upgrade, it rewrites the plugin the line names).
-`sable debug <file.sb> [--batch] [-o <command>]… [--
+`sable debug <file.sb> [--batch] [-c <command>]… [--
 <arguments>]` builds with `-g` into a temporary directory and starts lldb
 (`$LLDB`, else `lldb`) with the plugin loaded; in a package, `sable debug
 [--bin name] [-p member]` builds the binary with the dev profile, as `sable
-run` would, and debugs that. `--write-plugin <path.py>` writes the plugin
+run` would, and debugs that. `--write-plugin -o <path.py>` writes the plugin
 out, for an editor's debugger.
 
 *gdb.* A Linux build with debug information carries gdb's printers
@@ -3760,7 +3760,7 @@ loads it from a program in a directory it trusts (`add-auto-load-safe-path`,
 or `set auto-load safe-path` in `~/.config/gdb/gdbinit`); from any other it
 says how to trust it, and shows the values as C's. `sable debug --gdb`
 starts gdb (`$GDB`, else `gdb`) trusting the program; `--write-plugin
-<path.py> --gdb` writes the printers out, for `source`. They show what the
+--gdb -o <path.py>` writes the printers out, for `source`. They show what the
 lldb plugin shows, in gdb's form:
 
 ```
@@ -4129,7 +4129,7 @@ Sable.CodeGen. `sable build` and `sable run` on a package go through it;
   thinks the superclass has no subclasses. An `open` class is dispatched
   dynamically by every unit, whatever subclasses it sees. So does a
   static stored property of a type declared in a body.) Objects are written to a temporary name and renamed into
-  place; past `max(256, 8 × units)` objects the least recently used go (an
+  place; past a size the least recently used go (docs/05 §5.4, `KeptSize`; an
   object's own time is left alone: lldb's debug map checks it).
 - **Parallel.** Files are read, hashed and parsed in parallel; the
   program's declarations are bound while its interface is fingerprinted;

@@ -36,7 +36,7 @@ struct HarnessParts {
         }
 
         let exclusivity = options.exclusivity == none ? "" : "\(options.exclusivity!)"
-        let salt = "\(IncrementalBuild.cacheVersion)|\(CompilerIdentity.executable)|\(LlvmLibrary.identity)|test|exclusivity=\(exclusivity)|docs=\(options.docExamples)|native=\(native.key)"
+        let salt = "\(IncrementalBuild.cacheVersion)|\(CompilerIdentity.executable)|\(LlvmLibrary.identity)|\(IncrementalBuild.switches)|test|exclusivity=\(exclusivity)|docs=\(options.docExamples)|native=\(native.key)"
         let directory = Path.join(Path.join(targetDirectory, "test-parts"), "objects")
         if (try? Directory.create(directory, recursive: true)) == none {
             return none
@@ -55,7 +55,7 @@ struct HarnessParts {
     /// the cost (#1421).
     static fn name(_ directory: String, _ package: String?, _ own: Set<String>, _ options: TestOptions) -> String {
         let of = package.map { "package \($0)" } ?? "files \(own.sorted().joined(separator: " "))"
-        return "test \(NativeBuild.fullPath(directory)) \(of) docs=\(options.docExamples)"
+        return "test \(NativeBuild.withDriveSpelled(NativeBuild.fullPath(directory))) \(of) docs=\(options.docExamples)"
     }
 
     /// Where a fuzz build keeps its parts, under 'root' (target/fuzz/build),
@@ -70,13 +70,13 @@ struct HarnessParts {
             return none
         }
 
-        let salt = "\(IncrementalBuild.cacheVersion)|\(CompilerIdentity.executable)|\(LlvmLibrary.identity)|fuzz|\(FuzzBuild.instrumentation(engine).joined(separator: ","))|native=\(FuzzBuild.harnessOptions.key)"
+        let salt = "\(IncrementalBuild.cacheVersion)|\(CompilerIdentity.executable)|\(LlvmLibrary.identity)|\(IncrementalBuild.switches)|fuzz|\(FuzzBuild.instrumentation(engine).joined(separator: ","))|native=\(FuzzBuild.harnessOptions.key)"
         return UnitPartsContext(CacheKey.checksum(salt), [:], directory)
     }
 
     /// The parts of a fuzz harness written compiled, instrumented for the
     /// engine, and linked with those kept, the runtime and the shim into
-    /// 'output'; the parts not used collected after.
+    /// 'output'; the parts long unused go after.
     static fn buildFuzz(_ program: inout FuzzProgram, _ context: UnitPartsContext, _ output: String, _ engine: FuzzEngine, chosen: Int?) -> NativeBuildResult {
         let native = FuzzBuild.harnessOptions
         let pool = CodegenPool(none)
@@ -97,8 +97,18 @@ struct HarnessParts {
         linked.append(object)
 
         let link = FuzzBuild.link(linked, linked.joined(separator: "\n"), output, engine, link: program.link, linkInputs: program.linkInputs, mutates: program.mutates, chosen: chosen)
-        UnitParts.collect(context, compiler.keys)
+        HarnessParts.keep(context, compiler, object, output)
         return link
+    }
+
+    /// Marks the parts the program known as 'name' was linked of, and holds
+    /// those kept to a size (KeptSize), with the object that registers its
+    /// types.
+    static fn keep(_ context: UnitPartsContext, _ compiler: PartsCompiler, _ registering: String, _ name: String) {
+        UnitParts.markUsed(context, compiler.keys)
+        var used = compiler.paths
+        used.append(registering)
+        KeptSize(cache: Path.directory(context.directory), directories: [Path.fileName(context.directory)]).note(name, used)
     }
 
     /// The harness's module made one unit of a program compiled separately,
@@ -134,8 +144,9 @@ struct HarnessParts {
 
     /// The parts, compiled as they were written, each beside those kept, linked with
     /// them, the object that registers what they made for their types and the runtime,
-    /// to 'executable'; the parts not used collected after.
-    static fn build(_ result: HarnessResult, _ compiler: PartsCompiler, _ executable: String, _ native: NativeOptions) -> NativeBuildResult {
+    /// to 'executable'; the parts long unused go after. 'known': by what
+    /// name, one built for a filter apart from the whole one.
+    static fn build(_ result: HarnessResult, _ compiler: PartsCompiler, _ executable: String, _ native: NativeOptions, known: String) -> NativeBuildResult {
         let target = native.targetOrHost
         if !target.hasRuntime {
             return NativeBuildResult(false, NativeBuild.noRuntime(target))
@@ -166,7 +177,7 @@ struct HarnessParts {
         let linking = steps.begin(.Link, of: packageName, unit: "tests", counts: "objects", total: linked.count)
         let link = NativeObjects.link(linked, executable, options: native)
         linking.end()
-        UnitParts.collect(context, compiler.keys)
+        HarnessParts.keep(context, compiler, object, known)
         return link
     }
 }

@@ -669,13 +669,11 @@ public final class Binder {
 
         var fields: FieldSymbol[] = []
         var given: FieldSymbol[] = []
-        for member in building.members {
-            if let field = member as? FieldSymbol, !field.isStatic, !field.isComputed {
-                if !field.hasInitializer {
-                    fields.append(field)
-                } else if !field.isMutable {
-                    given.append(field)
-                }
+        for field in building.storedFields {
+            if !field.hasInitializer {
+                fields.append(field)
+            } else if !field.isMutable {
+                given.append(field)
             }
         }
 
@@ -1217,6 +1215,30 @@ public final class Binder {
         scopeAtCapture = symbols
     }
 
+    /// Reports a local or a local function and a type of one name that one
+    /// block declares, at the later of the two (#6614).
+    fn reportBesideType(_ name: String, _ symbol: Symbol) {
+        guard let function = containingSymbol as? FunctionSymbol, !function.localTypes.isEmpty, let local = symbol.declarations.first, let written = LocalTypes.statement(of: local) else {
+            return
+        }
+
+        for type in function.localTypes where type.name == name {
+            guard let declaration = type.declarations.first, declaration.root == local.root, LocalTypes.areTogether(declaration, written) else {
+                continue
+            }
+
+            let isLater = declaration.span.start > local.span.start
+            let (later, earlier) = isLater ? (type as Symbol, symbol) : (symbol, type)
+            let at = isLater ? declaration : local
+            var diagnostic = SableDiagnostic.error(.ERR_DuplicateDeclaration, Symbol.nameTokenOf(later, at)?.span ?? at.span, "'\(name)' is already declared in this scope")
+            if let related = earlier.declaredHere("declared first here") {
+                diagnostic.related.append(related)
+            }
+
+            diagnosticBag.add(diagnostic)
+        }
+    }
+
     fn declare(_ name: String, _ symbol: Symbol) {
         // '_' names nothing.
         if name == "" || name == "_" || locals.isEmpty {
@@ -1234,6 +1256,7 @@ public final class Binder {
             return
         }
 
+        reportBesideType(name, symbol)
         names.names.append(name)
         names.symbols.append(symbol)
         declarations += 1
@@ -1587,19 +1610,15 @@ public final class Binder {
         return BoundClosure(value.node, type, symbol, [], body)
     }
 
-    /// 'none', as written, through what converted it: not the '.Some(none)'
-    /// that wraps it in another optional.
+    /// 'none' as written, which has no type of its own: 'Optional.None'
+    /// where nothing says what it wraps is as 'none' is, and 'Int?.None'
+    /// is not.
     static fn isNone(_ expression: BoundExpression) -> Bool {
-        if let conversion = expression as? BoundConversion {
-            return !conversion.wrapsAnOptional && Binder.isNone(conversion.operand)
+        guard let literal = expression.noneLiteral else {
+            return false
         }
 
-        // 'Optional.None' where nothing says what it wraps is as 'none' is.
-        guard let literal = LiteralExpressionSyntax.cast(expression.syntax) else {
-            return expression is BoundLiteral && Binder.isUntypedOptional(expression.type)
-        }
-
-        return literal.token.kind == SableKind.NoneKeyword.raw
+        return LiteralExpressionSyntax.cast(literal.syntax).map({ $0.token.kind == SableKind.NoneKeyword.raw }) ?? Binder.isUntypedOptional(literal.type)
     }
 
     fn bindReturn(_ statement: ReturnStatementSyntax) -> BoundStatement {

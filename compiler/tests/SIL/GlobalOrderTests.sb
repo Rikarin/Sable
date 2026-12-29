@@ -313,6 +313,45 @@ fn whatAFunctionReachesIsFoundOnceForAllTheGlobalsThatCallIt() {
     expect(few > 0 && many <= 2 * few + 20, "\(few) and \(many)")
 }
 
+/// The steps gone to find which of as many globals may need each other,
+/// each read by the next through a protocol. The last reads the first of
+/// two that do.
+fn steppedInAChain(_ count: Int) -> (steps: Int, checked: Set<String>) {
+    var text = "fn main() { }\nlet g0: Int = 1.max(other: 2)\n"
+    for i in 1..<count {
+        text += """
+            protocol Q\(i) { fn get\(i)() -> Int }
+            struct R\(i): Q\(i) { fn get\(i)() -> Int { return g\(i - 1) } }
+            struct S\(i): Q\(i) { fn get\(i)() -> Int { return 2 } }
+            fn q\(i)(_ yes: Bool) -> any Q\(i) { return yes ? R\(i)() : S\(i)() }
+            let g\(i): Int = q\(i)(true).get\(i)()
+
+            """
+    }
+
+    text += """
+        protocol Asked { fn ask() -> Int }
+        struct AsksFirst: Asked { fn ask() -> Int { return first } }
+        struct AsksNone: Asked { fn ask() -> Int { return g\(count - 1) } }
+        fn asked(_ yes: Bool) -> any Asked { return yes ? AsksFirst() : AsksNone() }
+        let first: Int = second + 1
+        let second: Int = asked(false).ask()
+        let last: Int = first + 1
+
+        """
+    let silModule = loweredFiles([text])?.silModule
+    return (steps: silModule?.steppedForRings ?? 0, checked: silModule?.lazyGlobals.filter { $0.hasPrefix("M.") } ?? Set())
+}
+
+@test
+fn whichGlobalsMayNeedEachOtherIsFoundInOneWalk() {
+    // #6376: each global's set of all it reaches was kept, the square of a chain's length.
+    let few = steppedInAChain(500)
+    let many = steppedInAChain(2000)
+    expect(few.steps > 0 && many.steps <= 4 * few.steps + 20, "\(few.steps) and \(many.steps)")
+    expect(few.checked == Set(["M.first", "M.second"]) && many.checked == few.checked, "\(few.checked)")
+}
+
 @test
 fn functionsThatCallOneAnotherReachTheSame() {
     // Each of the three is come to first by some global.
@@ -399,6 +438,78 @@ fn whatAValueMayRunIsLookedForOnceForItsType() {
 
     // As much more for each module, however many there are.
     expect(many - double <= (double - few) * 2 * 11 / 10, "\(few) looked at for 10 modules, \(double) for 20, \(many) for 40")
+}
+
+/// How many types, and what they hold, were looked at for the order in which
+/// a program's globals end: one of each of 'count' classes, which hold any of
+/// those of ten protocols, two of them at once among it, and so each other.
+fn heldAtEnd(_ count: Int) -> Int {
+    var text = """
+        module Main
+
+        @immutable
+        final class Last {
+            deinit { print("gone") }
+        }
+
+        """
+    for i in 0..<10 {
+        text += "protocol P\(i): Sendable { fn go(_ n: Int) -> Int }\n"
+    }
+
+    for i in 0..<count {
+        text += """
+            @immutable
+            final class C\(i): P\(i % 10), P\((i + 1) % 10) {
+                let last: Last = Last()
+                let next: (any P\((i + 3) % 10))? = none
+                let both: (any P\((i + 6) % 10) & P\((i + 7) % 10))? = none
+                fn go(_ n: Int) -> Int => n == 0 ? \(i) : (next?.go(n - 1) ?? 0) + (both?.go(n - 1) ?? 0)
+            }
+            let global\(i): C\(i) = C\(i)()
+
+            """
+    }
+
+    return loweredFiles([text + "fn main() { print(global0.go(3)) }"])?.silModule.lookedForOrder ?? 0
+}
+
+@test
+fn whatATypeHoldsAsItEndsIsLookedForOnce() {
+    // Each global's type walked every type it may hold, for each field again: 400 took ten times as long as 100 (#6597).
+    let few = heldAtEnd(20)
+    let double = heldAtEnd(40)
+    let many = heldAtEnd(80)
+    expect(few > 0, "nothing was looked at")
+    expect(many - double <= (double - few) * 2 * 11 / 10, "\(few) looked at for 20 classes, \(double) for 40, \(many) for 80")
+}
+
+@test
+fn typesThatHoldEachOtherGoWithTheSameDeinits() {
+    // 'One' and 'Two' may hold each other, and so what either's 'deinit' reads goes after both, whichever is asked first.
+    let said = printed([
+        """
+        protocol Part: Sendable { }
+        @immutable
+        final class One: Part {
+            let next: (any Part)?
+            init(_ next: (any Part)?) { self.next = next }
+            deinit { print("one \\(first)") }
+        }
+        @immutable
+        final class Two: Part {
+            let next: (any Part)?
+            init(_ next: (any Part)?) { self.next = next }
+            deinit { print("two \\(second)") }
+        }
+        let one: One = One(Two(none))
+        let two: Two = Two(One(none))
+        let first: String = "first".uppercased()
+        let second: String = "second".uppercased()
+        fn main() { print(one.next != none && two.next != none) }
+        """,
+    ])
+    expect(said == "true\ntwo SECOND\none FIRST\none FIRST\ntwo SECOND\n", said)
 }
 
 let earlyFile = "struct Early {\n    static let name: String = \"a\".uppercased()\n}"

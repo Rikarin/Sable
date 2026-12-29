@@ -75,6 +75,10 @@ A conformance exists only if declared, in the type's declaration or an
 declared only in the module that defines `T` or the module that defines `P`.
 This guarantees at most one conformance per pair, globally, which is what makes
 `any P` sound and makes conformance lookup a static map rather than a search.
+The `T` of the pair is the type as declared, not one construction of it: a
+generic type, all optionals, and all arrays of one kind conform to a protocol
+once, whatever their arguments and whatever the conformance's conditions
+(S3053), so that no two conformances have to be shown never to overlap.
 
 Nor does what a conformance *means* depend on the program it is compiled
 into. The members that meet its requirements, and the protocol's defaults where
@@ -267,10 +271,9 @@ Four words. Values of three words or fewer with trivial copy semantics live
 inline; anything else is boxed on the heap with ARC. This is Swift's layout and
 the three-word threshold is the right one empirically.
 
-**Variable-size types cannot be existentials.** An `@inline_layout` struct with
-a `T[]` field has no statically known size, so it cannot go in the inline
-buffer and cannot be boxed without copying to a fixed layout. This is a
-restriction the programmer sees as a diagnostic, and it is the price of Pillar 5.
+**Variable-size types can be existentials.** An `@inline_layout` struct with
+a `T[]` field has no statically known size, but a value of it is one counted
+object holding its bytes (docs/02 §2.5), and the existential holds that object.
 
 ### An existential as a type argument
 

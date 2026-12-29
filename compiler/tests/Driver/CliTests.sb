@@ -10,7 +10,10 @@ module Main
 //
 //     sable test compiler/src compiler/tests
 
+import Sable.Collections
 import Sable.CommandLine
+import Sable.IO
+import Sable.Process
 import Sable.Testing
 
 @test(arguments: [
@@ -108,25 +111,17 @@ fn aVariableThatIsNoOptionsValueIsRefusedByItsName(_ name: String, _ value: Stri
     expect(isRefused(read) && read.error == "\(name) \(said), not '\(value)'", read.error ?? "read")
 }
 
-/// What 'command's help does not name of what it takes, and its
-/// subcommands'. An option is named by its long name or its short one.
+/// The options of a command and of its subcommands that 'help' does not
+/// name in full, but those every command takes ('global'): the long name
+/// and the letter, though not each level '-O' may be joined to.
 fn unnamedOptions(_ command: ArgumentParser, _ help: String, _ global: String[]) -> String[] {
-    var groups: String[][] = []
-    for word in command.switches() where !global.contains(word) {
-        if word.hasPrefix("--") {
-            groups.append([word])
-        } else if !groups.isEmpty {
-            groups[groups.count - 1].append(word)
-        }
-    }
-
     var missing: String[] = []
-    for names in groups where !names.contains(where: { helpNames(help, $0) }) {
-        missing.append("\(command.name) \(names[0])")
+    for word in command.switches() where !global.contains(word) && (word.hasPrefix("--") || word.count == 2) && !helpNames(help, word) {
+        missing.append("\(command.name): \(word)")
     }
 
     for subcommand in command.subcommands {
-        missing.append(contentsOf: unnamedOptions(subcommand, help + subcommand.help(), global))
+        missing.append(contentsOf: unnamedOptions(subcommand, help, global))
     }
 
     return missing
@@ -157,6 +152,51 @@ fn everyOptionACommandTakesIsNamedInItsHelp() {
     expect(missing.isEmpty, "\(missing)")
 }
 
+/// The letter each option of a command and of its subcommands has, with the
+/// option and where it is.
+fn letters(_ command: ArgumentParser, _ path: String) -> (letter: String, option: String, path: String)[] {
+    var found: (letter: String, option: String, path: String)[] = []
+    var last = ""
+    for word in command.switches() where word != "-h" {
+        if word.hasPrefix("--") {
+            last = word
+        } else if word.count == 2 {
+            found.append((letter: word, option: last, path: path))
+        }
+    }
+
+    for subcommand in command.subcommands {
+        found.append(contentsOf: letters(subcommand, "\(path) \(subcommand.name)"))
+    }
+
+    return found
+}
+
+/// '-o' is '--output' in every command that has it, and no option has a
+/// letter in one command and none in another (#6187).
+@test
+fn aLetterIsShortForOneNameInEveryCommand() {
+    let all = [Commands.all.flatMap { letters($0, $0.name) }, letters(Commands.sable, "sable").filter { $0.path == "sable" }].flatMap { $0 }
+    var differing: String[] = []
+    for one in all {
+        for other in all where one.letter == other.letter && one.option != other.option {
+            differing.append("\(one.letter) is \(one.option) in '\(one.path)' and \(other.option) in '\(other.path)'")
+        }
+    }
+
+    expect(differing.isEmpty, "\(differing)")
+    let lettered = Set(all.map { $0.option })
+    var bare: String[] = []
+    for command in Commands.all.flatMap({ [[$0], $0.subcommands].flatMap { $0 } }) {
+        let has = Set(letters(command, command.name).map { $0.option })
+        for word in command.switches() where word != "--help" && lettered.contains(word) && !has.contains(word) {
+            bare.append("\(command.name): \(word)")
+        }
+    }
+
+    expect(bare.isEmpty, "\(bare)")
+}
+
 /// What is accepted of a program is asked with the same options wherever one
 /// is built or checked (#2890): from one list, so that none is taken and
 /// ignored.
@@ -168,4 +208,35 @@ fn aCheckTakesWhatABuildAccepts() {
             expect(command?.switches().contains("--" + option) == true, "\(name) does not take --\(option)")
         }
     }
+}
+
+/// What bash completes a line of words to, with the script 'sable
+/// completions bash' writes.
+fn bashCompletes(_ words: String) throws -> String[] {
+    let path = FilePath("\(Environment.temporaryDirectory)/sable-cli-completions-\(Process.id()).bash")
+    try File.write(path, CompletionsCommand.script(.Bash, ["greet"]))
+    defer {
+        _ = try? File.remove(path)
+    }
+
+    let done = try Process.run("bash", ["-c", "source '\(path)'\nCOMP_WORDS=(\(words)); COMP_CWORD=$(( ${#COMP_WORDS[@]} - 1 )); COMPREPLY=(); _sable; echo \"${COMPREPLY[*]}\""])
+    return done.output.trimmed().split(separator: ' ')
+}
+
+@test(skip(if: Platform.operatingSystem == .Windows, "bash on Windows may be WSL's, which reads no Windows path"))
+fn bashCompletesASubcommandToItsOwnOptions() throws {
+    let found = try? Process.run("bash", ["-c", "exit 0"])
+    try skip(if: found?.succeeded != true, "there is no bash")
+    let global = Commands.sable.switches().filter { $0.hasPrefix("--") && $0 != "--version" }
+    expect(Set(try bashCompletes("sable cache clean --")) == Set(global))
+    expect(try bashCompletes("sable cache prune --m") == ["--message-format", "--max-age"] || try bashCompletes("sable cache prune --m") == ["--max-age", "--message-format"])
+    expect(try bashCompletes("sable -q cache cl") == ["clean"])
+    expect(try bashCompletes("sable help gr") == ["greet"])
+}
+
+/// The same of the script's text, on every system.
+@test
+fn aSubcommandIsOfferedNoOptionOfAnother() {
+    let lines = CompletionsCommand.script(.Bash, []).split(separator: '\n').filter { $0.contains("'sable cache clean') words=") }
+    expect(lines.count == 1 && !lines[0].contains("--max-age") && !lines[0].contains("--target") && lines[0].contains("--quiet"), "\(lines)")
 }

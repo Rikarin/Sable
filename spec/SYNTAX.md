@@ -133,6 +133,11 @@ private   // visible within the enclosing declaration (and its extensions in-mod
 
 One before `extension` is what each member that has none of its own is (§11).
 
+At the top level the enclosing declaration is the file: a `private` one is seen
+only there. Its name is still the module's, which its symbols, its interface
+and a debugger write it by, so two files of a module cannot each have one of
+the same name (S2000).
+
 Inheritance/override control, Swift-style:
 
 ```sable whole
@@ -847,7 +852,12 @@ return type alone is not. Two functions, methods, initializers, subscripts or
 operators of one scope that take the same, of generic ones under the same
 constraints, are one declared twice (S2000), and a type has one `deinit`.
 Only functions overload one another: one with the name of a type or an alias of
-its scope would hide what makes the type, and is S2000 too.
+its scope would hide what makes the type, and is S2000 too. A function that takes
+nothing and a value of its name, a global, a property or a case, are one declared
+twice as well, as are a `static fn` and a case that take as many arguments. One
+that takes arguments may share the name of a value, `first` and `first(where:)`,
+and a `static fn` that of a property of the type's values; an explicit
+implementation, `fn Named.name()`, is of the protocol's name and repeats none.
 Functions of one name of several modules a file imports overload one another as
 if one module had them, in whatever order they are imported; those of the
 file's own module are found before any (§1). Resolution order: exact match →
@@ -3484,7 +3494,8 @@ that value goes back to the caller, and there is no second one for the closure.
 A closure or a local function that only reads `self`
 shares it too, so it reads what the member has changed since it was made: after
 `let read = { n }` and `n += 1`, `read()` is the new `n`. One whose capture
-list names it, `[self]`, has a copy of it as it was. A local function is held to the same for an `inout`
+list names it, `[self]`, has a copy of it as it was. So it is in an initializer of a
+struct, an enum or a union, whose `self` a closure may read but not change (S3010). A local function is held to the same for an `inout`
 parameter where it is used as a value that may escape, or from a closure that
 may, and is not where it is only called; `self` it may not change even then, by
 an assignment to a field (S3010) or by a `mutating` member (S3205). A closure
@@ -4265,7 +4276,7 @@ written into the program as a constant is. A parameter may be an
 | `@main` | fn | Program entry point: a module-level fn taking nothing and returning nothing or an `Int` exit status, one per module (S3514). A program starts at one of its own package, before a `main` there; one in a dependency is an ordinary function to it |
 | `@generator("name", members: [...], always: true)` | fn in `generators/` | A source generator, run for declarations marked `@name`; `members` are the attributes it reads on fields, cases and parameters; `always` runs a package generator for every package (docs/08) |
 | `@discardable` | fn | Result may be ignored without `_ =` |
-| `@logMessage(.Info, "Order {id} shipped")` | fn without a body | Its body logs the template through Sable.Diagnostics' `LogMessage`: the first parameter is the logger (`Logger` or `Logger.Of<T>`), and each placeholder names one of the others, or a property of one (`{order.email}`); a placeholder that names none, a parameter in none, more than four, or a template that is not one is S3670 |
+| `@logMessage(.Info, "Order {id} shipped")` | fn without a body | Its body logs the template through Sable.Diagnostics' `LogMessage`: the level is a constant, a case of `Level`, as anything else would be worked out more than once (S3511); the first parameter is the logger (`Logger` or `Logger.Of<T>`), and each placeholder names one of the others, or a property of one (`{order.email}`); a placeholder that names none, a parameter in none, more than four, or a template that is not one is S3670 |
 | `@serialize(rename: "id")` | type, property, case | How a type that derives `Serializable` or `Deserializable` is written: another name, `skip`, `defaulted`, `renameAll: .SnakeCase` for all of a type's names, and others (docs/06 §6.5) |
 | `@bits(.Ranged(0...100))` | property of a struct that derives `BitPackable` | The precision it is packed with (docs/06 §6.5) |
 | `@sensitive` | property, param of a `@logMessage` fn | Its value is redacted where a `@logMessage` function logs it, in the text and in the field, as the logger's `Redactor` makes it; on a field of a struct that derives `Validatable`, it is in no failure either |

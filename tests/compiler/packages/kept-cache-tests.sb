@@ -1,0 +1,275 @@
+//@ steps
+//@ env: SABLE_HOME={case}/home SABLE_TESTED={sable}
+//@ timeout: 900
+// What a build keeps in 'target/<profile>/cache' (docs/05 §5.4): how much,
+// for how long, and by which keys.
+//=== a-cache-past-its-limit-keeps-the-last-build
+// Filled with 120 MB no build of the last hours used, and the total
+// forgotten, as a day after it is: the next build removes them, not what the
+// build before it used (#6459). A body changed then compiles its part alone,
+// and changed back, none. The same optimized, whose units are compiled again
+// from the SIL kept of them.
+sable build -q
+write src/two.sb "module App\n\n@inline(never)\nfn two() -> String => \"zwei\"\n"
+sable build -q
+$ {python} -I kept.py fill target/dev/cache
+write src/two.sb "module App\n\n@inline(never)\nfn two() -> String => \"deux\"\n"
+sable build --timings | grep parts (emitted|reused)
+$ target/dev/app
+$ {python} -I kept.py left target/dev/cache
+write src/two.sb "module App\n\n@inline(never)\nfn two() -> String => \"zwei\"\n"
+sable build --timings | grep Built|parts emitted
+$ target/dev/app
+sable build --release -q
+write src/two.sb "module App\n\n@inline(never)\nfn two() -> String => \"deux\"\n"
+sable build --release -q
+$ {python} -I kept.py fill target/release/cache
+write src/two.sb "module App\n\n@inline(never)\nfn two() -> String => \"drei\"\n"
+sable build --release --timings | grep bodies kept
+$ target/release/app
+$ {python} -I kept.py left target/release/cache
+write src/two.sb "module App\n\n@inline(never)\nfn two() -> String => \"vier\"\n"
+sable build --release --timings | grep bodies kept
+$ target/release/app
+//--- kept.py
+import os, sys, time
+
+# 'fill': objects of a cache no build made, sparse; 'left': those there still.
+command, cache = sys.argv[1:]
+parts = os.path.join(cache, "objects", "parts")
+names = [f"{i:064x}" for i in range(12)]
+if command == "fill":
+    for name in names:
+        for suffix, size in ((".o", 10 << 20), (".part", 0)):
+            path = os.path.join(parts, name + suffix)
+            with open(path, "wb") as f:
+                f.truncate(size)
+            old = time.time() - 6 * 3600
+            os.utime(path, (old, old))
+    os.remove(os.path.join(cache, "objects-used", "total"))
+else:
+    left = [name for name in names if os.path.exists(os.path.join(parts, name + ".o"))]
+    size = sum(os.path.getsize(os.path.join(parts, name)) for name in os.listdir(parts))
+    print(len(left) < 6, size < 64 << 20)
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/main.sb
+module App
+
+fn main() {
+    print("\(one()) \(two()) \(three())")
+}
+//--- src/one.sb
+module App
+
+fn one() -> String => "one"
+//--- src/two.sb
+module App
+
+@inline(never)
+fn two() -> String => "two"
+//--- src/three.sb
+module App
+
+fn three() -> String => "three"
+//=== what-the-environment-switches-is-in-the-keys
+// 'SABLE_SHARE_LAYOUTS' and the sizes of a part change what is compiled: a
+// build with one set takes nothing of one without it, from its own cache or
+// the user's, nor the other way about (#6251).
+$ {python} -I switched.py
+//--- switched.py
+import os, subprocess
+
+sable = os.environ["SABLE_TESTED"]
+
+
+def built(home, **switches):
+    environment = dict(os.environ, SABLE_HOME=os.path.abspath(home), **switches)
+    done = subprocess.run([sable, "build", "--release", "--message-format", "json"], env=environment, capture_output=True, text=True, encoding="utf-8")
+    if done.returncode != 0:
+        raise SystemExit(done.stderr)
+    hits = [line for line in (done.stdout + done.stderr).splitlines() if '"cache"' in line and '"hit":true' in line]
+    # Of the program and the library's code, not of the C runtime.
+    return sum('"package":"sable-runtime"' not in line for line in hits)
+
+
+for name, value in (("SABLE_SHARE_LAYOUTS", "0"), ("SABLE_OPTIMIZED_PART_SIZE", "1"), ("SABLE_FIRST_PART_SIZE", "1")):
+    built("home")
+    print(name, "set:", built("home", **{name: value}), "taken; not set again:", built("home") > 0)
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/main.sb
+module App
+
+fn main() {
+    print("one")
+}
+//=== a-directory-has-one-spelling-of-its-drive
+// Windows gives a directory as 'c:\' to one program and 'C:\' to another: a
+// build in either finds what the other made (#6144). Elsewhere it is built
+// twice in the one there is.
+$ {python} -I spelled.py
+//--- spelled.py
+import os, subprocess
+
+sable = os.environ["SABLE_TESTED"]
+here = os.getcwd()
+for command in (["build"], ["check"], ["test"]):
+    for directory in (here[0].lower() + here[1:], here[0].upper() + here[1:], here[0].lower() + here[1:]):
+        where = os.path.join(directory, "app")
+        environment = dict(os.environ, PWD=where)
+        done = subprocess.run([sable, *command, "--message-format", "json"], cwd=where, env=environment, capture_output=True, text=True, encoding="utf-8")
+        asked = [line for line in (done.stdout + done.stderr).splitlines() if '"cache"' in line]
+        print(command[0], done.returncode, "fresh" if asked and all('"hit":true' in line for line in asked) else "not fresh")
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- app/src/main.sb
+module App
+
+fn main() {
+    print("one")
+}
+//--- app/tests/one.sb
+module AppTests
+
+import Sable.Testing
+
+@test
+fn one() {
+    expect(1 == 1)
+}
+//=== a-field-named-as-one-of-its-superclass-is-kept-as-itself
+// A field may have the name of a private one of its class's superclass. A
+// body that uses it, kept while another of its file is changed, still uses
+// it and not the superclass's (#6623): 'held' would end the compiler, whose
+// superclass's is no tuple, and 'count' would be read as the wrong number.
+// The same optimized.
+sable run -q
+write src/derived.sb "module App\n\nfinal class Derived: Base {\n    private var held: (Int[], Int[]) = ([1], [2, 3])\n    private var count: Int = 20\n\n    fn sum() -> Int {\n        let (a, b) = held\n        return a.count + b.count + held.0.count\n    }\n\n    fn counted() -> Int {\n        count = count + 1\n        return count\n    }\n\n    fn other() -> Int => 2\n}\n"
+sable run -q
+write src/derived.sb "module App\n\nfinal class Derived: Base {\n    private var held: (Int[], Int[]) = ([1], [2, 3])\n    private var count: Int = 20\n\n    fn sum() -> Int {\n        let (a, b) = held\n        return a.count + b.count + held.0.count\n    }\n\n    fn counted() -> Int {\n        count = count + 1\n        return count\n    }\n\n    fn other() -> Int => 3\n}\n"
+sable build --timings | grep bodies kept
+$ target/dev/app
+sable build --release -q
+write src/derived.sb "module App\n\nfinal class Derived: Base {\n    private var held: (Int[], Int[]) = ([1], [2, 3])\n    private var count: Int = 20\n\n    fn sum() -> Int {\n        let (a, b) = held\n        return a.count + b.count + held.0.count\n    }\n\n    fn counted() -> Int {\n        count = count + 1\n        return count\n    }\n\n    fn other() -> Int => 4\n}\n"
+sable build --release -q
+write src/derived.sb "module App\n\nfinal class Derived: Base {\n    private var held: (Int[], Int[]) = ([1], [2, 3])\n    private var count: Int = 20\n\n    fn sum() -> Int {\n        let (a, b) = held\n        return a.count + b.count + held.0.count\n    }\n\n    fn counted() -> Int {\n        count = count + 1\n        return count\n    }\n\n    fn other() -> Int => 5\n}\n"
+sable build --release --timings | grep bodies kept
+$ target/release/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/main.sb
+module App
+
+fn main() {
+    let derived = Derived()
+    print("\(derived.sum()) \(derived.counted()) \(derived.other()) \(derived.base())")
+}
+//--- src/base.sb
+module App
+
+open class Base {
+    private var held: Int = 1
+    private var count: Int = 5
+
+    init() { }
+
+    fn base() -> Int => held + count
+}
+//--- src/derived.sb
+module App
+
+final class Derived: Base {
+    private var held: (Int[], Int[]) = ([1], [2, 3])
+    private var count: Int = 20
+
+    fn sum() -> Int {
+        let (a, b) = held
+        return a.count + b.count + held.0.count
+    }
+
+    fn counted() -> Int {
+        count = count + 1
+        return count
+    }
+
+    fn other() -> Int => 1
+}
+//=== kept-sil-that-does-not-fit-is-not-taken
+// The SIL kept of a body no longer of the types there are, as by a mistake
+// of the compiler's: its unit is compiled from source instead (#6623). One
+// line of it is changed here, to an element its tuple lacks and then to a
+// value of another type.
+$ {python} -I unfit.py
+//--- unfit.py
+import glob, os, re, subprocess
+
+sable = os.environ["SABLE_TESTED"]
+
+
+def built(other):
+    with open("src/two.sb", encoding="utf-8") as file:
+        text = file.read()
+    with open("src/two.sb", "w", encoding="utf-8", newline="") as file:
+        file.write(re.sub(r"other\(\) -> Int => \d+", f"other() -> Int => {other}", text))
+    done = subprocess.run([sable, "build", "--timings"], capture_output=True, text=True, encoding="utf-8")
+    kept = re.search(r"bodies kept +(\d+)", done.stdout + done.stderr)
+    ran = subprocess.run([os.path.join("target", "dev", "app")], capture_output=True, text=True, encoding="utf-8")
+    print(done.returncode, "kept" if kept and int(kept[1]) > 0 else "none kept", ran.stdout.strip())
+    if done.returncode != 0:
+        print(done.stderr)
+
+
+def damage(old, new):
+    changed = 0
+    for path in glob.glob("target/dev/cache/objects/parts/*.sil"):
+        with open(path, encoding="utf-8", newline="") as file:
+            text = file.read()
+        found, count = re.subn(old, new, text)
+        if count > 0 and "App.pair" in text:
+            changed += count
+            with open(path, "w", encoding="utf-8", newline="") as file:
+                file.write(found)
+    print("changed:", changed > 0)
+
+
+for other in (1, 2, 3):
+    built(other)
+damage(r"(= tuple_extract %\d+, )1\b", r"\g<1>7")
+built(4)
+built(5)
+built(6)
+damage(r"= integer_literal \$Int, 41\b", "= integer_literal $String, 41")
+built(7)
+built(8)
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/main.sb
+module App
+
+fn main() {
+    print("\(second(pair())) \(other())")
+}
+//--- src/two.sb
+module App
+
+@inline(never)
+fn pair() -> (Int, Int) => (1, 41)
+
+@inline(never)
+fn second(_ of: (Int, Int)) -> Int {
+    let (_, b) = of
+    return b
+}
+
+fn other() -> Int => 0

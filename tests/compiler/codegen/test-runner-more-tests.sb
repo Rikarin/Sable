@@ -319,7 +319,7 @@ fn anAssertionIsNotTheTrap() {
     assertEqual(1, 2)
 }
 //=== harness-out-builds-the-harness-and-runs-nothing
-//@ run: test {file} --harness-out harness
+//@ run: test {file} --output harness
 //@ check: clean
 module Suite
 
@@ -484,7 +484,7 @@ fn returnsWithoutSkipping() {
 // however many tests there are (the entry once had some 50 a test).
 $ {python} -I make.py
 sable test many.sb more.sb -- --in-process | grep -o test result: \w+\. \d+ passed; \d+ failed
-sable test many.sb more.sb --target wasm32-wasip1-threads --emit llvm-ir --harness-out harness.ll | -
+sable test many.sb more.sb --target wasm32-wasip1-threads --emit llvm-ir --output harness.ll | -
 $ {python} -I locals.py harness.ll
 //--- make.py
 for name, module, count in (("many.sb", "Many", 100), ("more.sb", "More", 200)):
@@ -707,7 +707,7 @@ fn alone() { Process.exit(0) }
 // the harness run by itself; and all the tests of one process passed where
 // one ended it with 0.
 sable test traps.sb
-sable test traps.sb --harness-out alone.exe | -
+sable test traps.sb --output alone.exe | -
 $ {case}/alone.exe | grep -o ^    the test.*|^test result: \w+\. \d+ passed; \d+ failed
 sable test leaves.sb -- --in-process
 sable test leaves.sb -- --in-process --list
@@ -981,3 +981,89 @@ sable test one.sb --target aarch64-linux-android --coverage
 sable test one.sb --target wasm32-wasi --bless
 //--- one.sb
 module One
+//=== a-test-that-passed-is-not-waited-for-as-its-library-is-unloaded
+//@ steps
+//@ requires: os:windows clang
+//@ env: SABLE_TEST_STABLE=1
+//@ timeout: 600
+// #6618: a library's destructor that waits for a thread of its own, which the
+// system has ended by then: a test's process stood there until its time was up,
+// and a test that had passed was one that failed. The process ends without the
+// library's code, once it has done its own: what the test printed, its
+// coverage, the leaks and the status it asked for are as they were.
+$ clang -shared waits.c -o waits.dll | -
+sable test tests.sb --timeout 60
+sable test tests.sb --timeout 60 --filter loads --coverage --lcov counts.txt | -
+$ {python} -I -c "print([line.strip() for line in open('counts.txt') if line.startswith('DA:')][:3])"
+sable test tests.sb --timeout 60 -- --in-process --filter loads
+env SABLE_CHECK_LEAKS=1
+sable test tests.sb --timeout 60 --filter loads | grep -o (?m)^test .* ok$|^test result: \w+\. \d+ passed; \d+ failed
+sable test leaks.sb --timeout 60 | grep -o (?m)object\(s\) leaked|^test result: \w+\. \d+ passed; \d+ failed
+//--- tests.sb
+module Tests
+
+import Sable.Interop
+import Sable.IO
+import Sable.Process
+import Sable.Testing
+
+fn load() {
+    _ = unsafe { try! DynamicLibrary.open(try! FilePath("waits.dll").absolute().string!, staysLoaded: true) }
+}
+
+@test
+fn loads() {
+    load()
+    print("loaded")
+}
+
+@test
+fn endsWithAStatusOfItsOwn() {
+    expectExit(3) {
+        load()
+        Process.exit(3)
+    }
+}
+
+@test
+fn failsWithAStatus() {
+    load()
+    print("said before it ended")
+    Process.exit(4)
+}
+//--- leaks.sb
+module Leaks
+
+import Sable.Interop
+import Sable.IO
+import Sable.Testing
+
+final class Ring {
+    var next: Ring? = none
+}
+
+@test
+fn leaves() {
+    _ = unsafe { try! DynamicLibrary.open(try! FilePath("waits.dll").absolute().string!, staysLoaded: true) }
+    let ring = Ring()
+    ring.next = ring
+}
+//--- waits.c
+#include <windows.h>
+static HANDLE stop, stopped;
+static DWORD WINAPI work(void *unused) {
+    WaitForSingleObject(stop, INFINITE);
+    SetEvent(stopped);
+    return 0;
+}
+BOOL WINAPI DllMain(HINSTANCE self, DWORD why, void *ending) {
+    if (why == DLL_PROCESS_ATTACH) {
+        stop = CreateEventA(0, TRUE, FALSE, 0);
+        stopped = CreateEventA(0, TRUE, FALSE, 0);
+        CreateThread(0, 0, work, 0, 0, 0);
+    } else if (why == DLL_PROCESS_DETACH) {
+        SetEvent(stop);
+        WaitForSingleObject(stopped, INFINITE);
+    }
+    return TRUE;
+}

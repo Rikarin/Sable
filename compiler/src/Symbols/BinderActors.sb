@@ -185,8 +185,9 @@ struct SharedCapture {
             }
         } else if let access = node as? BoundSelfAccess {
             // A local function may not change it, and shares it all the same.
-            if !access.type.isReferenceType && (access.isMutable || Binder.isInMutatingMember(function)) {
-                share("'self', the value a 'mutating' member changes")
+            let shared = Binder.sharedSelf(function)
+            if !access.type.isReferenceType && (access.isMutable || shared != none) {
+                share("'self', \(shared ?? "a value that can be changed")")
             } else {
                 hold("self", access.type)
             }
@@ -197,8 +198,8 @@ struct SharedCapture {
         } else if let call = node as? BoundCall {
             use(call.function)
             let called = call.function
-            if call.receiver == none && !called.isStatic && called.functionKind == .Ordinary && (called.containingSymbol is NamedTypeSymbol || called.containingSymbol is ExtensionSymbol) && Binder.isInMutatingMember(function) {
-                share("'self', the value a 'mutating' member changes")
+            if call.receiver == none && !called.isStatic && called.functionKind == .Ordinary && (called.containingSymbol is NamedTypeSymbol || called.containingSymbol is ExtensionSymbol) && Binder.sharedSelf(function) != none {
+                share("'self', \(Binder.sharedSelf(function)!)")
                 return
             }
 
@@ -1102,8 +1103,9 @@ extension Binder {
             } else if let access = node as? BoundSelfAccess, !selfReported {
                 selfReported = true
                 let copies = closure.captures.contains(where: { $0.symbol is NamedTypeSymbol })
-                if !access.type.isReferenceType && (access.isMutable || !copies && Binder.isInMutatingMember(containingSymbol)) {
-                    reportSharedStorage(access, "self", "the value a 'mutating' member changes", taker)
+                let shared = Binder.sharedSelf(containingSymbol)
+                if !access.type.isReferenceType && (access.isMutable || !copies && shared != none) {
+                    reportSharedStorage(access, "self", shared ?? "a value that can be changed", taker)
                     continue
                 }
 
@@ -1205,19 +1207,24 @@ extension Binder {
         return (advice, DiagnosticFix(title, [TextChange(span, opening), TextChange(TextSpan(start: closure.end, length: 0), ")")]))
     }
 
-    /// Whether a function is a 'mutating' member, or is written in one, through
-    /// any closures and local functions: its 'self' is shared with them all.
-    static fn isInMutatingMember(_ start: Symbol) -> Bool {
+    /// What 'self' is in a 'mutating' member and in an initializer of a value,
+    /// and in the closures and local functions written in one, which share it;
+    /// none elsewhere.
+    static fn sharedSelf(_ start: Symbol) -> String? {
         var at = start
         while let function = at as? FunctionSymbol {
             guard function.functionKind != .Accessor, let outer = function.containingSymbol as? FunctionSymbol else {
-                return function.isMutating
+                if EscapeWalker.makesValue(function) {
+                    return "the value an initializer makes"
+                }
+
+                return function.isMutating ? "the value a 'mutating' member changes" : none
             }
 
             at = outer
         }
 
-        return false
+        return none
     }
 
     fn reportSharedStorage(_ access: BoundExpression, _ name: String, _ what: String, _ taker: ClosureTaker) {

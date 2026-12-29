@@ -300,6 +300,80 @@ int64_t sable_net_write(int64_t handle, const SableArray *buffer, int64_t start,
     return net_result(sent) < 0 ? 0 : sent;
 }
 
+// Bytes and descriptors over a Unix domain socket (SCM_RIGHTS). What these
+// take is integers alone, addresses among them, so that the library's
+// '@builtin's of them need no entry in the compiler's table.
+//
+// Some of the bytes written, how many, the descriptors gone with the first
+// of them; or 0, and no descriptor gone, with net_status saying whether it
+// would block or failed. 'descriptors' is the address of as many C ints.
+int64_t sable_net_write_descriptors(int64_t handle, int64_t bytes, int64_t size, int64_t descriptors, int64_t count) {
+    uint64_t ticks;
+    PlatformSocket at;
+    IoSource *source = io_begin(handle, &at, 1, &ticks);
+    if (source == NULL) {
+        net_closed();
+        return 0;
+    }
+
+    int64_t sent = socket_write_descriptors(at, (const void *)(intptr_t)bytes, size, (const int32_t *)(intptr_t)descriptors, count > INT32_MAX ? INT32_MAX : (int)count);
+    if (sent == IO_WOULD_BLOCK) {
+        io_would_block(source, 1, ticks);
+    }
+
+    io_end(source);
+    return net_result(sent) < 0 ? 0 : sent;
+}
+
+// The descriptors that came with what this thread last read, for
+// sable_net_take_descriptor to give out.
+static _Thread_local int32_t net_descriptors[NET_DESCRIPTORS_ROOM];
+static _Thread_local int net_descriptors_count, net_descriptors_taken;
+
+// Up to 'size' bytes read to the address 'into', how many: 0 at the end of
+// what the other end sends; or 0, with net_status saying whether it would
+// block or failed. The descriptors that came with them are
+// sable_net_take_descriptor's to give, every one of which the caller takes
+// before it calls anything else: also where not all that were sent could be
+// received, which is a failure, NET_ERROR_TOO_LONG.
+int64_t sable_net_read_descriptors(int64_t handle, int64_t into, int64_t size) {
+    net_descriptors_count = net_descriptors_taken = 0;
+    uint64_t ticks;
+    PlatformSocket at;
+    IoSource *source = io_begin(handle, &at, 0, &ticks);
+    if (source == NULL) {
+        net_closed();
+        return 0;
+    }
+
+    if (size <= 0) {
+        io_end(source);
+        net_last_status = NET_DONE;
+        return 0;
+    }
+
+    bool lost;
+    int64_t got = socket_read_descriptors(at, (void *)(intptr_t)into, size, net_descriptors, NET_DESCRIPTORS_ROOM, &net_descriptors_count, &lost);
+    if (got == IO_WOULD_BLOCK) {
+        io_would_block(source, 0, ticks);
+    }
+
+    io_end(source);
+    if (got >= 0 && lost) {
+        net_last_failure.kind = NET_ERROR_TOO_LONG;
+        net_last_failure.code = 0;
+        got = IO_FAILED;
+    }
+
+    return net_result(got) < 0 ? 0 : got;
+}
+
+// The next of the descriptors that came with what was last read, the
+// caller's to close from now on; -1 once there is none.
+int64_t sable_net_take_descriptor(void) {
+    return net_descriptors_taken < net_descriptors_count ? net_descriptors[net_descriptors_taken++] : -1;
+}
+
 // A datagram sent: how many bytes; or 0, with net_status saying how it went.
 int64_t sable_net_send(int64_t handle, const SableArray *buffer, int64_t start, int64_t count, int64_t family, int64_t high, int64_t low, int64_t scope, int64_t port, const SableString *path, int64_t segment) {
     PlatformAddress address;
@@ -631,9 +705,51 @@ int64_t sable_net_send_file(int64_t handle, int64_t file, int64_t offset, int64_
 // one, watched from now on: its handle; or 0, with net_error saying why
 // (NET_ERROR_INVALID: not one of the kind, and left as it was). 'given' is
 // the descriptor, and in the bits above its 32 the kind (NET_ADOPT_): 0, a
-// TCP listener, is the descriptor alone.
+// TCP listener, is the descriptor alone. What a UDP socket was asked to tell
+// of its datagrams, which its source keeps, the system is asked for.
 int64_t sable_net_adopt(int64_t given) {
-    return net_open(socket_adopt((int)(given & 0x7FFFFFFF), (int)(given >> 32)), REACTOR_READABLE | REACTOR_WRITABLE);
+    int kind = (int)(given >> 32);
+    int64_t handle = net_open(socket_adopt((int)(given & 0x7FFFFFFF), kind), REACTOR_READABLE | REACTOR_WRITABLE);
+    PlatformSocket at;
+    IoSource *source = handle != 0 && kind == NET_ADOPT_UDP ? io_begin(handle, &at, 0, NULL) : NULL;
+    if (source != NULL) {
+        // One the system cannot say is taken to be off.
+        int64_t value;
+        if (socket_get_option(at, NET_OPTION_ECN, &value) && value >= 0) {
+            source->ecn = (uint8_t)(4 | value);
+        }
+
+        if (socket_get_option(at, NET_OPTION_COALESCE, &value)) {
+            source->coalesce = value != 0;
+        }
+
+        io_end(source);
+    }
+
+    return handle;
+}
+
+// The socket's descriptor, the caller's to close, and its handle closed as by
+// sable_net_close: nonblocking still, and closed on exec. Or -1, with
+// net_error saying why: NET_ERROR_UNSUPPORTED, the socket left as it was,
+// where sable_net_adopt takes none.
+int64_t sable_net_give(int64_t handle) {
+#if defined(_WIN32) || defined(__wasi__)
+    (void)handle;
+    net_last_status = NET_FAILED;
+    net_last_failure.kind = NET_ERROR_UNSUPPORTED;
+    net_last_failure.code = 0;
+    return -1;
+#else
+    PlatformSocket given = io_source_end(handle, true);
+    if (given < 0) {
+        net_closed();
+        return -1;
+    }
+
+    net_last_status = NET_DONE;
+    return given;
+#endif
 }
 
 // No more written: the other end reads to its end. Or no more read.

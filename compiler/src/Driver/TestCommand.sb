@@ -26,7 +26,16 @@ struct TestOptions {
     var files: String[] = []
     var harnessArguments: String[] = []
     var docExamples: Bool = false
-    var optimize: Bool = false
+
+    /// '--release', '--profile', '-O' and '-g', and the level they come to:
+    /// a file's as the command line is read, a package's once its manifest
+    /// is. The harness has debug information with '-g' alone: without it,
+    /// one built before is run again.
+    var level: BuildLevel = BuildLevel()
+    var optLevel: String = "0"
+
+    /// Whether 'RELEASE' is defined rather than 'DEBUG'.
+    var isRelease: Bool = false
     var debug: Bool = false
     var exclusivity: Bool? = none
     var bless: Bool = false
@@ -89,6 +98,8 @@ struct TestOptions {
     /// Whether the harness was built, so that what fails is its tests.
     var isBuilt: Mutex<Bool> = Mutex(false)
 
+    var optimize: Bool => optLevel != "0"
+
     /// Whether a program or its code is written in place of a run.
     var writes: Bool => output != none || emitsIr || emits.isAsked
 }
@@ -100,6 +111,9 @@ struct ReadyHarness {
     let executable: String
     let directory: String
     let targetDirectory: String
+
+    /// The package's own files, or those named, full paths.
+    let files: String[]
     let executables: BuiltBinary[]
     let counters: CoverageMap?
 }
@@ -122,7 +136,7 @@ struct TestCommand {
 
     /// The options each run of the selection is given as they were, after
     /// its own: how the harness is built and run.
-    static let passedNames: String[] = ["exact", "show-output", "in-process", "explicit", "seed", "cases-scale", "debug", "exclusivity", "target", "bless", "opt-level", "release", "harness-out", "emit", "function"]
+    static let passedNames: String[] = ["exact", "show-output", "in-process", "explicit", "seed", "cases-scale", "debug", "exclusivity", "target", "bless", "opt-level", "release", "profile", "output", "emit", "function"]
 
     /// 'sable test' as parsed; with 'generatorCases' and 'harness', as
     /// TestOptions says.
@@ -169,14 +183,13 @@ struct TestCommand {
         // '-j' is global: 'sable' takes it wherever it is given.
         options.jobs = GlobalOptions.current.jobs ?? Platform.processorCount
 
-        if let text = parsed.value("timeout") {
-            guard let seconds = try? F64.parse(text), seconds > 0 else {
-                return ToolCommands.badUsage("test", "--timeout takes a number of seconds, not '\(text)'")
-            }
-
-            options.timeout = Int.clamping(seconds * 10_000_000.0) * 100
-            options.timeoutText = TestCommand.decimal(seconds, 6)
+        let (timeout, problem) = TimeOption(name: "timeout", unit: "s").of(parsed)
+        if let refused = problem {
+            return ToolCommands.badUsage("test", refused)
         }
+
+        options.timeout = timeout?.totalNanoseconds
+        options.timeoutText = timeout.map { TestCommand.decimal($0.inSeconds, 6) }
 
         options.coverage = parsed.flag("coverage")
         for named in parsed.values("cover") {
@@ -236,11 +249,7 @@ struct TestCommand {
             options.exclusivity = kept == "checked"
         }
 
-        // '-O0' and '--release': the last says.
-        for (option, _) in parsed.occurrences(["opt-level", "release"]) {
-            options.optimize = option != "opt-level"
-        }
-
+        options.level = BuildLevel(parsed)
         if let named = parsed.value("target") {
             let (target, error) = NativeTarget.parse(named)
             guard let found = target else {
@@ -260,7 +269,7 @@ struct TestCommand {
         options.bless = parsed.flag("bless")
         options.packageNames = parsed.values("package")
         options.locked = parsed.flag("locked")
-        if let path = parsed.value("harness-out") {
+        if let path = parsed.value("output") {
             options.output = NativeBuild.fullPath(path)
         }
 
@@ -268,7 +277,7 @@ struct TestCommand {
         options.emitsIr = stages.contains("llvm-ir") && options.output != none
         options.emits = EmittedFunctions(sil: stages.contains("sil"), ir: stages.contains("llvm-ir") && !options.emitsIr, asm: stages.contains("asm"), named: parsed.values("function"))
         if options.emits.isAsked ? options.emitsIr || options.output != none || options.coverage : !options.emits.named.isEmpty {
-            return ToolCommands.badUsage("test", options.emits.isAsked ? "--emit prints what the tests were compiled to and runs nothing, so it goes with neither --harness-out nor --coverage" : "--function chooses what --emit shows, and there is no --emit")
+            return ToolCommands.badUsage("test", options.emits.isAsked ? "--emit prints what the tests were compiled to and runs nothing, so it goes with neither --output nor --coverage" : "--function chooses what --emit shows, and there is no --emit")
         }
 
         options.harnessArguments.append(contentsOf: TestCommand.written(parsed, TestCommand.harnessOptions))
@@ -292,6 +301,16 @@ struct TestCommand {
 
         if let problem = HarnessPrograms.lockedFiles(parsed, options.files) {
             return ToolCommands.badUsage("test", problem)
+        }
+
+        if !options.files.isEmpty {
+            let (found, problem) = options.level.ofFile(otherwise: "0")
+            guard let level = found else {
+                return ToolCommands.badUsage("test", problem ?? "")
+            }
+
+            options.optLevel = level.optLevel
+            options.isRelease = options.optimize
         }
 
         options.harnessArguments.append(contentsOf: parsed.values("harness"))
@@ -421,9 +440,9 @@ struct TestCommand {
             }
         }
 
-        var parseOptions = ParseOptions(targetOs: Library.hostOs(), targetArch: Library.hostArch(), symbols: Set([options.optimize ? "RELEASE" : "DEBUG"]))
+        var parseOptions = ParseOptions(targetOs: Library.hostOs(), targetArch: Library.hostArch(), symbols: Set([options.isRelease ? "RELEASE" : "DEBUG"]))
         if let target = options.target {
-            parseOptions = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set([options.optimize ? "RELEASE" : "DEBUG"]), minimumOs: target.minimumOs)
+            parseOptions = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set([options.isRelease ? "RELEASE" : "DEBUG"]), minimumOs: target.minimumOs)
         }
 
         let directory = Path.directory(NativeBuild.fullPath(options.files[0]))
@@ -495,7 +514,8 @@ struct TestCommand {
         var options = given
         var request = BuildRequest()
         request.packageNames = [member.name]
-        request.profile = options.optimize ? "release" : "dev"
+        request.level = options.level
+        request.profile = options.level.profile ?? "dev"
         request.binariesOnly = true
         request.locked = options.locked
         request.target = options.target
@@ -507,16 +527,19 @@ struct TestCommand {
             options.imports = all
         }
 
+        let profile = try request.profile(of: workspace)
+        options.optLevel = profile.optLevel
+        options.isRelease = !profile.debugAssertions
         let graph = try PackageBuilder.resolve(workspace, request)
         options.target = graph.builds
-        let generated = PackageGenerators.run(graph, member.name, dev: true, optimize: options.optimize)
+        let generated = PackageGenerators.run(graph, member.name, dev: true, optimize: options.isRelease)
         PackageBuilder.report(generated.warnings)
         if !generated.errors.isEmpty {
             PackageBuilder.failed(generated.errors, member.name)
             return .Done(1)
         }
 
-        let trees = try PackageBuilder.testProgram(graph, member.name, generated, optimize: options.optimize)
+        let trees = try PackageBuilder.testProgram(graph, member.name, generated, optimize: options.isRelease)
         if trees.isEmpty {
             Lines.fail("\(TestCommand.nothingToTest(member))")
             return .Done(1)
@@ -637,7 +660,9 @@ struct TestCommand {
         }
 
         if options.emitsIr || !TestCommand.reuseHarness(kept, executable) && !TestCommand.reuseHarness(filtered, executable) {
-            var native = NativeOptions.of(options.optimize, options.debug)
+            var native = NativeOptions()
+            native.optLevel = options.optLevel
+            native.debugInfo = options.debug
             native.target = options.target
             native.linkArguments = options.linkArguments
             native.linkInputs = options.linkInputs
@@ -653,7 +678,7 @@ struct TestCommand {
                 PartsCompiler(context, native, steps.packageName, "tests", CodegenPool(none, plan), isFirst: !context.seen(harnessName) && (selection == none || !context.seen(filteredName)))
             }
 
-            var result = TestHarness.compile(trees, docExamples: options.docExamples, coverage: coverage, documented: { own.contains($0) }, checkExclusivity: options.exclusivity ?? (options.debug || !options.optimize), debugDirectory: options.debug ? directory : none, apart: options.emits.isAsked, target: options.target, compiling: compiler, selecting: selection, own: own)
+            var result = TestHarness.compile(trees, docExamples: options.docExamples, coverage: coverage, documented: { own.contains($0) }, checkExclusivity: options.exclusivity ?? (options.debug || !options.optimize), debugDirectory: options.debug ? directory : none, optLevel: options.optimize ? options.optLevel : none, apart: options.emits.isAsked, target: options.target, compiling: compiler, selecting: selection, own: own)
 
             plan.step()
             plan.step()
@@ -692,14 +717,14 @@ struct TestCommand {
                 return .Done(1)
             }
 
-            let build = compiler != none && result.emitted == none ? HarnessParts.build(result, compiler!, executable, native) : BuildSteps.wholeProgram { NativeBuild.build(result.emitted!, executable, native) }
+            let known = result.testsLeft == 0 ? harnessName : filteredName
+            let build = compiler != none && result.emitted == none ? HarnessParts.build(result, compiler!, executable, native, known: known) : BuildSteps.wholeProgram { NativeBuild.build(result.emitted!, executable, native) }
             if !options.emits.isAsked {
                 result.emitted = none
             }
 
             if build.succeeded, let context = partsContext {
-                let name = result.testsLeft == 0 ? harnessName : filteredName
-                _ = try? File.write(context.seenPath(name), name + "\n")
+                _ = try? File.write(context.seenPath(known), known + "\n")
             }
 
             if let said = LinkErrors.of(build, trees, native) {
@@ -733,7 +758,7 @@ struct TestCommand {
         }
 
         isReady = true
-        return .Ready(ReadyHarness(options: options, executable: executable, directory: directory, targetDirectory: targetDirectory, executables: executables, counters: measuring))
+        return .Ready(ReadyHarness(options: options, executable: executable, directory: directory, targetDirectory: targetDirectory, files: own.sorted().map { NativeBuild.fullPath(Path.join(directory, $0)) }, executables: executables, counters: measuring))
     }
 
     /// Runs the harness built, then says what the coverage was.
@@ -784,7 +809,7 @@ struct TestCommand {
         // runner here for it (#618), is built, which checks it, and said
         // not to have run.
         if !TestCommand.runsHere(target) {
-            Lines.writeError("sable: the tests were built for \(target.given), which this machine (\(NativeTarget.host.os) on \(NativeTarget.host.arch)) does not run, so none ran: --harness-out <path> keeps the harness to run there\(Platform.newline)")
+            Lines.writeError("sable: the tests were built for \(target.given), which this machine (\(NativeTarget.host.os) on \(NativeTarget.host.arch)) does not run, so none ran: --output <path> keeps the harness to run there\(Platform.newline)")
             return TestCommand.runCases(options)
         }
 
@@ -825,7 +850,7 @@ struct TestCommand {
         }
 
         guard let counters = harness.counters else {
-            return TestCommand.execute(executable, options, environment)
+            return TestCommand.execute(executable, options, environment, harness.files)
         }
 
         // Each test process appends its counts to one file, which is then read.
@@ -841,7 +866,7 @@ struct TestCommand {
         let counts = Path.join("\(place.path)", "counts.txt")
 
         environment.append(("SABLE_COVERAGE", counts))
-        let code = TestCommand.execute(executable, options, environment)
+        let code = TestCommand.execute(executable, options, environment, harness.files)
         if !options.harnessArguments.contains("--list") {
             TestCommand.report(options, directory, counters, Coverage.readCounts(counts))
         }
@@ -873,10 +898,11 @@ struct TestCommand {
         return options.emits.write(built, native, chosen)
     }
 
-    static fn execute(_ executable: String, _ options: TestOptions, _ environment: (String, String)[]) -> Int {
+    static fn execute(_ executable: String, _ options: TestOptions, _ environment: (String, String)[], _ files: String[]) -> Int {
         if TestRunner.handles(options.harnessArguments, followed: options.events || !options.reports.isEmpty || options.timeout != none) {
             var settings = TestSettings(jobs: options.jobs, timeout: options.timeout, timeoutText: options.timeoutText, environment: environment)
             settings.inProcess = options.harnessArguments.contains("--in-process")
+            settings.snapshots = SnapshotReview.of(options, files)
             TestCommand.reporting(&settings, options)
             return TestRunner.run(executable, options.harnessArguments, settings, cases: options.cases)
         }

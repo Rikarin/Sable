@@ -564,6 +564,63 @@ final class InstructionPlaces {
     }
 }
 
+/// What the types of a function's values were found to hold, for as long as
+/// its checks run: each instruction asks it of its operands, and a struct or
+/// a union of thousands of parts was gone through at each. A type is done by
+/// then, so that an answer stays what it is.
+final class TypeAnswers {
+    /// The checks that run on this thread.
+    private static let current: ThreadLocal<TypeAnswers?> = ThreadLocal { none }
+
+    /// What is asked: 'holdsReference' with its ways, a bit each, below 8.
+    static let holdsRegion = 8
+    static let gives = 9
+
+    /// The questions answered of a type, a bit each, and those whose answer is yes.
+    private var known: Dictionary<SilType, (asked: Int, held: Int)> = [:]
+
+    /// How many parts of types were gone through, which a test bounds.
+    var looked = 0
+
+    init() { }
+
+    /// Runs the checks, with the answers found so far where some run already.
+    static fn keeping<R>(_ checks: () -> R) -> R {
+        if TypeAnswers.current.held != none {
+            return checks()
+        }
+
+        return TypeAnswers.keeping(in: TypeAnswers(), checks)
+    }
+
+    static fn keeping<R>(in kept: TypeAnswers, _ checks: () -> R) -> R {
+        TypeAnswers.current.held = kept
+        defer {
+            TypeAnswers.current.held = none
+        }
+
+        return checks()
+    }
+
+    /// The answer for a type, found once. One of no parts says it itself.
+    static fn answer(_ type: SilType, _ question: Int, _ find: () -> Bool) -> Bool {
+        guard type is StructType || type is EnumType || type is TupleType || ArrayType.elementOf(type) != none, let kept = TypeAnswers.current.held else {
+            return find()
+        }
+
+        let bit = 1 << question
+        let before = kept.known[type] ?? (asked: 0, held: 0)
+        if (before.asked & bit) != 0 {
+            return (before.held & bit) != 0
+        }
+
+        let found = find()
+        kept.looked += 1 + RootChecker.parts(ArrayType.elementOf(type) ?? type).count
+        kept.known[type] = (asked: before.asked | bit, held: found ? before.held | bit : before.held)
+        return found
+    }
+}
+
 /// Root inference (docs/04 §3.3, docs/02 §2.4): every reference has a
 /// static root — the local, parameter, 'static' or 'heap' that bounds its
 /// life — and no reference may outlive its root. Nothing is written by
@@ -671,8 +728,10 @@ public struct RootChecker {
     /// Whether a call of a closure in a value of the type, itself or one such
     /// a call gives, may give back a reference: what 'Anchor.Gives' is kept for.
     static fn givesReferences(_ type: SilType) -> Bool {
-        var seen = Set<SilType>()
-        return RootChecker.givesReferences(type, &seen)
+        return TypeAnswers.answer(type, TypeAnswers.gives) {
+            var seen = Set<SilType>()
+            return RootChecker.givesReferences(type, &seen)
+        }
     }
 
     static fn givesReferences(_ type: SilType, _ seen: inout Set<SilType>) -> Bool {
@@ -756,8 +815,10 @@ public struct RootChecker {
     /// Whether a value of the type may hold a region: it is as a reference to
     /// what the region has, for all that may be reached through it.
     static fn holdsRegion(_ type: SilType) -> Bool {
-        var seen = Set<SilType>()
-        return RootChecker.holdsRegion(type, &seen)
+        return TypeAnswers.answer(type, TypeAnswers.holdsRegion) {
+            var seen = Set<SilType>()
+            return RootChecker.holdsRegion(type, &seen)
+        }
     }
 
     static fn holdsRegion(_ type: SilType, _ seen: inout Set<SilType>) -> Bool {
@@ -931,8 +992,10 @@ public struct RootChecker {
     /// closure counts: not for what a closure called may hand back of its
     /// arguments. 'regions': whether a region counts.
     static fn holdsReference(_ type: SilType, bare: Bool = false, closures: Bool = true, regions: Bool = true) -> Bool {
-        var seen = Set<SilType>()
-        return RootChecker.holdsReferenceIn(type, &seen, bare, closures, regions)
+        return TypeAnswers.answer(type, (bare ? 1 : 0) + (closures ? 2 : 0) + (regions ? 4 : 0)) {
+            var seen = Set<SilType>()
+            return RootChecker.holdsReferenceIn(type, &seen, bare, closures, regions)
+        }
     }
 
     /// holdsReference, with the aggregates already looked into.
@@ -1015,6 +1078,10 @@ public struct RootChecker {
     /// 'adding': the functions an earlier module's check left for this one
     /// to add to, whose summaries are taken from it and not copied.
     public static fn summarize(_ silModule: SilModule, before: RootSummaries? = none, adding: CheckedFunctions? = none) -> RootSummaries {
+        return TypeAnswers.keeping { RootChecker.summaries(silModule, before, adding) }
+    }
+
+    private static fn summaries(_ silModule: SilModule, _ before: RootSummaries?, _ adding: CheckedFunctions?) -> RootSummaries {
         // Summaries to a fixed point: each pass may let a caller see more of its callee.
         var (summaries, localResults, escapes, stores) = RootChecker.partsOf(adding.map { $0.takeSummaries() } ?? before ?? .empty)
         var returning: SilFunction[] = []
@@ -1422,6 +1489,10 @@ public struct RootChecker {
     /// gives what an instance of a generic function keeps of its arguments,
     /// which is said where it is called ('reportKept').
     static fn checkFunction(_ function: SilFunction, _ found: RootSummaries, _ source: SourceLines, _ diagnostics: Compiler.Syntax.DiagnosticBag) -> KeptArgument[] {
+        return TypeAnswers.keeping { RootChecker.checked(function, found, source, diagnostics) }
+    }
+
+    private static fn checked(_ function: SilFunction, _ found: RootSummaries, _ source: SourceLines, _ diagnostics: Compiler.Syntax.DiagnosticBag) -> KeptArgument[] {
         let summaries = found.summaries
         let localResults = found.localResults
         let stores = found.stores

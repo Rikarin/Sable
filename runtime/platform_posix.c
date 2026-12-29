@@ -2573,13 +2573,14 @@ static bool socket_listens(int fd, const PlatformAddress *local) {
 
 static PlatformSocket socket_adopt(int fd, int kind) {
     bool datagrams = kind == NET_ADOPT_UDP || kind == NET_ADOPT_UNIX_DATAGRAM;
-    bool local = kind == NET_ADOPT_UNIX || kind == NET_ADOPT_UNIX_DATAGRAM;
+    bool connected = kind == NET_ADOPT_TCP_STREAM || kind == NET_ADOPT_UNIX_STREAM;
+    bool local = kind == NET_ADOPT_UNIX || kind == NET_ADOPT_UNIX_DATAGRAM || kind == NET_ADOPT_UNIX_STREAM;
     int type = 0;
     socklen_t typeSize = sizeof type;
-    PlatformAddress address;
+    PlatformAddress address, peer;
     if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &typeSize) != 0 || type != (datagrams ? SOCK_DGRAM : SOCK_STREAM)
         || !socket_name(fd, false, &address) || address.family == NET_NONE || (address.family == NET_UNIX) != local
-        || (!datagrams && !socket_listens(fd, &address))) {
+        || (connected && !socket_name(fd, true, &peer)) || (!datagrams && !connected && !socket_listens(fd, &address))) {
         return socket_fail_as(NET_ERROR_INVALID);
     }
 
@@ -2595,6 +2596,12 @@ static PlatformSocket socket_adopt(int fd, int kind) {
 
     if (!socket_prepare(fd)) {
         return socket_fail();
+    }
+
+    if (kind == NET_ADOPT_TCP_STREAM) {
+        // As one accepted, or connected.
+        int one = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     }
 
     return fd;
@@ -2927,6 +2934,101 @@ static int64_t socket_write(PlatformSocket socket, const void *bytes, int64_t si
         if (errno != EINTR) {
             return socket_blocks() ? IO_WOULD_BLOCK : socket_fail();
         }
+    }
+}
+
+static int64_t socket_write_descriptors(PlatformSocket socket, const void *bytes, int64_t size, const int32_t *descriptors, int count) {
+    if (size <= 0 || count <= 0 || count > NET_DESCRIPTORS_MOST) {
+        return socket_fail_as(NET_ERROR_INVALID);
+    }
+
+    struct iovec part = { .iov_base = (void *)bytes, .iov_len = (size_t)size };
+    struct msghdr message = { 0 };
+    union {
+        struct cmsghdr align;
+        char bytes[CMSG_SPACE(sizeof(int32_t) * NET_DESCRIPTORS_MOST)];
+    } control;
+    size_t length = sizeof(int32_t) * (size_t)count;
+    memset(&control, 0, sizeof control);
+    message.msg_iov = &part;
+    message.msg_iovlen = 1;
+    message.msg_control = control.bytes;
+    message.msg_controllen = CMSG_SPACE(length);
+    struct cmsghdr *data = CMSG_FIRSTHDR(&message);
+    data->cmsg_level = SOL_SOCKET;
+    data->cmsg_type = SCM_RIGHTS;
+    data->cmsg_len = CMSG_LEN(length);
+    memcpy(CMSG_DATA(data), descriptors, length);
+    for (;;) {
+        ssize_t sent = sendmsg((int)socket, &message, SOCKET_SEND_FLAGS);
+        if (sent >= 0) {
+            return sent;
+        }
+
+        if (errno != EINTR) {
+            return socket_blocks() ? IO_WOULD_BLOCK : socket_fail();
+        }
+    }
+}
+
+// Closed on exec from the start on Linux; elsewhere at once after, and a
+// program the runtime starts inherits none anyway.
+#ifdef MSG_CMSG_CLOEXEC
+#define SOCKET_RECEIVE_CLOEXEC MSG_CMSG_CLOEXEC
+#else
+#define SOCKET_RECEIVE_CLOEXEC 0
+#endif
+
+static int64_t socket_read_descriptors(PlatformSocket socket, void *bytes, int64_t size, int32_t *descriptors, int room, int *count, bool *lost) {
+    *count = 0;
+    *lost = false;
+    for (;;) {
+        struct iovec part = { .iov_base = bytes, .iov_len = (size_t)size };
+        struct msghdr message = { 0 };
+        // Room for all that any system sends at once, whatever the caller
+        // has: macOS makes descriptors also of those it then has no room to
+        // tell of.
+        union {
+            struct cmsghdr align;
+            char bytes[CMSG_SPACE(sizeof(int32_t) * NET_DESCRIPTORS_ROOM)];
+        } control;
+        message.msg_iov = &part;
+        message.msg_iovlen = 1;
+        message.msg_control = control.bytes;
+        message.msg_controllen = sizeof control.bytes;
+        ssize_t got = recvmsg((int)socket, &message, SOCKET_RECEIVE_CLOEXEC);
+        if (got < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+
+            return socket_blocks() ? IO_WOULD_BLOCK : socket_fail();
+        }
+
+        *lost = (message.msg_flags & MSG_CTRUNC) != 0;
+        for (struct cmsghdr *data = CMSG_FIRSTHDR(&message); data != NULL; data = CMSG_NXTHDR(&message, data)) {
+            if (data->cmsg_level != SOL_SOCKET || data->cmsg_type != SCM_RIGHTS) {
+                continue;
+            }
+
+            size_t held = ((size_t)data->cmsg_len - CMSG_LEN(0)) / sizeof(int32_t);
+            for (size_t i = 0; i < held; i++) {
+                int32_t descriptor;
+                memcpy(&descriptor, CMSG_DATA(data) + i * sizeof descriptor, sizeof descriptor);
+                if (*count >= room) {
+                    close(descriptor);
+                    *lost = true;
+                    continue;
+                }
+
+#ifndef MSG_CMSG_CLOEXEC
+                fcntl(descriptor, F_SETFD, FD_CLOEXEC);
+#endif
+                descriptors[(*count)++] = descriptor;
+            }
+        }
+
+        return got;
     }
 }
 
@@ -3435,6 +3537,36 @@ static bool socket_get_option(PlatformSocket socket, int option, int64_t *value)
         case NET_OPTION_MULTICAST_LOOP: level = six ? IPPROTO_IPV6 : IPPROTO_IP; name = six ? IPV6_MULTICAST_LOOP : IP_MULTICAST_LOOP; break;
         case NET_OPTION_MULTICAST_HOPS: level = six ? IPPROTO_IPV6 : IPPROTO_IP; name = six ? IPV6_MULTICAST_HOPS : IP_MULTICAST_TTL; break;
         case NET_OPTION_IPV6_ONLY: level = IPPROTO_IPV6; name = IPV6_V6ONLY; break;
+        case NET_OPTION_ECN: {
+            // Whether the codepoints of what is received are told, and if so
+            // the one sent; -1 if not.
+            int told = 0, sent = 0;
+            bool known = false;
+            length = sizeof told;
+            if (six) {
+                known = getsockopt(fd, IPPROTO_IPV6, IPV6_RECVTCLASS, &told, &length) == 0;
+            } else {
+#ifdef IP_RECVTOS
+                known = getsockopt(fd, IPPROTO_IP, IP_RECVTOS, &told, &length) == 0;
+#else
+                errno = ENOPROTOOPT;
+#endif
+            }
+
+            length = sizeof sent;
+            if (!known || getsockopt(fd, six ? IPPROTO_IPV6 : IPPROTO_IP, six ? IPV6_TCLASS : IP_TOS, &sent, &length) != 0) {
+                socket_fail();
+                return false;
+            }
+
+            *value = told != 0 ? sent & 3 : -1;
+            return true;
+        }
+
+#if defined(__linux__)
+        // An older kernel may take it and not say it.
+        case NET_OPTION_COALESCE: level = SOL_UDP; name = UDP_GRO; break;
+#endif
         default: errno = ENOPROTOOPT; socket_fail(); return false;
     }
 

@@ -57,8 +57,9 @@ except ImportError:  # Windows
     resource = None
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
-sys.path.insert(0, str(ROOT / "tools"))
+sys.path[:0] = [str(ROOT / "tools"), str(ROOT / "tools" / "bench")]
 
+import compare  # noqa: E402
 import git_environment  # noqa: E402
 import sable_executable  # noqa: E402
 
@@ -125,7 +126,7 @@ def build(sable, source, into):
 
     into.mkdir(parents=True)
     for benchmark in dict.fromkeys(case[0] for case in CASES):
-        command = [sable, "-j", "2", "bench", str(ROOT / "benchmarks" / "library" / benchmark), "--harness-out", str(into / (benchmark + EXE))]
+        command = [sable, "-j", "2", "bench", str(ROOT / "benchmarks" / "library" / benchmark), compare.harness_option(sable), str(into / (benchmark + EXE))]
         done = subprocess.run(command, env=environment, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if done.returncode != 0:
             sys.exit(f"locks.py: {benchmark} does not build with {sable}:\n{done.stdout}{done.stderr}")

@@ -354,9 +354,57 @@ fn aRepeatedOptionIsRefused() throws {
     expect(try ArgumentParser("tool").option("bin").parse(["--bin", "a", "--bin", "b"]).value("bin") == "b")
 }
 
+/// Rules of which options go together: 'list' alone or with 'json', one of
+/// 'lib' and 'bin', 'lcov' with 'coverage' or 'status'.
+fn ruled() -> ArgumentParser => ArgumentParser("tool").argument("paths", isRequired: false, repeats: true).option("target", short: 't', environment: "TOOL_TARGET", defaultValue: "host")
+    .flag("json").flag("list", short: 'l').flag("lib").flag("bin").flag("coverage").flag("status").option("lcov").passThrough("rest")
+    .alone("list", with: ["json"]).excluding(["lib", "bin"]).excluding(["lib", "bin"], with: ["status"]).requiring("lcov", oneOf: ["coverage", "status"])
+
+@test(arguments: [
+    (["--list", "-t", "wasm"], "--list", "--target"),
+    (["-t", "wasm", "-l"], "--list", "--target"),
+    (["nosuch.sb", "--list"], "--list", "nosuch.sb"),
+    (["--list", "--"], "--list", "--"),
+    (["--lib", "--bin"], "--bin", "--lib"),
+    (["--bin", "--lib", "--lib"], "--lib", "--bin"),
+    (["--status", "--bin"], "--bin", "--status"),
+])
+fn optionsThatDoNotGoTogetherAreRefused(_ given: String[], _ option: String, _ other: String) {
+    expectThrows(ArgumentParseError.OptionConflict(option: option, other: other)) {
+        _ = try ruled().parse(given)
+    }
+}
+
+@test
+fn optionsThatGoTogetherAreTaken() throws {
+    // A default and the environment are not given on the command line.
+    let listed = try ruled().parse(["--list", "--json", "--list"], environment: ["TOOL_TARGET": "wasm"])
+    expect(listed.count("list") == 2 && listed.value("target") == "wasm")
+    expect(try ruled().parse(["--lib", "--lib", "a", "--", "--bin"]).values("rest") == ["--bin"])
+    expect(try ruled().parse(["--lcov", "x", "--status"]).value("lcov") == "x")
+    expectThrows(ArgumentParseError.OptionNeedsOther(option: "--lcov", others: ["--coverage", "--status"])) {
+        _ = try ruled().parse(["--lcov", "x", "--lib"])
+    }
+}
+
+@test
+fn aCommandsRulesAreItsOwn() throws {
+    let parser = ArgumentParser("tool").flag("verbose", short: 'v').subcommand(ArgumentParser("list").flag("all").option("limit").alone("all")).subcommand(ArgumentParser("show").argument("name"))
+    expect(try parser.parse(["-v", "list", "--all"]).flag("all"))
+    expect(try parser.parse(["show", "x", "-v"]).value("name") == "x")
+    // What does not go together is said before what is missing.
+    let needing = ArgumentParser("tool").flag("list").flag("key").argument("name").excluding(["list", "key"])
+    expectThrows(ArgumentParseError.OptionConflict(option: "--key", other: "--list")) {
+        _ = try needing.parse(["--list", "--key"])
+    }
+}
+
 @test
 fn errorsAreDescribed() {
     expect(ArgumentParseError.RepeatedOption(option: "--bin", first: "a", second: "b").description() == "'--bin' takes one value, and was given 'a' and 'b'")
+    expect(ArgumentParseError.OptionConflict(option: "--list", other: "a.sb").description() == "'--list' does not go with 'a.sb'")
+    expect(ArgumentParseError.OptionNeedsOther(option: "--lcov", others: ["--coverage", "--status"]).description() == "'--lcov' goes with '--coverage' or '--status'")
+    expect(ArgumentParseError.OptionNeedsOther(option: "--lcov", others: ["--coverage"]).exitCode == 2)
     expect(ArgumentParseError.MissingValue(option: "-o").description() == "'-o' needs a value")
     expect(ArgumentParseError.MissingOption(option: "--mode").description() == "'--mode' is required")
     expect(ArgumentParseError.MissingArgument(argument: "<to>").description() == "'<to>' is required")

@@ -13,7 +13,7 @@
 # (sable-llvm.so, .dylib or .dll, #926) beside it with its licenses in
 # licenses/llvm/, and its cache. Then prebuilds the host's
 # build-cache entries into <output-directory>/cache with `sable cache warm
-# --into`: the runtime's bitcode in each profile (minimal, standard, full),
+# --output`: the runtime's bitcode in each profile (minimal, standard, full),
 # which clang on this machine makes and every build compiles its runtime
 # from in process (docs/05 §5.8), the runtime of the dev and
 # release profiles and of a file built by itself, the standard library's
@@ -149,9 +149,9 @@ case $rid in
         ;;
 esac
 
-"$sable" cache warm --profile dev ${imports[@]+"${imports[@]}"} --into "$output/cache"
+"$sable" cache warm --profile dev ${imports[@]+"${imports[@]}"} --output "$output/cache"
 for target in $targets; do
-    "$sable" cache warm --target "$target" --profile dev ${imports[@]+"${imports[@]}"} --into "$output/cache"
+    "$sable" cache warm --target "$target" --profile dev ${imports[@]+"${imports[@]}"} --output "$output/cache"
 done
 
 # sable.exe ends its lines with \r\n.

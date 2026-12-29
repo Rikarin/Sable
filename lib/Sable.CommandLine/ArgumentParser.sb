@@ -43,6 +43,7 @@ public struct ArgumentParser {
     var overridden: String[]?
     var options: OptionSpec[]
     var positionals: PositionalSpec[]
+    var rules: OptionRule[]
     var commands: ArgumentParser[]
     var aliasNames: String[]
     var isHiddenCommand: Bool
@@ -65,6 +66,7 @@ public struct ArgumentParser {
         overridden = none
         options = []
         positionals = []
+        rules = []
         commands = []
         aliasNames = []
         isHiddenCommand = false
@@ -330,6 +332,72 @@ public struct ArgumentParser {
         return parser
     }
 
+    /// With an option that goes with nothing else of the command's, neither
+    /// another option, an argument by position nor what follows `--`, but
+    /// those named in `with`: one that gives a list, say, where a filter
+    /// beside it would be dropped without a word
+    /// (`ArgumentParseError.OptionConflict`). Only what is given on the
+    /// command line counts, not a default or the environment, and a parent's
+    /// options go with it, as `--verbose` does. Clap's `exclusive`. Each name
+    /// is one the command has already.
+    ///
+    /// ```sable
+    /// let parser = ArgumentParser("lint").argument("paths", isRequired: false, repeats: true).option("target")
+    ///     .flag("json").flag("list").alone("list", with: ["json"])
+    /// assert(try! parser.parse(["--list", "--json"]).flag("list"))
+    /// do {
+    ///     _ = try parser.parse(["--target", "wasm", "--list"])
+    /// } catch {
+    ///     assert(error.description() == "'--list' does not go with '--target'")
+    /// }
+    /// ```
+    public fn alone(_ name: String, with others: String[] = []) -> ArgumentParser => self.ruled(.Alone(name: name, others: others))
+
+    /// With options of which one alone may be given, `--lib` or `--bin`: two
+    /// of them are an error naming both (`ArgumentParseError.OptionConflict`),
+    /// rather than the one that is read first holding. One given twice is
+    /// not two. With `with`, none of the first goes beside any of those, and
+    /// they go with each other: what says how to run, beside `--list`.
+    /// Clap's `conflicts_with`.
+    ///
+    /// ```sable
+    /// let parser = ArgumentParser("new").argument("name").flag("lib").flag("bin").excluding(["lib", "bin"])
+    /// do {
+    ///     _ = try parser.parse(["shapes", "--lib", "--bin"])
+    /// } catch {
+    ///     assert(error.description() == "'--bin' does not go with '--lib'")
+    /// }
+    ///
+    /// let running = ArgumentParser("fuzz").option("runs").option("seeds").flag("list").excluding(["runs", "seeds"], with: ["list"])
+    /// assert(try! running.parse(["--runs", "9", "--seeds", "s"]).value("runs") == "9")
+    /// assert((try? running.parse(["--list", "--runs", "9"])) == none)
+    /// ```
+    public fn excluding(_ names: String[], with others: String[] = []) -> ArgumentParser => self.ruled(others.isEmpty ? .OneOf(names: names) : .Apart(names: names, others: others))
+
+    /// With an option that says something of another, and is an error
+    /// without any of those named (`ArgumentParseError.OptionNeedsOther`):
+    /// clap's `requires`.
+    ///
+    /// ```sable
+    /// let parser = ArgumentParser("test").flag("coverage").option("lcov").requiring("lcov", oneOf: ["coverage"])
+    /// do {
+    ///     _ = try parser.parse(["--lcov", "lcov.info"])
+    /// } catch {
+    ///     assert(error.description() == "'--lcov' goes with '--coverage'")
+    /// }
+    /// ```
+    public fn requiring(_ name: String, oneOf others: String[]) -> ArgumentParser => self.ruled(.Needs(name: name, others: others))
+
+    fn ruled(_ rule: OptionRule) -> ArgumentParser {
+        for name in rule.names {
+            precondition(name == passedName || options.contains(where: { $0.name == name }) || positionals.contains(where: { $0.name == name }), "'\(self.name)' has no option '\(name)' to go with another or not")
+        }
+
+        var parser = self
+        parser.rules.append(rule)
+        return parser
+    }
+
     /// With a subcommand, which the first argument by position names. A
     /// command with subcommands needs one, and takes no arguments by
     /// position of its own.
@@ -521,6 +589,27 @@ struct OptionSpec {
     let aliases: String[]
     let isHidden: Bool
     let isInvertible: Bool
+}
+
+// Which of a command's options go together, by their names.
+union OptionRule {
+    // Nothing but the others beside the one.
+    Alone(name: String, others: String[])
+
+    // One of them at most.
+    OneOf(names: String[])
+
+    // None of the first with any of the others.
+    Apart(names: String[], others: String[])
+
+    // The one with any of the others.
+    Needs(name: String, others: String[])
+
+    var names: String[] => match self {
+        case .Alone(let name, let others), .Needs(let name, let others) => [[name], others].flatMap { $0 }
+        case .OneOf(let names)                                          => names
+        case .Apart(let names, let others)                              => [names, others].flatMap { $0 }
+    }
 }
 
 // An argument by position.

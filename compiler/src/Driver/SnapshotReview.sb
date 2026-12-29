@@ -1,0 +1,163 @@
+module Main
+
+// The snapshots ('assertSnapshot', docs/06 §6.4) no test compares with any
+// more: one of a test, a case or a name that was changed stays in
+// '__snapshots__' for good, as each test knows only the files it asks for.
+// The tests say which those are, and a run of every one of them compares that
+// with what the directories hold (#5971).
+
+import Compiler.CodeGen
+import Sable.Collections
+import Sable.IO
+import Sable.Text
+
+/// What finds the snapshots none of a program's tests came to, once all of
+/// them have run and passed.
+struct SnapshotReview {
+    /// The program's own files, full paths.
+    let files: String[]
+
+    /// '--bless': they are removed.
+    let removes: Bool
+
+    /// Whether the doc examples are among the tests.
+    let docExamples: Bool
+
+    /// Whether the run is printed as JSON events, on standard output.
+    let events: Bool
+
+    /// Of a run of the files' tests; none where a filter chooses some.
+    static fn of(_ options: TestOptions, _ files: String[]) -> SnapshotReview? {
+        guard let filter = HarnessFilter.of(options.harnessArguments).filter, filter.isEmpty else {
+            return none
+        }
+
+        return SnapshotReview(files: files, removes: options.bless, docExamples: options.docExamples, events: options.events)
+    }
+
+    /// Says which snapshots none of the tests came to, and removes them
+    /// where that was asked for.
+    fn finish(_ outcomes: TestOutcome[]) {
+        var used = Set<String>()
+        for outcome in outcomes {
+            for path in outcome.snapshots {
+                used.insert(SnapshotReview.key(NativeBuild.fullPath(path)))
+            }
+        }
+
+        var unused: String[] = []
+        var kept: String[] = []
+        for directory in Set(files.map { Path.directory($0) }).sorted() {
+            for path in unusedOf(directory, used) {
+                if isConditional(Path.fileName(path)) {
+                    kept.append(path)
+                } else {
+                    unused.append(path)
+                }
+            }
+        }
+
+        if removes {
+            var removed: String[] = []
+            for path in unused {
+                do {
+                    try File.remove(path)
+                    removed.append(path)
+                } catch {
+                    Lines.fail(ErrorText.of(error, "cannot remove", path))
+                }
+            }
+
+            say(removed, "removed, as no test uses \(removed.count == 1 ? "it" : "them")")
+        } else {
+            say(unused, "used by no test ('sable test --bless' removes \(unused.count == 1 ? "it" : "them"))")
+        }
+
+        say(kept, "used by no test here, and left, as an '#if' may have a test that uses \(kept.count == 1 ? "it" : "them") elsewhere")
+    }
+
+    /// The snapshots beside a directory's test files that no test came to and
+    /// that are the program's: of a file of its own, or of one that is gone.
+    /// The file is the longest whose name the snapshot's starts with: 'a.b.sb'
+    /// has 'a.b.test.snap', not 'a.sb'.
+    fn unusedOf(_ directory: String, _ used: Set<String>) -> String[] {
+        let held = Path.join(directory, "__snapshots__")
+        let snapshots = SnapshotReview.names(held, "*.snap")
+        if snapshots.isEmpty {
+            return []
+        }
+
+        let own = Set(files.map { SnapshotReview.key($0) })
+        let beside = SnapshotReview.names(directory, "*.sb")
+        var found: String[] = []
+        for name in snapshots {
+            let path = Path.join(held, name)
+            let key = SnapshotReview.key(name)
+            if used.contains(SnapshotReview.key(path)) || !docExamples && key.contains(".doc_") {
+                continue
+            }
+
+            var owner = ""
+            for file in beside where file.count > owner.count && key.hasPrefix(SnapshotReview.key(SnapshotReview.stem(file)) + ".") {
+                owner = file
+            }
+
+            if owner.isEmpty || own.contains(SnapshotReview.key(Path.join(directory, owner))) {
+                found.append(path)
+            }
+        }
+
+        return found
+    }
+
+    /// Whether the snapshot may be of a test another system or build has: its
+    /// name has that of a file, or of the module of one, with an '#if'.
+    fn isConditional(_ name: String) -> Bool {
+        let key = "." + SnapshotReview.key(name)
+        return files.contains(where: { file in
+            key.contains("." + SnapshotReview.key(SnapshotReview.stem(Path.fileName(file))) + ".") && ((try? File.read(file)) ?? "#if").contains("#if")
+        })
+    }
+
+    /// A line of how many there are and what is so of them, then each.
+    fn say(_ paths: String[], _ how: String) {
+        if paths.isEmpty {
+            return
+        }
+
+        let newline = Platform.newline
+        var text = "\(newline)\(paths.count) snapshot\(paths.count == 1 ? " is" : "s are") \(how):\(newline)"
+        for path in paths {
+            text += "    \((Path.relative(path, to: NativeBuild.fullPath(".")) ?? path).replacing("\\", with: "/"))\(newline)"
+        }
+
+        if events {
+            var errors = StandardError()
+            errors.write(text)
+        } else {
+            var output = StandardOutput()
+            output.write(text)
+        }
+    }
+
+    /// The names of a directory's files the pattern matches, in order; none
+    /// of one that is not there.
+    static fn names(_ directory: String, _ pattern: String) -> String[] {
+        var names: String[] = []
+        do {
+            for try entry in try Directory.glob(directory, pattern) {
+                names.append(entry.name)
+            }
+        } catch {
+            return []
+        }
+
+        return names.sorted()
+    }
+
+    static fn stem(_ name: String) -> String => String(name.dropLast(3))
+
+    /// One for the names a file system may take for one, as a snapshot of
+    /// 'Shot' is the file of 'shot' too where case is ignored.
+    static fn key(_ path: String) -> String => DocText.fileKey(path.replacing("\\", with: "/"))
+}

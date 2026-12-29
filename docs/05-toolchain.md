@@ -11,14 +11,14 @@ the formatter" discipline and .NET's workspace/solution ergonomics.
 ```
 sable new <name> [--lib|--bin|--template <dir|git url>]  scaffold a package, or copy a template (§5.2.3)
 sable init                         scaffold in the current directory
-sable build [--release] [--target] compile
+sable build [--release] [-O<level>] [-g] [--target] compile
 sable run [-- args...]             build and execute
-sable test [filter] [--filter expr] [--doc] [-j n] [--timeout s] [--coverage]  run @test functions and doc examples
+sable test [filter] [--filter expr] [--doc] [-j n] [--timeout 5s] [--coverage]  run @test functions and doc examples
 sable test --affected <base> [--list [--json]]  run only the tests a change since <base> reaches (§5.2.17)
 sable bench [filter] [--filter expr] [--compare ref] [--job how] [--json]  run @bench functions; compare with a baseline, a commit or another build
-sable fuzz [target] [--duration 8h] fuzz a @fuzz function with libFuzzer; --replay, --minimize, --status, --clean, --harness-out
+sable fuzz [target] [--duration 8h] fuzz a @fuzz function with libFuzzer; --replay, --minimize, --status, --clean, --output
 sable check [--deny-warnings] [--json]  type-check and lint, no codegen (fast)
-sable fix [--check]                apply the fixes the lints suggest
+sable fix [--check | --dry-run]    apply the fixes the lints suggest
 sable fmt [--check]                format; no options, ever
 sable doc [--open] [--json]        generate documentation + symbol graph
 sable add <pkg>[@<ver>] [--dev] [--path|--git] add a dependency, update the lock
@@ -47,7 +47,7 @@ sable diag <counters|trace|heap> <pid>  a running program's counters, events and
 sable dump <layer> <file>          a layer's output as text — tree, diagnostics, interface, SIL, IR — for comparing compilers (#496)
 sable toolchain <install|list|default|pin|uninstall>  manage toolchain versions
 sable target <add|list|remove>     the targets there are, and another machine's C library (§5.2.14)
-sable completions <bash|zsh|fish>  print a shell completion script
+sable completions <bash|zsh|fish|powershell>  print a shell completion script
 sable help <command>               a command's arguments, as <command> --help
 sable <name> [args...]             a package's command: runs sable-<name> (below)
 ```
@@ -95,7 +95,12 @@ A command line that a command cannot take is answered with what is wrong with
 it and where its options are, "see 'sable build --help'", on standard error,
 and exit status 2; not with the help itself, which is longer than a screen
 (#2895). So are options that do not go together, rather than one of them being
-dropped (#2892).
+dropped (#2892): one that gives a list or a key (`lint --list`, `explain
+--list`, `install --list`, `owner --key`) goes with nothing else of its
+command's, `--lib` not with `--bin`, `--limit` not with `--versions`
+(#6186). Each command declares which (`compiler/src/Driver/Commands.sb`,
+with `alone`, `excluding` and `requiring` of an `ArgumentParser`), and the
+refusal names the two: `'--list' does not go with '--target'`.
 
 **Exit codes** (#4270). Every command ends with one of three:
 
@@ -114,6 +119,25 @@ dropped (#2892).
 the program's own code; `sable run` ends with 1 too for a program that does not
 compile, which `sable build` before it tells apart.
 
+**What a program is built at** (#6185). `build`, `run`, `test` and `bench`
+take the same four, and they mean the same with a file as in a package:
+`--release` and `--profile <name>` choose the profile, one of the two, and
+`-O<level>` and `-g` are over what it says. `RELEASE` or `DEBUG` is defined
+for the level this comes to (`RELEASE` for any but `-O0`), unless a
+manifest's profile has `debug-assertions` of its own. A file has no manifest,
+and so the two profiles every package has: `--release` is `-O3`, `--profile
+dev` `-O0` with debug information; it goes where it would without them, as a
+file has no `target/`.
+
+What is built without any of them differs, by what it is for:
+
+| | Default |
+|---|---|
+| `build`, `run` in a package | the dev profile: built again and again as it is changed, and debugged, so what matters is the time a build takes |
+| `build`, `run` of a file | `-O2`: a program run or handed on as it is, as a script is, and with no `target/` to keep a build of its parts; with `-g` alone, `-O0`, where every variable is where the debugger looks |
+| `test` | the dev profile's level, of a file `-O0` |
+| `bench` | `-O2`, of a package too: a dev build's times say nothing of the program's; with `-g` alone, `-O0` |
+
 **An option that takes one value is given once** (#4264). A second value is
 refused, whichever the command, with both named: `'--bin' takes one value, and
 was given 'a' and 'b'`. Neither the first nor the last of them is taken in
@@ -122,6 +146,34 @@ a script can be added to: `--color`, `--message-format`, `-j` and `-O`. An
 option that adds up (`-p` where a command goes over members, `--features`,
 `--filter`, `--allow`) is given as often as wanted, as each command's help
 says.
+
+**One name for each thing** (#6187, #6191). An option that several commands
+have is of one name and means one thing in all of them, a letter is short for
+one name whichever the command, and a command's help names both forms:
+
+| Option | In every command that has it |
+|---|---|
+| `-o`, `--output <path>` | where what the command makes is written: a program, a harness (`test`, `bench`, `fuzz`), documentation, a trace, the entries of `cache warm` |
+| `-p`, `--package <member>` | a member of the workspace |
+| `-F`, `--features <a,b>` | features turned on, beside `--no-default-features` and `--all-features` |
+| `-g`, `--debug` | with debug information |
+| `-c`, `--command <command>` | of `debug`, a command of the debugger's |
+| `--dry-run` | says what would change, and changes nothing: exit status 0 |
+| `--check` | the same, and exit status 1 where anything would |
+| `--locked` | fails rather than changes the lock file |
+| `--json` | the answer as JSON ("`--json` and files" below) |
+
+**A time** (#6188), of `test --timeout`, `fuzz --duration`, `bench --sample`,
+`--warm-up` and `--budget`, `diag`'s `--refresh`, `--duration`, `--interval`
+and `--sample-every`, and `cache prune --max-age`, is numbers with a unit
+each, `ms`, `s`, `m`, `h` or `d`, a fraction if wanted: `500ms`, `1.5s`,
+`1h30m`. A number alone is in the option's own unit: seconds, but
+milliseconds of `bench`'s and `--sample-every`, and days of `--max-age`,
+which counts a part of a day as one. A negative one, one past 10,000 days,
+and 0 where it means nothing are refused.
+
+What a command does not declare it refuses, and each option it declares is in
+its help (`compiler/tests/Driver/CliTests.sb` holds both).
 
 **A program run for an editor** (#1175). With `--message-format json`,
 `sable run` writes the object `{"type":"run","executable":<path>,
@@ -272,7 +324,10 @@ standard output: an editor reads one stream. `sable run`'s program is the
 exception after `{"type":"run",...}` (above); `sable test` writes its run's
 events, as `--json` does (below), and so do `sable bench` (#4267) and `fuzz`; `dump`, `interpret`, `lsp` and
 `debug` write what is theirs, as their help says, and `repl` as "A session for
-an editor" below. Each line is there for its reader as it is written, on a pipe
+an editor" below. A command line that is refused is a `diagnostic` of
+severity `error`, and a `message` of where the options are, whatever is wrong
+with it, a global option among them; `--help` and `--version` are `output`
+objects, one a line. Each line is there for its reader as it is written, on a pipe
 too. The tool of a package run by its name (`sable <name>`) is built as any
 command builds, and what it writes then is its own. Each object has a `type`; a
 reader passes over a type, and a member, it does not know. What is added —
@@ -423,14 +478,15 @@ ends a program, so that a shell is told so (on Windows with
 signal is the program's, which may catch it: `sable run` waits for it, and
 ends by the signal if the program did, else with the program's exit code, also
 where the program was quicker to end than `sable run` to hear the signal
-(#1662); so it is with a tool, a package's command, a command handed to a
-pinned toolchain (#3023), and the debugger of `sable debug`, which stops the
+(#1662); so it is with a tool, a package's command, on Windows a command
+handed to a pinned toolchain (#3023; elsewhere this process becomes that
+`sable`, and a signal, whoever sends it, is that one's, #6616), and the debugger of `sable debug`, which stops the
 program for it (#3042). `sable diag trace` ends its trace and writes both files
 (#3045). A
 command that is killed can end nothing itself: what it had started does so
 (#1691). A harness of `sable test` or `sable bench`, and a program of `sable
-run` or `sable tool run`, a package's command (`sable <name>`) and the `sable`
-of a pinned toolchain that a command is handed to, is started with `SABLE_ENDS_WITH` set to the command's process, which
+run` or `sable tool run`, a package's command (`sable <name>`) and, on Windows, the
+`sable` of a pinned toolchain that a command is handed to, is started with `SABLE_ENDS_WITH` set to the command's process, which
 the runtime takes out of its environment as it starts, and watches: once
 that process has ended, however it did, within a quarter of a second (at
 once on Windows), it is killed too. So is all a harness has started, on
@@ -580,7 +636,7 @@ cannot change it. A path dependency's warnings are, as a member's.
 
 `sable test` of a package builds its executables first, as `sable build`
 does and incrementally (`target/dev/`, or `target/release/` with
-`--release`), so that a test that runs one, to see what a user sees, runs
+`--release`, at the level the tests are built at), so that a test that runs one, to see what a user sees, runs
 what the sources are now: `TestContext.executable("name")` is its path (none
 for a name the package has no executable of, or for files named rather than
 a package). A package without executables builds nothing more.
@@ -588,7 +644,7 @@ a package). A package without executables builds nothing more.
 A package with no library and no `tests/` or `benches/` files (one of
 executables alone) has nothing to test: `sable test` says so, naming the
 package and its directory, and exits 0, as `cargo test` and `dotnet test`
-do with no tests (#915); only `--harness-out`, which asks for a harness
+do with no tests (#915); only `--output`, which asks for a harness
 there is none of, fails then. A library with no tests, `--doc` with no doc
 examples, and a filter that matches no test run a harness of none and
 pass as well: `test result: ok. 0 passed`.
@@ -599,7 +655,9 @@ those that share a fixture (docs/06 §6.4) and for the cases of a suite's
 functions, up to 64 of them, one after another. A test that traps ends its process; those after it
 in the process are run in another. A process one of whose tests failed ends with its last,
 whatever tasks they left; one whose tests passed waits for theirs for 30 s, and is then ended,
-the last failed for it, with where the tasks were. A test that was to run passes only by having
+the last failed for it, with where the tasks were. On Windows it ends once it has done its own
+(output, coverage, the leak check), with no destructor run of a library a test loaded, which may
+wait there for a thread the system has ended already (#6618). A test that was to run passes only by having
 begun and come to its end: one whose process ended before it began, or in it with status 0
 (`Process.exit(0)`), fails. What `@test` may say of one:
 
@@ -676,7 +734,7 @@ whole harness:
   the run passes, saying how many tests it did not build. A run with no
   filter, and `sable check`, check them all.
 - The package's `src/` and the files no test is in are built as before.
-- With `--coverage`, `--harness-out` or `--emit`, everything is built. Where
+- With `--coverage`, `--output` or `--emit`, everything is built. Where
   the whole harness is up to date already, it is run, and nothing is built.
 
 `--junit <path>` and `--trx <path>` write the results as JUnit's XML and as
@@ -726,7 +784,13 @@ The run's header says both (`running 12 tests (seed 1, cases scale 15)`), and
 a failure gives both to make its case again. SABLE_TEST_TRACE_CASES=1 says
 each case on standard error before it runs, for one that hangs or ends the
 process. `--bless`,
-or SABLE_UPDATE_SNAPSHOTS=1, writes the snapshots the tests compare with. The
+or SABLE_UPDATE_SNAPSHOTS=1, writes the snapshots the tests compare with. A
+run of every test, with no filter, none skipped and none failed, says which
+snapshots beside the tests' files none of them came to, as one of a test that
+was renamed; with `--bless` it removes them. It leaves, and says so, those of a
+file or module with an `#if`, which may have a test for another system or
+build; one that a test compares only where something holds as it runs is taken
+for unused, so read what is removed before committing it. The
 editor's Test Explorer shows each suite, its tests, and each case under its
 function, with their tags and why one is skipped. What a test is
 written with is Sable.Testing's (docs/06 §6.4).
@@ -757,21 +821,22 @@ file under it, built as one program — so the library's tests are run as
 (what `tools/stdlib-coverage.sh` does, CONTRIBUTING.md).
 
 `sable bench` builds the `@bench` functions, at `-O2` as `sable build` does
-(`-O0` to `-Oz` for another level), and runs each in a process of its own.
+a file (`-O0` to `-Oz` for another level, `--release` or `--profile` for a
+profile's), and runs each in a process of its own.
 They are selected and discovered as tests are: names, `--filter` with
-`TestFilter`'s expressions, `@bench(tags:)`, `--list`, and `--describe`'s lines
-for a tool. How a benchmark is measured (`Sable.Testing.BenchSchedule`; docs/06
+`TestFilter`'s expressions, `@bench(tags:)`, `--list`, and `-- --describe`'s
+lines for a tool. How a benchmark is measured (`Sable.Testing.BenchSchedule`; docs/06
 has the API):
 
 1. *Pilot.* The body is run once, then twice, four times ..., until that takes
-   an eighth of a sample's time (`--sample-ms`, 10 ms): how many iterations
+   an eighth of a sample's time (`--sample`, 10 ms): how many iterations
    make a sample.
-2. *Warm-up*, for `--warm-up-ms` (100 ms), and on until two runs have been no
+2. *Warm-up*, for `--warm-up` (100 ms), and on until two runs have been no
    faster than the one before, for at most three times that.
 3. *Overhead.* An empty body is run as often, five times, when an iteration
    takes under a microsecond; the median is taken from every sample.
 4. *Samples.* 15 at least and 100 at most, until half the mean's 99.9 %
-   confidence interval is within 2 % of it, or `--budget-ms` (3 s) is up,
+   confidence interval is within 2 % of it, or `--budget` (3 s) is up,
    which it may be from the eighth on; `--samples n` asks for a number. Where a
    setup before each iteration (`iterate(setup:)`) takes longer than the body,
    its time is part of the budget: a sample has fewer iterations than its time
@@ -793,7 +858,7 @@ half interquartile ranges; quartiles interpolated, R's type 7) are left out;
 thread and of the processes waited for, in place of the clock's; Windows keeps
 no time of the processes waited for, so there theirs is left out. A sample is
 then twenty times as long as the least step that time moves in, where that is
-more than `--sample-ms`: Windows's own moves in ticks of 15.6 ms, and is
+more than `--sample`: Windows's own moves in ticks of 15.6 ms, and is
 worked out from the processor's cycles on x64, a few microseconds fine (#4179).
 
 `--save-baseline <name>` keeps the samples, and `--baseline` compares with
@@ -828,7 +893,7 @@ compiled to, and its instructions with it. Apart, a benchmark's instructions
 change only with its own code and what it calls: a `--history` or a baseline of
 a package's benchmarks is best kept so. It costs one more build for each
 benchmark; the harness that lists and runs them is built as before, its
-programs beside it (`<harness>.apart/<name>`, with `--harness-out` too), and a
+programs beside it (`<harness>.apart/<name>`, with `--output` too), and a
 job or a commit compared with is built the same way. `--emit`, which prints
 what is in one program, is not given with it.
 
@@ -851,7 +916,7 @@ is an error, and in the assembly may be one inlined into each of its callers.
 Names with no filter are printed alone, without the benchmarks. `sable test`
 takes the same `--emit sil|asm` and `--function` for its tests (`sable test
 --emit sil --function Shapes.squares`), as its options build them, and
-`--emit llvm-ir`, which with `--harness-out` writes the whole harness's IR
+`--emit llvm-ir`, which with `--output` writes the whole harness's IR
 there instead. A function
 of a package that no test or benchmark calls is printed by `sable dump
 sil|ir|asm [-p <member>] --function <name>`, with no file: the package's
@@ -895,7 +960,7 @@ reach of the program and of the standard library is lowered and compiled
 (#1129): the program is checked whole, but what lowering alone finds wrong
 with a function no target reaches is `sable check`'s to say. Its SIL is
 optimized as a release build's, for the inputs run in the time (#934), but
-for `--harness-out -g`. The compiler instruments the harness itself, as clang's `-fsanitize=fuzzer,address` would
+for `--output -g`. The compiler instruments the harness itself, as clang's `-fsanitize=fuzzer,address` would
 (§5.8), and clang compiles the runtime and the shim with
 `-fsanitize=address,undefined`: SanitizerCoverage counts every edge of
 the Sable code with no rewriting, and none of the runtime's C, whose edges
@@ -1017,7 +1082,7 @@ members) and `fuzzFinished` once the failures are replayed and minimized
 failure, and `stopped`, whether a signal ended it). `--message-format json`
 asks for the same of each.
 
-*Under a debugger.* `sable fuzz <target> --harness-out <path>` builds a program
+*Under a debugger.* `sable fuzz <target> --output <path>` builds a program
 of that one target and runs nothing (#1222): `<path> <input>...` runs those
 inputs once each, in this process, saying `Running: <input>` before each, and
 ends where one fails. With `-g` it is not optimized and has debug information,
@@ -1251,7 +1316,11 @@ name (§5.2.18). `sable toolchain` installs
 toolchains side by side in `$SABLE_HOME/toolchains/<version>`, downloaded
 from the GitHub release of that version for this platform and checked
 against its `SHA256SUMS` (or from `$SABLE_RELEASES`, a URL or a directory
-laid out the same way), or from a build (`--from <directory or archive>`);
+laid out the same way), or from a build (`--from <directory or archive>`; of a
+directory's `cache/` only the entries a release carries prebuilt are copied,
+not the objects of the build that made it). The `sable` it installs is asked
+its `--version` first, and where that fails nothing is installed; one from a
+build that finds no LLVM library is, with a warning (#6249).
 `tools/release/install.sh` does the same from a shell, and
 `tools/release/install.ps1` from PowerShell on Windows, which has the
 installed `sable` write its default. `default <version>`
@@ -1931,8 +2000,9 @@ act on is a warning the build prints, never taken silently.
 A package may have profiles of its own, as Cargo's custom profiles:
 `.named("profiling", inherits: .release, debug: true)` (or `.dev`) starts
 from that profile's settings as the manifest has them and changes what it
-writes. `sable build --profile profiling` (and `run`, `check`,
-`debug`) uses it, and the build goes to `target/profiling/`. A name is
+writes. `sable build --profile profiling` (and `run`, `check`, `test`,
+`bench`) uses it, and the build goes to `target/profiling/`; `-O` and `-g`
+are over what it says, and leave the build where the profile's goes. A name is
 lower-case, and not one of target/'s own directories (`check`, `doc`,
 `harness`, `coverage`, `bench`, `generated`); a profile of the package's
 own that inherits nothing, or `--profile` naming one there is not, is an
@@ -2018,7 +2088,7 @@ below it, which a plugin may derive from. The types a generic function's body
 declares are made by each unit that makes an instance of the function, with
 all their members (#6305). A dev build with debug information, compiled so, runs
 none. A single file's `sable build` takes the same levels as `-O0` to
-`-O3`, `-Os` and `-Oz` (`-O2` by default), and `-g` alone builds at `-O0`.
+`-O3`, `-Os` and `-Oz` (§5.1, "What a program is built at").
 
 A single file's optimized build compiles its module whole, to one object.
 The split of #742, which dealt such a module's functions into parts
@@ -2937,7 +3007,17 @@ by what their initial values read through the functions they call
 (S3411): it reads those functions' bodies in other units from their files as
 written, bound as the declarations the interfaces gave, and notes the files
 it read beside its object (`<key>.reads`, each with its hash); it is compiled
-again when one of them changes, though no interface has (#522). The
+again when one of them changes, though no interface has (#522). A static of
+a type declared in a function has its place in that order as any other, but
+is set up by an initializer that its own unit lowers, as what it calls may
+be that body's: such a body is part of its file's interface, for the unit
+with the entry point to find the static in (#6572). A dependency's body is
+read for the order of the starts and the ends only where it may matter to it:
+it names none of the program's own globals, and leads to one only through what
+it may call of the program's, a member of a type or a function value. Where
+none of those reads one, or a function value that any `deinit` may call reads
+each that they read, the order is known without the dependencies' bodies
+(`SilGen.leadsNowhereInPackages`, `endReadsOfOwn`, #6589). The
 units are lowered each after those it depends on, and a unit's checks and
 stack promotion take a call to another's function as the whole program's
 would (#1057, #996): beside its object (`<key>.roots`, a library's in its
@@ -3308,7 +3388,10 @@ with where it is; and what each global is laid out as, whose memory is in
 the shared part: where one's type is another size now, the unit is lowered
 whole. Each part emitted also saves its functions' SIL beside its object
 (`<key>.sil`, `SilPrinter.printExact`), its first line naming the types'
-declarations it is read with (`<hash>.head`).
+declarations it is read with (`<hash>.head`). A field with the name of one
+of its class's superclass is written with where it is too (`#held, 1`), and
+a body whose SIL does not fit the types it is read with is not taken: the
+unit is lowered whole (#6623).
 
 The next build of the unit with the same settings reaches: each body that
 is new, whose text or column changed, that was warned of, that takes a
@@ -3501,8 +3584,22 @@ what its code depends on, and writes the IR it has now as `<key>.now.ll`.
 `incremental-tests.sb`'s case that builds the program again from nothing
 after each change (`fresh.py`) runs so, as a unit compiled again is in
 parts and one compiled from nothing whole.
-Markers are touched as they are used; past `max(1024, 4 × parts in use)`
-the least recently used parts go.
+Markers are touched as they are used, which the least recently used go by.
+
+**What is kept, and how long** (#6459, `KeptSize`). `cache/` keeps the
+objects, parts and interfaces of the last few builds, by their size: three
+times what the last build of each program built there used, together, or 64
+MB where that is less. Past it the least recently used go, until a quarter
+below, and so does, however little there is, what no build used for 14 days.
+What the last build of a program used, in those 14 days, stays, with the SIL
+its units' next compile takes bodies from. A build does not look at every
+file for it: it writes what it used, with the sizes, to
+`cache/objects-used/<program>`, and adds what it had not used the time
+before to the sum in `cache/objects-used/total`; only past the limit, or a
+day after the last time, are all the files looked at. One with nothing to do
+looks at nothing, and nothing goes where no build runs: `sable clean`
+removes the whole of `target/`. A test harness's parts,
+`target/test-parts/`, and a fuzz harness's are kept the same way.
 
 A unit compiled for the first time in a cache is compiled whole, as one
 object, or a large one of a program's own in a few groups (below), and in
@@ -3832,7 +3929,7 @@ record that the library checks: `$SABLE_HOME/cache/library-symbols/<identity>/`,
 named as that record is, by the library's files, the target and the profile,
 and by the files' order (`Library.keepSymbols`). A release has both beside
 the compiler, in its `cache/`, for the programs that import nothing beyond Sable.Core, and the
-runtime a file built by itself links (`sable cache warm --into`,
+runtime a file built by itself links (`sable cache warm --output`,
 `LibraryCheck.kept`), so that the first build on a machine checks no library
 and compiles no runtime. The compile made again after it, and every later
 compile of a program whose library is those files, which reaches into none
@@ -4126,7 +4223,7 @@ needs. `-Os` runs as fast as `-O2` and is smaller.
 *The cost: a library's first build* takes longer than an unoptimized one
 would. It is paid once per compiler, target and settings, and every later
 build links the entry; a release of the compiler carries the dev and release
-entries prebuilt (`sable cache warm --into`), so a user's first build does not
+entries prebuilt (`sable cache warm --output`), so a user's first build does not
 pay it. A release build of the compiler verifies the library's SIL once, after
 the passes ("When the SIL is verified", below).
 
@@ -4284,10 +4381,12 @@ that other builds of the compiler made. With `-v` it shows each entry, and
 where two are of the same package, target and profile, what tells each from
 the others: a version, a flag, a module, a feature, as in `(release, -flto)`
 (#1412). Its JSON has each entry either way. `sable cache
-prune [--max-age <days>]` removes the entries another build of the compiler
+prune [--max-age 30d]` removes the entries another build of the compiler
 wrote, its records that a library checks cleanly and its library symbols
 (`library-checked/` and `library-symbols/`, below), the entries, packages
-and evaluated manifests no build has used in that many days (default 30),
+and evaluated manifests no build has used in that many days (default 30; a
+build notes that it used one at most once an hour, so one stays up to an hour
+longer than that, but for `--max-age 0`, which removes all),
 entries that lost a file, and what an interrupted build left
 half-made: a `<hash>.tmp-<pid>-…` directory whose process is gone, or that is
 older than a day. A build removes those too as it starts, and `sable cache
@@ -4304,7 +4403,7 @@ an error of `clean`, which then exits with 1 (#2313). `sable cache warm [--targe
 [--profile dev|release]` makes the entries a build for that target and
 profile needs now: the runtime, and the standard library alone and with each
 module a program may import (`--import <Module>` for one set). With
-`--into <dir>` it writes them to `<dir>` instead: a release of the compiler
+`--output <dir>` it writes them to `<dir>` instead: a release of the compiler
 carries the host's library alone (an entry per module set is 5–25 MB, too
 many to ship) in a `cache/` directory beside `sable`, which is read as
 prebuilt and never written (`tools/release/package.sh`), so a first build
@@ -4640,8 +4739,9 @@ guide for authors and distributions.
 **What is refused besides** is a program that separate compilation cannot
 build. A static build compiles such a one whole, with the library's source; a
 program with shared libraries has the library already, so its build stops and
-says what could not be lowered on its own (a static stored property of a type
-declared in a function is the one case known of a program that is right).
+says what could not be lowered on its own: known of a program that is right
+are a `deinit` that may read a global, of a type declared in a function, and
+a global of the program's own whose initial value may need itself.
 
 **What it saves and costs**, measured on x86-64 Linux (Ubuntu 24.04), both
 built by the `release` profile, stripped. *hello* prints a line and waits for
@@ -5929,7 +6029,7 @@ ELF, the target's flags), one module a profile (minimal, standard, full), so
 that the front end emits what an optimized build needs (lifetimes, type-based
 alias information, no `optnone`) and every variant is made from it. They are
 entries of the release's prebuilt build cache (`cache/` beside `sable`), warmed
-by `sable cache warm --into` as `tools/release/package.sh` packages it, with
+by `sable cache warm --output` as `tools/release/package.sh` packages it, with
 the dev and release profiles' runtimes and a single file's (`-O2`, joined
 whole) compiled from them, and the standard library's archive
 (`NativeBuild.runtimeBitcode`, kind `runtime-bitcode`). Their key is the

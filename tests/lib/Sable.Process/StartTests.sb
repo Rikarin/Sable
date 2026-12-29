@@ -352,11 +352,40 @@ fn aProgramRunsAsTheUserGiven() async throws {
 @test(skip(if: interpreted(), "the interpreter cannot call the runtime's group signal"))
 fn aGroupIsEndedByItsJob() async throws {
     let child = try Command("sort").stdin(.Piped).stdout(.Null).processGroup(0).spawn()
-    expectThrows(saying: ProcessError.Unsupported.description()) { _ = try child.signalGroup(.Interrupt) }
+    expectThrows(saying: ProcessError.Unsupported.description()) { _ = try child.signalGroup(.Hangup) }
     expect(try child.signalGroup(.Kill))
     expect(try await child.wait() == ExitStatus(code: 1))
     // Nothing of its job is left.
     expect(!(try child.signalGroup(.Terminate)))
+}
+
+// Ctrl+Break, which ends a program that does not listen for it as the console
+// would (#6617). 'cmd' has said that it runs, but may take one sent before it
+// has started 'sort' for its own: sent until it ends, for a minute at most.
+@test(skip(if: interpreted(), "the interpreter cannot call the runtime's group signal"), arguments: [Signal.Interrupt, .Quit])
+fn aGroupIsInterrupted(_ signal: Signal) async throws {
+    let child = try Command("cmd.exe").arguments(["/d", "/c", "echo ready& sort"]).stdin(.Piped).stdout(.Piped).processGroup(0).spawn()
+    var lines = child.stdout!.lines().makeAsyncIterator()
+    assertEqual(require(try await lines.next()).trimmed(), "ready")
+    expect(try child.signalGroup(signal))
+    var tries = 0
+    while child.tryWait() == none && tries < 6_000 {
+        try await Task.sleep(for: .milliseconds(10))
+        try child.signalGroup(signal)
+        tries += 1
+    }
+
+    let status = child.tryWait()
+    try child.signalGroup(.Kill)
+    expect(status != none && !status!.success, "\(status:?)")
+}
+
+@test(skip(if: interpreted(), "the interpreter cannot call the runtime's group signal"))
+fn aGroupWithNoConsoleIsNotInterrupted() async throws {
+    let child = try Command("sort").stdin(.Piped).detached().spawn()
+    expectThrows(saying: ProcessError.Unsupported.description()) { _ = try child.signalGroup(.Interrupt) }
+    expect(try child.signalGroup(.Kill))
+    _ = try await child.wait()
 }
 
 // What it started and left is of its group still (#1959): 'start /b' leaves a
@@ -534,10 +563,26 @@ fn aUserGivenByACapabilityBringsItsOwnGroup(_ capabilities: String) async throws
     let mayAsk = try? await asRoot.arguments(["setpriv", "--version"]).stdout(.Null).stderr(.Null).status()
     try skip(if: !(mayAsk?.success ?? false), "no setpriv, or no root without a password to give the capabilities")
     let main = isRoot ? "65534" : try await said(sh("id -g").stdout(.Piped))
+    // Root's program is in a directory that nobody may not enter: a copy in
+    // one that everybody may.
+    let open = FilePath("/tmp/sable-capabilities-\(Process.id())-\(Int.random(in: 0..<1 << 32))")
+    defer {
+        try? Directory.remove(open, recursive: true)
+    }
+
+    var program = FilePath(Runtime.executablePath())
+    if isRoot {
+        try Directory.create(open)
+        try File.setPermissions(open, FilePermissions(mode: 0o755))
+        try File.copy(from: program, to: open.appending("tests"))
+        program = open.appending("tests")
+        try File.setPermissions(program, FilePermissions(mode: 0o755))
+    }
+
     let done = try await asRoot
         .arguments(["setpriv", "--reuid", isRoot ? "65534" : user, "--regid", main, "--groups", "4"])
         .arguments(["--inh-caps", capabilities, "--ambient-caps", capabilities])
-        .arguments(["env", "SABLE_TEST_CAPABILITIES=\(capabilities)", Runtime.executablePath()])
+        .arguments(["env", "SABLE_TEST_CAPABILITIES=\(capabilities)", "\(program)"])
         .arguments(["--run-test", "StartTests.aUserGivenByACapabilityBringsItsOwnGroup(\"\(capabilities)\")"])
         .output()
     expect(done.succeeded, "\(done.output)\(done.errors)")

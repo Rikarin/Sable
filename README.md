@@ -265,7 +265,7 @@ features, build profiles and build scripts are all described in
 | `sable explain S3004` | the full explanation of a compiler diagnostic |
 | `sable bindgen header.h` | Sable declarations for a C header |
 | `sable lsp` | the language server, for editors |
-| `sable completions bash` | a completion script for bash, zsh or fish |
+| `sable completions bash` | a completion script for bash, zsh, fish or powershell |
 | `sable dump`, `interpret` | the compiler's layers as text, and its SIL interpreter, for the compiler's own tests |
 
 `sable help <command>` shows each command's options. `--target <triple>`

@@ -1404,3 +1404,354 @@ enum Keys {
 public fn change(_ value: Int) -> Int => unsafe { Keys.level.changed!(value) }
 
 public fn made() -> Int => Key.count.withLock { $0 }
+//=== a-static-of-a-type-a-function-declares-is-compiled-in-units
+// 'counted' is called twice, from another unit: its static is made once, as
+// the program starts, at its place among the others and among the units,
+// and gone at its place at the end, as in a program compiled whole (#6572).
+sable build --timings | grep Built app|whole
+$ target/dev/app
+sable build --release --timings | grep Built app|whole
+$ target/release/app
+copy edits/other.sb src/Other/other.sb
+sable build --timings | grep Built app|whole
+$ target/dev/app
+copy edits/package.sb package.sb
+sable build --timings | grep Built app|whole
+$ target/dev/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+}
+//--- src/main.sb
+module App
+
+import App.Other
+
+struct Own {
+    static let first: Noted = Noted("own first")
+}
+
+fn answer() -> Int {
+    struct Counter {
+        static let start = 41
+    }
+
+    return Counter.start + 1
+}
+
+struct After {
+    static let last: Noted = Noted("own last")
+}
+
+fn main() {
+    print("main")
+    print(answer())
+    print("\(counted()) \(counted()) \(Held().next())")
+}
+//--- src/Other/other.sb
+module App.Other
+
+@immutable
+public final class Noted {
+    public let name: String
+    public init(_ name: String) {
+        self.name = name
+        print("made \(name)")
+    }
+
+    deinit { print("gone \(name)") }
+}
+
+let before: Noted = Noted("other before")
+
+public fn counted() -> Int {
+    struct Counter {
+        static let start: Noted = Noted("counted")
+    }
+
+    return Counter.start.name.count
+}
+
+let between: Noted = Noted("other between")
+
+public struct Held {
+    public init() { }
+
+    public fn next() -> Int {
+        class Kept {
+            @MainActor static var count: Int = "abc".count
+            static let named: Noted = Noted("held")
+        }
+
+        return Kept.named.name.count
+    }
+}
+//--- edits/other.sb
+module App.Other
+
+@immutable
+public final class Noted {
+    public let name: String
+    public init(_ name: String) {
+        self.name = name
+        print("made \(name)")
+    }
+
+    deinit { print("gone \(name)") }
+}
+
+let before: Noted = Noted("other before")
+
+public fn counted() -> Int {
+    struct Counter {
+        static let start: Noted = Noted("counted")
+    }
+
+    return Counter.start.name.count
+}
+
+let between: Noted = Noted("other between")
+
+public struct Held {
+    public init() { }
+
+    public fn next() -> Int {
+        class Kept {
+            @MainActor static var count: Int = "abc".count
+            static let named: Noted = Noted("kept there")
+        }
+
+        return Kept.named.name.count
+    }
+}
+
+// One more, which the unit the program starts in is compiled again for.
+fn unused() -> String {
+    struct Late {
+        static let last: Noted = Noted("late")
+    }
+
+    return Late.last.name
+}
+//--- edits/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    profiles: [.dev(codegenUnits: 1)],
+}
+//=== a-trap-in-a-statics-initial-value-names-its-file
+//@ env: SABLE_BACKTRACE=0
+// 'FAULT' says which of them traps: one of a dependency's, one of the file
+// of 'main', and one of another file of the program's, which one function
+// sets up (#6579).
+sable build -q
+env FAULT=lib
+$ target/dev/app
+env FAULT=main
+$ target/dev/app
+env FAULT=other
+$ target/dev/app
+env FAULT=closure
+$ target/dev/app
+env FAULT=nothing
+$ target/dev/app
+sable build -q --release
+env FAULT=lib
+$ target/release/app
+env FAULT=main
+$ target/release/app
+env FAULT=other
+$ target/release/app
+env FAULT=closure
+$ target/release/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("chess", "chess")],
+}
+//--- src/main.sb
+module App
+
+import Chess
+
+enum Own {
+    static let first: Position = try! Position(at: "main")
+}
+
+fn main() {
+    print("\(Own.first.key) \(Others.key) \(Start.initial.key) \(Others.closed)")
+}
+//--- src/others.sb
+module App
+
+import Chess
+
+enum Others {
+    static let key: Int = 1 + (try! Position(at: "other")).key
+
+    static let closed: Int = {
+        let made = try! Position(at: "closure")
+        return made.key
+    }()
+}
+//--- chess/package.sb
+import Sable.Build
+
+let manifest = Package { name: "chess", version: "1.0.0" }
+//--- chess/src/lib.sb
+module Chess
+
+import Sable.IO
+
+public struct Fault: Error {
+    public let name: String
+}
+
+public struct Position {
+    public let key: Int
+
+    public init(at name: String) throws(Fault) {
+        guard Environment.variable("FAULT") != name else {
+            throw Fault(name: name)
+        }
+
+        key = name.count
+        print("made \(name)")
+    }
+}
+//--- chess/src/Start.sb
+module Chess
+
+public enum Start {
+    public static let initial: Position = try! Position(at: "lib")
+}
+//=== globals-end-in-the-same-order-whether-or-not-a-packages-bodies-are-read
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// The unit the program starts in reads the bodies of a package for the order
+// the program's globals end in only where they may matter to it (#6589): not
+// where none that a package may call reads one, nor where what a value that is
+// not known may run does, but where a member that meets a package's protocol
+// does. A body it did not read may change without it compiled again.
+sable build | -
+$ target/dev/app
+copy edits/more.sb dep/src/more.sb
+sable build --timings | grep Built app|whole
+$ target/dev/app
+copy edits/closure.sb src/main.sb
+sable build | -
+$ target/dev/app
+copy edits/meets.sb src/main.sb
+sable build | -
+$ target/dev/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("dep", "dep")],
+}
+//--- dep/package.sb
+import Sable.Build
+
+let manifest = Package { name: "dep", version: "0.1.0" }
+//--- dep/src/lib.sb
+module Dep
+
+public protocol Told {
+    fn tell() -> String
+}
+
+/// A constant that a global's end reads.
+public const parts: String[] = ["gone", "by"]
+
+/// Holds what the end of a program's global runs.
+@immutable
+public final class Kept {
+    public let name: String
+    let done: @Sendable () -> Void
+
+    public init(_ name: String, _ done: @escaping @Sendable () -> Void = { }) {
+        self.name = name
+        self.done = done
+    }
+
+    deinit {
+        print("\(parts[0]) \(name)")
+        done()
+    }
+}
+
+public fn telling(_ told: any Told) -> () -> String => { told.tell() }
+//--- dep/src/more.sb
+module Dep
+
+/// A body nothing reaches as the program starts or ends.
+public fn unreached() -> String {
+    let given = { "one" }
+    return given()
+}
+//--- src/main.sb
+module App
+
+import Dep
+
+let first: Kept = Kept("first")
+let second: Kept = Kept("second \(first.name)")
+let words: String[] = ["a", "b"].map { $0.uppercased() }
+
+@main
+fn main() {
+    print("\(second.name) \(words.count)")
+}
+//--- edits/more.sb
+module Dep
+
+/// A body nothing reaches as the program starts or ends.
+public fn unreached() -> String {
+    let given = { "two" }
+    return given()
+}
+//--- edits/closure.sb
+module App
+
+import Dep
+
+let words: String[] = ["a", "b"].map { $0.uppercased() }
+let table: String[] = words.map { $0 + "!" }
+let first: Kept = Kept("first") { print("reads \(words.count) \(table.count)") }
+let second: Kept = Kept("second \(first.name)")
+let apart: Kept = Kept("apart") { print("reads \(second.name)") }
+
+@main
+fn main() {
+    print("\(second.name) \(apart.name) \(table.count)")
+}
+//--- edits/meets.sb
+module App
+
+import Dep
+
+let words: String[] = ["a", "b"].map { $0.uppercased() }
+
+struct Teller: Told {
+    fn tell() -> String => "\(words.count) words"
+}
+
+let first: Kept = Kept("first")
+let second: Kept = Kept("second", { print(telling(Teller())()) })
+
+@main
+fn main() {
+    print("\(first.name) \(second.name)")
+}

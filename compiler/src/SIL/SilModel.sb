@@ -108,40 +108,7 @@ public final class SilBlock: Hashable {
         }
     }
 
-    public var successors: SilBlock[] {
-        get {
-            guard let last = terminator else {
-                return []
-            }
-
-            if let branch = last as? BranchInst {
-                return [branch.target]
-            }
-
-            if let conditional = last as? CondBranchInst {
-                return [conditional.whenTrue, conditional.whenFalse]
-            }
-
-            if let switchEnum = last as? SwitchEnumInst {
-                var all: SilBlock[] = []
-                for c in switchEnum.cases {
-                    all.append(c.target)
-                }
-
-                if let fallback = switchEnum.defaultTarget {
-                    all.append(fallback)
-                }
-
-                return all
-            }
-
-            if let tryApply = last as? TryApplyInst {
-                return [tryApply.normal, tryApply.error]
-            }
-
-            return []
-        }
-    }
+    public var successors: SilBlock[] => terminator?.targets ?? []
 
     /// Whether the block is one of its successors: 'successors' asked
     /// without making the list, for a question asked of every block.
@@ -245,6 +212,20 @@ public final class SilFunctionHeader {
     /// so that a name shadowed in one shows only there; scope 'n' of a
     /// SilLocation is the 'n'-th.
     public var scopes: SilScope[] = []
+
+    /// The file a scope is of, where the function has none of its own.
+    public fn file(of scope: Int) -> String? {
+        var at = scope
+        while at > 0 && at <= scopes.count {
+            if let file = scopes[at - 1].file {
+                return file
+            }
+
+            at = scopes[at - 1].parent
+        }
+
+        return none
+    }
 
     init(_ name: String, _ type: FunctionType) {
         self.name = name
@@ -449,6 +430,45 @@ public final class SilFunction: Hashable {
 
     public var entry: SilBlock => blocks[0]
 
+    /// The blocks reachable from the entry, in reverse postorder: a depth-
+    /// first walk of the successors, each block after all it leads to,
+    /// reversed.
+    public var reversePostorder: SilBlock[] {
+        get {
+            var visited = Set<SilBlock>()
+            visited.insert(entry)
+            var postorder: SilBlock[] = []
+
+            // Iterative, so that a long chain of blocks cannot overflow the
+            // stack: each block with its successors and how many of them
+            // have been taken.
+            var stackBlocks = [entry]
+            var stackSuccessors = [entry.successors]
+            var stackNext = [0]
+            while !stackBlocks.isEmpty {
+                let top = stackBlocks.count - 1
+                if stackNext[top] < stackSuccessors[top].count {
+                    let successor = stackSuccessors[top][stackNext[top]]
+                    stackNext[top] += 1
+                    if visited.insert(successor) {
+                        stackBlocks.append(successor)
+                        stackSuccessors.append(successor.successors)
+                        stackNext.append(0)
+                    }
+
+                    continue
+                }
+
+                postorder.append(stackBlocks.removeLast())
+                stackSuccessors.removeLast()
+                stackNext.removeLast()
+            }
+
+            postorder.reverse()
+            return postorder
+        }
+    }
+
     public fn addBlock() -> SilBlock {
         let block = SilBlock(self)
         blocks.append(block)
@@ -634,6 +654,10 @@ public final class SilModule {
     /// How often a function or a closure was come to, to find what it reaches
     /// (SilGenGlobalReach.sb).
     public var reachedForOrder: Int = 0
+
+    /// How many globals and needs were gone through for the globals that may
+    /// need each other (SilGen.maybeCyclic).
+    public var steppedForRings: Int = 0
 
     /// How many types were looked at for what a value of one may run
     /// (SilGenGlobalOrderRuns.sb).
@@ -1378,4 +1402,38 @@ public final class SilModule {
 /// A question of 'SilModule.mayRunDeinit' under way: the types it went to, by their text.
 struct DeinitQuestion {
     var seen: Set<String> = Set()
+}
+
+extension SilInstruction {
+    /// The blocks a terminator leads to; none for any other instruction.
+    public var targets: SilBlock[] {
+        get {
+            if let branch = self as? BranchInst {
+                return [branch.target]
+            }
+
+            if let conditional = self as? CondBranchInst {
+                return [conditional.whenTrue, conditional.whenFalse]
+            }
+
+            if let switchEnum = self as? SwitchEnumInst {
+                var all: SilBlock[] = []
+                for c in switchEnum.cases {
+                    all.append(c.target)
+                }
+
+                if let fallback = switchEnum.defaultTarget {
+                    all.append(fallback)
+                }
+
+                return all
+            }
+
+            if let tryApply = self as? TryApplyInst {
+                return [tryApply.normal, tryApply.error]
+            }
+
+            return []
+        }
+    }
 }

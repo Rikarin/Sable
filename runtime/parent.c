@@ -35,3 +35,14 @@ static void parent_start(void) {
         thread_start_sized(parent_main, NULL, 0);
     }
 }
+
+#if !defined(_WIN32) && !defined(__wasi__)
+// The program this process becomes is to end with the other as this one is.
+static void parent_hand_on(void) {
+    if (parent_awaited > 1) {
+        char setting[32];
+        snprintf(setting, sizeof setting, "%lld%s", (long long)parent_awaited, parent_with_tree ? "+" : "");
+        set_environment_variable("SABLE_ENDS_WITH", setting);
+    }
+}
+#endif

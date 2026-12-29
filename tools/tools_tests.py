@@ -7,8 +7,9 @@ tools/selfhost/baseline.py --hold compares; which answers of a language server
 tools/lsp-bench.py takes no times of; what tools/ci/select.py runs a change
 on; how tools/compiler-tests.py sends a console event; how tools/spelling/ respells files and
 a branch's commits; what tools/conformance/grpc/run.py makes of a client that ends early; what
-tools/conformance/http/run.py makes of a report with nothing in it; and what
-tools/bench/compare.py makes of a time the system measures as 0.
+tools/conformance/http/run.py makes of a report with nothing in it;
+what tools/bench/compare.py makes of a time the system measures as 0; and what
+tools/bench/sizes.py reads of a program's file, and which growth it fails.
 
     python -I tools/tools_tests.py
 """
@@ -51,6 +52,7 @@ lsp_bench = load("lsp-bench.py")
 select = load("ci/select.py")
 compiler_tests = load("compiler-tests.py")
 compare = load("bench/compare.py")
+sizes = compare.sizes
 
 
 class WhatTheLibrarysTestsLeaveOut(unittest.TestCase):
@@ -709,6 +711,162 @@ class WhatACommandCosts(unittest.TestCase):
             self.assertTrue(program.added.read_text(encoding="utf-8").startswith("module A\n"))
             program.restore()
             self.assertEqual(([each.name for each in folder.iterdir()], file.read_text(encoding="utf-8")), (["a.sb"], text))
+
+
+def elf(symbols, sections=()):
+    """An ELF object whose symbols, {name: (section, size)}, are each a run of
+    zeros, with other sections of (name, size) besides."""
+    kinds = {".text": 6, ".rodata": 2}
+    contents = {name: b"" for name in kinds}
+    strings, table = b"\0", bytes(24)
+    for name, (section, size) in symbols.items():
+        table += struct.pack("<IBBHQQ", len(strings), 2, 0, list(kinds).index(section) + 1, len(contents[section]), size)
+        strings += name.encode() + b"\0"
+        contents[section] += bytes(size)
+    parts = [(name, 1, kinds[name], contents[name], 0) for name in kinds]
+    parts += [(name, 1, 0, bytes(size), 0) for name, size in sections]
+    parts += [(".symtab", 2, 0, table, len(parts) + 2), (".strtab", 3, 0, strings, 0), (".bss", 8, 3, bytes(0), 0)]
+    names, body, headers = b"\0", b"", bytes(64)
+    for name, kind, flags, content, link in [*parts, (".shstrtab", 3, 0, b"\0" + b"".join(each[0].encode() + b"\0" for each in parts) + b".shstrtab\0", 0)]:
+        size = 1 << 40 if kind == 8 else len(content)
+        headers += struct.pack("<IIQQQQIIQQ", len(names), kind, flags, 0, 64 + len(body), size, link, 0, 1, 0)
+        names += name.encode() + b"\0"
+        body += content
+    count = len(parts) + 2
+    return b"\x7fELF\2\1\1" + bytes(9) + struct.pack("<HHIQQQIHHHHHH", 1, 62, 1, 0, 0, 64 + len(body), 0, 64, 0, 0, 64, count, count - 1) + body + headers
+
+
+class WhatAProgramIsMadeOf(unittest.TestCase):
+    """tools/bench/sizes.py's readers, of files as each target has them."""
+
+    def test_a_symbol_is_of_a_kind(self):
+        for symbol, kind in (
+            ("sable.$debugdescribe$Shop.Order", "$debugdescribe"),
+            ("sable.$boxer$~t.TypedMaker$of$~L", "$boxer"),
+            ("sable.$~B$~C$Shop.Order", "$generic$witness"),
+            ("sable.$error.description$~t.ServiceError", "$error"),
+            ("sable.~A.~M.~a.Equatable", "witnesses"),
+            ("sable.type.any$box$of$~M", "type"),
+            ("sable.~a.Optional.==$~B", "functions of Sable.Core"),
+            ("sable.Shop.Order.total", "functions of Shop"),
+            ("sable_release", "the C runtime"),
+            (".L.trap.17", ".L.trap"),
+            ("main", "other symbols"),
+        ):
+            self.assertEqual(sizes.kind_of(symbol), kind, symbol)
+
+    def test_an_elf_object(self):
+        data = elf({"sable.$boxer$A": (".text", 40), "sable.$boxer$B": (".text", 2), "sable.~A.A.P": (".rodata", 24)}, [(".debug_line_str", 100), (".comment", 7)])
+        size = sizes.read_elf(data)
+        self.assertEqual((size.groups["code"], size.groups["data"], size.groups["debug"]), (42, 24, 100))
+        self.assertEqual(sum(size.groups.values()), len(data))
+        self.assertEqual((size.kinds["code"]["$boxer"], size.kinds["data"]["witnesses"]), ([42, 2], [24, 1]))
+        self.assertEqual(size.sections["debug"], {".debug_line_str": 100})
+
+    def test_a_coff_object_whose_symbols_say_no_size(self):
+        code, debug, long = bytes(30), bytes(9), b"sable.$boxer$Shop.Order\0"
+        table = 20 + 2 * 40 + len(code) + len(debug)
+        data = struct.pack("<HHIIIHH", 0x8664, 2, 0, table, 4, 0, 0)
+        data += struct.pack("<8sIIIIIIHHI", b".text$mn", 0, 0, len(code), 100, 0, 0, 0, 0, 0x60000020)
+        data += struct.pack("<8sIIIIIIHHI", b".debug$S", 0, 0, len(debug), 130, 0, 0, 0, 0, 0x42000040) + code + debug
+        data += struct.pack("<8sIhHBB", b".text", 0, 1, 0, 3, 1) + bytes(18)  # the section's own
+        data += struct.pack("<IIIhHBB", 0, 4, 0, 1, 32, 2, 0) + struct.pack("<8sIhHBB", b"main", 20, 1, 32, 2, 0)
+        data += struct.pack("<I", 4 + len(long)) + long
+        size = sizes.read_coff(data)
+        self.assertEqual((size.groups["code"], size.groups["debug"], sum(size.groups.values())), (30, 9, len(data)))
+        self.assertEqual(size.kinds["code"], {"$boxer": [20, 1], "other symbols": [10, 1]})
+
+    def test_a_wasm_object(self):
+        def section(kind, content):
+            return bytes([kind, len(content)]) + content
+
+        def text(name):
+            return bytes([len(name)]) + name.encode()
+
+        symbols = b"\x03" + b"\0\x10\0" + b"\0\0\x01" + text("sable.deinit.A") + b"\1\0" + text("sable.type.A") + b"\0\0\x05"
+        data = b"\0asm\1\0\0\0" + section(2, b"\1" + text("env") + text("f") + b"\0\0") + section(10, b"\1\x06" + bytes(6))
+        data += section(11, bytes(9)) + section(0, text(".debug_info") + bytes(20)) + section(0, text("linking") + b"\2\x08" + bytes([len(symbols)]) + symbols)
+        size = sizes.read_wasm(data)
+        self.assertEqual((size.groups["code"], size.groups["data"], size.groups["debug"], sum(size.groups.values())), (8, 9, 32, len(data)))
+        self.assertEqual((size.kinds["code"], size.kinds["data"]), ({"deinit": [6, 1]}, {"type": [5, 1]}))
+
+
+class AProgramThatGrows(unittest.TestCase):
+    """#6556: compare.py --base's Size of programs, with the compilers' files made here."""
+
+    BASE = {f"sable.~a.use{i}": (".text", 400) for i in range(60)} | {f"sable.type.Shop.T{i}": (".rodata", 120) for i in range(60)}
+
+    def compared(self, branch, base=None, allowed="", name="many-types"):
+        """The exit code and the page of a run in which each side makes these files; None is one that builds nothing."""
+        def make(sable, folder, source, build, environment):
+            made = {"base": base or {"": elf(self.BASE)}, "branch": branch}[sable]
+            if made is None:
+                raise subprocess.CalledProcessError(1, ["sable"], "", "error")
+            return {file: sizes.read_elf(data) for file, data in made.items()}
+
+        with tempfile.TemporaryDirectory() as directory:
+            page, allow = pathlib.Path(directory) / "page.md", pathlib.Path(directory) / "allowed.tsv"
+            allow.write_text(allowed, encoding="utf-8")
+            arguments = mock.Mock(allow=allow, markdown=page, size_tolerance=1.0, jobs=2)
+            with (
+                mock.patch.object(sizes, "make", make),
+                mock.patch.object(sizes, "links_here", return_value=True),
+                mock.patch.object(compare, "two_sides", return_value={"base": ("base", {}), "branch": ("branch", {})}),
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()),
+            ):
+                code = compare.sizes_over_base(arguments, [name])
+            return code, page.read_text(encoding="utf-8")
+
+    def test_a_table_made_for_each_optional_type_fails(self):
+        grown = self.BASE | {f"sable.$debugdescribe$Optional$Shop.T{i}": (".text", 90) for i in range(60)} | {f"sable.~A.Optional$of$Shop.T{i}.Shop.Sized": (".rodata", 40) for i in range(60)}
+        code, page = self.compared({"": elf(grown)})
+        self.assertEqual(code, 1)
+        self.assertIn("- many-types, linux -O2: code +5,400 bytes, 24,000 → 29,400 (+22.50%)\n  - sections: `.text` +5,400\n"
+                      "  - kinds of symbol: `$debugdescribe` +5,400, 0 → 60 of them\n", page)
+        self.assertIn("  - kinds of symbol: `witnesses` +2,400, 0 → 60 of them\n", page)
+
+    def test_a_text_in_the_debug_information_fails_and_names_the_section(self):
+        code, page = self.compared({"": elf(self.BASE, [(".debug_line_str", 110_000)])}, {"": elf(self.BASE, [(".debug_line_str", 170)])})
+        self.assertEqual(code, 1)
+        self.assertIn("debug +109,830 bytes, 170 → 110,000", page)
+        self.assertIn("  - sections: `.debug_line_str` +109,830\n", page)
+        self.assertNotIn("kinds of symbol", page)
+
+    def test_what_is_the_same_smaller_or_within_the_tolerance_passes(self):
+        for more, shown in (({}, "| 24,000 |"), ({"sable.more": (".text", 230)}, "24,000 → 24,230 (+0.96%)")):
+            code, page = self.compared({"": elf(self.BASE | more)})
+            self.assertEqual(code, 0)
+            self.assertIn(shown, page)
+            self.assertNotIn("Programs that grew", page)
+        self.assertEqual(self.compared({"": elf({})})[0], 0)
+
+    def test_a_line_with_a_reason_allows_it(self):
+        grown = {"": elf(self.BASE | {"sable.$boxer$A": (".text", 9000)})}
+        # 'other' grows too, by a symbol's entry and name, which is within 256 bytes.
+        for key, counter, result, allowed in (
+            ("size", "*", 0, True), ("size/many-types", "code", 0, True), ("size/many-types", "data", 1, False),
+            ("size/hello", "*", 1, False), ("size/many-types(linux -O2)", "code", 1, True),
+        ):
+            with self.subTest(key=key, counter=counter):
+                code, page = self.compared(grown, allowed=f"{key}\t{counter}\tBoxes are needed\n")
+                self.assertEqual(code, result)
+                self.assertEqual("; Boxes are needed\n" in page, allowed)
+        with self.assertRaises(SystemExit):
+            self.compared(grown, allowed="size/hello\tbytes\tNo such part\n")
+
+    def test_the_shared_library_is_a_program_of_its_own(self):
+        library = "the standard library"
+        code, page = self.compared({"": elf({}), library: elf(self.BASE | {"sable.$boxer$A": (".text", 9000)})}, {"": elf({}), library: elf(self.BASE)}, name="shared")
+        self.assertEqual(code, 1)
+        self.assertIn("- shared, the standard library, linux shared -O0 -g: code +9,000 bytes", page)
+
+    def test_a_program_the_branch_does_not_build_fails_and_one_the_base_does_not_is_said(self):
+        code, page = self.compared(None)
+        self.assertEqual(code, 1)
+        self.assertIn("does not build on the branch", page)
+        code, page = self.compared({"": elf(self.BASE)}, {"another file": elf({})})
+        self.assertEqual(code, 0)
+        self.assertIn("nothing to compare with", page)
 
 
 if __name__ == "__main__":

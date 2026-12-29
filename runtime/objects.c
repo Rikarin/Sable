@@ -1363,6 +1363,11 @@ static int exiting_status; // what it is to end with
 // by design ('@test(leaks:)'), which fails where it does not.
 static int leaks_exit_status;
 
+// A process that runs tests has run its last (sable_test_over): once its
+// tasks have ended main returns, with this status.
+static bool test_over;
+static int test_over_status;
+
 static int64_t live_object_count(void) {
     return thread_sum(offsetof(SableThread, allocations)) - thread_sum(offsetof(SableThread, gone_objects));
 }
@@ -1453,15 +1458,38 @@ SABLE_AT_EXIT(sable_report) {
         fflush(stdout);
         fprintf(stderr, "sable: no object leaked, but the test is marked as one that leaks ('@test(leaks:)'): take the mark off\n");
         fflush(stderr);
-        _Exit(-leaks_exit_status);
+        stop_at_once(-leaks_exit_status);
     }
 
     // As the program exits: with nothing more done, as it was to be.
     if (leaked && leaks_exit_status > 0) {
         fflush(stdout);
         fflush(stderr);
-        _Exit(leaks_exit_status);
+        stop_at_once(leaks_exit_status);
     }
 
     output_finish();
 }
+
+#ifdef _WIN32
+// A test's process has done all that is done as a program exits: what is left
+// is the system's end of it, which ends the other threads and then runs the
+// destructors of the libraries the test loaded. One that waits there for a
+// thread, or for a lock an ended thread held, would keep the process until the
+// test's time is up, and fail a test that has passed (#6618). None is run.
+//
+// Only where the status is known: a library's code that calls 'exit' while the
+// tests run ends the process as it does any other.
+static void end_tested(void) {
+    if (process_exiting ? leaks_exit_status != 0 : test_over) {
+        fflush(NULL);
+        stop_at_once(process_exiting ? exiting_status : test_over_status);
+    }
+}
+
+// What is given to 'atexit' first is run last: by the first of the program's
+// constructors.
+__attribute__((constructor(101))) static void end_tested_at_exit(void) {
+    atexit(end_tested);
+}
+#endif

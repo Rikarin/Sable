@@ -53,6 +53,7 @@ Branch over base
     tools/bench/compare.py --base SABLE [--base-ref REF] [--base-env NAME=VALUE ...]
                            [--time-ab reached|all|none] [--allow FILE]
                            [--instructions-tolerance PERCENT] [--cachegrind NAMES]
+                           [--size-tolerance PERCENT]
                            [--shard I/N] [--markdown FILE] [name ...]
 
 compares Sable's benchmarks as this checkout's compiler (SABLE's) builds them
@@ -85,8 +86,18 @@ compiler, two checkouts).
   same brief run under valgrind's cachegrind, the whole process with its
   start-up, the same on any machine; held to the tolerance too.
 
-Exits 1 when a count rose unlisted, or a benchmark does not build or run on
-the branch.
+- Size of the programs the compilers make (tools/bench/sizes.py): of a few
+  programs, for Linux, Windows and wasm32, built unoptimized with debug
+  information and optimized: the code, the data, the debug information and the
+  rest, exact on any machine. A part that grew by more than --size-tolerance
+  percent (default 1) fails, with the sections and the kinds of symbol that
+  grew named, unless --allow's file lists it. The names 'size' and
+  'size/hello' are all of them and one; 'size/shared', a program on shared
+  libraries, first builds the whole standard library as one: minutes, and
+  gigabytes of memory.
+
+Exits 1 when a count or a size rose unlisted, or a benchmark does not build or
+run on the branch.
 """
 
 import argparse
@@ -105,8 +116,9 @@ import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-sys.path.append(str(ROOT / "tools"))
+sys.path += [str(ROOT / "tools"), str(ROOT / "tools" / "bench")]
 import sable_executable  # noqa: E402
+import sizes  # noqa: E402
 BENCHMARKS = ROOT / "benchmarks"
 DOTNET = BENCHMARKS / "support" / "dotnet"
 GO_SUPPORT = BENCHMARKS / "support" / "go" / "bench.go"
@@ -222,10 +234,16 @@ def machine():
     return f"{name}, {os.cpu_count()} cores, {platform.system()} {platform.machine()}"
 
 
+def harness_option(sable):
+    """How the compiler is told where to write a harness: 0.29's and those before say '--harness-out', which a base's may be."""
+    helped = subprocess.run([str(sable), "bench", "--help"], cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+    return "--harness-out" if "--harness-out" in helped.stdout else "--output"
+
+
 def build_harness(sable, scratch, folder):
     """The folder's harness, and the benchmarks it describes: a program of its own, as what the optimizer makes of one depends on what else it has in it."""
     harness = scratch / f"{folder.parent.name}-{folder.name}-harness"
-    run_command([sable, "bench", folder, "--harness-out", harness], cwd=ROOT)
+    run_command([sable, "bench", folder, harness_option(sable), harness], cwd=ROOT)
     benchmarks = []
     for line in run_command([harness, "--describe"]).stdout.splitlines():
         name, *_, tags = line.split("\t")
@@ -470,7 +488,9 @@ def read_allowed(path):
     """{(benchmark, counter): reason}. A line is a benchmark ('library/map-int'
     for every case of it, or one case, 'library/aes-cbc(64, 100000)'), a
     counter (allocations, bytes, retains, releases, instructions, or * for
-    all) and why, separated by tabs; '#' starts a comment."""
+    all) and why, separated by tabs; '#' starts a comment. Of a program's
+    size, 'size/shop(linux -O2)', 'size/shop' or 'size' for every program,
+    the counter is code, data, debug or other."""
     allowed = {}
     if not path.exists():
         return allowed
@@ -478,8 +498,9 @@ def read_allowed(path):
         if not line.strip() or line.startswith("#"):
             continue
         fields = line.split("\t")
-        if len(fields) != 3 or not fields[2].strip() or fields[1] not in (*GATED, "instructions", "*"):
-            raise SystemExit(f"{path}:{number}: not '{ALLOWED_FORM}' (a counter is one of {', '.join(GATED)}, instructions or *)")
+        counters = sizes.GROUPS if fields[0].split("/")[0] == "size" else (*GATED, "instructions")
+        if len(fields) != 3 or not fields[2].strip() or fields[1] not in (*counters, "*"):
+            raise SystemExit(f"{path}:{number}: not '{ALLOWED_FORM}' (a counter is one of {', '.join(counters)} or *)")
         allowed[(fields[0], fields[1])] = fields[2].strip()
     return allowed
 
@@ -545,8 +566,8 @@ def steadiness(pair, tolerance):
             pair.unsteady.add("instructions")
 
 
-def allowance(allowed, benchmark, counter):
-    for key in (benchmark.key, f"{benchmark.group}/{benchmark.folder.name}"):
+def allowance(allowed, keys, counter):
+    for key in keys:
         for each in (counter, "*"):
             if (key, each) in allowed:
                 return (key, each), allowed[(key, each)]
@@ -555,6 +576,7 @@ def allowance(allowed, benchmark, counter):
 
 def judge(pair, allowed, used, tolerance):
     base, branch = pair.counts["base"][0], pair.counts["branch"][0]
+    keys = (pair.benchmark.key, f"{pair.benchmark.group}/{pair.benchmark.folder.name}")
     rose = [c for c in GATED if branch[c] > base[c]]
     if beyond(base["instructions"], branch["instructions"], tolerance):
         rose.append("instructions")
@@ -563,7 +585,7 @@ def judge(pair, allowed, used, tolerance):
     for counter in rose:
         if counter in pair.unsteady:
             continue
-        key, reason = allowance(allowed, pair.benchmark, "instructions" if counter == "cachegrind" else counter)
+        key, reason = allowance(allowed, keys, "instructions" if counter == "cachegrind" else counter)
         if reason:
             used.add(key)
             pair.verdicts[counter] = ("allowed", reason)
@@ -643,7 +665,7 @@ def build_side(sable, scratch, side, folder, environment):
     """The folder's benchmarks as one harness, by one side's compiler; None when they do not build."""
     harness = scratch / f"{side}-{folder.parent.name}-{folder.name}-harness"
     try:
-        subprocess.run([str(sable), "bench", str(folder), "--harness-out", str(harness)], cwd=ROOT, env=environment,
+        subprocess.run([str(sable), "bench", str(folder), harness_option(sable), str(harness)], cwd=ROOT, env=environment,
                        check=True, capture_output=True, text=True, encoding="utf-8", errors="replace")
     except subprocess.CalledProcessError as error:
         print(f"the {side}'s compiler does not build {folder.parent.name}/{folder.name}:\n{error.stdout or ''}{error.stderr or ''}", file=sys.stderr)
@@ -664,16 +686,36 @@ def listing(folder, harness):
     return benchmarks
 
 
-def against_base(arguments, folders, shard, shards):
-    branch_sable = pathlib.Path(sable_executable.sable("Release")).resolve()
-    base_sable = arguments.base.resolve()
-    allowed = read_allowed(arguments.allow)
-    tolerance = arguments.instructions_tolerance
-    branch_environment = dict(os.environ)
+def two_sides(arguments):
+    """Each side's compiler and what it runs with."""
     base_environment = {k: v for k, v in os.environ.items() if k != "SABLE_LIBRARY_SOURCE"}
     for setting in arguments.base_env:
         name, _, value = setting.partition("=")
         base_environment[name] = value
+    return {"base": (arguments.base.resolve(), base_environment),
+            "branch": (pathlib.Path(sable_executable.sable("Release")).resolve(), dict(os.environ))}
+
+
+def sizes_over_base(arguments, names):
+    """The programs' sizes, branch over base; whether one grew, or the branch does not build one."""
+    allowed = read_allowed(arguments.allow)
+    print(f"building {', '.join(names)} on each side, for their sizes", file=sys.stderr, flush=True)
+    with tempfile.TemporaryDirectory(prefix="sable-sizes-", ignore_cleanup_errors=True) as scratch, concurrent.futures.ThreadPoolExecutor(min(2, arguments.jobs)) as pool:
+        found = sizes.compared(names, two_sides(arguments), pathlib.Path(scratch), lambda keys, group: allowance(allowed, keys, group)[1], arguments.size_tolerance, pool)
+    page, failing = sizes.report(found, arguments.size_tolerance, ALLOWED_FORM)
+    print("\n" + "\n".join(page))
+    for each in failing:
+        print(f"grew: {each}", file=sys.stderr)
+    if arguments.markdown:
+        with arguments.markdown.open("a", encoding="utf-8") as out:
+            out.write("\n" + "\n".join(page) + "\n")
+    return 1 if failing or any(program.broken for program in found) else 0
+
+
+def against_base(arguments, folders, shard, shards):
+    (base_sable, base_environment), (branch_sable, branch_environment) = two_sides(arguments).values()
+    allowed = read_allowed(arguments.allow)
+    tolerance = arguments.instructions_tolerance
     folders = [f for f in folders if "@bench" in (f / f"{f.name}.sb").read_text(encoding="utf-8")]
     cachegrinding = [x for x in arguments.cachegrind.split(",") if x]
 
@@ -803,6 +845,7 @@ def main():
     parser.add_argument("--time-ab", choices=["reached", "all", "none"], default="reached", help="which benchmarks are timed against the base")
     parser.add_argument("--allow", type=pathlib.Path, default=BENCHMARKS / "allowed-increases.tsv", metavar="FILE", help="the increases allowed, each with a reason")
     parser.add_argument("--instructions-tolerance", type=float, default=1.0, metavar="PERCENT")
+    parser.add_argument("--size-tolerance", type=float, default=1.0, metavar="PERCENT", help="how much a part of a program may grow")
     parser.add_argument("--cachegrind", default="", metavar="NAMES", help="instructions under cachegrind too: comma-separated names, or 'all'")
     parser.add_argument("names", nargs="*")
     arguments = parser.parse_args()
@@ -829,16 +872,22 @@ def main():
                 return 1
 
     folders = sorted({path.parent for group in SETS for path in (BENCHMARKS / group).glob("*/*.sb")})
+    programs = list(sizes.PROGRAMS) if arguments.base else []
     if arguments.names:
+        programs = [p for p in programs if "size" in arguments.names or f"size/{p}" in arguments.names]
         chosen = [f for f in folders if f.name in arguments.names or f"{f.parent.name}/{f.name}" in arguments.names]
         for name in arguments.names:
+            if arguments.base and (name == "size" or name.removeprefix("size/") in sizes.PROGRAMS and name.startswith("size/")):
+                continue
             if not any(name in (f.name, f"{f.parent.name}/{f.name}") for f in folders):
                 parser.error(f"no benchmark '{name}'")
         folders = chosen
     # Every Nth, not a run of N: neighbors are often of one kind and cost.
     folders = folders[shard - 1 :: shards]
+    programs = programs[shard - 1 :: shards]
     if arguments.base:
-        return against_base(arguments, folders, shard, shards)
+        failed = against_base(arguments, folders, shard, shards) if folders else 0
+        return max(failed, sizes_over_base(arguments, programs) if programs else 0)
 
     failures = []
     with tempfile.TemporaryDirectory(prefix="sable-compare-") as scratch:

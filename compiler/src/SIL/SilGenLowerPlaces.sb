@@ -1783,14 +1783,12 @@ extension FunctionLowering {
     /// that type, or none; 'testing', whether it is one (see
     /// SilGen.existentialCast).
     fn castBox(_ operand: BoundExpression, _ target: TypeSymbol, _ at: BoundNode, testing: Bool = false) -> SilValue? {
-        guard let cast = isAnyError(operand.type) ? generator.errorExistentialCast(target, at.syntax, testing: testing) : generator.existentialCast(target, at.syntax, testing: testing) else {
+        guard let cast = isAnyError(operand.type) ? generator.errorExistentialCast(target, at.syntax, testing: testing) : generator.castOf(lowerType(operand.type), target, at.syntax, testing: testing) else {
             return missing(at, "the cast from '\(operand.type.toDisplayString())' to '\(target.toDisplayString())'")
         }
 
-        // An object, not yet an existential: put in the box of its static
-        // class, or an 'AnyObject''s, which the cast asks as it asks any box
-        // holding an object — whether what it holds is of a class that
-        // conforms.
+        // An object, not yet an existential: asked whether its class
+        // conforms (castObject).
         let known = sub(operand.type)
         if known.typeKind == .Class || known.typeKind == .Actor || ClassBound.isAnyObjectProtocol(known) {
             guard let value = expression(operand), SilType.isObjectReference(value.type) else {
@@ -1823,8 +1821,9 @@ extension FunctionLowering {
         return answer
     }
 
-    /// An object, owned, asked by 'cast' whether its class conforms: put
-    /// in the box of its static class first, as castBox does.
+    /// An object, owned, asked by 'cast' whether its class conforms: as it
+    /// is, or put in the box of its static class, or an 'AnyObject''s, where
+    /// the cast asks a box (SilGen.castOf).
     fn castObject(_ value: SilValue, _ cast: (name: String, type: FunctionType), _ target: TypeSymbol, _ at: SyntaxNode) -> SilValue {
         generator.describableObject(value.type, at)
         if cast.type.result != .bool {
@@ -1833,6 +1832,13 @@ extension FunctionLowering {
 
         if value.type == .object {
             generator.boxesAnObject()
+        }
+
+        if cast.type.parameters[0] == value.type {
+            let held = owned(value)
+            let asked = emit(ApplyInst(emit(FunctionRefInst(cast.name, cast.type)), cast.type.result, [held]))
+            _ = emit(DestroyValueInst(held))
+            return asked
         }
 
         let box = emit(AllocRefInst(generator.existentialBox(value.type)))
@@ -1846,7 +1852,7 @@ extension FunctionLowering {
     /// or an existential.
     fn castHeld(_ value: SilValue, _ target: TypeSymbol, _ at: BoundNode) -> SilValue? {
         let isError = value.type == generator.anyErrorType()
-        guard let cast = isError ? generator.errorExistentialCast(target, at.syntax) : generator.existentialCast(target, at.syntax) else {
+        guard let cast = isError ? generator.errorExistentialCast(target, at.syntax) : generator.castOf(value.type, target, at.syntax) else {
             destroy(value)
             return missing(at, "the cast to '\(target.toDisplayString())'")
         }

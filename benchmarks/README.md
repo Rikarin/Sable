@@ -151,6 +151,8 @@ of a package.)
   counts moved, and of all with `-f full-ab=true`: the two sides alternated,
   three launches of each, five samples a launch, after 200 ms of warm-up —
   fifteen samples a side, as the tables have, taken in turns.
+- **Size of programs** (#6556, `tools/bench/sizes.py`): what each side's
+  compiler makes of the same few programs, below.
 
 `### Branch over base` has a row a benchmark:
 
@@ -186,8 +188,65 @@ counts no instructions the two cannot be told apart, and the flag is `slower`
 or `faster`.
 
 and then *Counts that rose*, *Increases allowed* and *Not compared* (new, or
-not built by the base). The nightly run on master has no base and none of
-this. What it costs, estimated (not yet measured on CI): the base's
+not built by the base).
+
+### Size of programs
+
+`### Size of programs` has a row for each build of a program: the bytes of its
+code, its data, its debug information and the rest (symbols, relocations and
+headers), `base → branch` where they differ. A size is the same on every
+machine and every run, so there is one build of each side. A part that grew by
+more than 1% (`--size-tolerance`), or by more than 256 bytes where that is
+more, fails the run, unless `benchmarks/allowed-increases.tsv` lists it; every
+smaller change is shown.
+
+| program | what it is | builds |
+|:--|:--|:--|
+| `hello` | `examples/01-hello.sb` | all, and linked with the runtime for Linux |
+| `memory-tiers` | `examples/03-memory-tiers.sb` | all |
+| `many-types` | made by the script: 120 types, each as an optional, in an array and in a generic type, cast to a protocol every optional is one of | all |
+| `shop` | `examples/06-shop.sb`, with dependency injection | Linux's three, and `-O2` for Windows and wasm32 |
+| `shared` | `hello` on shared libraries, and the standard library as one | Linux, `-O0 -g` |
+
+*All* is `-O0 -g`, `-O2` and `-Os` for Linux, and `-O0 -g` and `-O2` for
+Windows and wasm32, each an object (`--emit obj`), so that any machine makes
+every one with no linker or C library of the target; but the compiler asks
+for a `clang` on the PATH where it does not ship the target's runtime, though
+it is not in an object. The linked ones need an
+x86-64 Linux, or its sysroot, and are left out elsewhere.
+
+*Programs that grew* says of each part that fails which of its sections grew,
+and which kinds of symbol, with their number where it changed:
+
+    - memory-tiers, wasm32 -O0 -g: code +11,317 bytes, 322,910 → 334,227 (+3.50%)
+      - sections: `code` +11,317
+      - kinds of symbol: `functions of Sable.IO` +6,455; `functions of Examples` +3,646; `destroy` +711
+
+A symbol's kind is how its name starts (docs/05 §5.4, *Symbols*): a table or a
+function the compiler makes for a type (`$boxer`, `witnesses`, `type`,
+`deinit`), or `functions of` a module.
+
+```bash
+tools/bench/compare.py --base "$BASE/sable" size                    # these alone
+tools/bench/compare.py --base "$BASE/sable" size/hello size/shop    # without `shared`, in a minute or two
+```
+
+A rise that is meant is a line of `benchmarks/allowed-increases.tsv`:
+`size/shop(linux -O2)`, `size/shop` for its every build or `size` for every
+program; then `code`, `data`, `debug`, `other` or `*`; and why. The programs
+are the branch's sources on both sides, but the library is each compiler's
+own, so a program grows by what a change adds to the library, too.
+
+The programs are dealt to the shards as the benchmarks are. `shared` is the
+one that costs: it compiles the whole standard library with each compiler, one
+after the other. That is some five minutes each on a runner, by what `ci.yml`
+takes for the same library for ARM, and is the fourth shard's; the others
+together took two minutes for both sides on an i7-13700K with other work
+beside it.
+
+### Where and what it costs
+
+The nightly run on master has no base and none of this. What it costs, estimated (not yet measured on CI): the base's
 compiler, built beside the branch's (12 minutes of a runner, none of the
 run's time) unless reused; and on each of four runners beside `compare`'s
 (whose shards took 14–19 minutes in the batch-5 run), the shard's

@@ -25,7 +25,8 @@ module Compiler.Symbols
 // A 'mutating' member's 'self' is shared the same way, but in a box only where
 // that can be seen: the walk notes on the member whether a closure changes it
 // ('selfChangedInClosure'), or reads it and may run after a later change
-// ('selfChangesLater', #6602). Every other reader is given a copy.
+// ('selfChangesLater', #6602). Every other reader is given a copy. So is the
+// self an initializer makes, which no closure may change (#6621).
 //
 // The C#'s identity sets of nodes and symbols are lists searched with '==='.
 
@@ -116,7 +117,7 @@ public struct EscapeChecker {
             walker.takes(taken.value, taken.parameter, function)
         }
 
-        if let member = owner as? FunctionSymbol, member.isMutating {
+        if let member = owner as? FunctionSymbol, member.isMutating || EscapeWalker.makesValue(member) {
             walker.followsSelf = true
         }
 
@@ -261,9 +262,21 @@ final class EscapeWalker {
     /// 'let k = { … }': the closures a 'let' names.
     var namedClosures: (local: LocalSymbol, closure: BoundClosure)[] = []
 
-    /// Whether it is the body of a 'mutating' member, whose self its closures
+    /// Whether it is the body of a 'mutating' member, or of an initializer of
+    /// a value, whose self its closures
     /// and it may share.
     var followsSelf: Bool = false
+
+    /// Whether it is an initializer whose self is a value and no object: its
+    /// closures see what it does to it later as well (#6621).
+    static fn makesValue(_ member: FunctionSymbol) -> Bool {
+        guard member.functionKind == .Initializer else {
+            return false
+        }
+
+        let type = (member.containingSymbol as? ExtensionSymbol)?.extendedType ?? member.containingSymbol as? NamedTypeSymbol
+        return type.map({ !$0.isReferenceType }) ?? false
+    }
 
     /// The closures and local functions of such a member, in the order they
     /// are made in.
@@ -328,7 +341,7 @@ final class EscapeWalker {
                 if let receiver = call.receiver {
                     changes = changesSelf(receiver)
                 } else {
-                    changes = frames.count >= 2 && isInstanceMemberOfSelf(call.function)
+                    changes = frames.count >= 2 && isInstanceMemberOfSelf(call.function) && (frames[0].owner as! FunctionSymbol).isMutating
                 }
 
                 if changes {
@@ -629,9 +642,7 @@ final class EscapeWalker {
         }
 
         if let named = type as? NamedTypeSymbol, named.typeKind == .Struct {
-            return named.originalDefinition.members.contains(where: { member in
-                (member as? FieldSymbol).map({ !$0.isStatic && !$0.isComputed && $0.type is ReferenceTypeSymbol }) ?? false
-            })
+            return named.originalDefinition.storedFields.contains(where: { $0.type is ReferenceTypeSymbol })
         }
 
         return type is ReferenceTypeSymbol
@@ -1025,7 +1036,7 @@ final class EscapeWalker {
             return false
         }
 
-        return outer.isMutating
+        return outer.isMutating || followsSelf
     }
 
     /// A mutating member's self, read here: from each closure and local

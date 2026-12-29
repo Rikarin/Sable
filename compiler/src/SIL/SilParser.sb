@@ -562,6 +562,27 @@ public final class SilParser {
         return value
     }
 
+    /// The field an instruction names, '#name', of a type that has these:
+    /// the first of the name, or the one it says, '#name, 5'
+    /// (SilPrinter.appendField).
+    fn fieldOf(_ owner: String, _ fields: (name: String, type: SilType)[]) throws(SilParseError) -> Int {
+        let written = try expect(.Member, "a field")
+        guard accept(",") else {
+            guard let first = fields.firstIndex(where: { $0.name == written.text }) else {
+                throw SilParseError("\(owner) has no field #\(written.text)", written.line)
+            }
+
+            return first
+        }
+
+        let index = try count("where the field is")
+        if index >= fields.count || fields[index].name != written.text {
+            throw SilParseError("\(owner) has no field #\(written.text) at \(index)", written.line)
+        }
+
+        return index
+    }
+
     /// '[lent 1, 2]' after 'apply': the closure arguments the callee does
     /// not keep.
     fn lent() throws(SilParseError) -> Int[] {
@@ -1199,7 +1220,12 @@ public final class SilParser {
                 let parent = try count("a scope's parent")
                 let scopeLine = try count("a line")
                 let column = try count("a column")
-                scopes.append(SilScope(parent, scopeLine, column))
+                var file: String? = none
+                if current.kind == .Text {
+                    file = (try expect(.Text, "a file name")).text
+                }
+
+                scopes.append(SilScope(parent, scopeLine, column, file: file))
             } while accept(",")
 
             try expect(")")
@@ -1734,17 +1760,12 @@ public final class SilParser {
 
                 let value = try SilParser.defined(try operand(0), opcode, line)
                 try expect(",")
-                let field = (try expect(.Member, "a field")).text
                 let holder = extracts ? value.type : (value.type as? AddressType)?.pointee
                 guard let structType = holder as? StructType else {
                     throw SilParseError("\(opcode) needs a struct \(extracts ? "value" : "address")", line)
                 }
 
-                let fieldIndex = structType.fieldIndex(field)
-                if fieldIndex < 0 {
-                    throw SilParseError("\(structType.name) has no field #\(field)", line)
-                }
-
+                let fieldIndex = try fieldOf(structType.name, structType.fields)
                 if !extracts {
                     return StructElementAddrInst(value, fieldIndex)
                 }
@@ -1767,6 +1788,11 @@ public final class SilParser {
                 let value = try SilParser.defined(try operand(0), opcode, line)
                 try expect(",")
                 let element = try count("an element index")
+                let holder = opcode == "tuple_extract" ? value.type : (value.type as? AddressType)?.pointee
+                guard let tupleType = holder as? TupleType, element < tupleType.elements.count else {
+                    throw SilParseError("\(opcode) \(element) of \(value.type.description)", line)
+                }
+
                 return opcode == "tuple_extract" ? TupleExtractInst(value, element) : TupleElementAddrInst(value, element)
             }
 
@@ -2026,17 +2052,11 @@ public final class SilParser {
             case "ref_element_addr" => {
                 let reference = try SilParser.defined(try operand(0), opcode, line)
                 try expect(",")
-                let field = (try expect(.Member, "a field")).text
                 guard let classType = reference.type as? ClassType else {
                     throw SilParseError("ref_element_addr needs a class reference", line)
                 }
 
-                let fieldIndex = classType.fieldIndex(field)
-                if fieldIndex < 0 {
-                    throw SilParseError("\(classType.name) has no field #\(field)", line)
-                }
-
-                return RefElementAddrInst(reference, fieldIndex)
+                return RefElementAddrInst(reference, try fieldOf(classType.name, classType.fields))
             }
 
             case "store" => {

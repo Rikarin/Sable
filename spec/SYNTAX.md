@@ -4032,6 +4032,7 @@ destroyed and `pool` is where it was. Until then `pool.alloc(…)` is refused
 field or a function that has it traps, in a release build too.
 
 A region is a value of the type `Region`, passed on (`in: arena`) and put in a
+A region has a name, by which values are allocated in it: `region { … }` is S1004.
 struct, a tuple, an optional or an array as any other; what holds one, and what
 is allocated through it, is held to the region as a reference into it is
 (S3061), and an object holds only one no block ends, a `FrameAllocator`'s.

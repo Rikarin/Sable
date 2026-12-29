@@ -191,6 +191,9 @@ struct HeldDeinits {
     /// once the body that declares it was followed.
     var mayBeLocal: Bool = false
 
+    /// Whether it surely runs no code of the program's.
+    var runsNone: Bool => !anything && !callsHeld && !mayBeLocal && functions.isEmpty
+
     init() { }
 
     /// Adds what another may do, but for its functions.
@@ -336,6 +339,21 @@ extension SilGen {
         // until no more are found.
         while true {
             let types = orderedTypes.types.count
+            let reads = endReadsOfOwn(all)
+            if orderedTypes.types.count == types {
+                if let found = reads {
+                    return found
+                }
+
+                break
+            }
+
+            closuresForOrder = [:]
+            reachedCodes.clear()
+        }
+
+        while true {
+            let types = orderedTypes.types.count
             var reads = EndReads()
             var asksAny = false
             var known: Dictionary<TypeSymbol, (held: HeldDeinits, read: ReadAtEnd)> = [:]
@@ -380,6 +398,160 @@ extension SilGen {
             reachedCodes.clear()
             orderedTypes.runnable = none
         }
+    }
+
+    /// What the globals may read as they go, where it can be told without the
+    /// bodies of the packages the program is built with, which would all be
+    /// bound for it (#6589): they name none of the program's own globals, so
+    /// what they may read is what they may call of its package's. That is
+    /// taken to be each member of a type and all that a function value may be
+    /// ('reachable'), and what they surely call where they call a value that
+    /// is not known is the latter alone. Where the two read the same, so does
+    /// what the bodies say; none where that is not so, or not seen.
+    private fn endReadsOfOwn(_ all: FieldSymbol[]) -> EndReads? {
+        guard unit != none, entrySymbol != none, entryPackage != none else {
+            return none
+        }
+
+        var reads = EndReads()
+        var held: HeldDeinits[] = []
+        for (i, field) in all.enumerated() {
+            let holds = deinitsHeld(by: field.type)
+            // A constant of another package's, which any 'deinit' there may
+            // read, goes after all that run one: its own end runs none.
+            if !isOfEntryPackage(field) {
+                if !field.isConstant || !holds.runsNone {
+                    return none
+                }
+
+                reads.anything.globals.insert(field)
+            }
+
+            held.append(holds)
+            reads.places[field] = i
+            reads.own.append(ReadAtEnd())
+            reads.runsAny.append(holds.anything)
+            reads.callsAny.append(holds.callsHeld)
+        }
+
+        // Nothing is asked of any body.
+        if held.allSatisfy({ $0.runsNone }) {
+            return none
+        }
+
+        let (surely, maybe) = readOfOwn()
+        let read = maybe.filter({ reads.places[$0] != none && isOfEntryPackage($0) })
+        if read.isEmpty {
+            return reads
+        }
+
+        // One that is read has a place that what it holds says: none where it
+        // may run any 'deinit', if some 'deinit' surely calls a value that is
+        // not known.
+        for (i, field) in all.enumerated() where read.contains(field) {
+            if !surely.contains(field) || !held[i].runsNone && !held[i].anything {
+                return none
+            }
+        }
+
+        if !everyDeinit().contains(where: { reachedAtEnd(by: [$0]).unknown }) {
+            return none
+        }
+
+        reads.anything.unknown = true
+        reads.unknown.globals = Set(read)
+        return reads
+    }
+
+    /// The globals that code of the program's own package reads that a package
+    /// it is built with may run: all that a function value may be, which any
+    /// code that calls one not known surely may; and the members of its types
+    /// too, whatever they meet or override.
+    private fn readOfOwn() -> (surely: Set<FieldSymbol>, maybe: Set<FieldSymbol>) {
+        var values = GlobalReferences()
+        (values.functions, values.closures) = runnable(own: true)
+        var members = GlobalReferences()
+        members.functions = orderedTypes.members.values.flatMap({ $0 }).filter({ isOfEntryPackage($0) }).toArray()
+        members.maybe = localDeinits
+        var from = [values, members]
+        for type in orderedTypes.types where isOfEntryPackage(type) {
+            from.append(referencesOf(initialValuesRun(type)))
+        }
+
+        return (surely: ownReached(by: [values]), maybe: ownReached(by: from))
+    }
+
+    /// Whether no code of the packages the program is built with can lead to
+    /// a global of the program's own, so that the order those start in needs
+    /// none of its bodies (#6589): they name none of them, and nothing of the
+    /// program's own that they may run reads one, but for a constant, which
+    /// reads nothing and is set before any other. Asked only where the unit
+    /// has all of the package's files, whose bodies are bound anyway.
+    fn leadsNowhereInPackages() -> Bool {
+        guard let compiled = unit, let package = entryPackage, entrySymbol != none, evaluation == none, turn == none, !ordersOwn,
+            globalFields.contains(where: { !$0.field.isConstant && isOfEntryPackage($0.field) }),
+            compilation.syntaxTrees.allSatisfy({ $0.packageName != package || compiled.owns($0) }) else {
+            return false
+        }
+
+        while true {
+            let types = orderedTypes.types.count
+            let read = readOfOwn().maybe
+            if orderedTypes.types.count == types {
+                return read.allSatisfy { $0.isConstant || !isOfEntryPackage($0) }
+            }
+
+            referencesForOrder = [:]
+            closuresForOrder = [:]
+        }
+    }
+
+    /// Whether what declares a symbol, or its type, is of the package the
+    /// program starts in.
+    fn isOfEntryPackage(_ symbol: Symbol) -> Bool {
+        var at: Symbol? = symbol
+        while let each = at {
+            // One of a library's interface, without parsing its file.
+            if let source = each.source {
+                return source.tree.packageName == entryPackage
+            }
+
+            if let declaration = each.declarations.first {
+                return compilation.treeOf(declaration)?.packageName == entryPackage
+            }
+
+            at = each.containingSymbol
+        }
+
+        return false
+    }
+
+    /// The globals that code of the program's own package reads, itself and
+    /// through what it calls of that package's.
+    private fn ownReached(by from: GlobalReferences[]) -> Set<FieldSymbol> {
+        var read = Set<FieldSymbol>()
+        var pending = from
+        var functions = Set<FunctionSymbol>()
+        var closures = Set<BoundNode>()
+        while let references = pending.popLast() {
+            for global in references.globals {
+                read.insert(global)
+            }
+
+            for called in [references.functions, references.maybe, references.named] {
+                for function in called where isOfEntryPackage(function) && functions.insert(function) {
+                    pending.append(referencesOf(function))
+                }
+            }
+
+            for made in [references.called, references.closures] {
+                for closure in made where closures.insert(closure) {
+                    pending.append(referencesOf(closure))
+                }
+            }
+        }
+
+        return read
     }
 
     /// The 'deinit's of the program's.
@@ -567,8 +739,9 @@ extension SilGen {
     /// What a call of a function value that is not known may run: any closure
     /// or function that some code of the program's makes a value of; and what
     /// the standard library calls by a type's conformances, or overrides.
-    fn runnable() -> (functions: FunctionSymbol[], closures: BoundClosure[]) {
-        if let known = orderedTypes.runnable {
+    /// 'own': of the package the program starts in alone.
+    fn runnable(own: Bool = false) -> (functions: FunctionSymbol[], closures: BoundClosure[]) {
+        if !own, let known = orderedTypes.runnable {
             return known
         }
 
@@ -581,6 +754,10 @@ extension SilGen {
 
         for moduleSymbol in compilation.modules where !SilGen.isStandardLibraryMember(moduleSymbol) {
             for member in moduleSymbol.members where !(member is NamedTypeSymbol) {
+                if own && !isOfEntryPackage(member) {
+                    continue
+                }
+
                 for function in functionsOf(member) {
                     add(referencesOf(function), &found)
                 }
@@ -594,8 +771,12 @@ extension SilGen {
         while i < orderedTypes.types.count {
             let type = orderedTypes.types[i]
             i += 1
-            add(referencesOf(initialValuesRun(type)), &found)
-            for member in type.members where !isUnseen(member) {
+            let isOwn = !own || isOfEntryPackage(type)
+            if isOwn {
+                add(referencesOf(initialValuesRun(type)), &found)
+            }
+
+            for member in type.members where !isUnseen(member) && (!own || isOfEntryPackage(member)) {
                 for function in functionsOf(member) {
                     add(referencesOf(function), &found)
                     if function.isOverride {
@@ -606,7 +787,7 @@ extension SilGen {
                 add(initialReferences(member), &found)
             }
 
-            for supertype in Conversions.supertypes(type) {
+            for supertype in isOwn ? Conversions.supertypes(type) : [] {
                 if let asked = supertype as? NamedTypeSymbol, asked.typeKind == .Protocol {
                     found.values.append(contentsOf: meeting(type, asked))
                 }
@@ -625,7 +806,10 @@ extension SilGen {
         }
 
         let all = (functions: found.values, closures: found.closures)
-        orderedTypes.runnable = all
+        if !own {
+            orderedTypes.runnable = all
+        }
+
         return all
     }
 
@@ -667,7 +851,13 @@ extension SilGen {
             return
         }
 
+        // Through the packages' too, whatever is being ordered.
+        let (codes, leaves) = (reachedCodes, leavesPackages)
+        reachedCodes = ReachedCodes()
+        leavesPackages = false
         let read = reachedAtEnd(by: [function])
+        reachedCodes = codes
+        leavesPackages = leaves
         if read.unknown || read.others || !read.globals.isEmpty {
             unsupported(function.declarations[0], "a 'deinit' that may read a global, of a type declared in a function, compiled separately")
         }

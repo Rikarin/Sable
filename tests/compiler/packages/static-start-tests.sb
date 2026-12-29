@@ -1633,3 +1633,125 @@ module Chess
 public enum Start {
     public static let initial: Position = try! Position(at: "lib")
 }
+//=== globals-end-in-the-same-order-whether-or-not-a-packages-bodies-are-read
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// The unit the program starts in reads the bodies of a package for the order
+// the program's globals end in only where they may matter to it (#6589): not
+// where none that a package may call reads one, nor where what a value that is
+// not known may run does, but where a member that meets a package's protocol
+// does. A body it did not read may change without it compiled again.
+sable build | -
+$ target/dev/app
+copy edits/more.sb dep/src/more.sb
+sable build --timings | grep Built app|whole
+$ target/dev/app
+copy edits/closure.sb src/main.sb
+sable build | -
+$ target/dev/app
+copy edits/meets.sb src/main.sb
+sable build | -
+$ target/dev/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("dep", "dep")],
+}
+//--- dep/package.sb
+import Sable.Build
+
+let manifest = Package { name: "dep", version: "0.1.0" }
+//--- dep/src/lib.sb
+module Dep
+
+public protocol Told {
+    fn tell() -> String
+}
+
+/// A constant that a global's end reads.
+public const parts: String[] = ["gone", "by"]
+
+/// Holds what the end of a program's global runs.
+@immutable
+public final class Kept {
+    public let name: String
+    let done: @Sendable () -> Void
+
+    public init(_ name: String, _ done: @escaping @Sendable () -> Void = { }) {
+        self.name = name
+        self.done = done
+    }
+
+    deinit {
+        print("\(parts[0]) \(name)")
+        done()
+    }
+}
+
+public fn telling(_ told: any Told) -> () -> String => { told.tell() }
+//--- dep/src/more.sb
+module Dep
+
+/// A body nothing reaches as the program starts or ends.
+public fn unreached() -> String {
+    let given = { "one" }
+    return given()
+}
+//--- src/main.sb
+module App
+
+import Dep
+
+let first: Kept = Kept("first")
+let second: Kept = Kept("second \(first.name)")
+let words: String[] = ["a", "b"].map { $0.uppercased() }
+
+@main
+fn main() {
+    print("\(second.name) \(words.count)")
+}
+//--- edits/more.sb
+module Dep
+
+/// A body nothing reaches as the program starts or ends.
+public fn unreached() -> String {
+    let given = { "two" }
+    return given()
+}
+//--- edits/closure.sb
+module App
+
+import Dep
+
+let words: String[] = ["a", "b"].map { $0.uppercased() }
+let table: String[] = words.map { $0 + "!" }
+let first: Kept = Kept("first") { print("reads \(words.count) \(table.count)") }
+let second: Kept = Kept("second \(first.name)")
+let apart: Kept = Kept("apart") { print("reads \(second.name)") }
+
+@main
+fn main() {
+    print("\(second.name) \(apart.name) \(table.count)")
+}
+//--- edits/meets.sb
+module App
+
+import Dep
+
+let words: String[] = ["a", "b"].map { $0.uppercased() }
+
+struct Teller: Told {
+    fn tell() -> String => "\(words.count) words"
+}
+
+let first: Kept = Kept("first")
+let second: Kept = Kept("second", { print(telling(Teller())()) })
+
+@main
+fn main() {
+    print("\(first.name) \(second.name)")
+}

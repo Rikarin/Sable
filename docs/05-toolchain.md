@@ -3005,7 +3005,13 @@ again when one of them changes, though no interface has (#522). A static of
 a type declared in a function has its place in that order as any other, but
 is set up by an initializer that its own unit lowers, as what it calls may
 be that body's: such a body is part of its file's interface, for the unit
-with the entry point to find the static in (#6572). The
+with the entry point to find the static in (#6572). A dependency's body is
+read for the order of the starts and the ends only where it may matter to it:
+it names none of the program's own globals, and leads to one only through what
+it may call of the program's, a member of a type or a function value. Where
+none of those reads one, or a function value that any `deinit` may call reads
+each that they read, the order is known without the dependencies' bodies
+(`SilGen.leadsNowhereInPackages`, `endReadsOfOwn`, #6589). The
 units are lowered each after those it depends on, and a unit's checks and
 stack promotion take a call to another's function as the whole program's
 would (#1057, #996): beside its object (`<key>.roots`, a library's in its

@@ -7912,7 +7912,8 @@ What crosses:
 - **Exceptions never cross.** Each shim function catches what C++ throws and
   gives Sable its `what()` (or that it was no `std::exception`); the binding
   throws `CppError`. Headers read with `-fno-exceptions` throw nothing, and
-  nothing is `throws`.
+  nothing is `throws`; nor is a function that says `noexcept`, and one that says
+  `noexcept(false)` is.
 
 `--bind` names what to bind by qualified name (a namespace is all of it), so
 that a large library's subset is bound and the rest only read; without it, what

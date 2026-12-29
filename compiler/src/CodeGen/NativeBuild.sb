@@ -120,7 +120,7 @@ public struct NativeOptions {
             let runtimeKey = runtime == .Full ? "" : "|runtime=" + RuntimeProfiles.name(runtime)
             let hostKey = pluginHostManifest.map { "|plugin-host=" + CacheKey.checksum($0) } ?? ""
             let sharedKey = sharedLibraries ? "|shared-libraries" + (installedLibraries.map { "=" + $0 } ?? "") : ""
-            return "\(optLevel)|\(NativeOptions.capital(debugInfo))|\(NativeOptions.ltoName(lto))|\(NativeOptions.stripName(strip))|\(NativeOptions.capital(rpath))|\(target?.triple ?? "")|\(NativeBuild.sysrootFor(self) ?? "")|\(linkArguments.joined(separator: " "))|\(linkInputs)|\(NativeOptions.capital(positionIndependent))\(runtimeKey)\(hostKey)\(sharedKey)"
+            return "\(optLevel)|\(NativeOptions.capital(debugInfo))|\(NativeOptions.ltoName(lto))|\(NativeOptions.stripName(strip))|\(NativeOptions.capital(rpath))|\(target?.triple ?? "")|\(NativeBuild.sysrootFor(self) ?? "")|\(linkArguments.joined(separator: " "))|\(linkInputs)|\(NativeOptions.capital(positionIndependent))\(runtimeKey)\(hostKey)\(sharedKey)\(NativeBuild.sysrootStamp(self).map { "|sysroot-files=" + $0 } ?? "")"
         }
     }
 
@@ -766,6 +766,48 @@ public struct NativeBuild {
     /// the target; none for clang's own.
     public static fn sysrootFor(_ options: NativeOptions) -> String? {
         return options.sysroot ?? options.targetOrHost.findSysroot()
+    }
+
+    /// The file 'sable target add' leaves in a sysroot, which says what it
+    /// was made from (Sysroots, in the driver).
+    public static let sysrootStampFile: String = "sable-sysroot"
+
+    /// What tells the sysroot a build uses ('sysrootFor') from another put at
+    /// the same path since: the stamp 'sable target add' leaves in it, or
+    /// else the size and time of a few files that change with a release of
+    /// the C library or of the SDK. Not every header's content, which would
+    /// be read by every build. None for a build with no sysroot.
+    static fn sysrootStamp(_ options: NativeOptions) -> String? {
+        guard let sysroot = NativeBuild.sysrootFor(options) else {
+            return none
+        }
+
+        if let made = try? File.read(Path.join(sysroot, NativeBuild.sysrootStampFile)) {
+            return CacheKey.checksum(made)
+        }
+
+        let triple = options.targetOrHost.triple
+        var directories = ["usr/include", "usr/include/" + triple, "usr/include/" + triple.replacing("-unknown", with: ""), "include", "include/" + triple]
+        if options.targetOrHost.arch == "wasm32" {
+            directories.append(contentsOf: ["include/wasm32-wasi", "include/wasm32-wasip1"])
+        }
+
+        // An Apple SDK's version; what 'xwin' splats.
+        var files = ["SDKSettings.json", "Windows Kits/10/Include", "VC/Tools/MSVC"]
+        for directory in directories {
+            for header in ["features.h", "stdio.h", "stdlib.h", "unistd.h", "bits/alltypes.h", "wasi/api.h", "linux/version.h", "android/api-level.h"] {
+                files.append(directory + "/" + header)
+            }
+        }
+
+        var seen: String[] = []
+        for file in files {
+            if let info = try? File.metadata(Path.join(sysroot, file)) {
+                seen.append("\(file) \(info.size) \(info.modified)")
+            }
+        }
+
+        return CacheKey.checksum(seen.joined(separator: "\n"))
     }
 
     /// clang's '--sysroot', when the options give one or one is found
@@ -1416,7 +1458,8 @@ public struct NativeBuild {
     /// given, not by that clang: where those match, no C compiler is run.
     /// Otherwise — for a target nothing was shipped for, or where
     /// SABLE_LIBRARY_SOURCE names a checkout whose runtime/ differs — clang
-    /// makes it once, kept in the build cache under a key that names it.
+    /// makes it once, kept in the build cache under a key that names it and
+    /// tells the sysroot its headers are from ('sysrootStamp').
     /// Its path and its entry's key, or why there is none.
     public static fn runtimeBitcode(_ options: NativeOptions, _ profile: RuntimeProfile, _ cache: BuildCache) -> (path: String?, key: String, result: NativeBuildResult) {
         let target = options.targetOrHost
@@ -1432,6 +1475,7 @@ public struct NativeBuild {
         let key = cache.shipping ? shipped : cache.key("runtime-bitcode", "sable-runtime", CompilerIdentity.version, source, target.triple, [
             "flags=" + flags.joined(separator: " "),
             "cc=" + CacheKey.checksum(NativeObjects.compilerIdentity),
+            "sysroot=" + (NativeBuild.sysrootStamp(options) ?? ""),
         ])
         let (directory, built) = cache.getOrCreate(key, "", { temporary in
             if !NativeObjects.compilerAvailable {

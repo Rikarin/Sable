@@ -2170,7 +2170,11 @@ A build for another machine compiles the runtime with that machine's C
 headers and links the program with its C library: a *sysroot*, given with
 `--sysroot <dir>` or found at `$SABLE_HOME/sysroots/<triple>` (the triple as
 `--target` writes it; `NativeTarget.SysrootHome`). Nothing else changes for
-the build: the sysroot is part of its key (`NativeOptions.Key`), and a
+the build: the sysroot is part of its key (`NativeOptions.key`), by its
+path and by what tells another put at that path since from it
+(`NativeBuild.sysrootStamp`: the stamp `sable target add` leaves in one, or
+the size and time of a few headers), and so of the key of the runtime
+compiled with its headers. A
 missing one is said with where it is looked for and how to get one
 (`NativeBuild.NoSysroot`).
 

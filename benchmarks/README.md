@@ -210,10 +210,10 @@ smaller change is shown.
 
 *All* is `-O0 -g`, `-O2` and `-Os` for Linux, and `-O0 -g` and `-O2` for
 Windows and wasm32, each an object (`--emit obj`), so that any machine makes
-every one with no linker or C library of the target; but the compiler asks
-for a `clang` on the PATH where it does not ship the target's runtime, though
-it is not in an object. The linked ones need an
-x86-64 Linux, or its sysroot, and are left out elsewhere.
+every one with no C compiler, linker or C library of the target. The linked
+ones need an x86-64 Linux, or its sysroot, and are left out elsewhere; an
+object of `shared` cannot be had without them, as what a program compiles
+itself is what the library, linked, does not export.
 
 *Programs that grew* says of each part that fails which of its sections grew,
 and which kinds of symbol, with their number where it changed:

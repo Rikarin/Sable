@@ -529,7 +529,7 @@ struct PackageBuilder {
                 // Of what is installed there are not the bodies to check with it:
                 // its library's build says all there is to say.
                 let isWhole = !closure.contains(where: { $0.pkg.installed != none })
-                let (errors, warnings) = isWhole ? try PackageBuilder.checkLibrary(graph, member, generated, profile, Path.join(output, "cache"), plan, checks, timings) : (errors: [], warnings: [])
+                let (errors, warnings) = isWhole ? try PackageBuilder.checkLibrary(graph, member, generated, profile, Path.join(output, "cache"), plan, checks, timings, denyReflection: PackageBuilder.deniesReflection(workspace, request)) : (errors: [], warnings: [])
                 PackageBuilder.report(warnings)
                 if !errors.isEmpty {
                     PackageBuilder.failed(errors, member.name)
@@ -588,20 +588,25 @@ struct PackageBuilder {
     /// type-checks: its files and its dependencies', as a program with no
     /// entry point. Kept in the build's cache, as 'sable check' keeps what
     /// it says (ResultCache): said again for unchanged files, which are then
-    /// not parsed, checked or lowered (#1681).
-    static fn checkLibrary(_ graph: PackageGraph, _ member: LocalPackage, _ generated: GeneratedSources, _ profile: Profile, _ cache: String, _ plan: ProgramPlan, _ checks: MemberChecks, _ timings: BuildTimings?) throws(PackageError) -> (errors: String[], warnings: String[]) {
+    /// not parsed, checked or lowered (#1681). 'denyReflection': what it
+    /// refuses of reflection too, as a binary's build does.
+    static fn checkLibrary(_ graph: PackageGraph, _ member: LocalPackage, _ generated: GeneratedSources, _ profile: Profile, _ cache: String, _ plan: ProgramPlan, _ checks: MemberChecks, _ timings: BuildTimings?, denyReflection: Bool) throws(PackageError) -> (errors: String[], warnings: String[]) {
         let trees = try PackageBuilder.program(graph, member.name, none, generated, optimize: !profile.debugAssertions, deferred: true)
         if trees.isEmpty {
             return (errors: [], warnings: [])
         }
 
         let on = graph.builds?.triple ?? "host"
-        let key = ResultCache.key(trees, "build|\(on)")
+        let key = ResultCache.key(trees, "build|\(on)\(denyReflection ? "|deny-reflection" : "")")
         let kept = Path.join(Path.join(cache, "checked"), ResultCache.fileName(member.name) + ".json")
         let known = ResultCache.read(kept, key)
         let fieldsPath = IncrementalBuild.fieldsPath(cache, "check \(member.name)")
         let steps = BuildSteps.current
-        let fields = known == none || steps.isShown ? ResultCache.fields(trees, on) : KeyFields()
+        var fields = known == none || steps.isShown ? ResultCache.fields(trees, on) : KeyFields()
+        if denyReflection {
+            fields.add("setting", name: "deny-reflection", "True")
+        }
+
         if steps.isShown {
             let described = "\(member.name) check"
             steps.looked(known != none
@@ -617,8 +622,13 @@ struct PackageBuilder {
         plan.add(0)
         SourceFile.parseAll(trees)
         let checked = Pipeline.checkAndLint(LintProgram(files: trees, linted: []), .`default`, before: checks.before(member.name), timings: timings)
-        let (errors, warnings) = (checked.errors, checked.warnings)
+        var errors = checked.errors
+        let warnings = checked.warnings
         checks.checked(member.name, checked.checked)
+        if errors.isEmpty && denyReflection {
+            errors = Pipeline.reflectionDenied(trees)
+        }
+
         ResultCache.write(kept, key, errors, warnings)
         IncrementalBuild.writeFields(fieldsPath, key, fields)
         return (errors: errors, warnings: warnings)

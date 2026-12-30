@@ -412,7 +412,13 @@ public alias Result<T> = Outcome<T, AppError>  // partial application
 A generic alias named bare where an initializer of it is called infers its
 parameters, as a generic type does: `GzipReader(file)` is a
 `DecompressingReader<GzipDecoder, FileHandle>` for `alias GzipReader<R: Reader> =
-DecompressingReader<GzipDecoder, R>` and a `file: FileHandle`.
+DecompressingReader<GzipDecoder, R>` and a `file: FileHandle`. So it does where a
+static member is called through it: after `alias Swapped<R, Q> = Call<Q, R>`,
+`Swapped.unary(1, "a")` is `Call.unary(1, "a")`, and what an alias fixes, the
+`String` of `alias Fixed<Q> = Call<Q, String>`, stays fixed. An alias declared in a
+generic type has that type's arguments too: with `alias With<U> = Pair<T, U>` in
+`Base<T>`, `Base<Int>.With<String>(1, "x")` and `Base<Int>.With(1, "x")` make a
+`Pair<Int, String>`.
 
 ### Structural unions
 

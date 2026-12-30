@@ -985,8 +985,26 @@ extension Binder {
         }
 
         if let aliasSymbol = member as? AliasSymbol {
+            // One declared in a generic type is of what that was given.
+            let around = substitution.isEmpty ? [] : TypeBinder.declaringType(aliasSymbol)?.typeParameters ?? []
+            let outer = around.map({ substitution.apply($0) })
+
+            // 'Base<Int>.With<String>': with its own arguments too.
+            if let access = MemberAccessExpressionSyntax.cast(syntax), let generic = GenericNameSyntax.cast(access.name.node) {
+                let written = writtenType(sub(compilation.typeBinder.bindGenericName(aliasSymbol, generic, containingSymbol, scope, outer: outer.isEmpty ? none : outer)), generic.node.span)
+                return written.isError ? BoundError(syntax) : BoundTypeExpression(syntax, written)
+            }
+
             let expression = BoundTypeExpression(syntax, substitution.apply(aliasSymbol.aliasedType))
-            expression.openAlias = aliasSymbol.typeParameters.isEmpty ? none : aliasSymbol
+            if !aliasSymbol.typeParameters.isEmpty {
+                var settled: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+                for i in 0..<around.count {
+                    settled[around[i]] = outer[i]
+                }
+
+                expression.openAlias = OpenAlias(symbol: aliasSymbol, outer: settled)
+            }
+
             // The type says nothing of the alias, which is what the name names.
             compilation.typeBinder.named(syntax, aliasSymbol)
             return expression
@@ -1457,7 +1475,7 @@ extension Binder {
                         // A static function through the type named bare, whose
                         // parameters the call infers, is held to them there.
                         var heldThere = false
-                        if let function = member as? FunctionSymbol, function.isStatic, let through = namedType, through === named, named.typeArguments.isEmpty, !named.typeParameters.isEmpty {
+                        if let function = member as? FunctionSymbol, function.isStatic, namedIsOpen, let through = namedType, through === named {
                             heldThere = true
                         }
 
@@ -1873,6 +1891,9 @@ extension Binder {
         return seen.count
     }
 
+    /// What both say. An 'outer' that names an open alias's parameters is
+    /// read with what 'inner' says those are: '[Q: X]' and '[X: Int]' make
+    /// '[Q: Int, X: Int]'.
     static fn combine(_ outer: TypeSubstitution, _ inner: TypeSubstitution) -> TypeSubstitution {
         if outer.isEmpty {
             return inner
@@ -1887,11 +1908,23 @@ extension Binder {
             map[parameter] = inner.apply(parameter)
         }
 
-        for parameter in outer.parameters {
-            map[parameter] = outer.apply(parameter)
+        var said = TypeSubstitution.empty
+        if let opened = outer.openAlias {
+            var ofAlias: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+            for parameter in opened.parameters {
+                if let settled = inner.lookup(parameter) {
+                    ofAlias[parameter] = settled
+                }
+            }
+
+            said = TypeSubstitution(ofAlias)
         }
 
-        let combined = TypeSubstitution(map)
+        for parameter in outer.parameters {
+            map[parameter] = said.apply(outer.apply(parameter))
+        }
+
+        let combined = TypeSubstitution(map, through: outer.openAlias)
         if !outer.instances.isEmpty || !inner.instances.isEmpty {
             combined.instances = outer.instances.map { Binder.combine($0, TypeSubstitution(inner.map)) }
             combined.instances.append(contentsOf: inner.instances.map { Binder.combine(TypeSubstitution(outer.map), $0) })

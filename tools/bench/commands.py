@@ -233,7 +233,7 @@ def measures(full, given):
         source = {"SABLE_LIBRARY_SOURCE": str(ROOT)}
         of("compiler", ".", "check", ["check"], ["cold", *EDITS], timings=True, runs=1, environment=source)
         of("compiler", ".", "build", ["build"], ["cold", *EDITS], timings=True, runs=1, environment=source)
-        of("compiler", ".", "test-one", ["test", "tests/Syntax", "--filter", "Lexer"], ["cold", "nothing", "body"], runs=1, environment=source)
+        of("compiler", ".", "test-one", ["test", "src", "tests", "--filter", "whatIsKeptReadsBackWhole"], ["cold", "nothing", "body"], runs=1, environment=source)
         of("compiler", ".", "fmt", ["fmt", "--check", "src"], ["nothing"], runs=1)
     if given:
         of("given", ".", "check", ["check"], ["cold", *EDITS, "branch"], timings=True, runs=2)

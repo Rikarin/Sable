@@ -1367,7 +1367,7 @@ extension LanguageServer {
         }
 
         if let access = MemberAccessExpressionSyntax.cast(parent) {
-            LanguageServer.addMembers(model, access, dot.kind == SableKind.QuestionDotToken.raw, &items, compilation, library)
+            LanguageServer.addMembers(model, access, dot, &items, compilation, library)
             if items.isEmpty, let path = LanguageServer.dottedName(access.expression.node) {
                 LanguageServer.addAfterName(model, compilation, library, root, path, offset, typesOnly: false, &items)
             }
@@ -1378,13 +1378,14 @@ extension LanguageServer {
         } else if ImplicitMemberAccessExpressionSyntax.cast(parent) != none || UnionCasePatternSyntax.cast(parent) != none {
             // '.Red' where a Color is wanted, or matched.
             let wanted = LanguageServer.wantedTypesAt(model, root, dot.span.start, offset)
-            return LanguageServer.addWanted(model, wanted, pattern: UnionCasePatternSyntax.cast(parent) != none, &items)
+            return LanguageServer.addWanted(model, wanted, pattern: UnionCasePatternSyntax.cast(parent) != none, from: model.getEnclosingSymbol(dot.span.start), &items)
         }
 
         return []
     }
 
-    static fn addMembers(_ model: SemanticModel, _ access: MemberAccessExpressionSyntax, _ optionalChain: Bool, _ items: inout Offer[], _ compilation: Compilation? = none, _ library: Compilation? = none) {
+    static fn addMembers(_ model: SemanticModel, _ access: MemberAccessExpressionSyntax, _ dot: SyntaxToken, _ items: inout Offer[], _ compilation: Compilation? = none, _ library: Compilation? = none) {
+        let optionalChain = dot.kind == SableKind.QuestionDotToken.raw
         let receiver = access.expression.node
         let bound = model.getBoundNode(receiver)
         let typeExpression = bound as? BoundTypeExpression
@@ -1407,7 +1408,7 @@ extension LanguageServer {
         }
 
         if typeExpression != none {
-            LanguageServer.addStatics(model, type, &items)
+            LanguageServer.addStatics(model, type, from: model.getEnclosingSymbol(dot.span.start), &items)
             return
         }
 
@@ -1418,14 +1419,16 @@ extension LanguageServer {
 
         // What a call through it finds, the type's own first; then what an
         // extension of a module not imported gives, with the import (#1202).
+        // Nothing that the code here may not use (#2742).
         let (seen, unseen) = model.getValueMembersOf(type)
+        let context = model.getEnclosingSymbol(dot.span.start)
         var rank = 0
-        for member in seen where LanguageServer.isValueMember(member) {
+        for member in seen where LanguageServer.isValueMember(member) && model.isAccessible(member, from: context) {
             items.append(Offer(member, rank))
             rank += 1
         }
 
-        for (member, home) in unseen where LanguageServer.isValueMember(member) {
+        for (member, home) in unseen where LanguageServer.isValueMember(member) && model.isAccessible(member, from: context) {
             items.append(Offer(member, rank, home.name))
             rank += 1
         }
@@ -1494,10 +1497,10 @@ extension LanguageServer {
     }
 
     /// What a type offers after its name and a dot: its cases, statics and
-    /// nested types.
-    static fn addStatics(_ model: SemanticModel, _ type: TypeSymbol, _ items: inout Offer[]) {
+    /// nested types that code written in 'context' may use.
+    static fn addStatics(_ model: SemanticModel, _ type: TypeSymbol, from context: Symbol?, _ items: inout Offer[]) {
         var rank = items.count
-        for member in model.getMembersOf(type) {
+        for member in model.getMembersOf(type) where model.isAccessible(member, from: context) {
             var offered = member is UnionCaseSymbol || member is EnumCaseSymbol || member is NamedTypeSymbol || member is AliasSymbol
             if let function = member as? FunctionSymbol, function.isStatic && function.functionKind == .Ordinary {
                 offered = true

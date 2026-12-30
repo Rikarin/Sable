@@ -859,8 +859,8 @@ struct TestCommand {
 
         environment.append(("SABLE_COVERAGE", counts))
         let code = TestCommand.execute(executable, options, environment, harness.files)
-        if !options.harnessArguments.contains("--list") {
-            TestCommand.report(options, directory, counters, Coverage.readCounts(counts))
+        if !options.harnessArguments.contains("--list") && !TestCommand.report(options, directory, counters, Coverage.readCounts(counts)) {
+            return code.max(other: 1)
         }
 
         return code
@@ -942,8 +942,9 @@ struct TestCommand {
     /// The lines and branches of each measured file the tests ran: the
     /// share of each, what never ran, and the LCOV file (and Cobertura's,
     /// if asked); a workspace's member's are kept for the whole's, written
-    /// once at the end. TestCommand.Report.
-    static fn report(_ options: TestOptions, _ directory: String, _ counters: CoverageMap, _ counts: Dictionary<Int, Int>) {
+    /// once at the end. False where a file could not be written.
+    /// TestCommand.Report.
+    static fn report(_ options: TestOptions, _ directory: String, _ counters: CoverageMap, _ counts: Dictionary<Int, Int>) -> Bool {
         let files = counters.lines(counts)
         let branches = counters.branches(counts)
         if let run = options.workspace {
@@ -953,24 +954,32 @@ struct TestCommand {
             }
 
             TestCommand.summarize(options, directory, files, branches, none, eachFile: true)
-            return
+            return true
         }
 
-        TestCommand.summarize(options, directory, files, branches, TestCommand.writeCoverage(options, directory, files, branches), eachFile: true)
+        let (lcov, isWritten) = TestCommand.writeCoverage(options, directory, files, branches)
+        TestCommand.summarize(options, directory, files, branches, lcov, eachFile: true)
+        return isWritten
     }
 
-    /// Writes the LCOV file, and Cobertura's if asked; returns the LCOV
-    /// file's path. TestCommand.WriteCoverage.
-    static fn writeCoverage(_ options: TestOptions, _ directory: String, _ files: CoverageLines[], _ branches: CoverageBranches[]) -> String {
+    /// Writes the LCOV file, and Cobertura's if asked, saying why where one
+    /// cannot be written; the LCOV file's path, where it was, and whether
+    /// each was. TestCommand.WriteCoverage.
+    static fn writeCoverage(_ options: TestOptions, _ directory: String, _ files: CoverageLines[], _ branches: CoverageBranches[]) -> (lcov: String?, isWritten: Bool) {
         let lcov = options.lcov ?? Path.join(Path.join(Path.join(directory, "target"), TargetFolders.coverage), "lcov.info")
-        _ = try? Directory.create(Path.directory(lcov), recursive: true)
-        _ = try? File.write(lcov, Coverage.lcov(files, branches))
+        let unwritten = OutputFiles.write(lcov, Coverage.lcov(files, branches))
+        var problems = [unwritten]
         if let cobertura = options.cobertura {
-            _ = try? Directory.create(Path.directory(cobertura), recursive: true)
-            _ = try? File.write(cobertura, CoberturaReport.write(directory, files, branches))
+            problems.append(OutputFiles.write(cobertura, CoberturaReport.write(directory, files, branches)))
         }
 
-        return lcov
+        for problem in problems {
+            if let said = problem {
+                Lines.fail(said)
+            }
+        }
+
+        return (lcov: unwritten == none ? lcov : none, isWritten: problems.allSatisfy { $0 == none })
     }
 
     /// The share of lines and branches run, the whole's and (with

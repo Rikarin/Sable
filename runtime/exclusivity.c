@@ -93,11 +93,15 @@ static inline void accesses_part(SableAccesses *other, int64_t around) {
     state->count = around;
 }
 
-// A storage of no bytes still has a place: one byte of it.
+// A storage of no bytes is where the one after it is, and overlaps only
+// another of none at the same place: a '@noncopy' value of an empty struct,
+// lent and replaced.
 static bool overlaps(const SableAccess *access, const char *storage, int64_t size) {
-    const char *end = storage + (size > 0 ? size : 1);
-    const char *access_end = access->storage + (access->size > 0 ? access->size : 1);
-    return storage < access_end && access->storage < end;
+    if (size <= 0 || access->size <= 0) {
+        return size <= 0 && access->size <= 0 && storage == access->storage;
+    }
+
+    return storage < access->storage + access->size && access->storage < storage + size;
 }
 
 _Noreturn void sable_trap_at(const char *message, const char *site); // traps.c

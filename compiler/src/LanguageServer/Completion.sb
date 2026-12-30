@@ -880,8 +880,11 @@ extension LanguageServer {
     fn completion(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
         let (document, offset) = try locate(snapshot, parameters)
         let bytes = document.lines.bytes
-        let start = LanguageServer.nameStart(bytes, offset)
-        let typedName = String.fromUtf8Lossy(bytes[start..<offset])
+        let nameStart = LanguageServer.nameStart(bytes, offset)
+        let typedName = String.fromUtf8Lossy(bytes[nameStart..<offset])
+
+        // A backtick before the name is of it (#4430).
+        let start = nameStart > 0 && bytes[nameStart - 1] == 0x60 ? nameStart - 1 : nameStart
 
         // 'lints: ["unused_l|"': in a manifest, the lints and their levels.
         if let lints = LanguageServer.lintCompletion(document, bytes, start, offset) {
@@ -918,10 +921,21 @@ extension LanguageServer {
 
         // Names alone are written, no call.
         var named = false
+
+        // After a '.', where a name may be a keyword as it is.
+        var asMember = false
+
+        // The types of function wanted, which a function is given to by its name.
+        var functions: FunctionTypeSymbol[] = []
         var described: Dictionary<String, KeywordDetail> = [:]
         let dot = start > 0 ? SemanticModel.findTokenAt(root, start - 1) : none
         if let found = dot, found.kind == SableKind.DotToken.raw || found.kind == SableKind.QuestionDotToken.raw {
             _ = libraryReady()
+            asMember = true
+            if let access = LanguageServer.tokenParent(found) {
+                functions = LanguageServer.functionTypes(LanguageServer.wantedTypesAt(context.model, root, access.span.start, offset))
+            }
+
             leading = LanguageServer.addAfterDot(context.model, compilation, libraryCompilation, root, found, offset, &items)
             for name in leading {
                 described[name] = KeywordDetail(kind: 20, detail: "case of an optional", documentation: none)
@@ -947,7 +961,7 @@ extension LanguageServer {
             var place = LanguageServer.completionPlace(root, bytes, start)
             let head = LanguageServer.declarationHead(root, start)
             var begun = false
-            if head.start < start && place != .Attribute {
+            if head.start < start && place != .Attribute && place != .NewName {
                 let around = LanguageServer.completionPlace(root, bytes, head.start)
                 if around == .Member || around == .TopLevel || around == .Statement {
                     begun = true
@@ -991,6 +1005,7 @@ extension LanguageServer {
                 LanguageServer.addImportable(context.analysis, libraryReady(), document, typedName, visible, rank, &items, typesOnly: typesOnly)
                 if place == .Expression {
                     let wanted = LanguageServer.wantedTypesAt(context.model, root, start, offset)
+                    functions = LanguageServer.functionTypes(wanted)
                     if !wanted.isEmpty {
                         LanguageServer.rankFitting(wanted.map({ LanguageServer.heldType($0) }), &items)
                     }
@@ -1007,7 +1022,7 @@ extension LanguageServer {
 
         lastCompletion = CompletionMemory(id: id, analysis: context.analysis, symbols: symbols)
         let useSnippets = snippets && !named && !(offset < bytes.count && bytes[offset] == 0x28)
-        let list = LanguageServer.completionList(document, start, offset, typedName, items, labels, leading, trailing, useSnippets, id, described)
+        let list = LanguageServer.completionList(document, start, offset, typedName, items, labels, leading, trailing, useSnippets, id, described, asMember: asMember, functions: functions)
 
         // Until the library's index is built, what a module not imported
         // gives is not offered yet: the editor is to ask again (#1202).
@@ -1373,16 +1388,41 @@ extension LanguageServer {
         }
     }
 
-    /// A call written out as a snippet: each argument a placeholder, under
-    /// its label if it has one.
-    static fn callSnippet(_ function: FunctionSymbol) -> String {
-        var arguments: String[] = []
-        for (i, parameter) in function.parameters.enumerated() {
-            let label = LanguageServer.labelOf(parameter).map({ $0 + ": " }) ?? ""
-            arguments.append(label + "${\(i + 1):\(parameter.name)}")
+    /// The function types among those wanted, and those they are optionals of.
+    static fn functionTypes(_ wanted: TypeSymbol[]) -> FunctionTypeSymbol[] => wanted.compactMap({ LanguageServer.heldType($0) as? FunctionTypeSymbol })
+
+    /// Whether a function may be given, by its name, as a value of a type of
+    /// function: one that takes and returns the same, but for what a type
+    /// parameter leaves open.
+    static fn fits(_ function: FunctionSymbol, _ wanted: FunctionTypeSymbol) -> Bool {
+        if function.parameters.count != wanted.parameterTypes.count || function.returnType.equals(wanted) || function.isAsync && !wanted.isAsync {
+            return false
         }
 
-        return "\(function.name)(\(arguments.joined(separator: ", ")))$0"
+        let agrees = { (own: TypeSymbol, asked: TypeSymbol) in own.equals(asked) || own.isError || asked.isError || LanguageServer.isOpen(own) || LanguageServer.isOpen(asked) }
+        for (i, parameter) in function.parameters.enumerated() where !agrees(parameter.type, wanted.parameterTypes[i]) {
+            return false
+        }
+
+        return agrees(function.returnType, wanted.returnType)
+    }
+
+    /// Whether a type is of a type parameter, or has one in it.
+    static fn isOpen(_ type: TypeSymbol) -> Bool {
+        return type is TypeParameterSymbol || type is DependentMemberTypeSymbol || type.componentTypes.contains(where: { LanguageServer.isOpen($0) })
+    }
+
+    /// A call written out as a snippet: each argument it has to have a
+    /// placeholder, under its label if it has one. What has a default is
+    /// left out (#4437): its label is offered in the call.
+    static fn callSnippet(_ function: FunctionSymbol, _ name: String) -> String {
+        var arguments: String[] = []
+        for parameter in function.parameters where !parameter.hasDefaultValue {
+            let label = LanguageServer.labelOf(parameter).map({ $0 + ": " }) ?? ""
+            arguments.append(label + "${\(arguments.count + 1):\(parameter.name)}")
+        }
+
+        return "\(name)(\(arguments.joined(separator: ", ")))$0"
     }
 
     /// 'completionItem/resolve': the item, with the documentation of the
@@ -1573,8 +1613,12 @@ extension LanguageServer {
     }
 
     static fn completionList(_ document: LspDocument, _ start: Int, _ offset: Int, _ typedName: String, _ symbols: Offer[], _ labels: String[], _ leading: String[],
-        _ trailing: String[], _ snippets: Bool, _ id: Int, _ described: Dictionary<String, KeywordDetail> = [:]) -> JsonValue {
-        let range = Lsp.range(document.lines.rangeOf(TextSpan(start: start, length: offset - start)))
+        _ trailing: String[], _ snippets: Bool, _ id: Int, _ described: Dictionary<String, KeywordDetail> = [:], asMember: Bool = false, functions: FunctionTypeSymbol[] = []) -> JsonValue {
+        // A name begun with a backtick is replaced with both of its own.
+        let bytes = document.lines.bytes
+        let quoted = start < offset && bytes[start] == 0x60
+        let end = quoted && offset < bytes.count && bytes[offset] == 0x60 ? offset + 1 : offset
+        let range = Lsp.range(document.lines.rangeOf(TextSpan(start: start, length: end - start)))
         var items: JsonValue[] = []
         var incomplete = false
 
@@ -1614,12 +1658,18 @@ extension LanguageServer {
                 break
             }
 
+            // As a bare name, a keyword is written in backticks (#4430).
             var newText = name
+            if offer.name == none {
+                newText = asMember ? (symbol is FunctionSymbol ? SyntaxFacts.writtenMember(name) : SyntaxFacts.writtenProperty(name)) : SyntaxFacts.written(name)
+            }
+
             var snippet = false
 
-            // A function, written as a call with a placeholder per argument.
-            if snippets, let function = symbol as? FunctionSymbol, function.functionKind == .Ordinary {
-                newText = LanguageServer.callSnippet(function)
+            // A function, written as a call with a placeholder per argument;
+            // by its name alone where the function itself is wanted (#4437).
+            if snippets, let function = symbol as? FunctionSymbol, function.functionKind == .Ordinary, !functions.contains(where: { LanguageServer.fits(function, $0) }) {
+                newText = LanguageServer.callSnippet(function, newText)
                 snippet = true
             }
 
@@ -1639,6 +1689,11 @@ extension LanguageServer {
 
             if snippet {
                 members.append(Member("insertTextFormat", .integer(2)))
+            }
+
+            // An editor compares it with the text it replaces.
+            if quoted {
+                members.append(Member("filterText", .Text(value: "`" + name)))
             }
 
             // From a module the file does not import: the import comes with it.

@@ -851,17 +851,53 @@ final class BlockOrder {
 struct LastingBorrow {
     let load: LoadInst
     let uses: Uses
+    let writes: BlockWrites
     let slot: SilValue?
     let owner: SilValue?
+
+    /// What the storage is in, and what a borrow whose end may sink is of, outwards.
+    var keepers: SilValue[] = []
+
+    /// Whether one of them is storage only what is given its address writes, and
+    /// whether one is not.
+    var isExclusive: Bool = false
+    var isShared: Bool = false
 
     /// The ends to move, the innermost borrow's first.
     var sunk: EndBorrowInst[] = []
 
-    init(_ load: LoadInst, _ uses: Uses) {
+    init(_ load: LoadInst, _ uses: Uses, _ writes: BlockWrites) {
         self.load = load
         self.uses = uses
+        self.writes = writes
         slot = BorrowLoads.exclusiveOf(load.address)
         owner = BorrowLoads.owner(load.address)
+        note(slot)
+        var keeper = owner
+        while let kept = keeper {
+            keepers.append(kept)
+            guard let outer = kept as? LoadBorrowInst else {
+                break
+            }
+
+            note(BorrowLoads.exclusiveOf(outer.address))
+            keeper = BorrowLoads.owner(outer.address)
+        }
+    }
+
+    mutating fn note(_ slot: SilValue?) {
+        if slot == none {
+            isShared = true
+        } else {
+            isExclusive = true
+        }
+    }
+
+    /// The instructions of a block 'outlasts' may say no to, or sink, in
+    /// order: those after one number and before another.
+    fn asked(_ block: SilBlock, _ after: Int, _ before: Int) -> SilInstruction[] {
+        let noted = writes.of(block)
+        return writes.between(block, after, before, isExclusive && isShared ? [noted.addressed, noted.writers] : isShared ? [noted.writers] : [noted.addressed], ending: keepers)
     }
 
     /// False when the instruction may write or free what the borrow, or one
@@ -908,9 +944,11 @@ struct LastingBorrow {
         let block = destroy.block!
         var at: SilInstruction = destroy
         for end in sunk {
+            writes.removed(end, from: end.block!)
             SilEdit.remove(end.block!, end)
             block.instructions.insert(end, at: SilEdit.indexOf(block.instructions, at) + 1)
             end.block = block
+            writes.placed(end, after: at)
             at = end
         }
     }
@@ -1101,12 +1139,22 @@ public final class BorrowLoads: SilFunctionPass {
     public var name: String => "borrow-loads"
 
     public fn run(_ function: SilFunction) {
-        run(function, BlockSwitches(function))
+        borrow(function)
     }
 
     fn run(_ function: SilFunction, _ switches: BlockSwitches) {
+        borrow(function, switches)
+    }
+
+    /// Gives how many instructions were looked at for what may end a borrow.
+    @discardable
+    fn borrow(_ function: SilFunction) -> Int => borrow(function, BlockSwitches(function))
+
+    @discardable
+    fn borrow(_ function: SilFunction, _ switches: BlockSwitches) -> Int {
         let uses = Uses(function)
         let predecessors = Predecessors(function)
+        let writes = BlockWrites(uses)
 
         let lent = LentRanges(function)
         let inPlace = LentRanges(function, inline: true)
@@ -1114,7 +1162,7 @@ public final class BorrowLoads: SilFunctionPass {
         for block in function.blocks {
             var i = 0
             while i < block.instructions.count {
-                if let copy = block.instructions[i] as? CopyValueInst, BorrowLoads.lastsForCopy(copy, block, i, uses, switches) {
+                if let copy = block.instructions[i] as? CopyValueInst, BorrowLoads.lastsForCopy(copy, block, i, uses, switches, writes) {
                     continue
                 }
 
@@ -1124,17 +1172,17 @@ public final class BorrowLoads: SilFunctionPass {
                 }
 
                 var ends: DestroyValueInst[]? = none
-                if let end = BorrowLoads.destroyer(load, block, i, uses) {
+                if let end = BorrowLoads.destroyer(load, block, uses, writes) {
                     ends = [end]
                 } else {
                     if returning == none {
                         returning = BorrowFields.returning(function)
                     }
 
-                    if let regions = returning, let joined = BorrowLoads.destroyerAfterJoin(load, block, i, uses, regions) {
+                    if let regions = returning, let joined = BorrowLoads.destroyerAfterJoin(load, block, uses, regions, writes) {
                         ends = [joined]
                     } else {
-                        ends = BorrowLoads.destroyersAcrossBranch(load, block, i, uses, predecessors)
+                        ends = BorrowLoads.destroyersAcrossBranch(load, block, uses, predecessors, writes)
                     }
                 }
 
@@ -1148,15 +1196,20 @@ public final class BorrowLoads: SilFunctionPass {
                 let borrow = SilEdit.placed(LoadBorrowInst(load.address), block, load.location)
                 block.instructions[i] = borrow
                 uses.redirect(load, borrow)
+                writes.replaced(load, borrow)
                 for destroy in found {
                     let destroyBlock = destroy.block!
-                    let at = SilEdit.indexOf(destroyBlock.instructions, destroy)
-                    destroyBlock.instructions[at] = SilEdit.placed(EndBorrowInst(borrow), destroyBlock, destroy.location)
+                    let at = writes.index(destroy)
+                    let end = SilEdit.placed(EndBorrowInst(borrow), destroyBlock, destroy.location)
+                    destroyBlock.instructions[at] = end
+                    writes.ended(destroy, end)
                 }
 
                 i += 1
             }
         }
+
+        return writes.work
     }
 
     /// A copy of what a borrow of storage holds — the payload of an optional
@@ -1165,7 +1218,7 @@ public final class BorrowLoads: SilFunctionPass {
     /// destroy: the borrow lasts to the destroy instead, and the copy goes,
     /// where nothing on the way from the borrow's end may write the storage
     /// or free it. Its retains were of every reference the value holds.
-    static fn lastsForCopy(_ copy: CopyValueInst, _ block: SilBlock, _ index: Int, _ uses: Uses, _ switches: BlockSwitches) -> Bool {
+    static fn lastsForCopy(_ copy: CopyValueInst, _ block: SilBlock, _ index: Int, _ uses: Uses, _ switches: BlockSwitches, _ writes: BlockWrites) -> Bool {
         guard let lent = BorrowLets.borrowOf(copy.value, switches), BorrowLets.lentInto(lent, block), let destroy = ForwardCopies.onlyLookedAt(block, copy, uses) else {
             return false
         }
@@ -1196,6 +1249,10 @@ public final class BorrowLoads: SilFunctionPass {
         SilEdit.remove(block, moved)
         moved.location = destroy.location
         block.instructions[SilEdit.indexOf(block.instructions, destroy)] = moved
+        writes.changedUses(of: copy.value)
+        writes.removed(copy, from: block)
+        writes.removed(moved, from: block)
+        writes.of(block).replace(destroy, moved)
         return true
     }
 
@@ -1245,7 +1302,7 @@ public final class BorrowLoads: SilFunctionPass {
     /// the way may write the storage. A 'match' of several cases that hold
     /// something asks for each in a block of its own, which does nothing
     /// else: where those lead is where it is destroyed (#6287).
-    static fn destroyersAcrossBranch(_ load: LoadInst, _ block: SilBlock, _ index: Int, _ uses: Uses, _ predecessors: Predecessors) -> DestroyValueInst[]? {
+    static fn destroyersAcrossBranch(_ load: LoadInst, _ block: SilBlock, _ uses: Uses, _ predecessors: Predecessors, _ writes: BlockWrites) -> DestroyValueInst[]? {
         guard let terminator = block.terminator, terminator is SwitchEnumInst || terminator is CondBranchInst || terminator is TryApplyInst else {
             return none
         }
@@ -1282,7 +1339,7 @@ public final class BorrowLoads: SilFunctionPass {
                 continue
             }
 
-            if Uses.consumes(user, load) {
+            if writes.consumes(load, by: user) {
                 return none
             }
         }
@@ -1295,28 +1352,19 @@ public final class BorrowLoads: SilFunctionPass {
             }
         }
 
-        let slot = BorrowLoads.exclusiveOf(load.address)
-        let owner = BorrowLoads.owner(load.address)
-        var k = index + 1
-        while k < block.instructions.count {
-            // A branch writes nothing; a call that can throw is a call.
-            let instruction = block.instructions[k]
-            if (!instruction.isTerminator || instruction is TryApplyInst) && BorrowLoads.mayWrite(instruction, slot, owner, load, uses) {
+        let lasting = LastingBorrow(load, uses, writes)
+        // A branch writes nothing; a call that can throw is a call.
+        for instruction in lasting.asked(block, writes.order(load), .max) where !instruction.isTerminator || instruction is TryApplyInst {
+            if BorrowLoads.mayWrite(instruction, lasting.slot, lasting.owner, load, uses) {
                 return none
             }
-
-            k += 1
         }
 
         for successor in endBlocks {
-            let end = SilEdit.indexOf(successor.instructions, ends[successor]!)
-            var j = 0
-            while j < end {
-                if BorrowLoads.mayWrite(successor.instructions[j], slot, owner, load, uses) {
+            for instruction in lasting.asked(successor, -1, writes.order(ends[successor]!)) {
+                if BorrowLoads.mayWrite(instruction, lasting.slot, lasting.owner, load, uses) {
                     return none
                 }
-
-                j += 1
             }
         }
 
@@ -1332,7 +1380,7 @@ public final class BorrowLoads: SilFunctionPass {
 
                 let userBlock = user.block!
                 if userBlock === block {
-                    if SilEdit.indexOf(block.instructions, user) <= index {
+                    if writes.order(user) <= writes.order(load) {
                         return none
                     }
                 } else if !asking.contains(userBlock) {
@@ -1391,7 +1439,7 @@ public final class BorrowLoads: SilFunctionPass {
     /// trap — a precondition's failure, inlined — is not followed, where
     /// nothing made from the value is used there: nothing that runs after
     /// it reads the value, and it need not end the borrow.
-    static fn destroyerAfterJoin(_ load: LoadInst, _ block: SilBlock, _ index: Int, _ uses: Uses, _ returning: Set<SilBlock>) -> DestroyValueInst? {
+    static fn destroyerAfterJoin(_ load: LoadInst, _ block: SilBlock, _ uses: Uses, _ returning: Set<SilBlock>, _ writes: BlockWrites) -> DestroyValueInst? {
         guard let terminator = block.terminator, terminator is BranchInst || terminator is CondBranchInst || terminator is SwitchEnumInst else {
             return none
         }
@@ -1406,12 +1454,12 @@ public final class BorrowLoads: SilFunctionPass {
                 continue
             }
 
-            if user.isTerminator || (!(user is DestroyValueInst) && Uses.consumes(user, load)) {
+            if user.isTerminator || (!(user is DestroyValueInst) && writes.consumes(load, by: user)) {
                 return none
             }
 
             if user.block! === block {
-                if user is DestroyValueInst || SilEdit.indexOf(block.instructions, user) <= index {
+                if user is DestroyValueInst || writes.order(user) <= writes.order(load) {
                     return none
                 }
 
@@ -1450,28 +1498,22 @@ public final class BorrowLoads: SilFunctionPass {
 
         elsewhere = others
 
-        let end = SilEdit.indexOf(joinBlock.instructions, joinDestroy)
-        if inJoin.contains(where: { u in SilEdit.indexOf(joinBlock.instructions, u) > end }) {
+        let end = writes.order(joinDestroy)
+        if inJoin.contains(where: { u in writes.order(u) > end }) {
             return none
         }
 
-        var lasting = LastingBorrow(load, uses)
-        var k = index + 1
-        while k < block.instructions.count - 1 {
-            if !lasting.outlasts(block.instructions[k], sinks: true) {
+        var lasting = LastingBorrow(load, uses, writes)
+        for instruction in lasting.asked(block, writes.order(load), .max) where !instruction.isTerminator {
+            if !lasting.outlasts(instruction, sinks: true) {
                 return none
             }
-
-            k += 1
         }
 
-        k = 0
-        while k < end {
-            if !lasting.outlasts(joinBlock.instructions[k], sinks: false) {
+        for instruction in lasting.asked(joinBlock, -1, end) {
+            if !lasting.outlasts(instruction, sinks: false) {
                 return none
             }
-
-            k += 1
         }
 
         // The blocks between: each only branches on, towards the join, or
@@ -1508,13 +1550,10 @@ public final class BorrowLoads: SilFunctionPass {
 
             between.insert(next)
 
-            var j = 0
-            while j < next.instructions.count - 1 {
-                if !lasting.outlasts(next.instructions[j], sinks: false) {
+            for instruction in lasting.asked(next, -1, .max) where !instruction.isTerminator {
+                if !lasting.outlasts(instruction, sinks: false) {
                     return none
                 }
-
-                j += 1
             }
 
             for successor in next.successors {
@@ -1595,7 +1634,7 @@ public final class BorrowLoads: SilFunctionPass {
     }
 
     /// The destroy that ends the load's life, if borrowing instead is safe.
-    static fn destroyer(_ load: LoadInst, _ block: SilBlock, _ index: Int, _ uses: Uses) -> DestroyValueInst? {
+    static fn destroyer(_ load: LoadInst, _ block: SilBlock, _ uses: Uses, _ writes: BlockWrites) -> DestroyValueInst? {
         var destroy: DestroyValueInst? = none
         for user in uses.of(load) {
             if !(user.block! === block) {
@@ -1607,7 +1646,7 @@ public final class BorrowLoads: SilFunctionPass {
                 continue
             }
 
-            if user.isTerminator || Uses.consumes(user, load) {
+            if user.isTerminator || writes.consumes(load, by: user) {
                 return none
             }
         }
@@ -1616,26 +1655,23 @@ public final class BorrowLoads: SilFunctionPass {
             return none
         }
 
-        let end = SilEdit.indexOf(block.instructions, ending)
-        if end < index {
+        let end = writes.order(ending)
+        if end < writes.order(load) {
             return none
         }
 
         // Every use is between the load and the destroy, so the borrow covers it.
         for user in uses.of(load) {
-            if SilEdit.indexOf(block.instructions, user) > end {
+            if writes.order(user) > end {
                 return none
             }
         }
 
-        var lasting = LastingBorrow(load, uses)
-        var k = index + 1
-        while k < end {
-            if !lasting.outlasts(block.instructions[k], sinks: true) {
+        var lasting = LastingBorrow(load, uses, writes)
+        for instruction in lasting.asked(block, writes.order(load), end) {
+            if !lasting.outlasts(instruction, sinks: true) {
                 return none
             }
-
-            k += 1
         }
 
         lasting.sink(to: ending)

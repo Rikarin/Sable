@@ -1717,3 +1717,52 @@ fn theUsesOfAFunctionOfManyClosuresAreFoundOnce(_ converted: Bool) {
 
     expect(work[0] > 0 && work[1] < 5 * work[0], "\(work)")
 }
+
+/// A function, 'f', that reads a field of an object 'n' times, 'name', which
+/// is a 'let', or 'other', each copy let go of after the last is read, or
+/// all of them given to an array.
+fn fieldCopies(_ n: Int, _ field: String, literal: Bool = false) -> SilModule {
+    var text = "sil_class C { name: $String, other: $String }\n\nsil @f : $(C) -> Int {\nbb0(%0 : $C):\n"
+    for i in 0..<n {
+        text += "  %\(2 * i + 1) = ref_element_addr %0, #\(field)\n  %\(2 * i + 2) = load [copy] %\(2 * i + 1)\n"
+    }
+
+    if literal {
+        text += "  %\(2 * n + 1) = builtin \"array_literal\"(\((0..<n).map({ "%\(2 * $0 + 2)" }).joined(separator: ", "))) : $[String]\n  destroy_value %\(2 * n + 1)\n"
+        text += "  %\(2 * n + 2) = integer_literal $Int, 1\n  return %\(2 * n + 2)\n}\n"
+        let silModule = passInput(text)
+        (silModule.findType("C") as? ClassType)?.letFields.insert(0)
+        return silModule
+    }
+
+    text += "  %\(2 * n + 1) = integer_literal $Int, 1\n"
+    for i in 0..<n {
+        text += "  destroy_value %\(2 * i + 2)\n"
+    }
+
+    let silModule = passInput(text + "  return %\(2 * n + 1)\n}\n")
+    (silModule.findType("C") as? ClassType)?.letFields.insert(0)
+    return silModule
+}
+
+// All the instructions between a copy and its end were looked at for each, and
+// all an array is made of for each value in it: 4,000 took 17 s (#2364).
+@test
+fn aCopysWayToItsEndIsLookedAtOnlyWhereItMayEnd() {
+    var work: Int[][] = [[], [], [], []]
+    for n in [50, 200] {
+        let modules = [fieldCopies(n, "other"), fieldCopies(n, "name"), fieldCopies(n, "name", literal: true), fieldCopies(n, "name", literal: true)]
+        for (i, silModule) in modules.enumerated() {
+            let function = require(silModule.find("f"))
+            work[i].append(i % 2 == 0 ? BorrowLoads().borrow(function) : BorrowHeld().borrow(function))
+            expect(SilVerifier.verify(silModule).isEmpty)
+            if i < 2 {
+                expect(count(function, { $0 is LoadBorrowInst }) == n)
+            }
+        }
+    }
+
+    for each in work {
+        expect(each[0] > 0 && each[1] < 5 * each[0], "\(work)")
+    }
+}

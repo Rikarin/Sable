@@ -1,0 +1,201 @@
+module Compiler.SIL
+
+// Where in a function's blocks a borrow may have to end, noted once for each
+// block: a pass that asks this of each of thousands of copies in one block
+// looks at those instructions, not at all there are on the way.
+
+import Sable.Collections
+
+/// For BorrowLoads and BorrowHeld: the order of each block's instructions, and
+/// in it those that may write some storage and those that end a value. Made of
+/// a block when it is first asked about, and told of each change the pass makes.
+final class BlockWrites {
+    let uses: Uses
+    var blocks: Dictionary<SilBlock, BlockWritesOf> = [:]
+
+    /// What ends each value asked about.
+    var endsKnown: Dictionary<SilValue, SilInstruction[]> = [:]
+
+    /// How many instructions were noted, and looked at for an answer: what a
+    /// test bounds the passes' work by (#2364).
+    var work: Int = 0
+
+    init(_ uses: Uses) {
+        self.uses = uses
+    }
+
+    fn of(_ block: SilBlock) -> BlockWritesOf {
+        if let known = blocks[block] {
+            return known
+        }
+
+        let made = BlockWritesOf(block)
+        work += block.instructions.count
+        blocks[block] = made
+        return made
+    }
+
+    /// Where an instruction is among those of its block, in numbers that
+    /// others leave as they are; -1 for one no longer there.
+    fn order(_ instruction: SilInstruction) -> Int => of(instruction.block!).numbers[instruction] ?? -1
+
+    /// Its place in the block's list.
+    fn index(_ instruction: SilInstruction) -> Int {
+        let block = of(instruction.block!)
+        if block.isAsNumbered, let number = block.numbers[instruction] {
+            return number / BlockWritesOf.room
+        }
+
+        return SilEdit.indexOf(instruction.block!.instructions, instruction)
+    }
+
+    /// Whether one of the value's uses consumes it: an array literal does with
+    /// all it is made of, and is not looked through for each of them.
+    fn consumes(_ value: SilValue, by use: SilInstruction) -> Bool {
+        if let literal = use as? BuiltinInst, literal.name == "array_literal" || literal.name == "array_literal_stack" {
+            work += 1
+            return true
+        }
+
+        work += use.operandList.count
+        return Uses.consumes(use, value)
+    }
+
+    /// The instructions that end one of the values: those that consume it,
+    /// and the end of a borrow.
+    fn ends(of value: SilValue) -> SilInstruction[] {
+        if let known = endsKnown[value] {
+            return known
+        }
+
+        let users = uses.of(value)
+        let found = users.filter { user in (user as? EndBorrowInst)?.borrowed === value || consumes(value, by: user) }
+        endsKnown[value] = found
+        return found
+    }
+
+    /// Those of the block, in order, after one number and before another, that
+    /// are in one of the lists or end one of the values.
+    fn between(_ block: SilBlock, _ after: Int, _ before: Int, _ lists: (order: Int, instruction: SilInstruction)[][], ending values: SilValue[]) -> SilInstruction[] {
+        let numbers = of(block).numbers
+        var found: (order: Int, instruction: SilInstruction)[] = []
+        for list in lists {
+            var low = 0
+            var high = list.count
+            while low < high {
+                let middle = (low + high) / 2
+                if list[middle].order > after {
+                    high = middle
+                } else {
+                    low = middle + 1
+                }
+            }
+
+            while low < list.count && list[low].order < before {
+                // Not one that was taken out or replaced since.
+                if numbers[list[low].instruction] == list[low].order {
+                    found.append(list[low])
+                }
+
+                low += 1
+            }
+        }
+
+        for value in values {
+            for end in ends(of: value) where end.block === block {
+                if let number = numbers[end], number > after && number < before {
+                    found.append((order: number, instruction: end))
+                }
+            }
+        }
+
+        work += found.count
+        if lists.count + values.count > 1 {
+            found.sort(by: { $0.order < $1.order })
+        }
+
+        var each: SilInstruction[] = []
+        for (_, instruction) in found where each.last !== instruction {
+            each.append(instruction)
+        }
+
+        return each
+    }
+
+    /// 'borrow' is where the copy 'load' was, and an end of it where each
+    /// destroy of the copy was.
+    fn replaced(_ load: SilInstruction, _ borrow: SilInstruction) {
+        of(borrow.block!).replace(load, borrow)
+        endsKnown[borrow] = []
+    }
+
+    fn ended(_ destroy: SilInstruction, _ end: EndBorrowInst) {
+        of(end.block!).replace(destroy, end)
+        endsKnown[end.borrowed, default: []].append(end)
+    }
+
+    /// The instruction is in its block no more.
+    fn removed(_ instruction: SilInstruction, from block: SilBlock) {
+        let known = of(block)
+        known.numbers.remove(instruction)
+        known.isAsNumbered = false
+    }
+
+    /// The instruction is in the block, after the other.
+    fn placed(_ instruction: SilInstruction, after other: SilInstruction) {
+        let known = of(other.block!)
+        known.numbers[instruction] = known.numbers[other]! + 1
+        known.isAsNumbered = false
+    }
+
+    /// What uses the value was changed.
+    fn changedUses(of value: SilValue) {
+        endsKnown.remove(value)
+    }
+}
+
+/// What BlockWrites notes of a block.
+final class BlockWritesOf {
+    /// Each instruction's number, greater than that of the one before it.
+    var numbers: Dictionary<SilInstruction, Int> = [:]
+
+    /// Whether an instruction's number still says its place.
+    var isAsNumbered: Bool = true
+
+    /// Those given an address, and not only to read it: what may write a slot
+    /// or an 'inout' parameter.
+    var addressed: (order: Int, instruction: SilInstruction)[] = []
+
+    /// Those of them given the address of an object's 'let' field, or of a
+    /// part of it.
+    var letFields: (order: Int, instruction: SilInstruction)[] = []
+
+    /// Those that may write any other storage, or free it by what they run.
+    var writers: (order: Int, instruction: SilInstruction)[] = []
+
+    /// Between one number and the next, for those put in.
+    static let room: Int = 1 << 20
+
+    init(_ block: SilBlock) {
+        numbers.reserveCapacity(block.instructions.count)
+        for i in 0..<block.instructions.count {
+            let instruction = block.instructions[i]
+            let order = i * BlockWritesOf.room
+            numbers[instruction] = order
+            if !BorrowLoads.onlyReads(instruction) && instruction.operandList.contains(where: { $0.type is AddressType }) {
+                addressed.append((order: order, instruction: instruction))
+                if instruction.operandList.contains(where: { $0.type is AddressType && BorrowHeld.letField($0) != none }) {
+                    letFields.append((order: order, instruction: instruction))
+                }
+            }
+
+            if BorrowLoads.mayWrite(instruction, none, none) {
+                writers.append((order: order, instruction: instruction))
+            }
+        }
+    }
+
+    fn replace(_ old: SilInstruction, _ new: SilInstruction) {
+        numbers[new] = numbers.remove(old)
+    }
+}

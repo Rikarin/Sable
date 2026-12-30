@@ -689,3 +689,70 @@ for command, option in [("counters", "refresh"), ("trace", "duration"), ("trace"
         said = done.stderr.startswith(f"error: --{option} takes a time such as ") and f"not '{value}'" in done.stderr
         refused.append(value if done.returncode == 2 and said else f"{value}: {done.returncode} {done.stderr}")
     print(option, *refused)
+//=== a-trace-whose-files-cannot-be-written-is-not-begun
+//@ steps
+//@ timeout: 600
+// #4357: said before the program is asked, so not after the whole trace; and
+// nothing is left where no trace was taken. The endpoint is this script's: the
+// program that listens there says what it was asked.
+sable build asked.sb -o asked | -
+start program $ ./asked
+wait program ^listening$
+sable diag trace {program.pid} --duration 3000 -o nodir/t.json --samples s.json
+sable diag trace {program.pid} --duration 3000 -o t.json --samples nodir/s.json
+sable diag trace {program.pid} --duration 3000 -o t.json --samples ./t.json
+sable diag dump {program.pid} -o nodir/state.sabledump
+sable diag trace 999999999 --duration 0 -o t.json --samples s.json | -
+$ {python} -I -c "import os; print(sorted(n for n in os.listdir('.') if n.endswith('.json')))"
+sable diag tasks {program.pid}
+end program
+//--- asked.sb
+module Asked
+
+import Sable.IO
+import Sable.IO.Ipc
+import Sable.Net
+import Sable.Process
+import Sable.Text
+
+@main
+fn main() async throws {
+    #if os(windows)
+    let listener = try LocalListener.bind(name: "sable-diagnostics-\(Process.id())")
+    #else
+    let path = Path.join(Environment.variable("TMPDIR") ?? "/tmp", "sable-diagnostics-\(Process.id()).sock")
+    let listener = try UnixListener.bind(path)
+    #endif
+    print("listening")
+    try Console.flush()
+    let stream = try await listener.accept()
+    let asked = try await stream.read(upTo: 100)
+    print("asked: \(String.fromUtf8Lossy(asked).trimmed())")
+    try await stream.write("task\t-1\t-2\trunning\t-2\t0\n".utf8Bytes())
+}
+//=== a-trace-writes-one-file-where-the-other-cannot-be
+//@ steps
+//@ timeout: 600
+//@ stderr: grep ^error.*
+// #4357: the events' file becomes a directory during the trace, which no
+// system writes to
+sable build sleeps.sb -o sleeps | -
+env SABLE_DIAGNOSTICS=1
+start program $ ./sleeps
+wait program ^asleep$
+start trace sable diag trace {program.pid} --duration 3000 --all-threads -o trace.json --samples stacks.json
+wait trace tracing (?P<id>\d+) for 3000
+$ {python} -I -c "import os; os.remove('trace.json'); os.mkdir('trace.json')"
+signal trace INT
+end trace
+$ {python} -I -c "import json; print(len(json.load(open('stacks.json', encoding='utf-8'))['profiles']))"
+kill program
+//--- sleeps.sb
+import Sable.Concurrency
+import Sable.IO
+
+print("asleep")
+try! Console.flush()
+while true {
+    Thread.sleep(.seconds(1000))
+}

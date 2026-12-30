@@ -271,6 +271,58 @@ struct DiagTraceSamples {
     }
 }
 
+/// A file a command is to write once it has asked the program, made before
+/// that: what cannot be written is said before anything is taken.
+struct DiagOutput {
+    let path: String
+
+    /// Whether it was not there.
+    let isNew: Bool
+
+    /// None, having said why, where it cannot be written.
+    static fn made(_ path: String) -> DiagOutput? {
+        let isNew = !File.exists(path)
+        var options = OpenOptions()
+        options.write = true
+        options.create = true
+        do {
+            try File.open(path, options: options).close()
+        } catch {
+            Lines.fail(ErrorText.of(error, "cannot write", path))
+            return none
+        }
+
+        return DiagOutput(path: path, isNew: isNew)
+    }
+
+    /// Whether another path is of the same file, and not of a device's.
+    fn isSame(as other: String) -> Bool {
+        guard let kind = try? File.metadata(path), kind.isFile, let own = try? FilePath(path).canonical(), let its = try? FilePath(other).canonical() else {
+            return false
+        }
+
+        return own == its
+    }
+
+    /// Whether it was written; said, with the reason, where it was not.
+    fn write(_ text: String) -> Bool {
+        do {
+            try File.write(path, text)
+            return true
+        } catch {
+            Lines.fail(ErrorText.of(error, "cannot write", path))
+            return false
+        }
+    }
+
+    /// Takes the file away again where nothing was written and it is new.
+    fn discard() {
+        if isNew {
+            _ = try? File.remove(path)
+        }
+    }
+}
+
 extension DiagCommand {
     /// 'sable diag trace': the program traced for 'duration' seconds, its
     /// counters sampled every 'interval', its threads' stacks every
@@ -283,6 +335,24 @@ extension DiagCommand {
     /// busy with another tool costs a sample, not the trace.
     static fn trace(_ pid: Int, _ duration: F64, _ interval: F64, _ output: String, _ sampleEvery: F64, _ samplesOutput: String, _ allThreads: Bool, _ uncounted: Bool) throws(DiagUnavailable) -> Int {
         let microseconds = Int.clamping((sampleEvery * 1000.0).rounded(.ToNearestOrEven))
+        guard let eventsFile = DiagOutput.made(output) else {
+            return 1
+        }
+
+        var samplesFile: DiagOutput? = none
+        if microseconds > 0 {
+            if eventsFile.isSame(as: samplesOutput) {
+                eventsFile.discard()
+                return ToolCommands.badUsage("diag", "--output and --samples are one file, '\(samplesOutput)'")
+            }
+
+            samplesFile = DiagOutput.made(samplesOutput)
+            if samplesFile == none {
+                eventsFile.discard()
+                return 1
+            }
+        }
+
         // An interrupt ends the trace as the end of 'duration' does; a second
         // one, the command (#3045). From before the program traces: it is to
         // be told to stop.
@@ -292,7 +362,14 @@ extension DiagCommand {
             Interrupts.release()
         }
 
-        _ = try DiagCommand.ask(pid, microseconds > 0 ? "trace-start \(microseconds)" : "trace-start")
+        do {
+            _ = try DiagCommand.ask(pid, microseconds > 0 ? "trace-start \(microseconds)" : "trace-start")
+        } catch {
+            eventsFile.discard()
+            samplesFile?.discard()
+            throw error
+        }
+
         var samples: (time: Int, counters: DiagCounter[])[] = []
         let taken = TextBuilder()
         // A program built before "trace-take" answers it "unknown command":
@@ -386,11 +463,7 @@ extension DiagCommand {
         }
 
         let answer = taken.build()
-        if (try? File.write(output, DiagCommand.traceFile(pid, answer, samples))) == none {
-            Lines.fail("cannot write '\(output)'")
-            return 1
-        }
-
+        var succeeded = stopped == none
         var events = 0
         for line in answer.split("\n", maxSplits: .max, omittingEmpty: false) {
             if line.hasPrefix("{") {
@@ -398,11 +471,16 @@ extension DiagCommand {
             }
         }
 
-        GlobalOptions.status("sable diag: \(events) event(s) and \(samples.count) sample(s) of the counters written to \(output)")
-        if microseconds > 0 {
+        // Where one cannot be written, the other is.
+        if eventsFile.write(DiagCommand.traceFile(pid, answer, samples)) {
+            GlobalOptions.status("sable diag: \(events) event(s) and \(samples.count) sample(s) of the counters written to \(output)")
+        } else {
+            succeeded = false
+        }
+
+        if let file = samplesFile {
             let stacks = DiagTraceSamples.parse(answer)
-            if (try? File.write(samplesOutput, stacks.speedscope(pid, microseconds, allThreads))) == none {
-                Lines.fail("cannot write '\(samplesOutput)'")
+            if !file.write(stacks.speedscope(pid, microseconds, allThreads)) {
                 return 1
             }
 
@@ -420,7 +498,7 @@ extension DiagCommand {
             }
         }
 
-        return stopped == none ? 0 : 1
+        return succeeded ? 0 : 1
     }
 
     /// Sleeps so many seconds, or until an interrupt comes: looked for, as a

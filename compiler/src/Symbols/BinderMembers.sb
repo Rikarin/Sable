@@ -8,6 +8,41 @@ import Sable.Collections
 import Sable.Syntax
 
 extension Binder {
+    /// Whether what a generic type or alias named bare gives, a static
+    /// property, is of a parameter that nothing says, which is reported: the Q
+    /// of 'Call.zero' (#6674).
+    fn unsaidOf(_ named: BoundTypeExpression, _ member: BoundExpression, _ syntax: MemberAccessExpressionSyntax) -> Bool {
+        var parameters: TypeParameterSymbol[] = []
+        var owner = ""
+        if let opened = named.openAlias {
+            parameters = opened.parameters
+            owner = opened.symbol.name
+        } else if let bare = named.referencedType as? NamedTypeSymbol, Binder.isBareGeneric(bare) {
+            parameters = bare.typeParameters
+            owner = bare.name
+        }
+
+        guard member is BoundFieldAccess else {
+            return false
+        }
+
+        let unsaid = parameters.filter({ TypeSubstitution.mentions(member.type, $0) && !isInScope($0) })
+        if unsaid.isEmpty {
+            return false
+        }
+
+        // As an argument, it is asked again with what is wanted.
+        openCalls.insert(syntax.node)
+        let names = unsaid.map({ "'\($0.name)'" }).joined(separator: " and ")
+        let example = parameters.map({ $0.isValue ? "1" : "Int" }).joined(separator: ", ")
+        error(
+            .ERR_CannotInferTypeArgument,
+            syntax.node.span,
+            "cannot infer \(names) of '\(owner)' from '\(syntax.name.node.text.trimmed())': give it a type, as in '\(owner)<\(example)>.\(syntax.name.node.text.trimmed())'"
+        )
+        return true
+    }
+
     /// The error for a 'super.init' or a 'self.init' that is not called in an
     /// initializer's own body, or none where it is (#1788): anywhere else it
     /// would run on an object that is made already, or may run later or twice.
@@ -154,7 +189,7 @@ extension Binder {
                     let ofClass = name == "init" && onType.owner.typeKind == .Class && AssociatedTypes.isAbstract(typeExpression.referencedType)
                     let member = bindMemberGroup(node, ofClass ? typeExpression : none, seen, onType.owner, onType.substitution)
                     (member as? BoundFunctionGroup)?.openAlias = typeExpression.openAlias
-                    return member
+                    return unsaidOf(typeExpression, member, syntax) ? BoundError(node, [receiver]) : member
                 }
 
                 error(.ERR_MemberAccessMismatch, syntax.name.node.span, "'\(name)' is an instance member of '\(typeExpression.referencedType.toDisplayString())', so it needs a value to read it from")

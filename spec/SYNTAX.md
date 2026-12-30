@@ -422,7 +422,9 @@ generic type has that type's arguments too: with `alias With<U> = Pair<T, U>` in
 
 A static member called through a generic type or alias named bare is held to what
 the type asks of its parameters, as the type written out is: `Need.unary(x)` of a
-`Need<Q: Equatable>` and an `x` that is not `Equatable` is S3023.
+`Need<Q: Equatable>` and an `x` that is not `Equatable` is S3023. A static property
+whose type has a parameter in it takes that from its place, `let f: Call<Int,
+String> = Call.zero`; `let f = Call.zero`, where nothing says it, is S3022.
 
 ### Structural unions
 

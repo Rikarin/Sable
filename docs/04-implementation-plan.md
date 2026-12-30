@@ -430,7 +430,7 @@ Order matters; each of these is a self-contained lowering:
       its tests — `tests/programs/json.sb`, 2,100 lines: strict RFC 8259
       parsing with line/column errors and opt-in comments, trailing commas,
       duplicate-key and depth checks; compact, pretty, sorted and ASCII-only
-      printing; JSON Pointer (RFC 6901); Merge Patch (RFC 7386); comparison,
+      printing; JSON Pointer (RFC 6901); Merge Patch (RFC 7396); comparison,
       transforms and statistics. Its own suite of 237 checks passes natively
       and in the interpreter, which agree, with nothing leaked
 - [x] SIL verifier is clean on the corpus — every function in

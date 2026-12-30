@@ -1,0 +1,178 @@
+module Main
+
+// A source file as 'sable test --affected' reads it (docs/05 §5.2.17).
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// What a source file declares, imports and writes, off its tokens: those of
+/// every branch of its '#if's, as a selection is made on one system for all
+/// of them. The module it declares, those it imports, the imports it gives
+/// an alias and its 'public import's, the dotted names it writes (any of
+/// which may start with a module's), the attributes it writes, and whether
+/// its doc comments hold '```sable' examples; and where it is asked for, for
+/// the graph of files a reach's code is followed through (TestReaches), the
+/// names it declares at the top level, every name it writes, and its
+/// extensions.
+struct AffectedSource {
+    var moduleName: String? = none
+    var imports: String[] = []
+    var aliased: String[] = []
+    var handing: (giver: String, given: String, written: String)[] = []
+    var references: Set<String> = Set()
+    var attributes: Set<String> = Set()
+    var hasExamples: Bool = false
+    var isGraphed: Bool = false
+    var declared: Set<String> = Set()
+    var names: Set<String> = Set()
+    var extensions: FileExtension[] = []
+
+    /// Whether it declares tests or suites.
+    var hasTests: Bool => attributes.contains("test") || attributes.contains("suite")
+
+    static fn read(_ text: String, graphed: Bool) -> AffectedSource {
+        let tokens = Lexer.tokensOfEveryBranch(text)
+        var source = AffectedSource()
+        source.hasExamples = text.contains("```sable")
+        source.references = UnitFacts.dottedNames(tokens)
+        source.isGraphed = graphed
+        let braces = BraceDepth.each(tokens)
+        source.readImports(tokens, braces)
+        for i in 0..<tokens.count {
+            if tokens[i].kind == SableKind.AtToken.raw && i + 1 < tokens.count {
+                source.attributes.insert(tokens[i + 1].name)
+            }
+        }
+
+        if graphed {
+            source.readDeclarations(tokens, braces)
+        }
+
+        return source
+    }
+
+    /// The module declared, and what is imported: read wherever an 'import'
+    /// is outside braces, as one in a branch may follow a declaration in the
+    /// branch before it.
+    mutating fn readImports(_ tokens: SyntaxToken[], _ braces: Int[]) {
+        for i in 0..<tokens.count where braces[i] == 0 {
+            let kind = tokens[i].kind
+            if kind == SableKind.ModuleKeyword.raw && moduleName == none {
+                moduleName = AffectedSource.name(tokens, i + 1).name
+            } else if kind == SableKind.ImportKeyword.raw {
+                let (name, end) = AffectedSource.name(tokens, i + 1)
+                imports.append(name)
+                if end < tokens.count && tokens[end].kind == SableKind.AsKeyword.raw {
+                    aliased.append(name)
+                }
+
+                if let giver = moduleName, i > 0 && tokens[i - 1].kind == SableKind.PublicKeyword.raw {
+                    handing.append((giver: giver, given: name, written: "public import \(name)"))
+                }
+            }
+        }
+    }
+
+    /// The dotted name that starts at a token, and where it ends: before the
+    /// '.{' of an import of some names.
+    static fn name(_ tokens: SyntaxToken[], _ start: Int) -> (name: String, end: Int) {
+        if start >= tokens.count {
+            return (name: "", end: start)
+        }
+
+        var name = tokens[start].name
+        var i = start + 1
+        while i + 1 < tokens.count && tokens[i].kind == SableKind.DotToken.raw && tokens[i + 1].kind != SableKind.OpenBraceToken.raw {
+            name += "." + tokens[i + 1].name
+            i += 2
+        }
+
+        return (name: name, end: i)
+    }
+
+    /// The names declared at the top level, those written, and the
+    /// extensions.
+    mutating fn readDeclarations(_ tokens: SyntaxToken[], _ braces: Int[]) {
+        let declaring = Set([
+            SableKind.FnKeyword.raw, SableKind.StructKeyword.raw, SableKind.ClassKeyword.raw, SableKind.EnumKeyword.raw,
+            SableKind.ProtocolKeyword.raw, SableKind.TypealiasKeyword.raw, SableKind.LetKeyword.raw, SableKind.VarKeyword.raw,
+            SableKind.ActorKeyword.raw, SableKind.UnionKeyword.raw, SableKind.AliasKeyword.raw, SableKind.ConstKeyword.raw,
+        ])
+        let unnamed = Set([SableKind.InitKeyword.raw, SableKind.SubscriptKeyword.raw, SableKind.DeinitKeyword.raw, SableKind.OperatorKeyword.raw])
+        // The extension whose body is open at depth 1, by its index.
+        var opened = -1
+        for i in 0..<tokens.count {
+            let kind = tokens[i].kind
+            let depth = braces[i]
+            if kind == SableKind.OpenBraceToken.raw {
+                continue
+            }
+
+            if kind == SableKind.CloseBraceToken.raw {
+                if depth == 0 {
+                    opened = -1
+                }
+
+                continue
+            }
+
+            let named = i + 1 < tokens.count && SyntaxFacts.canName(tokens[i + 1].kind as SableKind)
+            if SyntaxFacts.canName(kind as SableKind) {
+                names.insert(tokens[i].name)
+            }
+
+            if depth == 0 && named && declaring.contains(kind) {
+                declared.insert(tokens[i + 1].name)
+            }
+
+            if depth == 0 && kind == SableKind.ExtensionKeyword.raw, let added = FileExtension.of(tokens, i) {
+                extensions.append(added)
+                opened = extensions.count - 1
+            }
+
+            if depth == 1 && opened >= 0 {
+                if named && declaring.contains(kind) {
+                    extensions[opened].members.insert(tokens[i + 1].name)
+                } else if unnamed.contains(kind) || (kind == SableKind.FnKeyword.raw && !named) {
+                    extensions[opened].unnamed = true
+                }
+            }
+        }
+    }
+}
+
+/// How many braces are open around each token of every branch of a file.
+struct BraceDepth {
+    /// For each token, the braces open around it; a brace is outside itself.
+    /// Each branch of an '#if' starts with those open before it: two that
+    /// each open the body of one declaration open it once.
+    static fn each(_ tokens: SyntaxToken[]) -> Int[] {
+        var depths: Int[] = []
+        depths.reserveCapacity(tokens.count)
+        var depth = 0
+        var starts: Int[] = []
+        for token in tokens {
+            for name in Lexer.conditionals(before: token) {
+                if name == "if" {
+                    starts.append(depth)
+                } else if name == "endif" {
+                    _ = starts.popLast()
+                } else if let start = starts.last {
+                    depth = start
+                }
+            }
+
+            if token.kind == SableKind.CloseBraceToken.raw {
+                depth -= 1
+            }
+
+            depths.append(depth)
+            if token.kind == SableKind.OpenBraceToken.raw {
+                depth += 1
+            }
+        }
+
+        return depths
+    }
+}

@@ -2746,9 +2746,12 @@ generator writes, which is not followed). A file gone, whose module the
 code is in, reaches it too; and every reach naming tests is reached when
 every test is selected.
 
-*Systems.* A file whose whole body, after its module and imports, is one
-`#if os(a) || os(b)` without an `#else` is built for those systems alone, and
-what it reaches is selected on them alone.
+*Systems.* The selection is the same on every machine: a file is read in every
+branch of its `#if`s, so that what one names, imports or declares, its tests
+among them, counts whichever system or feature the branch is for. A file whose
+whole body, after its module and imports, is one `#if os(a) || os(b)` without
+an `#else` is built for those systems alone, and what it reaches is selected on
+them alone.
 
 *Output.* With `--list`, the selection and, for each test, the changed file
 that reached it, each reach reached and its tests run apart; with `--list

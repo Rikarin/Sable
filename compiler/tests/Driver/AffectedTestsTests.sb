@@ -202,7 +202,7 @@ fn theTextsOfABaseAreReadAtOnce() throws {
 
 /// A file's declarations, read as 'sable test --affected' reads them.
 fn declarationsOf(_ path: String, _ text: String) -> FileDeclarations =>
-    .of(path, SourceFile(path, .parse(text, AffectedScopes.parseOptions)), FileDeclarations.generatorAttributes())
+    .of(path, .read(text, graphed: true), FileDeclarations.generatorAttributes())
 
 /// The files of a code generator (#629): what the entry names, an extension
 /// whose member it writes, and a file a generator writes from; not a file
@@ -257,6 +257,57 @@ fn anExtensionIsFollowedWhateverItExtends(_ text: String, _ expected: String) {
     ]
     let reached = TestReaches.closure(files, [0])
     expect((reached[3] ?? "") == expected, reached[3] ?? "not reached")
+}
+
+/// A file is read as every system builds it (#3059): the imports, dotted
+/// names, attributes, declarations and extensions of each branch, of an
+/// '#if' in another too, and of what is in the holes of a string.
+@test
+fn aFileIsReadInEveryBranch() {
+    let source = AffectedSource.read("""
+        module Net
+
+        public import Base
+        #if os(windows)
+        import Win.Sockets as W
+
+        fn opened() -> Int {
+            return Nest.A.f()
+        #elseif os(linux)
+        import Linux.{poll as wait, epoll}
+
+        fn opened() -> Int {
+            return "\\(Nest.B.f("\\(Nest.C.f())"))".count
+        #else
+        #if arch(wasm32)
+        import Wasi
+        #endif
+        fn opened() -> Int {
+            #error("no sockets here")
+        #endif
+        }
+
+        #if false
+        @test
+        fn never() {}
+
+        extension Int[] {
+            fn total() -> Int => 1
+        }
+        #endif
+
+        struct After {}
+
+        """, graphed: true)
+    expect(source.moduleName == "Net")
+    expect(source.imports == ["Base", "Win.Sockets", "Linux", "Wasi"], "\(source.imports)")
+    expect(source.aliased == ["Win.Sockets"], "\(source.aliased)")
+    expect(source.handing.map({ $0.given }) == ["Base"])
+    expect(source.references.isSuperset(of: Set(["Nest.A.f", "Nest.B.f", "Nest.C.f"])), "\(source.references)")
+    expect(source.hasTests)
+    expect(source.declared == Set(["opened", "never", "After"]), "\(source.declared)")
+    require(source.extensions.count == 1)
+    expect(source.extensions[0].members == Set(["total"]))
 }
 
 /// What an 'alias' and a 'const' declare is followed as what the other
@@ -337,6 +388,28 @@ fn aLockFileIsComparedByPackage() {
     more.append(LockedPackage(name: "new", version: Version(1, 0, 0), source: "registry", checksum: "ff", dependencies: []))
     let added = AffectedScopes.lockDifference(before, more)
     expect(added == Set<String>(["new"]), "\(added)")
+}
+
+/// Code of a system that is not the one selected on (#3059): its tests, and
+/// the reach whose code uses it. Of two systems, one is not the machine's.
+@test(arguments: ["linux", "windows"])
+fn codeOfAnotherSystemIsSeen(_ system: String) throws {
+    try skip(if: !hasGit(), "no git to make a repository with")
+    try withTemporaryDirectory({ root in
+        let app = try affectedRepository(root)
+        try writeUnder(root, "app/package.sb", "import Sable.Build\n\nlet manifest = Package {\n    name: \"app\",\n    version: \"0.1.0\",\n    tests: TestSelection { reaches: [TestReach { code: [\"src/checker.sb\"], tests: [\"tests/FormatTests.sb\"] }] },\n}\n")
+        try writeUnder(root, "app/src/checker.sb", "module Checker\n\nimport Parser\n\npublic fn check() -> Int {\n    #if os(\(system))\n    return native()\n    #else\n    return 3\n    #endif\n}\n")
+        try writeUnder(root, "app/src/native.sb", "module Checker\n\n#if os(\(system))\nfn native() -> Int {\n    return 3\n}\n#endif\n")
+        try writeUnder(root, "app/src/own.sb", "module Own\n\nimport Sable.Testing\n\n#if os(\(system))\n@test\nfn holds() {}\n#endif\n")
+        _ = try affectedGit(app, ["add", "."])
+        _ = try affectedGit(app, ["commit", "-q", "-m", "native"])
+        try affectedEdit(app, "src/native.sb", "return 3", "return 2 + 1")
+        try affectedEdit(app, "src/own.sb", "holds()", "held()")
+        let selection = try affectedSelection(app)
+        expect(selection.reached.map({ $0.reason }) == ["src/native.sb selects tests/FormatTests.sb (src/checker.sb names native)"], "\(selection.reached.map({ $0.reason }))")
+        let tests = selection.tests(false).map { "\($0.unit.name) \($0.platforms)" }
+        expect(tests == ["Own [\"\(system)\"]", "CheckerTests [\"\(system)\"]", "FormatTests []"], "\(tests)")
+    })
 }
 
 /// What a dependency hands on ('isPublic: true', #6583) runs its generators

@@ -193,10 +193,11 @@ struct WastedWork {
     /// An expression that gives the same value each time it is worked out,
     /// while nothing between changes what it reads: locals, parameters,
     /// 'self', literals, properties and elements of those, put together by
-    /// the built-in operators, and the calls of a value's methods that do
-    /// not change it. A free function may give something else each time, and
-    /// so may a method or a property that is worked out where it has an
-    /// object to change: one the value holds, or one it is given (#2703).
+    /// the built-in operators and those '@derive' wrote, and the calls of a
+    /// value's methods that do not change it. A free function may give
+    /// something else each time, and so may a method or a property that is
+    /// worked out where it has an object to change: one the value holds, or
+    /// one it is given (#2703).
     static fn isStable(_ expression: BoundExpression, _ compilation: Compilation) -> Bool {
         if expression is BoundLocalAccess || expression is BoundParameterAccess || expression is BoundLiteral || expression is BoundSelfAccess
             || expression is BoundTypeExpression {
@@ -224,7 +225,7 @@ struct WastedWork {
         }
 
         if let binary = expression as? BoundBinaryOperator {
-            return binary.method == none && WastedWork.isStable(binary.left, compilation) && WastedWork.isStable(binary.right, compilation)
+            return !WastedWork.runsMethod(binary, compilation) && WastedWork.isStable(binary.left, compilation) && WastedWork.isStable(binary.right, compilation)
         }
 
         if let unary = expression as? BoundUnaryOperator {
@@ -238,6 +239,10 @@ struct WastedWork {
 
         if let test = expression as? BoundTypeTest {
             return WastedWork.isStable(test.operand, compilation)
+        }
+
+        if let made = expression as? BoundUnionCaseConstruction {
+            return made.arguments.allSatisfy({ WastedWork.isStable($0, compilation) })
         }
 
         if let binding = expression as? BoundConditionBinding {
@@ -258,6 +263,12 @@ struct WastedWork {
 
         return false
     }
+
+    /// Whether an operator runs code the program wrote for it: none of the
+    /// built-in ones does, nor one '@derive' wrote, which compares what the
+    /// values are made of (#2713).
+    static fn runsMethod(_ binary: BoundBinaryOperator, _ compilation: Compilation) -> Bool =>
+        binary.method.map({ compilation.getDerivation($0) == none }) ?? false
 
     /// The line a position is on, from 1.
     static fn lineOf(_ context: LintContext, _ position: Int) -> Int {
@@ -677,7 +688,7 @@ final class DuplicateConditionLint: Lint {
 
         for i in 1..<chain.count.max(other: 1) {
             for j in 0..<i {
-                if chain[i].words == chain[j].words && WastedWork.isStable(chain[j].bound.condition, context.compilation) && !DuplicateConditionLint.changes(body, chain[j].bound.condition, chain[(j + 1)..<i].map { $0.bound.condition }) {
+                if chain[i].words == chain[j].words && WastedWork.isStable(chain[j].bound.condition, context.compilation) && !DuplicateConditionLint.changes(body, chain[j].bound.condition, chain[(j + 1)..<i].map { $0.bound.condition }, context.compilation) {
                     let line = WastedWork.lineOf(context, chain[j].conditions.span.start)
                     context.report(chain[i].conditions, "'\(chain[i].conditions.text.trimmed())' is the condition of the 'if' on line \(line) too, so this branch never runs")
                     break
@@ -688,13 +699,13 @@ final class DuplicateConditionLint: Lint {
 
     /// Whether one of the conditions worked out after 'condition' may change
     /// what it reads (#2702).
-    static fn changes(_ body: BoundBlock, _ condition: BoundExpression, _ between: BoundExpression[]) -> Bool {
+    static fn changes(_ body: BoundBlock, _ condition: BoundExpression, _ between: BoundExpression[], _ compilation: Compilation) -> Bool {
         if between.isEmpty {
             return false
         }
 
         let reads = ConditionReads(condition, body)
-        return between.contains(where: { reads.mayChange(in: $0) })
+        return between.contains(where: { reads.mayChange(in: $0, compilation) })
     }
 
     /// Whether an 'if' is the 'else if' of another.
@@ -789,13 +800,13 @@ struct ConditionReads {
 
     /// Whether working out an expression may change what is read: it writes
     /// one of the bindings, or runs code that may write what is shared.
-    fn mayChange(in expression: BoundExpression) -> Bool {
+    fn mayChange(in expression: BoundExpression, _ compilation: Compilation) -> Bool {
         let facts = BodyFacts()
         facts.walk(expression, .Pattern)
-        return bindings.contains(where: { facts.changed.contains($0) }) || isShared && ConditionReads.runsCode(expression)
+        return bindings.contains(where: { facts.changed.contains($0) }) || isShared && ConditionReads.runsCode(expression, compilation)
     }
 
-    static fn runsCode(_ node: BoundNode) -> Bool {
+    static fn runsCode(_ node: BoundNode, _ compilation: Compilation) -> Bool {
         if node is BoundCall || node is BoundIndirectCall || node is BoundAssignment {
             return true
         }
@@ -808,7 +819,7 @@ struct ConditionReads {
             return true
         }
 
-        if let binary = node as? BoundBinaryOperator, binary.method != none {
+        if let binary = node as? BoundBinaryOperator, WastedWork.runsMethod(binary, compilation) {
             return true
         }
 
@@ -816,7 +827,7 @@ struct ConditionReads {
             return true
         }
 
-        return node.children.contains(where: { ConditionReads.runsCode($0) })
+        return node.children.contains(where: { ConditionReads.runsCode($0, compilation) })
     }
 }
 

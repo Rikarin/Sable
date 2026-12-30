@@ -35,8 +35,13 @@ final class CppClassInfo {
     var sableName: String = ""
     var bound: Bool = false
 
+    /// The type as the shim writes it: with its tag, 'struct stat', where
+    /// something else has its name.
+    var written: String
+
     init(_ qualified: String, _ name: String, _ scope: String, _ node: ClangNode, _ file: String?, _ isPublic: Bool) {
         self.qualified = qualified
+        written = qualified
         self.name = name
         self.scope = scope
         self.node = node
@@ -55,8 +60,13 @@ final class CppEnumInfo {
     var underlying: String = "int"
     var bound: Bool = false
 
+    /// The type as the shim writes it: 'enum color' where something else has
+    /// its name.
+    var written: String
+
     init(_ qualified: String, _ name: String, _ node: ClangNode, _ file: String?, _ isPublic: Bool) {
         self.qualified = qualified
+        written = qualified
         self.name = name
         self.node = node
         self.file = file
@@ -359,11 +369,12 @@ struct CppBindgen {
     static fn refused(_ model: CppModel, _ includes: String[], _ clangArguments: String[]) throws(BindgenError) -> Set<String> {
         var asked: (String, String)[] = []
         for (qualified, info) in model.classes where info.bound {
-            asked.append((qualified, "std::is_constructible<::\(qualified), ::\(qualified) &>::value"))
-            asked.append(("new \(qualified)", "sizeof(__sable_new<::\(qualified)>(0)) == 1"))
-            asked.append(("delete \(qualified)", "sizeof(__sable_delete<::\(qualified)>(0)) == 1"))
+            let whole = model.whole(info)
+            asked.append((qualified, "std::is_constructible<\(whole), \(whole) &>::value"))
+            asked.append(("new \(qualified)", "sizeof(__sable_new<\(whole)>(0)) == 1"))
+            asked.append(("delete \(qualified)", "sizeof(__sable_delete<\(whole)>(0)) == 1"))
             for based in model.publicBases(info) where based.bound {
-                asked.append(("\(qualified) as \(based.qualified)", "std::is_convertible<::\(qualified) *, ::\(based.qualified) *>::value"))
+                asked.append(("\(qualified) as \(based.qualified)", "std::is_convertible<\(whole) *, \(model.whole(based)) *>::value"))
             }
         }
 
@@ -479,6 +490,10 @@ final class CppModel {
     /// The first declaration of each function declared again, by the later one's id.
     var firsts: [String: String] = [:]
 
+    /// The names of what is no type, functions, variables, fields and
+    /// constants: C++ takes such a name for that, and not for a type.
+    var hiding: Set<String> = Set()
+
     /// The 'operator|'s declared: an enum one is for is a set of flags.
     var ors: CppFunctionInfo[] = []
     var namespaces: Set<String> = Set()
@@ -551,6 +566,10 @@ final class CppModel {
         }
 
         declared[ClangJson.id(node)] = visible
+        if ["FunctionDecl", "FunctionTemplateDecl", "VarDecl", "CXXMethodDecl", "FieldDecl"].contains(kind ?? ""), let q = qualified {
+            hiding.insert(q)
+        }
+
         if kind == "NamespaceDecl", let q = qualified {
             scopes[ClangJson.id(node)] = q
             if namespaces.insert(q) && ClangJson.has(node, "isInline") {
@@ -674,6 +693,14 @@ final class CppModel {
                 enums[q] = CppEnumInfo(q, name, node, at, visible)
             }
 
+            // The constants of an 'enum' that is no 'enum class' are names of the scope it is in.
+            if !ClangJson.has(node, "scopedEnumTag") {
+                for constant in ClangJson.objects(node, "inner") where ClangJson.kind(constant) == "EnumConstantDecl" {
+                    let given = ClangJson.string(constant, "name") ?? ""
+                    hiding.insert(scope.isEmpty ? given : "\(scope)::\(given)")
+                }
+            }
+
             skip(node)
             return true
         }
@@ -735,10 +762,16 @@ final class CppModel {
         let spaces = bind.filter({ named.contains($0) })
         for (_, info) in classes {
             info.bound = info.isPublic && chosen(info.qualified, info.file, bind, spaces, files)
+            if hiding.contains(info.qualified) {
+                info.written = "\(ClangJson.string(info.node, "tagUsed") ?? "class") \(info.qualified)"
+            }
         }
 
         for (_, info) in enums {
             info.bound = info.isPublic && chosen(info.qualified, info.file, bind, spaces, files)
+            if hiding.contains(info.qualified) {
+                info.written = "enum \(info.qualified)"
+            }
         }
 
         // A function declared again is the one it was, with the defaults either gives.
@@ -813,6 +846,11 @@ final class CppModel {
 
         typeNames.formUnion(types.names)
         return unknown
+    }
+
+    /// A class's whole name from the global scope, as a template's argument.
+    fn whole(_ info: CppClassInfo) -> String {
+        return info.written == info.qualified ? "::\(info.qualified)" : info.written.replacing(" \(info.qualified)", with: " ::\(info.qualified)")
     }
 
     /// Whether the headers have a class, an enum, a function or what is not bound by the name.
@@ -1753,7 +1791,7 @@ final class CppModel {
 
         if isCounted || deletable {
             let symbol = self.symbol(q + "_destroy")
-            shim.append("\nextern \"C\" void \(symbol)(void *self) { \(isCounted ? "static_cast<\(q) *>(self)->Release();" : "delete static_cast<\(q) *>(self);") }\n")
+            shim.append("\nextern \"C\" void \(symbol)(void *self) { \(isCounted ? "static_cast<\(info.written) *>(self)->Release();" : "delete static_cast<\(info.written) *>(self);") }\n")
             externs.append("\n@extern(\"c\", \"\(symbol)\")\nunsafe fn \(symbol)(_ self_: RawPtr<Opaque>)\n")
             body.append("\n    deinit {\n        if owned {\n            unsafe {\n                \(symbol)(handle)\n            }\n        }\n    }\n")
         }
@@ -1892,7 +1930,7 @@ final class CppModel {
 
             let sableField = CppModel.sableType(fieldType)
             let (cResult, sableC) = cResultOf(fieldType)
-            let place = "static_cast<\(q) *>(self)->\(fieldName)"
+            let place = "static_cast<\(info.written) *>(self)->\(fieldName)"
             let readSymbol = symbol("\(q)_get_\(fieldName)")
             shim.append("\nextern \"C\" \(cResult) \(readSymbol)(void *self) { return \(returnConversion(fieldType, place)); }\n")
             externs.append("\n@extern(\"c\", \"\(readSymbol)\")\nunsafe fn \(readSymbol)(_ self_: RawPtr<Opaque>) -> \(sableC)\n")
@@ -1929,7 +1967,7 @@ final class CppModel {
 
             let symbol = self.symbol("\(q)_as_\(based.qualified)")
             let countedBase = counted(based)
-            shim.append("\nextern \"C\" void *\(symbol)(void *self) { return \(countedBase ? "sbRetained" : "sbPointer")(static_cast<\(based.qualified) *>(static_cast<\(q) *>(self))); }\n")
+            shim.append("\nextern \"C\" void *\(symbol)(void *self) { return \(countedBase ? "sbRetained" : "sbPointer")(static_cast<\(based.written) *>(static_cast<\(info.written) *>(self))); }\n")
             externs.append("\n@extern(\"c\", \"\(symbol)\")\nunsafe fn \(symbol)(_ self_: RawPtr<Opaque>) -> RawPtr<Opaque>\n")
             body.append("\n    /// This object as its base `\(based.qualified)`\(countedBase ? "" : ", for as long as this is here").\n    public var \(names.fresh("as" + based.sableName)): \(based.sableName) {\n        get {\n            unsafe {\n                return \(based.sableName)(handle: \(symbol)(handle), owned: \(countedBase ? "true" : "false"))\n            }\n        }\n    }\n")
         }
@@ -1977,11 +2015,11 @@ final class CppModel {
         }
 
         if let info = type.enumInfo {
-            return "static_cast<\(info.qualified)>(\(name))"
+            return "static_cast<\(info.written)>(\(name))"
         }
 
         if let c = type.classInfo {
-            return type.form == .Pointer ? "static_cast<\(c.qualified) *>(\(name))" : "*static_cast<\(c.qualified) *>(\(name))"
+            return type.form == .Pointer ? "static_cast<\(c.written) *>(\(name))" : "*static_cast<\(c.written) *>(\(name))"
         }
 
         if type.isString {
@@ -2024,7 +2062,7 @@ final class CppModel {
         if let c = type.classInfo {
             let isCounted = counted(c)
             return match type.form {
-                case .Value     => isCounted ? "sbRetained(new \(c.qualified)(\(call)))" : "static_cast<void *>(new \(c.qualified)(\(call)))"
+                case .Value     => isCounted ? "sbRetained(new \(c.written)(\(call)))" : "static_cast<void *>(new \(c.written)(\(call)))"
                 case .Reference => isCounted ? "sbRetained(&(\(call)))" : "sbPointer(&(\(call)))"
                 case .Pointer   => isCounted ? "sbRetained(\(call))" : "sbPointer(\(call))"
             }
@@ -2193,7 +2231,7 @@ final class CppModel {
         }
 
         let arguments = argumentList.joined(separator: ", ")
-        let owner = callable.owner?.qualified ?? ""
+        let owner = callable.owner?.written ?? ""
         var call = "\(callable.target)(\(arguments))"
         if callable.call == .Constructor {
             call = "new \(owner)(\(arguments))"

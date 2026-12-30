@@ -212,9 +212,11 @@ struct CppBindgen {
         for header in headers {
             if File.exists(header) {
                 let full = NativeBuild.fullPath(header)
-                // From the shim where it is beside it or under it; else where it is.
+                // From the shim where it is beside it or under it, or was given by no full
+                // path, which the shim then does not have either; else where it is.
                 var spelled = full
-                if SourcePath.isInside(full, shimDirectory), let relative = SourcePath.relative(full, to: shimDirectory) {
+                if let relative = SourcePath.relative(full, to: shimDirectory),
+                    SourcePath.isInside(full, shimDirectory) || !Path.isAbsolute(header) && CppBindgen.isSameFile(Path.join(shimDirectory, relative), full) {
                     spelled = relative
                 }
 
@@ -252,6 +254,16 @@ struct CppBindgen {
         }
 
         return model.emit(shims, headers)
+    }
+
+    /// Whether both paths are one file's: '..' of a directory that a link
+    /// names is not the one its path says.
+    static fn isSameFile(_ path: String, _ other: String) -> Bool {
+        guard let one = try? File.metadata(path), let two = try? File.metadata(other) else {
+            return false
+        }
+
+        return one.isSameFile(as: two)
     }
 
     /// What clang says the headers declare: the whole unit, or each declaration
@@ -947,7 +959,18 @@ final class CppModel {
             }
         }
 
-        return spelling(ClangJson.string(type, "desugaredQualType") ?? ClangJson.string(type, "qualType") ?? "", scope, 0)
+        let made = spelling(ClangJson.string(type, "desugaredQualType") ?? ClangJson.string(type, "qualType") ?? "", scope, 0)
+        return CppModel.named(made, ClangJson.string(type, "qualType") ?? "")
+    }
+
+    /// What cannot cross by the name the header has for it, a typedef's, where
+    /// what that stands for has none.
+    static fn named(_ made: CppType, _ spelled: String) -> CppType {
+        guard let reason = made.reason, Bindgen.isNameless(reason), !spelled.isEmpty, !Bindgen.isNameless(spelled) else {
+            return made
+        }
+
+        return .no("'\(spelled)', of a type with no name")
     }
 
     fn spelling(_ given: String, _ scope: String, _ depth: Int) -> CppType {
@@ -1031,7 +1054,7 @@ final class CppModel {
 
             let suffix = form == .Reference ? " &" : form == .Pointer ? " *" : ""
             // The 'const' of an alias of a pointer is the pointer's, so it goes after.
-            var made = spelling(inner + (isConst ? " const" : "") + suffix, aliasScope, depth + 1)
+            var made = CppModel.named(spelling(inner + (isConst ? " const" : "") + suffix, aliasScope, depth + 1), named)
             made.isFixed = made.isFixed || isFixed
             return made
         }
@@ -1518,7 +1541,7 @@ final class CppModel {
         if !skipped.isEmpty {
             sable.append("\n// Not bound: what C++ declares that this does not cross.\n")
             for line in skipped {
-                sable.append("//   \(line)\n")
+                sable.append("//   \(Bindgen.withoutPlaces(line))\n")
             }
         }
 

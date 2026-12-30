@@ -1561,6 +1561,8 @@ out without a limit and never wraps, so `C` in `enum E: U8 { A = 254, B, C }`
 is refused, and so is `A << 9`. `~` turns over the type's own bits.
 Outside `@flags` no two cases share a value (S3142).
 
+- The base list names one integer type at most, beside protocols, and an
+  extension's names none (S3024).
 - `Status.Closed as U8` is the integer a case is; `9 as Status` is the case
   an integer is, and traps when no case is it; `n as? Status` is that case,
   or `none` when no case is it. A cast to or from a type parameter makes no

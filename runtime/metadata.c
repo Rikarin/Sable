@@ -2436,7 +2436,7 @@ const SableTypeMetadata *sable_function_type(void **cache, const SableTypeMetada
 // its parts as Debug writes them, in brackets or parentheses; an optional
 // as what it holds, or 'none'; a type that is Debug, by its table's
 // 'debugDescription' — the first requirement, in a describer's convention —
-// where a plain description is not Formattable's; a struct, an object and a
+// where a plain description is not its 'format''s; a struct, an object and a
 // union by its name and its fields (#1862). Each part is found by
 // its own describer, so the types it is made of are the compiler's to
 // register (SilGen.partDescribers). Null for any other.
@@ -2730,8 +2730,14 @@ static SableString *described_as_made(void *value, const SableTypeMetadata *type
         return debug ? sable_opaque_debug_describe(payload, wrapped) : sable_opaque_describe(payload, wrapped);
     }
 
+    // One that is Formattable, by what calls its table's 'format', which is
+    // registered of a null type (SilGen.madeFormatter, #6687).
     if (!debug && table_by_name(type, "Sable.Core.Formattable") != NULL) {
-        return NULL;
+        bool entered;
+        SableDescriber format = (SableDescriber)function_for(&describers, NULL, &entered);
+        SableString *text = format == NULL ? NULL : format(value, type);
+        function_done(entered);
+        return text;
     }
 
     const SableWitnessTable *table = table_by_name(type, "Sable.Core.Debug");

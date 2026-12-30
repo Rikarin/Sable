@@ -137,6 +137,11 @@ private   // visible within the enclosing declaration (and its extensions in-mod
 
 One before `extension` is what each member that has none of its own is (§11).
 
+With `(set)` after it, a level is the one a property or a subscript is set at,
+beside the level it is read at: `public private(set) var count = 0` is read
+everywhere and set where a `private` one is seen. Each of the four may be
+written so: `public package(set)`, `public internal(set)`.
+
 At the top level the enclosing declaration is the file: a `private` one is seen
 only there. Its name is still the module's, which its symbols, its interface
 and a debugger write it by, so two files of a module cannot each have one of
@@ -450,12 +455,12 @@ fn render(v: Int | String | Vec3) -> String {
 ```
 
 Narrowing is flow-sensitive: `is`, `== none` and `!= none` narrow the variable
-tested, and in a `match` an arm has what the arms before it leave (after
-`case none`, the value). `case is T` does not change the type of the value
-matched, and `if let` and `case let` give a new name instead.
-What a test said of a `var` holds until it may have been written, by its name or
-by a closure that changes it, wherever that may be called from (docs/03 §3.5);
-`if n != none { n += 1 }` changes what `n` holds.
+tested (`none` written `.None` too), and in a `match` an arm has what the arms
+before it leave (after `case none`, the value). `case is T` does not change
+the type of the value matched, and `if let` and `case let` give a new name
+instead. What a test said of a `var` holds until it may have been written, by
+its name or by a closure that changes it, wherever that may be called from
+(docs/03 §3.5); `if n != none { n += 1 }` changes what `n` holds.
 Structural unions are bounded — all cases must be known at compile time — and
 are lowered to a nominal tagged union. Its cases are told apart by what a value of
 each is kept as, so two that are kept alike are refused (S3151): a `@flags` enum
@@ -1289,17 +1294,18 @@ class Log: Sink<Int>, Sink<String> {
 public protocol Collection {
     associatedtype Element
     associatedtype Index: Comparable = Int      // with a default
+    associatedtype Iter: Iterator where Iter.Element == Element
 
     var count: Int { get }
     subscript(i: Index) -> Element { get }
 
-    fn makeIterator() -> some Iterator<Element>
+    fn makeIterator() -> Iter
 
     // default implementation
     var isEmpty: Bool { get => count == 0 }
 }
 
-public protocol Drawable where Self: Sized {
+public protocol Drawable: Sendable {
     fn draw(into ctx: inout Context)
     static fn defaultStyle() -> Style
 }
@@ -1338,7 +1344,7 @@ the protocol's module, never a third.
 
 ```sable
 fn makeShape() -> some Drawable { return Circle(r: 1) }   // one concrete type, static
-fn allShapes() -> any Drawable[] { return [Circle(), Rect()] }  // heterogeneous, boxed
+fn allShapes() -> (any Drawable)[] { return [Circle(), Rect()] }  // heterogeneous, boxed
 
 fn draw(_ d: some Drawable) { }   // generic, monomorphized — same as <D: Drawable>
 fn draw(_ d: any Drawable) { }    // existential, one copy of the code, vtable call
@@ -1768,9 +1774,8 @@ neither meets the requirement nor replaces the protocol's default.
 
 An array type has no name to write parameters after, so an extension of every
 array of a kind declares them after the keyword, as a generic function does
-after `fn`:
-
-`T[..]` with no capacity is an error (S3422), outside an array extension.
+after `fn`. `T[..]`, with no capacity, is written in such an extension alone,
+for every bounded inline array: anywhere else it is an error (S3422).
 
 ```sable
 // every array on the heap, whatever its element
@@ -1885,7 +1890,7 @@ let points: Vector3[] = [Vector3(x: 1, y: 2, z: 3), Vector3(x: 4, y: 5, z: 6)]
 let floats = points.reinterpreted(as: F32.self)        // F32[:], count 6, the same buffer
 let again = floats.reinterpreted(as: Vector3.self)     // and back
 let raw = points.bytes                                 // U8[:], count 24
-points[1..<2].reinterpreted(as: U64.self)              // traps: starts 12 bytes in
+points[1..<2].reinterpreted(as: U64.self)              // traps: 12 bytes are no whole number of U64s
 ```
 
 Where the receiver may be written, so may the view, and writing through it
@@ -1932,7 +1937,7 @@ fn zip<A, B, S1, S2>(_ a: S1, _ b: S2) -> some Sequence<(A, B)>
   `inout` (S3512). Taken as a value rather than called, the function is still
   compiled for its types.
 - Constraints: protocol conformance (`T: P`), class inheritance (`T: Widget`),
-  same-type (`where S.Element == T`), `Sized`, `Copyable`, `Sendable`.
+  same-type (`where S.Element == T`), `Copyable`, `Sendable`.
 - `Copyable` is what every type parameter is asked unless it says `~Copyable`.
   Of one that says so, `extension Box where T: Copyable`, and a method's
   `fn copy() -> T where T: Copyable`, give members to the instances whose
@@ -2003,7 +2008,7 @@ class Temperature {
 
     var readonly: F64 { get => celsius }
 
-    private(set) var updates: Int = 0       // public get, private set
+    private(set) var updates: Int = 0       // read as the class is, set here alone
 
     var tracked: Int = 0 {
         willSet { log("about to become \(newValue)") }
@@ -2089,10 +2094,10 @@ it:
 var tracked: Int = 0 { willSet { } }    // accessors
 var level: Int = 0 { @inline(always) didSet { } }
 var count: Int = 0 { get private set }  // accessors, which want bodies (S3112)
-let handler = makeHandler { }           // trailing closure
-let first = run { get }                 // and so is this: a 'let' has no 'get'
-var next = run { set(0) }               // and this: 'set' is called
-var last = (run { get })                // and this, in parentheses
+let onClose: Handler = makeHandler { }  // trailing closure
+let first: Int = run { get }            // and so is this: a 'let' has no 'get'
+var next: Int = run { set(0) }          // and this: 'set' is called
+var last: Int = (run { get })           // and this, in parentheses
 ```
 
 A computed property and a protocol's requirement store nothing, so they have
@@ -2343,18 +2348,18 @@ does: `(a, b) = f()` gives `a` the first element and `b` the second.
 ((a, b), _) = nested()          // nested; '_' drops its element
 ```
 
-Each element is a place a plain `=` could write, a `_`, or a tuple of them
-(written with parentheses, or not). The right side is evaluated whole first,
-then each place is given its element, left to right, as by an assignment of
-its own: an element is converted to its place's type, and what the places
-are typed tells a tuple written out what its literals are (`(small, _) = (1,
-2)` with `small: U8`). The right side must be a tuple of the same shape
-(S3004), and a place's label, `(x: a, y: b) = pair()`, is the element's where both
-have one: a label says nothing of the order, and is never changed (S3004). Only
-`=` takes a tuple apart (S3010). An element that is not such a place is named
-(S3010). A `let` declared with no value may be one of
-the places, and the rule of §3 holds: each place counts as its assignment.
-`_` is no expression anywhere else.
+Each element is a place a plain `=` could write, a `_`, or a tuple of them, and
+the parentheses are always written: `a, b = pair()` is an error (S1010). The
+right side is evaluated whole first, then each place is given its element,
+left to right, as by an assignment of its own: an element is converted to its
+place's type, and what the places are typed tells a tuple written out what its
+literals are (`(small, _) = (1, 2)` with `small: U8`). The right side must be
+a tuple of the same shape (S3004), and a place's label, `(x: a, y: b) =
+pair()`, is the element's where both have one: a label says nothing of the
+order, and is never changed (S3004). Only `=` takes a tuple apart (S3010). An
+element that is not such a place is named (S3010). A `let` declared with no
+value may be one of the places, and the rule of §3 holds: each place counts as
+its assignment. `_` is no expression anywhere else.
 
 Custom operators are **not** supported. Precedence is fixed by the grammar.
 

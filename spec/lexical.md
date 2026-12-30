@@ -16,11 +16,13 @@ the IDE, and the refactoring engine can all operate on the same tree.
 - Leading trivia attaches to the following token.
 - Trailing trivia (up to and including the end of line) attaches to the
   preceding token.
-- `token.ToFullString()` for every token in a tree, concatenated, reproduces the
-  source file byte for byte. This is a tested invariant, not an aspiration.
+- The full text of every token in a tree, its trivia with it (`SyntaxNode.fullText`),
+  reproduces the source file byte for byte. This is a tested invariant, not an aspiration.
 
 Trivia kinds: `Whitespace`, `NewLine`, `LineComment`, `BlockComment`,
-`DocComment`, `DisabledText` (inactive `#if` regions), `ShebangLine`.
+`DocComment`, `ModuleDocComment` (`//!`), `Shebang` (§10), `DisabledText`
+(inactive `#if` regions), `Directive` (§9) and `SkippedTokens` (what the parser
+could make nothing of).
 
 ## 3. Identifiers
 
@@ -51,10 +53,15 @@ line cannot yet be a complete statement. Concretely, the lexer suppresses the
 statement terminator when:
 
 1. The last token on the line is one of:
-   `( [ { , . : = => -> | & && || + - * / % << == != < <= >= ?? as is where`
+   `( [ { , . ?. : = => -> | & ^ && || + - * / % &+ &- &* << == != === !== < <= >= ?? .. ..< as is where`
    or any assignment operator, or any keyword that must be followed by more
-   (`return` on its own line *does* terminate — see below). `>`, `>>` and `?`
-   are deliberately absent: they close a type, so they can end a statement.
+   (`return` on its own line *does* terminate — see below). `>`, `>>`, `?`,
+   `!` and `...` are deliberately absent. The first three close a type, `!`
+   follows a value, and `...` may have nothing after it (`5...`), so they can
+   end a statement. So can the `&` of a type, `T&`: one that touches the type
+   before it and ends its line is the reference's mark, and the next line is
+   another statement or member. In an expression, or with a space before it,
+   `&` goes on.
 2. The first token on the next line is one of:
    `. ?. ? : => -> , ) ]`, `else`, `catch`, `where`, or a binary operator — or
    `while` directly after a `}`, which continues `repeat { }`. A `while`
@@ -83,9 +90,9 @@ Three consequences are deliberate and worth stating:
 - **`{` must be on the same line as its header.** An opening brace that starts a
   line would be ambiguous with a trailing closure, so Sable takes Go's rule
   rather than Swift's and rejects Allman style. The diagnostic says so.
-- **`>`, `>>` and `?` can end a statement**, so that `var xs: List<Int>`,
+- **`>`, `>>`, `?` and `...` can end a statement**, so that `var xs: List<Int>`,
   `List<List<Int>>` and `var x: Int?` terminate at the newline. The cost is
-  that a multi-line expression may not end a line on `>`, `>>` or `?`;
+  that a multi-line expression may not end a line on `>`, `>>`, `?` or `...`;
   parenthesize it instead.
 
 A `;` may be written explicitly to put several statements on one line. The
@@ -214,9 +221,9 @@ Each is an ordinary name today, and a warning where a name is declared (S0031).
 ```
 IntegerLiteral = DecimalLit | HexLit | OctalLit | BinaryLit
 DecimalLit     = Digit { Digit | "_" }
-HexLit         = "0x" HexDigit { HexDigit | "_" }
-OctalLit       = "0o" OctalDigit { OctalDigit | "_" }
-BinaryLit      = "0b" BinDigit { BinDigit | "_" }
+HexLit         = ( "0x" | "0X" ) HexDigit { HexDigit | "_" }
+OctalLit       = ( "0o" | "0O" ) OctalDigit { OctalDigit | "_" }
+BinaryLit      = ( "0b" | "0B" ) BinDigit { BinDigit | "_" }
 ```
 
 Underscores are separators and may not lead. Default type is `Int`; the type
@@ -317,8 +324,10 @@ empty dictionary in expression position.
 & | ^ ~ << >>
 == != === !== < <= > >=
 && || !
-?? @ # _ \
+?? @ # $ _ \
 ```
+
+`$` begins a closure's unnamed parameter, `$0` (SYNTAX.md §17).
 
 `&` is overloaded three ways and resolved by position: binary bitwise-and,
 prefix address-of (which, before a call's argument, marks one the call may

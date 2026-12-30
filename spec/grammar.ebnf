@@ -14,6 +14,9 @@
 (*  The grammar is LL(k) with a small number of parser-directed decisions,     *)
 (*  noted inline. Newlines are significant only as statement terminators       *)
 (*  (see lexical.md §4); NL below denotes a statement break.                   *)
+(*                                                                            *)
+(*  A name used below is defined below or is a token of lexical.md: NL, EOF,  *)
+(*  ShebangLine (§10), Identifier (§3), Keyword (§5), and the literals of §6. *)
 (* ========================================================================== *)
 
 
@@ -80,12 +83,16 @@ Modifier          = Visibility
                   | "unsafe"
                   | "weak" | "unowned" [ "(" ( "safe" | "unsafe" ) ")" ] ;
 
-(* "unsafe" is a modifier only before "fn" or another modifier, on a
-   function: "unsafe fn", "unsafe static fn". Before a block it starts an
-   UnsafeBlock. *)
+(* "unsafe" is a modifier only before a declaration or another modifier, of a
+   function ("unsafe fn", "unsafe static fn") and of a stored global or
+   static ("unsafe var", "static unsafe var", S3471). Before a block it
+   starts an UnsafeBlock. *)
 
-Visibility        = "public" | "package" | "internal" | "private"
-                  | "private" "(" "set" ")" ;
+Visibility        = AccessLevel [ "(" "set" ")" ] ;
+                    (* with "(set)", the level the property or the subscript
+                       is set at, beside the one it is read at:
+                       "public private(set) var" *)
+AccessLevel       = "public" | "package" | "internal" | "private" ;
 
 Attribute         = "@" QualifiedName [ "(" [ AttributeArgs ] ")" ] ;
 AttributeArgs     = AttributeArg { "," AttributeArg } ;
@@ -108,7 +115,7 @@ FunctionBody      = Block
                   | NL ;                            (* no body: protocol / abstract *)
 
 EffectSpec        = [ "async" ] [ ThrowsSpec ] ;      (* "async" before "throws" *)
-ThrowsSpec        = "throws" [ "(" Type ")" ] | "rethrows" ;
+ThrowsSpec        = ( "throws" | "rethrows" ) [ "(" Type ")" ] ;
 
 ReturnType        = Type ;                         (* "-> Node&" returns a reference *)
 
@@ -144,9 +151,13 @@ UnionDecl         = "union" Identifier [ ".." ] [ GenericParams ]
                     [ ":" TypeList ] [ WhereClause ] UnionBody ;
                     (* ".." marks a variant-sized union: planned, S3003 *)
 
-EnumDecl          = "enum" Identifier [ ":" Type ] EnumBody ;
+EnumDecl          = "enum" Identifier [ ":" TypeList ] EnumBody ;
+                    (* its raw type, if it has one, then protocols *)
 
-ExtensionDecl     = "extension" Type [ ":" TypeList ] [ WhereClause ] TypeBody ;
+ExtensionDecl     = "extension" [ GenericParams ] PostfixType [ ":" TypeList ]
+                    [ WhereClause ] TypeBody ;
+                    (* GenericParams for an array's or an optional's, which has
+                       no name to write them after: "extension<T> T[]" *)
 
 AliasDecl         = "alias" Identifier [ GenericParams ] "=" Type NL ;
 
@@ -170,7 +181,7 @@ AssociatedTypeDecl = "associatedtype" Identifier [ ":" TypeList ]
                      [ "=" Type ] [ WhereClause ] NL ;
                      (* the where clause is the protocol's: "where Iter.Element == Element" *)
 
-UnionBody         = "{" { UnionCase } { UnionMember } "}" ;
+UnionBody         = "{" { UnionCase | UnionMember } "}" ;
 UnionMember       = Declaration
                   | AssociatedTypeDecl
                   | ConditionalCompilation ;
@@ -179,13 +190,15 @@ UnionMember       = Declaration
                        "field", and not "lazy". A union's value is a case and
                        its payload, with no stored properties (S3144). *)
 UnionCase         = { Attribute } Identifier [ "(" [ CasePayload ] ")" ]
-                    [ "," | ";" ] NL ;
+                    CaseEnd ;
+CaseEnd           = "," | ";" | NL ;
+                    (* the last case needs none before the "}" *)
 CasePayload       = CaseField { "," CaseField } ;
 CaseField         = [ Identifier ":" ] Type ;
                     (* "@Sendable (Int) -> Bool": a closure a task may run *)
 
-EnumBody          = "{" EnumCase { [ "," | ";" ] EnumCase } "}" ;
-EnumCase          = { Attribute } Identifier [ "=" Expression ] ;
+EnumBody          = "{" { EnumCase | MemberDecl } "}" ;
+EnumCase          = { Attribute } Identifier [ "=" Expression ] CaseEnd ;
 
 
 (* -- 2.3 Members ----------------------------------------------------------- *)
@@ -199,13 +212,14 @@ TerseFieldDecl    = Identifier ":" Type [ "=" Expression ] [ Accessors ]
 
 ConstDecl         = "const" Identifier [ ":" Type ] "=" Expression NL ;
 
-PropertyDecl      = ( "let" | "var" ) Identifier ":" Type Accessors ;
+PropertyDecl      = ( "let" | "var" ) Identifier ":" Type
+                    ( Accessors | "=>" Expression NL ) ;
 
 Accessors         = "{" ( GetSetBlock | ObserverBlock | "get" [ "set" ] ) "}" ;
 GetSetBlock       = GetAccessor [ SetAccessor ] | SetAccessor GetAccessor ;
 GetAccessor       = { Attribute } [ Visibility ] "get" ( Block | "=>" Expression | NL ) ;
 SetAccessor       = { Attribute } [ Visibility ] "set" [ "(" Identifier ")" ]
-                    ( Block | NL ) ;
+                    ( Block | "=>" Expression NL | NL ) ;
 ObserverBlock     = { ( "willSet" | "didSet" ) [ "(" Identifier ")" ] Block } ;
 
 InitDecl          = "init" [ GenericParams ] "(" [ ParamList ] ")"
@@ -241,17 +255,18 @@ PrefixSymbol      = "-" | "+" | "!" | "~" ;
 
 GenericParams     = "<" GenericParam { "," GenericParam } ">" ;
 GenericParam      = { Attribute } [ "out" | "in" ] Identifier
-                    [ ":" TypeList ] ;
+                    [ ":" Constraint ] ;
                                                  (* "N: Int", an integer type: a value parameter *)
 
 WhereClause       = "where" WhereItem { "," WhereItem } ;
-WhereItem         = Type ":" TypeList            (* conformance / inheritance *)
+WhereItem         = Type ":" Constraint          (* conformance / inheritance *)
                   | Type "==" Type               (* same-type constraint      *)
                   | Expression ;                 (* const generic predicate: where
                                                     no type ends the item, as in
                                                     "N == 4" and "N == M * 2"   *)
 
-TypeList          = ConstraintType { "&" ConstraintType } ;   (* composition in constraints *)
+TypeList          = Constraint { "," Constraint } ;           (* what a type or an associated type is declared with *)
+Constraint        = ConstraintType { "&" ConstraintType } ;   (* composition in constraints *)
 ConstraintType    = [ "~" ] Type ;               (* "~Copyable" lifts the implicit constraint *)
 
 
@@ -282,8 +297,7 @@ RelRefSpec        = ( "u8" | "u16" | "u32" | "i8" | "i16" | "i32" )
 ArraySuffix       = "[" "]"                               (* T[]      *)
                   | "[" Expression "]"                    (* T[k]     *)
                   | "[" ".." [ Expression ] "]"           (* T[..] T[..k] *)
-                  | "[" ":" "]"                           (* T[:]     *)
-                  | "[" Type ":" Type "]" ;               (* [K: V]   *)
+                  | "[" ":" "]" ;                         (* T[:]     *)
 
 PrimaryType       = QualifiedName [ GenericArgs ]
                   | "some" Type
@@ -292,6 +306,8 @@ PrimaryType       = QualifiedName [ GenericArgs ]
                   | TupleType
                   | FunctionType
                   | "(" Type ")"
+                  | "[" Type ":" Type "]"   (* a dictionary's: "[String: Int]" *)
+                  | "region"                (* "Region", as in "in r: region" *)
                   | "Self" ;
 
 TupleType         = "(" [ TupleTypeElem { "," TupleTypeElem } ] ")" ;
@@ -387,8 +403,9 @@ DeferStatement    = "defer" Block ;
 
 ReturnStatement   = "return" [ Expression ] NL ;
 ThrowStatement    = "throw" Expression NL ;
-YieldStatement    = "yield" Expression NL ;         (* only in a generator's body:
-                                                 SYNTAX.md §5, "Generators" *)
+YieldStatement    = "yield" Expression NL ;         (* only in a generator's body
+                                                 (SYNTAX.md §5, "Generators"), and
+                                                 "yield &place" in a "modify" (§13) *)
 BreakStatement    = "break" [ Identifier ] NL ;
 ContinueStatement = "continue" [ Identifier ] NL ;
 FallthroughStatement = "fallthrough" NL ;
@@ -434,9 +451,11 @@ BindingPattern    = [ "let" | "var" ] Identifier
                   | TuplePattern
                   | RecordPattern ;
 LiteralPattern    = Literal | "-" NumericLiteral ;
-RangePattern      = Expression ( "..." | "..<" ) Expression
-                  | ( "..." | "..<" ) Expression
-                  | Expression ( "..." ) ;
+RangePattern      = OptionalPattern ( "..." | "..<" ) OptionalPattern
+                  | ( "..." | "..<" ) OptionalPattern
+                  | OptionalPattern "..." ;
+                    (* a bound is a number, a character or a constant's name;
+                       any other pattern is S6000 (SYNTAX.md §15) *)
 TuplePattern      = "(" [ Pattern { "," Pattern } ] ")" ;
 PatternTypeName   = Identifier [ GenericArgs ] { "." Identifier [ GenericArgs ] } ;
 UnionCasePattern  = [ PatternTypeName ] "." Identifier
@@ -587,7 +606,7 @@ ClosureExpr       = [ CaptureList ] ClosureSignature "=>" ( Expression | Block )
 ClosureSignature  = "(" [ ClosureParams ] ")" [ "async" ] [ ClosureThrows ] [ "->" Type ]
                   | Identifier ;
 ClosureParams     = ClosureParam { "," ClosureParam } ;
-ClosureParam      = Identifier [ ":" [ "inout" | "consuming" ] Type ] ;
+ClosureParam      = ( Identifier | "_" ) [ ":" [ "inout" | "consuming" ] Type ] ;
 ClosureHeader     = [ "(" ] [ ClosureParams ] [ ")" ] [ "async" ] [ ClosureThrows ] [ "->" Type ] "in" ;
                     (* "async": the closure is async even if it never awaits *)
 ClosureThrows     = "throws" [ "(" Type ")" ] ;      (* 'rethrows' parses, and is S3664 *)

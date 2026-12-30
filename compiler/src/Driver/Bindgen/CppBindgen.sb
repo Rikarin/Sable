@@ -100,6 +100,11 @@ struct CppType {
     /// A 'std::vector' of this number.
     var element: CppElement? = none
 
+    /// Whether what it is, or refers to or points at, is 'const'; and whether
+    /// nothing can be assigned to one: it is 'const' itself, or a reference.
+    var isConst: Bool = false
+    var isFixed: Bool = false
+
     static fn no(_ reason: String) -> CppType => CppType(reason: reason)
 }
 
@@ -590,6 +595,27 @@ final class CppModel {
         return spelled
     }
 
+    /// A type without the qualifiers written after it, 'char *const' as
+    /// 'char *', and whether 'const' was one of them.
+    static fn unqualified(_ given: String) -> (String, Bool) {
+        var spelled = given.trimmed()
+        var isConst = false
+        var found = true
+        while found {
+            found = false
+            for word in ["const", "volatile", "restrict", "__restrict", "__restrict__"] where spelled.hasSuffix(word) && spelled.utf8Count > word.utf8Count {
+                let before = spelled.utf8[spelled.utf8Count - word.utf8Count - 1]
+                if before == 0x20 || before == 0x2A || before == 0x26 {
+                    spelled = Lexer.slice(spelled, 0, spelled.utf8Count - word.utf8Count).trimmed()
+                    isConst = isConst || word == "const"
+                    found = true
+                }
+            }
+        }
+
+        return (spelled, isConst)
+    }
+
     fn type(_ type: ClangNode, _ scope: String) -> CppType {
         if let aliasId = ClangJson.string(type, "typeAliasDeclId"), !ClangJson.has(type, "desugaredQualType"), let (aliasedType, aliasedScope) = aliasesById[aliasId] {
             let direct = self.type(aliasedType, aliasedScope)
@@ -606,7 +632,7 @@ final class CppModel {
             return .no("'\(given)', an alias that never ends")
         }
 
-        var spelled = given.trimmed()
+        var (spelled, isFixed) = CppModel.unqualified(given)
         var form = CppForm.Value
         if spelled.hasSuffix("&&") {
             return .no("'\(spelled)', which is moved from")
@@ -620,14 +646,16 @@ final class CppModel {
             spelled = Lexer.slice(spelled, 0, spelled.utf8Count - 1)
         }
 
-        let named = CppModel.stripQualifiers(spelled)
+        let (pointee, constAfter) = CppModel.unqualified(spelled)
+        let isConst = constAfter || (form == .Value && isFixed) || pointee.hasPrefix("const ") || pointee.hasPrefix("volatile const ")
+        isFixed = form == .Reference || (form == .Value ? isConst : isFixed)
+        let named = CppModel.stripQualifiers(pointee)
         if named.hasSuffix("*") || named.hasSuffix("&") || named.contains(character: '(') || named.contains(character: '[') {
             return .no("'\(spelled.trimmed())\(form == .Pointer ? " *" : " &")', which Sable has no type for")
         }
 
-        let isConst = spelled.contains("const")
         if named == "char" && form == .Pointer && isConst {
-            return CppType(isCString: true)
+            return CppType(isCString: true, isConst: true, isFixed: isFixed)
         }
 
         if named == "void" {
@@ -636,12 +664,12 @@ final class CppModel {
 
         if let sable = CppModel.arithmetic(named) {
             return form == .Value || (form == .Reference && isConst)
-                ? CppType(arithmetic: CppModel.canonical(named), sable: sable)
+                ? CppType(arithmetic: CppModel.canonical(named), sable: sable, form: form, isConst: isConst, isFixed: isFixed)
                 : .no("a pointer or reference to a number ('\(spelled.trimmed())')")
         }
 
         if CppModel.stdString.isMatch(named) {
-            return form == .Pointer ? .no("a pointer to a std::string") : CppType(form: form, isString: true)
+            return form == .Pointer ? .no("a pointer to a std::string") : CppType(form: form, isString: true, isConst: isConst, isFixed: isFixed)
         }
 
         if let vector = CppModel.stdVector.captures(in: named) {
@@ -650,7 +678,7 @@ final class CppModel {
                 return .no("'\(named)', a vector of what is not a number")
             }
 
-            return CppType(form: form, element: CppElement(arithmetic: element.arithmetic!, sable: element.sable!))
+            return CppType(form: form, element: CppElement(arithmetic: element.arithmetic!, sable: element.sable!), isConst: isConst, isFixed: isFixed)
         }
 
         if named.contains(character: '<') {
@@ -658,7 +686,7 @@ final class CppModel {
         }
 
         if let info = CppModel.lookup(classes, named, scope) {
-            return info.bound ? CppType(classInfo: info, form: form) : .no("'\(info.qualified)', which is \(info.isPublic ? "not bound" : "not public")")
+            return info.bound ? CppType(classInfo: info, form: form, isConst: isConst, isFixed: isFixed) : .no("'\(info.qualified)', which is \(info.isPublic ? "not bound" : "not public")")
         }
 
         if let enumInfo = CppModel.lookup(enums, named, scope) {
@@ -666,14 +694,16 @@ final class CppModel {
                 return .no("a pointer or reference to an enum ('\(named)')")
             }
 
-            return enumInfo.bound ? CppType(enumInfo: enumInfo) : .no("'\(enumInfo.qualified)', which is \(enumInfo.isPublic ? "not bound" : "not public")")
+            return enumInfo.bound ? CppType(enumInfo: enumInfo, form: form, isConst: isConst, isFixed: isFixed) : .no("'\(enumInfo.qualified)', which is \(enumInfo.isPublic ? "not bound" : "not public")")
         }
 
         if let (aliased, aliasScope) = CppModel.lookup(aliasesByName, named, scope) {
             let inner = ClangJson.string(aliased, "desugaredQualType") ?? ClangJson.string(aliased, "qualType") ?? ""
             let suffix = form == .Reference ? " &" : form == .Pointer ? " *" : ""
-            let constness = isConst ? "const " : ""
-            return spelling(constness + inner + suffix, aliasScope, depth + 1)
+            // The 'const' of an alias of a pointer is the pointer's, so it goes after.
+            var made = spelling(inner + (isConst ? " const" : "") + suffix, aliasScope, depth + 1)
+            made.isFixed = made.isFixed || isFixed
+            return made
         }
 
         return .no("'\(named)', which these headers do not define")
@@ -1201,6 +1231,11 @@ final class CppModel {
                 parameterType = .no("a '\(taken.qualified)', which cannot be copied")
             }
 
+            // What the shim passes is made for the call: C++ gives it to nothing that may write to it.
+            if parameterType.form == .Reference && !parameterType.isConst && (parameterType.isString || parameterType.element != none) {
+                parameterType = .no("a reference to a \(parameterType.isString ? "std::string" : "std::vector") the function may write to, and what crosses is a copy")
+            }
+
             let given = ClangJson.string(parameter, "name") ?? ""
             let name = given.isEmpty ? "p\(index)" : given
             if let reason = parameterType.reason {
@@ -1444,8 +1479,7 @@ final class CppModel {
             externs.append("\n@extern(\"c\", \"\(readSymbol)\")\nfn \(readSymbol)() -> \(sableC)\n")
             body.append("\n    /// `\(q)::\(variableName)`.\n    public static fn \(CppBindgen.lower(variableName))() -> \(CppModel.sableType(variableType)) {\n        unsafe {\n            return \(sableResult(variableType, "\(readSymbol)()"))\n        }\n    }\n")
 
-            let qualType = ClangJson.string(ClangJson.get(variable, "type"), "qualType") ?? ""
-            if (qualType.hasPrefix("const ") && variableType.form != .Pointer) || variableType.form == .Reference {
+            if variableType.isFixed || variableType.form == .Reference {
                 continue
             }
 

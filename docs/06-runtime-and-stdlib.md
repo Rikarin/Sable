@@ -7929,7 +7929,8 @@ What crosses:
 that a large library's subset is bound and the rest only read; without it, what
 the headers themselves declare. What is left out is listed at the end of the
 module with why: templates (`Ref<T>`, `std::function`), operators, pointers and
-references to numbers, function pointers, `void *`, unbound types and private
+references to numbers, a `std::string &` or `std::vector &` a function may
+write to, function pointers, `void *`, unbound types and private
 ones, a class passed by value that has no copy, a method of an object that is
 moved from (`&&`), a base a class has more than once, and subclassing a C++
 class from Sable (a virtual method of Sable's). The shim and the headers must

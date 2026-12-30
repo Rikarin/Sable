@@ -23,13 +23,15 @@ public struct LintFixes {
         // Stable, as the C#'s OrderBy.
         withFixes.sort(by: { $0.span.start < $1.span.start })
         let length = text.utf8Count
+        // By where they start, then end, so that one is held to its two
+        // neighbors alone, however many there are (#2695).
         var taken: TextChange[] = []
         var applied = 0
         for diagnostic in withFixes {
             let fix = diagnostic.fixes[0]
             var clashes = false
             for change in fix.changes {
-                if change.span.end > length || taken.contains(where: { LintFixes.overlap(change.span, $0.span) }) {
+                if change.span.end > length || LintFixes.touches(change.span, taken) {
                     clashes = true
                     break
                 }
@@ -39,19 +41,39 @@ public struct LintFixes {
                 continue
             }
 
-            taken.append(contentsOf: fix.changes)
+            for change in fix.changes {
+                // Of two of a fix at one point, the later comes first.
+                taken.insert(change, at: LintFixes.count(taken, while: { $0.start < change.span.start || $0.start == change.span.start && $0.end < change.span.end }))
+            }
+
             applied += 1
         }
 
-        // From the end, so each edit's span still means what it meant.
-        taken.sort(by: { a, b in a.span.start > b.span.start || (a.span.start == b.span.start && a.span.end > b.span.end) })
-        var result = text
-        for change in taken {
-            let end = result.utf8Count
-            result = TextSpan(from: 0, to: change.span.start).of(result) + change.newText + TextSpan(from: change.span.end, to: end).of(result)
+        return (text: TextChange.apply(taken, to: text), applied: applied)
+    }
+
+    /// Whether an edit touches one of those taken, in their order: the last
+    /// that starts no later than it, or the one after.
+    static fn touches(_ span: TextSpan, _ taken: TextChange[]) -> Bool {
+        let after = LintFixes.count(taken, while: { $0.start <= span.start })
+        return after > 0 && LintFixes.overlap(span, taken[after - 1].span) || after < taken.count && LintFixes.overlap(span, taken[after].span)
+    }
+
+    /// How many of the edits, from the first, hold, where none after one that
+    /// does not does.
+    static fn count(_ taken: TextChange[], while holds: (TextSpan) -> Bool) -> Int {
+        var low = 0
+        var high = taken.count
+        while low < high {
+            let middle = (low + high) / 2
+            if holds(taken[middle].span) {
+                low = middle + 1
+            } else {
+                high = middle
+            }
         }
 
-        return (text: result, applied: applied)
+        return low
     }
 
     /// Whether two edits touch: they share text, or both insert at one point

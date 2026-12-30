@@ -768,6 +768,13 @@ extension Compilation {
             return none
         }
 
+        // Asked of the syntax: the harness's tests are collected before any
+        // body is bound.
+        if Compilation.isInBody(declaration.node) {
+            report.report(.ERR_TestIsLocal, first.node.span, "\(marker) marks a method of a type declared inside a body, which the harness cannot reach; declare the type outside it")
+            return none
+        }
+
         if let generic = declaration.typeParameters {
             report.report(.ERR_TestIsGeneric, generic.node.span, "a \(Compilation.noun(kind)) cannot be generic: the harness calls it with no type arguments to give")
         }
@@ -821,6 +828,7 @@ extension Compilation {
             }
         } else if kind == .Bench && !options.arguments.isEmpty {
             takesBencher = !function.parameters.isEmpty && Compilation.isBencher(function.parameters[0].type)
+            Compilation.checkBencher(function, declaration, report)
             var taken: ParameterSymbol[] = []
             var i = takesBencher ? 1 : 0
             while i < function.parameters.count {
@@ -849,6 +857,7 @@ extension Compilation {
             checkFuzzTarget(function, declaration, report)
         } else if function.parameters.count == 1 && Compilation.isBencher(function.parameters[0].type) {
             takesBencher = true
+            Compilation.checkBencher(function, declaration, report)
         } else if !function.parameters.isEmpty {
             report.report(
                 .ERR_BenchParameters,
@@ -901,6 +910,12 @@ extension Compilation {
                 return none
             }
 
+            if let (hidden, outer) = Compilation.privateType(owner) {
+                let whose = hidden === owner ? "of '\(owner.name)'" : "in '\(hidden.name)'"
+                report.report(.ERR_TestNotReachable, declaration.identifier.span, "\(marker) marks a method \(whose), which is private to '\(outer.name)', and the harness cannot name it from outside; make it internal")
+                return none
+            }
+
             if !function.isStatic {
                 var within: NamedTypeSymbol[] = []
                 var problem: String? = none
@@ -909,6 +924,11 @@ extension Compilation {
                     report.report(.ERR_SuiteInit, declaration.identifier.span, "the suite '\(owner.name)' cannot be made for its tests: \(problem ?? "")")
                     return none
                 }
+            }
+
+            if let (hidden, outer) = Compilation.privateFixture(fixtures, from: owner) ?? Compilation.privateFixture(suiteMaking?.parameters ?? [], from: owner) {
+                report.report(.ERR_TestNotReachable, declaration.identifier.span, "\(marker) marks a method that needs the fixture '\(hidden.name)', which is private to '\(outer.name)', and the harness cannot name it from outside; make it internal")
+                return none
             }
 
             callPath = "\(path).\(function.name)"
@@ -958,6 +978,64 @@ extension Compilation {
 
         test.mutator = mutator
         return test
+    }
+
+    /// Whether a declaration, or a type it is in at any depth, is one of a
+    /// body's statements.
+    static fn isInBody(_ declaration: SyntaxNode) -> Bool {
+        var here = declaration.parent
+        while let node = here {
+            if DeclarationStatementSyntax.cast(node) != none {
+                return true
+            }
+
+            here = node.parent
+        }
+
+        return false
+    }
+
+    /// The type, or one it is in, that is private to another type, and that
+    /// one, where 'user' is not in it: what the harness writes there cannot
+    /// name it. A private type of the module's own is seen in all of it.
+    static fn privateType(_ type: NamedTypeSymbol, from user: NamedTypeSymbol? = none) -> (type: NamedTypeSymbol, owner: NamedTypeSymbol)? {
+        var here = type
+        while let owner = here.containingSymbol as? NamedTypeSymbol {
+            if here.declaredAccessibility == .Private && !Compilation.isWithin(user, owner) {
+                return (type: here, owner: owner)
+            }
+
+            here = owner
+        }
+
+        return none
+    }
+
+    static fn isWithin(_ type: NamedTypeSymbol?, _ owner: NamedTypeSymbol) -> Bool {
+        var here = type
+        while let named = here {
+            if named === owner {
+                return true
+            }
+
+            here = named.containingSymbol as? NamedTypeSymbol
+        }
+
+        return false
+    }
+
+    /// The first of the fixtures 'user' takes, or of those they are made
+    /// from, that the harness cannot name: one that takes others is made
+    /// from outside every type, any other where it is passed.
+    static fn privateFixture(_ fixtures: TestFixture[], from user: NamedTypeSymbol?) -> (type: NamedTypeSymbol, owner: NamedTypeSymbol)? {
+        for fixture in fixtures {
+            let making = fixture.making
+            if let found = Compilation.privateType(making.type, from: making.parameters.isEmpty ? user : none) ?? Compilation.privateFixture(making.parameters, from: making.type) {
+                return found
+            }
+        }
+
+        return none
     }
 
     /// What '@suite(…)' says of a type; none for one that is none.
@@ -1188,6 +1266,29 @@ extension Compilation {
             case .Test  => "test"
             case .Bench => "benchmark"
             case .Fuzz  => "fuzz target"
+        }
+    }
+
+    /// That the 'Bencher' a benchmark takes first is a plain parameter: the
+    /// harness hands it one of its own, and keeps it.
+    static fn checkBencher(_ function: FunctionSymbol, _ declaration: FunctionDeclarationSyntax, _ report: TestReport) {
+        guard let bencher = function.parameters.first, let syntax = declaration.parameters.parameters.first, Compilation.isBencher(bencher.type) else {
+            return
+        }
+
+        let modifier = match bencher.modifier {
+            case .InOut     => "inout"
+            case .Out       => "out"
+            case .Consuming => "consuming"
+            default         => ""
+        }
+
+        if !modifier.isEmpty {
+            report.report(
+                .ERR_BenchParameters,
+                syntax.node.span,
+                "a benchmark's 'Bencher' is a plain parameter, not '\(modifier)': 'iterate' is called on the one the harness has"
+            )
         }
     }
 

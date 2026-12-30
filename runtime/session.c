@@ -329,7 +329,7 @@ typedef struct {
 static void session_step_code(void *context) {
     SessionStep *step = context;
     if (step->task->frame == NULL) {
-        step->task->frame = step->task->start(step->task->context);
+        task_begin(step->task);
     }
 
     step->finished = step->task->resume(step->task->frame);

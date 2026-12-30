@@ -2257,7 +2257,13 @@ wait, the caller records its state and returns, and so on up to the task.
 Every frame starts as its signature's head does — the resume function,
 the state, the result, the error — so a caller that knows only the
 signature, through a closure, a vtable or an existential, starts and polls
-any of them alike. An async function that cannot reach a point where it may
+any of them alike. The rest of a frame is laid out by each unit that
+compiles the function, once its passes have run, and two may do so
+differently: in a unit, the resume function and the drop of one that others
+may have too, an instance of a generic function say, are named by a hash of
+what they were lowered to (`$resume$<hash>`), so that a frame is run and
+dropped by what its start was made with, and units that lowered it alike
+share one (#6711). An async function that cannot reach a point where it may
 suspend, called only by name, stays an ordinary function, as do its calls,
 in a program compiled whole; a unit compiled separately keeps the async
 convention for every async function, which is all another unit can see. An

@@ -54,9 +54,26 @@ struct InterpretedAccess {
     let waits: Bool
 }
 
-/// What an interpreter is given that a program may use up.
-public enum SilLimit {
+/// What stopped a program: asked, never read from the message, which may be
+/// the program's own words.
+public enum SilTrapKind {
+    /// A trap of the program's: its own message, a check that failed, or what
+    /// the interpreter has not.
+    Program
+
+    /// A number that does not fit its type, or a division by zero.
+    Arithmetic
+
+    /// Code run while compiling asked the system for something.
+    Asked
+
+    /// Code run while compiling printed.
+    Printed
+
+    /// The steps the interpreter was given are used up.
     Steps
+
+    /// The memory it was given is.
     Memory
 }
 
@@ -65,14 +82,17 @@ public enum SilLimit {
 /// after 'fatal error: '. 'located' is false for a trap with no place in the
 /// source — calls nested too deeply, an object kept alive by its deinit,
 /// every task waiting — which the native program reports without one too. The
-/// limits of the interpreter's own ('limit') are no trap of the program's.
+/// limits of the interpreter's own ('isLimit') are no trap of the program's.
 public final class SilTrap {
     public let message: String
     let located: Bool
 
-    /// The limit of the interpreter's that stopped the program, where one
-    /// did: whoever set it says so (#2261).
-    public let limit: SilLimit?
+    /// What stopped the program: a limit of the interpreter's is said by
+    /// whoever set it.
+    public let kind: SilTrapKind
+
+    /// Whether the interpreter's own limit did, wherever the program was.
+    var isLimit: Bool => kind == .Steps || kind == .Memory
 
     /// Where it happened, as 'file:line:column': the instruction that
     /// trapped, when it has a place.
@@ -97,18 +117,15 @@ public final class SilTrap {
     /// A trap in the panic hook, as it ran with this one.
     public var hookTrap: SilTrap? = none
 
-    public init(_ message: String, located: Bool = true) {
+    public init(_ message: String, located: Bool = true, kind: SilTrapKind = .Program) {
         self.message = message
         self.located = located
-        limit = none
+        self.kind = kind
     }
 
-    /// The interpreter's own limit reached, wherever the program was.
-    init(_ limit: SilLimit) {
-        message = limit == .Steps ? "step limit reached" : "memory limit reached"
-        located = false
-        self.limit = limit
-    }
+    /// The steps the interpreter was given are used up, or the memory.
+    static var stepsUsedUp: SilTrap => SilTrap("step limit reached", located: false, kind: .Steps)
+    static var memoryUsedUp: SilTrap => SilTrap("memory limit reached", located: false, kind: .Memory)
 
     /// What the native program writes to standard error as it stops: the
     /// message, and the place on the next line — unless the panic hook said
@@ -520,12 +537,6 @@ public final class SilInterpreter {
     /// Whether 'computed' is to be what the function run gives.
     var keepsResult: Bool = false
     var computed: ComputedValue = .Nothing
-
-    /// What a trap for that starts with, before what was asked for.
-    public static let askedSystem: String = "asked the system for "
-
-    /// The trap of code run while compiling that prints.
-    static let printed: String = "printed while compiling"
 
     /// What a runtime call asks the system for, or does to it; none for one
     /// that only computes.
@@ -1249,7 +1260,7 @@ extension SilInterpreter {
     fn ask(_ bytes: Int) throws(SilTrap) {
         if bytes > memoryLimit - memory {
             stepBound = -1
-            throw SilTrap(.Memory)
+            throw .memoryUsedUp
         }
     }
 
@@ -2602,7 +2613,7 @@ extension SilInterpreter {
         } catch {
             // The innermost call that sees it says where: the instruction
             // that trapped, as the native program's trap does.
-            if error.site == none && (error.located || error.limit != none) {
+            if error.site == none && (error.located || error.isLimit) {
                 error.site = frame.current?.trapSite(function)
             }
 
@@ -2630,7 +2641,7 @@ extension SilInterpreter {
                 frame.current = instruction
                 steps += 1
                 if steps > stepBound {
-                    throw SilTrap(stepBound < 0 ? .Memory : .Steps)
+                    throw stepBound < 0 ? .memoryUsedUp : .stepsUsedUp
                 }
 
                 if carries {
@@ -2766,7 +2777,7 @@ extension SilInterpreter {
         } else if let builtin = instruction as? BuiltinInst {
             if builtin.operation == .Print {
                 if isCompileTime && !printsAnswer {
-                    throw SilTrap(SilInterpreter.printed)
+                    throw SilTrap("printed while compiling", kind: .Printed)
                 }
 
                 output.append(try SilInterpreter.format(frame.get(builtin.operands[0])))
@@ -2986,7 +2997,7 @@ extension SilInterpreter {
             frame.values[enumInst] = EnumValue(enumInst.caseIndex, payload)
         } else if let condFail = instruction as? CondFailInst {
             if frame.get(condFail.condition)! as! Bool {
-                throw SilTrap(condFail.message)
+                throw SilTrap(condFail.message, kind: condFail.message == CondFailInst.overflow ? .Arithmetic : .Program)
             }
         } else if let reference = instruction as? FunctionRefInst {
             frame.values[reference] = reference.function
@@ -3204,7 +3215,7 @@ extension SilInterpreter {
 
         let name = builtin.name
         if isCompileTime, let asked = SilInterpreter.asks(name), !(readsInput && (operation == .IoReadLine || operation == .IoSucceeded)), !(printsAnswer && operation == .ProcessorHas) {
-            throw SilTrap(SilInterpreter.askedSystem + asked)
+            throw SilTrap("asked the system for \(asked)", kind: .Asked)
         }
 
         // Lowering compile-time evaluation makes of a closure's parts
@@ -4343,7 +4354,7 @@ extension SilInterpreter {
             case .Abs => return Answer(try SilInterpreter.fit(x < 0 ? -x : x, bits, signed, type))
             case .Div, .Rem => {
                 if y == 0 {
-                    throw SilTrap("division by zero")
+                    throw SilTrap("division by zero", kind: .Arithmetic)
                 }
 
                 // The least value by -1 traps for its remainder too, whose
@@ -4379,7 +4390,7 @@ extension SilInterpreter {
     /// does not.
     static fn fit(_ value: I128, _ bits: Int, _ signed: Bool, _ type: SilType) throws(SilTrap) -> AnyValue {
         if !SilInterpreter.inRange(value, bits, signed) {
-            throw SilTrap("integer overflow")
+            throw SilTrap("integer overflow", kind: .Arithmetic)
         }
 
         return SilInterpreter.narrow(value, type)
@@ -4446,7 +4457,7 @@ extension SilInterpreter {
             case .Abs => return Answer(try SilInterpreter.fitBig(x.magnitude, signed, type))
             case .Div, .Rem => {
                 if y.isZero {
-                    throw SilTrap("division by zero")
+                    throw SilTrap("division by zero", kind: .Arithmetic)
                 }
 
                 _ = try SilInterpreter.fitBig(x / y, signed, type)
@@ -4478,7 +4489,7 @@ extension SilInterpreter {
 
     static fn fitBig(_ value: BigInt, _ signed: Bool, _ type: SilType) throws(SilTrap) -> AnyValue {
         if !SilInterpreter.inRange(value, 128, signed) {
-            throw SilTrap("integer overflow")
+            throw SilTrap("integer overflow", kind: .Arithmetic)
         }
 
         return SilInterpreter.narrowBig(value, type)
@@ -5109,14 +5120,14 @@ extension SilInterpreter {
                 case .Mul         => return Answer(try SilInterpreter.checked(a.overflowingMul(b)))
                 case .Div => {
                     if b == 0 {
-                        throw SilTrap("division by zero")
+                        throw SilTrap("division by zero", kind: .Arithmetic)
                     }
 
                     return Answer(try SilInterpreter.checked(a.overflowingDiv(b)))
                 }
                 case .Rem => {
                     if b == 0 {
-                        throw SilTrap("division by zero")
+                        throw SilTrap("division by zero", kind: .Arithmetic)
                     }
 
                     return Answer(try SilInterpreter.checked(a.overflowingRem(b)))
@@ -5225,7 +5236,7 @@ extension SilInterpreter {
     /// An operation's result, or the trap its overflow is: the C#'s Wrap.
     static fn checked(_ result: (Int, Bool)) throws(SilTrap) -> AnyValue {
         if result.1 {
-            throw SilTrap("integer overflow")
+            throw SilTrap("integer overflow", kind: .Arithmetic)
         }
 
         return result.0

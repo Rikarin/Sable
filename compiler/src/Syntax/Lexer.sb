@@ -717,21 +717,19 @@ public final class Lexer {
         let span = TextSpan(from: start, to: position)
         checkUnderscores(literal, span, 10)
         checkNoTrailingDigits(start, 10)
-        let cleaned = Lexer.withoutUnderscores(literal)
-
         if isFloat {
-            do {
-                return Scanned(.FloatLiteralToken, .Float(try F64.parse(cleaned)))
-            } catch {
+            guard let value = FloatFormat.F64.nearest(literal: literal) else {
                 report(.ERR_InvalidFloatLiteral, span, "'\(literal)' is not a valid floating-point literal")
                 return Scanned(.FloatLiteralToken, .Float(0.0))
             }
+
+            return Scanned(.FloatLiteralToken, .Float(value))
         }
 
         // A literal is a U64 when it fits one and a U128 when only the
         // 128-bit types hold it; both are an integer here.
         var value: U128 = 0
-        for byte in cleaned.utf8 {
+        for byte in Lexer.withoutUnderscores(literal).utf8 {
             let digit = U128(byte - 0x30)
             if value > (U128.max - digit) / 10 {
                 report(.ERR_IntegerLiteralOverflow, span, "integer literal '\(literal)' does not fit in 128 bits")
@@ -786,6 +784,7 @@ public final class Lexer {
         scanDigitRun(16)
         let intDigits = textBetween(digitsStart, position)
         var isFloat = false
+        var hasExponent = false
 
         if isHexFractionAhead() {
             isFloat = true
@@ -800,9 +799,9 @@ public final class Lexer {
                 position += 1
             }
 
-            let hasDigits = isDigitRunAhead()
+            hasExponent = isDigitRunAhead()
             scanDigitRun(10)
-            if !hasDigits {
+            if !hasExponent {
                 report(.ERR_HexFloatNeedsExponent, TextSpan(from: start, to: position), "hexadecimal floating-point literal requires digits after 'p'")
             }
         } else if isFloat {
@@ -822,7 +821,8 @@ public final class Lexer {
 
         checkNoTrailingDigits(start, 16)
         if isFloat {
-            return Scanned(.FloatLiteralToken, .Float(parseHexFloat(literal, span)))
+            // Its missing exponent was said.
+            return Scanned(.FloatLiteralToken, .Float(hasExponent ? parseHexFloat(literal, span) : 0.0))
         }
 
         return Scanned(.IntegerLiteralToken, .Integer(parseRadix(intDigits, 16, span)))
@@ -944,111 +944,55 @@ public final class Lexer {
         return value
     }
 
-    /// A hexadecimal float, rounded once: as many digits as 64 bits hold,
-    /// and whether any after them is not zero, times two to the exponent
-    /// less four for each digit after the point.
+    /// A hexadecimal float, rounded once.
     fn parseHexFloat(_ literal: String, _ span: TextSpan) -> F64 {
-        let all = Lexer.withoutUnderscores(literal).utf8Bytes()
-        var digits: U8[] = []
-        var i = 2
+        guard let value = FloatFormat.F64.nearest(literal: literal) else {
+            report(.ERR_InvalidFloatLiteral, span, "'\(literal)' has an invalid binary exponent")
+            return 0.0
+        }
+
+        return value
+    }
+
+    /// The number a hexadecimal literal with no '_' in it is, a float or
+    /// not: as many digits as 64 bits hold, two to what they are times, and
+    /// whether any digit after them is not zero. None where its exponent is
+    /// in no Int32.
+    static fn hexFloatParts(_ literal: String) -> (mantissa: U64, exponent: Int, sticky: Bool)? {
+        let all = literal.utf8Bytes()
+        var mantissa: U64 = 0
         var exponent = 0
-        var dot = -1
+        var sticky = false
+        var hasPoint = false
+        var i = 2
         while i < all.count && all[i] != 0x70 && all[i] != 0x50 {
-            if all[i] == 0x2E && dot < 0 {
-                dot = digits.count
+            if all[i] == 0x2E {
+                hasPoint = true
             } else {
-                digits.append(all[i])
+                // A digit left out is four places more, one after the point
+                // that is kept four fewer.
+                let digit = U64(Lexer.hexValue(all[i]))
+                if mantissa >> 60 == 0 {
+                    mantissa = mantissa << 4 | digit
+                    exponent -= hasPoint ? 4 : 0
+                } else {
+                    sticky = sticky || digit != 0
+                    exponent += hasPoint ? 0 : 4
+                }
             }
 
             i += 1
         }
 
         if i < all.count {
-            // int.TryParse with a leading sign: digits, in the range of an Int32.
-            var j = i + 1
-            var negative = false
-            if j < all.count && (all[j] == 0x2B || all[j] == 0x2D) {
-                negative = all[j] == 0x2D
-                j += 1
+            guard let power = try? I32.parse(String.fromUtf8Lossy(all[i + 1..<all.count])) else {
+                return none
             }
 
-            var magnitude = 0
-            var valid = j < all.count
-            while j < all.count && valid {
-                magnitude = magnitude * 10 + Int(all[j] - 0x30)
-                if magnitude > 2147483648 || (!negative && magnitude > 2147483647) {
-                    valid = false
-                }
-
-                j += 1
-            }
-
-            if !valid {
-                report(.ERR_InvalidFloatLiteral, span, "'\(literal)' has an invalid binary exponent")
-                return 0.0
-            }
-
-            exponent = negative ? -magnitude : magnitude
+            exponent += Int(power)
         }
 
-        let fractionDigits = dot < 0 ? 0 : digits.count - dot
-        var mantissa: U64 = 0
-        var dropped = 0
-        var sticky = false
-        for c in digits {
-            if !Lexer.isRadixDigit(c, 16) {
-                report(.ERR_InvalidFloatLiteral, span, "'\(literal)' is not a valid hexadecimal floating-point literal")
-                return 0.0
-            }
-
-            let digit = U64(Lexer.hexValue(c))
-            if mantissa >> 60 == 0 {
-                mantissa = mantissa << 4 | digit
-            } else {
-                dropped += 1
-                sticky = sticky || digit != 0
-            }
-        }
-
-        return Lexer.nearest(mantissa, exponent: exponent + 4 * (dropped - fractionDigits), sticky: sticky)
-    }
-
-    /// The nearest float to a number times two to a power, of two as near
-    /// the even one. 'sticky' says it is a little more than that: by less
-    /// than one of its last place.
-    static fn nearest(_ mantissa: U64, exponent: Int, sticky: Bool) -> F64 {
-        if mantissa == 0 {
-            return 0.0
-        }
-
-        let bits = 64 - Int(mantissa.leadingZeroCount)
-        if exponent + bits - 1 > 1023 {
-            return .infinity
-        }
-
-        // Two to this is the last place of a float this large, no smaller
-        // than the least subnormal one.
-        let place = exponent + bits - 53 > -1074 ? exponent + bits - 53 : -1074
-        let shift = place - exponent
-        if shift > 64 {
-            return 0.0
-        }
-
-        var rounded: U64 = 0
-        if shift <= 0 {
-            rounded = mantissa << U64(-shift)
-        } else {
-            let half = U64(1) << U64(shift - 1)
-            let rest = shift == 64 ? mantissa : mantissa & ((U64(1) << U64(shift)) - 1)
-            rounded = shift == 64 ? 0 : mantissa >> U64(shift)
-            if rest > half || rest == half && (sticky || (rounded & 1) == 1) {
-                rounded += 1
-            }
-        }
-
-        // The leading bit adds one to the exponent it is kept with, and one
-        // rounded up to two goes on to the next: past the last, infinity.
-        return .fromBits((U64(place + 1074) << 52) + rounded)
+        return (mantissa: mantissa, exponent: exponent, sticky: sticky)
     }
 
     // ---- Characters and strings -------------------------------------------

@@ -106,7 +106,7 @@ def acvp(root):
     for path in sorted(root.glob("ACVP-AES-*.json")):
         name = path.stem[len("ACVP-AES-"):-len("-1.0")]
         part = f"ACVP AES-{name}"
-        for group in json.loads(path.read_text())["testGroups"]:
+        for group in json.loads(path.read_text(encoding="utf-8"))["testGroups"]:
             direction = group["direction"]
             for case in group["tests"]:
                 title = case["tcId"]
@@ -145,7 +145,7 @@ def wycheproof(root):
     for name in [*aeads, "aes_cbc_pkcs5", "aes_wrap", "aes_kwp"]:
         for path in sorted(root.rglob(f"testvectors_v1/{name}_test.json")):
             part = f"Wycheproof {name}"
-            for group in json.loads(path.read_text())["testGroups"]:
+            for group in json.loads(path.read_text(encoding="utf-8"))["testGroups"]:
                 for case in group["tests"]:
                     title = f"{case['tcId']} {case.get('comment', '')}"
                     valid = case["result"] != "invalid"

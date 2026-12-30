@@ -364,7 +364,7 @@ def least(costs):
 def machine():
     name = platform.processor()
     if sys.platform.startswith("linux"):
-        found = re.search(r"model name\s*: (.*)", pathlib.Path("/proc/cpuinfo").read_text())
+        found = re.search(r"model name\s*: (.*)", pathlib.Path("/proc/cpuinfo").read_text(encoding="utf-8"))
         name = found.group(1) if found else name
     elif sys.platform == "win32":
         import winreg

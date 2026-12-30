@@ -1320,7 +1320,7 @@ def lldb_problem(python):
         return "not on PATH"
     arguments = ["--batch", "-o", "script print('python' + ' here')"] if python else ["--version"]
     try:
-        done = subprocess.run([lldb, *arguments], capture_output=True, text=True, errors="replace", timeout=120)
+        done = subprocess.run([lldb, *arguments], capture_output=True, text=True, errors="replace", timeout=120, encoding="utf-8")
     except (OSError, subprocess.TimeoutExpired) as e:
         return f"it does not run: {e}"
     if done.returncode != 0:
@@ -1340,7 +1340,7 @@ def cxx_problem():
         with open(source, "w", encoding="utf-8", newline="\n") as f:
             f.write("#include <string>\n#include <vector>\n")
         try:
-            done = subprocess.run([compiler, "-std=c++17", "-fsyntax-only", source], capture_output=True, text=True, errors="replace", timeout=120)
+            done = subprocess.run([compiler, "-std=c++17", "-fsyntax-only", source], capture_output=True, text=True, errors="replace", timeout=120, encoding="utf-8")
         except (OSError, subprocess.TimeoutExpired) as e:
             return f"'{compiler}' does not run: {e}"
     if done.returncode == 0:
@@ -1360,7 +1360,7 @@ def libfuzzer_problem():
         with open(source, "w", encoding="utf-8", newline="\n") as f:
             f.write("#include <stddef.h>\n#include <stdint.h>\nint LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) { return 0; }\n")
         try:
-            done = subprocess.run([compiler, "-fsanitize=fuzzer,address", source, "-o", os.path.join(directory, "probe.exe")], capture_output=True, text=True, errors="replace", timeout=120)
+            done = subprocess.run([compiler, "-fsanitize=fuzzer,address", source, "-o", os.path.join(directory, "probe.exe")], capture_output=True, text=True, errors="replace", timeout=120, encoding="utf-8")
         except (OSError, subprocess.TimeoutExpired) as e:
             return f"'{compiler}' does not run: {e}"
     if done.returncode == 0:
@@ -1380,17 +1380,17 @@ def sanitizers_problem():
         with open(source, "w", encoding="utf-8", newline="\n") as f:
             f.write("int main(void) { return 0; }\n")
         try:
-            done = subprocess.run([compiler, "-fsanitize=address,undefined", source, "-o", probe], capture_output=True, text=True, errors="replace", timeout=120)
+            done = subprocess.run([compiler, "-fsanitize=address,undefined", source, "-o", probe], capture_output=True, text=True, errors="replace", timeout=120, encoding="utf-8")
             if done.returncode == 0 and sys.platform == "win32":
                 import platform
                 machine = "aarch64" if platform.machine().lower() in ("arm64", "aarch64") else "x86_64"
                 name = f"clang_rt.asan_dynamic-{machine}.dll"
-                found = subprocess.run([compiler, f"--print-file-name={name}"], capture_output=True, text=True, errors="replace", timeout=120).stdout.strip()
+                found = subprocess.run([compiler, f"--print-file-name={name}"], capture_output=True, text=True, errors="replace", timeout=120, encoding="utf-8").stdout.strip()
                 if not os.path.isfile(found):
                     return f"'{compiler}' has no {name}, ASan's runtime"
                 shutil.copy(found, directory)
             if done.returncode == 0:
-                done = subprocess.run([probe], capture_output=True, text=True, errors="replace", timeout=120)
+                done = subprocess.run([probe], capture_output=True, text=True, errors="replace", timeout=120, encoding="utf-8")
         except (OSError, subprocess.TimeoutExpired) as e:
             return f"'{compiler}' or what it made does not run: {e}"
     if done.returncode == 0:
@@ -1444,7 +1444,7 @@ def target_problem(triple, links=False):
             f.write("unsigned __int128 a, b = 1;\nint main(void) { return (int)(a / b); }\n" if links else "int probe(void) { return 0; }\n")
         how = ["-c"] if not links else ["-fuse-ld=lld", "--rtlib=compiler-rt"] if "windows" in triple else ["-fuse-ld=lld"]
         try:
-            done = subprocess.run([compiler, f"--target={triple}", *how, source, "-o", os.path.join(directory, "probe.o")], capture_output=True, text=True, errors="replace", timeout=120)
+            done = subprocess.run([compiler, f"--target={triple}", *how, source, "-o", os.path.join(directory, "probe.o")], capture_output=True, text=True, errors="replace", timeout=120, encoding="utf-8")
         except (OSError, subprocess.TimeoutExpired) as e:
             return f"'{compiler}' does not run: {e}"
     if done.returncode == 0:
@@ -2071,7 +2071,7 @@ class LspSession:
             kind = step.get("kind")
             if kind == "create":
                 os.makedirs(os.path.dirname(at(step["uri"])), exist_ok=True)
-                with open(at(step["uri"]), "x"):
+                with open(at(step["uri"]), "x", encoding="utf-8", newline="\n"):
                     pass
             elif kind == "rename":
                 moved(step["oldUri"], step["newUri"])

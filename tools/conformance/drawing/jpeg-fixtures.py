@@ -117,9 +117,9 @@ def main():
         scratch = pathlib.Path(scratch)
         source = scratch / "source.ppm"
         source.write_bytes(picture())
-        (scratch / "scans.txt").write_text("0;\n1;\n2;\n")
-        (scratch / "bits.txt").write_text(BITS)
-        (scratch / "bits-gray.txt").write_text(BITS_GRAY)
+        (scratch / "scans.txt").write_text("0;\n1;\n2;\n", encoding="utf-8", newline="\n")
+        (scratch / "bits.txt").write_text(BITS, encoding="utf-8", newline="\n")
+        (scratch / "bits-gray.txt").write_text(BITS_GRAY, encoding="utf-8", newline="\n")
         scripts = {"SCANS": scratch / "scans.txt", "BITS": scratch / "bits.txt", "BITS-GRAY": scratch / "bits-gray.txt"}
         made = {}
         for name, options in VARIANTS.items():

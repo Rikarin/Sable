@@ -95,7 +95,7 @@ def scenes():
     stroke), and the canvas's clips, saves, restores, transforms, blend
     modes and layers."""
     found = []
-    for line in (GOLDEN / "scenes.txt").read_text().splitlines():
+    for line in (GOLDEN / "scenes.txt").read_text(encoding="utf-8").splitlines():
         words = line.split(None, 3)
         if not words or words[0].startswith("#"):
             continue
@@ -1150,7 +1150,7 @@ def resvg(scene, scratch):
         sys.exit("resvg is not installed (or set RESVG)")
     source = scratch / (scene["name"] + ".svg")
     target = scratch / (scene["name"] + ".png")
-    source.write_text(svg(scene))
+    source.write_text(svg(scene), encoding="utf-8", newline="\n")
     subprocess.run([tool, str(source), str(target)], check=True)
     return read_png(target)[2]
 

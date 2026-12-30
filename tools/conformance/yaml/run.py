@@ -81,11 +81,11 @@ def main():
     tally = Tally()
     for (kind, _, case), answer in zip(asked, answers):
         place = case.relative_to(data).as_posix()
-        name = place + " " + (case / "===").read_text().strip()
+        name = place + " " + (case / "===").read_text(encoding="utf-8").strip()
         if (kind, place) in KNOWN:
             tally.skip(kind, KNOWN[kind, place])
             continue
-        expected = (case / "test.event").read_text().rstrip("\n").split("\n")
+        expected = (case / "test.event").read_text(encoding="utf-8").rstrip("\n").split("\n")
         got = answer.split("\t")
         if kind == "events" and (case / "error").exists():
             tally.check("invalid", answer.startswith("error"), f"{name}: {answer}")
@@ -94,7 +94,7 @@ def main():
         elif kind == "stream":
             tally.check("stream", answer == "same", f"{name}: {answer}")
         elif kind in ("json", "encoded"):
-            want = values((case / "in.json").read_text())
+            want = values((case / "in.json").read_text(encoding="utf-8"))
             tally.check(kind, not answer.startswith("error") and json.loads(answer) == want, f"{name}: {answer}, not {want}")
         else:
             tally.check(kind, unstyled(got) == unstyled(expected), f"{name}: {answer}, not {expected}")

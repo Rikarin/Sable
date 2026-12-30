@@ -55,10 +55,10 @@ def main():
     root = Path(__file__).resolve().parent.parent
     for path, text in [(root / "lib/Sable.Core/PowersOfTen.sb", generate_sable())]:
         if sys.argv[1:] == ["--check"]:
-            if path.read_text() != text:
+            if path.read_text(encoding="utf-8") != text:
                 sys.exit(f"{path} is not what tools/float-tables.py writes")
         else:
-            path.write_text(text, newline="\n")
+            path.write_text(text, newline="\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

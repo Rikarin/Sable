@@ -37,7 +37,7 @@ def main():
     for part in ("pkcs8", "pkcs12", "cms", "timestamp", "ocsp"):
         (directory / part).mkdir(parents=True, exist_ok=True)
 
-    (directory / "openssl.cnf").write_text("[req]\ndistinguished_name = name\n[name]\n")
+    (directory / "openssl.cnf").write_text("[req]\ndistinguished_name = name\n[name]\n", encoding="utf-8", newline="\n")
 
     def make(*arguments, data=None):
         run(openssl, directory, *arguments, data=data)
@@ -128,8 +128,8 @@ def main():
     make("req", "-newkey", "rsa:2048", "-nodes", "-keyout", "tsa.key", "-out", "tsa.csr", "-subj", "/CN=Sable Test TSA")
     make("x509", "-req", "-in", "tsa.csr", "-CA", "root.crt", "-CAkey", "root.key", "-out", "tsa.crt", "-days", "7300", "-extfile", "-",
          data=b"keyUsage=critical,digitalSignature\nextendedKeyUsage=critical,timeStamping\nsubjectKeyIdentifier=hash\n")
-    (directory / "serial.txt").write_text("01\n")
-    with open(directory / "openssl.cnf", "a") as configuration:
+    (directory / "serial.txt").write_text("01\n", encoding="utf-8", newline="\n")
+    with open(directory / "openssl.cnf", "a", encoding="utf-8", newline="\n") as configuration:
         configuration.write(
             "[tsa_full]\nserial = serial.txt\nsigner_cert = tsa.crt\nsigner_key = tsa.key\ncerts = root.crt\nsigner_digest = sha256\n"
             "default_policy = 1.2.3.4.1\nother_policies = 1.2.3.4.5\ndigests = sha1, sha256, sha384, sha512\n"
@@ -160,7 +160,7 @@ def main():
              "-set_serial", str(number), "-extfile", "-", data=b"authorityInfoAccess=OCSP;URI:http://ocsp.example/\n")
     (directory / "index.txt").write_text(
         "V\t20500101000000Z\t\t1001\tunknown\t/CN=Sable Test EC\n"
-        "R\t20500101000000Z\t260101000000Z,keyCompromise\t1002\tunknown\t/CN=Sable Test EC\n", newline="\n")
+        "R\t20500101000000Z\t260101000000Z,keyCompromise\t1002\tunknown\t/CN=Sable Test EC\n", newline="\n", encoding="utf-8")
     ask = ["ocsp", "-issuer", "root.crt"]
     make(*ask, "-cert", "ocsp/good.crt", "-reqout", "ocsp/request.der")
     make(*ask, "-sha256", "-cert", "ocsp/good.crt", "-cert", "ocsp/revoked.crt", "-cert", "ocsp/unknown.crt", "-no_nonce", "-reqout", "ocsp/request-all.der")

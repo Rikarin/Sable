@@ -138,7 +138,7 @@ def cores():
         found = {}
         for processor in sorted(os.sched_getaffinity(0)):
             topology = pathlib.Path(f"/sys/devices/system/cpu/cpu{processor}/topology/thread_siblings_list")
-            core = topology.read_text().strip() if topology.exists() else str(processor)
+            core = topology.read_text(encoding="utf-8").strip() if topology.exists() else str(processor)
             found.setdefault(core, []).append(processor)
 
         return list(found.values())
@@ -230,12 +230,12 @@ def quartiles(values):
 
 def processor_name():
     if pathlib.Path("/proc/cpuinfo").exists():
-        found = re.search(r"model name\s*: (.*)", pathlib.Path("/proc/cpuinfo").read_text())
+        found = re.search(r"model name\s*: (.*)", pathlib.Path("/proc/cpuinfo").read_text(encoding="utf-8"))
         if found:
             return found[1]
 
     if sys.platform == "darwin":
-        return subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip()
+        return subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True, encoding="utf-8").stdout.strip()
 
     return platform.processor()
 

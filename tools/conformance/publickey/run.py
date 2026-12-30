@@ -153,7 +153,7 @@ def main():
     parser.add_argument("data", type=pathlib.Path)
     arguments = parser.parse_args()
     for file in sorted(arguments.data.rglob("testvectors_v1/*.json")):
-        data = json.loads(file.read_text())
+        data = json.loads(file.read_text(encoding="utf-8"))
         for each in data["testGroups"]:
             group(file.name, each.get("type"), each)
     answers = common.ask(common.build(HERE / "answer.sb"), [line for _, line, _, _ in asked])

@@ -135,7 +135,7 @@ def composite(animated, directory):
     WebPAnimDecoder puts them together: a key frame on a cleared canvas, and
     another blended only where it is not opaque and the frame before did
     not clear."""
-    info = subprocess.run(["webpmux", "-info", str(animated)], check=True, capture_output=True, text=True).stdout
+    info = subprocess.run(["webpmux", "-info", str(animated)], check=True, capture_output=True, text=True, encoding="utf-8").stdout
     rows = [line.split() for line in info.splitlines() if re.match(r"\s*\d+:", line)]
     canvas = [(0, 0, 0, 0)] * (WIDTH * HEIGHT)
     shown = []
@@ -210,11 +210,11 @@ def bench():
     lines = [text[i:i + 96] for i in range(0, len(text), 96)]
     for name, quote in [("webp-decode-lossy.sb", '"'), ("webp-decode-lossy.cs", '"')]:
         path = BENCH / name
-        code = path.read_text()
+        code = path.read_text(encoding="utf-8")
         start = code.index("// sample start\n") + len("// sample start\n")
         end = code.index("    // sample end")
         body = "".join(f"    {quote}{line}{quote},\n" for line in lines)
-        path.write_text(code[:start] + body + code[end:])
+        path.write_text(code[:start] + body + code[end:], encoding="utf-8", newline="\n")
     print(f"wrote {len(lines)} lines of base64 to {BENCH}")
 
 

@@ -136,10 +136,10 @@ def main():
     path = Path(__file__).resolve().parent.parent / "lib/Sable.Math/ZigguratTables.sb"
     text = generate()
     if sys.argv[1:] == ["--check"]:
-        if path.read_text() != text:
+        if path.read_text(encoding="utf-8") != text:
             sys.exit(f"{path} is not what tools/ziggurat-tables.py writes")
     else:
-        path.write_text(text)
+        path.write_text(text, encoding="utf-8", newline="\n")
 
 
 if __name__ == "__main__":

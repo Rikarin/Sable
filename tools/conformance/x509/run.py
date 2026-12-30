@@ -53,7 +53,7 @@ def main():
     arguments = parser.parse_args()
     tally = common.Tally()
     asked = []
-    for case in json.loads(arguments.data.read_text())["testcases"]:
+    for case in json.loads(arguments.data.read_text(encoding="utf-8"))["testcases"]:
         part = case["id"].split("::")[0]
         reason = CASES.get(case["id"]) or next((FEATURES[each] for each in case["features"] or [] if each in FEATURES), None)
         if reason:

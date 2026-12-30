@@ -114,8 +114,8 @@ def lines_of(tree, module):
 
 
 def commit(tree):
-    head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=tree, capture_output=True, text=True).stdout.strip()
-    dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=tree, capture_output=True, text=True).stdout.strip()
+    head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=tree, capture_output=True, text=True, encoding="utf-8").stdout.strip()
+    dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=tree, capture_output=True, text=True, encoding="utf-8").stdout.strip()
     return head + ("+" if dirty else "")
 
 
@@ -215,8 +215,8 @@ def measure_all(measures, scratch, lsp):
 
     if lsp and measures.wanted("lsp"):
         print("  running tools/lsp-bench.py", flush=True)
-        done = subprocess.run([sys.executable, str(ROOT / "tools" / "lsp-bench.py"), "--files", "60", "--server", measures.sable],
-                              cwd=ROOT, capture_output=True, text=True, timeout=LIMIT)
+        done = subprocess.run([sys.executable, "-X", "utf8", str(ROOT / "tools" / "lsp-bench.py"), "--files", "60", "--server", measures.sable],
+                              cwd=ROOT, capture_output=True, text=True, timeout=LIMIT, encoding="utf-8")
         print(done.stdout)
         # 1 is a p95 over the target, a measure like the rest; anything else
         # is a failure (2: a server that did not answer, or did not exit),

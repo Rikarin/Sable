@@ -12,12 +12,14 @@ what tools/conformance/compression/run.py makes of a compressor that fails, and
 the conformance scripts of data that is not there;
 what tools/bench/compare.py makes of a time the system measures as 0, and what
 fails its comparison with a base; where tools/bench/arc_overhead.py finds
-nothing to measure; and what
+nothing to measure; which text the scripts of tools/ read or write in the
+system's encoding; and what
 tools/bench/sizes.py reads of a program's file, and which growth it fails.
 
     python -I tools/tools_tests.py
 """
 
+import ast
 import contextlib
 import gzip
 import importlib.util
@@ -92,10 +94,10 @@ time.sleep(600)
 
 def runs(pid):
     if os.name == "nt":
-        listed = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"], capture_output=True, text=True).stdout
+        listed = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
         return f'"{pid}"' in listed
     # One that has ended and that nobody has waited for yet is no longer run.
-    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, encoding="utf-8").stdout.strip()
     return state != "" and not state.startswith("Z")
 
 
@@ -774,6 +776,54 @@ class ACompressorThatFailsAtOneLevel(unittest.TestCase):
         self.assertEqual(self.tallied(None), [[10, 0], [10, 0]])
         self.assertEqual(self.tallied(5), [[9, 1], [10, 0]])
         self.assertEqual(self.tallied(0), [[9, 1], [10, 0]])
+
+
+def in_the_systems_encoding(source):
+    """The lines of a script that read or write text and name no encoding,
+    which is then the system's: Windows' is not UTF-8."""
+    lines = []
+    for call in ast.walk(ast.parse(source)):
+        if not isinstance(call, ast.Call):
+            continue
+        named = {keyword.arg: keyword.value for keyword in call.keywords}
+        of = ast.unparse(call.func.value) if isinstance(call.func, ast.Attribute) else ""
+        name = call.func.attr if of else getattr(call.func, "id", "")
+        if name == "read_text":
+            text = not call.args
+        elif name == "write_text":
+            text = len(call.args) < 2
+        elif name == "open" and of not in ("Image", "gzip", "os", "tarfile"):
+            # A path's own 'open' has the mode first.
+            mode = [*call.args[0 if of else 1:], named.get("mode")][0]
+            text = mode is None or "b" not in ast.unparse(mode)
+        else:
+            text = name in ("Popen", "check_output", "run") and ("text" in named or "universal_newlines" in named)
+        if text and "encoding" not in named:
+            lines.append(call.lineno)
+    return sorted(lines)
+
+
+class TextIsUtf8(unittest.TestCase):
+    def test_every_script_names_it(self):
+        found = [f"{path.relative_to(HERE).as_posix()}:{line}" for path in sorted(pathlib.Path(HERE).rglob("*.py"))
+                 for line in in_the_systems_encoding(path.read_text(encoding="utf-8"))]
+        self.assertEqual(found, [], "these read or write text with no encoding=\"utf-8\"")
+
+    def test_what_names_none_is_found(self):
+        source = """path.read_text()
+path.write_text(text)
+open(path)
+open(path, "w")
+path.open("a")
+subprocess.run(command, text=True)
+path.read_text(encoding="utf-8")
+path.write_text(text, "utf-8")
+open(path, "rb")
+path.open("wb")
+subprocess.run(command, capture_output=True)
+Image.open(path)
+"""
+        self.assertEqual(in_the_systems_encoding(source), [1, 2, 3, 4, 5, 6])
 
 
 class CountsThatAreNotMeasured(unittest.TestCase):

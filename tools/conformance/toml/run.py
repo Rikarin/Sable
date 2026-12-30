@@ -60,7 +60,7 @@ def main():
     parser.add_argument("--version", default="1.1.0")
     arguments = parser.parse_args()
     tests = arguments.data / "tests"
-    names = [name for name in (tests / f"files-toml-{arguments.version}").read_text().split() if name.endswith(".toml")]
+    names = [name for name in (tests / f"files-toml-{arguments.version}").read_text(encoding="utf-8").split() if name.endswith(".toml")]
     answers = ask(build(pathlib.Path(__file__).resolve().parent / "answer.sb"), [str((tests / name).resolve()) for name in names])
     tally = Tally()
     for name, answer in zip(names, answers):
@@ -68,7 +68,7 @@ def main():
         if kind == "invalid":
             tally.check(kind, answer.startswith("error"), f"{name}: {answer[:300]}")
             continue
-        expected = json.loads((tests / name).with_suffix(".json").read_text())
+        expected = json.loads((tests / name).with_suffix(".json").read_text(encoding="utf-8"))
         passed = answer.startswith("{") and same(expected, json.loads(answer))
         tally.check(kind, passed, f"{name}: {answer[:300]}, not {json.dumps(expected)[:300]}")
     tally.finish()

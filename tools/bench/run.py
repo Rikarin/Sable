@@ -38,13 +38,13 @@ def benchmarks():
 
 
 def commit():
-    head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
-    dirty = subprocess.run(["git", "status", "--porcelain"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+    head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True, text=True, encoding="utf-8").stdout.strip()
+    dirty = subprocess.run(["git", "status", "--porcelain"], cwd=ROOT, capture_output=True, text=True, encoding="utf-8").stdout.strip()
     return head + ("+" if dirty else "")
 
 
 def stats(executable):
-    result = subprocess.run([executable], env={**os.environ, "SABLE_STATS": "1"}, capture_output=True, text=True, check=True)
+    result = subprocess.run([executable], env={**os.environ, "SABLE_STATS": "1"}, capture_output=True, text=True, check=True, encoding="utf-8")
     for line in result.stderr.splitlines():
         if line.startswith("sable: allocations"):
             parts = line.replace(",", "").split()
@@ -92,7 +92,7 @@ def main():
 
     if arguments.record:
         new = not HISTORY.exists()
-        with HISTORY.open("a") as history:
+        with HISTORY.open("a", encoding="utf-8", newline="\n") as history:
             if new:
                 history.write(HEADER)
             today = datetime.date.today().isoformat()

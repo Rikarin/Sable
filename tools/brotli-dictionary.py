@@ -33,7 +33,7 @@ def check(name, data, length, crc):
 
 
 def main():
-    text = pathlib.Path(sys.argv[1]).read_text()
+    text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
     start = text.index("Appendix A.  Static Dictionary Data")
     transforms_at = text.index("Appendix B.  List of Word Transformations", start)
     words = "".join(re.findall(r"^ {6}([0-9a-f]+)$", text[start:transforms_at], re.M))
@@ -71,7 +71,7 @@ def main():
 const brotliData = """
 {lines}
 """
-''')
+''', encoding="utf-8", newline="\n")
 
 
 main()

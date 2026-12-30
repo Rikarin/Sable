@@ -1314,8 +1314,9 @@ bound by the one that binds from its directory, the other mapping its
 typedefs to what they name. A function C gives a symbol of its own
 (`__asm__("open64")`) is linked, or looked up, by that. A function of a calling convention that is
 not the target's for C (`vectorcall`, `ms_abi` but on Windows) is not bound,
-and a pointer to one is a `RawPtr`. What cannot cross (`va_list`, a block, a macro of a type Sable
-has no constant of, or whose text is not UTF-8) is listed in a comment.
+and a pointer to one is a `RawPtr`. What cannot cross (`va_list`, a block, a variable, a `static` function, a macro
+of a type Sable has no constant of, or whose text is not UTF-8) is listed in a
+comment.
 
 A class AppKit or Foundation calls back — an `NSView` that is an
 `NSTextInputClient`, an accessibility element — is defined at run time,

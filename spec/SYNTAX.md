@@ -406,7 +406,8 @@ to one of the same element types, in the same order, with labels added or
 taken away, so `let p: (from: Int, to: Int) = (1, 3)` holds, `(Int, Int)` takes
 `p` back, and `p == (1, 3)` compares them. Labels never reorder: where both
 tuples name an element, the names must be the same, so `(a: 1, b: 2)` is no
-`(b: Int, a: Int)`. The same holds of tuples within tuples.
+`(b: Int, a: Int)`. The same holds of tuples within tuples. A label is of one
+element: `(a: 1, a: 2)` and `(a: Int, a: Int)` are errors (S2000).
 
 ### Type aliases
 

@@ -11,7 +11,8 @@
 # <output-directory>: it carries the library and the runtime in itself, so
 # the package is sable (sable.exe), the library it emits code through
 # (sable-llvm.so, .dylib or .dll, #926) beside it with its licenses in
-# licenses/llvm/, and its cache. Then prebuilds the host's
+# licenses/llvm/, those of the data the library's tables are made from in
+# licenses/, and its cache. Then prebuilds the host's
 # build-cache entries into <output-directory>/cache with `sable cache warm
 # --output`: the runtime's bitcode in each profile (minimal, standard, full),
 # which clang on this machine makes and every build compiles its runtime
@@ -138,6 +139,8 @@ mkdir -p "$output/licenses/llvm"
 cp "$built" "$sable"
 cp "$llvm/$library" "$output/$library"
 cp "$llvm"/licenses/* "$output/licenses/llvm/"
+# Of the data and the sources the library's tables are made from.
+cp "$(cd "$(dirname "$0")/../.." && pwd)"/licenses/*.txt "$output/licenses/"
 
 case $rid in
     win-*)

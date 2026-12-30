@@ -343,4 +343,6 @@ and the tools that help when working on it.
 
 Sable is licensed under the [Apache License 2.0](LICENSE). Test data from
 other projects keeps its own license, which lies beside it, as in
-[tests/lib/Sable.Drawing/shaping](tests/lib/Sable.Drawing/shaping/).
+[tests/lib/Sable.Drawing/shaping](tests/lib/Sable.Drawing/shaping/), and
+[licenses](licenses/) has those of the data the library's tables are made
+from.

@@ -175,7 +175,10 @@ async function build(context, folder, configuration, token) {
   /** @type {string[]} */
   let args;
   let cwd;
+  /** Where the program will be; of a package, the build says. @type {string | undefined} */
   let executable;
+  /** @type {string | undefined} */
+  let root;
   if (program) {
     const storage = context.storageUri?.fsPath ?? context.globalStorageUri.fsPath;
     const directory = path.join(storage, "debug");
@@ -184,17 +187,21 @@ async function build(context, folder, configuration, token) {
     args = ["build", program, "-g", "-o", executable];
     cwd = path.dirname(program);
   } else {
-    const root = typeof configuration.package === "string" ? configuration.package
+    root = typeof configuration.package === "string" ? configuration.package
       : typeof configuration.cwd === "string" && sable.manifestIn(configuration.cwd) ? configuration.cwd
         : folder?.uri.fsPath;
     if (!root || !sable.manifestIn(root)) {
       throw new Error("no package to debug: set 'program' to a .sb file, or 'package' to a directory with a package.sb");
     }
 
-    const bin = typeof configuration.bin === "string" ? configuration.bin : sable.packageName(root);
-    args = ["build", ...(typeof configuration.bin === "string" ? ["--bin", configuration.bin] : []), ...(Array.isArray(configuration.buildArgs) ? configuration.buildArgs : [])];
+    args = [
+      "build",
+      ...(typeof configuration.bin === "string" ? ["--bin", configuration.bin] : []),
+      ...(Array.isArray(configuration.buildArgs) ? configuration.buildArgs : []),
+      "--message-format",
+      "json",
+    ];
     cwd = root;
-    executable = path.join(root, "target", "dev", (bin ?? "main") + (process.platform === "win32" ? ".exe" : ""));
   }
 
   const output = sable.channel();
@@ -203,7 +210,8 @@ async function build(context, folder, configuration, token) {
     { location: vscode.ProgressLocation.Window, title: "Sable: building for the debugger" },
     () => sable.run(args, { cwd, token }),
   );
-  output.append(result.stdout);
+  const messages = root ? messagesIn(result.stdout) : [];
+  output.append(root ? messages.map(shown).join("") : result.stdout);
   output.append(result.stderr);
   if (result.code !== 0) {
     output.show(true);
@@ -211,7 +219,60 @@ async function build(context, folder, configuration, token) {
     return undefined;
   }
 
-  return executable;
+  return root ? chooseBuilt(root, messages, configuration.bin) : executable;
+}
+
+/**
+ * A line of `sable build --message-format json`: an executable built is an
+ * `artifact`; a diagnostic has its text as `rendered`, a message as `text`.
+ * @typedef {{ type: string, kind?: string, package?: string, name?: string, path?: string, text?: string, rendered?: string }} BuildMessage
+ */
+
+/**
+ * @param {string} printed
+ * @returns {BuildMessage[]}
+ */
+function messagesIn(printed) {
+  return printed.split(/\r?\n/).flatMap((line) => {
+    try {
+      return line.startsWith("{") ? [JSON.parse(line)] : [];
+    } catch {
+      return [];
+    }
+  });
+}
+
+/**
+ * What a message of a build says to a person: nothing, for its progress.
+ * @param {BuildMessage} message
+ */
+function shown(message) {
+  const text = message.rendered ?? (message.type === "message" ? message.text : undefined);
+  return text === undefined ? "" : `${text}\n`;
+}
+
+/**
+ * The executable to debug among those a build of the package at `root` says
+ * it made: the one asked for, the only one, or the one the user picks.
+ * @param {string} root
+ * @param {BuildMessage[]} messages
+ * @param {unknown} bin
+ * @returns {Promise<string | undefined>}
+ */
+async function chooseBuilt(root, messages, bin) {
+  const built = messages.filter((m) => m.type === "artifact" && m.kind === "executable" && m.path && (typeof bin !== "string" || m.name === bin));
+  if (built.length === 0) {
+    throw new Error(`the build of '${root}' made no ${typeof bin === "string" ? `program '${bin}'` : "program"} to debug`);
+  }
+
+  const chosen = built.length === 1
+    ? built[0].path
+    : (await vscode.window.showQuickPick(built.map((m) => ({ label: m.name ?? "", description: m.path })), { title: "Debug which program?" }))?.description;
+  if (chosen && !fs.existsSync(chosen)) {
+    throw new Error(`the build says it made '${chosen}', which is not there`);
+  }
+
+  return chosen;
 }
 
 module.exports = { register };

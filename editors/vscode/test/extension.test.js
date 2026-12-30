@@ -1408,3 +1408,52 @@ test("in a member of a workspace, tests, coverage and a task's diagnostics are o
   await run(["check", "loose.sb"], lib);
   assert.deepEqual([...listed.keys()], [path.join(lib, "loose.sb")]);
 });
+
+test("the program debugged is the one the build says it made", async () => {
+  const root = tree({ "workspace.sb": "", "app/package.sb": PACKAGE, "alone/package.sb": PACKAGE, "target/dev/renamed": "", "target/dev/tool": "", "alone/target/release/demo": "" });
+  const [app, alone] = [path.join(root, "app"), path.join(root, "alone")];
+  const made = (name, file) => `if (!args.includes("--bin") || args.includes(${JSON.stringify(name)})) {
+  print({ type: "artifact", kind: "executable", package: "demo", name: ${JSON.stringify(name)}, path: ${JSON.stringify(file)}, profile: "dev" });
+}
+`;
+  const compiling = 'print({ type: "progress", what: "build" }); print({ type: "message", text: "   Compiling demo" });\n';
+  const calls = answering(app, { build: compiling + made("renamed", path.join(root, "target", "dev", "renamed")) });
+  const callsAlone = answering(alone, { build: compiling + made("demo", path.join(alone, "target", "release", "demo")) });
+  /** @type {any} */
+  const world = { folders: [root], settings: { "sable.path": process.execPath }, extensions: ["llvm-vs-code-extensions.lldb-dap"] };
+  const { modules, recorded } = load(world);
+  modules.debug.register(context(scratch("sable-debug-")));
+  const resolver = recorded.debugProviders[0].provider;
+  const resolve = (configuration) => resolver.resolveDebugConfigurationWithSubstitutedVariables(undefined, { type: "sable", request: "launch", name: "x", ...configuration });
+
+  // A member's program is in the workspace's target/, and named as its target is.
+  const member = await resolve({ package: app });
+  assert.equal(member.program, path.join(root, "target", "dev", "renamed"));
+  assert.equal(member.cwd, app);
+  assert.deepEqual(calls(), [["build", "--message-format", "json"]]);
+  assert.match(modules.sable.logged(), /^ {3}Compiling demo$/m);
+  assert.doesNotMatch(modules.sable.logged(), /progress/);
+
+  // Another profile.
+  assert.equal((await resolve({ package: alone, buildArgs: ["--release"] })).program, path.join(alone, "target", "release", "demo"));
+  assert.deepEqual(callsAlone(), [["build", "--release", "--message-format", "json"]]);
+
+  // Several: which one is asked, unless 'bin' says it; none chosen, none started.
+  answering(app, { build: made("renamed", path.join(root, "target", "dev", "renamed")) + made("tool", path.join(root, "target", "dev", "tool")) });
+  const offered = [];
+  world.pick = (items) => (offered.push(items.map((i) => i.label)), items[1]);
+  assert.equal((await resolve({ package: app })).program, path.join(root, "target", "dev", "tool"));
+  assert.deepEqual(offered, [["renamed", "tool"]]);
+  assert.equal((await resolve({ package: app, bin: "renamed" })).program, path.join(root, "target", "dev", "renamed"));
+  assert.equal(offered.length, 1);
+  world.pick = () => undefined;
+  assert.equal(await resolve({ package: app }), undefined);
+  assert.equal(recorded.messages.length, 0);
+
+  // Nothing built to debug, or a program that is not there: an error, not a session.
+  assert.equal(await resolve({ package: app, bin: "other" }), undefined);
+  assert.match(recorded.messages.pop().text, /made no program 'other' to debug/);
+  fs.rmSync(path.join(root, "target", "dev", "renamed"));
+  assert.equal(await resolve({ package: app, bin: "renamed" }), undefined);
+  assert.match(recorded.messages.pop().text, /which is not there/);
+});

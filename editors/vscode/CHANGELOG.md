@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Debugging starts the program the build says it made: that of a workspace's member, of a target with
+  a name of its own, or of another profile (`"buildArgs": ["--release"]`). Of several, it asks which.
 - In a member of a workspace, tests, coverage and a task's diagnostics are on the files they are of,
   which `sable` names from the workspace's root.
 - A breakpoint's condition in a `sable` session is read as Sable alone. lldb read it as C where it

@@ -3630,8 +3630,9 @@ be asked for again without lowering what asks (`SilUnit.wanted`,
 asked for by the body that holds it, which is reached with it. A place is in a name's
 fingerprint only where code a body lowers carries it (a generic's body, a
 field's initial value), so a line added above a declaration reaches only
-the bodies that lower its code. The parts of the files with no body reached are kept whole. Of a
-file with one, only the bodies reached are bound, checked and lowered
+the bodies that lower its code. The parts of the files with no body reached are kept whole; a changed file
+that has no body (structs, constants) reaches by the names it declares, as any
+other does (#4385). Of a file with one, only the bodies reached are bound, checked and lowered
 (`Compilation.keepsBody`, `SilUnit.keepsBody`): the others are declared,
 as checked before, with what root inference said of them last as #1057's
 promises, and their SIL is read from the part's saved SIL, moved by the

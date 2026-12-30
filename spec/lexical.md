@@ -220,15 +220,19 @@ Each is an ordinary name today, and a warning where a name is declared (S0031).
 
 ```
 IntegerLiteral = DecimalLit | HexLit | OctalLit | BinaryLit
-DecimalLit     = Digit { Digit | "_" }
-HexLit         = ( "0x" | "0X" ) HexDigit { HexDigit | "_" }
-OctalLit       = ( "0o" | "0O" ) OctalDigit { OctalDigit | "_" }
-BinaryLit      = ( "0b" | "0B" ) BinDigit { BinDigit | "_" }
+DecimalLit     = Digit { [ "_" ] Digit }
+HexLit         = ( "0x" | "0X" ) HexDigits
+HexDigits      = HexDigit { [ "_" ] HexDigit }
+OctalLit       = ( "0o" | "0O" ) OctalDigit { [ "_" ] OctalDigit }
+BinaryLit      = ( "0b" | "0B" ) BinDigit { [ "_" ] BinDigit }
 ```
 
-Underscores are separators and may not lead. Default type is `Int`; the type
-is adjusted by context (`let x: U8 = 200`). A literal that does not fit its
-inferred type is a compile error, not a wrap.
+An underscore is a separator and stands between two digits, in the fraction and
+the exponent of a float too: one that leads a run of digits or stands next to
+another is an error (S0012), as is one that ends a run (S0013).
+
+Default type is `Int`; the type is adjusted by context (`let x: U8 = 200`). A
+literal that does not fit its inferred type is a compile error, not a wrap.
 
 Suffixes are **not** supported — use a type annotation or `as`.
 

@@ -703,7 +703,7 @@ public final class Lexer {
                 position += 1
             }
 
-            if Lexer.isDigit(current) {
+            if isDigitRunAhead() {
                 isFloat = true
                 scanDigitRun(10)
             } else {
@@ -713,7 +713,7 @@ public final class Lexer {
 
         let literal = textBetween(start, position)
         let span = TextSpan(from: start, to: position)
-        checkUnderscores(literal, span)
+        checkUnderscores(literal, span, 10)
         checkNoTrailingDigits(start, 10)
         let cleaned = Lexer.withoutUnderscores(literal)
 
@@ -748,12 +748,12 @@ public final class Lexer {
         scanDigitRun(radix)
         let span = TextSpan(from: start, to: position)
         let digits = textBetween(digitsStart, position)
-        if digits.isEmpty {
+        if digits.utf8.allSatisfy({ $0 == 0x5F }) {
             report(.ERR_NumericLiteralNoDigits, span, "expected at least one base-\(radix) digit after '\(textBetween(start, digitsStart))'")
             return Scanned(.IntegerLiteralToken, .Integer(0))
         }
 
-        checkUnderscores(textBetween(start, position), span)
+        checkUnderscores(textBetween(start, position), span, radix)
         checkNoTrailingDigits(start, radix)
         return Scanned(.IntegerLiteralToken, .Integer(parseRadix(digits, radix, span)))
     }
@@ -798,9 +798,9 @@ public final class Lexer {
                 position += 1
             }
 
-            let expStart = position
+            let hasDigits = isDigitRunAhead()
             scanDigitRun(10)
-            if position == expStart {
+            if !hasDigits {
                 report(.ERR_HexFloatNeedsExponent, TextSpan(from: start, to: position), "hexadecimal floating-point literal requires digits after 'p'")
             }
         } else if isFloat {
@@ -809,7 +809,7 @@ public final class Lexer {
 
         let span = TextSpan(from: start, to: position)
         let literal = textBetween(start, position)
-        checkUnderscores(literal, span)
+        checkUnderscores(literal, span, 16)
 
         // A hexadecimal float needs a digit before its point as well as
         // after it, and underscores are no digits.
@@ -862,41 +862,59 @@ public final class Lexer {
         }
     }
 
-    fn checkUnderscores(_ literal: String, _ span: TextSpan) {
-        let digits = literal.utf8
-        if !digits.isEmpty && digits[digits.count - 1] == 0x5F {
-            report(.ERR_TrailingUnderscoreInNumber, span, "numeric literal may not end with '_'")
+    /// Whether digits follow, a '_' before them or not, which is an error
+    /// said of the whole literal (checkUnderscores).
+    fn isDigitRunAhead() -> Bool {
+        var i = position
+        while i < length && bytes[i] == 0x5F {
+            i += 1
         }
 
-        // "Underscores are separators and may not lead" (spec/lexical.md §6).
-        if Lexer.leadsWithUnderscore(literal) {
-            report(.ERR_LeadingUnderscoreInNumber, span, "'_' is a separator in a numeric literal, so it may not lead a digit run")
-        }
+        return i < length && Lexer.isDigit(bytes[i])
     }
 
-    static fn leadsWithUnderscore(_ literal: String) -> Bool {
+    /// Holds each run of digits of a literal, the whole part, the fraction
+    /// and the exponent, to the one rule there is: a '_' stands between two
+    /// digits (spec/lexical.md §6). A run with no digit is another error's.
+    fn checkUnderscores(_ literal: String, _ span: TextSpan, _ radix: Int) {
         let digits = literal.utf8
-        let count = digits.count
+        if !digits.contains(0x5F) {
+            return
+        }
+
+        var (leads, ends, doubled) = (false, false, false)
         // '0x', '0o' and '0b' are the prefix, not a run of digits.
-        var start = 0
-        if count > 1 && digits[0] == 0x30 {
-            let p = digits[1]
-            if p == 0x78 || p == 0x58 || p == 0x6F || p == 0x4F || p == 0x62 || p == 0x42 {
-                start = 2
+        var start = radix == 10 ? 0 : 2
+        while start < digits.count {
+            var end = start
+            var hasDigit = false
+            while end < digits.count && (digits[end] == 0x5F || Lexer.isRadixDigit(digits[end], radix)) {
+                hasDigit = hasDigit || digits[end] != 0x5F
+                end += 1
             }
+
+            if hasDigit {
+                leads = leads || digits[start] == 0x5F
+                ends = ends || digits[end - 1] == 0x5F
+                for i in start + 1..<end where digits[i] == 0x5F && digits[i - 1] == 0x5F {
+                    doubled = true
+                }
+            }
+
+            start = end + 1
         }
 
-        for i in start..<count {
-            if digits[i] != 0x5F {
-                continue
-            }
-
-            if i == start || !Lexer.isRadixDigit(digits[i - 1], 16) {
-                return true
-            }
+        if leads {
+            report(.ERR_MisplacedUnderscoreInNumber, span, "'_' is a separator in a numeric literal, so it may not lead a digit run")
         }
 
-        return false
+        if doubled {
+            report(.ERR_MisplacedUnderscoreInNumber, span, "'_' is a separator in a numeric literal, so only one may stand between two digits")
+        }
+
+        if ends {
+            report(.ERR_TrailingUnderscoreInNumber, span, "'_' is a separator in a numeric literal, so it may not end a digit run")
+        }
     }
 
     fn parseRadix(_ digits: String, _ radix: Int, _ span: TextSpan) -> U128 {

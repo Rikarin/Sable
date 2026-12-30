@@ -12,12 +12,16 @@ import Sable.Concurrency
 import Sable.Diagnostics
 import Sable.IO
 
+/// What writes a diagnostic of a file, or of none known, where it is not to
+/// be as LibraryGenerators.format does.
+alias DiagnosticWriter = (SableDiagnostic, SourceFile?) -> String
+
 extension Pipeline {
-    /// The program's errors, each formatted against its file: what the
+    /// The program's errors, each written by 'written': what the
     /// library's generators report for it, else what checking it reports,
     /// else what computing its constants reports. No entry point is needed.
-    static fn check(_ given: SourceFile[]) -> String[] {
-        return Pipeline.diagnose(given).errors
+    static fn check(_ given: SourceFile[], as written: @escaping DiagnosticWriter) -> String[] {
+        return Pipeline.diagnose(given, as: written).errors
     }
 
     /// The files but those 'standard' picks: which bodies to check, every
@@ -68,9 +72,9 @@ extension Pipeline {
 
     /// Type-checks a program: its errors, and the warnings about its own
     /// files. Pipeline.Diagnose.
-    static fn diagnose(_ given: SourceFile[], timings: BuildTimings? = none) -> (errors: String[], warnings: String[]) {
+    static fn diagnose(_ given: SourceFile[], timings: BuildTimings? = none, as written: DiagnosticWriter? = none) -> (errors: String[], warnings: String[]) {
         var started = BuildTimings.start(timings)
-        let (program, reported, warned) = LibraryGenerators.expand(given)
+        let (program, reported, warned) = LibraryGenerators.expand(given, as: written)
         BuildTimings.end(timings, "library generators", started)
         if !reported.isEmpty {
             return (errors: reported, warnings: warned)
@@ -81,10 +85,10 @@ extension Pipeline {
         let symbols = Library.symbolsFor(program, standard, program[0].options)
         BuildTimings.end(timings, "library source", started)
         let compilation = Pipeline.declared(program, standard, symbols, timings: timings)
-        var errors = Pipeline.errorsOf(compilation, program, timings: timings).errors
+        var errors = Pipeline.errorsOf(compilation, program, timings: timings, as: written).errors
         started = BuildTimings.start(timings)
         if errors.isEmpty {
-            errors = Pipeline.constantErrors(compilation, program)
+            errors = Pipeline.constantErrors(compilation, program, as: written)
         }
 
         BuildTimings.end(timings, "constants", started)
@@ -268,7 +272,7 @@ extension Pipeline {
     /// those edited since are checked. 'noting': where to note what this one
     /// lowers; 'bodies' is what either came to, where nothing was found wrong.
     /// Pipeline.Errors.
-    static fn errorsOf(_ compilation: Compilation, _ program: SourceFile[], before: CheckedProgram? = none, packages: KnownPackages? = none, edit: BodiesEdit? = none, noting: CheckNoting? = none, timings: BuildTimings? = none)
+    static fn errorsOf(_ compilation: Compilation, _ program: SourceFile[], before: CheckedProgram? = none, packages: KnownPackages? = none, edit: BodiesEdit? = none, noting: CheckNoting? = none, timings: BuildTimings? = none, as written: DiagnosticWriter? = none)
         -> (errors: String[], kept: Set<SourceFile>, warnings: PlacedWarning[], held: Set<String>, functions: CheckedFunctions?, heldFiles: Set<String>, bodies: CheckedBodies?) {
         let steps = BuildSteps.current
         let binding = steps.begin(.Bind, counts: "files", total: compilation.syntaxTrees.count)
@@ -346,7 +350,7 @@ extension Pipeline {
             compilation.phaseSink = none
         }
 
-        let errors = Pipeline.formatted(found, program, among: compilation.syntaxTrees)
+        let errors = Pipeline.formatted(found, program, among: compilation.syntaxTrees, as: written)
         if !errors.isEmpty {
             return (errors: errors, kept: kept, warnings: warnings, held: held.names, functions: none, heldFiles: Set(), bodies: none)
         }
@@ -448,7 +452,7 @@ extension Pipeline {
             }
         }
 
-        return (errors: Pipeline.formatted(checked, program, among: compilation.syntaxTrees), kept: kept, warnings: warnings, held: held.names, functions: library == none ? none : lowered,
+        return (errors: Pipeline.formatted(checked, program, among: compilation.syntaxTrees, as: written), kept: kept, warnings: warnings, held: held.names, functions: library == none ? none : lowered,
             heldFiles: Set(held.files.map { $0.path }), bodies: bodies)
     }
 
@@ -483,7 +487,7 @@ extension Pipeline {
 
     /// What computing the constants and running the comptime blocks
     /// reports (SYNTAX.md §21). Pipeline.constantErrors.
-    static fn constantErrors(_ compilation: Compilation, _ program: SourceFile[]) -> String[] {
+    static fn constantErrors(_ compilation: Compilation, _ program: SourceFile[], as written: DiagnosticWriter? = none) -> String[] {
         var found: (order: Int, start: Int, index: Int, diagnostic: SableDiagnostic, tree: SourceFile)[] = []
         for (diagnostic, tree) in SilGen.evaluateConstants(compilation) {
             if diagnostic.severity != .Error {
@@ -508,7 +512,9 @@ extension Pipeline {
 
         var errors: String[] = []
         for error in found {
-            if error.order != .max && error.diagnostic.span.end <= error.tree.length {
+            if let write = written {
+                errors.append(write(error.diagnostic, error.order == .max ? none : error.tree))
+            } else if error.order != .max && error.diagnostic.span.end <= error.tree.length {
                 errors.append(LibraryGenerators.format(error.diagnostic, error.tree, among: compilation.syntaxTrees))
             } else {
                 errors.append("error[\(error.diagnostic.id)] in the standard library: \(error.diagnostic.message)")

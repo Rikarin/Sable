@@ -601,8 +601,11 @@ json/generators/tests/nested-types/
 `sable test` runs the package's generators over each case, as for a package
 whose files are the case's `.sb` files, and compares what they write and
 report with `expected/`. A difference fails the test and shows both
-versions. `sable test --bless` writes `expected/` from what the generators
-produce, to start a case or to accept a change after reading the diff.
+versions, and names what they would not show: a blank at a line's end, a line
+break fewer. Lines may end with LF or CR LF in either. `sable test --bless`
+writes `expected/` from what the generators produce, to start a case or to
+accept a change after reading the diff; where it cannot write all of it, the
+case fails and `expected/` is as it was.
 
 A case is a test of the run, named `generators/tests/<case>`, and runs before
 the package's `@test` functions: names, `--filter` and `--exact` select it,

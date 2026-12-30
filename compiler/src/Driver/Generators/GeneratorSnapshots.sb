@@ -3,8 +3,6 @@ module Main
 // Snapshot tests of a package's generators (docs/08 §8.8): each directory
 // under 'generators/tests/' is a case, whose '.sb' files the package's
 // generators run over, compared with its 'expected/'.
-//
-// Its regular expressions (headLine, whereLine) are scanned for by hand.
 
 import Compiler.CodeGen
 import Compiler.Symbols
@@ -83,7 +81,7 @@ struct SnapshotCases {
                 do {
                     let actual = try GeneratorSnapshots.produce(packageName, generatorSet, directory, library: libraryOnce)
                     if bless {
-                        GeneratorSnapshots.write(directory, actual)
+                        differences = GeneratorSnapshots.write(directory, named: test.name, actual).map({ [$0] }) ?? []
                     } else {
                         differences = GeneratorSnapshots.compare(try GeneratorSnapshots.read(directory), actual)
                         if !differences.isEmpty {
@@ -99,7 +97,7 @@ struct SnapshotCases {
             outcome.saidFailed = !differences.isEmpty
             outcome.saidEnd = true
             outcome.hasProcess = false
-            outcome.isBlessed = bless
+            outcome.isBlessed = bless && differences.isEmpty
             ended(outcome)
         }
     }
@@ -179,8 +177,7 @@ struct GeneratorSnapshots {
 
         let diagnostics = TextBuilder()
         for (diagnostic, tree) in result.diagnostics {
-            let (line, column) = GeneratorSnapshots.linePosition(tree.text, diagnostic.span.start)
-            diagnostics.append("\(diagnostic.severity == .Error ? "error" : "warning") \(diagnostic.id) \(tree.path):\(line):\(column): \(diagnostic.message)\n")
+            diagnostics.append(GeneratorSnapshots.line(diagnostic, tree) + "\n")
         }
 
         var generated: SourceFile[] = []
@@ -200,9 +197,8 @@ struct GeneratorSnapshots {
             var program = trees.map { SourceFile($0.path, .parse($0.text, options)) }
             program.append(contentsOf: generated)
             program.append(contentsOf: own)
-            for error in Pipeline.check(program) {
-                diagnostics.append(GeneratorSnapshots.summary(error))
-                diagnostics.append("\n")
+            for error in Pipeline.check(program, as: { GeneratorSnapshots.line($0, $1) }) {
+                diagnostics.append(error + "\n")
             }
         }
 
@@ -214,11 +210,15 @@ struct GeneratorSnapshots {
         return files
     }
 
-    /// The one-based line and column of a place in the text, as
-    /// SourceText.GetLinePosition gives them, the column in UTF-16 units.
-    static fn linePosition(_ text: String, _ position: Int) -> (Int, Int) {
-        let at = SourceLines(text).linePosition(position)
-        return (at.line, at.column)
+    /// A diagnostic as one line of 'diagnostics.txt':
+    /// 'error S2002 model.sb:3:5: message', its column in UTF-16 units.
+    static fn line(_ diagnostic: SableDiagnostic, _ tree: SourceFile?) -> String {
+        let place = tree.map({ file in
+            let (line, column) = file.lines.linePosition(diagnostic.span.start.min(other: file.length))
+            return "\(file.path):\(line):\(column): "
+        }) ?? ""
+
+        return "\(diagnostic.severity == .Error ? "error" : "warning") \(diagnostic.id) \(place)\(diagnostic.message)"
     }
 
     /// The files under 'directory' that 'pattern' matches, in ordinal order of their full paths.
@@ -238,12 +238,13 @@ struct GeneratorSnapshots {
         return files
     }
 
-    /// A case's own source: its '.sb' files, but those under 'expected/' and 'inputs/'.
+    /// A case's own source: its '.sb' files, but those under 'expected/' and
+    /// 'inputs/', and what a '--bless' that was stopped left beside them.
     static fn sourceFiles(_ directory: String) -> String[] {
         let full = NativeBuild.fullPath(directory)
         var kept: String[] = []
         for file in GeneratorSnapshots.filesUnder(directory, "**/*.sb") {
-            var skipped = false
+            var skipped = GeneratorSnapshots.relative(full, file).hasPrefix(GeneratorSnapshots.expected + AtomicDirectory.temporaryMarker)
             for name in [GeneratorSnapshots.expected, GeneratorSnapshots.inputsDirectory] {
                 if SourcePath.isInside(file, Path.join(full, name)) {
                     skipped = true
@@ -258,112 +259,59 @@ struct GeneratorSnapshots {
         return kept
     }
 
-    /// A compiler error as one line: 'error S2002 model.sb:3:5: message'.
-    static fn summary(_ formatted: String) -> String {
-        let lines = formatted.split("\n", omittingEmpty: false)
-        let first = lines.isEmpty ? "" : lines[0]
-        var whereAt: String? = none
-        for line in lines {
-            if let found = GeneratorSnapshots.whereLine(line) {
-                whereAt = found
-                break
-            }
-        }
-
-        guard let head = GeneratorSnapshots.headLine(first) else {
-            return first
-        }
-
-        return "\(head.level) \(head.code) \(whereAt.map { $0 + ": " } ?? "")\(head.message)"
-    }
-
-    /// 'error[S1234]…: message' or 'warning[S1234]…: message' at a line's
-    /// start.
-    static fn headLine(_ line: String) -> (level: String, code: String, message: String)? {
-        var level = ""
-        if line.hasPrefix("error[") {
-            level = "error"
-        } else if line.hasPrefix("warning[") {
-            level = "warning"
-        } else {
-            return none
-        }
-
-        let scalars = GeneratorSnapshots.scalars(line)
-        var i = level.count + 1
-        if i >= scalars.count || scalars[i] != 'S' {
-            return none
-        }
-
-        let codeStart = i
-        i += 1
-        while i < scalars.count && scalars[i].codePoint >= 0x30 && scalars[i].codePoint <= 0x39 {
-            i += 1
-        }
-
-        if i == codeStart + 1 || i >= scalars.count || scalars[i] != ']' {
-            return none
-        }
-
-        let code = GeneratorSnapshots.slice(scalars, codeStart, i)
-        i += 1
-        // '[^:]*: ': up to the first ':', which a space follows.
-        while i < scalars.count && scalars[i] != ':' {
-            i += 1
-        }
-
-        if i + 1 >= scalars.count || scalars[i + 1] != ' ' {
-            return none
-        }
-
-        return (level: level, code: code, message: GeneratorSnapshots.slice(scalars, i + 2, scalars.count))
-    }
-
-    /// The place after the arrow of a '--> place' line.
-    static fn whereLine(_ line: String) -> String? {
-        let trimmed = line.trimmedStart()
-        if !trimmed.hasPrefix("-->") {
-            return none
-        }
-
-        let rest = trimmed.slice(from: 3, to: trimmed.count).trimmedStart()
-        let text = TextBuilder()
-        for c in rest {
-            if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
-                break
-            }
-
-            text.append(c)
-        }
-
-        let place = text.build()
-        return place.isEmpty ? none : place
-    }
-
     static fn read(_ directory: String) throws(PackageError) -> Dictionary<String, String> {
         var files: Dictionary<String, String> = [:]
         let expected = Path.join(directory, GeneratorSnapshots.expected)
         if Directory.exists(expected) {
             for file in GeneratorSnapshots.filesUnder(expected, "**/*") {
-                files[GeneratorSnapshots.relative(expected, file)] = (try Library.source(file)).replacing("\r\n", with: "\n")
+                files[GeneratorSnapshots.relative(expected, file)] = try Library.source(file)
             }
         }
 
         return files
     }
 
-    static fn write(_ directory: String, _ files: Dictionary<String, String>) {
+    /// Writes 'expected/' of the case 'name': made beside the one there,
+    /// whose place it takes once it is whole, so that what fails leaves that
+    /// as it was. Why it could not be written, where it could not.
+    static fn write(_ directory: String, named name: String, _ files: Dictionary<String, String>) -> String? {
         let expected = Path.join(directory, GeneratorSnapshots.expected)
-        if Directory.exists(expected) {
-            _ = try? Directory.remove(expected, recursive: true)
+        let shown = "\(name)/\(GeneratorSnapshots.expected)"
+        if File.exists(expected) && !Directory.exists(expected) {
+            return "cannot write '\(shown)': a file is there, where the directory goes"
         }
 
-        _ = try? Directory.create(expected, recursive: true)
-        for path in GeneratorSnapshots.sortedKeys(files) {
-            let full = Path.join(expected, path)
-            _ = try? Directory.create(Path.directory(full), recursive: true)
-            _ = try? File.write(full, files[path] ?? "")
+        let made = AtomicDirectory.temporaryFor(expected)
+        let old = AtomicDirectory.temporaryFor(expected)
+        defer {
+            _ = try? Directory.remove(made, recursive: true)
         }
+
+        var at = shown
+        do {
+            try Directory.create(made, recursive: true)
+            for path in GeneratorSnapshots.sortedKeys(files) {
+                at = "\(shown)/\(path)"
+                let full = Path.join(made, path)
+                try Directory.create(Path.directory(full), recursive: true)
+                try File.write(full, files[path] ?? "")
+            }
+
+            at = shown
+            if Directory.exists(expected) {
+                try File.rename(from: expected, to: old, overwrite: false)
+            }
+        } catch {
+            return "cannot write '\(at)': \(ErrorText.reason(error))"
+        }
+
+        if let reason = AtomicDirectory.publish(made, expected) {
+            _ = AtomicDirectory.publish(old, expected)
+            return "cannot write '\(shown)': \(reason)"
+        }
+
+        _ = try? Directory.remove(old, recursive: true)
+        return none
     }
 
     static fn sortedKeys(_ files: Dictionary<String, String>) -> String[] {
@@ -377,20 +325,13 @@ struct GeneratorSnapshots {
     }
 
     /// What differs between what a case expects and what the generators
-    /// produced, each said with both versions.
+    /// produced, each said with both versions. Lines may end either way in
+    /// both: git may have changed the ends of those expected.
     static fn compare(_ expected: Dictionary<String, String>, _ actual: Dictionary<String, String>) -> String[] {
-        var paths = GeneratorSnapshots.sortedKeys(expected)
-        for path in GeneratorSnapshots.sortedKeys(actual) {
-            if !paths.contains(path) {
-                paths.append(path)
-            }
-        }
-
-        paths.sort()
         var differences: String[] = []
-        for path in paths {
-            let had = expected[path]
-            let got = actual[path]
+        for path in Set(expected.keys).union(Set(actual.keys)).toArray().sorted() {
+            let had = expected[path].map { $0.replacing("\r\n", with: "\n") }
+            let got = actual[path].map { $0.replacing("\r\n", with: "\n") }
             if had == got {
                 continue
             }
@@ -400,11 +341,44 @@ struct GeneratorSnapshots {
             } else if let wanted = had, got == none {
                 differences.append("\(path): expected, but not written:\n\(GeneratorSnapshots.indented(wanted))")
             } else if let wanted = had, let written = got {
-                differences.append("\(path) differs at line \(GeneratorSnapshots.firstDifference(wanted, written)):\nexpected:\n\(GeneratorSnapshots.indented(wanted))\nwritten:\n\(GeneratorSnapshots.indented(written))")
+                let unseen = GeneratorSnapshots.unseen(wanted, written).map { " (\($0))" } ?? ""
+                differences.append("\(path) differs at line \(GeneratorSnapshots.firstDifference(wanted, written))\(unseen):\nexpected:\n\(GeneratorSnapshots.indented(wanted))\nwritten:\n\(GeneratorSnapshots.indented(written))")
             }
         }
 
         return differences
+    }
+
+    /// The first difference of two texts where the texts shown would not
+    /// show it, said in words: line breaks at the end, or blanks and
+    /// controls in a line, which is then given as a string literal is.
+    static fn unseen(_ wanted: String, _ written: String) -> String? {
+        let ends = (GeneratorSnapshots.trimmedBreaks(wanted), GeneratorSnapshots.trimmedBreaks(written))
+        if ends.0 == ends.1 {
+            let counts = (wanted.utf8Count - ends.0.utf8Count, written.utf8Count - ends.1.utf8Count)
+            return "\(counts.0) line break\(counts.0 == 1 ? "" : "s") expected at the end, \(counts.1) written"
+        }
+
+        let at = GeneratorSnapshots.firstDifference(wanted, written) - 1
+        let left = wanted.split("\n", omittingEmpty: false)
+        let right = written.split("\n", omittingEmpty: false)
+        if at >= left.count || at >= right.count || GeneratorSnapshots.seen(left[at].toString()) != GeneratorSnapshots.seen(right[at].toString()) {
+            return none
+        }
+
+        return "expected \(JsonText.quoted(left[at].toString())), written \(JsonText.quoted(right[at].toString()))"
+    }
+
+    static fn trimmedBreaks(_ text: String) -> String => text.trimmedEnd(where: { $0 == '\n' })
+
+    /// A line without its blanks and controls.
+    static fn seen(_ line: String) -> String {
+        let text = TextBuilder()
+        for c in line where !c.isWhitespace && c.codePoint >= 0x20 && c.codePoint != 0x7F {
+            text.append(c)
+        }
+
+        return text.build()
     }
 
     static fn firstDifference(_ a: String, _ b: String) -> Int {
@@ -431,26 +405,6 @@ struct GeneratorSnapshots {
         }
 
         return lines.joined(separator: "\n")
-    }
-
-    static fn scalars(_ text: String) -> Char[] {
-        var scalars: Char[] = []
-        for c in text {
-            scalars.append(c)
-        }
-
-        return scalars
-    }
-
-    static fn slice(_ scalars: Char[], _ from: Int, _ to: Int) -> String {
-        let text = TextBuilder()
-        var i = from
-        while i < to {
-            text.append(scalars[i])
-            i += 1
-        }
-
-        return text.build()
     }
 
     /// A path from 'root', with '/' between its parts.

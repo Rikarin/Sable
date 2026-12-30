@@ -296,18 +296,19 @@ struct SourceGenerators {
     static let fieldSeparator: String = "\u{1f}"
     static let hostModule: String = "SableGeneratorHost"
 
-    /// Each program compiled, by its text, and each run's output, by its
-    /// request: asked by the language server's analysis threads and its
+    /// The programs compiled last, by their text, and the last runs'
+    /// outputs, by their requests; a language server is given others with
+    /// each edit, so that they cannot all be kept (#2869). They are asked by the language server's analysis threads and its
     /// loop (the C#'s ConcurrentDictionaries; a program's of Lazy, compiled
     /// once by whichever thread asks first).
-    static let compiled: Mutex<Dictionary<String, OnceCell<CompiledGenerators>>> = Mutex([:])
-    static let runs: Mutex<Dictionary<String, RunOutput>> = Mutex([:])
+    static let compiled: Mutex<RecentValues<OnceCell<CompiledGenerators>>> = Mutex(RecentValues(limit: 8))
+    static let runs: Mutex<RecentValues<RunOutput>> = Mutex(RecentValues(limit: 256))
 
     /// The output of a run, if it is known: whole once it is kept, and only
     /// read from then on, by any thread.
     static fn knownRun(_ key: String) -> RunOutput? {
         return unsafe {
-            SourceGenerators.runs.withLock({ $0[key] })
+            SourceGenerators.runs.withLock({ $0.use(key) })
         }
     }
 
@@ -360,10 +361,14 @@ struct SourceGenerators {
 
             var outputs: RunOutput?[] = []
             let keep = generatorSet.isLibrary || input.keep
-            if keep && SourceGenerators.allKept(group) {
+            unsafe {
+                SourceGenerators.runs.withLock({ $0.hold(group.count) })
+            }
+
+            if keep, let known = SourceGenerators.allKept(group) {
                 // Each run given the same before, by this compiler: nothing to compile or run.
-                for request in group {
-                    outputs.append(SourceGenerators.knownRun(request.key))
+                for output in known {
+                    outputs.append(output)
                 }
             } else {
                 let compiling = BuildTimings.start(input.timings)
@@ -453,18 +458,18 @@ struct SourceGenerators {
         return diagnostics
     }
 
-    /// Whether every run of the group is known, in this process or on disk
-    /// (GeneratorRuns): what is read from disk is known from then on, so
+    /// The output of every run of the group, where each is known, in this
+    /// process or on disk (GeneratorRuns): what is read from disk is known from then on, so
     /// that with one run not known only that one is run.
-    static fn allKept(_ group: GeneratorRun[]) -> Bool {
-        var all = true
+    static fn allKept(_ group: GeneratorRun[]) -> RunOutput[]? {
+        var all: RunOutput[] = []
         for request in group {
-            if SourceGenerators.knownRun(request.key) != none {
+            if let known = SourceGenerators.knownRun(request.key) {
+                all.append(known)
                 continue
             }
 
             guard let kept = GeneratorRuns.read(request.key) else {
-                all = false
                 continue
             }
 
@@ -481,15 +486,15 @@ struct SourceGenerators {
             }
 
             let output = RunOutput(messages, files, mappings: mappings)
-            // Kept if no other thread kept one first (TryAdd).
+            all.append(output)
             unsafe {
-                _ = SourceGenerators.runs.withLock({ $0.insert(output, forKey: request.key) })
+                SourceGenerators.runs.withLock({ $0.keep(output, request.key) })
             }
 
             SourceGenerators.reused.add(1)
         }
 
-        return all
+        return all.count == group.count ? all : none
     }
 
     /// A run's output as GeneratorRuns keeps it.
@@ -683,7 +688,13 @@ struct SourceGenerators {
         // The cell has a lock of its own, and the program it holds a gate.
         let cell = unsafe {
             SourceGenerators.compiled.withLock({ compiled in
-                compiled.orInsertWith(generatorSet.key, { OnceCell() })
+                if let known = compiled.use(generatorSet.key) {
+                    return known
+                }
+
+                let made = OnceCell<CompiledGenerators>()
+                compiled.keep(made, generatorSet.key)
+                return made
             })
         }
 
@@ -1038,7 +1049,7 @@ struct SourceGenerators {
                 if let output = read[i] {
                     outputs[pending[i]] = output
                     unsafe {
-                        _ = SourceGenerators.runs.withLock({ $0.updateValue(output, forKey: requests[pending[i]].key) })
+                        SourceGenerators.runs.withLock({ $0.keep(output, requests[pending[i]].key) })
                     }
                 }
             }

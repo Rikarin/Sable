@@ -2575,12 +2575,6 @@ must fit the type of the value matched (S3200), and a string has no hole
 range of literals covers; one with a named bound covers nothing it can count,
 so a `match` on them needs a `default` or a `case let`.
 
-### `=>` in a `where` clause
-
-Inside a match arm's `where` clause, a trailing `ident =>` is the arm's arrow,
-not a one-parameter closure: `case .Busy(let t) where t > limit => retry()`
-reads as expected. Parenthesize the closure if one is genuinely wanted there.
-
 ### `match` on multiple values
 
 ```sable

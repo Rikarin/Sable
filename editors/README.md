@@ -48,7 +48,7 @@ parser and read `tests/corpus` and `test/constructs.sb` with it, without an
 error node; CI has no `tree-sitter`, so run them where it is after a change to
 the grammar. It follows the syntax as it now is: generators
 (`yield`), `for try`, `unsafe fn`, `throws(E)` and `rethrows(E)` on functions and function types, `async let`,
-arrow closures (`(x: Int) => x * 2`, `x => x.name`) and `$0`, labeled trailing
+closures with a header (`{ (x: Int) in x * 2 }`) and `$0`, labeled trailing
 closures, `x unchecked as T`, `try f() catch fallback` and `T[..N]`.
 
 Not yet: a Zed extension. Zed takes a language server only from an extension

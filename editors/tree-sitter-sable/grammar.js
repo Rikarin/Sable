@@ -71,7 +71,6 @@ module.exports = grammar({
     [$.qualified_name],
     [$._expression, $.capture],
     [$._expression, $.closure_parameter],
-    [$._expression, $.closure_signature],
     [$._expression, $.closure_parameter, $._type_name],
     [$._expression, $._type_name],
     [$._expression, $._type],
@@ -86,10 +85,7 @@ module.exports = grammar({
     [$.parenthesized_type, $._type],
     [$.modifier, $.const_declaration],
     [$._type, $.function_type],
-    [$.closure_parameters, $.closure_signature],
     [$.closure_parameter, $.tuple_type_element],
-    [$.closure_signature, $.tuple_type],
-    [$.tuple_expression, $.closure_signature],
     [$.tuple_expression, $.tuple_type],
     [$.argument, $.function_reference],
     [$._expression, $._called],
@@ -407,7 +403,6 @@ module.exports = grammar({
         $.await_expression,
         $.move_expression,
         $.closure_expression,
-        $.lambda_expression,
         $.shorthand_parameter,
         $.match_expression,
         $.if_expression,
@@ -555,16 +550,7 @@ module.exports = grammar({
     closure_parameters: ($) => seq("(", commaSep($.closure_parameter), ")"),
     closure_parameter: ($) => seq(field("name", choice($.identifier, "_")), optional(seq(":", optional(choice("inout", "consuming")), field("type", $._type)))),
 
-    // '(x: Int) => x * 2', 'x => x.name', '[weak self] () => { ... }'.
-    lambda_expression: ($) =>
-      prec.right(PREC.assign, seq(optional($.capture_list), field("signature", $.closure_signature), "=>", field("body", choice($.block, $._expression)))),
-    closure_signature: ($) =>
-      choice(
-        seq("(", commaSep($.closure_parameter), ")", optional("async"), optional($.throws_clause), optional(seq("->", field("result", $._type)))),
-        field("name", $.identifier),
-      ),
-
-    // '$0', '$1': a brace closure's parameters by position.
+    // '$0', '$1': a closure's parameters by position.
     shorthand_parameter: (_) => /\$[0-9]+/,
 
     match_expression: ($) => seq(choice("match", "switch"), field("subject", $._expression), "{", repeat1($.match_arm), "}"),

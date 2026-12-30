@@ -30,11 +30,10 @@
 # F16) are copied from this machine's clang into lib/, where the compiler
 # links them from.
 #
-# The library is warmed alone (Sable.Core: what a program that imports
-# nothing more links), not with each module: an entry is the whole library
-# for one set of imports, 5-25 MB, so every module is hundreds of megabytes,
-# and a program importing two modules uses none of it. --modules warms each
-# module as well, for a machine's own cache.
+# Sable.Core alone is warmed (what a program that imports nothing more
+# links), not the other modules, though each is an entry of its own that every
+# program reaching it uses (#4296): they are 1.2 GB for the two profiles, 0.4
+# compressed. --modules warms them all, for a machine's own cache.
 #
 # The entries are keyed by this very build of the compiler, so they must be
 # warmed by the `sable` they ship with: never copy a cache/ from another

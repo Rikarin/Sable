@@ -4329,9 +4329,31 @@ first (#927). `lto = "fat"`, and
 an optimized build with debug information, compile the program whole. A
 package's native library (a `.library` with `native:`, §5.2.2) is built the same way, its own
 unit leading in place of an entry file.
-The standard library's unit is compiled to an archive (`libsable_std.a`) and
+The standard library is compiled to archives (`libsable_std.a`, Sable.Core's,
+and one for each other module the program reaches) and
 the runtime to another (`libsable_runtime.a`), each kept in the shared build
 cache below; a program's link takes its units' objects, then those archives.
+*Each module of the standard library is a unit* (#4296, `LibraryGroups`), or
+the modules that import one another are (Sable.Serialize and
+Sable.Serialize.Json, the only ones): an entry of the cache keyed by its own
+files and by the entries of those it imports, so that every program that
+reaches the module uses it, whatever else it imports, and a program that
+imports one module more compiles none of the others again. Each is
+compiled in a compilation of its own files and the symbols of those it imports
+alone (`IncrementalBuild.makeUnits`), so its entry is the same bytes whichever
+program made it. It makes for its own types what the code of those asks, and
+inlines their small functions, whose SIL their entries keep for it (`.small`):
+a call from one module to another costs what it would in one unit. What no
+module's unit can say is in a last one, of no file, that sees them all
+(`BuildUnit.joins`) and is made for each set of modules: what one asks of the
+types of another it does not see, and the metadata of each type that another
+module than its own conforms to something (`extension Int: Serializable`),
+which is linked before theirs. That one is compiled again for a new set: some
+2 seconds with Sable.IO, 10 with Sable.Collections too, 60 with Sable.Web's 43
+modules, in a dev build. A program whose extensions conform a type of
+the library's has each module compiled with it, in entries of its own.
+`--timings` counts all of the library as one unit. A program with a shared library, a plugin, a hot program, a session
+and a library for C have the library as one unit, of the modules reached.
 An archive holds nothing of the program it was first built for: what a
 library's code asks of every type that conforms to a protocol (a cast to
 `any Disposable`, a type opened as `Hashable`) it makes for the types it sees
@@ -4583,8 +4605,8 @@ would only fill with versions nobody else can use.
 The key is a SHA-256 over:
 
 - the package's name and version, and its source checksum — every file's
-  name and text (the standard library's: Sable.Core's and the modules the
-  program imports, parsed for the target and profile);
+  name and text (a module's of the standard library: its own, parsed for the
+  target and profile);
 - the **compiler's identity** (`CompilerIdentity`): a hash of its version and of
   its executable's bytes, which embed `lib/`'s source and the runtime's, and of
   the files `SABLE_LIBRARY_SOURCE` has it read instead — so a
@@ -4602,7 +4624,8 @@ The key is a SHA-256 over:
   way share its entries;
 - the enabled features, and the keys of the entries it was compiled
   against: a dependency's, the standard library's and those of its own
-  dependencies (the standard library depends on nothing kept);
+  dependencies; a module's of the standard library, those of the modules it
+  imports (Sable.Core depends on nothing kept);
 - and the fingerprint of the conformances the program's extensions declare
   of the types the library can see, its own and those of what it depends on,
   whose metadata lists them — none, in most programs, so they all link one
@@ -4655,14 +4678,17 @@ finds half of one. What cannot be removed, as a file another program has open
 on Windows, is named with the reason and not counted: a warning of `prune`,
 an error of `clean`, which then exits with 1 (#2313). `sable cache warm [--target <triple>]
 [--profile dev|release]` makes the entries a build for that target and
-profile needs now: the runtime, and the standard library alone and with each
-module a program may import (`--import <Module>` for one set). With
+profile needs now: the runtime, and every module of the standard library
+(`--import <Module>` for that one and what it imports). With
 `--output <dir>` it writes them to `<dir>` instead: a release of the compiler
-carries the host's library alone, for the dev and the release profile (an
-entry per module set is 5–25 MB, too many to ship), in a `cache/` directory beside `sable`, which is read as
+carries the host's Sable.Core alone, for the dev and the release profile, in
+a `cache/` directory beside `sable`, which is read as
 prebuilt and never written (`tools/release/package.sh`), so a first build
-on a fresh machine compiles only the program, and the library where the
-program imports a module of it that Sable.Core does not. The release
+on a fresh machine compiles only the program, and the modules it reaches
+that Sable.Core does not, each once for all that come after: with Sable.IO
+five modules, 16 seconds in a dev build and 12 in a release one at `-j 2`.
+(All of the modules are 1.2 GB for the two profiles, 0.4 compressed; those
+five 60 and 21 MB, Sable.Core 19 and 6.) The release
 profile's is `-O3` with ThinLTO, which is what a package's release build is
 unless its manifest says otherwise. Another target's entries are
 made in the user's cache on first use.

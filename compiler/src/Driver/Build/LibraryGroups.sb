@@ -1,0 +1,70 @@
+module Main
+
+// The standard library's units of a program (#4296, docs/05 §5.4).
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+
+/// The modules of the standard library a program reaches, by those that
+/// import one another: each a unit of its own, and an entry of the build
+/// cache, which every program that reaches it uses, whatever else it imports.
+struct LibraryGroups {
+    /// Those of 'library', Sable.Core's first and named 'std', then each after
+    /// those it depends on: its files, and the names of the units it depends
+    /// on, directly or not. Every one depends on Sable.Core's.
+    static fn of(_ library: SourceFile[]) -> (name: String, files: SourceFile[], needs: Set<String>)[] {
+        var files: SortedDictionary<String, SourceFile[]> = SortedDictionary()
+        var imports: Dictionary<String, Set<String>> = [:]
+        for file in library {
+            let name = CoreLibrary.moduleOf(file) ?? CoreLibrary.moduleName
+            files.modify(name, default: []) { $0.append(file) }
+            imports[name, default: Set<String>()].formUnion(Set(file.header.imports))
+        }
+
+        // Every module each reaches.
+        var reached: Dictionary<String, Set<String>> = [:]
+        for (name, _) in files {
+            var seen = Set([CoreLibrary.moduleName])
+            var pending = [name]
+            while let next = pending.popLast() {
+                for imported in imports[next] ?? Set() where files[imported] != none && seen.insert(imported) {
+                    pending.append(imported)
+                }
+            }
+
+            reached[name] = seen
+        }
+
+        // One is of the group of the first, by its name, that it reaches and
+        // that reaches it.
+        var groupOf: Dictionary<String, String> = [:]
+        for (name, _) in files {
+            groupOf[name] = reached[name]!.sorted().first(where: { reached[$0]!.contains(name) }) ?? name
+        }
+
+        groupOf[CoreLibrary.moduleName] = "std"
+        var made: Dictionary<String, (name: String, files: SourceFile[], needs: Set<String>)> = [:]
+        for (name, own) in files {
+            let group = groupOf[name]!
+            made.modify(group, default: (name: group == "std" ? group : "std \(group)", files: [], needs: Set())) { entry in
+                entry.files.append(contentsOf: own)
+                if group != "std" {
+                    for other in reached[name]! where groupOf[other]! != group {
+                        let needed = groupOf[other]!
+                        entry.needs.insert(needed == "std" ? needed : "std \(needed)")
+                    }
+                }
+            }
+        }
+
+        var groups: (name: String, files: SourceFile[], needs: Set<String>)[] = []
+        for (_, group) in made {
+            groups.append(group)
+        }
+
+        // One that depends on another depends on all that one does, and on it.
+        groups.sort(by: { a, b in a.needs.count != b.needs.count ? a.needs.count < b.needs.count : EmbeddedFiles.ordinalLess(a.name, b.name) })
+        return groups
+    }
+}

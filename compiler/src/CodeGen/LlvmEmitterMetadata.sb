@@ -132,7 +132,10 @@ extension LlvmEmitter {
 
     /// How such a record is linked: there though nothing in the shared part
     /// names it.
-    fn tableLinkage(_ type: SilType) -> LlvmLinkage => part?.shared == true && facts?.tables != none && LlvmEmitter.isWhole(type) ? .HiddenKept : metadataLinkage
+    /// Nor in one that has it for others (SilModule.recorded).
+    fn tableLinkage(_ type: SilType) -> LlvmLinkage => part?.shared == true && facts?.tables != none && LlvmEmitter.isWhole(type) || recordsType(type) ? .HiddenKept : metadataLinkage
+
+    fn recordsType(_ type: SilType) -> Bool => silModule.map({ $0.recorded.contains(type) || $0.recordedShapes.contains(where: { $0 == type }) }) ?? false
 
     /// Begins a constant that other units may have the like of.
     fn sharedConstant(_ name: String, _ type: LlvmType) -> LlvmInitializer => llvm.constant(name, type, linkage: metadataLinkage, inComdat: inComdat(name, metadataLinkage))
@@ -619,7 +622,8 @@ extension LlvmEmitter {
             superclass = silModule?.superclassAccessors[TypeMetadata.declaredName(type)]
         }
 
-        let shape = sharedConstant(name, records.shape)
+        let linkage = tableLinkage(type)
+        let shape = llvm.constant(name, records.shape, linkage: linkage, inComdat: inComdat(name, linkage))
         shape.open()
         shape.integer(TypeMetadata.kindOf(type).value)
         shape.integer(type.isSendable ? MetadataFlags.sendable : 0)
@@ -1002,8 +1006,8 @@ extension LlvmEmitter {
         }
 
         let serves = servedRegistration(silModule)
-        if serves {
-            made[LlvmEmitter.servedType] = ["\(LlvmEmitter.servedMark)\(LlvmNative.unquoted(LlvmEmitter.servedRegistrations))"]
+        if let served = serves {
+            made[LlvmEmitter.servedType] = ["\(LlvmEmitter.servedMark)\(LlvmNative.unquoted(served))"]
         }
 
         if made.isEmpty {
@@ -1024,8 +1028,8 @@ extension LlvmEmitter {
             body.call("sable_register_generic", .void, [body.integer(.i64, kind.value), body.named(record)])
         }
 
-        if serves {
-            body.call(LlvmEmitter.servedRegistrations, .void, [])
+        if let served = serves {
+            body.call(served, .void, [])
         }
 
         body.returns()
@@ -1110,11 +1114,6 @@ extension LlvmEmitter {
 
     /// Among a unit's types, what is of none: the function below.
     static var servedType: String => "!"
-
-    /// What registers the templates of every array, slice and optional that a
-    /// library made unasked, and the conformances found to have none, which
-    /// are of no type a program has left.
-    static var servedRegistrations: String => "\"sable.served.register\""
 
     /// What names the module 'registrationsUnit' makes.
     public static fn registrationsKey(_ units: String[], describes: Bool, everything: Bool, library: Bool, _ target: NativeTarget, images: SharedEdge? = none) -> String {
@@ -1571,21 +1570,27 @@ extension LlvmEmitter {
         }
     }
 
-    /// The function 'servedRegistrations' names, which the object that
-    /// registers a program's types calls; whether there is one.
-    fn servedRegistration(_ silModule: SilModule) -> Bool {
+    /// What registers the templates of every array, slice and optional that a
+    /// library made unasked, and the conformances found to have none, which
+    /// are of no type a program has left: the function the object that
+    /// registers a program's types calls, named by what it registers, as two
+    /// units of the standard library may each have one; none for nothing.
+    fn servedRegistration(_ silModule: SilModule) -> String? {
         let templates = silModule.witnessTables.filter({ $0.isTemplate && LlvmEmitter.isStructuralTemplate($0) && silModule.isServed(SilModule.registration($0)) })
         let untemplated = silModule.untemplated.filter({ silModule.isServed("\($0.type)\t\($0.protocolName)") })
         if templates.isEmpty && untemplated.isEmpty {
-            return false
+            return none
         }
 
-        let (body, _, _) = helper(LlvmEmitter.servedRegistrations, .void, [], linkage: .Hidden)
+        var words = templates.map({ SilModule.registration($0) }).toArray()
+        words.append(contentsOf: untemplated.map({ "\($0.type)\t\($0.protocolName)" }))
+        let name = "\"sable.served.\(CacheKey.checksum(words.joined(separator: "\n")).slice(from: 0, to: 32))\""
+        let (body, _, _) = helper(name, .void, [], linkage: .HiddenKept)
         register(body, templates: templates)
         register(body, untemplated: untemplated)
         body.returns()
-        keep(body)
-        return true
+        keep(body, inComdat: inComdat(name, .HiddenKept))
+        return name
     }
 
     /// Whether a template is of every array, slice, optional or union, not

@@ -121,6 +121,62 @@ struct LibraryInterface {
         return SilPrinter.print(silModule, keepBlockOrder: true, include: { chosen.contains($0.name) })
     }
 
+    /// The same of the unit's functions any call of which would be inlined
+    /// (Inliner.wouldInline), which those of 'copiesSil' are not among: for the
+    /// standard library's other units, which are compiled apart but no worse
+    /// than if they were one (#4296). Not one that calls an instance of a
+    /// generic function, which that unit alone may have, nor an async one, as
+    /// for 'SilGen.isCopied'.
+    static fn smallSil(_ silModule: SilModule, _ info: SilUnitInfo) -> String {
+        var small = Set<String>()
+        for function in silModule.functions {
+            if info.owned.contains(function.name) && !info.copyable.contains(function.name) && !function.type.isAsync && Inliner.wouldInline(function)
+                && LibraryInterface.references(function).allSatisfy({ info.owned.contains($0.function) || info.external[$0.function] != none || silModule.foreign[$0.function] != none }) {
+                small.insert(function.name)
+            }
+        }
+
+        // With what those name of the module alone, of which every unit after
+        // this one reads all. A closure of one that is not small is called.
+        let apart = SilModule()
+        var wantedSeen = Set<Int>()
+        var wantedTypes: NominalType[] = []
+        for function in silModule.functions where small.contains(function.name) {
+            apart.functions.append(function)
+            for type in LibraryInterface.nominalsOf(function, { silModule.findType($0) }) where apart.findType(type.name) == none {
+                apart.borrowType(type)
+                for conditional in type.conditionalConformances {
+                    for requirement in conditional.requirements {
+                        if case .Is(_, let wanted) = requirement {
+                            LibraryInterface.visitType(wanted, &wantedSeen, &wantedTypes)
+                        }
+                    }
+                }
+            }
+
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let reference = instruction as? FunctionRefInst, let foreign = silModule.foreign[reference.function] {
+                        apart.foreign[reference.function] = foreign
+                        apart.foreignVariadic[reference.function] = silModule.foreignVariadic[reference.function]
+                    } else if let address = instruction as? GlobalAddrInst, !apart.globals.contains(where: { $0.name == address.global }), let global = silModule.globals.first(where: { $0.name == address.global }) {
+                        apart.globals.append(global)
+                        apart.globalPlaces[global.name] = silModule.globalPlaces[global.name]
+                        if silModule.lazyGlobals.contains(global.name) {
+                            apart.lazyGlobals.insert(global.name)
+                        }
+                    }
+                }
+            }
+        }
+
+        for type in wantedTypes where apart.findType(type.name) == none {
+            apart.borrowType(type)
+        }
+
+        return SilPrinter.print(apart, keepBlockOrder: true, include: { _ in true })
+    }
+
     static fn references(_ function: SilFunction) -> FunctionRefInst[] {
         var found: FunctionRefInst[] = []
         for block in function.blocks {
@@ -169,6 +225,7 @@ struct LibraryInterface {
 
             for instruction in block.instructions {
                 LibraryInterface.visitType(instruction.type, &seen, &found)
+                LibraryInterface.visitType((instruction as? MetadataInst)?.described, &seen, &found)
                 if let test = instruction as? BuiltinInst, test.name.hasPrefix(SilBuiltins.classTest) {
                     LibraryInterface.visitType(declared(String(test.name.dropFirst(SilBuiltins.classTest.count))), &seen, &found)
                 }
@@ -199,9 +256,10 @@ struct LibraryInterface {
     /// unit's own (SilUnitInfo.copied), beside the library's definition,
     /// for the passes to inline where it is called, and so make its
     /// '@autoclosure' arguments only where they are asked for (#1108).
-    /// Returns how many functions were copied.
+    /// Returns how many functions were copied. 'onlyKnown': but those that
+    /// have a type with code of its own the unit has none of (isKnown).
     @discardable
-    static fn linkCopies(_ silModule: SilModule, _ text: String) -> Int {
+    static fn linkCopies(_ silModule: SilModule, _ text: String, onlyKnown: Bool = false) -> Int {
         guard !text.isEmpty, let info = silModule.unit else {
             return 0
         }
@@ -216,19 +274,26 @@ struct LibraryInterface {
         let library = parsed!
         var roots: String[] = []
         for (name, _) in info.external {
-            if library.find(name) != none {
+            if let function = library.find(name), !onlyKnown || LibraryInterface.isKnown(function, silModule, library) {
                 roots.append(name)
             }
         }
 
-        return roots.isEmpty ? 0 : LibraryInterface.link(silModule, library, roots)
+        return roots.isEmpty ? 0 : LibraryInterface.link(silModule, library, roots, onlyKnown: onlyKnown)
     }
+
+    /// Whether the unit has every type of the function's that has a deinit or
+    /// a vtable: of one it lacks, their signatures are not said.
+    private static fn isKnown(_ function: SilFunction, _ silModule: SilModule, _ library: SilModule) -> Bool =>
+        LibraryInterface.nominalsOf(function, { library.findType($0) }).allSatisfy { type in
+            !(type is ClassType) && (type as? StructType)?.deinitFunction == none || silModule.findType(type.name) != none
+        }
 
     /// Copies the roots, of the library's SIL parsed, into a unit's module,
     /// with what they refer to of it in turn; declares the rest, which the
     /// library's archive defines. Each function copied is the unit's own
     /// (SilUnitInfo.copied).
-    static fn link(_ silModule: SilModule, _ library: SilModule, _ roots: String[]) -> Int {
+    static fn link(_ silModule: SilModule, _ library: SilModule, _ roots: String[], onlyKnown: Bool = false) -> Int {
         let info = silModule.unit!
 
         // The unit's code is then of the interface's types, those it has
@@ -253,7 +318,7 @@ struct LibraryInterface {
                 return
             }
 
-            if library.find(name) != none {
+            if let function = library.find(name), !onlyKnown || type == none || LibraryInterface.isKnown(function, silModule, library) {
                 pending.append(name)
             } else if let foreign = library.foreign[name] {
                 if silModule.foreign[name] == none {

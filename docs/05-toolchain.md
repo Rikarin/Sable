@@ -3143,7 +3143,16 @@ it names none of the program's own globals, and leads to one only through what
 it may call of the program's, a member of a type or a function value. Where
 none of those reads one, or a function value that any `deinit` may call reads
 each that they read, the order is known without the dependencies' bodies
-(`SilGen.leadsNowhereInPackages`, `endReadsOfOwn`, #6589). The
+(`SilGen.leadsNowhereInPackages`, `endReadsOfOwn`, #6589). Where one of the
+program's globals may run any closure as it goes, as a `ThreadLocal` does,
+every body of the program is read for the closures it makes. What each
+function reads, calls and makes is kept beside the interfaces
+(`interfaces/*.order`, `OrderRecord`, `KeptReferences`, #6670), under the hash
+of every file's text without its bodies and comments, and with the files it was
+read from: a build after an edit inside some bodies reads the functions of the
+files edited alone, and every one where a declaration changed, or a body
+declares a type that inherits or conforms. `--timings` counts the `functions
+followed for the globals` and those `followed before`. The
 units are lowered each after those it depends on, and a unit's checks and
 stack promotion take a call to another's function as the whole program's
 would (#1057, #996): beside its object (`<key>.roots`, a library's in its

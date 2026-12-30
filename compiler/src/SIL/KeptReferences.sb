@@ -1,0 +1,593 @@
+module Compiler.SIL
+
+// What each function of a program reads, calls and makes, for the order its
+// globals are set up in and end in (GlobalReferences), kept from one build to
+// the next (#6670, docs/05 §5.4): to learn which closures a program makes
+// takes every body of it, and after an edit all but those of the files
+// edited say what they did. It holds only while what the program declares is
+// as it was, which who keeps it asks (Driver's OrderRecord).
+//
+// A function is known by what declares it and its name with its parameters'
+// types; a closure and a local function, which have no name of their own, are
+// kept with the function whose body has them, and stood in for by one made
+// here. What names something else a body declares is not kept.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Text
+
+/// What was kept of a program's functions by a build before, and is to be by
+/// the next.
+public final class KeptReferences {
+    /// What the program's globals were that have a place in the order.
+    let state: String
+
+    /// The files edited since.
+    let changed: Set<String>
+
+    /// The names of what the functions refer to, and the files they were read
+    /// from, by number; and of each function by its name's number, a line.
+    let names: String[]
+    let files: String[]
+    var functions: Dictionary<String, String> = [:]
+
+    /// What is to be kept, once the globals are ordered; none where it cannot be.
+    public var said: String? = none
+
+    /// How many functions were as they were kept, and how many were followed.
+    public var known: Int = 0
+    public var followed: Int = 0
+
+    /// Of a program nothing is kept of yet.
+    public init() {
+        state = ""
+        changed = Set()
+        names = []
+        files = []
+    }
+
+    private init(state: String, changed: Set<String>, names: String[], files: String[]) {
+        self.state = state
+        self.changed = changed
+        self.names = names
+        self.files = files
+    }
+
+    /// Of what was 'said', the lines from 'start' on.
+    public static fn read(_ lines: String[], from start: Int, changed: Set<String>) -> KeptReferences? {
+        guard lines.count > start + 1, let counts = KeptReferences.numbers(lines[start], ' '), counts.count == 2, lines.count >= start + 2 + counts[0] + counts[1] else {
+            return none
+        }
+
+        let firstFile = start + 2 + counts[0]
+        let first = firstFile + counts[1]
+        let kept = KeptReferences(state: lines[start + 1], changed: changed, names: lines[(start + 2)..<firstFile].toArray(), files: lines[firstFile..<first].toArray())
+        for line in lines[first...] {
+            if let tab = line.firstIndex(of: '\t'), let number = try? Int.parse(line[..<tab]), number < counts[0] {
+                kept.functions[kept.names[number]] = line
+            }
+        }
+
+        return kept
+    }
+
+    static fn numbers(_ text: String, _ separator: Char) -> Int[]? {
+        var found: Int[] = []
+        for part in text.isEmpty ? [] : text.split(separator: separator) {
+            guard let number = try? Int.parse(part) else {
+                return none
+            }
+
+            found.append(number)
+        }
+
+        return found
+    }
+}
+
+/// What finds the program's declarations by the names they are kept under.
+final class KeptSymbols {
+    /// What each module and type declares, by name; none of a name that two
+    /// have.
+    var members: Dictionary<Symbol, Dictionary<String, Symbol>> = [:]
+    var modules: Dictionary<String, Symbol>? = none
+    var names: Dictionary<Symbol, String> = [:]
+    var found: Dictionary<String, Symbol> = [:]
+
+    init() { }
+}
+
+extension SilGen {
+    /// Whether what is kept of the functions is asked and added to: where the
+    /// unit that sets the globals up is compiled.
+    private var keptReferences: KeptReferences? => checking || ordersOwn || patch ? none : unit?.references
+
+    /// What the globals are that have a place in the order, which what a
+    /// function reads is told by.
+    private fn orderedState() -> String {
+        var names: String[] = []
+        for (field, global) in globalsByField where !silModule.lazyGlobals.contains(global.name) || throughToken(field) {
+            names.append(global.name)
+        }
+
+        return "\(orderedTypes.hasDeinits ? "deinits" : "none") \(names.sorted().joined(separator: ","))"
+    }
+
+    /// What a function runs, as it was kept; none where it was not, or a file
+    /// it was read from is edited.
+    fn keptReferences(of function: FunctionSymbol) -> GlobalReferences? {
+        guard let kept = keptReferences else {
+            return none
+        }
+
+        if stateForOrder == none {
+            stateForOrder = orderedState()
+            holdsKept = stateForOrder! == kept.state
+        }
+
+        // A type a body declares may be what a call goes to.
+        guard holdsKept && orderedTypes.local.isEmpty, let name = keptName(function), let line = kept.functions[name] else {
+            return none
+        }
+
+        let parts = line.split(separator: '\t')
+        guard parts.count >= 3, let read = KeptReferences.numbers(parts[1], ','), read.allSatisfy({ $0 < kept.files.count && !kept.changed.contains(kept.files[$0]) }) else {
+            return none
+        }
+
+        // Those within it first, as each may name another.
+        let declared = function.declarations.first ?? compilation.syntaxTrees[0].root
+        var closures: Dictionary<Int, BoundClosure> = [:]
+        var locals: Dictionary<Int, FunctionSymbol> = [:]
+        for i in 3..<parts.count {
+            if parts[i].hasPrefix("c") {
+                closures[i - 2] = BoundClosure(declared, FunctionTypeSymbol([], function.returnType), function, [], BoundBlock(declared, [], []))
+            } else {
+                locals[i - 2] = .synthesized("local", function)
+            }
+        }
+
+        var made: GlobalReferences[] = []
+        for part in parts[2...] {
+            guard let references = keptReferences(part, kept, closures, locals) else {
+                return none
+            }
+
+            made.append(references)
+        }
+
+        for (i, closure) in closures {
+            closuresKept[closure] = made[i]
+        }
+
+        for (i, local) in locals {
+            localsKept[local] = made[i]
+        }
+
+        if let compiled = unit {
+            if filesByPath.isEmpty {
+                for tree in compilation.syntaxTrees {
+                    filesByPath[tree.path] = tree
+                }
+            }
+
+            for number in read {
+                if let tree = filesByPath[kept.files[number]] {
+                    notedForOrder.insert(tree)
+                    if !compiled.owns(tree) {
+                        compiled.readForOrder.insert(tree)
+                    }
+                }
+            }
+        }
+
+        kept.known += 1
+        return made[0]
+    }
+
+    private fn keptReferences(_ text: String, _ kept: KeptReferences, _ closures: Dictionary<Int, BoundClosure>, _ locals: Dictionary<Int, FunctionSymbol>) -> GlobalReferences? {
+        let parts = text.split(separator: ';')
+        guard parts.count == 11 else {
+            return none
+        }
+
+        var isWhole = true
+        let symbols = { (part: Int) in
+            var found: Symbol[] = []
+            for word in parts[part].isEmpty ? [] : parts[part].split(separator: ',') {
+                if word.hasPrefix("l"), let local = (try? Int.parse(word.dropFirst(1))).flatMap({ locals[$0] }) {
+                    found.append(local)
+                } else if let number = try? Int.parse(word), number < kept.names.count, let symbol = self.keptSymbol(kept.names[number]) {
+                    found.append(symbol)
+                } else {
+                    isWhole = false
+                }
+            }
+
+            return found
+        }
+
+        let functions = { (part: Int) in
+            let found = symbols(part)
+            let made = found.compactMap { $0 as? FunctionSymbol }.toArray()
+            isWhole = isWhole && made.count == found.count
+            return made
+        }
+
+        let fields = { (part: Int) in
+            let found = symbols(part)
+            let made = found.compactMap { $0 as? FieldSymbol }.toArray()
+            isWhole = isWhole && made.count == found.count
+            return made
+        }
+
+        let made = { (part: Int) in
+            let numbers = KeptReferences.numbers(parts[part], ',') ?? [-1]
+            let found = numbers.compactMap { closures[$0] }.toArray()
+            isWhole = isWhole && numbers.count == found.count
+            return found
+        }
+
+        let looks = { (part: Int) in
+            var found: TypeLook[] = []
+            for word in parts[part].isEmpty ? [] : parts[part].split(separator: ',') {
+                guard let numbers = KeptReferences.numbers(word, ':'), let first = numbers.first, first < SilGen.keptLooks.count else {
+                    isWhole = false
+                    continue
+                }
+
+                let kind = SilGen.keptLooks[first]
+                let of = numbers[1...].compactMap { $0 < kept.names.count ? self.keptSymbol(kept.names[$0]) : none }.toArray()
+                isWhole = isWhole && of.count == numbers.count - 1
+                if kind == .Replaces, let member = of.first {
+                    // As 'dispatch' asks before it says so.
+                    if let function = member as? FunctionSymbol {
+                        _ = self.mayRun(function, SilGen.orderKey(function), function.parameters.count)
+                    } else {
+                        _ = self.mayRun(member, member.name, 0)
+                    }
+                }
+
+                found.append(TypeLook(kind, of))
+            }
+
+            return found
+        }
+
+        var found = GlobalReferences()
+        found.callsUnknown = parts[0].contains("u")
+        found.readsOthers = parts[0].contains("o")
+        found.globals = fields(1)
+        found.functions = functions(2)
+        found.maybe = functions(3)
+        found.called = made(4)
+        found.closures = made(5)
+        found.named = functions(6)
+        found.looks = looks(7)
+        found.namedLooks = looks(8)
+        found.values = functions(9)
+        found.others = fields(10)
+        return isWhole ? found : none
+    }
+
+    /// The kinds of look, by the numbers they are kept as.
+    static var keptLooks: LookKind[] => [.Goes, .GoesAny, .Meets, .AnyMeets, .ArraysMeet, .WritesParts, .Overrides, .Replaces]
+
+    /// Says what the functions followed read, for the next build to keep:
+    /// where it took every body of the program or of its package, and where
+    /// the globals that have a place are those they were to begin with, and no
+    /// body declares a type that a call may go to.
+    fn keepReferences() {
+        guard let kept = keptReferences, let state = stateForOrder, followsEveryBody, orderedTypes.local.isEmpty, state == orderedState() else {
+            return
+        }
+
+        var numbers: Dictionary<String, Int> = [:]
+        var names: String[] = []
+        var files: Dictionary<String, Int> = [:]
+        var paths: String[] = []
+        let number = { (symbol: Symbol) -> Int? in
+            guard let name = self.keptName(symbol) else {
+                return none
+            }
+
+            if let known = numbers[name] {
+                return known
+            }
+
+            numbers[name] = names.count
+            names.append(name)
+            return names.count - 1
+        }
+
+        let body = TextBuilder()
+        for (function, references) in referencesForOrder {
+            guard localsKept[function] == none, let own = number(function), let line = keptLine(function, references, number) else {
+                continue
+            }
+
+            var read: Int[] = []
+            for tree in line.read {
+                if files[tree.path] == none {
+                    files[tree.path] = paths.count
+                    paths.append(tree.path)
+                }
+
+                read.append(files[tree.path]!)
+            }
+
+            body.append("\(own)\t\(read.map({ "\($0)" }).joined(separator: ","))\t\(line.text)\n")
+        }
+
+        let text = TextBuilder()
+        text.append("\(names.count) \(paths.count)\n\(state)\n")
+        for name in names {
+            text.append(name + "\n")
+        }
+
+        for path in paths {
+            text.append(path + "\n")
+        }
+
+        text.append(body.build())
+        kept.said = text.build()
+    }
+
+    /// A function's line: what it reads, then what each closure and local
+    /// function in it does, each beginning with which it is; and the files
+    /// that was read from. None where something in it has no name to be kept
+    /// by.
+    private fn keptLine(_ function: FunctionSymbol, _ references: GlobalReferences, _ number: @escaping (Symbol) -> Int?) -> (text: String, read: Set<SourceFile>)? {
+        guard var read = filesForOrder[function] else {
+            return none
+        }
+
+        var within = [(references: references, letter: "")]
+        var closures: Dictionary<BoundNode, Int> = [:]
+        var locals: Dictionary<FunctionSymbol, Int> = [:]
+        var isWhole = true
+        let closureNumbers = { (all: BoundClosure[]) in
+            var found: String[] = []
+            for closure in all {
+                if closures[closure] == none {
+                    closures[closure] = within.count
+                    within.append((references: self.referencesOf(closure), letter: "c"))
+                    read.formUnion(self.closureFiles[closure] ?? Set())
+                }
+
+                found.append("\(closures[closure]!)")
+            }
+
+            return found.joined(separator: ",")
+        }
+
+        let symbolNumbers = { (all: Symbol[]) in
+            var found: String[] = []
+            for symbol in all {
+                // Nothing is followed of the standard library's; but one of
+                // its initializers makes an object of a class.
+                if let function = symbol as? FunctionSymbol, function.functionKind != .Initializer, self.isUnseen(function) {
+                    continue
+                }
+
+                guard let local = symbol as? FunctionSymbol, self.localsKept[local] != none || SilGen.isInBody(local) else {
+                    if let known = number(symbol) {
+                        found.append("\(known)")
+                    } else {
+                        isWhole = false
+                    }
+
+                    continue
+                }
+
+                // A member of a type that a body declares is not one.
+                if self.localsKept[local] == none && !(local.functionKind == .Ordinary && local.containingSymbol is FunctionSymbol) {
+                    isWhole = false
+                    continue
+                }
+
+                if locals[local] == none {
+                    locals[local] = within.count
+                    within.append((references: self.referencesOf(local), letter: "l"))
+                    read.formUnion(self.filesForOrder[local] ?? Set())
+                }
+
+                found.append("l\(locals[local]!)")
+            }
+
+            return found.joined(separator: ",")
+        }
+
+        let lookNumbers = { (all: TypeLook[]) in
+            var found: String[] = []
+            for look in all {
+                // A call that nothing may run in place of (mayRun).
+                if look.kind == .Replaces && self.orderedTypes.standingFor[look.of[0]] == none {
+                    continue
+                }
+
+                var words = ["\(SilGen.keptLooks.firstIndex(of: look.kind)!)"]
+                for symbol in look.of {
+                    if let known = number(symbol) {
+                        words.append("\(known)")
+                    } else {
+                        isWhole = false
+                    }
+                }
+
+                found.append(words.joined(separator: ":"))
+            }
+
+            return found.joined(separator: ",")
+        }
+
+        var texts: String[] = []
+        var at = 0
+        while at < within.count && isWhole {
+            let (each, letter) = within[at]
+            at += 1
+            texts.append([
+                "\(letter)\(each.callsUnknown ? "u" : "")\(each.readsOthers ? "o" : "")", symbolNumbers(each.globals.map { $0 as Symbol }), symbolNumbers(each.functions.map { $0 as Symbol }),
+                symbolNumbers(each.maybe.map { $0 as Symbol }), closureNumbers(each.called), closureNumbers(each.closures), symbolNumbers(each.named.map { $0 as Symbol }), lookNumbers(each.looks),
+                lookNumbers(each.namedLooks), symbolNumbers(each.values.map { $0 as Symbol }), symbolNumbers(each.others.map { $0 as Symbol })
+            ].joined(separator: ";"))
+        }
+
+        return isWhole ? (text: texts.joined(separator: "\t"), read: read) : none
+    }
+
+    /// What a declaration is kept under: its module's name, its type's within
+    /// it and its own; none for one that is not found by that.
+    private fn keptName(_ symbol: Symbol) -> String? {
+        if let known = keptSymbols.names[symbol] {
+            return known.isEmpty ? none : known
+        }
+
+        keptSymbols.names[symbol] = ""
+        guard let container = keptContainer(symbol), let own = SilGen.keptOwnName(symbol) else {
+            return none
+        }
+
+        var outer = "m" + container.name
+        if !(container is ModuleSymbol) {
+            guard let name = keptName(container) else {
+                return none
+            }
+
+            outer = name
+        }
+
+        let name = "\(outer) \(own)"
+        if name.contains("\n") || name.contains("\t") {
+            return none
+        }
+
+        guard let found = keptSymbol(name), found === symbol else {
+            return none
+        }
+
+        keptSymbols.names[symbol] = name
+        return name
+    }
+
+    private fn keptContainer(_ symbol: Symbol) -> Symbol? {
+        var at = symbol.containingSymbol
+        if let function = symbol as? FunctionSymbol {
+            if let owner = SilGen.owner(function) {
+                return owner.originalDefinition
+            }
+
+            // An accessor of a module's.
+            if function.functionKind == .Accessor {
+                at = at?.containingSymbol
+            }
+        }
+
+        if let ext = at as? ExtensionSymbol {
+            return ext.extendedType.originalDefinition
+        }
+
+        if let type = at as? NamedTypeSymbol {
+            return type.originalDefinition
+        }
+
+        return at as? ModuleSymbol
+    }
+
+    private static fn keptOwnName(_ symbol: Symbol) -> String? {
+        if let function = symbol as? FunctionSymbol {
+            var last = OwnerName()
+            return "f\(function.isStatic ? "s" : "")\(SilGen.labelsKey(function)):\(SilGen.mangle(function, true, &last))"
+        }
+
+        if let type = symbol as? NamedTypeSymbol {
+            return "t\(type.typeParameters.count):\(type.name)"
+        }
+
+        return symbol is FieldSymbol ? "v\(symbol.name)" : none
+    }
+
+    /// The declaration kept under a name; none where there is none, or two.
+    private fn keptSymbol(_ name: String) -> Symbol? {
+        if let known = keptSymbols.found[name] {
+            return known
+        }
+
+        guard let space = name.lastIndex(of: " ") else {
+            return none
+        }
+
+        let outer = String(name[..<space])
+        var container: Symbol? = none
+        if outer.contains(" ") {
+            container = keptSymbol(outer)
+        } else {
+            if keptSymbols.modules == none {
+                keptSymbols.modules = SilGen.byName(compilation.modules.map { (name: "m" + $0.name, symbol: $0 as Symbol) }.toArray())
+            }
+
+            container = keptSymbols.modules![outer]
+        }
+
+        guard let within = container else {
+            return none
+        }
+
+        if keptSymbols.members[within] == none {
+            keptSymbols.members[within] = declaredByName(within)
+        }
+
+        guard let symbol = keptSymbols.members[within]![String(name[name.index(after: space)...])] else {
+            return none
+        }
+
+        keptSymbols.found[name] = symbol
+        return symbol
+    }
+
+    private fn declaredByName(_ container: Symbol) -> Dictionary<String, Symbol> {
+        var found: (name: String, symbol: Symbol)[] = []
+        let add = { (symbol: Symbol) in
+            if let name = SilGen.keptOwnName(symbol) {
+                found.append((name: name, symbol: symbol))
+            }
+        }
+
+        for member in (container as? NamedTypeSymbol)?.members ?? (container as? ModuleSymbol)?.members ?? [] {
+            if member is NamedTypeSymbol {
+                add(member)
+                continue
+            }
+
+            if member is FieldSymbol {
+                add(member)
+            }
+
+            for function in functionsOf(member) {
+                add(function)
+            }
+        }
+
+        return SilGen.byName(found)
+    }
+
+    /// Symbols by their names, without those that share one.
+    private static fn byName(_ all: (name: String, symbol: Symbol)[]) -> Dictionary<String, Symbol> {
+        var found: Dictionary<String, Symbol> = [:]
+        var shared = Set<String>()
+        for (name, symbol) in all {
+            if let known = found[name], known !== symbol {
+                shared.insert(name)
+            }
+
+            found[name] = symbol
+        }
+
+        for name in shared {
+            found[name] = none
+        }
+
+        return found
+    }
+}

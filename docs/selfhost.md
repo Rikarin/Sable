@@ -2814,11 +2814,15 @@ The largest part of each after an edit to a body:
   lowered (91 s) and followed for its roots. It cost nearly what one from
   nothing does, until what was found of the bodies not edited was kept (below).
 - `build`: `sil: globals`, 18.6 s of the 51 s. To know in what order the globals
-  end (docs/02 §2.2) every body of the program is bound, for the closures it
+  end (docs/02 §2.2) every body of the program was bound, for the closures it
   makes (`SilGen.runnable`, 97 % of the stage in samples), though three units
   alone are compiled. Many of the compiler's globals may run a closure as they
   go, a `ThreadLocal` or a `Mutex` of an object, so the way around of #6589 is
-  not open to it. What each body reads and makes, kept with its file, would do.
+  not open to it. What each function reads, calls and makes is now kept with
+  its files (#6670): of 20,693, 909 are followed again after such an edit, 117
+  of them of the file edited; the rest are those nothing is kept of, as a
+  function whose name does not tell it from another. The stage took 21 to 22 s of processor time before and 6 s after, the build 45 to
+  49 s and 26 s (24 threads, loaded, `-j 8`, two edits each).
 - `test`: the whole harness is checked (17 s wall), lowered (76,038 functions,
   24 s) and emitted (1,233 parts, 21 s) for one test. With nothing changed,
   `sable test --filter <one>` runs the harness kept and took 18 s; with

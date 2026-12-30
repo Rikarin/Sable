@@ -142,16 +142,16 @@ final class FrontRecord {
     fn reach(_ now: FrontRecord) -> FrontReach {
         var reach = FrontReach()
         reach.checked = now.bodies.count
-        var before: Dictionary<String, String> = [:]
+        var before: Dictionary<String, BodyPrint> = [:]
         if salt == now.salt {
             for body in bodies {
-                before[body.key] = body.print
+                before[body.key] = body
             }
         }
 
         let changed = ChangedNames(now.bodies, KeptUnit.sorted(now.names).filter({ $0.contains(".") }), { names[$0] ?? "" }, { now.names[$0] ?? "" })
         for body in now.bodies {
-            guard let print = before[body.key], print == body.print else {
+            guard let last = before[body.key], body.reads(as: last) else {
                 reach.changed += 1
                 reach.reached.append(ReachedBody(shown: body.shown, why: none, file: KeptParts.fileOf(body.key), key: body.key))
                 continue
@@ -779,7 +779,7 @@ struct BodySurroundings {
 
     /// All a node writes but the bodies in it, which are their own.
     mutating fn take(_ node: SyntaxNode, _ written: TextBuilder) {
-        let hasBody = DeclarationFingerprints.bodyName(node) != none
+        let hasBody = FileBodies.bodyName(node) != none
         var last: U16 = 0
         for child in node.children {
             if let token = child.token {
@@ -797,159 +797,32 @@ struct BodySurroundings {
 }
 
 struct DeclarationFingerprints {
-    /// Every body of the files, in order: functions, initializers, deinits,
-    /// operators, accessors and subscripts with a body of their own, and an
-    /// entry file's top-level code. A body inside another (a local
-    /// function, a closure) is that one's. With the names each writes and
-    /// those of its expressions' types, a body uses the types of the program
-    /// ('names') whose layout its functions' code has ('layouts', by file).
+    /// Every body of the files, in order (FileBodies): with the names each
+    /// writes and those of its expressions' types, a body uses the types of
+    /// the program ('names') whose layout its functions' code has ('layouts',
+    /// by file).
     static fn bodies(_ compilation: Compilation, _ trees: SourceFile[], _ layouts: Dictionary<String, FunctionLayout[]>, _ names: NameFingerprints) -> BodyPrint[] {
         var found: BodyPrint[] = []
         for tree in trees {
             let model = compilation.getSemanticModel(tree)
-            var seen: Dictionary<String, Int> = [:]
-            var topLevel: SyntaxNode[] = []
-            let header = DeclarationFingerprints.header(tree)
             let laid = LaidOutLines(tree, layouts[tree.path] ?? [], names)
-            DeclarationFingerprints.walk(tree.root, [], BodySurroundings(), tree, header, model, laid, names, &seen, &found, &topLevel)
-            if !topLevel.isEmpty {
-                found.append(DeclarationFingerprints.body(tree, header, "top-level code", topLevel, BodySurroundings(), model.getBoundNode(tree.root), laid, names, &seen))
+            let file = FileBodies(tree)
+            let header = file.header()
+            for body in file.bodies {
+                var used = body.around.names
+                let print = file.print(body, header, &used)
+                if let made = model.getBoundNode(body.node) {
+                    var types = Set<Int>()
+                    DeclarationFingerprints.typeNames(made, &used, &types)
+                }
+
+                var calls = Set<String>()
+                laid.add(body.pieces, &used, &calls)
+                found.append(BodyPrint(key: body.key, shown: body.shown, print: print, names: InterfaceFingerprint.sorted(names.usedBy(used, calls, inside: body.around.inside))))
             }
         }
 
         return found
-    }
-
-    /// What a file's module and imports are, which say what its bodies'
-    /// names find: part of each body's print.
-    static fn header(_ tree: SourceFile) -> String {
-        let text = TextBuilder()
-        for member in InterfaceFingerprint.members(tree.root) {
-            if ImportDeclarationSyntax.cast(member) != none || ModuleDeclarationSyntax.cast(member) != none {
-                for token in member.descendantTokens() {
-                    text.append("\(token.text) ")
-                }
-
-                text.append("\n")
-            }
-        }
-
-        return text.build()
-    }
-
-    static fn walk(_ node: SyntaxNode, _ path: String[], _ around: BodySurroundings, _ tree: SourceFile, _ header: String, _ model: SemanticModel, _ laid: LaidOutLines, _ names: NameFingerprints, _ seen: inout Dictionary<String, Int>, _ found: inout BodyPrint[], _ topLevel: inout SyntaxNode[]) {
-        for child in InterfaceFingerprint.children(node) {
-            guard let inner = child.node else {
-                continue
-            }
-
-            if TopLevelStatementSyntax.cast(inner) != none {
-                topLevel.append(inner)
-                continue
-            }
-
-            if let name = DeclarationFingerprints.bodyName(inner) {
-                var shown = path
-                shown.append(name)
-                found.append(DeclarationFingerprints.body(tree, header, shown.joined(separator: "."), [inner], around, model.getBoundNode(inner), laid, names, &seen))
-                continue
-            }
-
-            var inside = path
-            if let name = DeclarationFingerprints.containerName(inner) {
-                inside.append(name)
-            }
-
-            DeclarationFingerprints.walk(inner, inside, around.within(inner), tree, header, model, laid, names, &seen, &found, &topLevel)
-        }
-    }
-
-    /// The name of a declaration with a body of its own; none for anything
-    /// else.
-    static fn bodyName(_ node: SyntaxNode) -> String? {
-        if let f = FunctionDeclarationSyntax.cast(node) {
-            return f.body != none || f.expressionBody != none ? f.identifier.name : none
-        }
-
-        if let i = InitDeclarationSyntax.cast(node) {
-            return i.body != none ? "init" : none
-        }
-
-        if DeinitDeclarationSyntax.cast(node) != none {
-            return "deinit"
-        }
-
-        if let o = OperatorDeclarationSyntax.cast(node) {
-            return o.body != none || o.expressionBody != none ? "operator" : none
-        }
-
-        if let a = AccessorSyntax.cast(node) {
-            return a.body != none || a.expressionBody != none ? (a.keyword.text.isEmpty ? "get" : a.keyword.text) : none
-        }
-
-        if let s = SubscriptDeclarationSyntax.cast(node) {
-            return s.expressionBody != none ? "subscript" : none
-        }
-
-        return none
-    }
-
-    /// The name a declaration holding others adds to their keys.
-    static fn containerName(_ node: SyntaxNode) -> String? {
-        if let extended = ExtensionDeclarationSyntax.cast(node) {
-            return "extension " + (InterfaceFingerprint.extendedName(extended) ?? "?")
-        }
-
-        if SubscriptDeclarationSyntax.cast(node) != none {
-            return "subscript"
-        }
-
-        if let field = FieldDeclarationSyntax.cast(node) {
-            guard let binding = BindingPatternSyntax.cast(field.declarator.pattern.node) else {
-                return "field"
-            }
-
-            return binding.identifier.name
-        }
-
-        if !InterfaceFingerprint.membersOf(node).isEmpty {
-            let name = InterfaceFingerprint.declaredName(node)
-            return name == DeclarationPrint.everyone ? none : name
-        }
-
-        return none
-    }
-
-    static fn body(_ tree: SourceFile, _ header: String, _ shown: String, _ nodes: SyntaxNode[], _ around: BodySurroundings, _ bound: BoundNode?, _ laid: LaidOutLines, _ declared: NameFingerprints, _ seen: inout Dictionary<String, Int>) -> BodyPrint {
-        let text = TextBuilder()
-        text.append(header)
-        text.append(around.text)
-        var names = around.names
-        for node in nodes {
-            for token in node.descendantTokens() {
-                text.append("\(token.kind) \(token.text)\n")
-                if InterfaceFingerprint.isName(token) {
-                    names.insert(token.name)
-                }
-            }
-        }
-
-        text.append(FingerprintWriter.embedded(nodes, in: tree))
-        if let made = bound {
-            var types = Set<Int>()
-            DeclarationFingerprints.typeNames(made, &names, &types)
-        }
-
-        var calls = Set<String>()
-        laid.add(nodes, &names, &calls)
-        var key = "\(tree.path): \(shown)"
-        let count = (seen[key] ?? 0) + 1
-        seen[key] = count
-        if count > 1 {
-            key += " #\(count)"
-        }
-
-        return BodyPrint(key: key, shown: shown, print: CacheKey.checksum(text.build()), names: InterfaceFingerprint.sorted(declared.usedBy(names, calls, inside: around.inside)))
     }
 
     /// The names of the named types a bound body's expressions have.

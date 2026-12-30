@@ -288,6 +288,12 @@ final class RedundantTypesLint: Lint {
             return none
         }
 
+        // An alias says what the value is, which its type does not (#2712).
+        let aliases = RedundantTypesLint.aliases(context, annotation.type.node)
+        if !aliases.isEmpty && !RedundantTypesLint.says(context, value, aliases) {
+            return none
+        }
+
         let written = annotation.type.node.text
         var message = "'\(written)' is the type of the value '\(declaration.local.name)' is given; leave it out"
         if let literal = LiteralExpressionSyntax.cast(value) {
@@ -300,6 +306,113 @@ final class RedundantTypesLint: Lint {
 
         let deletion = TextSpan(from: declarator.pattern.node.span.end, to: annotation.node.span.end)
         return (rank: 0, edits: [RedundantTypeEdit(deletions: [deletion], message: message, title: "Remove the type")])
+    }
+
+    /// The names of the aliases a type is written with: not of one that stands
+    /// for a type parameter, as an extension's of a generic type does.
+    static fn aliases(_ context: LintContext, _ type: SyntaxNode) -> Set<String> {
+        var names = Set<String>()
+        for token in type.descendantTokens() where token.kind == SableKind.IdentifierToken.raw {
+            if let named = context.model.getSymbolOfToken(token) as? AliasSymbol, !(named.aliasedType is TypeParameterSymbol) {
+                names.insert(token.text)
+            }
+        }
+
+        return names
+    }
+
+    /// Whether a value is written with one of the aliases itself, 'UserId(7)'
+    /// or 'n as UserId', or is what a declaration says with one: a call's
+    /// result, a property, a parameter, a local. One of which that is not
+    /// known does not say it.
+    static fn says(_ context: LintContext, _ value: SyntaxNode, _ aliases: Set<String>) -> Bool {
+        fn part(_ expression: ExpressionSyntax) -> Bool => RedundantTypesLint.says(context, expression.node, aliases)
+
+        if let parenthesized = ParenthesizedExpressionSyntax.cast(value) {
+            return part(parenthesized.expression)
+        }
+
+        if let tried = TryExpressionSyntax.cast(value) {
+            return part(tried.expression)
+        }
+
+        if let awaited = PrefixUnaryExpressionSyntax.cast(value), awaited.operatorToken.kind == SableKind.AwaitKeyword.raw {
+            return part(awaited.operand)
+        }
+
+        if let unwrapped = PostfixUnaryExpressionSyntax.cast(value) {
+            return part(unwrapped.operand)
+        }
+
+        if let cast = CastExpressionSyntax.cast(value) {
+            return TargetTypes.names(cast.type.node, aliases)
+        }
+
+        if let made = RecordExpressionSyntax.cast(value) {
+            return TargetTypes.names(made.type.node, aliases)
+        }
+
+        if let conditional = ConditionalExpressionSyntax.cast(value) {
+            return part(conditional.whenTrue) || part(conditional.whenFalse)
+        }
+
+        if let array = ArrayExpressionSyntax.cast(value) {
+            return array.elements.contains(where: { part($0) })
+        }
+
+        if let dictionary = DictionaryExpressionSyntax.cast(value) {
+            return dictionary.entries.contains(where: { part($0.key) || part($0.value) })
+        }
+
+        if let tuple = TupleExpressionSyntax.cast(value) {
+            return tuple.elements.contains(where: { part($0.expression) })
+        }
+
+        if let call = InvocationExpressionSyntax.cast(value), TargetTypes.names(call.expression.node, aliases) {
+            return true
+        }
+
+        guard let bound = context.model.getBoundNode(value), let declared = RedundantTypesLint.typeWritten(for: SemanticModel.unconverted(bound)) else {
+            return false
+        }
+
+        return TargetTypes.names(declared, aliases)
+    }
+
+    /// The type the declaration of what is called or read is written with.
+    static fn typeWritten(for value: BoundNode) -> SyntaxNode? {
+        if let call = value as? BoundCall {
+            return call.function.declaringSyntax.first.flatMap({ FunctionDeclarationSyntax.cast($0) })?.returnClause?.node
+        }
+
+        if let access = value as? BoundParameterAccess {
+            return access.parameter.declaringSyntax.first.flatMap({ ParameterSyntax.cast($0) })?.type.node
+        }
+
+        var declared: SyntaxNode? = none
+        if let access = value as? BoundFieldAccess {
+            declared = access.field.declaringSyntax.first
+        } else if let access = value as? BoundLocalAccess {
+            declared = access.local.declaringSyntax.first
+        }
+
+        while let node = declared {
+            if let field = FieldDeclarationSyntax.cast(node) {
+                return field.declarator.typeAnnotation?.node
+            }
+
+            if let local = LocalDeclarationStatementSyntax.cast(node) {
+                return local.declarator.typeAnnotation?.node
+            }
+
+            if StatementSyntax.cast(node) != none || DeclarationSyntax.cast(node) != none {
+                return none
+            }
+
+            declared = node.parent
+        }
+
+        return none
     }
 
     /// Whether a value says its own type, so a local given it needs none: not

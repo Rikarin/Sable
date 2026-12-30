@@ -133,3 +133,73 @@ fn aWebAssemblyArchiveIndexesWhatItsObjectsDefine() throws {
     expect(archiveText(archive, table + 16, names.count) == "defined\0weak\0datum\0")
     expect(archiveText(archive, 104, 4) == "a.o/")
 }
+
+/// An object of so many sections that defines the function 'answer', and
+/// calls 'absent': a null section, the symbols, their names, and empty ones.
+/// ELF's own rule for the number of sections: past 65,279 the header says 0,
+/// and the null section how many.
+fn elfObject(sections: Int, wide: Bool = true) -> U8[] {
+    let headerSize = wide ? 64 : 52
+    let sectionSize = wide ? 64 : 40
+    let symbolSize = wide ? 24 : 16
+    let names = "\0answer\0absent\0".utf8Bytes()
+    let symbolsAt = headerSize
+    let namesAt = symbolsAt + 3 * symbolSize
+    let sectionsAt = namesAt + names.count
+    var bytes = U8[](repeating: 0, count: sectionsAt + sections * sectionSize)
+    fn put(_ at: Int, _ value: Int, _ width: Int) {
+        for i in 0..<width {
+            bytes[at + i] = ((value >> (8 * i)) & 0xFF) unchecked as U8
+        }
+    }
+
+    let address = wide ? 8 : 4
+    put(0, 0x464C457F, 4)
+    bytes[4] = wide ? 2 : 1
+    bytes[5] = 1
+    put(wide ? 0x28 : 0x20, sectionsAt, address)
+    put(wide ? 0x3A : 0x2E, sectionSize, 2)
+    put(wide ? 0x3C : 0x30, sections < 0xFF00 ? sections : 0, 2)
+    if sections >= 0xFF00 {
+        put(sectionsAt + (wide ? 0x20 : 0x14), sections, address)
+    }
+
+    // 'answer', a global function of section 3; 'absent', undefined.
+    for (at, name, info, section) in [(1, 1, 0x12, 3), (2, 8, 0x10, 0)] {
+        let symbol = symbolsAt + at * symbolSize
+        put(symbol, name, 4)
+        put(symbol + (wide ? 4 : 12), info, 1)
+        put(symbol + (wide ? 6 : 14), section, 2)
+    }
+
+    for i in 0..<names.count {
+        bytes[namesAt + i] = names[i]
+    }
+
+    // SHT_SYMTAB, its names in section 2; and SHT_STRTAB.
+    for (index, kind, at, size, link) in [(1, 2, symbolsAt, 3 * symbolSize, 2), (2, 3, namesAt, names.count, 0)] {
+        let section = sectionsAt + index * sectionSize
+        put(section + 4, kind, 4)
+        put(section + (wide ? 0x18 : 0x10), at, address)
+        put(section + (wide ? 0x20 : 0x14), size, address)
+        put(section + (wide ? 0x28 : 0x18), link, 4)
+    }
+
+    return bytes
+}
+
+/// What an ELF object defines is read however many sections it has: a large
+/// static library's one object has a section or two for each function (#2380).
+@test(arguments: [(4, true), (4, false), (65279, true), (65280, true), (65280, false), (70000, true)])
+fn anElfObjectsSymbolsAreReadHoweverManySectionsItHas(_ sections: Int, _ wide: Bool) {
+    expect(NativeArchive.elfSymbols(elfObject(sections: sections, wide: wide)) == ["answer"])
+}
+
+/// A number of sections the file has no room for is not believed.
+@test
+fn aNumberOfSectionsPastTheEndOfTheFileIsNotBelieved() {
+    var bytes = elfObject(sections: 65280)
+    let sectionsAt = 64 + 3 * 24 + 15
+    bytes[sectionsAt + 0x20 + 5] = 0x7F
+    expect(NativeArchive.elfSymbols(bytes) == ["answer"])
+}

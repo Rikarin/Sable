@@ -20,7 +20,8 @@ import Sable.Text
 /// and '_'.
 ///
 /// The parts are separated by '/' on every system. A name that starts with
-/// '.' is as any other. A pattern that starts with '/' matches paths from a
+/// '.' is as any other, unless `matchesHidden` is false: then only a part of
+/// the pattern that starts with a '.' matches it, as in a shell. A pattern that starts with '/' matches paths from a
 /// root, any other those that are not.
 ///
 /// ```sable
@@ -32,13 +33,20 @@ public struct Glob {
     /// The pattern as it was written.
     public let pattern: String
     let caseSensitive: Bool
+    let matchesHidden: Bool
     let alternatives: GlobAlternative[]
 
     /// The pattern; an error for a '[' or '{' that is not closed, and for
     /// more than 1000 ways through its braces.
-    public init(_ pattern: String, caseSensitive: Bool = true) throws(IoError) {
+    ///
+    /// ```sable
+    /// let shown = try! Glob("**/*.md", matchesHidden: false)
+    /// assert(shown.matches("docs/a.md") && !shown.matches(".cache/a.md"))
+    /// ```
+    public init(_ pattern: String, caseSensitive: Bool = true, matchesHidden: Bool = true) throws(IoError) {
         self.pattern = pattern
         self.caseSensitive = caseSensitive
+        self.matchesHidden = matchesHidden
         var read: GlobAlternative[] = []
         for chars in try expandBraces(pattern) {
             read.append(try GlobAlternative(chars, of: pattern))
@@ -56,6 +64,23 @@ public struct Glob {
     /// ```
     public fn matches(_ path: some PathLike) -> Bool {
         let file = path.filePath
+        return run(Glob.names(file), rooted: file.hasRoot, inside: false)
+    }
+
+    /// Whether a path in the directory could match, whatever is there: what
+    /// a walk of a tree asks before it goes into a directory.
+    ///
+    /// ```sable
+    /// let sources = try! Glob("src/*/*.sb")
+    /// assert(sources.mayMatch(inside: "src/a") && !sources.mayMatch(inside: "docs"))
+    /// ```
+    public fn mayMatch(inside directory: some PathLike) -> Bool {
+        let file = directory.filePath
+        return run(Glob.names(file), rooted: file.hasRoot, inside: true)
+    }
+
+    // A path's parts, '..' among them.
+    static fn names(_ file: FilePath) -> String[] {
         var names: String[] = []
         for part in file.components {
             match part.kind {
@@ -69,7 +94,7 @@ public struct Glob {
             }
         }
 
-        return run(names, rooted: file.hasRoot, inside: false)
+        return names
     }
 
     // Whether the names, from the directory globbed, match.
@@ -89,7 +114,7 @@ public struct Glob {
         }
 
         for alternative in alternatives {
-            if alternative.rooted == rooted && alternative.matches(texts, inside: inside, ignoringCase: !caseSensitive) {
+            if alternative.rooted == rooted && alternative.matches(texts, inside: inside, ignoringCase: !caseSensitive, matchesHidden: matchesHidden) {
                 return true
             }
         }
@@ -299,18 +324,21 @@ struct GlobAlternative {
 
     // The parts the names before may have been matched up to, as each name
     // comes: at the end, all of them, or — 'inside' — not all.
-    fn matches(_ names: Char[][], inside: Bool, ignoringCase: Bool) -> Bool {
+    fn matches(_ names: Char[][], inside: Bool, ignoringCase: Bool, matchesHidden: Bool) -> Bool {
         var at = Bool[](repeating: false, count: parts.count + 1)
         at[0] = true
         passDirectories(&at)
         for name in names {
             let climbs = name == ['.', '.']
+            let isHidden = !matchesHidden && !climbs && !name.isEmpty && name[0] == '.'
             var after = Bool[](repeating: false, count: parts.count + 1)
             var i = 0
             while i < parts.count {
                 if at[i] {
                     if parts[i].anyDepth {
-                        after[i] = !climbs
+                        after[i] = !climbs && !isHidden
+                    } else if isHidden && !parts[i].startsWithDot {
+                        // Named by no wildcard.
                     } else if climbs ? parts[i].climbs : globMatches(parts[i].tokens, name, ignoringCase: ignoringCase) {
                         after[i + 1] = true
                     }
@@ -359,6 +387,9 @@ struct GlobPart {
     // Whether it is '..' as written: what matches a '..', and nothing else.
     let climbs: Bool
 
+    // Whether a '.' as written comes first.
+    let startsWithDot: Bool
+
     init(anyDepth: Bool, tokens: GlobToken[]) {
         self.anyDepth = anyDepth
         self.tokens = tokens
@@ -370,6 +401,11 @@ struct GlobPart {
         }
 
         climbs = dots == 2 && tokens.count == 2
+        if case .One('.')? = tokens.first {
+            startsWithDot = true
+        } else {
+            startsWithDot = false
+        }
     }
 }
 

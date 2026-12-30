@@ -1705,8 +1705,11 @@ let manifest = Package {
   error at publish if it is missing); `keywords:` (at most five, lower-case,
   recorded in the registry's index and matched by `sable search` as the
   description is); `include:` and `exclude:`, globs of the files published
-  (`*` within a name, `**` across directories, a pattern with no `/` a
-  name at any depth, a directory standing for what is under it; with no
+  (as `Glob` of Sable.IO reads them: `*` and `?` within a name, `[a-z]`,
+  `[!a-z]`, `{png,jpg}`, and `**`, as a whole part, any number of directories;
+  a pattern with no `/` is of a name at any depth, and a directory stands for
+  what is under it; one with a `\` or a `..`, or a `[` or `{` not closed, is an
+  error of the manifest; with no
   `include`, every file but those git ignores, in a repository: an ignored
   file, a key or what a build wrote, is in no commit, and is published only
   where `include:` names it (#3090); the manifest and the readme whatever they

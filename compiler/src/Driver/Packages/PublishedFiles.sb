@@ -17,8 +17,12 @@ struct PublishedFiles {
     /// The directory as the system resolves it, which a link's target is held to.
     let real: FilePath
     let manifestPath: String
-    let include: String[]
-    let exclude: String[]
+
+    /// What 'include' names, a name that begins with '.' only where a part
+    /// of a pattern that begins with one does: a '*' stands for none of
+    /// them, as in a shell.
+    let include: FileGlob[]
+    let exclude: FileGlob[]
 
     /// The readme the manifest names, published whatever the patterns say.
     let readme: String?
@@ -45,8 +49,8 @@ struct PublishedFiles {
         }
 
         manifestPath = ManifestFiles.pathIn(directory)
-        include = info?.include ?? []
-        exclude = info?.exclude ?? []
+        include = try FileGlob.all(info?.include ?? [], hidden: false)
+        exclude = try FileGlob.all(info?.exclude ?? [])
         self.readme = readme
         self.ignored = ignored
         try walk("", [real])
@@ -59,28 +63,14 @@ struct PublishedFiles {
             return true
         }
 
-        if FileGlob.matchesAny(exclude, path) {
+        if exclude.contains(where: { $0.matches(path) }) {
             return false
         }
 
-        return include.isEmpty ? !isIgnored(path) : include.contains(where: { FileGlob.matches($0, path) && PublishedFiles.names($0, path) })
+        return include.isEmpty ? !isIgnored(path) : include.contains(where: { $0.matches(path) })
     }
 
     fn isIgnored(_ path: String) -> Bool => ignored.contains(where: { path == $0 || ($0.hasSuffix("/") && "\(path)/".hasPrefix($0)) })
-
-    /// Whether a pattern names each of a path's parts that begin with '.'
-    /// with one that does: a '*' stands for none of them, as in a shell.
-    static fn names(_ pattern: String, _ path: String) -> Bool {
-        let hidden = path.split(separator: '/').filter { $0.hasPrefix(".") }
-        if hidden.isEmpty {
-            return true
-        }
-
-        let named = pattern.split(separator: '/').filter { $0.hasPrefix(".") }
-        return hidden.allSatisfy({ part in
-            named.contains(where: { FileGlob.matches($0, part) })
-        })
-    }
 
     /// Why what is at 'path' is not published whatever the manifest says;
     /// none for what may be.
@@ -128,7 +118,7 @@ struct PublishedFiles {
                 continue
             }
 
-            if name.hasPrefix(".") && !include.contains(where: { PublishedFiles.names($0, path) }) {
+            if name.hasPrefix(".") && !include.contains(where: { $0.matches(path) || $0.reaches(path) }) {
                 continue
             }
 
@@ -189,7 +179,7 @@ struct PublishedFiles {
 
     /// Whether a pattern of 'exclude' leaves out the link and all under it,
     /// as 'data/**' does 'data', whatever is in it.
-    static fn excludes(_ pattern: String, _ link: String) -> Bool => FileGlob.matches(pattern, link) || FileGlob.matches(pattern, "\(link)/\u{1}")
+    static fn excludes(_ pattern: FileGlob, _ link: String) -> Bool => pattern.matches(link) || pattern.matches("\(link)/\u{1}")
 
     /// Whether a link, or anything under it, would be published.
     fn mayPublish(_ path: String) -> Bool {
@@ -201,24 +191,25 @@ struct PublishedFiles {
             return false
         }
 
-        return include.isEmpty ? !isIgnored(path) : include.contains(where: { FileGlob.matches($0, path) || FileGlob.reaches($0, path) })
+        return include.isEmpty ? !isIgnored(path) : include.contains(where: { $0.matches(path) || $0.reaches(path) })
     }
 
     /// Warns of each pattern that matches nothing. One of 'include' that
     /// names what is never published is an error: the package would lack what
     /// it was told to have.
     fn check() throws(PackageError) {
-        for pattern in include where !paths.contains(where: { FileGlob.matches(pattern, $0) && PublishedFiles.names(pattern, $0) }) {
+        for glob in include where !paths.contains(where: { glob.matches($0) }) {
+            let pattern = glob.pattern
             let start = FileGlob.trimmed(pattern, start: true)
-            if let (path, why) = left.first(where: { FileGlob.matches(pattern, $0.path) || start.hasPrefix("\($0.path)/") }) {
+            if let (path, why) = left.first(where: { glob.matches($0.path) || start.hasPrefix("\($0.path)/") }) {
                 throw PackageError("\(manifestPath): package.include: '\(pattern)' names \(path), which is never published: \(why)")
             }
 
             Lines.error("warning: \(manifestPath): package.include: '\(pattern)' matches no file of the package")
         }
 
-        for pattern in exclude where !paths.contains(where: { FileGlob.matches(pattern, $0) }) && !passed.contains(where: { PublishedFiles.excludes(pattern, $0) }) && !PackageOperations.isNeverPublished(pattern) {
-            Lines.error("warning: \(manifestPath): package.exclude: '\(pattern)' matches no file of the package")
+        for glob in exclude where !paths.contains(where: { glob.matches($0) }) && !passed.contains(where: { PublishedFiles.excludes(glob, $0) }) && !PackageOperations.isNeverPublished(glob.pattern) {
+            Lines.error("warning: \(manifestPath): package.exclude: '\(glob.pattern)' matches no file of the package")
         }
     }
 }

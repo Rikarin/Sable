@@ -48,7 +48,7 @@ extension LanguageServer {
         }
 
         let markdown = TextBuilder()
-        if let symbol = model.getDeclarationNamed(by: token) {
+        if let symbol = LanguageServer.declarationAt(model, token) {
             markdown.append("```sable\n")
             markdown.append(SymbolDisplay.signature(symbol))
             markdown.append("\n```")
@@ -90,6 +90,24 @@ extension LanguageServer {
 
         return model.getMemberModel(own)
     }
+
+    /// What a token names (getDeclarationNamed), or the initializer or the
+    /// subscript whose keyword it is, which has no other name (#2875).
+    static fn declarationAt(_ model: SemanticModel, _ token: SyntaxToken) -> Symbol? {
+        if let symbol = model.getDeclarationNamed(by: token) {
+            return symbol
+        }
+
+        guard let parent = token.parent, LanguageServer.keywordNaming(parent) == token else {
+            return none
+        }
+
+        return model.getSymbolOf(parent)
+    }
+
+    /// The keyword an initializer or a subscript is declared by.
+    static fn keywordNaming(_ declaration: SyntaxNode) -> SyntaxToken? =>
+        InitDeclarationSyntax.cast(declaration)?.initKeyword ?? SubscriptDeclarationSyntax.cast(declaration)?.subscriptKeyword
 
     static fn containerOf(_ symbol: Symbol) -> String? {
         if symbol is LocalSymbol || symbol is ParameterSymbol || symbol is ModuleSymbol {
@@ -146,14 +164,14 @@ extension LanguageServer {
     /// they are only where none there is can answer (EarlierAnalysis.sb).
     fn definition(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
         let (given, offset) = try locate(snapshot, parameters)
-        if let place = knownPlace(snapshot, given, offset), let symbol = place.model.getDeclarationNamed(by: place.token),
+        if let place = knownPlace(snapshot, given, offset), let symbol = LanguageServer.declarationAt(place.model, place.token),
             let found = locationNow(snapshot, given, place.analysis, symbol) {
             return found
         }
 
         let analysis = try analysisOf(snapshot, given)
         let document = analysis.snapshot.find(given.uri) ?? given
-        guard let token = SemanticModel.findToken(document.file.root, offset), let symbol = analysis.model(document.file).getDeclarationNamed(by: token), !symbol.declarations.isEmpty else {
+        guard let token = SemanticModel.findToken(document.file.root, offset), let symbol = LanguageServer.declarationAt(analysis.model(document.file), token), !symbol.declarations.isEmpty else {
             return .Null
         }
 
@@ -181,9 +199,10 @@ extension LanguageServer {
         return .Object(members: [Member("uri", .Text(value: uri)), Member("range", Lsp.range(lines.rangeOf(span)))])
     }
 
-    /// The token a declaration is shown at: its name, or an operator's sign.
+    /// The token a declaration is shown at: its name, an operator's sign, or
+    /// the keyword of an initializer or a subscript.
     static fn nameOrSignOf(_ symbol: Symbol, _ declaration: SyntaxNode) -> SyntaxToken? {
-        return OperatorDeclarationSyntax.cast(declaration)?.operatorToken ?? Symbol.nameTokenOf(symbol, declaration)
+        return OperatorDeclarationSyntax.cast(declaration)?.operatorToken ?? LanguageServer.keywordNaming(declaration) ?? Symbol.nameTokenOf(symbol, declaration)
     }
 
     /// The file a node of an analysis is in, as the editor can open it: a

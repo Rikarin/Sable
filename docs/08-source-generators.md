@@ -344,7 +344,9 @@ it points at the input, its line and column there, and the language server's
 rename and references of a name in it edit and find it in the input. A span
 not copied maps to its whole origin, for diagnostics alone. A rename whose
 name an input also writes outside every copied span says so, and leaves
-those to be renamed by hand. Sable.Syntax's `SourceText(mappings:)` reads
+those to be renamed by hand. Mappings are apart, in any order, and in the text:
+one that overlaps another or is past the text's end is S3234, at the attribute,
+and is left out. Sable.Syntax's `SourceText(mappings:)` reads
 the same `SourceMapping`.
 
 A message is reported at the attribute that started the run, unless it says

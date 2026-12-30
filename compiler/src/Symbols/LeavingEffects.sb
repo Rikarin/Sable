@@ -1,0 +1,144 @@
+module Compiler.Symbols
+
+// What leaves a piece of code as it is evaluated: the errors it throws past
+// its end, and whether it waits, as the binder found where it asked for the
+// 'try' and the 'await' (Binder.markThrows, markAsync). It is what a
+// refactoring asks before it writes the code elsewhere: which marks it needs
+// there, and what a function made of it throws.
+
+public struct LeavingEffects {
+    /// The errors it throws that nothing in it catches, or none.
+    public private(set) var thrown: TypeSymbol? = none
+
+    /// Whether anything in it is waited for.
+    public private(set) var waits = false
+
+    /// Whether it can throw where no 'try' of its own says so, or wait where
+    /// no 'await' does: a mark around it does then.
+    public private(set) var needsTry = false
+    public private(set) var needsAwait = false
+
+    var tries = 0
+    var awaits = 0
+
+    /// Of what a piece of code was bound to.
+    public init(of node: BoundNode) {
+        visit(node)
+    }
+
+    mutating fn throwing(_ error: TypeSymbol?) {
+        guard let given = error, !TypeBinder.isNeverType(given) else {
+            return
+        }
+
+        thrown = TypeBinder.errorUnion(thrown, given)
+        needsTry = needsTry || tries == 0
+    }
+
+    mutating fn waiting() {
+        waits = true
+        needsAwait = needsAwait || awaits == 0
+    }
+
+    /// Looks into code whose errors stay in what is around it.
+    mutating fn visit(caught node: BoundNode) {
+        let before = (thrown: thrown, needsTry: needsTry)
+        visit(node)
+        thrown = before.thrown
+        needsTry = before.needsTry
+    }
+
+    mutating fn visitAll(_ nodes: BoundNode[]) {
+        for node in nodes {
+            visit(node)
+        }
+    }
+
+    mutating fn visit(_ node: BoundNode) {
+        if node is BoundLocalFunction {
+            return
+        }
+
+        if let closure = node as? BoundClosure {
+            for capture in closure.captures {
+                if let value = capture.initializer {
+                    visit(value)
+                }
+            }
+
+            return
+        }
+
+        if let attempt = node as? BoundTry {
+            tries += 1
+            if attempt.tryKind == .Propagate {
+                visit(attempt.expression)
+            } else {
+                visit(caught: attempt.expression)
+            }
+
+            tries -= 1
+            if let body = attempt.fallbackBody {
+                visit(body)
+            }
+
+            if let value = attempt.fallback {
+                visit(value)
+            }
+
+            return
+        }
+
+        if let attempt = node as? BoundDo, !attempt.catches.isEmpty {
+            visit(caught: attempt.body)
+            throwing(attempt.leaving)
+            for clause in attempt.catches {
+                if let test = clause.guardExpression {
+                    visit(test)
+                }
+
+                visit(clause.body)
+            }
+
+            return
+        }
+
+        // A 'throw' is its own mark.
+        if let leaves = node as? BoundThrow {
+            visit(leaves.value)
+            tries += 1
+            throwing(leaves.value.type)
+            tries -= 1
+            return
+        }
+
+        if let unary = node as? BoundUnaryOperator, unary.operatorKind == .Await {
+            awaits += 1
+            visit(unary.operand)
+            awaits -= 1
+            return
+        }
+
+        visitAll(node.children)
+        if let to = (node as? BoundExpression)?.crosses, to != .None {
+            waiting()
+        }
+
+        if let call = node as? BoundCall {
+            throwing(ControlFlowGraphBuilder.thrown(by: call))
+            if call.function.isAsync && !call.function.isGenerator {
+                waiting()
+            }
+        } else if let call = node as? BoundIndirectCall, let type = call.callee.type as? FunctionTypeSymbol {
+            throwing(type.isRethrows ? TypeBinder.rethrownType(call.arguments.map { ControlFlowGraphBuilder.given($0) }) : type.thrownType)
+            if type.isAsync {
+                waiting()
+            }
+        } else if let access = node as? BoundLocalAccess, access.local.isAsyncLet {
+            throwing(access.local.asyncLetThrownType)
+            waiting()
+        } else if let access = node as? BoundFieldAccess, access.field.isAsyncGetter {
+            waiting()
+        }
+    }
+}

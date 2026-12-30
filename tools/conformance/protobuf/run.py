@@ -45,6 +45,9 @@ def main():
     arguments = parser.parse_args()
     tally = Tally()
     paths = [arguments.data / name for name in FILES if (arguments.data / name).exists()]
+    for name in FILES:
+        if arguments.data / name not in paths:
+            tally.absent("golden", f"{name} not there")
     answers = ask(build(pathlib.Path(__file__).resolve().parent / "answer.sb"), [str(path.resolve()) for path in paths])
     for path, answer in zip(paths, answers):
         passed = answer.startswith("ok ")

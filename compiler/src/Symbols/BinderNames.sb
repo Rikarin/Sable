@@ -668,8 +668,10 @@ extension Binder {
     }
 
     /// The module an expression names, when it is a dotted name that does:
-    /// 'Sable.Math', or an alias imported for one.
-    fn moduleNamedBy(_ syntax: ExpressionSyntax) -> ModuleSymbol? {
+    /// 'Sable.Math', or an alias imported for one. A type may be called what a
+    /// module's name begins with, 'Sable' above all: which is meant follows
+    /// from the member reached for ('moduleMeant'), as in a type.
+    fn moduleNamedBy(_ syntax: ExpressionSyntax, reaching member: String) -> ModuleSymbol? {
         var path: String[] = []
         var here = syntax.node
         while let member = MemberAccessExpressionSyntax.cast(here), member.operatorToken.kind == SableKind.DotToken.raw, let name = IdentifierNameSyntax.cast(member.name.node) {
@@ -677,12 +679,58 @@ extension Binder {
             here = member.expression.node
         }
 
-        guard let first = IdentifierNameSyntax.cast(here), !namesAValue(first.identifier.name, first.node.span) else {
+        guard let first = IdentifierNameSyntax.cast(here) else {
             return none
         }
 
-        path.insert(first.identifier.name, at: 0)
+        let name = first.identifier.name
+        if namesAValue(name, first.node.span) {
+            return lookupLocal(name) == none ? moduleMeant(name, path, member, first.node) : none
+        }
+
+        path.insert(name, at: 0)
         return compilation.resolveModule(path.joined(separator: "."), scope)
+    }
+
+    /// The module that a dotted name names where what it begins with is a
+    /// type's name too: as 'Compilation.moduleMeant' says of a type's name,
+    /// where 'member' is a type of the module's; and for anything else of the
+    /// module's, where the type has no such member. None where the type is
+    /// meant, or a value is named.
+    fn moduleMeant(_ first: String, _ rest: String[], _ member: String, _ at: SyntaxNode) -> ModuleSymbol? {
+        var path = [first]
+        path.append(contentsOf: rest)
+        guard let unit = compilation.resolveModule(path.joined(separator: "."), scope) else {
+            return none
+        }
+
+        // A property of the enclosing type is nearer than any type or module.
+        if let enclosing = enclosingType(), let own = lookupMember(Binder.selfTypeOf(enclosing), first), own.members.contains(where: { !($0 is NamedTypeSymbol || $0 is AliasSymbol) }) {
+            return none
+        }
+
+        let found = compilation.typeBinder.lookup(first, containingSymbol, scope, at.span, report: false)
+        guard found is NamedTypeSymbol || found is AliasSymbol else {
+            return none
+        }
+
+        let isNear = unit === scope.moduleSymbol || scope.importedModules.contains(where: { $0 === unit })
+        let there = unit.members(named: member).first
+        if isNear && (there is NamedTypeSymbol || there is AliasSymbol) {
+            return unit
+        }
+
+        var type = (found as? AliasSymbol)?.aliasedType ?? found as? TypeSymbol
+        for name in rest {
+            let nested = (type as? NamedTypeSymbol)?.members(named: name).first
+            type = (nested as? AliasSymbol)?.aliasedType ?? nested as? TypeSymbol
+        }
+
+        guard let owner = type else {
+            return unit
+        }
+
+        return there != none && lookupMember(owner, member) == none ? unit : none
     }
 
     /// 'M.gcd' or 'Sable.Collections.Deque<Int>': a member of a module
@@ -937,8 +985,26 @@ extension Binder {
         }
 
         if let aliasSymbol = member as? AliasSymbol {
+            // One declared in a generic type is of what that was given.
+            let around = substitution.isEmpty ? [] : TypeBinder.declaringType(aliasSymbol)?.typeParameters ?? []
+            let outer = around.map({ substitution.apply($0) })
+
+            // 'Base<Int>.With<String>': with its own arguments too.
+            if let access = MemberAccessExpressionSyntax.cast(syntax), let generic = GenericNameSyntax.cast(access.name.node) {
+                let written = writtenType(sub(compilation.typeBinder.bindGenericName(aliasSymbol, generic, containingSymbol, scope, outer: outer.isEmpty ? none : outer)), generic.node.span)
+                return written.isError ? BoundError(syntax) : BoundTypeExpression(syntax, written)
+            }
+
             let expression = BoundTypeExpression(syntax, substitution.apply(aliasSymbol.aliasedType))
-            expression.openAlias = aliasSymbol.typeParameters.isEmpty ? none : aliasSymbol
+            if !aliasSymbol.typeParameters.isEmpty {
+                var settled: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+                for i in 0..<around.count {
+                    settled[around[i]] = outer[i]
+                }
+
+                expression.openAlias = OpenAlias(symbol: aliasSymbol, outer: settled)
+            }
+
             // The type says nothing of the alias, which is what the name names.
             compilation.typeBinder.named(syntax, aliasSymbol)
             return expression
@@ -1409,7 +1475,7 @@ extension Binder {
                         // A static function through the type named bare, whose
                         // parameters the call infers, is held to them there.
                         var heldThere = false
-                        if let function = member as? FunctionSymbol, function.isStatic, let through = namedType, through === named, named.typeArguments.isEmpty, !named.typeParameters.isEmpty {
+                        if let function = member as? FunctionSymbol, function.isStatic, namedIsOpen, let through = namedType, through === named {
                             heldThere = true
                         }
 
@@ -1825,6 +1891,9 @@ extension Binder {
         return seen.count
     }
 
+    /// What both say. An 'outer' that names an open alias's parameters is
+    /// read with what 'inner' says those are: '[Q: X]' and '[X: Int]' make
+    /// '[Q: Int, X: Int]'.
     static fn combine(_ outer: TypeSubstitution, _ inner: TypeSubstitution) -> TypeSubstitution {
         if outer.isEmpty {
             return inner
@@ -1839,11 +1908,23 @@ extension Binder {
             map[parameter] = inner.apply(parameter)
         }
 
-        for parameter in outer.parameters {
-            map[parameter] = outer.apply(parameter)
+        var said = TypeSubstitution.empty
+        if let opened = outer.openAlias {
+            var ofAlias: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+            for parameter in opened.parameters {
+                if let settled = inner.lookup(parameter) {
+                    ofAlias[parameter] = settled
+                }
+            }
+
+            said = TypeSubstitution(ofAlias)
         }
 
-        let combined = TypeSubstitution(map)
+        for parameter in outer.parameters {
+            map[parameter] = said.apply(outer.apply(parameter))
+        }
+
+        let combined = TypeSubstitution(map, through: outer.openAlias)
         if !outer.instances.isEmpty || !inner.instances.isEmpty {
             combined.instances = outer.instances.map { Binder.combine($0, TypeSubstitution(inner.map)) }
             combined.instances.append(contentsOf: inner.instances.map { Binder.combine(TypeSubstitution(outer.map), $0) })

@@ -30,7 +30,7 @@ def main():
     for name in arguments.generators:
         start = time.time()
         stream = subprocess.Popen([str(program), name], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        done = subprocess.run([str(arguments.practrand.resolve()), "stdin64", "-singlethreaded", "-tlmin", "1GB", "-tlmax", arguments.size], stdin=stream.stdout, stdout=subprocess.PIPE, text=True)
+        done = subprocess.run([str(arguments.practrand.resolve()), "stdin64", "-singlethreaded", "-tlmin", "1GB", "-tlmax", arguments.size], stdin=stream.stdout, stdout=subprocess.PIPE, text=True, encoding="utf-8")
         stream.stdout.close()
         stream.kill()
         stream.wait()

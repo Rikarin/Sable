@@ -66,16 +66,55 @@ if [ "$rid" = osx-x64 ]; then
 fi
 
 temporary=$(mktemp -d)
-trap 'rm -rf "$temporary"' EXIT INT TERM
+trap 'rm -rf "$temporary"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-download() { # <url> <file>
+# Asks for an address once: into a file, or, given none, only where it leads.
+# Sets 'status' to the server's answer (000 where there was none), 'final' to
+# where it led, and 'reason' to what went wrong.
+request() { # <url> [<file>]
+    log=$temporary/request.log
+    problem=0
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --proto '=https' --tlsv1.2 -o "$2" "$1"
+        if [ $# -ge 2 ]; then set -- -o "$2" "$1"; else set -- -I -o /dev/null "$1"; fi
+        answer=$(curl -fsSL --proto '=https' --tlsv1.2 -w '%{http_code} %{url_effective}' "$@" 2>"$log") || problem=$?
+        status=${answer%% *}
+        final=${answer#* }
     elif command -v wget >/dev/null 2>&1; then
-        wget -q --https-only -O "$2" "$1"
+        final=$1
+        if [ $# -ge 2 ]; then set -- -O "$2" "$1"; else set -- --max-redirect=5 --spider "$1"; fi
+        # -S writes the answers' headers, each line indented, among its errors.
+        LC_ALL=C wget -nv -S --tries=1 --https-only "$@" 2>"$log" || problem=$?
+        status=$(sed -n 's/^ *HTTP\/[0-9.]* \([0-9][0-9][0-9]\).*/\1/p' "$log" | tail -n 1)
+        location=$(sed -n 's/^ *[Ll]ocation: *\([^ ]*\).*/\1/p' "$log" | tr -d '\r' | tail -n 1)
+        final=${location:-$final}
     else
         fail "neither curl nor wget is installed, so the release cannot be downloaded"
     fi
+    status=${status:-000}
+    reason=$(sed '/^ /d; /^$/d' "$log" | tail -n 1)
+    reason=${reason:-the connection was lost}
+    return "$problem"
+}
+
+# Asks again, a few times, for what the network or the server failed at; not
+# for what the server refuses (a 404), which it would refuse again.
+download() { # <what a 404 says> <url> [<file>]
+    missing=$1
+    shift
+    for wait in 2 4 8 none; do
+        if request "$@"; then return; fi
+        case $status in
+            404) fail "$missing" ;;
+            408 | 429) ;;
+            4??) break ;;
+        esac
+        [ "$wait" != none ] || break
+        say "The download of $1 failed ($reason): trying again in $wait seconds"
+        sleep "$wait"
+    done
+    fail "the download of $1 failed: $reason"
 }
 
 sha256() {
@@ -98,11 +137,8 @@ else
     if [ -z "$version" ]; then
         # The latest release's tag, from where github.com/…/releases/latest
         # redirects to: no API call, so no rate limit.
-        if command -v curl >/dev/null 2>&1; then
-            latest=$(curl -fsSLI --proto '=https' -o /dev/null -w '%{url_effective}' "https://github.com/$repository/releases/latest")
-        else
-            latest=$(wget -q --https-only --max-redirect=5 -S --spider "https://github.com/$repository/releases/latest" 2>&1 | sed -n 's/^ *Location: //p' | tail -n 1)
-        fi
+        download "cannot find the latest release of $repository" "https://github.com/$repository/releases/latest"
+        latest=$final
         version=${latest##*/v}
         [ -n "$version" ] && [ "$version" != "$latest" ] || fail "cannot find the latest release of $repository"
     fi
@@ -110,8 +146,8 @@ else
     name=sable-$version-$rid
     base=https://github.com/$repository/releases/download/v$version
     say "Downloading sable $version for $rid"
-    download "$base/$name.tar.gz" "$temporary/$name.tar.gz" || fail "no $name.tar.gz in release v$version of $repository"
-    download "$base/SHA256SUMS" "$temporary/SHA256SUMS" || fail "no SHA256SUMS in release v$version of $repository"
+    download "no $name.tar.gz in release v$version of $repository" "$base/$name.tar.gz" "$temporary/$name.tar.gz"
+    download "no SHA256SUMS in release v$version of $repository" "$base/SHA256SUMS" "$temporary/SHA256SUMS"
     expected=$(awk -v file="$name.tar.gz" '$2 == file || $2 == "*" file { print $1 }' "$temporary/SHA256SUMS")
     [ -n "$expected" ] || fail "SHA256SUMS of v$version does not list $name.tar.gz"
     [ "$(sha256 "$temporary/$name.tar.gz")" = "$expected" ] || fail "$name.tar.gz does not match its checksum in SHA256SUMS: not installed"

@@ -297,7 +297,7 @@ extension LanguageServer {
         }
 
         let plan = EditPlan()
-        for token in (place.member ?? place.root).descendantTokens() where token.text == function.name && token.span != syntax.identifier.span {
+        for token in (place.member ?? place.root).descendantTokens() where token.name == function.name && token.span != syntax.identifier.span {
             guard SemanticModel.sameSymbol(place.model.getSymbolOfToken(token), function) else {
                 continue
             }
@@ -550,11 +550,15 @@ extension LanguageServer {
     // -----------------------------------------------------------------------
 
     /// What a condition compares and the patterns that say as much:
-    /// 'x == .Red || x == .Blue', 'case .Some(let n) = x'.
-    static fn patterns(_ place: RefactoringPlace, _ plan: EditPlan, _ condition: SyntaxNode) -> (subject: SyntaxNode, patterns: String[])? {
+    /// 'x == .Red || x == .Blue', 'case .Some(let n) = x'. With them the
+    /// values they are for, each an enum's case by its name or the 'true' and
+    /// 'false' of a Bool: those the patterns take whatever else holds.
+    static fn patterns(_ place: RefactoringPlace, _ plan: EditPlan, _ condition: SyntaxNode) -> (subject: SyntaxNode, patterns: String[], covered: String[])? {
         let document = place.document
         if let tested = CasePatternConditionSyntax.cast(condition) {
-            return (subject: tested.expression.node, patterns: [plan.copy(document, tested.pattern.node.span)])
+            let pattern = tested.pattern.node
+            let covered = UnionCasePatternSyntax.cast(pattern).flatMap({ $0.argumentList == none ? pattern.lastToken?.name : none }) ?? (LiteralPatternSyntax.cast(pattern) != none ? pattern.text.trimmed() : none)
+            return (subject: tested.expression.node, patterns: [plan.copy(document, pattern.span)], covered: covered.map({ [$0] }) ?? [])
         }
 
         guard let node = ExpressionConditionSyntax.cast(condition)?.expression.node ?? (ExpressionSyntax.cast(condition) != none ? condition : none), let binary = BinaryExpressionSyntax.cast(node) else {
@@ -568,7 +572,9 @@ extension LanguageServer {
 
             var both = left.patterns
             both.append(contentsOf: right.patterns)
-            return (subject: left.subject, patterns: both)
+            var covered = left.covered
+            covered.append(contentsOf: right.covered)
+            return (subject: left.subject, patterns: both, covered: covered)
         }
 
         guard binary.operatorToken.kind == SableKind.EqualsEqualsToken.raw, let type = place.model.getDeclaredTypeOf(binary.left.node) ?? place.model.getTypeOf(binary.left.node) else {
@@ -578,11 +584,11 @@ extension LanguageServer {
         let value = binary.right.node
         if type.typeKind == .Enum {
             if let member = ImplicitMemberAccessExpressionSyntax.cast(value), (place.model.getSymbolAt(member.name.node.span.start) as? EnumCaseSymbol)?.containingSymbol === type {
-                return (subject: binary.left.node, patterns: [plan.copy(document, value.span)])
+                return (subject: binary.left.node, patterns: [plan.copy(document, value.span)], covered: [member.name.node.lastToken?.name ?? ""])
             }
 
             if let member = MemberAccessExpressionSyntax.cast(value), (place.model.getSymbolAt(member.name.node.span.start) as? EnumCaseSymbol)?.containingSymbol === type {
-                return (subject: binary.left.node, patterns: ["." + plan.copy(document, member.name.node.span)])
+                return (subject: binary.left.node, patterns: ["." + plan.copy(document, member.name.node.span)], covered: [member.name.node.lastToken?.name ?? ""])
             }
 
             return none
@@ -591,7 +597,7 @@ extension LanguageServer {
         if ["Int", "String", "Char", "Bool", "I8", "I16", "I32", "I64", "U8", "U16", "U32", "U64"].contains(SymbolDisplay.type(type)) {
             let literal = PrefixUnaryExpressionSyntax.cast(value)?.operand.node ?? value
             if LiteralExpressionSyntax.cast(literal) != none {
-                return (subject: binary.left.node, patterns: [plan.copy(document, value.span)])
+                return (subject: binary.left.node, patterns: [plan.copy(document, value.span)], covered: [value.text.trimmed()])
             }
         }
 
@@ -609,6 +615,7 @@ extension LanguageServer {
         let margin = LanguageServer.spaces(own)
         var subject: SyntaxNode? = none
         var arms: String[] = []
+        var covered = Set<String>()
         var above: String[] = []
         var ending: String? = none
         var next: IfStatementSyntax? = statement
@@ -629,6 +636,10 @@ extension LanguageServer {
             }
 
             subject = subject ?? found.subject
+            for each in found.covered {
+                covered.insert(each)
+            }
+
             arms.append("case \(found.patterns.joined(separator: ", ")) => \(plan.copy(document, each.body.node.span, from: own, to: own + 4))")
             next = none
             if above.isEmpty {
@@ -653,10 +664,12 @@ extension LanguageServer {
 
         // Whether the arms are every case there is.
         var isWhole = false
-        if let type = place.model.getDeclaredTypeOf(compared) ?? place.model.getTypeOf(compared), type.typeKind == .Enum, let named = type as? NamedTypeSymbol, let declaration = named.declarations.first,
-            let parts = GeneratorRequests.typeParts(declaration) {
-            let written = plan.text(made: arms.joined(separator: "\n"), like: document).text
-            isWhole = parts.members.compactMap({ EnumCaseDeclarationSyntax.cast($0) }).allSatisfy({ Analysis.containsWord(written, $0.identifier.text) && written.contains("." + $0.identifier.text) })
+        if let type = place.model.getDeclaredTypeOf(compared) ?? place.model.getTypeOf(compared) {
+            if type.typeKind == .Enum, let named = type as? NamedTypeSymbol {
+                isWhole = named.originalDefinition.members.allSatisfy({ !($0 is EnumCaseSymbol) || covered.contains($0.name) })
+            } else if SymbolDisplay.type(type) == "Bool" {
+                isWhole = covered.contains("true") && covered.contains("false")
+            }
         }
 
         if let last = ending {
@@ -722,7 +735,10 @@ extension LanguageServer {
                 condition = each.whereClause?.condition.node
                 isDefault = each.caseOrDefaultKeyword.kind == SableKind.DefaultKeyword.raw
                 let text = plan.copy(document, each.body.span, from: LanguageServer.indentAt(document, arm.span.start), to: own)
-                if let block = BlockSyntax.cast(each.body) {
+
+                // '=> return', which has no braces, is a block all the same
+                // (#4433).
+                if let block = BlockSyntax.cast(each.body), !block.openBraceToken.isMissing {
                     if before.isEmpty && after.isEmpty {
                         body = text
                     } else {
@@ -861,6 +877,14 @@ extension LanguageServer {
         }
 
         plan.change(document, list.node.span, "\(before) \(plan.copy(document, closure.node.span))")
+
+        // Where a '{' would open the body of an 'if' or a loop, the call is
+        // in parentheses.
+        if LanguageServer.isInHead(call.node) {
+            plan.insert(document, call.node.span.start, "(")
+            plan.insert(document, call.node.span.end, ")")
+        }
+
         return plan
     }
 }

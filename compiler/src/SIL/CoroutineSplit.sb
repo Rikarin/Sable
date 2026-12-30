@@ -117,9 +117,7 @@ struct CoroutineSplit {
 
     /// For each block, the values it uses that are made before it — in
     /// another block, or as its arguments — on some path to it: what is
-    /// live into it. A value the entry makes is there in every state. In
-    /// the order the C#'s HashSet enumerates them (NetHashSet): what
-    /// AsyncLowering keeps in the frame, and in what order, follows it.
+    /// live into it. A value the entry makes is there in every state.
     ///
     /// The blocks are gone over from the last to the first until nothing
     /// is added, but only those one of whose successors has had something
@@ -132,46 +130,40 @@ struct CoroutineSplit {
     /// asked of them, and would be kept for each (#2050). With 'keeping'
     /// false, so are the values the entry makes, which in a generator are
     /// all its slots, each live in nearly every block (#2052).
-    static fn liveIn(_ function: SilFunction, without dispatch: Set<SilBlock> = Set(), entrys keeping: Bool = true) -> (live: Dictionary<SilBlock, NetHashSet>, work: Int) {
+    static fn liveIn(_ function: SilFunction, without dispatch: Set<SilBlock> = Set(), entrys keeping: Bool = true) -> (live: Dictionary<SilBlock, Set<SilValue>>, work: Int) {
         let blocks = dispatch.isEmpty ? function.blocks : function.blocks.filter({ !dispatch.contains($0) }).toArray()
         var position: Dictionary<SilBlock, Int> = [:]
         position.reserveCapacity(blocks.count)
         var defined: Set<SilValue>[] = []
-        var live: NetHashSet[] = []
+        var live: Set<SilValue>[] = []
 
-        // The values of each block in the order they came, and whether that
-        // may not be the order they are in: a value may take the entry of
-        // an argument taken out.
+        // The values of each block in the order they came.
         var came: SilValue[][] = []
-        var mixed: Bool[] = []
         for block in blocks {
             var defs = Set<SilValue>()
-            let uses = NetHashSet()
+            var uses = Set<SilValue>()
+            var used: SilValue[] = []
+
+            // A block's own arguments are made as it is entered: they are
+            // live into it only in that its predecessors send them.
+            for argument in block.arguments {
+                defs.insert(argument)
+            }
+
             for instruction in block.instructions {
                 for operand in instruction.operands {
-                    if !defs.contains(operand) && (operand is SilInstruction || operand is SilArgument) && (keeping || !CoroutineSplit.madeByEntry(operand, function.entry)) {
-                        _ = uses.add(operand)
+                    if !defs.contains(operand) && (operand is SilInstruction || operand is SilArgument) && (keeping || !CoroutineSplit.madeByEntry(operand, function.entry)) && uses.insert(operand) {
+                        used.append(operand)
                     }
                 }
 
                 defs.insert(instruction)
             }
 
-            // A block's own arguments are made as it is entered: they are
-            // live into it only in that its predecessors send them.
-            var arguments: SilValue[] = []
-            for argument in block.arguments {
-                arguments.append(argument)
-                defs.insert(argument)
-            }
-
-            uses.exceptWith(arguments)
-            let mine = NetHashSet(copying: uses)
             position[block] = defined.count
             defined.append(defs)
-            live.append(mine)
-            came.append(mine.values)
-            mixed.append(!mine.freeList.isEmpty)
+            live.append(uses)
+            came.append(used)
         }
 
         // How much of what came to each successor the block was given.
@@ -201,20 +193,13 @@ struct CoroutineSplit {
                 let before = came[i].count
                 for k in 0..<given[i].count {
                     let (successor, known) = given[i][k]
-                    var values: SilValue[] = []
-                    for v in known..<came[successor].count {
-                        values.append(came[successor][v])
-                    }
-
-                    given[i][k].came = came[successor].count
-                    work += values.count
-                    if mixed[successor] {
-                        let index = live[successor].index
-                        values.sort(by: { a, b in index[a]! < index[b]! })
-                    }
-
-                    for value in values {
-                        if !defined[i].contains(value) && live[i].add(value) {
+                    // Counted now: a block that is its own successor adds to them.
+                    let all = came[successor].count
+                    given[i][k].came = all
+                    work += all - known
+                    for v in known..<all {
+                        let value = came[successor][v]
+                        if !defined[i].contains(value) && live[i].insert(value) {
                             came[i].append(value)
                         }
                     }
@@ -229,7 +214,7 @@ struct CoroutineSplit {
             }
         }
 
-        var found: Dictionary<SilBlock, NetHashSet> = [:]
+        var found: Dictionary<SilBlock, Set<SilValue>> = [:]
         found.reserveCapacity(blocks.count)
         for i in 0..<blocks.count {
             found[blocks[i]] = live[i]

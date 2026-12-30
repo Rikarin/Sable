@@ -48,7 +48,7 @@ def files_table(rows):
 
 def main():
     path = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "target" / "stdlib-coverage" / "report.tsv"
-    rows = [Row(line) for line in path.read_text().splitlines() if line]
+    rows = [Row(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
     modules = {}
     for row in rows:
         modules.setdefault(row.module, []).append(row)

@@ -234,7 +234,7 @@ extension LanguageServer {
             return none
         }
 
-        guard let bound = model.getBoundNode(chosen) as? BoundExpression, !bound.type.isError else {
+        guard let bound = model.getBoundNode(chosen) as? BoundExpression, !bound.type.isError, !LanguageServer.isNoValue(chosen, bound) else {
             return none
         }
 
@@ -248,23 +248,7 @@ extension LanguageServer {
             return none
         }
 
-        if let assignment = AssignmentExpressionSyntax.cast(parent), assignment.left.node == chosen {
-            return none
-        }
-
-        if let unary = PrefixUnaryExpressionSyntax.cast(parent), unary.operatorToken.kind == SableKind.AmpersandToken.raw {
-            return none
-        }
-
-        if let invocation = InvocationExpressionSyntax.cast(parent), invocation.expression.node == chosen {
-            return none
-        }
-
         if let statement = ExpressionStatementSyntax.cast(parent), statement.expression.node == chosen {
-            return none
-        }
-
-        if let argument = ArgumentSyntax.cast(parent), argument.modifierToken != none {
             return none
         }
 
@@ -301,7 +285,7 @@ extension LanguageServer {
         var annotation = ""
         let unconverted = (LanguageServer.unconverted(bound) as? BoundExpression)?.type ?? bound.type
         if SymbolDisplay.type(unconverted) != shown || LanguageServer.takesItsTypeFromContext(chosen) || LanguageServer.naturalType(model, chosen) != shown {
-            guard let written = LanguageServer.writtenType(bound.type, at: TypePlace(model, chosen.span.start)) else {
+            guard let written = LanguageServer.writtenType(LanguageServer.heldType(bound), at: TypePlace(model, chosen.span.start)) else {
                 throw place.no("its type cannot be written")
             }
 
@@ -315,6 +299,44 @@ extension LanguageServer {
         plan.insert(document, lineStart, indent + "let " + EditPlan.declaring(name, name) + annotation + " = " + plan.copy(document, chosen.span) + "\n")
         plan.replace(document, chosen.span, EditPlan.using(name, name))
         return plan
+    }
+
+    /// Whether an expression is no value that a name could be given to: what
+    /// is assigned, alone or in a tuple, or given with '&'; the function of a
+    /// call, or the closure after it; 'super', and the type a member is
+    /// reached through (#4473).
+    static fn isNoValue(_ chosen: SyntaxNode, _ bound: BoundExpression) -> Bool {
+        guard let parent = LanguageServer.syntaxParent(chosen) else {
+            return true
+        }
+
+        if SuperExpressionSyntax.cast(chosen) != none || bound is BoundTypeExpression && MemberAccessExpressionSyntax.cast(parent) != none {
+            return true
+        }
+
+        if let call = InvocationExpressionSyntax.cast(parent), call.expression.node == chosen || call.trailingClosure?.node == chosen {
+            return true
+        }
+
+        if LabeledClosureSyntax.cast(parent) != none || ArgumentSyntax.cast(parent)?.modifierToken != none || PrefixUnaryExpressionSyntax.cast(parent)?.operatorToken.kind == SableKind.AmpersandToken.raw {
+            return true
+        }
+
+        // '((a, b), c) = …'
+        var child = chosen
+        while let around = LanguageServer.syntaxParent(child) {
+            if let assignment = AssignmentExpressionSyntax.cast(around) {
+                return assignment.left.node == child
+            }
+
+            if TupleElementSyntax.cast(around) == none && TupleExpressionSyntax.cast(around) == none && ParenthesizedExpressionSyntax.cast(around) == none {
+                break
+            }
+
+            child = around
+        }
+
+        return false
     }
 
     /// Whether a statement is the one line of a closure that gives its value.
@@ -511,7 +533,7 @@ extension LanguageServer {
         var taken = Set<String>()
         for token in scope.descendantTokens() {
             if SyntaxFacts.canName(token.kind as SableKind) {
-                taken.insert(token.text)
+                taken.insert(token.name)
             }
         }
 
@@ -564,7 +586,7 @@ extension LanguageServer {
         let local = bound.local
         var uses: SyntaxToken[] = []
         for token in member.descendantTokens() {
-            if !SyntaxFacts.canName(token.kind as SableKind) || token.text != local.name || token.span.start == binding.identifier.span.start {
+            if !SyntaxFacts.canName(token.kind as SableKind) || token.name != local.name || token.span.start == binding.identifier.span.start {
                 continue
             }
 
@@ -634,7 +656,7 @@ extension LanguageServer {
         let written = { (type: String?) in
             let plan = EditPlan()
             var text = plan.copy(document, value.span)
-            if !LanguageServer.isPrimary(value) && (type != none || !LanguageServer.isDelimited(useNode)) {
+            if type == none ? LanguageServer.needsParentheses(value, at: useNode) : !LanguageServer.isPrimary(value) {
                 text = "(" + text + ")"
             }
 
@@ -748,7 +770,8 @@ extension LanguageServer {
     /// it; what they declare and the member reads after comes back as the
     /// result. Not out of a generic function or a closure, nor statements
     /// that return, break or continue out of the selection, yield, defer,
-    /// or declare a type or function. The function may do what the member
+    /// or declare a type or function. The comments above them and after the
+    /// last go with them. The function may do what the member
     /// may: it is as unsafe, and on the same actor.
     fn extractFunction(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
         guard let plan = try extractFunction(place, onMainActor: false) else {
@@ -769,7 +792,8 @@ extension LanguageServer {
         let model = place.model
         let source = document.text
         let bytes = document.lines.bytes
-        let wanted = LanguageServer.trimmedSpan(bytes, place.selection)
+        let chosen = LanguageServer.trimmedSpan(bytes, place.selection)
+        let wanted = LanguageServer.withoutComments(document, chosen)
         guard let member = place.member, !wanted.isEmpty, let function = FunctionDeclarationSyntax.cast(member), function.typeParameters == none, function.body != none else {
             return none
         }
@@ -778,7 +802,14 @@ extension LanguageServer {
             return none
         }
 
-        if !LanguageServer.startsLine(bytes, first.span.start) || !LanguageServer.endsLine(bytes, last.span.end) {
+        // With the comments that were selected, and those that are theirs.
+        var from = LanguageServer.declarationSpan(document, first).start
+        if chosen.start < from && LanguageServer.startsLine(bytes, chosen.start) {
+            from = chosen.start
+        }
+
+        let to = LanguageServer.declarationSpan(document, last).end.max(other: chosen.end)
+        if !LanguageServer.startsLine(bytes, first.span.start) || !LanguageServer.startsLine(bytes, from) || !LanguageServer.endsLine(bytes, to) {
             return none
         }
 
@@ -796,7 +827,6 @@ extension LanguageServer {
         let selected = TextSpan(from: first.span.start, to: last.span.end)
         var throwing = false
         var waiting = false
-        var top = first
         var statements: SyntaxNode[] = []
         if let list = first.parent {
             for each in list.childNodes {
@@ -844,8 +874,6 @@ extension LanguageServer {
                     throw place.no("they have an 'async let'")
                 }
             }
-
-            top = each
         }
 
         let flow = model.analyzeDataFlow(firstStatement, lastStatement)
@@ -886,6 +914,10 @@ extension LanguageServer {
         // The parameters: what flows in, and what is changed and was
         // declared before.
         var parameters: (symbol: Symbol, isInOut: Bool)[] = []
+
+        // What was declared before without a value and gets it here, which
+        // comes back as the result (#4477).
+        var given: LocalSymbol[] = []
         for symbol in flow.dataFlowsIn {
             if symbol.name == "self" || declaredInside(symbol) || parameters.contains(where: { $0.symbol === symbol }) {
                 continue
@@ -900,8 +932,11 @@ extension LanguageServer {
             }
 
             if let local = symbol as? LocalSymbol {
-                if !local.isMutable {
-                    throw place.no("they give '\(symbol.name)' its value")
+                let isUnset = LanguageServer.isDeclaredAlone(local) && !flow.dataFlowsIn.contains(where: { $0 === symbol })
+                if isUnset && flow.alwaysAssigned.contains(where: { $0 === symbol }) {
+                    given.append(local)
+                } else if !local.isMutable || isUnset && !LanguageServer.isAssigned(model, local, in: member, before: selected.start) {
+                    throw place.no("they give '\(symbol.name)' its value, and not always")
                 }
             } else if let parameter = symbol as? ParameterSymbol {
                 if parameter.modifier != .InOut {
@@ -915,6 +950,10 @@ extension LanguageServer {
             // copy of it.
             if flow.captured.contains(where: { $0 === symbol }) {
                 throw place.no("a closure keeps '\(symbol.name)', which they change")
+            }
+
+            if given.contains(where: { $0 === symbol }) {
+                continue
             }
 
             if let at = parameters.firstIndex(where: { $0.symbol === symbol }) {
@@ -933,7 +972,7 @@ extension LanguageServer {
         let standing = { (what: String, symbol: Symbol) in
             let tag = "\(what) \(symbol.name)"
             plan.standsFor[LanguageServer.placeOf(place.analysis, symbol).text] = tag
-            return EditPlan.declaring(tag, symbol.name)
+            return EditPlan.declaring(tag, SyntaxFacts.written(symbol.name))
         }
 
         let typePlace = TypePlace.beside(member, place.source.model)
@@ -956,14 +995,20 @@ extension LanguageServer {
             }
 
             declared.append("_ \(standing("parameter", parameter.symbol)): " + (parameter.isInOut ? "inout " : "") + attributes + type)
-            arguments.append((parameter.isInOut ? "&" : "") + parameter.symbol.name)
+            arguments.append((parameter.isInOut ? "&" : "") + SyntaxFacts.written(parameter.symbol.name))
         }
 
         var resultTypes: String[] = []
         var resultNames: String[] = []
         var results: String[] = []
+        var unset: String[] = []
         var mutable = false
-        for symbol in usedAfter {
+        if !given.isEmpty && !usedAfter.isEmpty {
+            throw place.no("they declare '\(usedAfter[0].name)', used after them, and give '\(given[0].name)' its value, and one call cannot do both")
+        }
+
+        given.sort(by: { orderOf($0) < orderOf($1) })
+        for symbol in given.isEmpty ? usedAfter : given.map({ $0 as Symbol }) {
             // A reference to what the function has would outlive it.
             guard let local = symbol as? LocalSymbol, !(local.type is ReferenceTypeSymbol), let type = LanguageServer.typeOf(symbol, at: typePlace) else {
                 throw place.no("'\(symbol.name)', used after them, cannot be given back")
@@ -974,8 +1019,20 @@ extension LanguageServer {
                 throw place.no("a closure keeps '\(symbol.name)', which is used after them")
             }
 
+            let name = SyntaxFacts.written(local.name)
             resultTypes.append(type)
-            resultNames.append(local.name)
+            resultNames.append(name)
+            if !given.isEmpty {
+                // Declared in the function, and there already for the call.
+                results.append(name)
+                unset.append("\(local.isMutable ? "var" : "let") \(standing("given", local)): \(type)\n")
+                continue
+            }
+
+            if LanguageServer.isDeclaredAlone(local) && !flow.alwaysAssigned.contains(where: { $0 === symbol }) {
+                throw place.no("'\(symbol.name)', used after them, has no value yet at their end")
+            }
+
             results.append(standing("result", local))
             mutable = mutable || local.isMutable
         }
@@ -1008,7 +1065,7 @@ extension LanguageServer {
         }
 
         if throwing {
-            signature = signature + " " + (function.throwsSpec.map { $0.node.span.of(source) } ?? "throws")
+            signature = signature + " " + LanguageServer.throwsClause(model, function, statements, at: typePlace, of: source)
         }
 
         if resultTypes.count == 1 {
@@ -1017,9 +1074,9 @@ extension LanguageServer {
             signature = signature + " -> (" + resultTypes.joined(separator: ", ") + ")"
         }
 
-        let selectedStart = LanguageServer.lineStartOf(bytes, first.span.start)
-        let selectedEnd = LanguageServer.lineEndOf(bytes, top.span.end)
-        let indent = TextSpan(from: selectedStart, to: first.span.start).of(source)
+        let selectedStart = LanguageServer.lineStartOf(bytes, from)
+        let selectedEnd = LanguageServer.lineEndOf(bytes, to)
+        let indent = TextSpan(from: selectedStart, to: from).of(source)
         let body = TextBuilder()
         body.append(signature + " {\n")
 
@@ -1030,7 +1087,11 @@ extension LanguageServer {
             body.append(memberIndent + "    unsafe {\n")
         }
 
-        body.append(inner + plan.copy(document, TextSpan(from: first.span.start, to: selectedEnd), from: LanguageServer.indentAt(document, first.span.start), to: inner.utf8Count) + "\n")
+        for each in unset {
+            body.append(inner + each)
+        }
+
+        body.append(inner + plan.copy(document, TextSpan(from: from, to: selectedEnd), from: LanguageServer.indentAt(document, first.span.start), to: inner.utf8Count) + "\n")
         if resultNames.count == 1 {
             body.append(inner + "return " + resultNames[0] + "\n")
         } else if resultNames.count > 1 {
@@ -1052,7 +1113,7 @@ extension LanguageServer {
             call = "try " + call
         }
 
-        let keyword = mutable ? "var " : "let "
+        let keyword = !given.isEmpty ? "" : mutable ? "var " : "let "
         if resultNames.count == 1 {
             call = keyword + results[0] + " = " + call
         } else if resultNames.count > 1 {
@@ -1063,6 +1124,55 @@ extension LanguageServer {
         plan.replace(document, TextSpan(from: selectedStart, to: selectedEnd), indent + call)
         plan.insert(document, member.span.end, "\n\n" + body.build())
         return plan
+    }
+
+    /// What a function made of some statements of another says it throws:
+    /// what that one does, but for statements in the body of a 'do', whose
+    /// errors go to its 'catch' first: what they throw themselves (#4475).
+    static fn throwsClause(_ model: SemanticModel, _ function: FunctionDeclarationSyntax, _ statements: SyntaxNode[], at place: TypePlace, of source: String) -> String {
+        var child = statements[0]
+        var isInDo = false
+        while let outer = child.parent, outer != function.node {
+            isInDo = isInDo || (DoStatementSyntax.cast(outer).map { $0.body.node == child && !$0.catches.isEmpty } ?? false)
+            child = outer
+        }
+
+        if !isInDo {
+            return function.throwsSpec.map { $0.node.span.of(source) } ?? "throws"
+        }
+
+        var thrown: TypeSymbol? = none
+        for each in statements {
+            guard let leaving = LanguageServer.leavingEffects(model, each) else {
+                return "throws"
+            }
+
+            thrown = TypeBinder.errorUnion(thrown, leaving.thrown)
+        }
+
+        guard let error = thrown, let written = LanguageServer.writtenType(error, at: place), written != "any Error" else {
+            return "throws"
+        }
+
+        return "throws(\(written))"
+    }
+
+    /// Whether a local is declared without a value.
+    static fn isDeclaredAlone(_ local: LocalSymbol) -> Bool {
+        var at = local.declarations.first as SyntaxNode?
+        while let node = at, StatementSyntax.cast(node) == none {
+            at = node.parent
+        }
+
+        return at.flatMap { LocalDeclarationStatementSyntax.cast($0) }.map { $0.declarator.initializer == none } ?? false
+    }
+
+    /// Whether an assignment before an offset in a member gives a local a
+    /// value.
+    static fn isAssigned(_ model: SemanticModel, _ local: LocalSymbol, in member: SyntaxNode, before offset: Int) -> Bool {
+        return member.descendantNodes().contains(where: { node in
+            node.span.end <= offset && (AssignmentExpressionSyntax.cast(node)?.left.node.descendantTokens().contains(where: { $0.name == local.name && model.getSymbolOfToken($0) === local }) ?? false)
+        })
     }
 
     /// The first and last of the statements of one block a selection covers
@@ -1225,6 +1335,22 @@ extension LanguageServer {
         }
 
         return true
+    }
+
+    /// A selection without the comments at its ends, nor the white space.
+    static fn withoutComments(_ document: LspDocument, _ span: TextSpan) -> TextSpan {
+        let bytes = document.lines.bytes
+        let comments = LanguageServer.commentsBetween(document, span.start, span.end)
+        var left = span
+        for each in comments where each.start == left.start && each.end <= left.end {
+            left = LanguageServer.trimmedSpan(bytes, TextSpan(from: each.end, to: left.end))
+        }
+
+        for each in comments.reversed() where each.end == left.end && each.start >= left.start {
+            left = LanguageServer.trimmedSpan(bytes, TextSpan(from: left.start, to: each.start))
+        }
+
+        return left
     }
 
     /// A selection without the white space at its ends.

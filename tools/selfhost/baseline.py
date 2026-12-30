@@ -32,7 +32,9 @@ processor time and what each stage takes, and compares two compilers.
 The compiler is the one given, or the release build of compiler/
 (compiler/target/release/sable, `sable build --release` in compiler/; $SABLE
 if it is set: tools/sable_executable.py). Each measure is run --runs times
-(default 3) and the fastest kept, with its memory.
+(default 3) and the fastest kept, with its memory. A command that exits with
+anything but 0, a build that fills a cache for a measure among them, fails the
+run: a compiler that stops at an error is quick and small.
 
 --tree measures on another checkout's lib/ and examples/ (the tools are
 this one's): the C# compiler, which cannot check today's library, on its own
@@ -112,8 +114,8 @@ def lines_of(tree, module):
 
 
 def commit(tree):
-    head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=tree, capture_output=True, text=True).stdout.strip()
-    dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=tree, capture_output=True, text=True).stdout.strip()
+    head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=tree, capture_output=True, text=True, encoding="utf-8").stdout.strip()
+    dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=tree, capture_output=True, text=True, encoding="utf-8").stdout.strip()
     return head + ("+" if dirty else "")
 
 
@@ -149,6 +151,14 @@ class Measures:
         environment.pop("SABLE_GENERICS", None)
         return environment
 
+    def run(self, name, arguments, cwd, home):
+        """Runs the compiler, which must succeed: (milliseconds, peak megabytes)."""
+        ms, peak, code, output = run([self.sable, *arguments], cwd, self.environment(home))
+        if code != 0:
+            sys.stderr.write(output.decode("utf-8", errors="replace")[-4000:])
+            sys.exit(f"baseline: {name} failed with exit code {code}")
+        return ms, peak
+
     def measure(self, name, arguments, cwd, home, prepare=None, runs=None):
         if not self.wanted(name):
             return
@@ -156,10 +166,7 @@ class Measures:
         for _ in range(runs or self.runs):
             if prepare:
                 prepare()
-            ms, peak, code, output = run([self.sable, *arguments], cwd, self.environment(home))
-            if code not in (0, 1):
-                sys.stderr.write(output.decode("utf-8", errors="replace")[-4000:])
-                sys.exit(f"baseline: {name} failed with exit code {code}")
+            ms, peak = self.run(name, arguments, cwd, home)
             if best is None or ms < best[0]:
                 best = (ms, peak)
         self.results.append((name, best[0], best[1]))
@@ -170,8 +177,8 @@ def measure_all(measures, scratch, lsp):
     tree = measures.tree
     warm = scratch / "home-warm"
     # The library known to check, and the runtime built, before what is warm.
-    run([measures.sable, "build", str(tree / "examples" / "01-hello.sb"), "-o", str(scratch / "hello-prime")], tree, measures.environment(warm))
-    run([measures.sable, "dump", "ir", "examples/06-shop.sb", "-O2"], tree, measures.environment(warm))
+    measures.run("the build before the warm measures", ["build", str(tree / "examples" / "01-hello.sb"), "-o", str(scratch / "hello-prime")], tree, warm)
+    measures.run("the dump before the warm measures", ["dump", "ir", "examples/06-shop.sb", "-O2"], tree, warm)
 
     for module in MODULES:
         measures.measure(f"check-{module}", ["check", f"lib/{module}"], tree, warm)
@@ -189,7 +196,7 @@ def measure_all(measures, scratch, lsp):
         subprocess.run([sys.executable, str(ROOT / "tools" / "incremental" / "genworkspace.py"), str(workspace), "--packages", "30"], check=True, stdout=subprocess.DEVNULL)
         app = workspace / "app"
         home = scratch / "home-incremental"
-        run([measures.sable, "build"], app, measures.environment(home))
+        measures.run("the build before the incremental measures", ["build"], app, home)
         sources = sorted((workspace / "pkg15").rglob("*.sb"))
         target = next(s for s in sources if "fn area" in s.read_text(encoding="utf-8"))
         original = target.read_text(encoding="utf-8")
@@ -208,8 +215,8 @@ def measure_all(measures, scratch, lsp):
 
     if lsp and measures.wanted("lsp"):
         print("  running tools/lsp-bench.py", flush=True)
-        done = subprocess.run([sys.executable, str(ROOT / "tools" / "lsp-bench.py"), "--files", "60", "--server", measures.sable],
-                              cwd=ROOT, capture_output=True, text=True, timeout=LIMIT)
+        done = subprocess.run([sys.executable, "-X", "utf8", str(ROOT / "tools" / "lsp-bench.py"), "--files", "60", "--server", measures.sable],
+                              cwd=ROOT, capture_output=True, text=True, timeout=LIMIT, encoding="utf-8")
         print(done.stdout)
         # 1 is a p95 over the target, a measure like the rest; anything else
         # is a failure (2: a server that did not answer, or did not exit),

@@ -5,7 +5,9 @@ module Compiler.SIL
 // comparing its name with all the others each time it runs (#1942).
 
 import Sable.Collections
+import Sable.IO
 import Sable.Testing
+import Sable.Text
 
 @test
 fn everyBuiltinIsAnOperation() {
@@ -105,4 +107,61 @@ fn aNameSaysItsOperation(_ name: String, _ operation: BuiltinOperation) {
 ])
 fn whatCannotTrapIsPure(_ name: String, _ pure: Bool) {
     expect(Simplify.pure(BuiltinInst(name, .int, [])) == pure)
+}
+
+/// The words of the files of a directory and of those in it, but for those left out.
+fn words(in directory: String, but left: (String) -> Bool = { _ in false }, into found: inout Set<String>) throws {
+    for try entry in try Directory.walk(directory) where entry.isFile && entry.name.hasSuffix(".sb") && !left(entry.name) {
+        var word: U8[] = []
+        for byte in try File.readBytes(entry.path) {
+            if byte == 95 || byte.isAsciiAlphanumeric {
+                word.append(byte)
+            } else if !word.isEmpty {
+                found.insert(.fromUtf8Lossy(word))
+                word = []
+            }
+        }
+    }
+}
+
+// One that nothing in the library or the compiler makes is a leftover, as
+// 'string_to_Int' was (#1943). What says what a builtin is, runs it or
+// compiles it does not make it.
+@test
+fn everyBuiltinIsMadeSomewhere() throws {
+    var said = Set<String>()
+    try words(in: "lib", into: &said)
+    try words(in: "compiler/src/SIL", but: { path in
+        ["SilBuiltins.sb", "BuiltinOperation.sb", "BuiltinWork.sb", "SilInterpreter"].contains(where: { path.contains($0) })
+    }, into: &said)
+
+    var unmade: String[] = []
+    for name in SilBuiltins.names {
+        // Made of the operation and the type.
+        match BuiltinOperation.named(name) {
+            case .Arithmetic(_, _), .Intrinsic(_, _), .Convert(_, _), .Wrap(_, _) => continue
+            default                                                               => { }
+        }
+
+        let written = name.hasPrefix("sable_") ? name.slice(from: "sable_".count, to: name.count) : name
+        if said.contains(written) || FloatFunctions.find(name) != none {
+            continue
+        }
+
+        // One for each of some types, 'text_Int': "text_\(type)", or
+        // "atomic_add_Self" in a protocol's extension.
+        if let (operation, _) = SilBuiltins.cut(name), ["", "_", "_Self"].contains(where: { said.contains(operation + $0) }) {
+            continue
+        }
+
+        // Made of another builtin: "overflowed_\(site.name)".
+        if ["overflow_at_", "overflowed_"].contains(where: { name.hasPrefix($0) && said.contains($0) }) {
+            continue
+        }
+
+        unmade.append(name)
+    }
+
+    unmade.sort()
+    expect(unmade == [], "nothing makes \(unmade)")
 }

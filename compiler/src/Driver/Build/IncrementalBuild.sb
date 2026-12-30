@@ -783,7 +783,7 @@ final class LibrariesMade {
     var objects: Dictionary<String, String[]> = [:]
 
     /// What was said of each dependency made as it was checked.
-    var warnings: Dictionary<String, String[]> = [:]
+    var warnings: Dictionary<String, PlacedWarning[]> = [:]
 
     /// The units' interfaces, which the first pass worked out: no other
     /// changes them.
@@ -1630,13 +1630,38 @@ struct IncrementalBuild {
         return RegistryJson.stringsOf(parsed)
     }
 
+    /// Warnings with their places kept as 'writeWarnings' keeps strings,
+    /// three for each.
+    static fn writePlaced(_ warnings: PlacedWarning[]) -> String {
+        return IncrementalBuild.writeWarnings(warnings.flatMap({ [$0.path, "\($0.start)", $0.text] }))
+    }
+
+    /// Warnings 'writePlaced' kept; none for anything else.
+    static fn readPlaced(_ kept: String) -> PlacedWarning[]? {
+        guard let words = IncrementalBuild.readWarnings(kept), words.count % 3 == 0 else {
+            return none
+        }
+
+        var warnings: PlacedWarning[] = []
+        for i in 0..<words.count / 3 {
+            guard let start = try? Int.parse(words[3 * i + 1]) else {
+                return none
+            }
+
+            warnings.append((path: words[3 * i], start: start, text: words[3 * i + 2]))
+        }
+
+        return warnings
+    }
+
     /// The warnings of the program's units, in its order: of a unit
     /// compiled again, what 'check' finds — kept beside its object, for a
     /// unit of the workspace's own — and of one reused, what was kept. A
     /// dependency's unit keeps none and has none to say (SourceFile.isFetched).
     /// 'made': of the dependencies compiled by an earlier pass of the build.
-    static fn unitWarnings(_ own: BuildUnit[], _ made: LibrariesMade, _ check: ((BuildUnit) -> String[])?) -> String[] {
-        var warnings: String[] = []
+    /// Those of reference cycles are not among them (cyclesOf).
+    static fn unitWarnings(_ own: BuildUnit[], _ made: LibrariesMade, _ check: ((BuildUnit) -> PlacedWarning[])?) -> PlacedWarning[] {
+        var warnings: PlacedWarning[] = []
         for unit in own {
             if unit.waits {
                 continue
@@ -1651,16 +1676,70 @@ struct IncrementalBuild {
 
                 let found = checking(unit)
                 if !unit.isLibrary {
-                    _ = try? File.write(unit.warningsPath, IncrementalBuild.writeWarnings(found))
+                    _ = try? File.write(unit.warningsPath, IncrementalBuild.writePlaced(found))
                 }
 
                 warnings.append(contentsOf: found)
-            } else if !unit.isLibrary, let text = try? File.read(unit.warningsPath), let kept = IncrementalBuild.readWarnings(text) {
+            } else if !unit.isLibrary, let text = try? File.read(unit.warningsPath), let kept = IncrementalBuild.readPlaced(text) {
                 warnings.append(contentsOf: kept)
             }
         }
 
         return warnings
+    }
+
+    /// The warnings of the program's classes that hold one another strongly
+    /// (CycleChecker), as declared. A way round goes through any unit, and
+    /// one that has a class of it may name none of the others: its key does
+    /// not say when the cycle is gone or made (#6656). So they are no unit's
+    /// to keep, and are found by every build that binds the program, in the
+    /// units it reuses too, whose interfaces have every field at its place.
+    static fn cyclesOf(_ compilation: Compilation, _ own: BuildUnit[], _ sources: ProgramSources) -> PlacedWarning[] {
+        var files: Set<SourceFile>? = none
+        var found: PlacedWarning[] = []
+        for (diagnostic, placed) in compilation.getDeclarationDiagnosticsByFile() where diagnostic.code == .WRN_StrongReferenceCycle {
+            let mine = files ?? Set(own.filter({ !$0.isLibrary }).flatMap({ $0.trees }))
+            files = mine
+            guard let tree = placed, !tree.isFetched && mine.contains(tree) else {
+                continue
+            }
+
+            found.append((path: tree.path, start: diagnostic.span.start, text: IncrementalBuild.formatted(diagnostic, sources.writtenOf(tree) ?? tree)))
+        }
+
+        return found
+    }
+
+    /// What a build says: its units' warnings and those of cycles, in the
+    /// order of the program's files, then by place.
+    static fn saidOf(_ own: BuildUnit[], _ warnings: PlacedWarning[], _ cycles: PlacedWarning[]) -> String[] {
+        if cycles.isEmpty {
+            return warnings.map({ $0.text })
+        }
+
+        var orders: Dictionary<String, Int> = [:]
+        for unit in own {
+            for tree in unit.trees {
+                orders[tree.path] = orders.count
+            }
+        }
+
+        var all = warnings
+        all.append(contentsOf: cycles)
+        var places: (order: Int, start: Int, index: Int)[] = []
+        for (i, each) in all.enumerated() {
+            places.append((order: orders[each.path] ?? Int.max, start: each.start, index: i))
+        }
+
+        places.sort(by: { a, b in
+            if a.order != b.order {
+                return a.order < b.order
+            }
+
+            return a.start != b.start ? a.start < b.start : a.index < b.index
+        })
+
+        return places.map({ all[$0.index].text })
     }
 
     // =========================================================================
@@ -1916,8 +1995,25 @@ struct IncrementalBuild {
         let symbols = IncrementalBuild.librariesOf(standard, own, plans, sources)
         let program = sources.program
         let target = settings.native.targetOrHost
-        var warnings = IncrementalBuild.unitWarnings(own, made, none)
-        if !stale.isEmpty {
+        // The cycles the program's classes are in, by all of its files: kept
+        // for a build that finds every unit made and binds nothing.
+        let cyclesPath = Path.join(interfaces, IncrementalBuild.hash("\(settingsKey)\ncycles\n\(standard.contentHash)\n\(own.map({ $0.name + " " + $0.contentHash }).joined(separator: "\n"))") + ".cycles")
+        var usedFiles = declared.files
+        usedFiles.append(cyclesPath)
+        var warnings: String[] = []
+        if stale.isEmpty {
+            var cycles: PlacedWarning[] = []
+            if let text = try? File.read(cyclesPath), let kept = IncrementalBuild.readPlaced(text) {
+                cycles = kept
+            } else {
+                var all = program
+                all.append(contentsOf: library)
+                cycles = IncrementalBuild.cyclesOf(.create(all, program[0].options, libraries: symbols), own, sources)
+                _ = try? File.write(cyclesPath, IncrementalBuild.writePlaced(cycles))
+            }
+
+            warnings = IncrementalBuild.saidOf(own, IncrementalBuild.unitWarnings(own, made, none), cycles)
+        } else {
             var all = program
             all.append(contentsOf: library)
             started = BuildTimings.start(timings)
@@ -2029,23 +2125,19 @@ struct IncrementalBuild {
 
             let checked = checkedFiles
 
-            var fileWarnings: Dictionary<String, Dictionary<String, String[]>> = [:]
-            var warningStarts: Dictionary<String, Dictionary<String, Int[]>> = [:]
+            var fileWarnings: Dictionary<String, Dictionary<String, PlacedWarning[]>> = [:]
             var warningsDiffer: String? = none
             // What checking those files said, and where.
-            let warnedOf = { (unit: BuildUnit, mine: Set<SourceFile>) in
-                var byFile: Dictionary<String, String[]> = [:]
-                var starts: Dictionary<String, Int[]> = [:]
-                for (path, text, start) in IncrementalBuild.placedDiagnostics(compilation, all, program, mine, .Warning) {
-                    byFile[path, default: []].append(text)
-                    starts[path, default: []].append(start)
+            let warnedOf = { (mine: Set<SourceFile>) in
+                var byFile: Dictionary<String, PlacedWarning[]> = [:]
+                for each in IncrementalBuild.placedDiagnostics(compilation, all, program, mine, .Warning) {
+                    byFile[each.path, default: []].append(each)
                 }
 
-                warningStarts[unit.name] = starts
                 return byFile
             }
 
-            warnings = IncrementalBuild.unitWarnings(own, made, { unit in
+            let unitsSaid = IncrementalBuild.unitWarnings(own, made, { unit in
                 var mine = Set<SourceFile>()
                 for tree in unit.trees {
                     if checked.contains(tree) {
@@ -2053,7 +2145,7 @@ struct IncrementalBuild {
                     }
                 }
 
-                var byFile = warnedOf(unit, mine)
+                var byFile = warnedOf(mine)
 
                 // Of a file kept, what was said of it last.
                 if let plan = keeping[unit.name] {
@@ -2064,7 +2156,7 @@ struct IncrementalBuild {
                         }
                     }
 
-                    if KeptParts.checking && warningsDiffer == none && IncrementalBuild.inOrder(unit.trees, whole) != IncrementalBuild.inOrder(unit.trees, byFile) {
+                    if KeptParts.checking && warningsDiffer == none && IncrementalBuild.inOrder(unit.trees, whole).map({ $0.text }) != IncrementalBuild.inOrder(unit.trees, byFile).map({ $0.text }) {
                         warningsDiffer = "SABLE_CHECK_FRONT: the warnings of unit '\(unit.name)', with those of its files kept as they were, are not what checking it whole says"
                     }
                 }
@@ -2073,6 +2165,12 @@ struct IncrementalBuild {
                 return IncrementalBuild.inOrder(unit.trees, byFile)
             })
 
+            let cycles = makesLibraries ? [] : IncrementalBuild.cyclesOf(compilation, own, sources)
+            if !makesLibraries && errors.isEmpty {
+                _ = try? File.write(cyclesPath, IncrementalBuild.writePlaced(cycles))
+            }
+
+            warnings = IncrementalBuild.saidOf(own, unitsSaid, cycles)
             if let problem = warningsDiffer {
                 return .failed(["internal error: \(problem)"], warnings: warnings)
             }
@@ -2260,7 +2358,7 @@ struct IncrementalBuild {
                         }
                     }
 
-                    var boundWarnings = warnedOf(unit, bound)
+                    var boundWarnings = warnedOf(bound)
                     for tree in unit.trees {
                         if !bound.contains(tree) {
                             boundWarnings[tree.path] = plan.record.warnings[tree.path]
@@ -2392,7 +2490,7 @@ struct IncrementalBuild {
                                 (path: unit.lastRecord(objects, ".relied"), text: IncrementalBuild.rootLines(lowered.unit?.relied)), (path: unit.lastRecord(objects, ".copies"), text: lowered.copies ?? ""),
                             ])
                             if written == none {
-                                IncrementalBuild.writeKept(KeptParts.path(frontsDirectory, unit.name), unit, fileHash, lowered.keptParts ? keeping[unit.name] : none, fileWarnings[unit.name] ?? [:], warningStarts[unit.name] ?? [:], lowered, declared.types.concrete.union(declared.types.generic).union(declared.types.abstracted), fronts)
+                                IncrementalBuild.writeKept(KeptParts.path(frontsDirectory, unit.name), unit, fileHash, lowered.keptParts ? keeping[unit.name] : none, fileWarnings[unit.name] ?? [:], lowered, declared.types.concrete.union(declared.types.generic).union(declared.types.abstracted), fronts)
                             }
                         }
                     } else if let whole = ir {
@@ -2415,7 +2513,7 @@ struct IncrementalBuild {
                     }
 
                     if !lowered.raw.isEmpty || settings.inParts && settings.keepsBodies && !lowered.parts.isEmpty {
-                        IncrementalBuild.writeKept(KeptParts.path(frontsDirectory, unit.name), unit, fileHash, lowered.keptParts ? keeping[unit.name] : none, fileWarnings[unit.name] ?? [:], warningStarts[unit.name] ?? [:], lowered, declared.types.concrete.union(declared.types.generic).union(declared.types.abstracted), fronts)
+                        IncrementalBuild.writeKept(KeptParts.path(frontsDirectory, unit.name), unit, fileHash, lowered.keptParts ? keeping[unit.name] : none, fileWarnings[unit.name] ?? [:], lowered, declared.types.concrete.union(declared.types.generic).union(declared.types.abstracted), fronts)
                     }
 
                     IncrementalBuild.writeFields(IncrementalBuild.fieldsPath(cacheDirectory, unit.name), unit.key, unit.fields)
@@ -2516,7 +2614,7 @@ struct IncrementalBuild {
 
         // A shared library's unit: linked by SharedLibraries, which made it.
         if settings.makesShared {
-            IncrementalBuild.collectObjects(own, units, standard, sources, library, settings, executable, cacheDirectory, partsContext, declared.files)
+            IncrementalBuild.collectObjects(own, units, standard, sources, library, settings, executable, cacheDirectory, partsContext, usedFiles)
             var outcome = BuildOutcome(true, [], "library", stale.count + made.records.count, 0)
             outcome.warnings = warnings
             outcome.modules = settings.images?.modules ?? []
@@ -2556,7 +2654,7 @@ struct IncrementalBuild {
         if settings.pluginManifest != none {
             let linked = IncrementalBuild.linkPlugin(units, own, standard, settings, executable, cacheDirectory, objects, outcome, timings)
             if linked.succeeded {
-                IncrementalBuild.collectObjects(own, units, standard, sources, library, settings, executable, cacheDirectory, partsContext, declared.files)
+                IncrementalBuild.collectObjects(own, units, standard, sources, library, settings, executable, cacheDirectory, partsContext, usedFiles)
             }
 
             return linked
@@ -2568,7 +2666,7 @@ struct IncrementalBuild {
 
         IncrementalBuild.countParsed(own, standard, timings)
         started = BuildTimings.start(timings)
-        IncrementalBuild.collectObjects(own, units, standard, sources, library, settings, executable, cacheDirectory, partsContext, declared.files)
+        IncrementalBuild.collectObjects(own, units, standard, sources, library, settings, executable, cacheDirectory, partsContext, usedFiles)
 
         // The standard library's entry, with its symbols, for a program
         // that conforms no type of the library's by extension: proof that the
@@ -2670,7 +2768,8 @@ struct IncrementalBuild {
         return UnitInterfaces(faces: faces, files: interfaceFiles, types: types, libraryFileTypes: libraryFileTypes)
     }
 
-    /// What each unit's files, and each module's, declare, import and spell out.
+    /// What each unit's files, and each module's, declare, import and spell
+    /// out; and gives each file's interface its scope (FileInterface.scope).
     static fn modulesOf(_ own: BuildUnit[], _ faces: FileInterface[][]) -> UnitModules {
         var facts: UnitFacts[] = []
         // Each file's module, "" for one that declares none; and what each
@@ -2745,7 +2844,13 @@ struct IncrementalBuild {
         for i in 0..<facts.count {
             let handed = UnitFacts.handed(facts[i].imports, handing)
             facts[i] = facts[i].with(handed: handed)
-            handedTo.append(handed.map { $0.giver + ": " + $0.written }.sorted().joined(separator: "\n"))
+            handedTo.append(UnitFacts.written(handed))
+        }
+
+        for i in 0..<own.count {
+            for (j, face) in faces[i].enumerated() where j < own[i].trees.count {
+                face.scope = UnitFacts.scope(own[i].trees[j], handing)
+            }
         }
 
         if !handing.isEmpty {
@@ -2774,11 +2879,16 @@ struct IncrementalBuild {
             var shaped: String[] = []
             var extended: String[] = []
             for j in 0..<own[i].trees.count {
-                parts.append(own[i].trees[j].path + "=" + faces[i][j].fingerprint)
-                shaped.append(own[i].trees[j].path + "=" + faces[i][j].shape)
-                allExtensions.append(faces[i][j].extensions)
-                extended.append(faces[i][j].extensionsShape)
-                extending.append(contentsOf: faces[i][j].extending)
+                parts.append(own[i].trees[j].path + "=" + faces[i][j].fingerprint + " " + faces[i][j].scope)
+                shaped.append(own[i].trees[j].path + "=" + faces[i][j].shape + " " + faces[i][j].scope)
+                // What an extension conforms its type to is by its file's
+                // imports too; a file with none has nothing to say of them.
+                let scope = faces[i][j].extending.isEmpty ? "" : " " + faces[i][j].scope
+                allExtensions.append(faces[i][j].extensions + scope)
+                extended.append(faces[i][j].extensionsShape + scope)
+                for each in faces[i][j].extending {
+                    extending.append(ExtensionPrint(name: each.name, conforms: each.conforms, shape: each.shape + scope))
+                }
             }
 
             unitInterfaces.append(IncrementalBuild.hash(parts.joined(separator: "\n")))
@@ -2884,7 +2994,7 @@ struct IncrementalBuild {
         for d in 0..<faces.count {
             for j in 0..<faces[d].count {
                 for print in faces[d][j].declarations {
-                    declared[print.name, default: []].append((unit: d, print: print, module: j < fileModules[d].count ? fileModules[d][j] : ""))
+                    declared[print.name, default: []].append((unit: d, print: print.within(faces[d][j].scope), module: j < fileModules[d].count ? fileModules[d][j] : ""))
                 }
             }
         }
@@ -2902,7 +3012,8 @@ struct IncrementalBuild {
                 let face = faces[d][j]
                 let moduleName = j < fileModules[d].count ? fileModules[d][j] : ""
                 for (prints, extends, apart) in [(face.placed, false, false), (face.placedExtensions, true, conforming), (face.unplacedExtensions, true, false)] {
-                    for print in prints {
+                    for unplaced in prints {
+                        let print = unplaced.within(face.scope)
                         let reached = extends && met.aliases[print.owner] != none ? ConformedTypes.unwritten(print) : print
                         placed[print.name, default: []].append((unit: d, print: reached, extending: extends, apart: apart, module: moduleName))
                         if extends {
@@ -2915,7 +3026,7 @@ struct IncrementalBuild {
 
                 for made in face.makeup {
                     for name in met.reaching(made) {
-                        placed[name, default: []].append((unit: d, print: DeclarationPrint(name: name, fingerprint: "conforms", mentions: made.names), extending: true, apart: false, module: moduleName))
+                        placed[name, default: []].append((unit: d, print: DeclarationPrint(name: name, fingerprint: "conforms", mentions: made.names).within(face.scope), extending: true, apart: false, module: moduleName))
                     }
                 }
             }
@@ -3340,7 +3451,8 @@ struct IncrementalBuild {
     }
 
     /// Marks what this build used of what is kept, and holds the cache to a
-    /// size (KeptSize). 'interfaces': the '.sbi' files it read or wrote.
+    /// size (KeptSize). 'interfaces': the files of
+    /// 'interfaces' it read or wrote.
     static fn collectObjects(_ own: BuildUnit[], _ units: BuildUnit[], _ standard: BuildUnit, _ sources: ProgramSources, _ library: SourceFile[], _ settings: BuildSettings, _ executable: String, _ cacheDirectory: String, _ partsContext: UnitPartsContext?, _ interfaces: String[]) {
         // A session's program is not the package's, whose build's objects stay.
         if let parts = settings.session {
@@ -3660,7 +3772,7 @@ struct IncrementalBuild {
                         continue
                     }
 
-                    let line = "\(d)\t\(print.name)=\(print.fingerprint)"
+                    let line = "\(d)\t\(print.name)=\(print.fingerprint)=\(print.scope)"
                     if taken.contains(line) {
                         continue
                     }
@@ -3725,7 +3837,7 @@ struct IncrementalBuild {
             }
 
             for (d, print, moduleName) in reached {
-                let line = "\(units[d].name):\(print.name)=\(print.fingerprint)=\(print.owner)"
+                let line = "\(units[d].name):\(print.name)=\(print.fingerprint)=\(print.owner)=\(print.scope)"
                 if taken.contains(line) {
                     continue
                 }
@@ -3750,7 +3862,7 @@ struct IncrementalBuild {
         for d in whole {
             var printed: String[] = []
             for print in selected[d] ?? [] {
-                printed.append("\(print.name)=\(print.fingerprint)")
+                printed.append("\(print.name)=\(print.fingerprint)=\(print.scope)")
             }
 
             if !printed.isEmpty {
@@ -3775,7 +3887,7 @@ struct IncrementalBuild {
             modules.sort()
             var printed: String[] = []
             for print in prints {
-                printed.append("\(print.name)=\(print.fingerprint)")
+                printed.append("\(print.name)=\(print.fingerprint)=\(print.scope)")
             }
 
             printed.sort()
@@ -4787,7 +4899,8 @@ struct IncrementalBuild {
 
     /// The errors of the files being compiled, and of every file's
     /// declarations, each formatted against its file, in program order —
-    /// or, asked for warnings, those of the files being compiled alone.
+    /// or, asked for warnings, those of the files being compiled alone, and
+    /// not the ones of the program's classes together (cyclesOf).
     static fn diagnostics(_ compilation: Compilation, _ all: SourceFile[], _ program: SourceFile[], _ checking: Set<SourceFile>, _ severity: Severity) -> String[] {
         var texts: String[] = []
         for entry in IncrementalBuild.placedDiagnostics(compilation, all, program, checking, severity) {
@@ -4799,7 +4912,7 @@ struct IncrementalBuild {
 
     /// 'diagnostics', each with the path of its file ("" for none): those
     /// of one file are together, in the program's order of its files.
-    static fn placedDiagnostics(_ compilation: Compilation, _ all: SourceFile[], _ program: SourceFile[], _ checking: Set<SourceFile>, _ severity: Severity) -> (path: String, text: String, start: Int)[] {
+    static fn placedDiagnostics(_ compilation: Compilation, _ all: SourceFile[], _ program: SourceFile[], _ checking: Set<SourceFile>, _ severity: Severity) -> PlacedWarning[] {
         var found: (diagnostic: SableDiagnostic, tree: SourceFile?)[] = []
         for tree in all {
             if (severity == .Error || checking.contains(tree)) && !compilation.isFromInterface(tree) {
@@ -4821,7 +4934,7 @@ struct IncrementalBuild {
 
         // Declarations and signatures: the whole program's.
         for (diagnostic, tree) in compilation.getDeclarationDiagnosticsByFile() {
-            if severity == .Error || tree != none && checking.contains(tree!) {
+            if severity == .Error || diagnostic.code != .WRN_StrongReferenceCycle && tree != none && checking.contains(tree!) {
                 found.append((diagnostic: diagnostic, tree: tree))
             }
         }
@@ -4852,9 +4965,9 @@ struct IncrementalBuild {
             return a.index < b.index
         })
 
-        var placed: (path: String, text: String, start: Int)[] = []
+        var placed: PlacedWarning[] = []
         for entry in chosen {
-            placed.append((path: entry.path, text: entry.text, start: entry.start))
+            placed.append((path: entry.path, start: entry.start, text: entry.text))
         }
 
         return placed

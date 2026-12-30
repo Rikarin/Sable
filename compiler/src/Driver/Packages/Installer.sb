@@ -36,6 +36,96 @@ struct LibraryInstall {
     var sysroot: String? = none
 }
 
+/// The binaries of one install on their way to the folder of installed
+/// programs: each is copied beside its place first, and all are renamed
+/// into place once they are there, so that one that cannot be written
+/// leaves the folder as it was. Only who holds the lock of '$SABLE_HOME'
+/// has any.
+struct PlacedBinaries {
+    let folder: String
+    var names: String[] = []
+
+    /// What was moved out of a binary's place, and where to.
+    var moved: (place: String, aside: String)[] = []
+
+    /// The places a new binary is in.
+    var placed: String[] = []
+
+    static let newName: String = ".new-"
+    static let oldName: String = ".old-"
+
+    fn beside(_ name: String) -> String => Path.join(folder, PlacedBinaries.newName + name)
+
+    /// Copies the binary at 'path' beside its place.
+    mutating fn add(_ path: String) throws(PackageError) {
+        let name = Path.fileName(path)
+        names.append(name)
+        do {
+            try File.copy(from: path, to: beside(name), overwrite: true)
+        } catch {
+            throw PlacedBinaries.problem(error, Path.join(folder, name))
+        }
+    }
+
+    /// Puts all of them in their places. What is there is renamed away
+    /// first, which Windows allows of a program that runs.
+    mutating fn place() throws(PackageError) {
+        for name in names {
+            let place = Path.join(folder, name)
+            do {
+                if File.exists(place) {
+                    let aside = unused(name)
+                    try File.rename(from: place, to: aside)
+                    moved.append((place: place, aside: aside))
+                }
+
+                try File.rename(from: beside(name), to: place)
+                placed.append(place)
+            } catch {
+                throw PlacedBinaries.problem(error, place)
+            }
+        }
+    }
+
+    /// The folder as it was before the install.
+    fn putBack() {
+        for name in names {
+            _ = try? File.remove(beside(name))
+        }
+
+        for place in placed {
+            _ = try? File.remove(place)
+        }
+
+        for (place, aside) in moved {
+            _ = try? File.rename(from: aside, to: place)
+        }
+    }
+
+    /// Removes what was replaced, now and before: a program that still runs
+    /// stays on Windows until an install after it ended.
+    fn finish() {
+        for name in (try? Directory.list(folder)) ?? [] where name.hasPrefix(PlacedBinaries.oldName) {
+            _ = try? File.remove(Path.join(folder, name))
+        }
+    }
+
+    /// A name for what is in the place of 'name' that nothing has yet.
+    fn unused(_ name: String) -> String {
+        var number = 1
+        while true {
+            let path = Path.join(folder, "\(PlacedBinaries.oldName)\(number)-\(name)")
+            if !File.exists(path) {
+                return path
+            }
+
+            number += 1
+        }
+    }
+
+    static fn problem(_ error: IoError, _ place: String) -> PackageError => PackageError("cannot write '\(place)': \(ErrorText.reason(error))")
+}
+
 struct Installer {
     static fn binDirectory() -> String => Path.join(PackageEnvironment.home, "bin")
 
@@ -291,6 +381,11 @@ struct Installer {
         let name = given.name
         let target = Installer.binDirectory()
         _ = try? Directory.create(target, recursive: true)
+        let held = try RegistryLock.take(PackageEnvironment.home)
+        defer {
+            held.close()
+        }
+
         let record = try Installer.load()
         for binary in built {
             let fileName = Path.fileName(binary.path)
@@ -301,25 +396,21 @@ struct Installer {
             }
         }
 
+        var installing = PlacedBinaries(folder: target)
         var installed: String[] = []
-        for binary in built {
-            let fileName = Path.fileName(binary.path)
-            let destination = Path.join(target, fileName)
-            do {
-                try File.copy(from: binary.path, to: destination, overwrite: true)
-
-                // A file written over keeps the name it had, in its case.
-                let there = try Directory.list(target)
-                if !there.contains(fileName), let old = there.first(where: { Installer.isOneFile($0, fileName, target) }) {
-                    try File.rename(from: Path.join(target, old), to: destination)
-                }
-            } catch {
-                throw PackageError(ErrorText.of(error, at: destination))
+        do {
+            for binary in built {
+                try installing.add(binary.path)
+                installed.append(Path.fileName(binary.path))
             }
 
-            installed.append(fileName)
-            GlobalOptions.status("   Installed \(destination)")
+            try installing.place()
+        } catch {
+            installing.putBack()
+            throw error
         }
+
+        var gone: String[] = []
 
         // What an earlier install of it put there: beside a binary installed
         // alone it stays; one the package has no more goes.
@@ -331,7 +422,7 @@ struct Installer {
             if only {
                 installed.append(earlier)
             } else {
-                _ = try? File.remove(Path.join(target, earlier))
+                gone.append(earlier)
             }
         }
 
@@ -355,22 +446,55 @@ struct Installer {
         }
 
         kept.append(pkg)
-        try Installer.save(kept)
-        let searched = Environment.variable("PATH") ?? ""
-        let separator = Library.hostOs() == "windows" ? ';' : ':'
-        let wanted = BuildScripts.withoutTrailingSeparator(target)
-        var onPath = false
-        for entry in searched.split(separator: separator) {
-            if BuildScripts.withoutTrailingSeparator(entry) == wanted {
-                onPath = true
-            }
+        do {
+            try Installer.save(kept)
+        } catch {
+            installing.putBack()
+            throw error
         }
 
-        if !onPath {
+        installing.finish()
+        for earlier in gone {
+            _ = try? File.remove(Path.join(target, earlier))
+        }
+
+        for binary in built {
+            GlobalOptions.status("   Installed \(Path.join(target, Path.fileName(binary.path)))")
+        }
+
+        if !Installer.isSearched(target, Environment.variable("PATH") ?? "") {
             Lines.writeError("note: \(target) is not on PATH; add it to run what was installed by name\n")
         }
 
         return pkg
+    }
+
+    /// Whether 'path', a PATH, has 'folder': written as it is, or in another
+    /// way the system takes for it (in other letter case on Windows, through
+    /// a link).
+    static fn isSearched(_ folder: String, _ path: String) -> Bool {
+        let isWindows = Library.hostOs() == "windows"
+        let wanted = FilePath(folder).lexicallyNormalized()
+        var others: FilePath[] = []
+        for entry in path.split(separator: isWindows ? ';' : ':') {
+            // Windows takes one in quotation marks.
+            let text = isWindows ? entry.replacing("\"", with: "") : entry
+            let searched = FilePath(text).lexicallyNormalized()
+            if searched == wanted {
+                return true
+            }
+
+            if searched.isAbsolute {
+                others.append(searched)
+            }
+        }
+
+        // Asked of the system only now, as each has to be opened.
+        guard let real = try? wanted.canonical() else {
+            return false
+        }
+
+        return others.contains(where: { (try? $0.canonical()) == real })
     }
 
     /// Whether two names are of one file in 'directory': names that differ
@@ -390,6 +514,11 @@ struct Installer {
 
     /// Removes what 'install' installed for 'name'.
     static fn uninstall(_ name: String) throws(PackageError) -> InstalledPackage {
+        let held = try RegistryLock.take(PackageEnvironment.home)
+        defer {
+            held.close()
+        }
+
         let record = try Installer.load()
         guard let pkg = record.first(where: { $0.name == name }) else {
             throw PackageError("\(name) is not installed")
@@ -443,7 +572,9 @@ struct Installer {
         return packages
     }
 
-    /// Writes the record, by name in ordinal order.
+    /// Writes the record, by name in ordinal order, whole or not at all:
+    /// whoever reads it to change it holds the lock of '$SABLE_HOME' until
+    /// then, as two at once would each write what they read.
     static fn save(_ given: InstalledPackage[]) throws(PackageError) {
         var packages = given
         packages.sort(by: { $0.name < $1.name })
@@ -460,7 +591,7 @@ struct Installer {
         let path = Installer.recordPath()
         do {
             try Directory.create(PackageEnvironment.home, recursive: true)
-            try File.write(path, RegistryJson.indented(RegistryJson.object(members)) + "\n")
+            try File.replaceContents(path, RegistryJson.indented(RegistryJson.object(members)) + "\n")
         } catch {
             throw PackageError(ErrorText.of(error, at: path))
         }

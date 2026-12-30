@@ -92,7 +92,7 @@ def vectors(text, name):
 
 def main():
     data = pathlib.Path(sys.argv[1])
-    text = (data / "sanity_test_vectors.h").read_text()
+    text = (data / "sanity_test_vectors.h").read_text(encoding="utf-8")
     program = build(pathlib.Path(__file__).with_name("answer.sb"))
     tally = Tally()
 

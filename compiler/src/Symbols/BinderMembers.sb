@@ -31,7 +31,7 @@ extension Binder {
         let isDot = syntax.operatorToken.kind == SableKind.DotToken.raw
 
         // 'Sable.Math.gcd' and 'M.gcd': the left names a module, not a value.
-        if isDot, let named = moduleNamedBy(syntax.expression) {
+        if isDot, let named = moduleNamedBy(syntax.expression, reaching: Binder.writtenName(syntax.name.node)) {
             return bindModuleMember(syntax, named, Binder.writtenName(syntax.name.node))
         }
 
@@ -118,12 +118,21 @@ extension Binder {
                 typeExpression = BoundTypeExpression(syntax.expression.node, wanted)
             }
 
+            // So it is of the instance a generic alias named bare is there.
+            if let opened = typeExpression.openAlias, let settled = settledByContext(opened, typeExpression.referencedType, expectedType),
+                let aliasMembers = lookupMemberOfKind(settled, name, instance: false), aliasMembers.members.contains(where: { Binder.isStaticMember($0) }),
+                aliasMembers.members.allSatisfy({ !Binder.isStaticMember($0) || !($0 is FunctionSymbol) }) {
+                typeExpression = BoundTypeExpression(syntax.expression.node, settled)
+            }
+
             // A type parameter reaches the static members of its
             // constraints, so the lookup is the same one a value uses.
             unmetRequirement = none
             namedType = typeExpression.referencedType
+            namedIsOpen = typeExpression.openAlias != none || Binder.isBareGeneric(typeExpression.referencedType)
             let onNamed = lookupMemberOfKind(typeExpression.referencedType, name, instance: false)
             namedType = none
+            namedIsOpen = false
             if let onType = onNamed {
                 let statics = onType.members.filter { Binder.isStaticMember($0) }
                 if !statics.isEmpty {
@@ -134,7 +143,9 @@ extension Binder {
                     // 'T.init(…)' of a T that is a class makes one of the
                     // class T is, as 'T(…)' does.
                     let ofClass = name == "init" && onType.owner.typeKind == .Class && AssociatedTypes.isAbstract(typeExpression.referencedType)
-                    return bindMemberGroup(node, ofClass ? typeExpression : none, seen, onType.owner, onType.substitution)
+                    let member = bindMemberGroup(node, ofClass ? typeExpression : none, seen, onType.owner, onType.substitution)
+                    (member as? BoundFunctionGroup)?.openAlias = typeExpression.openAlias
+                    return member
                 }
 
                 error(.ERR_MemberAccessMismatch, syntax.name.node.span, "'\(name)' is an instance member of '\(typeExpression.referencedType.toDisplayString())', so it needs a value to read it from")

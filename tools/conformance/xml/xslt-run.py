@@ -485,8 +485,9 @@ KNOWN = {
 }
 
 
-def cases(root):
-    """(part, id, kind, stylesheet, source, reference) of each case to run."""
+def cases(root, only=""):
+    """(part, id, kind, stylesheet, source, reference) of each case to run,
+    of those whose id starts with `only`."""
     tests = root / "TESTS"
     catalog = ElementTree.parse(tests / "catalog.xml").getroot()
     tally = Tally()
@@ -495,6 +496,8 @@ def cases(root):
         major = tests / submitter.find("major-path").text.strip()
         for case in submitter.iter("test-case"):
             name = case.get("id")
+            if not name.startswith(only):
+                continue
             directory = major / case.find("file-path").text.strip()
             scenario = case.find("scenario")
             kind = scenario.get("operation")
@@ -545,8 +548,7 @@ def main():
     parser.add_argument("--only", default="")
     arguments = parser.parse_args()
     root = pathlib.Path(arguments.testsuite).resolve()
-    tally, found = cases(root)
-    found = [each for each in found if each[1].startswith(arguments.only)]
+    tally, found = cases(root, arguments.only)
     executable = build(pathlib.Path(__file__).resolve().parent / "xslt-answer.sb")
     got = answers(executable, ["\t".join(each[2:]) for each in found])
     tally.shown = 200 - arguments.show

@@ -603,7 +603,7 @@ class Drawer:
 def lines():
     """golden/color.txt's lines."""
     found = []
-    for line in (GOLDEN / "color.txt").read_text().splitlines():
+    for line in (GOLDEN / "color.txt").read_text(encoding="utf-8").splitlines():
         if not line.strip() or line.startswith("#"):
             continue
         w = line.split()

@@ -256,3 +256,133 @@ module Main
 fn main() {
     print("hello from another user")
 }
+//=== installs-at-once-are-all-recorded
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// #4405: each reads the record, adds itself and writes it, one at a time.
+// They are built before, so that all come to the record together, which is
+// long, so that each takes a while with it.
+$ {python} -I together.py {sable}
+//--- together.py
+import json, os, subprocess, sys
+names = ["one", "two", "three", "four"]
+for name in names:
+    os.makedirs(os.path.join(name, "src"))
+    with open(os.path.join(name, "package.sb"), "w", encoding="utf-8") as file:
+        file.write(f'import Sable.Build\n\nlet manifest = Package {{ name: "{name}", version: "1.0.0" }}\n')
+    with open(os.path.join(name, "src", "main.sb"), "w", encoding="utf-8") as file:
+        file.write(f'module Main\n\nfn main() {{\n    print("{name}")\n}}\n')
+    subprocess.run([sys.argv[1], "install", "-q", "--path", name], check=True, capture_output=True)
+    subprocess.run([sys.argv[1], "uninstall", "-q", name], check=True, capture_output=True)
+with open(os.path.join("home", "installed.json"), "w", encoding="utf-8") as file:
+    json.dump({f"other-{i}": {"version": "1.0.0", "binaries": [f"other-{i}"]} for i in range(5000)}, file)
+def together(*command):
+    running = [subprocess.Popen([sys.argv[1], *command, name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT) for name in names]
+    said = [each.communicate()[0].decode("utf-8", "replace") for each in running]
+    return [each.returncode for each in running], [text for text, each in zip(said, running) if each.returncode]
+def recorded():
+    with open(os.path.join("home", "installed.json"), encoding="utf-8") as file:
+        names = sorted(json.load(file))
+    return len(names), [name for name in names if not name.startswith("other-")], sorted(name.removesuffix(".exe") for name in os.listdir(os.path.join("home", "bin")))
+for turn in range(4):
+    print("install:", *together("install", "-q", "--path"), *recorded())
+    print("uninstall:", *together("uninstall", "-q"), *recorded())
+//=== an-install-that-fails-leaves-what-was-there
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// #4400: where the second program cannot be put in its place, the first is
+// not left there either, new or in place of an old one, and once it can the
+// package is installed with no '--force'. A program that runs is replaced.
+$ {python} -I fails.py {sable}
+//--- fails.py
+import json, os, re, subprocess, sys
+exe = ".exe" if os.name == "nt" else ""
+bin = os.path.join("home", "bin")
+def version(number):
+    with open("package.sb", "w", encoding="utf-8") as file:
+        file.write(f'import Sable.Build\n\nlet manifest = Package {{ name: "two", version: "{number}" }}\n')
+    for name in ["a1", "b1"]:
+        os.makedirs(os.path.join("src", "bin"), exist_ok=True)
+        with open(os.path.join("src", "bin", name + ".sb"), "w", encoding="utf-8") as file:
+            file.write(f'module Main\n\nimport Sable.IO\n\nfn main() {{\n    print("{name} {number}")\n    _ = try? Console.readLine()\n}}\n')
+def start(name):
+    return subprocess.Popen([os.path.join(bin, name + exe)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8")
+def says(name):
+    return start(name).communicate("\n")[0].strip()
+def install():
+    ran = subprocess.run([sys.argv[1], "install", "-q", "--path", "."], capture_output=True, encoding="utf-8")
+    # The reason is the system's: that a directory is there, or a refusal.
+    said = [re.sub(r"': .+", "': <why>", line).replace(os.getcwd(), "").replace(os.sep, "/").replace(".exe", "") for line in ran.stderr.splitlines() if line.startswith("error")]
+    record = {}
+    if os.path.exists(os.path.join("home", "installed.json")):
+        with open(os.path.join("home", "installed.json"), encoding="utf-8") as file:
+            record = {name: pkg["version"] for name, pkg in json.load(file).items()}
+    there = sorted(name.removesuffix(".exe") for name in os.listdir(bin))
+    print("exit", ran.returncode, *said, "| recorded", record, "| there", there)
+version("0.1.0")
+os.makedirs(os.path.join(bin, "b1" + exe, "in the way"))
+install()
+os.removedirs(os.path.join(bin, "b1" + exe, "in the way"))
+os.makedirs(bin, exist_ok=True)
+install()
+print(says("a1"), says("b1"))
+version("0.2.0")
+os.remove(os.path.join(bin, "b1" + exe))
+os.makedirs(os.path.join(bin, "b1" + exe, "in the way"))
+install()
+print(says("a1"))
+os.removedirs(os.path.join(bin, "b1" + exe, "in the way"))
+install()
+running = start("b1")
+print("running", running.stdout.readline().strip())
+version("0.3.0")
+ran = subprocess.run([sys.argv[1], "install", "-q", "--path", "."], capture_output=True)
+print("exit", ran.returncode, says("a1"), says("b1"))
+running.communicate("\n")
+install()
+//=== the-folder-of-programs-is-found-on-path-as-the-system-finds-it
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// #4404: an entry of PATH that is the folder written another way.
+$ {python} -I path.py {sable} other/bin home/bin/ home/x/../bin
+//--- path.py
+import os, subprocess, sys
+for entry in sys.argv[2:]:
+    given = os.getcwd().replace(os.sep, "/") + "/" + entry
+    ran = subprocess.run([sys.argv[1], "install", "-q", "--path", "app"], capture_output=True, encoding="utf-8", env={**os.environ, "PATH": os.environ["PATH"] + os.pathsep + given})
+    print(entry, ran.returncode, "is not on PATH" if "is not on PATH" in ran.stderr else "is found")
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- app/src/main.sb
+module Main
+
+fn main() { }
+//=== the-folder-of-programs-is-found-on-path-in-any-letter-case-on-windows
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+//@ requires: os:windows
+// #4404: Windows takes a path in any letter case, with '/' and in quotation
+// marks.
+$ {python} -I path.py {sable} home/bin HOME/BIN other/bin
+//--- path.py
+import os, subprocess, sys
+for entry in sys.argv[2:]:
+    for quote in ["", '"']:
+        for whole in [os.getcwd().lower(), os.getcwd().replace(os.sep, "/")]:
+            given = quote + whole + "/" + entry + quote
+            ran = subprocess.run([sys.argv[1], "install", "-q", "--path", "app"], capture_output=True, encoding="utf-8", env={**os.environ, "PATH": os.environ["PATH"] + os.pathsep + given})
+            print(quote + entry + quote, ran.returncode, "is not on PATH" if "is not on PATH" in ran.stderr else "is found")
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- app/src/main.sb
+module Main
+
+fn main() { }

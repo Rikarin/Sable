@@ -319,6 +319,44 @@ def check_winzip(question, scratch, tally):
     shutil.rmtree(out, ignore_errors=True)
 
 
+def check_commands(question, scratch, tally, corpus):
+    """The corpus files by each codec's command and by 7-Zip: what Sable makes
+    read by the command, and what the command makes read here."""
+    made = scratch / "made"
+    for path in corpus:
+        content = pathlib.Path(path).read_bytes()
+        for codec, levels in LEVELS.items():
+            if shutil.which(COMMANDS[codec]) is None:
+                tally.skip(codec, "no such command")
+                continue
+            for level in levels:
+                # Not what the command wrote at the level before: a compressor
+                # that failed would pass by it.
+                made.unlink(missing_ok=True)
+                reply = question("compress", codec, path, made, level)
+                read = None
+                if reply.isdigit():
+                    with made.open("rb") as source:
+                        read = subprocess.run(READERS[codec], stdin=source, stdout=subprocess.PIPE).stdout
+                tally.check(f"{codec} command reads", read == content, f"{path} at {level}: {reply}")
+                with made.open("wb") as target:
+                    subprocess.run([*WRITERS[codec](level), path], stdout=target, check=True)
+                reply = question("decompress", codec, made, scratch / "back")
+                tally.check(f"{codec} command writes", reply.isdigit() and (scratch / "back").read_bytes() == content, f"{path} at {level}: {reply}")
+        if shutil.which("7z") is None:
+            tally.skip("7z", "no such command")
+            continue
+        for switches in SEVEN_ZIP:
+            archive = scratch / "made.7z"
+            archive.unlink(missing_ok=True)
+            subprocess.run(["7z", "a", "-bd", "-y", *switches, str(archive), path], stdout=subprocess.DEVNULL, check=True)
+            out = scratch / "out"
+            shutil.rmtree(out, ignore_errors=True)
+            reply = question("archive", archive, out)
+            extracted = out / pathlib.Path(path).name
+            tally.check("7z archives", reply == "1" and extracted.read_bytes() == content, f"{path} by {' '.join(switches)}: {reply}")
+
+
 def main():
     data = pathlib.Path(sys.argv[1])
     program = build(pathlib.Path(__file__).with_name("answer.sb"))
@@ -331,7 +369,10 @@ def main():
             return ask(program, ["\t".join(str(part) for part in parts)])[0]
 
         # Brotli's own streams.
-        for packed in sorted(data.glob("brotli*/**/tests/testdata/*.compressed*")):
+        streams = sorted(data.glob("brotli*/**/tests/testdata/*.compressed*"))
+        if not streams:
+            tally.absent("brotli streams")
+        for packed in streams:
             expected = packed.with_name(packed.name.split(".compressed")[0])
             reply = question("decompress", "brotli", packed, made)
             tally.check("brotli streams", not reply.startswith(("error", "other")) and made.read_bytes() == expected.read_bytes(), f"{packed.name}: {reply}")
@@ -339,7 +380,7 @@ def main():
         # Zstd's golden frames and files.
         tests = next(iter(sorted(data.glob("zstd*/**/tests/golden-decompression"))), None)
         if tests is None:
-            tally.skip("zstd golden", "not there")
+            tally.absent("zstd golden")
         else:
             tests = tests.parent
             for packed in sorted((tests / "golden-decompression").glob("*.zst")):
@@ -366,7 +407,7 @@ def main():
         # refused; the unsupported are refused or read, and never otherwise.
         files = next(iter(sorted(data.glob("xz*/**/tests/files"))), None)
         if files is None:
-            tally.skip("xz files", "not there")
+            tally.absent("xz files")
         else:
             for packed in sorted(files.iterdir()):
                 kind = packed.name.split("-")[0]
@@ -388,7 +429,10 @@ def main():
                     tally.check(f"{codec} unsupported files", reply.startswith("error") or reply.isdigit(), f"{packed.name}: {reply}")
 
         # bzip2's samples, read and written.
-        for packed in sorted(data.glob("bzip2*/**/sample*.bz2")):
+        packs = sorted(data.glob("bzip2*/**/sample*.bz2"))
+        if not packs:
+            tally.absent("bzip2 samples")
+        for packed in packs:
             reference = packed.with_suffix(".ref")
             reply = question("decompress", "bzip2", packed, made)
             tally.check("bzip2 samples", reply.isdigit() and made.read_bytes() == reference.read_bytes(), f"{packed.name}: {reply}")
@@ -397,7 +441,10 @@ def main():
                 tally.check("bzip2 samples written", reply.isdigit(), f"{reference.name} at {level}: {reply}")
 
         # golang/snappy's raw stream.
-        for packed in sorted(data.glob("snappy*/**/*.rawsnappy")):
+        streams = sorted(data.glob("snappy*/**/*.rawsnappy"))
+        if not streams:
+            tally.absent("snappy streams")
+        for packed in streams:
             reply = question("decompress", "snappy-raw", packed, made)
             tally.check("snappy streams", reply.isdigit() and made.read_bytes() == packed.with_suffix("").read_bytes(), f"{packed.name}: {reply}")
 
@@ -424,35 +471,9 @@ def main():
         check_zip_methods(question, scratch, tally, sys.argv[2:])
         check_winzip(question, scratch, tally)
 
-        # The commands.
-        for path in sys.argv[2:]:
-            content = pathlib.Path(path).read_bytes()
-            for codec, levels in LEVELS.items():
-                if shutil.which(COMMANDS[codec]) is None:
-                    tally.skip(codec, "no such command")
-                    continue
-                for level in levels:
-                    reply = question("compress", codec, path, made, level)
-                    with made.open("rb") as source:
-                        read = subprocess.run(READERS[codec], stdin=source, stdout=subprocess.PIPE).stdout
-                    tally.check(f"{codec} command reads", read == content, f"{path} at {level}: {reply}")
-                    with made.open("wb") as target:
-                        subprocess.run([*WRITERS[codec](level), path], stdout=target, check=True)
-                    reply = question("decompress", codec, made, scratch / "back")
-                    tally.check(f"{codec} command writes", reply.isdigit() and (scratch / "back").read_bytes() == content, f"{path} at {level}: {reply}")
-            if shutil.which("7z") is None:
-                tally.skip("7z", "no such command")
-                continue
-            for switches in SEVEN_ZIP:
-                archive = scratch / "made.7z"
-                archive.unlink(missing_ok=True)
-                subprocess.run(["7z", "a", "-bd", "-y", *switches, str(archive), path], stdout=subprocess.DEVNULL, check=True)
-                out = scratch / "out"
-                shutil.rmtree(out, ignore_errors=True)
-                reply = question("archive", archive, out)
-                extracted = out / pathlib.Path(path).name
-                tally.check("7z archives", reply == "1" and extracted.read_bytes() == content, f"{path} by {' '.join(switches)}: {reply}")
+        check_commands(question, scratch, tally, sys.argv[2:])
     tally.finish()
 
 
-main()
+if __name__ == "__main__":
+    main()

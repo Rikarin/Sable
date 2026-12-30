@@ -4,10 +4,9 @@ module Compiler.SIL
 //
 // The C#'s Lowering class is AsyncLowerer here, and its Suspension record
 // AsyncSuspension. Its InvalidOperationExceptions, a compiler's bug, are
-// fatalErrors. Where the order of a C# HashSet decides what is written —
-// the owned values live at each suspension, which the drop destroys in
-// that order, and the values kept in the frame, each a field — the sets
-// are NetHashSets, which enumerate as .NET's do; the rest are Sets.
+// fatalErrors. Where an order decides what is written — the owned values
+// live at each suspension, which the drop destroys in it, and the values
+// kept in the frame, each a field — it is the one they are made in.
 
 import Sable.Collections
 import Sable.Text
@@ -103,12 +102,8 @@ public struct AsyncLowering {
             return true
         }
 
-        if let apply = instruction as? ApplyInst {
+        if let apply = instruction.call {
             return AsyncLowering.isAsyncCallee(apply.callee)
-        }
-
-        if let tryApply = instruction as? TryApplyInst {
-            return AsyncLowering.isAsyncCallee(tryApply.callee)
         }
 
         return false
@@ -602,14 +597,7 @@ final class AsyncLowerer {
                         return true
                     }
 
-                    var callee: SilValue? = none
-                    if let apply = instruction as? ApplyInst {
-                        callee = apply.callee
-                    } else if let tryApply = instruction as? TryApplyInst {
-                        callee = tryApply.callee
-                    }
-
-                    guard let called = callee, AsyncLowering.isAsyncCallee(called) else {
+                    guard let called = instruction.call?.callee, AsyncLowering.isAsyncCallee(called) else {
                         return false
                     }
 
@@ -1298,14 +1286,13 @@ final class AsyncLowerer {
     /// that place consumes itself, in the order they are made.
     static fn ownedAtSuspensions(_ function: SilFunction) -> Dictionary<SilInstruction, SilValue[]> {
         var found: Dictionary<SilInstruction, SilValue[]> = [:]
-        var liveIn: Dictionary<SilBlock, NetHashSet> = [:]
-        liveIn[function.entry] = NetHashSet()
+        var liveIn: Dictionary<SilBlock, Set<SilValue>> = [:]
+        liveIn[function.entry] = Set()
         var order: Dictionary<SilValue, Int> = [:]
 
-        fn enter(_ target: SilBlock, _ live: NetHashSet) {
-            let copy = NetHashSet(copying: live)
+        fn enter(_ target: SilBlock, _ live: Set<SilValue>) {
             if liveIn[target] == none {
-                liveIn[target] = copy
+                liveIn[target] = live
             }
         }
 
@@ -1316,24 +1303,22 @@ final class AsyncLowerer {
                 continue
             }
 
-            let live = NetHashSet(copying: incoming)
-            var ownedArguments: SilValue[] = []
+            var live = incoming
             for argument in block.arguments {
                 if owned(argument) {
                     order[argument] = order.count
-                    ownedArguments.append(argument)
+                    live.insert(argument)
                 }
             }
 
-            live.unionWith(ownedArguments)
             for instruction in block.instructions {
                 if let conditional = instruction as? CondBranchInst {
-                    fn edge(_ passed: SilValue[], _ target: SilBlock) -> NetHashSet {
-                        let after = NetHashSet(copying: live)
+                    fn edge(_ passed: SilValue[], _ target: SilBlock) -> Set<SilValue> {
+                        var after = live
                         var i = 0
                         for value in passed {
                             if !target.arguments[i].isGuaranteed {
-                                _ = after.remove(value)
+                                after.remove(value)
                             }
 
                             i += 1
@@ -1354,7 +1339,7 @@ final class AsyncLowerer {
 
                 if AsyncLowering.isSuspension(instruction) {
                     var at: SilValue[] = []
-                    for v in live.values {
+                    for v in live {
                         if !consumed.contains(where: { $0 === v }) {
                             at.append(v)
                         }
@@ -1364,10 +1349,13 @@ final class AsyncLowerer {
                     found[instruction] = at
                 }
 
-                live.exceptWith(consumed)
+                for value in consumed {
+                    live.remove(value)
+                }
+
                 if instruction.hasResult && owned(instruction) {
                     order[instruction] = order.count
-                    _ = live.add(instruction)
+                    live.insert(instruction)
                 }
 
                 if let branch = instruction as? BranchInst {
@@ -1839,17 +1827,26 @@ final class AsyncLowerer {
         let (live, came) = CoroutineSplit.liveIn(function, without: dispatch)
         work += came
         var spilled = Set<SilValue>()
-        var order: SilValue[] = []
         for resume in resumes {
-            for value in live[resume]!.values {
-                if !CoroutineSplit.madeByEntry(value, entry) && spilled.insert(value) {
-                    order.append(value)
-                }
+            for value in live[resume]! where !CoroutineSplit.madeByEntry(value, entry) {
+                spilled.insert(value)
             }
         }
 
-        if order.isEmpty {
+        if spilled.isEmpty {
             return kept
+        }
+
+        // The frame's fields are in the order the values are made.
+        var order: SilValue[] = []
+        for block in function.blocks {
+            for argument in block.arguments where spilled.contains(argument) {
+                order.append(argument)
+            }
+
+            for instruction in block.instructions where spilled.contains(instruction) {
+                order.append(instruction)
+            }
         }
 
         // Each use of each, by the instruction that uses it.

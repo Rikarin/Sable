@@ -341,7 +341,8 @@ class Program:
         self.sizes = {}  # side -> Size
         self.verdicts = {}  # group -> ("fail" | "allowed", why)
         self.failed = None  # why it was not compared
-        self.broken = False  # and whether that is the branch's doing
+        self.broken = False  # and whether that fails the run
+        self.unbuilt = False  # whether that is that the base does not build it
 
     @property
     def key(self):
@@ -448,7 +449,7 @@ def compared(names, sides, scratch, allowance, tolerance, pool):
             found.append(program)
             continue
         if "base" not in made:
-            program.failed = "the base does not build it: nothing to compare with"
+            program.failed, program.unbuilt = "the base does not build it: nothing to compare with", True
             found.append(program)
             continue
         for file in made["branch"]:

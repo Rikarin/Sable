@@ -1,0 +1,128 @@
+module Main
+
+// A piece of code as it is written in another place than its own, for every
+// refactoring that moves one: in parentheses where it would be read
+// otherwise there, with the 'try' and 'await' that stood around it, and
+// with the type it has by itself.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension LanguageServer {
+    // Parentheses
+    // -----------------------------------------------------------------------
+
+    /// Whether an expression has to be in parentheses to be written where
+    /// another stands.
+    static fn needsParentheses(_ value: SyntaxNode, at place: SyntaxNode) -> Bool {
+        return !LanguageServer.isPrimary(value) && !LanguageServer.isDelimited(place) || LanguageServer.isInHead(place) && LanguageServer.hasBareBrace(value)
+    }
+
+    /// Whether a '{' after a node would open a statement's body: it is in
+    /// the head of an 'if', a 'guard', a loop, a 'switch' or a 'match', and
+    /// in no parentheses or brackets there (SYNTAX.md §17, "Braces").
+    static fn isInHead(_ node: SyntaxNode) -> Bool {
+        var child = node
+        while let parent = LanguageServer.syntaxParent(child) {
+            if let body = LanguageServer.bodyStart(parent) {
+                return child.span.start < body
+            }
+
+            if LanguageServer.isBracketed(parent) || StatementSyntax.cast(parent) != none || DeclarationSyntax.cast(parent) != none || MatchArmSyntax.cast(parent) != none {
+                return false
+            }
+
+            child = parent
+        }
+
+        return false
+    }
+
+    /// Where the body of what has a head before it starts, or none for what
+    /// has none.
+    static fn bodyStart(_ node: SyntaxNode) -> Int? {
+        if let each = IfStatementSyntax.cast(node) {
+            return each.body.openBraceToken.span.start
+        }
+
+        if let each = GuardStatementSyntax.cast(node) {
+            return each.elseKeyword.span.start
+        }
+
+        if let each = WhileStatementSyntax.cast(node) {
+            return each.body.node.span.start
+        }
+
+        if let each = ForStatementSyntax.cast(node) {
+            return each.body.node.span.start
+        }
+
+        if let each = SwitchStatementSyntax.cast(node) {
+            return each.openBraceToken.span.start
+        }
+
+        return MatchExpressionSyntax.cast(node)?.openBraceToken.span.start
+    }
+
+    /// Whether what is in a node is between parentheses, brackets or braces
+    /// of its own.
+    static fn isBracketed(_ node: SyntaxNode) -> Bool {
+        return ParenthesizedExpressionSyntax.cast(node) != none || TupleExpressionSyntax.cast(node) != none || ArgumentListSyntax.cast(node) != none || ArrayExpressionSyntax.cast(node) != none || DictionaryExpressionSyntax.cast(node) != none
+            || InterpolatedStringExpressionSyntax.cast(node) != none || BlockSyntax.cast(node) != none || LanguageServer.isClosure(node)
+    }
+
+    /// Whether an expression has a '{' of its own in no parentheses or
+    /// brackets: a closure after a call, a record's fields.
+    static fn hasBareBrace(_ value: SyntaxNode) -> Bool {
+        var depth = 0
+        for token in value.descendantTokens() {
+            switch token.kind as SableKind {
+                case .OpenParenToken, .OpenBracketToken:
+                    depth += 1
+                case .CloseParenToken, .CloseBracketToken:
+                    depth -= 1
+                case .OpenBraceToken:
+                    if depth == 0 {
+                        return true
+                    }
+                default:
+                    break
+            }
+        }
+
+        return false
+    }
+
+    // 'try' and 'await'
+    // -----------------------------------------------------------------------
+
+    /// What a node's evaluation throws and waits for; none where that is not
+    /// known.
+    static fn leavingEffects(_ model: SemanticModel, _ node: SyntaxNode) -> LeavingEffects? => EvaluationWalk.bound(model, node).map { LeavingEffects(of: $0) }
+
+    /// An expression's text as it is written on its own, with the 'try' and
+    /// the 'await' it needs that stand around more than it where it is.
+    static fn marked(_ text: String, _ node: SyntaxNode, _ model: SemanticModel) -> String {
+        guard let leaving = LanguageServer.leavingEffects(model, node) else {
+            return text
+        }
+
+        return (leaving.needsTry ? "try " : "") + (leaving.needsAwait ? "await " : "") + text
+    }
+
+    // Types
+    // -----------------------------------------------------------------------
+
+    /// The type to write for a local or a constant that holds an expression:
+    /// the one its place wants, but that a function in it throws only what
+    /// it does by itself (#4474), which is what a 'rethrows' call asks.
+    static fn heldType(_ bound: BoundExpression) -> TypeSymbol {
+        guard let wanted = bound.type as? FunctionTypeSymbol, wanted.thrownType != none, let own = FunctionTypeSymbol.given(bound) else {
+            return bound.type
+        }
+
+        return wanted.throwing(own.thrownType)
+    }
+}

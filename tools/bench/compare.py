@@ -68,9 +68,10 @@ compiler, two checkouts).
   size a sample, one sample of one, one counted, one with --counters), both
   launched by the branch's harness in turn. Allocations, bytes, retains and
   releases are exact: any increase fails, unless --allow's file
-  (benchmarks/allowed-increases.tsv) lists it with a reason. Instructions,
-  where `sable bench --counters` gives them (macOS; Linux with perf
-  counters), fail beyond --instructions-tolerance percent (default 1). Counts
+  (benchmarks/allowed-increases.tsv) lists it with a reason. A line the file
+  has at --base-ref too allows nothing, and is named, as is one that was not
+  needed. Instructions, where `sable bench --counters` gives them (macOS;
+  Linux with perf counters), fail beyond --instructions-tolerance percent (default 1). Counts
   that differ are taken twice more on each side; a counter a side's own runs
   disagree on is unsteady (a benchmark of threads): shown, not held to.
 - Time, of the benchmarks the change can reach since --base-ref (default:
@@ -96,8 +97,9 @@ compiler, two checkouts).
   libraries, first builds the whole standard library as one: minutes, and
   gigabytes of memory.
 
-Exits 1 when a count or a size rose unlisted, or a benchmark does not build or
-run on the branch.
+Exits 1 when a count or a size rose unlisted, when a benchmark does not build
+or run on the branch, or not on the base though the change did not touch it,
+and when nothing was compared.
 """
 
 import argparse
@@ -491,10 +493,12 @@ def read_allowed(path):
     all) and why, separated by tabs; '#' starts a comment. Of a program's
     size, 'size/shop(linux -O2)', 'size/shop' or 'size' for every program,
     the counter is code, data, debug or other."""
+    return parse_allowed(path.read_text(encoding="utf-8"), path) if path.exists() else {}
+
+
+def parse_allowed(text, path):
     allowed = {}
-    if not path.exists():
-        return allowed
-    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    for number, line in enumerate(text.splitlines(), 1):
         if not line.strip() or line.startswith("#"):
             continue
         fields = line.split("\t")
@@ -503,6 +507,60 @@ def read_allowed(path):
             raise SystemExit(f"{path}:{number}: not '{ALLOWED_FORM}' (a counter is one of {', '.join(counters)} or *)")
         allowed[(fields[0], fields[1])] = fields[2].strip()
     return allowed
+
+
+class Allowed:
+    """The rises --allow's file lists, for one run. A line is for the change
+    that needs it (#4203): one the file had at the base, word for word, is of a
+    change the base has, and excuses nothing."""
+
+    def __init__(self, path, base_ref):
+        lines = read_allowed(path)
+        before = allowed_at(path, base_ref)
+        self.old = {key: why for key, why in lines.items() if before.get(key) == why}
+        self.lines = {key: why for key, why in lines.items() if key not in self.old}
+        self.used = set()
+
+    def reason(self, keys, counter):
+        """Why the counter of what `keys` name may rise, or None."""
+        for key in keys:
+            for each in (counter, "*"):
+                if (key, each) in self.lines:
+                    self.used.add((key, each))
+                    return self.lines[(key, each)]
+        return None
+
+    def report(self, compared):
+        """The page's lines on what is to be taken out of the file: of what
+        this run compared, by `compared`, {key: the counters it had}."""
+        def of(lines):
+            return [(key, counter) for key, counter in lines if counter in compared.get(key, ())]
+
+        def said(each):
+            return f"- `{each[0]}`, {each[1]}: {(self.old | self.lines)[each]}"
+
+        page = []
+        if old := of(self.old):
+            page += ["", "### Lines of the base", "", *map(said, old), "",
+                     "They were in `benchmarks/allowed-increases.tsv` at the base, so what they allowed is in it: they allow nothing here, and are to be removed."]
+        if unused := [each for each in of(self.lines) if each not in self.used]:
+            page += ["", "### Lines not needed", "", *map(said, unused), "",
+                     "`benchmarks/allowed-increases.tsv` lists them, and nothing this run compared rose by them: they are to be removed."]
+        return page
+
+
+def allowed_at(path, ref):
+    """read_allowed of the file as it was at a commit: nothing where it was not there, or is no file of the repository."""
+    try:
+        name = path.resolve().relative_to(ROOT).as_posix()
+    except ValueError:
+        return {}
+    if ref is None:
+        return {}
+    git = ["git", "-C", str(ROOT)]
+    if not subprocess.run([*git, "ls-tree", "--name-only", ref, "--", name], check=True, capture_output=True).stdout.strip():
+        return {}
+    return parse_allowed(subprocess.run([*git, "show", f"{ref}:{name}"], check=True, capture_output=True).stdout.decode("utf-8"), f"{ref}:{name}")
 
 
 class Pair:
@@ -518,6 +576,11 @@ class Pair:
         self.verdicts = {}  # counter -> ("fail" | "allowed", why)
         self.failed = None
         self.flag = ""
+
+    @property
+    def keys(self):
+        """What a line of allowed-increases.tsv may name it by."""
+        return self.benchmark.key, f"{self.benchmark.group}/{self.benchmark.folder.name}"
 
 
 def counted(result):
@@ -566,31 +629,18 @@ def steadiness(pair, tolerance):
             pair.unsteady.add("instructions")
 
 
-def allowance(allowed, keys, counter):
-    for key in keys:
-        for each in (counter, "*"):
-            if (key, each) in allowed:
-                return (key, each), allowed[(key, each)]
-    return None, None
-
-
-def judge(pair, allowed, used, tolerance):
+def judge(pair, allowed, tolerance):
     base, branch = pair.counts["base"][0], pair.counts["branch"][0]
-    keys = (pair.benchmark.key, f"{pair.benchmark.group}/{pair.benchmark.folder.name}")
     rose = [c for c in GATED if branch[c] > base[c]]
     if beyond(base["instructions"], branch["instructions"], tolerance):
         rose.append("instructions")
     if len(pair.cachegrind) == 2 and beyond(pair.cachegrind["base"], pair.cachegrind["branch"], tolerance):
         rose.append("cachegrind")
     for counter in rose:
-        if counter in pair.unsteady:
-            continue
-        key, reason = allowance(allowed, keys, "instructions" if counter == "cachegrind" else counter)
-        if reason:
-            used.add(key)
-            pair.verdicts[counter] = ("allowed", reason)
-        else:
-            pair.verdicts[counter] = ("fail", "")
+        # Asked of an unsteady one too: its line is needed, if not by this run.
+        reason = allowed.reason(pair.keys, "instructions" if counter == "cachegrind" else counter)
+        if counter not in pair.unsteady:
+            pair.verdicts[counter] = ("allowed", reason) if reason else ("fail", "")
 
 
 def quartiles(values):
@@ -696,32 +746,55 @@ def two_sides(arguments):
             "branch": (pathlib.Path(sable_executable.sable("Release")).resolve(), dict(os.environ))}
 
 
+NOT_ON_THE_BASE = "the base does not build it, though nothing of it is new"
+
+
 def sizes_over_base(arguments, names):
-    """The programs' sizes, branch over base; whether one grew, or the branch does not build one."""
-    allowed = read_allowed(arguments.allow)
+    """The programs' sizes, branch over base; whether one grew, or a side does not build one."""
+    base_ref, changed, _ = since_base(arguments)
+    allowed = Allowed(arguments.allow, base_ref)
     print(f"building {', '.join(names)} on each side, for their sizes", file=sys.stderr, flush=True)
     with tempfile.TemporaryDirectory(prefix="sable-sizes-", ignore_cleanup_errors=True) as scratch, concurrent.futures.ThreadPoolExecutor(min(2, arguments.jobs)) as pool:
-        found = sizes.compared(names, two_sides(arguments), pathlib.Path(scratch), lambda keys, group: allowance(allowed, keys, group)[1], arguments.size_tolerance, pool)
+        found = sizes.compared(names, two_sides(arguments), pathlib.Path(scratch), allowed.reason, arguments.size_tolerance, pool)
+    for program in found:
+        source = sizes.PROGRAMS[program.name][0] if program.unbuilt else None
+        # A program sizes.py writes itself is new where sizes.py is.
+        if source and not {"tools/bench/sizes.py", *([] if callable(source) else [f"examples/{source}"])} & set(changed):
+            program.failed, program.broken = NOT_ON_THE_BASE, True
     page, failing = sizes.report(found, arguments.size_tolerance, ALLOWED_FORM)
+    # 'size', every program, is of all the shards' together.
+    page += allowed.report({key: (*sizes.GROUPS, "*") for program in found if program.sizes for key in program.keys if key != "size" or arguments.shard == "1/1"})
+    nothing = not any(program.sizes for program in found)
+    if nothing:
+        page += ["", NOTHING_COMPARED]
+        print(NOTHING_COMPARED, file=sys.stderr)
     print("\n" + "\n".join(page))
     for each in failing:
         print(f"grew: {each}", file=sys.stderr)
     if arguments.markdown:
         with arguments.markdown.open("a", encoding="utf-8") as out:
             out.write("\n" + "\n".join(page) + "\n")
-    return 1 if failing or any(program.broken for program in found) else 0
+    return 1 if failing or nothing or any(program.broken for program in found) else 0
+
+
+NOTHING_COMPARED = "Nothing was compared with the base, so nothing is held to it: the run fails."
+
+
+def since_base(arguments):
+    """What the change is since, the files it changed, and tools/affected-tests.py, which says both."""
+    affected = affected_tests()
+    base_ref = arguments.base_ref or affected.default_base()
+    return base_ref, affected.changed_files(base_ref), affected
 
 
 def against_base(arguments, folders, shard, shards):
     (base_sable, base_environment), (branch_sable, branch_environment) = two_sides(arguments).values()
-    allowed = read_allowed(arguments.allow)
     tolerance = arguments.instructions_tolerance
     folders = [f for f in folders if "@bench" in (f / f"{f.name}.sb").read_text(encoding="utf-8")]
     cachegrinding = [x for x in arguments.cachegrind.split(",") if x]
 
-    affected = affected_tests()
-    base_ref = arguments.base_ref or affected.default_base()
-    changed = affected.changed_files(base_ref)
+    base_ref, changed, affected = since_base(arguments)
+    allowed = Allowed(arguments.allow, base_ref)
     reach = affected.benchmarks_for(changed, affected.Index())
 
     pairs, broken = [], []
@@ -739,16 +812,19 @@ def against_base(arguments, folders, shard, shards):
             for folder, base_harness, branch_harness in building:
                 base_harness, branch_harness = base_harness.result(), branch_harness.result()
                 if branch_harness is None:
-                    broken.append((folder, "does not build on the branch"))
+                    broken.append((folder, "does not build on the branch", True))
                 elif base_harness is None:
-                    broken.append((folder, "new, or the base does not build it: nothing to compare with"))
+                    # Only a benchmark this change wrote may be one the base
+                    # has no answer to: another says the base's compiler does
+                    # not work, and nothing is held to it.
+                    new = any(file.startswith(f"benchmarks/{folder.parent.name}/{folder.name}/") for file in changed)
+                    broken.append((folder, "new or changed, and the base does not build it: nothing to compare with" if new else NOT_ON_THE_BASE, not new))
                 else:
                     harnesses[folder] = (base_harness, branch_harness)
         for folder, (base_harness, branch_harness) in harnesses.items():
             pairs += [Pair(b, base_harness, branch_harness) for b in listing(folder, branch_harness)]
         pairs.sort(key=lambda p: (p.benchmark.group, p.benchmark.name))
 
-        used = set()
         for pair in pairs:
             key = pair.benchmark.key
             print(f"{key}, counts", file=sys.stderr, flush=True)
@@ -761,7 +837,7 @@ def against_base(arguments, folders, shard, shards):
                     steadiness(pair, tolerance)
                 if "all" in cachegrinding or pair.benchmark.folder.name in cachegrinding or key in cachegrinding:
                     cachegrind_both(pair, scratch)
-                judge(pair, allowed, used, tolerance)
+                judge(pair, allowed, tolerance)
                 reached = reach.reaches(f"{pair.benchmark.group}/{pair.benchmark.folder.name}")
                 if arguments.time_ab == "all" or (arguments.time_ab == "reached" and (reached or counts_moved)):
                     print(f"{key}, time", file=sys.stderr, flush=True)
@@ -815,14 +891,29 @@ def against_base(arguments, folders, shard, shards):
             print(f"{p.benchmark.key}: {c} rose, {rise(p, c)}", file=sys.stderr)
     if allowed_here := [(p, c, why) for p in pairs for c, (verdict, why) in p.verdicts.items() if verdict == "allowed"]:
         page += ["", "### Increases allowed", "", *[f"- `{p.benchmark.key}`: {c}, {why}" for p, c, why in allowed_here]]
-    problems = [(p.benchmark.key, p.failed) for p in pairs if p.failed] + [(f"{f.parent.name}/{f.name}", why) for f, why in broken]
+    compared = {}
+    for pair in pairs:
+        if not pair.failed:
+            # '*' may be for the instructions, which not every machine gives.
+            counters = [*GATED, *(["instructions", "*"] if pair.cachegrind or pair.counts["base"][0]["instructions"] else [])]
+            for key in pair.keys:
+                compared.setdefault(key, set()).update(counters)
+    if to_remove := allowed.report(compared):
+        page += to_remove
+        print("\n".join(to_remove))
+    problems = [(p.benchmark.key, p.failed) for p in pairs if p.failed] + [(f"{f.parent.name}/{f.name}", why) for f, why, _ in broken]
     if problems:
         page += ["", "### Not compared", "", *[f"- `{key}`: {why}" for key, why in problems]]
+    # A shard's share may have no benchmark in it; a run of all that was named may not.
+    nothing = all(p.failed for p in pairs) and (bool(folders) or shards == 1)
+    if nothing:
+        page += ["", NOTHING_COMPARED]
+        print(NOTHING_COMPARED, file=sys.stderr)
     if arguments.markdown:
         with arguments.markdown.open("a", encoding="utf-8") as out:
             out.write("\n".join(page) + "\n")
-    branch_failed = any(p.failed for p in pairs) or any(why.startswith("does not build") for _, why in broken)
-    return 1 if failing or branch_failed else 0
+    side_failed = any(p.failed for p in pairs) or any(fails for *_, fails in broken)
+    return 1 if failing or nothing or side_failed else 0
 
 
 def main():

@@ -3,18 +3,25 @@
 tools/library-tests.py leaves out, and how it stops what hangs; and what
 tools/conformance/drawing/run.py makes of a TIFF too large for its reader;
 what tools/affected-tests.py plans and runs; what
-tools/selfhost/baseline.py --hold compares; which answers of a language server
+tools/selfhost/baseline.py --hold compares, and what it takes no times of; which answers of a language server
 tools/lsp-bench.py takes no times of; what tools/ci/select.py runs a change
 on; how tools/compiler-tests.py sends a console event; how tools/spelling/ respells files and
 a branch's commits; what tools/conformance/grpc/run.py makes of a client that ends early; what
 tools/conformance/http/run.py makes of a report with nothing in it;
-what tools/bench/compare.py makes of a time the system measures as 0; and what
+what tools/conformance/compression/run.py makes of a compressor that fails, and
+the conformance scripts of data that is not there;
+what tools/bench/compare.py makes of a time the system measures as 0, and what
+fails its comparison with a base; where tools/bench/arc_overhead.py finds
+nothing to measure; which text the scripts of tools/ read or write in the
+system's encoding; and what
 tools/bench/sizes.py reads of a program's file, and which growth it fails.
 
     python -I tools/tools_tests.py
 """
 
+import ast
 import contextlib
+import gzip
 import importlib.util
 import io
 import json
@@ -53,6 +60,7 @@ select = load("ci/select.py")
 compiler_tests = load("compiler-tests.py")
 compare = load("bench/compare.py")
 sizes = compare.sizes
+arc_overhead = load("bench/arc_overhead.py")
 
 
 class WhatTheLibrarysTestsLeaveOut(unittest.TestCase):
@@ -86,10 +94,10 @@ time.sleep(600)
 
 def runs(pid):
     if os.name == "nt":
-        listed = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"], capture_output=True, text=True).stdout
+        listed = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
         return f'"{pid}"' in listed
     # One that has ended and that nobody has waited for yet is no longer run.
-    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, encoding="utf-8").stdout.strip()
     return state != "" and not state.startswith("Z")
 
 
@@ -464,6 +472,54 @@ class TheCompilerHeldToTheCSharp(unittest.TestCase):
         self.assertLessEqual({f"check-{module}" for module in baseline.MODULES}, {row[4] for row in rows if row[2] == "csharp-r2r"})
 
 
+# A compiler that fails with status 1 at what its first argument names, 'check'
+# or a file's name, and otherwise does nothing.
+FAILING = """
+import sys
+if sys.argv[1] in " ".join(sys.argv[2:]):
+    print("error: the end of what it said")
+    sys.exit(1)
+"""
+
+
+class ACompilerThatFailsIsNoFastOne(unittest.TestCase):
+    """#4226: exit code 1 was a measure."""
+
+    def measured(self, fails_at):
+        """What baseline.py's main says and exits with."""
+        said = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            script = pathlib.Path(directory) / "sable.py"
+            script.write_text(FAILING, encoding="utf-8")
+            real = baseline.run
+            with (
+                mock.patch.object(baseline, "run", lambda arguments, cwd, environment: real([sys.executable, "-I", str(script), fails_at, *arguments[1:]], cwd, environment)),
+                mock.patch.object(sys, "argv", ["baseline.py", "--compiler", "sable", "--runs", "1", "check", "sil", "hello"]),
+                contextlib.redirect_stdout(said), contextlib.redirect_stderr(said),
+            ):
+                try:
+                    baseline.main()
+                except SystemExit as error:
+                    return said.getvalue(), error.code
+        return said.getvalue(), 0
+
+    def test_one_that_succeeds_is_measured(self):
+        said, status = self.measured("nothing it is asked")
+        self.assertEqual(status, 0)
+        self.assertRegex(said, r"(?m)^hello-warm +\d+ ms")
+
+    def test_a_measure_that_fails_is_named_with_the_end_of_its_output(self):
+        said, status = self.measured("lib/Sable.Text")
+        self.assertEqual(status, "baseline: check-Sable.Text failed with exit code 1")
+        self.assertIn("error: the end of what it said", said)
+        self.assertNotRegex(said, r"(?m)^check-Sable\.Text +\d+ ms")
+
+    def test_so_is_a_build_that_fills_a_cache(self):
+        said, status = self.measured("hello-prime")
+        self.assertEqual(status, "baseline: the build before the warm measures failed with exit code 1")
+        self.assertIn("error: the end of what it said", said)
+
+
 # What tools/spelling/ makes of words, files and a branch's commits: in a file
 # of their own, which is one of us.py's exceptions.
 USSpelling = load("spelling/us_tests.py").USSpelling
@@ -685,6 +741,222 @@ class AnHttpReportWithNothingInIt(unittest.TestCase):
         self.assertEqual(self.redbot([{"_red_messages": [{"level": "BAD", "note_id": "x"}]}])[0], 1)
 
 
+class ACompressorThatFailsAtOneLevel(unittest.TestCase):
+    """#4222: conformance/compression/run.py gave the command what the command
+    itself had written at the level before."""
+
+    CODE = "import gzip, sys; sys.stdout.buffer.write(gzip.{}(sys.stdin.buffer.read() if len(sys.argv) < 2 else open(sys.argv[1], 'rb').read()))"
+
+    def tallied(self, fails_at):
+        script = load("conformance/compression/run.py")
+
+        def question(asked, codec, source, target, level=None):
+            if asked == "compress" and level == fails_at:
+                return "other when decompressed"
+            data = pathlib.Path(source).read_bytes()
+            data = gzip.compress(data) if asked == "compress" else gzip.decompress(data)
+            pathlib.Path(target).write_bytes(data)
+            return str(len(data))
+
+        tally = script.Tally()
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            contextlib.redirect_stdout(io.StringIO()),
+            mock.patch.object(script, "LEVELS", {"gzip": range(0, 10)}),
+            mock.patch.object(script, "READERS", {"gzip": [sys.executable, "-I", "-c", self.CODE.format("decompress")]}),
+            mock.patch.object(script, "WRITERS", {"gzip": lambda level: [sys.executable, "-I", "-c", self.CODE.format("compress")]}),
+            mock.patch.object(script.shutil, "which", lambda name: name if name == "gzip" else None),
+        ):
+            corpus = pathlib.Path(directory, "corpus.txt")
+            corpus.write_bytes(b"some text, some text\n" * 9)
+            script.check_commands(question, pathlib.Path(directory), tally, [str(corpus)])
+        return [tally.part(part)[:2] for part in ("gzip command reads", "gzip command writes")]
+
+    def test_the_level_is_a_failure(self):
+        self.assertEqual(self.tallied(None), [[10, 0], [10, 0]])
+        self.assertEqual(self.tallied(5), [[9, 1], [10, 0]])
+        self.assertEqual(self.tallied(0), [[9, 1], [10, 0]])
+
+
+def in_the_systems_encoding(source):
+    """The lines of a script that read or write text and name no encoding,
+    which is then the system's: Windows' is not UTF-8."""
+    lines = []
+    for call in ast.walk(ast.parse(source)):
+        if not isinstance(call, ast.Call):
+            continue
+        named = {keyword.arg: keyword.value for keyword in call.keywords}
+        of = ast.unparse(call.func.value) if isinstance(call.func, ast.Attribute) else ""
+        name = call.func.attr if of else getattr(call.func, "id", "")
+        if name == "read_text":
+            text = not call.args
+        elif name == "write_text":
+            text = len(call.args) < 2
+        elif name == "open" and of not in ("Image", "gzip", "os", "tarfile"):
+            # A path's own 'open' has the mode first.
+            mode = [*call.args[0 if of else 1:], named.get("mode")][0]
+            text = mode is None or "b" not in ast.unparse(mode)
+        else:
+            text = name in ("Popen", "check_output", "run") and ("text" in named or "universal_newlines" in named)
+        if text and "encoding" not in named:
+            lines.append(call.lineno)
+    return sorted(lines)
+
+
+class TextIsUtf8(unittest.TestCase):
+    def test_every_script_names_it(self):
+        found = [f"{path.relative_to(HERE).as_posix()}:{line}" for path in sorted(pathlib.Path(HERE).rglob("*.py"))
+                 for line in in_the_systems_encoding(path.read_text(encoding="utf-8"))]
+        self.assertEqual(found, [], "these read or write text with no encoding=\"utf-8\"")
+
+    def test_what_names_none_is_found(self):
+        source = """path.read_text()
+path.write_text(text)
+open(path)
+open(path, "w")
+path.open("a")
+subprocess.run(command, text=True)
+path.read_text(encoding="utf-8")
+path.write_text(text, "utf-8")
+open(path, "rb")
+path.open("wb")
+subprocess.run(command, capture_output=True)
+Image.open(path)
+"""
+        self.assertEqual(in_the_systems_encoding(source), [1, 2, 3, 4, 5, 6])
+
+
+class CountsThatAreNotMeasured(unittest.TestCase):
+    """What tools/bench/arc_overhead.py adds counts to, and what it ends at."""
+
+    IR = """define internal void @sable.%s(ptr %%object) #2 {
+entry:
+  %%none = icmp eq ptr %%object, null
+  br i1 %%none, label %%done, label %%present
+
+present:                                          ; preds = %%entry
+  %%flags = load i32, ptr %%object, align 4
+  br label %%done
+
+done:                                             ; preds = %%present, %%entry
+  ret void
+}
+"""
+
+    def test_both_of_the_compilers_functions_count_more(self):
+        ir = arc_overhead.counting_ir(self.IR % "retain" + "\n" + self.IR % "release")
+        retain, release = ir.split("define internal void @sable.release")
+        self.assertEqual(retain.count("call void @sable_extra_count(ptr %object)"), 1)
+        self.assertEqual(release.count("call void @sable_extra_count(ptr %object)"), 1)
+        self.assertLess(release.index("%extraAlive = "), release.index("%flags = "))
+
+    def test_the_runtimes_functions_count_more(self):
+        memory = pathlib.Path(HERE).parent / "runtime" / "memory.c"
+        source = arc_overhead.counting_memory(memory.read_text(encoding="utf-8"))
+        self.assertEqual(source.count("sable_extra_count(pointer);"), 2)
+
+    def test_nothing_to_add_to_is_an_error(self):
+        for name, more in (("retain", arc_overhead.counting_ir), ("release", arc_overhead.counting_ir), ("sable_retain", arc_overhead.counting_memory)):
+            with self.subTest(name), self.assertRaisesRegex(SystemExit, "is found 0 times, not once"):
+                more({"retain": self.IR % "release", "release": self.IR % "retain"}.get(name, "int main(void);\n"))
+
+    def test_a_program_that_made_no_extra_counts_is_an_error(self):
+        said = "sable: allocations 460001, retains 307234, releases 767235\n"
+        with self.assertRaisesRegex(SystemExit, "extra counts for 0 of its 307234 retains"):
+            arc_overhead.extra_counts("sort", said)
+        self.assertEqual(arc_overhead.extra_counts("sort", f"extra counts {614468 * arc_overhead.TIMES}\n{said}"), 614468)
+        with self.assertRaisesRegex(SystemExit, "says no counts"):
+            arc_overhead.extra_counts("sort", "")
+
+
+class DataThatIsNotThere(unittest.TestCase):
+    """#4223: a conformance script that found no case ended with 0."""
+
+    # Loaded as what each script imports it as, so that all share it.
+    common = load("conformance/common.py")
+
+    def finished(self, tally):
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said), self.assertRaises(SystemExit) as end:
+            tally.finish()
+        return end.exception.code, said.getvalue()
+
+    def run_script(self, path, *arguments, answer=lambda line: ""):
+        """A script's exit code and what it says, with no program built: each request is given `answer`'s."""
+        said = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", newline="\n")
+        with (
+            mock.patch.object(self.common, "build", lambda program: program),
+            mock.patch.object(self.common, "ask", lambda program, lines: [answer(line) for line in lines]),
+            mock.patch.object(sys, "argv", [path, *map(str, arguments)]),
+            contextlib.redirect_stdout(said), contextlib.redirect_stderr(said),
+            self.assertRaises(SystemExit) as end,
+        ):
+            script = load("conformance/" + path)
+            # Some run as they are loaded, and end there; some are given their arguments.
+            sys.exit(script.main([str(argument) for argument in arguments]) if script.main.__code__.co_argcount else script.main())
+        said.seek(0)
+        return end.exception.code, said.read()
+
+    def test_a_tally_of_nothing_fails(self):
+        code, said = self.finished(self.common.Tally())
+        self.assertEqual(code, 1)
+        self.assertIn("no case was found", said)
+
+    def test_a_suite_that_is_not_there_is_named_and_is_no_case(self):
+        tally, asked = self.common.Tally(), []
+        tally.suites(asked, {"One": lambda: None, "Two": lambda: None})
+        code, said = self.finished(tally)
+        self.assertEqual(code, 1)
+        self.assertRegex(said, r"One +0 passed +0 failed +1 skipped  \(1 not there\)\nTwo ")
+        # Beside a suite that is, it is a skip like the rest.
+        for there in (lambda: asked.append("a case"), lambda: tally.skip("Two", "for its size")):
+            tally = self.common.Tally()
+            tally.suites(asked, {"One": lambda: None, "Two": there})
+            self.assertEqual(set(tally.parts), {"One"} | ({"Two"} if tally.count() == 2 else set()))
+        self.assertEqual(self.finished(tally)[0], 0)
+
+    def test_a_tally_whose_every_case_is_skipped_passes(self):
+        tally = self.common.Tally()
+        tally.skip("WebP", "no dwebp on PATH")
+        self.assertEqual(self.finished(tally)[0], 0)
+
+    def test_the_scripts_say_so(self):
+        with tempfile.TemporaryDirectory() as directory:
+            nowhere, empty = pathlib.Path(directory, "nowhere"), pathlib.Path(directory, "empty")
+            empty.mkdir()
+            (empty / "index.json").write_text("{}", encoding="utf-8")
+            (empty / "xmlconf.xml").write_text("<TESTSUITE></TESTSUITE>", encoding="utf-8")
+            (empty / "TESTS").mkdir()
+            # Two cases by their submitter: one the library is known not to do, one compared by hand.
+            (empty / "TESTS" / "catalog.xml").write_text(
+                "<s><test-catalog submitter='S'><major-path>m</major-path>" + "".join(
+                    f"<test-case id='{name}'><file-path>f</file-path><scenario operation='standard'><output-file compare='manual'>o</output-file></scenario></test-case>"
+                    for name in ("sort_sort08", "other")) + "</test-catalog></s>", encoding="utf-8")
+            for path, *arguments in (
+                ("ciphers/run.py", empty), ("crypto/run.py", nowhere), ("csv/run.py", nowhere), ("yaml/run.py", nowhere), ("protobuf/run.py", empty),
+                ("publickey/run.py", empty), ("pqc/run.py", empty), ("json/run.py", nowhere), ("jsonschema/run.py", nowhere),
+                ("drawing/font.py", "check"), ("drawing/font.py", "subsets"), ("drawing/svg.py", nowhere), ("drawing/shape.py", nowhere),
+                ("websocket/report.py", empty), ("xml/run.py", empty), ("xml/xslt-run.py", empty, "--only", "misspelled"),
+            ):
+                with self.subTest(script=path):
+                    code, said = self.run_script(path, *arguments)
+                    self.assertEqual(code, 1, said)
+                    self.assertIn("no case was found", said)
+            code, said = self.run_script("crypto/run.py", nowhere)
+            for suite in ("ACVP", "CAVP", "Wycheproof"):
+                self.assertRegex(said, rf"(?m)^{suite} .*\(1 not there\)$")
+            self.assertEqual(self.run_script("xml/xslt-run.py", empty)[0], 0)
+            code, _ = self.run_script("drawing/run.py", "--webp", nowhere)
+            self.assertEqual(code, f"no WebP in {nowhere}")
+
+    def test_a_suite_the_script_has_not_is_an_error(self):
+        code, said = self.run_script("pqc/run.py", "--only", "mlkme", "nowhere")
+        self.assertEqual(code, 2)
+        self.assertIn("no algorithm 'mlkme'", said)
+        code, said = self.run_script("quic/results.py", "--cases", ",", "--peers", "quinn", "nowhere.json")
+        self.assertEqual(code, 2)
+
+
 class WhatACommandCosts(unittest.TestCase):
     """tools/bench/spent.py and commands.py (#6586)."""
 
@@ -796,10 +1068,10 @@ class AProgramThatGrows(unittest.TestCase):
 
     BASE = {f"sable.~a.use{i}": (".text", 400) for i in range(60)} | {f"sable.type.Shop.T{i}": (".rodata", 120) for i in range(60)}
 
-    def compared(self, branch, base=None, allowed="", name="many-types"):
+    def compared(self, branch, base=None, allowed="", name="many-types", changed=()):
         """The exit code and the page of a run in which each side makes these files; None is one that builds nothing."""
         def make(sable, folder, source, build, environment):
-            made = {"base": base or {"": elf(self.BASE)}, "branch": branch}[sable]
+            made = {"base": {"": elf(self.BASE)} if base is None else base, "branch": branch}[sable] or None
             if made is None:
                 raise subprocess.CalledProcessError(1, ["sable"], "", "error")
             return {file: sizes.read_elf(data) for file, data in made.items()}
@@ -812,6 +1084,7 @@ class AProgramThatGrows(unittest.TestCase):
                 mock.patch.object(sizes, "make", make),
                 mock.patch.object(sizes, "links_here", return_value=True),
                 mock.patch.object(compare, "two_sides", return_value={"base": ("base", {}), "branch": ("branch", {})}),
+                mock.patch.object(compare, "since_base", return_value=("base", list(changed), None)),
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()),
             ):
                 code = compare.sizes_over_base(arguments, [name])
@@ -864,9 +1137,122 @@ class AProgramThatGrows(unittest.TestCase):
         code, page = self.compared(None)
         self.assertEqual(code, 1)
         self.assertIn("does not build on the branch", page)
-        code, page = self.compared({"": elf(self.BASE)}, {"another file": elf({})})
+        code, page = self.compared({"": elf(self.BASE), "another file": elf({})})
         self.assertEqual(code, 0)
-        self.assertIn("nothing to compare with", page)
+        self.assertIn("the base makes no such file: nothing to compare with", page)
+
+    def test_a_base_that_builds_no_program_fails(self):
+        # Of a program that is new there is nothing to compare; of another the base's compiler is broken (#4202).
+        code, page = self.compared({"": elf(self.BASE)}, {})
+        self.assertEqual(code, 1)
+        self.assertIn(compare.NOT_ON_THE_BASE, page)
+        code, page = self.compared({"": elf(self.BASE)}, {}, changed=["tools/bench/sizes.py"])
+        self.assertEqual(code, 1)
+        self.assertNotIn(compare.NOT_ON_THE_BASE, page)
+        self.assertIn(compare.NOTHING_COMPARED, page)
+
+
+class ABranchHeldToItsBase(unittest.TestCase):
+    """compare.py --base, with harnesses that are not built but say these counts."""
+
+    COUNTS = {"allocations": 1, "allocatedBytes": 64, "retains": 2, "releases": 2, "instructions": 1000}
+
+    def held(self, *names, base_builds=(), changed=(), shard=(1, 1), branch=None, allowed="", at_base=""):
+        """The exit code and the page; `base_builds` are the folders the base's compiler builds."""
+        def build_side(sable, scratch, side, folder, environment):
+            return None if side == "base" and folder.name not in base_builds else pathlib.Path(side)
+
+        def run_both(pair, scratch, options):
+            return {"base": self.COUNTS, "branch": self.COUNTS | (branch or {})}
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            folders = [root / "library" / name for name in names]
+            for folder in folders:
+                folder.mkdir(parents=True)
+                (folder / f"{folder.name}.sb").write_text("@bench\n", encoding="utf-8")
+            (root / "allowed.tsv").write_text(allowed, encoding="utf-8")
+            arguments = mock.Mock(allow=root / "allowed.tsv", markdown=root / "page.md", instructions_tolerance=1.0, cachegrind="", time_ab="none", jobs=2)
+            affected = mock.Mock()
+            affected.benchmarks_for.return_value = mock.Mock(everything=None, benchmarks={})
+            with (
+                mock.patch.object(compare, "build_side", build_side),
+                mock.patch.object(compare, "run_both", run_both),
+                mock.patch.object(compare, "listing", lambda folder, harness: [compare.Benchmark(folder, "", folder.name, harness, False)]),
+                mock.patch.object(compare, "two_sides", return_value={"base": ("base", {}), "branch": ("branch", {})}),
+                mock.patch.object(compare, "since_base", return_value=("base", list(changed), affected)),
+                mock.patch.object(compare, "version", return_value="0"),
+                mock.patch.object(compare, "allowed_at", lambda path, ref: compare.parse_allowed(at_base, path)),
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()),
+            ):
+                code = compare.against_base(arguments, folders, *shard)
+            return code, (root / "page.md").read_text(encoding="utf-8")
+
+    def test_the_same_counts_pass_and_a_rise_fails(self):
+        self.assertEqual(self.held("map", base_builds=["map"])[0], 0)
+        code, page = self.held("map", base_builds=["map"], branch={"retains": 3})
+        self.assertEqual(code, 1)
+        self.assertIn("- `library/map`: retains, 2 → 3", page)
+
+    def test_a_base_that_builds_nothing_fails(self):
+        code, page = self.held("map", "text")
+        self.assertEqual(code, 1)
+        self.assertIn(f"- `library/map`: {compare.NOT_ON_THE_BASE}\n- `library/text`: {compare.NOT_ON_THE_BASE}\n", page)
+        self.assertIn(compare.NOTHING_COMPARED, page)
+
+    def test_one_the_base_does_not_build_is_passed_over_only_where_the_change_wrote_it(self):
+        code, page = self.held("map", "text", base_builds=["map"])
+        self.assertEqual(code, 1)
+        self.assertNotIn(compare.NOTHING_COMPARED, page)
+        code, page = self.held("map", "text", base_builds=["map"], changed=["benchmarks/library/text/text.sb"])
+        self.assertEqual(code, 0)
+        self.assertIn("- `library/text`: new or changed, and the base does not build it", page)
+        self.assertEqual(self.held("map", "text", base_builds=["map"], changed=["benchmarks/library/text-more/text-more.sb"])[0], 1)
+
+    def test_a_run_that_compared_nothing_fails(self):
+        code, page = self.held("text", changed=["benchmarks/library/text/text.sb"])
+        self.assertEqual(code, 1)
+        self.assertIn(compare.NOTHING_COMPARED, page)
+        self.assertEqual(self.held()[0], 1)
+        # A shard's share may be a program measured whole alone, with nothing to compare.
+        self.assertEqual(self.held(shard=(2, 4))[0], 0)
+
+    def test_a_line_of_this_change_allows_a_rise_and_one_of_the_base_does_not(self):
+        # #4203: an old reason covered any later rise.
+        old, new = "library/map\tretains\tAn old reason\n", "library/map\tretains\tA new reason\n"
+        more = {"retains": 300}
+        code, page = self.held("map", base_builds=["map"], branch=more, allowed=old)
+        self.assertEqual(code, 0)
+        self.assertIn("- `library/map`: retains, An old reason", page)
+        self.assertNotIn("### Lines", page)
+        code, page = self.held("map", base_builds=["map"], branch=more, allowed=old, at_base=old)
+        self.assertEqual(code, 1)
+        self.assertIn("### Lines of the base\n\n- `library/map`, retains: An old reason\n", page)
+        code, page = self.held("map", base_builds=["map"], branch=more, allowed=new, at_base=old)
+        self.assertEqual(code, 0)
+        self.assertNotIn("### Lines", page)
+
+    def test_a_line_that_was_not_needed_is_named(self):
+        lines = "library/map\tretains\tNeeded\nlibrary/map\tbytes\tNot needed\nlibrary/text\t*\tNot compared\n"
+        code, page = self.held("map", base_builds=["map"], branch={"retains": 3}, allowed=lines)
+        self.assertEqual(code, 0)
+        self.assertIn("### Lines not needed\n\n- `library/map`, bytes: Not needed\n\n", page)
+        self.assertNotIn("Not compared", page.split("### Lines not needed")[1])
+
+    def test_the_file_is_read_as_it_was_at_the_base(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory).resolve()
+            git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@localhost", "-c", "core.autocrlf=false", "-c", "commit.gpgsign=false"]
+            subprocess.run([*git, "init", "-q"], check=True)
+            subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "none"], check=True)
+            file = root / "allowed.tsv"
+            file.write_text("library/map\tretains\tWhy «»\n", encoding="utf-8", newline="\n")
+            subprocess.run([*git, "add", "."], check=True)
+            subprocess.run([*git, "commit", "-q", "-m", "one"], check=True)
+            with mock.patch.object(compare, "ROOT", root):
+                self.assertEqual(compare.allowed_at(file, "HEAD"), {("library/map", "retains"): "Why «»"})
+                self.assertEqual(compare.allowed_at(file, "HEAD~1"), {})
+                self.assertEqual(compare.allowed_at(pathlib.Path(HERE, "tools_tests.py"), "HEAD"), {})
 
 
 if __name__ == "__main__":

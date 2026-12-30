@@ -37,15 +37,15 @@ public final class Devirtualize: SilPass {
 
     public fn runModule(_ silModule: SilModule) {
         Devirtualize.noteKnownSubclasses(silModule)
-        let classes = Devirtualize.classesOf(silModule)
+        let reached = Dispatches(silModule)
         for function in silModule.functions {
-            Devirtualize.runFunction(function, silModule, classes)
+            Devirtualize.runFunction(FunctionEdits(function), silModule, reached)
         }
     }
 
     public fn run(_ function: SilFunction) {
         if let silModule = function.owningModule {
-            Devirtualize.runFunction(function, silModule, Devirtualize.classesOf(silModule))
+            Devirtualize.runFunction(FunctionEdits(function), silModule, Dispatches(silModule))
         }
     }
 
@@ -126,10 +126,6 @@ public final class Devirtualize: SilPass {
         return !silModule.loadsImages || !silModule.types.contains(where: { ($0 as? ClassType).map({ $0.isOpen && $0.isSubclassOf(type) }) ?? false })
     }
 
-    /// The classes an object given as one of 'owner' may be of: it and its
-    /// subclasses, but for the abstract ones.
-    static fn possible(_ owner: ClassType, _ classes: ClassType[]) -> ClassType[] => classes.filter({ !$0.isAbstract && $0.isSubclassOf(owner) })
-
     /// The function in a class's vtable slot for a method; none when it has none.
     static fn slot(_ classType: ClassType, _ method: String) -> String? {
         if let entry = classType.vTable.first(where: { $0.method == method }) {
@@ -139,30 +135,13 @@ public final class Devirtualize: SilPass {
         return none
     }
 
-    static fn runFunction(_ function: SilFunction, _ silModule: SilModule, _ classes: ClassType[]) {
-        Devirtualize.runFunction(FunctionEdits(function), silModule, classes)
-    }
-
     /// 'edits' counts the work, which a test bounds.
-    static fn runFunction(_ edits: FunctionEdits, _ silModule: SilModule, _ classes: ClassType[]) {
+    static fn runFunction(_ edits: FunctionEdits, _ silModule: SilModule, _ reached: Dispatches) {
         for block in edits.function.blocks {
             var i = 0
             while i < block.instructions.count {
                 guard let dispatch = block.instructions[i] as? ClassMethodInst, let owner = dispatch.reference.type as? ClassType,
-                    Devirtualize.knowsSubclasses(silModule, owner) else {
-                    i += 1
-                    continue
-                }
-
-                var targets: String?[] = []
-                for c in Devirtualize.possible(owner, classes) {
-                    let found = Devirtualize.slot(c, dispatch.method)
-                    if !targets.contains(where: { $0 == found }) {
-                        targets.append(found)
-                    }
-                }
-
-                guard targets.count == 1, let name = targets[0], let target = silModule.find(name) else {
+                    reached.knowsSubclasses(owner), let name = reached.only(owner, dispatch.method), let target = silModule.find(name) else {
                     i += 1
                     continue
                 }
@@ -271,6 +250,156 @@ public final class Devirtualize: SilPass {
     }
 }
 
+/// What a call through a class's vtable can reach, worked out once for each
+/// class and method of a module, whose classes do not change meanwhile
+/// (#2064).
+final class Dispatches {
+    struct Key: Hashable {
+        let owner: ClassType
+        let method: String
+
+        operator == (lhs: Key, rhs: Key) -> Bool => lhs.owner == rhs.owner && lhs.method == rhs.method
+
+        fn hash(into hasher: inout Hasher) {
+            hasher.combine(owner)
+            hasher.combine(method)
+        }
+    }
+
+    alias Guess = (classType: ClassType, target: SilFunction)
+
+    let silModule: SilModule
+    let classes: ClassType[]
+    var known: Dictionary<ClassType, Bool> = [:]
+    var possibleOf: Dictionary<ClassType, ClassType[]> = [:]
+    var onlyOf: Dictionary<Key, String?> = [:]
+
+    /// The classes worth testing for in place of a call of a type.
+    var guessesOf: Dictionary<Key, (type: FunctionType, guesses: Guess[])> = [:]
+
+    /// Whether the inliner would take each function asked about.
+    var inlined: Dictionary<String, Bool> = [:]
+
+    init(_ silModule: SilModule) {
+        self.silModule = silModule
+        classes = Devirtualize.classesOf(silModule)
+    }
+
+    /// Devirtualize.knowsSubclasses.
+    fn knowsSubclasses(_ type: ClassType) -> Bool {
+        if let answer = known[type] {
+            return answer
+        }
+
+        let answer = Devirtualize.knowsSubclasses(silModule, type)
+        known[type] = answer
+        return answer
+    }
+
+    /// The classes an object given as one of 'owner' may be of: it and its
+    /// subclasses, but for the abstract ones.
+    fn possible(_ owner: ClassType) -> ClassType[] {
+        if let found = possibleOf[owner] {
+            return found
+        }
+
+        let found = classes.filter({ !$0.isAbstract && $0.isSubclassOf(owner) })
+        possibleOf[owner] = found
+        return found
+    }
+
+    /// The one function that the method is in every class an object may be
+    /// of; none where there are more, or one has none.
+    fn only(_ owner: ClassType, _ method: String) -> String? {
+        let key = Key { owner: owner, method: method }
+        if let found = onlyOf[key] {
+            return found
+        }
+
+        var found: String? = none
+        for c in possible(owner) {
+            guard let name = Devirtualize.slot(c, method), found == none || found! == name else {
+                found = none
+                break
+            }
+
+            found = name
+        }
+
+        onlyOf[key] = found
+        return found
+    }
+
+    /// The classes worth testing for, each with the method it would call.
+    fn guesses(_ owner: ClassType, _ method: String, _ type: FunctionType) -> Guess[] {
+        let key = Key { owner: owner, method: method }
+        if let found = guessesOf[key], found.type == type {
+            return found.guesses
+        }
+
+        let found = findGuesses(possible(owner), method, type)
+        guessesOf[key] = (type: type, guesses: found)
+        return found
+    }
+
+    fn findGuesses(_ possible: ClassType[], _ method: String, _ type: FunctionType) -> Guess[] {
+        // How many classes share each function, and which have a subclass.
+        var slots: (classType: ClassType, function: String)[] = []
+        var sharing: Dictionary<String, Int> = [:]
+        var above = Set<ClassType>()
+        for c in possible {
+            guard let found = Devirtualize.slot(c, method) else {
+                return []
+            }
+
+            slots.append((classType: c, function: found))
+            sharing[found, default: 0] += 1
+            var at = c.superclass
+            while let ancestor = at, above.insert(ancestor) {
+                at = ancestor.superclass
+            }
+        }
+
+        if sharing.count < 2 {
+            return []
+        }
+
+        var guesses: Guess[] = []
+        for (classType, name) in slots where !above.contains(classType) && sharing[name] == 1 {
+            guard let target = silModule.find(name), !target.type.parameters.isEmpty, !target.type.isOwned(0), let selfType = target.type.parameters[0] as? ClassType,
+                classType.isSubclassOf(selfType), SpeculativeDevirtualize.fits(target.type, type), wouldInline(target) else {
+                continue
+            }
+
+            if guesses.count == SpeculativeDevirtualize.mostGuesses {
+                return []
+            }
+
+            guesses.append((classType: classType, target: target))
+        }
+
+        return guesses
+    }
+
+    fn wouldInline(_ target: SilFunction) -> Bool {
+        if let known = inlined[target.name] {
+            return known
+        }
+
+        let answer = Inliner.wouldInline(target)
+        inlined[target.name] = answer
+        return answer
+    }
+
+    /// A function's own calls were guessed at: one asked about is asked
+    /// about again, as it is larger now.
+    fn changed(_ function: SilFunction) {
+        if inlined.remove(function.name) != none {
+            guessesOf.removeAll()
+        }
+    }
+}
+
 /// Calls through the vtable that could reach a few small overrides are
 /// made to test for each and call it directly — where the inliner can then
 /// take its body — with the vtable left for anything else.
@@ -299,19 +428,19 @@ public final class SpeculativeDevirtualize: SilPass {
     public var name: String => "speculative-devirtualize"
 
     public fn runModule(_ silModule: SilModule) {
-        let classes = Devirtualize.classesOf(silModule)
+        let reached = Dispatches(silModule)
         for function in silModule.functions {
-            SpeculativeDevirtualize.runFunction(function, silModule, classes)
+            SpeculativeDevirtualize.runFunction(function, reached)
         }
     }
 
     public fn run(_ function: SilFunction) {
         if let silModule = function.owningModule {
-            SpeculativeDevirtualize.runFunction(function, silModule, Devirtualize.classesOf(silModule))
+            SpeculativeDevirtualize.runFunction(function, Dispatches(silModule))
         }
     }
 
-    static fn runFunction(_ function: SilFunction, _ silModule: SilModule, _ classes: ClassType[]) {
+    static fn runFunction(_ function: SilFunction, _ reached: Dispatches) {
         let uses = Uses(function)
         var dispatches: ClassMethodInst[] = []
         for block in function.blocks {
@@ -323,7 +452,7 @@ public final class SpeculativeDevirtualize: SilPass {
         }
 
         for dispatch in dispatches {
-            guard let owner = dispatch.reference.type as? ClassType, Devirtualize.knowsSubclasses(silModule, owner) else {
+            guard let owner = dispatch.reference.type as? ClassType, reached.knowsSubclasses(owner) else {
                 continue
             }
 
@@ -333,59 +462,14 @@ public final class SpeculativeDevirtualize: SilPass {
                 continue
             }
 
-            let possible = Devirtualize.possible(owner, classes)
-            let guesses = SpeculativeDevirtualize.guesses(possible, dispatch, silModule)
+            let guesses = reached.guesses(owner, dispatch.method, dispatch.type as! FunctionType)
             if guesses.isEmpty {
                 continue
             }
 
-            SpeculativeDevirtualize.speculate(function, dispatch, call, guesses, isAll: guesses.count == possible.count)
+            SpeculativeDevirtualize.speculate(function, dispatch, call, guesses, isAll: guesses.count == reached.possible(owner).count)
+            reached.changed(function)
         }
-    }
-
-    /// The classes worth testing for, each with the method it would call.
-    static fn guesses(_ possible: ClassType[], _ dispatch: ClassMethodInst, _ silModule: SilModule) -> (classType: ClassType, target: SilFunction)[] {
-        var slots: (classType: ClassType, function: String)[] = []
-        var distinct = Set<String>()
-        for c in possible {
-            guard let found = Devirtualize.slot(c, dispatch.method) else {
-                return []
-            }
-
-            slots.append((classType: c, function: found))
-            distinct.insert(found)
-        }
-
-        if distinct.count < 2 {
-            return []
-        }
-
-        var guesses: (classType: ClassType, target: SilFunction)[] = []
-        for (type, name) in slots {
-            if possible.contains(where: { c in !(c == type) && c.isSubclassOf(type) }) {
-                continue
-            }
-
-            var sharing = 0
-            for s in slots {
-                if s.function == name {
-                    sharing += 1
-                }
-            }
-
-            if sharing != 1 {
-                continue
-            }
-
-            guard let target = silModule.find(name), !target.type.parameters.isEmpty, !target.type.isOwned(0), let selfType = target.type.parameters[0] as? ClassType,
-                type.isSubclassOf(selfType), SpeculativeDevirtualize.fits(target.type, dispatch.type as! FunctionType), Inliner.wouldInline(target) else {
-                continue
-            }
-
-            guesses.append((classType: type, target: target))
-        }
-
-        return guesses.count > SpeculativeDevirtualize.mostGuesses ? [] : guesses
     }
 
     static fn fits(_ target: FunctionType, _ call: FunctionType) -> Bool =>

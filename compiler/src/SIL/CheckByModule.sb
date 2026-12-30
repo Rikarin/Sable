@@ -13,8 +13,8 @@ import Sable.Collections
 
 extension SilGen {
     /// The checks that run on SIL ('check'), of the program's modules each
-    /// by itself, each after those it imports where it can be
-    /// ('modulesInOrder'), against what root inference found of the functions of those
+    /// by itself, each after those it imports, those that import one
+    /// another together ('modulesInOrder'), against what root inference found of the functions of those
     /// before it, its SIL let go of before the next. A module's files are
     /// its own; the files 'onDemand' picks (the standard library, known to
     /// check cleanly) every module's, their functions lowered where reached
@@ -27,8 +27,7 @@ extension SilGen {
     /// to be checked whole to say it ('check'). What is said of a program
     /// checked so is the modules' warnings, and with it what was lowered, for the next
     /// check to go by as 'check''s; none of that where a module was checked
-    /// before one it imports ('cyclic'), or once more, which takes the
-    /// worst of what it did not see.
+    /// once more, which takes the worst of what it did not see.
     ///
     /// None too for a program of one module, which there is nothing to gain
     /// by.
@@ -42,7 +41,7 @@ extension SilGen {
             compilation.phaseEnd("sil: modules", started, apart: true)
         }
 
-        let (modules, cyclic) = SilGen.modulesInOrder(compilation, onDemand)
+        let modules = SilGen.modulesInOrder(compilation, onDemand).modules
         if modules.count < 2 {
             return none
         }
@@ -70,7 +69,7 @@ extension SilGen {
 
         var warned: (diagnostic: SableDiagnostic, tree: SourceFile?)[] = []
         var retried = Set<Int>()
-        var worst = cyclic
+        var worst = false
         var at = 0
         while at < order.count {
             let index = order[at]
@@ -121,9 +120,10 @@ extension SilGen {
     static fn checkedAs(_ name: String) -> String => CoreLibrary.isStandardLibrary(name) ? CoreLibrary.moduleName : name
 
     /// The files of the program's modules but those 'onDemand' picks, by
-    /// module (the standard library's as one, 'checkedAs'), each module after those it imports — but where they import
-    /// one another, which 'cyclic' says — and otherwise in the order of
-    /// their first files.
+    /// module (the standard library's as one, 'checkedAs'), each module
+    /// after those it imports, and otherwise in the order of their first
+    /// files. Modules that import one another are as one, and 'cyclic' says
+    /// that there are some.
     public static fn modulesInOrder(_ compilation: Compilation, _ onDemand: ((SourceFile) -> Bool)?) -> (modules: SourceFile[][], cyclic: Bool) {
         var files: SourceFile[][] = []
         var imports: Set<String>[] = []
@@ -154,11 +154,12 @@ extension SilGen {
         }
 
         // Each after what it imports: a module is placed once all it
-        // imports are, or, where none can be, the first left is.
-        var placed: Int[] = []
+        // imports are, or, where none can be, those that import one another
+        // and nothing else that is left.
+        var placed: SourceFile[][] = []
         var done = Set<Int>()
         var cyclic = false
-        while placed.count < files.count {
+        while done.count < files.count {
             var next: Int? = none
             for i in 0..<files.count {
                 if done.contains(i) {
@@ -171,20 +172,48 @@ extension SilGen {
                 }
             }
 
-            if next == none {
-                cyclic = true
-                for i in 0..<files.count {
-                    if !done.contains(i) {
-                        next = i
-                        break
-                    }
+            if let one = next {
+                done.insert(one)
+                placed.append(files[one])
+                continue
+            }
+
+            cyclic = true
+            var least: Set<Int>? = none
+            for i in 0..<files.count where !done.contains(i) {
+                let reached = SilGen.reached(from: i, imports, byName, but: done)
+                if least.map({ reached.count < $0.count }) ?? true {
+                    least = reached
                 }
             }
 
-            done.insert(next!)
-            placed.append(next!)
+            var together: SourceFile[] = []
+            for i in 0..<files.count where least!.contains(i) {
+                done.insert(i)
+                together.append(contentsOf: files[i])
+            }
+
+            placed.append(together)
         }
 
-        return (modules: placed.map { files[$0] }, cyclic: cyclic)
+        return (modules: placed, cyclic: cyclic)
+    }
+
+    /// The modules one imports, and those they do, but for the ones 'done',
+    /// and itself. The least such set there is has no module that does not
+    /// import, by way of the others, each of them.
+    private static fn reached(from start: Int, _ imports: Set<String>[], _ byName: Dictionary<String, Int>, but done: Set<Int>) -> Set<Int> {
+        var found = Set([start])
+        var left = [start]
+        while let at = left.popLast() {
+            for name in imports[at] {
+                if let other = byName[name], !done.contains(other), !found.contains(other) {
+                    found.insert(other)
+                    left.append(other)
+                }
+            }
+        }
+
+        return found
     }
 }

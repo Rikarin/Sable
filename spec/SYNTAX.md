@@ -61,7 +61,11 @@ A type has no module's name: beside a module `App.Color`, `App` declares no type
 `Color`, nor a function `color` with types in its body beside an `App.color`,
 as what each declares would have one name (S2011). `Sable` and the names that
 start with `Sable.` are the standard library's modules: no other file declares
-one (S2012). Packages may not depend on one another in a cycle (docs/05 §5.2).
+one (S2012). A type may still be called what a module's name begins with: beside
+a `struct Sable`, `Sable.Core.Int` is the module's in a type and in an expression
+alike. A type of the file's own module, or of one it imports, comes first; then
+the type's own member; then what else the module has. Packages may not depend on
+one another in a cycle (docs/05 §5.2).
 
 Re-export:
 
@@ -408,7 +412,13 @@ public alias Result<T> = Outcome<T, AppError>  // partial application
 A generic alias named bare where an initializer of it is called infers its
 parameters, as a generic type does: `GzipReader(file)` is a
 `DecompressingReader<GzipDecoder, FileHandle>` for `alias GzipReader<R: Reader> =
-DecompressingReader<GzipDecoder, R>` and a `file: FileHandle`.
+DecompressingReader<GzipDecoder, R>` and a `file: FileHandle`. So it does where a
+static member is called through it: after `alias Swapped<R, Q> = Call<Q, R>`,
+`Swapped.unary(1, "a")` is `Call.unary(1, "a")`, and what an alias fixes, the
+`String` of `alias Fixed<Q> = Call<Q, String>`, stays fixed. An alias declared in a
+generic type has that type's arguments too: with `alias With<U> = Pair<T, U>` in
+`Base<T>`, `Base<Int>.With<String>(1, "x")` and `Base<Int>.With(1, "x")` make a
+`Pair<Int, String>`.
 
 ### Structural unions
 
@@ -3111,7 +3121,15 @@ and then wrapped: `i as Int?` of an I32.
 Nor does a plain `as` ask what a union, an existential or a type parameter's
 value holds: `u as Int` of an `Int | String` and `x as Int` of an `any Any` are
 refused alike (S3066), and `as?` and `as!` ask. To what every value of the type is,
-it converts: `u as any Any`, `u as (Int | String | Bool)`.
+it converts: `u as any Any`, `u as (Int | String | Bool)`; `pet as Animal` of a `Dog | Cat`,
+both of them `Animal`s; and `x as Dog` of an `any Kept`, a `some Kept` or a `T: Kept`
+where `protocol Kept: Dog`.
+
+Between classes it goes up the line, which every object can: `dog as Animal`. Down,
+`animal as Dog` is refused (S3066), and `animal as? Dog` and `animal as! Dog` ask.
+A class is converted to an existential of what it conforms to, `dog as any Named`;
+of what only a subclass may, `animal as any Named`, and of an existential to a class,
+`named as Dog`, it is asked too.
 
 Of an optional, `is`, `as?`, `as!` and the patterns `is T` and `let x as T` ask
 of the value it holds: `none` is no `T`, and `as!` of it traps.

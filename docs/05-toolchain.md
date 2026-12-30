@@ -312,7 +312,9 @@ under another name: where the type derives `Serializable`, with
 where it derives `Debug` or `Validatable`, is `@reflectable`, or has a
 generator's attribute, a package's own among them, it is refused, as the names
 would be other ones there. The text `"\(value)"` gives of a type that derives
-no `Debug` has the new name.
+no `Debug` has the new name. A struct that is made with its properties gets
+the initializer it had of its own written, so that the labels stay, and
+`Point { x: 1 }` becomes `Point(x: 1)` (#4455).
 
 *For a coding agent*, in place of what it would do with text:
 
@@ -666,7 +668,12 @@ check` runs the lints, so a lint alone fails `check`, not `build`; the
 manifest's `lints:` makes a lint an error everywhere it runs (§5.2.2). A build that
 reuses what it compiled says that unit's warnings again — kept beside its
 object, and with the build's record — so a second build is denied as the
-first was. What a package from a registry or from git warns of in its own code
+first was. All but one: that classes hold one another in a circle (S3460) is
+said of the program, not of a unit. Another package may make or break the
+circle through a class the unit does not name, so no unit keeps it (#6656):
+each build that binds the program finds them again
+(`IncrementalBuild.cyclesOf`), and writes them down for one that finds every
+unit made (`cache/interfaces/<hash>.cycles`). What a package from a registry or from git warns of in its own code
 is neither shown nor counted, by `build`, `check` and `test` alike: who uses it
 cannot change it. A path dependency's warnings are, as a member's.
 
@@ -1903,7 +1910,8 @@ model refuses (a version that is not semver, a feature naming nothing, a
 setting no target has) is reported with the setting's path
 (`package.version`) at the expression that wrote it: the field
 (`version: "1.x"`), the argument (`branch: "main"` of a `.git(...)`), the
-element of a list (`.path("utils", "util")`). A value the manifest computes
+element of a list (`.path("utils", "util")`). A dependency, profile, platform
+or library written twice is an error at the second. A value the manifest computes
 is placed at the nearest expression it writes: the field that holds it, else
 `let manifest`. What stops the evaluation, a trap or a limit, is placed at the
 manifest's line it was on, or that called the library's function it was in. An
@@ -1920,7 +1928,8 @@ error of the file as a whole has no line:
    result is cached by content in
    `$SABLE_HOME/manifests/<hash>.toml` (default `~/.sable`), keyed by the
    manifest's text, `Sable.Build`'s, and the toolchain build: evaluated once,
-   then read. `Sable.Build` imports no module, so that a manifest compiles
+   then read. The file ends in a line with its checksum: one that is not all
+   there is evaluated again. `Sable.Build` imports no module, so that a manifest compiles
    nothing else: how TOML's strings and keys are written it has from
    `Sable.Core` (`TomlText`), as `Sable.Serialize.Toml` does.
 2. The resolution cache hashes every manifest file of every local package, so
@@ -2063,8 +2072,10 @@ from that profile's settings as the manifest has them and changes what it
 writes. `sable build --profile profiling` (and `run`, `check`, `test`,
 `bench`) uses it, and the build goes to `target/profiling/`; `-O` and `-g`
 are over what it says, and leave the build where the profile's goes. A name is
-lower-case, and not one of target/'s own directories (`check`, `doc`,
-`harness`, `coverage`, `bench`, `generated`); a profile of the package's
+lower-case, not one Windows keeps for a device (`nul`), and not one of
+target/'s own directories (`check`, `doc`, `harness`, `test-parts`,
+`test-attachments`, `coverage`, `bench`, `fuzz`, `generated`,
+`generated-for-build-scripts`, `tools`); a profile of the package's
 own that inherits nothing, or `--profile` naming one there is not, is an
 error.
 
@@ -2931,6 +2942,8 @@ Rules:
   major, because protocol conformance coherence requires it. This is a real
   constraint that Cargo does not have and it needs a clear diagnostic.
 - Lock file is committed for binaries, not for libraries.
+- Only one of a package's `dependencies:` may be `optional: true`: a feature
+  turns on no development or build dependency, and no tool.
 - Feature unification across the graph, with `dep:` and `pkg?/feature`
   syntax copied from Cargo because it is correct.
 
@@ -3373,7 +3386,8 @@ top-level declaration's print (a type's with its members' signatures, so a
 member's change reaches the bodies that use the type), the members of
 types and extensions with code another unit lowers, the members of
 extensions, and what each extension conforms its type to, under the type's
-name; each taken without its places (`DeclarationPrint.shape`). A global, a constant and a function `fn
+name; each taken without its places (`DeclarationPrint.shape`), and with the
+scope of its file (its module and imports; "Dependencies by name", below). A global, a constant and a function `fn
 Type.f` adds are under the name code uses them by (`DeclarationPrint.called`);
 imports are in their file's bodies' prints; what is left under everyone's
 name (an operator, a `comptime` block) every body uses. A name no
@@ -3487,7 +3501,8 @@ promises, and their SIL is read from the part's saved SIL, moved by the
 lines the bodies above them gained or lost, and spliced in before the
 part is emitted, with the closures and instances it has. Of the saved text only the
 functions taken are parsed (`SilTexts`). A body kept
-keeps its warnings. Every file of the unit is parsed, for its
+keeps its warnings, but for those of circles of classes (S3460), which are
+found again. Every file of the unit is parsed, for its
 declarations (0.2 s of a 5 s rebuild of compiler/'s largest unit, 0.45 s
 of a 6.5 s one of SableLang/Den's). What lowering says of the unit is the last build's for
 what was kept, with what it says now over it; but nothing of the layout of a
@@ -3764,8 +3779,8 @@ then, and from nothing, dev or release by the seed, half of the runs with
 the program prints, both exit codes and each object that both have under one
 key must be the same. What differs is reduced to the fewest builds and
 declarations and written down with its seed. `edits-tests.sb` runs a few
-seeds for a few edits; with 0.29.0, seed 2 finds #6623 at the twelfth edit
-of a dev build.
+seeds for a few edits; with 0.29.0, each of them (4 to 6) finds a difference
+within seven edits of a dev build (`--checks off`).
 
 **A test harness in parts.** `sable test`, unoptimized, with no
 debug information, no coverage, no `--emit llvm-ir`, and for this machine
@@ -5013,6 +5028,15 @@ unit *d* it depends on (`UnitGraph`, as before):
   class a subclass names, a generic body's callees — across all of *u*'s
   dependencies, until nothing new is named.
 
+A declaration taken is taken with the scope of its file
+(`FileInterface.scope`): a hash of the file's module, its imports and what
+`public import`s hand on to them, in which the names it is written with are
+looked up. `struct U: Named` reads the same whichever module `Named` is of,
+and is another type (#6655): up to 0.29.0 a unit using `U` was reused, and the
+program was the old one. So an import added to a file compiles again the units
+that use what the file declares; one using other files of the module is
+reused. An extension's shape, and with it the conformances, has it too.
+
 The language calls some members with no name written: `for` calls
 `makeIterator` and `next`, a set `hash(into:)`, `"\(x)"` `format`, and a
 generic function what its constraints require. They all meet a protocol's
@@ -5239,8 +5263,8 @@ bodies after lowering.
 **A check's SIL, a module at a time, as built** (#997). The checks that run
 on SIL (moves, exclusivity, roots: `Pipeline.errorsOf`) lower and check a
 program of several modules one module at a time
-(`SilGen.checkByModule`), as a build lowers units: each module is a
-`SilUnit` of the one compilation, lowered after the modules it imports
+(`SilGen.checkByModule`), as a build lowers units: each module (or those that
+import one another, together) is a `SilUnit` of the one compilation, lowered after the modules it imports
 (the standard library's as one module, where its bodies are checked at all),
 and checked against what root inference found of the functions of those
 before it — the `CheckedFunctions` it was given, as a check of a package's
@@ -5294,15 +5318,13 @@ directory, or with `SABLE_CHECK_LIBRARY` set.
 
 A module by itself sees less than the whole, so what it finds is not what
 is said: a module that finds an error is checked once more after the
-others, against what they found — modules that import one another cannot
-each come after the other, and the one checked first takes the worst of
-the other's functions (#996) — and where one still finds one, the program
+others, against what they found, and where one still finds one, the program
 is checked whole (`SilGen.check`), which says what is wrong. A program that
 checks clean module by module is taken to check clean whole, as a build
 takes its units that lower clean: a module takes the worst of what it does
 not see. What it lowered is kept for a later check
-(`CheckedProgram`) only where no module was checked before one it imports,
-nor checked again, whose summaries may be the worst. A program of one
+(`CheckedProgram`) only where no module was checked again, whose summaries
+may be the worst. A program of one
 module is checked whole. `tests/compiler/sil/check-by-module.sb` holds it
 to what the whole says: roots and moves across modules, two modules that
 import each other, a generic function's instances and what one keeps of
@@ -5381,7 +5403,8 @@ finds it of those too that are no members, or of which nothing is known. Of
 the files of a package that is known no body is bound, lowered or checked
 again, nor are its generic functions' instances that its own check had; what
 the package above makes of them, an instance for a type of its own, is lowered
-with it. `--timings` counts the `bodies checked` and those `checked before`.
+with it. `--timings` counts the `bodies checked`, those `checked before` and the
+`functions lowered`, the instances and what the compiler makes among them.
 
 What is known of a package is in `target/<profile>/cache/checked/<package>.known`:
 what the compiler warned of in it, the lints aside, and of each of its functions
@@ -5608,7 +5631,8 @@ one's lock file, and installed as a registry's package is, `--bin` and
 name. A binary is recorded as its package's that installed it last: one
 replaced with `--force` is the other package's no more, one installed alone
 (`--bin`) joins those its package has there, and one the package no longer
-has is removed when it is installed whole. A workspace that is not itself a package is refused: a member is
+has is removed when it is installed whole. The binaries of a package are put in
+place together: where one cannot be, all stay as they were. A workspace that is not itself a package is refused: a member is
 installed by its own directory.
 
 What a real deployment needs beyond this: TLS in front of the server (it

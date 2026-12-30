@@ -12,6 +12,14 @@ import Sable.Serialize.Json
 import Sable.Syntax
 import Sable.Text
 
+/// A member written to call one of a class above it: the parameters it takes
+/// for that, what it throws and waits for, and the call.
+struct ForwardedCall {
+    let parameters: String[]
+    let effects: String
+    let call: String
+}
+
 extension LanguageServer {
     /// The type whose name a place is at.
     static fn typeAtName(_ place: RefactoringPlace) -> (node: SyntaxNode, parts: TypeDeclarationParts, symbol: NamedTypeSymbol)? {
@@ -170,7 +178,7 @@ extension LanguageServer {
             }
 
             isPublic = isPublic && symbol.declaredAccessibility == .Public
-            for token in member.descendantTokens() where parts.typeParameters?.parameters.contains(where: { $0.identifier.text == token.text }) ?? false {
+            for token in member.descendantTokens() where parts.typeParameters?.parameters.contains(where: { $0.identifier.name == token.name }) ?? false {
                 if place.source.model.getSymbolAt(token.span.start) is TypeParameterSymbol, LanguageServer.isInSignature(member, token) {
                     throw place.no("'\(symbol.name)' names '\(token.text)', which the protocol would not have")
                 }
@@ -251,7 +259,7 @@ extension LanguageServer {
 
             if let symbol = place.analysis.compilation.getDeclaredSymbol(member), symbol.declaredAccessibility == .Private {
                 let used = node.descendantTokens().contains(where: { token in
-                    token.text == symbol.name && !members.contains(where: { $0.span.contains(token.span) }) && SemanticModel.sameSymbol(place.source.model.getSymbolAt(token.span.start), symbol)
+                    token.name == symbol.name && !members.contains(where: { $0.span.contains(token.span) }) && SemanticModel.sameSymbol(place.source.model.getSymbolAt(token.span.start), symbol)
                 })
 
                 if used {
@@ -310,11 +318,12 @@ extension LanguageServer {
 
         try LanguageServer.refuseConditional(place, node, parts, "an initializer")
         let access = type.declaredAccessibility == .Public ? "public " : ""
-        guard let written = LanguageServer.initializer(place.analysis, place.document, node, access: access, tag: "initializer") else {
+        let plan = EditPlan()
+        let above = try LanguageServer.initializerAbove(place, plan, node, parts, type)
+        guard let written = LanguageServer.initializer(place.analysis, place.document, node, access: access, tag: "initializer", above: above) else {
             throw place.no("'\(type.name)' has no property an initializer would set, or one whose type cannot be written")
         }
 
-        let plan = EditPlan()
         plan.names.insert(type.name)
         LanguageServer.standForInitializers(plan, place.analysis, of: type, "initializer")
         plan.change(place.document, written.span, written.text)
@@ -416,19 +425,20 @@ extension LanguageServer {
         try LanguageServer.refuseConditional(place, node, parts, what.split(" ").dropLast(1).joined(separator: " "))
         let stored = try LanguageServer.storedNames(place, parts, of: type)
         let access = type.declaredAccessibility == .Public ? "public " : ""
-        let shown = parts.typeParameters.map { "\(type.name)<\($0.parameters.map { $0.identifier.text }.joined(separator: ", "))>" } ?? type.name
+        let shown = parts.typeParameters.map { "\(parts.identifier.text)<\($0.parameters.map { $0.identifier.text }.joined(separator: ", "))>" } ?? parts.identifier.text
         var written: String[] = []
         LanguageServer.conform(plan, document, parts, names.joined(separator: ", "))
         for each in names {
             if each == "Equatable" {
-                let same = stored.isEmpty ? "a === b" : stored.map { "a.\($0) == b.\($0)" }.joined(separator: " && ")
+                let same = stored.isEmpty ? "a === b" : stored.map({ SyntaxFacts.writtenMember($0) }).map { "a.\($0) == b.\($0)" }.joined(separator: " && ")
                 written.append("\(access)operator == (a: \(shown), b: \(shown)) -> Bool => \(same)")
             } else if each == "Hashable" {
                 // The hash of an object that is equal to itself alone.
-                let hashed = stored.isEmpty ? ["ObjectIdentity(self)"] : stored
+                // The parameter hides a property of its name.
+                let hashed = stored.isEmpty ? ["ObjectIdentity(self)"] : stored.map { $0 == "hasher" ? "self.hasher" : SyntaxFacts.written($0) }
                 written.append("\(access)fn hash(into hasher: inout Hasher) {\n\(hashed.map { "    hasher.combine(\($0))\n" }.joined(separator: ""))}")
             } else {
-                let fields = stored.map { "\($0): \\(\($0))" }.joined(separator: ", ")
+                let fields = stored.map { "\($0): \\(\(SyntaxFacts.written($0)))" }.joined(separator: ", ")
                 written.append("\(access)fn debugDescription() -> String => \"\(type.name)(\(fields))\"")
             }
         }
@@ -543,15 +553,12 @@ extension LanguageServer {
         return plan
     }
 
-    /// A method of a class above, written again to call that one, its
-    /// parameters as they are declared there (#3199): how each is passed,
-    /// its attributes and its default value.
-    static fn override(_ place: RefactoringPlace, _ plan: EditPlan, _ function: FunctionSymbol, _ seen: TypeSubstitution, at typePlace: TypePlace, isPublic: Bool) throws(LspError) -> String {
-        let name = SyntaxFacts.writtenMember(function.name)
-        if !function.typeParameters.isEmpty {
-            throw place.no("'\(function.name)' is generic, and such a method cannot be overridden")
-        }
-
+    /// The parameters of a method or an initializer of a class above, as they
+    /// are declared there (#3199): how each is passed, its attributes and its
+    /// default value; and the arguments that give 'super' what they are. One
+    /// of a name in 'taken' has another here, and its label.
+    static fn forwarded(_ place: RefactoringPlace, _ plan: EditPlan, _ function: FunctionSymbol, _ seen: TypeSubstitution, at typePlace: TypePlace, taken: Set<String> = Set()) throws(LspError)
+        -> (parameters: String[], arguments: String[]) {
         var parameters: String[] = []
         var arguments: String[] = []
         for parameter in function.parameters {
@@ -568,8 +575,13 @@ extension LanguageServer {
                 throw place.no("the type of '\(parameter.name)' of '\(function.name)' cannot be written")
             }
 
-            let own = SyntaxFacts.written(parameter.name)
-            let label = parameter.label.map({ $0 == parameter.name ? "" : SyntaxFacts.writtenMember($0) + " " }) ?? ""
+            var name = parameter.name
+            while taken.contains(name) || name != parameter.name && function.parameters.contains(where: { $0.name == name }) {
+                name = "base" + String(name.prefix(1)).uppercased() + String(name.dropFirst(1))
+            }
+
+            let own = SyntaxFacts.written(name)
+            let label = parameter.passedLabel == name ? "" : SyntaxFacts.writtenMember(parameter.passedLabel) + " "
             let passing = DeclarationText.modifier(parameter.modifier) + DeclarationText.attributes(parameter)
             let value = try LanguageServer.defaultValue(place, plan, function, parameter)
             parameters.append("\(label)\(own): \(passing)\(shown)\(parameter.isVariadic ? "..." : "")\(value.map({ " = " + $0 }) ?? "")")
@@ -583,6 +595,78 @@ extension LanguageServer {
             arguments.append("\(parameter.passedLabel == "_" ? "" : "\(SyntaxFacts.writtenMember(parameter.passedLabel)): ")\(argument)")
         }
 
+        return (parameters: parameters, arguments: arguments)
+    }
+
+    /// What a call of a method or an initializer of a class above throws and
+    /// waits for, as the one that calls it says it, and the call marked so.
+    static fn marked(_ place: RefactoringPlace, _ function: FunctionSymbol, _ seen: TypeSubstitution, at typePlace: TypePlace, call: String) throws(LspError) -> (effects: String, call: String) {
+        var effects = ""
+        var marked = call
+        if function.isAsync {
+            effects += " async"
+            marked = "await " + marked
+        }
+
+        if function.isRethrows {
+            effects += " rethrows"
+            marked = "try " + marked
+        } else if let thrown = function.thrownType {
+            guard let shown = LanguageServer.writtenType(seen.apply(thrown), at: typePlace) else {
+                throw place.no("the type '\(function.name)' throws cannot be written")
+            }
+
+            effects += " throws(\(shown))"
+            marked = "try " + marked
+        }
+
+        return (effects: effects, call: marked)
+    }
+
+    /// The initializer of a class's base that a new one of the class calls:
+    /// of those it can, the one with the fewest parameters (#4466). None for
+    /// one that takes nothing, or where the base has none.
+    static fn initializerAbove(_ place: RefactoringPlace, _ plan: EditPlan, _ node: SyntaxNode, _ parts: TypeDeclarationParts, _ type: NamedTypeSymbol) throws(LspError) -> ForwardedCall? {
+        guard let base = type.superclass else {
+            return none
+        }
+
+        let isElsewhere = !LanguageServer.isInModule(base.originalDefinition, of: place.document)
+        let known = base.originalDefinition.members(named: "init").compactMap({ $0 as? FunctionSymbol })
+        var callable = known.filter { each in
+            each.declaredAccessibility != .Private && !(isElsewhere && each.declaredAccessibility == .Internal) && each.typeParameters.isEmpty && !each.parameters.contains(where: { $0.isVariadic })
+        }
+
+        callable.sort(by: { $0.parameters.count < $1.parameters.count })
+        guard let chosen = callable.first else {
+            if known.isEmpty {
+                return none
+            }
+
+            throw place.no("no initializer of '\(base.name)' can be called with what this one is given")
+        }
+
+        if chosen.parameters.isEmpty && !chosen.isAsync && chosen.thrownType == none {
+            return none
+        }
+
+        let typePlace = TypePlace.inside(node, place.source.model)
+        let seen = TypeSubstitution.forType(base)
+        let own = Set(parts.members.filter({ LanguageServer.isStored(place.analysis, $0) }).map({ LanguageServer.memberName(place.analysis, $0) }))
+        let (parameters, arguments) = try LanguageServer.forwarded(place, plan, chosen, seen, at: typePlace, taken: own)
+        let (effects, call) = try LanguageServer.marked(place, chosen, seen, at: typePlace, call: "super.init(\(arguments.joined(separator: ", ")))")
+        return ForwardedCall(parameters: parameters, effects: effects, call: call)
+    }
+
+    /// A method of a class above, written again to call that one.
+    static fn override(_ place: RefactoringPlace, _ plan: EditPlan, _ function: FunctionSymbol, _ seen: TypeSubstitution, at typePlace: TypePlace, isPublic: Bool) throws(LspError) -> String {
+        let name = SyntaxFacts.writtenMember(function.name)
+        if !function.typeParameters.isEmpty {
+            throw place.no("'\(function.name)' is generic, and such a method cannot be overridden")
+        }
+
+        let (parameters, arguments) = try LanguageServer.forwarded(place, plan, function, seen, at: typePlace)
+
         // Where a value is of the class, its method is this one now.
         let tag = "override \(plan.standsFor.count)"
         plan.standsFor[LanguageServer.placeOf(place.analysis, function).text] = tag
@@ -591,22 +675,9 @@ extension LanguageServer {
         let attributes = (function.hasAttribute("MainActor") ? "@MainActor " : "") + (function.hasAttribute("discardable") ? "@discardable " : "")
         var head = "\(attributes)\(access)override \(function.isUnsafe ? "unsafe " : "")fn \(EditPlan.declaring(tag, name))(\(parameters.joined(separator: ", ")))"
         var call = "super.\(name)(\(arguments.joined(separator: ", ")))"
-        if function.isAsync {
-            head += " async"
-            call = "await " + call
-        }
-
-        if function.isRethrows {
-            head += " rethrows"
-            call = "try " + call
-        } else if let thrown = function.thrownType {
-            guard let shown = LanguageServer.writtenType(seen.apply(thrown), at: typePlace) else {
-                throw place.no("the type '\(function.name)' throws cannot be written")
-            }
-
-            head += " throws(\(shown))"
-            call = "try " + call
-        }
+        let marked = try LanguageServer.marked(place, function, seen, at: typePlace, call: call)
+        head += marked.effects
+        call = marked.call
 
         if function.isAbstract {
             call = "fatalError(\"'\(function.name)' is not written yet\")"
@@ -715,6 +786,82 @@ extension LanguageServer {
         return kept
     }
 
+    /// The initializer a struct has of its own, written where something
+    /// gives it a property that is to be stored under another name, so that
+    /// it still takes it under its own (#4455), and where it goes in the
+    /// property's document. 'Point { x: 1 }' becomes a call of it, as it
+    /// would name what is stored.
+    fn keepMemberwise(_ place: RefactoringPlace, _ plan: EditPlan, _ type: NamedTypeSymbol, _ field: FieldSymbol, _ storage: String) throws(LspError) -> (span: TextSpan, text: String)? {
+        guard type.typeKind == .Struct, let made = type.members(named: "init").compactMap({ $0 as? FunctionSymbol }).first, made.declarations.isEmpty, let node = type.declarations.first,
+            let index = made.parameters.firstIndex(where: { $0.name == field.name }) else {
+            return none
+        }
+
+        var records: (source: CodeSource, syntax: RecordExpressionSyntax)[] = []
+        let known = try unnamedCounterparts(place.snapshot, place.analysis, made)
+        for source in LanguageServer.sources(known.map { $0.analysis }, mentioning: field.name) {
+            let same = known.first(where: { $0.analysis === source.analysis })!.symbol.containingSymbol
+            for each in source.tree.root.descendantNodes() {
+                if let record = RecordExpressionSyntax.cast(each), let named = source.modelOf(each).getTypeOf(each) as? NamedTypeSymbol, named.originalDefinition === same, record.fields.contains(where: { $0.nameToken.name == field.name }) {
+                    records.append((source: source, syntax: record))
+                }
+            }
+        }
+
+        let isGiven = try calls(place.snapshot, place.analysis, made).calls.contains(where: { call in
+            LanguageServer.arguments(call).map({ index < $0.count && $0[index] != none }) ?? true
+        })
+
+        if records.isEmpty && !isGiven {
+            return none
+        }
+
+        if let parts = GeneratorRequests.typeParts(node) {
+            try LanguageServer.refuseConditional(place, node, parts, "an initializer")
+        }
+
+        guard let written = LanguageServer.initializer(place.analysis, place.document, node, access: LanguageServer.accessOf(made), tag: "initializer", storage: (field: field, name: EditPlan.using("storage", storage))) else {
+            throw place.no("the initializer '\(type.name)' is made with cannot be written")
+        }
+
+        plan.names.insert(type.name)
+        LanguageServer.standForInitializers(plan, place.analysis, of: type, "initializer")
+
+        // A call's arguments are in the order of the parameters.
+        for (source, record) in records {
+            let order = record.fields.map { each in
+                made.parameters.firstIndex(where: { $0.name == each.nameToken.name }) ?? -1
+            }
+
+            if order != order.sorted() {
+                throw place.no("the fields at \(source.place(record.node)) are in another order than an initializer takes them in")
+            }
+
+            let text = source.tree.text
+            let open = record.openBraceToken.span
+            let close = record.closeBraceToken.span
+            let last = record.fields.map({ $0.node.span.end }).last ?? open.end
+            let first = record.fields.map({ $0.node.span.start }).first ?? close.start
+            let isBlank = { (span: TextSpan) in
+                !span.of(text).contains(where: { $0 != ' ' })
+            }
+
+            let before = TextSpan(from: record.type.node.span.end, to: open.start)
+            let after = TextSpan(from: open.end, to: first)
+            let behind = TextSpan(from: last, to: close.start)
+            plan.change(source.document, source.inDocument(TextSpan(from: isBlank(before) ? before.start : open.start, to: isBlank(after) ? first : open.end)), "(")
+            plan.change(source.document, source.inDocument(TextSpan(from: isBlank(behind) && !record.fields.isEmpty ? last : close.start, to: close.end)), ")")
+
+            // A field's name is an argument's label now, and names nothing.
+            for each in record.fields {
+                let label = SyntaxFacts.writtenMember(each.nameToken.name)
+                plan.change(source.document, source.inDocument(each.nameToken.span), label + (each.expression == none ? ": \(each.nameToken.text)" : ""))
+            }
+        }
+
+        return written
+    }
+
     fn encapsulateField(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
         guard let (syntax, field, type) = LanguageServer.storedAt(place), field.declaredAccessibility != .Private, let keyword = syntax.letOrVarKeyword, let binding = BindingPatternSyntax.cast(syntax.declarator.pattern.node) else {
             return none
@@ -738,6 +885,7 @@ extension LanguageServer {
         let document = place.document
         let plan = EditPlan()
         plan.names.insert(field.name)
+        let initializer = place.offering || field.isStatic ? none : try keepMemberwise(place, plan, type, field, storage)
         let own = LanguageServer.indentAt(document, syntax.node.span.start)
         let margin = LanguageServer.spaces(own)
         let isStatic = field.isStatic
@@ -765,11 +913,21 @@ extension LanguageServer {
             plan.insert(document, whole.start, stored)
         }
 
-        plan.change(document, TextSpan(from: syntax.node.span.start, to: end), (isDocumented ? "" : stored) + computed)
+        // The initializer goes behind the last property, which may be this one.
+        var behind = ""
+        if let made = initializer {
+            if made.span.start == end {
+                behind = made.text
+            } else {
+                plan.change(document, made.span, made.text)
+            }
+        }
+
+        plan.change(document, TextSpan(from: syntax.node.span.start, to: end), (isDocumented ? "" : stored) + computed + behind)
 
         // An initializer sets what is stored.
         for node in document.file.root.descendantNodes() where InitDeclarationSyntax.cast(node) != none && place.analysis.compilation.getDeclaredSymbol(node)?.containingSymbol === type {
-            for token in node.descendantTokens() where token.text == field.name && SemanticModel.sameSymbol(place.source.model.getSymbolAt(token.span.start), field) {
+            for token in node.descendantTokens() where token.name == field.name && SemanticModel.sameSymbol(place.source.model.getSymbolAt(token.span.start), field) {
                 if let call = token.parent.flatMap({ ArgumentSyntax.cast($0) }), call.nameToken?.span == token.span {
                     continue
                 }

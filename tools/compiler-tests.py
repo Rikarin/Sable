@@ -17,7 +17,8 @@ Options:
                       tools/sable_executable.py)
     --jobs <n>        cases run at once (default: the processor count)
     --filter <text>   only the cases whose name ('<file>::<case>') contains
-                      the text; repeatable, any of them
+                      the text; repeatable, any of them. One that selects no
+                      case is an error, but with --shard or --nightly
     --bless           write what ran as the expected output, rather than
                       comparing with it; a case that fails keeps its own
     --keep            keep each case's directory (printed) for a look
@@ -39,7 +40,9 @@ Options:
 
 The paths are test files or directories (every .sb file under one); the
 default is tests/compiler. Run from the repository root. Exits 0 when every
-case passed, 1 when one failed, 2 on bad usage.
+case passed, 1 when one failed, 2 on bad usage: a path or a --filter that
+gives no case is one (with --shard or --nightly, which may leave none, it is
+not).
 """
 
 import concurrent.futures
@@ -227,8 +230,12 @@ def files_cases(test, case, prefix=""):
     patterns = d["files"].split()
     for pattern in patterns:
         if not pattern.startswith("!"):
-            matched.update(p.replace("\\", "/") for p in glob.glob(pattern, root_dir=ROOT, recursive=True)
-                           if not any(part in SKIPPED for part in p.replace("\\", "/").split("/")))
+            files = [p for p in (p.replace("\\", "/") for p in glob.glob(pattern, root_dir=ROOT, recursive=True))
+                     if not any(part in SKIPPED for part in p.split("/"))]
+            if not files:
+                # Its directory moved or renamed: the case would run on less, or on nothing, without a word.
+                raise BadTest(f"{case.name}: 'files: {pattern}' matches no file")
+            matched.update(files)
     # '!<glob>' leaves out what it matches.
     matched = {p for p in matched if not any(fnmatch.fnmatchcase(p, x[1:]) for x in patterns if x.startswith("!"))}
     cases = []
@@ -249,6 +256,8 @@ def files_cases(test, case, prefix=""):
                 cases.append(Case(test, f"{path}#{n}", d, [], text=block))
         else:
             cases.append(Case(test, path, d, [], text=text, repository_file=path))
+    if not cases:
+        raise BadTest(f"{case.name}: 'files: {d['files']}' gives no case")
     cuts = int(d.get("cuts") or 0)
     for each in [c for c in cases if c.unreadable is None]:
         # As an editor sees the file being typed: its text cut short.
@@ -1311,7 +1320,7 @@ def lldb_problem(python):
         return "not on PATH"
     arguments = ["--batch", "-o", "script print('python' + ' here')"] if python else ["--version"]
     try:
-        done = subprocess.run([lldb, *arguments], capture_output=True, text=True, errors="replace", timeout=120)
+        done = subprocess.run([lldb, *arguments], capture_output=True, text=True, errors="replace", timeout=120, encoding="utf-8")
     except (OSError, subprocess.TimeoutExpired) as e:
         return f"it does not run: {e}"
     if done.returncode != 0:
@@ -1331,7 +1340,7 @@ def cxx_problem():
         with open(source, "w", encoding="utf-8", newline="\n") as f:
             f.write("#include <string>\n#include <vector>\n")
         try:
-            done = subprocess.run([compiler, "-std=c++17", "-fsyntax-only", source], capture_output=True, text=True, errors="replace", timeout=120)
+            done = subprocess.run([compiler, "-std=c++17", "-fsyntax-only", source], capture_output=True, text=True, errors="replace", timeout=120, encoding="utf-8")
         except (OSError, subprocess.TimeoutExpired) as e:
             return f"'{compiler}' does not run: {e}"
     if done.returncode == 0:
@@ -1351,7 +1360,7 @@ def libfuzzer_problem():
         with open(source, "w", encoding="utf-8", newline="\n") as f:
             f.write("#include <stddef.h>\n#include <stdint.h>\nint LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) { return 0; }\n")
         try:
-            done = subprocess.run([compiler, "-fsanitize=fuzzer,address", source, "-o", os.path.join(directory, "probe.exe")], capture_output=True, text=True, errors="replace", timeout=120)
+            done = subprocess.run([compiler, "-fsanitize=fuzzer,address", source, "-o", os.path.join(directory, "probe.exe")], capture_output=True, text=True, errors="replace", timeout=120, encoding="utf-8")
         except (OSError, subprocess.TimeoutExpired) as e:
             return f"'{compiler}' does not run: {e}"
     if done.returncode == 0:
@@ -1371,17 +1380,17 @@ def sanitizers_problem():
         with open(source, "w", encoding="utf-8", newline="\n") as f:
             f.write("int main(void) { return 0; }\n")
         try:
-            done = subprocess.run([compiler, "-fsanitize=address,undefined", source, "-o", probe], capture_output=True, text=True, errors="replace", timeout=120)
+            done = subprocess.run([compiler, "-fsanitize=address,undefined", source, "-o", probe], capture_output=True, text=True, errors="replace", timeout=120, encoding="utf-8")
             if done.returncode == 0 and sys.platform == "win32":
                 import platform
                 machine = "aarch64" if platform.machine().lower() in ("arm64", "aarch64") else "x86_64"
                 name = f"clang_rt.asan_dynamic-{machine}.dll"
-                found = subprocess.run([compiler, f"--print-file-name={name}"], capture_output=True, text=True, errors="replace", timeout=120).stdout.strip()
+                found = subprocess.run([compiler, f"--print-file-name={name}"], capture_output=True, text=True, errors="replace", timeout=120, encoding="utf-8").stdout.strip()
                 if not os.path.isfile(found):
                     return f"'{compiler}' has no {name}, ASan's runtime"
                 shutil.copy(found, directory)
             if done.returncode == 0:
-                done = subprocess.run([probe], capture_output=True, text=True, errors="replace", timeout=120)
+                done = subprocess.run([probe], capture_output=True, text=True, errors="replace", timeout=120, encoding="utf-8")
         except (OSError, subprocess.TimeoutExpired) as e:
             return f"'{compiler}' or what it made does not run: {e}"
     if done.returncode == 0:
@@ -1435,7 +1444,7 @@ def target_problem(triple, links=False):
             f.write("unsigned __int128 a, b = 1;\nint main(void) { return (int)(a / b); }\n" if links else "int probe(void) { return 0; }\n")
         how = ["-c"] if not links else ["-fuse-ld=lld", "--rtlib=compiler-rt"] if "windows" in triple else ["-fuse-ld=lld"]
         try:
-            done = subprocess.run([compiler, f"--target={triple}", *how, source, "-o", os.path.join(directory, "probe.o")], capture_output=True, text=True, errors="replace", timeout=120)
+            done = subprocess.run([compiler, f"--target={triple}", *how, source, "-o", os.path.join(directory, "probe.o")], capture_output=True, text=True, errors="replace", timeout=120, encoding="utf-8")
         except (OSError, subprocess.TimeoutExpired) as e:
             return f"'{compiler}' does not run: {e}"
     if done.returncode == 0:
@@ -1496,9 +1505,7 @@ def evaluate(case, out, err, status, main, main_text, context):
         raise BadTest(f"{case.name}: an empty view")
     if view[0] == "claims":
         claims = collect_claims(case, main, main_text) or []
-        complaint = compare_claims(claims, out + err, main, main_text)
-        if complaint:
-            failures.append(complaint)
+        failures.extend(filter(None, (compare_claims(claims, out + err, main, main_text), claims_ended(out + err, status))))
         actual = None
     elif view[0] == "none":
         actual = None
@@ -2064,7 +2071,7 @@ class LspSession:
             kind = step.get("kind")
             if kind == "create":
                 os.makedirs(os.path.dirname(at(step["uri"])), exist_ok=True)
-                with open(at(step["uri"]), "x"):
+                with open(at(step["uri"]), "x", encoding="utf-8", newline="\n"):
                     pass
             elif kind == "rename":
                 moved(step["oldUri"], step["newUri"])
@@ -2305,10 +2312,10 @@ def check_clean(out, err, status, *_):
     return None
 
 
-def check_empty(out, err, *_):
-    """The command printed nothing for the file (`dump roundtrip`'s "all is well")."""
-    if out or err:
-        return "".join("\n    " + line for line in (out + err).splitlines()[:5])
+def check_empty(out, err, status, *_):
+    """The command printed nothing for the file and exited 0 (`dump roundtrip`'s "all is well")."""
+    if out or err or status != 0:
+        return f"exit {status}" + "".join("\n    " + line for line in (out + err).splitlines()[:5])
     return None
 
 
@@ -2330,15 +2337,19 @@ def first_difference(a, b):
 
 def check_roundtrip(out, err, status, source, *_):
     _, items, _ = read_dump(out)
+    if not items:
+        return f"exit {status}, and no tree"
     text = tree_text(items)
     if text != source:
         return "the tree's text differs from the file " + first_difference(text, source)
     return None
 
 
-def check_tiles(out, *_):
+def check_tiles(out, err, status, *_):
     """Each node's children, and each token's trivia, cover it end to end."""
     _, items, _ = read_dump(out)
+    if not items:
+        return f"exit {status}, and no tree"
     problems = []
     for item in items:
         if item.kind is None:
@@ -2447,6 +2458,7 @@ def collect_claims(case, main, main_text):
 
 
 RENDERED = re.compile(r"^(error|warning)\[([A-Z]\d{4}|[a-z-]+)\]: (.*)\n\s*--> (.+?):(\d+):(\d+)", re.M)
+PLACELESS = re.compile(r"^error(?:\[[^\]\n]*\])?: .*$(?!\n\s*--> )", re.M)
 DUMPED = re.compile(r"^(error|warning) ([A-Z]\d{4}) (\d+)\.\.(\d+) (\".*\")$", re.M)
 
 
@@ -2474,6 +2486,20 @@ def compare_claims(claims, output, main, main_text):
             remaining.pop(index)
     extra = [f"  reported but not expected: {p}:{l}: {c}: {m}" for p, l, c, m in remaining]
     return "\n".join(missing + extra) or None
+
+
+def claims_ended(output, status):
+    """What a claim cannot say of a run, and no claimed run has: an end that is
+    neither 0 nor that of reported errors (a crash), a 0 beside a rendered
+    error (a dump that writes an error down as its text exits 0), and an error
+    of no place in the source."""
+    problems = [f"  an error without a place: {match.group(0)}" for match in PLACELESS.finditer(output)]
+    errors = any(match.group(1) == "error" for match in RENDERED.finditer(output))
+    if status not in (0, 1):
+        problems.append(f"  exit {status}, which is no end of a command that reports")
+    elif status == 0 and errors:
+        problems.append("  exit 0, though it reported an error")
+    return "\n".join(problems) or None
 
 
 def same_file(reported_path, claimed_path):
@@ -2695,12 +2721,24 @@ def main(argv):
         if shard is not None:
             plan, _ = shard_plan(tests, shard[1])
             tests = [test for test in tests if plan[test] == shard[0]]
-        cases = {test: read_test(test) for test in tests}
+        cases = {}
+        for test in tests:
+            try:
+                cases[test] = read_test(test)
+            except BadTest as e:
+                raise BadTest(f"{test}: {e}") from e
     except BadTest as e:
         print(f"compiler-tests: {e}", file=sys.stderr)
         return 2
 
     selected = [c for test in tests for c in cases[test] if not filters or any(f in c.id for f in filters)]
+    if shard is None and nightly is None:
+        # A shard, or one kind of the cases, may rightly hold none; a run of
+        # all that was named that runs nothing was given a wrong name.
+        unused = [f for f in filters if not any(f in c.id for c in selected)]
+        if unused or not selected:
+            print("compiler-tests: " + (f"no case's name contains '{unused[0]}'" if unused else "no test file there"), file=sys.stderr)
+            return 2
     if nightly is not None:
         # The cases too long for every push, which a nightly run takes.
         left = [c for c in selected if ("nightly" in c.directives) == (nightly == "only")]

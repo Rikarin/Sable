@@ -1145,14 +1145,17 @@ allocations stay as they are; reuse across frames would be its own change.
       allocations, retains and releases per commit to
       `benchmarks/history.tsv`
 - [x] ARC overhead on the suite < 5% vs a manually-managed equivalent —
-      2.3% across the suite (`tools/bench/arc_overhead.py`; 1–3% per
-      benchmark run to run, n-body none, shapes noisy at 5 ms). A program
+      under 0.5% across the suite (`tools/bench/arc_overhead.py`, measured
+      2026-12-30 on Windows x64: about 2% on sort, which counts 614K times in
+      45 ms, and none to be seen on the others, which count 6,000 times at
+      most; 2.3% when this was first ticked off). A program
       that manages memory by hand still frees what it allocates and destroys
       its contents, as ARC's last release does; what it does not do is
       count. So the overhead is the count traffic — every retain, and every
-      release that leaves its object alive — measured by doing it twice: each
-      benchmark against the runtime as it is and against one where each such
-      operation first does an equal one, out of line, on the same header.
+      release that leaves its object alive — measured by doing more of it:
+      each such operation, the compiled code's (inline) and the runtime's,
+      first calls a function that does 32 times as much on the same header,
+      or, in the build it is compared with, nothing.
       Getting there took the count traffic from tens of millions of
       operations to hundreds of thousands: a borrowed field kept unretained
       in its `if let` slot when nothing can write the heap meanwhile

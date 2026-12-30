@@ -467,7 +467,7 @@ GIF_SUITE_UNCHECKED = {
 def gif(program, data, tally, scratch):
     """Robert Ancell's GIF test suite: each test's frames against the reader
     above and against the suite's own frames."""
-    names = [line.strip() for line in (data / "TESTS").read_text().splitlines() if line.strip()]
+    names = [line.strip() for line in (data / "TESTS").read_text(encoding="utf-8").splitlines() if line.strip()]
     if not names:
         sys.exit(f"no GIF test in {data}")
     configs = []
@@ -629,9 +629,9 @@ def jpeg(program, data, tally, scratch):
         expected[data / f"{name}.jpg"] = (original[0], original[1], bytes((a + b) & 255 for a, b in zip(original[2], residual)))
     refused = {data / "testimgari.jpg": "arithmetic-coded", data / "monkey12.jpg": "12-bit"}
     if shutil.which("cjpeg") and shutil.which("djpeg"):
-        (scratch / "scans.txt").write_text("0;\n1;\n2;\n")
-        (scratch / "bits.txt").write_text(BITS)
-        (scratch / "bits-gray.txt").write_text(BITS_GRAY)
+        (scratch / "scans.txt").write_text("0;\n1;\n2;\n", encoding="utf-8", newline="\n")
+        (scratch / "bits.txt").write_text(BITS, encoding="utf-8", newline="\n")
+        (scratch / "bits-gray.txt").write_text(BITS_GRAY, encoding="utf-8", newline="\n")
         scripts = {"SCANS": scratch / "scans.txt", "TESTSCAN": data / "test.scan", "BITS": scratch / "bits.txt", "BITS-GRAY": scratch / "bits-gray.txt"}
         for name, options in VARIANTS.items():
             path = scratch / f"variant-{name}.jpg"
@@ -867,13 +867,13 @@ def webp_kind(data):
 
 def webp(program, data, tally, scratch):
     """libwebp's test data, against dwebp."""
+    paths = sorted(data.glob("*.webp"))
+    if not paths:
+        sys.exit(f"no WebP in {data}")
     if shutil.which("dwebp") is None:
         tally.skip("WebP lossless", "no dwebp on PATH")
         tally.skip("WebP lossy", "no dwebp on PATH")
         return
-    paths = sorted(data.glob("*.webp"))
-    if not paths:
-        sys.exit(f"no WebP in {data}")
     expected = {}
     for path in paths:
         reference = scratch / (path.stem + ".pam")

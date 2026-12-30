@@ -780,12 +780,10 @@ extension Binder {
 
         // 'Pairs(4, 5)' for 'alias Pairs<T> = Pair<T, T>': the alias's
         // parameters are what the arguments say they must be.
-        if let openAlias = typeExpression.openAlias {
-            guard let inferred = inferAlias(openAlias, namedType, initializers, arguments, labels, node, expectedType) as? NamedTypeSymbol else {
-                return BoundError(node, arguments)
-            }
-
-            namedType = inferred
+        var openAlias = typeExpression.openAlias
+        if let opened = openAlias, let settled = settledByContext(opened, namedType, expectedType) {
+            namedType = settled
+            openAlias = none
         }
 
         // A generic type's initializer sees the type's parameters as the
@@ -853,6 +851,7 @@ extension Binder {
 
         let group = BoundFunctionGroup(node, none, initializers)
         group.substitution = constructed.typeArguments.isEmpty ? .empty : .forType(constructed)
+        group.openAlias = openAlias
         return bindCallToGroup(node, group, arguments, labels, syntaxes, expectedType)
     }
 
@@ -1017,67 +1016,45 @@ extension Binder {
         return made
     }
 
-    /// 'Pairs(4, 5)' for 'alias Pairs<T> = Pair<T, T>': what the alias's
-    /// parameters must be for the arguments, the context and the
-    /// initializers' constrained extensions; none, reported, where one is
-    /// left open.
-    fn inferAlias(_ aliasSymbol: AliasSymbol, _ aliased: NamedTypeSymbol, _ initializers: FunctionSymbol[], _ arguments: BoundExpression[], _ labels: String?[], _ syntax: SyntaxNode, _ expectedType: TypeSymbol?) -> TypeSymbol? {
+    /// The instance of what a generic alias named bare names that the context
+    /// wants: 'Pair<Int, Int>' of 'alias Pairs<T> = Pair<T, T>' where that is
+    /// wanted; none where it wants no such, or leaves a parameter open.
+    fn settledByContext(_ opened: OpenAlias, _ aliased: TypeSymbol, _ expectedType: TypeSymbol?) -> NamedTypeSymbol? {
+        guard let wanted = Binder.expand(expectedType) as? NamedTypeSymbol else {
+            return none
+        }
+
         var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
-        let outer = aliased.typeArguments.isEmpty ? .empty : TypeSubstitution.forType(aliased)
-        if let wanted = Binder.expand(expectedType) {
-            _ = TypeSubstitution.unify(aliased, wanted, aliasSymbol.typeParameters, &map)
+        guard TypeSubstitution.unify(aliased, wanted, opened.parameters, &map), opened.parameters.allSatisfy({ map[$0] != none }) else {
+            return none
         }
 
-        for initializer in initializers {
-            if initializer.parameters.count < arguments.count {
-                continue
-            }
+        return TypeSubstitution(map).apply(aliased) as? NamedTypeSymbol
+    }
 
-            let slots = Binder.align(initializer, labels, arguments.count)
-            var mislabeled = false
-            for (i, slot) in slots.enumerated() {
-                if slot < initializer.parameters.count && i < labels.count && !Binder.labelFits(initializer.parameters[slot], labels[i]) {
-                    mislabeled = true
-                    break
-                }
-            }
+    /// What a call through a generic alias named bare was bound with, now
+    /// that it is: the alias's parameters held to its constraints, and, like
+    /// them, whatever names one that nothing said, left out.
+    fn settleAlias(_ opened: OpenAlias, _ substitution: TypeSubstitution, _ syntax: SyntaxNode) -> TypeSubstitution {
+        let given = opened.parameters.map({ substitution.lookup($0) ?? $0 })
+        if !diagnosticBag.isSuppressed {
+            _ = compilation.typeBinder.applyAlias(opened.symbol, given, containingSymbol, syntax.span, syntax, outer: opened.outer)
+        }
 
-            if mislabeled {
-                continue
-            }
-
-            for i in 0..<arguments.count {
-                if slots[i] < initializer.parameters.count && !(arguments[i] is BoundUnboundClosure) {
-                    _ = TypeSubstitution.unify(outer.apply(initializer.parameters[slots[i]].type), arguments[i].type, aliasSymbol.typeParameters, &map)
-                }
+        let open = opened.parameters.filter({ substitution.lookup($0) == none })
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        for (parameter, type) in substitution.map {
+            if !opened.parameters.contains(where: { $0 === parameter }) && !open.contains(where: { TypeSubstitution.mentions(type, $0) }) {
+                map[parameter] = type
             }
         }
 
-        // What a constrained extension's initializer says the type is.
-        for initializer in initializers {
-            if initializer.parameters.count == arguments.count && Binder.labelsFit(initializer, labels), let extended = initializer.containingSymbol as? ExtensionSymbol {
-                for requirement in extended.sameTypeRequirements {
-                    _ = TypeSubstitution.unify(outer.apply(requirement.left), outer.apply(requirement.right), aliasSymbol.typeParameters, &map)
-                }
-            }
-        }
-
-        var typeArguments: TypeSymbol[] = []
-        for parameter in aliasSymbol.typeParameters {
-            guard let found = map[parameter] else {
-                error(.ERR_CannotInferTypeArgument, syntax.span, "cannot infer '\(parameter.name)' of '\(aliasSymbol.name)' from these arguments")
-                return none
-            }
-
-            typeArguments.append(found)
-        }
-
-        return compilation.typeBinder.applyAlias(aliasSymbol, typeArguments, containingSymbol, syntax.span, syntax)
+        return TypeSubstitution(map)
     }
 
     fn bindCallToGroup(_ syntax: SyntaxNode, _ group: BoundFunctionGroup, _ arguments: BoundExpression[], _ labels: String?[], _ syntaxes: ExpressionSyntax[], _ expectedType: TypeSymbol?) -> BoundExpression {
         // Of several instances of its protocol, the one called (#1665).
-        guard let outer = instanceCalled(group.candidates, arguments, labels, group.substitution ?? TypeSubstitution.empty, syntax, expectedType) else {
+        guard var outer = instanceCalled(group.candidates, arguments, labels, group.substitution ?? TypeSubstitution.empty, syntax, expectedType) else {
             bindClosuresAnyway(syntaxes)
 
             return BoundError(syntax, arguments)
@@ -1102,6 +1079,15 @@ extension Binder {
                 return candidate.containingSymbol === bare
             }) {
             ownerTypeParameters = bare.typeParameters
+        }
+
+        // 'Other.make(4)' and 'Pairs(4, 5)': through a generic alias named
+        // bare, whose parameters it infers the same way. What an initializer
+        // makes is of all of them.
+        if let opened = group.openAlias {
+            outer = TypeSubstitution(outer.map, through: opened)
+            let makes = group.candidates.allSatisfy({ $0.functionKind == .Initializer })
+            ownerTypeParameters = makes ? opened.parameters : opened.parameters.filter({ TypeSubstitution.mentions(opened.symbol.aliasedType, $0) })
         }
 
         // 'count<Int>()': the type arguments written are the function's
@@ -1520,6 +1506,9 @@ extension Binder {
 
         converted = passed
 
+        // Through an open alias, a signature is in its parameters.
+        let asNamed = { (type: TypeSymbol) in outer.openAlias == none ? type : outer.apply(type) }
+
         // A parameter that appears only in the result is settled by what the
         // context asked for: 'let p: Point? = decodeOne(bytes)'.
         if let expected = expectedType, inferrable.contains(where: { substitution.lookup($0) == none }) {
@@ -1530,7 +1519,7 @@ extension Binder {
                 }
             }
 
-            _ = TypeSubstitution.unify(resolved.returnType, expected, inferrable, &map)
+            _ = TypeSubstitution.unify(asNamed(resolved.returnType), expected, inferrable, &map)
             substitution = Binder.combine(outer, TypeSubstitution(map))
         }
 
@@ -1575,11 +1564,11 @@ extension Binder {
                 }
 
                 // Inside the type, 'Empty()' is of its own 'T'.
-                var mentioned = resolved.parameters.contains(where: { TypeSubstitution.mentions($0.type, p) })
-                    || !isInScope(p) && (resolved.functionKind == .Initializer || TypeSubstitution.mentions(resolved.returnType, p))
+                var mentioned = resolved.parameters.contains(where: { TypeSubstitution.mentions(asNamed($0.type), p) })
+                    || !isInScope(p) && (resolved.functionKind == .Initializer || TypeSubstitution.mentions(asNamed(resolved.returnType), p))
                 if !mentioned, let declaredIn = resolved.containingSymbol as? ExtensionSymbol, declaredIn.isConstrained {
-                    mentioned = declaredIn.conformanceRequirements.contains(where: { TypeSubstitution.mentions($0.subject, p) })
-                        || declaredIn.sameTypeRequirements.contains(where: { TypeSubstitution.mentions($0.left, p) })
+                    mentioned = declaredIn.conformanceRequirements.contains(where: { TypeSubstitution.mentions(asNamed($0.subject), p) })
+                        || declaredIn.sameTypeRequirements.contains(where: { TypeSubstitution.mentions(asNamed($0.left), p) })
                 }
 
                 if mentioned {
@@ -1598,7 +1587,7 @@ extension Binder {
                 }
 
                 // As an argument, it is asked again with what is wanted.
-                if resolved.functionKind != .Initializer && TypeSubstitution.mentions(resolved.returnType, typeParameter) {
+                if resolved.functionKind != .Initializer && TypeSubstitution.mentions(asNamed(resolved.returnType), typeParameter) {
                     openCalls.insert(syntax)
                 }
 
@@ -1606,7 +1595,8 @@ extension Binder {
                     continue
                 }
 
-                let called = resolved.functionKind == .Initializer ? resolved.containingSymbol!.name : resolved.name
+                let made = (typeParameter.containingSymbol as? AliasSymbol)?.name ?? resolved.containingSymbol!.name
+                let called = resolved.functionKind == .Initializer ? made : resolved.name
                 let why = whyNotInferred(typeParameter, resolved, slots, arguments, syntaxes, untold, outer)
                 error(.ERR_CannotInferTypeArgument, syntax.span, "cannot infer '\(typeParameter.name)' of '\(called)' from these arguments\(why)")
             }
@@ -1640,7 +1630,7 @@ extension Binder {
             }
 
             // One the type made is written with was held to it there.
-            let isWritten = outer.lookup(typeParameter) != none && !resolved.typeParameters.contains(where: { $0 === typeParameter })
+            let isWritten = outer.openAlias == none && outer.lookup(typeParameter) != none && !resolved.typeParameters.contains(where: { $0 === typeParameter })
             if !isWritten, let argument = substitution.lookup(typeParameter), let refusal = compilation.typeBinder.valueRefusal(typeParameter, argument, callee) {
                 error(.ERR_ValueGenericArgument, syntax.span, refusal)
             }
@@ -1769,8 +1759,12 @@ extension Binder {
 
         // What an uninferred parameter would have made the result is
         // unknown, and saying so once is enough.
-        if uninferred && Binder.mentionsUnsettled(result, resolved.typeParameters, substitution) {
+        if uninferred && (Binder.mentionsUnsettled(result, resolved.typeParameters, substitution) || outer.openAlias != none && Binder.mentionsUnsettled(result, ownerTypeParameters, substitution)) {
             result = ErrorTypeSymbol.instance
+        }
+
+        if let opened = outer.openAlias {
+            substitution = settleAlias(opened, substitution, syntax)
         }
 
         // An initializer of a generic type gives the type its arguments

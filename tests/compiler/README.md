@@ -119,6 +119,8 @@ case, and paths are `<name>.sb`. A case of several files has a
 
 Names are letters, digits and `_ . + -`. A case's name is what `--filter`
 matches, with its file: `tests/compiler/syntax/expressions.sb::precedence`.
+A `--filter` that no case matches is an error (exit 2), but with `--shard` or
+`--nightly`, which may rightly leave none.
 
 ### Directives
 
@@ -138,7 +140,7 @@ matches, with its file: `tests/compiler/syntax/expressions.sb::precedence`.
 | `//@ env: NAME=value...` | variables for the command |
 | `//@ files: <glob>...` | the case runs on each repository file the globs match (from the root, `**` for any depth; `.git`, `bin`, `obj`, `target` left out), a case each named by its path (after `<case>/` in a file of several cases, so two cases may run on the same files), rather than on its own text; the command's directory is the root, the file named by its path. A Markdown file gives each of its ```` ```sable ```` blocks, a case each named `<path>#<n>`, written as `<path>#<n>.sb` in a directory of its own, the command's |
 | `//@ blocks: <word>` | with `files:`, of a Markdown file only the blocks whose info string has the word (```` ```sable whole ````), a case each named `<path>#<heading>` (`-2` and on for more of one heading), so that a block added elsewhere renames none; one that has no `module` line is given `module Example` |
-| `//@ files: ... !<glob>` | leaves out the files the glob matches |
+| `//@ files: ... !<glob>` | leaves out the files the glob matches. A glob of the others that matches no file is an error, as is a case left with none |
 | `//@ cuts: <n>` | with `files:`, each file also cut short at 1/n .. (n-1)/n of its length (in characters), a case each named `<path>@k/n`, as an editor sees a file being typed, written as `<path>@k-n.sb` in a directory of its own |
 | `//@ batch: <n>` | n cases to one run of the command, which must head each file's output with `=== <file>` as `sable dump` does, or write each file in place (`view: file`); the checks and the output are still each case's. With `files:`, n files to a run (fewer where their paths would not fit on a command line); otherwise the cases of the test file with one file, no `stdin` and the same directives, whose command line names neither `{file}` nor a directory (`run: check .` is run for each case alone). Each file is written in the run's directory at the path it has when run alone (`<name>.sb`, a repository file's path), so a case's output is the same whatever the batch's size or `--filter`. Standard error and the exit status are the whole run's, so a batch suits cases whose command does not fail. |
 | `//@ no-final-newline` | the case's main file without its last newline |
@@ -254,7 +256,8 @@ Checks:
 - `roundtrip`: for `dump tree` (or `dump tokens`), the tokens and trivia,
   in order, are the file's text exactly.
 - `tiles`: for `dump tree`, each node's children, and each token's trivia
-  and text, cover it from end to end with no gap or overlap.
+  and text, cover it from end to end with no gap or overlap. An output with
+  no tree fails it, and `roundtrip`.
 - `fixpoint`: the command given its own output gives it back (`fmt` of
   formatted text changes nothing): with `stdin`, its standard output; with
   `view: file`, the file, run again in place.
@@ -415,7 +418,10 @@ let x: Int = "s"   //! S3004 expected 'Int'
 message holds the fragment. Rendered diagnostics (`check`, `build`) and
 dumped ones (`dump tree`, `dump tokens`) are both read. The match is exact
 both ways: a diagnostic no claim names fails the case as a claim nothing
-reported does. A case of `view: claims` has no `.out` section.
+reported does. The command must end as one that reports does: with 0 or 1, not
+0 beside a rendered error (a dump, whose text says its errors, exits 0), and
+with no error that has no place in the source. A case of `view: claims` has no
+`.out` section.
 
 A case's text may hold `{{repeat N "text"}}`, which is the text N times
 (`

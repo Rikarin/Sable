@@ -156,23 +156,32 @@ def acvp_slh_dsa(data):
                     ask(part, f"slhdsa verify {set} {word(test['pk'])} {kind} {word(test.get('context', ''))} {word(test['message'])} {word(test['signature'])} {hash}", equals("valid" if test["testPassed"] else "invalid"), describe)
 
 
+def wycheproof(directory, pattern, function):
+    for file in sorted(directory.glob(pattern)):
+        function(file.name, json.loads(file.read_text(encoding="utf-8")))
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("data", type=pathlib.Path)
     parser.add_argument("--only", default="mlkem,mldsa,slhdsa", help="the algorithms to run, apart by commas")
     arguments = parser.parse_args()
     only = arguments.only.split(",")
+    if unknown := set(only) - {"mlkem", "mldsa", "slhdsa"}:
+        parser.error(f"--only: no algorithm '{min(unknown)}'")
     acvp = {file.stem: json.loads(file.read_text(encoding="utf-8")) for file in sorted((arguments.data / "acvp").glob("*.json"))}
     if "mlkem" in only:
-        acvp_ml_kem(acvp)
-        for file in sorted((arguments.data / "wycheproof").glob("mlkem_*.json")):
-            wycheproof_ml_kem(file.name, json.loads(file.read_text(encoding="utf-8")))
+        tally.suites(asked, {
+            "ACVP ML-KEM": lambda: acvp_ml_kem(acvp),
+            "Wycheproof ML-KEM": lambda: wycheproof(arguments.data / "wycheproof", "mlkem_*.json", wycheproof_ml_kem),
+        })
     if "mldsa" in only:
-        acvp_ml_dsa(acvp)
-        for file in sorted((arguments.data / "wycheproof").glob("mldsa_*.json")):
-            wycheproof_ml_dsa(file.name, json.loads(file.read_text(encoding="utf-8")))
+        tally.suites(asked, {
+            "ACVP ML-DSA": lambda: acvp_ml_dsa(acvp),
+            "Wycheproof ML-DSA": lambda: wycheproof(arguments.data / "wycheproof", "mldsa_*.json", wycheproof_ml_dsa),
+        })
     if "slhdsa" in only:
-        acvp_slh_dsa(acvp)
+        tally.suites(asked, {"ACVP SLH-DSA": lambda: acvp_slh_dsa(acvp)})
     answers = common.ask(common.build(HERE / "answer.sb"), [line for _, line, _, _ in asked])
     for (part, line, check, describe), answer in zip(asked, answers):
         tally.check(part, check(answer), f"{describe}: answered {answer[:200]}")

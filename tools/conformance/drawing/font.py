@@ -983,7 +983,7 @@ def texts():
     """golden/text.txt's lines: name, width, height, font, size, x, y,
     color, and the text (the crossings are FontTests')."""
     found = []
-    for line in (GOLDEN / "text.txt").read_text().splitlines():
+    for line in (GOLDEN / "text.txt").read_text(encoding="utf-8").splitlines():
         if not line.strip() or line.startswith("#"):
             continue
         w = line.split(" ", 9)
@@ -1038,7 +1038,7 @@ def check(paths):
             if answer.startswith("error"):
                 tally.check("font", False, f"{name}: {answer}")
                 continue
-            got = out.read_text().splitlines()
+            got = out.read_text(encoding="utf-8").splitlines()
             for k, line in enumerate(want):
                 part = line.split(" ", 1)[0]
                 have = got[k] if k < len(got) else "nothing"
@@ -1069,7 +1069,7 @@ def subsets(paths):
             tally.check("checksums", checksums_verify(data), name)
             original = Font(pathlib.Path(path).read_bytes())
             sub = Font(data)
-            olds = [int(v) for v in pathlib.Path(str(out) + ".map").read_text().split()]
+            olds = [int(v) for v in pathlib.Path(str(out) + ".map").read_text(encoding="utf-8").split()]
             tally.check("count", len(olds) == sub.glyph_count, f"{name}: {len(olds)} for {sub.glyph_count}")
             for new, old in enumerate(olds):
                 if old < 0:
@@ -1120,7 +1120,7 @@ def main(args):
     elif args[0] == "subsets":
         subsets(args[1:])
     elif args[0] == "expect":
-        pathlib.Path(args[2]).write_text("\n".join(describe(Font(pathlib.Path(args[1]).read_bytes()))) + "\n")
+        pathlib.Path(args[2]).write_text("\n".join(describe(Font(pathlib.Path(args[1]).read_bytes()))) + "\n", encoding="utf-8", newline="\n")
     elif args[0] == "subset":
         family = args[4] if len(args) > 4 else None
         pathlib.Path(args[2]).write_bytes(subset(Font(pathlib.Path(args[1]).read_bytes()), args[3], family))

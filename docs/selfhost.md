@@ -419,11 +419,9 @@ top level here: its instructions, builtins and numeric operations by part
 of the C# file). `LlvmLifetimes.sb` scans the function's text where the C#
 uses regexes, and `SymbolNames.sb` shortens the symbols. Before emitting,
 `AsyncLowering`, `ShareStores` and `StackHeaders` (`compiler/src/SIL`) run
-as in the C#; the SIL interpreter runs AsyncLowering too. `NetHashSet.sb`
-enumerates SIL values in the order .NET's `HashSet` does, which the frames
-AsyncLowering makes follow. The target is the host's, as `clang
--print-target-triple` says, and the header's data layout is clang's for it
-(`NativeTarget.sb`, `NativeBuild.sb`).
+as in the C#; the SIL interpreter runs AsyncLowering too. The target is the
+host's, as `clang -print-target-triple` says, and the header's data layout
+is clang's for it (`NativeTarget.sb`, `NativeBuild.sb`).
 
 The port answers `sable dump ir <file>` at `-O0`, as the C# driver does.
 Where it stands: of the 37 programs in `tests/corpus`, `tests/programs`
@@ -2723,6 +2721,9 @@ others is named beside them):
 | `check/workspace/body` | 4.31 s | 850 ms | sil checks 1.20 s, parse 471 ms, sil: lowering 411 ms, bind: bodies 396 ms, bind: declare 366 ms, lints 351 ms |
 | `build/workspace/body` | 3.67 s | 2.10 s | sil checks 829 ms, bind: bodies 387 ms, bind: declare 358 ms, sil: lowering 309 ms, sil: roots 305 ms, sil: declarations 217 ms |
 
+(Of the workspace's two, most of what is in no stage was in one after all:
+`commands.py` left out those of the members checked apart. It counts them now.)
+
 What none claims was found with a profiler, `tools/bench/sample.py`: it stops
 each thread that ran every 2 ms and counts the cycles it used for the stack it
 is in. (The `profiling` profile of `compiler/package.sb` builds a compiler with
@@ -2749,16 +2750,106 @@ And by the table alone: a program that imports two modules never imported
 together had the whole library checked again, and one with an error had it each
 time (docs/05 §5.4, `LibraryCheck.isCovered`).
 
-What is left, the largest first, of a check of the package after an edit
-(6.6 billion cycles):
+What was left then, of a check of the package after an edit (6.6 billion
+cycles), was the lowering of the library's functions that the program reaches,
+31 %, and the lints, 15 %, more than half of it `redundant_types`. Both were
+mended after, and what a check finds of a package is kept for those above it
+(#6615; docs/05 §5.2, "A dependency checked once"). The second round against
+the end of the first, measured as above:
 
-- 31 % lowers the library's functions the program reaches, and all they reach,
-  for what root inference says of them (`SilGen.lowerReached` in a check).
-- 15 % is lints, more than half of it `redundant_types`, which binds each body
-  again without each type it would leave out.
+| | wall before | after | processor before | after | peak MB before | after |
+|---|---:|---:|---:|---:|---:|---:|
+| `check/file/nothing` | 56 ms | 49 ms | 56 ms | 48 ms | 47 | 44 |
+| `check/file/import` | 2.43 s | 1.91 s | 3.59 s | 3.00 s | 830 | 812 |
+| `check/package/cold` | 1.07 s | 1.06 s | 1.26 s | 1.09 s | 167 | 162 |
+| `check/package/nothing` | 54 ms | 45 ms | 50 ms | 43 ms | 33 | 33 |
+| `check/package/comment` | 992 ms | 429 ms | 1.20 s | 498 ms | 165 | 123 |
+| `check/package/body` | 916 ms | 344 ms | 1.14 s | 418 ms | 153 | 112 |
+| `check/package/error` | 266 ms | 272 ms | 274 ms | 263 ms | 85 | 86 |
+| `build/package/body` | 338 ms | 369 ms | 408 ms | 427 ms | 161 | 161 |
+| `test/package/body` | 1.98 s | 1.72 s | 1.86 s | 1.74 s | 225 | 224 |
+| `lint/package/body` | 837 ms | 320 ms | 1.07 s | 376 ms | 153 | 111 |
+| `check/workspace/body` | 2.57 s | 1.95 s | 3.10 s | 1.99 s | 292 | 146 |
+| `build/workspace/body` | 2.36 s | 2.16 s | 2.73 s | 2.25 s | 229 | 218 |
+| `check/Sable.Core/nothing` | 1.40 s | 1.37 s | 1.88 s | 1.82 s | 201 | 203 |
+| `check/Sable.Text/nothing` | 1.36 s | 1.16 s | 1.84 s | 1.58 s | 226 | 215 |
+| `test/Sable.RateLimiting/nothing` | 2.53 s | 2.66 s | 3.26 s | 3.50 s | 266 | 267 |
+
+And `sable check` of the Engine's workspace, 59 members over 106 packages,
+where each package's check went through all those below it. 0.29.0 was stopped
+after 49 minutes and 49 members. (One member had an error, which 0.29.0 does
+not say.) Of the compiler after the second round:
+
+| | wall | processor | peak | bodies checked | functions lowered |
+|---|---:|---:|---:|---:|---:|
+| nothing kept | 494 s | 465 s | 3.5 GB | 63,382 | 271,715 |
+| a statement more in a body of `ecs`, which 44 members are above | 142 s | 152 s | 2.8 GB | 14,794 | 94,566 |
+| nothing changed | 64 s | 16 s | 0.3 GB | 0 | 0 |
+
+What is left there, the largest first, with nothing kept: the packages described
+to the source generators (`generate: describe`), 66 s; lowering, 63 s; the
+symbols of the library's modules made for each new set of them
+(`library source`), 63 s; root inference, 34 s; the lints, 29 s. And of `sable
+test`: the harness of a package of one test has 1,192 functions, the runner's and
+the runtime's, lowered and compiled with it each time.
+
+`compiler/` itself (`commands.py --full`), once each, the machine at full load,
+so its wall times say little. "Body" is a statement more in a body of
+`src/Symbols/BinderOverloads.sb`; `test-one` is
+`sable test src tests --filter <one test>`:
+
+| | processor before | after | peak MB before | after |
+|---|---:|---:|---:|---:|
+| `check/compiler/cold` | 227 s | 188 s | 3,720 | 3,765 |
+| `check/compiler/body` | 212 s | 179 s | 3,585 | 3,292 |
+| `build/compiler/cold` | 477 s | 416 s | 4,210 | 4,190 |
+| `build/compiler/body` | 106 s | 93 s | 4,414 | 4,467 |
+| `test-one/compiler/cold` | 227 s | 268 s | 4,915 | 5,076 |
+| `test-one/compiler/nothing` | 137 s | 146 s | 4,393 | 4,218 |
+| `test-one/compiler/body` | 116 s | 121 s | 4,391 | 4,258 |
+
+The largest part of each after an edit to a body:
+
+- `check`: the package's bodies again, bound (132 s of the threads' time),
+  lowered (91 s) and followed for its roots. It costs nearly what one from
+  nothing does.
+- `build`: `sil: globals`, 18.6 s of the 51 s. To know in what order the globals
+  end (docs/02 §2.2) every body of the program is bound, for the closures it
+  makes (`SilGen.runnable`, 97 % of the stage in samples), though three units
+  alone are compiled. Many of the compiler's globals may run a closure as they
+  go, a `ThreadLocal` or a `Mutex` of an object, so the way around of #6589 is
+  not open to it. What each body reads and makes, kept with its file, would do.
+- `test`: the whole harness is checked (17 s wall), lowered (76,038 functions,
+  24 s) and emitted (1,233 parts, 21 s) for one test. With nothing changed,
+  `sable test --filter <one>` runs the harness kept and took 18 s; with
+  `src tests` named, as files, none is kept, and the same took 121 to 129 s.
 
 A cold release build of `compiler/` took 1,890 s of processor time there, 960 of
 them the linker's link-time optimization.
+
+What that link could be instead (24 threads, the link alone, with nothing in its
+cache but in "all kept"; `check compiler/src` by the compiler each makes, four
+runs in turn, the median, 40 to 52 s from run to run):
+
+| | link, wall | processor | peak | executable | the compiler's check |
+|---|---:|---:|---:|---:|---:|
+| ThinLTO as it is, two runs | 91–104 s | 1,120–1,165 s | 8.2–8.4 GB | 103.6 MB | 40.9 s |
+| 8 jobs (`/opt:lldltojobs=8`) | 160 s | 1,130 s | 3.8 GB | 103.6 MB | the same size |
+| `-import-instr-limit=30` | 66 s | 964 s | 7.7 GB | 99.3 MB | 44.0 s |
+| `-import-instr-limit=10` | 66 s | 899 s | 7.5 GB | 97.4 MB | 44.6 s |
+| all kept in its cache | 4–7 s | 5 s | 1.1 GB | 103.6 MB | |
+| `lto: .off` | 1 s | 1 s | | 98.6 MB | 42.8 s |
+
+Fewer jobs save memory and no processor time; an import limit saves 14 to 20 % of
+the link for a compiler some 8 % slower. Without it the units are compiled to
+machine code before the link instead, so `lto: .off` is no cheaper as a whole by
+as much as its link is, for a compiler some 5 % slower.
+
+The cache does not help after an edit. One statement more in one body of
+`src/Symbols/BinderOverloads.sb` compiled the 14 units above it again and linked
+for 1,072 s of processor time of 2,652 s in all; with `lto: .off` the same 14
+units, 3,906 s on a machine more loaded. What costs there is that a release build
+compiles every unit above a changed body, not the kind of link.
 
 ## What the C# compiler uses from .NET
 

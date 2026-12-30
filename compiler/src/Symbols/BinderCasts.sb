@@ -115,7 +115,7 @@ extension Binder {
 
         // An optional's value is not there to be converted until it is
         // known to be there (#2460).
-        if isPlain, let optional = source as? OptionalTypeSymbol, conversions.classify(source, target, false) == none {
+        if isPlain, let optional = source as? OptionalTypeSymbol, conversions.classify(source, target, false) == none, !isEveryValue(source, of: target) {
             return invalidCast(
                 syntax,
                 operand,
@@ -125,8 +125,9 @@ extension Binder {
         }
 
         // Between classes, a cast goes up or down one line of inheritance; a
-        // downcast is checked as the program runs. Classes on different
-        // lines have no object in common, so the cast could never succeed.
+        // downcast is asked as the program runs, by 'as?' and 'as!' and not
+        // by 'as' (#6663). Classes on different lines have no object in
+        // common, so the cast could never succeed.
         var sourceClass = source
         if let optionalSource = source as? OptionalTypeSymbol {
             sourceClass = optionalSource.underlyingType
@@ -149,6 +150,10 @@ extension Binder {
                 return isOptional ? BoundConversion(node, type, upcast, .OptionalWrap) : upcast
             }
 
+            if isPlain {
+                return notKnownToBe(syntax, operand, source, target)
+            }
+
             return BoundConversion(node, type, operand, .Explicit)
         }
 
@@ -156,6 +161,11 @@ extension Binder {
         // make anyway: 'dog as Animal', 'point as any Shape'.
         if isPlain && conversions.classify(source, target, Binder.isLiteral(operand)) != none {
             return convert(operand, target, node)
+        }
+
+        // Where every value is one, there is nothing to ask.
+        if isPlain && isEveryValue(source, of: target) {
+            return BoundConversion(node, type, operand, .Explicit)
         }
 
         // 'xs as Int[]': the heap's array as itself.
@@ -179,16 +189,10 @@ extension Binder {
                 return BoundConversion(node, type, operand, .Explicit)
             }
 
-            // What an 'any P' holds is an object, or one of a class, where P
-            // says so: there is nothing to ask.
-            if holdsOnly(source, target) {
-                return BoundConversion(node, type, operand, .Explicit)
-            }
-
             // A value that may be of another type is asked, and 'as' does not
             // ask, of a union as of an 'any' (#2467).
             if canBeOneAnother(source, target) {
-                return invalidCast(syntax, operand, "'\(source.toDisplayString())' is not known to be \("'\(target.toDisplayString())'".withArticle()), and 'as' does not look: ask what it holds with 'as?' or 'as!'")
+                return notKnownToBe(syntax, operand, source, target)
             }
         }
 
@@ -348,6 +352,20 @@ extension Binder {
         }
 
         return type is NamedTypeSymbol && type.typeKind == .Protocol
+    }
+
+    /// A plain 'as' to a type the value may be of or not: an error, whose fix
+    /// asks as 'as' did, and traps where it is not.
+    fn notKnownToBe(_ syntax: CastExpressionSyntax, _ operand: BoundExpression, _ source: TypeSymbol, _ target: TypeSymbol) -> BoundExpression {
+        let asked = source.typeKind == .Class ? "ask whether it is" : "ask what it holds"
+        var diagnostic = SableDiagnostic.error(
+            .ERR_InvalidCast,
+            syntax.node.span,
+            "'\(source.toDisplayString())' is not known to be \("'\(target.toDisplayString())'".withArticle()), and 'as' does not look: \(asked) with 'as?' or 'as!'"
+        )
+        diagnostic.fixes = [DiagnosticFix("Trap where it is not, with 'as!'", [TextChange(TextSpan(start: syntax.asKeyword.span.end, length: 0), "!")])]
+        diagnosticBag.add(diagnostic)
+        return BoundError(syntax.node, [operand])
     }
 
     fn invalidCast(_ syntax: CastExpressionSyntax, _ operand: BoundExpression, _ message: String) -> BoundExpression {
@@ -710,16 +728,46 @@ extension Binder {
         diagnosticBag.add(.warning(.WRN_CastAlwaysSucceeds, syntax.span, "\("'\(source.toDisplayString())'".withArticle()) is always \("'\(target.toDisplayString())'".withArticle()), so '\(written)' \(outcome)"))
     }
 
-    /// Whether an existential holds objects of the target class alone, or,
-    /// for 'AnyObject', objects alone: its protocol, or one that refines,
-    /// is limited to them.
-    fn holdsOnly(_ source: TypeSymbol, _ target: TypeSymbol) -> Bool {
-        guard let existential = source as? ExistentialTypeSymbol, existential.metatypeOf == none, ClassBound.isClass(target), !target.isError else {
+    /// Whether every value of the type is one of the target, so that a plain
+    /// 'as' has nothing to ask: what converts and stays what it is, each of a
+    /// union's types, and what an 'any P', a 'T: P' or a 'some P' is where P,
+    /// or one it refines, is of classes alone (#6672).
+    fn isEveryValue(_ source: TypeSymbol, of target: TypeSymbol) -> Bool {
+        if source.isError || target.isError {
             return false
         }
 
-        return Conversions.refines(existential.constraint, {
-            ClassBound.isClass($0) && (ClassBound.isAnyObjectProtocol(target) || conversions.classify($0, target, false) != none)
+        if Binder.isAlwaysA(conversions.classify(source, target, false)) {
+            return true
+        }
+
+        // 'none' is one of any optional's.
+        if let wanted = target as? OptionalTypeSymbol {
+            let held = (source as? OptionalTypeSymbol)?.underlyingType ?? source
+            return !(held is OptionalTypeSymbol) && !(wanted.underlyingType is OptionalTypeSymbol) && isEveryValue(held, of: wanted.underlyingType)
+        }
+
+        if let several = source as? StructuralUnionTypeSymbol {
+            return several.cases.allSatisfy({ isEveryValue($0, of: target) })
+        }
+
+        if let several = target as? StructuralUnionTypeSymbol {
+            return several.cases.contains(where: { isEveryValue(source, of: $0) })
+        }
+
+        guard ClassBound.isClass(target, conversions.equivalence) else {
+            return false
+        }
+
+        var known: TypeSymbol[] = []
+        if let existential = source as? ExistentialTypeSymbol {
+            known = existential.metatypeOf == none ? [existential.constraint] : []
+        } else if AssociatedTypes.isAbstract(source) || source is OpaqueTypeSymbol {
+            known = AssociatedTypes.constraintsOf(source, conversions.equivalence)
+        }
+
+        return known.contains(where: { constraint in
+            Conversions.refines(constraint, { ClassBound.isClass($0) && (ClassBound.isAnyObjectProtocol(target) || conversions.classify($0, target, false) != none) })
         })
     }
 

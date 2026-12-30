@@ -135,7 +135,9 @@ of a package.)
   counted. Allocations, bytes, retains and releases are exact, so any rise
   fails the run, unless `benchmarks/allowed-increases.tsv` lists it (the
   benchmark, the counter or `*`, and why, tab-separated; a line is for the
-  change that needs it, and the next change removes it). Instructions, where
+  change that needs it: one the file has at the base too allows nothing, the
+  report names it under *Lines of the base*, as it does one that nothing rose
+  by under *Lines not needed*, and the next change removes it). Instructions, where
   the runner gives them to `sable bench --counters`, fail above 1%
   (`--instructions-tolerance`). Counts that differ are taken twice more on
   each side; one a side's own runs disagree on is *unsteady* (threads),
@@ -187,8 +189,10 @@ the change, nor take a `placement (faster)` for a gain. Where the machine
 counts no instructions the two cannot be told apart, and the flag is `slower`
 or `faster`.
 
-and then *Counts that rose*, *Increases allowed* and *Not compared* (new, or
-not built by the base).
+and then *Counts that rose*, *Increases allowed* and *Not compared*: a
+benchmark or a program the base does not build. That fails the run unless the
+change wrote or changed it, and so does a run that compared nothing: a base
+whose compiler does not work holds nobody to anything.
 
 ### Size of programs
 

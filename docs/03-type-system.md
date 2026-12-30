@@ -906,6 +906,11 @@ where it holds a `Puppy` or nothing. `x as? T?`, `x as! T?` and `case let t as T
 same, and give `none` as a `T?` of `none`. `x is T` of an optional holds only where it
 holds a `T`.
 
+**A plain `as` asks nothing.** It converts to what every value of the type is, up the
+line of classes and to a protocol the type conforms to. To what a value may be or not,
+a subclass, a case of a union, what an existential or a `T` holds, it is an error
+(S3066): `as?` and `as!` ask, and after a test the narrowed binding needs neither.
+
 Narrowing adds what can be done with a binding and never takes anything away. A
 test that says less than is known, as `puppy is Dog` of a `Puppy`, leaves the type
 what it is (and an optional one is what it holds). One that says something else, as

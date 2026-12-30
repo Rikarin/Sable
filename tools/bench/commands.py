@@ -274,9 +274,15 @@ class Side:
             made = Program(folder, folder / "pkg8" / "src" / "part1.sb", [folder / f"pkg{each}" / "src" / "part0.sb" for each in (1, 3, 5, 9, 12)])
         else:
             source = ROOT / "compiler" if name == "compiler" else self.options.program
-            shutil.copytree(source, folder, ignore=shutil.ignore_patterns("target", ".git"))
+            left_out = shutil.ignore_patterns("target", ".git")
+            if name == "compiler":
+                # What its files embed is beside it in the checkout.
+                folder = folder / "compiler"
+                for each in ("lib", "runtime", "docs", "examples", "tools", "tests/corpus", "tests/negative", "tests/programs"):
+                    shutil.copytree(ROOT / each, folder.parent / each, ignore=left_out)
+            shutil.copytree(source, folder, ignore=left_out)
             sources = sorted((folder / "src").rglob("*.sb"), key=lambda each: each.stat().st_size, reverse=True)
-            edited = folder / ("src/Symbols/OverloadResolution.sb" if name == "compiler" else self.options.edit or sources[0].relative_to(folder))
+            edited = folder / ("src/Symbols/BinderOverloads.sb" if name == "compiler" else self.options.edit or sources[0].relative_to(folder))
             others = [each for each in sources if each != edited and FUNCTION.search(each.read_text(encoding="utf-8"))]
             made = Program(folder, edited, others[:5])
         self.programs[name] = made

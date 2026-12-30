@@ -42,6 +42,7 @@ in a suffix saying what kind of thing it is:
                                               then $varying: the variable-size ones, each where the last ends
     T[k]            -> T[k]                   a C array of k, where the value is (lldb's own)
     T[..k]          -> T[..k]$bounded         count, elements (a C array of k, the first count of them elements)
+    BF16            -> BF16$bfloat            $bits (an F32's upper half)
     SIMDMask<n>     -> SIMDMask<n>$mask       $bits (a bit for each lane, the first the lowest)
 
 It also replaces two commands: 'b Demo.describe' stops in every instance of
@@ -574,7 +575,7 @@ def _substitute(text, arguments):
 
 # What a type's name ends in that says what kind of thing it is: a PDB names
 # a value's type by it, where DWARF has the typedef over it, the Sable name.
-KIND_SUFFIX = re.compile(r"\$(list|slice|bounded|ref|union|optional|niche|some|closure|existential|inline|generic|mask)$")
+KIND_SUFFIX = re.compile(r"\$(list|slice|bounded|ref|union|optional|niche|some|closure|existential|inline|generic|mask|bfloat)$")
 
 
 def _sable_name(name):
@@ -786,6 +787,7 @@ SCALAR_NAMES = {
     "bool": "Bool",
     "double": "F64",
     "float": "F32",
+    "__fp16": "F16",
     "char32_t": "Char",
 }
 
@@ -816,6 +818,41 @@ class ScalarProvider(object):
     def get_type_name(self):
         name = self.valobj.GetTypeName() or ""
         return SCALAR_NAMES.get(name, name)
+
+
+def _bfloat(value):
+    """A BF16's number: its bits are an F32's upper half."""
+    bits = _raw(value).GetChildMemberWithName("$bits").GetValueAsUnsigned(0)
+    return struct.unpack("<f", struct.pack("<I", bits << 16))[0]
+
+
+def bfloat_summary(valobj, internal_dict):
+    return "%g" % _bfloat(valobj)
+
+
+class BfloatProvider(object):
+    """A BF16: its number is its summary, and it has no children."""
+
+    def __init__(self, valobj, internal_dict):
+        self.valobj = valobj
+
+    def update(self):
+        return False
+
+    def num_children(self, max_children=None):
+        return 0
+
+    def has_children(self):
+        return False
+
+    def get_child_index(self, name):
+        return -1
+
+    def get_child_at_index(self, index):
+        return None
+
+    def get_type_name(self):
+        return _type_name(self.valobj)
 
 
 class StringProvider(object):
@@ -2192,6 +2229,7 @@ def _register(debugger, module):
         ("\\$existential$", "existential_summary", "-e"),
         ("\\$dynamic$", "dynamic_summary", "-e"),
         ("^\\(.*\\)$", "tuple_summary", ""),
+        ("\\$bfloat$", "bfloat_summary", ""),
         ("^SableWeakEntry \\*$", "weak_summary", "-v"),
     ]
     synthetics = [
@@ -2201,6 +2239,7 @@ def _register(debugger, module):
         ("\\$slice$", "SliceProvider"),
         ("\\$bounded$", "BoundedProvider"),
         ("\\$mask$", "MaskProvider"),
+        ("\\$bfloat$", "BfloatProvider"),
         ("\\$union$", "UnionProvider"),
         ("\\$optional$", "OptionalProvider"),
         ("\\$niche$", "NicheProvider"),
@@ -2643,6 +2682,8 @@ def _scalar(value, shown="the value"):
         return _whole_text(value, shown)
     raw = _raw(value)
     canonical = raw.GetType().GetCanonicalType()
+    if canonical.GetName() == "BF16$bfloat":
+        return _Number(_bfloat(value), "BF16")
     if canonical.GetTypeClass() != lldb.eTypeClassBuiltin:
         return value
     size, basic = canonical.GetByteSize(), canonical.GetBasicType()
@@ -2843,6 +2884,12 @@ def _fitted(value, type, shown):
             raise SableExpressionError("integer overflow: %s" % shown)
         return _Number(value, type)
     try:
+        if type == "BF16":
+            # The nearest whose bits are an F32's upper half, the even one of two.
+            bits = struct.unpack("<I", struct.pack("<f", value))[0]
+            if value == value and not math.isinf(value):
+                bits += 0x7FFF + (bits >> 16 & 1)
+            return _Number(struct.unpack("<f", struct.pack("<I", bits & 0xFFFF0000))[0], type)
         return _Number(struct.unpack(FLOATS[type], struct.pack(FLOATS[type], value))[0], type)
     except OverflowError:
         return _Number(float("inf") if value > 0 else float("-inf"), type)

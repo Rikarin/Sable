@@ -33,6 +33,7 @@ it is:
     T, T?, (T, Int) -> SableValue$dynamic     in unspecialized code: $address (where it is), $metadata (its type's)
     @inline_layout  -> S$inline               $block -> header, length, capacity, fields, then $varying
     T[..k]          -> T[..k]$bounded         count, elements (a C array of k, the first count of them elements)
+    BF16            -> BF16$bfloat            $bits (an F32's upper half)
     SIMDMask<n>     -> SIMDMask<n>$mask       $bits (a bit for each lane, the first the lowest)
 
 The printers are chosen by those names, by regular expression, the type's
@@ -599,6 +600,13 @@ class CharPrinter(_Printer):
         if text == "'":
             return "'\\''"
         return "'\"'" if text == '"' else "'%s'" % _quote(text)[1:-1]
+
+
+class BfloatPrinter(_Printer):
+    """A BF16: its bits are an F32's upper half."""
+
+    def to_string(self):
+        return "%g" % struct.unpack("<f", struct.pack("<I", _unsigned(self.value["$bits"]) << 16))
 
 
 class TypePrinter(_Printer):
@@ -1509,6 +1517,7 @@ PRINTERS = [(re.compile(regex), printer) for regex, printer in [
     (r"\$slice$", SlicePrinter),
     (r"\$bounded$", BoundedPrinter),
     (r"\$mask$", MaskPrinter),
+    (r"\$bfloat$", BfloatPrinter),
     (r"\$inline_(bounded[0-9]+|grow)$", InlineArrayPrinter),
     (r"\$inline_value$", InlineValuePrinter),
     (r"\$inline$", InlinePrinter),

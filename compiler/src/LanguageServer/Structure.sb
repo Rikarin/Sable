@@ -180,7 +180,7 @@ extension LanguageServer {
 
     /// 'textDocument/foldingRange': what a pair of braces, brackets or
     /// parentheses spans over several lines; a run of imports; a block
-    /// comment, or a run of line comments.
+    /// comment, or a run of line comments, each alone on its line.
     fn foldingRanges(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
         let document = try documentOf(snapshot, parameters)
         let lines = document.lines
@@ -192,20 +192,9 @@ extension LanguageServer {
         // without its text: the braces of 'var b: Int => 1', or one that is
         // not typed yet.
         var opened: SyntaxToken[] = []
-        var comments: (first: Int, last: Int)[] = []
         var importStart: Int? = none
         var importEnd: Int? = none
         for token in document.file.root.descendantTokens() {
-            var trivia = token.leadingTrivia
-            trivia.append(contentsOf: token.trailingTrivia)
-            for each in trivia {
-                let kind = each.kind as SableKind
-                if kind == .LineCommentTrivia || kind == .BlockCommentTrivia || kind == .DocCommentTrivia || kind == .ModuleDocCommentTrivia {
-                    let last = each.span.end - 1 > each.span.start ? each.span.end - 1 : each.span.start
-                    comments.append((first: lines.positionOf(each.span.start).line, last: lines.positionOf(last).line))
-                }
-            }
-
             let kind = token.kind as SableKind
             if kind == .OpenBraceToken || kind == .OpenBracketToken || kind == .OpenParenToken {
                 if !token.isMissing {
@@ -239,19 +228,8 @@ extension LanguageServer {
             LanguageServer.addFold(&ranges, &seen, a, b, "imports")
         }
 
-        // A comment over several lines folds; so does a run of comments on
-        // lines one after another, a line comment each.
-        var i = 0
-        while i < comments.count {
-            let first = comments[i].first
-            var last = comments[i].last
-            i += 1
-            while i < comments.count && comments[i].first == last + 1 && comments[i].first == comments[i].last {
-                last = comments[i].last
-                i += 1
-            }
-
-            LanguageServer.addFold(&ranges, &seen, first, last, "comment")
+        for run in LanguageServer.commentRuns(document) {
+            LanguageServer.addFold(&ranges, &seen, run[0].first, run[run.count - 1].last, "comment")
         }
 
         return .Array(items: ranges)
@@ -264,6 +242,41 @@ extension LanguageServer {
             case .OpenBracketToken => kind == .CloseBracketToken
             case _                 => kind == .CloseParenToken
         }
+    }
+
+    /// The comments of a file, with the lines each is on: one by itself, or a
+    /// run of them on lines one after another, each alone on its line. What
+    /// is after code is a comment by itself: with the next line's it would
+    /// take the code between (#4482).
+    static fn commentRuns(_ document: LspDocument) -> (span: TextSpan, first: Int, last: Int)[][] {
+        let lines = document.lines
+        var runs: (span: TextSpan, first: Int, last: Int)[][] = []
+        var joins = false
+        for token in document.file.root.descendantTokens() {
+            var trivia = token.leadingTrivia
+            trivia.append(contentsOf: token.trailingTrivia)
+            for each in trivia {
+                let kind = each.kind as SableKind
+                if kind != .LineCommentTrivia && kind != .BlockCommentTrivia && kind != .DocCommentTrivia && kind != .ModuleDocCommentTrivia {
+                    continue
+                }
+
+                let start = each.span.start
+                let first = lines.positionOf(start).line
+                let last = lines.positionOf((each.span.end - 1).max(other: start)).line
+                let lineStart = LanguageServer.lineStartOf(lines.bytes, start)
+                let isAlone = lines.bytes[lineStart..<start].allSatisfy({ $0 == 0x20 || $0 == 0x09 })
+                let comment = (span: each.span, first: first, last: last)
+                if joins && isAlone && first == last && first == runs[runs.count - 1].last!.last + 1 {
+                    runs[runs.count - 1].append(comment)
+                } else {
+                    runs.append([comment])
+                    joins = isAlone
+                }
+            }
+        }
+
+        return runs
     }
 
     static fn addFold(_ ranges: inout JsonValue[], _ seen: inout Set<String>, _ startLine: Int, _ endLine: Int, _ kind: String?) {

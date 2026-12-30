@@ -1,0 +1,87 @@
+module Main
+
+// The server's loop (LanguageServer.sb), given its frames by the test, one
+// batch at a time, so that what comes with what depends on nothing else;
+// what it writes goes to a file, read as the client reads it. Sessions with
+// the server's process are in tests/compiler/lsp.
+
+import Compiler.Symbols
+import Sable.Collections
+import Sable.IO
+import Sable.Serialize.Json
+import Sable.Testing
+
+/// A server and what it has written.
+struct Served {
+    let temp: TempDirectory
+    let server: LanguageServer
+
+    /// One that is initialized.
+    init() throws {
+        temp = try Temp.directory()
+        server = LanguageServer(FrameWriter(try File.open(temp.path.appending("output"), options: .writing)))
+        LanguageServer.quiet.store(true, .Relaxed)
+        try expect(sends(["{\"id\":\"start\",\"method\":\"initialize\",\"params\":{\"processId\":null,\"capabilities\":{}}}"]).count == 1)
+    }
+
+    /// The messages the server writes as it handles these, come at once.
+    fn sends(_ bodies: String[]) throws -> String[] {
+        let before = try messages().count
+        expect(server.serve(bodies.map { Frame.Body($0) }))
+        return try messages()[before...].toArray()
+    }
+
+    /// All it has written, a word or two for each.
+    fn messages() throws -> String[] {
+        let reader = FrameReader(try File.open(temp.path.appending("output")))
+        var found: String[] = []
+        while case .Body(let body) = reader.read() {
+            let message = try JsonValue.parse(body)
+            if let method = Lsp.string(message, "method") {
+                let kind = Lsp.string(Lsp.get(Lsp.get(message, "params"), "value"), "kind")
+                found.append(kind.map { "\(method) \($0)" } ?? method)
+            } else {
+                let code = Lsp.int(Lsp.get(message, "error"), "code")
+                found.append("\(Lsp.get(message, "id")?.text() ?? "null"): \(code.map { "\($0)" } ?? "answered")")
+            }
+        }
+
+        return found
+    }
+}
+
+fn request(_ id: String, _ method: String = "workspace/symbol", _ parameters: String = "{\"query\":\"nothing\"}") -> String {
+    return "{\"id\":\(id),\"method\":\"\(method)\",\"params\":\(parameters)}"
+}
+
+fn cancel(_ id: String) -> String => "{\"method\":\"$/cancelRequest\",\"params\":{\"id\":\(id)}}"
+
+let opened = "{\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.sb\",\"version\":1,\"text\":\"fn f() { }\\n\"}}}"
+
+@test
+fn aCancelIsOfTheRequestBeforeItAlone() throws {
+    let served = try Served()
+    // One that comes with its request, though that is not handled yet.
+    expect(try served.sends([request("7"), cancel("7")]) == ["7: -32800"])
+    // One that comes after the answer, before the id is used again, whether
+    // they come at once or not.
+    expect(try served.sends([cancel("7"), request("7")]) == ["7: answered"])
+    expect(try served.sends([cancel("7")]) == [])
+    expect(try served.sends([request("7")]) == ["7: answered"])
+    // A number and a string are two ids.
+    expect(try served.sends([request("7"), cancel("\"7\""), request("\"7\"")]) == ["7: answered", "\"7\": answered"])
+    // A request that is refused anyway leaves nothing.
+    expect(try served.sends([request("8", "no/method"), cancel("8")]) == ["8: -32601"])
+    expect(served.server.canceled.isEmpty)
+}
+
+@test
+fn aRequestPutAsideIsCanceledAtOnce() throws {
+    let served = try Served()
+    let hover = "{\"textDocument\":{\"uri\":\"file:///w/a.sb\"},\"position\":{\"line\":0,\"character\":3}}"
+    // It waits for the analysis, whose thread says it is there in the inbox.
+    expect(try served.sends([opened, request("7", "textDocument/hover", hover)]) == [])
+    expect(served.server.parked.count == 1)
+    expect(try served.sends([cancel("7")]) == ["7: -32800"])
+    expect(served.server.parked.isEmpty && served.server.canceled.isEmpty)
+}

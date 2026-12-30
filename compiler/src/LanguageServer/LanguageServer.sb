@@ -14,7 +14,7 @@ module Main
 // answers it before reading on. A round of diagnostics runs once the
 // workspace has been quiet for 250 ms, and gives way to any message that
 // arrives meanwhile, as the C#'s is canceled by a change. A request
-// '$/cancelRequest' names before it is handled is answered "canceled".
+// '$/cancelRequest' names before it is answered is answered "canceled".
 // A package's analysis is built on a thread of its own, as the C# builds it
 // on the thread pool (Analysis.cs GetAsync), and so is its lowering for its
 // checks, one at a time (InlayHints.sb), and the library's index
@@ -193,7 +193,8 @@ final class LanguageServer {
     var works: Dictionary<String, LongWork> = [:]
     var answering: String = ""
 
-    /// The requests the client canceled before they were handled.
+    /// The requests among the frames being handled that the client canceled
+    /// with one that came with them.
     var canceled = Set<String>()
 
     /// Counts the requests the server sends.
@@ -357,30 +358,72 @@ final class LanguageServer {
 
             awaitingLowering = false
             awaitingBuild = false
+            if !serve(taken) {
+                return shutdown ? 0 : 1
+            }
+        }
+    }
 
-            // A cancel for a request that came with it, not handled yet.
-            for frame in taken {
-                if let key = cancels(frame) {
-                    canceled.insert(key)
-                }
+    /// Handles the frames that have arrived, in their order; false once one
+    /// was 'exit' or the end of the input.
+    fn serve(_ taken: Frame[]) -> Bool {
+        // A cancel for a request that came with it, not handled yet, or put
+        // aside; any other is of one answered already.
+        for (at, frame) in taken.enumerated() {
+            guard let key = cancels(frame) else {
+                continue
             }
 
-            for frame in taken {
-                match frame {
-                    case .End                       => return shutdown ? 0 : 1
-                    case .Lowered, .Indexed, .Built => made(frame)
-                    case .Unreadable(let message) => {
-                        log("unreadable message: \(message)")
-                        sendError(none, LspError.parseError, message)
-                    }
-                    case .Body(let text) => {
-                        if !handle(text) {
-                            return shutdown ? 0 : 1
-                        }
+            if parked.contains(where: { Lsp.keyOf($0.id) == key }) {
+                cancelParked(key)
+            } else if taken[..<at].contains(where: { LanguageServer.requestKey($0) == key }) {
+                canceled.insert(key)
+            }
+        }
+
+        // Whatever is not taken out as its request is handled was of one
+        // that is refused anyway.
+        defer {
+            canceled.removeAll()
+        }
+
+        for frame in taken {
+            match frame {
+                case .End                       => return false
+                case .Lowered, .Indexed, .Built => made(frame)
+                case .Unreadable(let message) => {
+                    log("unreadable message: \(message)")
+                    sendError(none, LspError.parseError, message)
+                }
+                case .Body(let text) => {
+                    if !handle(text) {
+                        return false
                     }
                 }
             }
         }
+
+        return true
+    }
+
+    /// The key of the request a message is, if it is one.
+    static fn requestKey(_ frame: Frame) -> String? {
+        guard case .Body(let body) = frame, let message = try? JsonValue.parse(body), Lsp.string(message, "method") != none else {
+            return none
+        }
+
+        return Lsp.get(message, "id").map { Lsp.keyOf($0) }
+    }
+
+    /// Answers a request put aside that the client canceled.
+    fn cancelParked(_ key: String) {
+        for request in parked where Lsp.keyOf(request.id) == key {
+            endWork(key)
+            sendError(request.id, LspError.requestCanceled, "canceled")
+        }
+
+        parked.removeAll(where: { Lsp.keyOf($0.id) == key })
+        analyses.release(for: parked.map({ $0.snapshot }))
     }
 
     /// What a thread of the server's has made is there: it is kept, and the
@@ -513,20 +556,11 @@ final class LanguageServer {
     }
 
     /// An analysis or a lowering has ended: the requests put aside are
-    /// handled again, in the order they came; one canceled meanwhile is
-    /// answered so.
+    /// handled again, in the order they came.
     fn resumeParked() {
         let waiting = parked
         parked = []
         for request in waiting {
-            let key = Lsp.keyOf(request.id)
-            if canceled.contains(key) {
-                canceled.remove(key)
-                endWork(key)
-                sendError(request.id, LspError.requestCanceled, "canceled")
-                continue
-            }
-
             answer(request.id, request.method, request.parameters, request.snapshot)
         }
 

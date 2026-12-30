@@ -1020,9 +1020,10 @@ struct Vec3 { x: F32, y: F32, z: F32 }      // three immutable stored fields
 ```
 
 A bare `name: Type` declares an immutable stored field; `var` is written when
-the field is mutable. Members of a one-line body are separated by `,` or `;`;
-members on their own lines need no separator. The same holds for union and
-enum cases.
+the field is mutable. Fields of a one-line body are separated by `,` or `;`, and
+any other member may have a `;` after it, as a statement may:
+`struct Two { fn a() -> Int => 1; fn b() -> Int => 2 }`. Members on their own
+lines need no separator. Union and enum cases are separated as fields are.
 
 - `mutating` is required on methods that modify `self`.
 - `consuming` marks a method that takes the value it is called on, as a

@@ -686,15 +686,9 @@ extension Parser {
             imports.append(parseImportDeclaration())
         }
 
-        var start = moduleDeclaration?.width ?? 0
-        for declaration in imports {
-            start += declaration.width
-        }
-
         let members = parseMembers(attributes, { pending in self.parseTopLevelMember(pending) }, .EndOfFile, .TopLevel)
         let eof = eatToken()
         if !Parser.holdsStatements(members) {
-            reportStraySemicolons(members, start)
             return CompilationUnitSyntax.make(moduleName: moduleDeclaration, imports: .list(imports), members: members, endOfFileToken: eof)
         }
 
@@ -738,9 +732,8 @@ extension Parser {
     /// a modifier nor an attribute, and is not the terse field 'x: F32'
     /// ('outer: for' is a labeled loop). A 'let' or 'var' is parsed as a
     /// declaration here, and made a statement once the file is known to
-    /// hold statements (topLevelBindings). A ';' is an empty statement, and
-    /// an error where the file turns out to hold no other
-    /// (reportStraySemicolons).
+    /// hold statements (topLevelBindings). A ';' is an empty statement,
+    /// which makes no file a program's (holdsStatements).
     fn atTopLevelStatement() -> Bool {
         if atSoftKeywordAsValue() {
             return true
@@ -853,22 +846,6 @@ extension Parser {
         return member.isKind(.TopLevelStatement) && (member.slot(0)?.isKind(.EmptyStatement) ?? false)
     }
 
-    /// Among declarations alone a ';' separates nothing, as among a type's
-    /// members: each is no declaration.
-    fn reportStraySemicolons(_ members: GreenNode, _ start: Int) {
-        var at = start
-        for i in 0..<members.slotCount {
-            guard let member = members.slot(i) else {
-                continue
-            }
-
-            if Parser.isStraySemicolon(member) {
-                diagnostics.error(.ERR_ExpectedDeclaration, TextSpan(start: at + member.leadingWidth, length: 1), "expected a declaration but found ';'")
-            }
-
-            at += member.width
-        }
-    }
 
     /// The members of a file that holds statements, its 'let' and 'var'
     /// declarations made statements too: the top-level bindings of a
@@ -1227,6 +1204,12 @@ extension Parser {
 
     /// A declaration whose attributes and modifiers are read.
     fn parseDeclaration(_ attributes: GreenNode, _ modifiers: GreenNode, isFree: Bool = false) -> GreenNode {
+        // 'fn f() { }; fn g() { }': the members with no separator of their
+        // own have one between them, as statements have.
+        if at(.SemicolonToken) && attributes.slotCount == 0 && modifiers.slotCount == 0 {
+            return EmptyDeclarationSyntax.make(semicolonToken: eatToken())
+        }
+
         // The terse field form inside a type body: 'x: F32', 'lazy: Bool'.
         if SyntaxFacts.canName(currentKind) && peekKind(1) == .ColonToken {
             return parseFieldDeclaration(attributes, modifiers, none)
@@ -1346,7 +1329,8 @@ extension Parser {
     }
 
     /// What separates the fields and the cases of a type's one-line body:
-    /// ',' or ';' (spec/SYNTAX.md §6).
+    /// ',' or ';' (spec/SYNTAX.md §6). After any other member a ';' is an
+    /// EmptyDeclaration.
     fn eatMemberSeparator() -> GreenNode? {
         return at(.CommaToken) || at(.SemicolonToken) ? eatToken() : none
     }

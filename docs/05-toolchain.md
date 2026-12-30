@@ -2889,6 +2889,9 @@ against a full run, which only CI's runs of them can measure.
   `leakCheck`) — these are the ones programmers will actually want to toggle.
 - **`edition` is a year, and editions may change syntax** but never ABI. A
   package declares its edition; packages of different editions interoperate.
+  An edition the running toolchain does not have is an error at `edition:`
+  that lists those it has, and says of a later one that a later sable is
+  needed for it (#4408). There is one so far, 2027.
 - **The manifest is Sable**, evaluated before the build and published
   evaluated (§5.2.1).
 

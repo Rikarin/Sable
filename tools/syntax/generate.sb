@@ -29,8 +29,12 @@ module SyntaxGenerator
 // 'Name = number', a quoted spelling after it in SyntaxKinds.txt
 // ('PlusToken = 240 "+"', '\\' and '\"' escaped), and a '//' comment after
 // that, with any spaces between; anything else is an error. A line of a
-// comment alone, or blank, is skipped.
+// comment alone, or blank, is skipped. No name and no number is in a list
+// twice, each node of Syntax.xml is a kind of SyntaxKinds.txt, and each kind
+// is a node of Syntax.xml unless its name says it is a token, trivia or a
+// keyword: nothing is written where one is not so.
 
+import Sable.Collections
 import Sable.IO
 import Sable.Serialize.Xml
 import Sable.Text
@@ -38,11 +42,13 @@ import Sable.Text
 let directory = "compiler/src/Syntax/"
 
 /// A line of SyntaxKinds.txt or ErrorCodes.txt: a kind's or a code's name,
-/// its number as written, and a kind's spelling, none if it has none.
+/// its number as written, a kind's spelling, none if it has none, and the
+/// line it is on.
 struct Member {
     let name: String
     let number: String
     let text: String?
+    let line: Int
 }
 
 /// What the file is wrong in, and where.
@@ -67,6 +73,8 @@ fn afterSpaces(_ chars: Char[], _ at: Int) -> Int {
 /// The members a list's text has, in order.
 fn members(_ list: String, _ file: String) throws(Malformed) -> Member[] {
     var all: Member[] = []
+    var names: Dictionary<String, Int> = [:]
+    var numbers: Dictionary<Int, Member> = [:]
     var number = 0
     for raw in list.split("\n") {
         number += 1
@@ -128,10 +136,50 @@ fn members(_ list: String, _ file: String) throws(Malformed) -> Member[] {
             throw Malformed(message: "\(file):\(number): neither a spelling nor a comment after the number: \(line)")
         }
 
-        all.append(Member(name: name.toString(), number: digits.build(), text: text))
+        let member = Member(name: name.toString(), number: digits.build(), text: text, line: number)
+        if let first = names[member.name] {
+            throw Malformed(message: "\(file):\(number): '\(member.name)' is on line \(first) already")
+        }
+
+        guard let value = try? Int.parse(member.number), value <= Int(U16.max) else {
+            throw Malformed(message: "\(file):\(number): \(member.number) is past \(U16.max), the greatest number there is")
+        }
+
+        if let first = numbers[value] {
+            throw Malformed(message: "\(file):\(number): \(value) is the number of '\(first.name)' already, on line \(first.line)")
+        }
+
+        names[member.name] = number
+        numbers[value] = member
+        all.append(member)
     }
 
     return all
+}
+
+/// Holds the kinds and the grammar's nodes to each other: a node that is no
+/// kind would be left out, and a kind that is a node's by its name but has
+/// none would be written as a token.
+fn checkNodes(_ schema: XmlDocument, _ kinds: Member[]) throws(Malformed) {
+    let names = Set(kinds.map { $0.name })
+    var nodes = Set<String>()
+    for element in schema.root.elements("Node") {
+        let kind = attribute(element, "Kind")
+        if !names.contains(kind) {
+            throw Malformed(message: "Syntax.xml: the node '\(attribute(element, "Name"))' is of the kind '\(kind)', which is not in SyntaxKinds.txt")
+        }
+
+        if !nodes.insert(kind) {
+            throw Malformed(message: "Syntax.xml: two nodes are of the kind '\(kind)'")
+        }
+    }
+
+    for kind in kinds where !nodes.contains(kind.name) {
+        let isLeaf = kind.name == "None" || kind.name == "EndOfFile" || ["Token", "Trivia", "Keyword"].contains(where: { kind.name.hasSuffix($0) })
+        if !isLeaf {
+            throw Malformed(message: "SyntaxKinds.txt:\(kind.line): '\(kind.name)' has no node in Syntax.xml, and its name does not end in Token, Trivia or Keyword")
+        }
+    }
 }
 
 /// A spelling as a string literal's contents: '\' and '"' escaped.
@@ -473,6 +521,12 @@ fn main() -> Int {
     var files: (name: String, content: String)[] = []
     do {
         let schema = try Xml.parse(schemaText)
+        do {
+            try checkNodes(schema, kinds)
+        } catch {
+            return fail(error.description())
+        }
+
         files.append((name: "Sable.g.sb", content: syntax(schema, kinds)))
     } catch {
         return fail("Syntax.xml: \(error.description())")

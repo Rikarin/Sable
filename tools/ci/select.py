@@ -71,7 +71,7 @@ git_environment.leave_repository()
 FULL_LABEL = "ci:full"
 
 # Each OS's shards in a full run: what ci.yml's matrices had.
-COMPILER_SHARDS = {"ubuntu-24.04": 3, "macos-15": 6, "windows-2025": 3}
+COMPILER_SHARDS = {"ubuntu-24.04": 6, "macos-15": 6, "windows-2025": 6}
 LIBRARY_SHARDS = {"ubuntu-24.04": 4, "macos-15": 5, "windows-2025": 4}
 # The Linux shard that runs the case needing clang 20, in a full run.
 CLANG20_CASE = "tests/compiler/codegen/vectorization-tests.sb"

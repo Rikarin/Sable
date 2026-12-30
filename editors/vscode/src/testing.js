@@ -95,6 +95,7 @@ function register(context) {
         return;
       }
 
+      const base = await sable.pathRoot(root);
       item.error = undefined;
       /** Suite → its item. @type {Map<string, vscode.TestItem>} */
       const suites = new Map();
@@ -115,7 +116,7 @@ function register(context) {
         const at = Number(lineNumber) - 1;
         /** @param {string} id @param {string} label */
         const create = (id, label) => {
-          const test = controller.createTestItem(`${root}::${id}`, label, vscode.Uri.file(path.resolve(root, file)));
+          const test = controller.createTestItem(`${root}::${id}`, label, vscode.Uri.file(path.resolve(base, file)));
           test.range = new vscode.Range(at, 0, at, 0);
           test.tags = (described.tags ?? []).map((tag) => new vscode.TestTag(tag));
           if (skip !== undefined) {
@@ -127,7 +128,7 @@ function register(context) {
 
         let suite = suites.get(suiteName);
         if (!suite) {
-          suite = controller.createTestItem(`${root}::suite ${suiteName}`, suiteName, vscode.Uri.file(path.resolve(root, file)));
+          suite = controller.createTestItem(`${root}::suite ${suiteName}`, suiteName, vscode.Uri.file(path.resolve(base, file)));
           suites.set(suiteName, suite);
         }
 
@@ -359,7 +360,7 @@ async function runTests(controller, packages, request, token, measure = false) {
       const args = all ? ["test", "--json"] : ["test", ...byName.keys(), "--exact", "--json"];
       const output = await runPackage(run, root, measure ? [...args, "--coverage"] : args, byName, token);
       if (measure && !token.isCancellationRequested) {
-        coverage.report(run, root, output);
+        coverage.report(run, root, await sable.pathRoot(root), output);
       }
     }
   } finally {

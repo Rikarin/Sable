@@ -108,11 +108,11 @@ function label(branch, onLine) {
  * statement per line that has code, each with the outcomes of the
  * decisions on it.
  * @param {LcovRecord} record
- * @param {string} root The directory the run was in, which a relative path is from.
+ * @param {string} base The directory a relative path is from (`sable.pathRoot`).
  * @returns {{ coverage: any, details: any[] }}
  */
-function toFileCoverage(record, root) {
-  const uri = vscode.Uri.file(path.resolve(root, record.file));
+function toFileCoverage(record, base) {
+  const uri = vscode.Uri.file(path.resolve(base, record.file));
 
   /** @type {Map<number, LcovBranch[]>} */
   const byLine = new Map();
@@ -154,10 +154,11 @@ function isSupported() {
  * wrote, as its output says where; nothing when it wrote none.
  * @param {any} run The test run.
  * @param {string} root
+ * @param {string} base The directory the report's paths are from (`sable.pathRoot`).
  * @param {string} output What `sable test --coverage` printed.
  * @returns {number} How many files were reported.
  */
-function report(run, root, output) {
+function report(run, root, base, output) {
   const file = lcovPath(root, output);
   if (!file || !fs.existsSync(file)) {
     return 0;
@@ -165,7 +166,7 @@ function report(run, root, output) {
 
   const records = parseLcov(fs.readFileSync(file, "utf8"));
   for (const record of records) {
-    const { coverage, details } = toFileCoverage(record, root);
+    const { coverage, details } = toFileCoverage(record, base);
     detailed.set(coverage, details);
     run.addCoverage(coverage);
   }

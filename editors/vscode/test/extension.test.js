@@ -1290,3 +1290,121 @@ test("the sable is the installed toolchain's, never a build of the workspace's",
     assert.equal(chosen.modules.sable.binary(), path.join(workspace, "compiler", "target", "release", "sable"));
   });
 });
+
+/** A cancellation token, and `cancel()` for it. */
+function cancellation() {
+  const listeners = new Set();
+  const token = {
+    isCancellationRequested: false,
+    onCancellationRequested: (listener) => {
+      listeners.add(listener);
+      return { dispose: () => listeners.delete(listener) };
+    },
+  };
+  return {
+    token,
+    listeners,
+    cancel() {
+      token.isCancellationRequested = true;
+      [...listeners].forEach((listener) => listener());
+    },
+  };
+}
+
+/**
+ * Has node answer for `sable` in a directory, on every system: `sable.path`
+ * is node, and `sable test ...` runs the script `test` there. Each script
+ * has `args`, what follows the command, `print(object)` for a line of JSON,
+ * and records its call for `calls()`.
+ * @param {string} directory
+ * @param {Record<string, string>} commands
+ */
+function answering(directory, commands) {
+  const log = path.join(scratch("sable-calls-"), "calls.log");
+  for (const [command, body] of Object.entries(commands)) {
+    fs.writeFileSync(path.join(directory, command), `"use strict";
+const fs = require("fs");
+const path = require("path");
+const args = process.argv.slice(2);
+const print = (object) => fs.writeSync(1, JSON.stringify(object) + "\\n");
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify([${JSON.stringify(command)}, ...args]) + "\\n");
+${body}
+`);
+  }
+
+  return () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : []);
+}
+
+/** Every test under a controller's items, by its name. */
+function testsOf(controller) {
+  const found = new Map();
+  const walk = (item) => {
+    if (item.children.size === 0 && item.id.includes("::")) {
+      found.set(item.id.slice(item.id.indexOf("::") + 2), item);
+    }
+
+    item.children.forEach(walk);
+  };
+  controller.items.forEach(walk);
+  return found;
+}
+
+test("in a member of a workspace, tests, coverage and a task's diagnostics are on the files they are of", async () => {
+  const WORKSPACE = "let workspace = Workspace { members: [\"crates/*\"] }\n";
+  const root = tree({
+    "workspace.sb": WORKSPACE,
+    "crates/lib/package.sb": PACKAGE,
+    "crates/lib/src/lib.sb": "module Lib\n",
+    "crates/lib/tests/lib.sb": "module LibTests\n",
+    // Below a workspace that does not list it: a package of its own.
+    "alone/package.sb": PACKAGE,
+    "alone/tests/alone.sb": "module AloneTests\n",
+  });
+  const lib = path.join(root, "crates", "lib");
+  const alone = path.join(root, "alone");
+  const treeOf = (at) => `print({ root: ${JSON.stringify(at)}, members: [] });`;
+  answering(lib, {
+    tree: treeOf(root),
+    test: `if (args.includes("--list")) {
+  print({ type: "test", name: "LibTests.two", file: "crates/lib/tests/lib.sb", line: 8, suite: "LibTests", tags: [] });
+} else {
+  print({ type: "testFinished", name: "LibTests.two", outcome: "passed", milliseconds: 1 });
+  fs.mkdirSync("../../target/coverage", { recursive: true });
+  fs.writeFileSync("../../target/coverage/lcov.info", "SF:crates/lib/src/lib.sb\\nDA:3,1\\nend_of_record\\n");
+  console.log("coverage: 100% of lines (1 of 1), 100% of branches (0 of 0); ../../target/coverage/lcov.info");
+}`,
+    check: 'console.log("error[S3004]: wrong\\n --> crates/lib/src/lib.sb:3:5\\n"); process.exitCode = 1;',
+  });
+  answering(alone, {
+    tree: treeOf(alone),
+    test: 'print({ type: "test", name: "AloneTests.one", file: "tests/alone.sb", line: 2, suite: "AloneTests", tags: [] });',
+  });
+  const { modules, recorded } = load({ folders: [root], settings: { "sable.path": process.execPath } });
+  modules.testing.register(context(root));
+  modules.build.register(context(root));
+  const [controller] = recorded.controllers;
+  await controller.resolveHandler(undefined);
+  const tests = testsOf(controller);
+  assert.equal(tests.get("LibTests.two").uri.fsPath, path.join(lib, "tests", "lib.sb"));
+  assert.equal(tests.get("AloneTests.one").uri.fsPath, path.join(alone, "tests", "alone.sb"));
+
+  const profile = controller.profiles.find((p) => p.kind === 3);
+  await profile.handler({ include: [tests.get("LibTests.two")], exclude: [] }, cancellation().token);
+  assert.deepEqual(controller.runs[0].coverage.map((c) => c.uri.fsPath), [path.join(lib, "src", "lib.sb")]);
+
+  const listed = recorded.diagnostics.get("sable build");
+  const run = async (args, cwd) => {
+    const terminal = await modules.build.execution(process.execPath, args, cwd).callback();
+    await new Promise((resolve) => {
+      terminal.onDidClose(resolve);
+      terminal.open();
+    });
+  };
+  await run(["check"], lib);
+  assert.deepEqual([...listed.keys()], [path.join(lib, "src", "lib.sb")]);
+
+  // A file checked on its own is named from where sable runs.
+  fs.writeFileSync(path.join(lib, "check"), 'console.log("error[S3004]: wrong\\n --> loose.sb:1:1\\n");');
+  await run(["check", "loose.sb"], lib);
+  assert.deepEqual([...listed.keys()], [path.join(lib, "loose.sb")]);
+});

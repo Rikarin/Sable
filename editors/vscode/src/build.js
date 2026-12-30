@@ -12,7 +12,9 @@
 
 const vscode = require("vscode");
 const cp = require("child_process");
+const fs = require("fs");
 const path = require("path");
+const sable = require("./sable");
 
 /** @typedef {{ file: string, line: number, column: number, severity: string, code: string | undefined, message: string }} Found */
 
@@ -61,13 +63,13 @@ function isBuildOnly(code) {
 /**
  * The diagnostics in what sable printed: a `severity[S####]: message` line,
  * then its ` --> file:line:column` (what `$sable` matches), the file
- * resolved against the task's directory. A diagnostic without a code is
+ * resolved against `base`, the directory they are named from. A diagnostic without a code is
  * read too, where one has a place.
  * @param {string} output
- * @param {string} cwd
+ * @param {string} base
  * @returns {Found[]}
  */
-function parse(output, cwd) {
+function parse(output, base) {
   const found = [];
   /** @type {{ severity: string, code: string | undefined, message: string } | undefined} */
   let pending;
@@ -80,12 +82,26 @@ function parse(output, cwd) {
 
     const place = /^\s*--> (.+):(\d+):(\d+)$/.exec(line);
     if (place && pending) {
-      found.push({ ...pending, file: path.resolve(cwd, place[1]), line: Number(place[2]), column: Number(place[3]) });
+      found.push({ ...pending, file: path.resolve(base, place[1]), line: Number(place[2]), column: Number(place[3]) });
       pending = undefined;
     }
   }
 
   return found;
+}
+
+/**
+ * The directory a command's diagnostics name files from: where it runs for
+ * one given a file or a directory, else the package's or its workspace's.
+ * @param {string[]} args
+ * @param {string} cwd
+ * @returns {Promise<string>}
+ */
+async function baseOf(args, cwd) {
+  const isDirectory = (/** @type {string} */ given) => fs.statSync(path.resolve(cwd, given), { throwIfNoEntry: false })?.isDirectory() === true;
+  // What follows an option may be its value: '-p app' is no directory.
+  const loose = args.some((arg, i) => i > 0 && !arg.startsWith("-") && (arg.endsWith(".sb") || (!args[i - 1].startsWith("-") && isDirectory(arg))));
+  return loose ? cwd : sable.pathRoot(cwd);
 }
 
 /**
@@ -201,8 +217,8 @@ function terminal(binary, args, cwd) {
         written.fire(`${error.message}\r\n`);
         closed.fire(1);
       });
-      child.on("close", (code) => {
-        publish(`${cwd}\n${args[0]}`, parse(output, cwd));
+      child.on("close", async (code) => {
+        publish(`${cwd}\n${args[0]}`, parse(output, await baseOf(args, cwd)));
         closed.fire(code ?? 1);
       });
     },

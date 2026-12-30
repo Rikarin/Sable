@@ -239,6 +239,65 @@ function packageRoot(uri) {
 }
 
 /**
+ * What `sable tree --json` says of the packages a directory is of, or
+ * undefined where it fails.
+ * @param {string} directory
+ * @param {{ locked?: boolean }} [options] locked: leave the lock file alone, and fail if it is out of date
+ * @returns {Promise<import("./packages").Tree | undefined>}
+ */
+async function tree(directory, options = {}) {
+  try {
+    const { code, stdout } = await run(["tree", "--json", ...(options.locked ? ["--locked"] : [])], { cwd: directory });
+    return code === 0 ? JSON.parse(stdout) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Whether two paths name one place: on Windows, whatever their case (VS
+ * Code writes a drive's letter small).
+ * @param {string} a
+ * @param {string} b
+ */
+function samePath(a, b) {
+  const [left, right] = [path.resolve(a), path.resolve(b)];
+  return process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
+}
+
+/**
+ * The directory the files are named from in what `sable` prints of the
+ * package `directory` is in: the root of the workspace the package is a
+ * member of, else the package's own. A `workspace.sb` above need not have
+ * the package as a member, so where there is one, sable is asked.
+ * @param {string} directory
+ * @returns {Promise<string>}
+ */
+async function pathRoot(directory) {
+  const above = [];
+  for (let next = path.resolve(directory); ; next = path.dirname(next)) {
+    above.push(next);
+    if (path.dirname(next) === next) {
+      break;
+    }
+  }
+
+  const has = (/** @type {string} */ at, /** @type {string} */ name) => fs.existsSync(path.join(at, name));
+  const nearest = above.findIndex((d) => has(d, "package.sb") || has(d, "workspace.sb"));
+  if (nearest < 0) {
+    return directory;
+  }
+
+  const workspace = above.slice(nearest).find((d) => has(d, "workspace.sb"));
+  if (!workspace || workspace === above[nearest]) {
+    return above[nearest];
+  }
+
+  const root = (await tree(directory, { locked: true }))?.root;
+  return root === undefined ? workspace : above.find((d) => samePath(d, root)) ?? root;
+}
+
+/**
  * Whether a manifest describes a package: every package.sb does; a
  * workspace.sb does not.
  * @param {string} manifest
@@ -282,4 +341,4 @@ function packageName(root) {
   return declaredName(root)?.split("/").pop();
 }
 
-module.exports = { binary, folderOf, channel, logged, run, stream, packageRoot, packageName, declaredName, isPackage, manifestIn, MANIFEST_GLOB };
+module.exports = { binary, folderOf, channel, logged, run, stream, packageRoot, packageName, declaredName, isPackage, manifestIn, tree, samePath, pathRoot, MANIFEST_GLOB };

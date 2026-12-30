@@ -198,7 +198,7 @@ Everywhere else each one is a name, so it may be any of these: a `let` or
 `var`, local, global or a property's, and its uses (`self.open`, `x.any`);
 a pattern's binding (`case let open`, `if let any = …`, `let (get, set) =
 pair`, `for open in xs`); a parameter, its external label, or a closure's
-(`any => any + 1`); a function's or a method's name and its calls; an enum's
+(`{ any in any + 1 }`); a function's or a method's name and its calls; an enum's
 or a union's case; an argument's label (`f(open: 1)`). `let any: Int` is a
 name and `let x: any P` the existential: what decides is whether a type is
 wanted where the word stands.

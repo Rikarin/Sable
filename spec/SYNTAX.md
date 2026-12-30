@@ -781,7 +781,7 @@ left at all.
 ```sable
 fn outer() {
     fn helper(x: Int) -> Int => x + 1     // captures nothing: a plain function
-    let f = (x: Int) => x + offset        // captures 'offset': a closure
+    let f = { (x: Int) in x + offset }    // captures 'offset': a closure
 }
 ```
 
@@ -3393,11 +3393,11 @@ other end.
 ## 17. Closures
 
 ```sable
-let double = (x: Int) => x * 2
-let add    = (a: Int, b: Int) => a + b
-let noop   = () => { }
+let double = { (x: Int) in x * 2 }
+let add    = { (a: Int, b: Int) in a + b }
+let noop   = { }
 
-items.map(x => x.name)                      // types inferred
+items.map { x in x.name }                    // types inferred
 items.filter { $0.isActive }                // trailing closure, positional params
 items.sorted { a, b in a.score > b.score }  // trailing closure, named params
 
@@ -3411,13 +3411,13 @@ withLock(mutex) {
 // of it: it is not inferred from the body, and elsewhere a 'try' in one is
 // S3033. Never 'rethrows': a closure's type says what it throws.
 let parse = { (s: String) throws(ParseError) -> Int in try Int.parse(s) }
-let check = (s: String) throws(ParseError) => try validate(s)
+let check = { (s: String) throws(ParseError) in try validate(s) }
 
 // A closure is async where the context wants an async function, or where it
 // says 'async' before 'throws', as a function type does: then it is async
 // even if it never awaits, and converts to no function type that is not.
 let next  = { (x: Int) async throws(E) -> Int in try await step(x) }
-let ready = () async => true
+let ready = { () async in true }
 
 // After the first trailing closure, more, each with its parameter's label,
 // starting on the line the one before ends on
@@ -3506,7 +3506,7 @@ Closures capture by reference for `var`, by value for `let`, with an explicit
 capture list to override:
 
 ```sable
-let c = [weak self, count = localCount] (x: Int) => {
+let c = [weak self, count = localCount] { (x: Int) in
     guard let self else { return 0 }
     return self.total + count + x
 }

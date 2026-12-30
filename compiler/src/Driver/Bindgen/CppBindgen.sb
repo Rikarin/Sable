@@ -466,6 +466,10 @@ final class CppModel {
     /// The templates, unions and variables no class has, which are not bound.
     var leftOut: CppLeftOut[] = []
 
+    /// The classes and enums C++ gives no name, by id, and where each is: a
+    /// typedef may name one, 'typedef struct { int a; } Plain;'.
+    var unnamed: [String: (ClangNode, String?)] = [:]
+
     /// The scope each namespace and class is, by id, and whether each class and
     /// enum declared is public: one defined outside its class, 'class
     /// Outer::Inner { }', is of the class, and as public as it is there.
@@ -564,23 +568,12 @@ final class CppModel {
         }
 
         let tag = ClangJson.string(node, "tagUsed")
-        if kind == "CXXRecordDecl", let q = qualified, ClangJson.has(node, "completeDefinition"), !ClangJson.has(node, "isImplicit"), tag == "class" || tag == "struct" {
-            if classes[q] == none {
-                classes[q] = CppClassInfo(q, name!, scope, node, at, visible)
-            }
-
-            scopes[ClangJson.id(node)] = q
-
-            var access = tag == "struct"
-            for member in ClangJson.objects(node, "inner") {
-                if ClangJson.kind(member) == "AccessSpecDecl" {
-                    access = ClangJson.string(member, "access") == "public"
-                }
-
-                walk(member, q, visible && access)
-            }
-
+        if let q = qualified, let given = name, declares(node, q, given, scope, at, visible) {
             return
+        }
+
+        if qualified == none && (kind == "CXXRecordDecl" || kind == "EnumDecl") {
+            unnamed[ClangJson.id(node)] = (node, at)
         }
 
         if visible, let q = qualified {
@@ -613,16 +606,20 @@ final class CppModel {
             return
         }
 
-        if kind == "EnumDecl", let q = qualified, ClangJson.has(node, "inner") {
-            if enums[q] == none {
-                enums[q] = CppEnumInfo(q, name!, node, at, visible)
+        if kind == "TypedefDecl" || kind == "TypeAliasDecl", let q = qualified, let type = ClangJson.get(node, "type"), ClangJson.isObject(type) {
+            // The name of the class or enum it is of, where that has none of its own.
+            if let id = Bindgen.taggedId(node), let (tagged, place) = unnamed[id], ["RecordType", "EnumType", "ElaboratedType"].contains(ClangJson.kind(ClangJson.at(ClangJson.get(node, "inner"), 0)) ?? "") {
+                unnamed[id] = none
+                let before = file
+                file = place
+                let bound = declares(tagged, q, name!, scope, place, visible)
+                file = before
+                if bound {
+                    skip(node)
+                    return
+                }
             }
 
-            skip(node)
-            return
-        }
-
-        if kind == "TypedefDecl" || kind == "TypeAliasDecl", let q = qualified, let type = ClangJson.get(node, "type"), ClangJson.isObject(type) {
             aliasesById[ClangJson.id(node)] = (type, scope)
             if aliasesByName[q] == none {
                 aliasesByName[q] = (type, scope)
@@ -647,6 +644,41 @@ final class CppModel {
         }
 
         skip(node)
+    }
+
+    /// Notes a class or an enum defined by the name, with what it has in it.
+    /// Whether it is one.
+    fn declares(_ node: ClangNode, _ q: String, _ name: String, _ scope: String, _ at: String?, _ visible: Bool) -> Bool {
+        let kind = ClangJson.kind(node)
+        let tag = ClangJson.string(node, "tagUsed")
+        if kind == "CXXRecordDecl" && ClangJson.has(node, "completeDefinition") && !ClangJson.has(node, "isImplicit") && (tag == "class" || tag == "struct") {
+            if classes[q] == none {
+                classes[q] = CppClassInfo(q, name, scope, node, at, visible)
+            }
+
+            scopes[ClangJson.id(node)] = q
+            var access = tag == "struct"
+            for member in ClangJson.objects(node, "inner") {
+                if ClangJson.kind(member) == "AccessSpecDecl" {
+                    access = ClangJson.string(member, "access") == "public"
+                }
+
+                walk(member, q, visible && access)
+            }
+
+            return true
+        }
+
+        if kind == "EnumDecl" && ClangJson.has(node, "inner") {
+            if enums[q] == none {
+                enums[q] = CppEnumInfo(q, name, node, at, visible)
+            }
+
+            skip(node)
+            return true
+        }
+
+        return false
     }
 
     fn walkInner(_ node: ClangNode, _ scope: String, _ visible: Bool) {
@@ -953,6 +985,10 @@ final class CppModel {
 
         if let (aliased, aliasScope) = lookup(aliasesByName, named, scope) {
             let inner = ClangJson.string(aliased, "desugaredQualType") ?? ClangJson.string(aliased, "qualType") ?? ""
+            if CppModel.stripQualifiers(inner) == named {
+                return .no("'\(named)', which these headers only declare")
+            }
+
             let suffix = form == .Reference ? " &" : form == .Pointer ? " *" : ""
             // The 'const' of an alias of a pointer is the pointer's, so it goes after.
             var made = spelling(inner + (isConst ? " const" : "") + suffix, aliasScope, depth + 1)

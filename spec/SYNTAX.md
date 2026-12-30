@@ -362,6 +362,8 @@ T[8]                // exactly 8, its elements inline where the array is;
                     // made from a literal of 8 or one value repeated, T[8](repeating: v)
 T[..64]             // room for 64 inline, growing and shrinking within it
                     // (k in T[k], T[..k]: a literal, a const, or a value parameter; docs/03 §3.4)
+                    // where a U8[..k] or a U8[] is wanted, a string literal is
+                    // its UTF-8 bytes; more than k of them is S3004
 T[:]                // slice view
                     // (the '?' of 'T?[]' and 'T?[:]' touches its type:
                     // 'c ? [] : a' is a conditional)
@@ -4226,7 +4228,8 @@ let site = #embed(directory: "wwwroot", bytes: true)  // [(path: String, bytes: 
 `(path: String, text: String)` literals in the ordinal order of their paths,
 each path relative to the directory and written with `/`. With `bytes: true`
 last, a file is its bytes as they are, a `U8[]` of literals (a constant,
-in read-only memory), and a directory's files are `(path: String, bytes:
+in read-only memory; where a `U8[k]` is wanted, k of them, and where a
+`U8[..k]`, at most k, else S3004), and a directory's files are `(path: String, bytes:
 U8[])`: what is not text, images and fonts, is embedded so. The glob is
 `Sable.IO`'s `Glob`, and matches what it matches: `*` is any run of characters
 in a name, `?` any one, `[a-z]` one of those, `{md,txt}` either, and `**` any

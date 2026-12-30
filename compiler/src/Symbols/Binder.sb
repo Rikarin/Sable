@@ -2459,6 +2459,30 @@ public final class Binder {
             return expression
         }
 
+        // A string literal is its UTF-8 bytes where those are wanted (#2662).
+        if kind == .LiteralTyping, let literal = expression as? BoundLiteral, let array = target as? ArrayTypeSymbol, let value = literal.value, case .Token(let token) = value, case .Text(let text) = token {
+            let bytes = U8[](text.utf8)
+            guard holds(array, bytes.count, "and this literal is \(Binder.plural(bytes.count, "byte")) of UTF-8", syntax) else {
+                return BoundError(syntax, [expression])
+            }
+
+            let made = BoundArray(syntax, array, bytes: bytes)
+            if syntax == expression.syntax {
+                bound[syntax] = made
+            }
+
+            return made
+        }
+
+        // What '#embed' gives has as many elements as there are bytes, or
+        // files (#2431).
+        if kind == .LiteralTyping, let embedded = expression as? BoundArray, BuiltinExpressionSyntax.cast(embedded.syntax) != none, let array = target as? ArrayTypeSymbol {
+            let count = embedded.bytes?.count ?? embedded.elements.count
+            guard holds(array, count, "and what is embedded has \(count)", syntax) else {
+                return BoundError(syntax, [expression])
+            }
+        }
+
         // A function where one of a type it is a subtype of is wanted: a
         // closure that converts what goes in and out.
         if kind == .Upcast, let thunk = convertFunction(expression, target, syntax) {
@@ -2534,6 +2558,22 @@ public final class Binder {
         }
 
         return converted
+    }
+
+    /// Whether an array of its type can hold as many elements as a literal
+    /// has, S3004 where it cannot: a 'T[k]' holds k, a 'T[..k]' at most k.
+    /// 'has' says how many the literal has.
+    fn holds(_ array: ArrayTypeSymbol, _ count: Int, _ has: String, _ syntax: SyntaxNode) -> Bool {
+        guard let capacity = array.capacity else {
+            return true
+        }
+
+        if array.arrayKind == .Fixed ? count == Int(capacity) : count <= Int(capacity) {
+            return true
+        }
+
+        error(.ERR_TypeMismatch, syntax.span, "'\(array.toDisplayString())' holds \(array.arrayKind == .Fixed ? "exactly" : "at most") \(Binder.plural(Int(capacity), "element")), \(has)")
+        return false
     }
 
     /// For a message that a value is of no one type of a union: the several

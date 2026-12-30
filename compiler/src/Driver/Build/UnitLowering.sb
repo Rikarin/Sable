@@ -1,0 +1,617 @@
+module Main
+
+// The fourth step of a pass of a build compiled separately
+// (IncrementalBuild.pass): each unit compiled now lowered, in the order they
+// need one another, and its objects made while the next is.
+
+import Compiler.CodeGen
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+
+/// How one unit is lowered and where what that makes goes.
+struct UnitWork {
+    let unit: BuildUnit
+
+    /// Whether the program starts in it.
+    let entry: Bool
+    let leads: Bool
+    let order: OrderRecord?
+
+    /// Its settings, and where a library's records are.
+    let compiling: BuildSettings
+    let records: String
+    let compiler: LibraryCompiler?
+
+    /// Whether it is kept in parts, and what they are written by, unoptimized
+    /// or optimized.
+    let keepsParts: Bool
+    let parts: UnitPartsContext?
+    let split: UnitPartsContext?
+    let taking: PartsCompiler?
+
+    init(_ unit: BuildUnit, _ keys: UnitKeys, _ made: LibrariesMade) {
+        let settings = keys.settings
+        let partsContext = keys.partsContext
+        let target = settings.native.targetOrHost
+        let pool = made.pool
+        self.unit = unit
+        let entry = unit === keys.own[0]
+        // A plugin's units start with the plugin; a patch's sets up
+        // no global: the program's are live (#243, #324).
+        let leads = settings.library != none && entry && !settings.hotPatch
+        let order = entry && !settings.hotPatch ? OrderRecord.of(keys.interfaces, keys.request.settingsKey, keys.standard.contentHash, keys.request.sources) : none
+
+        // A library's parts are compiled as they are written, its
+        // records beside their objects until its entry is made.
+        let records = unit.isLibrary ? Path.join(made.staging, unit.entry!.hash) : ""
+        let compiling = unit.isLibrary ? settings.compiling(isLocal: unit.isLocal) : settings
+        // A shared library's of a package on disk is in parts too,
+        // kept as the program's are: a changed line of it compiles the
+        // parts it reaches (#6588).
+        let keepsParts = !unit.isLibrary || settings.makesShared && unit.isLocal && (settings.inParts || settings.splitsOptimized && !settings.debug)
+        var compiler: LibraryCompiler? = none
+        if let library = unit.library {
+            _ = try? Directory.create(records, recursive: true)
+            if !keepsParts || partsContext == none {
+                compiler = LibraryCompiler(library, compiling.native, target, unit: unit.name, records, pool)
+            }
+        }
+
+        // One of the program's own, in parts, is too: but for those
+        // written of what a change reached, which is done again where
+        // it reached more. The first time, in groups of files, or
+        // whole where it is small.
+        let context = keepsParts ? partsContext : none
+        let isFirst = context.map { !$0.seen(unit.name) } ?? false
+        let parts = settings.inParts && !isFirst ? context : none
+        let split = settings.splitsOptimized && (!isFirst || unit.isLibrary) ? context : none
+        let taking = context.map { PartsCompiler($0, settings.native, unit.packageName, unit.name, pool, isFirst: isFirst) }
+        self.entry = entry
+        self.leads = leads
+        self.order = order
+        self.compiling = compiling
+        self.records = records
+        self.compiler = compiler
+        self.keepsParts = keepsParts
+        self.parts = parts
+        self.split = split
+        self.taking = taking
+    }
+}
+
+/// The units compiled now as they are lowered.
+final class UnitLowering {
+    let keys: UnitKeys
+    let stale: StaleUnits
+    let checked: UnitChecking
+    let made: LibrariesMade
+    let compilation: Compilation
+    let index: SilProgram
+    let embedded: Dictionary<String, String>
+
+    /// What root inference said of the functions of the units kept, and of
+    /// each unit as it is lowered, for those lowered after it to check their
+    /// calls against (#1057).
+    var promised: Dictionary<String, String> = [:]
+
+    /// The units in the order they are lowered, and how many were begun; and
+    /// those lowered once more, by name.
+    var ordered: BuildUnit[]
+    var at = 0
+    var retried = Set<String>()
+
+    init(_ checked: UnitChecking, _ compilation: Compilation) {
+        let keys = checked.keys
+        let stale = checked.stale
+        self.keys = keys
+        self.stale = stale
+        self.checked = checked
+        made = stale.made
+        self.compilation = compilation
+        let own = keys.own
+        let units = keys.units
+        let settings = keys.settings
+        let partsContext = keys.partsContext
+        let sources = keys.request.sources
+        let settingsKey = keys.request.settingsKey
+        let timings = keys.request.timings
+        let program = sources.program
+        let checking = checked.checking
+        // What a function or a property of type 'some P' hides is what its
+        // body gives, which code using one is lowered with: of a unit
+        // that is kept too, whose interface has that body (#2931).
+        for tree in program where !checking.contains(tree) && !compilation.isFromInterface(tree) && InterfaceFingerprint.hidesResults(tree) {
+            compilation.getSemanticModel(tree).bindReleased()
+        }
+
+        index = timings == none ? .index(compilation) : timings!.measure("index", { SilProgram.index(compilation) })
+        // A library's files are named the same in every program, and
+        // their text goes in its debug information.
+        var libraryTrees: SourceFile[] = []
+        var ownNonLibrary: SourceFile[] = []
+        for unit in units {
+            if unit.isLibrary {
+                libraryTrees.append(contentsOf: unit.trees)
+            } else {
+                ownNonLibrary.append(contentsOf: unit.trees)
+            }
+        }
+
+        embedded = Pipeline.embeddedSources(libraryTrees, ownNonLibrary)
+
+        // What every part's code depends on, the build's settings; and
+        // the text of the other units' files the debug information
+        // carries, by name, of which a part is keyed by those it names.
+        if let context = partsContext {
+            context.salt = IncrementalBuild.hash(settingsKey)
+            if settings.debug {
+                for (path, text) in embedded {
+                    context.embedded[path] = IncrementalBuild.hash(text)
+                }
+            }
+        }
+
+        ordered = IncrementalBuild.loweringOrder(stale.stale, own)
+
+        for unit in units {
+            if unit.cached {
+                promised.merge(unit.promises, uniquingKeysWith: { _, later in later })
+            }
+        }
+    }
+
+    /// Lowers them. Each unit's objects are begun as the unit is emitted, and
+    /// made while the next is lowered. A unit that could not be compiled is
+    /// said after the loop: a later unit that cannot be lowered on its own
+    /// falls back to the whole program first, and one that has errors says
+    /// them.
+    ///
+    /// The units of a package cut into several call one another, so one of
+    /// them is lowered before another whose functions it calls and takes the
+    /// worst of them. One refused so is lowered once more after the others of
+    /// the program's own, before the unit the program starts in, against what
+    /// they said; they are checked against what it said the first time (#996).
+    ///
+    /// What the pass gives where a unit is not compiled, or where what was
+    /// compiled asks for more; none where the program is to be linked.
+    fn lowerAll() -> BuildOutcome? {
+        let timings = keys.request.timings
+        let steps = BuildSteps.current
+        while at < ordered.count {
+            let unit = ordered[at]
+            at += 1
+            steps.of(unit.packageName, unit: unit.name)
+            // Which units were lowered, for '--timings' to say.
+            timings?.count("lowered: \(unit.name)")
+            let work = UnitWork(unit, keys, made)
+            let (lowered, recorded) = lower(work)
+            for type in lowered.unit?.foreign ?? SortedSet() {
+                timings?.count("not laid out in \(unit.name), which cannot name it: \(type)")
+            }
+
+            if waits(unit, lowered) {
+                continue
+            }
+
+            if let outcome = refusal(work, lowered) ?? write(work, lowered, recorded) {
+                return outcome
+            }
+        }
+
+        return finish()
+    }
+
+    /// Lowers a unit; and whether the front record has it already.
+    private fn lower(_ work: UnitWork) -> (lowered: LoweredUnit, recorded: Bool) {
+        let unit = work.unit
+        let own = keys.own
+        let plans = keys.plans
+        let standard = keys.standard
+        let settings = keys.settings
+        let sources = keys.request.sources
+        let timings = keys.request.timings
+        let fronts = checked.fronts
+        let keeping = checked.keeping
+        sources.references = work.order?.references
+        let settles = { (plan: KeptPlan, info: SilUnitInfo) in
+            fronts.add(unit.name, compilation, unit.trees, roots: info.roots, relied: info.relied, layouts: info.layouts, timings, keeping: plan)
+        }
+
+        let promises = retried.contains(unit.name) ? promised : IncrementalBuild.promisesBefore(unit, own, promised)
+        // Of a unit kept in parts, what is lowered again has none of its parts
+        // written as it is lowered: it may be lowered once more.
+        let lowerIt = { (plan: KeptPlan?, again: Bool) in
+            IncrementalBuild.lower(
+                compilation, index, unit.trees, unit.isLibrary, work.compiling, embedded, timings,
+                sees: work.entry && !unit.isLibrary ? none : IncrementalBuild.filesSeen(unit, own, plans, standard), asked: IncrementalBuild.asksOf(unit, own, plans, standard),
+                named: work.entry && !unit.isLibrary ? IncrementalBuild.namedByOthers(own, plans, standard) : [], written: work.entry ? sources : none,
+                standard: unit.isStandard, leads: work.leads, pluginUnit: settings.plugin && !(settings.hotPatch && unit.isLibrary) ? unit.name : none, libraryName: unit.libraryName,
+                hot: unit.isLibrary ? none : settings.hotManifest, patch: settings.hotPatch && !unit.isLibrary, promised: promises,
+                parts: work.parts, split: work.split, kept: plan, settles: settles, compiling: again ? none : work.compiler, takingParts: again && !unit.isLibrary ? none : work.taking
+            )
+        }
+
+        var lowered = lowerIt(keeping[unit.name], false)
+        // Of a unit of which parts were kept, the front record says
+        // whether a body kept is reached by what lowering said now
+        // (#996): then it is lowered with the bodies reached, and
+        // after twice, the unit whole.
+        var recorded = false
+        var tries = 0
+        while lowered.keptParts, let plan = keeping[unit.name] {
+            let reachedKept = lowered.reachedKept ?? settles(plan, lowered.unit!)
+            if reachedKept.isEmpty {
+                recorded = true
+                plan.count(timings)
+                break
+            }
+
+            for (_, written) in lowered.parts {
+                written?.discard()
+            }
+
+            tries += 1
+            for body in reachedKept {
+                if timings != none && GlobalOptions.current.verbosity == .Verbose {
+                    timings?.count("reached after lowering: \(body.shown)\(body.why == none ? "" : " (uses \(body.why!))")")
+                }
+
+                if let tree = unit.trees.first(where: { $0.path == body.file }) {
+                    plan.unkeep(body.key, tree, why: "uses \(body.why ?? "")")
+                    compilation.getSemanticModel(tree).bindReleased()
+                }
+            }
+
+            if tries > 2 {
+                plan.release(compilation, unit.trees)
+            }
+
+            lowered = lowerIt(tries > 2 ? none : plan, true)
+        }
+
+        if let record = work.order {
+            record.write()
+            timings?.count("functions followed for the globals", by: record.references.followed)
+            timings?.count("functions followed before", by: record.references.known)
+        }
+
+        // Bodies kept at first were checked after all: what is
+        // recorded of their files is what that said, where it was
+        // the last build's until now.
+        if let plan = keeping[unit.name], plan.released || tries > 0 {
+            var bound = Set<SourceFile>()
+            for tree in unit.trees {
+                if plan.released || !plan.keeps(tree.path) {
+                    bound.insert(tree)
+                }
+            }
+
+            var boundWarnings = checked.warnedOf(bound, compilation, checked.all)
+            for tree in unit.trees {
+                if !bound.contains(tree) {
+                    boundWarnings[tree.path] = plan.record.warnings[tree.path]
+                }
+            }
+
+            checked.fileWarnings[unit.name] = boundWarnings
+        }
+
+        return (lowered: lowered, recorded: recorded)
+    }
+
+    /// Whether a unit that could not be lowered is to be once more, after the
+    /// others.
+    private fn waits(_ unit: BuildUnit, _ lowered: LoweredUnit) -> Bool {
+        let own = keys.own
+        if lowered.alone && !lowered.isSettled && !unit.isLibrary && unit !== own[0] && !retried.contains(unit.name) {
+            let last = ordered.last === own[0] ? ordered.count - 1 : ordered.count
+            if at < last {
+                // What its root inference said, taking the worst of
+                // what it did not see, is more than its functions do:
+                // the others may be checked against it.
+                for (function, said) in lowered.unit?.roots ?? SortedDictionary() {
+                    promised[function] = said
+                }
+
+                retried.insert(unit.name)
+                ordered.insert(unit, at: last)
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// What the pass gives for a unit that is wrong or cannot be lowered on its
+    /// own, or whose IR is what was asked for; none for any other.
+    private fn refusal(_ work: UnitWork, _ lowered: LoweredUnit) -> BuildOutcome? {
+        let unit = work.unit
+        let own = keys.own
+        let settings = keys.settings
+        let sources = keys.request.sources
+        let executable = keys.request.executable
+        let cache = keys.request.cache
+        let timings = keys.request.timings
+        let progress = keys.request.progress
+        let warnings = checked.warnings
+        let pool = made.pool
+        // A unit that reads a type's fields where the program's files
+        // name no member that does (readsFields): the libraries kept
+        // were not keyed to carry them, so the program is compiled
+        // whole, which has them.
+        let unforeseen = lowered.readsFields && !settings.fieldDescriptors && !unit.isStandard
+        // A library led to a type of the program's, and in need of
+        // it, says nothing of the program.
+        let led = unit.isLibrary && !lowered.errors.isEmpty && lowered.unit?.foreign.isEmpty == false
+        if lowered.alone || !lowered.errors.isEmpty || unforeseen {
+            // The units before it are compiled all the same: none is
+            // left in the cache with its '.abi' and no object.
+            _ = pool.finish()
+        }
+
+        // What is wrong with the unit's own code whatever else there is
+        // is said at once: the whole program would say it again, once
+        // all of it was compiled (#6596).
+        if lowered.alone && lowered.isSettled {
+            var outcome = BuildOutcome.failed(lowered.errors, warnings: warnings)
+            outcome.isOfCode = true
+            return outcome
+        }
+
+        if lowered.alone || led {
+            // A unit sees less than the whole program: what it reports,
+            // the whole program's compilation says authoritatively.
+            return IncrementalBuild.fallBack("unit '\(unit.name)' could not be lowered on its own", lowered.errors.joined(separator: "\n"), sources, settings, executable, cache, timings, progress, reasons: lowered.reasons)
+        }
+
+        if unforeseen {
+            return IncrementalBuild.fallBack("unit '\(unit.name)' reads a type's fields the libraries were not built to carry", "", sources, settings, executable, cache, timings, progress)
+        }
+
+        if !lowered.errors.isEmpty {
+            return .failed(lowered.errors)
+        }
+
+        // Said once each unit of the program's own is lowered, as what
+        // is wrong with its code comes first.
+        if !unit.isLibrary && !ordered[at...].contains(where: { !$0.isLibrary }), let problem = IncrementalBuild.startless(own, settings) {
+            _ = pool.finish()
+            return .failed([problem], warnings: warnings)
+        }
+
+        // Its IR is what was asked for: the libraries' objects are
+        // finished, for the cache, and nothing else is built.
+        if settings.printsIr && work.entry && !unit.isLibrary {
+            if let failed = pool.finish() {
+                return .failed(["internal error: compiling unit '\(failed.0)' failed:\n\(failed.1)"])
+            }
+
+            var printed = BuildOutcome(true, [], "ir", 0, 0)
+            printed.ir = lowered.ir!.text
+            return printed
+        }
+
+        return none
+    }
+
+    /// Writes what was lowered of a unit, and begins its objects: what the pass
+    /// gives where that cannot be, else none.
+    private fn write(_ work: UnitWork, _ lowered: LoweredUnit, _ recorded: Bool) -> BuildOutcome? {
+        let unit = work.unit
+        let own = keys.own
+        let timings = keys.request.timings
+        let fronts = checked.fronts
+        let warnings = checked.warnings
+        let pool = made.pool
+        if !unit.isLibrary, let problem = unit.removeObject() {
+            _ = pool.finish()
+            return .failed([problem], warnings: warnings)
+        }
+
+        if work.entry && !unit.isLibrary {
+            IncrementalBuild.writeReads(unit, own, lowered.readForOrder, keys.fileHash)
+        }
+
+        unit.lines = lowered.asks
+        let roots = IncrementalBuild.rootLines(lowered.unit?.roots)
+        for (function, said) in lowered.unit?.roots ?? SortedDictionary() {
+            promised[function] = said
+        }
+
+        if !unit.isStandard && !recorded {
+            fronts.add(unit.name, compilation, unit.trees, roots: lowered.unit?.roots, relied: lowered.unit?.relied, layouts: lowered.unit?.layouts ?? [], timings)
+        }
+
+        if unit.library != none {
+            writeLibrary(work, lowered, roots)
+            return none
+        }
+
+        return writeOwn(work, lowered, roots)
+    }
+
+    /// A library's records and objects, for its entry in the cache.
+    private fn writeLibrary(_ work: UnitWork, _ lowered: LoweredUnit, _ roots: String) {
+        guard let kept = work.unit.library else {
+            return
+        }
+
+        let unit = work.unit
+        let standard = keys.standard
+        let settings = keys.settings
+        let objects = keys.objects
+        let partsContext = keys.partsContext
+        let cache = keys.request.cache
+        let program = keys.request.sources.program
+        let target = settings.native.targetOrHost
+        let fronts = checked.fronts
+        let keeping = checked.keeping
+        let pool = made.pool
+        let ir = lowered.ir
+        let name = unit.name
+        let abi = lowered.abi
+        let asks = lowered.asks
+        let symbolBytes = IncrementalBuild.symbolsOf(lowered.copies, unit === standard ? unit.trees : none, program[0].options, lowered: compilation, dependency: unit === standard ? none : (compilation, unit.trees), shaped: settings.makesShared)
+        // What the passes after this one read of it.
+        let staged = LibraryUnit(cache, unit.entry!, settings.profile, unit.libraryName, target, records: work.records)
+        if staged.writeRecords(abi, asks, roots, symbolBytes, in: work.records) {
+            made.records[name] = work.records
+            made.warnings[name] = IncrementalBuild.inOrder(unit.trees, checked.fileWarnings[name] ?? [:])
+        }
+
+        if let compiled = work.taking, compiled.began || !lowered.parts.isEmpty {
+            // Linked of its parts' objects, with no entry of its own.
+            if !compiled.began {
+                compiled.takeAll(lowered.parts, registers: lowered.unit?.registers)
+            }
+
+            made.objects[name] = compiled.paths
+            if settings.keepsBodies && !lowered.parts.isEmpty {
+                let written = BuildUnit.writeRecords([
+                    (path: unit.lastRecord(objects, ".abi"), text: abi), (path: unit.lastRecord(objects, ".asks"), text: asks.map({ $0 + "\n" }).joined()), (path: unit.lastRecord(objects, ".roots"), text: roots),
+                    (path: unit.lastRecord(objects, ".relied"), text: IncrementalBuild.rootLines(lowered.unit?.relied)), (path: unit.lastRecord(objects, ".copies"), text: lowered.copies ?? ""),
+                ])
+                if written == none {
+                    IncrementalBuild.writeKept(KeptParts.path(checked.frontsDirectory, unit.name), unit, keys.fileHash, lowered.keptParts ? keeping[unit.name] : none, checked.fileWarnings[unit.name] ?? [:], lowered, keys.declared.types.concrete.union(keys.declared.types.generic).union(keys.declared.types.abstracted), fronts)
+                }
+            }
+        } else if let whole = ir {
+            kept.compile(whole, work.compiling.native, abi, asks, roots, target, symbolBytes, unit: name, pool)
+        } else {
+            work.compiler!.finish(LibraryRecords(abi: abi, asks: asks, roots: roots, declared: symbolBytes))
+        }
+
+        // Compiled now, whole where it is small, so in parts from
+        // its next compile on.
+        if work.keepsParts, let context = partsContext {
+            _ = try? File.write(context.seenPath(name), name + "\n")
+        }
+    }
+
+    /// The records and objects of a unit of the program's own.
+    private fn writeOwn(_ work: UnitWork, _ lowered: LoweredUnit, _ roots: String) -> BuildOutcome? {
+        let unit = work.unit
+        let own = keys.own
+        let plans = keys.plans
+        let standard = keys.standard
+        let settings = keys.settings
+        let partsContext = keys.partsContext
+        let cacheDirectory = keys.request.cacheDirectory
+        let fronts = checked.fronts
+        let keeping = checked.keeping
+        let warnings = checked.warnings
+        let pool = made.pool
+        let ir = lowered.ir
+        let name = unit.name
+        let (asks, relied) = (lowered.asks.map({ $0 + "\n" }).joined(), IncrementalBuild.rootLines(lowered.unit?.relied))
+        let unwritten = BuildUnit.writeRecords([(path: unit.abiPath, text: lowered.abi), (path: unit.asksPath, text: asks), (path: unit.rootsPath, text: roots), (path: unit.reliedPath, text: relied)])
+        if let problem = unwritten {
+            _ = pool.finish()
+            return .failed([problem], warnings: warnings)
+        }
+
+        if !lowered.raw.isEmpty || settings.inParts && settings.keepsBodies && !lowered.parts.isEmpty {
+            IncrementalBuild.writeKept(KeptParts.path(checked.frontsDirectory, unit.name), unit, keys.fileHash, lowered.keptParts ? keeping[unit.name] : none, checked.fileWarnings[unit.name] ?? [:], lowered, keys.declared.types.concrete.union(keys.declared.types.generic).union(keys.declared.types.abstracted), fronts)
+        }
+
+        IncrementalBuild.writeFields(IncrementalBuild.fieldsPath(cacheDirectory, unit.name), unit.key, unit.fields)
+        if work.entry {
+            _ = try? File.write(unit.askedPath, IncrementalBuild.asksBetween(own, plans, standard))
+        } else if unit.triesEach {
+            _ = try? File.write(unit.triedPath, keys.everyShape)
+        }
+
+        let native = settings.native
+        let path = unit.objectPath
+        // Compiled now, so split from its next compile on.
+        if let context = partsContext {
+            _ = try? File.write(context.seenPath(name), name + "\n")
+        }
+
+        if let compiled = work.taking, compiled.began || !lowered.parts.isEmpty {
+            // Each part written compiled to its object, beside
+            // those kept, now or as it was written; the unit's
+            // list of them after.
+            if !compiled.began {
+                compiled.takeAll(lowered.parts, registers: lowered.unit?.registers)
+            }
+
+            _ = try? File.write(unit.partsPath, compiled.keys.map({ $0 + "\n" }).joined())
+            unit.partObjects = compiled.paths
+        } else {
+            unit.partObjects = none
+            let making = pool.unit(unit.packageName, name, objects: 1)
+            pool.start(name, making, library: false) { LlvmCompile.compile(ir!, path, native, unit: name) }
+        }
+
+        return none
+    }
+
+    /// Once every unit is lowered: waits for their objects, and says what else
+    /// is to be compiled for what they turned out to be.
+    private fn finish() -> BuildOutcome? {
+        let own = keys.own
+        let plans = keys.plans
+        let standard = keys.standard
+        let makesLibraries = stale.makesLibraries
+        let fronts = checked.fronts
+        let pool = made.pool
+        if makesLibraries {
+            fronts.write()
+            // One whose records could not be written is read from its
+            // entry, once that is whole.
+            if stale.stale.contains(where: { made.records[$0.name] == none }), let failed = pool.finish() {
+                return .failed(["internal error: compiling unit '\(failed.0)' failed:\n\(failed.1)"])
+            }
+
+            return BuildOutcome(true, [], "libraries", stale.stale.count, 0)
+        }
+
+        if let failed = pool.finish() {
+            return .failed(["internal error: compiling unit '\(failed.0)' failed:\n\(failed.1)"])
+        }
+
+        fronts.write()
+
+        // A unit kept was checked against what another's functions said
+        // then (#1057): where one of them says otherwise now, the unit is
+        // compiled again, the rest as they now are.
+        var misled = Set<String>()
+        for unit in own {
+            if !unit.isLibrary && unit.cached && !IncrementalBuild.stillPromised(unit.reliedPath, promised) {
+                misled.insert(unit.name)
+            }
+        }
+
+        if !misled.isEmpty {
+            return again(misled)
+        }
+
+        // A unit compiled now asks for what it did not before, of types
+        // the unit the program starts in answers for: that one is
+        // compiled too, the rest as they now are.
+        if own[0].cached && !own[0].isLibrary && !IncrementalBuild.answered(own[0], own, plans, standard) {
+            _ = try? File.remove(own[0].askedPath)
+            return again(Set())
+        }
+
+        return none
+    }
+
+    /// Builds again, the units named 'anew' and what the cache now lacks, and
+    /// adds up what both compiled.
+    private fn again(_ anew: Set<String>) -> BuildOutcome {
+        let again = IncrementalBuild.separately(keys.request, again: anew)
+        if !again.succeeded || again.kind != "incremental" {
+            return again
+        }
+
+        var outcome = BuildOutcome(true, [], again.kind, again.compiled + stale.compiledNow, again.reused - stale.compiledNow)
+        outcome.warnings = again.warnings
+        outcome.products = again.products
+        return outcome
+    }
+}

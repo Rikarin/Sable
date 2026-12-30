@@ -1,0 +1,121 @@
+module Main
+
+// The last step of a pass of a build compiled separately
+// (IncrementalBuild.pass): the units' objects, compiled now and kept, linked
+// to a plugin, to a library or to the program.
+
+import Compiler.CodeGen
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+
+/// What a build whose units are all compiled makes of them.
+struct ProgramLink {
+    let stale: StaleUnits
+    let checked: UnitChecking
+
+    fn link() -> BuildOutcome {
+        let keys = stale.keys
+        let made = stale.made
+        let own = keys.own
+        let units = keys.units
+        let standard = keys.standard
+        let settings = keys.settings
+        let objects = keys.objects
+        let partsContext = keys.partsContext
+        let prints = keys.prints
+        let sources = keys.request.sources
+        let library = keys.request.library
+        let executable = keys.request.executable
+        let cacheDirectory = keys.request.cacheDirectory
+        let cache = keys.request.cache
+        let timings = keys.request.timings
+        let progress = keys.request.progress
+        let compiledNow = stale.compiledNow
+        let reusedNow = stale.reusedNow
+        let program = sources.program
+        let target = settings.native.targetOrHost
+        let steps = BuildSteps.current
+        let warnings = checked.warnings
+        // The interfaces and the cycles the build read or wrote, to keep.
+        var usedFiles = keys.declared.files
+        usedFiles.append(checked.cyclesPath)
+        // The libraries, where nothing of the program was compiled.
+        if let failed = made.pool.finish() {
+            return .failed(["internal error: compiling unit '\(failed.0)' failed:\n\(failed.1)"])
+        }
+
+        // Where nothing of the program was compiled again.
+        if let problem = IncrementalBuild.startless(own, settings) {
+            return .failed([problem], warnings: warnings)
+        }
+
+        // A shared library's unit: linked by SharedLibraries, which made it.
+        if settings.makesShared {
+            IncrementalBuild.collectObjects(own, units, standard, sources, library, settings, executable, cacheDirectory, partsContext, usedFiles)
+            var outcome = BuildOutcome(true, [], "library", compiledNow, 0)
+            outcome.warnings = warnings
+            outcome.modules = settings.images?.modules ?? []
+            if let parts = made.objects[own[0].name], let staged = made.records[own[0].name] {
+                let kept = Path.join(objects, "library")
+                if let problem = IncrementalBuild.copyFiles(from: staged, to: kept) {
+                    return .failed([problem])
+                }
+
+                outcome.parts = (objects: parts, records: kept)
+            }
+
+            outcome.interface = InterfaceFile(own[0].name, [], keys.declared.faces[0].enumerated().map { (file: own[0].trees[$0.offset].path, face: $0.element) })
+            return outcome
+        }
+
+        // The runtime, as an archive of its own.
+        steps.of(own[0].packageName)
+        let finding = steps.begin(.Runtime, of: "sable-runtime")
+        let runtime = NativeBuild.runtime(settings.native, NativeBuild.ltoFlags(settings.native, target.platform, NativeBuild.linksBitcodeFor(settings.native)), cache, profile: settings.profile)
+        finding.end(timings, "runtime")
+        if !runtime.result.succeeded {
+            let failed = NativeBuild.explained(runtime.result, settings.native)
+            return .failed([failed.setup ? failed.output : "internal error: compiling the runtime failed:\n\(failed.output)"])
+        }
+
+        // ---- Every unit must have seen the same types ---------------------------
+        var started = BuildTimings.start(timings)
+        let disagreement = IncrementalBuild.disagreement(units)
+        BuildTimings.end(timings, "abi check", started)
+        if let found = disagreement {
+            return IncrementalBuild.fallBack("the units '\(found.first)' and '\(found.second)' disagree about \(found.type)", found.shapes, sources, settings, executable, cache, timings, progress)
+        }
+
+        var outcome = BuildOutcome(true, [], "incremental", compiledNow, reusedNow)
+        outcome.warnings = warnings
+        if settings.pluginManifest != none {
+            let linked = IncrementalBuild.linkPlugin(units, own, standard, settings, executable, cacheDirectory, objects, outcome, timings)
+            if linked.succeeded {
+                IncrementalBuild.collectObjects(own, units, standard, sources, library, settings, executable, cacheDirectory, partsContext, usedFiles)
+            }
+
+            return linked
+        }
+
+        if let failed = IncrementalBuild.link(units, own, sources, settings, executable, cacheDirectory, objects, runtime, cache, timings, progress, &outcome) {
+            return failed
+        }
+
+        IncrementalBuild.countParsed(own, standard, timings)
+        started = BuildTimings.start(timings)
+        IncrementalBuild.collectObjects(own, units, standard, sources, library, settings, executable, cacheDirectory, partsContext, usedFiles)
+
+        // The standard library's entry, with its symbols, for a program
+        // that conforms no type of the library's by extension: proof that the
+        // library checks cleanly, which a fresh process then need not learn
+        // again.
+        if prints.library == "none", let kept = standard.library, File.exists(kept.symbols), standard.rest.allSatisfy({ $0.library.map { File.exists($0.symbols) } ?? false }) {
+            LibraryCheck.markChecked(library, program[0].options, cache.root)
+        }
+
+        BuildTimings.end(timings, "cache upkeep", started)
+        return outcome
+    }
+}

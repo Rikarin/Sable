@@ -1,0 +1,187 @@
+module Main
+
+// The first step of a pass of a build compiled separately
+// (IncrementalBuild.pass): from the sources and the interfaces to each unit's
+// key, by which it is known whether what was compiled of it holds.
+
+import Compiler.CodeGen
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+
+/// What a build compiled separately is made of and where: the same for each of
+/// its passes, and for one more where another's functions say otherwise now
+/// (UnitLowering.again).
+struct UnitsRequest {
+    let sources: ProgramSources
+    let known: InterfaceFile?[]
+    let fileHashes: String[][]
+    let library: SourceFile[]
+    var settings: BuildSettings
+    let settingsKey: String
+    let executable: String
+    let cacheDirectory: String
+    let cache: BuildCache
+    let timings: BuildTimings?
+    let warned: BuildWarnings?
+    let progress: ProgramPlan
+}
+
+/// The units of a build, each with its key.
+final class UnitKeys {
+    /// The settings are the build's, with what the units were found to need.
+    let request: UnitsRequest
+    let settings: BuildSettings
+
+    /// Where the objects and the interfaces are; and where the program's own
+    /// units compiled in parts keep them.
+    let objects: String
+    let interfaces: String
+    let partsContext: UnitPartsContext?
+
+    /// The program's units, the one it starts in first, as they were given
+    /// too; the standard library's; and all of them.
+    let plans: UnitPlan[]
+    let own: BuildUnit[]
+    let standard: BuildUnit
+    let units: BuildUnit[]
+
+    /// What the units declare, by which they are keyed.
+    let declared: UnitInterfaces
+    let prints: UnitPrints
+
+    /// Each of the program's files' hash (IncrementalBuild.hashesByFile), and
+    /// that of every type's shape.
+    let fileHash: Dictionary<String, String>
+    let everyShape: String
+
+    init(_ request: UnitsRequest, _ made: LibrariesMade) {
+        let sources = request.sources
+        let fileHashes = request.fileHashes
+        let library = request.library
+        let settingsKey = request.settingsKey
+        let cacheDirectory = request.cacheDirectory
+        let cache = request.cache
+        let timings = request.timings
+        var settings = request.settings
+        let objects = Path.join(cacheDirectory, "objects")
+        _ = try? Directory.create(objects, recursive: true)
+
+        // Where the program's own units compiled in parts keep them, and
+        // each of the program's files by its hash, which keys its part.
+        var partsContext: UnitPartsContext? = none
+        if settings.inParts || settings.splitsOptimized {
+            var hashes: Dictionary<String, String> = [:]
+            for k in 0..<sources.plans.count {
+                for j in 0..<sources.plans[k].files.count {
+                    hashes[sources.plans[k].files[j].name] = fileHashes[k][j]
+                }
+            }
+
+            partsContext = UnitPartsContext(settingsKey, hashes, Path.join(objects, "parts"))
+            _ = try? Directory.create(Path.join(objects, "parts"), recursive: true)
+        }
+
+        // The units: the program's, then the standard library's — the core,
+        // which every compilation has, and the modules the program imports.
+        let plans = sources.plans
+        var own: BuildUnit[] = []
+        for i in 0..<plans.count {
+            let unit = BuildUnit(plans[i].name, sources.trees[i], IncrementalBuild.unitContent(fileHashes[i]), library: plans[i].packageUnit != none)
+            unit.packageName = IncrementalBuild.packageOf(plans[i])
+            if let owner = plans[i].packageUnit {
+                unit.libraryName = IncrementalBuild.libraryName(owner)
+                unit.isLocal = owner.isLocal
+            }
+
+            own.append(unit)
+        }
+
+        var libraryNames: String[] = []
+        for tree in library {
+            libraryNames.append(tree.path)
+        }
+
+        let standard = IncrementalBuild.standardUnits(library, IncrementalBuild.hash(libraryNames.joined(separator: "\n")), settings)
+        var units = own
+        units.append(contentsOf: standard.rest.reversed())
+        units.append(standard)
+        if !settings.shared.isEmpty {
+            settings.isElsewhere = IncrementalBuild.filesOf(units.filter({ settings.sharing($0.name) != none }).map { $0.trees })
+            settings.starts = IncrementalBuild.startsIn(settings.shared)
+        }
+
+        // ---- Each unit's interface ---------------------------------------------
+        // Read from the unit's .sbi when the unit is as it was, and so is
+        // which of the types its extensions extend the program declares
+        // concretely; otherwise worked out from the unit's source and the
+        // .sbi written.
+        let interfaces = Path.join(cacheDirectory, "interfaces")
+        var started = BuildTimings.start(timings)
+        let declared = made.interfaces ?? IncrementalBuild.interfacesOf(own, standard, sources, request.known, fileHashes, settings, settingsKey, interfaces, cache, timings)
+        made.interfaces = declared
+        BuildTimings.end(timings, "interface", started)
+        let faces = declared.faces
+
+        // A program that may read a type's fields from its metadata has
+        // every unit's metadata carry them, as it would compiled whole: the
+        // libraries', kept for every program, in an entry of their own
+        // (#1145).
+        settings.fieldDescriptors = !settings.shared.isEmpty || IncrementalBuild.readsFields(faces)
+
+        // ---- Each unit's key ---------------------------------------------------
+        // Its files, and the interfaces of the units it depends on — not the
+        // whole program's (UnitGraph) — and, of the extensions of units it
+        // does not depend on, the conformances, which the metadata of a type
+        // lists wherever it is written (ConformingExtensions, #995). The
+        // standard library depends on no unit of the
+        // program, and every unit on it.
+        started = BuildTimings.start(timings)
+        let modules = IncrementalBuild.modulesOf(own, faces)
+        let dependencies = UnitGraph.dependencies(modules.facts)
+        var prints = IncrementalBuild.printsOf(own, standard, declared, dependencies)
+        // A shared library is the same for every program: what one has its
+        // types conform to, that program registers.
+        if !settings.shared.isEmpty {
+            prints.library = "none"
+            for i in 0..<own.count where own[i].isLibrary {
+                prints.conformances[i] = "none"
+            }
+        }
+
+        // Whether the metadata a unit writes carries field descriptors: in
+        // the libraries' entries by their options (codeOptions).
+        let fields = settings.fieldDescriptors ? "\nfields" : ""
+        standard.key = IncrementalBuild.hash("\(settingsKey)\nunit \(standard.name)\n\(standard.contentHash)\n\(prints.library)\(fields)")
+        // Where the program's extensions conform its types to something, each
+        // is compiled with the program (makeUnits), and so for its imports.
+        let conforming = prints.library == "none" || standard.rest.isEmpty ? prints.library : IncrementalBuild.hash("\(prints.library)\n\(standard.contentHash)")
+        standard.entry = IncrementalBuild.standardLibraryKey(cache, settings.keyingLibraries, standard.trees, conforming)
+        IncrementalBuild.keyRest(standard, cache, settings.keyingLibraries, conforming)
+        let standardEntries = standard.everyUnit.map { $0.entry!.hash }
+
+        let dependencyEntries = IncrementalBuild.keyDependencies(own, plans, prints.conformances, standardEntries, settings, cache)
+
+        let used = IncrementalBuild.keyUnits(own, plans, standard, declared.faces, modules, dependencies, prints, settings, settingsKey, fileHashes, dependencyEntries, fields)
+        if made.records.isEmpty {
+            timings?.count("declarations keyed by name", by: used)
+        }
+
+        BuildTimings.end(timings, "unit graph", started)
+
+        fileHash = IncrementalBuild.hashesByFile(own, plans, fileHashes)
+        everyShape = IncrementalBuild.hash(prints.shapes.joined(separator: "\n"))
+        self.request = UnitsRequest(sources: sources, known: request.known, fileHashes: fileHashes, library: library, settings: settings, settingsKey: settingsKey, executable: request.executable, cacheDirectory: cacheDirectory, cache: cache, timings: timings, warned: request.warned, progress: request.progress)
+        self.settings = settings
+        self.objects = objects
+        self.interfaces = interfaces
+        self.partsContext = partsContext
+        self.plans = plans
+        self.own = own
+        self.standard = standard
+        self.units = units
+        self.declared = declared
+        self.prints = prints
+    }
+}

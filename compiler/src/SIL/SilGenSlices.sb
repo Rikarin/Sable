@@ -116,9 +116,10 @@ extension FunctionLowering {
     /// buffer (the array gave its own up), so a write through it changes
     /// the buffer in place rather than copying it, and the buffer comes back
     /// as it went, with nothing copied; a buffer the array shared is copied
-    /// by the first write, as the array's own write would. A slice cannot
-    /// change its count, so the array keeps its own.
-    fn asMutableSliceReceiver(_ call: BoundNode, _ place: SilValue, _ wanted: SilType, _ borrows: inout SilValue[]) -> SilValue? {
+    /// by the first write, as the array's own write would. The
+    /// slice that comes back has the array's count, or the call traps, as
+    /// one passed inout does ('lendWhole'), where 'checked'.
+    fn asMutableSliceReceiver(_ call: BoundNode, _ place: SilValue, _ wanted: SilType, _ borrows: inout SilValue[], checked: Bool) -> SilValue? {
         guard let wantedAddress = wanted as? AddressType, wantedAddress.pointee is SliceType else {
             return place
         }
@@ -150,16 +151,7 @@ extension FunctionLowering {
         // neither retained nor released: a write through the view changes
         // the buffer in place with no check of its own once nothing else can
         // share it (HoistUniqueness, 'bytes_store_unique_').
-        let view = newSlot(SliceType(arrayType.element))
-        borrows.append(DeferredStep({
-            _ = emit(BuiltinInst("array_make_unique", .unit, [place]))
-            _ = emit(StoreInst(builtin("slice_of_take", SliceType(arrayType.element), emit(LoadInst(place, .Take))), view, .Init))
-        }))
-
-        borrows.append(WriteBack({
-            _ = emit(StoreInst(builtin("array_of_slice_take", arrayType, emit(LoadInst(view, .Take))), place, .Init))
-        }))
-        beginAccess(place, modify: true, &borrows, lent: true)
+        let view = lendWhole(place, arrayType, "", &borrows, checked: checked)
         return view.type == wanted ? view : emit(BuiltinInst("opaque_cast", wanted, [view]))
     }
 
@@ -285,8 +277,17 @@ extension FunctionLowering {
             return missing(view, "'\(FunctionLowering.describe(view.syntax))' as a slice to change")
         }
 
+        return lendWhole(place, arrayType, "$slice", &borrows, checked: true)
+    }
+
+    /// The whole of an array lent for a call as a slice to change, in a slot
+    /// of the call's own, 'named' so: taken out of its place as the call
+    /// begins, and put back after it, where, 'checked', what is in the slot has
+    /// the count the array had, or the call traps. The access to the array is
+    /// begun.
+    fn lendWhole(_ place: SilValue, _ arrayType: ArrayType, _ named: String, _ borrows: inout SilValue[], checked: Bool) -> SilValue {
         let sliceType = SliceType(arrayType.element)
-        let slot = newSlot(sliceType, "$slice")
+        let slot = named.isEmpty ? newSlot(sliceType) : newSlot(sliceType, named)
         var before: SilValue? = none
 
         fn count(_ at: SilValue) -> SilValue {
@@ -299,12 +300,15 @@ extension FunctionLowering {
         borrows.append(DeferredStep({
             _ = emit(BuiltinInst("array_make_unique", .unit, [place]))
             _ = emit(StoreInst(builtin("slice_of_take", sliceType, emit(LoadInst(place, .Take))), slot, .Init))
-            before = count(slot)
+            before = checked ? count(slot) : none
         }))
 
         borrows.append(WriteBack({
-            let same = builtin("cmp_eq_Int", .bool, count(slot), before!)
-            _ = emit(CondFailInst(builtin("not_Bool", .bool, same), "a slice of another count given back for the whole of an array"))
+            if let had = before {
+                let same = builtin("cmp_eq_Int", .bool, count(slot), had)
+                _ = emit(CondFailInst(builtin("not_Bool", .bool, same), "a slice of another count given back for the whole of an array"))
+            }
+
             _ = emit(StoreInst(builtin("array_of_slice_take", arrayType, emit(LoadInst(slot, .Take))), place, .Init))
         }))
 

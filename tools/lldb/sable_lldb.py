@@ -19,7 +19,7 @@ by Sable's (SCALAR_NAMES: Int and I64 are one type there, as are UInt and
 U64).
 
 What the compiler's DWARF says, and what this file builds on (see
-src/Sable.CodeGen/LlvmEmitter.Debug.cs): every Sable type that needs help to
+compiler/src/CodeGen/LlvmEmitterDebug.sb): every Sable type that needs help to
 read well is a typedef named as Sable names it, over a type whose name ends
 in a suffix saying what kind of thing it is:
 

@@ -12,7 +12,7 @@ can also be loaded by hand, `source sable_gdb.py`, which
 
 It is the lldb plugin's port (tools/lldb/sable_lldb.py): the same DWARF, the
 same runtime layouts, read the same way, so what the two show of a value
-agrees. What the compiler's DWARF says (src/Sable.CodeGen/LlvmEmitter.Debug.cs):
+agrees. What the compiler's DWARF says (compiler/src/CodeGen/LlvmEmitterDebug.sb):
 every Sable type that needs help to read well is a typedef named as Sable
 names it, over a type whose name ends in a suffix saying what kind of thing
 it is:

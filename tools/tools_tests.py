@@ -3,7 +3,7 @@
 tools/library-tests.py leaves out, and how it stops what hangs; and what
 tools/conformance/drawing/run.py makes of a TIFF too large for its reader;
 what tools/affected-tests.py plans and runs; what
-tools/selfhost/baseline.py --hold compares; which answers of a language server
+tools/selfhost/baseline.py --hold compares, and what it takes no times of; which answers of a language server
 tools/lsp-bench.py takes no times of; what tools/ci/select.py runs a change
 on; how tools/compiler-tests.py sends a console event; how tools/spelling/ respells files and
 a branch's commits; what tools/conformance/grpc/run.py makes of a client that ends early; what
@@ -463,6 +463,54 @@ class TheCompilerHeldToTheCSharp(unittest.TestCase):
     def test_each_module_checked_has_a_row_of_the_csharp(self):
         rows = [line.split("\t") for line in baseline.HISTORY.read_text(encoding="utf-8").splitlines()]
         self.assertLessEqual({f"check-{module}" for module in baseline.MODULES}, {row[4] for row in rows if row[2] == "csharp-r2r"})
+
+
+# A compiler that fails with status 1 at what its first argument names, 'check'
+# or a file's name, and otherwise does nothing.
+FAILING = """
+import sys
+if sys.argv[1] in " ".join(sys.argv[2:]):
+    print("error: the end of what it said")
+    sys.exit(1)
+"""
+
+
+class ACompilerThatFailsIsNoFastOne(unittest.TestCase):
+    """#4226: exit code 1 was a measure."""
+
+    def measured(self, fails_at):
+        """What baseline.py's main says and exits with."""
+        said = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            script = pathlib.Path(directory) / "sable.py"
+            script.write_text(FAILING, encoding="utf-8")
+            real = baseline.run
+            with (
+                mock.patch.object(baseline, "run", lambda arguments, cwd, environment: real([sys.executable, "-I", str(script), fails_at, *arguments[1:]], cwd, environment)),
+                mock.patch.object(sys, "argv", ["baseline.py", "--compiler", "sable", "--runs", "1", "check", "sil", "hello"]),
+                contextlib.redirect_stdout(said), contextlib.redirect_stderr(said),
+            ):
+                try:
+                    baseline.main()
+                except SystemExit as error:
+                    return said.getvalue(), error.code
+        return said.getvalue(), 0
+
+    def test_one_that_succeeds_is_measured(self):
+        said, status = self.measured("nothing it is asked")
+        self.assertEqual(status, 0)
+        self.assertRegex(said, r"(?m)^hello-warm +\d+ ms")
+
+    def test_a_measure_that_fails_is_named_with_the_end_of_its_output(self):
+        said, status = self.measured("lib/Sable.Text")
+        self.assertEqual(status, "baseline: check-Sable.Text failed with exit code 1")
+        self.assertIn("error: the end of what it said", said)
+        self.assertNotRegex(said, r"(?m)^check-Sable\.Text +\d+ ms")
+
+    def test_so_is_a_build_that_fills_a_cache(self):
+        said, status = self.measured("hello-prime")
+        self.assertEqual(status, "baseline: the build before the warm measures failed with exit code 1")
+        self.assertIn("error: the end of what it said", said)
 
 
 # What tools/spelling/ makes of words, files and a branch's commits: in a file

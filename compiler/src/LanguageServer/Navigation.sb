@@ -1054,7 +1054,29 @@ extension LanguageServer {
     /// compilation.
     fn documentSymbols(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
         let document = try documentOf(snapshot, parameters)
-        return .Array(items: LanguageServer.outline(document, LanguageServer.membersOfFile(document.file.root)))
+        var members: SyntaxNode[] = []
+        for member in LanguageServer.membersOfFile(document.file.root) {
+            let bound = LanguageServer.bindingsOf(member)
+            members.append(contentsOf: bound.isEmpty ? [member] : bound)
+        }
+
+        return .Array(items: LanguageServer.outline(document, members))
+    }
+
+    /// The parts of its pattern that name the variables a script's 'let' or
+    /// 'var' declares, or a module's of several, 'let (a, b)': a declaration
+    /// of one name is that itself.
+    static fn bindingsOf(_ member: SyntaxNode) -> SyntaxNode[] {
+        let statement = TopLevelStatementSyntax.cast(member).flatMap { LocalDeclarationStatementSyntax.cast($0.statement.node) }
+        guard let pattern = (statement?.declarator ?? FieldDeclarationSyntax.cast(member)?.declarator)?.pattern.node else {
+            return []
+        }
+
+        if BindingPatternSyntax.cast(pattern) != none {
+            return statement == none ? [] : [pattern]
+        }
+
+        return pattern.descendantNodes().filter({ LanguageServer.boundName($0) != none }).toArray()
     }
 
     /// A file's own declarations.
@@ -1079,11 +1101,14 @@ extension LanguageServer {
                 continue
             }
 
+            // A script's variable is the whole of what declares it alone.
+            let variable = BindingPatternSyntax.cast(declaration) != none ? declaration.parent.flatMap { VariableDeclaratorSyntax.cast($0) } : none
+            let whole = variable?.node.parent ?? declaration
             var node = [
                 Member("name", .Text(value: name)),
                 Member("detail", .Text(value: LanguageServer.detailOf(declaration))),
                 Member("kind", .integer(SymbolDisplay.symbolKindOf(declaration))),
-                Member("range", Lsp.range(document.lines.rangeOf(declaration.span))),
+                Member("range", Lsp.range(document.lines.rangeOf(whole.span))),
                 Member("selectionRange", Lsp.range(document.lines.rangeOf(LanguageServer.selectionOf(declaration)))),
             ]
 
@@ -1146,10 +1171,6 @@ extension LanguageServer {
             return (name: "operator " + op.operatorToken.text, children: [])
         }
 
-        if AssociatedTypeDeclarationSyntax.cast(member) != none {
-            return (name: "", children: [])
-        }
-
         let name = LanguageServer.nameTokenOf(member)?.name ?? ""
 
         // 'fn G<Int>.put()' and 'fn G<String>.put()' are two in the outline.
@@ -1179,7 +1200,7 @@ extension LanguageServer {
             return op.operatorToken
         }
 
-        return SyntaxFacts.nameToken(of: member)
+        return LanguageServer.boundName(member) ?? SyntaxFacts.nameToken(of: member)
     }
 
     /// What of a declaration an outline selects: its name, taken from the
@@ -1214,6 +1235,10 @@ extension LanguageServer {
             if let annotation = field.declarator.typeAnnotation {
                 return LanguageServer.written(annotation.type.node)
             }
+        }
+
+        if let variable = member.parent.flatMap({ VariableDeclaratorSyntax.cast($0) }), let annotation = variable.typeAnnotation {
+            return LanguageServer.written(annotation.type.node)
         }
 
         return ""

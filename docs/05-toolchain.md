@@ -4697,6 +4697,14 @@ profile's is `-O3` with ThinLTO, which is what a package's release build is
 unless its manifest says otherwise. Another target's entries are
 made in the user's cache on first use.
 
+**Nothing to build.** `cache/builds/<program>.txt` says what the last build of a
+program was made of (the settings, and each unit's files), the program's size,
+time and hash, its warnings, and the names of what its link wrote beside it: a
+PDB, a DLL's import library, a `.dSYM`. A build of the same with all of them
+there does no more than say the warnings again. One of them that is gone, or a
+program that is not the one written, is linked again of the objects kept
+(#4379).
+
 **Two builds of one package at once.** Those of one profile and target come one
 after the other: each holds the system's lock on `cache/.lock` while it looks
 at what is kept, compiles and links, and one that has to wait says so

@@ -172,6 +172,11 @@ public struct NativeBuildResult {
     public let output: String
     public let setup: Bool
 
+    /// Of a link, the names of what it wrote beside the program it made: a
+    /// PDB, a DLL's import library, a '.dSYM', the objects a macOS program's
+    /// debug map names (NativeBuild.linkIn).
+    public var products: String[] = []
+
     public init(_ succeeded: Bool, _ output: String, setup: Bool = false) {
         self.succeeded = succeeded
         self.output = output
@@ -465,7 +470,7 @@ public struct NativeBuild {
             }
         }, inProcessFor: target)
 
-        guard let (exitCode, output) = linked else {
+        guard let (exitCode, output, products) = linked else {
             return NativeBuild.noClangToLink(options)
         }
 
@@ -486,7 +491,9 @@ public struct NativeBuild {
             }
         }
 
-        return NativeBuild.explained(NativeBuildResult(exitCode == 0, output, setup: exitCode == NativeBuild.notMoved), options)
+        var result = NativeBuild.explained(NativeBuildResult(exitCode == 0, output, setup: exitCode == NativeBuild.notMoved), options)
+        result.products = products
+        return result
     }
 
     /// The file a library called 'name' is, as the target's linkers look for
@@ -2312,9 +2319,10 @@ public struct NativeBuild {
     /// before it is moved. 'cache': the directory of ThinLTO's, where it has
     /// one: its folder is where the link's own directory goes if that is in
     /// the output's (a build from scratch, #4297), so that the path from one
-    /// to the other, which a PDB has, is always the same. None when clang
+    /// to the other, which a PDB has, is always the same. With what it
+    /// wrote beside the program (NativeBuildResult.products); none when clang
     /// cannot be started.
-    static fn linkIn(_ inputs: String[], _ outputPath: String, keeps: Bool, _ arguments: (String[], String, String) -> String[], linked: ((String) -> Void)? = none, inProcessFor target: NativeTarget? = none, cache: String? = none) -> (Int, String)? {
+    static fn linkIn(_ inputs: String[], _ outputPath: String, keeps: Bool, _ arguments: (String[], String, String) -> String[], linked: ((String) -> Void)? = none, inProcessFor target: NativeTarget? = none, cache: String? = none) -> (Int, String, String[])? {
         let output = NativeBuild.fullPath(outputPath)
         let beside = Path.directory(output)
         // '-o dir/program' makes 'dir', as the program is moved into it.
@@ -2322,7 +2330,7 @@ public struct NativeBuild {
             do {
                 try Directory.create(beside, recursive: true)
             } catch {
-                return (-1, "could not make '\(beside)' to write '\(outputPath)' in: \(ErrorText.of(error))")
+                return (-1, "could not make '\(beside)' to write '\(outputPath)' in: \(ErrorText.of(error))", [])
             }
         }
 
@@ -2341,7 +2349,7 @@ public struct NativeBuild {
         }
 
         guard let directory = made else {
-            return (-1, "could not make a temporary directory to link '\(outputPath)' in")
+            return (-1, "could not make a temporary directory to link '\(outputPath)' in", [])
         }
 
         defer {
@@ -2353,7 +2361,7 @@ public struct NativeBuild {
         do {
             try Directory.create(root, recursive: true)
         } catch {
-            return (-1, "could not make '\(root)' to link '\(outputPath)' in: \(ErrorText.of(error))")
+            return (-1, "could not make '\(root)' to link '\(outputPath)' in: \(ErrorText.of(error))", [])
         }
 
         let kept = NativeBuild.keptInputs(output)
@@ -2375,7 +2383,7 @@ public struct NativeBuild {
                 try Directory.create(folder, recursive: true)
                 try NativeBuild.place(input, Path.join(folder, file))
             } catch {
-                return (-1, "could not gather '\(input)' to link it: \(ErrorText.of(error))")
+                return (-1, "could not gather '\(input)' to link it: \(ErrorText.of(error))", [])
             }
 
             names.append(keeps ? Path.join(folder, file) : "../in/\(file)")
@@ -2391,7 +2399,7 @@ public struct NativeBuild {
         }
 
         if exitCode != 0 {
-            return (exitCode, said)
+            return (exitCode, said, [])
         }
 
         if let after = linked {
@@ -2399,7 +2407,7 @@ public struct NativeBuild {
         }
 
         guard let products = try? Directory.list(root) else {
-            return (-1, "could not read '\(root)', where '\(outputPath)' was linked")
+            return (-1, "could not read '\(root)', where '\(outputPath)' was linked", [])
         }
 
         for entry in products {
@@ -2412,10 +2420,15 @@ public struct NativeBuild {
 
                 try NativeBuild.moveProduct(from: from, to: to)
             } catch {
-                return (NativeBuild.notMoved, NativeBuild.moveRefused(to, error))
+                return (NativeBuild.notMoved, NativeBuild.moveRefused(to, error), [])
             }
         }
 
-        return (exitCode, said)
+        var others = products.filter({ $0 != name })
+        if keeps {
+            others.append(Path.fileName(kept))
+        }
+
+        return (exitCode, said, others)
     }
 }

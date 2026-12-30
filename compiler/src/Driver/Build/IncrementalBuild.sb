@@ -449,6 +449,9 @@ struct BuildOutcome {
     /// that reused it says them again (as '--deny-warnings' needs, #580).
     var warnings: String[] = []
 
+    /// What its link wrote beside the program (NativeBuildResult.products).
+    var products: String[] = []
+
     /// The file name of the shared library made of the first unit, where
     /// libraries alone are built (BuildSettings.librariesAlone).
     var library: String? = none
@@ -1447,6 +1450,7 @@ struct IncrementalBuild {
         }
 
         if outcome.succeeded && !settings.makesShared {
+            var products = outcome.products
             // Its local symbols stripped (#300), a frame is named by the
             // debug information, which on macOS a backtrace reads from the
             // .dSYM; on Linux the link keeps the symbols it made local
@@ -1456,6 +1460,10 @@ struct IncrementalBuild {
                 started = BuildTimings.start(timings)
                 if settings.debug {
                     NativeBuild.gatherDebugInfo(executable, target)
+                    let gathered = executable + ".dSYM"
+                    if target.family == .MacOS && Directory.exists(gathered) {
+                        products.append(Path.fileName(gathered))
+                    }
                 }
 
                 NativeBuild.discardLocalSymbols(executable, target)
@@ -1463,7 +1471,7 @@ struct IncrementalBuild {
             }
 
             started = BuildTimings.start(timings)
-            IncrementalBuild.record(record, buildKey, executable, outcome.warnings)
+            IncrementalBuild.record(record, buildKey, executable, outcome.warnings, products)
             if !settings.shared.isEmpty {
                 _ = try? File.write(record + ".libraries", settings.shared.map({ $0.recorded + "\n" }).joined())
             }
@@ -1627,14 +1635,22 @@ struct IncrementalBuild {
     static fn ticks(_ time: UtcDateTime) -> Int => time.secondsSinceEpoch * 10000000 + time.nanosecond / 100 + 621355968000000000
 
     /// The warnings the build that left 'executable' as it is reported, or
-    /// none when it must be built again.
+    /// none when it must be built again: changed, or gone, or one of the
+    /// files its link wrote beside it is (a PDB, a DLL's import library).
     static fn isFresh(_ record: String, _ buildKey: String, _ executable: String) -> String[]? {
         if !File.exists(record) || !File.exists(executable) {
             return none
         }
 
-        guard let lines = try? File.readLines(record), lines.count == 5, lines[0] == buildKey, let warnings = IncrementalBuild.readWarnings(lines[4]), let info = try? File.metadata(executable) else {
+        guard let lines = try? File.readLines(record), lines.count == 6, lines[0] == buildKey, let warnings = IncrementalBuild.readStrings(lines[4]), let products = IncrementalBuild.readStrings(lines[5]), let info = try? File.metadata(executable) else {
             return none
+        }
+
+        for product in products {
+            let path = Path.join(Path.directory(executable), product)
+            if !File.exists(path) && !Directory.exists(path) {
+                return none
+            }
         }
 
         // The executable as it was left: its size and time, or failing those
@@ -1646,33 +1662,33 @@ struct IncrementalBuild {
         return "\(info.size)" == lines[1] && IncrementalBuild.hashFile(executable) == lines[3] ? warnings : none
     }
 
-    static fn record(_ record: String, _ buildKey: String, _ executable: String, _ warnings: String[]) {
+    static fn record(_ record: String, _ buildKey: String, _ executable: String, _ warnings: String[], _ products: String[]) {
         _ = try? Directory.create(Path.directory(record), recursive: true)
         guard let info = try? File.metadata(executable) else {
             return
         }
 
-        _ = try? File.write(record, "\(buildKey)\n\(info.size)\n\(IncrementalBuild.ticks(info.modified))\n\(IncrementalBuild.hashFile(executable))\n\(IncrementalBuild.writeWarnings(warnings))\n")
+        _ = try? File.write(record, "\(buildKey)\n\(info.size)\n\(IncrementalBuild.ticks(info.modified))\n\(IncrementalBuild.hashFile(executable))\n\(IncrementalBuild.writeStrings(warnings))\n\(IncrementalBuild.writeStrings(products))\n")
     }
 
-    /// Warnings kept as a JSON array of strings, one line.
-    static fn writeWarnings(_ warnings: String[]) -> String => RegistryJson.compact(RegistryJson.strings(warnings))
+    /// Strings kept as a JSON array, one line.
+    static fn writeStrings(_ strings: String[]) -> String => RegistryJson.compact(RegistryJson.strings(strings))
 
-    /// Warnings kept as a JSON array of strings; none for anything else.
-    static fn readWarnings(_ kept: String) -> String[]? {
+    /// Strings kept as a JSON array; none for anything else.
+    static fn readStrings(_ kept: String) -> String[]? {
         let (parsed, _) = RegistryJson.parse(kept)
         return RegistryJson.stringsOf(parsed)
     }
 
-    /// Warnings with their places kept as 'writeWarnings' keeps strings,
+    /// Warnings with their places kept as 'writeStrings' keeps strings,
     /// three for each.
     static fn writePlaced(_ warnings: PlacedWarning[]) -> String {
-        return IncrementalBuild.writeWarnings(warnings.flatMap({ [$0.path, "\($0.start)", $0.text] }))
+        return IncrementalBuild.writeStrings(warnings.flatMap({ [$0.path, "\($0.start)", $0.text] }))
     }
 
     /// Warnings 'writePlaced' kept; none for anything else.
     static fn readPlaced(_ kept: String) -> PlacedWarning[]? {
-        guard let words = IncrementalBuild.readWarnings(kept), words.count % 3 == 0 else {
+        guard let words = IncrementalBuild.readStrings(kept), words.count % 3 == 0 else {
             return none
         }
 
@@ -1823,6 +1839,7 @@ struct IncrementalBuild {
 
         var outcome = BuildOutcome(true, [], "whole", 1, 0)
         outcome.warnings = warnings
+        outcome.products = native.products
         return outcome
     }
 
@@ -2668,6 +2685,7 @@ struct IncrementalBuild {
 
                 var outcome = BuildOutcome(true, [], again.kind, again.compiled + compiledNow, again.reused - compiledNow)
                 outcome.warnings = again.warnings
+                outcome.products = again.products
                 return outcome
             }
 
@@ -2683,6 +2701,7 @@ struct IncrementalBuild {
 
                 var outcome = BuildOutcome(true, [], again.kind, again.compiled + compiledNow, again.reused - compiledNow)
                 outcome.warnings = again.warnings
+                outcome.products = again.products
                 return outcome
             }
         }
@@ -2745,7 +2764,7 @@ struct IncrementalBuild {
             return linked
         }
 
-        if let failed = IncrementalBuild.link(units, own, sources, settings, executable, cacheDirectory, objects, runtime, cache, timings, progress, warnings) {
+        if let failed = IncrementalBuild.link(units, own, sources, settings, executable, cacheDirectory, objects, runtime, cache, timings, progress, &outcome) {
             return failed
         }
 
@@ -3427,7 +3446,9 @@ struct IncrementalBuild {
             return .failed(["the plugin did not link:\n\(plugin.output)"])
         }
 
-        return outcome
+        var linked = outcome
+        linked.products = plugin.products
+        return linked
     }
 
     /// Holds what a link that used ThinLTO keeps to a size (KeptSize).
@@ -3437,7 +3458,8 @@ struct IncrementalBuild {
         }
     }
 
-    /// Links the program, or a library C links; none where it links. The
+    /// Links the program, or a library C links; none where it links, with
+    /// what that wrote beside it in 'outcome'. The
     /// program's units' objects, then the libraries' archives, the runtime's
     /// last: a linker takes from an archive only the members what came before it
     /// needs; one that optimizes across units takes them in another order
@@ -3445,8 +3467,9 @@ struct IncrementalBuild {
     /// them.
     static fn link(
         _ units: BuildUnit[], _ own: BuildUnit[], _ sources: ProgramSources, _ settings: BuildSettings, _ executable: String, _ cacheDirectory: String, _ objects: String,
-        _ runtime: RuntimeBuild, _ cache: BuildCache, _ timings: BuildTimings?, _ progress: ProgramPlan, _ warnings: String[]
+        _ runtime: RuntimeBuild, _ cache: BuildCache, _ timings: BuildTimings?, _ progress: ProgramPlan, _ outcome: inout BuildOutcome
     ) -> BuildOutcome? {
+        let warnings = outcome.warnings
         let steps = BuildSteps.current
         _ = try? Directory.create(Path.directory(NativeBuild.fullPath(executable)), recursive: true)
         let linking = steps.begin(.Link, unit: own[0].name, counts: "objects", total: IncrementalBuild.linkInputs(units, settings).count + 1)
@@ -3529,6 +3552,7 @@ struct IncrementalBuild {
             return IncrementalBuild.fallBack("the units did not link (\(IncrementalBuild.firstError(link.output)))", link.output, sources, settings, executable, cache, timings, progress)
         }
 
+        outcome.products = link.products
         return none
     }
 

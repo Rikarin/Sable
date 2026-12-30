@@ -1468,9 +1468,21 @@ the one started, `default: 0.25.0 (89a9a608efd7)`, or `this one:` where it is
 not the default.
 
 Design rules:
-- **No global state that changes the result of a build.** No environment
-  variable may alter the output. The lock file plus the manifest plus the
-  toolchain version fully determine the artifact.
+- **No global state that changes the result of a build.** An artifact is
+  determined by the package's sources, its manifest, its lock file (with it the
+  dependencies' sources), the options given, the toolchain's version, and
+  what of the machine is linked with it: the C compiler (`$CC`, or the
+  clang on `PATH`) that compiles the runtime and a package's C, and the target's SDK or
+  sysroot. The variables that choose one of those, or where it is, are `CC`,
+  `CXX`, `PATH`, `SABLE_HOME`, `SDKROOT`, `VCToolsInstallDir`,
+  `ANDROID_NDK_HOME`, `ANDROID_NDK_ROOT`, `WASI_SDK_PATH` and
+  `WASI_SYSROOT`; and those for work on Sable itself, which no package's
+  build sets: `SABLE_LIBRARY_SOURCE`, `SABLE_LLVM_LIBRARY`,
+  `SABLE_SHARE_LAYOUTS`, `SABLE_OPTIMIZED_PART_SIZE` and
+  `SABLE_FIRST_PART_SIZE`. No other may alter the output, but in what a
+  build script or a generator of the package reads. What `target/` holds may, in a large package
+  built again after an edit, unless the build is `--from-scratch` (§5.4,
+  "The same bytes"; #4297).
 - **`sable check` is the fast path** and must stay fast: it is what the editor
   and pre-commit hooks run. It checks the whole package: its library, its
   binaries, and the files under `tests/` and `benches/` as `sable test`
@@ -4661,6 +4673,18 @@ and a library alike (#686). A dev build made again from nothing in the same
 folder, with the same `$SABLE_HOME`, is the same too; in another folder it
 differs, since its debug information names its source files by where they are.
 This is of one compiler, one target and one system's libraries and SDK.
+
+What `target/` held can make a difference, to the order of the code and to
+what is inlined: a unit compiled again is made of what the build before kept,
+and a large one (from about 120,000 SIL instructions) is
+split in parts from its second compile on ("Optimized units in parts",
+above), as a dev build's is whatever its size. An optimized unit that is not split is written in the order of its
+functions' names the first time as after an edit, so a small package's
+release build is the same after an edit too (#4297). `sable build --from-scratch`, in any
+profile, uses nothing that is kept of the package, nor changes it: it makes
+the program that a build with no `target/` makes, and takes as long. It is
+the one to publish from a folder that was built in before. The libraries
+kept in `$SABLE_HOME` are used: each is made from nothing once, for its key.
 `reproducible-build-tests.sb` holds it.
 
 **The library, known to check cleanly.** A standard library unit in the

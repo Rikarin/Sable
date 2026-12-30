@@ -28,6 +28,9 @@ struct BuildRequest {
     var features: FeatureRequest? = none
     var locked: Bool = false
 
+    /// '--from-scratch': built with nothing of what 'target/' keeps.
+    var fromScratch: Bool = false
+
     /// The profile by name: '--release' is "release", '--profile' any.
     var profile: String = "dev"
 
@@ -435,6 +438,14 @@ struct PackageBuilder {
         return count
     }
 
+    /// Where a build keeps what the next of its profile uses again: of one
+    /// from scratch, in a folder of its own, gone once it ends. Of the same
+    /// name, as the PDB has it.
+    static fn cacheOf(_ output: String, _ request: BuildRequest) -> String =>
+        Path.join(request.fromScratch ? PackageBuilder.scratchOf(output) : output, "cache")
+
+    static fn scratchOf(_ output: String) -> String => Path.join(output, "scratch")
+
     /// 'sable build': every binary of the selected members (or the one
     /// 'request.bin' names), to 'target/<profile>/'; a member with only a
     /// library is type-checked. None means it failed.
@@ -465,6 +476,17 @@ struct PackageBuilder {
         }
 
         var built: BuiltBinary[] = []
+        // A build from scratch keeps what it makes for itself alone (#4297).
+        let cache = PackageBuilder.cacheOf(output, request)
+        if request.fromScratch {
+            _ = try? Directory.remove(PackageBuilder.scratchOf(output), recursive: true)
+        }
+
+        defer {
+            if request.fromScratch {
+                _ = try? Directory.remove(PackageBuilder.scratchOf(output), recursive: true)
+            }
+        }
 
         // What the profile in use asks for and this target does not give is
         // said, not taken silently; the manifest's own warnings 'resolve' said.
@@ -474,7 +496,7 @@ struct PackageBuilder {
 
         let runtime = PackageBuilder.runtimeProfileOf(workspace, request)
         let selected = MemberChecks.dependenciesFirst(graph, try PackageBuilder.selected(workspace, request.packageNames))
-        let checks = MemberChecks(graph, selected.filter { $0.bins.isEmpty }, cache: Path.join(output, "cache"))
+        let checks = MemberChecks(graph, selected.filter { $0.bins.isEmpty }, cache: cache)
         defer {
             checks.write()
         }
@@ -553,7 +575,7 @@ struct PackageBuilder {
                 // Of what is installed there are not the bodies to check with it:
                 // its library's build says all there is to say.
                 let isWhole = !closure.contains(where: { $0.pkg.installed != none })
-                let (errors, warnings) = isWhole ? try PackageBuilder.checkLibrary(graph, member, generated, profile, Path.join(output, "cache"), plan, checks, timings, denyReflection: PackageBuilder.deniesReflection(workspace, request)) : (errors: [], warnings: [])
+                let (errors, warnings) = isWhole ? try PackageBuilder.checkLibrary(graph, member, generated, profile, cache, plan, checks, timings, denyReflection: PackageBuilder.deniesReflection(workspace, request)) : (errors: [], warnings: [])
                 PackageBuilder.report(warnings)
                 if !errors.isEmpty {
                     PackageBuilder.failed(errors, member.name)
@@ -578,7 +600,7 @@ struct PackageBuilder {
                 }
 
                 let warned = BuildWarnings({ PackageBuilder.report($0) })
-                let outcome = IncrementalBuild.build(try PackageUnits.of(graph, member.name, bin, generated, shared: settings.native.sharedLibraries), settings, executable, Path.join(output, "cache"), timings: timings, warned: warned)
+                let outcome = IncrementalBuild.build(try PackageUnits.of(graph, member.name, bin, generated, shared: settings.native.sharedLibraries), settings, executable, cache, timings: timings, warned: warned)
                 warned.rest(outcome.warnings)
                 if !outcome.succeeded {
                     PackageBuilder.failed(outcome.errors, member.name)
@@ -788,7 +810,7 @@ struct PackageBuilder {
         native.positionIndependent = true
         settings.nativeGiven = native
         let warned = BuildWarnings({ PackageBuilder.report($0) })
-        let outcome = IncrementalBuild.build(try PackageUnits.libraryUnits(graph, member.name, generated), settings, path, Path.join(output, "cache"), timings: timings, warned: warned)
+        let outcome = IncrementalBuild.build(try PackageUnits.libraryUnits(graph, member.name, generated), settings, path, PackageBuilder.cacheOf(output, request), timings: timings, warned: warned)
         warned.rest(outcome.warnings)
         if !outcome.succeeded {
             PackageBuilder.report(outcome.errors)
@@ -819,7 +841,7 @@ struct PackageBuilder {
 
         settings.librariesAlone = true
         let record = Path.join(output, "shared \(member.name)")
-        let outcome = IncrementalBuild.build(try PackageUnits.libraryUnits(graph, member.name, generated, shared: true, alone: true), settings, record, Path.join(output, "cache"), timings: timings)
+        let outcome = IncrementalBuild.build(try PackageUnits.libraryUnits(graph, member.name, generated, shared: true, alone: true), settings, record, PackageBuilder.cacheOf(output, request), timings: timings)
         if !outcome.succeeded {
             PackageBuilder.failed(outcome.errors, member.name)
             return false

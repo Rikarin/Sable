@@ -1032,13 +1032,11 @@ it builds its own), the JUnit, TRX and
 JSON files and the `--json -` events are the C#'s but for times and GUIDs
 (the TRX test ids the same); a workspace's member headers and summary,
 and the several-members refusals, are the C#'s.
-Every JSON the port writes escapes strings in one of two ways, both in
-`JsonText` (`Docs/JsonDocWriter.sb`): `relaxedQuoted` where the C# uses
-`JavaScriptEncoder.UnsafeRelaxedJsonEscaping` (test events and reports,
-`--message-format json`, `--affected --list --json`), `quoted` where it
-uses the default encoder (the symbol graph, the result cache, the
-registry's files, the language server); `relaxedQuoted` was compared with
-the C#'s encoder on every Unicode scalar.
+Every JSON the port writes escapes strings as `JsonText.quoted`
+(`Docs/JsonDocWriter.sb`) does, which was compared with the C#'s
+`JavaScriptEncoder.UnsafeRelaxedJsonEscaping` on every Unicode scalar;
+what the C# wrote with its default encoder (the symbol graph, the
+registry's files) is escaped so too since #2456, its values the same.
 
 A `tests/` directory has `lib/Sable.Core` (the tests'), so the port, which
 looks for the library from the current directory up, takes it for the

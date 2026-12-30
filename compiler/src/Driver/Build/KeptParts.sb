@@ -44,15 +44,24 @@ import Sable.Time
 
 /// A body of a unit's file as the last build lowered it (BodyPrint's key):
 /// the hash of its text as written, of what it embeds and of what is
-/// written around it (BodySurroundings), the line and column it starts at and
-/// the line it ends at, and whether checking it said something.
+/// written around it (BodySurroundings), the column it starts at, whether
+/// checking it said something, and where it is.
 struct KeptBody {
     let key: String
     let hash: String
-    let line: Int
-    let end: Int
     let column: Int
     var warned: Bool = false
+
+    /// The first and last line of each piece it is written in: of top-level
+    /// code, its statements, between which other declarations may be; of any
+    /// other body, all of it.
+    let pieces: (line: Int, end: Int)[]
+
+    /// The line it starts at.
+    var line: Int => pieces[0].line
+
+    /// Whether it has the code at a line.
+    fn holds(_ line: Int) -> Bool => pieces.contains(where: { $0.line <= line && line <= $0.end })
 }
 
 /// An instance of a generic function a unit has: where the code it is
@@ -67,7 +76,7 @@ struct KeptInstance {
 /// What a unit compiled in parts left for the next build to keep of it,
 /// 'cache/fronts/<unit>.kept', under the unit's name.
 final class KeptUnit {
-    static let header = "sable-kept 13"
+    static let header = "sable-kept 14"
 
     /// What the unit was compiled with: its key but for its own files and
     /// the declarations of other units it sees; and the hash of those.
@@ -178,7 +187,7 @@ final class KeptUnit {
         for path in KeptUnit.sorted(texts) {
             written.append("file\t\(path)\t\(texts[path]!)\t\(imports[path] ?? "")\n")
             for body in bodies[path] ?? [] {
-                written.append("body\t\(path)\t\(body.key)\t\(body.hash)\t\(body.line)\t\(body.end)\t\(body.column)\t\(body.warned ? 1 : 0)\n")
+                written.append("body\t\(path)\t\(body.key)\t\(body.hash)\t\(body.column)\t\(body.warned ? 1 : 0)\t\(body.pieces.map({ "\($0.line)-\($0.end)" }).joined(separator: " "))\n")
             }
 
             if let said = warnings[path], !said.isEmpty {
@@ -287,12 +296,21 @@ final class KeptUnit {
             } else if word == "file" && fields.count == 4 {
                 kept.texts[fields[1]] = fields[2]
                 kept.imports[fields[1]] = fields[3]
-            } else if word == "body" && fields.count == 8 {
-                guard let line = try? Int.parse(fields[4]), let end = try? Int.parse(fields[5]), let column = try? Int.parse(fields[6]) else {
+            } else if word == "body" && fields.count == 7 {
+                guard let column = try? Int.parse(fields[4]), !fields[6].isEmpty else {
                     return none
                 }
 
-                kept.bodies[fields[1], default: []].append(KeptBody(key: fields[2], hash: fields[3], line: line, end: end, column: column, warned: fields[7] == "1"))
+                var pieces: (line: Int, end: Int)[] = []
+                for piece in KeptUnit.words(fields[6]) {
+                    guard let (from, to) = piece.splitOnce("-"), let first = try? Int.parse(from), let last = try? Int.parse(to) else {
+                        return none
+                    }
+
+                    pieces.append((line: first, end: last))
+                }
+
+                kept.bodies[fields[1], default: []].append(KeptBody(key: fields[2], hash: fields[3], column: column, warned: fields[5] == "1", pieces: pieces))
             } else if word == "warn" && fields.count >= 3 {
                 guard let said = IncrementalBuild.readPlaced(fields[2...].joined(separator: "\t")) else {
                     return none
@@ -433,7 +451,7 @@ final class KeptPlan {
     /// it, is in a body kept.
     fn keptAt(_ file: String, _ line: Int) -> Bool {
         for body in record.bodies[file] ?? [] {
-            if body.line <= line && line <= body.end && keptKeys.contains(body.key) {
+            if body.holds(line) && keptKeys.contains(body.key) {
                 return true
             }
         }
@@ -557,7 +575,9 @@ final class KeptPlan {
 
             keptKeys.insert(body.key)
             keptNodes.insert(node)
-            shifted.append((line: was.line, end: was.end, by: body.line - was.line))
+            for piece in was.pieces {
+                shifted.append((line: piece.line, end: piece.end, by: body.line - was.line))
+            }
         }
 
         if !asWritten.contains(tree.path) {
@@ -765,6 +785,18 @@ struct KeptParts {
         }
 
         text.append(FingerprintWriter.embedded(nodes, in: tree))
+        var pieces: (line: Int, end: Int)[] = []
+        for node in nodes {
+            let (line, column) = lines.linePosition(node.span.start)
+            // A body kept is moved whole ('shift'): statements that moved
+            // apart are another one.
+            if let first = pieces.first {
+                text.append("\n\(line - first.line):\(column)")
+            }
+
+            pieces.append((line: line, end: lines.linePosition(node.span.start + node.span.length).line))
+        }
+
         var key = "\(tree.path): \(shown)"
         let count = (seen[key] ?? 0) + 1
         seen[key] = count
@@ -772,11 +804,7 @@ struct KeptParts {
             key += " #\(count)"
         }
 
-        let first = nodes[0].span
-        let last = nodes[nodes.count - 1].span
-        let (line, column) = lines.linePosition(first.start)
-        let end = lines.linePosition(last.start + last.length).line
-        return KeptBody(key: key, hash: CacheKey.checksum(text.build()), line: line, end: end, column: column)
+        return KeptBody(key: key, hash: CacheKey.checksum(text.build()), column: lines.linePosition(nodes[0].span.start).column, pieces: pieces)
     }
 
     /// The part a function is written in (UnitParts.plan): its source
@@ -974,7 +1002,7 @@ struct KeptParts {
 
                 plan.reach(tree, why: "asks for \(instance)")
                 for body in kept.bodies[at.file] ?? [] {
-                    if body.line <= at.line && at.line <= body.end && plan.keptKeys.contains(body.key) {
+                    if body.holds(at.line) && plan.keptKeys.contains(body.key) {
                         plan.unkeep(body.key, tree, why: "asks for \(instance)")
                     }
                 }
@@ -2296,8 +2324,11 @@ struct KeptParts {
         var by: Int? = none
         for moved in moves {
             if moved.line <= function.line && function.line <= moved.end {
+                if by.map({ $0 != moved.by }) ?? false {
+                    return "\(function.name) is on a line of two bodies of '\(file)', which moved apart"
+                }
+
                 by = moved.by
-                break
             }
         }
 
@@ -3326,7 +3357,7 @@ extension IncrementalBuild {
         // (FrontRecords.add).
         var inBody = Set<String>()
         for layout in lowered.unit?.layouts ?? [] {
-            if !layout.function.contains("$of$"), (record.bodies[layout.file] ?? []).contains(where: { $0.line <= layout.line && layout.line <= $0.end }) {
+            if !layout.function.contains("$of$"), (record.bodies[layout.file] ?? []).contains(where: { $0.holds(layout.line) }) {
                 inBody.insert(layout.function)
             }
         }

@@ -3591,8 +3591,9 @@ units' declarations it sees, and the program's extensions as its key
 takes them), its key (where its `.roots`, `.relied`, `.asks` and `.abi`
 are), the hash of the `.front` written with it (#2940: a build that fails
 writes neither, and two that are not of one build keep nothing), each
-file's text hash, each body's place and the hash of its text and of what it
-embeds (#2807), whether it was warned of, the hash of each file's imports, each part with its key, its functions and the functions
+file's text hash, each body's place (of top-level code, that of each of its
+statements, between which other bodies may be) and the hash of its text and of
+what it embeds (#2807), whether it was warned of, the hash of each file's imports, each part with its key, its functions and the functions
 always inlined it copies, the print hash of each function of the shared
 part, the functions each part that calls one has its own copy of (those
 always inlined: a part written takes their SIL from the part kept that has
@@ -3607,7 +3608,8 @@ a body whose SIL does not fit the types it is read with is not taken: the
 unit is lowered whole (#6623).
 
 The next build of the unit with the same settings reaches: each body that
-is new, whose text or column changed, that was warned of, that takes a
+is new, whose text or column changed, or whose top-level statements moved
+apart (#4384), that was warned of, that takes a
 `#line` (written in it, or the default of what it calls: `precondition`'s) and
 moved (#3065), or that uses a name whose fingerprint (above) changed; each instance of a generic function whose code names
 a type of the program declared otherwise now, whose layout it has though the

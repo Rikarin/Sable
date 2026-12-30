@@ -7914,7 +7914,13 @@ What crosses:
   its default. Two that Sable would see as one (a `const` and a non-`const`
   method; an `int` and a `long` on Windows) are bound once.
 - **An enum is a Sable enum** of its underlying integer, `@flags` when the
-  headers give it an `operator|`.
+  headers give it an `operator|`, or `--flags <name,...>` names it: such a set
+  holds any value. C++ may give another a value that is none of its cases (a
+  constant of a newer version of the library, two put together): a function, or
+  a static data member's, that gives one throws `CppError`, whose `value` is the
+  integer, also where it is `noexcept` or there are no exceptions. A property's
+  `get` cannot throw, so a field `kind` of an enum has its integer beside it,
+  `kindRaw`, to read where the value may be no case; `kind` traps on one.
 - **At the edge**, `std::string` and `const char *` are `String`, and a
   `std::vector` of numbers is an array, copied each way. A `const char *` that
   C++ returns is a `String?`, `none` where it is null.
@@ -7927,8 +7933,8 @@ What crosses:
 - **Exceptions never cross.** Each shim function catches what C++ throws and
   gives Sable its `what()` (or that it was no `std::exception`); the binding
   throws `CppError`. Headers read with `-fno-exceptions` throw nothing, and
-  nothing is `throws`; nor is a function that says `noexcept`, and one that says
-  `noexcept(false)` is.
+  nothing but what gives an enum is `throws`; nor is a function that says
+  `noexcept`, and one that says `noexcept(false)` is.
 
 `--bind` names what to bind by qualified name (a namespace is all of it), so
 that a large library's subset is bound and the rest only read; without it, what

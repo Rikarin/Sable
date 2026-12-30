@@ -60,6 +60,9 @@ final class CppEnumInfo {
     var underlying: String = "int"
     var bound: Bool = false
 
+    /// Whether it is a set of flags, of any value; another has its cases' alone.
+    var isFlags: Bool = false
+
     /// The type as the shim writes it: 'enum color' where something else has
     /// its name.
     var written: String
@@ -186,7 +189,7 @@ final class CppScope {
 
 struct CppBindgen {
     /// What the module's own functions and types are called, which no name of the headers' is.
-    static let helpers: Set<String> = Set(["cppFree", "cppString", "cppText", "cppArray", "cppCall", "CppBuffer", "CppError", "Hashable", "Debug"])
+    static let helpers: Set<String> = Set(["cppFree", "cppString", "cppText", "cppArray", "cppCall", "cppCase", "CppBuffer", "CppError", "Hashable", "Debug"])
 
     /// The C++ compiler: 'CXX', or 'clang++'.
     static var compilerPath: String {
@@ -204,7 +207,7 @@ struct CppBindgen {
     /// bind, by qualified name (a namespace is all of it; none: what the
     /// headers themselves declare); where the shim will be written, so that
     /// it includes the headers from there.
-    static fn generate(_ headers: String[], _ moduleName: String, _ asked: String[], _ shimPath: String?, _ clangArguments: String[]) throws(BindgenError) -> CppBindings {
+    static fn generate(_ headers: String[], _ moduleName: String, _ asked: String[], flags: String[], _ shimPath: String?, _ clangArguments: String[]) throws(BindgenError) -> CppBindings {
         // '::acme::Real' is C++'s whole name of 'acme::Real'.
         let bind = asked.map({ $0.hasPrefix("::") ? Lexer.slice($0, 2, $0.utf8Count) : $0 })
         var includes: (String, String, String?)[] = []
@@ -245,6 +248,11 @@ struct CppBindgen {
         let unknown = model.select(bind, files)
         if !unknown.isEmpty {
             throw BindgenError("the headers have no namespace, class, enum or function named \(unknown.map({ "'\($0)'" }).joined(separator: ", ")), which '--bind' asks for")
+        }
+
+        let unflagged = model.nameFlags(flags.map({ $0.hasPrefix("::") ? Lexer.slice($0, 2, $0.utf8Count) : $0 }))
+        if !unflagged.isEmpty {
+            throw BindgenError("no enum named \(unflagged.map({ "'\($0)'" }).joined(separator: ", ")) is bound, which '--flags' says is of flags")
         }
 
         model.refused = try CppBindgen.refused(model, parsed, clangArguments)
@@ -865,6 +873,24 @@ final class CppModel {
         return info.written == info.qualified ? "::\(info.qualified)" : info.written.replacing(" \(info.qualified)", with: " ::\(info.qualified)")
     }
 
+    /// Notes which enums are sets of flags, any of which may be given
+    /// together: those C++ gives an operator|, and those named. Gives back
+    /// the names that no enum bound has.
+    fn nameFlags(_ named: String[]) -> String[] {
+        for function in ors {
+            firstEnum(function)?.isFlags = true
+        }
+
+        return named.filter({ name in
+            guard let info = enums[name], info.bound else {
+                return true
+            }
+
+            info.isFlags = true
+            return false
+        })
+    }
+
     /// Whether the headers have a class, an enum, a function or what is not bound by the name.
     fn has(_ asked: String) -> Bool {
         let named = { (qualified: String) in qualified == asked || withoutInline(qualified) == asked }
@@ -1437,6 +1463,20 @@ final class CppModel {
                 """)
         }
 
+        if enums.contains(where: { $0.1.bound && !$0.1.isFlags }) {
+            externs.append("""
+
+                // An enum's case, or a CppError with what C++ gave it that is none.
+                fn cppCase<T>(_ made: T?, _ value: I128, _ name: String) throws(CppError) -> T {
+                    guard let found = made else {
+                        throw CppError(message: "no case of '\\(name)' has the value \\(value)", value: value)
+                    }
+                    return found
+                }
+
+                """)
+        }
+
         // Enums.
         var enumNames: String[] = []
         for (qualified, info) in enums {
@@ -1499,9 +1539,7 @@ final class CppModel {
                 cases.append("    \(Bindgen.unkeyworded(name)) = \(value)\n")
             }
 
-            // One C++ gives an operator| is a set of flags, any of which may be given together.
-            let flags = ors.contains(where: { firstEnum($0)?.qualified == info.qualified })
-            sable.append("\n/// C++'s `\(info.qualified)`.\n\(flags ? "@flags\n" : "@derive(Equatable, Hashable, Debug)\n")public enum \(info.sableName): \(CppModel.enumBase(info.underlying)) {\n\(cases.build())}\n")
+            sable.append("\n/// C++'s `\(info.qualified)`.\n\(info.isFlags ? "@flags\n" : "@derive(Equatable, Hashable, Debug)\n")public enum \(info.sableName): \(CppModel.enumBase(info.underlying)) {\n\(cases.build())}\n")
         }
 
         // Classes.
@@ -1565,7 +1603,7 @@ final class CppModel {
             return false
         }
 
-        return ors.contains(where: { firstEnum($0)?.qualified == of.qualified })
+        return of.isFlags
     }
 
     /// The name, with a '_' after it for each of the others it is one of.
@@ -1921,7 +1959,7 @@ final class CppModel {
             let (cResult, sableC) = cResultOf(variableType)
             shim.append("\nextern \"C\" \(cResult) \(readSymbol)() { return \(returnConversion(variableType, "\(q)::\(variableName)")); }\n")
             externs.append("\n@extern(\"c\", \"\(readSymbol)\")\nfn \(readSymbol)() -> \(sableC)\n")
-            body.append("\n    /// `\(q)::\(variableName)`.\n    public static fn \(names.function(CppBindgen.lower(variableName), "", isStatic: true))() -> \(CppModel.sableType(variableType)) {\n        unsafe {\n            return \(sableResult(variableType, "\(readSymbol)()"))\n        }\n    }\n")
+            body.append("\n    /// `\(q)::\(variableName)`.\n    public static fn \(names.function(CppBindgen.lower(variableName), "", isStatic: true))()\(CppModel.mayHaveNoCase(variableType) ? " throws(CppError)" : "") -> \(CppModel.sableType(variableType)) {\n        unsafe {\n\(CppModel.indented(returning(variableType, "\(readSymbol)()", "raw"), "            "))\n        }\n    }\n")
 
             if variableType.isFixed || variableType.form == .Reference {
                 continue
@@ -1937,7 +1975,9 @@ final class CppModel {
             body.append("\n    /// `\(q)::\(variableName) = value`.\n    public static fn \(names.function(Bindgen.identifier(setter), alike(CppModel.sableType(variableType)), isStatic: true))(_ value: \(CppModel.sableType(variableType))) {\n        unsafe {\n            \(writeSymbol)(\(CppModel.sableArgument(variableType, value)))\n        }\n    }\n")
         }
 
-        // A field of a number, a Bool or an enum: a property, read and written where it is.
+        // A field of a number, a Bool or an enum: a property, read and written where it is. An
+        // enum's has its integer's after them all, as a property's 'get' throws nothing.
+        var integers: (name: String, field: String, read: String, write: String?, integer: String)[] = []
         for field in visible {
             guard ClangJson.kind(field) == "FieldDecl", let fieldName = ClangJson.string(field, "name"), !fieldName.isEmpty else {
                 continue
@@ -1958,12 +1998,26 @@ final class CppModel {
             shim.append("\nextern \"C\" \(cResult) \(readSymbol)(void *self) { return \(returnConversion(fieldType, place)); }\n")
             externs.append("\n@extern(\"c\", \"\(readSymbol)\")\nunsafe fn \(readSymbol)(_ self_: RawPtr<Opaque>) -> \(sableC)\n")
             body.append("\n    /// `\(q)::\(fieldName)`.\n    public var \(names.fresh(CppBindgen.lower(fieldName))): \(sableField) {\n        get {\n            unsafe {\n                return \(sableResult(fieldType, "\(readSymbol)(handle)"))\n            }\n        }\n")
+            var writes: String? = none
             if !fieldType.isFixed {
                 let writeSymbol = symbol("\(q)_set_\(fieldName)")
+                writes = writeSymbol
                 let (cParameter, sableParameter) = CppModel.cParameters(fieldType, CppNames(name: "value", count: "", lent: ""))[0]
                 shim.append("\nextern \"C\" void \(writeSymbol)(void *self, \(cParameter)) { \(place) = \(CppModel.argument(fieldType, CppNames(name: "value", count: "", lent: ""))); }\n")
                 externs.append("\n@extern(\"c\", \"\(writeSymbol)\")\nunsafe fn \(writeSymbol)(_ self_: RawPtr<Opaque>, \(sableParameter))\n")
                 body.append("        set {\n            unsafe {\n                \(writeSymbol)(handle, \(CppModel.sableArgument(fieldType, CppNames(name: "newValue", count: "", lent: ""))))\n            }\n        }\n")
+            }
+
+            body.append("    }\n")
+            if CppModel.mayHaveNoCase(fieldType) {
+                integers.append((name: CppBindgen.lower(fieldName) + "Raw", field: fieldName, read: readSymbol, write: writes, integer: sableC))
+            }
+        }
+
+        for each in integers {
+            body.append("\n    /// The integer of `\(q)::\(each.field)`, which may be no case of its enum.\n    public var \(names.fresh(each.name)): \(each.integer) {\n        get {\n            unsafe {\n                return \(each.read)(handle)\n            }\n        }\n")
+            if let write = each.write {
+                body.append("        set {\n            unsafe {\n                \(write)(handle, newValue)\n            }\n        }\n")
             }
 
             body.append("    }\n")
@@ -2159,6 +2213,20 @@ final class CppModel {
         return "\(names.lent), CSize(\(name).count)"
     }
 
+    /// Whether C++ may give the type a value Sable's has none for.
+    static fn mayHaveNoCase(_ type: CppType) -> Bool => type.enumInfo.map({ !$0.isFlags }) ?? false
+
+    /// The statements that return what the shim gave, an enum's by its case
+    /// or a CppError: 'raw' names what it gave.
+    fn returning(_ type: CppType, _ given: String, _ raw: String) -> String {
+        guard let info = type.enumInfo, !info.isFlags else {
+            return "return \(sableResult(type, given))"
+        }
+
+        let value = given == raw ? "" : "let \(raw) = \(given)\n"
+        return "\(value)return try cppCase(\(raw) as? \(info.sableName), \(raw) as I128, \"\(info.qualified)\")"
+    }
+
     fn sableResult(_ type: CppType, _ raw: String) -> String {
         if type.isVoid || type.arithmetic != none {
             return raw
@@ -2319,7 +2387,7 @@ final class CppModel {
         let text = TextBuilder()
         text.append("\n\(indent)/// `\(callable.target)`.\n")
         let returns = resultType == none || resultType == "()" ? "" : " -> \(resultType!)"
-        text.append("\(indent)\(declared)(\(parameterList.joined(separator: ", ")))\(mayThrow ? " throws(CppError)" : "")\(returns) {\n")
+        text.append("\(indent)\(declared)(\(parameterList.joined(separator: ", ")))\(mayThrow || CppModel.mayHaveNoCase(result) ? " throws(CppError)" : "")\(returns) {\n")
 
         // The innermost: the call, in an unsafe block, returning what C gave.
         var inner = result.isVoid ? "unsafe {\n    \(raw)\n}" : "unsafe {\n    return \(raw)\n}"
@@ -2345,11 +2413,11 @@ final class CppModel {
         if callable.call == .Constructor {
             lines = produced.isEmpty ? "unsafe {\n    handle = \(raw)\n}\nowned = true" : "handle = \(produced)\nowned = true"
         } else if produced.isEmpty {
-            lines = result.isVoid ? "unsafe {\n    \(raw)\n}" : "unsafe {\n    return \(sableResult(result, raw))\n}"
+            lines = result.isVoid ? "unsafe {\n    \(raw)\n}" : "unsafe {\n\(CppModel.indented(returning(result, raw, raws), "    "))\n}"
         } else if result.isVoid {
             lines = produced
         } else {
-            lines = "let \(raws) = \(produced)\nreturn \(sableResult(result, raws))"
+            lines = "let \(raws) = \(produced)\n\(returning(result, raws, raws))"
         }
 
         text.append(CppModel.indented(lines, indent + "    "))

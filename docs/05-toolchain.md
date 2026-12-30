@@ -2356,8 +2356,9 @@ The defaults, and the oldest the library is for, are iOS 17 and API 28
 iphonesimulator` (`iphoneos` for a device) and given as `-isysroot`.
 Android's is the NDK's `toolchains/llvm/prebuilt/<host>/sysroot`, found
 through `ANDROID_NDK_HOME`, `ANDROID_NDK_ROOT` or the newest under an SDK's
-`ndk/` (`ANDROID_HOME`, `ANDROID_SDK_ROOT`, `~/Library/Android/sdk`,
-`~/Android/Sdk`). The clang that builds for the host builds for it too:
+`ndk/`. An SDK is looked for in `ANDROID_HOME`, `ANDROID_SDK_ROOT` and where
+Android Studio puts it: `~/Library/Android/sdk`, `~/Android/Sdk` and, on
+Windows, `%LOCALAPPDATA%\Android\Sdk`. The clang that builds for the host builds for it too:
 the NDK's toolchain gives the clang resource directory (compiler-rt's
 builtins, libunwind), and its `ld.lld` (`--ld-path`). The
 NDK it was built and tested with is r30, `ndk;30.0.16248370`.

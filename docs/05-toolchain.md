@@ -4052,8 +4052,8 @@ own functions and those of the library they reach, does not depend on
 whether the library was known to check (#1636).
 
 **A dependency's declarations from its interface** (#471). A registry, git
-or path dependency's entry has its symbols too, `<package>.symbols` beside its
-`.sbi`: of its own files, and what its generators wrote for them, written
+or path dependency's entry has its symbols too, `<package>.symbols`: of its own files,
+and what its generators wrote for them, written
 from the compilation it was compiled in, naming the declarations of the
 libraries it was compiled against — the standard library's, its own
 dependencies' — by module and path, and the facts that name one of theirs (a

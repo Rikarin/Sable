@@ -1904,7 +1904,7 @@ surprise later:
   manifest, because a manifest that branched on the machine evaluating it
   would give a different lock file on each one. Platform-specific choices are
   data that the resolver applies per target: `when: .os(.MacOS)`,
-  `when: .target("wasm32-unknown-unknown")`, `when: .feature("metal")`.
+  `when: .target("wasm32-wasip1")`, `when: .feature("metal")`.
 - **Bounded.** 20,000,000 steps, and 64 MB for what its strings, arrays and
   objects hold together; a manifest past either is an error of the manifest.
   A build script and a generator are held to 1 GB so.

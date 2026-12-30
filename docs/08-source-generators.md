@@ -175,7 +175,11 @@ dependency or a tool is an error of the manifest. A package's build script sees
 the generators of its build-dependencies and of what those hand on.
 
 The error of an attribute no generator the package sees answers to (S3092) names
-the package it depends on, however far down, that has one.
+the package it depends on, however far down, that has one. An attribute only a
+dev-dependency's generators answer to is one in the files under `tests/` and
+`benches/` and in doc examples alone: in any other file it is S3092 too, in every
+command, for `sable build` runs none of these generators, and the program would
+be without what they write.
 
 A generator is given the declarations that carry its attribute:
 
@@ -373,7 +377,8 @@ writes the file to that path so that an editor or a debugger can open it. The
 build itself compiles the text it has in memory, so two at once, a debug and a
 release one, do not disturb each other; the files are those of the last one.
 Each is written again on every build, so editing it changes nothing, and a
-file the generators no longer write is removed.
+file the generators no longer write is removed, the last ones too when the
+package sees no generator any more.
 
 Within one generator, two runs may not produce the same file name (S3234).
 File names may not contain `/` or `..`, and must end in `.sb`.

@@ -1,0 +1,44 @@
+module Main
+
+// What 'sable bindgen' asks clang of a header's macros (Bindgen.probe). Run
+// from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.CodeGen
+import Sable.IO
+import Sable.Process
+import Sable.Testing
+import Sable.Text
+
+fn hasClang() -> Bool => (try? Process.run(NativeBuild.compilerPath, ["--version"])) != none
+
+/// clang's dump writes each use of a macro in full, about 8 KB for the
+/// smallest expression, so the probe has it twice: 11 times made 147 KB of
+/// JSON of each, and 3 GB of memory of 4,000 (#3036).
+@test
+fn aProbeHasEachMacroTwice() {
+    let text = Bindgen.probeText(["LIMIT"], "x.h")
+    expect(text.split("LIMIT").count == 3, text)
+}
+
+@test
+fn theDumpOfAProbeIsAsLargeAsItsMacros() throws {
+    try skip(if: !hasClang(), "there is no clang to read the probe")
+    let directory = try Bindgen.temporaryDirectory("for a probe in")
+    defer {
+        _ = try? directory.remove()
+    }
+
+    let header = "\(directory.path.appending("m.h"))"
+    let names = (0..<100).map({ "M\($0)" }).toArray()
+    try File.write(header, names.enumerated().map({ "#define \($0.1) (1+\($0.0))\n" }).joined())
+    let file = directory.path.appending("probe.c")
+    try File.write(file, Bindgen.probeText(names, header))
+    let dump = try Bindgen.probeDump(file, ["-x", "c"], "the test's macros")
+    expect(dump.utf8Count < names.count * 40_000, "\(dump.utf8Count) bytes")
+
+    let probed = try Bindgen.probe(names, header, ["-x", "c"])
+    expect(probed.count == 100)
+    expect(probed["M7"]?.bits == 8)
+}

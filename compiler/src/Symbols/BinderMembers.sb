@@ -8,6 +8,53 @@ import Sable.Collections
 import Sable.Syntax
 
 extension Binder {
+    /// Whether what a generic type or alias named bare gives, a static
+    /// property or a nested type with its own arguments, is of a parameter
+    /// that nothing says, which is reported: the Q of 'Call.zero' (#6674),
+    /// the T of 'Base.With<Int>' (#6676).
+    fn unsaidOf(_ named: BoundTypeExpression, _ member: BoundExpression, _ syntax: MemberAccessExpressionSyntax) -> Bool {
+        var parameters: TypeParameterSymbol[] = []
+        var owner = ""
+        if let opened = named.openAlias {
+            parameters = opened.parameters
+            owner = opened.symbol.name
+        } else if let bare = named.referencedType as? NamedTypeSymbol, Binder.isBareGeneric(bare) {
+            parameters = bare.typeParameters
+            owner = bare.name
+        }
+
+        // A nested type named bare too is made by its own call.
+        var given = member.type
+        var isNested = false
+        if let type = member as? BoundTypeExpression, GenericNameSyntax.cast(syntax.name.node) != none {
+            given = type.referencedType
+            isNested = true
+        } else if !(member is BoundFieldAccess) {
+            return false
+        }
+
+        let unsaid = parameters.filter({ TypeSubstitution.mentions(given, $0) && !isInScope($0) })
+        if unsaid.isEmpty {
+            return false
+        }
+
+        // As an argument, it is asked again with what is wanted.
+        if !isNested {
+            openCalls.insert(syntax.node)
+        }
+
+        let names = unsaid.map({ "'\($0.name)'" }).joined(separator: " and ")
+        let example = parameters.map({ $0.isValue ? "1" : "Int" }).joined(separator: ", ")
+        error(
+            .ERR_CannotInferTypeArgument,
+            syntax.node.span,
+            isNested
+            ? "\(names) of '\(owner)' \(unsaid.count > 1 ? "are not given: write them" : "is not given: write it"), as in '\(owner)<\(example)>.\(syntax.name.node.text.trimmed())'"
+            : "cannot infer \(names) of '\(owner)' from '\(syntax.name.node.text.trimmed())': give it a type, as in '\(owner)<\(example)>.\(syntax.name.node.text.trimmed())'"
+        )
+        return true
+    }
+
     /// The error for a 'super.init' or a 'self.init' that is not called in an
     /// initializer's own body, or none where it is (#1788): anywhere else it
     /// would run on an object that is made already, or may run later or twice.
@@ -58,6 +105,9 @@ extension Binder {
 
         // 's.`lazy`' names what 's.lazy' does: the member called 'lazy'.
         let name = Binder.writtenName(syntax.name.node)
+
+        // But 's.`init`' is a property of that name, never an initializer.
+        let isInitializer = name == "init" && !syntax.name.node.text.trimmed().hasPrefix("`")
 
         // 'p.' with the name missing: the parser has said so.
         if receiver.hasError {
@@ -122,6 +172,12 @@ extension Binder {
             if let opened = typeExpression.openAlias, let settled = settledByContext(opened, typeExpression.referencedType, expectedType),
                 let aliasMembers = lookupMemberOfKind(settled, name, instance: false), aliasMembers.members.contains(where: { Binder.isStaticMember($0) }),
                 aliasMembers.members.allSatisfy({ !Binder.isStaticMember($0) || !($0 is FunctionSymbol) }) {
+                // Which what the alias asks of its parameters may refuse (#6673).
+                var given: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+                if TypeSubstitution.unify(typeExpression.referencedType, settled, opened.parameters, &given) {
+                    _ = settleAlias(opened, TypeSubstitution(given), node)
+                }
+
                 typeExpression = BoundTypeExpression(syntax.expression.node, settled)
             }
 
@@ -145,7 +201,7 @@ extension Binder {
                     let ofClass = name == "init" && onType.owner.typeKind == .Class && AssociatedTypes.isAbstract(typeExpression.referencedType)
                     let member = bindMemberGroup(node, ofClass ? typeExpression : none, seen, onType.owner, onType.substitution)
                     (member as? BoundFunctionGroup)?.openAlias = typeExpression.openAlias
-                    return member
+                    return unsaidOf(typeExpression, member, syntax) ? BoundError(node, [receiver]) : member
                 }
 
                 error(.ERR_MemberAccessMismatch, syntax.name.node.span, "'\(name)' is an instance member of '\(typeExpression.referencedType.toDisplayString())', so it needs a value to read it from")
@@ -165,7 +221,7 @@ extension Binder {
             return BoundError(node, [receiver])
         }
 
-        if name == "init", let superAccess = receiver as? BoundSuperAccess, superAccess.object != none, let misplaced = misplacedInitializer(syntax, "super.init") {
+        if isInitializer, let superAccess = receiver as? BoundSuperAccess, superAccess.object != none, let misplaced = misplacedInitializer(syntax, "super.init") {
             return misplaced
         }
 
@@ -179,7 +235,7 @@ extension Binder {
             // Of an object, its instance members and the initializer that is
             // to finish it; in a static member, the static ones.
             let ofType = superAccess.object == none
-            let ofKind: (Symbol) -> Bool = { name == "init" ? !ofType : Binder.isStaticMember($0) == ofType }
+            let ofKind: (Symbol) -> Bool = { isInitializer ? !ofType : Binder.isStaticMember($0) == ofType }
             let baseMembers = reached(superAccess.baseType.members(named: name)).filter(ofKind)
             if !baseMembers.isEmpty {
                 guard let seen = accessible(baseMembers, syntax.name.node) else {
@@ -190,7 +246,7 @@ extension Binder {
             }
 
             // A member the superclass inherits rather than declares.
-            if name != "init", let inherited = lookupMember(superAccess.baseType, name, ofKind), !inherited.members.isEmpty {
+            if !isInitializer, let inherited = lookupMember(superAccess.baseType, name, ofKind), !inherited.members.isEmpty {
                 guard let seen = accessible(inherited.members, syntax.name.node) else {
                     return BoundError(node, [receiver])
                 }
@@ -198,7 +254,7 @@ extension Binder {
                 return bindMemberGroup(node, receiver, seen, inherited.owner, Binder.combine(ofSuper, inherited.substitution))
             }
 
-            if ofType && name == "init" {
+            if ofType && isInitializer {
                 error(.ERR_SelfOutsideType, node.span, "'super.init(…)' finishes the object an initializer makes, and a static member has none: '\(superAccess.baseType.name)(…)' makes one")
                 return BoundError(node, [receiver])
             }
@@ -220,13 +276,13 @@ extension Binder {
             return BoundError(node, [receiver])
         }
 
-        if name == "init" && receiver is BoundSelfAccess, let misplaced = misplacedInitializer(syntax, "self.init") {
+        if isInitializer && receiver is BoundSelfAccess, let misplaced = misplacedInitializer(syntax, "self.init") {
             return misplaced
         }
 
         // 'self.init(…)', in an initializer: the work handed to another of
         // the type's own initializers.
-        if name == "init" && receiver is BoundSelfAccess, let initializer = enclosingFunction(), initializer.functionKind == .Initializer, let owner = Binder.initializedType(initializer) {
+        if isInitializer && receiver is BoundSelfAccess, let initializer = enclosingFunction(), initializer.functionKind == .Initializer, let owner = Binder.initializedType(initializer) {
             var initializers: Symbol[] = []
             for member in owner.members(named: "init") {
                 if let function = member as? FunctionSymbol, function !== initializer, reaches(function) {
@@ -372,7 +428,8 @@ extension Binder {
                 called = true
             }
 
-            instanceMembers = instanceMembers.filter { ($0 is FunctionSymbol) == called }
+            let isProperty = !called || name == "init" && !isInitializer
+            instanceMembers = instanceMembers.filter { ($0 is FunctionSymbol) != isProperty }
         }
 
         // What this code cannot see is not a candidate.

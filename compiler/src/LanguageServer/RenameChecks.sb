@@ -105,7 +105,7 @@ struct CopyCapture {
     ) -> (document: LspDocument, span: TextSpan, isDeclaration: Bool)[] {
         var home: SyntaxNode? = none
         for at in [offset, offset - 1] where at >= 0 && home == none {
-            if let token = SemanticModel.findToken(document.file.root, at), token.text == name, let parent = token.parent {
+            if let token = SemanticModel.findToken(document.file.root, at), token.name == name, let parent = token.parent {
                 home = CopyCapture.item(parent)?.node ?? CopyCapture.around(parent, name)
             }
         }
@@ -171,19 +171,20 @@ struct RenameMoves {
     let grownBy: Int[]
     let around: Dictionary<Int, RenameAround>
 
-    /// 'grown': how many bytes longer each name is.
-    init(_ edits: RenameEdits, _ grown: Int) {
-        var found = edits.spans.map { $0.start }
-        found.sort()
+    /// 'length': how many bytes the new name has, as it is written. The old
+    /// one may be in backticks at one place and not at another.
+    init(_ edits: RenameEdits, _ length: Int) {
+        var found = edits.spans
+        found.sort(by: { $0.start < $1.start })
         var moved: Int[] = []
         var total = [0]
-        for start in found {
+        for span in found {
             let before = total[total.count - 1]
-            moved.append(start + before)
-            total.append(before + grown + (edits.around[start]?.length ?? 0))
+            moved.append(span.start + before)
+            total.append(before + length - span.length + (edits.around[span.start]?.length ?? 0))
         }
 
-        starts = found
+        starts = found.map { $0.start }
         newStarts = moved
         grownBy = total
         around = edits.around
@@ -223,24 +224,24 @@ extension LanguageServer {
     /// error they had not, each renamed use naming a renamed declaration,
     /// each use of 'newName' naming what it named.
     fn renameCollision(
-        _ snapshot: LspSnapshot, _ keys: String[], _ symbol: Symbol, _ newName: String, _ edits: Dictionary<String, RenameEdits>, _ declared: (uri: String, start: Int)[],
+        _ snapshot: LspSnapshot, _ keys: String[], _ newName: String, _ edits: Dictionary<String, RenameEdits>, _ declared: (uri: String, start: Int)[],
         inputs: Dictionary<String, RenameEdits> = [:]
     ) throws(LspError) -> String? {
-        let grown = newName.utf8Count - symbol.name.utf8Count
+        let written = SyntaxFacts.written(newName)
         var documents = snapshot.documents
         var renamedFiles: Dictionary<String, RenameMoves> = [:]
         for (key, edit) in edits {
             let old = edit.document
-            let file = LspWorkspace.parse(old.file.path, edit.renamed(newName), old.file.options)
+            let file = LspWorkspace.parse(old.file.path, edit.renamed(written), old.file.options)
             documents[key] = LspDocument(old.uri, file, old.version, old.isOpen)
-            renamedFiles[LspWorkspace.fullPath(old.file.path)] = RenameMoves(edit, grown)
+            renamedFiles[LspWorkspace.fullPath(old.file.path)] = RenameMoves(edit, written.utf8Count)
         }
 
         // What the generators write is of their inputs with the edits made.
         var renamedInputs = snapshot.inputs
         for (key, edit) in inputs {
             let old = edit.document
-            renamedInputs[key] = LspDocument(input: old.uri, old.file.path, edit.renamed(newName), old.version, isOpen: old.isOpen)
+            renamedInputs[key] = LspDocument(input: old.uri, old.file.path, edit.renamed(written), old.version, isOpen: old.isOpen)
         }
 
         let trial = LspSnapshot(documents: documents, inputs: renamedInputs, generation: snapshot.generation, layout: snapshot.layout)
@@ -344,7 +345,7 @@ extension LanguageServer {
                 // Each use of the new name names what it did.
                 let oldModel = before.model(was.file)
                 for token in document.file.root.descendantTokens() {
-                    if token.text != newName || renamedStarts.contains(token.span.start) {
+                    if token.name != newName || renamedStarts.contains(token.span.start) {
                         continue
                     }
 
@@ -395,6 +396,9 @@ extension LanguageServer {
         return "'\(said)'\(place)"
     }
 
+    /// Whether a text is a name, as it is or in backticks.
+    static fn isName(_ text: String, _ name: String) -> Bool => text == name || text == "`\(name)`"
+
     // Documentation
     // -----------------------------------------------------------------------
 
@@ -416,7 +420,7 @@ extension LanguageServer {
 
             for use in uses {
                 let span = source.inDocument(use)
-                if span.end <= source.document.text.utf8Count && span.of(source.document.text) == name {
+                if span.end <= source.document.text.utf8Count && LanguageServer.isName(span.of(source.document.text), name) {
                     found.append((document: source.document, span: span, around: RenameAround.at(root, use.start, family.symbols[0])))
                 }
             }
@@ -624,7 +628,7 @@ extension LanguageServer {
                     continue
                 }
 
-                if at.of(input.text) == family.name {
+                if LanguageServer.isName(at.of(input.text), family.name) {
                     let isDeclaration = declared.contains(span.start)
                     found.append(MappedUse(document: input, span: at, around: RenameAround.at(tree.root, span.start, family.symbols[0], declared: isDeclaration), isDeclaration: isDeclaration))
                 }

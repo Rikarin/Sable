@@ -28,6 +28,10 @@ struct BindgenCommand {
         let bindFrom = parsed.values("bind-from")
         let bind = parsed.values("bind")
         let clang = parsed.values("clang")
+        if let name = moduleName, !Bindgen.isModuleName(name) {
+            return ToolCommands.badUsage("bindgen", "--module takes a module's name, not '\(name)'")
+        }
+
         var imports: BindgenImport[] = []
         for given in parsed.values("import") {
             // '<Module>=<dir>', each side not empty.
@@ -35,11 +39,22 @@ struct BindgenCommand {
                 return ToolCommands.badUsage("bindgen", "--import takes <Module>=<directory or header>, not '\(given)'")
             }
 
-            imports.append(BindgenImport(importedModule: Lexer.slice(given, 0, equals.utf8Offset), place: Lexer.slice(given, equals.utf8Offset + 1, given.utf8Count)))
+            let name = Lexer.slice(given, 0, equals.utf8Offset)
+            let place = Lexer.slice(given, equals.utf8Offset + 1, given.utf8Count)
+            if !Bindgen.isModuleName(name) {
+                return ToolCommands.badUsage("bindgen", "--import takes <Module>=<directory or header>, and '\(name)' is no module's name")
+            }
+
+            if !File.exists(place) && !Directory.exists(place) {
+                Lines.fail("'--import \(given)' matches nothing: there is no such file or directory")
+                return 1
+            }
+
+            imports.append(BindgenImport(importedModule: name, place: place))
         }
 
         if cpp {
-            return BindgenCommand.runCpp(headers, output, shim, moduleName, bind, clang)
+            return BindgenCommand.runCpp(headers, output, shim, moduleName, bind, flags: parsed.values("flags"), clang)
         }
 
         if BindgenCommand.refuses([output], headers) {
@@ -80,7 +95,7 @@ struct BindgenCommand {
     }
 
     /// '--cpp': the module and its shim (CppBindgen).
-    static fn runCpp(_ headers: String[], _ output: String?, _ given: String?, _ moduleName: String?, _ bind: String[], _ clang: String[]) -> Int {
+    static fn runCpp(_ headers: String[], _ output: String?, _ given: String?, _ moduleName: String?, _ bind: String[], flags: String[], _ clang: String[]) -> Int {
         var shim = given
         if shim == none, let path = output {
             shim = BindgenCommand.changeExtension(path, ".cpp")
@@ -90,9 +105,15 @@ struct BindgenCommand {
             return 1
         }
 
+        // The module calls what the shim defines: neither is of use without the other.
+        if let one = output, let two = shim, Bindgen.samePath(NativeBuild.fullPath(one), NativeBuild.fullPath(two)) || OutputFiles.refusal(two, [one]) != none {
+            Lines.fail("the module and its shim are both to be written to '\(one)'; give the shim another path, by --shim")
+            return 1
+        }
+
         var bindings = CppBindings(sable: "", shim: "")
         do {
-            bindings = try CppBindgen.generate(headers, moduleName ?? Bindgen.moduleNameFor(headers[headers.count - 1]), bind, shim, clang)
+            bindings = try CppBindgen.generate(headers, moduleName ?? Bindgen.moduleNameFor(headers[headers.count - 1]), bind, flags: flags, shim, clang)
         } catch {
             Lines.fail("\(error.message)")
             return 1
@@ -114,6 +135,8 @@ struct BindgenCommand {
             }
 
             GlobalOptions.status("       Wrote \(path)")
+        } else {
+            Lines.error("warning: the C++ shim that the module calls through is not written: give the module a file, by -o, or the shim one, by --shim")
         }
 
         return 0

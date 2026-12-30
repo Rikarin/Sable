@@ -946,3 +946,249 @@ fn main() throws {
     alias_.d = 7
     print("\(try useSecond(first)) \(try useKind(.One)) \(try useTagged(tagged)) \(alias_.d) \(try Holds().held().e)")
 }
+//=== a-type-and-a-function-of-one-name-are-each-bound
+//@ steps
+// #6665: C++ takes 'status' for the function where both have the name, so the shim did not
+// compile: it writes the type with its tag, as C++ does.
+sable bindgen --cpp lib.h --module Lib -o src/lib.sb --shim c/lib.cpp | -
+file src/lib.sb | grep public (static )?fn|public init|public var|public final|public enum
+$ {python} -I native.py
+sable run -q
+//--- lib.h
+#pragma once
+struct status { int code; status() : code(1) {} explicit status(int c) : code(c) {} int twice() const { return code * 2; } };
+inline int status(int fd) { return fd + 100; }
+inline struct status made(int c) { return (struct status)(c); }
+inline int read(const struct status &s) { return s.code; }
+namespace n {
+enum color { Red = 1, Blue };
+inline color next(color c) { return c == Red ? Blue : Red; }
+inline int color(int by) { return by + 7; }
+class base { public: virtual ~base() {} int one() const { return 1; } };
+class part : public base { public: int two() const { return 2; } };
+inline int part() { return 9; }
+}
+//--- native.py
+import os, shutil, subprocess
+subprocess.run(["clang++", "-std=c++17", "-O1", "-w", "-I.", "-c", "c/lib.cpp", "-o", "lib.o"], check=True)
+made = "c/lib_c.lib" if os.name == "nt" else "c/liblib_c.a"
+subprocess.run([shutil.which("llvm-ar") or "ar", "rcs", made, "lib.o"], check=True, stdout=subprocess.DEVNULL)
+//--- c/README
+The shim goes here.
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    linkedLibraries: [
+        .library("lib_c", paths: ["c"]),
+        .library("stdc++", when: .os(.Linux)),
+        .library("c++", when: .os(.MacOS)),
+    ],
+}
+//--- src/main.sb
+module Main
+
+import Lib
+
+fn main() throws {
+    let first = try status()
+    let second = try status(20)
+    first.code += 4
+    print("\(first.code) \(try second.twice()) \(try made(3).code) \(try read(second)) \(try status_(5))")
+    print("\(try next(.Red) == .Blue) \(try color_(1)) \(try part().two()) \(try part_())")
+}
+//=== a-type-with-no-name-is-said-without-the-headers-path
+//@ steps
+// #6666: clang spells one by its place, the header's path on the machine, which is no text to commit.
+sable bindgen --cpp inc/lib.h --module Lib -o out/lib.sb --shim out/lib.cpp | -
+file out/lib.sb | grep ^//
+file out/lib.cpp | grep include
+sable bindgen inc/c.h --module C -o out/c.sb | -
+file out/c.sb | grep ^//
+//--- inc/lib.h
+#pragma once
+typedef struct { int hidden; } *Ptr;
+int take(Ptr p);
+struct Holder { union { int whole; float real; } value; };
+//--- inc/c.h
+struct outer { struct { _Atomic(int) n; } inner; };
+//--- out/README
+The bindings go here.
+//=== the-module-and-its-shim-are-two-files
+//@ steps
+// #2887: to standard output the shim was dropped without a word, and one path for both, or a
+// header's, lost the file that was written first.
+sable bindgen --cpp lib.hpp --module Lib | grep ^warning|^public fn
+sable bindgen --cpp lib.hpp --module Lib -o out.cpp
+sable bindgen --cpp lib.hpp --module Lib -o same.sb --shim ./same.sb
+sable bindgen --cpp lib.hpp --module Lib -o lib.hpp
+sable bindgen --cpp lib.hpp --module Lib -o lib.sb --shim lib.hpp
+file lib.hpp
+file lib.sb
+//--- lib.hpp
+int twice(int x);
+//=== a-std-string-crosses-with-a-nul-in-it
+//@ steps
+// #4374: it was lent as a C string, which has none: the program ended. A 'const char *' is one.
+sable bindgen --cpp lib.h --module Lib -o src/lib.sb --shim c/lib.cpp | -
+$ {python} -I native.py
+sable run -q
+sable run -q -- c | grep ^fatal
+//--- lib.h
+#pragma once
+#include <cstring>
+#include <string>
+inline int length(const std::string &s) { return (int)s.size(); }
+inline std::string twice(std::string s) { return s + s; }
+inline int measured(const char *s) { return (int)std::strlen(s); }
+struct Named { std::string name; Named(const std::string &n, int by) : name(n) { name += (char)by; } std::string shown() const { return name; } };
+//--- native.py
+import os, shutil, subprocess
+subprocess.run(["clang++", "-std=c++17", "-O1", "-w", "-I.", "-c", "c/lib.cpp", "-o", "lib.o"], check=True)
+made = "c/lib_c.lib" if os.name == "nt" else "c/liblib_c.a"
+subprocess.run([shutil.which("llvm-ar") or "ar", "rcs", made, "lib.o"], check=True, stdout=subprocess.DEVNULL)
+//--- c/README
+The shim goes here.
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    linkedLibraries: [
+        .library("lib_c", paths: ["c"]),
+        .library("stdc++", when: .os(.Linux)),
+        .library("c++", when: .os(.MacOS)),
+    ],
+}
+//--- src/main.sb
+module Main
+
+import Lib
+import Sable.IO
+import Sable.Text
+
+fn main() throws {
+    if Environment.arguments().contains("c") {
+        print(try measured("a\u{0}b"))
+        return
+    }
+
+    print("\(try length("a\u{0}b")) \(try length("")) \(try length("é"))")
+    print("\(try twice("a\u{0}b").utf8Bytes()) \(try twice("") == "") \(try measured("abc"))")
+    print("\(try Named("x\u{0}", 121).shown().utf8Bytes())")
+}
+//=== an-enums-value-that-is-no-case-is-an-error
+//@ steps
+// #4375: C++ may give an enum any value of its integer, and one that was no case ended the
+// program. Now it is a CppError with the value; an enum named by '--flags' is a set of flags,
+// which holds it; and a field's integer is a property.
+sable bindgen --cpp lib.h --module Lib --flags n::Rows -o src/lib.sb --shim c/lib.cpp | -
+file src/lib.sb | grep @flags|public
+$ {python} -I native.py
+sable run -q
+sable bindgen --cpp lib.h --module Lib -o none.sb -- -fno-exceptions | -
+file none.sb | grep public (static )?fn
+sable bindgen --cpp lib.h --module Lib --flags n::Row,Mask -o wrong.sb
+sable bindgen lib.h --flags Mask
+//--- lib.h
+#pragma once
+enum Mask { A = 1, B = 2 };
+inline Mask both() { return static_cast<Mask>(3); }
+inline Mask second() noexcept { return B; }
+inline Mask neither() noexcept { return static_cast<Mask>(0); }
+inline int number(Mask m) { return m; }
+namespace n {
+enum class Rows : unsigned char { Top = 1, Middle = 2, Bottom = 4 };
+inline Rows most() { return static_cast<Rows>(6); }
+inline int count(Rows r) { return static_cast<int>(r); }
+struct Cell { Mask mask = static_cast<Mask>(3); const Mask fixed = A; Rows rows = Rows::Top; static Mask last; static Mask of(const char *name) { return name[0] == 'a' ? A : static_cast<Mask>(0); } };
+inline Mask Cell::last = static_cast<Mask>(3);
+}
+//--- native.py
+import os, shutil, subprocess
+subprocess.run(["clang++", "-std=c++17", "-O1", "-w", "-I.", "-c", "c/lib.cpp", "-o", "lib.o"], check=True)
+made = "c/lib_c.lib" if os.name == "nt" else "c/liblib_c.a"
+subprocess.run([shutil.which("llvm-ar") or "ar", "rcs", made, "lib.o"], check=True, stdout=subprocess.DEVNULL)
+//--- c/README
+The shim goes here.
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    linkedLibraries: [
+        .library("lib_c", paths: ["c"]),
+        .library("stdc++", when: .os(.Linux)),
+        .library("c++", when: .os(.MacOS)),
+    ],
+}
+//--- src/main.sb
+module Main
+
+import Lib
+import Sable.Interop
+
+fn shown(_ body: () throws(CppError) -> Mask) -> String {
+    do {
+        return "\(try body())"
+    } catch {
+        return "\(error) (\(error.value ?? 0))"
+    }
+}
+
+fn main() throws {
+    print(shown { try both() })
+    print(shown { try second() })
+    print(shown { try neither() })
+    print(shown { try Cell.last() })
+    print(shown { try Cell.of("a") })
+    print(shown { try Cell.of("b") })
+    let cell = try Cell()
+    print("\(cell.maskRaw) \(cell.fixed) \(cell.fixedRaw) \(cell.rows)")
+    cell.mask = .B
+    print("\(cell.mask) \(cell.maskRaw)")
+    print("\(try most()) \(try count(Rows.Top | Rows.Bottom)) \(try number(.B))")
+}
+//=== parameters-called-as-the-shims-own-are-told-apart
+//@ steps
+// #3676: the shim's 'sbError' beside the function's own was a redefinition clang refuses.
+sable bindgen --cpp lib.h --module Lib -o src/lib.sb --shim c/lib.cpp | -
+$ {python} -I native.py
+sable run -q
+//--- lib.h
+#pragma once
+#include <string>
+inline int f(int error, int sbError) { return error * 10 + sbError; }
+inline int text(const std::string &s, int sCount, int sC, int sbError_, int raw, int cppError) { return (int)s.size() + sCount + sC + sbError_ + raw + cppError; }
+struct Held { int by = 1; int add(int self, int self_, int handle, int sbError) const { return by + self + self_ + handle + sbError; } };
+//--- native.py
+import os, shutil, subprocess
+subprocess.run(["clang++", "-std=c++17", "-O1", "-w", "-I.", "-c", "c/lib.cpp", "-o", "lib.o"], check=True)
+made = "c/lib_c.lib" if os.name == "nt" else "c/liblib_c.a"
+subprocess.run([shutil.which("llvm-ar") or "ar", "rcs", made, "lib.o"], check=True, stdout=subprocess.DEVNULL)
+//--- c/README
+The shim goes here.
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    linkedLibraries: [
+        .library("lib_c", paths: ["c"]),
+        .library("stdc++", when: .os(.Linux)),
+        .library("c++", when: .os(.MacOS)),
+    ],
+}
+//--- src/main.sb
+module Main
+
+import Lib
+
+fn main() throws {
+    print("\(try f(1, 2)) \(try text("abc", 1, 2, 3, 4, 5)) \(try Held().add(1, 2, 3, 4))")
+}

@@ -281,6 +281,8 @@ of these (a line starting `//` is a comment):
 | --- | --- |
 | `{...}` | a message, sent (`"jsonrpc"` is added). A request (`id` and `method`) is answered before the next line is sent, and its answer shown |
 | `{...} until <pattern>` | a request asked again, a tenth of a second apart, until its answer matches (at most 300 times): for what the server does in the background, such as indexing the library |
+| `send {...}` | a message sent, and its answer, if it is a request, not waited for: a later `wait` takes it |
+| `hold <method>` | the server's requests of that method are not answered from here on, but by a message of the session's: `{"id":"sable-1","result":{...}}` |
 | `... \| <selector>` | after a request or a `wait`: only that part of the message is shown, as `<selector> = <json>`; `\| -` shows nothing |
 | `wait <pattern>` | the first message from the server, not taken by an earlier `wait`, that matches; shown |
 | `none <pattern>` | no message from the server so far, not taken, matches |
@@ -292,6 +294,7 @@ of these (a line starting `//` is a comment):
 | `run` | `sable run` of the case's package and of the copy: whether they print the same |
 | `check <target>` | what `sable check --target <target>` says of the program as the last edit left it |
 | `raw "<text>"` | the text written to the server as it is, unframed |
+| `ended` | the server ends by itself, its input still open: with what status. The session's last line |
 
 A pattern is JSON that a message matches when it has what the pattern has:
 an object, each of its keys (`null` for a key absent or null); an array,
@@ -304,9 +307,10 @@ object of those keys alone: `result.items[label=x,sum][].label`. A string
 request `<id>` (a completion item to resolve, a hierarchy's item).
 
 `{case-uri}` and `{root-uri}` in the session are the file URIs of the
-case's directory and the repository. A request of the server's (to watch
+case's directory and the repository, and `{ended-process}` is the id of a
+process that has ended. A request of the server's (to watch
 files, to apply an edit) is answered with a null result, as an editor
-would. A session that sends no `exit` ends with `shutdown` and `exit`,
+would, but one that is held (`hold`). A session that sends no `exit` ends with `shutdown` and `exit`,
 whose answers are not shown. A request not answered, or a `wait` or `log`
 not met, within a minute fails the case.
 

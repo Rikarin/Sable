@@ -36,7 +36,7 @@ struct BoundHandles {
 }
 
 extension Bindgen {
-    static fn fromAst(_ root: ClangNode, _ sources: BindgenSource[], _ several: Bool, _ headerName: String, _ moduleName: String, _ macros: Macro[], _ target: BindgenTarget, _ probe: (String[]) throws(BindgenError) -> [String: Probed], _ floats: (String[]) throws(BindgenError) -> [String: F64], _ options: BindgenOptions) throws(BindgenError) -> String {
+    static fn fromAst(_ root: ClangNode, _ sources: BindgenSource[], _ several: Bool, _ headerName: String, _ moduleName: String, _ macros: Macro[], _ target: BindgenTarget, _ probe: (String[]) throws(BindgenError) -> [String: Probed], _ floats: (String[], Set<String>) throws(BindgenError) -> [String: F64], _ options: BindgenOptions) throws(BindgenError) -> String {
         let context = BindgenContext(target, moduleName)
         var texts: String[] = []
         for s in sources {
@@ -72,16 +72,16 @@ extension Bindgen {
         }
 
         var probed = try probe(asked)
-        let computed = asked.filter({ name in
-            guard let found = probed[name], found.float == 0 else {
+        let floating = asked.filter({ name in
+            guard let found = probed[name] else {
                 return false
             }
 
             return ["float", "double"].contains(Bindgen.strip(ClangJson.string(found.type, "desugaredQualType") ?? ClangJson.string(found.type, "qualType") ?? ""))
-                && macros.allSatisfy({ $0.name != name || Bindgen.floatLiteral($0.body) == none })
         })
 
-        for (name, value) in try floats(computed) {
+        let literals = Set(macros.filter({ Bindgen.floatLiteral($0.body) != none }).map({ $0.name }))
+        for (name, value) in try floats(floating, literals) {
             probed[name]?.value = value
         }
 
@@ -165,7 +165,7 @@ extension Bindgen {
             written.body.append(written.constants.build())
         }
 
-        let functions = Bindgen.emitFunctions(written, own, options, context, unbindable)
+        let functions = Bindgen.emitFunctions(written, own, Set(statics.map({ Bindgen.nameOf($0) })), options, context, unbindable)
         Bindgen.emitDispatch(written.body, functions, handles, options, context)
 
         // What is only pointed at: nothing is known of it here.
@@ -190,7 +190,7 @@ extension Bindgen {
         if !written.skipped.isEmpty {
             output.append("\n// Not bound: what C passes as Sable cannot.\n")
             for line in written.skipped {
-                output.append("//   \(line)\n")
+                output.append("//   \(Bindgen.withoutPlaces(line))\n")
             }
         }
 
@@ -1258,7 +1258,12 @@ extension Bindgen {
                 written.constantTypes[macro.name] = "Int"
             } else if Bindgen.isNoNumber(macro.body) {
                 written.skipped.append("macro \(macro.name): C reads no number in '\(macro.body)'")
-            } else if let text = Bindgen.sableString(macro.body) {
+            } else if let literals = Bindgen.stringLiterals(macro.body) {
+                guard let text = Bindgen.sableString(literals) else {
+                    written.skipped.append("macro \(macro.name): its text is not UTF-8")
+                    continue
+                }
+
                 written.bound.insert(macro.name)
                 constants.append("public let \(Bindgen.topLevel(macro.name, context)): String = \(text)\n")
                 written.constantTypes[macro.name] = "String"
@@ -1279,6 +1284,8 @@ extension Bindgen {
                     written.constantTypes[macro.name] = type
                 } else if let why = reason {
                     written.skipped.append("macro \(macro.name): \(why)")
+                } else if ["L\"", "u\"", "U\""].contains(where: { macro.body.hasPrefix($0) }) {
+                    written.skipped.append("macro \(macro.name): it is a string of wide characters")
                 }
             } else if Bindgen.integerLiteral(macro.body) != none {
                 written.skipped.append("macro \(macro.name): clang works no value out of '\(macro.body)'")
@@ -1286,19 +1293,31 @@ extension Bindgen {
         }
     }
 
-    /// The headers' functions; those a table can hold are given back.
-    static fn emitFunctions(_ written: BoundDeclarations, _ own: ClangNode[], _ options: BindgenOptions, _ context: BindgenContext, _ unbindable: [String: String]) -> BoundFunction[] {
+    /// The headers' functions, and which variables are not bound: those that
+    /// are no 'constants'. The functions a table can hold are given back.
+    static fn emitFunctions(_ written: BoundDeclarations, _ own: ClangNode[], _ constants: Set<String>, _ options: BindgenOptions, _ context: BindgenContext, _ unbindable: [String: String]) -> BoundFunction[] {
         let body = written.body
         var functions: BoundFunction[] = []
         var declared = Set<String>()
         for node in own {
-            if ClangJson.kind(node) != "FunctionDecl" {
+            let kind = ClangJson.kind(node)
+            if kind != "FunctionDecl" && kind != "VarDecl" {
                 continue
             }
 
+            // A second declaration is the first; a variable that is a constant is bound, or said, by now.
             let name = Bindgen.nameOf(node)
-            if ClangJson.string(node, "storageClass") == "static" || !declared.insert(name) {
-                // A static function has no symbol to link to; a second declaration is the first.
+            if kind == "VarDecl" && constants.contains(name) || !declared.insert(name) {
+                continue
+            }
+
+            if kind == "VarDecl" {
+                written.skipped.append("var \(name): Sable declares no variable of C's")
+                continue
+            }
+
+            if ClangJson.string(node, "storageClass") == "static" {
+                written.skipped.append("fn \(name): it is 'static', with no symbol to link to")
                 continue
             }
 

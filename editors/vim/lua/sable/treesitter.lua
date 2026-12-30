@@ -21,7 +21,7 @@ function M.setup(opts)
   if type(parsers.get_parser_configs) == "function" then
     -- nvim-treesitter's master branch.
     parsers.get_parser_configs().sable = {
-      install_info = { url = path, files = { "src/parser.c" }, requires_generate_from_grammar = true },
+      install_info = { url = path, files = { "src/parser.c", "src/scanner.c" }, requires_generate_from_grammar = true },
       filetype = "sable",
     }
   else

@@ -646,7 +646,7 @@ public struct NativeBuild {
     /// -print-prog-name' finds it; none when it has none there.
     static fn programOfCompiler(_ name: String) -> String? {
         var found: String? = none
-        if let (exitCode, output) = NativeBuild.run(NativeBuild.compilerPath, ["-print-prog-name=" + name]), exitCode == 0 {
+        if let (exitCode, output) = NativeBuild.ask(NativeBuild.compilerPath, ["-print-prog-name=" + name]), exitCode == 0 {
             found = NativeBuild.programIn(output)
         }
 
@@ -2185,8 +2185,22 @@ public struct NativeBuild {
         }
     }
 
+    /// What a program run to its end answers: its exit code, and what it
+    /// wrote to standard output alone, as a warning it writes to standard
+    /// error is no part of a path or a version (#2407); none when it cannot
+    /// be started.
+    static fn ask(_ program: String, _ arguments: String[]) -> (Int, String)? {
+        NativeBuild.logCommand(program, arguments)
+        do {
+            let done = try Process.run(program, arguments)
+            return (done.status.code ?? -1, done.output)
+        } catch {
+            return none
+        }
+    }
+
     /// What the C compiler answers to 'arguments', a question about itself:
-    /// as 'run'. On Windows, where starting it takes a third of the time of a
+    /// as 'ask'. On Windows, where starting it takes a third of the time of a
     /// build with nothing to do, an answer is kept beside the compiler's
     /// identities ('CompilerIdentity.keptDirectory') for as long as the
     /// executable is the same file in a directory nothing was put in; a
@@ -2195,13 +2209,13 @@ public struct NativeBuild {
     static fn askCompiler(_ arguments: String[]) -> (Int, String)? {
         #if os(windows)
         if let place = NativeBuild.compilerPlace() {
-            let name = CacheKey.checksum("answer-of-the-c-compiler\n\(place)\n\(arguments.joined(separator: "\n"))").slice(from: 0, to: 32)
+            let name = CacheKey.checksum("output-of-the-c-compiler\n\(place)\n\(arguments.joined(separator: "\n"))").slice(from: 0, to: 32)
             let kept = Path.join(Path.join(Path.join(NativeBuild.sableHome, "cache"), CompilerIdentity.keptDirectory), name)
             if let text = try? File.read(kept), !text.isEmpty {
                 return (0, text)
             }
 
-            let answer = NativeBuild.run(NativeBuild.compilerPath, arguments)
+            let answer = NativeBuild.ask(NativeBuild.compilerPath, arguments)
             if let (exitCode, text) = answer, exitCode == 0 {
                 _ = try? Directory.create(Path.directory(kept), recursive: true)
                 try? File.replaceContents(kept, text, sync: false)
@@ -2210,7 +2224,7 @@ public struct NativeBuild {
             return answer
         }
         #endif
-        return NativeBuild.run(NativeBuild.compilerPath, arguments)
+        return NativeBuild.ask(NativeBuild.compilerPath, arguments)
     }
 
     #if os(windows)
@@ -2336,9 +2350,9 @@ public struct NativeBuild {
         }
 
         // Beside the output, which it is moved to: a rename, not a copy.
-        var made = try? Scratch.directory(startingWith: ".sable-link-", beside: beside)
+        var made = try? Scratch.directory(startingWith: ".sable-link-", beside: beside, inner: "in")
         if made == none {
-            made = try? Scratch.directory(startingWith: "sable-link-")
+            made = try? Scratch.directory(startingWith: "sable-link-").keep()
         }
 
         guard let directory = made else {
@@ -2346,10 +2360,10 @@ public struct NativeBuild {
         }
 
         defer {
-            _ = try? directory.remove()
+            Scratch.letGo(directory)
         }
 
-        let root = "\(directory.path)"
+        let root = "\(directory)"
         let kept = NativeBuild.keptInputs(output)
         if keeps {
             _ = try? Directory.remove(kept, recursive: true)
@@ -2396,7 +2410,7 @@ public struct NativeBuild {
         }
 
         for entry in products {
-            if entry == "in" {
+            if entry == "in" || entry == Scratch.besideLockName {
                 continue
             }
 

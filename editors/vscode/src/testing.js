@@ -24,6 +24,39 @@ const coverage = require("./coverage");
  * @typedef {{ type: string, name: string, outcome?: string, milliseconds?: number, message?: string, output?: string, reason?: string, attempts?: number, attachments?: string[] }} Happened
  */
 
+/** How many packages are listed at once: each is a compiler, of some 600 MB where nothing is built. */
+const LISTED_AT_ONCE = 2;
+
+/**
+ * Runs what it is given, at most `limit` at once, the rest in turn.
+ * @param {number} limit
+ * @returns {(work: () => Promise<void>) => Promise<void>}
+ */
+function atMost(limit) {
+  let running = 0;
+  /** @type {(() => void)[]} */
+  const waiting = [];
+  return async (work) => {
+    if (running >= limit) {
+      // Whoever ends hands its place on, so 'running' stays.
+      await new Promise((resolve) => waiting.push(() => resolve(undefined)));
+    } else {
+      running++;
+    }
+
+    try {
+      await work();
+    } finally {
+      const next = waiting.shift();
+      if (next) {
+        next();
+      } else {
+        running--;
+      }
+    }
+  };
+}
+
 /**
  * The JSON object a line is; undefined for a line of anything else.
  * @param {string} line
@@ -73,11 +106,14 @@ function register(context) {
   /** Package root → its item: the tests are its children. */
   const packages = new Map();
 
+  const inTurn = atMost(LISTED_AT_ONCE);
+
   /**
-   * Lists one package's tests.
+   * Lists one package's tests, when its turn comes; its item is there, and
+   * busy, before.
    * @param {string} root
    */
-  async function discover(root) {
+  function discover(root) {
     const name = sable.packageName(root) ?? path.basename(root);
     /** @type {vscode.TestItem} */
     let item = packages.get(root);
@@ -88,6 +124,14 @@ function register(context) {
     }
 
     item.busy = true;
+    return inTurn(() => list(root, item));
+  }
+
+  /**
+   * @param {string} root
+   * @param {vscode.TestItem} item the package's
+   */
+  async function list(root, item) {
     try {
       const { code, stdout, stderr } = await sable.run(["test", "--list", "--json"], { cwd: root });
       if (code !== 0) {
@@ -95,6 +139,7 @@ function register(context) {
         return;
       }
 
+      const base = await sable.pathRoot(root);
       item.error = undefined;
       /** Suite → its item. @type {Map<string, vscode.TestItem>} */
       const suites = new Map();
@@ -115,7 +160,7 @@ function register(context) {
         const at = Number(lineNumber) - 1;
         /** @param {string} id @param {string} label */
         const create = (id, label) => {
-          const test = controller.createTestItem(`${root}::${id}`, label, vscode.Uri.file(path.resolve(root, file)));
+          const test = controller.createTestItem(`${root}::${id}`, label, vscode.Uri.file(path.resolve(base, file)));
           test.range = new vscode.Range(at, 0, at, 0);
           test.tags = (described.tags ?? []).map((tag) => new vscode.TestTag(tag));
           if (skip !== undefined) {
@@ -127,7 +172,7 @@ function register(context) {
 
         let suite = suites.get(suiteName);
         if (!suite) {
-          suite = controller.createTestItem(`${root}::suite ${suiteName}`, suiteName, vscode.Uri.file(path.resolve(root, file)));
+          suite = controller.createTestItem(`${root}::suite ${suiteName}`, suiteName, vscode.Uri.file(path.resolve(base, file)));
           suites.set(suiteName, suite);
         }
 
@@ -246,13 +291,23 @@ async function debugTests(controller, packages, request, token) {
   const run = controller.createTestRun(request);
   try {
     for (const [root, tests] of selectedTests(packages, request)) {
-      if (token.isCancellationRequested || tests.length === 0) {
+      if (token.isCancellationRequested) {
         break;
+      }
+
+      if (tests.length === 0) {
+        continue;
       }
 
       const harness = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "sable-debug-")), "harness");
       run.appendOutput(`Building the tests of ${root} with debug information...\r\n`);
       const built = await sable.run(["test", "-g", "--output", harness], { cwd: root, token });
+      if (token.isCancellationRequested) {
+        // Stopped: the build did not fail, whatever its exit code.
+        tests.forEach((test) => run.skipped(test));
+        break;
+      }
+
       if (built.code !== 0) {
         const message = new vscode.TestMessage((built.stderr || built.stdout).trim() || `sable test exited with ${built.code}`);
         tests.forEach((test) => run.errored(test, message));
@@ -265,31 +320,12 @@ async function debugTests(controller, packages, request, token) {
           break;
         }
 
-        const name = test.id.slice(root.length + 2);
         run.started(test);
-        const ended = new Promise((resolve) => {
-          const watch = vscode.debug.onDidTerminateDebugSession((session) => {
-            if (session.configuration?.sableTest === test.id) {
-              watch.dispose();
-              resolve(undefined);
-            }
-          });
-        });
-        const started = await vscode.debug.startDebugging(folder, {
-          type: "sable",
-          request: "launch",
-          name: `Debug ${name}`,
-          program: harness,
-          args: ["--run-test", name],
-          cwd: root,
-          sableTest: test.id,
-        });
-        if (!started) {
+        if (!(await debugTest(folder, test.id, harness, test.id.slice(root.length + 2), root, token))) {
           run.errored(test, new vscode.TestMessage("the debugger did not start"));
           continue;
         }
 
-        await ended;
         // Whether it passed is the debugger's to show; the run only says it ran.
         run.skipped(test);
       }
@@ -300,7 +336,95 @@ async function debugTests(controller, packages, request, token) {
 }
 
 /**
- * Runs the selected tests, each package's in one `sable test`; measuring
+ * Debugs one test in the harness, until its session ends, or the run is
+ * stopped, which stops the session.
+ * @param {vscode.WorkspaceFolder | undefined} folder
+ * @param {string} id The test's item's, by which its session is known.
+ * @param {string} harness
+ * @param {string} name
+ * @param {string} cwd
+ * @param {vscode.CancellationToken} token
+ * @returns {Promise<boolean>} Whether the debugger started, or was stopped before it could.
+ */
+async function debugTest(folder, id, harness, name, cwd, token) {
+  /** @type {vscode.DebugSession | undefined} */
+  let session;
+  /** @type {() => void} */
+  let end = () => {};
+  /** @type {Promise<void>} */
+  const ended = new Promise((resolve) => (end = resolve));
+  // A session may be there only after Stop was pressed: it is stopped then.
+  const stopIfAsked = () => {
+    if (session && token.isCancellationRequested) {
+      vscode.debug.stopDebugging(session);
+      end();
+    }
+  };
+  const watches = [
+    vscode.debug.onDidStartDebugSession((started) => {
+      if (started.configuration?.sableTest === id) {
+        session = started;
+        stopIfAsked();
+      }
+    }),
+    vscode.debug.onDidTerminateDebugSession((terminated) => {
+      if (terminated.configuration?.sableTest === id) {
+        end();
+      }
+    }),
+    token.onCancellationRequested(stopIfAsked),
+  ];
+  try {
+    const started = await vscode.debug.startDebugging(folder, {
+      type: "sable",
+      request: "launch",
+      name: `Debug ${name}`,
+      program: harness,
+      args: ["--run-test", name],
+      cwd,
+      sableTest: id,
+    });
+    if (started) {
+      await ended;
+    }
+
+    return started || token.isCancellationRequested;
+  } finally {
+    watches.forEach((watch) => watch.dispose());
+  }
+}
+
+/** What the tests' names may take of a command line, of which Windows has 32,767 characters. */
+const COMMAND_LINE = 30000;
+
+/**
+ * Tests by name, in as many parts as command lines are needed to name them.
+ * @template T
+ * @param {Map<string, T>} byName
+ * @returns {Map<string, T>[]}
+ */
+function commandLines(byName) {
+  /** @type {Map<string, T>[]} */
+  const parts = [];
+  let room = 0;
+  for (const [name, test] of byName) {
+    // In quotes, after a space, and with each quote and backslash escaped.
+    const size = name.length + 3 + (name.match(/["\\]/g)?.length ?? 0);
+    if (parts.length === 0 || size > room) {
+      parts.push(new Map());
+      room = COMMAND_LINE;
+    }
+
+    parts[parts.length - 1].set(name, test);
+    room -= size;
+  }
+
+  return parts;
+}
+
+/**
+ * Runs the selected tests, each package's in one `sable test`, or in several
+ * where their names are too long for one command line; measuring
  * coverage, it then reports the files of the package the tests ran.
  * @param {vscode.TestController} controller
  * @param {Map<string, vscode.TestItem>} packages
@@ -356,10 +480,21 @@ async function runTests(controller, packages, request, token, measure = false) {
         continue;
       }
 
-      const args = all ? ["test", "--json"] : ["test", ...byName.keys(), "--exact", "--json"];
-      const output = await runPackage(run, root, measure ? [...args, "--coverage"] : args, byName, token);
+      /** What each run covered. @type {coverage.LcovRecord[]} */
+      const covered = [];
+      for (const part of all ? [byName] : commandLines(byName)) {
+        if (token.isCancellationRequested) {
+          part.forEach((test) => run.skipped(test));
+          continue;
+        }
+
+        const args = all ? ["test", "--json"] : ["test", ...part.keys(), "--exact", "--json"];
+        const output = await runPackage(run, root, measure ? [...args, "--coverage"] : args, part, token);
+        covered.push(...(measure ? coverage.read(root, output) : []));
+      }
+
       if (measure && !token.isCancellationRequested) {
-        coverage.report(run, root, output);
+        coverage.report(run, await sable.pathRoot(root), covered);
       }
     }
   } finally {

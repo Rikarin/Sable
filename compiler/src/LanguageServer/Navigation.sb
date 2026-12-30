@@ -786,13 +786,15 @@ extension LanguageServer {
     fn rename(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
         warnings = []
         let (document, offset) = try locate(snapshot, parameters)
-        let newName = Lsp.string(parameters, "newName") ?? ""
+        // A name in backticks is the name in them, which may be a keyword.
+        let given = Lsp.string(parameters, "newName") ?? ""
+        let newName = LanguageServer.nameWithin(given)
         if let place = try moduleAt(snapshot, document, offset) {
-            return try rename(snapshot, document, module: place, to: newName)
+            return try rename(snapshot, document, module: place, to: given)
         }
 
-        if !LanguageServer.isIdentifier(newName) || !SyntaxFacts.canName(SyntaxFacts.keywordKind(newName)) {
-            throw LspError(LspError.invalidParams, "'\(newName)' is not a name")
+        if !LanguageServer.isIdentifier(newName) || newName == given && !SyntaxFacts.canName(SyntaxFacts.keywordKind(newName)) {
+            throw LspError(LspError.invalidParams, "'\(given)' is not a name")
         }
 
         let (analysis, edits) = try referenceAnalysis(snapshot, document)
@@ -925,7 +927,7 @@ extension LanguageServer {
             }
         }
 
-        if let problem = try renameCollision(snapshot, keys, symbol!, newName, edited, declared, inputs: editedInputs) {
+        if let problem = try renameCollision(snapshot, keys, newName, edited, declared, inputs: editedInputs) {
             throw LspError(LspError.requestFailed, "'\(symbol!.name)' cannot be renamed to '\(newName)': \(problem)")
         }
 
@@ -934,11 +936,18 @@ extension LanguageServer {
         }
 
         code.append(contentsOf: inputs)
+        let written = SyntaxFacts.written(newName)
         let named = { (document: LspDocument, span: TextSpan) in
-            NamedPlace(document: document, span: span, text: RenameAround.text(around[LanguageServer.placeKey(document, span)], newName))
+            NamedPlace(document: document, span: span, text: RenameAround.text(around[LanguageServer.placeKey(document, span)], written))
         }
 
-        return LanguageServer.renameEdit(code.map { named($0.document, $0.span) }, prose.map { named($0.document, $0.span) }, offered(disabled.map { named($0.document, $0.span) }, symbol!.name, newName), changeAnnotations)
+        // Found as a word: any backticks around it are outside of it.
+        let word = { (document: LspDocument, span: TextSpan) in
+            let isQuoted = span.start > 0 && TextSpan(start: span.start - 1, length: 1).of(document.text) == "`"
+            return NamedPlace(document: document, span: span, text: isQuoted ? newName : written)
+        }
+
+        return LanguageServer.renameEdit(code.map { named($0.document, $0.span) }, prose.map { NamedPlace(document: $0.document, span: $0.span, text: newName) }, offered(disabled.map { word($0.document, $0.span) }, symbol!.name, newName), changeAnnotations)
     }
 
     /// Tells whoever asked for a rename of the files a generator reads that

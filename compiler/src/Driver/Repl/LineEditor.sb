@@ -12,8 +12,11 @@ module Main
 // completes, Enter submits, Ctrl-C drops the line and Ctrl-D on an empty
 // one ends input.
 //
-// The line is kept as scalars where the C# keeps UTF-16 units: a scalar
-// beyond the Basic Multilingual Plane is one step of the cursor here.
+// The line is kept as scalars, and the cursor stands between two grapheme
+// clusters of it, which is what a key moves by and deletes. A line longer than
+// the terminal is wide takes several rows: where each begins is worked out from
+// the columns its clusters take, so that the next key goes back to the first
+// and draws over it.
 
 import Sable.Collections
 import Sable.IO
@@ -25,13 +28,23 @@ final class LineEditor {
     let write: (String) -> ()
     let complete: (String) -> String[]
 
+    /// The terminal's columns and rows, asked at each key; none where it does
+    /// not say, and a line is one row.
+    let size: () -> (columns: Int, rows: Int)?
+
+    /// How many rows the cursor is below the first one drawn, and whether it
+    /// is above the last.
+    var rowsAbove: Int = 0
+    var hasRowsBelow: Bool = false
+
     /// The lines entered so far, oldest first.
     var history: String[] = []
 
-    init(_ readKey: @escaping () -> KeyEvent?, _ write: @escaping (String) -> (), _ complete: @escaping (String) -> String[]) {
+    init(_ readKey: @escaping () -> KeyEvent?, _ write: @escaping (String) -> (), _ complete: @escaping (String) -> String[], size: @escaping () -> (columns: Int, rows: Int)?) {
         self.readKey = readKey
         self.write = write
         self.complete = complete
+        self.size = size
     }
 
     /// Remembers a line, as if it had been entered: one read from a history
@@ -60,6 +73,24 @@ final class LineEditor {
         return line
     }
 
+    /// Where the line's grapheme clusters begin, and its end.
+    static fn boundaries(_ line: Char[]) -> Int[] {
+        var places = [0]
+        var at = 0
+        for cluster in LineEditor.text(line).graphemes {
+            at += cluster.count
+            places.append(at)
+        }
+
+        return places
+    }
+
+    /// The last place before the cursor where it may stand, or the first
+    /// after it.
+    static fn left(of cursor: Int, in line: Char[]) -> Int => LineEditor.boundaries(line).last(where: { $0 < cursor }) ?? 0
+
+    static fn right(of cursor: Int, in line: Char[]) -> Int => LineEditor.boundaries(line).first(where: { $0 > cursor }) ?? line.count
+
     /// Reads a line after the prompt; none at the end of input, and the
     /// empty string with 'canceled' when Ctrl-C dropped it.
     fn readLine(_ prompt: String) -> (line: String?, canceled: Bool) {
@@ -71,9 +102,12 @@ final class LineEditor {
         var recalled = history.count
         var draft = ""
         write(prompt)
+        rowsAbove = 0
+        hasRowsBelow = false
 
         while true {
             guard let key = readKey() else {
+                leave(prompt, line)
                 write("\r\n")
                 return (line: none, canceled: false)
             }
@@ -85,29 +119,28 @@ final class LineEditor {
             }
 
             if key.key == .Enter {
+                leave(prompt, line)
                 write("\r\n")
                 let entered = LineEditor.text(line)
                 addHistory(entered)
                 return (line: entered, canceled: false)
             } else if control && letter == 'c' {
+                leave(prompt, line)
                 write("^C\r\n")
                 return (line: "", canceled: true)
             } else if control && letter == 'd' && line.isEmpty {
                 write("\r\n")
                 return (line: none, canceled: false)
             } else if (control && letter == 'd') || key.key == .Delete {
-                if cursor < line.count {
-                    line.remove(at: cursor)
-                }
+                line.replaceSubrange(cursor..<LineEditor.right(of: cursor, in: line), with: [])
             } else if key.key == .Backspace {
-                if cursor > 0 {
-                    cursor -= 1
-                    line.remove(at: cursor)
-                }
+                let start = LineEditor.left(of: cursor, in: line)
+                line.replaceSubrange(start..<cursor, with: [])
+                cursor = start
             } else if key.key == .Left || (control && letter == 'b') {
-                cursor = cursor > 0 ? cursor - 1 : 0
+                cursor = LineEditor.left(of: cursor, in: line)
             } else if key.key == .Right || (control && letter == 'f') {
-                cursor = cursor < line.count ? cursor + 1 : line.count
+                cursor = LineEditor.right(of: cursor, in: line)
             } else if key.key == .Home || (control && letter == 'a') {
                 cursor = 0
             } else if key.key == .End || (control && letter == 'e') {
@@ -143,6 +176,8 @@ final class LineEditor {
                 cursor += 1
             }
 
+            // What was typed or deleted may have joined what is beside it.
+            cursor = LineEditor.boundaries(line).first(where: { $0 >= cursor }) ?? line.count
             redraw(prompt, line, cursor)
         }
     }
@@ -201,17 +236,85 @@ final class LineEditor {
             return at
         }
 
+        leave(prompt, line)
         write("\r\n" + candidates.joined(separator: "  ") + "\r\n")
-        write(prompt)
+        rowsAbove = 0
         return cursor
     }
 
-    /// Draws the line again: back to its start, the prompt and text, the
-    /// rest of the row cleared, the cursor put back.
+    /// Draws the line again over itself: back to its first row, the prompt and
+    /// the text, what is after them cleared, the cursor put back. Of a line
+    /// with more rows than the terminal, as many as fit are drawn, the
+    /// cursor's among them.
     fn redraw(_ prompt: String, _ line: Char[], _ cursor: Int) {
-        write("\r" + prompt + LineEditor.text(line) + "\u{1B}[K")
-        if line.count > cursor {
-            write("\u{1B}[\(line.count - cursor)D")
+        let (columns, height) = size() ?? (columns: 0, rows: 0)
+
+        // Each row, and what goes from it to the next: nothing where it is
+        // full, as the terminal does then.
+        var rows: (text: String, ending: String)[] = []
+        var row = ""
+        var column = 0
+        var place = (row: 0, column: 0)
+        var at = -prompt.count
+        var clusters = prompt.graphemes.toArray()
+        clusters.append(contentsOf: LineEditor.text(line).graphemes)
+        for cluster in clusters {
+            // A control character, which a line of an earlier session may
+            // have, is shown as a space.
+            let isControl = cluster.first!.codePoint < 0x20
+            let width = isControl ? 1 : cluster.columnWidth()
+            if columns > 0 && column > 0 && column + width > columns {
+                rows.append((text: row, ending: column < columns ? "\u{1B}[K\r\n" : ""))
+                row = ""
+                column = 0
+            }
+
+            if at == cursor {
+                place = (row: rows.count, column: column)
+            }
+
+            row += isControl ? " " : cluster.toString()
+            column += width
+            at += cluster.count
+        }
+
+        // After a full last row the cursor is in the next one.
+        if columns > 0 && column >= columns {
+            rows.append((text: row, ending: "\r\n"))
+            row = ""
+            column = 0
+        }
+
+        if at == cursor {
+            place = (row: rows.count, column: column)
+        }
+
+        rows.append((text: row, ending: ""))
+        let first = height > 0 && place.row >= height ? place.row - height + 1 : 0
+        let last = height > 0 && first + height < rows.count ? first + height - 1 : rows.count - 1
+        var drawn = rowsAbove > 0 ? "\u{1B}[\(rowsAbove)A\r" : "\r"
+        for i in first...last {
+            drawn += rows[i].text
+            drawn += i < last ? rows[i].ending : ""
+        }
+
+        // Below a row that is not the last there is no more of the terminal,
+        // and the cursor is still on its last character.
+        drawn += last == rows.count - 1 ? "\u{1B}[J" : ""
+        if cursor < line.count {
+            drawn += last > place.row ? "\u{1B}[\(last - place.row)A\r" : "\r"
+            drawn += place.column > 0 ? "\u{1B}[\(place.column)C" : ""
+        }
+
+        rowsAbove = place.row - first
+        hasRowsBelow = place.row < rows.count - 1
+        write(drawn)
+    }
+
+    /// Goes to the line's last row, for what is written below it.
+    fn leave(_ prompt: String, _ line: Char[]) {
+        if hasRowsBelow {
+            redraw(prompt, line, line.count)
         }
     }
 }

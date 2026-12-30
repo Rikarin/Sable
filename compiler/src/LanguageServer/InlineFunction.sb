@@ -546,6 +546,7 @@ extension LanguageServer {
             whole = parent
         }
 
+        LanguageServer.noteMarks(plan, source, call.syntax.node, around: whole, isThrowing: stillThrows, isWaiting: stillWaits)
         var text = LanguageServer.copied(plan, body.source, value.span, replaced)
         if isStatement && !LanguageServer.isValue(model, LanguageServer.outermost(call.syntax.node).parent!) {
             if InvocationExpressionSyntax.cast(LanguageServer.innermost(value)) == none && AssignmentExpressionSyntax.cast(value) == none {
@@ -564,6 +565,50 @@ extension LanguageServer {
         }
 
         plan.change(source.document, whole.span, text)
+    }
+
+    /// Notes the nearest 'try' and 'await' around what a call is replaced
+    /// with, and whether that throws or waits.
+    static fn noteMarks(_ plan: EditPlan, _ source: CodeSource, _ call: SyntaxNode, around whole: SyntaxNode, isThrowing: Bool, isWaiting: Bool) {
+        var seesTry = false
+        var seesAwait = false
+        var at = whole.parent
+        while let node = at, StatementSyntax.cast(node) == none, !LanguageServer.isClosure(node) {
+            at = node.parent
+            var marked: SyntaxNode? = none
+            let attempt = TryExpressionSyntax.cast(node)
+            if let written = attempt, !seesTry {
+                seesTry = true
+                // A 'try?' gives an optional, and is not only a mark.
+                marked = written.questionOrBangToken == none && written.catchKeyword == none ? written.expression.node : none
+            } else if let unary = PrefixUnaryExpressionSyntax.cast(node), unary.operatorToken.kind == SableKind.AwaitKeyword.raw, !seesAwait {
+                seesAwait = true
+                marked = unary.operand.node
+            }
+
+            guard let inner = marked else {
+                continue
+            }
+
+            let known = plan.marks.firstIndex(where: { $0.mark == node }) ?? plan.marks.count
+            if known == plan.marks.count {
+                plan.marks.append(MarkAround(source: source, mark: node, marked: inner, tries: attempt != none))
+            }
+
+            plan.marks[known].calls.append(call)
+            if attempt != none ? isThrowing : isWaiting {
+                plan.marks[known].isNeeded = true
+            }
+        }
+    }
+
+    /// Takes out the marks noted that nothing under them needs any more.
+    static fn dropMarks(_ plan: EditPlan) {
+        for each in plan.marks where !each.isNeeded {
+            if !LanguageServer.needsMark(each.source.modelOf(each.mark), each.marked, tries: each.tries, without: each.calls) {
+                plan.change(each.source.document, TextSpan(from: each.mark.span.start, to: each.marked.span.start), "")
+            }
+        }
     }
 
     static fn isLiteral(_ node: SyntaxNode) -> Bool => LiteralExpressionSyntax.cast(node) != none
@@ -683,6 +728,7 @@ extension LanguageServer {
 
         let plan = EditPlan()
         try inline(place, plan, function, body, CodeCall(source: place.source, syntax: call, bound: bound))
+        LanguageServer.dropMarks(plan)
         return plan
     }
 
@@ -712,6 +758,8 @@ extension LanguageServer {
         for call in calls {
             try inline(place, plan, function, body, call)
         }
+
+        LanguageServer.dropMarks(plan)
 
         plan.remove(body.source.document, LanguageServer.removalSpan(body.source.document, body.syntax.node))
         return plan

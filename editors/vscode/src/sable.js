@@ -157,7 +157,8 @@ function run(args, options = {}) {
     child.stderr.setEncoding("utf8").on("data", (chunk) => (stderr += chunk));
     child.on("error", (error) => reject(notFound(error, options.cwd)));
     child.on("close", (code) => resolve({ code, stdout, stderr }));
-    options.token?.onCancellationRequested(() => child.kill());
+    const stop = options.token?.onCancellationRequested(() => child.kill());
+    child.on("close", () => stop?.dispose());
     if (options.input !== undefined) {
       child.stdin.end(options.input);
     } else {
@@ -179,7 +180,8 @@ function stream(args, options) {
     child.stderr.setEncoding("utf8").on("data", options.onOutput);
     child.on("error", (error) => reject(notFound(error, options.cwd)));
     child.on("close", resolve);
-    options.token?.onCancellationRequested(() => child.kill());
+    const stop = options.token?.onCancellationRequested(() => child.kill());
+    child.on("close", () => stop?.dispose());
   });
 }
 
@@ -239,6 +241,93 @@ function packageRoot(uri) {
 }
 
 /**
+ * What `sable tree --json` says of the packages a directory is of, or
+ * undefined where it fails.
+ * @param {string} directory
+ * @param {{ locked?: boolean }} [options] locked: leave the lock file alone, and fail if it is out of date
+ * @returns {Promise<import("./packages").Tree | undefined>}
+ */
+async function tree(directory, options = {}) {
+  try {
+    const { code, stdout } = await run(["tree", "--json", ...(options.locked ? ["--locked"] : [])], { cwd: directory });
+    return code === 0 ? JSON.parse(stdout) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Whether two paths name one place: on Windows, whatever their case (VS
+ * Code writes a drive's letter small).
+ * @param {string} a
+ * @param {string} b
+ */
+function samePath(a, b) {
+  const [left, right] = [path.resolve(a), path.resolve(b)];
+  return process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
+}
+
+/**
+ * The `bin` to run or debug for a file of the package at `root`: of a
+ * package with several programs, the one whose entry file it is, or, for
+ * another file, the one the user picks. No `bin` where there is no choice;
+ * undefined when the user picks none.
+ * @param {string} root
+ * @param {string} file
+ * @returns {Promise<{ bin?: string } | undefined>}
+ */
+async function binaryFor(root, file) {
+  const member = (await tree(root))?.members.find((m) => samePath(m.directory, root));
+  const binaries = member?.targets.filter((t) => t.kind === "binary") ?? [];
+  if (binaries.length < 2) {
+    return {};
+  }
+
+  const entry = binaries.find((t) => samePath(t.path, file));
+  if (entry) {
+    return { bin: entry.name };
+  }
+
+  const picked = await vscode.window.showQuickPick(
+    binaries.map((t) => ({ label: t.name, description: path.relative(root, t.path) })),
+    { title: `Which program of ${member?.name}?` },
+  );
+  return picked && { bin: picked.label };
+}
+
+/**
+ * The directory the files are named from in what `sable` prints of the
+ * package `directory` is in: the root of the workspace the package is a
+ * member of, else the package's own. A `workspace.sb` above need not have
+ * the package as a member, so where there is one, sable is asked.
+ * @param {string} directory
+ * @returns {Promise<string>}
+ */
+async function pathRoot(directory) {
+  const above = [];
+  for (let next = path.resolve(directory); ; next = path.dirname(next)) {
+    above.push(next);
+    if (path.dirname(next) === next) {
+      break;
+    }
+  }
+
+  const has = (/** @type {string} */ at, /** @type {string} */ name) => fs.existsSync(path.join(at, name));
+  const nearest = above.findIndex((d) => has(d, "package.sb") || has(d, "workspace.sb"));
+  if (nearest < 0) {
+    return directory;
+  }
+
+  const workspace = above.slice(nearest).find((d) => has(d, "workspace.sb"));
+  if (!workspace || workspace === above[nearest]) {
+    return above[nearest];
+  }
+
+  const root = (await tree(directory, { locked: true }))?.root;
+  return root === undefined ? workspace : above.find((d) => samePath(d, root)) ?? root;
+}
+
+/**
  * Whether a manifest describes a package: every package.sb does; a
  * workspace.sb does not.
  * @param {string} manifest
@@ -282,4 +371,4 @@ function packageName(root) {
   return declaredName(root)?.split("/").pop();
 }
 
-module.exports = { binary, folderOf, channel, logged, run, stream, packageRoot, packageName, declaredName, isPackage, manifestIn, MANIFEST_GLOB };
+module.exports = { binary, folderOf, channel, logged, run, stream, packageRoot, packageName, declaredName, isPackage, manifestIn, tree, samePath, binaryFor, pathRoot, MANIFEST_GLOB };

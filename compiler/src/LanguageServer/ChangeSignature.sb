@@ -208,7 +208,7 @@ extension LanguageServer {
         let declaration = SyntaxNode(parsed.root).descendantNodes().compactMap({ FunctionDeclarationSyntax.cast($0) }).first(where: { _ in true })
         for parameter in declaration?.parameters.parameters.map({ $0 }) ?? [] {
             let name = parameter.identifier.name
-            let old = Lsp.string(Lsp.get(place.options, "renames"), name) ?? name
+            let old = LanguageServer.nameWithin(LanguageServer.option(place, "renames", of: name) ?? name)
             let from = function.parameters.firstIndex(where: { $0.name == old })
             let type = TextBuilder()
             if let modifier = parameter.modifierToken {
@@ -221,11 +221,21 @@ extension LanguageServer {
             }
 
             asked.append(NewParameter(from: from, label: parameter.label?.name, name: name, type: type.build(), defaultValue: parameter.defaultValue?.value.node.text.trimmed(),
-                value: Lsp.string(Lsp.get(place.options, "values"), name)))
+                value: LanguageServer.option(place, "values", of: name)))
         }
 
         return asked
     }
+
+    /// What an option says of a parameter, by its name, which an editor may
+    /// have read off the list in its backticks (#4424).
+    static fn option(_ place: RefactoringPlace, _ option: String, of name: String) -> String? {
+        let given = Lsp.get(place.options, option)
+        return Lsp.string(given, name) ?? Lsp.string(given, "`\(name)`")
+    }
+
+    /// A name as an editor gives it, without the backticks it may be in.
+    static fn nameWithin(_ given: String) -> String => given.utf8Count > 2 && given.hasPrefix("`") && given.hasSuffix("`") ? String(given.dropFirst(1).dropLast(1)) : given
 
     fn changeSignature(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
         guard let function = LanguageServer.signatureAt(place), !function.declarations.isEmpty else {
@@ -525,6 +535,16 @@ extension LanguageServer {
             trailing = []
         }
 
+        // Those that go into the parentheses, or whose parameter is gone, are
+        // taken from behind them (#4423).
+        var behind = call.syntax.trailingClosure.map { [$0.node] } ?? []
+        behind.append(contentsOf: call.syntax.labeledClosures.map { $0.node })
+        for closure in behind where !trailing.contains(where: { given[$0] == closure || given[$0]?.parent == closure }) {
+            let span = source.inDocument(TextSpan(from: closure.firstToken?.previous?.span.end ?? closure.span.start, to: closure.span.end))
+            plan.remove(source.document, span)
+            plan.gone.append((source: plan.source(source.document), span: span))
+        }
+
         // One added after them that a call has to give goes before them.
         let own = list?.arguments.map { $0.node } ?? []
         var isSame = true
@@ -591,7 +611,7 @@ extension LanguageServer {
 
             let inside = TextSpan(from: known.openToken.span.end, to: known.closeToken.span.start)
             plan.change(source.document, source.inDocument(inside), LanguageServer.laidOut(plan, source, own, written, in: inside))
-        } else if !written.isEmpty {
+        } else if !written.isEmpty || trailing.isEmpty {
             plan.insert(source.document, source.inDocument(call.syntax.expression.node.span.end), "(" + written.map { $0.text }.joined(separator: ", ") + ")")
         }
     }
@@ -764,7 +784,10 @@ extension LanguageServer {
         }
 
         plan.names.insert(name)
-        let start = LanguageServer.declarationSpan(document, outer).start
+        // Of a statement at the top it is the file: before the first thing in
+        // it that is no 'module' and no import (#4426).
+        let before = CompilationUnitSyntax.cast(outer)?.members.first(where: { _ in true }) ?? outer
+        let start = LanguageServer.declarationSpan(document, before).start
         plan.insert(document, start, "private let \(EditPlan.declaring("constant", name))\(typed) = \(value)\n\n")
         plan.replace(document, chosen.span, EditPlan.using("constant", name))
         return plan

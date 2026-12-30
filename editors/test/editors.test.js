@@ -86,23 +86,44 @@ fn add(_ a: Int, _ b: Int) -> Int {
 }
 `;
 
-test("Vim recognizes, highlights and indents a Sable file", { skip: !has("vim") && "vim is not installed" }, () => {
+/** Runs commands in Vim with this repository's files, and gives the lines they add to s:r. */
+function vim(commands) {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "sable-vim-"));
-  const file = path.join(work, "demo.sb");
   const script = path.join(work, "check.vim");
   const out = path.join(work, "out.txt");
-  const shebang = path.join(work, "script");
-  fs.writeFileSync(file, SAMPLE);
-  fs.writeFileSync(shebang, "#!/usr/bin/env sable\nmodule Main\n");
   fs.writeFileSync(script, `
 set nocompatible
-let &runtimepath = ${JSON.stringify(path.join(editors, "vim"))} . ',' . &runtimepath
+let &runtimepath = ${vimPath(path.join(editors, "vim"))} . ',' . &runtimepath
 filetype plugin indent on
 syntax on
 function! s:Group(line, col) abort
   return synIDattr(synID(a:line, a:col, 1), 'name')
 endfunction
-edit ${file}
+let s:r = []
+${commands}
+call writefile(s:r, ${vimPath(out)})
+qall!
+`);
+  const run = cp.spawnSync("vim", ["-Nu", "NONE", "-i", "NONE", "-n", "-es", "-S", script.replaceAll("\\", "/")], { encoding: "utf8", timeout: 30000 });
+  assert.ok(fs.existsSync(out), `vim wrote no results: ${run.stderr}`);
+  return fs.readFileSync(out, "utf8").trimEnd().split("\n");
+}
+
+/** A path as a string of Vim's, in which '/' separates on every system. */
+function vimPath(file) {
+  return `'${file.replaceAll("\\", "/")}'`;
+}
+
+/** The text in a Sable file of its own. */
+function sableFile(text, name = "demo.sb") {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "sable-vim-")), name);
+  fs.writeFileSync(file, text);
+  return file;
+}
+
+test("Vim recognizes, highlights and indents a Sable file", { skip: !has("vim") && "vim is not installed" }, () => {
+  const lines = vim(`
+execute 'edit' ${vimPath(sableFile(SAMPLE))}
 let s:r = ['filetype=' . &filetype, 'shiftwidth=' . &shiftwidth, 'expandtab=' . &expandtab, 'commentstring=' . &commentstring]
 call add(s:r, 'fn=' . s:Group(5, 1))
 call add(s:r, 'Int=' . s:Group(5, 13))
@@ -116,14 +137,10 @@ call add(s:r, 'string=' . s:Group(11, 13))
 call add(s:r, 'interpolated=' . s:Group(11, 20))
 normal! gg=G
 call add(s:r, 'indented=' . join(getline(1, '$'), '\\n'))
-edit ${shebang}
+execute 'edit' ${vimPath(sableFile("#!/usr/bin/env sable\nmodule Main\n", "script"))}
 call add(s:r, 'shebang=' . &filetype)
-call writefile(s:r, ${JSON.stringify(out)})
-qall!
 `);
-  const run = cp.spawnSync("vim", ["-Nu", "NONE", "-i", "NONE", "-n", "-es", "-S", script], { encoding: "utf8", timeout: 30000 });
-  assert.ok(fs.existsSync(out), `vim wrote no results: ${run.stderr}`);
-  const results = Object.fromEntries(fs.readFileSync(out, "utf8").trimEnd().split("\n").map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
+  const results = Object.fromEntries(lines.map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
 
   assert.equal(results.filetype, "sable");
   assert.equal(results.shiftwidth, "4");
@@ -141,6 +158,93 @@ qall!
   assert.notEqual(results.interpolated, "sableString", "an interpolation is code, not text");
   assert.equal(results.indented.replace(/\\n/g, "\n") + "\n", INDENTED);
   assert.equal(results.shebang, "sable");
+});
+
+/** The syntax group of the first place the word is at on each line, in Vim. */
+function vimGroups(text, word) {
+  return vim(`
+execute 'edit' ${vimPath(sableFile(text))}
+for s:i in range(1, line('$'))
+  let s:at = match(getline(s:i), '${word}')
+  call add(s:r, s:at < 0 ? '-' : s:Group(s:i, s:at + 1))
+endfor
+`);
+}
+
+test("Vim highlights the lines of a multi-line string as text", { skip: !has("vim") && "vim is not installed" }, () => {
+  const text = `let a = """
+    let first \\(let) line "let"
+    1 let
+    """
+let b = #"""
+    he said "# let \\(a)
+    let
+    """#
+let c = #"a "b" let"#
+let d = ""
+`;
+  const storage = "sableStorage";
+  assert.deepEqual(vimGroups(text, "let"), [storage, "sableString", "sableString", "-", storage, "sableRawString", "sableRawString", "-", storage, storage]);
+  assert.deepEqual(vimGroups(text, "let)"), ["-", storage, "-", "-", "-", "-", "-", "-", "-", "-"], "an interpolation is code");
+  assert.equal(vimGroups(text, 'let"#')[8], "sableRawString");
+});
+
+test("Vim ends a block comment at its '*/', after a '//' in it and after the comments in it", { skip: !has("vim") && "vim is not installed" }, () => {
+  const text = `/* see http://example.com/x */
+let a = 1
+/* outer /* let */ let */ let b = 2
+let c = 3
+// see /* x
+let d = 4
+`;
+  assert.deepEqual(vimGroups(text, "let"), ["-", "sableStorage", "sableBlockComment", "sableStorage", "-", "sableStorage"]);
+  assert.equal(vimGroups(text, "let b")[2], "sableStorage");
+  assert.equal(vimGroups(text, "http")[0], "sableBlockComment");
+});
+
+// A file as 'sable fmt' writes it, with strings and comments of several lines,
+// lists, 'match', 'switch' and continued lines.
+const FORMATTED = path.join(__dirname, "indent.sb");
+
+test("Vim indents a file 'sable fmt' wrote as it is", { skip: !has("vim") && "vim is not installed" }, () => {
+  const formatted = fs.readFileSync(FORMATTED, "utf8");
+  const lines = vim(`
+execute 'edit' ${vimPath(sableFile(formatted))}
+normal! gg=G
+let s:r = getline(1, '$')
+`);
+  assert.equal(lines.join("\n") + "\n", formatted);
+});
+
+test("Vim indents a file whose code is in the wrong columns, and leaves its strings and comments", { skip: !has("vim") && "vim is not installed" }, () => {
+  const formatted = fs.readFileSync(FORMATTED, "utf8");
+  const lines = vim(`
+execute 'edit' ${vimPath(sableFile(formatted))}
+let s:text = filter(range(1, line('$')), 'SableIndent(v:val) < 0')
+for s:i in range(1, line('$'))
+  if index(s:text, s:i) < 0
+    call setline(s:i, substitute(getline(s:i), '^ *', '  ', ''))
+  endif
+endfor
+call add(s:r, join(map(s:text, 'trim(getline(v:val))'), '|'))
+normal! gg=G
+call extend(s:r, getline(1, '$'))
+`);
+  assert.match(lines[0], /^a\|b .*\{ not code \(\|"""\|he said .*\|"""#\|and lines of its own\|\*\/$/);
+  assert.equal(lines.slice(1).join("\n") + "\n", formatted);
+});
+
+test("Vim indents a new line, after a change above it too", { skip: !has("vim") && "vim is not installed" }, () => {
+  assert.deepEqual(
+    vim(`
+execute 'edit' ${vimPath(sableFile("fn f() {\n    a()\n}\n"))}
+execute "normal! 2Gob +\\<CR>c\\<CR>d()"
+execute "normal! ggOunion U {\\<CR>A\\<CR>}"
+execute "normal! Goswitch x {\\<CR>case 1:\\<CR>e()\\<CR>case 2: f()\\<CR>}"
+let s:r = getline(1, '$')
+`),
+    ["union U {", "    A", "}", "fn f() {", "    a()", "    b +", "        c", "    d()", "}", "switch x {", "    case 1:", "        e()", "    case 2: f()", "}"],
+  );
 });
 
 test("Neovim's language server configuration is a table that runs 'sable lsp'", { skip: !has("lua") && "lua is not installed" }, () => {
@@ -243,6 +347,58 @@ test("Emacs byte-compiles the mode without a warning", { skip: !has("emacs") && 
   assert.equal(run.status, 0, run.stderr);
 });
 
+/** What the forms leave of a Sable buffer with the text in it, in Emacs. */
+function emacs(text, forms) {
+  const file = sableFile(text);
+  const program = `(with-temp-buffer
+    (let ((coding-system-for-read 'utf-8-unix)) (insert-file-contents ${JSON.stringify(file)}))
+    (sable-mode)
+    ${forms}
+    (let ((coding-system-for-write 'utf-8-unix)) (write-region nil nil ${JSON.stringify(file)})))`;
+  const run = cp.spawnSync("emacs", ["-Q", "--batch", "-l", path.join(editors, "emacs", "sable-mode.el"), "--eval", program], { encoding: "utf8", timeout: 30000 });
+  assert.equal(run.status, 0, run.stderr);
+  return fs.readFileSync(file, "utf8");
+}
+
+test("Emacs indents a file 'sable fmt' wrote as it is, at once and line by line", { skip: !has("emacs") && "emacs is not installed" }, () => {
+  const formatted = fs.readFileSync(FORMATTED, "utf8");
+  assert.equal(emacs(formatted, "(indent-region (point-min) (point-max))"), formatted);
+  assert.equal(emacs(formatted, "(while (not (eobp)) (unless (looking-at-p \"$\") (indent-according-to-mode)) (forward-line))"), formatted);
+});
+
+test("Emacs indents code in the wrong columns, and leaves the lines of strings and comments", { skip: !has("emacs") && "emacs is not installed" }, () => {
+  const text = `fn f() {
+run(() => {
+print("a")
+})
+let text = """
+    a {
+      b
+    """
+/* one {
+ two */
+let long = xs.first
+?? 2
+}
+`;
+  const indented = `fn f() {
+    run(() => {
+        print("a")
+    })
+    let text = """
+    a {
+      b
+    """
+    /* one {
+ two */
+    let long = xs.first
+        ?? 2
+}
+`;
+  assert.equal(emacs(text, "(indent-region (point-min) (point-max))"), indented);
+  assert.equal(emacs("fn f() {\n}\n", '(end-of-line) (newline-and-indent) (insert "a +") (newline-and-indent) (insert "b") (newline-and-indent) (insert "c")'), "fn f() {\n    a +\n        b\n    c\n}\n");
+});
+
 // ---- The tree-sitter grammar ----------------------------------------------
 
 /**
@@ -279,6 +435,7 @@ function readTreeSitterGrammar() {
 
   const referenced = new Set();
   const $ = new Proxy({}, { get: (_, name) => (referenced.add(String(name)), { type: "SYMBOL", name: String(name), members: [] }) });
+  const externals = definition.externals($).map((rule) => rule.name);
   const rules = new Map(Object.entries(definition.rules).map(([name, rule]) => [name, wrap(rule($))]));
   for (const key of ["word", "extras", "supertypes", "conflicts"]) {
     definition[key]?.($);
@@ -294,16 +451,22 @@ function readTreeSitterGrammar() {
     rule.members.forEach(walk);
   };
   rules.forEach(walk);
-  const named = new Set([...[...rules.keys()].filter((r) => !r.startsWith("_")), ...aliases]);
-  return { definition, rules, referenced, strings, fields, named };
+  const named = new Set([...[...rules.keys(), ...externals].filter((r) => !r.startsWith("_")), ...aliases]);
+  return { definition, rules, referenced, externals, strings, fields, named };
 }
 
 test("the tree-sitter grammar names only rules it defines", () => {
-  const { rules, referenced, definition } = readTreeSitterGrammar();
+  const { rules, referenced, externals, named, definition } = readTreeSitterGrammar();
   assert.equal(definition.name, "sable");
-  const { named } = readTreeSitterGrammar();
-  assert.deepEqual([...referenced].filter((name) => !rules.has(name) && !named.has(name)), []);
+  assert.deepEqual([...referenced].filter((name) => !rules.has(name) && !externals.includes(name) && !named.has(name)), []);
   assert.equal([...rules.keys()][0], "source_file", "source_file is the first rule");
+});
+
+test("the tree-sitter scanner's tokens are the grammar's external ones, in their order", () => {
+  const { externals } = readTreeSitterGrammar();
+  const scanner = fs.readFileSync(path.join(editors, "tree-sitter-sable", "src", "scanner.c"), "utf8");
+  const tokens = [.../enum TokenType \{([^}]*)\}/.exec(scanner)[1].matchAll(/^\s*([A-Z_]+),/gm)].map((m) => m[1].toLowerCase());
+  assert.deepEqual(tokens, externals.map((name) => name.replace(/^_/, "")));
 });
 
 test("the tree-sitter grammar has the syntax added since it was written", () => {
@@ -315,7 +478,9 @@ test("the tree-sitter grammar has the syntax added since it was written", () => 
     walk(rules.get(name));
     return found;
   };
-  for (const rule of ["yield_statement", "async_let_statement", "lambda_expression", "closure_signature", "shorthand_parameter", "unsafe_expression"]) {
+  for (const rule of ["yield_statement", "async_let_statement", "lambda_expression", "closure_signature", "shorthand_parameter", "unsafe_expression",
+    "field_declaration", "import_item", "composition_type", "attributed_type", "negative_pattern", "or_pattern", "array_pattern", "range_pattern",
+    "key_path_expression", "builtin_expression", "region_statement", "labeled_statement", "format_specifier"]) {
     assert.ok(rules.has(rule), `${rule} is a rule`);
   }
   assert.ok(words("for_statement").has("try"), "'for try' goes through a sequence that can fail");
@@ -353,7 +518,7 @@ test("the highlight queries name only the grammar's nodes, fields and tokens", (
 });
 
 test(
-  "tree-sitter generates the parser and parses the corpus",
+  "tree-sitter generates the parser, and the parser reads the corpus",
   { skip: !has("tree-sitter") && "the tree-sitter CLI is not installed, so the grammar is checked as data only" },
   () => {
     const work = fs.mkdtempSync(path.join(os.tmpdir(), "sable-tree-sitter-"));
@@ -361,9 +526,17 @@ test(
     const generate = cp.spawnSync("tree-sitter", ["generate"], { cwd: work, encoding: "utf8" });
     assert.equal(generate.status, 0, generate.stderr);
     const corpus = path.join(editors, "..", "tests", "corpus");
-    for (const file of fs.readdirSync(corpus).filter((f) => f.endsWith(".sb"))) {
-      const parse = cp.spawnSync("tree-sitter", ["parse", "--quiet", path.join(corpus, file)], { cwd: work, encoding: "utf8" });
+    const constructs = path.join(__dirname, "constructs.sb");
+    const files = fs.readdirSync(corpus).filter((f) => f.endsWith(".sb")).map((f) => path.join(corpus, f));
+    for (const file of [...files, constructs]) {
+      const parse = cp.spawnSync("tree-sitter", ["parse", "--quiet", file], { cwd: work, encoding: "utf8" });
       assert.equal(parse.status, 0, `${file}: ${parse.stdout}${parse.stderr}`);
+    }
+
+    const query = cp.spawnSync("tree-sitter", ["query", path.join("queries", "highlights.scm"), constructs], { cwd: work, encoding: "utf8" });
+    assert.equal(query.status, 0, query.stderr);
+    for (const [capture, text] of [["comment", "/* outer /* inner */ http://x */"], ["string.special", "08x"], ["type", "Reflection"], ["string", '#"a "quoted" \\n"#']]) {
+      assert.ok(query.stdout.split("\n").some((l) => l.includes(` ${capture}, `) && l.includes(`text: \`${text}\``)), `${text} is a ${capture}`);
     }
   },
 );

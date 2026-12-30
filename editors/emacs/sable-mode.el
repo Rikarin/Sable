@@ -20,7 +20,9 @@
 
 ;;; Code:
 
+(require 'cl-lib)
 (require 'rx)
+(require 'subr-x)
 
 (defgroup sable nil
   "The Sable programming language."
@@ -129,20 +131,306 @@ Use `:json-false' for off."
       font-lock-doc-face
     (if (nth 3 state) font-lock-string-face font-lock-comment-face)))
 
+;; ---- Indentation ----------------------------------------------------------
+;;
+;; As `sable fmt' lays a file out: one level for the brackets opened on a line,
+;; whatever their number; one for a statement's continued lines; `case' one
+;; level in from its `match' or `switch', and the statements after a `case …:'
+;; one more.  The lines of a string or a block comment are left alone: their
+;; indentation is their text.
+;;
+;; A small lexer reads the lines above, since a syntax table has no `"""' and
+;; no raw strings.  editors/vim/indent/sable.vim has the same rules, in the
+;; same order.
+
+(defconst sable--before
+  (concat "\\`\\(?:[A-Za-z_][A-Za-z0-9_]*:[ \t]+\\)?"
+          "\\(?:@[A-Za-z0-9_.]+\\(?:([^()]*)\\)?[ \t]*"
+          "\\|\\(?:public\\|private\\|internal\\|package\\|static\\|mutating\\|nonmutating"
+          "\\|consuming\\|override\\|open\\|final\\|abstract\\|required\\|convenience"
+          "\\|unsafe\\|async\\|nonisolated\\|prefix\\|postfix\\|const\\|comptime\\)"
+          "\\(?:([a-z]+)\\)?[ \t]+\\)*")
+  "What may stand before a statement's keyword: a label, attributes, modifiers.")
+
+(defconst sable--header
+  (concat sable--before
+          "\\(?:if\\|guard\\|while\\|for\\|switch\\|match\\|case\\|do\\|repeat\\|region"
+          "\\|fn\\|init\\|subscript\\|operator\\|struct\\|class\\|actor\\|protocol"
+          "\\|extension\\|union\\|enum\\)\\>")
+  "A statement whose `{' opens its own body, from its first line's indentation.")
+
+;; spec/lexical.md, section 4.  A type's `&' touches its name.
+(defconst sable--goes-on
+  (concat "\\(?:=>\\|->\\|&&\\|[ \t]&\\|[<>=!]=\\|\\?\\?\\|[=:|+*/%<^-]"
+          "\\|\\(?:\\`\\|[^.]\\)\\.\\|\\<\\(?:as\\|is\\|where\\|in\\|try\\|await\\)\\)\\'")
+  "A token that no statement ends with.")
+
+(defconst sable--continues
+  "\\`\\(?:[.?:=,+*/%&|^<>-]\\|!=\\|\\(?:as\\|is\\|where\\|else\\|catch\\|unchecked[ \t]+as\\)\\>\\)"
+  "A token that no statement begins with.")
+
+(defconst sable--case "\\`\\(?:case\\|default\\)\\>"
+  "The first line of a case.")
+
+;; An open bracket, or the file; or a string or a comment that is open, whose
+;; OPEN is a `"' or a `/', with the text that CLOSE it.  BASE is the line the
+;; closer is indented as, AT the line that has the indentation of where the
+;; text now is in it, STATEMENT the first line of the statement now in it,
+;; FIRST the code of that, ARM the levels a case adds, and FIELDS whether it
+;; may be a value's, `Point { x: 1 }'.
+(cl-defstruct (sable--bracket (:copier sable--copy-bracket))
+  open (base 0) (at 0) (statement 0) (first "") (arm 0) fields close)
+
+;; What the lines so far are made of: the brackets open after them, innermost
+;; first, the last code there was, and the indentation of each line.
+(cl-defstruct sable--scan
+  (stack (list (make-sable--bracket :open ?{))) (last "") (columns (make-hash-table)))
+
+(defun sable--place (bracket more)
+  "Where a line in BRACKET goes, MORE levels in: a line, and levels from it."
+  (cons (sable--bracket-base bracket)
+        (+ (if (zerop (sable--bracket-base bracket)) 0 1) (sable--bracket-arm bracket) more)))
+
+(defun sable--begin (scan number code)
+  "The place of the line NUMBER of SCAN, whose first code is CODE.
+A closing bracket's has no levels."
+  (let* ((bracket (car (sable--scan-stack scan)))
+         (statement (sable--bracket-statement bracket))
+         (first (sable--bracket-first bracket))
+         (last (sable--scan-last scan))
+         (more 0))
+    (cond
+     ((string-match-p "\\`[])}]" code)
+      (cons (sable--bracket-base bracket) 'closes))
+     ((progn
+        (when (and (zerop statement) (sable--bracket-fields bracket)
+                   (string-match-p "\\`[A-Za-z_][A-Za-z0-9_]*:\\(?:[ \t]\\|\\'\\)" code))
+          (setf (sable--bracket-open bracket) ?\())
+        (eq (sable--bracket-open bracket) ?\())
+      (setf (sable--bracket-statement bracket) number
+            (sable--bracket-at bracket) number)
+      (sable--place bracket 0))
+     ((and (string-suffix-p "}" last)
+           (not (zerop statement))
+           (or (string-match-p "\\`\\(?:else\\|catch\\)\\>" code)
+               (and (string-match-p "\\`while\\>" code)
+                    (string-match-p "\\`\\(?:[A-Za-z_][A-Za-z0-9_]*:[ \t]*\\)?repeat\\>" first))))
+      (sable--place bracket 0))
+     (t
+      (cond
+       ;; A `case' after a comma is one more condition of an `if' or a `while'.
+       ((and (string-match-p sable--case code)
+             (not (and (string-suffix-p "," last)
+                       (string-match-p sable--header first)
+                       (not (string-match-p sable--case first)))))
+        (setf (sable--bracket-arm bracket) 0))
+       ((zerop statement))
+       ;; The statements of a `case …:' go in from its last line.
+       ((and (string-match-p sable--case first)
+             (not (string-match-p "=>" first))
+             (or (string-suffix-p ":" last)
+                 (string-match-p "\\`\\(?:case\\|default\\)\\>[^:]*:[ \t]" first)))
+        (setf (sable--bracket-arm bracket)
+              (if (= (sable--bracket-at bracket) statement) 1 2)))
+       ((or (string-match-p sable--continues code)
+            (string-match-p sable--goes-on last)
+            (and (string-suffix-p "," last)
+                 (string-match-p sable--header first)
+                 (not (string-match-p "=>" first))))
+        (setq more 1)))
+      (when (zerop more)
+        (setf (sable--bracket-statement bracket) number
+              (sable--bracket-first bracket) code))
+      (setf (sable--bracket-at bracket) number)
+      (sable--place bracket more)))))
+
+(defun sable--at (regexp text index)
+  "What REGEXP matches in TEXT at INDEX, or nil."
+  (and (eq (string-match regexp text index) index) (match-string 0 text)))
+
+(defun sable--read (scan number text)
+  "Read TEXT, the line NUMBER, into SCAN, and return its place.
+It is nil for a line without code, and for one that begins in a string or a
+comment."
+  (let* ((case-fold-search nil)
+         (indentation (string-match "[^ \t]\\|\\'" text))
+         (inside (memq (sable--bracket-open (car (sable--scan-stack scan))) '(?\" ?/)))
+         (index (if inside 0 indentation))
+         (end (length text))
+         (code "")
+         (place nil))
+    (puthash number indentation (sable--scan-columns scan))
+    (if (and (not inside)
+             (sable--at "#\\(?:if\\|elseif\\|else\\|endif\\|error\\|warning\\)\\>" text index))
+        (sable--place (car (sable--scan-stack scan)) 0)
+      (while (< index end)
+        (let* ((top (car (sable--scan-stack scan)))
+               (open (sable--bracket-open top)))
+          (cond
+           ((eq open ?/)
+            (let ((at (string-match "/\\*\\|\\*/" text index)))
+              (setq index (if at (+ at 2) end))
+              (cond ((not at))
+                    ((eq (aref text at) ?/) (push (make-sable--bracket :open ?/) (sable--scan-stack scan)))
+                    (t (pop (sable--scan-stack scan))))))
+           ((eq open ?\")
+            (let* ((close (sable--bracket-close top))
+                   (raw (string-suffix-p "#" close))
+                   (at (string-match (if raw close (concat "\\\\\\|" close)) text index)))
+              (cond
+               ((not at)
+                ;; A string on one line ends with it, closed or not.
+                (unless (string-prefix-p "\"\"\"" close)
+                  (pop (sable--scan-stack scan)))
+                (setq index end))
+               ((eq (aref text at) ?\\)
+                (setq index (+ at 2))
+                (when (and (< (1+ at) end) (eq (aref text (1+ at)) ?\())
+                  (push (make-sable--bracket :open ?\( :base number :at number) (sable--scan-stack scan))))
+               (t
+                (setq index (+ at (length close))
+                      code (concat code "\""))
+                (pop (sable--scan-stack scan))))))
+           (t
+            (let* ((at (or (string-match "[][(){}\"'#/`]" text index) end))
+                   (char (and (< at end) (aref text at)))
+                   (next (and (< (1+ at) end) (aref text (1+ at))))
+                   (quoted nil))
+              (setq code (concat code (substring text index at))
+                    index at)
+              (cond
+               ((null char))
+               ((and (eq char ?/) (eq next ?/)) (setq index end))
+               ((and (eq char ?/) (eq next ?*))
+                (push (make-sable--bracket :open ?/) (sable--scan-stack scan))
+                (setq index (+ at 2)))
+               (t
+                ;; The first code of the line: where it stands is known by now.
+                (unless (or place inside)
+                  (setq place (sable--begin scan number (concat code (substring text at)))))
+                (setq index (1+ at))
+                (cond
+                 ((and (memq char '(?\" ?#)) (setq quoted (sable--at "#*\"\\(?:\"\"\\)?" text at)))
+                  (let ((quotes (string-trim-left quoted "#+")))
+                    (push (make-sable--bracket
+                           :open ?\"
+                           :close (concat quotes (make-string (- (length quoted) (length quotes)) ?#)))
+                          (sable--scan-stack scan)))
+                  (setq index (+ at (length quoted))
+                        code (concat code "\"")))
+                 ((and (eq char ?') (setq quoted (sable--at "'\\(?:\\\\u{[0-9A-Fa-f]*}\\|\\\\.\\|[^'\\]\\)'" text at)))
+                  (setq index (+ at (length quoted))
+                        code (concat code "\"")))
+                 ((and (eq char ?`) (setq quoted (sable--at "`[^`]*`" text at)))
+                  (setq index (+ at (length quoted))
+                        code (concat code "x")))
+                 ((memq char '(?\( ?\[ ?{))
+                  (let* ((top (car (sable--scan-stack scan)))
+                         (own (and (eq char ?{)
+                                   (not (eq (sable--bracket-open top) ?\())
+                                   (string-match-p sable--header (sable--bracket-first top))
+                                   (or (= (sable--bracket-statement top) number)
+                                       (not (string-match-p "=>" (sable--bracket-first top))))))
+                         (base (if own (sable--bracket-statement top) (sable--bracket-at top))))
+                    (push (make-sable--bracket
+                           :open (if (eq char ?{) ?{ ?\()
+                           :base base :at base
+                           :fields (and (eq char ?{) (not own)
+                                        (string-match-p "\\(?:\\<[A-Z][A-Za-z0-9_]*\\|>\\)[ \t]*\\'" code)))
+                          (sable--scan-stack scan)))
+                  (setq code (concat code (string char))))
+                 (t
+                  (when (and (memq char '(?\) ?\] ?})) (cdr (sable--scan-stack scan)))
+                    (pop (sable--scan-stack scan)))
+                  (setq code (concat code (string char))))))))))))
+      (setq code (string-trim-right code))
+      (unless (string-empty-p code)
+        (unless (or place inside)
+          (setq place (sable--begin scan number code)))
+        ;; The statement's code, now without its comments and the text of its strings.
+        (dolist (bracket (sable--scan-stack scan))
+          (when (= (sable--bracket-statement bracket) number)
+            (setf (sable--bracket-first bracket)
+                  (replace-regexp-in-string "([^()]*)" "()" code))))
+        (setf (sable--scan-last scan) code))
+      place)))
+
+(defun sable--line ()
+  "The text of the line at point."
+  (buffer-substring-no-properties (line-beginning-position) (line-end-position)))
+
+(defun sable--scan-before ()
+  "What the lines before the one at point are made of."
+  (let ((scan (make-sable--scan))
+        (end (line-beginning-position))
+        (number 0))
+    (save-excursion
+      (goto-char (point-min))
+      (while (< (point) end)
+        (setq number (1+ number))
+        (sable--read scan number (sable--line))
+        (forward-line)))
+    scan))
+
+(defun sable--indentation (scan number)
+  "The column for the line at point, NUMBER, after the lines of SCAN.
+It is nil in a string or a comment, whose lines stay as they are."
+  (let* ((case-fold-search nil)
+         (top (car (sable--scan-stack scan)))
+         (ahead (make-sable--scan :stack (mapcar #'sable--copy-bracket (sable--scan-stack scan))
+                                  :last (sable--scan-last scan)))
+         (lines 0)
+         (place nil))
+    (unless (memq (sable--bracket-open top) '(?\" ?/))
+      (if (string-blank-p (sable--line))
+          (setq place (sable--begin ahead number ""))
+        ;; A comment goes where the code after it does.
+        (save-excursion
+          (while (and (not (setq place (sable--read ahead number (sable--line))))
+                      (< (setq lines (1+ lines)) 200)
+                      (zerop (forward-line))
+                      (not (eobp))))))
+      (setq place (or place (sable--place (car (sable--scan-stack ahead)) 0)))
+      (when (eq (cdr place) 'closes)
+        ;; A comment before a `}' is in its body, and past the last case's.
+        (setq place (if (zerop lines)
+                        (cons (car place) 0)
+                      (cons (sable--bracket-base top) (if (zerop (sable--bracket-base top)) 0 1)))))
+      (+ (gethash (car place) (sable--scan-columns scan) 0)
+         (* sable-indent-offset (cdr place))))))
+
 (defun sable-indent-line ()
-  "Indent the line one level per bracket open around it, as `sable fmt' does."
+  "Indent the line as `sable fmt' does; leave one in a string or a comment."
   (interactive)
-  (let* ((depth (save-excursion
+  (let ((column (save-excursion
                   (beginning-of-line)
-                  (car (syntax-ppss))))
-         (closes (save-excursion
-                   (back-to-indentation)
-                   (looking-at-p "[]})]")))
-         (column (* sable-indent-offset (max 0 (if closes (1- depth) depth))))
-         (offset (- (current-column) (current-indentation))))
-    (indent-line-to column)
-    (when (> offset 0)
-      (move-to-column (+ column offset)))))
+                  (sable--indentation (sable--scan-before) (line-number-at-pos))))
+        (offset (- (current-column) (current-indentation))))
+    (if (null column)
+        'noindent
+      (indent-line-to column)
+      (when (> offset 0)
+        (move-to-column (+ column offset))))))
+
+(defun sable-indent-region (start end)
+  "Indent the lines from START to END, reading the lines before them once."
+  (save-excursion
+    (goto-char start)
+    (beginning-of-line)
+    (let ((scan (sable--scan-before))
+          (number (line-number-at-pos))
+          (end (copy-marker end)))
+      (while (and (< (point) end) (not (eobp)))
+        (let ((column (sable--indentation scan number)))
+          (when column
+            (if (string-blank-p (sable--line))
+                (delete-region (line-beginning-position) (line-end-position))
+              (indent-line-to column)
+              (beginning-of-line))))
+        (sable--read scan number (sable--line))
+        (setq number (1+ number))
+        (forward-line))
+      (set-marker end nil))))
 
 ;;;###autoload
 (define-derived-mode sable-mode prog-mode "Sable"
@@ -154,6 +442,7 @@ Use `:json-false' for off."
   (setq-local indent-tabs-mode nil)
   (setq-local tab-width sable-indent-offset)
   (setq-local indent-line-function #'sable-indent-line)
+  (setq-local indent-region-function #'sable-indent-region)
   (setq-local electric-indent-chars (append "{}()[]" electric-indent-chars))
   (setq-local font-lock-defaults
               (list sable--font-lock-keywords nil nil nil nil

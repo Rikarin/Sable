@@ -10,5 +10,17 @@ initialization options: `inlayHints.enable` and `lints.enable` turn inlay hints
 and `sable check`'s lints off. Inlay hints show with `lsp.display-inlay-hints =
 true` in Helix's `config.toml`.
 
-Helix highlights and indents through tree-sitter, and Sable has no tree-sitter
-grammar yet, so files are served by the language server but not colored.
+Helix highlights through tree-sitter, with the grammar in
+[`../tree-sitter-sable`](../tree-sitter-sable). Its parser is not checked in:
+generate it with the `tree-sitter` CLI, point the `[[grammar]]` of
+`languages.toml` at that directory, build, and give Helix the queries:
+
+```bash
+(cd editors/tree-sitter-sable && tree-sitter generate)
+hx --grammar build
+mkdir -p ~/.config/helix/runtime/queries/sable
+cp editors/tree-sitter-sable/queries/highlights.scm ~/.config/helix/runtime/queries/sable/
+```
+
+There is no indent query yet, so a new line keeps the indentation of the one
+before it.

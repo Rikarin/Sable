@@ -14,7 +14,7 @@ module Main
 // answers it before reading on. A round of diagnostics runs once the
 // workspace has been quiet for 250 ms, and gives way to any message that
 // arrives meanwhile, as the C#'s is canceled by a change. A request
-// '$/cancelRequest' names before it is handled is answered "canceled".
+// '$/cancelRequest' names before it is answered is answered "canceled".
 // A package's analysis is built on a thread of its own, as the C# builds it
 // on the thread pool (Analysis.cs GetAsync), and so is its lowering for its
 // checks, one at a time (InlayHints.sb), and the library's index
@@ -71,7 +71,7 @@ final class DiagnosticReport {
 }
 
 final class LanguageServer {
-    let writer: FrameWriter = FrameWriter(Console.standardOutput)
+    let writer: FrameWriter
     let workspace: LspWorkspace = LspWorkspace()
     let analyses: AnalysisCache = AnalysisCache()
 
@@ -179,6 +179,12 @@ final class LanguageServer {
     /// the order they came, each with the snapshot it is of.
     var parked: (id: JsonValue, method: String, parameters: JsonValue?, snapshot: LspSnapshot)[] = []
 
+    /// The edit the command being handled asked the editor to apply
+    /// (Commands.sb askToApply), and the commands put aside until it has
+    /// said whether it did, each by the id of what it was asked.
+    var editAsked: (request: String, failure: String)? = none
+    var applying: Dictionary<String, (id: JsonValue, failure: String)> = [:]
+
     /// What has been shown the user of each failure, by what failed.
     var failuresShown: Dictionary<String, String> = [:]
 
@@ -193,7 +199,8 @@ final class LanguageServer {
     var works: Dictionary<String, LongWork> = [:]
     var answering: String = ""
 
-    /// The requests the client canceled before they were handled.
+    /// The requests among the frames being handled that the client canceled
+    /// with one that came with them.
     var canceled = Set<String>()
 
     /// Counts the requests the server sends.
@@ -230,7 +237,10 @@ final class LanguageServer {
     /// only with '-v'.
     static let quiet: Atomic<Bool> = Atomic(false)
 
-    init() { }
+    /// A server that answers on standard output, or as a test says.
+    init(_ writer: FrameWriter = FrameWriter(Console.standardOutput)) {
+        self.writer = writer
+    }
 
     fn log(_ message: String) {
         LanguageServer.logLine(message)
@@ -273,6 +283,27 @@ final class LanguageServer {
         }
 
         return result!
+    }
+
+    /// Ends the server once the process that started it is gone (#4444): its
+    /// input may stay open then, held by another. Looked at every few
+    /// seconds on a thread of its own, as the loop may be busy; not where
+    /// the system tells of no other process.
+    static fn endWith(_ client: Int) {
+        _ = Thread.spawn(name: "sable-lsp-client", {
+            do {
+                if let process = try Process.find(id: client) {
+                    while !process.hasExited() {
+                        Thread.sleep(.seconds(2))
+                    }
+                }
+            } catch {
+                return
+            }
+
+            LanguageServer.logLine("the client, process \(client), is gone")
+            Process.exit(1)
+        })
     }
 
     /// The frames that have arrived, waiting no longer than 'nanoseconds'
@@ -354,30 +385,82 @@ final class LanguageServer {
 
             awaitingLowering = false
             awaitingBuild = false
+            if !serve(taken) {
+                return shutdown ? 0 : 1
+            }
+        }
+    }
 
-            // A cancel for a request that came with it, not handled yet.
-            for frame in taken {
-                if let key = cancels(frame) {
-                    canceled.insert(key)
-                }
+    /// Handles the frames that have arrived, in their order; false once one
+    /// was 'exit' or the end of the input.
+    fn serve(_ taken: Frame[]) -> Bool {
+        // A cancel for a request that came with it, not handled yet, or put
+        // aside; any other is of one answered already.
+        for (at, frame) in taken.enumerated() {
+            guard let key = cancels(frame) else {
+                continue
             }
 
-            for frame in taken {
-                match frame {
-                    case .End                       => return shutdown ? 0 : 1
-                    case .Lowered, .Indexed, .Built => made(frame)
-                    case .Unreadable(let message) => {
-                        log("unreadable message: \(message)")
-                        sendError(none, LspError.parseError, message)
-                    }
-                    case .Body(let text) => {
-                        if !handle(text) {
-                            return shutdown ? 0 : 1
-                        }
+            if parked.contains(where: { Lsp.keyOf($0.id) == key }) || applying.values.contains(where: { Lsp.keyOf($0.id) == key }) {
+                cancelWaiting(key)
+            } else if taken[..<at].contains(where: { LanguageServer.requestKey($0) == key }) {
+                canceled.insert(key)
+            }
+        }
+
+        // Whatever is not taken out as its request is handled was of one
+        // that is refused anyway.
+        defer {
+            canceled.removeAll()
+        }
+
+        for frame in taken {
+            match frame {
+                case .End                       => return false
+                case .Lowered, .Indexed, .Built => made(frame)
+                case .Unreadable(let message) => {
+                    log("unreadable message: \(message)")
+                    sendError(none, LspError.parseError, message)
+                }
+                case .Body(let text) => {
+                    if !handle(text) {
+                        return false
                     }
                 }
             }
         }
+
+        return true
+    }
+
+    /// The key of the request a message is, if it is one.
+    static fn requestKey(_ frame: Frame) -> String? {
+        guard case .Body(let body) = frame, let message = try? JsonValue.parse(body), Lsp.string(message, "method") != none else {
+            return none
+        }
+
+        return Lsp.get(message, "id").map { Lsp.keyOf($0) }
+    }
+
+    /// Answers a request put aside that the client canceled.
+    fn cancelWaiting(_ key: String) {
+        // The editor may still apply the edit; what it says of it is of no
+        // request then.
+        if let (question, asked) = applying.first(where: { Lsp.keyOf($0.1.id) == key }) {
+            applying[question] = none
+            endWork(key)
+            sendError(asked.id, LspError.requestCanceled, "canceled")
+            return
+        }
+
+        for request in parked where Lsp.keyOf(request.id) == key {
+            endWork(key)
+            endProgress(Lsp.get(request.parameters, "workDoneToken"))
+            sendError(request.id, LspError.requestCanceled, "canceled")
+        }
+
+        parked.removeAll(where: { Lsp.keyOf($0.id) == key })
+        analyses.release(for: parked.map({ $0.snapshot }))
     }
 
     /// What a thread of the server's has made is there: it is kept, and the
@@ -409,7 +492,15 @@ final class LanguageServer {
         }
 
         guard let method = Lsp.string(message, "method") else {
-            // A response to a request of ours: nothing waits for one.
+            // A response to a request of ours: a command may wait for it.
+            clientAnswered(message)
+            return true
+        }
+
+        // The protocol's life cycle: 'initialize' once and first, and after
+        // 'shutdown' nothing but 'exit'. A notification has no answer that
+        // could say so, and is dropped.
+        if method != "exit" && Lsp.get(message, "id") == none && (!initialized || shutdown) {
             return true
         }
 
@@ -439,7 +530,29 @@ final class LanguageServer {
         }
 
         if method == "initialize" {
-            respond(id, initialize(parameters))
+            if initialized {
+                sendError(id, LspError.invalidRequest, "the server has been initialized already")
+                return true
+            }
+
+            var client: Int? = none
+            do {
+                let result = try guarded(method, { () throws(LspError) in
+                    client = Lsp.int(parameters, "processId")
+                    return initialize(parameters)
+                })
+
+                initialized = true
+                respond(id, result)
+            } catch {
+                sendError(id, error.code, error.message)
+                return true
+            }
+
+            if let process = client {
+                LanguageServer.endWith(process)
+            }
+
             if !folders.isEmpty {
                 // The C# reports the progress of this reading once the
                 // client is ready, if it is not over by then: the reading
@@ -456,6 +569,7 @@ final class LanguageServer {
 
         if method == "shutdown" {
             shutdown = true
+            due = false
             respond(id, .Null)
             return true
         }
@@ -504,26 +618,23 @@ final class LanguageServer {
                 return
             }
 
+            if error.code == LspError.applying, let asked = editAsked {
+                editAsked = none
+                applying[asked.request] = (id: id, failure: asked.failure)
+                return
+            }
+
             endWork(answering)
             sendError(id, error.code, error.message)
         }
     }
 
     /// An analysis or a lowering has ended: the requests put aside are
-    /// handled again, in the order they came; one canceled meanwhile is
-    /// answered so.
+    /// handled again, in the order they came.
     fn resumeParked() {
         let waiting = parked
         parked = []
         for request in waiting {
-            let key = Lsp.keyOf(request.id)
-            if canceled.contains(key) {
-                canceled.remove(key)
-                endWork(key)
-                sendError(request.id, LspError.requestCanceled, "canceled")
-                continue
-            }
-
             answer(request.id, request.method, request.parameters, request.snapshot)
         }
 
@@ -851,7 +962,6 @@ final class LanguageServer {
     }
 
     fn initialize(_ parameters: JsonValue?) -> JsonValue {
-        initialized = true
         readClient(parameters)
         var unique: String[] = []
         for folder in LanguageServer.foldersOf(parameters) {

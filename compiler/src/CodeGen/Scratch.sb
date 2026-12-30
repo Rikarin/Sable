@@ -25,14 +25,25 @@ public struct Scratch {
     /// byte in it once it is: an empty one is of a directory being made.
     static var lockName: String => "in-use"
 
+    /// The same of a directory beside what is built, which holds a program
+    /// under its own name: one no program has.
+    public static var besideLockName: String => ".sable-in-use"
+
+    /// The lock of a directory made elsewhere; none once it is let go, or
+    /// where the file system has no locks.
+    struct Elsewhere {
+        var lock: FileHandle?
+    }
+
     struct State {
         /// What the directory is named for: the command.
         var command: String
         var directory: FilePath? = none
         var lock: FileHandle? = none
 
-        /// Directories made elsewhere, beside what is built (NativeBuild.linkIn).
-        var elsewhere: Set<String> = Set()
+        /// Directories made elsewhere, beside what is built
+        /// (NativeBuild.linkIn), each with its lock.
+        var elsewhere: Dictionary<String, Elsewhere> = [:]
 
         init(command: String = "build") {
             self.command = command
@@ -53,14 +64,38 @@ public struct Scratch {
         return try Temp.directory(startingWith: start, in: try Scratch.own())
     }
 
-    /// One beside what is being built, which a stopped command removes too.
-    public static fn directory(startingWith start: String, beside place: String) throws(IoError) -> TempDirectory {
-        let made = try Temp.directory(startingWith: start, in: FilePath(place))
-        _ = Scratch.state.withLock { (state: inout State) in
-            state.elsewhere.insert("\(made.path)")
+    /// One beside what is being built, which a stopped command removes too,
+    /// by its path: 'letGo' removes it. Those of such a name there that
+    /// killed commands left are removed, as in the temporary directory
+    /// (#2394), by way of its folder 'inner'.
+    public static fn directory(startingWith start: String, beside place: String, inner: String) throws(IoError) -> FilePath {
+        let made = try Temp.directory(startingWith: start, in: FilePath(place)).keep()
+        Scratch.state.withLock { (state: inout State) in
+            state.elsewhere["\(made)"] = Elsewhere(lock: Scratch.locked(made, Scratch.besideLockName))
+        }
+
+        let others = (try? Directory.list(place)) ?? []
+        if others.contains(where: { $0.hasPrefix(start) && $0 != made.fileName }), (try? Directory.create(made.appending(inner), recursive: true)) != none {
+            Scratch.removeAbandoned(in: FilePath(place), into: made.appending(inner), startingWith: start, lock: Scratch.besideLockName, notIn: made.fileName)
         }
 
         return made
+    }
+
+    /// Removes a directory 'directory(startingWith:beside:inner:)' made. One
+    /// that something holds still is tried again as the command ends.
+    public static fn letGo(_ directory: FilePath) {
+        let path = "\(directory)"
+        Scratch.state.withLock { (state: inout State) in
+            state.elsewhere[path]?.lock?.close()
+            state.elsewhere[path]?.lock = none
+        }
+
+        if Scratch.clear(directory, Scratch.besideLockName) || !Directory.exists(directory) {
+            Scratch.state.withLock { (state: inout State) in
+                state.elsewhere[path] = none
+            }
+        }
     }
 
     /// The command's own directory, made the first time.
@@ -80,8 +115,8 @@ public struct Scratch {
 
     /// The lock of a directory just made; none where the file system has no
     /// locks, and the directory is then never taken for an abandoned one.
-    static fn locked(_ directory: FilePath) -> FileHandle? {
-        let path = directory.appending(Scratch.lockName)
+    static fn locked(_ directory: FilePath, _ name: String = Scratch.lockName) -> FileHandle? {
+        let path = directory.appending(name)
         do {
             let file = try File.open(path, options: .writing)
             // Waits for no one but another command looking at it.
@@ -103,17 +138,20 @@ public struct Scratch {
     /// 'own', where no one else can put another in its place, before it is
     /// emptied: by its path in the temporary directory, what is emptied could
     /// be what a link put there since leads to (#2393).
-    public static fn removeAbandoned(in temporary: FilePath, into own: FilePath) {
+    ///
+    /// Beside what is built they are named otherwise: 'start', with the lock
+    /// 'lockName', and 'mine' is the command's own.
+    public static fn removeAbandoned(in temporary: FilePath, into own: FilePath, startingWith start: String = "sable-", lock lockName: String = Scratch.lockName, notIn mine: String? = none) {
         guard let names = try? Directory.list(temporary), let ownKept = try? File.metadata(own, followLinks: false) else {
             return
         }
 
         var abandoned: (name: String, lock: FileHandle, found: FileMetadata)[] = []
         for name in names {
-            let path = temporary.appending(name).appending(Scratch.lockName)
+            let path = temporary.appending(name).appending(lockName)
             // The lock is looked for first: a directory without one is another
             // program's, of which there may be thousands by such a name.
-            guard name.hasPrefix("sable-"), name != own.fileName, let kept = try? File.metadata(path, followLinks: false), kept.kind == .File,
+            guard name.hasPrefix(start), name != (mine ?? own.fileName), let kept = try? File.metadata(path, followLinks: false), kept.kind == .File,
                 let found = try? File.metadata(temporary.appending(name), followLinks: false), Scratch.isOurs(found, ownKept) else {
                 continue
             }
@@ -152,7 +190,7 @@ public struct Scratch {
             // What was moved is what was judged, or it is not touched but to
             // go with 'own': as the link it may be, not what that leads to.
             if let now = try? File.metadata(moved, followLinks: false), Scratch.isOurs(now, ownKept), now.inode == each.found.inode, now.device == each.found.device {
-                _ = Scratch.clear(moved)
+                _ = Scratch.clear(moved, lockName)
             }
         }
     }
@@ -179,10 +217,10 @@ public struct Scratch {
     /// Removes a directory, its lock's file last: where something in it
     /// cannot be removed yet, it stays one a later command will. Whether it
     /// is gone.
-    static fn clear(_ directory: FilePath) -> Bool {
+    static fn clear(_ directory: FilePath, _ lockName: String = Scratch.lockName) -> Bool {
         var emptied = true
         for name in (try? Directory.list(directory)) ?? [] {
-            if name == Scratch.lockName {
+            if name == lockName {
                 continue
             }
 
@@ -206,8 +244,9 @@ public struct Scratch {
             return held
         }
 
-        for path in last.elsewhere {
-            _ = try? Directory.remove(path, recursive: true)
+        for (path, held) in last.elsewhere {
+            held.lock?.close()
+            _ = Scratch.clear(FilePath(path), Scratch.besideLockName)
         }
 
         guard let directory = last.directory else {

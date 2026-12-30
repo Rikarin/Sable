@@ -328,6 +328,10 @@ extension Bindgen {
             return .no("a typedef that never ends")
         }
 
+        if Bindgen.isVector(spelled) {
+            return spelled.contains("(*") || spelled.hasSuffix("*") ? Mapped.of("RawPtr<Opaque>").withPointer() : .no("a vector, which Sable has no C type for")
+        }
+
         // A function of another convention than C's is an address, and no more.
         if spelled.contains("__attribute__((") {
             if let convention = Bindgen.convention(spelled, context.target) {
@@ -392,6 +396,10 @@ extension Bindgen {
 
         if spelled.contains(character: '[') {
             return .no("an array (\(spelled))")
+        }
+
+        if spelled.hasPrefix("_Atomic(") {
+            return .no("an atomic, which Sable has no C type for")
         }
 
         if spelled.contains(character: '(') {
@@ -467,6 +475,66 @@ extension Bindgen {
 
     /// An alias's number, or the type itself.
     static fn scalar(_ type: String, _ context: BindgenContext) -> String => context.scalars[type] ?? type
+
+    /// Whether a type's spelling is of one with no name, 'struct (unnamed at
+    /// a.h:3:9)', as clang tells those apart.
+    static fn isNameless(_ spelled: String) -> Bool => ["(unnamed", "(anonymous", "(lambda"].contains(where: { spelled.contains($0) })
+
+    /// A text without the places clang says types with no name are at, which
+    /// have the header's path on this machine: '(unnamed)' of '(unnamed at
+    /// /home/me/a.h:3:9)'.
+    static fn withoutPlaces(_ text: String) -> String {
+        if !Bindgen.isNameless(text) {
+            return text
+        }
+
+        let bytes = text.utf8Bytes()
+        let isDigit = { (at: Int) in bytes[at] >= 0x30 && bytes[at] <= 0x39 }
+        var kept = ""
+        var from = 0
+        while let found = Lexer.slice(text, from, bytes.count).firstRange(of: " at ") {
+            let start = from + found.lowerBound.utf8Offset
+            let before = Lexer.slice(text, from, start)
+            kept += before
+
+            // To the ')' after ':3:9'; a path may have one of its own.
+            var end = start + 4
+            while end < bytes.count {
+                if bytes[end] == 0x29 {
+                    var at = end
+                    var numbers = 0
+                    while numbers < 2 {
+                        let last = at
+                        while at > start && isDigit(at - 1) {
+                            at -= 1
+                        }
+
+                        if at == last || bytes[at - 1] != 0x3A {
+                            break
+                        }
+
+                        at -= 1
+                        numbers += 1
+                    }
+
+                    if numbers == 2 {
+                        break
+                    }
+                }
+
+                end += 1
+            }
+
+            if end == bytes.count || !Bindgen.isNameless(before) {
+                kept += " at "
+                from = start + 4
+            } else {
+                from = end
+            }
+        }
+
+        return kept + Lexer.slice(text, from, bytes.count)
+    }
 
     /// Whether a Sable type is a number or a Bool: what a typedef of one is an alias of.
     static fn isScalar(_ sable: String) -> Bool {
@@ -614,7 +682,7 @@ extension Bindgen {
         // pointer's ('PFN_xrVoidFunction *'), which is a pointer to that pointer.
         if let typedef = context.typedefs[pointee] {
             var functionType = Bindgen.strip(Bindgen.qualType(typedef))
-            if Bindgen.convention(functionType, context.target) != none {
+            if Bindgen.isVector(functionType) || Bindgen.convention(functionType, context.target) != none {
                 return Mapped.of("RawPtr<Opaque>").withPointer()
             }
 
@@ -897,6 +965,10 @@ extension Bindgen {
     static fn convention(_ spelled: String, _ target: BindgenTarget) -> String? {
         for part in spelled.split("__attribute__((").dropFirst(1) {
             let name = part.split("))")[0]
+            if Bindgen.vectorAttributes.contains(where: { name.hasPrefix($0) }) {
+                continue
+            }
+
             if !Bindgen.plainAttributes.contains(name) && name != (target.microsoft ? "ms_abi" : "sysv_abi") {
                 return name
             }
@@ -904,6 +976,13 @@ extension Bindgen {
 
         return none
     }
+
+    /// What makes a number's type a vector's: '__attribute__((vector_size(16)))',
+    /// OpenCL's and NEON's.
+    static var vectorAttributes: String[] => ["__vector_size__(", "ext_vector_type(", "__ext_vector_type__(", "neon_vector_type(", "neon_polyvector_type("]
+
+    /// Whether a type's spelling has a vector in it.
+    static fn isVector(_ spelled: String) -> Bool => Bindgen.vectorAttributes.contains(where: { spelled.contains("__attribute__((" + $0) })
 
     /// A function type's spelling without its attributes.
     static fn withoutAttributes(_ spelled: String) -> String {

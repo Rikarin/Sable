@@ -876,7 +876,7 @@ test("tasks are offered for every package of every folder", async () => {
 test("Run builds the package a file is in, or the file alone", async () => {
   const root = tree({ "package.sb": PACKAGE, "src/main.sb": MAIN, "scratch/one.sb": MAIN });
   const loose = tree({ "two.sb": MAIN });
-  const { modules, recorded } = load({ folders: [root, loose] });
+  const { modules, recorded } = load({ folders: [root, loose], settings: { "sable.path": process.execPath } });
   await modules.extension.activate(context(os.tmpdir()));
 
   await recorded.commands.get("sable.run")(Uri.file(path.join(root, "src", "main.sb")));
@@ -940,7 +940,7 @@ test("each coded sable diagnostic gets an Explain quick fix, once", async () => 
 test("debug configurations: the first one, and F5 without a launch.json", async () => {
   const root = tree({ "package.sb": PACKAGE, "src/main.sb": MAIN });
   const loose = tree({ "one.sb": MAIN });
-  const { modules, recorded, vscode } = load({ folders: [root, loose] });
+  const { modules, recorded, vscode } = load({ folders: [root, loose], settings: { "sable.path": process.execPath } });
   modules.debug.register(context(os.tmpdir()));
   const [resolver, initial] = recorded.debugProviders.map((p) => p.provider);
 
@@ -948,15 +948,15 @@ test("debug configurations: the first one, and F5 without a launch.json", async 
   assert.equal(initial.provideDebugConfigurations(vscode.workspace.workspaceFolders[1])[0].program, "${file}");
 
   // No editor on a Sable file: nothing to debug.
-  assert.equal(resolver.resolveDebugConfiguration(undefined, {}), undefined);
+  assert.equal(await resolver.resolveDebugConfiguration(undefined, {}), undefined);
   vscode.window.activeTextEditor = { document: document(path.join(loose, "one.sb"), MAIN) };
-  assert.deepEqual(resolver.resolveDebugConfiguration(undefined, {}), { type: "sable", request: "launch", name: "Debug this file", program: path.join(loose, "one.sb") });
+  assert.deepEqual(await resolver.resolveDebugConfiguration(undefined, {}), { type: "sable", request: "launch", name: "Debug this file", program: path.join(loose, "one.sb") });
   vscode.window.activeTextEditor = { document: document(path.join(root, "src", "main.sb"), MAIN) };
-  assert.equal(resolver.resolveDebugConfiguration(undefined, {}).package, root);
+  assert.equal((await resolver.resolveDebugConfiguration(undefined, {})).package, root);
 
   // A configuration that says what it wants is left as it is.
   const given = { type: "sable", request: "launch", name: "mine", program: "/bin/true" };
-  assert.equal(resolver.resolveDebugConfiguration(undefined, given), given);
+  assert.equal(await resolver.resolveDebugConfiguration(undefined, given), given);
 });
 
 test("debugging without an lldb adapter says which to install", async () => {
@@ -1039,7 +1039,7 @@ test("the Test Explorer lists a package's tests and reports a run", { skip: !pos
   assert.deepEqual(tests[0].tags.map((t) => t.id), ["fast"]);
 
   const profile = controller.profiles.find((p) => p.isDefault);
-  await profile.handler({ include: undefined, exclude: [] }, { isCancellationRequested: false, onCancellationRequested: () => {} });
+  await profile.handler({ include: undefined, exclude: [] }, cancellation().token);
   const run = controller.runs[0];
   assert.ok(run.ended);
   const outcome = (id) => run.events.filter((e) => e.id === `${root}::${id}` && !["enqueued", "started"].includes(e.event)).map((e) => e.event);
@@ -1100,7 +1100,7 @@ exit 1
   assert.deepEqual(list(parses).map((t) => t.label), ['("a.b (c)", 1.5)', '("", 0)', '("c", 2)']);
 
   const profile = controller.profiles.find((p) => p.isDefault);
-  const token = { isCancellationRequested: false, onCancellationRequested: () => {} };
+  const token = cancellation().token;
   await profile.handler({ include: [parses], exclude: [] }, token);
   assert.deepEqual(fs.readFileSync(path.join(root, "arguments"), "utf8").trim().split("\n"), ["test", 'Demo.S.parses("a.b (c)", 1.5)', 'Demo.S.parses("", 0)', 'Demo.S.parses("c", 2)', "--exact", "--json"]);
   const run = controller.runs[0];
@@ -1126,7 +1126,7 @@ test("the Test Explorer debugs a test in a harness built with debug information"
   const tests = [];
   packageItem[0].children.forEach((suite) => suite.children.forEach((item) => tests.push(item)));
   const fails = tests.find((t) => t.label === "fails");
-  await debug.handler({ include: [fails], exclude: [] }, { isCancellationRequested: false, onCancellationRequested: () => {} });
+  await debug.handler({ include: [fails], exclude: [] }, cancellation().token);
 
   assert.equal(recorded.started.length, 1);
   const { configuration } = recorded.started[0];
@@ -1222,7 +1222,7 @@ test("the Coverage profile runs the selected tests with --coverage and reports e
   controller.items.forEach((item) => packageItem.push(item));
   const tests = [];
   packageItem[0].children.forEach((suite) => suite.children.forEach((item) => tests.push(item)));
-  await profile.handler({ include: [tests.find((t) => t.label === "adds")], exclude: [] }, { isCancellationRequested: false, onCancellationRequested: () => {} });
+  await profile.handler({ include: [tests.find((t) => t.label === "adds")], exclude: [] }, cancellation().token);
 
   const run = controller.runs[0];
   assert.ok(run.ended);
@@ -1289,4 +1289,371 @@ test("the sable is the installed toolchain's, never a build of the workspace's",
   withHome(home, () => {
     assert.equal(chosen.modules.sable.binary(), path.join(workspace, "compiler", "target", "release", "sable"));
   });
+});
+
+/** A cancellation token, and `cancel()` for it. */
+function cancellation() {
+  const listeners = new Set();
+  const token = {
+    isCancellationRequested: false,
+    onCancellationRequested: (listener) => {
+      listeners.add(listener);
+      return { dispose: () => listeners.delete(listener) };
+    },
+  };
+  return {
+    token,
+    listeners,
+    cancel() {
+      token.isCancellationRequested = true;
+      [...listeners].forEach((listener) => listener());
+    },
+  };
+}
+
+/**
+ * Has node answer for `sable` in a directory, on every system: `sable.path`
+ * is node, and `sable test ...` runs the script `test` there. Each script
+ * has `args`, what follows the command, `print(object)` for a line of JSON,
+ * and records its call for `calls()`.
+ * @param {string} directory
+ * @param {Record<string, string>} commands
+ */
+function answering(directory, commands) {
+  const log = path.join(scratch("sable-calls-"), "calls.log");
+  for (const [command, body] of Object.entries(commands)) {
+    fs.writeFileSync(path.join(directory, command), `"use strict";
+const fs = require("fs");
+const path = require("path");
+const args = process.argv.slice(2);
+const print = (object) => fs.writeSync(1, JSON.stringify(object) + "\\n");
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify([${JSON.stringify(command)}, ...args]) + "\\n");
+${body}
+`);
+  }
+
+  return () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : []);
+}
+
+/** Every test under a controller's items, by its name. */
+function testsOf(controller) {
+  const found = new Map();
+  const walk = (item) => {
+    if (item.children.size === 0 && item.id.includes("::")) {
+      found.set(item.id.slice(item.id.indexOf("::") + 2), item);
+    }
+
+    item.children.forEach(walk);
+  };
+  controller.items.forEach(walk);
+  return found;
+}
+
+test("in a member of a workspace, tests, coverage and a task's diagnostics are on the files they are of", async () => {
+  const WORKSPACE = "let workspace = Workspace { members: [\"crates/*\"] }\n";
+  const root = tree({
+    "workspace.sb": WORKSPACE,
+    "crates/lib/package.sb": PACKAGE,
+    "crates/lib/src/lib.sb": "module Lib\n",
+    "crates/lib/tests/lib.sb": "module LibTests\n",
+    // Below a workspace that does not list it: a package of its own.
+    "alone/package.sb": PACKAGE,
+    "alone/tests/alone.sb": "module AloneTests\n",
+  });
+  const lib = path.join(root, "crates", "lib");
+  const alone = path.join(root, "alone");
+  const treeOf = (at) => `print({ root: ${JSON.stringify(at)}, members: [] });`;
+  answering(lib, {
+    tree: treeOf(root),
+    test: `if (args.includes("--list")) {
+  print({ type: "test", name: "LibTests.two", file: "crates/lib/tests/lib.sb", line: 8, suite: "LibTests", tags: [] });
+} else {
+  print({ type: "testFinished", name: "LibTests.two", outcome: "passed", milliseconds: 1 });
+  fs.mkdirSync("../../target/coverage", { recursive: true });
+  fs.writeFileSync("../../target/coverage/lcov.info", "SF:crates/lib/src/lib.sb\\nDA:3,1\\nend_of_record\\n");
+  console.log("coverage: 100% of lines (1 of 1), 100% of branches (0 of 0); ../../target/coverage/lcov.info");
+}`,
+    check: 'console.log("error[S3004]: wrong\\n --> crates/lib/src/lib.sb:3:5\\n"); process.exitCode = 1;',
+  });
+  answering(alone, {
+    tree: treeOf(alone),
+    test: 'print({ type: "test", name: "AloneTests.one", file: "tests/alone.sb", line: 2, suite: "AloneTests", tags: [] });',
+  });
+  const { modules, recorded } = load({ folders: [root], settings: { "sable.path": process.execPath } });
+  modules.testing.register(context(root));
+  modules.build.register(context(root));
+  const [controller] = recorded.controllers;
+  await controller.resolveHandler(undefined);
+  const tests = testsOf(controller);
+  assert.equal(tests.get("LibTests.two").uri.fsPath, path.join(lib, "tests", "lib.sb"));
+  assert.equal(tests.get("AloneTests.one").uri.fsPath, path.join(alone, "tests", "alone.sb"));
+
+  const profile = controller.profiles.find((p) => p.kind === 3);
+  await profile.handler({ include: [tests.get("LibTests.two")], exclude: [] }, cancellation().token);
+  assert.deepEqual(controller.runs[0].coverage.map((c) => c.uri.fsPath), [path.join(lib, "src", "lib.sb")]);
+
+  const listed = recorded.diagnostics.get("sable build");
+  const run = async (args, cwd) => {
+    const terminal = await modules.build.execution(process.execPath, args, cwd).callback();
+    await new Promise((resolve) => {
+      terminal.onDidClose(resolve);
+      terminal.open();
+    });
+  };
+  await run(["check"], lib);
+  assert.deepEqual([...listed.keys()], [path.join(lib, "src", "lib.sb")]);
+
+  // A file checked on its own is named from where sable runs.
+  fs.writeFileSync(path.join(lib, "check"), 'console.log("error[S3004]: wrong\\n --> loose.sb:1:1\\n");');
+  await run(["check", "loose.sb"], lib);
+  assert.deepEqual([...listed.keys()], [path.join(lib, "loose.sb")]);
+});
+
+test("the program debugged is the one the build says it made", async () => {
+  const root = tree({ "workspace.sb": "", "app/package.sb": PACKAGE, "alone/package.sb": PACKAGE, "target/dev/renamed": "", "target/dev/tool": "", "alone/target/release/demo": "" });
+  const [app, alone] = [path.join(root, "app"), path.join(root, "alone")];
+  const made = (name, file) => `if (!args.includes("--bin") || args.includes(${JSON.stringify(name)})) {
+  print({ type: "artifact", kind: "executable", package: "demo", name: ${JSON.stringify(name)}, path: ${JSON.stringify(file)}, profile: "dev" });
+}
+`;
+  const compiling = 'print({ type: "progress", what: "build" }); print({ type: "message", text: "   Compiling demo" });\n';
+  const calls = answering(app, { build: compiling + made("renamed", path.join(root, "target", "dev", "renamed")) });
+  const callsAlone = answering(alone, { build: compiling + made("demo", path.join(alone, "target", "release", "demo")) });
+  /** @type {any} */
+  const world = { folders: [root], settings: { "sable.path": process.execPath }, extensions: ["llvm-vs-code-extensions.lldb-dap"] };
+  const { modules, recorded } = load(world);
+  modules.debug.register(context(scratch("sable-debug-")));
+  const resolver = recorded.debugProviders[0].provider;
+  const resolve = (configuration) => resolver.resolveDebugConfigurationWithSubstitutedVariables(undefined, { type: "sable", request: "launch", name: "x", ...configuration });
+
+  // A member's program is in the workspace's target/, and named as its target is.
+  const member = await resolve({ package: app });
+  assert.equal(member.program, path.join(root, "target", "dev", "renamed"));
+  assert.equal(member.cwd, app);
+  assert.deepEqual(calls(), [["build", "--message-format", "json"]]);
+  assert.match(modules.sable.logged(), /^ {3}Compiling demo$/m);
+  assert.doesNotMatch(modules.sable.logged(), /progress/);
+
+  // Another profile.
+  assert.equal((await resolve({ package: alone, buildArgs: ["--release"] })).program, path.join(alone, "target", "release", "demo"));
+  assert.deepEqual(callsAlone(), [["build", "--release", "--message-format", "json"]]);
+
+  // Several: which one is asked, unless 'bin' says it; none chosen, none started.
+  answering(app, { build: made("renamed", path.join(root, "target", "dev", "renamed")) + made("tool", path.join(root, "target", "dev", "tool")) });
+  const offered = [];
+  world.pick = (items) => (offered.push(items.map((i) => i.label)), items[1]);
+  assert.equal((await resolve({ package: app })).program, path.join(root, "target", "dev", "tool"));
+  assert.deepEqual(offered, [["renamed", "tool"]]);
+  assert.equal((await resolve({ package: app, bin: "renamed" })).program, path.join(root, "target", "dev", "renamed"));
+  assert.equal(offered.length, 1);
+  world.pick = () => undefined;
+  assert.equal(await resolve({ package: app }), undefined);
+  assert.equal(recorded.messages.length, 0);
+
+  // Nothing built to debug, or a program that is not there: an error, not a session.
+  assert.equal(await resolve({ package: app, bin: "other" }), undefined);
+  assert.match(recorded.messages.pop().text, /made no program 'other' to debug/);
+  fs.rmSync(path.join(root, "target", "dev", "renamed"));
+  assert.equal(await resolve({ package: app, bin: "renamed" }), undefined);
+  assert.match(recorded.messages.pop().text, /which is not there/);
+});
+
+test("Run and Debug on the entry file of one of several programs run that one, and on another file ask", async () => {
+  const root = tree({ "package.sb": PACKAGE, "src/main.sb": MAIN, "src/bin/tool.sb": MAIN, "src/more.sb": "module Demo\n" });
+  const at = (...parts) => path.join(root, "src", ...parts);
+  const targets = [{ kind: "binary", name: "demo", path: at("main.sb") }, { kind: "binary", name: "tool", path: at("bin", "tool.sb") }];
+  answering(root, { tree: `print(${JSON.stringify({ root, members: [{ name: "demo", directory: root, targets }] })});` });
+  /** @type {any} */
+  const world = { folders: [root], settings: { "sable.path": process.execPath } };
+  const { modules, recorded, vscode } = load(world);
+  await modules.extension.activate(context(scratch("sable-run-")));
+  const [resolver] = recorded.debugProviders.map((p) => p.provider);
+  const ran = async (file) => {
+    await recorded.commands.get("sable.run")(Uri.file(file));
+    await recorded.commands.get("sable.debug")(Uri.file(file));
+    vscode.window.activeTextEditor = { document: document(file, MAIN) };
+    const pressed = await resolver.resolveDebugConfiguration(undefined, {});
+    return [recorded.executedTasks.pop()?.execution.args, recorded.started.pop()?.configuration.bin, pressed?.bin];
+  };
+  assert.deepEqual(await ran(at("bin", "tool.sb")), [["run", "--bin", "tool"], "tool", "tool"]);
+  assert.deepEqual(await ran(at("main.sb")), [["run", "--bin", "demo"], "demo", "demo"]);
+
+  let asked = 0;
+  world.pick = (items) => (asked++, items.find((i) => i.label === "tool"));
+  assert.deepEqual(await ran(at("more.sb")), [["run", "--bin", "tool"], "tool", "tool"]);
+  assert.equal(asked, 3);
+  world.pick = () => undefined;
+  assert.deepEqual(await ran(at("more.sb")), [undefined, undefined, undefined]);
+
+  // The other tasks are the whole package's.
+  await recorded.commands.get("sable.build")(Uri.file(at("bin", "tool.sb")));
+  assert.deepEqual(recorded.executedTasks.pop().execution.args, ["build"]);
+});
+
+/** A package whose `sable` lists the tests named, and builds a harness of them. */
+function debuggable(directory, names) {
+  return answering(directory, {
+    test: `if (args.includes("--list")) {
+  for (const name of ${JSON.stringify(names)}) {
+    print({ type: "test", name, file: "tests/a.sb", line: 1, suite: "T", tags: [] });
+  }
+} else {
+  fs.writeFileSync(args[args.indexOf("--output") + 1], "");
+}`,
+  });
+}
+
+test("debugging the tests of several packages passes one without tests by", async () => {
+  const root = tree({ "a/package.sb": PACKAGE, "b/package.sb": PACKAGE });
+  debuggable(path.join(root, "a"), []);
+  debuggable(path.join(root, "b"), ["T.one", "T.two"]);
+  const { modules, recorded } = load({ folders: [root], settings: { "sable.path": process.execPath } });
+  modules.testing.register(context(root));
+  const [controller] = recorded.controllers;
+  await controller.resolveHandler(undefined);
+  await controller.profiles.find((p) => p.kind === 2).handler({ include: undefined, exclude: [] }, cancellation().token);
+  assert.deepEqual(recorded.started.map((s) => s.configuration.args[1]), ["T.one", "T.two"]);
+  assert.ok(controller.runs[0].ended);
+});
+
+test("Stop ends the debug session of a test, and the run", async () => {
+  const root = tree({ "package.sb": PACKAGE });
+  debuggable(root, ["T.hangs", "T.next"]);
+  /** @type {any} */
+  const world = { folders: [root], settings: { "sable.path": process.execPath } };
+  const { modules, recorded } = load(world);
+  modules.testing.register(context(root));
+  const [controller] = recorded.controllers;
+  await controller.resolveHandler(undefined);
+  const debug = async (stop) => {
+    await controller.profiles.find((p) => p.kind === 2).handler({ include: undefined, exclude: [] }, stop.token);
+    const run = controller.runs.pop();
+    assert.ok(run.ended);
+    assert.equal(recorded.debugListeners() + stop.listeners.size, 0, "nothing listens on");
+    return run.events.map((e) => `${e.event} ${e.id.slice(root.length + 2)}`);
+  };
+
+  // While it runs.
+  let stop = cancellation();
+  world.debugging = (_session, start) => {
+    start();
+    setImmediate(stop.cancel);
+    return true;
+  };
+  assert.deepEqual(await debug(stop), ["started T.hangs", "skipped T.hangs"]);
+  assert.deepEqual(recorded.stopped.map((s) => s.configuration.args[1]), ["T.hangs"]);
+
+  // Before the session is there: stopped as it starts.
+  stop = cancellation();
+  world.debugging = (_session, start) => {
+    stop.cancel();
+    setImmediate(start);
+    return true;
+  };
+  assert.deepEqual(await debug(stop), ["started T.hangs", "skipped T.hangs"]);
+  assert.equal(recorded.stopped.length, 2);
+
+  // A debugger that does not start: an error, and the next test's turn.
+  world.debugging = () => false;
+  assert.deepEqual(await debug(cancellation()), ["started T.hangs", "errored T.hangs", "started T.next", "errored T.next"]);
+  assert.equal(recorded.stopped.length, 2);
+});
+
+test("a build stopped before the tests are debugged leaves them skipped, not failed", async () => {
+  const root = tree({ "package.sb": PACKAGE });
+  const calls = debuggable(root, ["T.one", "T.two"]);
+  const { modules, recorded } = load({ folders: [root], settings: { "sable.path": process.execPath }, extensions: ["llvm-vs-code-extensions.lldb-dap"] });
+  modules.testing.register(context(root));
+  modules.debug.register(context(scratch("sable-stop-")));
+  const [controller] = recorded.controllers;
+  await controller.resolveHandler(undefined);
+
+  // A build that does not end by itself.
+  const hang = "setInterval(() => {}, 1000);";
+  fs.appendFileSync(path.join(root, "test"), hang);
+  const stop = cancellation();
+  const ended = controller.profiles.find((p) => p.kind === 2).handler({ include: undefined, exclude: [] }, stop.token);
+  await until(() => calls().some((c) => c.includes("--output")));
+  stop.cancel();
+  await ended;
+  assert.deepEqual(controller.runs[0].events.map((e) => e.event), ["skipped", "skipped"]);
+  assert.equal(recorded.started.length, 0);
+
+  // The debugger's own build, too.
+  const builds = answering(root, { build: hang });
+  const other = cancellation();
+  const resolved = recorded.debugProviders[0].provider.resolveDebugConfigurationWithSubstitutedVariables(undefined, { type: "sable", request: "launch", name: "x", package: root }, other.token);
+  await until(() => builds().length > 0);
+  other.cancel();
+  assert.equal(await resolved, undefined);
+  assert.deepEqual(recorded.messages, []);
+});
+
+test("a selection too long for one command line is run in several, its coverage added up", async () => {
+  const root = tree({ "package.sb": PACKAGE });
+  const calls = answering(root, {
+    test: `if (args.includes("--list")) {
+  for (let i = 0; i < 900; i++) {
+    print({ type: "test", name: "Fake.Suite.aTestWithAnOrdinarilyLongName(\\"" + i + "\\")", file: "tests/a.sb", line: 1, suite: "Fake.Suite", tags: [] });
+  }
+} else {
+  const names = args.filter((a) => !a.startsWith("--") && a !== "-");
+  names.forEach((name) => print({ type: "testFinished", name, outcome: "passed", milliseconds: 0 }));
+  fs.writeFileSync("lcov.info", "SF:src/a.sb\\nDA:3," + names.length + "\\nDA:4,0\\nBRDA:3,0,0," + names.length + "\\nBRDA:3,0,1,-\\nend_of_record\\n");
+  console.log("coverage: 50% of lines (1 of 2), 50% of branches (1 of 2); lcov.info");
+}`,
+  });
+  const { modules, recorded } = load({ folders: [root], settings: { "sable.path": process.execPath } });
+  modules.testing.register(context(root));
+  const [controller] = recorded.controllers;
+  await controller.resolveHandler(undefined);
+  const tests = [...testsOf(controller).values()];
+  assert.equal(tests.length, 900);
+  const left = tests[450];
+  const include = [];
+  controller.items.forEach((item) => include.push(item));
+  await controller.profiles.find((p) => p.kind === 3).handler({ include, exclude: [left] }, cancellation().token);
+
+  const runs = calls().filter((c) => !c.includes("--list"));
+  assert.ok(runs.length > 1, "one command line does not hold them");
+  runs.forEach((c) => assert.ok(c.includes("--exact") && c.join(" ").length < 32767));
+  const run = controller.runs[0];
+  const passed = run.events.filter((e) => e.event === "passed").map((e) => e.id);
+  assert.deepEqual(passed, tests.filter((t) => t !== left).map((t) => t.id));
+  assert.deepEqual(run.events.filter((e) => !["passed", "enqueued"].includes(e.event)), []);
+  assert.equal(run.coverage.length, 1);
+  assert.deepEqual(modules.coverage.details(run.coverage[0]).map((s) => [s.executed, s.branches.map((b) => b.executed)]), [[899, [899, 0]], [0, []]]);
+});
+
+test("the Test Explorer lists a few packages at once, not all of them", async () => {
+  const names = ["a", "b", "c", "d", "e"];
+  const root = tree(Object.fromEntries(names.map((name) => [`${name}/package.sb`, PACKAGE])));
+  const { modules, recorded } = load({ folders: [root] });
+  // Each listing is held until the test lets it end, so how many wait is no matter of time.
+  const held = [];
+  let most = 0;
+  modules.sable.run = (args, { cwd }) => new Promise((resolve) => {
+    const name = path.basename(cwd);
+    held.push(() => resolve({ code: 0, stdout: JSON.stringify({ type: "test", name: `T.${name}`, file: "a.sb", line: 1, suite: "T", tags: [] }), stderr: "" }));
+    most = Math.max(most, held.length);
+  });
+  modules.testing.register(context(root));
+  const [controller] = recorded.controllers;
+  let done = false;
+  const listed = controller.resolveHandler(undefined).then(() => (done = true));
+  await until(() => held.length > 0);
+  // Every package is shown at once, those that wait as busy.
+  const busy = [];
+  controller.items.forEach((item) => busy.push(item.busy));
+  assert.deepEqual(busy, names.map(() => true));
+
+  while (!done) {
+    await new Promise((resolve) => setImmediate(resolve));
+    held.shift()?.();
+  }
+
+  await listed;
+  assert.equal(most, 2);
+  assert.deepEqual([...testsOf(controller).keys()], names.map((name) => `T.${name}`));
+  controller.items.forEach((item) => assert.equal(item.busy, false));
 });

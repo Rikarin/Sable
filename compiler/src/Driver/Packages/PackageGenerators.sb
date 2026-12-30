@@ -100,6 +100,13 @@ struct PackageGenerators {
         engine.keeps = "optimize=\(optimize ? "True" : "False")"
         engine.timings = timings
         if !engine.hasGenerators {
+            // What was written while there was one (#4434).
+            if Directory.exists(Path.join(graph.workspace.targetDirectory, TargetFolders.generated)) {
+                for pkg in graph.closure(memberName, dev: dev) {
+                    PackageGenerators.removeStale(PackageGenerators.generatedDirectory(graph.workspace, pkg.name), Set())
+                }
+            }
+
             return .nothing
         }
 
@@ -123,10 +130,6 @@ struct PackageGenerators {
                 } else if !warnings.contains(text) && pkg.isOnDisk {
                     warnings.append(text)
                 }
-            }
-
-            if outcome.visible == 0 {
-                continue
             }
 
             var written = Set<String>()
@@ -270,7 +273,7 @@ struct PackageGenerators {
     /// 'forScript' as optionsFor's.
     static fn deferred(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ path: String, _ optimize: Bool, forScript: Bool = false) throws(PackageError) -> SourceFile {
         let name = PackageGenerators.fileName(graph, pkg, path)
-        let options = PackageGenerators.optionsFor(graph, pkg, optimize, forScript: forScript)
+        let options = PackageGenerators.optionsFor(graph, pkg, optimize, forScript: forScript, forTests: PackageGenerators.isForTests(pkg, path))
         let within = graph.embedsWithin(pkg, path)
         if let read = graph.reads {
             return try read.file(name, options, pkg, path, embedsWithin: within)
@@ -288,8 +291,9 @@ struct PackageGenerators {
     /// How a package's files are parsed: for what the graph builds, whose
     /// generators are given the code it compiles (#3075), or, 'forScript',
     /// for this machine, which a build script runs on; 'DEBUG' or 'RELEASE',
-    /// its features, and the attributes of the generators it can see.
-    static fn optionsFor(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ optimize: Bool, forScript: Bool = false) -> ParseOptions {
+    /// its features, and the attributes of the generators it can see, or,
+    /// 'forTests', its tests can.
+    static fn optionsFor(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ optimize: Bool, forScript: Bool = false, forTests: Bool = false) -> ParseOptions {
         let on = forScript ? none : graph.builds
         let target = on ?? NativeTarget.host
         var options = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set([optimize ? "RELEASE" : "DEBUG"]), features: Set(pkg.features))
@@ -297,9 +301,14 @@ struct PackageGenerators {
             options.minimumOs = target.minimumOs
         }
 
-        PackageGenerators.attributesFor(graph, pkg).apply(to: &options)
+        PackageGenerators.attributesFor(graph, pkg, forTests: forTests).apply(to: &options)
         return options
     }
+
+    /// Whether a file is one the package's dev-dependencies are for: under
+    /// its 'tests/' or 'benches/'.
+    static fn isForTests(_ pkg: ResolvedPackage, _ path: String) -> Bool =>
+        !pkg.devDependencies.isEmpty && PackageBuilder.harnessDirectories.contains(where: { SourcePath.isInside(path, Path.join(pkg.pkg.directory, $0)) })
 
     /// Each package's generators by its directory, none for one without:
     /// read by the language server's loop and the threads that build its
@@ -330,19 +339,37 @@ struct PackageGenerators {
     static fn fileName(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ file: String) -> String =>
         pkg.filePrefix.map({ "\($0)/\(SourcePath.shown(file, from: pkg.pkg.directory))" }) ?? graph.workspace.relative(file)
 
-    /// The attributes a package's files may write for the generators it and
-    /// its tests see (PackageGraph.seenGenerators), which the compiler accepts
-    /// as it does its own: each list distinct, in ordinal order; and those of
-    /// the generators of the other packages it depends on, by the package.
+    /// The attributes a package's files, or 'forTests' its tests', may write
+    /// for the generators they see (PackageGraph.seenGenerators), which the
+    /// compiler accepts as it does its own: each list distinct, in ordinal
+    /// order; and those of the generators of the other packages it depends
+    /// on, by the package, those of its tests' alone told apart (#4394).
     /// Asked for each file, and so worked out once.
-    static fn attributesFor(_ graph: PackageGraph, _ pkg: ResolvedPackage) -> GeneratorAttributes {
-        if let known = graph.generatorAttributes.withLock({ $0[pkg.name] }) {
+    static fn attributesFor(_ graph: PackageGraph, _ pkg: ResolvedPackage, forTests: Bool = false) -> GeneratorAttributes {
+        // No package's name has a line break in it.
+        let kept = forTests ? pkg.name + "\ntests" : pkg.name
+        if let known = graph.generatorAttributes.withLock({ $0[kept] }) {
             return known
         }
 
         let names = graph.seenGenerators(pkg, dev: true)
-        var made = PackageGenerators.attributesOf(graph, names)
-        let mine = Set([made.types, made.members].flatMap { $0 })
+        let seenByTests = PackageGenerators.attributesOf(graph, names)
+        var made = seenByTests
+        if !forTests && !pkg.devDependencies.isEmpty {
+            let own = graph.seenGenerators(pkg, dev: false)
+            made = PackageGenerators.attributesOf(graph, own)
+            for name in names where !own.contains(name) {
+                let theirs = PackageGenerators.attributesOf(graph, [name])
+                for attribute in theirs.names where made.forTests[attribute] == none {
+                    let (isType, isMember) = (theirs.types.contains(attribute) && !made.types.contains(attribute), theirs.members.contains(attribute) && !made.members.contains(attribute))
+                    if isType || isMember {
+                        made.forTests[attribute] = TestsAttribute(package: name, isType: isType, isMember: isMember, expressionOnly: theirs.expressionOnly[attribute])
+                    }
+                }
+            }
+        }
+
+        let mine = Set(seenByTests.names)
         var all = names
         var seen = Set(names)
         var at = 0
@@ -357,7 +384,7 @@ struct PackageGenerators {
             at += 1
         }
 
-        _ = graph.generatorAttributes.withLock({ $0.updateValue(made, forKey: pkg.name) })
+        _ = graph.generatorAttributes.withLock({ $0.updateValue(made, forKey: kept) })
         return made
     }
 
@@ -579,13 +606,11 @@ struct PackageGenerators {
     }
 }
 
-/// What running one package's generators gave (PackageOutcome): how many
-/// generator sets it could see, the run, each file written and where, the
-/// trees of what was written, its library (its own library files and what
-/// was written for them), its own files, its inputs, the problems with
-/// them, and the key its run is kept by.
+/// What running one package's generators gave (PackageOutcome): the run,
+/// each file written and where, the trees of what was written, its library
+/// (its own library files and what was written for them), its own files, its
+/// inputs, the problems with them, and the key its run is kept by.
 final class GeneratorOutcome {
-    let visible: Int
     let result: GenerationResult
     let written: (file: GeneratedFile, path: String)[]
     let trees: SourceFile[]
@@ -595,8 +620,7 @@ final class GeneratorOutcome {
     let problems: String[]
     let key: String
 
-    init(_ visible: Int, _ result: GenerationResult, _ written: (file: GeneratedFile, path: String)[], _ trees: SourceFile[], _ library: SourceFile[], _ files: GeneratorPackageFile[], _ inputs: GeneratorInputFile[], _ problems: String[], _ key: String) {
-        self.visible = visible
+    init(_ result: GenerationResult, _ written: (file: GeneratedFile, path: String)[], _ trees: SourceFile[], _ library: SourceFile[], _ files: GeneratorPackageFile[], _ inputs: GeneratorInputFile[], _ problems: String[], _ key: String) {
         self.result = result
         self.written = written
         self.trees = trees
@@ -749,7 +773,8 @@ final class GeneratorEngine {
         var key = ""
         if let keeps = self.keeps {
             let keying = BuildTimings.start(timings)
-            let options = files.isEmpty ? "" : GeneratorFrontKey.optionsText(files[0].tree.options)
+            // The attributes its tests' files know, too, which the first file may not.
+            let options = files.isEmpty ? "" : GeneratorFrontKey.optionsText(files[0].tree.options) + "\n" + PackageGenerators.attributesFor(graph, pkg, forTests: true).text
             var parts = ["package-generators-3", keeps, name, options]
             for generatorSet in visible {
                 parts.append(generatorSet.key)
@@ -841,7 +866,7 @@ final class GeneratorEngine {
             }
         }
 
-        let outcome = GeneratorOutcome(visible.count, result, written, generatedTrees, libraryTrees, files, inputs, problems, key)
+        let outcome = GeneratorOutcome(result, written, generatedTrees, libraryTrees, files, inputs, problems, key)
         done[name] = outcome
         return outcome
     }

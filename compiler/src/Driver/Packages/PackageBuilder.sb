@@ -275,15 +275,35 @@ struct PackageBuilder {
         return trees
     }
 
-    /// What a build of the member refuses of its own files before it
-    /// compiles them (Pipeline.denied).
-    static fn denied(_ graph: PackageGraph, _ member: LocalPackage, _ bins: BinTarget[], _ request: BuildRequest, _ runtime: RuntimeProfile, optimize: Bool) throws(PackageError) -> String[] {
-        // Its files are not parsed for nothing.
+    /// What a build of the members refuses of the workspace's own files
+    /// before it compiles any (Pipeline.denied), by the member each is of:
+    /// theirs, and the library of each other member they depend on (#4395).
+    /// Dependencies from elsewhere are held to neither option.
+    static fn denied(_ graph: PackageGraph, _ members: LocalPackage[], _ request: BuildRequest, _ runtime: RuntimeProfile, optimize: Bool) throws(PackageError) -> (member: String, errors: String[])[] {
+        // Their files are not parsed for nothing.
         if !request.denyUnsafe && runtime != .Minimal {
             return []
         }
 
-        return Pipeline.denied(try PackageBuilder.ownSources(graph, member.name, bins, optimize), unsafely: request.denyUnsafe, runtime)
+        let own = Set(graph.workspace.members.map { $0.name })
+        var bins: Dictionary<String, BinTarget[]> = [:]
+        for member in members {
+            bins[member.name] = member.bins.filter { request.bin == none || $0.name == request.bin }
+        }
+
+        var seen = Set<String>()
+        var denied: (member: String, errors: String[])[] = []
+        for member in members where request.bin == none || !(bins[member.name] ?? []).isEmpty {
+            // Dependencies first, as they are compiled.
+            for pkg in graph.closure(member.name).reversed() where own.contains(pkg.name) && seen.insert(pkg.name) {
+                let errors = Pipeline.denied(try PackageBuilder.ownSources(graph, pkg.name, bins[pkg.name] ?? [], optimize), unsafely: request.denyUnsafe, runtime)
+                if !errors.isEmpty {
+                    denied.append((member: pkg.name, errors: errors))
+                }
+            }
+        }
+
+        return denied
     }
 
     /// A file of a package, parsed as the build parses it (SourceOf): named
@@ -296,7 +316,7 @@ struct PackageBuilder {
             throw PackageError("\(pkg.name): no such file '\(file)'")
         }
 
-        let options = PackageGenerators.optionsFor(graph, pkg, optimize, forScript: forScript)
+        let options = PackageGenerators.optionsFor(graph, pkg, optimize, forScript: forScript, forTests: PackageGenerators.isForTests(pkg, origin ?? file))
         let name = PackageGenerators.fileName(graph, pkg, file)
         let within = graph.embedsWithin(pkg, file)
         let writtenFor = origin.map { PackageGenerators.fileName(graph, pkg, $0) }
@@ -446,14 +466,8 @@ struct PackageBuilder {
 
         var built: BuiltBinary[] = []
 
-        // What the profile in use asks for and does not get is said, not
-        // taken silently.
-        for warning in workspace.rootManifest.warnings {
-            if warning.key.hasPrefix("profile.\(profile.name).") {
-                Lines.writeError("warning: \(warning.description)\n")
-            }
-        }
-
+        // What the profile in use asks for and this target does not give is
+        // said, not taken silently; the manifest's own warnings 'resolve' said.
         for unmet in profile.unmetFor(target) {
             Lines.writeError("warning: \(unmet)\n")
         }
@@ -466,6 +480,15 @@ struct PackageBuilder {
         }
 
         try PackageBuilder.checkExecutableNames(selected, request.bin)
+        let denied = try PackageBuilder.denied(graph, selected, request, runtime, optimize: profile.optimize)
+        for (member, errors) in denied {
+            PackageBuilder.failed(errors, member)
+        }
+
+        if !denied.isEmpty {
+            return none
+        }
+
         steps.expect(PackageBuilder.programs(selected, request))
         for member in selected {
             steps.of(member.name)
@@ -490,12 +513,6 @@ struct PackageBuilder {
             }
 
             GlobalOptions.status("   Compiling \(PackageBuilder.describe(graph.packages[member.name]!, workspace))")
-            let denied = try PackageBuilder.denied(graph, member, bins, request, runtime, optimize: profile.optimize)
-            if !denied.isEmpty {
-                PackageBuilder.failed(denied, member.name)
-                return none
-            }
-
             // The generators, run once for the member's targets
             // (PackageBuilder.Generate).
             let generated = PackageGenerators.run(graph, member.name, optimize: !profile.debugAssertions, timings: timings)

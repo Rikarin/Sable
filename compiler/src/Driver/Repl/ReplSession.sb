@@ -15,6 +15,11 @@ module Main
 // binding stood. An expression's value is bound to 'resN', which later entries
 // can use, and shown with its type.
 //
+// An entry with a 'try' or a 'throw' may throw, as a script's top level may:
+// its statements are then of a function that throws, and a value with a 'try'
+// is made in a closure that does. What leaves either is said to the session,
+// and the entry ended by a trap.
+//
 // A name declared again means the new declaration from then on. What was
 // compiled before keeps the old one, and a value keeps the type it was made
 // with.
@@ -43,7 +48,8 @@ enum ReplStatus {
     /// It ran to its end.
     Ok
 
-    /// It did not compile, or could not be loaded: nothing of it ran.
+    /// It did not compile, or could not be loaded, and nothing of it ran; or
+    /// an error left it that nothing caught.
     Error
 
     Trap
@@ -228,6 +234,9 @@ final class ReplSession {
 
     let running: Mutex<Running> = Mutex(Running())
     let shownValue: Mutex<String?> = Mutex(none)
+
+    /// The error that left the entry that runs.
+    let thrown: Mutex<String?> = Mutex(none)
 
     init(_ units: UnitPlan[], _ settings: BuildSettings, _ packageName: String?, _ cacheDirectory: String?, _ printed: @escaping @Sendable (String, Bool) -> ()) {
         self.units = units
@@ -641,9 +650,11 @@ final class ReplSession {
             return none
         }
 
-        let shownValue = self.shownValue
+        let (shownValue, thrown) = (self.shownValue, self.thrown)
         guard let started = try? SessionHost(executable!, HostSink(printed: printed, value: { text in
             shownValue.withLock { (held: inout String?) in held = text }
+        }, thrown: { text in
+            thrown.withLock { (held: inout String?) in held = text }
         })) else {
             return ReplResult("cannot run '\(executable!)'", .Error)
         }
@@ -732,7 +743,7 @@ final class ReplSession {
             return shown
         }
 
-        let (_, errors) = checkStatements(text)
+        let (_, errors) = checkStatements(text, runs: false)
         if let failed = errors {
             return failed
         }
@@ -875,6 +886,7 @@ final class ReplSession {
 
         hasRun = true
         shownValue.withLock { (held: inout String?) in held = none }
+        thrown.withLock { (held: inout String?) in held = none }
         let running = self.running
         let answer = host!.run(runs ? built.entry : none, built.path, stopped: { running.withLock { (state: inout Running) in state.stopping } })
         var result = ReplResult()
@@ -883,6 +895,10 @@ final class ReplSession {
             case .Trapped(let message, let place, let frames) => {
                 if message == "interrupted" && isStopping() {
                     return ReplSession.stopped()
+                }
+
+                if let error = thrown.withLock({ (held: inout String?) in held }) {
+                    return ReplResult("error: \(error)", .Error)
                 }
 
                 result.status = .Trap
@@ -1073,12 +1089,15 @@ final class ReplSession {
         }
 
         let waits = ReplSession.waits(unit.node)
+        let throwing = ReplSession.mayThrow(unit.node)
         last += 1
         var text = EntryText()
         text.add(moduleHead(last, but: Set([name])))
-        text.add(waits ? "\(ReplSession.waiting)let \(name) = __wait({ (\n" : "let \(name) = (\n")
+        text.add(helpers(waits: waits, throwing: throwing, runs: runs))
+        let (before, after) = ReplSession.wrapping(waits: waits, throwingValue: throwing, throwing: throwing)
+        text.add("let \(name) = \(before)(\n")
         text.add(bytes, 0, bytes.count)
-        text.add(waits ? "\n) })\n" : "\n)\n")
+        text.add("\n)\(after)\n")
         if runs {
             text.add("fn __entry() {\n    let __text = Reflect.describe(\(name))\n    Runtime.write(text: \"\\u{1}\(word()) value \\(__text.utf8Count)\\n\\(__text)\")\n}\n")
         }
@@ -1119,6 +1138,85 @@ final class ReplSession {
         return host!.word
     }
 
+    /// What an entry that awaits, and one that may throw, has before its own
+    /// code: '__wait' and '__try'.
+    fn helpers(waits: Bool, throwing: Bool, runs: Bool) -> String {
+        let trying = throwing ? ReplSession.trying(runs ? word() : "") : ""
+        return trying + (!waits ? "" : throwing ? ReplSession.waitingThrows : ReplSession.waiting)
+    }
+
+    /// What goes before and after a value of an entry: one that waits, or may
+    /// throw, is had from a closure. 'throwing' is whether the entry may throw.
+    static fn wrapping(waits: Bool, throwingValue: Bool, throwing: Bool) -> (before: String, after: String) {
+        if throwing && waits {
+            return (before: "__try({ try __wait({ ", after: " }) })")
+        }
+
+        if throwing && throwingValue {
+            return (before: "__try({ ", after: " })")
+        }
+
+        return waits ? (before: "__wait({ ", after: " })") : (before: "", after: "")
+    }
+
+    /// Runs what may throw: an error that leaves it is said to the session,
+    /// and ends the entry.
+    static fn trying(_ word: String) -> String => """
+        fn __try<T>(_ body: () throws -> T) -> T {
+            do {
+                return try body()
+            } catch {
+                let __text = error.description()
+                Runtime.write(text: "\\u{1}\(word) thrown \\(__text.utf8Count)\\n\\(__text)")
+                fatalError("uncaught error")
+            }
+        }
+
+
+        """
+
+    /// The start of the function that an entry's statements are of, and what
+    /// ends it.
+    static fn opening(throwing: Bool) -> String => throwing ? "@MainActor\nfn __entryBody() throws {\n" : "fn __entry() {\n"
+
+    static fn closing(throwing: Bool) -> String => throwing ? "\n}\n\nfn __entry() {\n    __try({ try __entryBody() })\n}\n" : "\n}\n"
+
+    /// '__wait', of an entry that may throw.
+    static var waitingThrows: String => """
+        final class __Held<T> {
+            var value: T? = none
+            var error: (any Error)? = none
+        }
+
+        var __step: (async () -> ())? = none
+
+        @MainActor async fn __go(_ block: Int) {
+            await __step!()
+            Runtime.blockDone(block)
+        }
+
+        fn __wait<T>(_ body: @escaping async () throws -> T) throws -> T {
+            let held = __Held<T>()
+            __step = {
+                do {
+                    held.value = try await body()
+                } catch {
+                    held.error = error
+                }
+            }
+            let block = Runtime.blockNew()
+            _ = Task.spawn { await __go(block) }
+            Runtime.blockWait(block)
+            if let error = held.error {
+                throw error
+            }
+
+            return held.value!
+        }
+
+
+        """
+
     /// The helper an entry that awaits has: it waits for the async code, which
     /// runs on the main actor, as an entry's code that is not async does.
     static var waiting: String => """
@@ -1144,6 +1242,29 @@ final class ReplSession {
 
 
         """
+
+    /// Whether an error may leave code, by a 'try' or a 'throw' that is not in
+    /// a function or closure of its own. Whether a 'do' about it catches all
+    /// is not looked at: code that may throw need not.
+    static fn mayThrow(_ node: SyntaxNode) -> Bool {
+        if ClosureExpressionSyntax.cast(node) != none || BraceClosureExpressionSyntax.cast(node) != none || DeclarationSyntax.cast(node) != none && FieldDeclarationSyntax.cast(node) == none {
+            return false
+        }
+
+        if let loop = ForStatementSyntax.cast(node), loop.tryKeyword != none {
+            return true
+        }
+
+        if let attempt = TryExpressionSyntax.cast(node), attempt.questionOrBangToken == none, attempt.catchKeyword == none {
+            return true
+        }
+
+        if ThrowStatementSyntax.cast(node) != none || ThrowExpressionSyntax.cast(node) != none {
+            return true
+        }
+
+        return LanguageServer.childNodes(node).contains(where: { ReplSession.mayThrow($0) })
+    }
 
     /// Whether code waits, but in functions and closures of its own.
     static fn waits(_ node: SyntaxNode) -> Bool {
@@ -1171,7 +1292,7 @@ final class ReplSession {
     /// be had only inside — a name the entry bound in a 'guard', say: the
     /// entry then runs as it is written, and they last only while it does.
     fn statements(_ entry: String) -> ReplResult {
-        let (found, failed) = checkStatements(entry)
+        let (found, failed) = checkStatements(entry, runs: true)
         guard let (checked, names) = found else {
             return failed!
         }
@@ -1179,14 +1300,15 @@ final class ReplSession {
         return run(checked, names, hasExtensions: false, runs: true)
     }
 
-    fn checkStatements(_ entry: String) -> (found: (checked: CheckedEntry, names: Dictionary<String, String>)?, failed: ReplResult?) {
+    fn checkStatements(_ entry: String, runs: Bool) -> (found: (checked: CheckedEntry, names: Dictionary<String, String>)?, failed: ReplResult?) {
         let bytes = entry.utf8Bytes()
-        let before = "fn __entry() {\n"
+        let before = ReplSession.opening(throwing: false)
         let parsed = ParsedFile.parse("\(before)\(entry)\n}", ReplSession.parseOptions)
         var kept = Kept()
-        var waits = false
+        var (waits, throwing) = (false, false)
         if parsed.diagnostics.isEmpty, let unit = ReplSession.unitOf(parsed), unit.members.count == 1, let body = FunctionDeclarationSyntax.cast(unit.members[0])?.body {
-            kept = .of(body, bytes, before.utf8Count, owners)
+            throwing = ReplSession.mayThrow(body.node)
+            kept = .of(body, bytes, before.utf8Count, owners, throwing: throwing)
             waits = ReplSession.waits(body.node)
         }
 
@@ -1198,20 +1320,17 @@ final class ReplSession {
                 text.add("import Repl.E\(index) as __E\(index)\n")
             }
 
-            if waits {
-                text.add(ReplSession.waiting)
-            }
-
+            text.add(helpers(waits: waits, throwing: throwing, runs: runs))
             for part in kept.outside {
                 part(&text)
             }
 
-            text.add("fn __entry() {\n")
+            text.add(ReplSession.opening(throwing: throwing))
             for part in kept.parts {
                 part(&text)
             }
 
-            text.add("\n}\n")
+            text.add(ReplSession.closing(throwing: throwing))
             let (checked, failed) = check(text, entry)
             if failed == none {
                 return (found: (checked: checked, names: kept.names), failed: none)
@@ -1221,9 +1340,10 @@ final class ReplSession {
         last += 1
         var text = EntryText()
         text.add(moduleHead(last))
-        text.add(waits ? "\(ReplSession.waiting)fn __entry() {\n__wait({\n" : before)
+        text.add(helpers(waits: waits, throwing: throwing, runs: runs))
+        text.add(ReplSession.opening(throwing: throwing) + (!waits ? "" : throwing ? "try __wait({\n" : "__wait({\n"))
         text.add(bytes, 0, bytes.count)
-        text.add(waits ? "\n})\n}\n" : "\n}\n")
+        text.add((waits ? "\n})" : "") + ReplSession.closing(throwing: throwing))
         let (checked, failed) = check(text, entry)
         return failed == none ? (found: (checked: checked, names: [:]), failed: none) : (found: none, failed: failed)
     }
@@ -1303,7 +1423,7 @@ final class ReplSession {
             }
         }
 
-        static fn of(_ body: BlockSyntax, _ bytes: U8[], _ offset: Int, _ owners: Dictionary<String, Int>) -> Kept {
+        static fn of(_ body: BlockSyntax, _ bytes: U8[], _ offset: Int, _ owners: Dictionary<String, Int>, throwing: Bool) -> Kept {
             var kept = ReplSession.Kept()
             var copied = 0
 
@@ -1329,7 +1449,7 @@ final class ReplSession {
                     let pattern = local.declarator.pattern.node.span
                     let span = initializer.value.node.span
                     let (from, to) = (span.start - offset, span.start - offset + span.length)
-                    let waits = ReplSession.waits(initializer.value.node)
+                    let (opening, closing) = ReplSession.wrapping(waits: ReplSession.waits(initializer.value.node), throwingValue: ReplSession.mayThrow(initializer.value.node), throwing: throwing)
                     let value = kept.copy(initializer.value.node, bytes, offset, from, to, later)
 
                     // A tuple's parts are of a global of its own, which has the whole.
@@ -1338,9 +1458,9 @@ final class ReplSession {
                     kept.outside.append({ text in
                         text.add(isWhole ? "" : "let \(whole)")
                         text.add(bytes, isWhole ? start : pattern.start - offset + pattern.length, from)
-                        text.add(waits ? "__wait({ " : "")
+                        text.add(opening)
                         value(&text)
-                        text.add(waits ? " })\n" : "\n")
+                        text.add(closing + "\n")
                         if !isWhole {
                             for (name, path) in names {
                                 text.add("\(local.letOrVarKeyword.text) \(name.text) = \(whole)\(path)\n")
@@ -1368,7 +1488,7 @@ final class ReplSession {
                     let whole = kept.copy(node, bytes, offset, start, end, later)
                     let waits = ReplSession.waits(node)
                     kept.parts.append({ text in
-                        text.add(waits ? "__wait({\n" : "")
+                        text.add(!waits ? "" : throwing ? "try __wait({\n" : "__wait({\n")
                         whole(&text)
                         text.add(waits ? "\n});" : "")
                     })

@@ -55,19 +55,21 @@ syn match sableNumber "\<\d[0-9_]*\(\.\d[0-9_]*\)\=\([eE][+-]\=\d[0-9_]*\)\=\>"
 syn match  sableEscape        contained "\\\([nrt0\\\"']\|u{\x\+}\)"
 syn region sableInterpolation contained matchgroup=sableInterpolationDelimiter start="\\(" end=")" contains=TOP,sableInterpolationParens
 syn region sableInterpolationParens contained transparent start="(" end=")" contains=TOP,sableInterpolationParens
-syn region sableString        start=+"""+ end=+"""+ contains=sableEscape,sableInterpolation,@Spell
 syn region sableString        start=+"+ skip=+\\\\\|\\"+ end=+"+ end=+$+ oneline contains=sableEscape,sableInterpolation,@Spell
+syn region sableRawString     start=+\z(#\+\)"+ end=+"\z1+ end=+$+ oneline
+" After the one-line forms: of two regions that start at a place, the last wins.
+syn region sableString        start=+"""+ end=+"""+ contains=sableEscape,sableInterpolation,@Spell
 syn region sableRawString     start=+\z(#\+\)"""+ end=+"""\z1+
-syn region sableRawString     start=+\z(#\+\)"+ end=+"\z1+
 syn match  sableChar          "'\([^'\\]\|\\.\|\\u{\x\+}\)'"
 
-" Comments: '///' is documentation; block comments nest.
+" Comments: '///' is documentation; block comments nest, and a '//' in one is
+" nothing, so they are a group of their own.
 syn keyword sableTodo contained TODO FIXME XXX NOTE
 syn match   sableDocKeyword contained "\(///\s*-\s*\)\@<=\(Parameters\=\|Returns\|Throws\|Note\|Warning\|Precondition\|Complexity\)\>"
 syn match   sableDocCode    contained "`[^`]*`"
 syn match   sableDocComment "///.*$" contains=sableTodo,sableDocKeyword,sableDocCode,@Spell
 syn match   sableComment    "//\(/\)\@!.*$" contains=sableTodo,@Spell
-syn region  sableComment    start="/\*" end="\*/" contains=sableComment,sableTodo,@Spell
+syn region  sableBlockComment start="/\*" end="\*/" contains=sableBlockComment,sableTodo,@Spell
 
 syn sync minlines=200
 
@@ -99,6 +101,7 @@ hi def link sableEscape                SpecialChar
 hi def link sableInterpolationDelimiter Delimiter
 hi def link sableTodo                  Todo
 hi def link sableComment               Comment
+hi def link sableBlockComment          Comment
 hi def link sableDocComment            SpecialComment
 hi def link sableDocKeyword            SpecialComment
 hi def link sableDocCode               SpecialComment

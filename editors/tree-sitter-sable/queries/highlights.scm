@@ -5,6 +5,7 @@
 (doc_comment) @comment.documentation
 (shebang) @keyword.directive
 (directive_keyword) @keyword.directive
+(builtin_name) @function.builtin
 
 ; ---- Literals -------------------------------------------------------------
 
@@ -20,14 +21,16 @@
 (interpolation
   "\\(" @punctuation.special
   ")" @punctuation.special)
+(format_specifier) @string.special
 
 ; ---- Declarations ---------------------------------------------------------
 
 (module_declaration name: (qualified_name) @module)
 (import_declaration name: (qualified_name) @module)
+(import_item name: (identifier) @type)
+(import_item alias: (identifier) @type)
 
 (function_declaration name: (identifier) @function)
-(function_declaration name: (operator_name) @operator)
 (operator_declaration name: (operator_name) @operator)
 (parameter label: (identifier) @label)
 (parameter name: (identifier) @variable.parameter)
@@ -45,6 +48,9 @@
 (enum_case name: (identifier) @constant)
 (const_declaration name: (identifier) @constant)
 (case_field label: (identifier) @variable.member)
+(field_declaration name: (identifier) @variable.member)
+(tuple_type_element label: (identifier) @label)
+(labeled_statement label: (identifier) @label)
 
 (attribute "@" @attribute name: (qualified_name) @attribute)
 
@@ -62,6 +68,8 @@
 (call_expression function: (member_expression member: (identifier) @function.method.call))
 (argument label: (identifier) @label)
 (member_expression member: (identifier) @variable.member)
+(key_path_expression member: (identifier) @variable.member)
+(function_reference label: (identifier) @label)
 (implicit_member_expression name: (identifier) @constant)
 (case_pattern case: (identifier) @constant)
 (field_initializer name: (identifier) @variable.member)
@@ -85,8 +93,9 @@
 ] @keyword
 
 [
-  "if" "else" "guard" "match" "switch" "case" "default" "fallthrough"
+  "if" "else" "guard" "match" "switch" "case" "default"
 ] @keyword.conditional
+(fallthrough_statement) @keyword.conditional
 
 [
   "while" "repeat" "for" "in" "break" "continue"
@@ -98,7 +107,7 @@
 
 [
   "async" "throws" "rethrows" "inout" "out" "consuming" "move" "unsafe" "comptime"
-  "some" "any" "using" "get" "set" "willSet" "didSet"
+  "some" "any" "get" "set" "modify" "willSet" "didSet"
 ] @keyword.modifier
 
 (modifier) @keyword.modifier
@@ -116,6 +125,7 @@
 
 [
   "=" "+=" "-=" "*=" "/=" "%=" "&=" "|=" "^=" "<<=" ">>=" "??="
+  "&+=" "&-=" "&*="
   "+" "-" "*" "/" "%" "&+" "&-" "&*" "==" "!=" "===" "!==" "<" "<=" ">" ">="
   "&&" "||" "!" "~" "&" "|" "^" "<<" ">>" "??" "..<" "..."
 ] @operator

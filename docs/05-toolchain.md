@@ -228,6 +228,9 @@ imported later is built then, and given to the same process.
 - *An entry that fails to compile or traps* declares nothing; the values made
   before stay. What it had already changed in one of them stays changed, and
   what it held as it trapped is not freed (as with `Task.catchingPanic`).
+- *An entry may throw*, as a script's top level may (#3185): an error that
+  nothing in it catches is shown, `error: nothing is at 'nope.txt'`, and the
+  entry has failed as one that traps has.
 - *Async code* is waited for where an entry's own statements `await`; a task
   that an entry starts and does not wait for runs on beside the entries after
   it. A trap in a task ends the entry that started it, as the entry's own
@@ -464,7 +467,8 @@ the input's end is a `quit` after them.
 | `message` | `text`: what was imported, that the process ended and its values are gone, or what is wrong with a request |
 | `done` | `status`: the last line about a request, and there is one for each |
 
-A `status` is `ok`; `error`, it did not compile; `trap`; `stopped`; or `lost`,
+A `status` is `ok`; `error`, it did not compile, or threw an error, which a
+`message` says; `trap`; `stopped`; or `lost`,
 the session's process ended, and the values made so far with it. After any of
 them the session goes on.
 
@@ -1310,8 +1314,9 @@ bound by the one that binds from its directory, the other mapping its
 typedefs to what they name. A function C gives a symbol of its own
 (`__asm__("open64")`) is linked, or looked up, by that. A function of a calling convention that is
 not the target's for C (`vectorcall`, `ms_abi` but on Windows) is not bound,
-and a pointer to one is a `RawPtr`. What cannot cross (`va_list`, a block, a macro of a type Sable
-has no constant of, or whose text is not UTF-8) is listed in a comment.
+and a pointer to one is a `RawPtr`. What cannot cross (`va_list`, a block, a variable, a `static` function, a macro
+of a type Sable has no constant of, or whose text is not UTF-8) is listed in a
+comment.
 
 A class AppKit or Foundation calls back — an `NSView` that is an
 `NSTextInputClient`, an accessibility element — is defined at run time,
@@ -4052,8 +4057,8 @@ own functions and those of the library they reach, does not depend on
 whether the library was known to check (#1636).
 
 **A dependency's declarations from its interface** (#471). A registry, git
-or path dependency's entry has its symbols too, `<package>.symbols` beside its
-`.sbi`: of its own files, and what its generators wrote for them, written
+or path dependency's entry has its symbols too, `<package>.symbols`: of its own files,
+and what its generators wrote for them, written
 from the compilation it was compiled in, naming the declarations of the
 libraries it was compiled against — the standard library's, its own
 dependencies' — by module and path, and the facts that name one of theirs (a

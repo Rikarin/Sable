@@ -3328,7 +3328,8 @@ member at a time.
   line; it imports what it used of its old module, what used it imports the
   new one, and what is named across the two is made `public` with what its
   signature names (a struct's own initializer written out), in every member of the
-  workspace that depends on the package and in doc examples. Files moved
+  workspace that depends on the package and in doc examples. A module none
+  of whose files is left is imported nowhere after (#4442). Files moved
   together see each other as they did. Where the folder has no module, more
   than one, or the file's own, there is no edit. The `public`s are annotated,
   to be confirmed, for a client that takes annotations.

@@ -226,6 +226,11 @@ imported later is built then, and given to the same process.
   with no value where it is declared, `let x: Int`, is the entry's alone, as are
   a name bound in a `guard` and what needs one for its value; the session says
   which names it does not keep, and why (#4560).
+- *An import* is a file's, in any of its forms (`import Sable.IO as IO`,
+  `import Sable.IO.{ File }`), and adds to those before it. One that gives a
+  name by itself is the name's last meaning, until it is declared again. An
+  entry may have imports before its statements; where these fail, nothing is
+  imported (#4608).
 - *A name declared again* means the new declaration in the entries after it.
   What was compiled before goes on using the old one: a function that called
   it still calls the old. An `extension`, which has no name, stays.

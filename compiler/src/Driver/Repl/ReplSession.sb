@@ -167,6 +167,46 @@ struct EntryText {
     }
 }
 
+/// What an import brings into a session's scope: a module whole, the module by
+/// another name ('as'), or one name of it. An import of several names is as
+/// many of these.
+@derive(Equatable)
+struct SessionImport {
+    let home: String
+
+    /// What is written after the module's name: '', ' as M' or '.{ A as B }'.
+    let rest: String
+
+    /// The name it gives by itself; none for a module's own names.
+    let name: String?
+
+    /// It as a file writes it.
+    var text: String => "import \(home)\(rest)\n"
+
+    static fn of(_ declaration: ImportDeclarationSyntax) -> SessionImport[] {
+        let home = declaration.name.node.fullText.trimmed()
+        if let other = declaration.aliasName {
+            return [SessionImport(home: home, rest: " as \(other.text)", name: other.name)]
+        }
+
+        var all: SessionImport[] = []
+        if let list = declaration.items {
+            for item in list.items {
+                if item.nameToken.text == "*" {
+                    return [SessionImport(home: home, rest: "", name: none)]
+                }
+
+                let written = item.aliasName.map({ "\(item.nameToken.text) as \($0.text)" }) ?? item.nameToken.text
+                all.append(SessionImport(home: home, rest: ".{ \(written) }", name: (item.aliasName ?? item.nameToken).name))
+            }
+
+            return all
+        }
+
+        return [SessionImport(home: home, rest: "", name: none)]
+    }
+}
+
 final class ReplSession {
     struct Entry {
         let index: Int
@@ -214,7 +254,7 @@ final class ReplSession {
     /// lacks until then, given an image of it after.
     var hasRun: Bool = false
 
-    var imports: String[] = []
+    var imports: SessionImport[] = []
     var entries: Entry[] = []
 
     /// The entry each name means, by its index.
@@ -280,7 +320,8 @@ final class ReplSession {
           :help          this text
           :quit          leave (or end of input)
 
-        'import Sable.Collections' brings in a library module. An entry may span
+        'import Sable.Collections' brings in a library module, 'import Sable.IO as
+        IO' and 'import Sable.IO.{ File }' as in a file. An entry may span
         lines: it continues while a bracket is open. Up and down recall earlier
         lines, Tab completes a name, and Ctrl-C stops an entry that runs too long.
         """
@@ -458,7 +499,8 @@ final class ReplSession {
 
         var names = SyntaxFacts.keywordTexts
         names.append(contentsOf: ["Int", "String", "Bool", "F64", "Char", "print", "Runtime", "Reflect"])
-        names.append(contentsOf: imports)
+        names.append(contentsOf: importedModules)
+        names.append(contentsOf: imports.compactMap({ $0.name }))
         for (name, _) in owners {
             names.append(name)
         }
@@ -626,7 +668,7 @@ final class ReplSession {
             made = new
         }
 
-        let (path, errors) = made!.build(imports.filter({ !packageModules.contains($0) }))
+        let (path, errors) = made!.build(importedModules.filter({ !packageModules.contains($0) }))
         guard let program = path else {
             return ReplResult(errors.joined(separator: "\n"), .Error)
         }
@@ -686,6 +728,16 @@ final class ReplSession {
         self.at = at
         let asFile = ParsedFile.parse(entry, ReplSession.parseOptions)
         let wrong = ReplSession.errorsOf(asFile)
+        if let unit = ReplSession.unitOf(asFile), !unit.imports.isEmpty, !unit.members.isEmpty {
+            return importing(unit, before: entry, wrong)
+        }
+
+        if let misplaced = wrong.first(where: { ReplSession.isImport(entry, at: $0.start) }) {
+            var result = ReplResult("", .Error)
+            result.errors = [ReplError(id: misplaced.id, message: "an 'import' comes before what else an entry has, or is entered by itself", start: misplaced.start, length: misplaced.length)]
+            return result
+        }
+
         if let unit = ReplSession.unitOf(asFile), !wrong.isEmpty {
             // Declarations with something wrong: said of them, not of the
             // statements they are not.
@@ -696,7 +748,7 @@ final class ReplSession {
             }
         } else if let unit = ReplSession.unitOf(asFile) {
             if !unit.imports.isEmpty && unit.members.isEmpty {
-                return importing(unit)
+                return importing(unit, entry)
             }
 
             if unit.imports.isEmpty && !unit.members.isEmpty && !unit.members.contains(where: { !ReplSession.isDeclaration($0) }) {
@@ -753,8 +805,74 @@ final class ReplSession {
         return result
     }
 
-    fn importing(_ unit: CompilationUnitSyntax) -> ReplResult {
-        var added: String[] = []
+    /// Whether the word at a place of an entry is 'import'.
+    static fn isImport(_ entry: String, at start: Int) -> Bool {
+        let bytes = entry.utf8Bytes()
+        let end = start + 6
+        return start >= 0 && end < bytes.count && ReplSession.slice(bytes, start, end) == "import" && LanguageServer.isSpaceByte(bytes[end])
+    }
+
+    /// The modules the session imports, each once.
+    var importedModules: String[] {
+        get {
+            var modules: String[] = []
+            for each in imports where !modules.contains(each.home) {
+                modules.append(each.home)
+            }
+
+            return modules
+        }
+    }
+
+    /// Evaluates an entry of imports and what follows them: the imports, then
+    /// the rest at its place. Where that fails, nothing is imported.
+    fn importing(_ unit: CompilationUnitSyntax, before entry: String, _ wrong: ReplError[]) -> ReplResult {
+        var bytes = entry.utf8Bytes()
+
+        // A file has no ';' after an import, and another import on its line:
+        // an entry does.
+        let errors = wrong.filter({ ($0.start < 0 || $0.start >= bytes.count || bytes[$0.start] != 0x3B) && !ReplSession.isImport(entry, at: $0.start) })
+        var end = 0
+        for declaration in unit.imports {
+            let start = declaration.node.span.start
+            end = start + declaration.node.span.length
+            while end < bytes.count && (bytes[end] == 0x20 || bytes[end] == 0x3B) {
+                end += 1
+            }
+
+            for i in start..<end where bytes[i] != 0x0A && bytes[i] != 0x0D {
+                bytes[i] = 0x20
+            }
+        }
+
+        if errors.contains(where: { $0.start >= 0 && $0.start <= end }) {
+            var result = ReplResult("", .Error)
+            result.errors = errors
+            return result
+        }
+
+        let (imports, owners) = (self.imports, self.owners)
+        let imported = importing(unit, entry)
+        if imported.status != .Ok {
+            return imported
+        }
+
+        var result = evaluate(ReplSession.slice(bytes, 0, bytes.count), at)
+        if result.status == .Ok {
+            result.message = result.message.isEmpty ? imported.message : "\(imported.message)\n\(result.message)"
+        } else {
+            self.imports = imports
+            for (name, index) in owners where self.owners[name] == none && entries.contains(where: { $0.index == index }) {
+                self.owners[name] = index
+            }
+        }
+
+        return result
+    }
+
+    /// Adds an entry's imports to the session's, each as it is written.
+    fn importing(_ unit: CompilationUnitSyntax, _ entry: String) -> ReplResult {
+        var added: SessionImport[] = []
         let known = ReplSession.libraryModuleNames
         for declaration in unit.imports {
             let named = declaration.name.node.fullText.trimmed()
@@ -765,22 +883,82 @@ final class ReplSession {
                 return ReplResult("no library module '\(named)'; there are \(all.joined(separator: ", "))", .Error)
             }
 
-            if !imports.contains(named) && !added.contains(named) {
-                added.append(named)
+            for each in SessionImport.of(declaration) where !added.contains(each) && !(imports.contains(each) && isMeant(each)) {
+                added.append(each)
             }
         }
 
-        imports.append(contentsOf: added)
+        // A name means what was last given it, an import's too.
+        let (before, owned) = (imports, owners)
+        for each in added {
+            if let name = each.name {
+                imports = imports.filter({ $0.name != name })
+                owners.remove(name)
+            }
+
+            imports.append(each)
+        }
+
+        if let problem = reach(added, unit, entry) {
+            (imports, owners) = (before, owned)
+            return problem
+        }
+
+        return ReplResult(added.isEmpty ? "already imported" : "imported \(ReplSession.shown(added))")
+    }
+
+    /// Whether an import's name is still its own: no entry after it has
+    /// declared the name.
+    fn isMeant(_ each: SessionImport) -> Bool => each.name.map({ owners[$0] == none }) ?? true
+
+    /// Imports as a person is told them, those of one module's names together.
+    static fn shown(_ added: SessionImport[]) -> String {
+        var texts: String[] = []
+        var last = ""
+        for each in added {
+            if each.rest.hasPrefix(".{ ") && each.home == last {
+                texts[texts.count - 1] = "\(texts[texts.count - 1].trimmingSuffix(" }")), \(each.rest.trimmingPrefix(".{ "))"
+            } else {
+                texts.append("\(each.home)\(each.rest)")
+            }
+
+            last = each.rest.hasPrefix(".{ ") ? each.home : ""
+        }
+
+        return texts.joined(separator: ", ")
+    }
+
+    /// Sees that the session's program has the modules imported, and that they
+    /// have the names: what is wrong.
+    fn reach(_ added: SessionImport[], _ unit: CompilationUnitSyntax, _ entry: String) -> ReplResult? {
+        let hasNames = added.contains(where: { $0.rest.hasPrefix(".") })
+        if hasNames, let problem = prepare() {
+            return problem
+        }
+
         if let made = build, executable != none {
             let tree = SourceFile("repl", .parse(moduleHead(0), made.options))
             let missing = made.missing(tree)
             if !missing.isEmpty, let problem = bring(missing) {
-                imports = imports.filter({ !added.contains($0) })
                 return problem
             }
         }
 
-        return ReplResult(added.isEmpty ? "already imported" : "imported \(added.joined(separator: ", "))")
+        if !hasNames {
+            return none
+        }
+
+        last += 1
+        var text = EntryText()
+        text.add("module Repl.E\(last)\n")
+        let bytes = entry.utf8Bytes()
+        for declaration in unit.imports {
+            let span = declaration.node.span
+            text.add(bytes, span.start, span.start + span.length)
+            text.add("\n")
+        }
+
+        return check(text, entry).failed
     }
 
     /// Gives the session library files its program was built without.
@@ -821,8 +999,8 @@ final class ReplSession {
     fn moduleHead(_ index: Int, but declared: Set<String> = Set()) -> String {
         let text = TextBuilder()
         text.append("module Repl.E\(index)\n")
-        for imported in imports {
-            text.append("import \(imported)\n")
+        for imported in imports where isMeant(imported) && !(imported.name.map({ declared.contains($0) }) ?? false) {
+            text.append(imported.text)
         }
 
         for entry in entries {

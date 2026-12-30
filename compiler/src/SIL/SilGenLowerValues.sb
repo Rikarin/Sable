@@ -438,8 +438,9 @@ extension FunctionLowering {
 
     /// 'n as? Status': the case an integer is, or none where no case is it,
     /// the integer compared in its own type with each case's value it can
-    /// hold. A '@flags' enum's value is the integer itself when each of its
-    /// bits is a case's, and none otherwise.
+    /// hold. A '@flags' enum's value is the integer itself when the enum's
+    /// own type holds it and each of its bits is a case's, a sign bit's too
+    /// (#2223), and none otherwise.
     fn caseOfInteger(_ conversion: BoundConversion, _ to: NamedTypeSymbol) -> SilValue? {
         guard let value = expression(conversion.operand), let wrapped = lowerType(conversion.type) as? EnumType, let toRaw = lowerType(generator.compilation.enumRawType(to)),
             let from = SilType.integerInfo(value.type), let raw = SilType.integerInfo(toRaw) else {
@@ -459,21 +460,28 @@ extension FunctionLowering {
         let joined = function.addBlock()
         let made = joined.addArgument(wrapped)
         if to.isFlags {
-            // Each bit a case's: the value and'd with the bits no case has is
-            // 0, in the integer's own type; and a value of the raw type.
-            let outside = FunctionLowering.truncated(~mask, from)
-            let stray = emit(BuiltinInst("and_\(value.type)", value.type, [value, emit(IntegerLiteralInst(value.type, wide: outside))]))
-            var fits = emit(BuiltinInst(compare, .bool, [stray, emit(IntegerLiteralInst(value.type, 0))]))
-            if from.signed {
-                let positive = emit(BuiltinInst("cmp_ge_\(value.type)", .bool, [value, emit(IntegerLiteralInst(value.type, 0))]))
-                fits = emit(BuiltinInst("and_Bool", .bool, [fits, positive]))
+            // Each bit a case's: the value, as the raw type's, and'd with the
+            // bits no case has is 0; and a value the raw type holds.
+            let converted = value.type == toRaw ? value : emit(BuiltinInst("wrap_\(value.type)_\(toRaw)", toRaw, [value]))
+            let outside = FunctionLowering.truncated(~mask, raw)
+            let stray = emit(BuiltinInst("and_\(toRaw)", toRaw, [converted, emit(IntegerLiteralInst(toRaw, wide: outside))]))
+            var fits = emit(BuiltinInst("cmp_eq_\(toRaw)", .bool, [stray, emit(IntegerLiteralInst(toRaw, 0))]))
+            if from.signed && (!raw.signed || from.bits > raw.bits) {
+                let least = raw.signed ? -(I128(1) << I128(raw.bits - 1)) : 0
+                let above = emit(BuiltinInst("cmp_ge_\(value.type)", .bool, [value, emit(IntegerLiteralInst(value.type, wide: least))]))
+                fits = emit(BuiltinInst("and_Bool", .bool, [fits, above]))
+            }
+
+            if from.bits > raw.bits || from.bits == raw.bits && raw.signed && !from.signed {
+                let greatest = raw.bits >= 128 ? .max : (I128(1) << I128(raw.signed ? raw.bits - 1 : raw.bits)) - 1
+                let below = emit(BuiltinInst("cmp_le_\(value.type)", .bool, [value, emit(IntegerLiteralInst(value.type, wide: greatest))]))
+                fits = emit(BuiltinInst("and_Bool", .bool, [fits, below]))
             }
 
             let found = function.addBlock()
             let stays = function.addBlock()
             jump(CondBranchInst(fits, found, [], stays, []))
             current = found
-            let converted = value.type == toRaw ? value : emit(BuiltinInst("wrap_\(value.type)_\(toRaw)", toRaw, [value]))
             branch(joined, [emit(EnumInst(wrapped, wrapped.caseIndex("Some"), converted))])
             current = stays
             branch(joined, [emit(EnumInst(wrapped, wrapped.caseIndex("None"), none))])

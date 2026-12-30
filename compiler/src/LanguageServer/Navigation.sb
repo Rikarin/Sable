@@ -522,15 +522,48 @@ extension LanguageServer {
             return .Array(items: found)
         }
 
-        guard let symbol = LanguageServer.symbolAt(analysis, document, offset, edits).symbol else {
+        guard let found = try references(snapshot, document, offset, analysis, edits, declaration: includeDeclaration, implementations: implementations) else {
             return .Null
         }
 
-        return .Array(items: try referenceLocations(snapshot, analysis, symbol, document, edits, declaration: includeDeclaration, implementations: implementations))
+        return .Array(items: found)
     }
 
+    /// The references to what is named at an offset of a document; none
+    /// where nothing is. An operator is used by the expressions bound to it,
+    /// 'a != b' of an '==' and 'a += b' of a '+', which are looked for in
+    /// the files as they are.
+    fn references(_ snapshot: LspSnapshot, _ document: LspDocument, _ offset: Int, _ analysis: Analysis, _ edits: BodyEdits?, declaration: Bool, implementations: Bool) throws(LspError) -> JsonValue[]? {
+        guard let symbol = LanguageServer.symbolAt(analysis, document, offset, edits).symbol else {
+            return none
+        }
+
+        if !LanguageServer.isOperator(symbol) {
+            return try referenceLocations(snapshot, analysis, symbol, document, edits, declaration: declaration, implementations: implementations)
+        }
+
+        let own = try analysisOf(snapshot, document)
+        guard let same = LanguageServer.symbolAt(own, document, offset).symbol else {
+            return none
+        }
+
+        let searches = try self.searches(snapshot, own, same, related: implementations, exact: true)
+        var locations: JsonValue[] = []
+        if declaration, let declared = same.declarations.first, let sign = LanguageServer.nameOrSignOf(same, declared), let owner = own.documentOf(declared) {
+            locations.append(LanguageServer.location(owner, sign.span))
+        }
+
+        for use in operatorUses(in: searches) {
+            locations.append(LanguageServer.location(use.source.document, use.source.inDocument(use.token.span)))
+        }
+
+        return locations
+    }
+
+    static fn isOperator(_ symbol: Symbol?) -> Bool => (symbol as? FunctionSymbol)?.functionKind == .Operator
+
     /// The token at an offset of a document as it is, and what it names, a
-    /// label among it (getDeclarationNamed).
+    /// label and an operator's sign among it (getDeclarationNamed).
     static fn symbolAt(_ analysis: Analysis, _ document: LspDocument, _ offset: Int, _ edits: BodyEdits? = none) -> (token: SyntaxToken?, symbol: Symbol?) {
         guard let token = SemanticModel.findToken(document.file.root, offset) else {
             return (token: none, symbol: none)
@@ -659,6 +692,10 @@ extension LanguageServer {
     static fn checkRenamable(_ analysis: Analysis, _ found: Symbol?, _ edits: BodyEdits? = none) throws(LspError) {
         guard let symbol = found else {
             throw LspError(LspError.requestFailed, "there is nothing here to rename")
+        }
+
+        if LanguageServer.isOperator(symbol) {
+            throw LspError(LspError.requestFailed, "'\(symbol.name)' is an operator, which has no name to change")
         }
 
         // A local of the member being edited is declared in its new text.

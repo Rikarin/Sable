@@ -318,6 +318,7 @@ extension Parser {
     fn parseModifiedLocalDeclaration(_ attributes: GreenNode, _ declared: SableKind) -> GreenNode {
         let variable = declared == .LetKeyword || declared == .VarKeyword
         var modifiers: GreenNode[] = []
+        var before: (SableKind, SableKind?)[] = []
         var asyncKeyword: GreenNode? = none
         var overridable: SableKind? = none
         let end = index + pastModifiers(0)
@@ -335,10 +336,12 @@ extension Parser {
 
             let taken = modifierLength(0)
             let written = taken == 0 ? 1 : taken
-            if let why = Parser.localModifierRefusal(kind, variable) {
+            if let why = ModifierTable.refusal(kind, argument: modifierArgument, on: Parser.modifiedKind(declared), in: .Local) ?? ModifierTable.conflict(kind, argument: modifierArgument, with: before) {
                 skipModifier(written, why)
                 continue
             }
+
+            before.append((kind, modifierArgument))
 
             if let why = finalRefusal(&overridable) {
                 skipModifier(1, why)
@@ -357,49 +360,23 @@ extension Parser {
         return DeclarationStatementSyntax.make(declaration: parseDeclaration(attributes, .list(modifiers), isFree: true))
     }
 
-    /// Why a modifier does not apply to a local declaration, or none where it
-    /// does: 'final class', 'unsafe fn' and 'async fn' in a body.
-    static fn localModifierRefusal(_ kind: SableKind, _ variable: Bool) -> String? {
-        let word = kind.text ?? "\(kind)"
-        return match kind {
-            case .PublicKeyword, .PackageKeyword, .InternalKeyword, .PrivateKeyword, .OpenKeyword                                                       => "'\(word)' does not apply to a local declaration: one in a body is seen only there, so it has no access level"
-            case .StaticKeyword                                                                                                                         => "'static' does not apply to a local declaration: it belongs to no type"
-            case .OverrideKeyword, .RequiredKeyword, .ConvenienceKeyword, .MutatingKeyword, .NonmutatingKeyword, .NonisolatedKeyword, .ConsumingKeyword => "'\(word)' does not apply to a local declaration: it marks a member of a type"
-            case .LazyKeyword, .WeakKeyword, .UnownedKeyword                                                                                            => "'\(word)' does not apply to a local declaration: it marks a stored property of a type"
-            default                                                                                                                                     => variable ? "'\(word)' does not apply to a local variable" : none
+    /// What a declaration's keyword declares, for the table of modifiers.
+    static fn modifiedKind(_ declared: SableKind) -> ModifiedKind {
+        return match declared {
+            case .LetKeyword                                       => .Let
+            case .VarKeyword                                       => .Var
+            case .FnKeyword                                        => .Function
+            case .SubscriptKeyword                                 => .Subscript
+            case .OperatorKeyword, .PrefixKeyword, .PostfixKeyword => .Operator
+            case .ConstKeyword                                     => .Constant
+            case .AliasKeyword, .TypealiasKeyword                  => .Alias
+            case .ClassKeyword                                     => .Class
+            default                                                => .OtherType
         }
     }
 
-    /// Why a modifier does not apply to an operator or a subscript, or
-    /// 'async' to a property or a global (#2612), where that is what the
-    /// modifiers lead to, or none where it does: it would do nothing (#2517).
-    static fn operatorModifierRefusal(_ kind: SableKind, _ declared: SableKind, takesArgument: Bool) -> String? {
-        let word = kind.text ?? "\(kind)"
-        if kind == .AsyncKeyword && (declared == .LetKeyword || declared == .VarKeyword) {
-            return "'async' does not apply to a property or a global: 'async let' starts a child task, in a body; a getter that waits is written '{ async get { … } }'"
-        }
-
-        let isSubscript = declared == .SubscriptKeyword
-        guard isSubscript || declared == .OperatorKeyword || declared == .PrefixKeyword || declared == .PostfixKeyword else {
-            return none
-        }
-
-        let what = isSubscript ? "a subscript" : "an operator"
-        let isAccess = kind == .PublicKeyword || kind == .PackageKeyword || kind == .InternalKeyword || kind == .PrivateKeyword
-        if isAccess && takesArgument && !isSubscript {
-            return "'\(word)(set)' does not apply to an operator: it has no 'set'"
-        }
-
-        return match kind {
-            case .AsyncKeyword                                                   => "'async' does not apply to \(what): its uses do not wait for it; write an 'async fn'"
-            case .MutatingKeyword, .NonmutatingKeyword                           => "'\(word)' does not apply to \(what): \(isSubscript ? "its 'get' only reads the value and its 'set' may change it" : "it is static, so it has no 'self' to change")"
-            case .ConsumingKeyword                                               => "'consuming' does not apply to \(what): it marks a method that takes the value it is called on"
-            case .RequiredKeyword, .ConvenienceKeyword                           => "'\(word)' does not apply to \(what): it marks an initializer"
-            case .LazyKeyword, .WeakKeyword, .UnownedKeyword                     => "'\(word)' does not apply to \(what): it marks a stored property"
-            case .OpenKeyword, .FinalKeyword, .OverrideKeyword, .AbstractKeyword => isSubscript ? none : "'\(word)' does not apply to an operator: it is static, so no subclass overrides it"
-            default                                                              => none
-        }
-    }
+    /// The word in parentheses after the modifier here, 'private(set)'.
+    var modifierArgument: SableKind? => modifierLength(0) == 4 ? peekKind(2) : none
 
     /// Reports a modifier that does not apply, 'length' tokens of it, with a
     /// fix that removes it, and skips it: what it is written on is read
@@ -901,7 +878,6 @@ extension Parser {
         return member.isKind(.TopLevelStatement) && (member.slot(0)?.isKind(.EmptyStatement) ?? false)
     }
 
-
     /// The members of a file that holds statements, its 'let' and 'var'
     /// declarations made statements too: the top-level bindings of a
     /// program's entry file are locals of its 'main' (docs/01 §1.7), not
@@ -1111,10 +1087,12 @@ extension Parser {
             return .list([])
         }
 
-        // An operator or a subscript these lead to takes few of them, and a
-        // property all but 'async'.
+        // What an operator or a subscript these lead to takes in no place is
+        // skipped here, and a property's 'async'; declaring checks the rest,
+        // as it knows the place (Compilation.checkModifiers).
         let past = pastModifiers(0)
-        let declared = peekKind(past)
+        let kind = Parser.modifiedKind(peekKind(past))
+        let isSkipped = kind == .Operator || kind == .Subscript
         let end = index + past
         var items: GreenNode[] = []
         var overridable: SableKind? = none
@@ -1122,7 +1100,7 @@ extension Parser {
             // 'const' and 'unsafe' are one token each.
             let taken = modifierLength(0)
             let length = taken == 0 ? 1 : taken
-            if let why = Parser.operatorModifierRefusal(currentKind, declared, takesArgument: length == 4) {
+            if isSkipped || currentKind == .AsyncKeyword && kind.isVariable, let why = ModifierTable.refusal(currentKind, argument: modifierArgument, on: kind, in: .Class) {
                 skipModifier(length, why)
                 continue
             }
@@ -1176,7 +1154,6 @@ extension Parser {
             ? "'final' does not apply beside 'abstract': what is 'abstract' is left to subclasses, and 'final' allows none"
             : "'final' does not apply beside 'open': 'open' lets other modules subclass or override it, and 'final' lets none"
     }
-
 
     static fn isModifier(_ kind: SableKind) -> Bool {
         return match kind {
@@ -2161,7 +2138,7 @@ extension Parser {
 
     fn parseAccessor(ofSubscript: Bool) -> GreenNode {
         let attributes = parseAttributes()
-        if ofSubscript && at(.AsyncKeyword), let why = Parser.operatorModifierRefusal(currentKind, .SubscriptKeyword, takesArgument: false) {
+        if ofSubscript && at(.AsyncKeyword), let why = ModifierTable.refusal(currentKind, on: .Subscript, in: .Class) {
             skipModifier(1, why)
         }
 

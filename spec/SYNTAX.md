@@ -809,6 +809,21 @@ level, `static`, a member's modifier (`override`, `mutating`, ...) or a
 stored property's (`lazy`, `weak`, `unowned`) does not apply to a local
 declaration (S1016); a local `let` or `var` takes none but `async`.
 
+### Modifiers
+
+A modifier is written where it says something, and is an error (S1016) on any
+other declaration: `mutating fn` in a class, `static struct`, `override fn` of no
+type, `lazy fn`. `static` marks a member of a type, and a `let` or `var` of a file,
+which is a global then even in a script (docs/01 §1.7); `open` and `final` a class
+and its members, `override` its members and its `init`s; `required` an `init` of a
+class and `convenience` an `init`; `mutating` a method of a value or of a
+protocol; `lazy`, `weak` and `unowned` a stored property; `const` a function, an
+`init`, a subscript or a computed `var`; `async` a function, an `init` or a
+`get`, which is all an accessor takes. A `(set)` after an access level is of a
+`var` or a subscript that can be set, at a level no wider than its own. None is
+written twice, and a declaration has one access level. The page of S1016 has the
+table.
+
 ### Generators
 
 A function (a local one too), method, computed property or closure whose
@@ -2107,7 +2122,7 @@ it:
 ```sable
 var tracked: Int = 0 { willSet { } }    // accessors
 var level: Int = 0 { @inline(always) didSet { } }
-var count: Int = 0 { get private set }  // accessors, which want bodies (S3112)
+var count: Int = 0 { get set }          // accessors, which want bodies (S3112)
 let onClose: Handler = makeHandler { }  // trailing closure
 let first: Int = run { get }            // and so is this: a 'let' has no 'get'
 var next: Int = run { set(0) }          // and this: 'set' is called

@@ -231,10 +231,10 @@ function! s:Begin(scan, line, lnum, code, rest) abort
   let isCase = code =~# '^\%(case\|default\)\>' && !(last =~# ',$' && bracket.first =~# s:header && bracket.first !~# '^case\>')
   let more = 0
   if bracket.statement != 0 && !isCase
-    " The statements of a 'case …:' go in from its last line.
+    " The statements of a 'case …:' go in from its first line.
     let label = bracket.first =~# '^\%(case\|default\)\>' && bracket.first !~# '=>' && last =~# ':$'
     if label || bracket.first =~# '^\%(case\|default\)\>[^:]*:\s' && bracket.first !~# '=>'
-      let bracket.arm = bracket.at == bracket.statement ? 1 : 2
+      let bracket.arm = 1
     elseif last =~# '}$' && (code =~# '^\%(else\|catch\)\>' || code =~# '^while\>' && bracket.first =~# '^\%(\h\w*:\s*\)\=repeat\>')
       let a:line.place = s:Place(bracket, 0)
       return

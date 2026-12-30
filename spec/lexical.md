@@ -388,7 +388,8 @@ wherever they appear, and any other `#name` at the start of a line is a
 directive, reported as unknown if it is not one of the directives above. `#available(macos: "14", *)` asks whether the running system is at least that version (SYNTAX.md §22.1), and `#embed("file.txt")` is a file's text, read as the program is compiled (SYNTAX.md §21.1). The condition after `#if` and `#elseif` may
 use identifiers, `true`, `false`, `os(...)`, `arch(...)`, `feature(...)`, `!`,
 `&&`, `||` and parentheses, and nothing else: it is evaluated before any
-semantic analysis exists. A malformed condition disables its region and reports
+semantic analysis exists. It nests 256 levels deep at most, as expressions
+do. A malformed condition disables its region and reports
 a diagnostic rather than derailing the parse. A name in `os(...)` or `arch(...)`
 that no target has is a warning (S0032), and false.
 The systems are `macos`, `ios`, `linux`, `android`, `windows`, `wasi` and

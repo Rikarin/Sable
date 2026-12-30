@@ -2730,8 +2730,10 @@ print(join(_:with:)("a", "b"))
 `\.address.city` is how to get from a value to a part of it, as a value: a
 `KeyPath<Customer, String>` (Sable.Core) where that is wanted. What it starts
 from is the context's to say, or written before the first dot,
-`\Customer.address.city`; what it leads to is the last member's type. A
-member is a stored or computed property or a tuple's element, and `?.`
+`\Customer.address.city`, or a type nested in another with the names around
+it, `\Order.Line.price`, `\Tree<Int>.Node.value`: the first names that are
+types are what the path starts from. What it leads to is the last member's
+type. A member is a stored or computed property or a tuple's element, and `?.`
 reaches through an optional as it does anywhere, so that the path leads to
 an optional.
 

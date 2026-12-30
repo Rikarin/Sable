@@ -41,6 +41,9 @@ final class ManifestPlaces {
     var source: SourceLines = SourceLines("")
     var shift: Int = 0
 
+    /// What a manifest writes twice, which its TOML cannot say.
+    var repeats: ManifestError[] = []
+
     init() { }
 
     /// Marks the places of 'toml', which the manifest at 'path' evaluated
@@ -55,7 +58,13 @@ final class ManifestPlaces {
         shift = first - 1
         let (value, _) = ManifestEvaluator.declared(path)
         parts.append((first: first, whole: placeOf(ManifestEvaluator.declarationOf(tree, value))))
-        guard let root = try? Toml.parse(toml, path), let record = ManifestPlaces.record(tree, value) else {
+        let written = ManifestPlaces.record(tree, value)
+        guard let root = try? Toml.parse(toml, path) else {
+            findRepeats(toml, written, parts.last!.whole)
+            return
+        }
+
+        guard let record = written else {
             return
         }
 
@@ -63,6 +72,71 @@ final class ManifestPlaces {
             walkWorkspace(root, record)
         } else {
             walkPackage(root, record)
+        }
+    }
+
+    /// Finds what the TOML, which does not parse, has twice: two elements of
+    /// a list of the manifest made the same key, or the same table. It is as
+    /// 'renderManifest' writes it, with a line for each. Each is placed at the
+    /// second element that is called so; one computed at the list, else at
+    /// 'whole'.
+    fn findRepeats(_ toml: String, _ record: RecordExpressionSyntax?, _ whole: ManifestPlace) {
+        var times: Dictionary<String, Int> = [:]
+        var table = ""
+        for line in toml.split(separator: '\n') {
+            var section = ""
+            var name = ""
+            if line.hasPrefix("[[") {
+                table = ""
+                continue
+            } else if line.hasPrefix("[") {
+                table = String(line.dropFirst(1).dropLast(1))
+                section = table
+                if let (first, rest) = table.splitOnce(".") {
+                    section = first
+                    name = rest
+                }
+            } else if !table.isEmpty, let (key, _) = line.splitOnce(" = ") {
+                section = table
+                name = key
+            } else {
+                continue
+            }
+
+            let isTable = line.hasPrefix("[")
+            name = name.replacing("\"", with: "")
+            let path = name.isEmpty ? section : "\(section).\(name)"
+            let id = "\(isTable)\(path)"
+            let seen = (times[id] ?? 0) + 1
+            times[id] = seen
+            if seen < 2 {
+                continue
+            }
+
+            // What it holds is of the second table, not twice.
+            if isTable {
+                table = ""
+            }
+
+            let list = record.flatMap({ ManifestPlaces.field($0, ManifestPlaces.fieldOf(section)) })
+            let elements = ManifestPlaces.named(list, section == "lib" ? "library" : name)
+            let node = seen <= elements.count ? elements[seen - 1] : list
+            let at = node.map({ placeOf($0.span.start) }) ?? whole
+            repeats.append(ManifestError(file: at.file, line: at.line, column: at.column, key: path, message: ManifestPlaces.repeated(section, name)))
+        }
+    }
+
+    /// What is wrong with 'name' twice in a table of the TOML.
+    static fn repeated(_ section: String, _ name: String) -> String {
+        return match section {
+            case "dependencies", "dev-dependencies", "build-dependencies" => "the package depends on '\(name)' twice"
+            case "tools"                                                  => "the package has the tools of '\(name)' twice"
+            case "lib"                                                    => "a package has one library, and this is a second"
+            case "profile"                                                => "the profile '\(name)' is written twice: its settings go in one"
+            case "platforms"                                              => "the platform '\(name)' is written twice"
+            case "targets"                                                => "the settings of the target '\(name)' are written twice"
+            case "modules"                                                => "the module '\(name)' is written twice"
+            default                                                       => "'\(name.isEmpty ? section : name)' is written twice"
         }
     }
 

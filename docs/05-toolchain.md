@@ -1908,7 +1908,8 @@ model refuses (a version that is not semver, a feature naming nothing, a
 setting no target has) is reported with the setting's path
 (`package.version`) at the expression that wrote it: the field
 (`version: "1.x"`), the argument (`branch: "main"` of a `.git(...)`), the
-element of a list (`.path("utils", "util")`). A value the manifest computes
+element of a list (`.path("utils", "util")`). A dependency, profile, platform
+or library written twice is an error at the second. A value the manifest computes
 is placed at the nearest expression it writes: the field that holds it, else
 `let manifest`. What stops the evaluation, a trap or a limit, is placed at the
 manifest's line it was on, or that called the library's function it was in. An

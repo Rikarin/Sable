@@ -997,7 +997,7 @@ struct Vec3 {
     // memberwise init is generated automatically unless one is declared
     // init(x: F32, y: F32, z: F32)
 
-    var length: F32 { get => (x*x + y*y + z*z).squareRoot() }
+    var length: F32 => (x*x + y*y + z*z).squareRoot()
 
     fn normalized() -> Vec3 {
         let l = length
@@ -1302,7 +1302,7 @@ public protocol Collection {
     fn makeIterator() -> Iter
 
     // default implementation
-    var isEmpty: Bool { get => count == 0 }
+    var isEmpty: Bool => count == 0
 }
 
 public protocol Drawable: Sendable {
@@ -1330,7 +1330,7 @@ public protocol Sequence {
 extension Range: RandomAccessCollection where Bound: FixedWidthInteger {
     var startIndex: Bound => lowerBound
     var endIndex: Bound => isEmpty ? lowerBound : upperBound
-    subscript(position: Bound) -> Bound { get => position }
+    subscript(position: Bound) -> Bound => position
     fn makeIterator() -> RangeIterator<Bound> => RangeIterator<Bound> { upcoming: lowerBound, end: upperBound }
 }
 ```
@@ -1614,7 +1614,7 @@ with empty parentheses, `.East()`, is `.East`.
 
 ```sable
 extension String {
-    var isBlank: Bool { get => trimmed().isEmpty }
+    var isBlank: Bool => trimmed().isEmpty
     fn repeated(_ n: Int) -> String { }
 }
 
@@ -2006,7 +2006,7 @@ class Temperature {
         set { celsius = (newValue - 32) * 5/9 }
     }
 
-    var readonly: F64 { get => celsius }
+    var readonly: F64 => celsius
 
     private(set) var updates: Int = 0       // read as the class is, set here alone
 
@@ -2030,7 +2030,8 @@ without observing either. An observed property is a `var`, declares no `get`
 or `set`, and belongs to a struct, class or actor (S3140).
 
 A property with a getter alone may write it without the braces or the
-keyword: `=>` and the value, as a function written `=> e` does.
+keyword: `=>` and the value, as a function written `=> e` does. The lint
+`needless_getter` (S3343) reports one written the long way.
 
 ```sable whole
 struct Rect {
@@ -2111,7 +2112,7 @@ struct Grid<T> {
         get => storage[y * width + x]
         set { storage[y * width + x] = newValue }
     }
-    subscript(row r: Int) -> T[:] { get => storage[r*width ..< (r+1)*width] }
+    subscript(row r: Int) -> T[:] => storage[r*width ..< (r+1)*width]
 }
 ```
 

@@ -3645,7 +3645,9 @@ any test.
   `unused_internal` (S3315) declarations not public that no file of their
   module uses, and the cases of an enum or a union not public that nothing
   makes. `union_without_payload` (S3341, #954) reports a union none of whose
-  cases carries a value, which is an enum. Deprecated use, unknown and misplaced
+  cases carries a value, which is an enum, and `needless_getter` (S3343,
+  #6700) a getter alone written `{ get => e }` or `{ get { return e } }`,
+  which `=> e` says. Deprecated use, unknown and misplaced
   attributes are the compiler's (S3095, S3092, S3093), and a `catch` whose
   `do` throws nothing has its body reported unreachable (S6005). A lint's
   report can carry a fix (`Diagnostic.Fixes`, text edits): prefixing `_`,

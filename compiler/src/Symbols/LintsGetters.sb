@@ -1,0 +1,155 @@
+module Compiler.Symbols
+
+// The 'needless_getter' lint (#6700): a getter alone, written the long way.
+
+import Compiler.Syntax
+import Sable.Syntax
+
+/// 'needless_getter': a property or a subscript whose accessors are a 'get'
+/// alone, '{ get => e }' or '{ get { return e } }', which '=> e' says
+/// (SYNTAX.md §13).
+///
+/// The fix writes '=> e', the lines of 'e' moved back with it. There is none
+/// where it would lose a comment, or where what comes after is on the line.
+final class NeedlessGetterLint: Lint {
+    init() { }
+
+    public override var name: String => "needless_getter"
+    public override var code: ErrorCode => .LNT_NeedlessGetter
+    public override var defaultLevel: LintLevel => .Warn
+    public override var description: String => "a getter alone, '{ get => e }' or '{ get { return e } }', which '=> e' says"
+
+    public override fn check(_ context: LintContext) {
+        if Compilation.isGenerated(context.tree) || UnusedDeclarations.isGenerated(context.tree) {
+            return
+        }
+
+        for node in context.tree.root.descendantNodes() {
+            guard let list = AccessorListSyntax.cast(node), let value = NeedlessGetterLint.onlyValue(list) else {
+                continue
+            }
+
+            let kind = node.parent.flatMap({ SubscriptDeclarationSyntax.cast($0) }) == none ? "property" : "subscript"
+            let message = "this \(kind) has a getter alone; write its value after '=>', without 'get' and the braces"
+            guard let comments = NeedlessGetterLint.commentsAround(list, value) else {
+                continue
+            }
+
+            if !comments, let written = NeedlessGetterLint.shortForm(context.tree.text, list, value) {
+                context.report(node, message, LintContext.fix("Write '=> …'", [TextChange(node.span, written)]))
+            } else {
+                context.report(node, message)
+            }
+        }
+    }
+
+    /// The value a 'get' that is all of some accessors gives; none where
+    /// there is another accessor, where it says something of its own, an
+    /// attribute or a modifier, or does more than give one, or where the
+    /// property has an initial value, and so storage ('field').
+    static fn onlyValue(_ list: AccessorListSyntax) -> SyntaxNode? {
+        // '=> e' is read as a 'get' whose braces are not there.
+        if list.openBraceToken.isMissing || list.accessors.count != 1 {
+            return none
+        }
+
+        let getter = list.accessors[0]
+        if (getter.keyword.kind as SableKind) != .GetKeyword || getter.keyword.isMissing || !getter.attributes.isEmpty || !getter.modifiers.isEmpty {
+            return none
+        }
+
+        if let field = list.node.parent.flatMap({ FieldDeclarationSyntax.cast($0) }), field.declarator.initializer != none {
+            return none
+        }
+
+        if let value = getter.expressionBody {
+            return value.node
+        }
+
+        guard let body = getter.body, body.statements.count == 1, let only = ReturnStatementSyntax.cast(body.statements[0].node) else {
+            return none
+        }
+
+        return only.expression?.node
+    }
+
+    /// Whether a comment is among what '=> e' leaves out; none where an
+    /// '#if' is among the accessors, of which another build may have more.
+    static fn commentsAround(_ list: AccessorListSyntax, _ value: SyntaxNode) -> Bool? {
+        let inside = TextSpan(from: list.openBraceToken.span.end, to: list.closeBraceToken.span.start)
+        var found = false
+        for token in list.node.descendantTokens() {
+            var trivia = token.leadingTrivia
+            trivia.append(contentsOf: token.trailingTrivia)
+            for each in trivia where inside.contains(each.span.start) {
+                match each.kind as SableKind {
+                    case .DirectiveTrivia, .DisabledTextTrivia => return none
+                    case .LineCommentTrivia, .BlockCommentTrivia, .DocCommentTrivia, .ModuleDocCommentTrivia =>
+                        found = found || !value.span.contains(each.span.start)
+                    default => { }
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// '=> e', its lines after the first moved back by as much as the first
+    /// one is; none where the declaration does not end with its line, or the
+    /// '{' is on a line of its own.
+    static fn shortForm(_ text: String, _ list: AccessorListSyntax, _ value: SyntaxNode) -> String? {
+        let open = list.openBraceToken
+        let close = list.closeBraceToken
+        if hasNewLine(open.leadingTrivia) || (open.previous.map({ hasNewLine($0.trailingTrivia) }) ?? false) {
+            return none
+        }
+
+        if !hasNewLine(close.trailingTrivia), let next = close.next, !hasNewLine(next.leadingTrivia) {
+            let kind = next.kind as SableKind
+            if kind != .EndOfFile && kind != .CloseBraceToken && kind != .SemicolonToken {
+                return none
+            }
+        }
+
+        let written = value.span.of(text)
+        let lines = written.split("\n")
+        let moved = indentAt(text, value.span.start) - indentAt(text, open.span.start)
+        if lines.count == 1 || moved <= 0 {
+            return "=> " + written
+        }
+
+        var result = "=> " + lines[0]
+        for i in 1..<lines.count {
+            let line = lines[i]
+            if line.trimmed().isEmpty && line.utf8Count < moved {
+                result += "\n"
+            } else if indentAt(line, line.utf8Count) >= moved {
+                result += "\n" + Lexer.slice(line, moved, line.utf8Count)
+            } else {
+                return "=> " + written
+            }
+        }
+
+        return result
+    }
+
+    static fn hasNewLine(_ trivia: SyntaxTrivia[]) -> Bool {
+        return trivia.contains(where: { ($0.kind as SableKind) == .NewLineTrivia })
+    }
+
+    /// How many spaces the line of a place in the text begins with.
+    static fn indentAt(_ text: String, _ place: Int) -> Int {
+        let bytes = text.utf8
+        var start = place
+        while start > 0 && bytes[start - 1] != 0x0A {
+            start -= 1
+        }
+
+        var end = start
+        while end < place && bytes[end] == 0x20 {
+            end += 1
+        }
+
+        return end - start
+    }
+}

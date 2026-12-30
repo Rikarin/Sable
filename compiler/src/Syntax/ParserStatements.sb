@@ -186,9 +186,10 @@ extension Parser {
                 return FallthroughStatementSyntax.make(fallthroughKeyword: fallthroughKeyword, semicolonToken: tryEatToken(.SemicolonToken))
             }
             // A declaration used as a statement: a nested function or type.
-            case .FnKeyword, .StructKeyword, .ClassKeyword, .ActorKeyword, .ProtocolKeyword, .UnionKeyword, .EnumKeyword, .ExtensionKeyword, .AliasKeyword, .TypealiasKeyword, .ConstKeyword => {
+            case .FnKeyword, .StructKeyword, .ClassKeyword, .ActorKeyword, .ProtocolKeyword, .UnionKeyword, .EnumKeyword, .ExtensionKeyword, .AliasKeyword, .TypealiasKeyword => {
                 return DeclarationStatementSyntax.make(declaration: parseMemberDeclaration(.list([]), isFree: true))
             }
+            case .ConstKeyword where pastModifiers(0) == 0 => return DeclarationStatementSyntax.make(declaration: parseMemberDeclaration(.list([]), isFree: true))
             // Attributes on a local ('@marked var x = 0', which the binder
             // refuses: a local takes none), or on a nested declaration.
             case .AtToken => {
@@ -229,7 +230,7 @@ extension Parser {
 
         // 'unsafe fn' in a body: a local function the caller must vouch for.
         if kind == .UnsafeKeyword {
-            if isUnsafeFunctionModifier() {
+            if pastModifiers(0) > 0 {
                 return DeclarationStatementSyntax.make(declaration: parseMemberDeclaration(.list([]), isFree: true))
             }
 
@@ -271,20 +272,13 @@ extension Parser {
     /// line is an expression ('open(path)' above 'class C'). But 'final' and
     /// 'abstract', which a local class may have, lead to one on the next line.
     fn localDeclarationAfterModifiers() -> SableKind? {
+        let end = pastModifiers(0)
         var offset = 0
         var soft = false
         var broken = false
-        while true {
+        while offset < end {
             let kind = peekKind(offset)
-            var length = modifierLength(offset)
-            if length == 0 {
-                if kind != .UnsafeKeyword && !(kind == .ConstKeyword && peekKind(offset + 1) == .FnKeyword) {
-                    break
-                }
-
-                length = 1
-            }
-
+            let length = kind == .UnsafeKeyword || kind == .ConstKeyword ? 1 : modifierLength(offset)
             let applies = kind == .FinalKeyword || kind == .AbstractKeyword
             soft = soft || (SyntaxFacts.isSoftKeyword(kind) && !applies)
             // A soft keyword's line break ends the statement (the lexer's
@@ -326,7 +320,8 @@ extension Parser {
         var modifiers: GreenNode[] = []
         var asyncKeyword: GreenNode? = none
         var overridable: SableKind? = none
-        while !at(declared) && !at(.EndOfFile) {
+        let end = index + pastModifiers(0)
+        while index < end {
             if isSealedClass(0) {
                 modifiers.append(eatSealed())
                 continue
@@ -338,7 +333,8 @@ extension Parser {
                 continue
             }
 
-            let written = peekKind(1) == .OpenParenToken && peekKind(3) == .CloseParenToken ? 4 : 1
+            let taken = modifierLength(0)
+            let written = taken == 0 ? 1 : taken
             if let why = Parser.localModifierRefusal(kind, variable) {
                 skipModifier(written, why)
                 continue
@@ -871,19 +867,16 @@ extension Parser {
 
     /// Whether a declaration comes after the modifiers here.
     fn modifiersLeadToDeclaration() -> Bool {
-        var offset = 0
-        while true {
-            let length = modifierLength(offset)
-            if length == 0 {
-                break
-            }
+        let offset = pastModifiers(0)
+        return beginsDeclaration(offset) || peekKind(offset) == .ConstKeyword
+    }
 
-            offset += length
-        }
-
+    /// Whether a declaration's keyword is at an offset, but for 'const',
+    /// which is a modifier too.
+    fn beginsDeclaration(_ offset: Int) -> Bool {
         return match peekKind(offset) {
             case .FnKeyword, .StructKeyword, .ClassKeyword, .ActorKeyword, .ProtocolKeyword, .UnionKeyword, .EnumKeyword, .ExtensionKeyword => true
-            case .AliasKeyword, .TypealiasKeyword, .AssociatedtypeKeyword, .ConstKeyword, .LetKeyword, .VarKeyword, .UnsafeKeyword          => true
+            case .AliasKeyword, .TypealiasKeyword, .AssociatedtypeKeyword, .LetKeyword, .VarKeyword                                         => true
             case .InitKeyword, .DeinitKeyword, .SubscriptKeyword, .OperatorKeyword                                                          => true
             case .PrefixKeyword, .PostfixKeyword                                                                                            => peekKind(offset + 1) == .OperatorKeyword
             default                                                                                                                         => false
@@ -1026,7 +1019,40 @@ extension Parser {
     }
 
     fn atModifier() -> Bool {
-        return modifierLength(0) > 0 || isConstFunctionModifier() || isUnsafeFunctionModifier()
+        return pastModifiers(0) > 0
+    }
+
+    /// The offset past the modifiers that start at an offset, in any order.
+    /// 'const' and 'unsafe' are among them where a declaration comes after
+    /// them all, 'const static fn' and 'unsafe const init'; otherwise the last
+    /// 'const' declares a constant, 'static const lazy = 1', and an 'unsafe'
+    /// is one only before another modifier, and not a block's.
+    fn pastModifiers(_ start: Int) -> Int {
+        var offset = start
+        var constant: Int? = none
+        var block: Int? = none
+        while true {
+            let kind = peekKind(offset)
+            if kind == .ConstKeyword {
+                constant = offset
+                offset += 1
+            } else if kind == .UnsafeKeyword {
+                if block == none && !Parser.isModifier(peekKind(offset + 1)) {
+                    block = offset
+                }
+
+                offset += 1
+            } else {
+                let length = modifierLength(offset)
+                if length == 0 {
+                    break
+                }
+
+                offset += length
+            }
+        }
+
+        return beginsDeclaration(offset) ? offset : constant ?? block ?? offset
     }
 
     /// How many tokens a modifier at an offset is: four with its argument,
@@ -1086,16 +1112,15 @@ extension Parser {
 
         // An operator or a subscript these lead to takes few of them, and a
         // property all but 'async'.
-        var declaredAt = 0
-        while modifierLength(declaredAt) > 0 {
-            declaredAt += modifierLength(declaredAt)
-        }
-
-        let declared = peekKind(declaredAt)
+        let past = pastModifiers(0)
+        let declared = peekKind(past)
+        let end = index + past
         var items: GreenNode[] = []
         var overridable: SableKind? = none
-        while atModifier() {
-            let length = modifierLength(0)
+        while index < end {
+            // 'const' and 'unsafe' are one token each.
+            let taken = modifierLength(0)
+            let length = taken == 0 ? 1 : taken
             if let why = Parser.operatorModifierRefusal(currentKind, declared, takesArgument: length == 4) {
                 skipModifier(length, why)
                 continue
@@ -1151,23 +1176,6 @@ extension Parser {
             : "'final' does not apply beside 'open': 'open' lets other modules subclass or override it, and 'final' lets none"
     }
 
-    /// 'const fn', 'const init', 'const subscript' and, of a computed
-    /// property, 'const var'.
-    fn isConstFunctionModifier() -> Bool {
-        return at(.ConstKeyword) && (peekKind(1) == .FnKeyword || peekKind(1) == .InitKeyword || peekKind(1) == .VarKeyword || peekKind(1) == .SubscriptKeyword)
-    }
-
-    /// 'unsafe fn', 'unsafe static fn', 'unsafe init', 'unsafe var': where a
-    /// function, an initializer, a variable or another modifier follows it,
-    /// not a brace.
-    fn isUnsafeFunctionModifier() -> Bool {
-        if !at(.UnsafeKeyword) {
-            return false
-        }
-
-        let next = peekKind(1)
-        return next == .FnKeyword || next == .InitKeyword || next == .VarKeyword || next == .LetKeyword || Parser.isModifier(next) || (next == .ConstKeyword && peekKind(2) == .FnKeyword)
-    }
 
     static fn isModifier(_ kind: SableKind) -> Bool {
         return match kind {

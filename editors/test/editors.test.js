@@ -279,6 +279,7 @@ function readTreeSitterGrammar() {
 
   const referenced = new Set();
   const $ = new Proxy({}, { get: (_, name) => (referenced.add(String(name)), { type: "SYMBOL", name: String(name), members: [] }) });
+  const externals = definition.externals($).map((rule) => rule.name);
   const rules = new Map(Object.entries(definition.rules).map(([name, rule]) => [name, wrap(rule($))]));
   for (const key of ["word", "extras", "supertypes", "conflicts"]) {
     definition[key]?.($);
@@ -294,16 +295,22 @@ function readTreeSitterGrammar() {
     rule.members.forEach(walk);
   };
   rules.forEach(walk);
-  const named = new Set([...[...rules.keys()].filter((r) => !r.startsWith("_")), ...aliases]);
-  return { definition, rules, referenced, strings, fields, named };
+  const named = new Set([...[...rules.keys(), ...externals].filter((r) => !r.startsWith("_")), ...aliases]);
+  return { definition, rules, referenced, externals, strings, fields, named };
 }
 
 test("the tree-sitter grammar names only rules it defines", () => {
-  const { rules, referenced, definition } = readTreeSitterGrammar();
+  const { rules, referenced, externals, named, definition } = readTreeSitterGrammar();
   assert.equal(definition.name, "sable");
-  const { named } = readTreeSitterGrammar();
-  assert.deepEqual([...referenced].filter((name) => !rules.has(name) && !named.has(name)), []);
+  assert.deepEqual([...referenced].filter((name) => !rules.has(name) && !externals.includes(name) && !named.has(name)), []);
   assert.equal([...rules.keys()][0], "source_file", "source_file is the first rule");
+});
+
+test("the tree-sitter scanner's tokens are the grammar's external ones, in their order", () => {
+  const { externals } = readTreeSitterGrammar();
+  const scanner = fs.readFileSync(path.join(editors, "tree-sitter-sable", "src", "scanner.c"), "utf8");
+  const tokens = [.../enum TokenType \{([^}]*)\}/.exec(scanner)[1].matchAll(/^\s*([A-Z_]+),/gm)].map((m) => m[1].toLowerCase());
+  assert.deepEqual(tokens, externals.map((name) => name.replace(/^_/, "")));
 });
 
 test("the tree-sitter grammar has the syntax added since it was written", () => {
@@ -315,7 +322,9 @@ test("the tree-sitter grammar has the syntax added since it was written", () => 
     walk(rules.get(name));
     return found;
   };
-  for (const rule of ["yield_statement", "async_let_statement", "lambda_expression", "closure_signature", "shorthand_parameter", "unsafe_expression"]) {
+  for (const rule of ["yield_statement", "async_let_statement", "lambda_expression", "closure_signature", "shorthand_parameter", "unsafe_expression",
+    "field_declaration", "import_item", "composition_type", "attributed_type", "negative_pattern", "or_pattern", "array_pattern", "range_pattern",
+    "key_path_expression", "builtin_expression", "region_statement", "labeled_statement", "format_specifier"]) {
     assert.ok(rules.has(rule), `${rule} is a rule`);
   }
   assert.ok(words("for_statement").has("try"), "'for try' goes through a sequence that can fail");
@@ -353,7 +362,7 @@ test("the highlight queries name only the grammar's nodes, fields and tokens", (
 });
 
 test(
-  "tree-sitter generates the parser and parses the corpus",
+  "tree-sitter generates the parser, and the parser reads the corpus",
   { skip: !has("tree-sitter") && "the tree-sitter CLI is not installed, so the grammar is checked as data only" },
   () => {
     const work = fs.mkdtempSync(path.join(os.tmpdir(), "sable-tree-sitter-"));
@@ -361,9 +370,17 @@ test(
     const generate = cp.spawnSync("tree-sitter", ["generate"], { cwd: work, encoding: "utf8" });
     assert.equal(generate.status, 0, generate.stderr);
     const corpus = path.join(editors, "..", "tests", "corpus");
-    for (const file of fs.readdirSync(corpus).filter((f) => f.endsWith(".sb"))) {
-      const parse = cp.spawnSync("tree-sitter", ["parse", "--quiet", path.join(corpus, file)], { cwd: work, encoding: "utf8" });
+    const constructs = path.join(__dirname, "constructs.sb");
+    const files = fs.readdirSync(corpus).filter((f) => f.endsWith(".sb")).map((f) => path.join(corpus, f));
+    for (const file of [...files, constructs]) {
+      const parse = cp.spawnSync("tree-sitter", ["parse", "--quiet", file], { cwd: work, encoding: "utf8" });
       assert.equal(parse.status, 0, `${file}: ${parse.stdout}${parse.stderr}`);
+    }
+
+    const query = cp.spawnSync("tree-sitter", ["query", path.join("queries", "highlights.scm"), constructs], { cwd: work, encoding: "utf8" });
+    assert.equal(query.status, 0, query.stderr);
+    for (const [capture, text] of [["comment", "/* outer /* inner */ http://x */"], ["string.special", "08x"], ["type", "Reflection"], ["string", '#"a "quoted" \\n"#']]) {
+      assert.ok(query.stdout.split("\n").some((l) => l.includes(` ${capture}, `) && l.includes(`text: \`${text}\``)), `${text} is a ${capture}`);
     }
   },
 );

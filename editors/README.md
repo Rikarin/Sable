@@ -21,12 +21,15 @@ directory's that holds it, to the package's directory URI:
 
 [`tree-sitter-sable`](tree-sitter-sable) is a tree-sitter grammar written by hand
 from the spec (`grammar.js`, `tree-sitter.json`, `queries/highlights.scm`), for
-Helix's, Zed's and Neovim's highlighting. No tree-sitter CLI was at hand to
-generate its parser, so it has not been run over real files yet: the tests
-check it as data — every rule it names exists, it has every keyword the VS
-Code grammar highlights, the highlight queries name only its nodes, fields and
-tokens — and, where `tree-sitter` is installed, generate the parser and parse
-`tests/corpus` with it. It follows the syntax as it now is: generators
+Helix's, Zed's and Neovim's highlighting, with a scanner in C (`src/scanner.c`)
+for the newlines that end a statement, nested comments and the strings without
+escapes. The parser is generated, and not checked in: `tree-sitter generate`.
+The tests check the grammar as data — every rule it names exists, it has every
+keyword the VS Code grammar highlights, the highlight queries name only its
+nodes, fields and tokens — and, where `tree-sitter` is installed, generate the
+parser and read `tests/corpus` and `test/constructs.sb` with it, without an
+error node; CI has no `tree-sitter`, so run them where it is after a change to
+the grammar. It follows the syntax as it now is: generators
 (`yield`), `for try`, `unsafe fn`, `throws(E)` and `rethrows(E)` on functions and function types, `async let`,
 arrow closures (`(x: Int) => x * 2`, `x => x.name`) and `$0`, labeled trailing
 closures, `x unchecked as T`, `try f() catch fallback` and `T[..N]`.

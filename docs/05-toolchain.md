@@ -390,7 +390,7 @@ given another meaning is, and is said in the release's notes. The types:
 | `step` | as `progress` | `step`, `id` (the same in each object of the one step), `state` (`start`, `running`, `end`, `stopped`; `on` with `-vv`), `package`, `unit` (or null), what it counts: `counts`, `done`, `total` (or null); for `codegen`, `threads` of `jobs`; `on`, `milliseconds`, `bytes` |
 | `cache` | as `progress` | `package`, `unit` (or null), `hit`, `key`, and for a miss `against` (the key of the entry it is compared with, or null), `changed` (`[{field, name, was, now}]`, each null where there is none) and `reason` (or null) |
 | `timings` | `build --timings`, `check --timings` | `phases` (`[{name, milliseconds, processorMilliseconds, peakBytes}]`), `counts` (`[{name, count}]`), `units` (`[{package, unit, milliseconds, steps}]`, `steps` an object of each step's milliseconds), `peakBytes` |
-| `artifact` | `build`, `run` | `kind` (`executable`, `library`; of a file, `object`, `plugin` and `patch` too), `package` (null for a file's), `name`, `path` (whole), `profile` (a file's: `release` where it is optimized, else `dev`): what a build made, for an editor to run or debug |
+| `artifact` | `build`, `run` | `kind` (`executable`, `library`; of a file, `object`, `plugin` and `patch` too), `package` (null for a file's), `name`, `path` (whole), `app` (an iOS program's `.app`), `profile` (a file's: `release` where it is optimized, else `dev`): what a build made, for an editor to run or debug |
 | `run` | `run` | `executable`, `arguments`: the program starts; what follows is its |
 | `toolchain` | `toolchain list` | `version`, `directory` (null where not installed), `installed`, `running`, `default`, `pinned` |
 | `release` | `toolchain list --available` | `version`, `date` (ISO 8601, or null), `build` (whether there is one for `platform`), `platform`, `notes` (an address, or null), `installed` |
@@ -2320,8 +2320,9 @@ directories named) run the program where it runs (`DeviceRun`):
   gives its status; `simctl launch` starts it as iOS starts an app, its
   output and errors sent to files in its data container as it is spawned,
   and waits until the simulator's `launchctl` no longer lists it, but says
-  nothing of how it ended. `sable build` writes the `.app`
-  beside the executable. A device's app is signed with a team's
+  nothing of how it ended. `sable build`, of a file or a package, writes
+  the `.app` beside the executable, which keeps its whole name (`tool.v1`
+  is `tool.v1.app`). A device's app is signed with a team's
   certificate by Xcode, and is not run here.
 - Android: the executable is pushed to `/data/local/tmp` and run by `adb
   shell`, whose status is the program's, on `ANDROID_SERIAL` or the first

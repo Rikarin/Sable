@@ -518,7 +518,10 @@ final class LanguageServer {
             }
 
             do {
-                try guarded(method, { () throws(LspError) in try handleNotification(method, parameters) })
+                try guarded(method, { () throws(LspError) in
+                    try LanguageServer.checkPositions(parameters)
+                    try handleNotification(method, parameters)
+                })
             } catch {
                 // A panic was logged where it was caught.
                 if error.code != LspError.internalError {
@@ -539,6 +542,10 @@ final class LanguageServer {
             do {
                 let result = try guarded(method, { () throws(LspError) in
                     client = Lsp.int(parameters, "processId")
+                    if client == none, let given = Lsp.get(parameters, "processId") {
+                        throw LspError(LspError.invalidParams, "\(given.text()) is no process id")
+                    }
+
                     return initialize(parameters)
                 })
 
@@ -567,15 +574,22 @@ final class LanguageServer {
             return true
         }
 
-        if method == "shutdown" {
-            shutdown = true
-            due = false
-            respond(id, .Null)
+        if !initialized {
+            sendError(id, LspError.serverNotInitialized, "the server has not been initialized")
             return true
         }
 
-        if !initialized {
-            sendError(id, LspError.serverNotInitialized, "the server has not been initialized")
+        if method == "shutdown" {
+            // What still waits will not be done; each is told (#6684).
+            var waiting = parked.map({ Lsp.keyOf($0.id) }).toArray()
+            waiting.append(contentsOf: applying.values.map({ Lsp.keyOf($0.id) }))
+            for key in waiting {
+                cancelWaiting(key)
+            }
+
+            shutdown = true
+            due = false
+            respond(id, .Null)
             return true
         }
 
@@ -607,7 +621,11 @@ final class LanguageServer {
     fn answer(_ id: JsonValue, _ method: String, _ parameters: JsonValue?, _ snapshot: LspSnapshot) {
         do {
             answering = Lsp.keyOf(id)
-            let result = try guarded(method, { () throws(LspError) in try dispatch(method, snapshot, parameters) })
+            let result = try guarded(method, { () throws(LspError) in
+                try LanguageServer.checkPositions(parameters)
+                return try dispatch(method, snapshot, parameters)
+            })
+
             endWork(answering)
             respond(id, result)
         } catch {
@@ -626,6 +644,13 @@ final class LanguageServer {
 
             endWork(answering)
             sendError(id, error.code, error.message)
+        }
+    }
+
+    /// Refuses a message with a position no document has, '"line": 1e300'.
+    static fn checkPositions(_ parameters: JsonValue?) throws(LspError) {
+        if let wrong = Lsp.wrongPosition(parameters) {
+            throw LspError(LspError.invalidParams, "\(wrong.text()) is no line or character of a position")
         }
     }
 

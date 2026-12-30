@@ -44,6 +44,9 @@ enum CompletionPlace {
     /// Where a type is written: after a declaration's ':' or '->'.
     Type
 
+    /// Where a declaration, a pattern or a parameter gives a new name.
+    NewName
+
     /// After '@'.
     Attribute
 
@@ -343,6 +346,10 @@ extension LanguageServer {
             return .Attribute
         }
 
+        if LanguageServer.beginsName(before, parent) {
+            return .NewName
+        }
+
         if kind == .ColonToken, let holder = parent {
             if TypeAnnotationSyntax.cast(holder) != none || ParameterSyntax.cast(holder) != none || BaseTypeListSyntax.cast(holder) != none
                 || GenericParameterSyntax.cast(holder) != none || WhereConstraintSyntax.cast(holder) != none || FieldDeclarationSyntax.cast(holder) != none
@@ -410,6 +417,45 @@ extension LanguageServer {
         return .TopLevel
     }
 
+    /// The keywords that a new name follows, whatever they are in.
+    static var namingKeywords: String[] => ["fn", "struct", "class", "actor", "protocol", "enum", "union", "alias", "const", "associatedtype", "for"]
+
+    /// Whether what follows a token is a name that is being given, so that
+    /// those in scope are none of it (#4429): a declaration's, a loop's, a
+    /// binding's, or a parameter's. Not one of 'if let', which may name the
+    /// optional it is to unwrap.
+    static fn beginsName(_ token: SyntaxToken, _ parent: SyntaxNode?) -> Bool {
+        guard let holder = parent, ExpressionSyntax.cast(holder) == none else {
+            return false
+        }
+
+        if LanguageServer.namingKeywords.contains(token.text) {
+            return true
+        }
+
+        match token.kind as SableKind {
+            case .LetKeyword, .VarKeyword   => return OptionalBindingConditionSyntax.cast(holder) == none
+            case .AwaitKeyword, .TryKeyword => return ForStatementSyntax.cast(holder) != none
+            case .LessToken                 => return GenericParameterListSyntax.cast(holder) != none
+            case .OpenParenToken, .CommaToken => {
+                if ParameterListSyntax.cast(holder) != none || GenericParameterListSyntax.cast(holder) != none || EnumCaseDeclarationSyntax.cast(holder) != none
+                    || UnionCaseDeclarationSyntax.cast(holder) != none {
+                    return true
+                }
+
+                // 'let (a, |' and 'for (a, |', but no tuple a value is matched with.
+                var at: SyntaxNode? = holder
+                while let node = at, PatternSyntax.cast(node) != none {
+                    at = LanguageServer.syntaxParent(node)
+                }
+
+                return at != holder && (at.map({ VariableDeclaratorSyntax.cast($0) != none || ForStatementSyntax.cast($0)?.forKeyword != none }) ?? false)
+            }
+            // 'with |' and '_ |': the name after a parameter's label.
+            case _ => return ParameterSyntax.cast(holder).map({ !LanguageServer.isWritten($0.colonToken) || token.span.end <= $0.colonToken.span.start }) ?? false
+        }
+    }
+
     /// Whether a token can end an expression, so that a line ending with it
     /// may be followed by a statement: a name, a literal, a closing bracket
     /// or a value's keyword.
@@ -441,13 +487,13 @@ extension LanguageServer {
     }
 
     /// Whether names are offered at a place: not where a member or a
-    /// declaration starts, nor after '@' or a value; at the top level only
+    /// declaration starts or is named, nor after '@' or a value; at the top level only
     /// of the entry file, where statements are.
     static fn offersNames(_ place: CompletionPlace, statements: Bool) -> Bool {
         match place {
-            case .Member, .Attribute, .After, .Arm => return false
-            case .TopLevel                         => return statements
-            case _                                 => return true
+            case .Member, .Attribute, .After, .Arm, .NewName => return false
+            case .TopLevel                                   => return statements
+            case _                                           => return true
         }
     }
 
@@ -694,6 +740,7 @@ extension LanguageServer {
             case .Attribute  => leading = offered
             case .After      => leading = LanguageServer.tokenBefore(root, start).map({ LanguageServer.wordsAfter($0) }) ?? []
             case .Arm        => leading = LanguageServer.lacksDefault(LanguageServer.armsAround(root, start)) ? ["case", "default"] : ["case"]
+            case .NewName    => leading = LanguageServer.tokenBefore(root, start)?.kind == SableKind.ForKeyword.raw ? ["try", "await"] : []
             case .Anywhere   => trailing = LanguageServer.keywords
         }
 

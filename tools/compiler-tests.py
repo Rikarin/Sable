@@ -1931,6 +1931,8 @@ class LspSession:
         self.process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.received, self.taken, self.log, self.logged = [], set(), [], set()
+        # The server's requests the session answers itself, by their methods.
+        self.held = set()
         self.changed = threading.Condition()
         self.writing = threading.Lock()
         self.ended = False
@@ -1952,7 +1954,7 @@ class LspSession:
                     if name.strip().lower() == "content-length":
                         length = int(value.strip())
                 message = json.loads(stream.read(length or 0).decode("utf-8"))
-                if isinstance(message, dict) and "method" in message and "id" in message:
+                if isinstance(message, dict) and "method" in message and "id" in message and message["method"] not in self.held:
                     # A request of the server's (to watch files, to show
                     # progress, to apply an edit) is agreed to, as an editor would.
                     self.write({"jsonrpc": "2.0", "id": message["id"], "result": None})
@@ -2274,6 +2276,10 @@ class LspSession:
                 elif word == "check":
                     # The program as it is, for another target.
                     out.extend(line.replace("after:", f"for {rest}:", 1) for line in self.checked(self.edited, "--target", rest))
+                elif word == "hold":
+                    self.held.add(rest.strip())
+                elif word == "send":
+                    self.write({"jsonrpc": "2.0", **json.loads(rest)})
                 elif word == "ended":
                     # The server ends by itself, its input still open.
                     try:

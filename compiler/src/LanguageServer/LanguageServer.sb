@@ -179,6 +179,12 @@ final class LanguageServer {
     /// the order they came, each with the snapshot it is of.
     var parked: (id: JsonValue, method: String, parameters: JsonValue?, snapshot: LspSnapshot)[] = []
 
+    /// The edit the command being handled asked the editor to apply
+    /// (Commands.sb askToApply), and the commands put aside until it has
+    /// said whether it did, each by the id of what it was asked.
+    var editAsked: (request: String, failure: String)? = none
+    var applying: Dictionary<String, (id: JsonValue, failure: String)> = [:]
+
     /// What has been shown the user of each failure, by what failed.
     var failuresShown: Dictionary<String, String> = [:]
 
@@ -395,8 +401,8 @@ final class LanguageServer {
                 continue
             }
 
-            if parked.contains(where: { Lsp.keyOf($0.id) == key }) {
-                cancelParked(key)
+            if parked.contains(where: { Lsp.keyOf($0.id) == key }) || applying.values.contains(where: { Lsp.keyOf($0.id) == key }) {
+                cancelWaiting(key)
             } else if taken[..<at].contains(where: { LanguageServer.requestKey($0) == key }) {
                 canceled.insert(key)
             }
@@ -437,7 +443,16 @@ final class LanguageServer {
     }
 
     /// Answers a request put aside that the client canceled.
-    fn cancelParked(_ key: String) {
+    fn cancelWaiting(_ key: String) {
+        // The editor may still apply the edit; what it says of it is of no
+        // request then.
+        if let (question, asked) = applying.first(where: { Lsp.keyOf($0.1.id) == key }) {
+            applying[question] = none
+            endWork(key)
+            sendError(asked.id, LspError.requestCanceled, "canceled")
+            return
+        }
+
         for request in parked where Lsp.keyOf(request.id) == key {
             endWork(key)
             sendError(request.id, LspError.requestCanceled, "canceled")
@@ -476,7 +491,8 @@ final class LanguageServer {
         }
 
         guard let method = Lsp.string(message, "method") else {
-            // A response to a request of ours: nothing waits for one.
+            // A response to a request of ours: a command may wait for it.
+            clientAnswered(message)
             return true
         }
 
@@ -572,6 +588,12 @@ final class LanguageServer {
                 // What it waits for takes seconds.
                 showWork(answering)
                 parked.append((id: id, method: method, parameters: parameters, snapshot: snapshot))
+                return
+            }
+
+            if error.code == LspError.applying, let asked = editAsked {
+                editAsked = none
+                applying[asked.request] = (id: id, failure: asked.failure)
                 return
             }
 

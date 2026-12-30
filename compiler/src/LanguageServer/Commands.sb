@@ -2,9 +2,10 @@ module Main
 
 // src/Sable.LanguageServer/Commands.cs: code lenses (how many places use
 // each type and function), document links (an import to its module's file,
-// a URL in a comment to the page), and 'workspace/executeCommand''s one
-// command, 'sable.fixAll': every fix the file's diagnostics carry, applied
-// through 'workspace/applyEdit'.
+// a URL in a comment to the page), and 'workspace/executeCommand''s
+// commands, whose edits are applied through 'workspace/applyEdit':
+// 'sable.fixAll', every fix the file's diagnostics carry, and
+// 'sable.refactor'.
 
 import Compiler.Symbols
 import Compiler.Syntax
@@ -204,7 +205,7 @@ extension LanguageServer {
     // -----------------------------------------------------------------------
 
     /// 'workspace/executeCommand': 'sable.fixAll' takes a document's URI and
-    /// applies its fixes, waiting for the editor to say it has.
+    /// applies its fixes, answered once the editor says it has.
     fn executeCommand(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
         let command = Lsp.string(parameters, "command")
         if command == LanguageServer.refactorCommand {
@@ -237,56 +238,57 @@ extension LanguageServer {
             return .Null
         }
 
-        let id = sendRequest("workspace/applyEdit", .Object(members: [
-            Member("label", .Text(value: "Fix all")),
-            Member("edit", .Object(members: [Member("changes", .Object(members: [Member(found.uri, .Array(items: edits))]))])),
-        ]))
-        guard let answer = answerTo(id), let applied = Lsp.get(Lsp.get(answer, "result"), "applied"), applied.bool == true else {
-            throw LspError(LspError.requestFailed, "the editor did not apply the fixes")
-        }
-
-        return .Null
+        let edit = JsonValue.Object(members: [Member("changes", .Object(members: [Member(found.uri, .Array(items: edits))]))])
+        return try askToApply("Fix all", edit, "the editor did not apply the fixes")
     }
 
     /// 'sable.refactor': a refactoring's edit, asked for as 'sable/refactor'
     /// is, applied by the editor.
     fn applyRefactoring(_ snapshot: LspSnapshot, _ asked: JsonValue?) throws(LspError) -> JsonValue {
         let (title, edit) = try plannedEdit(snapshot, asked)
-        let id = sendRequest("workspace/applyEdit", .Object(members: [Member("label", .Text(value: title)), Member("edit", edit)]))
-        guard let answer = answerTo(id), let applied = Lsp.get(Lsp.get(answer, "result"), "applied"), applied.bool == true else {
-            throw LspError(LspError.requestFailed, "the editor did not apply the refactoring")
-        }
-
-        return .Null
+        return try askToApply(title, edit, "the editor did not apply the refactoring")
     }
 
-    /// The client's response to a request of ours, waited for: the C#
-    /// awaits it on the thread pool while its loop goes on, where this loop
-    /// waits here, and keeps what arrives meanwhile to be handled after, in
-    /// the order it came. None once the input ends or the client says
-    /// 'exit' first: no answer will come; none too once 'within'
-    /// nanoseconds have passed, if given.
-    fn answerTo(_ id: String, within nanoseconds: Int? = none) -> JsonValue? {
-        var deadline: Int? = none
-        if let limit = nanoseconds {
-            deadline = Runtime.monotonicNanoseconds() + limit
+    /// Asks the editor to apply an edit, and puts the command being handled
+    /// aside until it has: it may ask its user first. 'failure' is what the
+    /// command is answered where the editor did not.
+    fn askToApply(_ label: String, _ edit: JsonValue, _ failure: String) throws(LspError) -> JsonValue {
+        editAsked = (request: sendRequest("workspace/applyEdit", .Object(members: [Member("label", .Text(value: label)), Member("edit", edit)])), failure: failure)
+        throw LspError(LspError.applying, "")
+    }
+
+    /// The client has answered a request of ours: the command that waited
+    /// for it, if one did, is answered.
+    fn clientAnswered(_ answer: JsonValue) {
+        guard let request = Lsp.string(answer, "id"), let command = applying.remove(request) else {
+            return
         }
 
+        endWork(Lsp.keyOf(command.id))
+        if Lsp.bool(Lsp.get(answer, "result"), "applied") {
+            respond(command.id, .Null)
+        } else {
+            sendError(command.id, LspError.requestFailed, command.failure)
+        }
+    }
+
+    /// The client's response to a request of ours that is at once to be
+    /// answered, waited for; what arrives meanwhile is kept, to be handled
+    /// after, in the order it came. None once the input ends or the client
+    /// says 'exit' first: no answer will come; none too once 'within'
+    /// nanoseconds have passed.
+    fn answerTo(_ id: String, within nanoseconds: Int) -> JsonValue? {
+        let deadline = Runtime.monotonicNanoseconds() + nanoseconds
         while true {
             var answer: JsonValue? = none
             var answered = false
             var over = false
-            var wait: Int? = none
-            if let until = deadline {
-                let left = until - Runtime.monotonicNanoseconds()
-                if left <= 0 {
-                    return none
-                }
-
-                wait = left
+            let left = deadline - Runtime.monotonicNanoseconds()
+            if left <= 0 {
+                return none
             }
 
-            for frame in take(within: wait) {
+            for frame in take(within: left) {
                 if !answered && !over, case .Body(let body) = frame, body.contains(id), let message = try? JsonValue.parse(body),
                     Lsp.string(message, "method") == none, Lsp.string(message, "id") == id {
                     answer = message

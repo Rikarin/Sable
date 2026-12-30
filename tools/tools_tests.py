@@ -8,6 +8,7 @@ tools/lsp-bench.py takes no times of; what tools/ci/select.py runs a change
 on; how tools/compiler-tests.py sends a console event; how tools/spelling/ respells files and
 a branch's commits; what tools/conformance/grpc/run.py makes of a client that ends early; what
 tools/conformance/http/run.py makes of a report with nothing in it;
+what tools/conformance/compression/run.py makes of a compressor that fails;
 what tools/bench/compare.py makes of a time the system measures as 0, and what
 fails its comparison with a base; and what
 tools/bench/sizes.py reads of a program's file, and which growth it fails.
@@ -16,6 +17,7 @@ tools/bench/sizes.py reads of a program's file, and which growth it fails.
 """
 
 import contextlib
+import gzip
 import importlib.util
 import io
 import json
@@ -732,6 +734,43 @@ class AnHttpReportWithNothingInIt(unittest.TestCase):
         self.assertEqual(self.redbot(good)[0], 0)
         self.assertEqual(self.redbot(good, 1)[0], 1)
         self.assertEqual(self.redbot([{"_red_messages": [{"level": "BAD", "note_id": "x"}]}])[0], 1)
+
+
+class ACompressorThatFailsAtOneLevel(unittest.TestCase):
+    """#4222: conformance/compression/run.py gave the command what the command
+    itself had written at the level before."""
+
+    CODE = "import gzip, sys; sys.stdout.buffer.write(gzip.{}(sys.stdin.buffer.read() if len(sys.argv) < 2 else open(sys.argv[1], 'rb').read()))"
+
+    def tallied(self, fails_at):
+        script = load("conformance/compression/run.py")
+
+        def question(asked, codec, source, target, level=None):
+            if asked == "compress" and level == fails_at:
+                return "other when decompressed"
+            data = pathlib.Path(source).read_bytes()
+            data = gzip.compress(data) if asked == "compress" else gzip.decompress(data)
+            pathlib.Path(target).write_bytes(data)
+            return str(len(data))
+
+        tally = script.Tally()
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            contextlib.redirect_stdout(io.StringIO()),
+            mock.patch.object(script, "LEVELS", {"gzip": range(0, 10)}),
+            mock.patch.object(script, "READERS", {"gzip": [sys.executable, "-I", "-c", self.CODE.format("decompress")]}),
+            mock.patch.object(script, "WRITERS", {"gzip": lambda level: [sys.executable, "-I", "-c", self.CODE.format("compress")]}),
+            mock.patch.object(script.shutil, "which", lambda name: name if name == "gzip" else None),
+        ):
+            corpus = pathlib.Path(directory, "corpus.txt")
+            corpus.write_bytes(b"some text, some text\n" * 9)
+            script.check_commands(question, pathlib.Path(directory), tally, [str(corpus)])
+        return [tally.part(part)[:2] for part in ("gzip command reads", "gzip command writes")]
+
+    def test_the_level_is_a_failure(self):
+        self.assertEqual(self.tallied(None), [[10, 0], [10, 0]])
+        self.assertEqual(self.tallied(5), [[9, 1], [10, 0]])
+        self.assertEqual(self.tallied(0), [[9, 1], [10, 0]])
 
 
 class WhatACommandCosts(unittest.TestCase):

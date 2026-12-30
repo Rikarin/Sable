@@ -3121,7 +3121,9 @@ and then wrapped: `i as Int?` of an I32.
 Nor does a plain `as` ask what a union, an existential or a type parameter's
 value holds: `u as Int` of an `Int | String` and `x as Int` of an `any Any` are
 refused alike (S3066), and `as?` and `as!` ask. To what every value of the type is,
-it converts: `u as any Any`, `u as (Int | String | Bool)`.
+it converts: `u as any Any`, `u as (Int | String | Bool)`; `pet as Animal` of a `Dog | Cat`,
+both of them `Animal`s; and `x as Dog` of an `any Kept`, a `some Kept` or a `T: Kept`
+where `protocol Kept: Dog`.
 
 Between classes it goes up the line, which every object can: `dog as Animal`. Down,
 `animal as Dog` is refused (S3066), and `animal as? Dog` and `animal as! Dog` ask.

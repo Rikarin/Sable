@@ -290,34 +290,49 @@ extension LanguageServer {
         }
     }
 
-    /// 'textDocument/selectionRange': for each position, the name or token
-    /// there, then each node around it — each range larger than the one
-    /// before.
+    /// 'textDocument/selectionRange': for each position, the name, token or
+    /// comment there, then each node around it — each range larger than the
+    /// one before, and each with the position in it.
     fn selectionRanges(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
         let document = try documentOf(snapshot, parameters)
+        let root = document.file.root
         var result: JsonValue[] = []
         for position in Lsp.items(Lsp.get(parameters, "positions")) {
             let offset = document.lines.offsetOf(Lsp.readPosition(position))
-            let token = SemanticModel.findToken(document.file.root, offset)
+            let token = SemanticModel.findToken(root, offset)
             var spans: TextSpan[] = []
-            var at: SyntaxNode? = document.file.root
-            if let found = token {
-                spans.append(found.span)
-                at = found.parent
+            let add = { (span: TextSpan) in
+                if span.start <= offset && offset <= span.end
+                    && (spans.isEmpty || span.length > spans[spans.count - 1].length && span.start <= spans[spans.count - 1].start && span.end >= spans[spans.count - 1].end) {
+                    spans.append(span)
+                }
+            }
+
+            // What is before or after a token's own text, a comment or white
+            // space, is no part of it (#4483).
+            if let found = token, found.span.start <= offset && offset <= found.span.end {
+                add(found.span)
+            } else if let run = LanguageServer.commentRuns(document).first(where: { $0[0].span.start <= offset && offset <= $0[$0.count - 1].span.end }) {
+                if let own = run.first(where: { $0.span.start <= offset && offset <= $0.span.end }) {
+                    add(own.span)
+                }
+
+                add(TextSpan(from: run[0].span.start, to: run[run.count - 1].span.end))
             }
 
             // The C#'s lists are no nodes of their own: a list here is
             // passed over.
+            var at: SyntaxNode? = token?.parent ?? root
             while let node = at {
                 if !node.isList {
-                    let span = node.span
-                    if spans.isEmpty || span.length > spans[spans.count - 1].length && span.start <= spans[spans.count - 1].start && span.end >= spans[spans.count - 1].end {
-                        spans.append(span)
-                    }
+                    add(node.span)
                 }
 
                 at = node.parent
             }
+
+            // Before the first token, or after the last.
+            add(TextSpan(start: 0, length: document.lines.bytes.count))
 
             var range: JsonValue? = none
             var i = spans.count - 1
@@ -331,7 +346,7 @@ extension LanguageServer {
                 i -= 1
             }
 
-            result.append(range ?? JsonValue.Object(members: [Member("range", Lsp.range(document.lines.rangeOf(TextSpan(start: offset, length: 0))))]))
+            result.append(range!)
         }
 
         return .Array(items: result)

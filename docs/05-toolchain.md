@@ -21,7 +21,7 @@ sable check [--deny-warnings] [--json] [path...]  type-check and lint, no codege
 sable fix [--check | --dry-run]    apply the fixes the lints suggest
 sable fmt [--check]                format; no options, ever
 sable doc [--open] [--json]        generate documentation + symbol graph
-sable add <pkg>[@<ver>] [--dev] [--path|--git] add a dependency, update the lock
+sable add <pkg>[@<ver>] [--dev|--build|--tool] [--path|--git]  add a dependency, update the lock
 sable remove <pkg>
 sable update [pkg] [--dry-run]     re-resolve within semver bounds
 sable outdated                     each dependency: locked, newest allowed, newest there is
@@ -1980,7 +1980,10 @@ in a list of lines; after a comma in a list on one line. An entry for the same
 package is replaced where it is, and keeps what it says besides the version, the
 path or the git reference (`features`, `optional`, `when`); a missing field is
 added at the end of the record. A comment on the line of the last entry stays
-there. `sable remove` takes the entry out, with its line. When the
+there. `--dev`, `--build` and `--tool` (one of them) edit `devDependencies:`,
+`buildDependencies:` and `tools:` instead, where a tool is
+`.package(.registry("gen", "1.0"))` (#4418). `sable remove` takes the entry out
+of the first of the four lists that has it, with its line. When the
 list is not a literal (computed by a function, or concatenated), `sable add`
 does not guess: it prints the entry to add and the line of the expression that
 builds the list.

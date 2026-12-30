@@ -19,11 +19,6 @@ import Sable.Syntax
 import Sable.Text
 
 struct SableManifestEditor {
-    /// The field of a 'Package' for each kind of dependency.
-    static fn fieldFor(_ dev: Bool) -> String => dev ? "devDependencies" : "dependencies"
-
-    static var dependencyFields: String[] => ["dependencies", "devDependencies", "buildDependencies"]
-
     /// A dependency as 'Sable.Build' writes it.
     static fn element(_ name: String, _ version: String?, _ path: String?) -> String {
         guard let directory = path else {
@@ -52,9 +47,11 @@ struct SableManifestEditor {
         return element + ")"
     }
 
-    /// Sets the dependency in 'field': replaced where it is, else added at
-    /// the end of the list.
-    static fn set(_ text: String, _ file: String, _ field: String, _ name: String, _ element: String) throws(PackageError) -> String {
+    /// Sets the dependency in its kind's list: replaced where it is, else
+    /// added at the end of the list. A tool is written as '.package(...)' of it.
+    static fn set(_ text: String, _ file: String, _ kind: DependencyKind, _ name: String, _ dependency: String) throws(PackageError) -> String {
+        let field = kind.field
+        let element = kind == .Tool ? ".package(\(dependency))" : dependency
         let (tree, record) = try SableManifestEditor.record(text, file, element, "manifest", "Package")
         let bytes = text.utf8Bytes()
         guard let fieldSyntax = SableManifestEditor.field(record, field) else {
@@ -68,7 +65,13 @@ struct SableManifestEditor {
 
         for i in 0..<array.elements.count {
             if SableManifestEditor.nameOf(array.elements[i]) == name {
-                return SableManifestEditor.replace(bytes, array.elements[i].node.span, SableManifestEditor.keeping(array.elements[i], in: element))
+                let old = array.elements[i]
+                var kept = element
+                if let inner = SableManifestEditor.packaged(old) {
+                    kept = ".package(\(SableManifestEditor.keeping(inner, in: dependency)))"
+                }
+
+                return SableManifestEditor.replace(bytes, old.node.span, SableManifestEditor.keeping(old, in: kept))
             }
         }
 
@@ -112,8 +115,8 @@ struct SableManifestEditor {
     static fn remove(_ text: String, _ file: String, _ name: String) throws(PackageError) -> String? {
         let (_, record) = try SableManifestEditor.record(text, file, SableManifestEditor.quote(name), "manifest", "Package", taking: true)
         let bytes = text.utf8Bytes()
-        for field in SableManifestEditor.dependencyFields {
-            guard let found = SableManifestEditor.field(record, field), let expression = found.expression, let array = ArrayExpressionSyntax.cast(expression.node) else {
+        for kind in DependencyKind.all {
+            guard let found = SableManifestEditor.field(record, kind.field), let expression = found.expression, let array = ArrayExpressionSyntax.cast(expression.node) else {
                 continue
             }
 
@@ -291,8 +294,13 @@ struct SableManifestEditor {
     }
 
     /// What a dependency element names: the first argument of
-    /// '.registry("name", ...)' and its kin.
+    /// '.registry("name", ...)' and its kin, or of the one a tool's
+    /// '.package(...)' has.
     static fn nameOf(_ element: ExpressionSyntax) -> String? {
+        if let inner = SableManifestEditor.packaged(element) {
+            return SableManifestEditor.nameOf(inner)
+        }
+
         guard let invocation = InvocationExpressionSyntax.cast(element.node), let arguments = invocation.argumentList, !arguments.arguments.isEmpty else {
             return none
         }
@@ -305,6 +313,16 @@ struct SableManifestEditor {
             case .Text(let text) => return text
             default              => return none
         }
+    }
+
+    /// The dependency a tool's '.package(...)' is written with; none for
+    /// what is no such call.
+    static fn packaged(_ element: ExpressionSyntax) -> ExpressionSyntax? {
+        guard let invocation = InvocationExpressionSyntax.cast(element.node), invocation.expression.node.text.trimmed().hasSuffix(".package"), let arguments = invocation.argumentList?.arguments, !arguments.isEmpty else {
+            return none
+        }
+
+        return arguments[0].expression
     }
 
     /// Whether a list is written one element to a line.

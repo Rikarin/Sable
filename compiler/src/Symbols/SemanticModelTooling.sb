@@ -120,19 +120,22 @@ extension SemanticModel {
     }
 
     /// Every name that can be used bare at a position, nearest first: the
-    /// locals and parameters in scope there, the enclosing types' members
-    /// and type parameters, the module's declarations, what the file
-    /// imports, and Sable.Core. A name declared twice is listed once, as
-    /// the nearer declaration.
+    /// locals and parameters in scope there, the enclosing type's members,
+    /// the static ones alone where there is no 'self', the types that those
+    /// around it declare, their type parameters, the module's declarations,
+    /// what the file imports, and Sable.Core. A name declared twice is
+    /// listed once, as the nearer declaration.
     public fn lookupSymbols(_ position: Int) -> Symbol[] {
         let at = member ?? SemanticModel.findMember(tree.root, position)
 
         var locals: Symbol[] = []
         var context: Symbol? = none
+        var hasSelf = true
         if let own = at {
             let probe = modelAt(position, own)
             locals = probe.capturedScope ?? []
-            context = probe.declaredSymbol(own)
+            hasSelf = !probe.capturedWithoutSelf
+            context = probe.capturedOwner ?? probe.declaredSymbol(own)
         } else {
             var node = SemanticModel.findToken(tree.root, position)?.parent
             while let found = node, context == none {
@@ -154,7 +157,9 @@ extension SemanticModel {
             add(local)
         }
 
+        let scope = compilation.getFileScope(tree)
         var enclosing = context
+        var isNearest = true
         while let symbol = enclosing {
             if let function = symbol as? FunctionSymbol {
                 for parameter in function.typeParameters {
@@ -165,9 +170,15 @@ extension SemanticModel {
                     add(parameter)
                 }
 
-                for inherited in getMembersOf(type, in: compilation.getFileScope(tree)) {
-                    add(inherited)
+                // As the binder finds a bare name (bindNameAsValue).
+                for inherited in getMembersOf(type, in: scope) {
+                    let isInReach = isNearest ? hasSelf || Binder.isStaticMember(inherited) : inherited is NamedTypeSymbol || inherited is AliasSymbol
+                    if isInReach && isAccessible(inherited, from: context) {
+                        add(inherited)
+                    }
                 }
+
+                isNearest = false
             } else if let extended = symbol as? ExtensionSymbol {
                 for aliased in extended.typeParameterAliases {
                     add(aliased)
@@ -177,8 +188,7 @@ extension SemanticModel {
             enclosing = symbol.containingSymbol
         }
 
-        let scope = compilation.getFileScope(tree)
-        for declared in scope.moduleSymbol.members {
+        for declared in scope.moduleSymbol.members where isAccessible(declared, from: context) {
             add(declared)
         }
 
@@ -207,6 +217,28 @@ extension SemanticModel {
         }
 
         return symbols
+    }
+
+    /// Whether code of this file written in 'context' may use a member: a
+    /// private one only inside its type, an internal one only in its module.
+    public fn isAccessible(_ member: Symbol, from context: Symbol?) -> Bool {
+        return Visibility.isAccessible(member, member.declaredAccessibility, from: context, compilation.getFileScope(tree), compilation)
+    }
+
+    /// What the code at a position is written in: the innermost declaration
+    /// around it that has a symbol.
+    public fn getEnclosingSymbol(_ position: Int) -> Symbol? {
+        let root = member ?? tree.root
+        var node = SemanticModel.findToken(root, position)?.parent
+        while let found = node {
+            if let symbol = declaredSymbol(found) {
+                return symbol
+            }
+
+            node = found == root ? none : found.parent
+        }
+
+        return none
     }
 
     /// The members a value of a type offers after a dot: its own, those it

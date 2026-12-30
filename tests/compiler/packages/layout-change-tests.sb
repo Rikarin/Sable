@@ -758,3 +758,108 @@ public enum Library: Sendable, Titled {
 
     public fn title() -> String => "<\(text) \(self == .Two)>"
 }
+//=== two-units-that-lay-out-the-frame-of-one-instance-differently-each-run-their-own
+//@ steps
+// Both units have 'later<String>'. The one 'number' is of knows what it gives
+// and keeps none of it in the frame, and the program's keeps all twelve: each
+// frame is run by what was lowered with its start, linked optimized as it is
+// or as bitcode (#6711). Run by the other's, a frame is written past its end,
+// over that of the 'pause' it waits for.
+cd app
+sable build --release | -
+$ target/release/app
+copy app/off.sb app/package.sb
+sable build --release | -
+$ target/release/app
+//--- waits/package.sb
+import Sable.Build
+
+let manifest = Package { name: "waits", version: "0.1.0", dependencies: [] }
+//--- waits/src/lib.sb
+module Waits
+
+import Sable.Concurrency
+
+// Another module only calls it, and keeps each answer across an await; this
+// one knows them.
+public fn number(_ n: Int) -> Int => n * 10
+
+// Its frame lies right after that of the one that waits for it.
+public async fn pause(_ n: Int, _ depth: Int) -> Int {
+    let kept = n * 3 + depth
+    await Task.yield()
+    if depth == 0 { return kept }
+    let below = await pause(n + 1, depth - 1)
+    return kept + below
+}
+
+public async fn later<T: Sendable>(_ value: T, _ n: Int) -> (T, Int) {
+    let n0 = number(1)
+    let n1 = number(2)
+    let n2 = number(3)
+    let n3 = number(4)
+    let n4 = number(5)
+    let n5 = number(6)
+    let n6 = number(7)
+    let n7 = number(8)
+    let n8 = number(9)
+    let n9 = number(10)
+    let n10 = number(11)
+    let n11 = number(12)
+    var total = n
+    for i in 0..<n {
+        total += await pause(i, 2)
+        total += i % 2 == 0 ? n0 * i + n1 + n2 + n3 + n4 : n5 + n6 * i + n7 + n8
+        if total % 5 == 0 {
+            total += await pause(total, 1)
+            total += n9 + n10 + n11 + n0 + n5
+        }
+    }
+
+    await Task.yield()
+    return (value, total + n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7 + n8 + n9 + n10 + n11)
+}
+
+public async fn own(_ n: Int) -> Int {
+    let first = await later("own \(n)", n)
+    let second = await later("own \(n) again", n + 1)
+    return first.1 + second.1
+}
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("waits", "../waits")],
+}
+//--- app/off.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    profiles: [.release(lto: .off)],
+    dependencies: [.path("waits", "../waits")],
+}
+//--- app/src/main.sb
+module App
+
+import Sable.Concurrency
+import Waits
+
+async fn main() {
+    print(await later("app", 2))
+    var tasks: Task<Int>[] = []
+    for n in 0..<40 {
+        tasks.append(Task.spawn { await own(n) })
+    }
+
+    var total = 0
+    for task in tasks {
+        total += await task.value
+    }
+
+    print(total)
+    print(await later("again", 4))
+}

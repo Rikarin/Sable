@@ -2852,8 +2852,14 @@ as much as its link is, for a compiler some 5 % slower.
 The cache does not help after an edit. One statement more in one body of
 `src/Symbols/BinderOverloads.sb` compiled the 14 units above it again and linked
 for 1,072 s of processor time of 2,652 s in all; with `lto: .off` the same 14
-units, 3,906 s on a machine more loaded. What costs there is that a release build
-compiles every unit above a changed body, not the kind of link.
+units, 3,906 s on a machine more loaded. What cost there was that a release build
+compiled every unit above a changed body, not the kind of link: the unit edited
+was lowered again with what the units after it had said, which a build from
+nothing does not know yet, so it said more of its own functions, and each unit
+that calls them was compiled for that. It is told no more than from nothing now
+(#6671). The same edit, `-j 2`, one build each: 21 units compiled, 485 s and
+1,844 s of processor time before; 2 units, 120 s and 790 s after, 750 of them
+the link's.
 
 A third round kept what `sable check` finds of each body (#4300; docs/05 §5.4,
 "The bodies of a program, kept"). Nothing had been: after an edit every body of

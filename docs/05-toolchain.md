@@ -3177,7 +3177,10 @@ other unit. Its key does not say what it took, so every build asks it, of
 the units it finds by their keys and again of those it compiles: undo a
 change, and each unit is found, one of them as it was compiled against the
 change (#2938). Its object goes before its records are written again, so
-that no build finds it beside records that are not its own. What the `.sbi` does not hold yet, of what is
+that no build finds it beside records that are not its own. A unit compiled
+again is told what a build from nothing tells it: the summaries of the units
+lowered before it, and not those that are kept of the units lowered after
+(`IncrementalBuild.promisesBefore`, #6671). What the `.sbi` does not hold yet, of what is
 planned above: declarations as symbols rather than source — binding them is
 still the front end's work on each build, over the interfaces' shorter
 text.

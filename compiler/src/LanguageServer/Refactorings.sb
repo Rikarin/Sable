@@ -1008,7 +1008,7 @@ extension LanguageServer {
         }
 
         if throwing {
-            signature = signature + " " + (function.throwsSpec.map { $0.node.span.of(source) } ?? "throws")
+            signature = signature + " " + LanguageServer.throwsClause(model, function, statements, at: typePlace, of: source)
         }
 
         if resultTypes.count == 1 {
@@ -1063,6 +1063,37 @@ extension LanguageServer {
         plan.replace(document, TextSpan(from: selectedStart, to: selectedEnd), indent + call)
         plan.insert(document, member.span.end, "\n\n" + body.build())
         return plan
+    }
+
+    /// What a function made of some statements of another says it throws:
+    /// what that one does, but for statements in the body of a 'do', whose
+    /// errors go to its 'catch' first: what they throw themselves (#4475).
+    static fn throwsClause(_ model: SemanticModel, _ function: FunctionDeclarationSyntax, _ statements: SyntaxNode[], at place: TypePlace, of source: String) -> String {
+        var child = statements[0]
+        var isInDo = false
+        while let outer = child.parent, outer != function.node {
+            isInDo = isInDo || (DoStatementSyntax.cast(outer).map { $0.body.node == child && !$0.catches.isEmpty } ?? false)
+            child = outer
+        }
+
+        if !isInDo {
+            return function.throwsSpec.map { $0.node.span.of(source) } ?? "throws"
+        }
+
+        var thrown: TypeSymbol? = none
+        for each in statements {
+            guard let leaving = LanguageServer.leavingEffects(model, each) else {
+                return "throws"
+            }
+
+            thrown = TypeBinder.errorUnion(thrown, leaving.thrown)
+        }
+
+        guard let error = thrown, let written = LanguageServer.writtenType(error, at: place), written != "any Error" else {
+            return "throws"
+        }
+
+        return "throws(\(written))"
     }
 
     /// The first and last of the statements of one block a selection covers

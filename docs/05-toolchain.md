@@ -1417,7 +1417,10 @@ its download (§5.1, "JSON messages").
 the `sable` on the path hands every command there to the pinned toolchain —
 or stops, naming how to install it. A version that is not installed is an
 error naming `sable toolchain install <version>`, for `default` as for a
-pin. `sable --version` there says both (#1750): the pinned toolchain, which
+pin. The file holds the version on a line of its own, `#` beginning a comment;
+one that cannot be read, or holds none, or something else, stops every command
+there with an error (#4336), but for `sable toolchain` and `sable --version`,
+which warn of it. `sable --version` there says both (#1750): the pinned toolchain, which
 commands run with, by the pin it found and whether it is installed, and then
 the one started, `default: 0.25.0 (89a9a608efd7)`, or `this one:` where it is
 not the default.

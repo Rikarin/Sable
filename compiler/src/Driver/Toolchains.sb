@@ -447,20 +447,15 @@ struct Toolchains {
     }
 
     /// The pin in effect in 'directory': the nearest 'sable-toolchain' at or
-    /// above it, with where it is.
-    static fn pin(_ directory: String) -> (version: String, file: String)? {
+    /// above it, with where it is. One that names no version is an error, and
+    /// not the same as none: the workspace is not to be built by another
+    /// toolchain without a word (#4336).
+    static fn pin(_ directory: String) throws(PackageError) -> (version: String, file: String)? {
         var current = NativeBuild.fullPath(directory)
         while true {
             let file = Path.join(current, Toolchains.pinFile)
             if File.exists(file) {
-                for line in (try? File.readLines(file)) ?? [] {
-                    let text = line.trimmed()
-                    if !text.isEmpty && !text.hasPrefix("#") {
-                        return (version: text, file: file)
-                    }
-                }
-
-                return none
+                return (version: try Toolchains.pinned(by: file), file: file)
             }
 
             let parent = Path.directory(current)
@@ -470,6 +465,38 @@ struct Toolchains {
 
             current = parent
         }
+    }
+
+    /// The version a 'sable-toolchain' holds: its first line that is neither
+    /// empty nor a comment, after a byte order mark where it has one.
+    static fn pinned(by file: String) throws(PackageError) -> String {
+        let wanted = "it should hold the version of a toolchain on a line of its own, such as \(Toolchains.runningVersion), as UTF-8 text; 'sable toolchain pin <version>' writes it"
+        var bytes: U8[] = []
+        do {
+            bytes = try File.readBytes(file)
+        } catch {
+            throw PackageError("cannot read '\(file)': \(ErrorText.reason(error)); \(wanted)")
+        }
+
+        // What Windows PowerShell's '>' writes.
+        if bytes.count >= 2 && ((bytes[0] == 0xFF && bytes[1] == 0xFE) || (bytes[0] == 0xFE && bytes[1] == 0xFF)) {
+            throw PackageError("\(file) is UTF-16 text; \(wanted)")
+        }
+
+        for (at, line) in String.fromUtf8Lossy(bytes).trimmingPrefix("\u{FEFF}").split(separator: '\n').enumerated() {
+            let text = line.trimmed()
+            if text.isEmpty || text.hasPrefix("#") {
+                continue
+            }
+
+            if (try? Toolchains.checkVersion(text)) == none {
+                throw PackageError("\(file):\(at + 1): '\(Registry.shown(text))' is not a toolchain version; \(wanted)")
+            }
+
+            return text
+        }
+
+        throw PackageError("\(file) names no toolchain; \(wanted)")
     }
 
     /// Pins the workspace in 'directory' (or the directory itself, outside
@@ -895,12 +922,12 @@ struct Toolchains {
     /// than this one: its version, the file that pins it, and the program
     /// that runs it, none when it is not installed. None too in a program
     /// the pinned toolchain runs: it is the one to use there.
-    static fn pinnedToAnother() -> (version: String, file: String, entry: String?)? {
+    static fn pinnedToAnother() throws(PackageError) -> (version: String, file: String, entry: String?)? {
         if let active = Environment.variable(Toolchains.activeVariable), !active.isEmpty {
             return none
         }
 
-        guard let pinned = Toolchains.pin("."), pinned.version != Toolchains.runningVersion else {
+        guard let pinned = try Toolchains.pin("."), pinned.version != Toolchains.runningVersion else {
             return none
         }
 
@@ -916,9 +943,17 @@ struct Toolchains {
 
     /// When the current directory is pinned to another toolchain: runs the
     /// command with it and returns its exit code. None when this toolchain
-    /// is the one to use.
+    /// is the one to use. A pin that cannot be read stops the command.
     static fn redirect(_ arguments: String[]) -> Int? {
-        guard let (version, file, entry) = Toolchains.pinnedToAnother() else {
+        var another: (version: String, file: String, entry: String?)? = none
+        do {
+            another = try Toolchains.pinnedToAnother()
+        } catch {
+            Lines.fail(error.message)
+            return 1
+        }
+
+        guard let (version, file, entry) = another else {
             return none
         }
 

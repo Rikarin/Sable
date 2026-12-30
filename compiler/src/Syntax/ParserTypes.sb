@@ -904,35 +904,78 @@ extension Parser {
 
     /// The offset of the ']' that ends the brackets here, where they may be
     /// a capture list. A brace is only in the value an item is given,
-    /// '[n = xs.map { $0 + 1 }]', which may be of any length: without one it
-    /// is an array's.
+    /// '[n = xs.map { $0 + 1 }]': without one it is an array's.
     fn captureListEnd() -> Int? {
         if !canStartCapture(1) {
             return none
         }
 
-        var depth = 0
+        guard let close = bracketEnd(0), peekKind(close) == .CloseBracketToken else {
+            return none
+        }
+
         var hasValue = false
-        var offset = 0
-        while offset < 64 || hasValue {
+        var offset = 1
+        while offset < close {
             let kind = peekKind(offset)
-            if kind == .OpenBracketToken || kind == .OpenParenToken || kind == .OpenBraceToken && hasValue {
-                depth += 1
-            } else if kind == .CloseBracketToken || kind == .CloseParenToken || kind == .CloseBraceToken {
-                depth -= 1
-                if depth == 0 {
-                    return kind == .CloseBracketToken ? offset : none
-                }
-            } else if kind == .EndOfFile || kind == .OpenBraceToken {
-                return none
-            } else if depth == 1 && (kind == .EqualsToken || kind == .CommaToken) {
+            if kind == .EqualsToken || kind == .CommaToken {
                 hasValue = kind == .EqualsToken
             }
 
-            offset += 1
+            // What an item is given may hold anything.
+            let past = (bracketEnd(offset) ?? offset) + 1
+            while !hasValue && offset < past {
+                if peekKind(offset) == .OpenBraceToken {
+                    return none
+                }
+
+                offset += 1
+            }
+
+            offset = past
         }
 
-        return none
+        return close
+    }
+
+    /// The offset of the token that closes the bracket of any kind at an
+    /// offset, whichever kind it is; none where the token there opens none,
+    /// or nothing closes it.
+    fn bracketEnd(_ offset: Int) -> Int? {
+        let start = index + offset
+        if !Parser.isOpener(peekKind(offset)) {
+            return none
+        }
+
+        if bracketEnds[start] == none {
+            var open: Int[] = []
+            var at = start
+            while at < tokens.count - 1 {
+                let kind = tokens[at].syntaxKind
+                if Parser.isOpener(kind) {
+                    open.append(at)
+                } else if kind == .CloseParenToken || kind == .CloseBracketToken || kind == .CloseBraceToken {
+                    bracketEnds[open.removeLast()] = at
+                    if open.isEmpty {
+                        break
+                    }
+                }
+
+                at += 1
+            }
+
+            for unclosed in open {
+                bracketEnds[unclosed] = -1
+            }
+        }
+
+        let close = bracketEnds[start] ?? -1
+        noteRead(close < 0 ? tokens.count - 1 : close)
+        return close < 0 ? none : close - index
+    }
+
+    static fn isOpener(_ kind: SableKind) -> Bool {
+        return kind == .OpenParenToken || kind == .OpenBracketToken || kind == .OpenBraceToken
     }
 
     /// Whether an item of the brackets that end at 'close' is one only a
@@ -1089,9 +1132,12 @@ extension Parser {
     }
 
     /// Whether the tokens from 'start' on, after '{', are a parameter list
-    /// ending in 'in'. The scan stops at the first token no header has.
+    /// ending in 'in'. The scan stops at the first token no header has, a '{'
+    /// among them, so what one closure's reads no other's does.
     fn hasClosureHeader(_ start: Int) -> Bool {
-        for offset in start..<start + 64 {
+        var offset = start - 1
+        while true {
+            offset += 1
             let kind = peekKind(offset)
             if kind == .InKeyword {
                 // 'in:' is a label, of a call the body starts with.
@@ -1112,8 +1158,6 @@ extension Parser {
                 return false
             }
         }
-
-        return false
     }
 
     static fn canBeInClosureHeader(_ kind: SableKind) -> Bool {

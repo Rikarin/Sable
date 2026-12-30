@@ -179,13 +179,25 @@ struct WastedWork {
         return words.build()
     }
 
+    /// Whether what a method is given may hold an object: asked of what is
+    /// written, not of the protocol it is passed as.
+    static fn mayHoldObject(_ value: BoundExpression, _ compilation: Compilation) -> Bool {
+        var given = value
+        while let conversion = given as? BoundConversion {
+            given = conversion.operand
+        }
+
+        return ValueParts.mayHoldObject(given.type, compilation.core)
+    }
+
     /// An expression that gives the same value each time it is worked out,
     /// while nothing between changes what it reads: locals, parameters,
     /// 'self', literals, properties and elements of those, put together by
     /// the built-in operators, and the calls of a value's methods that do
-    /// not change it. A call through an object, or of a free function, may
-    /// give something else each time.
-    static fn isStable(_ expression: BoundExpression) -> Bool {
+    /// not change it. A free function may give something else each time, and
+    /// so may a method or a property that is worked out where it has an
+    /// object to change: one the value holds, or one it is given (#2703).
+    static fn isStable(_ expression: BoundExpression, _ compilation: Compilation) -> Bool {
         if expression is BoundLocalAccess || expression is BoundParameterAccess || expression is BoundLiteral || expression is BoundSelfAccess
             || expression is BoundTypeExpression {
             return true
@@ -196,44 +208,52 @@ struct WastedWork {
                 return !field.field.isComputed
             }
 
-            return WastedWork.isStable(receiver)
+            if field.field.isComputed && (field.field.isStatic || ValueParts.mayHoldObject(receiver.type, compilation.core)) {
+                return false
+            }
+
+            return WastedWork.isStable(receiver, compilation)
         }
 
         if let element = expression as? BoundTupleElementAccess {
-            return WastedWork.isStable(element.receiver)
+            return WastedWork.isStable(element.receiver, compilation)
         }
 
         if let index = expression as? BoundIndexAccess {
-            return index.subscriptFunction == none && WastedWork.isStable(index.receiver) && index.indices.allSatisfy({ WastedWork.isStable($0) })
+            return index.subscriptFunction == none && WastedWork.isStable(index.receiver, compilation) && index.indices.allSatisfy({ WastedWork.isStable($0, compilation) })
         }
 
         if let binary = expression as? BoundBinaryOperator {
-            return binary.method == none && WastedWork.isStable(binary.left) && WastedWork.isStable(binary.right)
+            return binary.method == none && WastedWork.isStable(binary.left, compilation) && WastedWork.isStable(binary.right, compilation)
         }
 
         if let unary = expression as? BoundUnaryOperator {
             let kind = unary.operatorKind
-            return unary.method == none && (kind == .Negate || kind == .Plus || kind == .Not || kind == .Complement) && WastedWork.isStable(unary.operand)
+            return unary.method == none && (kind == .Negate || kind == .Plus || kind == .Not || kind == .Complement) && WastedWork.isStable(unary.operand, compilation)
         }
 
         if let conversion = expression as? BoundConversion {
-            return WastedWork.isStable(conversion.operand)
+            return WastedWork.isStable(conversion.operand, compilation)
         }
 
         if let test = expression as? BoundTypeTest {
-            return WastedWork.isStable(test.operand)
+            return WastedWork.isStable(test.operand, compilation)
         }
 
         if let binding = expression as? BoundConditionBinding {
-            return WastedWork.isStable(binding.source)
+            return WastedWork.isStable(binding.source, compilation)
         }
 
         if let call = expression as? BoundCall {
-            guard let receiver = call.receiver, !receiver.type.isReferenceType, !call.function.isMutating, !call.function.isAsync, !call.function.isStatic else {
+            guard let receiver = call.receiver, !call.function.isMutating, !call.function.isAsync, !call.function.isStatic else {
                 return false
             }
 
-            return WastedWork.isStable(receiver) && call.arguments.allSatisfy({ WastedWork.isStable($0) })
+            if WastedWork.mayHoldObject(receiver, compilation) || call.arguments.contains(where: { WastedWork.mayHoldObject($0, compilation) }) {
+                return false
+            }
+
+            return WastedWork.isStable(receiver, compilation) && call.arguments.allSatisfy({ WastedWork.isStable($0, compilation) })
         }
 
         return false
@@ -612,7 +632,7 @@ final class IdenticalOperandsLint: Lint {
         }
 
         let left = WastedWork.words(syntax.left.node)
-        if left.isEmpty || left != WastedWork.words(syntax.right.node) || !WastedWork.isStable(binary.left) || !WastedWork.isStable(binary.right) {
+        if left.isEmpty || left != WastedWork.words(syntax.right.node) || !WastedWork.isStable(binary.left, context.compilation) || !WastedWork.isStable(binary.right, context.compilation) {
             return
         }
 
@@ -657,7 +677,7 @@ final class DuplicateConditionLint: Lint {
 
         for i in 1..<chain.count.max(other: 1) {
             for j in 0..<i {
-                if chain[i].words == chain[j].words && WastedWork.isStable(chain[j].bound.condition) && !DuplicateConditionLint.changes(body, chain[j].bound.condition, chain[(j + 1)..<i].map { $0.bound.condition }) {
+                if chain[i].words == chain[j].words && WastedWork.isStable(chain[j].bound.condition, context.compilation) && !DuplicateConditionLint.changes(body, chain[j].bound.condition, chain[(j + 1)..<i].map { $0.bound.condition }) {
                     let line = WastedWork.lineOf(context, chain[j].conditions.span.start)
                     context.report(chain[i].conditions, "'\(chain[i].conditions.text.trimmed())' is the condition of the 'if' on line \(line) too, so this branch never runs")
                     break
@@ -825,7 +845,7 @@ final class DuplicateKeyLint: Lint {
         var seen: Dictionary<String, Int> = [:]
         for entry in dictionary.entries {
             let key = WastedWork.words(entry.key.syntax)
-            if key.isEmpty || !WastedWork.isStable(entry.key) {
+            if key.isEmpty || !WastedWork.isStable(entry.key, context.compilation) {
                 continue
             }
 

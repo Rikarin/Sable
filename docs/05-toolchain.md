@@ -5842,7 +5842,9 @@ graph's), the target, the toolchain (its identity, §5.4, not its version alone)
 source; for a path tool, the executable built), or a file it read or
 directory it listed changed, or what `$OUT_DIR` holds is not what it left —
 the sandbox records those, so they need not be declared; what a program it ran
-read, it names with `rerun-if-changed`. Its `buildDependencies` are resolved
+read, it names with `rerun-if-changed`: a file, or a directory, which stands
+for every file under it, by its path and what it holds, but for what builds
+write in `target/`. Its `buildDependencies` are resolved
 and locked with the rest, and the script is compiled with their libraries (and
 theirs) — but they are not part of the package's program. What those
 libraries' source generators write (docs/08), and the standard library's

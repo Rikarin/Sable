@@ -156,7 +156,7 @@ struct BuildScripts {
             outDirectory,
         ].joined(separator: "\n"))
 
-        if let (kept, written) = BuildScripts.fresh(stampPath, key, outDirectory) {
+        if let (kept, written) = BuildScripts.fresh(stampPath, key, outDirectory, workspace.targetDirectory) {
             return BuildScripts.output(outDirectory, kept, written)
         }
 
@@ -245,12 +245,13 @@ struct BuildScripts {
         // (but its own output), and what it named.
         let realOut = BuildSandbox.realPath(outDirectory)
         var inputs: Dictionary<String, String> = [:]
-        var read = sandbox.read
-        read.append(contentsOf: rerun)
-        for path in read {
-            if !SourcePath.isInside(path, realOut) {
-                inputs[path] = BuildScripts.fingerprint(path)
-            }
+        for path in sandbox.read where !SourcePath.isInside(path, realOut) {
+            inputs[path] = BuildScripts.fingerprint(path)
+        }
+
+        // Last: a directory it listed and named is all that is under it.
+        for path in rerun where !SourcePath.isInside(path, realOut) {
+            inputs[path] = Directory.exists(path) ? BuildScripts.treeFingerprint(path, workspace.targetDirectory) : BuildScripts.fingerprint(path)
         }
 
         let output = BuildScripts.outputFingerprint(outDirectory)
@@ -331,7 +332,7 @@ struct BuildScripts {
 
     /// The link arguments and output a stamp kept, when everything the
     /// script depended on is as it was, and what it wrote is there still.
-    static fn fresh(_ stampPath: String, _ key: String, _ outDirectory: String) -> (String[], String)? {
+    static fn fresh(_ stampPath: String, _ key: String, _ outDirectory: String, _ targetDirectory: String) -> (String[], String)? {
         guard File.exists(stampPath), let text = try? File.read(stampPath) else {
             return none
         }
@@ -421,7 +422,8 @@ struct BuildScripts {
         }
 
         for (path, fingerprint) in inputs {
-            if BuildScripts.fingerprint(path) != fingerprint {
+            let isTree = fingerprint.hasPrefix(BuildScripts.treeMark) && Directory.exists(path)
+            if (isTree ? BuildScripts.treeFingerprint(path, targetDirectory) : BuildScripts.fingerprint(path)) != fingerprint {
                 return none
             }
         }
@@ -523,6 +525,41 @@ struct BuildScripts {
         }
 
         return "missing"
+    }
+
+    /// What the fingerprint of a directory with all that is under it begins with.
+    static let treeMark = "tree:"
+
+    /// What a directory a script names with 'rerun-if-changed' holds, as a
+    /// hash: every file and directory under it, at any depth, by its path, and
+    /// a file by its content too (#2439). What builds write in
+    /// 'targetDirectory' is none of it, but where the one named is in there.
+    static fn treeFingerprint(_ directory: String, _ targetDirectory: String) -> String {
+        let isWritten = SourcePath.isInside(directory, targetDirectory)
+        var lines: String[] = []
+        var pending = [""]
+        while let relative = pending.popLast() {
+            let current = relative.isEmpty ? directory : Path.join(directory, relative)
+            guard let names = try? Directory.list(current) else {
+                lines.append("\(relative)/=unreadable")
+                continue
+            }
+
+            for name in names {
+                let path = Path.join(current, name)
+                let shown = relative.isEmpty ? name : "\(relative)/\(name)"
+                if (try? File.metadata(path, followLinks: false))?.kind != .Directory {
+                    // A link to a directory is what that has in it, by name: it may lead round.
+                    lines.append("\(shown)=\(BuildScripts.fingerprint(path))")
+                } else if isWritten || !SourcePath.isInside(path, targetDirectory) {
+                    lines.append("\(shown)/")
+                    pending.append(shown)
+                }
+            }
+        }
+
+        lines.sort()
+        return BuildScripts.treeMark + CacheKey.checksum(lines.joined(separator: "\n"))
     }
 
     /// A 'sable:link-lib=' name: letters, digits, '_', '-', '.' and '+'.

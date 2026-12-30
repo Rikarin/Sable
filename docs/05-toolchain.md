@@ -2434,7 +2434,8 @@ provided target follows:
 - **Every package is checked before any is opened.** They are downloaded to
   a temporary directory and the sysroot made beside its place
   (`<triple>.tmp-<id>`), then moved there whole: a failed `add` leaves
-  nothing behind.
+  nothing behind, and what one that was killed left the next `add` or
+  `remove` of the triple removes.
 - **Only what a build needs** is taken out: `lib`, `lib64`, `usr/lib`,
   `usr/lib64` and `usr/include`, not documentation or programs. A `.deb` is
   an `ar` archive whose `data.tar` is zstd's (Ubuntu's since 21.10) or

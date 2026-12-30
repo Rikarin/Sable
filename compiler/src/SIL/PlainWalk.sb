@@ -1,0 +1,277 @@
+module Compiler.SIL
+
+// Which generic types code compiled once can lay out (SilGen.isPlainGeneric),
+// asked once of each: a type is one where its own declaration allows it and
+// every generic type its fields are made of is one too.
+
+import Compiler.Symbols
+import Sable.Collections
+
+/// A walk through the generic types that fields refer to, depth first, which
+/// keeps the answer of each on its symbol.
+///
+/// Types that lead back to one another, a circle, are settled with the first
+/// of them that was asked about. Classes alone may, as each refers to the
+/// next. With a struct or a union on the way round it is asked of each where
+/// it starts (PlainCircle).
+final class PlainWalk {
+    /// Those asked about now, each from the one before it.
+    var path: (type: NamedTypeSymbol, isValue: Bool, least: Int)[] = []
+
+    /// Where each on the way, or not yet settled, was come to.
+    var places: Dictionary<NamedTypeSymbol, Int> = [:]
+
+    /// Those that hold as far as they were gone into, but lead back to one
+    /// on the way.
+    var waiting: (type: NamedTypeSymbol, isValue: Bool)[] = []
+
+    /// Of each on the way, or not yet settled, the ones of those it asked of.
+    var asked: Dictionary<NamedTypeSymbol, NamedTypeSymbol[]> = [:]
+
+    var visited: Int = 0
+
+    /// How many declarations were gone into, and steps through circles made,
+    /// ever.
+    var work: Int = 0
+
+    /// The answer for a type, which 'look' goes into the declaration for:
+    /// it asks this of each type a field is made of, and says no where one
+    /// of them is none.
+    fn ask(_ type: NamedTypeSymbol, isValue: Bool, _ look: () -> Bool) -> Bool {
+        if let known = type.isPlain {
+            return known
+        }
+
+        if let from = path.last {
+            asked[from.type, default: []].append(type)
+        }
+
+        if let place = places[type] {
+            // Round again: allowed for now, but for one that holds itself by
+            // way of structs and unions alone.
+            if let at = path.firstIndex(where: { $0.type === type }), path[at...].allSatisfy({ $0.isValue }) {
+                return false
+            }
+
+            if let last = path.indices.last {
+                path[last].least = path[last].least.min(other: place)
+            }
+
+            return true
+        }
+
+        let place = visited
+        visited += 1
+        work += 1
+        places[type] = place
+        path.append((type: type, isValue: isValue, least: .max))
+        let holds = look()
+        let least = path.removeLast().least
+        if !holds {
+            // Those that wait lead here, or to one that led here.
+            for each in waiting {
+                settle(each.type, false)
+            }
+
+            waiting = []
+            settle(type, false)
+            return false
+        }
+
+        if least < place {
+            waiting.append((type: type, isValue: isValue))
+            path[path.count - 1].least = path[path.count - 1].least.min(other: least)
+            return true
+        }
+
+        var members = [(type: type, isValue: isValue)]
+        while let each = waiting.last, places[each.type]! > place {
+            members.append(each)
+            waiting.removeLast()
+        }
+
+        if members.count > 1 && members.contains(where: { $0.isValue }) {
+            let circle = PlainCircle(members, asked)
+            for i in members.indices {
+                settle(members[i].type, circle.holds(from: i))
+            }
+
+            work += circle.work
+        } else {
+            for each in members {
+                settle(each.type, true)
+            }
+        }
+
+        return type.isPlain!
+    }
+
+    fn settle(_ type: NamedTypeSymbol, _ answer: Bool) {
+        type.isPlain = answer
+        places.remove(type)
+        asked.remove(type)
+    }
+}
+
+/// Types that lead back to one another, a struct or a union among them. One
+/// of them is plain where no way from it, through no class twice, comes to a
+/// struct or a union that refers to a class on that way: the metadata of the
+/// struct would be made of that class's, which is being made. So 'First' may
+/// be plain, whose struct refers to a class that leads to 'First' again,
+/// where that class is not.
+final class PlainCircle {
+    let isValue: Bool[]
+
+    /// Which each refers to.
+    var next: Int[][] = []
+
+    /// The classes that each class refers to by way of structs and unions
+    /// alone.
+    var byValue: Int[][] = []
+
+    /// Whether a struct or a union holds itself by way of others alone:
+    /// none of the circle is plain then, as each leads there.
+    var holdsItself = false
+
+    /// How many references were followed.
+    var work: Int = 0
+
+    /// How many a way that may be wrong is looked for along.
+    static let most: Int = 20000
+
+    init(_ members: (type: NamedTypeSymbol, isValue: Bool)[], _ asked: Dictionary<NamedTypeSymbol, NamedTypeSymbol[]>) {
+        isValue = members.map({ $0.isValue })
+        var places: Dictionary<NamedTypeSymbol, Int> = [:]
+        for i in members.indices {
+            places[members[i].type] = i
+        }
+
+        for each in members {
+            var to: Int[] = []
+            for type in asked[each.type] ?? [] {
+                if let at = places[type], !to.contains(at) {
+                    to.append(at)
+                }
+            }
+
+            next.append(to)
+        }
+
+        for i in members.indices {
+            byValue.append(classesByValue(of: i))
+        }
+    }
+
+    /// The classes a class refers to by way of structs alone; none for a
+    /// struct, of which it is found whether it holds itself.
+    fn classesByValue(of start: Int) -> Int[] {
+        var seen = Bool[](repeating: false, count: next.count)
+        var left = next[start].filter({ isValue[$0] })
+        var found: Int[] = []
+        while let at = left.popLast() {
+            if seen[at] {
+                continue
+            }
+
+            seen[at] = true
+            if !isValue[at] {
+                found.append(at)
+                continue
+            }
+
+            if at == start {
+                holdsItself = true
+            }
+
+            work += next[at].count
+            left.append(contentsOf: next[at])
+        }
+
+        return isValue[start] ? [] : found
+    }
+
+    /// Whether the member is plain.
+    fn holds(from start: Int) -> Bool {
+        if holdsItself {
+            return false
+        }
+
+        if !mayMeet(start) {
+            return true
+        }
+
+        var left = PlainCircle.most
+        var on = Bool[](repeating: false, count: next.count)
+        return isClear(start, &on, [], &left)
+    }
+
+    /// Whether a way from the member may come to a class, and from there to
+    /// another that refers to it by way of a struct: each half of it looked
+    /// for alone. No where it says no.
+    fn mayMeet(_ start: Int) -> Bool {
+        for last in next.indices where last != start && !byValue[last].isEmpty {
+            // One that refers to itself so.
+            if byValue[last].contains(last) {
+                return true
+            }
+
+            let before = reached(from: start, without: last)
+            for first in byValue[last] where before[first] {
+                if reached(from: first, without: isValue[start] || first == start ? none : start)[last] {
+                    return true
+                }
+            }
+        }
+
+        return byValue[start].contains(start)
+    }
+
+    fn reached(from start: Int, without other: Int?) -> Bool[] {
+        var seen = Bool[](repeating: false, count: next.count)
+        var left = [start]
+        seen[start] = true
+        while let at = left.popLast() {
+            work += next[at].count
+            for to in next[at] where !seen[to] && to != other {
+                seen[to] = true
+                left.append(to)
+            }
+        }
+
+        return seen
+    }
+
+    /// Whether no way on from a member comes to a class on it by way of a
+    /// struct: 'on' are the classes on it, and 'values' the structs and
+    /// unions since the last of them. No, too, once 'left' is used up.
+    fn isClear(_ at: Int, _ on: inout Bool[], _ values: Int[], _ left: inout Int) -> Bool {
+        if isValue[at] ? values.contains(at) : on[at] {
+            return values.isEmpty
+        }
+
+        left -= 1
+        work += 1
+        if left < 0 {
+            return false
+        }
+
+        on[at] = !isValue[at]
+        defer {
+            on[at] = false
+        }
+
+        var since: Int[] = []
+        if isValue[at] {
+            since = values
+            since.append(at)
+        }
+
+        for to in next[at] {
+            if !isClear(to, &on, since, &left) {
+                return false
+            }
+        }
+
+        return true
+    }
+}

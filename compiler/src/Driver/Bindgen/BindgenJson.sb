@@ -13,6 +13,120 @@ import Sable.Text
 /// A node of clang's dump, or any value in it.
 alias ClangNode = JsonValue
 
+/// clang's dump of a whole unit, read one declaration at a time: the C++
+/// library's is hundreds of megabytes, of which little is bound, so what is
+/// read of it is gone before the next (#4376).
+struct ClangDump {
+    let bytes: U8[]
+    var at: Int = 0
+
+    init(_ bytes: U8[]) {
+        self.bytes = bytes
+    }
+
+    /// What holds declarations and is none itself.
+    static var holders: String[] => ["TranslationUnitDecl", "NamespaceDecl", "LinkageSpecDecl"]
+
+    /// Goes to the next object of the list the reader is in; whether there is one.
+    mutating fn next() -> Bool {
+        passSpace()
+        return at < bytes.count && bytes[at] == 0x7B
+    }
+
+    /// Goes into the object the reader is at, to its 'inner', and gives what
+    /// it has before that; none, still at the object, where it is no holder
+    /// or has nothing in it.
+    mutating fn open() -> ClangNode? {
+        let start = at
+        var members: Member[] = []
+        var holds = false
+        at += 1
+        passSpace()
+        while at < bytes.count && bytes[at] == 0x22 {
+            let key = piece()?.string ?? ""
+            passSpace()
+            if key == "inner" {
+                if holds && at < bytes.count && bytes[at] == 0x5B {
+                    at += 1
+                    return .Object(members: members)
+                }
+
+                break
+            }
+
+            guard let value = piece() else {
+                break
+            }
+
+            if key == "kind" {
+                holds = ClangDump.holders.contains(value.string ?? "")
+                if !holds {
+                    break
+                }
+            }
+
+            members.append(Member(key, value))
+            passSpace()
+        }
+
+        at = start
+        return none
+    }
+
+    /// Leaves the object 'open' went into, from the end of its 'inner'.
+    mutating fn close() {
+        at += 1
+        passSpace()
+        while at < bytes.count && bytes[at] != 0x7D {
+            pass()
+            passSpace()
+        }
+
+        at += 1
+    }
+
+    /// The value the reader is at, which it goes past.
+    mutating fn piece() -> ClangNode? {
+        let start = at
+        pass()
+        return try? .parse(bytes: bytes[start..<at], options: ParseOptions(maxDepth: 4096))
+    }
+
+    /// Past white space, and what is between values.
+    mutating fn passSpace() {
+        while at < bytes.count && (bytes[at] <= 0x20 || bytes[at] == 0x2C || bytes[at] == 0x3A) {
+            at += 1
+        }
+    }
+
+    /// Past a value: to the bracket that closes it, the end of a string, or
+    /// what follows a number or a word.
+    mutating fn pass() {
+        var depth = 0
+        while at < bytes.count {
+            let b = bytes[at]
+            at += 1
+            if b == 0x22 {
+                while at < bytes.count && bytes[at] != 0x22 {
+                    at += bytes[at] == 0x5C ? 2 : 1
+                }
+
+                at = (at + 1).min(other: bytes.count)
+            } else if b == 0x7B || b == 0x5B {
+                depth += 1
+            } else if b == 0x7D || b == 0x5D {
+                depth -= 1
+            } else if depth == 0 && at < bytes.count && bytes[at] > 0x20 && bytes[at] != 0x2C && bytes[at] != 0x7D && bytes[at] != 0x5D {
+                continue
+            }
+
+            if depth <= 0 {
+                return
+            }
+        }
+    }
+}
+
 struct ClangJson {
     /// The one value the text is, nesting as deep as clang's dumps do;
     /// none where it is no JSON.
@@ -72,6 +186,13 @@ struct ClangJson {
                 body(value)
             }
         }
+    }
+
+    /// The object with those alone of its 'inner' that are kept.
+    static fn keeping(_ node: ClangNode, _ kept: (ClangNode) -> Bool) -> ClangNode {
+        return .Object(members: (node.members ?? []).map({ member in
+            member.key == "inner" ? Member("inner", .Array(items: (member.value.items ?? []).filter(kept))) : member
+        }))
     }
 
     /// The member 'key' of an object, the last where it is written twice

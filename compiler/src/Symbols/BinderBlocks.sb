@@ -63,7 +63,12 @@ extension Binder {
             cases.append(BoundSwitchCase(clause.node, values, statements))
         }
 
-        let result = BoundSwitch(statement.node, subject, cases)
+        let coversAll = isTaken && (everySwitchConstant(subject.type)?.allSatisfy { taken.contains($0) } ?? false)
+        if coversAll {
+            reportDeadDefault(cases)
+        }
+
+        let result = BoundSwitch(statement.node, subject, cases, coversAll: coversAll)
         record(statement.node, result)
         return result
     }
@@ -108,6 +113,71 @@ extension Binder {
         }
 
         return "\(sign)\(Exhaustiveness.literalTypeName(literal.value)):\(Exhaustiveness.literalText(literal.value))"
+    }
+
+    /// What 'switchConstant' gives for each value of a type, where they can
+    /// all be named: a Bool's, an enum's or a union's cases, and those of an
+    /// optional of one. None for any other, and for a union that may gain
+    /// cases.
+    fn everySwitchConstant(_ type: TypeSymbol) -> String[]? {
+        let checker = Exhaustiveness(core, conversions.equivalence)
+        checker.home = scope.moduleSymbol
+        guard let constructors = checker.signature(type, []) else {
+            return none
+        }
+
+        var every: String[] = []
+        for constructor in constructors {
+            switch constructor.kind {
+                case .Bool:
+                    let value = LiteralValue.Token(.Boolean(constructor.key == Exhaustiveness.boolConstructor(true).key))
+                    every.append("\(Exhaustiveness.literalTypeName(value)):\(Exhaustiveness.literalText(value))")
+                case .EnumCase:
+                    let value = LiteralValue.Token(.Text(constructor.name))
+                    every.append("\(Exhaustiveness.literalTypeName(value)):\(Exhaustiveness.literalText(value))")
+                case .UnionCase:
+                    every.append("case:\(constructor.name)")
+                case .None:
+                    every.append("none:0")
+                case .Some:
+                    // Of an 'Int??', 'none' may be the inner optional's.
+                    guard !(constructor.argumentTypes[0] is OptionalTypeSymbol), let held = everySwitchConstant(constructor.argumentTypes[0]) else {
+                        return none
+                    }
+
+                    every.append(contentsOf: held)
+                default:
+                    return none
+            }
+        }
+
+        return every
+    }
+
+    /// Says that a 'default' is never reached where the cases name every
+    /// value, unless the case before it goes on into it by 'fallthrough'.
+    fn reportDeadDefault(_ cases: BoundSwitchCase[]) {
+        for i in 0..<cases.count {
+            guard cases[i].values.isEmpty, let clause = SwitchCaseSyntax.cast(cases[i].syntax) else {
+                continue
+            }
+
+            if i > 0 && cases[i - 1].statements.contains(where: { Binder.fallsThrough($0) }) {
+                continue
+            }
+
+            diagnosticBag.add(.warning(.WRN_PatternAlreadyCovered, clause.caseOrDefaultKeyword.span, "the cases name every value, so this 'default' is never reached"))
+        }
+    }
+
+    /// Whether a statement of a case holds a 'fallthrough' of that case: not
+    /// one of a 'switch' inside it.
+    static fn fallsThrough(_ node: BoundNode) -> Bool {
+        if node is BoundFallthrough {
+            return true
+        }
+
+        return !(node is BoundSwitch) && !(node is BoundExpression) && node.children.contains(where: { Binder.fallsThrough($0) })
     }
 
     /// Says that a 'none' a 'match' or a 'switch' asks for is never the

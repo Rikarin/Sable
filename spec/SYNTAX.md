@@ -2640,7 +2640,9 @@ switch code {
 
 The values are compared with the subject in order, and `default`, wherever it
 is written, runs when none is equal. A literal, a case of an enum or a union,
-or `none` that a case above has already is warned of (S6006). A case ends where the next begins:
+or `none` that a case above has already is warned of (S6006), and so is a
+`default` where the cases name every value of a `Bool`, an enum or a union:
+one of the cases is then always chosen. A case ends where the next begins:
 `fallthrough` goes on into the case written after it, `break` leaves the
 `switch` early, and `continue` goes on with the loop around it.
 

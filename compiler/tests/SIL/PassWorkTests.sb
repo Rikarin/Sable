@@ -1641,3 +1641,79 @@ fn everySumReusedThroughAnArgumentIsInOneCall() {
     expect(SilVerifier.verify(silModule).isEmpty)
     expect(!Simplify.reuseThroughArguments(function))
 }
+
+/// A function, 'f', that calls a function of a loop with 'n' closures that
+/// capture nothing, each, 'converted', in the box of a conversion to a
+/// function type that throws.
+fn closureCalls(_ n: Int, converted: Bool) -> SilModule {
+    let each = converted ? "(Int) throws(E) -> Int" : "(Int) -> Int"
+    var text = """
+        sil_struct E { n: $Int }
+        sil_class Box { value: $@thick (Int) -> Int }
+
+        sil @code : $(Int, Object) -> Int {
+        bb0(%0 : $Int, %1 : $Object):
+          return %0
+        }
+
+        sil @$convert$c : $(Int, Object) throws(E) -> Int {
+        bb0(%0 : $Int, %1 : $Object):
+          %2 = unchecked_ref_cast %1 : $Box
+          %3 = ref_element_addr %2, #value
+          %4 = load_borrow %3
+          %5 = apply %4(%0) : $Int
+          end_borrow %4
+          return %5
+        }
+
+        """
+    // The loop, whose calls may throw where the closure's type does.
+    let call = converted ? "  try_apply %1(%2) : $Int, normal bb2, error bb4\nbb2(%4 : $Int):\n  br bb1(%4)\nbb3:\n  return %2\nbb4(%5 : $E):\n  throw %5\n" : "  %4 = apply %1(%2) : $Int\n  br bb1(%4)\nbb3:\n  return %2\n"
+    text += "sil @loop : $(Int, @thick \(each))\(converted ? " throws(E)" : "") -> Int {\nbb0(%0 : $Int, %1 : $@thick \(each)):\n  br bb1(%0)\nbb1(%2 : $Int):\n  %3 = builtin \"cmp_lt_Int\"(%2, %0) : $Bool\n  cond_br %3, bb\(converted ? 5 : 2), bb3\nbb\(converted ? 5 : 2):\n\(call)}\n\n"
+    text += "sil @f : $(Int) -> Int {\nbb0(%0 : $Int):\n"
+    var value = 1
+    var sum = 0
+    for i in 0..<n {
+        text += "  %\(value) = function_ref @code : $(Int, Object) -> Int\n  %\(value + 1) = partial_apply %\(value)() : $@thick (Int) -> Int\n"
+        var given = value + 1
+        value += 2
+        if converted {
+            text += "  %\(value) = alloc_ref $Box\n  %\(value + 1) = ref_element_addr %\(value), #value\n  store %\(given) to [init] %\(value + 1)\n"
+            text += "  %\(value + 2) = function_ref @$convert$c : $(Int, Object) throws(E) -> Int\n  %\(value + 3) = partial_apply %\(value + 2)(%\(value)) : $@thick \(each)\n"
+            given = value + 3
+            value += 4
+        }
+
+        text += "  %\(value) = function_ref @loop : $(Int, @thick \(each))\(converted ? " throws(E)" : "") -> Int\n"
+        if converted {
+            text += "  try_apply %\(value)(%\(sum), %\(given)) : $Int, normal bb\(2 * i + 1), error bb\(2 * i + 2)\nbb\(2 * i + 2)(%\(value + 1) : $E):\n  unreachable\nbb\(2 * i + 1)(%\(value + 2) : $Int):\n"
+            sum = value + 2
+            value += 3
+        } else {
+            text += "  %\(value + 1) = apply %\(value)(%\(sum), %\(given)) : $Int\n"
+            sum = value + 1
+            value += 2
+        }
+
+        text += "  destroy_value %\(given)\n"
+    }
+
+    return passInput(text + "  return %\(sum)\n}\n")
+}
+
+// The uses of the whole function were found again for each closure and each
+// call: 2,000 took 22 s (#2346).
+@test(arguments: [false, true])
+fn theUsesOfAFunctionOfManyClosuresAreFoundOnce(_ converted: Bool) {
+    var work: Int[] = []
+    for n in [20, 80] {
+        let silModule = closureCalls(n, converted: converted)
+        let function = require(silModule.find("f"))
+        work.append(SpecializeClosures.runFunction(function, silModule))
+        expect(SilVerifier.verify(silModule).isEmpty)
+        expect(count(function, { ($0 is ApplyInst || $0 is TryApplyInst) && (($0.operands[0] as? FunctionRefInst)?.function.contains("$closures$") ?? false) }) == n)
+        expect(count(function, { $0 is AllocRefInst }) == 0)
+    }
+
+    expect(work[0] > 0 && work[1] < 5 * work[0], "\(work)")
+}

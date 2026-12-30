@@ -692,6 +692,12 @@ extension Parser {
             return CompilationUnitSyntax.make(moduleName: moduleDeclaration, imports: .list(imports), members: members, endOfFileToken: eof)
         }
 
+        var start = moduleDeclaration?.width ?? 0
+        for declaration in imports {
+            start += declaration.width
+        }
+
+        checkDeclarationEnds(members, start)
         return CompilationUnitSyntax.make(moduleName: moduleDeclaration, imports: .list(imports), members: Parser.topLevelBindings(members), endOfFileToken: eof)
     }
 
@@ -703,16 +709,20 @@ extension Parser {
         // 'async let' starts a child task: a statement, as no global is one.
         if at(.AsyncKeyword) && (peekKind(1) == .LetKeyword || peekKind(1) == .VarKeyword) {
             let asyncKeyword = eatToken()
-            return TopLevelStatementSyntax.make(statement: parseLocalDeclaration(leading, asyncKeyword, none))
+            return parseTopLevelStatement({ self.parseLocalDeclaration(leading, asyncKeyword, none) })
         }
 
         if leading.slotCount > 0 || !atTopLevelStatement() {
             return parseMemberDeclaration(leading, isFree: true)
         }
 
+        return parseTopLevelStatement({ self.parseStatement() })
+    }
+
+    fn parseTopLevelStatement(_ parse: () -> GreenNode) -> GreenNode {
         let reported = diagnostics.count - warned
         let before = index
-        let statement = parseStatement()
+        let statement = parse()
 
         // Two statements on one line need a ';' between them, as in a block;
         // a token nothing could start ('let a = _') was reported already.
@@ -725,6 +735,57 @@ extension Parser {
         }
 
         return TopLevelStatementSyntax.make(statement: statement)
+    }
+
+    /// Reports each declaration of a file that holds statements which another
+    /// member follows on its line with no ';' between them (S1010), as
+    /// parseTopLevelStatement does a statement, unless it ends on a '}' or an
+    /// error was said of it or of what follows. Told from the members, as
+    /// whether a file's 'let' is a statement is known only once all are read.
+    fn checkDeclarationEnds(_ members: GreenNode, _ start: Int) {
+        var errors = diagnostics.items.filter({ $0.severity == .Error }).map({ $0.span.start })
+        errors.sort()
+        var error = 0
+        var at = start
+        var before: GreenNode? = none
+        var beforeAt = start
+        for i in 0..<members.slotCount {
+            guard let member = members.slot(i), member.width > 0 else {
+                continue
+            }
+
+            if let previous = before, !previous.isKind(.TopLevelStatement), let last = Parser.outerToken(previous, last: true), let first = Parser.outerToken(member, last: false), !last.terminatesStatement {
+                while error < errors.count && errors[error] < beforeAt {
+                    error += 1
+                }
+
+                let place = at + first.leadingTriviaWidth
+                let isEnded = last.isKind(.CloseBraceToken) || last.isKind(.SemicolonToken) || first.isKind(.SemicolonToken)
+                if !isEnded && !first.isKind(.BadToken) && !(error < errors.count && errors[error] <= place) {
+                    diagnostics.error(.ERR_ExpectedStatementEnd, TextSpan(start: place, length: first.text.utf8Count), "expected a new line or ';' before '\(first.text)'")
+                }
+            }
+
+            before = member
+            beforeAt = at
+            at += member.width
+        }
+    }
+
+    /// The first or the last token of a node that takes a byte.
+    static fn outerToken(_ node: GreenNode, last: Bool) -> GreenNode? {
+        var at: GreenNode? = node
+        while let here = at, !here.isToken {
+            at = none
+            for i in 0..<here.slotCount {
+                if let child = here.slot(last ? here.slotCount - 1 - i : i), child.width > 0 {
+                    at = child
+                    break
+                }
+            }
+        }
+
+        return at
     }
 
     /// Whether what follows at the top level of a file is a statement rather

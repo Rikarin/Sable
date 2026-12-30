@@ -1505,9 +1505,7 @@ def evaluate(case, out, err, status, main, main_text, context):
         raise BadTest(f"{case.name}: an empty view")
     if view[0] == "claims":
         claims = collect_claims(case, main, main_text) or []
-        complaint = compare_claims(claims, out + err, main, main_text)
-        if complaint:
-            failures.append(complaint)
+        failures.extend(filter(None, (compare_claims(claims, out + err, main, main_text), claims_ended(out + err, status))))
         actual = None
     elif view[0] == "none":
         actual = None
@@ -2314,10 +2312,10 @@ def check_clean(out, err, status, *_):
     return None
 
 
-def check_empty(out, err, *_):
-    """The command printed nothing for the file (`dump roundtrip`'s "all is well")."""
-    if out or err:
-        return "".join("\n    " + line for line in (out + err).splitlines()[:5])
+def check_empty(out, err, status, *_):
+    """The command printed nothing for the file and exited 0 (`dump roundtrip`'s "all is well")."""
+    if out or err or status != 0:
+        return f"exit {status}" + "".join("\n    " + line for line in (out + err).splitlines()[:5])
     return None
 
 
@@ -2339,15 +2337,19 @@ def first_difference(a, b):
 
 def check_roundtrip(out, err, status, source, *_):
     _, items, _ = read_dump(out)
+    if not items:
+        return f"exit {status}, and no tree"
     text = tree_text(items)
     if text != source:
         return "the tree's text differs from the file " + first_difference(text, source)
     return None
 
 
-def check_tiles(out, *_):
+def check_tiles(out, err, status, *_):
     """Each node's children, and each token's trivia, cover it end to end."""
     _, items, _ = read_dump(out)
+    if not items:
+        return f"exit {status}, and no tree"
     problems = []
     for item in items:
         if item.kind is None:
@@ -2456,6 +2458,7 @@ def collect_claims(case, main, main_text):
 
 
 RENDERED = re.compile(r"^(error|warning)\[([A-Z]\d{4}|[a-z-]+)\]: (.*)\n\s*--> (.+?):(\d+):(\d+)", re.M)
+PLACELESS = re.compile(r"^error(?:\[[^\]\n]*\])?: .*$(?!\n\s*--> )", re.M)
 DUMPED = re.compile(r"^(error|warning) ([A-Z]\d{4}) (\d+)\.\.(\d+) (\".*\")$", re.M)
 
 
@@ -2483,6 +2486,20 @@ def compare_claims(claims, output, main, main_text):
             remaining.pop(index)
     extra = [f"  reported but not expected: {p}:{l}: {c}: {m}" for p, l, c, m in remaining]
     return "\n".join(missing + extra) or None
+
+
+def claims_ended(output, status):
+    """What a claim cannot say of a run, and no claimed run has: an end that is
+    neither 0 nor that of reported errors (a crash), a 0 beside a rendered
+    error (a dump that writes an error down as its text exits 0), and an error
+    of no place in the source."""
+    problems = [f"  an error without a place: {match.group(0)}" for match in PLACELESS.finditer(output)]
+    errors = any(match.group(1) == "error" for match in RENDERED.finditer(output))
+    if status not in (0, 1):
+        problems.append(f"  exit {status}, which is no end of a command that reports")
+    elif status == 0 and errors:
+        problems.append("  exit 0, though it reported an error")
+    return "\n".join(problems) or None
 
 
 def same_file(reported_path, claimed_path):

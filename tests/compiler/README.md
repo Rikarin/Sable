@@ -256,7 +256,8 @@ Checks:
 - `roundtrip`: for `dump tree` (or `dump tokens`), the tokens and trivia,
   in order, are the file's text exactly.
 - `tiles`: for `dump tree`, each node's children, and each token's trivia
-  and text, cover it from end to end with no gap or overlap.
+  and text, cover it from end to end with no gap or overlap. An output with
+  no tree fails it, and `roundtrip`.
 - `fixpoint`: the command given its own output gives it back (`fmt` of
   formatted text changes nothing): with `stdin`, its standard output; with
   `view: file`, the file, run again in place.
@@ -417,7 +418,10 @@ let x: Int = "s"   //! S3004 expected 'Int'
 message holds the fragment. Rendered diagnostics (`check`, `build`) and
 dumped ones (`dump tree`, `dump tokens`) are both read. The match is exact
 both ways: a diagnostic no claim names fails the case as a claim nothing
-reported does. A case of `view: claims` has no `.out` section.
+reported does. The command must end as one that reports does: with 0 or 1, not
+0 beside a rendered error (a dump, whose text says its errors, exits 0), and
+with no error that has no place in the source. A case of `view: claims` has no
+`.out` section.
 
 A case's text may hold `{{repeat N "text"}}`, which is the text N times
 (`

@@ -2695,7 +2695,9 @@ A generic function, or an initializer of a generic type, takes its type
 arguments from the function type wanted: `[1, 2].map(Box.init)` makes a
 `Box<Int>` of each. One that `rethrows` throws, as a value, what its closures
 throw in that type: `let f: ((Int) -> Int) -> Int[] = xs.map` throws nothing,
-and a `((Int) throws -> Int) throws -> Int[]` may.
+and a `((Int) throws -> Int) throws -> Int[]` may. A function with an `out`
+parameter is no value (S3020), as a function type has no `out`: a closure that
+calls it is one.
 
 ```sable
 let make = Thing.init(seed:)             // (Int) -> Thing, of several inits

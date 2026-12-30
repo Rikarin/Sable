@@ -1,6 +1,9 @@
-# The toolchain in a container: sable, and a clang for packages with C
-# sources and for targets whose runtime the release has not compiled. Built by release.yml from the release's own Linux archives, which
-# it expects in dist/ beside this file:
+# The toolchain in a container: sable, which compiles and links in its own
+# process; the C library's development files a program links with; and a clang
+# for packages with C sources, `sable bindgen`, `sable fuzz` and targets whose
+# runtime the release has not compiled, with the lld it links with where a link
+# is left to clang. Built by release.yml from the release's own Linux archives,
+# which it expects in dist/ beside this file:
 #
 #     docker buildx build --platform linux/amd64,linux/arm64 \
 #         --build-arg VERSION=0.29.0 tools/release

@@ -886,7 +886,7 @@ class ABranchHeldToItsBase(unittest.TestCase):
 
     COUNTS = {"allocations": 1, "allocatedBytes": 64, "retains": 2, "releases": 2, "instructions": 1000}
 
-    def held(self, *names, base_builds=(), changed=(), shard=(1, 1), branch=None):
+    def held(self, *names, base_builds=(), changed=(), shard=(1, 1), branch=None, allowed="", at_base=""):
         """The exit code and the page; `base_builds` are the folders the base's compiler builds."""
         def build_side(sable, scratch, side, folder, environment):
             return None if side == "base" and folder.name not in base_builds else pathlib.Path(side)
@@ -900,6 +900,7 @@ class ABranchHeldToItsBase(unittest.TestCase):
             for folder in folders:
                 folder.mkdir(parents=True)
                 (folder / f"{folder.name}.sb").write_text("@bench\n", encoding="utf-8")
+            (root / "allowed.tsv").write_text(allowed, encoding="utf-8")
             arguments = mock.Mock(allow=root / "allowed.tsv", markdown=root / "page.md", instructions_tolerance=1.0, cachegrind="", time_ab="none", jobs=2)
             affected = mock.Mock()
             affected.benchmarks_for.return_value = mock.Mock(everything=None, benchmarks={})
@@ -910,6 +911,7 @@ class ABranchHeldToItsBase(unittest.TestCase):
                 mock.patch.object(compare, "two_sides", return_value={"base": ("base", {}), "branch": ("branch", {})}),
                 mock.patch.object(compare, "since_base", return_value=("base", list(changed), affected)),
                 mock.patch.object(compare, "version", return_value="0"),
+                mock.patch.object(compare, "allowed_at", lambda path, ref: compare.parse_allowed(at_base, path)),
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()),
             ):
                 code = compare.against_base(arguments, folders, *shard)
@@ -943,6 +945,43 @@ class ABranchHeldToItsBase(unittest.TestCase):
         self.assertEqual(self.held()[0], 1)
         # A shard's share may be a program measured whole alone, with nothing to compare.
         self.assertEqual(self.held(shard=(2, 4))[0], 0)
+
+    def test_a_line_of_this_change_allows_a_rise_and_one_of_the_base_does_not(self):
+        # #4203: an old reason covered any later rise.
+        old, new = "library/map\tretains\tAn old reason\n", "library/map\tretains\tA new reason\n"
+        more = {"retains": 300}
+        code, page = self.held("map", base_builds=["map"], branch=more, allowed=old)
+        self.assertEqual(code, 0)
+        self.assertIn("- `library/map`: retains, An old reason", page)
+        self.assertNotIn("### Lines", page)
+        code, page = self.held("map", base_builds=["map"], branch=more, allowed=old, at_base=old)
+        self.assertEqual(code, 1)
+        self.assertIn("### Lines of the base\n\n- `library/map`, retains: An old reason\n", page)
+        code, page = self.held("map", base_builds=["map"], branch=more, allowed=new, at_base=old)
+        self.assertEqual(code, 0)
+        self.assertNotIn("### Lines", page)
+
+    def test_a_line_that_was_not_needed_is_named(self):
+        lines = "library/map\tretains\tNeeded\nlibrary/map\tbytes\tNot needed\nlibrary/text\t*\tNot compared\n"
+        code, page = self.held("map", base_builds=["map"], branch={"retains": 3}, allowed=lines)
+        self.assertEqual(code, 0)
+        self.assertIn("### Lines not needed\n\n- `library/map`, bytes: Not needed\n\n", page)
+        self.assertNotIn("Not compared", page.split("### Lines not needed")[1])
+
+    def test_the_file_is_read_as_it_was_at_the_base(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory).resolve()
+            git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@localhost", "-c", "core.autocrlf=false", "-c", "commit.gpgsign=false"]
+            subprocess.run([*git, "init", "-q"], check=True)
+            subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "none"], check=True)
+            file = root / "allowed.tsv"
+            file.write_text("library/map\tretains\tWhy «»\n", encoding="utf-8", newline="\n")
+            subprocess.run([*git, "add", "."], check=True)
+            subprocess.run([*git, "commit", "-q", "-m", "one"], check=True)
+            with mock.patch.object(compare, "ROOT", root):
+                self.assertEqual(compare.allowed_at(file, "HEAD"), {("library/map", "retains"): "Why «»"})
+                self.assertEqual(compare.allowed_at(file, "HEAD~1"), {})
+                self.assertEqual(compare.allowed_at(pathlib.Path(HERE, "tools_tests.py"), "HEAD"), {})
 
 
 if __name__ == "__main__":

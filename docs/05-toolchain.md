@@ -5624,7 +5624,8 @@ one's lock file, and installed as a registry's package is, `--bin` and
 name. A binary is recorded as its package's that installed it last: one
 replaced with `--force` is the other package's no more, one installed alone
 (`--bin`) joins those its package has there, and one the package no longer
-has is removed when it is installed whole. A workspace that is not itself a package is refused: a member is
+has is removed when it is installed whole. The binaries of a package are put in
+place together: where one cannot be, all stay as they were. A workspace that is not itself a package is refused: a member is
 installed by its own directory.
 
 What a real deployment needs beyond this: TLS in front of the server (it

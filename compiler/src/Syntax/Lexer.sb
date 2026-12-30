@@ -114,8 +114,9 @@ public final class Lexer {
 
     var conditionals: BranchState[] = []
 
-    /// Where the '#if' of each open conditional is.
-    var openedAt: TextSpan[] = []
+    /// Where the '#if' of each open conditional is, and whether its '#else'
+    /// was read.
+    var opened: (at: TextSpan, hasElse: Bool)[] = []
 
     /// The last run of '#' that begins no raw string: none of it is asked
     /// again (#2799).
@@ -226,8 +227,8 @@ public final class Lexer {
     /// Reports each conditional left open at the end of the file, at its
     /// '#if'.
     public fn reportUnterminatedConditionals() {
-        for span in openedAt {
-            report(.ERR_UnterminatedConditional, span, "this '#if' is never closed with '#endif'")
+        for conditional in opened {
+            report(.ERR_UnterminatedConditional, conditional.at, "this '#if' is never closed with '#endif'")
         }
     }
 
@@ -2052,7 +2053,7 @@ public final class Lexer {
         }
 
         if name == "if" {
-            openedAt.append(TextSpan(start: span.start, length: 3))
+            opened.append((at: TextSpan(start: span.start, length: 3), hasElse: false))
             conditionals.append(.Skipping)
             if isEnclosingActive {
                 conditionals[conditionals.count - 1] = evaluateCondition(argument, span) ? .Taking : .Skipping
@@ -2060,7 +2061,7 @@ public final class Lexer {
                 conditionals[conditionals.count - 1] = .Done
             }
         } else if name == "elseif" {
-            if !requireOpenConditional("#elseif", span) {
+            if !requireOpenConditional("#elseif", span) || !requireNoElse("#elseif", span) {
                 return
             }
 
@@ -2079,6 +2080,10 @@ public final class Lexer {
                 return
             }
 
+            if !requireNoElse("#else", span) {
+                return
+            }
+
             // '#else if c' is read as the '#elseif c' it is meant as.
             if let condition = Lexer.conditionAfterIf(argument) {
                 let written = TextSpan(from: span.start, to: directiveArgument + 2)
@@ -2091,6 +2096,7 @@ public final class Lexer {
             }
 
             reportTextAfter("#else", argument)
+            opened[opened.count - 1].hasElse = true
             let state = conditionals[conditionals.count - 1]
             conditionals[conditionals.count - 1] = state == .Skipping && isEnclosingActive && (options.takenBranches?.contains(span.start) ?? true) ? .Taking : .Done
         } else if name == "endif" {
@@ -2100,7 +2106,7 @@ public final class Lexer {
 
             reportTextAfter("#endif", argument)
             conditionals.removeLast()
-            openedAt.removeLast()
+            opened.removeLast()
         } else if name == "error" {
             if isActive {
                 report(.ERR_UserError, span, Lexer.directiveMessage(argument))
@@ -2148,6 +2154,18 @@ public final class Lexer {
         }
 
         report(.ERR_UnmatchedDirective, span, "'\(directive)' has no matching '#if'")
+        return false
+    }
+
+    /// Reports a branch after the '#else' of its '#if', which nothing would
+    /// ever take: whether there was no '#else'.
+    fn requireNoElse(_ directive: String, _ span: TextSpan) -> Bool {
+        if !opened[opened.count - 1].hasElse {
+            return true
+        }
+
+        report(.ERR_UnmatchedDirective, span, "'\(directive)' after the '#else' of its '#if' is never taken: '#else' is the last branch")
+        conditionals[conditionals.count - 1] = .Done
         return false
     }
 

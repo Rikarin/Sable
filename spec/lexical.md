@@ -373,7 +373,10 @@ opening delimiter, not at EOF.
 not parsed, but they are preserved in the tree so the IDE can offer to switch
 configurations. `#else` and `#endif` take nothing: only a comment that ends on
 the line may follow them (S0033), and a branch with a condition is `#elseif`,
-one word. The formatter reads the file once for each branch, whatever the
+one word. `#else` is the last branch: an `#elseif` or another `#else` after it
+is an error (S0026), in text that is not taken too.
+
+The formatter reads the file once for each branch, whatever the
 conditions say, so `sable fmt` writes the same on every machine; it leaves a
 branch that does not parse as it is, and says so. A file is refused only where
 it parses with no choice of its branches, and an `#error` refuses none. The directive lines

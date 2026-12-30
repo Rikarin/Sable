@@ -63,7 +63,14 @@ extension Parser {
         }
 
         var left = parseIntersectionType(inExpression, beforeMember: beforeMember)
+        var links = 0
         while at(.PipeToken) && !isOperatorAfterType(inExpression) && !(inPatternType && isAlternativeAhead()) {
+            links += 1
+            if links > Parser.maxChain {
+                skipLongTypeChain()
+                break
+            }
+
             let pipe = eatToken()
             left = UnionTypeSyntax.make(left: left, pipeToken: pipe, right: parseIntersectionType(inExpression, beforeMember: beforeMember))
         }
@@ -185,7 +192,14 @@ extension Parser {
     /// composes them in an expression too, 'x is any P & Q'.
     fn parseIntersectionType(_ inExpression: Bool = false, beforeMember: Bool = false, isConstraint: Bool = false) -> GreenNode {
         var left = parsePostfixType(inExpression, beforeMember: beforeMember)
+        var links = 0
         while at(.AmpersandToken) && (isConstraint || !isOperatorAfterType(inExpression)) && Parser.canFollowCompositionAmpersand(peekKind(1)) && !atReferenceEndingLine {
+            links += 1
+            if links > Parser.maxChain {
+                skipLongTypeChain()
+                break
+            }
+
             let ampersand = eatToken()
             left = CompositionTypeSyntax.make(left: left, ampersandToken: ampersand, right: parsePostfixType(inExpression, beforeMember: beforeMember))
         }
@@ -195,8 +209,15 @@ extension Parser {
 
     fn parsePostfixType(_ inExpression: Bool = false, beforeMember: Bool = false) -> GreenNode {
         var type = parsePrimaryType(inExpression)
+        var links = -1
         while true {
+            links += 1
             let kind = currentKind
+            if links >= Parser.maxChain && Parser.isTypeSuffix(kind) && !atStatementStart {
+                skipLongTypeChain()
+                return type
+            }
+
             if kind == .QuestionToken && isOptionalSuffix(inExpression) {
                 type = OptionalTypeSyntax.make(elementType: type, questionToken: eatToken())
             } else if kind == .QuestionQuestionToken && isOptionalSuffix(inExpression) {
@@ -233,6 +254,13 @@ extension Parser {
             } else {
                 return type
             }
+        }
+    }
+
+    static fn isTypeSuffix(_ kind: SableKind) -> Bool {
+        return match kind {
+            case .QuestionToken, .QuestionQuestionToken, .QuestionDotToken, .BangToken, .OpenBracketToken, .DotToken => true
+            default                                                                                                  => false
         }
     }
 
@@ -469,7 +497,14 @@ extension Parser {
     /// A dotted type name without any suffixes.
     fn parseTypeName() -> GreenNode {
         var type = parseSimpleNameType()
+        var links = 0
         while at(.DotToken) && peekKind(1) == .IdentifierToken {
+            links += 1
+            if links > Parser.maxChain {
+                skipLongTypeChain()
+                break
+            }
+
             let dot = eatToken()
             type = QualifiedNameSyntax.make(left: type, dotToken: dot, right: parseSimpleNameType())
         }
@@ -481,6 +516,7 @@ extension Parser {
     /// which takes no type arguments.
     fn parseModuleName() -> GreenNode {
         var name = SimpleNameTypeSyntax.make(identifier: eatIdentifier(), typeArgumentList: none)
+        var links = 0
         while true {
             if at(.LessToken) && !atStatementStart {
                 reportUnexpected(.ERR_ExpectedToken, "a module's name takes no type arguments")
@@ -491,6 +527,12 @@ extension Parser {
             }
 
             if !at(.DotToken) || peekKind(1) != .IdentifierToken {
+                return name
+            }
+
+            links += 1
+            if links > Parser.maxChain {
+                skipLongTypeChain()
                 return name
             }
 
@@ -1524,7 +1566,19 @@ extension Parser {
 
     fn parseTypeNameSegments(_ count: Int, generic: Bool = false) -> GreenNode {
         var type = parseTypeNameSegment(generic)
-        for _ in 1..<count {
+        for link in 1..<count {
+            if link > Parser.maxChain {
+                reportLongChain()
+                for _ in link..<count {
+                    let end = index + (generic && peekKind(2) == .LessToken ? afterTypeArguments(2) : 2)
+                    while index < end {
+                        skipCurrentToken()
+                    }
+                }
+
+                break
+            }
+
             let dot = eatToken(.DotToken)
             type = QualifiedNameSyntax.make(left: type, dotToken: dot, right: parseTypeNameSegment(generic))
         }

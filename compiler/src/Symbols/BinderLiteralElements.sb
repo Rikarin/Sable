@@ -217,6 +217,86 @@ extension Binder {
         return none
     }
 
+    /// The left operand of an operator with the numbers written out in it of
+    /// the right one's type, as they are the other way round: '(7, 2) ==
+    /// (small, 2)', '1 + 6 == small', '7 == optional'. A number alone beside
+    /// what is no optional takes it as the operator is bound.
+    fn takingNumbers(_ left: BoundExpression, _ syntax: ExpressionSyntax, from right: BoundExpression, isEquality: Bool) -> BoundExpression {
+        if left.hasError || right.hasError || !Binder.isOfNumbers(syntax) {
+            return left
+        }
+
+        var given = conversions.equivalence.canonical(Binder.readAs(right.type))
+        let isOptional = given is OptionalTypeSymbol
+        if isOptional && !isEquality || left is BoundLiteral && !isOptional {
+            return left
+        }
+
+        while let optional = given as? OptionalTypeSymbol {
+            given = optional.underlyingType
+        }
+
+        let wanted = Binder.labeled(given, as: left.type)
+        return !wanted.isError && !wanted.equals(left.type) && becomes(left, wanted) ? made(left, wanted) : left
+    }
+
+    /// Whether the right operand of an operator is bound with nothing to
+    /// expect, for the numbers written out in the left one to take its type:
+    /// the '[small]' of '[7] == [small]', which is no array of what the left
+    /// is without it.
+    fn tellsItsOwn(_ right: ExpressionSyntax, _ expected: TypeSymbol, besideNumbers left: BoundExpression, _ syntax: ExpressionSyntax) -> Bool {
+        if left.hasError || !Binder.isOfNumbers(syntax) || !Binder.holdsArrayOfOthers(right) {
+            return false
+        }
+
+        let before = diagnosticBag.suppressedErrors
+        _ = speculate(right, expected)
+        let after = diagnosticBag.suppressedErrors
+        if after == before {
+            return false
+        }
+
+        let own = speculate(right, none)
+        return diagnosticBag.suppressedErrors == after && becomes(left, Binder.labeled(own.type, as: left.type))
+    }
+
+    /// Whether an operand is, or is a tuple with, an array literal with an
+    /// element that is no number written out.
+    static fn holdsArrayOfOthers(_ operand: ExpressionSyntax) -> Bool {
+        let node = Binder.unparenthesized(operand).node
+        if let tuple = TupleExpressionSyntax.cast(node) {
+            return tuple.elements.contains(where: { Binder.holdsArrayOfOthers($0.expression) })
+        }
+
+        return ArrayExpressionSyntax.cast(node) != none && !Binder.isNumbersAlone(node)
+    }
+
+    static fn isNumbersAlone(_ node: SyntaxNode) -> Bool {
+        if let array = ArrayExpressionSyntax.cast(node) {
+            return array.elements.allSatisfy({ Binder.isNumbersAlone(Binder.unparenthesized($0).node) })
+        }
+
+        if let tuple = TupleExpressionSyntax.cast(node) {
+            return tuple.elements.allSatisfy({ Binder.isNumbersAlone(Binder.unparenthesized($0.expression).node) })
+        }
+
+        return Binder.isLiteralOnly(node)
+    }
+
+    /// A type with the labels its tuples have in another: a number takes a
+    /// type and never a label.
+    static fn labeled(_ type: TypeSymbol, as other: TypeSymbol) -> TypeSymbol {
+        if let tuple = type as? TupleTypeSymbol, let named = other as? TupleTypeSymbol, tuple.elementTypes.count == named.elementTypes.count {
+            return TupleTypeSymbol(zip(tuple.elementTypes, named.elementTypes).map({ each in Binder.labeled(each.0, as: each.1) }).toArray(), named.elementNames)
+        }
+
+        if let array = type as? ArrayTypeSymbol, let named = other as? ArrayTypeSymbol {
+            return ArrayTypeSymbol(Binder.labeled(array.elementType, as: named.elementType), array.arrayKind, capacity: array.capacity, capacityParameter: array.capacityParameter)
+        }
+
+        return type
+    }
+
     /// Whether an element, bound with nothing to say what its numbers are,
     /// is of the type once they take it.
     fn becomes(_ element: BoundExpression, _ type: TypeSymbol) -> Bool {
@@ -246,6 +326,11 @@ extension Binder {
             return becomes(conditional.whenTrue, type) && becomes(conditional.whenFalse, type)
         }
 
+        // '(7, 2)' beside a '(U8?, Int)'.
+        if let optional = type as? OptionalTypeSymbol, !(element.type is OptionalTypeSymbol) {
+            return becomes(element, optional.underlyingType)
+        }
+
         if element is BoundLiteral {
             return conversions.classify(element.type, type, Binder.isLiteral(element)) == .LiteralTyping
         }
@@ -265,6 +350,10 @@ extension Binder {
     fn made(_ element: BoundExpression, _ type: TypeSymbol) -> BoundExpression {
         if element.type.equals(type) {
             return element
+        }
+
+        if let optional = type as? OptionalTypeSymbol, !(element.type is OptionalTypeSymbol) {
+            return convert(made(element, optional.underlyingType), type, element.syntax)
         }
 
         var result = element

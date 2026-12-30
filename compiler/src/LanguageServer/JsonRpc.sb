@@ -41,6 +41,10 @@ final class FrameReader {
     var at: Int = 0
     var ended: Bool = false
 
+    /// A header could not be read, so where its body ends is not known: the
+    /// next message is looked for in what follows.
+    var lost: Bool = false
+
     /// The longest body read, 256 MiB: past it a length is taken as wrong
     /// rather than allocated.
     static let maxLength: Int = 1 << 28
@@ -127,6 +131,23 @@ final class FrameReader {
         return n
     }
 
+    /// The Content-Length a line of what follows an unreadable header ends
+    /// with: a body has no line break at its end, so the next message's
+    /// header may stand behind one, on the same line.
+    static fn lengthWithin(_ line: String) -> Int? {
+        guard let at = line.lastIndex(of: ":") else {
+            return none
+        }
+
+        let name = "Content-Length"
+        let before = line[line.startIndex..<at].trimmed()
+        guard before.suffix(name.count).equalsIgnoringAsciiCase(name) else {
+            return none
+        }
+
+        return FrameReader.lengthOf(String(line[line.index(after: at)...].trimmed()))
+    }
+
     /// The next frame.
     fn read() -> Frame {
         var length = -1
@@ -139,6 +160,15 @@ final class FrameReader {
             if line.isEmpty {
                 if length >= 0 || unreadable != none {
                     break
+                }
+
+                continue
+            }
+
+            if lost {
+                if let n = FrameReader.lengthWithin(line) {
+                    length = n
+                    lost = false
                 }
 
                 continue
@@ -164,7 +194,8 @@ final class FrameReader {
 
         if let value = unreadable {
             // The headers are read; the body, of a length not known, is left
-            // in the stream. Framing from here is best effort, as the C#'s.
+            // in the stream, and passed over up to the next header.
+            lost = true
             return .Unreadable("'\(value)' is not a Content-Length (0 to \(FrameReader.maxLength))")
         }
 

@@ -25,6 +25,7 @@ extension Binder {
         let isTaken = checkSwitchSubject(subject)
         var cases: BoundSwitchCase[] = []
         let total = statement.cases.count
+        var taken = Set<String>()
         for clause in statement.cases {
             var values: BoundExpression[] = []
             for value in clause.values {
@@ -36,6 +37,9 @@ extension Binder {
                 }
 
                 values.append(isTaken ? convert(given, subject.type, value.node) : given)
+                if isTaken, let constant = switchConstant(values[values.count - 1]), !taken.insert(constant) {
+                    diagnosticBag.add(.warning(.WRN_PatternAlreadyCovered, value.node.span, "an earlier value is the same, so this one is never reached"))
+                }
             }
 
             // Compared by an '==' of the program's own.
@@ -62,6 +66,48 @@ extension Binder {
         let result = BoundSwitch(statement.node, subject, cases)
         record(statement.node, result)
         return result
+    }
+
+    /// What a case's value that is written out is, as text no other value of
+    /// its type is: a literal, an enum's or a union's case, 'none'. None for a
+    /// name or a call, whose value the cases above are not compared with.
+    fn switchConstant(_ value: BoundExpression) -> String? {
+        var at = value
+        var wraps = 0
+        while let conversion = at as? BoundConversion, conversion.conversionKind != .Explicit {
+            wraps += conversion.conversionKind == .OptionalWrap ? 1 : 0
+            at = conversion.operand
+        }
+
+        if at.hasError {
+            return none
+        }
+
+        // Of an 'Int??', 'none' may be the inner optional's.
+        if Binder.isNone(at) {
+            return "none:\(wraps)"
+        }
+
+        if let made = at as? BoundUnionCaseConstruction {
+            return made.arguments.isEmpty ? "case:\(made.unionCase.name)" : none
+        }
+
+        var folding = ConstantFolding(core)
+        if let number = folding.of(at) {
+            return "number:\(number)"
+        }
+
+        var sign = ""
+        if let negated = at as? BoundUnaryOperator, negated.operatorKind == .Negate {
+            sign = "-"
+            at = negated.operand
+        }
+
+        guard let literal = at as? BoundLiteral else {
+            return none
+        }
+
+        return "\(sign)\(Exhaustiveness.literalTypeName(literal.value)):\(Exhaustiveness.literalText(literal.value))"
     }
 
     /// Says that a 'none' a 'match' or a 'switch' asks for is never the

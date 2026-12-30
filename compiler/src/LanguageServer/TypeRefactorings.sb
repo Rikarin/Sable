@@ -12,6 +12,14 @@ import Sable.Serialize.Json
 import Sable.Syntax
 import Sable.Text
 
+/// A member written to call one of a class above it: the parameters it takes
+/// for that, what it throws and waits for, and the call.
+struct ForwardedCall {
+    let parameters: String[]
+    let effects: String
+    let call: String
+}
+
 extension LanguageServer {
     /// The type whose name a place is at.
     static fn typeAtName(_ place: RefactoringPlace) -> (node: SyntaxNode, parts: TypeDeclarationParts, symbol: NamedTypeSymbol)? {
@@ -310,11 +318,12 @@ extension LanguageServer {
 
         try LanguageServer.refuseConditional(place, node, parts, "an initializer")
         let access = type.declaredAccessibility == .Public ? "public " : ""
-        guard let written = LanguageServer.initializer(place.analysis, place.document, node, access: access, tag: "initializer") else {
+        let plan = EditPlan()
+        let above = try LanguageServer.initializerAbove(place, plan, node, parts, type)
+        guard let written = LanguageServer.initializer(place.analysis, place.document, node, access: access, tag: "initializer", above: above) else {
             throw place.no("'\(type.name)' has no property an initializer would set, or one whose type cannot be written")
         }
 
-        let plan = EditPlan()
         plan.names.insert(type.name)
         LanguageServer.standForInitializers(plan, place.analysis, of: type, "initializer")
         plan.change(place.document, written.span, written.text)
@@ -543,15 +552,12 @@ extension LanguageServer {
         return plan
     }
 
-    /// A method of a class above, written again to call that one, its
-    /// parameters as they are declared there (#3199): how each is passed,
-    /// its attributes and its default value.
-    static fn override(_ place: RefactoringPlace, _ plan: EditPlan, _ function: FunctionSymbol, _ seen: TypeSubstitution, at typePlace: TypePlace, isPublic: Bool) throws(LspError) -> String {
-        let name = SyntaxFacts.writtenMember(function.name)
-        if !function.typeParameters.isEmpty {
-            throw place.no("'\(function.name)' is generic, and such a method cannot be overridden")
-        }
-
+    /// The parameters of a method or an initializer of a class above, as they
+    /// are declared there (#3199): how each is passed, its attributes and its
+    /// default value; and the arguments that give 'super' what they are. One
+    /// of a name in 'taken' has another here, and its label.
+    static fn forwarded(_ place: RefactoringPlace, _ plan: EditPlan, _ function: FunctionSymbol, _ seen: TypeSubstitution, at typePlace: TypePlace, taken: Set<String> = Set()) throws(LspError)
+        -> (parameters: String[], arguments: String[]) {
         var parameters: String[] = []
         var arguments: String[] = []
         for parameter in function.parameters {
@@ -568,8 +574,13 @@ extension LanguageServer {
                 throw place.no("the type of '\(parameter.name)' of '\(function.name)' cannot be written")
             }
 
-            let own = SyntaxFacts.written(parameter.name)
-            let label = parameter.label.map({ $0 == parameter.name ? "" : SyntaxFacts.writtenMember($0) + " " }) ?? ""
+            var name = parameter.name
+            while taken.contains(name) || name != parameter.name && function.parameters.contains(where: { $0.name == name }) {
+                name = "base" + String(name.prefix(1)).uppercased() + String(name.dropFirst(1))
+            }
+
+            let own = SyntaxFacts.written(name)
+            let label = parameter.passedLabel == name ? "" : SyntaxFacts.writtenMember(parameter.passedLabel) + " "
             let passing = DeclarationText.modifier(parameter.modifier) + DeclarationText.attributes(parameter)
             let value = try LanguageServer.defaultValue(place, plan, function, parameter)
             parameters.append("\(label)\(own): \(passing)\(shown)\(parameter.isVariadic ? "..." : "")\(value.map({ " = " + $0 }) ?? "")")
@@ -583,6 +594,78 @@ extension LanguageServer {
             arguments.append("\(parameter.passedLabel == "_" ? "" : "\(SyntaxFacts.writtenMember(parameter.passedLabel)): ")\(argument)")
         }
 
+        return (parameters: parameters, arguments: arguments)
+    }
+
+    /// What a call of a method or an initializer of a class above throws and
+    /// waits for, as the one that calls it says it, and the call marked so.
+    static fn marked(_ place: RefactoringPlace, _ function: FunctionSymbol, _ seen: TypeSubstitution, at typePlace: TypePlace, call: String) throws(LspError) -> (effects: String, call: String) {
+        var effects = ""
+        var marked = call
+        if function.isAsync {
+            effects += " async"
+            marked = "await " + marked
+        }
+
+        if function.isRethrows {
+            effects += " rethrows"
+            marked = "try " + marked
+        } else if let thrown = function.thrownType {
+            guard let shown = LanguageServer.writtenType(seen.apply(thrown), at: typePlace) else {
+                throw place.no("the type '\(function.name)' throws cannot be written")
+            }
+
+            effects += " throws(\(shown))"
+            marked = "try " + marked
+        }
+
+        return (effects: effects, call: marked)
+    }
+
+    /// The initializer of a class's base that a new one of the class calls:
+    /// of those it can, the one with the fewest parameters (#4466). None for
+    /// one that takes nothing, or where the base has none.
+    static fn initializerAbove(_ place: RefactoringPlace, _ plan: EditPlan, _ node: SyntaxNode, _ parts: TypeDeclarationParts, _ type: NamedTypeSymbol) throws(LspError) -> ForwardedCall? {
+        guard let base = type.superclass else {
+            return none
+        }
+
+        let isElsewhere = !LanguageServer.isInModule(base.originalDefinition, of: place.document)
+        let known = base.originalDefinition.members(named: "init").compactMap({ $0 as? FunctionSymbol })
+        var callable = known.filter { each in
+            each.declaredAccessibility != .Private && !(isElsewhere && each.declaredAccessibility == .Internal) && each.typeParameters.isEmpty && !each.parameters.contains(where: { $0.isVariadic })
+        }
+
+        callable.sort(by: { $0.parameters.count < $1.parameters.count })
+        guard let chosen = callable.first else {
+            if known.isEmpty {
+                return none
+            }
+
+            throw place.no("no initializer of '\(base.name)' can be called with what this one is given")
+        }
+
+        if chosen.parameters.isEmpty && !chosen.isAsync && chosen.thrownType == none {
+            return none
+        }
+
+        let typePlace = TypePlace.inside(node, place.source.model)
+        let seen = TypeSubstitution.forType(base)
+        let own = Set(parts.members.filter({ LanguageServer.isStored(place.analysis, $0) }).map({ LanguageServer.memberName(place.analysis, $0) }))
+        let (parameters, arguments) = try LanguageServer.forwarded(place, plan, chosen, seen, at: typePlace, taken: own)
+        let (effects, call) = try LanguageServer.marked(place, chosen, seen, at: typePlace, call: "super.init(\(arguments.joined(separator: ", ")))")
+        return ForwardedCall(parameters: parameters, effects: effects, call: call)
+    }
+
+    /// A method of a class above, written again to call that one.
+    static fn override(_ place: RefactoringPlace, _ plan: EditPlan, _ function: FunctionSymbol, _ seen: TypeSubstitution, at typePlace: TypePlace, isPublic: Bool) throws(LspError) -> String {
+        let name = SyntaxFacts.writtenMember(function.name)
+        if !function.typeParameters.isEmpty {
+            throw place.no("'\(function.name)' is generic, and such a method cannot be overridden")
+        }
+
+        let (parameters, arguments) = try LanguageServer.forwarded(place, plan, function, seen, at: typePlace)
+
         // Where a value is of the class, its method is this one now.
         let tag = "override \(plan.standsFor.count)"
         plan.standsFor[LanguageServer.placeOf(place.analysis, function).text] = tag
@@ -591,22 +674,9 @@ extension LanguageServer {
         let attributes = (function.hasAttribute("MainActor") ? "@MainActor " : "") + (function.hasAttribute("discardable") ? "@discardable " : "")
         var head = "\(attributes)\(access)override \(function.isUnsafe ? "unsafe " : "")fn \(EditPlan.declaring(tag, name))(\(parameters.joined(separator: ", ")))"
         var call = "super.\(name)(\(arguments.joined(separator: ", ")))"
-        if function.isAsync {
-            head += " async"
-            call = "await " + call
-        }
-
-        if function.isRethrows {
-            head += " rethrows"
-            call = "try " + call
-        } else if let thrown = function.thrownType {
-            guard let shown = LanguageServer.writtenType(seen.apply(thrown), at: typePlace) else {
-                throw place.no("the type '\(function.name)' throws cannot be written")
-            }
-
-            head += " throws(\(shown))"
-            call = "try " + call
-        }
+        let marked = try LanguageServer.marked(place, function, seen, at: typePlace, call: call)
+        head += marked.effects
+        call = marked.call
 
         if function.isAbstract {
             call = "fatalError(\"'\(function.name)' is not written yet\")"

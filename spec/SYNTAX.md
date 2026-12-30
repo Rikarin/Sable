@@ -353,7 +353,8 @@ to a shallower one: that takes unwrapping.
 T?                  // optional
 T!                  // implicitly-unwrapped optional (interop only, discouraged)
 T&                  // reference (machine address); the one way to write one
-T&<u32>             // relative reference, 4-byte offset from the field
+T&<u32>             // relative reference, 4-byte offset from the field; a u8
+                    // or a u16 is a narrower one, and no other width is (S3684)
 T&<u16 in pool>     // relative reference from a named pool base: planned (S3003)
 T&?                 // optional reference
 T[]                 // the array: on the heap, grows and shrinks, copy-on-write;

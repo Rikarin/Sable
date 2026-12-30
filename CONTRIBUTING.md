@@ -309,7 +309,10 @@ of the directory). Its layout ([docs/06 §6.4](docs/06-runtime-and-stdlib.md)):
   example where useful. `sable test --doc lib/<Module>` runs a module's
   examples as tests, as CI does for every module, and `sable test --doc
   lib/<Module>/<File>.sb` one file's: the files read from disk stand in
-  for the embedded ones of their names.
+  for the embedded ones of their names. An example is compiled as a part of
+  the module, so it passes with an internal name, or with a `match` of a
+  public union that is not `@frozen` and has no `default`, which a
+  program's own module may not write.
 
 Every file of the library is held to a coverage threshold by its own tests:
 

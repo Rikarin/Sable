@@ -1084,6 +1084,11 @@ public open class Document: Node, Equatable {
 ```
 
 - Single inheritance, multiple protocol conformance.
+- A class has its superclass's nested types and aliases as it has its members,
+  by their names inside it and as `Dog.Kind` outside, where they can be seen; one of
+  its own hides the superclass's. Those of a generic superclass are of what the
+  class gives it: `D.Item` is Int where `class D: Base<Int>` and `Base<T>`
+  has `alias Item = T`.
 - `required init` is one every subclass has: a subclass that declares an
   initializer, and so inherits none, declares each of its superclass's
   `required` ones too, `required` again (S3145). Only a `required`
@@ -2311,8 +2316,10 @@ then each place is given its element, left to right, as by an assignment of
 its own: an element is converted to its place's type, and what the places
 are typed tells a tuple written out what its literals are (`(small, _) = (1,
 2)` with `small: U8`). The right side must be a tuple of the same shape
-(S3004), and only `=` takes a tuple apart (S3010). An element that is not
-such a place is named (S3010). A `let` declared with no value may be one of
+(S3004), and a place's label, `(x: a, y: b) = pair()`, is the element's where both
+have one: a label says nothing of the order, and is never changed (S3004). Only
+`=` takes a tuple apart (S3010). An element that is not such a place is named
+(S3010). A `let` declared with no value may be one of
 the places, and the rule of §3 holds: each place counts as its assignment.
 `_` is no expression anywhere else.
 
@@ -3098,7 +3105,13 @@ true (S3240 warns).
 
 A plain `as` does not look into an optional: `n as Int?` and `dog as Animal?`
 wrap, and `n as U8` of an `Int?` is refused (S3066). Unwrap it first, or ask
-with `as?` or `as!`.
+with `as?` or `as!`. A number converted to an optional of another is converted
+and then wrapped: `i as Int?` of an I32.
+
+Nor does a plain `as` ask what a union, an existential or a type parameter's
+value holds: `u as Int` of an `Int | String` and `x as Int` of an `any Any` are
+refused alike (S3066), and `as?` and `as!` ask. To what every value of the type is,
+it converts: `u as any Any`, `u as (Int | String | Bool)`.
 
 Of an optional, `is`, `as?`, `as!` and the patterns `is T` and `let x as T` ask
 of the value it holds: `none` is no `T`, and `as!` of it traps.

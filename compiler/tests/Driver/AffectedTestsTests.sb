@@ -154,9 +154,55 @@ fn aFilterTooLongRunsTheWholeHarness() throws {
     })
 }
 
+/// A file that is in another module now (#3060): the tests of the module it
+/// left, which no file declares, on every system, though the file is for one
+/// now.
+@test
+fn aFileInAnotherModuleSelectsTheTestsOfTheOneItLeft() throws {
+    try skip(if: !hasGit(), "no git to make a repository with")
+    try withTemporaryDirectory({ root in
+        let app = try affectedRepository(root)
+        try affectedEdit(app, "src/lexer.sb", "module Lexer\n\n", "module Scanner\n\n#if os(windows)\n")
+        try affectedEdit(app, "src/lexer.sb", "    return 1\n}\n", "    return 1\n}\n#endif\n")
+        let tests = try affectedSelection(app).tests(false)
+        expect(tests.map({ $0.unit.name }) == ["CheckerTests", "LexerTests", "ParserTests"], "\(tests.map({ $0.unit.name }))")
+        for test in tests {
+            expect(test.reason == "src/lexer.sb" && test.platforms.isEmpty, "\(test.reason) \(test.platforms)")
+        }
+    })
+}
+
+/// A reach whose code is in the module a file left.
+@test
+fn aReachIsReachedByAFileThatLeftItsModule() {
+    let files = [
+        declarationsOf("src/emit.sb", "module Back\n\nstruct Emitter {}\n"),
+        declarationsOf("src/lower.sb", "module Front\n\nstruct Lower {}\n"),
+    ]
+    let reach = ReachScope(packageName: "cc", code: PathPatterns(directory: "", patterns: ["src/emit.sb"]), tests: PathPatterns(directory: "", patterns: ["tests/"]), named: ["tests/"], files: files)
+    let left = TestReaches.reached(reach, [AffectedChange(path: "src/lower.sb", goneModule: "Back")])
+    expect(left?.how == "it is gone from Back, which the code it names is in", left?.how ?? "not reached")
+    expect(TestReaches.reached(reach, [AffectedChange(path: "src/lower.sb", goneModule: "Other")]) == none)
+}
+
+/// The texts of files as they were are read by one git, whatever is in them.
+@test
+fn theTextsOfABaseAreReadAtOnce() throws {
+    try skip(if: !hasGit(), "no git to make a repository with")
+    try withTemporaryDirectory({ root in
+        let app = try affectedRepository(root)
+        try writeUnder(root, "app/src/größe a.sb", "// ü missing\n\nmodule A")
+        try writeUnder(root, "app/src/empty.sb", "")
+        _ = try affectedGit(app, ["add", "."])
+        _ = try affectedGit(app, ["commit", "-q", "-m", "more"])
+        let texts = try AffectedScopes.texts(app, "HEAD", ["src/größe a.sb", "src/none.sb", "src/empty.sb", "ci/build.sh"])
+        expect(texts == ["src/größe a.sb": "// ü missing\n\nmodule A", "src/empty.sb": "", "ci/build.sh": "sable test\n"], "\(texts)")
+    })
+}
+
 /// A file's declarations, read as 'sable test --affected' reads them.
 fn declarationsOf(_ path: String, _ text: String) -> FileDeclarations =>
-    .of(path, SourceFile(path, .parse(text, AffectedScopes.parseOptions)), FileDeclarations.generatorAttributes())
+    .of(path, .read(text, graphed: true), FileDeclarations.generatorAttributes())
 
 /// The files of a code generator (#629): what the entry names, an extension
 /// whose member it writes, and a file a generator writes from; not a file
@@ -182,6 +228,98 @@ fn theCodeGeneratorIsWhatItsEntryReaches() {
 
     expect(names == ["src/emit.sb", "src/lower.sb", "src/used.sb", "src/equatable.sb", "src/kinds.sb"], "\(names)")
     expect(reached[1] == "src/emit.sb names Lower", reached[1] ?? "")
+}
+
+/// An extension with type parameters, of an array, a slice or an inline
+/// array is followed as any is, by its members and its conformances
+/// (#3058); one of an element type the closure does not reach, whose members
+/// it writes, is not, and one of a type parameter is, whatever is named as
+/// the parameter is.
+@test(arguments: [
+    ("extension Int[] {\n    public fn total() -> Int => 1\n}", "it extends Int[] with total"),
+    ("extension<Element> Element[] {\n    public fn total() -> Int => 1\n}", "it extends Element[] with total"),
+    ("extension<Lint: Comparable & Holder<Int[]>, let N: Int> Lint[N] {\n    public var total: Int => 1\n}", "it extends Lint[N] with total"),
+    ("extension<T> T[:] where T: Equatable {\n    public fn total() -> Int => 1\n}", "it extends T[:] with total"),
+    ("extension Used[]: Shown {}", "it extends Used[] with what is used unnamed"),
+    ("extension<T: Shown> T[:]: Shown {}", "it extends T[:] with what is used unnamed"),
+    ("extension Used {\n    public operator + (a: Used, b: Used) -> Used => a\n}", "it extends Used with what is used unnamed"),
+    ("extension<T> Used<T> {\n    init(_ a: T) {}\n}", "it extends Used<T> with what is used unnamed"),
+    ("extension Used.Part {\n    fn total() -> Int => 1\n}", "it extends Used.Part with total"),
+    ("extension<T> T[] {\n    public fn other() -> Int => 1\n}", ""),
+    ("extension Lint[] {\n    public fn total() -> Int => 1\n}", ""),
+])
+fn anExtensionIsFollowedWhateverItExtends(_ text: String, _ expected: String) {
+    let files = [
+        declarationsOf("src/entry.sb", "module Back\n\nfn run(_ u: Used) -> Int => u.items.total()\n"),
+        declarationsOf("src/used.sb", "module Back\n\nstruct Used {\n    let items: Int[]\n}\n"),
+        declarationsOf("src/lint.sb", "module Back\n\nstruct Lint {\n}\n"),
+        declarationsOf("src/added.sb", "module Back\n\n\(text)\n"),
+    ]
+    let reached = TestReaches.closure(files, [0])
+    expect((reached[3] ?? "") == expected, reached[3] ?? "not reached")
+}
+
+/// A file is read as every system builds it (#3059): the imports, dotted
+/// names, attributes, declarations and extensions of each branch, of an
+/// '#if' in another too, and of what is in the holes of a string.
+@test
+fn aFileIsReadInEveryBranch() {
+    let source = AffectedSource.read("""
+        module Net
+
+        public import Base
+        #if os(windows)
+        import Win.Sockets as W
+
+        fn opened() -> Int {
+            return Nest.A.f()
+        #elseif os(linux)
+        import Linux.{poll as wait, epoll}
+
+        fn opened() -> Int {
+            return "\\(Nest.B.f("\\(Nest.C.f())"))".count
+        #else
+        #if arch(wasm32)
+        import Wasi
+        #endif
+        fn opened() -> Int {
+            #error("no sockets here")
+        #endif
+        }
+
+        #if false
+        @test
+        fn never() {}
+
+        extension Int[] {
+            fn total() -> Int => 1
+        }
+        #endif
+
+        struct After {}
+
+        """, graphed: true)
+    expect(source.moduleName == "Net")
+    expect(source.imports == ["Base", "Win.Sockets", "Linux", "Wasi"], "\(source.imports)")
+    expect(source.aliased == ["Win.Sockets"], "\(source.aliased)")
+    expect(source.handing.map({ $0.given }) == ["Base"])
+    expect(source.references.isSuperset(of: Set(["Nest.A.f", "Nest.B.f", "Nest.C.f"])), "\(source.references)")
+    expect(source.hasTests)
+    expect(source.declared == Set(["opened", "never", "After"]), "\(source.declared)")
+    require(source.extensions.count == 1)
+    expect(source.extensions[0].members == Set(["total"]))
+}
+
+/// What an 'alias' and a 'const' declare is followed as what the other
+/// declarations do.
+@test(arguments: ["alias Part = Int", "const Part = 1", "let Part = 1", "public union Part {}"])
+fn aDeclarationIsFollowedWhateverItDeclares(_ text: String) {
+    let files = [
+        declarationsOf("src/entry.sb", "module Back\n\nfn run() {\n    show(Part)\n}\n"),
+        declarationsOf("src/part.sb", "module Back\n\n\(text)\n"),
+    ]
+    let reached = TestReaches.closure(files, [0])
+    expect(reached[1] == "src/entry.sb names Part", reached[1] ?? "not reached")
 }
 
 /// A name of a module the file sees only through another's 'public import'
@@ -250,6 +388,49 @@ fn aLockFileIsComparedByPackage() {
     more.append(LockedPackage(name: "new", version: Version(1, 0, 0), source: "registry", checksum: "ff", dependencies: []))
     let added = AffectedScopes.lockDifference(before, more)
     expect(added == Set<String>(["new"]), "\(added)")
+}
+
+/// Code of a system that is not the one selected on (#3059): its tests, and
+/// the reach whose code uses it. Of two systems, one is not the machine's.
+@test(arguments: ["linux", "windows"])
+fn codeOfAnotherSystemIsSeen(_ system: String) throws {
+    try skip(if: !hasGit(), "no git to make a repository with")
+    try withTemporaryDirectory({ root in
+        let app = try affectedRepository(root)
+        try writeUnder(root, "app/package.sb", "import Sable.Build\n\nlet manifest = Package {\n    name: \"app\",\n    version: \"0.1.0\",\n    tests: TestSelection { reaches: [TestReach { code: [\"src/checker.sb\"], tests: [\"tests/FormatTests.sb\"] }] },\n}\n")
+        try writeUnder(root, "app/src/checker.sb", "module Checker\n\nimport Parser\n\npublic fn check() -> Int {\n    #if os(\(system))\n    return native()\n    #else\n    return 3\n    #endif\n}\n")
+        try writeUnder(root, "app/src/native.sb", "module Checker\n\n#if os(\(system))\nfn native() -> Int {\n    return 3\n}\n#endif\n")
+        try writeUnder(root, "app/src/own.sb", "module Own\n\nimport Sable.Testing\n\n#if os(\(system))\n@test\nfn holds() {}\n#endif\n")
+        _ = try affectedGit(app, ["add", "."])
+        _ = try affectedGit(app, ["commit", "-q", "-m", "native"])
+        try affectedEdit(app, "src/native.sb", "return 3", "return 2 + 1")
+        try affectedEdit(app, "src/own.sb", "holds()", "held()")
+        let selection = try affectedSelection(app)
+        expect(selection.reached.map({ $0.reason }) == ["src/native.sb selects tests/FormatTests.sb (src/checker.sb names native)"], "\(selection.reached.map({ $0.reason }))")
+        let tests = selection.tests(false).map { "\($0.unit.name) \($0.platforms)" }
+        expect(tests == ["Own [\"\(system)\"]", "CheckerTests [\"\(system)\"]", "FormatTests []"], "\(tests)")
+    })
+}
+
+/// Each file is read once (#3061): to tell its module, for its unit, and for
+/// the graph of a reach's code, whatever else has it.
+@test
+fn eachFileIsReadOnce() throws {
+    try withTemporaryDirectory({ root in
+        try writeUnder(root, "app/package.sb", "import Sable.Build\n\nlet manifest = Package {\n    name: \"app\",\n    version: \"0.1.0\",\n    tests: TestSelection { programs: [\"tests/one\"], reaches: [TestReach { code: [\"src/a.sb\"], tests: [\"tests/ATests.sb\"] }] },\n}\n")
+        try writeUnder(root, "app/src/a.sb", "module A\n\npublic fn a() {}\n")
+        try writeUnder(root, "app/src/b.sb", "module B\n\npublic fn b() {}\n")
+        try writeUnder(root, "app/src/main.sb", "module Main\n\nimport A\n\nfn main() {\n    a()\n}\n")
+        try writeUnder(root, "app/tests/ATests.sb", affectedTest("A", "true"))
+        try writeUnder(root, "app/tests/one/one.sb", affectedTest("B", "true"))
+        let app = Path.join(root, "app")
+        let workspace = try Workspace.load(app)
+        let sources = AffectedSources()
+        let scope = try AffectedScopes.of(app, workspace.root, workspace.members, sources)
+        expect(scope.units.count >= 5, "\(scope.units.map({ $0.name }))")
+        expect(scope.reaches[0].files.count == 3, "\(scope.reaches[0].files.map({ $0.path }))")
+        expect(sources.reads == 5, "\(sources.reads)")
+    })
 }
 
 /// What a dependency hands on ('isPublic: true', #6583) runs its generators

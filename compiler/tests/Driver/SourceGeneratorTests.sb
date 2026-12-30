@@ -15,6 +15,7 @@ import Compiler.SIL
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
+import Sable.Generators
 import Sable.Testing
 
 /// A generator that writes what it was given into the file it writes, as
@@ -589,4 +590,60 @@ fn theModulesWithGeneratorsAreKnownByTheirFiles() {
     expect(LibraryGenerators.modules.map { $0.moduleName } == LibraryGenerators.files().map { $0.0 })
     expect(LibraryGenerators.modules.contains(where: { $0.moduleName == "Sable.Localization" }))
     expect(LibraryGenerators.moduleOfGenerator("Sable.Core/Array.sb") == none)
+}
+
+/// (#4020) A declaration with the attribute twice starts two runs, each given
+/// its own; a package generator has the declaration once, with the first.
+@test
+fn eachAttributeStartsARunOfItsOwn() {
+    let generators = generatorSet("generators/twice.sb", #"""
+        module Twice
+
+        import Sable.Generators
+
+        @generator("named")
+        fn named(_ d: Declaration, into output: inout Output) {
+            output.add(file: "\(d.name)\(d.trigger.arguments[0].string!).sb", "// \(d.attributes.count)\n")
+        }
+
+        @generator("listed")
+        fn listed(_ pkg: Package, into output: inout Output) {
+            output.add(file: "Listed.sb", "// \(pkg.declarations.map({ "\($0.name) \($0.trigger.arguments[0].string!)" }).joined(separator: ", "))\n")
+        }
+        """#)
+    let result = generatedFrom(generators, ["module App\n\n@named(\"first\")\n@listed(\"a\")\n@named(\"second\")\n@listed(\"b\")\nstruct S { }\n"])
+    require(generatorMessages(result).isEmpty, "\(generatorMessages(result))")
+    expect(result.files.map({ $0.fileName }).toArray() == ["Listed.sb", "Sfirst.sb", "Ssecond.sb"])
+    expect(commentsOf(result, "Listed.sb") == "// S a")
+}
+
+/// (#3941) A script's declarations are in 'Main', which its generators are
+/// told, and what they write goes there.
+@test
+fn aScriptsDeclarationsAreInMain() {
+    let generators = generatorSet("generators/echo.sb", echoGenerator)
+    let result = generatedFrom(generators, ["import Sable.Text\n\n@echo\nstruct S { }\n\nprint(1)\n"])
+    require(result.files.count == 1, "\(generatorMessages(result))")
+    expect(result.files[0].text.contains("\nmodule Main\nimport Sable.Text\n"), result.files[0].text)
+    expect(commentsOf(result, "S.echo.sb").hasPrefix("// struct S in Main "))
+}
+
+/// (#4019) Mappings are kept in order, but those that are not in the text or
+/// overlap one before them, the first of which is said.
+@test
+fn mappingsAreApartAndInTheText() {
+    fn at(_ start: Int, _ length: Int) -> SourceMapping => SourceMapping(start: start, length: length, path: "a", line: 0, character: 0, endLine: 0, endCharacter: 0)
+    let (kept, problem) = SourceGenerators.apart([at(6, 4), at(0, 3), at(3, 3)], 10)
+    expect(kept.map({ $0.start }).toArray() == [0, 3, 6])
+    expect(problem == none)
+
+    let (apart, overlaps) = SourceGenerators.apart([at(5, 2), at(0, 6)], 10)
+    expect(apart.map({ $0.start }).toArray() == [0])
+    expect(overlaps?.contains("overlaps") ?? false)
+
+    for past in [at(.max, 1), at(1, .max), at(8, 3), at(11, 0)] {
+        let (left, why) = SourceGenerators.apart([past, at(0, 1)], 10)
+        expect(left.map({ $0.start }).toArray() == [0])
+        expect(why?.contains("not in its text") ?? false)
+    }
 }

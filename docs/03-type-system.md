@@ -601,7 +601,8 @@ Mitigations, in the order they should be implemented:
 A `where` clause is about a type parameter, or an associated type of one. One
 that names none, `where Int: P`, is an error (S3679), as is a function's or a
 type's about a type made of a parameter, `where T[]: P`; an extension's is
-asked of the type it extends.
+asked of the type it extends. So is one that no type can meet beside the others,
+`where T == Int, T == String`, or beside what a protocol asks.
 
 A generic parameter constrained to an integer type, `N: Int`, is a value
 parameter: it stands for a number rather than a type, is given one as
@@ -856,6 +857,9 @@ fn f(x: Int | String | None) {
 ```
 
 Narrowing is tracked per-binding in a flow lattice over the union's case set.
+A test that fails takes its cases out, and what may be `none` may be so still: an
+`Int | String | None` that is no `Int` is a `String?`, and one that is no `Int?`,
+which `none` is too, a `String`.
 
 **What a test said holds until the binding may have been written.** A `let` and a
 parameter passed by value never are. Of any other binding it ends:

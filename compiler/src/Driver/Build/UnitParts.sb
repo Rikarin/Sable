@@ -70,8 +70,10 @@ final class UnitPartsContext {
     /// What says a part's object was compiled, written once it is: a line
     /// for what the shared part's unit registers, which writing
     /// the part names (SilUnitInfo.registers), then the functions it names
-    /// and does not have, a line each (EmittedIr.names). Touched by each
-    /// build that uses it ('markUsed').
+    /// and does not have, a line each (EmittedIr.names), and after a tab each
+    /// record of a type it takes of the shared part, or the shared part has
+    /// for the others (EmittedIr.tables). Touched by each build that uses
+    /// it ('markUsed').
     fn markerPath(_ key: String) -> String => Path.join(directory, key + ".part")
 
     /// The functions a part kept names and does not have.
@@ -80,7 +82,17 @@ final class UnitPartsContext {
             return []
         }
 
-        return lines[1...].filter({ !$0.isEmpty })
+        return lines[1...].filter({ !$0.isEmpty && !$0.hasPrefix("\t") })
+    }
+
+    /// The records of types a part kept takes of the shared part, or the
+    /// shared part, kept, has for the others.
+    fn tablesOf(_ key: String) -> String[] {
+        guard let lines = try? File.readLines(markerPath(key)), lines.count > 1 else {
+            return []
+        }
+
+        return lines[1...].filter({ $0.hasPrefix("\t") }).map({ String($0.dropFirst(1)) })
     }
 
     /// Whether a part's object is kept.
@@ -163,6 +175,7 @@ final class PartsCompiler {
         let marker = context.markerPath(part.key)
         var lines = [part.file.isEmpty ? registers ?? "" : ""]
         lines.append(contentsOf: partModule.names)
+        lines.append(contentsOf: partModule.tables.map({ "\t" + $0 }))
         let said = lines.joined(separator: "\n")
         let partName = part.file.isEmpty ? name : "\(name) \(part.file)"
         // What the object names itself by is of its key, which its unit's
@@ -783,7 +796,26 @@ struct UnitParts {
         var parts: (part: UnitPart, ir: EmittedIr?)[] = []
         var written: (file: String, key: String)[] = []
         // Which are kept, asked once: one compiled meanwhile stays written.
-        let kept = Set(planned.filter({ context.kept($0.key) }).map({ $0.key }))
+        var kept = Set(planned.filter({ context.kept($0.key) }).map({ $0.key }))
+        var first: EmittedIr? = none
+        // A library's shared part has the records of types for the others. It
+        // comes first, and one kept that takes a record it has no more is
+        // written again.
+        if !optimized && silModule.images?.exports == true, let shared = planned.first, shared.file.isEmpty {
+            facts.tables = Set()
+            if kept.contains(shared.key) {
+                facts.tables = Set(context.tablesOf(shared.key))
+            } else {
+                first = LlvmEmitter.emitUnit(silModule, debugDirectory: debugDirectory, target: target, optimized: false, sources: sources, part: EmitPart("", Set(shared.functions), copies: Set(shared.copies)), facts: facts)
+            }
+
+            for part in planned.dropFirst(1) {
+                if kept.contains(part.key) && context.tablesOf(part.key).contains(where: { !facts.tables!.contains($0) }) {
+                    kept.remove(part.key)
+                }
+            }
+        }
+
         compiling?.begin(planned.count(where: { !kept.contains($0.key) }))
         let checks = UnitParts.checking
         defer {
@@ -797,8 +829,15 @@ struct UnitParts {
             }
 
             let only = EmitPart(part.file, Set(part.functions), copies: Set(part.copies))
-            if checks {
+            // One kept is what it was with the records it took then.
+            if checks && (kept.contains(part.key) || !context.kept(part.key)) {
+                let there = facts.tables
+                if there != none && !part.file.isEmpty && kept.contains(part.key) {
+                    facts.tables = Set(context.tablesOf(part.key))
+                }
+
                 let text = LlvmEmitter.emitUnit(silModule, debugDirectory: debugDirectory, target: target, optimized: optimized, sources: sources, part: only, facts: facts).text
+                facts.tables = there
                 if let problem = UnitParts.check(context, part, text) {
                     return (parts: [], problem: problem)
                 }
@@ -820,7 +859,7 @@ struct UnitParts {
                 timings?.count("emitted: \(part.file.isEmpty ? "(shared)" : part.file)")
             }
 
-            let made = LlvmEmitter.emitUnit(silModule, debugDirectory: debugDirectory, target: target, optimized: optimized, sources: sources, part: only, facts: facts)
+            let made = part.file.isEmpty && first != none ? first! : LlvmEmitter.emitUnit(silModule, debugDirectory: debugDirectory, target: target, optimized: optimized, sources: sources, part: only, facts: facts)
             written.append((file: part.file, key: part.key))
             if let taking = compiling {
                 taking.take(part, made, registers: silModule.unit?.registers)

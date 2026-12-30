@@ -1823,6 +1823,7 @@ public struct ConformanceChecker {
             if let function = requirement as? FunctionSymbol, function.isAbstract {
                 ConformanceChecker.checkFunction(type, proto, arguments, site, function, diagnostics, hasBuiltins)
                 ConformanceChecker.checkDefaults(type, proto, function, site, diagnostics)
+                ConformanceChecker.checkOwnWitnesses(type, proto, arguments, function, site, diagnostics)
                 ConformanceChecker.checkValidate(type, proto, arguments, function, site, diagnostics)
                 continue
             }
@@ -1833,6 +1834,7 @@ public struct ConformanceChecker {
 
             if field.containingSymbol is NamedTypeSymbol {
                 ConformanceChecker.checkDefaults(type, proto, field, site, diagnostics)
+                ConformanceChecker.checkOwnWitnesses(type, proto, arguments, field, site, diagnostics)
             }
 
             if field.isAbstract {
@@ -1918,16 +1920,7 @@ public struct ConformanceChecker {
         let rule = WitnessRule(type, requirement)
         var sight = ConformanceSight(type, proto)
         let defaults = given.filter { sight.counts($0) && rule.allows($0) }
-        guard var best = defaults.first else {
-            return
-        }
-
-        for other in defaults.dropFirst(1) where Binder.moreAsked(other, best) === other {
-            best = other
-        }
-
-        guard let rival = defaults.first(where: { $0 !== best && Binder.moreAsked(best, $0) !== best }),
-            let one = best.containingSymbol as? ExtensionSymbol, let two = rival.containingSymbol as? ExtensionSymbol else {
+        guard let (best, rival) = ConformanceChecker.rivals(defaults), let one = best.containingSymbol as? ExtensionSymbol, let two = rival.containingSymbol as? ExtensionSymbol else {
             return
         }
 
@@ -1945,6 +1938,75 @@ public struct ConformanceChecker {
             site.at,
             "'\(site.name)' has two defaults for '\(proto.name)''s '\(requirement.name)', of 'extension \(proto.name)\(ConformanceChecker.asked(one))' and of 'extension \(proto.name)\(ConformanceChecker.asked(two))', "
             + "and neither extension asks all that the other does: declare its own '\(requirement.name)'"
+        )
+    }
+
+    /// Of what extensions give alike, the one whose extension asks most and
+    /// the first it asks no more than; none where it asks more than each.
+    static fn rivals(_ given: Symbol[]) -> (best: Symbol, rival: Symbol)? {
+        guard var best = given.first else {
+            return none
+        }
+
+        for other in given.dropFirst(1) where Binder.moreAsked(other, best) === other {
+            best = other
+        }
+
+        return given.first(where: { $0 !== best && Binder.moreAsked(best, $0) !== best }).map({ (best: best, rival: $0) })
+    }
+
+    /// Of the members that extensions of the type itself give it for one
+    /// requirement, an array's and an optional's too, the one of the
+    /// extension that asks most is its witness, as it is the one used
+    /// directly; where none asks all the others do, nothing says which
+    /// (#6650).
+    static fn checkOwnWitnesses(
+        _ type: NamedTypeSymbol,
+        _ proto: NamedTypeSymbol,
+        _ arguments: TypeSubstitution,
+        _ requirement: Symbol,
+        _ site: ConformanceSite,
+        _ diagnostics: Compiler.Syntax.DiagnosticBag
+    ) {
+        var given: Symbol[] = []
+        for member in ConformanceChecker.findMembers(type, proto, requirement.name) where ConformanceChecker.isLike(member, requirement) {
+            let ext = member.containingSymbol as? ExtensionSymbol
+            guard let owner = ext?.extendedType ?? member.containingSymbol as? NamedTypeSymbol, owner.typeKind != .Protocol else {
+                continue
+            }
+
+            if !site.route.fits(member, requirement, proto, arguments) {
+                continue
+            }
+
+            // What the type declares itself comes first, and so does one said
+            // to be for the protocol.
+            if ext == none || (member as? FunctionSymbol)?.explicitProtocol != none {
+                return
+            }
+
+            // Those of the nearest: of a class before its base's, and of the
+            // array's own kind before a slice's.
+            if let first = given.first?.containingSymbol as? ExtensionSymbol, let ext, first.extendedType.originalDefinition !== owner.originalDefinition, !Binder.areOfOneArrayKind(first, ext) {
+                continue
+            }
+
+            given.append(member)
+        }
+
+        // Two that ask the same are one declared twice, which is said there.
+        guard given.count > 1, let (best, rival) = ConformanceChecker.rivals(given), !Binder.sameCondition(best, rival), let one = best.containingSymbol as? ExtensionSymbol,
+            let two = rival.containingSymbol as? ExtensionSymbol else {
+            return
+        }
+
+        ConformanceChecker.report(
+            diagnostics,
+            .ERR_AmbiguousOverload,
+            site.at,
+            "'\(site.name)' has two of '\(proto.name)''s '\(requirement.name)', of '\(Binder.written(one))' and of '\(Binder.written(two))', "
+            + "and neither extension asks all that the other does: give '\(site.name)' its own '\(requirement.name)'",
+            rival.declaredHere("one of the two")
         )
     }
 

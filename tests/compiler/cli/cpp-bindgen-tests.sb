@@ -346,3 +346,603 @@ fn main() throws {
     let diamond = try Diamond()
     print("\(try both.asL.asRoot.root()) \(try diamond.asRoot.root())")
 }
+//=== a-reference-cpp-writes-to-is-left-out-and-a-const-pointer-is-a-pointer
+//@ steps
+// #3052: the shim gave a temporary to 'std::string &', which C++ refuses. #4371: 'char *const'
+// was taken for a type of that name. #4371's 'const' is the parameter's own.
+sable bindgen --cpp lib.h --module Lib -o src/lib.sb --shim c/lib.cpp | -
+file src/lib.sb | grep ^//  |public (static )?fn|public init|public var|public final
+$ {python} -I native.py
+sable run -q
+//--- lib.h
+#pragma once
+#include <string>
+#include <vector>
+using Text = std::string;
+typedef int constant_t;
+inline void readInto(std::string &out) { out = "read"; }
+inline void readAlias(Text &out) { out = "read"; }
+inline void fill(std::vector<int> &out) { out.push_back(1); }
+inline void bump(constant_t &out) { out++; }
+inline int sizes(const std::string &text, const std::vector<int> &of) { return (int)(text.size() + of.size()); }
+inline std::string &kept() { static std::string text = "kept"; return text; }
+class Foo {
+public:
+    int n() const { return 7; }
+    static Foo *const only;
+    static Foo *other;
+};
+inline Foo theOnly;
+inline Foo *const Foo::only = &theOnly;
+inline Foo *Foo::other = nullptr;
+inline int constPtr(const char *const name) { return (int)std::string(name).size(); }
+inline int constFoo(Foo *const p) { return p ? p->n() : -1; }
+inline int constOfConst(const Foo *const p, const int n) { return p->n() + n; }
+inline int restricted(const char *__restrict name) { return name[0]; }
+//--- native.py
+import os, shutil, subprocess
+subprocess.run(["clang++", "-std=c++17", "-O1", "-w", "-I.", "-c", "c/lib.cpp", "-o", "lib.o"], check=True)
+made = "c/lib_c.lib" if os.name == "nt" else "c/liblib_c.a"
+subprocess.run([shutil.which("llvm-ar") or "ar", "rcs", made, "lib.o"], check=True, stdout=subprocess.DEVNULL)
+//--- c/README
+The shim goes here.
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    linkedLibraries: [
+        .library("lib_c", paths: ["c"]),
+        .library("stdc++", when: .os(.Linux)),
+        .library("c++", when: .os(.MacOS)),
+    ],
+}
+//--- src/main.sb
+module Main
+
+import Lib
+
+fn main() throws {
+    let foo = try Foo()
+    print("\(try sizes("four", [1, 2])) \(try kept()) \(try constPtr("four")) \(try constFoo(foo)) \(try constFoo(none))")
+    print("\(try constOfConst(foo, 3)) \(try restricted("A")) \(try Foo.only()?.n() ?? 0) \(Foo.other() == none)")
+    Foo.setOther(foo)
+    print(try Foo.other()?.n() ?? 0)
+}
+//=== overloads-by-integers-sable-has-one-of-are-bound-once
+//@ steps
+// #3054: both were written, and the module did not compile. Which two are alike is the target's:
+// 'long' is an 'int' on Windows, and no other type on Linux.
+sable bindgen --cpp lib.h --module Lib -o linux.sb --shim linux.cpp -- --target=x86_64-unknown-linux-gnu -nostdinc++ -isystem fake | -
+file linux.sb | grep ^//  |public fn
+sable bindgen --cpp lib.h --module Lib -o arm.sb --shim arm.cpp -- --target=aarch64-unknown-linux-gnu -nostdinc++ -isystem fake | -
+file arm.sb | grep ^//  |public fn
+sable bindgen --cpp lib.h --module Lib -o windows.sb --shim windows.cpp -- --target=x86_64-pc-windows-msvc -nostdinc++ -isystem fake | -
+file windows.sb | grep ^//  |public fn
+sable bindgen --cpp lib.h --module Lib -o src/lib.sb --shim c/lib.cpp | -
+$ {python} -I native.py
+sable run -q
+//--- lib.h
+#pragma once
+#include <cstddef>
+#include <vector>
+inline int over(int v) { return v; }
+inline int over(long v) { return (int)v + 100; }
+inline int over(long long v) { return (int)v + 200; }
+inline int over2(char v) { return v; }
+inline int over2(signed char v) { return v + 100; }
+inline int over2(unsigned char v) { return v + 200; }
+inline int over3(const std::vector<int> &v) { return (int)v.size(); }
+inline int over3(const std::vector<long> &v) { return (int)v.size() + 100; }
+inline int over4(unsigned long v) { return (int)v; }
+inline int over4(unsigned long long v) { return (int)v + 100; }
+//--- fake/cstddef
+namespace std { using size_t = decltype(sizeof(0)); }
+//--- fake/vector
+#pragma once
+#include <cstddef>
+namespace std {
+template <class T> class allocator;
+template <class T, class A = allocator<T>> class vector { public: size_t size() const; };
+}
+//--- native.py
+import os, shutil, subprocess
+subprocess.run(["clang++", "-std=c++17", "-O1", "-w", "-I.", "-c", "c/lib.cpp", "-o", "lib.o"], check=True)
+made = "c/lib_c.lib" if os.name == "nt" else "c/liblib_c.a"
+subprocess.run([shutil.which("llvm-ar") or "ar", "rcs", made, "lib.o"], check=True, stdout=subprocess.DEVNULL)
+//--- c/README
+The shim goes here.
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    linkedLibraries: [
+        .library("lib_c", paths: ["c"]),
+        .library("stdc++", when: .os(.Linux)),
+        .library("c++", when: .os(.MacOS)),
+    ],
+}
+//--- src/main.sb
+module Main
+
+import Lib
+import Sable.Interop
+
+fn main() throws {
+    print("\(try over(1 as CInt)) \(try over(1 as CLongLong)) \(try over2(1 as CUnsignedChar)) \(try over3([1, 2] as CInt[])) \(try over4(1 as CUnsignedLongLong))")
+}
+//=== a-name-the-binding-makes-is-none-of-the-headers
+//@ steps
+// #3056: 'dataCount', 'pP', 'cppError' and 'handle_' were parameters twice, and a static member's
+// functions met the methods.
+sable bindgen --cpp lib.h --module Lib -o src/lib.sb --shim c/lib.cpp | -
+file src/lib.sb | grep ^//  |public (static )?fn|public init|public var|public final
+$ {python} -I native.py
+sable run -q
+//--- lib.h
+#pragma once
+#include <string>
+#include <vector>
+inline int put(const std::string &data, std::size_t dataCount) { return (int)(data.size() * 10 + dataCount); }
+inline int pair(const std::vector<int> &p, int pP) { return (int)p.size() * 10 + pP; }
+inline int text(const char *raw, const std::string &rawC, int sbError, int error) { return (int)(std::string(raw).size() + rawC.size()) + sbError + error; }
+inline int unnamed(int, int p0) { return p0; }
+inline int color(int color) { return color + 1; }
+inline int cppFree(int cppString, const std::string &cppCall) { return cppString + (int)cppCall.size(); }
+class Dev {
+public:
+    int cpp(const std::string &cppError, int sC, const std::string &s) { return (int)(cppError.size() * 100 + s.size() * 10) + sC; }
+    static int count;
+    static int Count() { return 40; }
+    static void setCount(int v) { count = v + 1; }
+    int Handle(int handle_, int handle) { return handle_ * 10 + handle; }
+    int both(int self, const std::string &self_, int owned) { return self + (int)self_.size() + owned; }
+    int wrapping() const { return 3; }
+    int asBase() const { return 4; }
+};
+inline int Dev::count = 5;
+class Base { public: int based() const { return 6; } };
+class Derived : public Base { public: int asBase() const { return 8; } };
+class String { public: String() {} int size() const { return 9; } };
+class CppBuffer { public: int size() const { return 10; } };
+class Hashable { public: int size() const { return 11; } };
+enum class Debug { One, Two };
+inline int sizeOf(const String &String, const std::string &text) { return String.size() + (int)text.size(); }
+//--- native.py
+import os, shutil, subprocess
+subprocess.run(["clang++", "-std=c++17", "-O1", "-w", "-I.", "-c", "c/lib.cpp", "-o", "lib.o"], check=True)
+made = "c/lib_c.lib" if os.name == "nt" else "c/liblib_c.a"
+subprocess.run([shutil.which("llvm-ar") or "ar", "rcs", made, "lib.o"], check=True, stdout=subprocess.DEVNULL)
+//--- c/README
+The shim goes here.
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    linkedLibraries: [
+        .library("lib_c", paths: ["c"]),
+        .library("stdc++", when: .os(.Linux)),
+        .library("c++", when: .os(.MacOS)),
+    ],
+}
+//--- src/main.sb
+module Main
+
+import Lib
+
+fn main() throws {
+    print("\(try put("abc", 4)) \(try pair([1, 2], 3)) \(try text("a", "bc", 3, 4)) \(try unnamed(1, 2)) \(try color(1)) \(try cppFree_(1, "ab"))")
+    let dev = try Dev()
+    print("\(try dev.cpp("ab", 3, "c")) \(try dev.handle_(1, 2)) \(try dev.both(1, "ab", 3)) \(try dev.wrapping_()) \(try dev.asBase())")
+    try Dev.setCount(1)
+    print("\(try Dev.count()) \(Dev.count_())")
+    Dev.setCount_(1)
+    print("\(Dev.count_())")
+    let derived = try Derived()
+    print("\(try derived.asBase()) \(try derived.asBase_.based())")
+    print("\(try String_().size()) \(try CppBuffer_().size()) \(try Hashable_().size()) \(Debug_.Two) \(try sizeOf(String_(), "ab"))")
+}
+//=== a-constructor-cpp-does-not-have-is-not-bound
+//@ steps
+// #3051: the shim called 'new' on each of these, and did not compile.
+sable bindgen --cpp lib.h --module Lib -o src/lib.sb --shim c/lib.cpp | -
+file src/lib.sb | grep ^//  |public (static )?fn|public init|public var|public final
+$ {python} -I native.py
+sable run -q
+//--- lib.h
+#pragma once
+#include <string>
+namespace a {
+class PureDtor { public: PureDtor() {} virtual ~PureDtor() = 0; };
+inline PureDtor::~PureDtor() {}
+class Sink { public: virtual ~Sink() = default; virtual int write(int v) = 0; int write(const std::string &s) { return write((int)s.size()); } };
+class Doubles : public Sink { public: int write(int v) override { return v * 2; } using Sink::write; };
+struct Vec { float x = 1; float y = 2; };
+struct View { const Vec &vec; };
+struct Shape { explicit Shape(int) {} };
+struct Round : Shape {};
+struct Def { Def() = default; const int &k; };
+struct Gone { ~Gone() = delete; };
+struct Holds { Gone gone; int held() const { return 1; } };
+inline Sink &sink() { static Doubles made; return made; }
+}
+//--- native.py
+import os, shutil, subprocess
+subprocess.run(["clang++", "-std=c++17", "-O1", "-w", "-I.", "-c", "c/lib.cpp", "-o", "lib.o"], check=True)
+made = "c/lib_c.lib" if os.name == "nt" else "c/liblib_c.a"
+subprocess.run([shutil.which("llvm-ar") or "ar", "rcs", made, "lib.o"], check=True, stdout=subprocess.DEVNULL)
+//--- c/README
+The shim goes here.
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    linkedLibraries: [
+        .library("lib_c", paths: ["c"]),
+        .library("stdc++", when: .os(.Linux)),
+        .library("c++", when: .os(.MacOS)),
+    ],
+}
+//--- src/main.sb
+module Main
+
+import Lib
+
+fn main() throws {
+    _ = try Vec()
+    _ = try Shape(1)
+    print("\(try sink().write(4)) \(try sink().write("abc")) \(try Doubles().write(5))")
+}
+//=== a-type-is-found-where-cpp-finds-it
+//@ steps
+// #3053: each function was left out for types "these headers do not define".
+sable bindgen --cpp lib.h --module Lib -o src/lib.sb --shim c/lib.cpp | -
+file src/lib.sb | grep ^//  |public (static )?fn|public init|public var|public final
+$ {python} -I native.py
+sable run -q
+sable bindgen --cpp lib.h --module Lib --bind a::Versioned,a::makeV -o some.sb --shim some.cpp | -
+file some.sb | grep ^//  |public (static )?fn|public final
+//--- lib.h
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+namespace a {
+inline std::uint32_t u32(std::uint32_t v) { return v + 1; }
+inline std::size_t sz(std::size_t v) { return v + 1; }
+inline std::intptr_t address(const std::intptr_t &v) { return v - 1; }
+inline ::uint8_t whole(uint8_t v) { return v; }
+inline std::vector<std::uint16_t> many(const std::vector<std::uint16_t> &v) { return v; }
+struct Base { enum Mode { Off, On }; struct Part { int n() const { return 5; } }; };
+struct Middle : Base {};
+struct Derived : Middle {
+    void set(Mode m) { mode_ = m; }
+    Mode mode() const;
+    Part part() const { return Part(); }
+private:
+    Mode mode_ = Off;
+};
+inline Base::Mode Derived::mode() const { return mode_; }
+inline Derived::Mode other(Derived::Mode m) { return m == Base::On ? Base::Off : Base::On; }
+inline namespace v1 {
+class Versioned { public: Versioned() {} int v() const { return 1; } enum class Kind { A, B }; };
+inline namespace deeper { struct Deep { int d() const { return 2; } }; }
+}
+inline int useV(const Versioned &v) { return v.v(); }
+inline Versioned makeV() { return Versioned(); }
+inline a::Deep makeDeep() { return Deep(); }
+inline v1::Versioned::Kind next(a::Versioned::Kind k) { return k == Versioned::Kind::A ? Versioned::Kind::B : Versioned::Kind::A; }
+}
+//--- native.py
+import os, shutil, subprocess
+subprocess.run(["clang++", "-std=c++17", "-O1", "-w", "-I.", "-c", "c/lib.cpp", "-o", "lib.o"], check=True)
+made = "c/lib_c.lib" if os.name == "nt" else "c/liblib_c.a"
+subprocess.run([shutil.which("llvm-ar") or "ar", "rcs", made, "lib.o"], check=True, stdout=subprocess.DEVNULL)
+//--- c/README
+The shim goes here.
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    linkedLibraries: [
+        .library("lib_c", paths: ["c"]),
+        .library("stdc++", when: .os(.Linux)),
+        .library("c++", when: .os(.MacOS)),
+    ],
+}
+//--- src/main.sb
+module Main
+
+import Lib
+
+fn main() throws {
+    print("\(try u32(1)) \(try sz(2)) \(try address(3)) \(try whole(4)) \(try many([5, 6]))")
+    let derived = try Derived()
+    try derived.set_(.On)
+    print("\(try derived.mode()) \(try other(.On)) \(try derived.part().n())")
+    print("\(try useV(makeV())) \(try makeDeep().d()) \(try next(.A))")
+}
+//=== what-is-left-out-is-said-and-fields-are-properties
+//@ steps
+// #3057: none of what is listed was, and a struct of fields was a class with nothing in it.
+sable bindgen --cpp lib.h --module Lib -o src/lib.sb --shim c/lib.cpp | -
+file src/lib.sb | grep ^//  |public (static )?fn|public init|public var|public final
+$ {python} -I native.py
+sable run -q
+sable bindgen --cpp lib.h --module Lib --bind q::Dog -o some.sb --shim some.cpp | -
+file some.sb | grep ^//  |public (static )?fn|public var|public final
+//--- lib.h
+#pragma once
+#include <string>
+namespace q {
+enum class Kind : unsigned char { Small, Large };
+struct Animal { int legs() const { return 4; } };
+template <class T> struct Mixin { int mixed() const { return 1; } };
+class Dog : public Animal, public Mixin<Dog>, private std::string {
+public:
+    int bark() const { return 1; }
+    int age = 3;
+    bool operator==(const Dog &) const { return true; }
+    operator bool() const { return true; }
+    template <class T> T as() const { return T(); }
+    void log(const char *f, ...) {}
+    void gone() = delete;
+    Dog &operator=(const Dog &) = delete;
+};
+struct Plain {
+    float x = 1.5f;
+    bool on = false;
+    Kind kind = Kind::Small;
+    unsigned bits : 3;
+    const int fixed = 9;
+    int Handle = 2;
+    std::string name;
+    int numbers[2] = {1, 2};
+    const char *text = "";
+    Plain *next = nullptr;
+    struct { int inner; } unnamed;
+    union { int whole; float part; };
+    int size() const { return (int)x; }
+    int Size = 4;
+    Plain() : bits(5) {}
+private:
+    int hidden = 0;
+};
+union Either { int a; float b; };
+extern int counter;
+constexpr int limit = 5;
+void again(int v);
+void again(int v = 6);
+inline int last = 0;
+inline void again(int v) { last = v; }
+inline int lastAgain() { return last; }
+inline int many(const char *f, ...) { return 0; }
+inline int operator+(const Dog &, const Dog &) { return 0; }
+template <class T> T made() { return T(); }
+static inline int own() { return 1; }
+int never() = delete;
+}
+//--- native.py
+import os, shutil, subprocess
+subprocess.run(["clang++", "-std=c++17", "-O1", "-w", "-I.", "-c", "c/lib.cpp", "-o", "lib.o"], check=True)
+made = "c/lib_c.lib" if os.name == "nt" else "c/liblib_c.a"
+subprocess.run([shutil.which("llvm-ar") or "ar", "rcs", made, "lib.o"], check=True, stdout=subprocess.DEVNULL)
+//--- c/README
+The shim goes here.
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    linkedLibraries: [
+        .library("lib_c", paths: ["c"]),
+        .library("stdc++", when: .os(.Linux)),
+        .library("c++", when: .os(.MacOS)),
+    ],
+}
+//--- src/main.sb
+module Main
+
+import Lib
+
+fn main() throws {
+    let dog = try Dog()
+    dog.age += 4
+    print("\(dog.age) \(try dog.bark())")
+    let plain = try Plain()
+    plain.x *= 2.0
+    plain.on = true
+    plain.kind = .Large
+    plain.bits = 6
+    plain.handle_ = 7
+    plain.size_ += 1
+    print("\(plain.x) \(plain.on) \(plain.kind) \(plain.bits) \(plain.fixed) \(plain.handle_) \(plain.size_) \(try plain.size())")
+    try again()
+    print(try lastAgain())
+    try again(2)
+    print(try lastAgain())
+}
+//=== a-class-defined-outside-its-class-is-of-it
+//@ steps
+// #4369: 'Outer::Inner' was taken for a class of the namespace, and the private one bound.
+sable bindgen --cpp lib.h --module Lib -o src/lib.sb --shim c/lib.cpp | -
+file src/lib.sb | grep ^//  |public (static )?fn|public init|public var|public final
+$ {python} -I native.py
+sable run -q
+file src/lib.sb | grep ^/// C\+\+'s
+//--- lib.h
+#pragma once
+namespace a {
+class Hidden;
+class Outer {
+public:
+    class Inner;
+    enum class Mode : int;
+    int o() const { return 1; }
+    Inner inner() const;
+    static int total;
+private:
+    class Impl;
+    enum class Secret : int;
+};
+class Outer::Inner { public: int i() const { return 2; } class Deeper; };
+class Outer::Inner::Deeper { public: int d() const { return 3; } };
+class Outer::Impl { public: int j() const { return 4; } };
+enum class Outer::Mode : int { Off, On };
+enum class Outer::Secret : int { None };
+inline Outer::Inner Outer::inner() const { return Inner(); }
+inline int Outer::total = 6;
+inline Outer::Mode turned(Outer::Mode m) { return m == Outer::Mode::On ? Outer::Mode::Off : Outer::Mode::On; }
+int later();
+}
+class a::Hidden { public: int h() const { return 5; } };
+inline int a::later() { return 7; }
+//--- native.py
+import os, shutil, subprocess
+subprocess.run(["clang++", "-std=c++17", "-O1", "-w", "-I.", "-c", "c/lib.cpp", "-o", "lib.o"], check=True)
+made = "c/lib_c.lib" if os.name == "nt" else "c/liblib_c.a"
+subprocess.run([shutil.which("llvm-ar") or "ar", "rcs", made, "lib.o"], check=True, stdout=subprocess.DEVNULL)
+//--- c/README
+The shim goes here.
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    linkedLibraries: [
+        .library("lib_c", paths: ["c"]),
+        .library("stdc++", when: .os(.Linux)),
+        .library("c++", when: .os(.MacOS)),
+    ],
+}
+//--- src/main.sb
+module Main
+
+import Lib
+
+fn main() throws {
+    print("\(try Outer().o()) \(try Outer().inner().i()) \(try Deeper().d()) \(try turned(.Off)) \(try Hidden().h()) \(Outer.total()) \(try later())")
+}
+//=== one-namespace-to-bind-is-not-another-within-one
+//@ steps
+// #4370: 'other::acme' was bound as 'acme', and the shim did not compile. #4373: a name nothing
+// has gave an empty module.
+sable bindgen --cpp lib.h --module Lib --bind acme -o src/lib.sb --shim c/lib.cpp | -
+file src/lib.sb | grep ^//  |public (static )?fn|public final
+$ {python} -I native.py
+sable run -q
+sable bindgen --cpp lib.h --module Lib --bind ::acme::Real -o real.sb --shim real.cpp | -
+file real.sb | grep ^//  |public (static )?fn|public final
+sable bindgen --cpp lib.h --module Lib --bind acme::Raal -o wrong.sb --shim wrong.cpp
+sable bindgen --cpp lib.h --module Lib --bind acme::Real,acme::Raal,::other::Real,acme::Real::id -o wrong.sb --shim wrong.cpp
+sable bindgen --cpp lib.h --module Lib --bind Fake -o wrong.sb --shim wrong.cpp
+sable bindgen --cpp lib.h --module Lib --bind acme::Same -o same.sb --shim same.cpp | -
+file same.sb | grep ^//  |public final
+//--- lib.h
+#pragma once
+namespace other { namespace acme { class Fake { public: int id() const { return 2; } }; class Real { public: int no() const { return 3; } }; } }
+class Holder { public: class acme { public: int id() const { return 4; } }; };
+namespace acme {
+class Real { public: Real() {} int id() const { return 1; } class Part { public: int p() const { return 5; } }; };
+typedef Real Same;
+int far();
+}
+inline int acme::far() { return 6; }
+//--- native.py
+import os, shutil, subprocess
+subprocess.run(["clang++", "-std=c++17", "-O1", "-w", "-I.", "-c", "c/lib.cpp", "-o", "lib.o"], check=True)
+made = "c/lib_c.lib" if os.name == "nt" else "c/liblib_c.a"
+subprocess.run([shutil.which("llvm-ar") or "ar", "rcs", made, "lib.o"], check=True, stdout=subprocess.DEVNULL)
+//--- c/README
+The shim goes here.
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    linkedLibraries: [
+        .library("lib_c", paths: ["c"]),
+        .library("stdc++", when: .os(.Linux)),
+        .library("c++", when: .os(.MacOS)),
+    ],
+}
+//--- src/main.sb
+module Main
+
+import Lib
+
+fn main() throws {
+    print("\(try Real().id()) \(try Part().p()) \(try far())")
+}
+//=== a-struct-named-by-its-typedef-is-bound-by-that-name
+//@ steps
+// #4372: it was left out without a word, and what took one was of "an alias that never ends".
+sable bindgen --cpp lib.h --module Lib -o src/lib.sb --shim c/lib.cpp | -
+file src/lib.sb | grep ^//  |public (static )?fn|public init|public var|public final
+$ {python} -I native.py
+sable run -q
+//--- lib.h
+#pragma once
+namespace a {
+typedef struct { int a; int twice() const { return a * 2; } } Plain;
+typedef struct { int b; } First, Second, *FirstPointer;
+typedef enum { One = 1, Two } Kind;
+typedef struct Tagged { int c; } Tagged;
+typedef struct Opaque Opaque;
+using Alias = struct { int d; };
+inline void usePlain(Plain *p) { p->a = 4; }
+inline Plain makePlain(int a) { Plain p; p.a = a; return p; }
+inline int useSecond(const Second &s) { return s.b; }
+inline Kind useKind(Kind k) { return k == One ? Two : One; }
+inline int useTagged(const Tagged *t) { return t->c; }
+inline void useOpaque(Opaque *o) {}
+struct Holds { typedef struct { int e; } Held; Held held() const { return Held{8}; } };
+}
+//--- native.py
+import os, shutil, subprocess
+subprocess.run(["clang++", "-std=c++17", "-O1", "-w", "-I.", "-c", "c/lib.cpp", "-o", "lib.o"], check=True)
+made = "c/lib_c.lib" if os.name == "nt" else "c/liblib_c.a"
+subprocess.run([shutil.which("llvm-ar") or "ar", "rcs", made, "lib.o"], check=True, stdout=subprocess.DEVNULL)
+//--- c/README
+The shim goes here.
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    linkedLibraries: [
+        .library("lib_c", paths: ["c"]),
+        .library("stdc++", when: .os(.Linux)),
+        .library("c++", when: .os(.MacOS)),
+    ],
+}
+//--- src/main.sb
+module Main
+
+import Lib
+
+fn main() throws {
+    let plain = try Plain()
+    try usePlain(plain)
+    print("\(plain.a) \(try plain.twice()) \(try makePlain(3).a)")
+    let first = try First()
+    first.b = 5
+    let tagged = try Tagged()
+    tagged.c = 6
+    let alias_ = try Alias()
+    alias_.d = 7
+    print("\(try useSecond(first)) \(try useKind(.One)) \(try useTagged(tagged)) \(alias_.d) \(try Holds().held().e)")
+}

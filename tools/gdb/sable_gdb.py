@@ -206,15 +206,19 @@ def _canonical_name(value):
 
 _name_cache = {}
 
+# The counts of a string literal, two and immortal, whose metadata is null
+# (LlvmEmitter.stringConstantName).
+LITERAL = 1 << 32 | 2
+
 
 def _metadata_name(object_address):
     """The type name in an object's metadata: what it dynamically is; None when it is no object."""
     metadata = _word(object_address)
     if metadata == 0:
-        return None
+        return "String" if _word(object_address + 8) == LITERAL else None
     key = (_process(), metadata)
     if key not in _name_cache:
-        name = _read_cstring(_word(metadata + 8))
+        name = _read_cstring(_placed(metadata + 8))
         if name is None:
             return None
         _name_cache[key] = name
@@ -276,10 +280,21 @@ FIELD_TYPES, NULLABLE, BOOL_NICHE, CHAR_NICHE = 16, 32, 64, 128
 SPARE_TAG, WIDE_TAG, SPARE_SHIFT = 512, 1024, 32
 
 
+ELSEWHERE = 1 << 62
+
+
+def _placed(address):
+    """A pointer of an object's metadata, read: an address, but a distance in a program on Sable's shared libraries (SABLE_AT, runtime/objects.c)."""
+    linked = any(os.path.basename(objfile.filename or "").startswith("libsable-std-") for objfile in gdb.objfiles())
+    return _ref(address, _word(address)) if linked else _word(address)
+
+
 def _ref(field_address, bits):
-    """A record's pointer to data (SableRef, runtime/objects.c), read: the distance from its field, as an ELF program keeps it; 0 for none."""
+    """A record's pointer to data (SableRef, runtime/objects.c), read: the distance from its field, as an ELF program keeps it, or to a word that has the address of another image's record; 0 for none."""
     if not bits:
         return 0
+    if ELSEWHERE >> 1 < bits < ELSEWHERE << 1:
+        return _word(field_address + bits - ELSEWHERE)
     return (field_address + bits) & 0xFFFFFFFFFFFFFFFF
 
 
@@ -417,7 +432,7 @@ def _type_info(address):
 def _object_info(object_address):
     """The type metadata of an object's class; None for no object, and for the runtime's own objects."""
     metadata = _word(object_address)
-    info = _type_info(_word(metadata + 64)) if metadata else None
+    info = _type_info(_placed(metadata + 64)) if metadata else None
     return info if info is not None and info.kind == CLASS else None
 
 

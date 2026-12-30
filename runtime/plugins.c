@@ -377,7 +377,7 @@ static int64_t image_objects(int64_t image, char *list, size_t size) {
         }
 
         count++;
-        const char *name = object->type->name != NULL ? object->type->name : "?";
+        const char *name = SABLE_AT(object->type->name) != NULL ? SABLE_AT(object->type->name) : "?";
         // A value an existential holds, by its own type rather than its box's.
         if (strncmp(name, "any$box$of$", 11) == 0) {
             name += 11;

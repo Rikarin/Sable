@@ -278,10 +278,20 @@ whose COFF relocates such a difference only within a section, and on WASI,
 which has no load-time fixups to save, it holds the address. It is read with
 `sable_ref`, and a record holding one is never copied as it is. Pointers to
 code — the requirements of a witness table, a vtable, value witnesses,
-destroy and visit functions — and a type's value-witness table stay
-absolute everywhere, so a call through one costs what it did; so do a
-vtable's slots in a shape, a shape's superclass accessor and templates'
-accessors.
+destroy and visit functions — and a type's value-witness table are
+addresses in a program that is one file, so a call through one is a load and
+a jump; so are a vtable's slots in a shape, a shape's superclass accessor,
+templates' accessors and what an image registers of a type. In a program on
+shared libraries (docs/05 §5.4), and in those, all of them are distances as
+well, in the same words (#6587): a library has the tables of every type a
+program might ask about, and the loader would write to each page of them in
+every process. The runtime, compiled once for both, reads one with `SABLE_AT`,
+by a constant (`linked_images`) that is false, and folded away, in a program
+of one file; the compiler makes its own tables and the runtime's so
+(`LlvmNative.placing`, `placeTables`). Compiled code adds the distance to where
+it read it, one more addition a call, and asks nothing else: a function of
+another image, which no distance reaches, is reached through one of the table's
+own image that jumps to it (`sable.through.<name>`).
 
 - **Layout**: size, alignment and stride as the value is stored —
   natively LLVM's own numbers for the type the code uses, in the
@@ -1456,8 +1466,8 @@ try plugin.unload()     // PluginError.InUse while any of its objects is alive
   function it calls is a thunk that jumps through a slot it fills, the
   first time, by asking the program for the function by name
   (`sable_plugin_lookup`); each runtime variable it reads is read where the
-  program's is, and the few a constant record points at (a string literal's
-  metadata, the trivial types' value witnesses) are copied as it starts
+  program's is, and the few a constant record points at (the trivial
+  types' value witnesses) are copied as it starts
   (compiler/src/CodeGen/LlvmEmitterPlugins.sb). So one allocator, one
   executor and one set of registries serve both, and a value made on either
   side is freed on the other. Its types are its own: the program knows them
@@ -7889,7 +7899,8 @@ anything C cannot pass: (a) was chosen, and what it leaves out is below.
 What crosses:
 
 - **A class is a `final class` holding the object's address.** Its public
-  constructors are `init`s (not a copy's or a move's), its destructor the
+  constructors are `init`s (not a copy's or a move's, nor one C++ has deleted, nor
+  any of an abstract class), its destructor the
   `deinit`, its methods and static methods the class's, `lowerCamel` named.
   An object made in Sable or returned by value is the Sable object's to
   destroy; one returned by reference or pointer is the library's, and the Sable
@@ -7901,14 +7912,18 @@ What crosses:
 - **Overloads stay overloads**, by type and count; a parameter with a default
   gives the overload without it, and one whose type cannot cross is left to
   its default. Two that Sable would see as one (a `const` and a non-`const`
-  method) are bound once.
+  method; an `int` and a `long` on Windows) are bound once.
 - **An enum is a Sable enum** of its underlying integer, `@flags` when the
   headers give it an `operator|`.
 - **At the edge**, `std::string` and `const char *` are `String`, and a
   `std::vector` of numbers is an array, copied each way. A `const char *` that
   C++ returns is a `String?`, `none` where it is null.
+- **A public field** of a number, a `bool` or an enum is a property, read and
+  written where it is; one that is `const` is only read.
 - **Static data members** are a function to read and one to write; a static
   object is named where it is, not copied.
+- **A name that is taken** — one of Sable's, of the binding's own (`handle`), or
+  of another method — has a `_` after it: `class String` is `String_`.
 - **Exceptions never cross.** Each shim function catches what C++ throws and
   gives Sable its `what()` (or that it was no `std::exception`); the binding
   throws `CppError`. Headers read with `-fno-exceptions` throw nothing, and
@@ -7917,9 +7932,12 @@ What crosses:
 
 `--bind` names what to bind by qualified name (a namespace is all of it), so
 that a large library's subset is bound and the rest only read; without it, what
-the headers themselves declare. What is left out is listed at the end of the
-module with why: templates (`Ref<T>`, `std::function`), operators, pointers and
-references to numbers, function pointers, `void *`, unbound types and private
+the headers themselves declare. A name that nothing there has is an error. What is left out is listed at the end of the
+module with why: templates (`Ref<T>`, `std::function`), operators, unions,
+variables that are no class's, fields of any other type, functions of any number
+of arguments, `static` or deleted, what a class has of a base that is not bound, pointers and
+references to numbers, a `std::string &` or `std::vector &` a function may
+write to, function pointers, `void *`, unbound types and private
 ones, a class passed by value that has no copy, a method of an object that is
 moved from (`&&`), a base a class has more than once, and subclassing a C++
 class from Sable (a virtual method of Sable's). The shim and the headers must

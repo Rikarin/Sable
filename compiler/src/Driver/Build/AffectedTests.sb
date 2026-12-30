@@ -102,8 +102,8 @@ struct AffectedScope {
 }
 
 /// A file changed since the base, the systems it is built for (none: every
-/// one), and, for a source file now gone, the module it declared. For a
-/// lock file whose two versions were read, the packages it locks that
+/// one), and, for a source file now gone or in another module, the module it
+/// declared. For a lock file whose two versions were read, the packages it locks that
 /// changed, or that depend on one that did ('lockedChanges'): a change to
 /// one package's entry reaches what uses that package alone.
 struct AffectedChange {
@@ -433,6 +433,12 @@ struct AffectedTests {
             }
         }
 
+        // One that is in another module now: what declares or uses the module
+        // it left, as for a file that is gone.
+        if let left = change.goneModule, !change.gone {
+            found.formUnion(AffectedTests.users(all, of: left))
+        }
+
         for (packageName, patterns) in scope.generatorInputs {
             if patterns.matches(path) {
                 for unit in generatorUsers[packageName] ?? [] {
@@ -472,22 +478,8 @@ struct AffectedTests {
         // A deleted source file: what declares or uses its module is
         // touched; with its module not known, the units of the files beside
         // it.
-        if let gone = change.goneModule {
-            var modules = Set<String>()
-            for unit in all {
-                for name in unit.facts.modules {
-                    modules.insert(name)
-                }
-            }
-
-            for i in 0..<all.count {
-                let facts = all[i].facts
-                if facts.modules.contains(gone) || facts.imports.contains(gone) || facts.references.contains(where: { UnitGraph.nearest($0, { name in name == gone || modules.contains(name) }) == gone }) {
-                    found.insert(i)
-                }
-            }
-
-            return (touched: AffectedTests.ordered(found), why: none)
+        if let gone = change.goneModule, change.gone {
+            return (touched: AffectedTests.ordered(AffectedTests.users(all, of: gone)), why: none)
         }
 
         if change.gone && path.hasSuffix(".sb") {
@@ -508,6 +500,27 @@ struct AffectedTests {
         // A file still there that no unit has (a bench, a script, a
         // document) is unmapped, a source file too.
         return (touched: [], why: "\(path): no unit has it, and no TestReach names it")
+    }
+
+    /// The units that declare a module, import it or name something of it in
+    /// full, whether or not a file declares it still.
+    static fn users(_ all: AffectedUnit[], of left: String) -> Set<Int> {
+        var modules = Set<String>()
+        for unit in all {
+            for name in unit.facts.modules {
+                modules.insert(name)
+            }
+        }
+
+        var found = Set<Int>()
+        for i in 0..<all.count {
+            let facts = all[i].facts
+            if facts.modules.contains(left) || facts.imports.contains(left) || facts.references.contains(where: { UnitGraph.nearest($0, { name in name == left || modules.contains(name) }) == left }) {
+                found.insert(i)
+            }
+        }
+
+        return found
     }
 
     static fn ordered(_ found: Set<Int>) -> Int[] {
@@ -588,54 +601,29 @@ struct AffectedTests {
         return parts.joined(separator: "/")
     }
 
-    /// A unit's facts and what it holds, from its files' text: the modules
-    /// declared and imported, the dotted names written (any of which may
-    /// start with a module's), whether it declares tests or has doc
-    /// examples, and the attributes it writes.
-    static fn read(_ trees: (tree: SourceFile, text: String)[], _ modules: String[]) -> (facts: UnitFacts, hasTests: Bool, hasExamples: Bool, attributes: Set<String>) {
-        var declared = Set<String>()
-        for moduleName in modules {
-            declared.insert(moduleName)
-        }
-
+    /// A unit's facts and what it holds, from its files: the modules
+    /// declared ('modules' among them) and imported, the dotted names
+    /// written, whether it declares tests or has doc examples, and the
+    /// attributes it writes.
+    static fn read(_ sources: AffectedSource[], _ modules: String[]) -> (facts: UnitFacts, hasTests: Bool, hasExamples: Bool, attributes: Set<String>) {
+        var declared = Set(modules)
         var imports = Set<String>()
         var aliased = Set<String>()
         var references = Set<String>()
         var tests = false
         var examples = false
         var attributes = Set<String>()
-        for (tree, text) in trees {
-            let (moduleName, imported, aliases) = UnitFacts.of(tree)
-            if let name = moduleName {
+        for source in sources {
+            if let name = source.moduleName {
                 declared.insert(name)
             }
 
-            for name in imported {
-                imports.insert(name)
-            }
-
-            for name in aliases {
-                aliased.insert(name)
-            }
-
-            if text.contains("```sable") {
-                examples = true
-            }
-
-            var tokens: SyntaxToken[] = []
-            for token in tree.root.descendantTokens() {
-                tokens.append(token)
-            }
-
-            references.formUnion(UnitFacts.dottedNames(tokens))
-            for i in 0..<tokens.count {
-                if tokens[i].kind == SableKind.AtToken.raw && i + 1 < tokens.count {
-                    attributes.insert(tokens[i + 1].text)
-                    if tokens[i + 1].text == "test" || tokens[i + 1].text == "suite" {
-                        tests = true
-                    }
-                }
-            }
+            imports.formUnion(Set(source.imports))
+            aliased.formUnion(Set(source.aliased))
+            references.formUnion(source.references)
+            attributes.formUnion(source.attributes)
+            tests = tests || source.hasTests
+            examples = examples || source.hasExamples
         }
 
         return (facts: UnitFacts(modules: declared, imports: imports, references: references, aliased: aliased), hasTests: tests, hasExamples: examples, attributes: attributes)

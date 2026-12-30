@@ -37,7 +37,9 @@ extension Binder {
         let isUnchecked = syntax.uncheckedKeyword != none
         var expected: TypeSymbol? = none
         if isPlain {
-            if !core.isNumeric(target) {
+            if isUnchecked && target is OptionalTypeSymbol {
+                expected = none
+            } else if !core.isNumeric(target) {
                 expected = target
             } else if !isUnchecked && Binder.isNumberLiteral(syntax.expression) {
                 expected = target
@@ -66,18 +68,8 @@ extension Binder {
         // Between two numeric types (spec/SYNTAX.md §16): 'as' traps on a
         // value the target cannot hold, 'unchecked as' wraps or truncates.
         // Either always gives a number, so neither has a '?' or '!' form.
-        if core.isNumeric(source) && core.isNumeric(target) {
-            if !isPlain {
-                return invalidCast(syntax, operand, "'\(written)' tests what a value is, and '\(source.toDisplayString())' is always a number: convert it with 'as' or 'unchecked as'")
-            }
-
-            if source.equals(target) {
-                return BoundConversion(node, type, operand, .Identity)
-            }
-
-            let numeric = BoundConversion(node, type, operand, .Explicit)
-            numeric.isUnchecked = isUnchecked
-            return numeric
+        if !isPlain && core.isNumeric(source) && core.isNumeric(target) {
+            return invalidCast(syntax, operand, "'\(written)' tests what a value is, and '\(source.toDisplayString())' is always a number: convert it with 'as' or 'unchecked as'")
         }
 
         // A character and an integer convert through its code point: 'c as
@@ -92,16 +84,22 @@ extension Binder {
             if isUnchecked && target.equals(core.char) {
                 return invalidCast(syntax, operand, "a number that is not a Unicode scalar has no character to wrap to: convert it with 'as', which traps on one, or 'Char.fromCodePoint', which gives none")
             }
+        }
 
-            let scalar = BoundConversion(node, type, operand, .Explicit)
-            scalar.isUnchecked = isUnchecked
+        if isPlain, let scalar = scalarConversion(node, operand, target, isUnchecked) {
             return scalar
         }
 
-        // Between an enum and an integer (spec/SYNTAX.md §10): a case is the
-        // integer it names, and an integer the case that names it, or a trap.
-        if isPlain && !isUnchecked && (source.typeKind == .Enum && core.isInteger(target) || core.isInteger(source) && target.typeKind == .Enum) {
-            return BoundConversion(node, type, operand, .Explicit)
+        // 'i as Int?' of an I32: converted, and then made an optional (#2537).
+        if isPlain, !(source is OptionalTypeSymbol), let optional = target as? OptionalTypeSymbol {
+            var held = optional.underlyingType
+            while let inner = held as? OptionalTypeSymbol {
+                held = inner.underlyingType
+            }
+
+            if let scalar = scalarConversion(node, operand, held, isUnchecked) {
+                return convert(scalar, target, node)
+            }
         }
 
         // 'n as? Status': the case an integer is, or none where no case is
@@ -178,12 +176,50 @@ extension Binder {
                 }
 
                 checkCastOutcome(syntax.node, operand, syntax.type, target, written)
+                return BoundConversion(node, type, operand, .Explicit)
             }
 
-            return BoundConversion(node, type, operand, .Explicit)
+            // What an 'any P' holds is an object, or one of a class, where P
+            // says so: there is nothing to ask.
+            if holdsOnly(source, target) {
+                return BoundConversion(node, type, operand, .Explicit)
+            }
+
+            // A value that may be of another type is asked, and 'as' does not
+            // ask, of a union as of an 'any' (#2467).
+            if canBeOneAnother(source, target) {
+                return invalidCast(syntax, operand, "'\(source.toDisplayString())' is not known to be \("'\(target.toDisplayString())'".withArticle()), and 'as' does not look: ask what it holds with 'as?' or 'as!'")
+            }
         }
 
         return invalidCast(syntax, operand, "'\(source.toDisplayString())' cannot be cast to '\(target.toDisplayString())'")
+    }
+
+    /// The conversion a plain 'as' makes of one number, character or enum as
+    /// another; none where the two types are no such pair.
+    fn scalarConversion(_ node: SyntaxNode, _ operand: BoundExpression, _ target: TypeSymbol, _ isUnchecked: Bool) -> BoundExpression? {
+        let source = operand.type
+        if core.isNumeric(source) && core.isNumeric(target) {
+            if source.equals(target) {
+                return BoundConversion(node, target, operand, .Identity)
+            }
+        } else if core.isInteger(source) && target.equals(core.char) {
+            if isUnchecked {
+                return none
+            }
+        } else if !(source.equals(core.char) && core.isInteger(target)) {
+            // Between an enum and an integer (spec/SYNTAX.md §10): a case is
+            // the integer it names, and an integer the case that names it, or
+            // a trap.
+            let isEnum = source.typeKind == .Enum && core.isInteger(target) || core.isInteger(source) && target.typeKind == .Enum
+            if isUnchecked || !isEnum {
+                return none
+            }
+        }
+
+        let conversion = BoundConversion(node, target, operand, .Explicit)
+        conversion.isUnchecked = isUnchecked
+        return conversion
     }
 
     /// Whether some choice of the type parameters two types are made of makes
@@ -674,6 +710,19 @@ extension Binder {
         diagnosticBag.add(.warning(.WRN_CastAlwaysSucceeds, syntax.span, "\("'\(source.toDisplayString())'".withArticle()) is always \("'\(target.toDisplayString())'".withArticle()), so '\(written)' \(outcome)"))
     }
 
+    /// Whether an existential holds objects of the target class alone, or,
+    /// for 'AnyObject', objects alone: its protocol, or one that refines,
+    /// is limited to them.
+    fn holdsOnly(_ source: TypeSymbol, _ target: TypeSymbol) -> Bool {
+        guard let existential = source as? ExistentialTypeSymbol, existential.metatypeOf == none, ClassBound.isClass(target), !target.isError else {
+            return false
+        }
+
+        return Conversions.refines(existential.constraint, {
+            ClassBound.isClass($0) && (ClassBound.isAnyObjectProtocol(target) || conversions.classify($0, target, false) != none)
+        })
+    }
+
     /// Whether a value of one type may, as the program runs, be one of the
     /// other: false only where both are known all through, with neither
     /// converting to the other. An optional may hold the other's value, and
@@ -698,6 +747,10 @@ extension Binder {
 
         if let cases = source as? StructuralUnionTypeSymbol {
             return cases.cases.contains(where: { canBeOneAnother($0, target) })
+        }
+
+        if let cases = target as? StructuralUnionTypeSymbol {
+            return cases.cases.contains(where: { canBeOneAnother(source, $0) })
         }
 
         if Binder.noncopyableNeverHeld(source, target) != none {

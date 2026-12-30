@@ -37,6 +37,12 @@ module Compiler.SIL
 //     named<TAB>[]<TAB>bytes                      an array or an optional a box the unit makes may hold
 //                                                 (typesHeld), for 'tried', and for 'instance' of '[]'
 //     instance<TAB>[]<TAB>protocol                what arrays, slices or optionals conform to with no template (#6537)
+//     serves<TAB>0<TAB>protocol                   the standard library's unit has made the templates of its
+//                                                 generic types for it, unasked (SilUnit.serves, #6260)
+//     serves<TAB>1<TAB>protocol                   and the tables of the others: what a program asks for by it
+//     when<TAB>line                               what those ask, a line of any other kind: as if it were
+//                                                 written by each unit that wants them
+//     wants<TAB>                                  the unit asks for what is served: the program registers it
 //     fields<TAB>                                 a type's fields read from its metadata ('Type.fieldCount',
 //                                                 SilModule.fieldDescriptors): the metadata the unit given it
 //                                                 writes carries them, as it would in the program compiled
@@ -70,6 +76,19 @@ public struct NamedInstances {
     public init(_ lines: String[], told: Set<String>) {
         self.lines = lines
         self.told = told
+    }
+}
+
+/// What the standard library's unit has made unasked (SilUnit.serves).
+struct ServedByLibrary {
+    let asked: Set<String>
+    let protocols: Set<String>
+    let asks: String[]
+
+    init(_ asked: Set<String>, _ protocols: Set<String>, _ asks: String[]) {
+        self.asked = asked
+        self.protocols = protocols
+        self.asks = asks
     }
 }
 
@@ -108,6 +127,13 @@ extension SilGen {
         // it makes for them goes by what it found no template for.
         for key in untemplated {
             info.asks.insert("instance\t\(key.replacing("\u{0}", with: "\t"))")
+        }
+
+        if wantsServed {
+            info.asks.insert("wants\t")
+            for line in servedByLibrary.asks {
+                info.asks.insert(line)
+            }
         }
 
         guard let owner = unit, owner.sees != none else {
@@ -363,7 +389,106 @@ extension SilGen {
             serveOthers()
             lowerReached()
         }
+
+        answerServed()
     }
+
+    /// Whether this unit asks for what the library has made unasked.
+    var wantsServed: Bool {
+        get {
+            if servedWanted {
+                return true
+            }
+
+            let served = servedByLibrary.asked
+            servedWanted = !served.isEmpty && SilGen.protocolClosure(askedProtocols()).contains(where: { served.contains(SilGen.qualifiedName($0)) })
+            return servedWanted
+        }
+    }
+
+    /// What the library's own templates ask, of this unit's types, once the
+    /// unit asks for them.
+    fn answerServed() {
+        guard !servedAnswered, let owner = unit, wantsServed else {
+            return
+        }
+
+        servedAnswered = true
+        answer(UnitAsks(servedByLibrary.asks, { owner.owns($0) }))
+        lowerReached()
+    }
+
+    /// Makes what a program may ask of a library's types though nothing of
+    /// the library's code does (SilUnit.serves), after all that it does: which
+    /// is which is noted (SilModule.ownMade), as the first is registered only
+    /// in a program that asks.
+    fn serveUnasked() {
+        guard let owner = unit, !owner.serves.isEmpty, let info = silModule.unit else {
+            return
+        }
+
+        recordAsks(info)
+        silModule.ownMade = silModule.registrations()
+        for name in owner.serves {
+            if let protocolType = typeNamed(name), let at = protocolType.declarations.first {
+                castTarget(protocolType, at)
+            }
+        }
+
+        lowerReached()
+        templateTables()
+        lowerReached()
+        info.serves = owner.serves
+    }
+
+    /// What the standard library's unit says it has made of its own types, and
+    /// what that asks of others.
+    /// 'asked': the protocols a program asks for it by; 'protocols': all there
+    /// are templates for then.
+    var servedByLibrary: ServedByLibrary {
+        get {
+            if let known = servedRead {
+                return known
+            }
+
+            var asked = Set<String>()
+            var protocols = Set<String>()
+            var lines: String[] = []
+            for asks in unit?.asked ?? [] {
+                for line in asks.lines {
+                    if line.hasPrefix("serves\t") {
+                        let parts = line.split(separator: '\t')
+                        protocols.insert(parts[2])
+                        if parts[1] == "1" {
+                            asked.insert(parts[2])
+                        }
+                    } else if line.hasPrefix("when\t") {
+                        lines.append(line.dropFirst(5).toString())
+                    }
+                }
+            }
+
+            let made = ServedByLibrary(asked, protocols, lines)
+            servedRead = made
+            return made
+        }
+    }
+
+    /// Whether the standard library's unit has made the table of its type for
+    /// a protocol of its own, or, of a generic one, the template: whoever asks
+    /// need not. No extension of the program's conforms the type to anything,
+    /// as that may be to what refines it.
+    fn isMadeByLibrary(_ type: NamedTypeSymbol, _ protocolType: NamedTypeSymbol) -> Bool {
+        let made = servedByLibrary
+        let name = SilGen.qualifiedName(protocolType)
+        return (type.typeParameters.isEmpty ? made.asked : made.protocols).contains(name) && wantsServed && SilGen.isStandardLibraryMember(type)
+            && type.extensions.allSatisfy({ $0.conformances.isEmpty || SilGen.isStandardLibraryMember($0) })
+    }
+
+    /// Whether another image, or the library, has the template of every array
+    /// or optional a declaration is of.
+    fn isStructuralElsewhere(_ carrier: NamedTypeSymbol, _ protocolType: NamedTypeSymbol) -> Bool =>
+        isOfAnotherImage(protocolType) && isOfAnotherImage(carrier) && !isExtendedHere(carrier) || isMadeByLibrary(carrier, protocolType)
 
     /// Makes what a program linked against this unit may ask of its types,
     /// for every protocol there is here: as if the unit opened a type as
@@ -375,9 +500,13 @@ extension SilGen {
             servingOthers = false
         }
 
+        let owns = unit?.owns
+        let here = compilation.syntaxTrees.first(where: { owns?($0) ?? false })?.root
         for declared in compilation.modules {
             for member in declared.members {
-                if let protocolType = member as? NamedTypeSymbol, let at = protocolType.declarations.first, SilGen.isRecorded(protocolType) {
+                // Where it is declared is not read of another image's: that
+                // alone parsed the standard library for each package (#6588).
+                if let protocolType = member as? NamedTypeSymbol, SilGen.isRecorded(protocolType), let at = isOfAnotherImage(protocolType) ? here : protocolType.declarations.first {
                     openedProtocol(protocolType, true, true, at)
                     castTarget(protocolType, at)
                 }
@@ -448,7 +577,7 @@ extension SilGen {
             let parts = line.split(separator: '\t')
             let kind = parts[0]
             let name = parts[parts.count - 1]
-            if kind == "instance" || kind == "named" || kind == "tried" || kind == "fields" {
+            if kind == "instance" || kind == "named" || kind == "tried" || kind == "fields" || kind == "serves" || kind == "when" || kind == "wants" {
                 continue
             }
 

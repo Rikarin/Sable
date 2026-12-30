@@ -217,14 +217,14 @@ not the compiler's symbols:
 | `keyword` | How it is declared: `"struct"`, `"class"`, `"actor"`, `"union"`, `"enum"`, `"protocol"` or `"fn"` |
 | `name` | Its name, as declared but for the backticks of a keyword, which `keywordEscaped()` puts back (`typeName` adds a type's generic parameters) |
 | `container` | For a nested type or a method, the type it is in, as `Outer.Inner`; otherwise `""` |
-| `moduleName` | The module of the file it is in |
+| `moduleName` | The module of the file it is in: `Main` for a script, a file with statements and no `module` line |
 | `isPublic`, `isStatic` | Its modifiers |
 | `isPackage` | Whether every module of its package sees it: it and each type it is in is `public` or `package`. A `Member` has it too |
 | `typeParameters` | Its generic parameters' names, in order |
 | `conformances` | Its base list, each as written |
 | `allConformances` | Every protocol it conforms to, by name, its base list's and those declared elsewhere |
 | `superclass` | A class's superclass, by name, or none |
-| `trigger` | The attribute that started this run, with its arguments: an `AttributeUse` (Sable.Core's `Attribute` is the protocol an attribute type conforms to) |
+| `trigger` | The attribute that started this run, with its arguments (one written twice on a declaration starts two; a package generator is given the declaration once, with the first): an `AttributeUse` (Sable.Core's `Attribute` is the protocol an attribute type conforms to) |
 | `attributes` | Every attribute on the declaration, each an `AttributeUse` |
 | `type`, `supertypes` | A type as a `TypeRef`, with its generic parameters as its arguments, and what it derives from and conforms to, with theirs |
 | `constraints` | What a type's generic parameters must be: each `parameter`, and the `type` |
@@ -344,7 +344,9 @@ it points at the input, its line and column there, and the language server's
 rename and references of a name in it edit and find it in the input. A span
 not copied maps to its whole origin, for diagnostics alone. A rename whose
 name an input also writes outside every copied span says so, and leaves
-those to be renamed by hand. Sable.Syntax's `SourceText(mappings:)` reads
+those to be renamed by hand. Mappings are apart, in any order, and in the text:
+one that overlaps another or is past the text's end is S3234, at the attribute,
+and is left out. Sable.Syntax's `SourceText(mappings:)` reads
 the same `SourceMapping`.
 
 A message is reported at the attribute that started the run, unless it says
@@ -431,7 +433,11 @@ checked the same way:
   trigger generators. The output of a generator is never another
   generator's input, so the order generators run in cannot matter.
 
-Breaking a rule is S3230, reported at the generator's line.
+Breaking a rule is S3230, reported at the generator's line. `sable check`,
+`sable lint`, `sable test` and `sable publish` type-check the generators of the
+packages they are run for and hold them to these rules, whether or not
+anything uses them; a dependency's are compiled only where a run of them has to
+be made (§8.6).
 
 Build scripts (docs/05 §5.6) are the other way of generating code. They can
 read any file and run tools, inside a sandbox the manifest declares. A

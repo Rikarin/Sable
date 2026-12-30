@@ -977,7 +977,7 @@ void sable_release(void *pointer) {
 // on (SABLE_DYING_COUNT): some of its fields may be gone already (#1981).
 static inline void destroy_contents(SableObject *object) {
     __atomic_store_n(&object->strong, SABLE_DYING_COUNT, __ATOMIC_RELAXED);
-    object->type->destroy(object);
+    SABLE_AT(object->type->destroy)(object);
     if (__builtin_expect(__atomic_load_n(&object->strong, __ATOMIC_RELAXED) != SABLE_DYING_COUNT, 0)) {
         sable_trap("an object outlived its deinit");
     }
@@ -1023,7 +1023,7 @@ void sable_destroy_uncounted(void *pointer) {
         sable_trap("an uncounted object was shared");
     }
 
-    if (object->type->destroy != NULL) {
+    if (SABLE_AT(object->type->destroy) != NULL) {
         destroy_contents(object);
     }
 
@@ -1219,7 +1219,7 @@ void sable_release_last(void *pointer) {
         flags_set(object, SABLE_SHARED);
     }
 
-    if (object->type->destroy == NULL) {
+    if (SABLE_AT(object->type->destroy) == NULL) {
         release_freed(object);
         return;
     }
@@ -1297,7 +1297,7 @@ void *sable_release_reuse(void *pointer, int64_t size) {
     }
 
     count_release();
-    if (object->type->destroy != NULL) {
+    if (SABLE_AT(object->type->destroy) != NULL) {
         thread->release_nesting++;
         destroy_contents(object);
         if (__builtin_expect(thread->release_nesting == 1 && thread->release_deferred_count > 0, 0)) {

@@ -87,11 +87,52 @@ extension LlvmEmitter {
     // be read-only. Mach-O and ELF relocate such a difference in 64 bits;
     // COFF does only within a section, and WebAssembly has no fixups to
     // save, so those keep addresses, as the runtime built for them reads
-    // them. Pointers to code — witnesses, vtables, value witnesses — stay
-    // absolute everywhere: a call through one is as quick as before.
+    // them. Pointers to code — witnesses, vtables, value witnesses — are
+    // addresses, so that a call through one takes a load, but where images
+    // are linked: a shared library has the tables of all it might be asked
+    // for, which the loader would write to in every process
+    // (LlvmNative.placing).
 
     /// The records' types on the target.
     var records: MetadataRecords => relative ? .relative : .addressed
+
+    /// Whether the record is the shared part's, which this one, another, takes
+    /// it of: declared here. The shared part's own is said to be there for them,
+    /// and is linked so that nothing drops it. A generic type's instance is each
+    /// part's own: its metadata names methods that only a part using it has.
+    fn takesTable(_ name: String, of type: SilType, _ record: LlvmType) -> Bool {
+        guard let part, let tables = facts?.tables, LlvmEmitter.isWhole(type) else {
+            return false
+        }
+
+        let given = LlvmNative.unquoted(name)
+        if part.shared {
+            self.tables.append(given)
+            return false
+        }
+
+        if !tables.contains(given) {
+            return false
+        }
+
+        self.tables.append(given)
+        llvm.declareVariable(name, record, hidden: true)
+        return true
+    }
+
+    /// Whether the unit that declares a type has all its metadata names: one
+    /// declared, and of no type arguments.
+    static fn isWhole(_ type: SilType) -> Bool {
+        guard let declared = type as? NominalType else {
+            return false
+        }
+
+        return !declared.name.contains("$of$")
+    }
+
+    /// How such a record is linked: there though nothing in the shared part
+    /// names it.
+    fn tableLinkage(_ type: SilType) -> LlvmLinkage => part?.shared == true && facts?.tables != none && LlvmEmitter.isWhole(type) ? .HiddenKept : metadataLinkage
 
     /// Begins a constant that other units may have the like of.
     fn sharedConstant(_ name: String, _ type: LlvmType) -> LlvmInitializer => llvm.constant(name, type, linkage: metadataLinkage, inComdat: inComdat(name, metadataLinkage))
@@ -175,6 +216,10 @@ extension LlvmEmitter {
                 given.append((type: name, protocols: added))
             }
 
+            return name
+        }
+
+        if takesTable(name, of: type, records.type) {
             return name
         }
 
@@ -274,7 +319,7 @@ extension LlvmEmitter {
         let entry = typeEntryName(type, name)
         let flags = metadata.flagsIn(silModule)
         let joined = entry != none && joinsEntries ? name : none
-        let record = llvm.constant(name, records.type, linkage: metadataLinkage, inComdat: inComdat(name, metadataLinkage), with: joined)
+        let record = llvm.constant(name, records.type, linkage: tableLinkage(type), inComdat: inComdat(name, tableLinkage(type)), with: joined)
         record.open()
         record.integer(metadata.kind.value)
         record.integer(fields.count)
@@ -895,37 +940,41 @@ extension LlvmEmitter {
             (kind: .Caster, register: "sable_register_caster", made: reached(silModule.casters)),
         ]
         var made: Dictionary<String, String[]> = [:]
+        // What is registered only in a program that asks for it says so.
+        let mark = { (served: Bool) in served ? LlvmEmitter.servedMark : "" }
         for table in tables {
-            made[LlvmEmitter.registeredType(table.conformer), default: []].append("\(RegisteredKind.Table.value)\(table.protocolName.replacing("\"", with: ""))")
+            made[LlvmEmitter.registeredType(table.conformer), default: []].append("\(mark(silModule.isServed(SilModule.registration(table))))\(RegisteredKind.Table.value)\(table.protocolName.replacing("\"", with: ""))")
         }
 
         for (kind, _, each) in functions {
             for (type, function) in each {
-                made[LlvmEmitter.registeredType(type), default: []].append("\(kind.value)\(function)")
+                made[LlvmEmitter.registeredType(type), default: []].append("\(mark(silModule.isServed(function)))\(kind.value)\(function)")
             }
         }
 
         // One that may be made is kept with what it is made of, that with its own.
         var kept = Set<String>()
-        var asked = tables.map({ $0.conformer })
-        for (_, _, each) in functions {
-            asked.append(contentsOf: each.map({ $0.type }))
-        }
-
-        while let type = asked.popLast() {
-            if !LlvmEmitter.mayBeMade(type) || !kept.insert(LlvmEmitter.mangled(type)) {
-                continue
+        for served in [false, true] {
+            var asked = tables.filter({ silModule.isServed(SilModule.registration($0)) == served }).map({ $0.conformer }).toArray()
+            for (_, _, each) in functions {
+                asked.append(contentsOf: each.filter({ silModule.isServed($0.function) == served }).map({ $0.type }))
             }
 
-            let (owner, name) = LlvmEmitter.keeperOf(type)
-            guard let keeper = owner.map({ LlvmEmitter.registeredType($0) }) ?? name.map({ "#\($0)" }) else {
-                continue
-            }
+            while let type = asked.popLast() {
+                if !LlvmEmitter.mayBeMade(type) || !kept.insert(LlvmEmitter.mangled(type)) {
+                    continue
+                }
 
-            _ = typeMetadataName(type)
-            made[keeper, default: []].append("\(RegisteredKind.Kept.value)\(LlvmEmitter.mangled(type))")
-            if let of = owner {
-                asked.append(of)
+                let (owner, name) = LlvmEmitter.keeperOf(type)
+                guard let keeper = owner.map({ LlvmEmitter.registeredType($0) }) ?? name.map({ "#\($0)" }) else {
+                    continue
+                }
+
+                _ = typeMetadataName(type)
+                made[keeper, default: []].append("\(mark(served))\(RegisteredKind.Kept.value)\(LlvmEmitter.mangled(type))")
+                if let of = owner {
+                    asked.append(of)
+                }
             }
         }
 
@@ -935,15 +984,20 @@ extension LlvmEmitter {
             let name = LlvmEmitter.templateName(table.conformer)
             let record = LlvmEmitter.witnessTableSymbol(table, ".template")
             genericRecord(record, name, witnessTableName(table), accessorsName(table))
-            made["#\(name)", default: []].append("\(RegisteredKind.Template.value)\(LlvmNative.unquoted(record))")
+            made["#\(name)", default: []].append("\(mark(silModule.isServed(SilModule.registration(table))))\(RegisteredKind.Template.value)\(LlvmNative.unquoted(record))")
             generic.append((kind: .Template, record: record))
         }
 
         for (name, function) in genericDeinits(silModule) {
             let record = "\"sable.generic.deinit.\(name)\""
             genericRecord(record, name, LlvmEmitter.global(function), none)
-            made["#\(name)", default: []].append("\(RegisteredKind.Deinit.value)\(LlvmNative.unquoted(record))")
+            made["#\(name)", default: []].append("\(mark(silModule.isServed(function)))\(RegisteredKind.Deinit.value)\(LlvmNative.unquoted(record))")
             generic.append((kind: .Deinit, record: record))
+        }
+
+        let serves = servedRegistration(silModule)
+        if serves {
+            made[LlvmEmitter.servedType] = ["\(LlvmEmitter.servedMark)\(LlvmNative.unquoted(LlvmEmitter.servedRegistrations))"]
         }
 
         if made.isEmpty {
@@ -962,6 +1016,10 @@ extension LlvmEmitter {
 
         for (kind, record) in generic {
             body.call("sable_register_generic", .void, [body.integer(.i64, kind.value), body.named(record)])
+        }
+
+        if serves {
+            body.call(LlvmEmitter.servedRegistrations, .void, [])
         }
 
         body.returns()
@@ -1015,6 +1073,43 @@ extension LlvmEmitter {
         return EmittedIr(made)
     }
 
+    /// What a unit says it registers, for a program that asks for what a
+    /// library made unasked ('servedMark') or for one that does not.
+    public static fn registers(_ said: String, served: Bool) -> String {
+        let types = said.split(separator: LlvmEmitter.typeMark)
+        // The unit's function, which names what it registers (registrationsKey).
+        var left = [served ? types[0] : "\(types[0]) unserved"]
+        for type in types[1...] {
+            let parts = type.split(separator: LlvmEmitter.partMark)
+            var kept: String[] = []
+            for part in parts {
+                if !part.hasPrefix(LlvmEmitter.servedMark) {
+                    kept.append(part)
+                } else if served {
+                    kept.append(part.dropFirst(1).toString())
+                }
+            }
+
+            if kept.count > 1 {
+                left.append(kept.joined(separator: "\(LlvmEmitter.partMark)"))
+            }
+        }
+
+        return left.joined(separator: "\(LlvmEmitter.typeMark)")
+    }
+
+    /// What is before a part a unit registers only in a program that asks for
+    /// it (SilModule.isServed).
+    static var servedMark: String => "\u{1d}"
+
+    /// Among a unit's types, what is of none: the function below.
+    static var servedType: String => "!"
+
+    /// What registers the templates of every array, slice and optional that a
+    /// library made unasked, and the conformances found to have none, which
+    /// are of no type a program has left.
+    static var servedRegistrations: String => "\"sable.served.register\""
+
     /// What names the module 'registrationsUnit' makes.
     public static fn registrationsKey(_ units: String[], describes: Bool, everything: Bool, library: Bool, _ target: NativeTarget, images: SharedEdge? = none) -> String {
         // A unit's function is named by the checksum of what it registers.
@@ -1049,7 +1144,8 @@ extension LlvmEmitter {
         let align = target.arch == "wasm32" ? 4 : 8
         var declared = Set<String>()
         var elsewhere: String[] = []
-        for type in made.map({ $0.0 }).sorted() {
+        let servedFunctions = (made[LlvmEmitter.servedType] ?? SortedSet()).map({ "\"\($0)\"" }).toArray()
+        for type in made.map({ $0.0 }).sorted() where type != LlvmEmitter.servedType {
             let mangled = type.slice(from: 1, to: type.count)
             let isGeneric = type.hasPrefix("#")
             let record = llvm.native.key("\"sable.type.\(mangled)\"")
@@ -1178,8 +1274,16 @@ extension LlvmEmitter {
             }
         }
 
+        for function in servedFunctions {
+            llvm.declare(function, .void, [], linkage: .Hidden)
+        }
+
         let (body, _, _) = LlvmEmitter.begin(llvm, LlvmEmitter.unitRegistrations, .void, [], linkage: library ? .Hidden : .Internal)
         body.call("sable_register_types", .void, [body.named(first), body.named(last)])
+        for function in servedFunctions {
+            body.call(function, .void, [])
+        }
+
         if everything {
             for unit in all {
                 body.call(unit, .void, [])
@@ -1317,7 +1421,7 @@ extension LlvmEmitter {
             return none
         }
 
-        if named.isEmpty && !silModule.witnessTables.contains(where: { $0.isTemplate }) && !LlvmEmitter.asksRegistry(silModule, reachable) {
+        if named.isEmpty && !silModule.witnessTables.contains(where: { $0.isTemplate && !silModule.isServed(SilModule.registration($0)) }) && !LlvmEmitter.asksRegistry(silModule, reachable) {
             return none
         }
 
@@ -1445,18 +1549,37 @@ extension LlvmEmitter {
     /// of a program only those of every array, slice, optional or union
     /// (typeRegistration).
     fn templateRegistration(_ silModule: SilModule) -> String? {
-        let templates = silModule.witnessTables.filter({ $0.isTemplate && (!self.registersByType || LlvmEmitter.isStructuralTemplate($0)) })
+        let templates = silModule.witnessTables.filter({ $0.isTemplate && (!self.registersByType || LlvmEmitter.isStructuralTemplate($0)) && !silModule.isServed(SilModule.registration($0)) })
         if templates.isEmpty {
             return none
         }
 
-        return constructor("templates") { body in
-            for table in templates {
-                let associated = self.accessorsName(table).map({ body.named($0) }) ?? body.null()
-                let templateName = body.named(self.trapMessageName(LlvmEmitter.templateName(table.conformer)))
-                body.call("sable_register_template", .void, [templateName, body.named(self.witnessTableName(table)), associated])
-            }
+        return constructor("templates") { body in self.register(body, templates: templates) }
+    }
+
+    fn register(_ body: LlvmBuilder, templates: SilWitnessTable[]) {
+        for table in templates {
+            let associated = accessorsName(table).map({ body.named($0) }) ?? body.null()
+            let templateName = body.named(trapMessageName(LlvmEmitter.templateName(table.conformer)))
+            body.call("sable_register_template", .void, [templateName, body.named(witnessTableName(table)), associated])
         }
+    }
+
+    /// The function 'servedRegistrations' names, which the object that
+    /// registers a program's types calls; whether there is one.
+    fn servedRegistration(_ silModule: SilModule) -> Bool {
+        let templates = silModule.witnessTables.filter({ $0.isTemplate && LlvmEmitter.isStructuralTemplate($0) && silModule.isServed(SilModule.registration($0)) })
+        let untemplated = silModule.untemplated.filter({ silModule.isServed("\($0.type)\t\($0.protocolName)") })
+        if templates.isEmpty && untemplated.isEmpty {
+            return false
+        }
+
+        let (body, _, _) = helper(LlvmEmitter.servedRegistrations, .void, [], linkage: .Hidden)
+        register(body, templates: templates)
+        register(body, untemplated: untemplated)
+        body.returns()
+        keep(body)
+        return true
     }
 
     /// Whether a template is of every array, slice, optional or union, not
@@ -1485,14 +1608,17 @@ extension LlvmEmitter {
     /// conformance that no template serves (SilModule.untemplated). None for
     /// none.
     fn untemplatedRegistration(_ silModule: SilModule) -> String? {
-        if silModule.untemplated.isEmpty {
+        let own = silModule.untemplated.filter({ !silModule.isServed("\($0.type)\t\($0.protocolName)") })
+        if own.isEmpty {
             return none
         }
 
-        return constructor("untemplated") { body in
-            for (type, protocolName) in silModule.untemplated {
-                body.call("sable_register_untemplated", .void, [body.named(self.trapMessageName(type)), body.named(self.protocolDescriptorName(protocolName))])
-            }
+        return constructor("untemplated") { body in self.register(body, untemplated: own) }
+    }
+
+    fn register(_ body: LlvmBuilder, untemplated: (type: String, protocolName: String)[]) {
+        for (type, protocolName) in untemplated {
+            body.call("sable_register_untemplated", .void, [body.named(trapMessageName(type)), body.named(protocolDescriptorName(protocolName))])
         }
     }
 
@@ -1812,6 +1938,27 @@ extension FunctionEmitter {
         return false
     }
 
+    /// A function a table has: its address there or, where images are linked,
+    /// how far from there it is ('LlvmNative.placing', SABLE_AT in
+    /// runtime/objects.c), which one addition more makes the address.
+    fn loadCode(_ address: LlvmValue) -> LlvmValue {
+        if emitter.native.edge == none {
+            return builder.load(.pointer, address, facts: LoadFacts.unchanging)
+        }
+
+        return builder.call(LlvmNative.code, .pointer, [address])
+    }
+
+    /// A record that such a pointer of a table is to, which may be another
+    /// image's.
+    fn loadPlaced(_ address: LlvmValue, as name: LlvmName = .Next) -> LlvmValue {
+        if emitter.native.edge == none {
+            return builder.load(.pointer, address, facts: LoadFacts.unchanging, as: name)
+        }
+
+        return builder.call(LlvmNative.reference, .pointer, [address])
+    }
+
     /// What the 'SableRef' at the address points at: a load, and where
     /// records are relative, the distance's decoding. Each reads metadata or
     /// a witness table, which never changes ('LoadFacts.unchanging').
@@ -1861,8 +2008,8 @@ extension FunctionEmitter {
         let builder = self.builder
         let name = builder.name()
         let field = builder.partAddress(metadata, emitter.records.type, [LlvmEmitter.metadataWitnessesField])
-        let table = builder.load(.pointer, field, facts: LoadFacts.unchanging, as: name)
-        return builder.load(.pointer, builder.partAddress(table, RuntimeRecord.valueWitnesses, [witness]), facts: LoadFacts.unchanging)
+        let table = loadPlaced(field, as: name)
+        return loadCode(builder.partAddress(table, RuntimeRecord.valueWitnesses, [witness]))
     }
 
     /// Memory of a value's own, for a witness to work on, made anew each
@@ -1925,7 +2072,7 @@ extension FunctionEmitter {
             case "object_metadata" => {
                 let header = builder.load(.pointer, given(0))
                 let field = builder.partAddress(header, RuntimeRecord.objectMetadataHead, [LlvmEmitter.objectMetadataTypeField])
-                define(builtin, builder.load(.pointer, field, facts: LoadFacts.unchanging))
+                define(builtin, loadPlaced(field))
             }
 
             // A copy of the value, made by the metadata's initializeWithCopy (or moved by its initializeWithTake).
@@ -2096,7 +2243,7 @@ extension FunctionEmitter {
             case "witness_generic" => {
                 // The requirements are pointers: 4 bytes each on wasm32 (#483).
                 let offset = builder.integer(.i64, LlvmEmitter.witnessTableEntries + LlvmEmitter.pointerBytes * asked.toInt()!)
-                define(builtin, builder.load(.pointer, builder.advance(given(), by: offset, .i8), facts: LoadFacts.unchanging))
+                define(builtin, loadCode(builder.advance(given(), by: offset, .i8)))
             }
 
             // An opaque type's metadata, found where the function starts.

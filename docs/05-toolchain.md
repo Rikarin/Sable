@@ -1796,6 +1796,15 @@ in a CI or where the lock file is under review. `add`, `remove` and `update`,
 which are there to change it, take none, and neither do files named by
 themselves, which have no lock file.
 
+`--features`, `--no-default-features` and `--all-features` (§5.1) go with every
+command that compiles a package (#3079): `test`, `bench`, `fuzz`, `doc`, `lint`
+and `fix` as `build`, `run` and `check`. `sable test` builds the package's
+executables with them too, and `--affected` hands them to each package it
+tests. With files named to `test`, `bench`, `fuzz` or `doc` they are refused, as
+those are of no package, and so they are where nothing is compiled
+(`sable doc --std`, `sable fuzz --status` without `--coverage`, `--clean`
+without `--fixed`).
+
 `sable new` and `init` inside a workspace add the new package to its
 `members`, unless a glob already covers it or `exclude` names it; where
 `members` is computed rather than a literal list, they say what to add
@@ -2611,9 +2620,10 @@ selection misses.
 
 *The change* is what differs from the merge base of `HEAD` and `<base>`: the
 commits since, staged and unstaged edits, and new files git does not ignore.
-A rename is both of its paths, and a file deleted is the module it declared
-at the base. With no merge base (a shallow checkout: CI fetches with
-`fetch-depth: 0`) every test is selected, and the command says why.
+A rename is both of its paths, a file deleted is the module it declared at
+the base, and a file whose `module` line changed is both of its modules. With
+no merge base (a shallow checkout: CI fetches with `fetch-depth: 0`) every test
+is selected, and the command says why.
 
 *Units.* Each changed file maps to the unit it is part of:
 
@@ -2745,9 +2755,12 @@ generator writes, which is not followed). A file gone, whose module the
 code is in, reaches it too; and every reach naming tests is reached when
 every test is selected.
 
-*Systems.* A file whose whole body, after its module and imports, is one
-`#if os(a) || os(b)` without an `#else` is built for those systems alone, and
-what it reaches is selected on them alone.
+*Systems.* The selection is the same on every machine: a file is read in every
+branch of its `#if`s, so that what one names, imports or declares, its tests
+among them, counts whichever system or feature the branch is for. A file whose
+whole body, after its module and imports, is one `#if os(a) || os(b)` without
+an `#else` is built for those systems alone, and what it reaches is selected on
+them alone.
 
 *Output.* With `--list`, the selection and, for each test, the changed file
 that reached it, each reach reached and its tests run apart; with `--list
@@ -4049,22 +4062,37 @@ and `LibrarySymbolsTests` binds every body of the whole library against its
 own symbols.
 
 A body the program makes code of is still read from its file. What that is, and
-what it costs in a build that compiles the one unit (processor time of `sil`,
-the median of 7, of which the three-line program's is 8 ms; Windows, 29 Dec
-2026, #6260):
+what it costs in a build that compiles the one unit (processor time of `sil`, the
+median of 7 builds of each compiler by turns; x86-64 Linux, a machine with other work,
+30 Dec 2026, #6260), before the archive had the templates below and now:
 
-| program | files parsed | `sil` | for |
-|---|---:|---:|---|
-| `x as? any Debug`, `x` an `any P` | 21 | 123 ms | the templates of `Debug` of the library's generic types, which what the cast finds may be of |
-| `["a": 1, "b": 2]` | 3 | 55 ms | `Dictionary`'s and `Array`'s functions, compiled for these types |
-| `T` given as a generic function's, cast `as? any Debug` | 3 | 14 ms | a witness a protocol's extension gives, the initial value of a field |
-| `print` of an array of a derived struct | 2 | 13 ms | the array's functions, compiled for the struct |
-| a class with `==`, `<` and `hash(into:)` of its own | 1 | 10 ms | the operators its protocols give it |
-| `throws` an error union of its own; `print` of an enum | 0 | 8 to 9 ms | |
+| program | files parsed | now | `sil` | now | for |
+|---|---:|---:|---:|---:|---|
+| three lines that print one | 0 | 0 | 9 ms | 9 ms | |
+| `x as? any Debug`, `x` an `any P` | 21 | 0 | 145 ms | 13 ms | |
+| the same, of an `any Any` that holds a dictionary of sets | 93 | 12 | 971 ms | 112 ms | the functions of `Dictionary`, `Set` and `Array`, and their `Debug`, compiled for these types |
+| `T` given as a generic function's, cast `as? any Debug`, called with an `Int`, an array and a dictionary | 7 | 5 | 72 ms | 72 ms | the same of `Dictionary` and `Array` |
+| `["a": 1, "b": 2]` | 3 | 3 | 65 ms | 59 ms | `Dictionary`'s and `Array`'s functions, compiled for these types |
+| `print` of an array of a derived struct | 2 | 2 | 18 ms | 16 ms | the array's functions, compiled for the struct |
+| a class with `==`, `<` and `hash(into:)` of its own | 1 | 1 | 12 ms | 13 ms | `Hasher.combine`, compiled for what it hashes |
+| `throws` an error union of its own, and `print` of it | 1 | 1 | 14 ms | 12 ms | `print`, compiled for the union |
 
-Only the first are bodies the program has no code of its own for: the library's
-archive could have those templates, as a shared library does
-(`SilGen.isServedElsewhere`), but a static build does not ask it yet.
+Each is for a body the program has no code of its own for until it is compiled
+for the program's types, whose instances no library could have. Where
+code no one wrote is said to be, in a table or a describer the program makes of its
+own type, is told without the file parsed (`Compilation.placeOf`).
+
+What `x as? any Debug` takes of the library's types, the archive has (#6260): the
+tables of `Debug` and what it refines of its types, and the templates of its
+generic ones, arrays and optionals, which are most of what a program casts an
+`any P` to, or prints. Nothing of the library's own code asks for them, so its unit
+makes them last (`SilGen.serveUnasked`) and says so in its `.asks`: `serves`, the
+protocols, and `when`, what those templates ask of others' types, which a unit that
+casts then answers for its own. One that does says `wants`, and makes none of
+them (`SilGen.isMadeByLibrary`). They are registered only in a program some unit of
+which wants them (`IncrementalBuild.wantsServed`): what is not registered nothing
+refers to, and the linker leaves it out, so a program without a cast is no larger.
+Another protocol's templates a program still makes, of the library's files.
 
 **Dependents only.** A unit depends on the units declaring a module it
 imports or names in full (`Shapes.Square` needs no import; read off the
@@ -4689,10 +4717,9 @@ it is optimized; it is made again only for another compiler, target or
 profile. Of several builds at once that need the same one, the first makes it
 and the others wait for it.
 
-Each package's follows, after those it depends on (`SharedLibraries.all`): one
-unit, compiled as a registry package's is in a static build
-(`IncrementalBuild.build`, of its files and its dependencies' alone), and
-linked against the libraries that have the rest, every name it uses defined by
+Each package's follows, after those it depends on (`SharedLibraries.all`),
+compiled by itself (`IncrementalBuild.build`, of its files and its dependencies'
+alone) and linked against the libraries that have the rest, every name it uses defined by
 one of them (`-z defs`). The C libraries its manifest and its build script
 name are linked into it, not into the program. All of its modules are in it,
 whichever the program uses. Its entry has the library, `exports.txt`, the
@@ -4703,6 +4730,27 @@ that is not part of it, so nothing else of the source can get into the program
 (`ProgramSources.blanked`). Its files are named by the package
 and its version (`shapes-1.0.0/src/lib.sb`), not by where they are, so that
 two workspaces that use one package have one library.
+
+A registry's or git's package, with none on disk among those it depends on, is
+compiled as it is in a static build: whole, and optimized in `dev` too. One on
+disk is compiled as the program's own code is (#6588): in `dev` unoptimized, to be
+debugged, and in both profiles in parts (*Parts*, above), which are kept for
+the next build in the project's `target/<profile>/cache/shared/<package>`. After a
+change the parts it reached are compiled, and the library is linked of all of them.
+In `dev` only the bodies it reached are checked and lowered, as of the program's own
+code (`KeptParts`), where it reached nothing the library has for other images:
+the tables of its types, which are made of its declarations, and the bodies others
+copy. Where it did, and in `release`, the unit is checked and lowered whole. What the
+parts of an optimized one inline of each other is what a workspace's do.
+Like any unit, one is compiled whole the first time, and in its parts from the
+first change on, which so takes the longest.
+Of a library's parts in `dev`, the shared one has the records of the types and
+classes the package declares, and every other declares those it names
+(`ModuleFacts.tables`); a program's parts write each what they name, as the linker keeps
+of it what is reached. A record leads to those of its type's fields, and so to
+most of a package's types. A part kept that takes one the shared part has no more is
+written again. What several parts have, an instance of a generic, the link keeps once,
+and `--gc-sections` drops what only the others used.
 
 **How a program binds to it.** A program's units are compiled as in any
 separate build, optimized ones too: nothing of a library is compiled whole
@@ -4840,12 +4888,12 @@ belongs to the process alone while one runs, then while two do
 
 | | file | private memory, one | of each of two | whole run |
 |---|---|---|---|---|
-| hello, static | 155,040 | 0.5 MB | 0.2 MB | 0.4 ms |
-| hello, shared | 9,944 | 17.0 MB | 6.2 MB | 4.8 ms |
+| hello, static | 158,360 | 0.5 MB | 0.2 MB | 0.8 ms |
+| hello, shared | 12,064 | 14.4 MB | 1.4 MB | 4.2 ms |
 | edge, static | 1,157,840 | 8.2 MB | 7.3–9.3 MB | 1.8 ms |
-| edge, shared | 149,152 | 27.8 MB | 14.5 MB | 6.3 ms |
+| edge, shared, before the tables were distances (#6587) | 149,152 | 27.8 MB | 14.5 MB | 6.3 ms |
 
-The library is 112.0 MB, 96.7 MB stripped: every module, as no one program
+The library is 93.8 MB stripped: every module, as no one program
 decides which are left out. So sharing the standard library alone saves room
 only where many programs, or large ones, are installed: about a hundred like
 *edge*. Making it took about three to four minutes and 9.8 GB of memory
@@ -4854,53 +4902,76 @@ optimized (`-j 6`), two and a half minutes for `dev`.
 It is with packages that it pays. *window* lays out, draws and encodes an
 Anbu document of a text and a button. *Den* is an IDE on Anbu, its own
 library, and thirteen packages of Platform, without a line of any of them
-changed; *its tests* are a second program, which drives it with no window.
+changed; *its tests* are a second program, which drives it with no window. Those of
+Den were measured before #6587, which takes 3 to 5 % off a library.
 
 | stripped | static | shared |
 |---|---|---|
-| window | 30.7 MB | 0.4 MB |
+| window | 29.3 MB | 0.6 MB |
 | Den | 135.6 MB | 0.9 MB |
 | its tests | 142.0 MB | 1.5 MB |
-| the standard library | | 96.7 MB |
-| Anbu | | 84.9 MB |
+| the standard library | | 93.8 MB |
+| Anbu | | 83.2 MB |
 | Den's own library | | 50.1 MB |
 | thirteen packages of Platform | | 53.9 MB |
-| all | 308.2 MB | 288.3 MB |
+| all | 306.9 MB | 284.0 MB |
 
 | | static | shared |
 |---|---|---|
-| window, whole run | 6.1 ms | 16.6 ms |
-| window, private memory of each of two | 6.9 MB | 20.9 MB |
+| window, whole run, the least of 150 | 6.7 ms | 22.0 ms |
+| window, private memory of each of two | 4 to 5 MB | 10 to 12 MB |
 | its tests, started to list their names | 10.6 ms | 22.7 ms |
 | its tests, two of them at once, private memory | 320 MB | 345 MB |
 
-What is private though the file is shared, and most of the start, is
-relocations: addresses in metadata and tables, 124,000 in the standard library
-and 158,000 in Anbu, which the loader writes into 16 MB of pages as it loads
-them. They are the same for every program, however little of a library it uses.
+Most of the start, and of what is private though the file is shared, was
+relocations: addresses in metadata and tables, which the loader writes as it
+loads a library, the same for every program however little of it it uses. Those of
+tables and records are distances now, which it has nothing to write for (#6587,
+docs/06 §6.3). By the `release` profile:
+
+| relocations in the standard library | before | now |
+|---|---:|---:|
+| witness tables, value witnesses, metadata, conformances, what is registered | 88,794 | 0 |
+| constants with no name (a string literal's metadata, arrays, pointers to records) | 31,544 | 5,578 |
+| globals and the runtime's own | 4,390 | 3,333 |
+| all | 124,728 | 8,911 |
+| pages written | 1,384 | 48 |
+| all in Anbu | 160,790 | 14,527 |
+| pages written there | 1,370 | 84 |
+
+What the loader does for *window* is under a third of what it was (0.8 against 2.8 million
+cycles). What is left of the difference to a static program is mostly the program's: it
+sets up every global of its packages as it starts, where a static one has only those it
+reaches (148 against 35 million instructions).
 
 A call over the edge, of 200 million in a loop that each wait for the one before, the
 least of 7 runs, `release`; both functions multiply, add and mask:
 
 | | static | shared |
 |---|---|---|
-| a function that is not inlined | 0.82 ns | 0.80 ns |
-| the same, called inside its library | 0.81 ns | 0.82 ns |
-| an `open` method of a class of the library | 0.78 ns | 0.91 ns |
-| a function that a static program inlines | 0.23 ns | 0.80 ns |
+| a function that is not inlined | 0.78 ns | 0.77 ns |
+| the same, called inside its library | 0.78 ns | 0.77 ns |
+| an `open` method of a class of the library | 0.89 ns | 0.87 ns |
+| a function that a static program inlines | 0.22 ns | 0.76 ns |
 
 So the jump through the loader's table costs nothing that can be measured beside a
-call; not to be inlined does, of a function that does next to nothing.
+call; not to be inlined does, of a function that does next to nothing. (The `open`
+method's code is the same as before the tables of a shared library were distances; where
+the linker puts it moves its time by a tenth of a nanosecond either way.)
 
-A library is one unit, so a change to a package makes all of it again, where a
-static build cuts a workspace's package into several; the program itself is
-built again faster. In `dev`, of *window* (`-j` of 8 cores):
+A program on shared libraries is built again faster after a change to it, as it is
+linked with nothing of theirs. A change to a package costs what it does in a static
+build and the package's library linked again, which in `dev` has all its debug information.
+A static build cuts a workspace's package into several units, 17 of Anbu, and a library is
+one, so more is read back of what the last build kept. In `dev`, of *window*'s program
+without the wait (#6588, `-j` of 24 on a machine with other work, processor time beside):
 
-| | static | shared |
-|---|---|---|
-| Anbu and the program | 122 s | 192 s |
-| after a line of the program | 24.3 s | 5.6 s |
-| after a line of Anbu | 98 s | 229 s |
+| | static | shared | shared, compiled whole (before) |
+|---|---|---|---|
+| Anbu and the program | 131 s, 354 s | 153 s, 464 s | 192 s |
+| after a line of the program | 18.5 s, 45 s | 5.1 s, 7 s | 5.6 s |
+| after the first line of Anbu | 140 to 190 s, 394 to 527 s | 127 s, 281 s | 229 s |
+| after the next ones | 10 to 11 s, 12 s | 17.6 s, 21 s | 229 s |
 
 ### Dependencies by name (#182, stage 9)
 

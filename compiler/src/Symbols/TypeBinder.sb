@@ -1957,7 +1957,7 @@ public final class TypeBinder {
 
             // 'S.Element == T' makes two types one; it is not a conformance.
             if isSame {
-                TypeBinder.require(SameTypeRequirement(left, right), of: context)
+                require(SameTypeRequirement(left, right), of: context, constraint.node)
                 continue
             }
 
@@ -2830,8 +2830,9 @@ public final class TypeBinder {
             )
         }
 
-        let written = named.members(named: right.identifier.name)
-        let nested = meant(Visibility.reached(written, scope), scope, right.node.span)
+        var owner = named
+        var written = named.members(named: right.identifier.name)
+        var nested = meant(Visibility.reached(written, scope), scope, right.node.span)
 
         // 'Three.Element' where Three says what Element is by its witnesses,
         // or by a requirement, rather than by an alias.
@@ -2840,6 +2841,13 @@ public final class TypeBinder {
             if !(resolvedMember is DependentMemberTypeSymbol) {
                 return resolved(right.node, inferred, resolvedMember)
             }
+        }
+
+        // 'D.In' where In is declared in a class D derives from (#2754).
+        while nested == none && written.isEmpty, let base = owner.superclass {
+            owner = base
+            written = base.members(named: right.identifier.name).filter({ $0 is NamedTypeSymbol || $0 is AliasSymbol })
+            nested = meant(Visibility.reached(written, scope), scope, right.node.span)
         }
 
         guard let member = nested else {
@@ -2872,7 +2880,7 @@ public final class TypeBinder {
 
         // 'Box<Int>.Held' is Held given Box's arguments; 'Box.Held', bare,
         // the generic definition.
-        let outer = named.isConstructed ? named.typeArguments : none
+        let outer = owner.isConstructed ? owner.typeArguments : none
         if bare && TypeBinder.isBare(member, right) && !(outer != none && TypeBinder.takesOnlyOuter(member)) {
             return resolved(right.node, member, (member as? NamedTypeSymbol)!)
         }
@@ -2927,13 +2935,21 @@ public final class TypeBinder {
 
     /// What a generic alias names for type arguments, one for each
     /// parameter, checked against its constraints.
-    public fn applyAlias(_ aliasSymbol: AliasSymbol, _ arguments: TypeSymbol[], _ context: Symbol, _ span: TextSpan, _ at: SyntaxNode? = none) -> TypeSymbol {
+    /// 'outer' is what the generic type it is declared in was given.
+    public fn applyAlias(
+        _ aliasSymbol: AliasSymbol,
+        _ arguments: TypeSymbol[],
+        _ context: Symbol,
+        _ span: TextSpan,
+        _ at: SyntaxNode? = none,
+        outer: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+    ) -> TypeSymbol {
         let previous = diagnosticBag.anchoredAt(at)
         defer {
             diagnosticBag.restore(previous)
         }
 
-        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        var map = outer
         for i in 0..<arguments.count {
             map[aliasSymbol.typeParameters[i]] = arguments[i]
         }
@@ -2999,9 +3015,18 @@ public final class TypeBinder {
             // 'Result<Int>' exactly 'Outcome<Int, AppError>'.
             let expected = aliasSymbol.typeParameters.count
 
+            // One declared in a generic type is of that one's arguments:
+            // 'Base<Int>.Item' of 'alias Item = T[]' is an 'Int[]'.
+            var given: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+            if let enclosing = outer ?? TypeBinder.inheritedArguments(aliasSymbol, context), let owner = TypeBinder.declaringType(aliasSymbol), owner.typeParameters.count == enclosing.count {
+                for i in 0..<enclosing.count {
+                    given[owner.typeParameters[i]] = enclosing[i]
+                }
+            }
+
             if expected == 0 {
                 if arguments.isEmpty {
-                    return aliasSymbol.aliasedType
+                    return given.isEmpty ? aliasSymbol.aliasedType : TypeSubstitution(given).apply(aliasSymbol.aliasedType)
                 }
 
                 return error(
@@ -3020,7 +3045,7 @@ public final class TypeBinder {
                 )
             }
 
-            return applyAlias(aliasSymbol, arguments, context, span)
+            return applyAlias(aliasSymbol, arguments, context, span, outer: given)
         }
 
         // 'some Sequence<Int>': a protocol's associated types, in order.
@@ -3059,7 +3084,7 @@ public final class TypeBinder {
             let written = arguments.count
             if outerCount > 0 && written == expected {
                 var given: TypeSymbol[] = []
-                if let enclosing = outer, enclosing.count == outerCount {
+                if let enclosing = outer ?? TypeBinder.inheritedArguments(named, context), enclosing.count == outerCount {
                     given = enclosing
                 } else {
                     for k in 0..<outerCount {
@@ -3220,6 +3245,10 @@ public final class TypeBinder {
                 if let nested = meant(Visibility.reached(type.members(named: name), scope).filter({ $0 is NamedTypeSymbol || $0 is AliasSymbol }), scope, span, report: report) {
                     return nested
                 }
+
+                if let inherited = inheritedType(name, type, context, scope, span, report: report) {
+                    return inherited
+                }
             } else if let function = symbol as? FunctionSymbol {
                 if let local = LocalTypes.seen(name, in: function, at: span, scope) {
                     return local
@@ -3248,6 +3277,78 @@ public final class TypeBinder {
         }
 
         return none
+    }
+
+    /// The type or alias of a name that the nearest class a class derives
+    /// from declares, of those seen from here (#2754).
+    fn inheritedType(_ name: String, _ type: NamedTypeSymbol, _ context: Symbol, _ scope: FileScope?, _ span: TextSpan, report: Bool) -> Symbol? {
+        guard type.typeKind == .Class else {
+            return none
+        }
+
+        var at = type.superclassDefinition
+        while let base = at {
+            let named = Visibility.reached(base.members(named: name), scope).filter({ $0 is NamedTypeSymbol || $0 is AliasSymbol })
+            let seen = named.filter({ Visibility.isAccessible($0, $0.declaredAccessibility, from: context, scope, compilation) })
+            if let found = meant(seen, scope, span, report: report) {
+                return found
+            }
+
+            at = base.superclassDefinition
+        }
+
+        return none
+    }
+
+    /// What the generic class that declares a nested type or alias is given
+    /// where a name finds it from inside a class derived from it: Int, in
+    /// 'class D: Base<Int>'. None where it is named inside the class itself.
+    static fn inheritedArguments(_ symbol: Symbol, _ context: Symbol) -> TypeSymbol[]? {
+        guard let owner = TypeBinder.declaringType(symbol), owner.typeKind == .Class, !owner.typeParameters.isEmpty else {
+            return none
+        }
+
+        var at: Symbol? = context
+        while let around = at {
+            if around === owner {
+                return none
+            }
+
+            if let type = around as? NamedTypeSymbol, type.typeKind == .Class {
+                var base = type.superclass
+                while let one = base {
+                    if one.originalDefinition === owner {
+                        return one.typeArguments
+                    }
+
+                    base = one.superclass
+                }
+            }
+
+            at = around.containingSymbol
+        }
+
+        return none
+    }
+
+    /// The same as a substitution of that class's type parameters.
+    static fn inheritedSubstitution(_ symbol: Symbol, _ context: Symbol) -> TypeSubstitution {
+        guard let given = TypeBinder.inheritedArguments(symbol, context), let owner = TypeBinder.declaringType(symbol), given.count == owner.typeParameters.count else {
+            return .empty
+        }
+
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        for i in 0..<given.count {
+            map[owner.typeParameters[i]] = given[i]
+        }
+
+        return TypeSubstitution(map)
+    }
+
+    /// The type a nested type or alias is declared in, an extension's too.
+    static fn declaringType(_ symbol: Symbol) -> NamedTypeSymbol? {
+        let container = symbol.containingSymbol
+        return ((container as? ExtensionSymbol)?.extendedType ?? container as? NamedTypeSymbol)?.originalDefinition
     }
 
     /// A type parameter or an associated type found from inside a type a body
@@ -3386,21 +3487,58 @@ public final class TypeBinder {
         if let proto = constraint as? NamedTypeSymbol, proto.typeKind == .Protocol {
             let associated = proto.originalDefinition.associatedTypes
             for (i, said) in arguments.enumerated() where i < associated.count {
-                TypeBinder.require(SameTypeRequirement(AssociatedTypes.member(subject, associated[i]), said), of: context)
+                require(SameTypeRequirement(AssociatedTypes.member(subject, associated[i]), said), of: context, written.node)
             }
         }
 
         return constraint
     }
 
-    /// Adds a 'where A == B' to a declaration's own.
-    static fn require(_ requirement: SameTypeRequirement, of context: Symbol) {
+    /// Adds a 'where A == B' to a declaration's own, held to those before it.
+    fn require(_ requirement: SameTypeRequirement, of context: Symbol, _ written: SyntaxNode) {
+        let earlier = TypeBinder.sameTypes(of: context)
+        deferLate(about: context, { self.checkContradiction(requirement, earlier, context, written) })
         if let function = context as? FunctionSymbol {
             function.sameTypeRequirements.append(requirement)
         } else if let type = context as? NamedTypeSymbol {
             type.sameTypeRequirements.append(requirement)
         } else if let ext = context as? ExtensionSymbol {
             ext.sameTypeRequirements.append(requirement)
+        }
+    }
+
+    /// A declaration's own same-type requirements.
+    static fn sameTypes(of context: Symbol) -> SameTypeRequirement[] {
+        if let function = context as? FunctionSymbol {
+            return function.sameTypeRequirements
+        }
+
+        return (context as? ExtensionSymbol)?.sameTypeRequirements ?? (context as? NamedTypeSymbol)?.sameTypeRequirements ?? []
+    }
+
+    /// S3679 where a same-type requirement makes a type one that it can never
+    /// be, by those before it, those around it and what the protocols ask:
+    /// 'where T == Int, T == String' (#2769).
+    fn checkContradiction(_ requirement: SameTypeRequirement, _ earlier: SameTypeRequirement[], _ context: Symbol, _ written: SyntaxNode) {
+        var around = TypeEquivalence.requirementsOf(context.containingSymbol)
+        if let ext = context as? ExtensionSymbol {
+            around.append(contentsOf: TypeEquivalence.requirementsOf(ext.extendedType))
+        }
+
+        around.append(contentsOf: earlier)
+        let known = TypeEquivalence.forRequirements(around, TypeEquivalence.conformanceRequirementsOf(context))
+        let left = known.canonical(requirement.left)
+        let right = known.canonical(requirement.right)
+        if TypeEquivalence.areNeverOne(left, right) {
+            let kept = requirement.left.equals(left) ? requirement.right : requirement.left
+            let (one, other) = requirement.left.equals(left) ? (right, left) : (left, right)
+            diagnosticBag.error(
+                .ERR_ClauseAboutNoParameter,
+                written.span,
+                kept.equals(one)
+                ? "no type is both '\(one.toDisplayString())' and '\(other.toDisplayString())', so nothing meets this"
+                : "'\(kept.toDisplayString())' is '\(one.toDisplayString())' already, and can never be '\(other.toDisplayString())' too, so nothing meets both"
+            )
         }
     }
 

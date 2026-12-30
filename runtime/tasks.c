@@ -608,7 +608,7 @@ void sable_opaque_share(void *value, const SableTypeMetadata *type) {
 
     void (*saved)(void *) = visit_hook;
     visit_hook = share_one;
-    type->witnesses->visit(value, type);
+    SABLE_WITNESS(type, visit)(value, type);
     visit_hook = saved;
 }
 

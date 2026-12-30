@@ -410,7 +410,7 @@ static void expect_shared(void *pointer) {
     if (pointer != NULL && !(object_flags(pointer) & (SABLE_IMMORTAL | SABLE_SHARED | SABLE_DEINITED))) {
         static _Thread_local char message[256];
         snprintf(message, sizeof message, "an object reachable from more than one thread held %s counted by one",
-            ((SableObject *)pointer)->type->name);
+            SABLE_AT(((SableObject *)pointer)->type->name));
         sable_trap(message);
     }
 }
@@ -480,15 +480,15 @@ static void visit_object(SableObject *object) {
         return;
     }
 
-    if (type->visit == NULL) {
-        if (type->destroy == sable_array_destroy && type->destroy_element != NULL) {
+    if (SABLE_AT(type->visit) == NULL) {
+        if (SABLE_AT(type->destroy) == sable_array_destroy && SABLE_AT(type->destroy_element) != NULL) {
             sable_trap("an array's type destroys its elements and visits none");
         }
 
         return;
     }
 
-    if (type->destroy == sable_array_destroy) {
+    if (SABLE_AT(type->destroy) == sable_array_destroy) {
         // Another thread may be growing it, or taking elements out, while the
         // heap is walked: as many as were there both before and after it is
         // seen where they are, which are there still (walks_passed).
@@ -502,7 +502,7 @@ static void visit_object(SableObject *object) {
             element_visit(type, elements + i * type->element_size);
         }
     } else {
-        type->visit(object);
+        SABLE_AT(type->visit)(object);
     }
 }
 
@@ -522,7 +522,7 @@ static int compare_leaked_types(const void *a, const void *b) {
 }
 
 static const char *type_name(const SableObject *object) {
-    return object->type != NULL && object->type->name != NULL ? object->type->name : "?";
+    return object->type != NULL && SABLE_AT(object->type->name) != NULL ? SABLE_AT(object->type->name) : "?";
 }
 
 // The bytes an object takes, its header's among them: its class's size; a
@@ -534,7 +534,7 @@ static int64_t object_bytes(const SableObject *object) {
         return (int64_t)sizeof(SableString) + ((const SableString *)object)->length;
     }
 
-    if (type != NULL && type->destroy == sable_array_destroy) {
+    if (type != NULL && SABLE_AT(type->destroy) == sable_array_destroy) {
         return (int64_t)sizeof(SableArray) + ((const SableArray *)object)->capacity * type->element_size;
     }
 
@@ -852,7 +852,7 @@ static bool of_a_named_class(const SableObject *object) {
 // one, not an array, a closure or a box; or anything a closure captured but
 // an array.
 static bool step_can_be_weak(const SableObject *object, const SableObject *next) {
-    if (step_field(object, next) == NULL || next->type->destroy == sable_array_destroy) {
+    if (step_field(object, next) == NULL || SABLE_AT(next->type->destroy) == sable_array_destroy) {
         return false;
     }
 

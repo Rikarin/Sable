@@ -339,7 +339,7 @@ struct SourceGenerators {
         var generated: GeneratedFile[] = []
         var modules = Set<String>()
         for file in input.files {
-            if let name = file.moduleName {
+            if let name = SourceGenerators.moduleOf(file) {
                 modules.insert(name)
             }
         }
@@ -433,6 +433,26 @@ struct SourceGenerators {
             if placed.diagnostic.code == .ERR_GeneratorRule {
                 diagnostics.append(placed)
             }
+        }
+
+        return diagnostics
+    }
+
+    /// What is wrong with a package's own generators, whether or not anything
+    /// uses them (#4311): what a run that has to compile them would say.
+    /// That there is nothing is kept as a run is (GeneratorRuns), so that
+    /// they are compiled again only once they change.
+    static fn problems(_ generatorSet: GeneratorSet) -> PlacedDiagnostic[] {
+        var diagnostics: PlacedDiagnostic[] = []
+        _ = SourceGenerators.visible([generatorSet], &diagnostics)
+        let key = CacheKey.checksum("generators-checked-1\n\(generatorSet.key)")
+        if !diagnostics.isEmpty || GeneratorRuns.read(key) != none {
+            return diagnostics
+        }
+
+        diagnostics = SourceGenerators.compile(generatorSet).diagnosticsFor(generatorSet)
+        if diagnostics.isEmpty {
+            GeneratorRuns.write(key, KeptOutput(messages: [], files: []))
         }
 
         return diagnostics
@@ -551,7 +571,7 @@ struct SourceGenerators {
         }
 
         ordered.sort()
-        let hasModule = input.files.contains(where: { CompilationUnitSyntax.cast($0.root)?.moduleName != none })
+        let hasModule = input.files.contains(where: { SourceGenerators.moduleOf($0) != none })
         var requests: GeneratorRun[] = []
         for name in ordered {
             let (generatorSet, generator) = byName[name]!
@@ -566,7 +586,7 @@ struct SourceGenerators {
 
             if generator.kind == .Declaration {
                 for f in mine {
-                    let (lines, item) = describer.describe(0, f.tree, f.unit, f.found.node, f.found.attribute, f.found.container)
+                    let (lines, item) = describer.describe(0, f.tree, f.unit, f.found.node, f.found.attribute, f.found.container, startsRun: true)
                     requests.append(GeneratorRun(generatorSet, generator, [item], SourceGenerators.header(generator, "d", input.packageName, []) + lines + "Z\n"))
                 }
 
@@ -577,9 +597,9 @@ struct SourceGenerators {
                 continue
             }
 
-            // A package generator's 'with:': what carries those attributes,
-            // in the order it is all declared in, each once.
-            if wanted.count > 1 {
+            // What carries its attribute, or those of its 'with:', in the
+            // order it is all declared in, each once.
+            if wanted.count > 1 || !mine.isEmpty {
                 mine = []
                 for tree in input.files {
                     if let unit = CompilationUnitSyntax.cast(tree.root) {
@@ -1233,8 +1253,13 @@ struct SourceGenerators {
             let beside = moduleName.isEmpty ? home! : SourceGenerators.homeIn(input, request, moduleName) ?? home!
             let written = SourceGenerators.withHeader(request, beside.unit, moduleName, generator, text, parsed)
             let shift = written.utf8Count - text.utf8Count
+            let (given, problem) = SourceGenerators.apart(output.mappingsOf(index), text.utf8Count)
+            if let why = problem {
+                diagnostics.append((diagnostic: .error(.ERR_GeneratedFileInvalid, at, "the generator '\(generator)' gave '\(name)' \(why)"), tree: atTree))
+            }
+
             var mappings: SourceMapping[] = []
-            for mapping in output.mappingsOf(index) where mapping.end <= text.utf8Count {
+            for mapping in given {
                 mappings.append(SourceMapping(start: mapping.start + shift, length: mapping.length, path: mapping.path, line: mapping.line, character: mapping.character,
                     endLine: mapping.endLine, endCharacter: mapping.endCharacter, copied: mapping.copied))
             }
@@ -1245,6 +1270,45 @@ struct SourceGenerators {
         return files
     }
 
+    /// The mappings of a text of that many bytes in order, without those that
+    /// are not in it or overlap one before them, which SourceText refuses;
+    /// and what is wrong with the first of these (#4019).
+    static fn apart(_ mappings: SourceMapping[], _ count: Int) -> (kept: SourceMapping[], problem: String?) {
+        var ordered = mappings
+        ordered.sort(by: { $0.start < $1.start })
+        var kept: SourceMapping[] = []
+        var problem: String? = none
+        var end = 0
+        for mapping in ordered {
+            // Not by its 'end', which may be past an Int.
+            if mapping.start > count || mapping.length > count - mapping.start {
+                problem = problem ?? "a mapping of \(mapping.length) byte(s) at \(mapping.start), which is not in its text of \(count): a mapping is of a span of the text"
+            } else if mapping.start < end {
+                let before = kept[kept.count - 1]
+                problem = problem ?? "a mapping of \(mapping.length) byte(s) at \(mapping.start), which overlaps that of \(before.length) at \(before.start): mappings are apart"
+            } else {
+                kept.append(mapping)
+                end = mapping.end
+            }
+        }
+
+        return (kept: kept, problem: problem)
+    }
+
+    /// The module a file's declarations are in: the one it names, or, for a
+    /// script, whose statements say that it is a program's entry file, the
+    /// one that is implied (docs/01 §1.7, #3941). None for any other.
+    static fn moduleOf(_ unit: CompilationUnitSyntax) -> String? {
+        if let declaration = unit.moduleName {
+            return declaration.name.node.text.trimmed()
+        }
+
+        return Compilation.firstTopLevelStatement(unit) != none ? Compilation.impliedEntryModule : none
+    }
+
+    /// The same of a file, which is parsed only where it names none.
+    static fn moduleOf(_ file: SourceFile) -> String? => file.moduleName ?? CompilationUnitSyntax.cast(file.root).flatMap({ SourceGenerators.moduleOf($0) })
+
     /// The file a run's output goes beside: its first declaration's, or,
     /// with none, the package's first file that declares a module.
     static fn home(_ input: GenerationInput, _ request: GeneratorRun) -> (tree: SourceFile, unit: CompilationUnitSyntax)? {
@@ -1253,7 +1317,7 @@ struct SourceGenerators {
         }
 
         for file in input.files {
-            if let unit = CompilationUnitSyntax.cast(file.root), unit.moduleName != none {
+            if let unit = CompilationUnitSyntax.cast(file.root), SourceGenerators.moduleOf(unit) != none {
                 return (tree: file, unit: unit)
             }
         }
@@ -1264,7 +1328,7 @@ struct SourceGenerators {
     /// The file of the first of the package's own declarations in the module, if there is one.
     static fn homeIn(_ input: GenerationInput, _ request: GeneratorRun, _ moduleName: String) -> (tree: SourceFile, unit: CompilationUnitSyntax)? {
         for item in request.items {
-            if let declaration = item.unit.moduleName, declaration.name.node.text.trimmed() == moduleName, input.files.contains(where: { $0 === item.tree }) {
+            if SourceGenerators.moduleOf(item.unit) == moduleName, input.files.contains(where: { $0 === item.tree }) {
                 return (tree: item.tree, unit: item.unit)
             }
         }
@@ -1317,11 +1381,7 @@ struct SourceGenerators {
     /// the file it goes beside, with that file's imports when it is in its
     /// module, but those it makes itself.
     static fn withHeader(_ request: GeneratorRun, _ home: CompilationUnitSyntax, _ moduleName: String, _ generator: String, _ text: String, _ parsed: ParsedFile) -> String {
-        var homeModule = ""
-        if let declaration = home.moduleName {
-            homeModule = declaration.name.node.text.trimmed()
-        }
-
+        let homeModule = SourceGenerators.moduleOf(home) ?? ""
         let target = moduleName.isEmpty ? homeModule : moduleName
         let header = TextBuilder()
         let about = request.items.count == 1 ? "for '\(request.items[0].name)' in \(request.items[0].tree.path)" : "for \(request.subject)"

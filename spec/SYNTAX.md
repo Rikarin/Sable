@@ -129,10 +129,10 @@ for name in names {
 ## 2. Declarations and visibility
 
 ```sable whole
-public    // visible to every consumer of the package
-package   // visible within the workspace (all packages in workspace.sb members)
-internal  // visible within the module  — DEFAULT
-private   // visible within the enclosing declaration (and its extensions in-module)
+public fn a() { }    // visible to every consumer of the package
+package fn b() { }   // visible within the workspace (all packages in workspace.sb members)
+internal fn c() { }  // visible within the module  — DEFAULT
+private fn d() { }   // visible within the enclosing declaration (and its extensions in-module)
 ```
 
 One before `extension` is what each member that has none of its own is (§11).

@@ -496,7 +496,10 @@ hands on with `public import` among them, by name. A binary among a
 member's `targets` has the `files` of its program (#1423, §5.2.2), the entry
 first, that file's `module`, and as `imports` the modules they import but
 their own. What a
-source generator writes is not read.
+source generator writes is not read. A member's `dependencies` have a `kind`:
+`normal`, `dev`, `build` or `tool`, each of which `sable tree` lists under a
+heading (`[dev-dependencies]`, `[build-dependencies]`, `[tools]`) but the first
+(#4409).
 
 At a workspace's root, a member that no command can work on (§5.2.3) is
 listed in its place with an `error`, and the command exits 0 (#1204, #1205):
@@ -2018,7 +2021,7 @@ is an object (§5.1, "JSON messages"):
 {"type":"dependency","member":"app","name":"util","kind":"normal","source":"git","git":"https://example.invalid/util","reference":"branch=main","locked":"0ad5dffb…","compatible":"ac3423e6…","latest":"ac3423e6…"}
 ```
 
-`kind` is `normal`, `dev` or `build`; `source` is `registry`, `git` or
+`kind` is `normal`, `dev`, `build` or `tool`; `source` is `registry`, `git` or
 `path`; `locked`, `compatible` and `latest` are null where they are not
 known (not locked, not reached, a path's), and `reference` (`tag=…`,
 `branch=…`, `rev=…`) where the manifest names none.

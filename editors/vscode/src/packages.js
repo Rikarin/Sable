@@ -16,7 +16,7 @@ const tasks = require("./tasks");
 /**
  * What `sable tree --json` prints.
  * @typedef {{ kind: "library" | "binary" | "tests" | "benches", name: string, path: string }} Target
- * @typedef {{ name: string, kind: "normal" | "dev" | "tool", requirement: string | null, version: string, source: string, directory: string }} Dependency
+ * @typedef {{ name: string, kind: "normal" | "dev" | "build" | "tool", requirement: string | null, version: string, source: string, directory: string }} Dependency
  * @typedef {{ name: string, imports: string[] }} Module
  * @typedef {{ file: string, line: number | null, column: number | null, code: string | null, message: string }} MemberError
  * @typedef {{ name: string, version: string | null, directory: string, manifest: string, targets: Target[], modules: (string | Module)[], dependencies: Dependency[], error?: MemberError }} Member

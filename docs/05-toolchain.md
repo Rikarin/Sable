@@ -2937,6 +2937,8 @@ Rules:
   major, because protocol conformance coherence requires it. This is a real
   constraint that Cargo does not have and it needs a clear diagnostic.
 - Lock file is committed for binaries, not for libraries.
+- Only one of a package's `dependencies:` may be `optional: true`: a feature
+  turns on no development or build dependency, and no tool.
 - Feature unification across the graph, with `dep:` and `pkg?/feature`
   syntax copied from Cargo because it is correct.
 

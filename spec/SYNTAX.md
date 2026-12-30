@@ -611,7 +611,11 @@ or element of one, and what a `mutating` member returns, which may be only one
 that writes (S3010). Every other one only reads — a `T&` parameter, `&` of a
 `let`, what any other function returns — and a write through it is S3010. A
 local holds what it is given: `let r = c.at(0)` writes through, and a `var`
-that writes is given only references that write.
+that writes is given only references that write. An `if`, a `match` or an
+`unsafe` block gives a reference that writes where every branch that gives one
+does. A local given its reference after its declaration, `let r: Node&`, writes
+while all it is given does: one that only reads makes it read from there on, and
+is S3010 where the local was written through before.
 
 ```sable
 struct Chunk {

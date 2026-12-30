@@ -3675,7 +3675,8 @@ leave as `throw` does: `case .Some(let r) => return r` is `=> { return r }`.
   an `EA | EB` whose every `EA` is caught, an `EB`, for the function, a `do`
   around it and a closure's type alike. A `catch … where` catches nothing for
   certain.
-- `rethrows` means "throws iff a closure parameter throws". Its body may throw
+- `rethrows` means "throws iff a closure parameter throws"; one a call leaves
+  out is its default, which may throw as one given does. Its body may throw
   what a closure of its own throws that throws only what the parameters do,
   `try each(xs) { try body($0) }`, and `throw` on the error a `catch` was given
   by a `do` where nothing else that threw is left for it. An error of the

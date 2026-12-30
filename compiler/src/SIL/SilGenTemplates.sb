@@ -122,6 +122,13 @@ extension SilGen {
     /// Makes the template tables of the instances made at run time, until
     /// lowering them reaches no more.
     fn templateTables() {
+        // What the turns before looked at: a type and a protocol are asked
+        // about once, and so are an instance's templates for as long as no
+        // more protocols are asked about (#2254).
+        var askedBefore = Set<NamedTypeSymbol>()
+        var lookedAt = Set<TypeSymbol>()
+        var askedAgain = Set<TypeSymbol>()
+        var templatesOf: Dictionary<NamedTypeSymbol, (wanted: Int, conformances: Int, conditional: Int)> = [:]
         var changed = true
         while changed {
             changed = silModule.unit != none && lowerProgramInstances()
@@ -157,7 +164,14 @@ extension SilGen {
                     changed = templates(definition, instance.type, SilGen.tabledProtocols(definition)) || changed
                 }
 
-                changed = !isServedElsewhere(definition, wanted) && templates(definition, instance.type, wanted) || changed
+                let known = (wanted: wanted.count, conformances: instance.type.conformances.count, conditional: instance.type.conditionalConformances.count)
+                if let before = templatesOf[instance.symbol], before == known {
+                    // Nothing more is asked of it.
+                } else if !isServedElsewhere(definition, wanted) {
+                    changed = templates(definition, instance.type, wanted) || changed
+                    templatesOf[instance.symbol] = known
+                }
+
                 if describesMadeTypes {
                     changed = fieldDescribers(instance.symbol, instance.type) || changed
                     changed = madeFormatter(instance.symbol) || changed
@@ -261,8 +275,10 @@ extension SilGen {
                 }
             }
 
+            let askedNow = asked.filter { askedBefore.insert($0) }
             for each in named {
-                for protocolType in asked {
+                for protocolType in lookedAt.insert(each.symbol) || askedAgain.contains(each.symbol) ? asked : askedNow {
+                    tableWork += 1
                     guard protocolType.typeParameters.isEmpty, !isTabledElsewhere(each.type, protocolType), Conversions.satisfies(each.symbol, protocolType) else {
                         continue
                     }
@@ -270,6 +286,7 @@ extension SilGen {
                     // One a template serves as well, where its own members
                     // would name a larger one, without end (#3935).
                     if endsNever(each.symbol, protocolType, templated: true) {
+                        askedAgain.insert(each.symbol)
                         continue
                     }
 
@@ -365,11 +382,19 @@ extension SilGen {
     }
 
     /// The types whose metadata the code lowered takes, and their type
-    /// arguments.
+    /// arguments. A function is read again only where it has more in it than
+    /// when it was read: this is asked once for each table that leads to
+    /// another (#2254).
     fn metadataTaken() -> Set<SilType> {
-        var taken = Set<SilType>()
         var pendingTypes: SilType[] = []
         for function in silModule.functions {
+            let size = function.blocks.reduce(0, { $0 + $1.instructions.count })
+            if metadataRead[function] == size {
+                continue
+            }
+
+            metadataRead[function] = size
+            tableWork += size
             for block in function.blocks {
                 for instruction in block.instructions {
                     if let metadata = instruction as? MetadataInst {
@@ -381,7 +406,7 @@ extension SilGen {
 
         while !pendingTypes.isEmpty {
             let type = pendingTypes.removeLast()
-            if !SilType.mentionsOpaque(type) && taken.insert(type) {
+            if !SilType.mentionsOpaque(type) && metadataTypes.insert(type) {
                 if let nominal = type as? NominalType, !nominal.typeArguments.isEmpty {
                     for argument in nominal.typeArguments {
                         pendingTypes.append(argument)
@@ -392,7 +417,7 @@ extension SilGen {
             }
         }
 
-        return taken
+        return metadataTypes
     }
 
     /// The types a cast made anywhere may find in an existential, of those

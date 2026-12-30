@@ -1071,9 +1071,15 @@ they are of does. Their metadata, made alike in every unit and as the program
 runs, has no records: a module that asks the registry gives it the list
 (`sable_register_structural`: the kind, the protocol, what is required of the
 one argument), which a lookup of such a type consults after its records.
-What an extension of arrays of others gives, `extension<E> E[][]: P`, has the
-pattern of the element besides (`[]`), and asks what it requires of the type
-that leaves open.
+What an extension of arrays of others gives, `extension<E> E[][]: P` or
+`extension<K, V> (K, V)[]: P`, has the pattern of the element besides (`[]`,
+`(,)$0$1`; `(,)$0$0` for `(E, E)[]`), and asks what it requires of the types
+that leaves open. A pattern is of arrays, slices, optionals, tuples, instances
+of generic types and types known by name. The labels of a tuple are not part of
+its metadata, nor of what a cast asks. Where a cast or a call that opens a type
+asks for a conformance that has none, `extension<E> (() -> E)[]: P`, or whose
+extension asks more of its parameters than protocols, code compiled once could
+only be told no, and the build refuses it (S7005).
 Their tables are templates as a generic type's are, known by the kind (`[]`,
 `[:]`, `?`) or the pattern (`[][]`), and the one a program makes for a type it names is registered
 for it, in a whole program as in units. A unit that casts to a protocol they
@@ -7899,24 +7905,28 @@ What crosses:
 - **An enum is a Sable enum** of its underlying integer, `@flags` when the
   headers give it an `operator|`.
 - **At the edge**, `std::string` and `const char *` are `String`, and a
-  `std::vector` of numbers is an array, copied each way.
+  `std::vector` of numbers is an array, copied each way. A `const char *` that
+  C++ returns is a `String?`, `none` where it is null.
 - **Static data members** are a function to read and one to write; a static
   object is named where it is, not copied.
 - **Exceptions never cross.** Each shim function catches what C++ throws and
   gives Sable its `what()` (or that it was no `std::exception`); the binding
   throws `CppError`. Headers read with `-fno-exceptions` throw nothing, and
-  nothing is `throws`.
+  nothing is `throws`; nor is a function that says `noexcept`, and one that says
+  `noexcept(false)` is.
 
 `--bind` names what to bind by qualified name (a namespace is all of it), so
 that a large library's subset is bound and the rest only read; without it, what
 the headers themselves declare. What is left out is listed at the end of the
-module with why: templates (`Ref<T>`, `std::function`), operators, pointers
-and references to numbers, function pointers, `void *`, unbound types, and
-subclassing a C++ class from Sable (a virtual method of Sable's). The shim and
-the headers must be compiled with the flags the library was built with.
+module with why: templates (`Ref<T>`, `std::function`), operators, pointers and
+references to numbers, function pointers, `void *`, unbound types and private
+ones, a class passed by value that has no copy, a method of an object that is
+moved from (`&&`), a base a class has more than once, and subclassing a C++
+class from Sable (a virtual method of Sable's). The shim and the headers must
+be compiled with the flags the library was built with.
 `tests/compiler/cli/cpp-bindgen-tests.sb` binds tests/cpp/shelf, compiles the
-module and its shim and runs a program on them; examples/jolt-falling-boxes drops
-boxes in Jolt Physics with nothing but its headers bound.
+module and its shim and runs a program on them; examples/jolt-falling-boxes
+drops boxes in Jolt Physics with nothing but its headers bound.
 
 ### Source layout
 

@@ -598,7 +598,8 @@ extension SilGen {
         }
 
         noteOpening()
-        var carried: (protocolType: NamedTypeSymbol, carrier: NamedTypeSymbol, requirements: NamedTypeSymbol[])[] = []
+        refuseUnfound(asked)
+        var carried: ArrayProtocol[] = []
         for each in arrayProtocols() {
             if asked.contains(each.protocolType) {
                 carried.append(each)
@@ -722,7 +723,7 @@ extension SilGen {
                 return false
             }
 
-            pattern = carriers.compactMap({ SilGen.patternOf($0.extendedArray!.elementType) }).first ?? ""
+            pattern = carriers.compactMap({ self.arrayPattern($0)?.pattern }).first ?? ""
         }
 
         // Asked again while it is made, from a witness of its own: as it
@@ -742,42 +743,147 @@ extension SilGen {
         return has
     }
 
-    /// What the element of an extension's arrays is, down to its one type
-    /// parameter, as the registry reads it (SilModule.patternOf): '' for
-    /// 'E[]', '[]' for 'E[][]' and 'M.Box<' for 'Box<E>[]'. None for one that
-    /// is not so made, '(E, E)[]' or 'Int[][]'.
-    static fn patternOf(_ type: TypeSymbol) -> String? {
+    /// What the element of an extension's arrays is, as the registry reads it
+    /// (SilModule.patternOf), and the extension's type parameters in the order
+    /// that names them: '' for 'E[]', '[]' for 'E[][]', '(,)$0$1' for
+    /// '(K, V)[]' and '(,)$0$0' for '(E, E)[]'. None for one that is not so
+    /// made: of functions, of arrays of a size, of a union.
+    fn arrayPattern(_ carrier: NamedTypeSymbol) -> (pattern: String, open: TypeParameterSymbol[])? {
+        if let known = arrayPatterns[carrier] {
+            return known
+        }
+
+        var open: TypeParameterSymbol[] = []
+        var pattern = ""
+        var made: (pattern: String, open: TypeParameterSymbol[])? = none
+        if let extended = carrier.extendedArray, describe(extended.elementType, &pattern, &open), open.count == carrier.typeParameters.count {
+            made = (pattern: SilModule.trimmed(pattern), open: open)
+        }
+
+        arrayPatterns[carrier] = made
+        return made
+    }
+
+    /// Adds what a type is to a pattern, as SilModule.describe does.
+    fn describe(_ type: TypeSymbol, _ pattern: inout String, _ open: inout TypeParameterSymbol[]) -> Bool {
         if let parameter = type as? TypeParameterSymbol {
-            return parameter.isValue ? none : ""
+            var index = open.count
+            if let known = open.firstIndex(where: { $0 === parameter }) {
+                index = known
+            } else {
+                open.append(parameter)
+            }
+
+            guard !parameter.isValue, let sign = SilModule.openSign(index) else {
+                return false
+            }
+
+            pattern += sign
+            return true
         }
 
-        guard let inner = SilGen.innerOf(type), let rest = SilGen.patternOf(inner) else {
-            return none
+        if let parts = SilGen.partsOf(type) {
+            if type is OptionalTypeSymbol {
+                pattern += "?"
+            } else if let array = type as? ArrayTypeSymbol {
+                pattern += array.arrayKind == .Slice ? "[:]" : "[]"
+            } else if type is TupleTypeSymbol {
+                pattern += SilModule.tupleSign(parts.count)
+            } else if let named = type as? NamedTypeSymbol {
+                pattern += "\(SilGen.qualifiedName(named.originalDefinition))<"
+            }
+
+            for part in parts {
+                if !describe(part, &pattern, &open) {
+                    return false
+                }
+            }
+
+            return true
         }
 
+        // A type known, by its name.
+        guard let named = type as? NamedTypeSymbol, !named.isConstructed, !named.isGenericDefinition, let value = lower(named) else {
+            return false
+        }
+
+        pattern += "=\(TypeMetadata.displayName(value));"
+        return true
+    }
+
+    /// What an array, a slice, an optional, a tuple or an instance of a
+    /// generic type is of, in the order of its metadata's arguments; none for
+    /// any other type.
+    static fn partsOf(_ type: TypeSymbol) -> TypeSymbol[]? {
         if let array = type as? ArrayTypeSymbol {
-            return array.arrayKind == .Slice ? "[:]\(rest)" : "[]\(rest)"
+            return array.arrayKind == .Grow || array.arrayKind == .Slice ? [array.elementType] : none
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            return tuple.elementTypes.count > 1 ? tuple.elementTypes : none
         }
 
         if let named = type as? NamedTypeSymbol {
-            return "\(SilGen.qualifiedName(named.originalDefinition))<\(rest)"
+            return named.isConstructed && SilGen.isMadeAtRunTime(named.typeKind) && !named.originalDefinition.typeParameters.contains(where: { $0.isValue })
+                ? named.typeArguments : none
         }
 
-        return "?\(rest)"
+        return (type as? OptionalTypeSymbol).map { [$0.underlyingType] }
     }
 
-    /// The one type an array, a slice, an optional or an instance of a generic
-    /// type is of.
-    static fn innerOf(_ type: TypeSymbol) -> TypeSymbol? {
-        if let array = type as? ArrayTypeSymbol {
-            return array.arrayKind == .Grow || array.arrayKind == .Slice ? array.elementType : none
+    /// The type parameters an array of others is laid out with for a
+    /// template: the optional's, and others named after it.
+    fn canonicalParameters(_ count: Int) -> TypeParameterSymbol[] {
+        let first = core.optional.typeParameters[0]
+        if elementParameters.isEmpty {
+            elementParameters.append(first)
         }
 
-        if let named = type as? NamedTypeSymbol, named.isConstructed, named.typeArguments.count == 1, SilGen.isMadeAtRunTime(named.typeKind) {
-            return named.typeArguments[0]
+        while elementParameters.count < count {
+            elementParameters.append(TypeParameterSymbol("\(first.name)\(elementParameters.count)", core.optional, none, elementParameters.count))
         }
 
-        return (type as? OptionalTypeSymbol)?.underlyingType
+        return elementParameters.prefix(count).toArray()
+    }
+
+    /// Reports each conformance an extension of arrays gives to a protocol
+    /// that the registry is asked about and could not find for an array made
+    /// as the program runs, which it would say does not conform: one of an
+    /// element that no pattern describes, '(() -> E)[]', or that asks what no
+    /// record can, 'extension<E: Base> E[]' (#6648). An array of a size is not
+    /// made by code compiled once: its type is known, and so is its table.
+    fn refuseUnfound(_ asked: Set<NamedTypeSymbol>) {
+        for carrier in compilation.arrayCarriers {
+            guard let extended = carrier.extendedArray, !carrier.typeParameters.isEmpty, extended.arrayKind == .Grow || extended.arrayKind == .Slice, !CoreLibrary.isStandardLibrary(carrier.containingSymbol?.name) else {
+                continue
+            }
+
+            for proto in Compilation.leadsTo(carrier.baseTypes) {
+                guard SilGen.isRecorded(proto), asked.contains(proto), let at = protocolsAskedAt[proto], unfoundReported.insert(TypePairKey(carrier, proto)) else {
+                    continue
+                }
+
+                if arrayProtocols().contains(where: { $0.carrier === carrier && $0.protocolType === proto }) {
+                    continue
+                }
+
+                var diagnostic = SableDiagnostic.error(.ERR_WitnessNotCompiledOnce, at.span, "whether a value is of '\(extended.toDisplayString())', and so of 'any \(proto.toDisplayString())', cannot be asked as the program runs: \(unfoundWhy(carrier))")
+                if let declared = carrier.declarations.first {
+                    diagnostic.related.append(.at(declared, "the extension that makes it one"))
+                }
+
+                addAnchored(diagnostic, at)
+            }
+        }
+    }
+
+    /// Why arrayProtocols has nothing of an extension.
+    fn unfoundWhy(_ carrier: NamedTypeSymbol) -> String {
+        if arrayPattern(carrier) == none {
+            return "code compiled once for every type may make such an array, and the element is not one it can recognize"
+        }
+
+        return "code compiled once for every type may make such an array, and what the extension asks is not that a type parameter conforms to a protocol"
     }
 
     /// The family of an array, a slice or an optional, each with templates of
@@ -883,7 +989,7 @@ extension SilGen {
             // or of those that meet the condition of a protocol's extension.
             var found: NamedTypeSymbol? = none
             for carrier in protocolType.arrayConformers {
-                if Compilation.matchArray(carrier, array) != none, let extended = carrier.extendedArray, SilGen.patternOf(extended.elementType) != none, carrier.typeParameters.count == 1,
+                if Compilation.matchArray(carrier, array) != none, let extended = carrier.extendedArray, self.arrayPattern(carrier) != none,
                     Conversions.gives(carrier.baseTypes, protocolType, of: extended, .empty, none) {
                     found = carrier
                     break
@@ -892,9 +998,7 @@ extension SilGen {
 
             if found == none, let each = arrayProtocols().first(where: { $0.protocolType === protocolType && Compilation.matchArray($0.carrier, array) != none }) {
                 found = each.carrier
-                for wanted in each.requirements {
-                    requiredTables.append((parameter: each.carrier.typeParameters[0], protocolType: wanted))
-                }
+                requiredTables = each.requirements
             }
 
             guard let carrier = found else {
@@ -933,12 +1037,16 @@ extension SilGen {
 
         // An array's element by one name whatever the extension calls it, as
         // the table of what a protocol refines may be another's: in an array
-        // of others, by the optional's.
+        // of others, by the optional's, and names made from that.
         var element: SilType = OpaqueType("Element")
-        if let array = concrete as? ArrayTypeSymbol, !(array.elementType is TypeParameterSymbol) {
+        if let array = concrete as? ArrayTypeSymbol, !(array.elementType is TypeParameterSymbol), let (_, open) = arrayPattern(definition) {
+            let canonical = canonicalParameters(open.count)
             var named: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
-            named[definition.typeParameters[0]] = core.optional.typeParameters[0]
-            let restore = enterOpaque(GenericShape(core.optional.typeParameters, []))
+            for i in open.indices {
+                named[open[i]] = canonical[i]
+            }
+
+            let restore = enterOpaque(GenericShape(canonical, []))
             let loweredElement = lower(TypeSubstitution(named).apply(array.elementType))
             leaveOpaque(restore)
             guard let made = loweredElement else {
@@ -1360,7 +1468,7 @@ extension SilGen {
         while let i = templatesWaiting.firstIndex(where: { $0.table.conformer == instance && $0.table.bases.contains(protocolName) }) {
             let dropped = templatesWaiting.remove(at: i)
             if let family = SilGen.familyOf(dropped.concrete) {
-                let pattern = (dropped.concrete as? ArrayTypeSymbol).flatMap({ SilGen.patternOf($0.elementType) }) ?? ""
+                let pattern = dropped.concrete is ArrayTypeSymbol ? arrayPattern(dropped.definition)?.pattern ?? "" : ""
                 structuralAsked[FamilyKey(family + pattern, dropped.protocolType)] = false
                 noteUntemplatedStructural(dropped.concrete, dropped.protocolType, pattern)
             } else {
@@ -1671,23 +1779,35 @@ extension SilGen {
 
     /// What a template's thunk gives the code compiled once for the generic
     /// type: its arguments' metadata, read from Self's, and their tables,
-    /// the registry's. Those of an array of others, 'E[][]', are read from
-    /// what holds them: its element's, down to the type of 'E'.
+    /// the registry's. Those of an array of others, 'E[][]' or '(K, V)[]',
+    /// are read from what holds them: its element's, down to the type of 'E'.
     static fn templateArguments(_ entry: SilBlock, _ selfMetadata: SilValue, _ shape: GenericShape, _ concrete: TypeSymbol) -> SilValue[] {
-        var holder = selfMetadata
-        var element = (concrete as? ArrayTypeSymbol)?.elementType
-        while let each = element, !(each is TypeParameterSymbol) {
-            holder = entry.append(BuiltinInst("metadata_argument", .metadata, [holder, entry.append(IntegerLiteralInst(.int, 0))]))
-            element = SilGen.innerOf(each)
-        }
-
         var arguments: SilValue[] = []
         var metadata: Dictionary<TypeParameterSymbol, SilValue> = [:]
-        for i in 0..<shape.parameters.count {
-            let position = entry.append(IntegerLiteralInst(.int, i))
-            let read = entry.append(BuiltinInst("metadata_argument", .metadata, [holder, position]))
-            metadata[shape.parameters[i]] = read
-            arguments.append(read)
+        fn argument(_ holder: SilValue, _ i: Int) -> SilValue =>
+            entry.append(BuiltinInst("metadata_argument", .metadata, [holder, entry.append(IntegerLiteralInst(.int, i))]))
+
+        // Down to each part a type parameter is in, once.
+        fn read(_ holder: SilValue, _ parts: TypeSymbol[]) {
+            for i in parts.indices {
+                if let parameter = parts[i] as? TypeParameterSymbol {
+                    if metadata[parameter] == none {
+                        metadata[parameter] = argument(holder, i)
+                    }
+                } else if shape.parameters.contains(where: { TypeSubstitution.mentions(parts[i], $0) }), let inner = SilGen.partsOf(parts[i]) {
+                    read(argument(holder, i), inner)
+                }
+            }
+        }
+
+        if let array = concrete as? ArrayTypeSymbol {
+            read(selfMetadata, [array.elementType])
+        } else {
+            read(selfMetadata, shape.parameters.map { $0 as TypeSymbol })
+        }
+
+        for parameter in shape.parameters {
+            arguments.append(metadata[parameter]!)
         }
 
         for requirement in shape.requirements {

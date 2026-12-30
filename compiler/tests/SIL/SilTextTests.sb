@@ -59,6 +59,28 @@ fn inlineAndStackSilReadsBackAsWritten() throws {
     expect(interpretedInt(reparsed, "M.build") == 3)
 }
 
+/// How far a struct is packed and what one of its fields is aligned to are
+/// written, and read back (#6456, #6651).
+@test
+fn aPackingAndAFieldsAlignmentReadBackAsWritten() throws {
+    let silModule = lowered("""
+        @packed(4)
+        struct Time { var scale: I32, var value: I64 }
+
+        struct Lane { var tag: U8, @align(8) var time: Time }
+
+        fn build() -> Int {
+            let lane = Lane { tag: 1, time: Time { scale: 2, value: 3 } }
+            return MemoryLayout<Lane>.size * 100 + Int(lane.time.value) * 10 + Int(lane.tag)
+        }
+        """)
+    let text = SilPrinter.print(silModule)
+    expect(text.contains("M.Time @packed(4) { scale: $I32, value: $I64 }"))
+    expect(text.contains("M.Lane { tag: $U8, time: @align(8) $M.Time }"))
+    let reparsed = try readBack(silModule)
+    expect(interpretedInt(reparsed, "M.build") == 2431)
+}
+
 /// A field named as one of its superclass's is written with where it is, and
 /// read back as itself (#6623).
 @test
@@ -87,6 +109,114 @@ fn aFieldNamedAsOneOfItsSuperclassReadsBackAsItself() throws {
     expect(text.contains(", #held, 1"))
     let reparsed = try readBack(silModule)
     expect(interpretedInt(reparsed, "M.build") == 33)
+}
+
+/// What a build keeps of a module as lowering made it reads back as the same
+/// functions, number for number (SilFacts): a text that prints alike again
+/// may still have lost something, as which of two fields of a name (#6623)
+/// or which arguments a call sets.
+@test
+fn whatABuildKeepsReadsBackAsTheSameFunctions() throws {
+    let silModule = lowered("""
+        struct Failed: Error { }
+
+        struct Pair {
+            var a: String
+            var b: String
+        }
+
+        union Shape {
+            circle(Int)
+            rect(width: Int, height: Int)
+        }
+
+        protocol Named {
+            fn name() -> String
+        }
+
+        open class Base {
+            private var held: Int = 1
+            weak var up: Base? = none
+            init() { }
+            fn base() -> Int => held
+        }
+
+        final class Derived: Base, Named {
+            private var held: (Int, Int) = (2, 30)
+            var pair: Pair = Pair(a: "a", b: "b")
+            fn sum() -> Int {
+                let (a, b) = held
+                return a + b
+            }
+
+            fn name() -> String => "derived"
+        }
+
+        fn sets(_ p: inout Pair, _ to: out String, _ fails: Bool) throws(Failed) {
+            if fails {
+                throw Failed()
+            }
+
+            to = p.a
+        }
+
+        fn gives(_ to: out Int, _ from: Pair&) {
+            to = from.a.count
+        }
+
+        fn area(_ shape: Shape) -> Int => match shape {
+            case .circle(let r) => r * r * 3
+            case .rect(let w, let h) => w * h
+        }
+
+        fn mapped<T, U>(_ xs: T[], _ f: (T) -> U) -> U[] {
+            var made: U[] = []
+            for x in xs {
+                made.append(f(x))
+            }
+
+            return made
+        }
+
+        fn build(_ named: any Named) -> Int {
+            let made = Derived()
+            made.up = made
+            var total = area(.rect(width: 2, height: 3)) + made.sum() + made.base()
+            do {
+                var text: String
+                try sets(&made.pair, out text, total == 0)
+                total += text.count
+            } catch {
+                total += 1
+            }
+
+            var n: Int
+            gives(out n, made.pair)
+            var seen = 0
+            let doubled = mapped([1, 2, 3]) { x in
+                seen += 1
+                return F64(x) * 1.5
+            }
+            return total + n + doubled.count + seen + named.name().count
+        }
+
+        fn main() {
+            print(build(Derived()))
+        }
+        """)
+    let kept = SilPrinter.print(silModule, keepBlockOrder: true, include: none, exact: true)
+    let again = try SilParser.parse(kept)
+    var compared = 0
+    var setting = 0
+    for function in silModule.functions where !function.blocks.isEmpty && SilPrinter.printsExactly(function) {
+        let was = SilFacts.of(function)
+        expect(again.find(function.name).map({ SilFacts.of($0) }) == was, function.name)
+        compared += 1
+        setting += was.contains(" outs (1)") ? 1 : 0
+    }
+
+    expect(compared > 50)
+    expect(setting > 0)
 }
 
 /// An element a tuple lacks and one of what is no tuple are errors of the
@@ -338,7 +468,7 @@ fn aFunctionIsReadAloneFromATextOfSeveral() throws {
 fn aStructsUnsafeUnownedFieldsReadBackUncounted() throws {
     let silModule = lowered("""
         class Node {
-            let n: Int
+            var n: Int
             init(_ n: Int) { self.n = n }
         }
 
@@ -434,4 +564,33 @@ fn aClosuresContextInAnOperatorReadsBack() throws {
     for read in [try SilParser.parse(text), try SilParser.parse(text + "\n// é")] {
         expect(SilPrinter.print(read) == text)
     }
+}
+
+/// What an extension of arrays of pairs gives them says which of the pair
+/// each requirement is asked of (#6648).
+@test
+fn whatArraysOfPairsConformToReadsBack() throws {
+    let silModule = lowered("""
+        protocol Tagged { }
+
+        protocol Seconds { fn seconds() -> Int }
+
+        extension<A, B: Tagged> (A, B)[]: Seconds {
+            fn seconds() -> Int => self.count
+        }
+
+        protocol Maker { fn given<T>(_ value: T) -> Bool }
+
+        struct Kinds: Maker {
+            fn given<T>(_ value: T) -> Bool => ([(1, value)] as any Any) is any Seconds
+        }
+
+        fn main() {
+            let maker: any Maker = Kinds()
+            print(maker.given("s"))
+        }
+        """)
+    let text = SilPrinter.print(silModule)
+    expect(text.contains("sil_structural \"Array\" of \"(,)$0$1\" \"M.Seconds\" \"M.Tagged\" of 1"))
+    expect(SilPrinter.print(try readBack(silModule)) == text)
 }

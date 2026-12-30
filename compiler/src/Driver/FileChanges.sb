@@ -5,6 +5,7 @@ module Main
 // once all are written.
 
 import Compiler.CodeGen
+import Compiler.Syntax
 import Sable.IO
 import Sable.Text
 
@@ -50,15 +51,17 @@ struct FileChanges {
     }
 
     /// A step made, and what undoes it: the file at 'target' removed, or the
-    /// one at 'kept' put there again.
+    /// one at 'kept', or the folder, put there again.
     struct Made {
         let path: String
         let target: String
         let kept: String?
+        var isFolder = false
     }
 
-    /// Makes the changes, all or none.
-    static fn make(_ changes: FileChange[]) throws(FileChangesError) {
+    /// Makes the changes, all or none, and then renames the folders, each
+    /// with all that is in it.
+    static fn make(_ changes: FileChange[], folders: (from: String, to: String)[] = []) throws(FileChangesError) {
         var staged: Staged[] = []
         var directories: String[] = []
         do {
@@ -85,6 +88,12 @@ struct FileChanges {
                     made.append(Made(path: path, target: path, kept: kept))
                 }
             }
+
+            for (from, to) in folders {
+                try FileChanges.makeDirectories(for: to, &directories)
+                try FileChanges.attempt(from) { () throws(IoError) in try File.rename(from: from, to: to, overwrite: false) }
+                made.append(Made(path: from, target: from, kept: to, isFolder: true))
+            }
         } catch {
             let changed = FileChanges.undo(made)
             FileChanges.discard(staged, directories)
@@ -92,8 +101,8 @@ struct FileChanges {
         }
 
         for step in made {
-            if let kept = step.kept {
-                _ = try? File.remove(kept)
+            if let kept = step.kept, !step.isFolder {
+                _ = try? File.remove(FileChanges.after(kept, folders))
             }
         }
     }
@@ -132,18 +141,7 @@ struct FileChanges {
     /// 'directories', the outermost first.
     static fn stage(_ path: String, _ text: String, isNew: Bool, _ staged: inout Staged[], _ directories: inout String[]) throws(FileChangesError) {
         if isNew {
-            var missing: String[] = []
-            var directory = Path.directory(path)
-            while !directory.isEmpty && !Directory.exists(directory) && Path.directory(directory) != directory {
-                missing.append(directory)
-                directory = Path.directory(directory)
-            }
-
-            while let next = missing.popLast() {
-                try FileChanges.attempt(path) { () throws(IoError) in try Directory.create(next) }
-                directories.append(next)
-            }
-
+            try FileChanges.makeDirectories(for: path, &directories)
             let each = Staged(path: path, target: path, beside: FileChanges.beside(path), isNew: true)
             staged.append(each)
             try FileChanges.attempt(path) { () throws(IoError) in try File.write(each.beside, text) }
@@ -162,6 +160,32 @@ struct FileChanges {
             try File.write(each.beside, text)
             try File.setPermissions(each.beside, try File.metadata(each.target).permissions)
         }
+    }
+
+    /// Makes the directories a path is in that are not there, each told in
+    /// 'directories'.
+    static fn makeDirectories(for path: String, _ directories: inout String[]) throws(FileChangesError) {
+        var missing: String[] = []
+        var directory = Path.directory(path)
+        while !directory.isEmpty && !Directory.exists(directory) && Path.directory(directory) != directory {
+            missing.append(directory)
+            directory = Path.directory(directory)
+        }
+
+        while let next = missing.popLast() {
+            try FileChanges.attempt(path) { () throws(IoError) in try Directory.create(next) }
+            directories.append(next)
+        }
+    }
+
+    /// Where a file is once some folders are renamed, one after the other.
+    static fn after(_ path: String, _ folders: (from: String, to: String)[]) -> String {
+        var at = path
+        for (from, to) in folders where SourcePath.isInside(at, from) {
+            at = Path.join(to, SourcePath.relative(at, to: from) ?? "")
+        }
+
+        return at
     }
 
     /// The staged text put in its place, and what was there kept.

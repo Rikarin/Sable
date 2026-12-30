@@ -8,6 +8,7 @@ module Main
 // the source line there; or a JSON object each, with '--json'.
 
 import Compiler.CodeGen
+import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
 import Sable.CommandLine
@@ -73,11 +74,21 @@ struct QueryCommand {
                 }
             }
 
+            // Statements that are not checked may use it, which is not known.
+            var isUnknown = false
+            if what == "usages" || what == "callers" {
+                for (document, statement) in try QueryCommand.unbound(session, places) {
+                    isUnknown = true
+                    let line = document.lines.positionOf(statement.span.start).line + 1
+                    GlobalOptions.note("\(session.shown(document.file.path)):\(line): the statements at the top level here have the name and are not looked in: they are not checked, as the program starts in another file (S2008)")
+                }
+            }
+
             if found.isEmpty {
                 let said = match what {
                     case "definition"      => "nothing there is declared in source"
-                    case "usages"          => "nothing uses it"
-                    case "callers"         => "nothing calls it"
+                    case "usages"          => isUnknown ? "nothing that is checked uses it" : "nothing uses it"
+                    case "callers"         => isUnknown ? "nothing that is checked calls it" : "nothing calls it"
                     case "implementations" => "nothing conforms to it or derives from it"
                     case _                 => "nothing overrides it or meets it"
                 }
@@ -103,6 +114,23 @@ struct QueryCommand {
         let first = a.range.start
         let second = b.range.start
         return first.line != second.line ? first.line < second.line : first.character < second.character
+    }
+
+    /// The statements that are not bound and have the name at one of some
+    /// places.
+    static fn unbound(_ session: ServerSession, _ places: AskedPlace[]) throws(AskError) -> (document: LspDocument, statement: SyntaxNode)[] {
+        var found: (document: LspDocument, statement: SyntaxNode)[] = []
+        for place in places {
+            guard let name = SemanticModel.findToken(place.document.file.root, place.span.start)?.name, !name.isEmpty else {
+                continue
+            }
+
+            for use in try session.ask({ snapshot in try session.server.unboundUses(snapshot, place.document, naming: [name]) }) where !found.contains(where: { $0.statement == use.statement }) {
+                found.append(use)
+            }
+        }
+
+        return found
     }
 
     /// The locations the server answers a question of a place with.

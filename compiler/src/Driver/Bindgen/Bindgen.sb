@@ -139,8 +139,8 @@ enum Declared {
     Handle,
 }
 
-/// A C type's size and alignment, and what its scalars are: "f32", "f64",
-/// "int" or "mixed" (Bindgen.CLayout).
+/// A C type's size and alignment, and what scalar it is, or its elements
+/// are: "f32", "f64" or "int"; "record" for a struct or union (Bindgen.CLayout).
 struct CLayout {
     var size: Int
     var align: Int
@@ -154,6 +154,9 @@ struct BindgenTarget {
     let longBytes: Int
     let wcharBytes: Int
 
+    /// An address's, 4 on WebAssembly, where Sable's has 8 still.
+    let pointerBytes: Int
+
     /// Bit-fields as Microsoft's compiler lays them out: each unit is of the
     /// type its fields are declared of, and a field of a type of another
     /// size starts one. Elsewhere a field is put at the next bit, unless it
@@ -165,6 +168,11 @@ struct BindgenTarget {
     /// Whether a bit-field of no name aligns its struct as a named one does:
     /// on Arm's 64-bit targets but Apple's.
     let alignsUnnamed: Bool
+    let wasm: Bool
+
+    /// Whether 'char' and 'wchar_t' are signed integers.
+    let signedChar: Bool
+    let signedWchar: Bool
 
     /// What a C name's symbol starts with: macOS' '_', nothing elsewhere.
     let symbolPrefix: String
@@ -174,19 +182,30 @@ struct BindgenTarget {
         let windows = defined == none ? NativeTarget.host.platform == .Windows : macros["_WIN32"] != none
         longBytes = (try? Int.parse(macros["__SIZEOF_LONG__"] ?? "")) ?? (windows ? 4 : 8)
         wcharBytes = (try? Int.parse(macros["__SIZEOF_WCHAR_T__"] ?? "")) ?? (windows ? 2 : 4)
+        pointerBytes = (try? Int.parse(macros["__SIZEOF_POINTER__"] ?? "")) ?? 8
         microsoft = windows
         microsoftUnions = defined == none ? windows : macros["_MSC_VER"] != none
         alignsUnnamed = macros["__aarch64__"] != none && macros["__APPLE__"] == none
+        wasm = macros["__wasm__"] != none
+        signedChar = macros["__CHAR_UNSIGNED__"] == none
+        signedWchar = defined == none ? !windows : macros["__WCHAR_UNSIGNED__"] == none
         symbolPrefix = (macros["__USER_LABEL_PREFIX__"] ?? (defined == none && NativeTarget.host.platform == .MacOS ? "_" : "")).trimmed()
     }
 }
 
 /// A record packed, or aligned, its own way that is bound: the size and
-/// alignment clang lays it out with, and the attribute that lays it out so.
+/// alignment clang lays it out with, where its fields are, and what lays it
+/// out so: '@packed(n)' and '@align(n)' on it, "" for neither, and what
+/// '@align(n)' on each field aligns that to, 0 for none.
 struct OwnLayout {
     let size: Int
     let align: Int
-    let attribute: String?
+
+    /// What its fields align it to, whatever is said of the whole.
+    let natural: Int
+    let offsets: Int[]
+    let attributes: String
+    let fieldAligns: Int[]
 }
 
 /// An object-like macro a bound header defines: its name, and its body
@@ -206,6 +225,9 @@ struct Probed {
     let type: ClangNode
     let bits: U64?
     let float: Int
+
+    /// A float's value, where it is worked out (Bindgen.floatValues).
+    var value: F64? = none
 }
 
 /// A function bound: for the dispatch tables (Bindgen.BoundFunction).
@@ -343,8 +365,18 @@ final class BindgenContext {
     /// The target the headers were read for.
     let target: BindgenTarget
 
-    init(_ target: BindgenTarget) {
+    /// The binding's own module.
+    let moduleName: String
+
+    /// What each member of a struct or union is called in Sable, by id, and
+    /// each function and constant, by its C name, where that is not what
+    /// 'identifier' makes of the name.
+    var members: [String: String] = [:]
+    var topLevel: [String: String] = [:]
+
+    init(_ target: BindgenTarget, _ moduleName: String) {
         self.target = target
+        self.moduleName = moduleName
     }
 
     /// Whether a struct's Sable name is one of the header's.
@@ -471,7 +503,7 @@ struct Bindgen {
         }
 
         let probeUnit = unit
-        return try Bindgen.fromAst(root, sources, umbrella != none, names.joined(separator: ", "), moduleName, macros, BindgenTarget(defined), { asked in try Bindgen.probe(asked, probeUnit, probeArguments) }, options)
+        return try Bindgen.fromAst(root, sources, umbrella != none, names.joined(separator: ", "), moduleName, macros, BindgenTarget(defined), { asked in try Bindgen.probe(asked, probeUnit, probeArguments) }, { asked in try Bindgen.floatValues(asked, probeUnit, probeArguments) }, options)
     }
 
     /// A new directory of the system's temporary one for clang's files,
@@ -1195,7 +1227,8 @@ struct Bindgen {
 
     /// What a field is called in Sable: a name of its own where C gives it none.
     static fn fieldName(_ field: ClangNode, _ context: BindgenContext) -> String {
-        return context.nameless[ClangJson.id(field)] ?? Bindgen.identifier(Bindgen.nameOf(field))
+        let id = ClangJson.id(field)
+        return context.nameless[id] ?? context.members[id] ?? Bindgen.identifier(Bindgen.nameOf(field))
     }
 
     /// The struct or union a field with no name is.
@@ -1221,9 +1254,22 @@ struct Bindgen {
     /// A node's name, "" for none.
     static fn nameOf(_ node: ClangNode) -> String => ClangJson.string(node, "name") ?? ""
 
-    /// A C name as a Sable identifier: one that is a Sable keyword gets a '_' after it.
+    /// What a binding writes of Sable's, which a type, a member or a function
+    /// of the same name would hide from it.
+    static let written: Set<String> = Set([
+        "Bool", "Int", "UInt", "I8", "I16", "I32", "I64", "I128", "U8", "U16", "U32", "U64", "U128", "F32", "F64", "String", "Equatable", "Self",
+        "CBool", "CChar", "CSignedChar", "CUnsignedChar", "CShort", "CUnsignedShort", "CInt", "CUnsignedInt", "CLong", "CUnsignedLong", "CLongLong",
+        "CUnsignedLongLong", "CFloat", "CDouble", "CSize", "CSignedSize", "CWChar", "CFunction", "CSignature", "CStr", "CVarArg", "RawPtr", "Opaque",
+        "Memory", "DynamicLibrary", "ObjCRuntime",
+    ])
+
+    /// A C name with a '_' after it where it is a Sable keyword.
+    static fn unkeyworded(_ name: String) -> String => Bindgen.written.contains(name) ? name : Bindgen.identifier(name)
+
+    /// A C name as a Sable identifier: one that is a Sable keyword, or a
+    /// name of Sable's that bindings write ('written'), gets a '_' after it.
     static fn identifier(_ name: String) -> String {
-        return SyntaxFacts.keywordKind(name) != .IdentifierToken || SyntaxFacts.isFutureReserved(name) ? name + "_" : name
+        return Bindgen.written.contains(name) || SyntaxFacts.keywordKind(name) != .IdentifierToken || SyntaxFacts.isFutureReserved(name) ? name + "_" : name
     }
 
     /// The declarations without 'public' where it starts a line: the module's own.

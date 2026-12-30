@@ -1,0 +1,770 @@
+module Main
+
+// The rename of a module (#6645), asked for at its 'module' line, at an
+// import of it, or where a name is written with it in front. It changes
+// every place that names the module, in each package that compiles it: the
+// 'module' lines, the imports, the names written with it in front, in code
+// and in the examples of doc comments, and the manifest's 'modules:'; and it
+// offers apart what only the text says, the names in backquotes in
+// documentation and those in code an '#if' leaves out. A folder that is
+// named after the module goes with it. Like any rename it is made on the
+// packages first, and refused where it would leave the program wrong.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Serialize.Json
+import Sable.Syntax
+import Sable.Text
+
+/// A module's name where a file has it.
+struct ModulePlace {
+    /// The module's whole name, which behind an alias is not what is written.
+    let name: String
+    let span: TextSpan
+}
+
+/// A place a rename changes, and what is written there.
+struct NamedPlace {
+    let document: LspDocument
+    let span: TextSpan
+    let text: String
+}
+
+/// A file, and what the names in it that are dotted mean.
+struct ModuleNames {
+    let compilation: Compilation
+    let tree: SourceFile
+    let model: SemanticModel
+
+    /// Whether a dotted name starts with a token.
+    static fn starts(_ token: SyntaxToken) -> Bool {
+        let before = token.previous?.kind
+        return SyntaxFacts.canName(token.kind as SableKind) && before != SableKind.DotToken.raw && before != SableKind.QuestionDotToken.raw
+    }
+
+    /// The names of a dotted name, from its first.
+    static fn chain(_ first: SyntaxToken) -> SyntaxToken[] {
+        var names = [first]
+        while let dot = names[names.count - 1].next, dot.kind == SableKind.DotToken.raw, let name = dot.next, SyntaxFacts.canName(name.kind as SableKind) {
+            names.append(name)
+        }
+
+        return names
+    }
+
+    /// The modules that names of the file's imports stand for.
+    var aliases: Dictionary<String, ModuleSymbol> => compilation.hasFileScope(tree) ? compilation.getFileScope(tree).importAliases : [:]
+
+    /// The module a dotted name begins with, and how many of its names are
+    /// the module's: the longest there is that has what is written after it,
+    /// and none where the first name is a value's or a type's.
+    fn meant(_ chain: SyntaxToken[]) -> (name: String, count: Int)? {
+        if chain.count < 2 {
+            return none
+        }
+
+        var written = chain.map { $0.name }
+        if let aliased = aliases[written[0]] {
+            written[0] = aliased.name
+        }
+
+        for count in (1..<chain.count).reversed() {
+            let name = written[..<count].joined(separator: ".")
+            guard let unit = compilation.getModule(name) else {
+                continue
+            }
+
+            let found = model.getSymbolOfToken(chain[count])
+            var holder = found?.containingSymbol
+            if let made = found as? FunctionSymbol, made.functionKind == .Initializer {
+                holder = holder?.containingSymbol
+            }
+
+            // What an alias of the module's stands for is declared elsewhere.
+            if holder === unit || unit.members.contains(where: { $0.name == chain[count].name }) && model.getSymbolOfToken(chain[0]) == none {
+                return (name: name, count: count)
+            }
+        }
+
+        return none
+    }
+
+    /// Each place of the file that names a module, and what it is once that
+    /// has another name.
+    fn uses(of old: String, as new: String) -> (span: TextSpan, text: String)[] {
+        var found: (span: TextSpan, text: String)[] = []
+        if let unit = CompilationUnitSyntax.cast(tree.root) {
+            if let line = unit.moduleName, Compilation.nameOf(line.name) == old {
+                found.append((span: line.name.node.span, text: new))
+            }
+
+            for importing in unit.imports where Compilation.nameOf(importing.name) == old {
+                found.append((span: importing.name.node.span, text: new))
+            }
+        }
+
+        // Those that lead to the module: its own, and one of a module that
+        // its name goes on from.
+        let aliases = self.aliases
+        let leading = Set(aliases.filter({ _, unit in unit.name == old || old.hasPrefix(unit.name + ".") }).map { $0.0 })
+        let parts = old.split(separator: '.')
+        if leading.isEmpty && !tree.text.contains(parts[parts.count - 1]) {
+            return found
+        }
+
+        for token in tree.root.descendantTokens() where (token.name == parts[0] || leading.contains(token.name)) && ModuleNames.starts(token) {
+            if token.parent.map({ LanguageServer.isModuleName($0) }) ?? true {
+                continue
+            }
+
+            let chain = ModuleNames.chain(token)
+            guard let (name, count) = meant(chain) else {
+                continue
+            }
+
+            let span = TextSpan(from: token.span.start, to: chain[count - 1].span.end)
+            guard let aliased = aliases[token.name] else {
+                if name == old {
+                    found.append((span: span, text: new))
+                }
+
+                continue
+            }
+
+            if name != old {
+                // The alias is of another name now, and this module is not
+                // under it any more.
+                if aliased.name == old {
+                    found.append((span: span, text: name))
+                }
+            } else if count > 1 {
+                let isUnder = new.hasPrefix(aliased.name + ".")
+                found.append((span: span, text: isUnder ? "\(token.text)\(new.trimmingPrefix(aliased.name))" : new))
+            }
+        }
+
+        return found
+    }
+}
+
+/// Where a text that is not compiled has a module's name.
+struct ModuleText {
+    let old: String
+
+    /// The names of all the modules there are, to tell those that go on
+    /// from this one's.
+    let known: String[]
+
+    /// Whether the name that ends at an offset goes on as another module's
+    /// does: 'Shop.Stock.Deep'.
+    fn isLonger(_ bytes: U8[], _ end: Int) -> Bool {
+        if end >= bytes.count || bytes[end] != 0x2E {
+            return false
+        }
+
+        var at = end + 1
+        while at < bytes.count && Analysis.isWordByte(bytes[at]) {
+            at += 1
+        }
+
+        let longer = "\(old).\(String.fromUtf8Lossy(bytes[end + 1..<at]))"
+        return known.contains(where: { $0 == longer || $0.hasPrefix(longer + ".") })
+    }
+
+    /// Where the name stands by itself or with a member after it: 'dotted'
+    /// asks for the member.
+    fn places(_ text: String, dotted: Bool) -> Int[] {
+        let bytes = text.utf8Bytes()
+        return LanguageServer.wordStarts(text, old).filter { start in
+            let end = start + old.utf8Count
+            let goesOn = end + 1 < bytes.count && bytes[end] == 0x2E && Analysis.isWordByte(bytes[end + 1])
+            return (start == 0 || bytes[start - 1] != 0x2E) && !isLonger(bytes, end) && (goesOn || !dotted)
+        }
+    }
+
+    /// Where the name is in the code spans of a comment's line: at the
+    /// start of what is quoted, after an 'import' too. With 'dotted', only
+    /// before a member.
+    fn quoted(_ text: String, dotted: Bool) -> Int[] {
+        let bytes = text.utf8Bytes()
+        let found = Set(places(text, dotted: dotted))
+        var starts: Int[] = []
+        var i = 0
+        while i < bytes.count {
+            if bytes[i] != 0x60 {
+                i += 1
+                continue
+            }
+
+            var end = i + 1
+            while end < bytes.count && bytes[end] != 0x60 {
+                end += 1
+            }
+
+            if end >= bytes.count {
+                break
+            }
+
+            let code = String.fromUtf8Lossy(bytes[i + 1..<end])
+            let line = ModuleText.line(code)
+            let start = i + 1 + (line?.start ?? 0)
+            if found.contains(start) || line != none && line!.name == old {
+                starts.append(start)
+            }
+
+            i = end + 1
+        }
+
+        return starts
+    }
+
+    /// What a line names that is a 'module' line or an import, and where.
+    static fn line(_ text: String) -> (name: String, start: Int, isModule: Bool)? {
+        let bytes = text.utf8Bytes()
+        var words: String[] = []
+        var at = 0
+        while words.count < 3 {
+            while at < bytes.count && (bytes[at] == 0x20 || bytes[at] == 0x09) {
+                at += 1
+            }
+
+            let start = at
+            while at < bytes.count && (Analysis.isWordByte(bytes[at]) || bytes[at] == 0x2E) {
+                at += 1
+            }
+
+            var word = String.fromUtf8Lossy(bytes[start..<at])
+            if words == ["module"] || words == ["import"] || words == ["public", "import"] {
+                // 'import A.{ x }' names A.
+                if word.hasSuffix(".") {
+                    word = String(word.dropLast(1))
+                }
+
+                return word.isEmpty ? none : (name: word, start: start, isModule: words == ["module"])
+            }
+
+            if word.isEmpty {
+                return none
+            }
+
+            words.append(word)
+        }
+
+        return none
+    }
+
+    /// The 'module' lines and the imports of a text, by what they name.
+    static fn lines(_ text: String) -> (name: String, start: Int, isModule: Bool)[] {
+        var found: (name: String, start: Int, isModule: Bool)[] = []
+        var at = 0
+        for each in text.split("\n", maxSplits: .max, omittingEmpty: false) {
+            let written = String(each)
+            if let (name, start, isModule) = ModuleText.line(written) {
+                found.append((name: name, start: at + start, isModule: isModule))
+            }
+
+            at += written.utf8Count + 1
+        }
+
+        return found
+    }
+}
+
+extension LanguageServer {
+    // The place asked at
+    // -----------------------------------------------------------------------
+
+    /// The module whose name is at an offset of a document; none where
+    /// something else is, or nothing.
+    fn moduleAt(_ snapshot: LspSnapshot, _ document: LspDocument, _ offset: Int) throws(LspError) -> ModulePlace? {
+        guard let token = SemanticModel.findToken(document.file.root, offset), token.span.start <= offset && offset <= token.span.end, let parent = token.parent else {
+            return none
+        }
+
+        if LanguageServer.isModuleName(parent) {
+            var at: SyntaxNode? = parent
+            while let node = at {
+                if let name = ModuleDeclarationSyntax.cast(node)?.name ?? ImportDeclarationSyntax.cast(node)?.name {
+                    let span = name.node.span
+                    let written = Compilation.nameOf(name)
+                    return written.isEmpty || !span.contains(token.span.start) ? none : ModulePlace(name: written, span: span)
+                }
+
+                at = node.parent
+            }
+
+            return none
+        }
+
+        var first = token
+        while let dot = first.previous, dot.kind == SableKind.DotToken.raw, let name = dot.previous, SyntaxFacts.canName(name.kind as SableKind) {
+            first = name
+        }
+
+        if !ModuleNames.starts(first) {
+            return none
+        }
+
+        // Asked of an analysis there is already whether it can be one, for
+        // most dotted names are of a value and what it has.
+        let chain = ModuleNames.chain(first)
+        guard let index = chain.firstIndex(of: token), index < chain.count - 1 else {
+            return none
+        }
+
+        let known = try referenceAnalysis(snapshot, document).analysis.compilation
+        let isAlias = CompilationUnitSyntax.cast(document.file.root)?.imports.contains(where: { $0.aliasName?.name == first.name }) ?? false
+        if !isAlias && !known.modules.contains(where: { $0.name == first.name || $0.name.hasPrefix(first.name + ".") }) {
+            return none
+        }
+
+        let analysis = try analysisOf(snapshot, document)
+        let names = ModuleNames(compilation: analysis.compilation, tree: document.file, model: analysis.model(document.file))
+        guard analysis.compilation.treeOf(document.file.root) != none, let (name, count) = names.meant(chain), index < count else {
+            return none
+        }
+
+        // An alias is a name of the file's own, and not the module's.
+        if names.aliases[first.name] != none && index == 0 {
+            return none
+        }
+
+        return ModulePlace(name: name, span: TextSpan(from: first.span.start, to: chain[count - 1].span.end))
+    }
+
+    /// The analyses of the packages that compile a module, the one it was
+    /// asked in first, and its files. Refused where the module is not the
+    /// workspace's.
+    fn compiling(_ snapshot: LspSnapshot, _ document: LspDocument, _ name: String) throws(LspError) -> (analyses: Analysis[], files: LspDocument[]) {
+        let asked = try analysisOf(snapshot, document)
+        var analyses = [asked]
+        var files: LspDocument[] = []
+        var paths = Set<String>()
+        let declared = { (analysis: Analysis) in
+            analysis.documents.filter { $0.compiledIn == none && LanguageServer.moduleOf($0) == name }
+        }
+
+        for file in declared(asked) where paths.insert(LspWorkspace.fullPath(file.file.path)) {
+            files.append(file)
+        }
+
+        if files.isEmpty || files.contains(where: { snapshot.layout.projectOf(LspWorkspace.pathOf($0.uri))?.isDependency ?? false }) {
+            var reason = "there is no module '\(name)'"
+            if Library.moduleNames().contains(name) {
+                reason = "'\(name)' is a module of the standard library and cannot be renamed"
+            } else if asked.generatedTrees.contains(where: { $0.moduleName == name }) {
+                reason = "'\(name)' is declared in what a generator writes alone, and cannot be renamed"
+            } else if asked.compilation.getModule(name) != none {
+                reason = "'\(name)' is a module of a package outside the workspace and cannot be renamed"
+            }
+
+            throw LspError(LspError.requestFailed, reason)
+        }
+
+        // Another package may have files of the module of its own, as an
+        // executable compiled apart does.
+        var grown = true
+        while grown {
+            grown = false
+            for project in snapshot.layout.allProjects where project !== ProjectLayout.libraryCopies && !analyses.contains(where: { $0.key == project.directory }) {
+                if !paths.contains(where: { snapshot.layout.keyOf($0) == project.directory }) && !project.dependencies.contains(where: { paths.contains(LspWorkspace.fullPath($0.path)) }) {
+                    continue
+                }
+
+                let analysis = try analysisOf(snapshot, project.directory)
+                analyses.append(analysis)
+                grown = true
+                for file in declared(analysis) where paths.insert(LspWorkspace.fullPath(file.file.path)) {
+                    files.append(file)
+                }
+            }
+        }
+
+        // A program's entry file may leave the line out.
+        if name == Compilation.impliedEntryModule {
+            for analysis in analyses {
+                for entry in analysis.documents where LanguageServer.moduleOf(entry) == none && !Compilation.isManifestFile(entry.file) {
+                    if CompilationUnitSyntax.cast(entry.file.root).map({ Compilation.firstTopLevelStatement($0) != none }) ?? false {
+                        throw LspError(LspError.requestFailed, "'\(name)' cannot be renamed: \(shownPath(entry)) is of it without a 'module' line")
+                    }
+                }
+            }
+        }
+
+        return (analyses: analyses, files: files)
+    }
+
+    // The rename
+    // -----------------------------------------------------------------------
+
+    /// 'textDocument/rename' at a module's name.
+    fn rename(_ snapshot: LspSnapshot, _ document: LspDocument, module place: ModulePlace, to newName: String) throws(LspError) -> JsonValue {
+        let old = place.name
+        let parts = newName.split(".", maxSplits: .max, omittingEmpty: false).map { String($0) }
+        if parts.contains(where: { !LanguageServer.isIdentifier($0) || !SyntaxFacts.canName(SyntaxFacts.keywordKind($0)) }) {
+            throw LspError(LspError.invalidParams, "'\(newName)' is not a module's name")
+        }
+
+        begins("Renaming '\(old)'")
+        try refuseUnbound(snapshot, document, naming: [])
+        let (analyses, files) = try compiling(snapshot, document, old)
+        let refuse = { (why: String) in LspError(LspError.requestFailed, "'\(old)' cannot be renamed to '\(newName)': \(why)") }
+        if let taken = LanguageServer.moduleNamed(newName, analyses) {
+            throw refuse("there is a module of that name already\(taken)")
+        }
+
+        if Library.moduleNames().contains(newName) {
+            throw refuse("the standard library has a module of that name")
+        }
+
+        var known = Set<String>()
+        for analysis in analyses {
+            known.formUnion(Set(analysis.compilation.modules.map { $0.name }))
+        }
+
+        let text = ModuleText(old: old, known: known.toArray())
+
+        // A module of one word may be called what a type or a function is,
+        // which is then what a word alone means.
+        let isWord = !old.contains(".")
+        let isShared = isWord && analyses.contains(where: { $0.compilation.modules.contains(where: { unit in
+            unit.members.contains(where: { $0.name == old })
+        }) })
+
+        var places = Set<String>()
+        var code: NamedPlace[] = []
+        var prose: NamedPlace[] = []
+        var disabled: NamedPlace[] = []
+        var inputs: NamedPlace[] = []
+        var unwritable: String[] = []
+        let add = { (list: inout NamedPlace[], document: LspDocument, span: TextSpan, text: String) in
+            if places.insert(LanguageServer.placeKey(document, span)) {
+                list.append(NamedPlace(document: document, span: span, text: text))
+            }
+        }
+
+        for analysis in analyses {
+            let documents = analysis.documents.filter { $0.compiledIn == none }
+            for each in documents {
+                try goOn()
+                let names = ModuleNames(compilation: analysis.compilation, tree: each.file, model: analysis.model(each.file))
+                for (span, written) in names.uses(of: old, as: newName) {
+                    add(&code, each, span, written)
+                }
+
+                // What an '#if' leaves out is found by its text: a line that
+                // imports it is certain, any other word is not.
+                for trivia in each.file.root.descendantTrivia() where trivia.kind == SableKind.DisabledTextTrivia.raw && each.text.contains(old) {
+                    for (name, start, _) in ModuleText.lines(trivia.text) where name == old {
+                        add(&code, each, TextSpan(start: trivia.span.start + start, length: old.utf8Count), newName)
+                    }
+
+                    for start in text.places(trivia.text, dotted: isWord) {
+                        add(&disabled, each, TextSpan(start: trivia.span.start + start, length: old.utf8Count), newName)
+                    }
+                }
+
+                for span in LanguageServer.exampleImports(each, old) {
+                    add(&code, each, span, newName)
+                }
+            }
+
+            self.analyses.bound(analysis)
+            let last = String(old.split(separator: '.').last!)
+            for source in LanguageServer.exampleSources(analysis, mentioning: { LanguageServer.afterFirstLine($0).contains(last) }, of: documents) {
+                try goOn()
+                let names = ModuleNames(compilation: source.compilation, tree: source.tree, model: source.model)
+                for (span, written) in names.uses(of: old, as: newName) {
+                    // What the example's file is given before it is not in the comment.
+                    let own = source.inDocument(span)
+                    if own.end <= source.document.text.utf8Count && own.of(source.document.text) == span.of(source.tree.text) {
+                        add(&code, source.document, own, written)
+                    }
+                }
+            }
+
+            for (owner, span) in LanguageServer.proseReferences(documents, old, at: { text.quoted($0, dotted: isShared) }) {
+                add(&prose, owner, span, newName)
+            }
+
+            // A use a generator copied from its input is renamed there.
+            var opened: Dictionary<String, LspDocument> = [:]
+            var covered: MappedUse[] = []
+            var isWritten = false
+            for tree in analysis.generatedTrees where tree.text.contains(last) {
+                let names = ModuleNames(compilation: analysis.compilation, tree: tree, model: analysis.model(tree))
+                let line = CompilationUnitSyntax.cast(tree.root)?.moduleName?.name.node.span
+                for (span, written) in names.uses(of: old, as: newName) where span != line {
+                    isWritten = true
+                    if tree.mappings.isEmpty {
+                        continue
+                    }
+
+                    if let (input, at) = LanguageServer.inputPlace(analysis, tree, span, &opened), at.of(input.text) == span.of(tree.text) {
+                        add(&inputs, input, at, written)
+                        covered.append(MappedUse(document: input, span: at, around: none, isDeclaration: false))
+                    }
+                }
+            }
+
+            if isWritten, let project = snapshot.layout.project(analysis.key) {
+                for file in LanguageServer.inputFiles(analysis, project, naming: old, covered) where !unwritable.contains(file) {
+                    unwritable.append(file)
+                }
+            }
+        }
+
+        for file in files {
+            for (manifest, span) in LanguageServer.listedModules(snapshot, file, old) {
+                add(&code, manifest, span, "\"\(newName)\"")
+            }
+        }
+
+        code.sort(by: { a, b in a.document.uri == b.document.uri ? a.span.start < b.span.start : compareText(a.document.uri, b.document.uri) < 0 })
+        if let problem = try problem(with: LanguageServer.trial(code, inputs, newName: parts[0]), snapshot, rewrites: false) {
+            let byHand = unwritable.isEmpty ? "" : "; it is also written in files a generator reads, which a rename cannot edit: \(unwritable.joined(separator: ", "))"
+            throw refuse(problem + byHand)
+        }
+
+        if !unwritable.isEmpty {
+            warnUnwritable(old, newName, unwritable)
+        }
+
+        code.append(contentsOf: inputs)
+        return LanguageServer.renameEdit(code, prose, offered(disabled, old, newName), changeAnnotations, folders: folders(snapshot, files, old, newName))
+    }
+
+    /// Where the modules of some analyses have a name, as a refusal goes on
+    /// to say; none where none has it. One that an '#if' leaves out of this
+    /// build is there too.
+    static fn moduleNamed(_ name: String, _ analyses: Analysis[]) -> String? {
+        for analysis in analyses {
+            for document in analysis.documents where document.text.contains(name) {
+                if let line = CompilationUnitSyntax.cast(document.file.root)?.moduleName, Compilation.nameOf(line.name) == name {
+                    return " (\(LanguageServer.placeText(document, line.name.node.span.start)))"
+                }
+
+                for trivia in document.file.root.descendantTrivia() where trivia.kind == SableKind.DisabledTextTrivia.raw {
+                    if let (_, start, _) = ModuleText.lines(trivia.text).first(where: { $0.isModule && $0.name == name }) {
+                        return " (\(LanguageServer.placeText(document, trivia.span.start + start)))"
+                    }
+                }
+            }
+
+            if analysis.compilation.getModule(name) != none {
+                return ""
+            }
+        }
+
+        return none
+    }
+
+    static fn afterFirstLine(_ text: String) -> Substring {
+        return text.firstIndex(of: "\n").map { text[$0..<text.endIndex] } ?? text[text.startIndex..<text.endIndex]
+    }
+
+    /// Where the code in a document's doc comments imports a module: an
+    /// example's imports are read apart from its other lines.
+    static fn exampleImports(_ document: LspDocument, _ name: String) -> TextSpan[] {
+        if !document.text.contains("```") || !document.text.contains(name) {
+            return []
+        }
+
+        var found: TextSpan[] = []
+        let lines = SourceLines(document.text)
+        for comment in DocExampleBlocks.comments(of: document.file.root) {
+            var fenced = false
+            for line in comment.lines {
+                if line.text.trimmed().hasPrefix("```") {
+                    fenced = !fenced
+                } else if fenced, let (written, start, _) = ModuleText.line(line.text), written == name {
+                    found.append(TextSpan(start: lines.position(line.line, 1) + line.prefix + start, length: name.utf8Count))
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// Where the manifest of a file's package lists a module: the string of
+    /// a '.core("A")' or an '.extension("A")' of its 'modules:'.
+    static fn listedModules(_ snapshot: LspSnapshot, _ file: LspDocument, _ name: String) -> (document: LspDocument, span: TextSpan)[] {
+        guard let project = snapshot.layout.projectOf(LspWorkspace.pathOf(file.uri)),
+            let manifest = snapshot.documents[LspWorkspace.keyOf(LspWorkspace.uriOf(Path.join((project.package ?? project).directory, ManifestFiles.packageFile)))] else {
+            return []
+        }
+
+        var found: (document: LspDocument, span: TextSpan)[] = []
+        for token in manifest.file.root.descendantTokens() where token.kind == SableKind.StringLiteralToken.raw && token.text == "\"\(name)\"" {
+            if let paren = token.previous, paren.kind == SableKind.OpenParenToken.raw, let made = paren.previous, made.text == "core" || made.text == "extension", made.previous?.kind == SableKind.DotToken.raw {
+                found.append((document: manifest, span: token.span))
+            }
+        }
+
+        return found
+    }
+
+    /// The rename as a plan, to be tried on the packages.
+    static fn trial(_ code: NamedPlace[], _ inputs: NamedPlace[], newName: String) -> EditPlan {
+        let plan = EditPlan()
+        // What had the name's first word before may be hidden by it, or hide it.
+        plan.names.insert(newName)
+        for place in code {
+            plan.change(place.document, place.span, place.text)
+            if let trivia = place.document.file.root.trivia(at: place.span.start), trivia.span.contains(place.span.start) {
+                // Changed in a comment, which is not lost.
+                plan.gone.append((source: plan.source(place.document), span: trivia.span))
+            }
+        }
+
+        var edited: Dictionary<String, NamedPlace[]> = [:]
+        for place in inputs {
+            edited[LspWorkspace.keyOf(place.document.uri), default: []].append(place)
+        }
+
+        for (key, places) in edited {
+            let was = places[0].document
+            let text = TextChange.apply(places.sorted(by: { $0.span.start < $1.span.start }).map { TextChange($0.span, $0.text) }, to: was.text)
+            plan.inputs[key] = LspDocument(input: was.uri, was.file.path, text, was.version, isOpen: was.isOpen)
+        }
+
+        return plan
+    }
+
+    // Its folders
+    // -----------------------------------------------------------------------
+
+    /// The folders that go with a module: each that is named after it, and
+    /// has no other module's files. One that cannot is told of.
+    fn folders(_ snapshot: LspSnapshot, _ files: LspDocument[], _ old: String, _ newName: String) -> (from: String, to: String)[] {
+        var found: (from: String, to: String)[] = []
+        var kept: (folder: String, why: String)[] = []
+        var directories: String[] = []
+        for file in files {
+            let directory = Path.directory(LspWorkspace.fullPath(file.file.path))
+            if !directories.contains(directory) {
+                directories.append(directory)
+            }
+        }
+
+        directories.sort(by: { compareText($0, $1) < 0 })
+        for directory in directories where !found.contains(where: { SourcePath.isInside(directory, $0.from) }) {
+            guard let to = LanguageServer.folder(directory, of: old, as: newName), to != directory else {
+                continue
+            }
+
+            if let why = whyKept(snapshot, directory, to, old) {
+                kept.append((folder: directory, why: why))
+            } else {
+                found.append((from: directory, to: to))
+            }
+        }
+
+        for (folder, why) in kept {
+            let shown = folders.first(where: { SourcePath.isInside(folder, $0) }).map { SourcePath.shown(folder, from: $0) } ?? folder
+            warnAsker("rename:folder", "\(old) \(newName) \(folder)", "the folder '\(shown)' keeps its name: \(why)")
+        }
+
+        return found
+    }
+
+    /// Where a folder named after a module goes when the module is renamed;
+    /// none where it is not named after it. It is by the whole name in one
+    /// ('Shop.Stock/'), or by its last words, a folder each ('Shop/Stock/',
+    /// 'Stock/').
+    static fn folder(_ directory: String, of old: String, as newName: String) -> String? {
+        if Path.fileName(directory) == old {
+            return Path.join(Path.directory(directory), newName)
+        }
+
+        let words = old.split(separator: '.').map { String($0) }
+        let newWords = newName.split(separator: '.').map { String($0) }
+        var above = directory
+        var named = 0
+        while named < words.count && Path.fileName(above) == words[words.count - 1 - named] {
+            above = Path.directory(above)
+            named += 1
+        }
+
+        if named == 0 {
+            return none
+        }
+
+        // The words no folder is for are left out as they were.
+        for word in newWords.dropFirst((words.count - named).min(other: newWords.count - 1)) {
+            above = Path.join(above, word)
+        }
+
+        return above
+    }
+
+    /// Why a folder is not renamed with its module, or none.
+    fn whyKept(_ snapshot: LspSnapshot, _ directory: String, _ to: String, _ old: String) -> String? {
+        if !resourceOperations {
+            return "this editor does not let the language server move files"
+        }
+
+        if SourcePath.isInside(to, directory) {
+            return SourcePath.isInside(directory, to) ? "the system does not tell the new one from it" : "it would go into itself"
+        }
+
+        if File.exists(to) || Directory.exists(to) {
+            return "there is a '\(Path.fileName(to))' already"
+        }
+
+        let home = Path.directory(directory)
+        if ManifestFiles.has(directory, ManifestFiles.packageFile) || ManifestFiles.has(directory, ManifestFiles.workspaceFile) {
+            return "it is a package's"
+        }
+
+        if ManifestFiles.has(home, ManifestFiles.packageFile) && (Path.fileName(directory) == "src" || PackageBuilder.harnessDirectories.contains(Path.fileName(directory))) {
+            return "a package's sources are found by it"
+        }
+
+        for (_, each) in snapshot.documents {
+            let isIn = SourcePath.isInside(each.file.path, directory)
+            if isIn && LanguageServer.moduleOf(each) != old {
+                return "\(shownPath(each)) in it is not of the module"
+            }
+
+            // A path to a file in it, in a manifest or an '#embed'.
+            if !isIn, let text = LanguageServer.pathInto(each, directory) {
+                return "\(shownPath(each)) has the path \(text)"
+            }
+        }
+
+        if let programs = snapshot.layout.projectOf(directory)?.programs {
+            let isIn = { (path: String) in SourcePath.isInside(path, directory) }
+            if (programs.library.map(isIn) ?? false) || programs.entries.contains(where: isIn) {
+                return "a program or a library of the package is built from it"
+            }
+        }
+
+        return none
+    }
+
+    /// The string of a file that is a path to a folder or into it: from a
+    /// manifest's directory, or in an '#embed' from the file's.
+    static fn pathInto(_ document: LspDocument, _ directory: String) -> String? {
+        let name = Path.fileName(document.file.path)
+        let isManifest = name == ManifestFiles.packageFile || name == ManifestFiles.workspaceFile
+        if !document.text.contains(Path.fileName(directory)) || !isManifest && !document.text.contains("#embed") {
+            return none
+        }
+
+        for token in document.file.root.descendantTokens() where token.kind == SableKind.StringLiteralToken.raw && token.text.contains(Path.fileName(directory)) {
+            if !isManifest && token.previous?.previous?.text != "embed" && token.previous?.previous?.text != "#embed" {
+                continue
+            }
+
+            let path = String(token.text.dropFirst(1).dropLast(1))
+            if SourcePath.isInside(SourcePath.full(path, from: Path.directory(LspWorkspace.fullPath(document.file.path))), directory) {
+                return token.text
+            }
+        }
+
+        return none
+    }
+}

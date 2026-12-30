@@ -94,6 +94,10 @@ final class KeptUnit {
     /// one ("") first: each one's key, functions and copies.
     var order: String[] = []
     var keys: Dictionary<String, String> = [:]
+
+    /// What each part of the whole unit had of its key when it was last
+    /// lowered whole (UnitPart.like), for SABLE_CHECK_FRONT; "" where it was
+    /// not since the part was written.
     var wholeKeys: Dictionary<String, String> = [:]
     var functions: Dictionary<String, String[]> = [:]
     var copies: Dictionary<String, String[]> = [:]
@@ -1316,6 +1320,10 @@ struct KeptParts {
         return file
     }
 
+    /// Whether a function sets up a global or takes it down: lowered for
+    /// each global there is, whichever bodies are kept.
+    static fn setsUpGlobal(_ function: String) -> Bool => function.hasPrefix(SilGen.globalInitPrefix) || function.hasPrefix(SilGen.globalDeinitPrefix)
+
     /// Whether what lowering the bodies reached made, with the SIL kept of
     /// the rest of their parts (splice), is what the parts kept lack: none
     /// where it is, else why not, and the unit is compiled as before. Every
@@ -1385,7 +1393,7 @@ struct KeptParts {
         // What sets up a global is lowered whichever bodies are.
         if !plan.joins && !plan.reached.contains("") {
             for name in kept.functions[""] ?? [] {
-                if (name.hasPrefix(SilGen.globalInitPrefix) || name.hasPrefix(SilGen.globalDeinitPrefix)) && !lowered.contains(name) {
+                if KeptParts.setsUpGlobal(name) && !lowered.contains(name) {
                     return "the shared part has \(name), whose global is gone"
                 }
             }
@@ -1424,9 +1432,10 @@ struct KeptParts {
         // What asks for instances: each function lowered, as now, and each
         // kept or whose SIL was kept, as before; and what the unit asked
         // for around its functions (the witnesses of the types their code
-        // lays out), which the code of the parts kept still uses.
+        // lays out), which the code of the parts kept still uses. What sets
+        // up a global is lowered, or gone.
         let keptAsker = { (asker: String) in
-            asker.isEmpty || plan.spliced.contains(asker) || home[asker] != none && !plan.reached.contains(home[asker]!)
+            asker.isEmpty || plan.spliced.contains(asker) || home[asker] != none && !plan.reached.contains(home[asker]!) && !KeptParts.setsUpGlobal(asker)
         }
 
         for (asker, instances) in kept.requests {
@@ -1693,7 +1702,7 @@ struct KeptParts {
 
                 for function in plan.record.functions[file] ?? [] {
                     // What sets up a global is lowered for each there is.
-                    if !function.hasPrefix(SilGen.globalInitPrefix) && !function.hasPrefix(SilGen.globalDeinitPrefix) {
+                    if !KeptParts.setsUpGlobal(function) {
                         pending.append(function)
                     }
                 }
@@ -1712,7 +1721,7 @@ struct KeptParts {
 
         for (asker, instances) in plan.record.requests {
             let lowered = silModule.find(asker).map({ !$0.blocks.isEmpty }) ?? false
-            if !asker.isEmpty && (lowered || home[asker] != none && plan.reached.contains(home[asker]!)) {
+            if !asker.isEmpty && (lowered || KeptParts.setsUpGlobal(asker) || home[asker] != none && plan.reached.contains(home[asker]!)) {
                 continue
             }
 
@@ -1805,6 +1814,40 @@ struct KeptParts {
                     if function.name.hasPrefix(stub + "$") && !function.name.hasSuffix("$thunk") {
                         info.owned.insert(function.name)
                         break
+                    }
+                }
+            }
+        }
+
+        // The functions in the tables of the classes a body kept names that
+        // the shared part had, where that is lowered again: nothing lowered
+        // now names the class, or it would have made them. Those of the
+        // class of 'any Error' itself are the same in every build; for any
+        // other the unit is lowered whole.
+        if plan.joins && plan.reached.contains("") {
+            var missing: (type: String, function: String)[] = []
+            for type in silModule.types {
+                if let classType = type as? ClassType {
+                    for slot in classType.vTable where silModule.find(slot.function) == none && home[slot.function] == "" {
+                        missing.append((type: classType.name, function: slot.function))
+                    }
+                }
+            }
+
+            if !missing.isEmpty, let problem = read("") {
+                return problem
+            }
+
+            for (type, name) in missing {
+                let (found, why) = taken(name)
+                guard type == "any$Error", let function = found else {
+                    return why.isEmpty ? "\(name), in the table of \(type), is not lowered" : why
+                }
+
+                _ = silModule.add(function)
+                for used in LibraryInterface.nominalsOf(function, declared) {
+                    if silModule.findType(used.name) == none {
+                        silModule.borrowType(used)
                     }
                 }
             }
@@ -2358,12 +2401,34 @@ struct KeptParts {
             }
         }
 
+        // One laid out now only for the functions the kept bodies' tables
+        // named (SilUnit.elsewhere) is the unit's while a body names it. Said
+        // for longer, it would be said as it was once its unit changes it,
+        // which is no reason to compile this one again.
+        var gone = Set(info.laidOutElsewhere.filter({ !laid.contains($0) }))
+        if !gone.isEmpty {
+            var seen = Set<Int>()
+            var found: NominalType[] = []
+            for function in silModule.functions where !function.blocks.isEmpty {
+                LibraryInterface.nominalsOf(function, { silModule.findType($0) }, &seen, &found)
+            }
+
+            for type in found {
+                gone.remove(type.name)
+            }
+
+            for name in gone {
+                info.abi.remove("class " + name)
+                info.abi.remove("struct " + name)
+            }
+        }
+
         var describes = SilPassManager.describesValues(silModule)
         for line in (try? File.readLines(plan.base + ".abi")) ?? [] {
             if line.hasPrefix(IncrementalBuild.describesLine) {
                 describes = true
             } else if !line.hasPrefix(IncrementalBuild.registersLine), let (type, shape) = IncrementalBuild.splitAtTab(line, last: false), info.abi[type] == none {
-                guard let (_, name) = type.splitOnce(" "), silModule.findType(name) != none || laid.contains(name) else {
+                guard let (_, name) = type.splitOnce(" "), !gone.contains(name), silModule.findType(name) != none || laid.contains(name) else {
                     continue
                 }
 
@@ -2447,19 +2512,7 @@ struct KeptParts {
 
         // What only a body gone had the shared part register, which is kept
         // as it is: that part is more than the whole unit's (saidOtherwise).
-        // A global the unit has since the last build is no part's that is
-        // kept: the unit that sets it up has its memory ('missed'). So a part
-        // kept has the key the whole unit's would without it.
-        var keptKeys: Dictionary<String, String> = [:]
-        let everyGlobal = whole.globals
-        whole.globals = everyGlobal.filter({ plan.record.globals[$0.name] != none })
-        if whole.globals.count != everyGlobal.count {
-            for part in UnitParts.plan(whole, context, ModuleFacts(whole), described: settings.debugDirectory != none, jobs: GlobalOptions.current.jobs ?? 0) {
-                keptKeys[part.file] = part.key
-            }
-        }
-
-        whole.globals = everyGlobal
+        let uncalled = KeptParts.uncalled(whole)
         let registers = Set(LlvmEmitter.registered(whole))
         let leftover = !plan.reached.contains("") && plan.record.registered.contains(where: { !registers.contains($0) })
         let target = settings.native.targetOrHost
@@ -2471,13 +2524,15 @@ struct KeptParts {
                 return "SABLE_CHECK_FRONT: the part of '\(shown)' is not one of the whole unit's"
             }
 
+            // But for what a unit may have or lack.
+            let functions = Set(full.functions.filter({ !uncalled.contains($0) || part.functions.contains($0) }))
             if plan.reached.contains(part.file) {
-                if Set(full.functions) != Set(part.functions) || full.copies != part.copies {
+                if functions != Set(part.functions) || full.copies != part.copies {
                     return "SABLE_CHECK_FRONT: the part of '\(shown)' written has other functions than the whole unit's"
                 }
 
                 let mine = LlvmEmitter.emitUnit(reached, debugDirectory: settings.debugDirectory, target: target, optimized: false, sources: embedded, part: EmitPart(part.file, Set(part.functions), copies: Set(part.copies)), facts: facts).text
-                let theirs = LlvmEmitter.emitUnit(whole, debugDirectory: settings.debugDirectory, target: target, optimized: false, sources: embedded, part: EmitPart(full.file, Set(full.functions), copies: Set(full.copies)), facts: wholeFacts).text
+                let theirs = LlvmEmitter.emitUnit(whole, debugDirectory: settings.debugDirectory, target: target, optimized: false, sources: embedded, part: EmitPart(full.file, functions, copies: Set(full.copies)), facts: wholeFacts).text
                 if KeptParts.used(mine) != KeptParts.used(theirs) {
                     let hashed = CacheKey.checksum(part.file)
                     _ = try? File.write(Path.join(context.directory, hashed + ".reached.ll"), mine)
@@ -2485,16 +2540,16 @@ struct KeptParts {
                     return "SABLE_CHECK_FRONT: the part of '\(shown)' written is not what the whole unit writes (\(hashed).reached.ll and .whole.ll in \(context.directory))"
                 }
             } else if !leftover {
-                if let was = plan.record.wholeKeys[part.file], !was.isEmpty, was != (keptKeys[part.file] ?? full.key) {
+                if let was = plan.record.wholeKeys[part.file], !was.isEmpty, was != full.like {
                     return "SABLE_CHECK_FRONT: the part of '\(shown)' is kept, but the whole unit keys it otherwise now"
                 }
 
-                if Set(full.functions) != Set(plan.record.functions[part.file] ?? []) {
+                if functions != Set((plan.record.functions[part.file] ?? []).filter({ !uncalled.contains($0) || functions.contains($0) })) {
                     return "SABLE_CHECK_FRONT: the part of '\(shown)' is kept, but the whole unit's has other functions"
                 }
             }
 
-            lowered.wholeKeys[part.file] = full.key
+            lowered.wholeKeys[part.file] = full.like
         }
 
         for part in planned {
@@ -2504,7 +2559,7 @@ struct KeptParts {
         }
 
         for (name, print) in KeptParts.sharedPrints(whole) {
-            if !plan.reached.contains("") && plan.record.shared[name] != print {
+            if !plan.reached.contains("") && plan.record.shared[name] != print && (!uncalled.contains(name) || plan.record.shared[name] != none) {
                 return "SABLE_CHECK_FRONT: the shared part's \(name) is not what was kept"
             }
         }
@@ -2514,9 +2569,9 @@ struct KeptParts {
 
     /// Under SABLE_CHECK_FRONT=1, an optimized unit lowered whole as well,
     /// and the module made of what a change reached and what was kept
-    /// ('joined') compared with it, before any pass: each function's SIL,
-    /// what it registers, and what lowering says of it. What differs, or
-    /// none.
+    /// ('joined') compared with it, before any pass: each function's SIL, as
+    /// text and by its numbers (SilFacts), what it registers, and what lowering
+    /// says of it. What differs, or none.
     static fn checkJoined(
         _ compilation: Compilation, _ index: SilProgram, _ owned: Set<SourceFile>, _ settings: BuildSettings,
         sees: ((SourceFile) -> Bool)?, asked: UnitAsks[], named: NamedInstances[], written: ProgramSources?, promised: Dictionary<String, String>, _ joined: SilModule
@@ -2548,6 +2603,14 @@ struct KeptParts {
             let theirs = UnitParts.functionPrint(function) + UnitParts.linkage(whole, function.name)
             if ours != theirs {
                 return "SABLE_CHECK_FRONT: \(function.name) is not what the whole unit has:\n\(ours)\nthe whole unit's:\n\(theirs)"
+            }
+
+            // The text may say too little of both, as it did when it was
+            // kept and read back wrongly (#6623).
+            let mineSays = SilFacts.of(mine)
+            let wholeSays = SilFacts.of(function)
+            if mineSays != wholeSays {
+                return "SABLE_CHECK_FRONT: \(function.name) is not what the whole unit has, though its text is:\n\(mineSays)\nthe whole unit's:\n\(wholeSays)"
             }
         }
 
@@ -2616,10 +2679,19 @@ struct KeptParts {
         return none
     }
 
+    /// The functions of the class of 'any Error' itself, made with the class
+    /// (SilGen.anyErrorType): a unit has them where its code names 'any
+    /// Error', if only in a body kept, and no code calls them, as no object
+    /// is of that class.
+    static fn uncalled(_ silModule: SilModule) -> Set<String> => Set((silModule.findType("any$Error") as? ClassType)?.vTable.map({ $0.function }) ?? [])
+
     /// A part's IR without the declarations nothing in it uses: each part
     /// declares every global and C function its module names (LlvmEmitter's
     /// 'emitPartRest'), and the module of the files reached names fewer than
     /// the whole unit's. LLVM writes no symbol for a declaration not used.
+    /// Nor the tokens the shared part has of globals only the parts kept
+    /// name ('$once'): the linker keeps one unit's of each, and the unit that
+    /// sets the global up has one.
     static fn used(_ ir: String) -> String {
         let lines = ir.split(separator: '\n')
         var counts: Dictionary<String, Int> = [:]
@@ -2629,13 +2701,18 @@ struct KeptParts {
 
         var kept: String[] = []
         for line in lines {
-            if line.hasPrefix("declare ") || line.contains(" = external ") {
-                if let first = KeptParts.declared(line), counts[first] == 1 {
+            let isToken = line.contains("$once") && (line.contains(" = linkonce_odr ") || line.hasSuffix(" = comdat any"))
+            if isToken || line.hasPrefix("declare ") || line.contains(" = external ") {
+                // A comdat is named as its symbol is, after a '$'.
+                let named = isToken && line.hasPrefix("$") ? "@\(line.trimmingPrefix("$"))" : line
+                if let first = KeptParts.declared(named), counts[first] == 1 {
                     continue
                 }
             }
 
-            kept.append(line)
+            if !line.isEmpty {
+                kept.append(line)
+            }
         }
 
         return kept.joined(separator: "\n")

@@ -8,7 +8,7 @@ through `sable` too.
 
 - **Diagnostics** as you type, with the compiler's own messages and codes. Every diagnostic has a
   quick fix, **Explain S####**, that opens the code's page from `sable explain`.
-- **Completion, hover, signature help, go to definition, find references, rename** and the
+- **Completion, hover, signature help, go to definition, find references, rename** (of a module too) and the
   **outline**, across the workspace.
 - **Quick fixes** for the compiler's errors and the lints: `try` where a call can throw, a
   `match`'s missing cases, stubs of what a protocol requires, the import of a name not found, a

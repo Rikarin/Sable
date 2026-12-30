@@ -260,6 +260,7 @@ sable query callers total                   each call, and the function it is in
 sable query implementations Shape           what conforms to it, or derives from it
 sable query overrides Shape.area            what overrides it, or meets it
 sable refactor rename Shape.area surface    a diff of every edit; --apply makes them
+sable refactor rename Shop.Stock Shop.Store a module, wherever it is named, and its folder
 sable refactor list src/main.sb:7:17        the refactorings there, and why one cannot be
 sable refactor extract-local src/main.sb:7:11-7:30 --apply
 sable check --json                          diagnostics, with the edits that fix them
@@ -287,6 +288,22 @@ else, is refused with the reason. Files that changed on disk meanwhile are not
 written over. The files are changed all or none: each new text is written
 beside its file first, and where one cannot be written, or replaced, the
 others are as they were.
+
+*A module is renamed* (#6645) by its name here, and in an editor at its
+`module` line, at an import of it or at a name written with it in front: in
+the `module` line of each of its files, every import, every name with it in
+front, in strings and doc examples too, in the manifest's `modules:`, and in
+the prose of documentation, in each package of the workspace that compiles it.
+A longer module's name (`Shop.Stock.Deep`) is another's and stays. A folder
+that holds its files alone and is named after it, whole (`Shop.Stock/`) or by
+its last names (`Shop/Stock/`, `Stock/`), goes with it; one that stays is told
+of, with why. A module of the library or of a package outside the workspace is
+not renamed, nor one to a name there is already.
+
+*Statements that are not checked* (#4307), those at the top level of a file
+that is not its program's entry file (S2008), may use anything. `query usages`
+and `callers` say where such have the name, and a refactoring of what they name,
+or in their file, is refused.
 
 *What is derived* from a type's stored properties by their names (#3203) is no
 reason to change it without a word. `encapsulate-field` stores the property
@@ -1181,17 +1198,27 @@ every platform (but for what a system's own header has its own way, a bit-field
 or `struct timespec`); a pointer is a `RawPtr` — of an empty enum, where C only names
 the struct — a function pointer a `CFunction`, `...` is `CVarArg...`, and a
 function given a pointer is `unsafe` (docs/06, "Calling C", has an example). An
-array in a struct is an inline array (`CFloat[4]`), a union its storage with a
+array in a struct is an inline array (`CFloat[4]`, of a `typedef float
+vec4[4]` too), a union its storage with a
 property for each member, and bit-fields the units C packs them in, each by
 value: where the target clang reads the header for has them (`-- --target=`, or
 the host's), so a module with bit-fields is one for Windows, or one for the
-other systems. An enum is a struct of its integer, the type it is fixed to (`enum Heat :
+other systems. A union's storage is as large and as aligned as C's, `@align(16)`
+where a member is, and of what C passes the union in by value: a float for
+eight bytes where every member has floats alone (x86-64's System V), but an
+integer on 64-bit Arm where they are of two types, by `#if arch(arm64)`. A
+module for WebAssembly is made with `-- --target=wasm32-wasi`: its C passes a
+union of two members through memory, and a struct or union that holds an
+address, which has 32 bits there, is not bound. An enum is a struct of its integer, the type it is fixed to (`enum Heat :
 long`, `NS_ENUM`) or as wide as clang says it is: C's `int`, or a `long` where
 its constants do not fit in one (`{ A = -1, B = 0xFFFFFFFFu }`, but on Windows,
 #2879). One of a header only included is that
 integer. A struct under `#pragma pack`, or aligned its own way, is laid out as
 clang lays it out, which a probe asks: as any struct (SDL 3's `pack(8)` on
-Windows), `@packed` or `@align(n)`, or left out where it is none of those. Flags are `@flags` enums (Vulkan's `…FlagBits`, and WebGPU's
+Windows), or by `@packed(n)` (Core Media's `pack(4)`) and `@align(n)`, on the
+struct or on the field as the header has it, or left out where none of those
+make it. A bit-field of an enum is of the enum's type, with the sign its
+integer has in C for the target. Flags are `@flags` enums (Vulkan's `…FlagBits`, and WebGPU's
 `static const` values of a `…Flags` typedef), a typedef of a pointer to a
 struct C never defines a handle type of its own (and a typedef of one an
 alias), a typedef of a number an alias of it (`typedef uint32_t VkBool32` is
@@ -1231,17 +1258,22 @@ generic class's type parameter (`NSArray`'s `ObjectType`) is what it stands
 for: `id` where it has no bound, its bound's class where it has one. A `#define` is a constant: of an
 integer literal (an `Int`, or of its C type where that is unsigned:
 `0xFFFFFFFF` is a `CUnsignedInt`), of a string, of another constant's name, or of what clang
-works out of an expression (`SDL_UINT64_C(0x20)`, `(1 << 4)`); a cast is of
+works out of an expression (`SDL_UINT64_C(0x20)`, `(1 << 4)`, `(2.0f * 3.14f)`); a cast is of
 the type cast to (`EGL_CAST(EGLDisplay, 0)` a null `RawPtr<Opaque>`), a
 limit of a type Sable's own (`UINT32_MAX` is `U32.max`, `SIZE_MAX`
 `CSize.max`, `NAN` `CFloat.nan`), and a `static const` value that is no flag
-a constant of its type. A constant at a limit of a type whose width each
+a constant of its type (a `static const char []` or `const char *const` of a
+literal a `String`). A constant at a limit of a type whose width each
 platform gives is that limit, not the value it has where bindgen runs
 (`ULONG_MAX` as an `unsigned long` is `CUnsignedLong.max`, `LONG_MAX` as one
 `CUnsignedLong.max >> 1`), so the binding holds for every target. A struct or union declared in a field
 (`union { ... } data`) is a type of its own, `<Struct>_<field>`; one that C
 gives no field for (`union { int x; };`) is in a field `anonymous`, and its
-members are properties of the outer struct as they are C's, `s.x` (#3246). Each
+members are properties of the outer struct as they are C's, `s.x` (#3246). A name
+that Sable has for something else has a `_` after it: a keyword's, one of the
+types a binding is written with (`typedef int Bool` is `Bool_`), and a
+function's or a constant's that is a type's too (`int stat(…, struct stat *)`
+is `stat_`), linked by its own. Each
 of those is where a probe says C has it, or the struct is left out. An enum
 declared in a field is bound as one outside is, its constants with it.
 `--bind-from <dir or header>` binds too what the headers include from a
@@ -3493,7 +3525,8 @@ checked and lowered whole in the same process: each file is checked and
 its warnings compared with those kept and said now; each part written has
 the functions and the IR the whole unit's has; each part kept has the
 functions it had and the key the whole unit's lowering gives it, but for
-the globals the unit has since; the shared part's functions are as kept;
+the globals and the C functions it does not name and the text of its file,
+which may be another unit's (`UnitPart.like`); the shared part's functions are as kept;
 and the unit's roots and types are the same, what it relied on of other
 units, and what it asks, but for what a body that is gone asked before. An
 internal error says which, and writes the IR of a part that differs
@@ -3700,11 +3733,26 @@ unit lowered whole, its functions, types and tables in the order of their
 names, so that the parts' keys do not hang on what was kept. What the front
 record finds reached by what lowering said (#996) is found before the
 passes. `SABLE_CHECK_FRONT=1` compares the module, before the passes, with
-the unit lowered whole: each function's SIL and linkage, what is registered,
+the unit lowered whole: each function's SIL, as text and by its numbers
+(`SilFacts`: a field's index, not only its name, which another field may
+have), and linkage, what is registered,
 the roots, types, asks and what it relied on. Which body had a type
 registered with the runtime, or asked another unit for its tables, is not
 known: what one that is gone did lasts, unused, until the unit is next
 lowered whole, in a dev build too, and is all that the check lets differ.
+
+**Builds after edits, held to clean builds** (#6640,
+`tools/fuzz/edits.sb`). A package of three modules is made at random and
+edited many times over: bodies, fields, methods, superclasses, conformances,
+names, files, lines, and what does not compile, for a build. After each edit
+it is built with the cache there is, some of which is taken away now and
+then, and from nothing, dev or release by the seed, half of the runs with
+`SABLE_CHECK_FRONT` and `SABLE_CHECK_PARTS`. What the compiler says, what
+the program prints, both exit codes and each object that both have under one
+key must be the same. What differs is reduced to the fewest builds and
+declarations and written down with its seed. `edits-tests.sb` runs a few
+seeds for a few edits; with 0.29.0, seed 2 finds #6623 at the twelfth edit
+of a dev build.
 
 **A test harness in parts.** `sable test`, unoptimized, with no
 debug information, no coverage, no `--emit llvm-ir`, and for this machine
@@ -5977,7 +6025,8 @@ and every target machine is made by it: sections, `UseInitArray`, `EmitAddrsig`
 tuning (`llvm::DebuggerKind`: LLDB on every target, as clang's `-glldb`, where
 clang's driver would choose GDB off Apple's systems; CodeView is not tuned, and
 Windows is given the same) and `ObjectFilenameForDebug` (CodeView's
-`S_OBJNAME`: the unit's name, not the object's path, which would make the same
+`S_OBJNAME`: the unit's name, or a part's file, which its key has (#6640), not
+the object's path, which would make the same
 unit another object in every folder, nor its file's name, which is a hash of
 how it was made). The command line clang leaves out of CodeView
 (`-gno-codeview-command-line`) is left out here. Without `UseInitArray` LLVM

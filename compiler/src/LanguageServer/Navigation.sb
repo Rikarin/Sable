@@ -716,6 +716,11 @@ extension LanguageServer {
 
     fn prepareRename(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
         let (document, offset) = try locate(snapshot, parameters)
+        if let place = try moduleAt(snapshot, document, offset) {
+            _ = try compiling(snapshot, document, place.name)
+            return .Object(members: [Member("range", Lsp.range(document.lines.rangeOf(place.span))), Member("placeholder", .Text(value: place.name))])
+        }
+
         let (analysis, edits) = try referenceAnalysis(snapshot, document)
         let (token, symbol) = LanguageServer.symbolAt(analysis, document, offset, edits)
         try LanguageServer.checkRenamable(analysis, symbol, edits)
@@ -776,11 +781,16 @@ extension LanguageServer {
 
     /// 'textDocument/rename': of the symbol at a place and, of a member,
     /// every other that is bound to it by its name (#1364), as none of them
-    /// can have another name alone.
+    /// can have another name alone. A module's name is dotted, and renamed
+    /// by itself (ModuleRename.sb).
     fn rename(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
         warnings = []
         let (document, offset) = try locate(snapshot, parameters)
         let newName = Lsp.string(parameters, "newName") ?? ""
+        if let place = try moduleAt(snapshot, document, offset) {
+            return try rename(snapshot, document, module: place, to: newName)
+        }
+
         if !LanguageServer.isIdentifier(newName) || !SyntaxFacts.canName(SyntaxFacts.keywordKind(newName)) {
             throw LspError(LspError.invalidParams, "'\(newName)' is not a name")
         }
@@ -788,6 +798,7 @@ extension LanguageServer {
         let (analysis, edits) = try referenceAnalysis(snapshot, document)
         let symbol = LanguageServer.symbolAt(analysis, document, offset, edits).symbol
         try LanguageServer.checkRenamable(analysis, symbol, edits)
+        try refuseUnbound(snapshot, document, naming: symbol is LocalSymbol ? [] : [symbol!.name])
 
         let searches = try self.searches(snapshot, analysis, symbol!, edits, related: true, strict: true)
         var references = self.references(of: searches, document)
@@ -919,25 +930,40 @@ extension LanguageServer {
         }
 
         if !unwritable.isEmpty {
-            warnAsker("rename", "\(symbol!.name) \(newName) \(unwritable.joined(separator: " "))",
-                "'\(symbol!.name)' is also written in files a generator reads, which a rename cannot edit: \(unwritable.joined(separator: ", ")). Rename it there by hand.")
-        }
-
-        // Found by their text alone, those are only offered: where the client
-        // cannot ask, it is told which files they are in.
-        if !disabled.isEmpty && !changeAnnotations {
-            var files: String[] = []
-            for use in disabled where !files.contains(shownPath(use.document)) {
-                files.append(shownPath(use.document))
-            }
-
-            warnAsker("rename:disabled", "\(symbol!.name) \(newName) \(files.joined(separator: " "))",
-                "'\(symbol!.name)' is also written where '#if' leaves the code out of this build, which a rename does not edit: \(files.joined(separator: ", ")). If it is the same there, rename it by hand.")
-            disabled = []
+            warnUnwritable(symbol!.name, newName, unwritable)
         }
 
         code.append(contentsOf: inputs)
-        return LanguageServer.renameEdit(code, prose, disabled, newName, around, changeAnnotations)
+        let named = { (document: LspDocument, span: TextSpan) in
+            NamedPlace(document: document, span: span, text: RenameAround.text(around[LanguageServer.placeKey(document, span)], newName))
+        }
+
+        return LanguageServer.renameEdit(code.map { named($0.document, $0.span) }, prose.map { named($0.document, $0.span) }, offered(disabled.map { named($0.document, $0.span) }, symbol!.name, newName), changeAnnotations)
+    }
+
+    /// Tells whoever asked for a rename of the files a generator reads that
+    /// have the name too.
+    fn warnUnwritable(_ name: String, _ newName: String, _ files: String[]) {
+        warnAsker("rename", "\(name) \(newName) \(files.joined(separator: " "))",
+            "'\(name)' is also written in files a generator reads, which a rename cannot edit: \(files.joined(separator: ", ")). Rename it there by hand.")
+    }
+
+    /// The uses in disabled code that a rename's answer has. Found by their
+    /// text alone, those are only offered: where the client cannot ask, it is
+    /// told which files they are in.
+    fn offered(_ disabled: NamedPlace[], _ name: String, _ newName: String) -> NamedPlace[] {
+        if disabled.isEmpty || changeAnnotations {
+            return disabled
+        }
+
+        var files: String[] = []
+        for use in disabled where !files.contains(shownPath(use.document)) {
+            files.append(shownPath(use.document))
+        }
+
+        warnAsker("rename:disabled", "\(name) \(newName) \(files.joined(separator: " "))",
+            "'\(name)' is also written where '#if' leaves the code out of this build, which a rename does not edit: \(files.joined(separator: ", ")). If it is the same there, rename it by hand.")
+        return []
     }
 
     /// Where a place an analysis has is in the document as it is.
@@ -953,21 +979,21 @@ extension LanguageServer {
     /// order each document is first met, as LINQ's GroupBy keeps them; and
     /// the names in prose among them, or apart, to be confirmed, where the
     /// client takes annotated edits. Those in disabled code, which there are
-    /// only for such a client, are apart too.
-    static fn renameEdit(_ code: (document: LspDocument, span: TextSpan)[], _ prose: (document: LspDocument, span: TextSpan)[], _ disabled: (document: LspDocument, span: TextSpan)[],
-        _ newName: String, _ around: Dictionary<String, RenameAround>, _ annotations: Bool) -> JsonValue {
+    /// only for such a client, are apart too. The folders that go elsewhere
+    /// come after.
+    static fn renameEdit(_ code: NamedPlace[], _ prose: NamedPlace[], _ disabled: NamedPlace[], _ annotations: Bool, folders: (from: String, to: String)[] = []) -> JsonValue {
         var uris: String[] = []
         var documents: Dictionary<String, LspDocument> = [:]
         var renames: Dictionary<String, JsonValue[]> = [:]
-        let add = { (document: LspDocument, span: TextSpan, apart: String?) in
-            let uri = document.uri
+        let add = { (place: NamedPlace, apart: String?) in
+            let uri = place.document.uri
             if renames[uri] == none {
                 uris.append(uri)
                 renames[uri] = []
-                documents[uri] = document
+                documents[uri] = place.document
             }
 
-            var edit = [Member("range", Lsp.range(document.lines.rangeOf(span))), Member("newText", .Text(value: RenameAround.text(around[LanguageServer.placeKey(document, span)], newName)))]
+            var edit = [Member("range", Lsp.range(place.document.lines.rangeOf(place.span))), Member("newText", .Text(value: place.text))]
             if let annotation = apart {
                 edit.append(Member("annotationId", .Text(value: annotation)))
             }
@@ -975,19 +1001,20 @@ extension LanguageServer {
             renames[uri, default: []].append(.Object(members: edit))
         }
 
-        for (document, span) in code {
-            add(document, span, none)
+        for place in code {
+            add(place, none)
         }
 
-        for (document, span) in prose {
-            add(document, span, annotations ? "prose" : none)
+        for place in prose {
+            add(place, annotations ? "prose" : none)
         }
 
-        for (document, span) in disabled {
-            add(document, span, "disabled")
+        for place in disabled {
+            add(place, "disabled")
         }
 
-        if !annotations || prose.isEmpty && disabled.isEmpty {
+        let isApart = annotations && !(prose.isEmpty && disabled.isEmpty)
+        if !isApart && folders.isEmpty {
             var changes: Member[] = []
             for uri in uris {
                 changes.append(Member(uri, .Array(items: renames[uri]!)))
@@ -1000,6 +1027,15 @@ extension LanguageServer {
         for uri in uris {
             let version = documents[uri]!.version.map { JsonValue.integer($0) } ?? JsonValue.Null
             edits.append(.Object(members: [Member("textDocument", .Object(members: [Member("uri", .Text(value: uri)), Member("version", version)])), Member("edits", .Array(items: renames[uri]!))]))
+        }
+
+        // Last, as the edits are of the files where they are.
+        for (from, to) in folders {
+            edits.append(.Object(members: [Member("kind", .Text(value: "rename")), Member("oldUri", .Text(value: LspWorkspace.uriOf(from))), Member("newUri", .Text(value: LspWorkspace.uriOf(to)))]))
+        }
+
+        if !isApart {
+            return .Object(members: [Member("documentChanges", .Array(items: edits))])
         }
 
         var kinds: Member[] = []

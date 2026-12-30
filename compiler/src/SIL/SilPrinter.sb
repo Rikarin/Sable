@@ -147,9 +147,12 @@ public struct SilPrinter {
 
             builder.append(" ")
             builder.append(SilPrinter.quote(conformance.protocolName))
-            for requirement in conformance.requirements {
+            for i in conformance.requirements.indices {
                 builder.append(" ")
-                builder.append(SilPrinter.quote(requirement))
+                builder.append(SilPrinter.quote(conformance.requirements[i]))
+                if conformance.asked[i] > 0 {
+                    builder.append(" of \(conformance.asked[i])")
+                }
             }
 
             builder.append('\n')
@@ -254,13 +257,13 @@ public struct SilPrinter {
             builder.append(structType.name)
             builder.append(structType.isNoncopyable ? " @noncopy" : "")
             builder.append(structType.isInline ? " @inline" : "")
-            builder.append(structType.isPacked ? " @packed" : "")
+            builder.append(structType.packing == 0 ? "" : structType.packing == 1 ? " @packed" : " @packed(\(structType.packing))")
             if structType.alignment > 0 {
                 builder.append(" @align(\(structType.alignment))")
             }
 
             builder.append(" { ")
-            builder.append(SilPrinter.fieldList(structType.fields))
+            builder.append(SilPrinter.fieldList(structType.fields, structType.fieldAlignments))
             builder.append(" }")
             if let deinitName = structType.deinitFunction {
                 builder.append(" deinit @")
@@ -359,10 +362,11 @@ public struct SilPrinter {
         }
     }
 
-    static fn fieldList(_ fields: (name: String, type: SilType)[]) -> String {
+    static fn fieldList(_ fields: (name: String, type: SilType)[], _ alignments: Int[] = []) -> String {
         var texts: String[] = []
-        for f in fields {
-            texts.append("\(f.name): $\(f.type.description)")
+        for (i, f) in fields.enumerated() {
+            let aligned = i < alignments.count && alignments[i] != 0 ? "@align(\(alignments[i])) " : ""
+            texts.append("\(f.name): \(aligned)$\(f.type.description)")
         }
 
         return texts.joined(separator: ", ")
@@ -778,7 +782,7 @@ public struct SilPrinter {
                 }
 
                 builder.append(instruction.opcode)
-                SilPrinter.operandsOf(instruction, builder, names, blocks)
+                SilPrinter.operandsOf(instruction, builder, names, blocks, readBack: keepBlockOrder)
 
                 if let location = instruction.location {
                     builder.append(" loc ")
@@ -862,7 +866,9 @@ public struct SilPrinter {
     }
 
     /// What follows an instruction's opcode: its flags, operands, types and targets.
-    static fn operandsOf(_ instruction: SilInstruction, _ builder: TextBuilder, _ names: Dictionary<SilValue, String>, _ blocks: Dictionary<SilBlock, String>) {
+    /// 'readBack': for text a build reads back, what a call says of its
+    /// arguments for the passes too (appendPlaces).
+    static fn operandsOf(_ instruction: SilInstruction, _ builder: TextBuilder, _ names: Dictionary<SilValue, String>, _ blocks: Dictionary<SilBlock, String>, readBack: Bool = false) {
         if let literal = instruction as? IntegerLiteralInst {
             builder.append(" $")
             builder.append(literal.type.description)
@@ -980,6 +986,10 @@ public struct SilPrinter {
             builder.append(SilPrinter.nameList(names, tryApply.arguments))
             builder.append(") : $")
             builder.append(tryApply.resultType.description)
+            if readBack {
+                SilPrinter.appendPlaces(builder, reads: tryApply.reads, outs: tryApply.outs)
+            }
+
             builder.append(", normal ")
             builder.append(SilPrinter.label(blocks, tryApply.normal))
             builder.append(", error ")
@@ -1095,6 +1105,9 @@ public struct SilPrinter {
             builder.append(SilPrinter.nameList(names, apply.arguments))
             builder.append(") : $")
             builder.append(apply.type.description)
+            if readBack {
+                SilPrinter.appendPlaces(builder, reads: apply.reads, outs: apply.outs)
+            }
         } else if let branch = instruction as? BranchInst {
             builder.append(" ")
             builder.append(SilPrinter.target(names, blocks, branch.target, branch.operands))
@@ -1108,6 +1121,14 @@ public struct SilPrinter {
         } else if let ret = instruction as? ReturnInst, let value = ret.value {
             builder.append(" ")
             builder.append(SilPrinter.name(names, value))
+        }
+    }
+
+    /// ' reads(0) outs(1)': the arguments a call only reads through, and
+    /// those it sets (ApplyInst.reads, ApplyInst.outs).
+    static fn appendPlaces(_ builder: TextBuilder, reads: Int[], outs: Int[]) {
+        for (word, arguments) in [("reads", reads), ("outs", outs)] where !arguments.isEmpty {
+            builder.append(" \(word)(\(arguments.map({ "\($0)" }).joined(separator: ", ")))")
         }
     }
 

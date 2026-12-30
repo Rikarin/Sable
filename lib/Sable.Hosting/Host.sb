@@ -168,8 +168,10 @@ public final class Host: AsyncDisposable {
             if await stopping.cancellationRequested() {
                 try? await self.context.clock.sleep(for: self.options.shutdownTimeout)
                 if !Task.isCanceled {
+                    // Before the services are told: a step that ends because
+                    // it is told has not ended in time.
+                    current.expire()
                     deadline.cancel()
-                    current.abandon()
                 }
             }
         }
@@ -214,8 +216,11 @@ public final class Host: AsyncDisposable {
         let service = one.service
         let stopping = lifetime.stopping
         let step = ServiceStep()
-        current.set(step)
         step.begin { try await service.start(cancellation: stopping) }
+        if !current.set(step) {
+            step.abandon()
+        }
+
         let timedOut = Atomic(false)
         var limit: Task<Void>? = none
         if let most = options.startupTimeout {
@@ -231,7 +236,7 @@ public final class Host: AsyncDisposable {
 
         let end = await step.end()
         limit?.cancel()
-        current.set(none)
+        current.clear()
         match end {
             case .Done => { }
             case .Failed(let error) => {
@@ -285,13 +290,13 @@ public final class Host: AsyncDisposable {
             i -= 1
             // Told only after the deadline, it is late, however soon it ends
             // then; one that had ended already is not.
-            if deadline.isCancellationRequested {
+            if current.isExpired {
                 one.run.abandon()
             }
 
             one.source.cancel()
-            var ended = await finish(one.run, current, deadline)
-            if !ended || deadline.isCancellationRequested {
+            var ended = await finish(one.run, current)
+            if !ended || current.isExpired {
                 // Its stop is told of the deadline, and not waited for.
                 if one.hasStop {
                     ended = false
@@ -301,7 +306,7 @@ public final class Host: AsyncDisposable {
                 let service = one.service
                 let step = ServiceStep()
                 step.begin { try await service.stop(cancellation: deadline.token) }
-                ended = await finish(step, current, deadline)
+                ended = await finish(step, current)
                 if ended {
                     if case .Failed(let error) = await step.end() {
                         failure.set(.StopFailed(service: one.name, error: error))
@@ -333,15 +338,14 @@ public final class Host: AsyncDisposable {
     }
 
     // Waits for the step to end: false when the deadline came first.
-    fn finish(_ step: ServiceStep, _ current: CurrentStep, _ deadline: CancellationTokenSource) async -> Bool {
-        current.set(step)
+    fn finish(_ step: ServiceStep, _ current: CurrentStep) async -> Bool {
         // The deadline may have come before it was the one to abandon.
-        if deadline.isCancellationRequested {
+        if !current.set(step) {
             step.abandon()
         }
 
         let end = await step.end()
-        current.set(none)
+        current.clear()
         if case .Abandoned = end {
             return false
         }
@@ -520,18 +524,35 @@ final class FirstFailure {
 // The step the host waits for, for the deadline to abandon.
 @immutable
 final class CurrentStep {
-    let held: Mutex<ServiceStep?>
+    let held: Mutex<(step: ServiceStep?, expired: Bool)>
 
     init() {
-        held = Mutex(none)
+        held = Mutex((step: none, expired: false))
     }
 
-    fn set(_ step: ServiceStep?) {
-        held.withLock { (current: inout ServiceStep?) in current = step }
+    /// Whether the time the host has to stop was over.
+    var isExpired: Bool => held.withLock { (current: inout (step: ServiceStep?, expired: Bool)) in current.expired }
+
+    /// The step now waited for; whether there is time left for it.
+    fn set(_ step: ServiceStep) -> Bool {
+        return held.withLock { (current: inout (step: ServiceStep?, expired: Bool)) in
+            current.step = step
+            return !current.expired
+        }
     }
 
-    fn abandon() {
-        let current = held.withLock { (current: inout ServiceStep?) in current }
-        current?.abandon()
+    /// No step is waited for.
+    fn clear() {
+        held.withLock { (current: inout (step: ServiceStep?, expired: Bool)) in current.step = none }
+    }
+
+    /// The time is over: the step is waited for no longer, nor is a later one.
+    fn expire() {
+        let step = held.withLock { (current: inout (step: ServiceStep?, expired: Bool)) in
+            current.expired = true
+            return current.step
+        }
+
+        step?.abandon()
     }
 }

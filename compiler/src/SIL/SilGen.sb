@@ -843,6 +843,23 @@ public final class SilGen {
 
     var structuralAsked: Dictionary<FamilyKey, Bool> = [:]
 
+    /// A protocol asked of a type parameter.
+    alias ParameterProtocol = (parameter: TypeParameterSymbol, protocolType: NamedTypeSymbol)
+
+    alias ArrayProtocol = (protocolType: NamedTypeSymbol, carrier: NamedTypeSymbol, requirements: ParameterProtocol[])
+
+    /// What 'arrayProtocols' found, and what 'arrayPattern' says of each
+    /// extension: the declarations alone say both.
+    var arrayProtocolsFound: ArrayProtocol[]? = none
+    var arrayPatterns: Dictionary<NamedTypeSymbol, (pattern: String, open: TypeParameterSymbol[])?> = [:]
+
+    /// The type parameters an array's template is laid out with, whatever its
+    /// extension calls them (canonicalParameters).
+    var elementParameters: TypeParameterSymbol[] = []
+
+    /// The conformances of arrays that no cast finds, once reported.
+    var unfoundReported: Set<TypePairKey> = Set()
+
     /// How many functions were lowered, and protocols cast to, when
     /// 'objectTables' last made what they ask for.
     var objectsTabled: Int[] = []
@@ -995,23 +1012,31 @@ public final class SilGen {
 
         // And what every array, slice, optional and structural union does.
         for arrayProtocol in arrayProtocols() {
+            guard let (pattern, open) = arrayPattern(arrayProtocol.carrier) else {
+                continue
+            }
+
             var requirements: String[] = []
-            for constraint in arrayProtocol.carrier.typeParameters[0].constraints {
-                for part in CompositionTypeSymbol.partsOf(constraint) {
-                    if let named = part as? NamedTypeSymbol {
-                        requirements.append(SilGen.qualifiedName(named))
+            var asked: Int[] = []
+            for i in open.indices {
+                for constraint in open[i].constraints {
+                    for part in CompositionTypeSymbol.partsOf(constraint) {
+                        if let named = part as? NamedTypeSymbol {
+                            requirements.append(SilGen.qualifiedName(named))
+                            asked.append(i)
+                        }
                     }
                 }
             }
 
             for wanted in arrayProtocol.requirements {
-                requirements.append(SilGen.qualifiedName(wanted))
+                requirements.append(SilGen.qualifiedName(wanted.protocolType))
+                asked.append(open.firstIndex(where: { $0 === wanted.parameter }) ?? 0)
             }
 
-            let pattern = SilGen.patternOf(arrayProtocol.carrier.extendedArray!.elementType) ?? ""
-            addStructural(.Array, SilGen.qualifiedName(arrayProtocol.protocolType), requirements, pattern)
+            addStructural(.Array, SilGen.qualifiedName(arrayProtocol.protocolType), requirements, pattern, asked)
             if arrayProtocol.carrier.extendedArray!.arrayKind == .Slice {
-                addStructural(.Slice, SilGen.qualifiedName(arrayProtocol.protocolType), requirements, pattern)
+                addStructural(.Slice, SilGen.qualifiedName(arrayProtocol.protocolType), requirements, pattern, asked)
             }
         }
 
@@ -1044,15 +1069,17 @@ public final class SilGen {
     }
 
     /// Records what every value of a kind conforms to, once: of the arrays of
-    /// 'extension<E> E[][]', those whose element is as 'pattern' says.
-    fn addStructural(_ kind: MetadataKind, _ protocolName: String, _ requirements: String[], _ pattern: String = "") {
+    /// 'extension<E> E[][]', those whose element is as 'pattern' says, with
+    /// which of the types that leaves open each requirement is asked of.
+    fn addStructural(_ kind: MetadataKind, _ protocolName: String, _ requirements: String[], _ pattern: String = "", _ given: Int[] = []) {
+        let asked = given.isEmpty ? requirements.map { _ in 0 } : given
         for existing in silModule.structuralConformances {
-            if existing.kind == kind && existing.protocolName == protocolName && existing.requirements == requirements && existing.pattern == pattern {
+            if existing.kind == kind && existing.protocolName == protocolName && existing.requirements == requirements && existing.pattern == pattern && existing.asked == asked {
                 return
             }
         }
 
-        silModule.structuralConformances.append((kind: kind, protocolName: protocolName, requirements: requirements, pattern: pattern))
+        silModule.structuralConformances.append((kind: kind, protocolName: protocolName, requirements: requirements, pattern: pattern, asked: asked))
     }
 
     var core: CoreTypes => compilation.core
@@ -1061,17 +1088,21 @@ public final class SilGen {
     /// extension: those of every array whose element meets what the
     /// extension asks, 'extension<E: Hashable> E[:]: Hashable', and what
     /// more 'requirements' says. Of an array of others, 'extension<E> E[][]',
-    /// both are asked of what those are of (patternOf).
-    fn arrayProtocols() -> (protocolType: NamedTypeSymbol, carrier: NamedTypeSymbol, requirements: NamedTypeSymbol[])[] {
-        var found: (protocolType: NamedTypeSymbol, carrier: NamedTypeSymbol, requirements: NamedTypeSymbol[])[] = []
+    /// both are asked of what those are of (patternOf), and of an array of
+    /// pairs, 'extension<K, V> (K, V)[]', of each of its type parameters.
+    fn arrayProtocols() -> ArrayProtocol[] {
+        if let known = arrayProtocolsFound {
+            return known
+        }
+
+        var found: ArrayProtocol[] = []
         for carrier in compilation.arrayCarriers {
-            guard let extended = carrier.extendedArray, carrier.typeParameters.count == 1, SilGen.patternOf(extended.elementType) != none else {
+            guard let extended = carrier.extendedArray, !carrier.typeParameters.isEmpty, extended.arrayKind != .Inline, arrayPattern(carrier) != none else {
                 continue
             }
 
-            let only = carrier.typeParameters[0]
             var plain = true
-            for constraint in only.constraints {
+            for constraint in carrier.typeParameters.flatMap({ $0.constraints }) {
                 for part in CompositionTypeSymbol.partsOf(constraint) {
                     guard let named = part as? NamedTypeSymbol, named.typeKind == .Protocol, !named.isConstructed else {
                         plain = false
@@ -1106,11 +1137,12 @@ public final class SilGen {
                 }
             }
 
-            for each in SilGen.protocolsOfElements(roots, only, always) {
+            for each in SilGen.protocolsOfElements(roots, carrier.typeParameters, always) {
                 found.append((protocolType: each.protocolType, carrier: carrier, requirements: each.requirements))
             }
         }
 
+        arrayProtocolsFound = found
         return found
     }
 
@@ -1120,10 +1152,10 @@ public final class SilGen {
     /// what is asked of the element; one that asks something else is left
     /// out, and found of an array whose element is known.
     static fn protocolsOfElements(
-        _ roots: NamedTypeSymbol[], _ element: TypeParameterSymbol, _ always: NamedTypeSymbol[]
-    ) -> (protocolType: NamedTypeSymbol, requirements: NamedTypeSymbol[])[] {
-        var found: (protocolType: NamedTypeSymbol, requirements: NamedTypeSymbol[])[] = []
-        var pending: (type: NamedTypeSymbol, requirements: NamedTypeSymbol[], under: Bool)[] = []
+        _ roots: NamedTypeSymbol[], _ open: TypeParameterSymbol[], _ always: NamedTypeSymbol[]
+    ) -> (protocolType: NamedTypeSymbol, requirements: ParameterProtocol[])[] {
+        var found: (protocolType: NamedTypeSymbol, requirements: ParameterProtocol[])[] = []
+        var pending: (type: NamedTypeSymbol, requirements: ParameterProtocol[], under: Bool)[] = []
         for root in roots {
             pending.append((type: root, requirements: [], under: false))
         }
@@ -1162,8 +1194,8 @@ public final class SilGen {
                                 continue
                             }
 
-                            if subject === element {
-                                asked.append(wanted)
+                            if let parameter = open.first(where: { $0 === subject }) {
+                                asked.append((parameter: parameter, protocolType: wanted))
                             } else if let selfType = definition.selfTypeParameter, subject === selfType {
                                 said = said && always.contains(where: { $0 === wanted })
                             } else {
@@ -2636,10 +2668,12 @@ public final class SilGen {
         var started = compilation.phaseStart()
 
         // Before the classes' tables: a signature may lay a class out.
+        let laidOut = silModule.types.count
         for name in unit?.elsewhere ?? [] {
             _ = external(name)
         }
 
+        silModule.unit?.laidOutElsewhere = silModule.types.dropFirst(laidOut).map({ $0.name })
         buildVTables()
         noteSubclasses()
         SharedStorage.insertChecks(silModule)

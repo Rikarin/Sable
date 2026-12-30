@@ -7899,7 +7899,8 @@ anything C cannot pass: (a) was chosen, and what it leaves out is below.
 What crosses:
 
 - **A class is a `final class` holding the object's address.** Its public
-  constructors are `init`s (not a copy's or a move's), its destructor the
+  constructors are `init`s (not a copy's or a move's, nor one C++ has deleted, nor
+  any of an abstract class), its destructor the
   `deinit`, its methods and static methods the class's, `lowerCamel` named.
   An object made in Sable or returned by value is the Sable object's to
   destroy; one returned by reference or pointer is the library's, and the Sable

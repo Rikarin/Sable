@@ -313,11 +313,14 @@ struct CppBindgen {
     }
 
     /// What C++ refuses of what the shim would say, as clang does: a class
-    /// passed by value that has no copy, and a base that is ambiguous.
+    /// passed by value that has no copy, one made with no arguments or
+    /// deleted that cannot be, and a base that is ambiguous.
     static fn refused(_ model: CppModel, _ includes: String[], _ clangArguments: String[]) throws(BindgenError) -> Set<String> {
         var asked: (String, String)[] = []
         for (qualified, info) in model.classes where info.bound {
             asked.append((qualified, "std::is_constructible<::\(qualified), ::\(qualified) &>::value"))
+            asked.append(("new \(qualified)", "sizeof(__sable_new<::\(qualified)>(0)) == 1"))
+            asked.append(("delete \(qualified)", "sizeof(__sable_delete<::\(qualified)>(0)) == 1"))
             for based in model.publicBases(info) where based.bound {
                 asked.append(("\(qualified) as \(based.qualified)", "std::is_convertible<::\(qualified) *, ::\(based.qualified) *>::value"))
             }
@@ -338,7 +341,15 @@ struct CppBindgen {
             probe.append("#include \(include)\n")
         }
 
-        probe.append("#include <type_traits>\n")
+        probe.append("""
+            #include <type_traits>
+            struct __sable_no { char size[2]; };
+            template <class T, class = decltype(new T())> char __sable_new(int);
+            template <class T> __sable_no __sable_new(...);
+            template <class T, class = decltype(delete static_cast<T *>(nullptr))> char __sable_delete(int);
+            template <class T> __sable_no __sable_delete(...);
+
+            """)
         for (i, (_, question)) in asked.enumerated() {
             probe.append("enum { __sable_probe_\(i) = \(question) ? 1 : 0 };\n")
         }
@@ -421,7 +432,9 @@ final class CppModel {
     var symbols: Set<String> = Set()
 
     /// What clang says no to (CppBindgen.refused): the classes that cannot be
-    /// copied, and 'Derived as Base' where that base is not one alone.
+    /// copied, 'new Class' and 'delete Class' of one that cannot be made with
+    /// no arguments or deleted, and 'Derived as Base' where that base is not
+    /// one alone.
     var refused: Set<String> = Set()
 
     /// The types' names, in Sable and in C++ where no namespace is around them: a parameter
@@ -974,34 +987,6 @@ final class CppModel {
     /// Whether the class is counted intrusively, as Jolt's RefTarget is: AddRef and Release.
     fn counted(_ info: CppClassInfo) -> Bool => declares(info.node, info.scope, "AddRef") && declares(info.node, info.scope, "Release")
 
-    /// The pure virtual methods it is left with, by name.
-    fn pure(_ node: ClangNode, _ scope: String, depth: Int = 0) -> Set<String> {
-        var found = Set<String>()
-        if depth > 32 {
-            return found
-        }
-
-        for b in baseNodes(node, scope) {
-            for name in pure(b, scope, depth: depth + 1) {
-                found.insert(name)
-            }
-        }
-
-        for method in ClangJson.objects(node, "inner") {
-            guard ClangJson.kind(method) == "CXXMethodDecl", let name = ClangJson.string(method, "name") else {
-                continue
-            }
-
-            if ClangJson.has(method, "pure") {
-                found.insert(name)
-            } else {
-                found.remove(name)
-            }
-        }
-
-        return found
-    }
-
     // -- Emitting ---------------------------------------------------
 
     fn symbol(_ name: String) -> String {
@@ -1447,7 +1432,7 @@ final class CppModel {
         let name = info.sableName
         let q = info.qualified
         let isCounted = counted(info)
-        let isAbstract = !pure(info.node, info.scope).isEmpty
+        let isAbstract = ClangJson.has(ClangJson.get(info.node, "definitionData"), "isAbstract")
         let body = TextBuilder()
         body.append("""
 
@@ -1493,9 +1478,9 @@ final class CppModel {
             }
         }
 
-        var deletable = true
+        var deletable = !refused.contains("delete \(q)")
         if let found = destructor {
-            deletable = visibleIds.contains(ClangJson.id(found)) && !ClangJson.has(found, "explicitlyDeleted")
+            deletable = deletable && visibleIds.contains(ClangJson.id(found)) && !ClangJson.has(found, "explicitlyDeleted")
         }
 
         if isCounted || deletable {
@@ -1526,6 +1511,11 @@ final class CppModel {
                     }
                 }
 
+                if parameters.isEmpty && refused.contains("new \(q)") {
+                    skipped.append("\(q)'s constructor with no arguments: C++ has it deleted")
+                    continue
+                }
+
                 // A copy or a move is what Sable's references are for.
                 if parameters.count == 1 {
                     let only = type(ClangJson.get(parameters[0], "type") ?? CppModel.emptyNode, q)
@@ -1540,7 +1530,9 @@ final class CppModel {
             }
 
             let declaresOne = members.contains(where: { ClangJson.kind($0) == "CXXConstructorDecl" && !ClangJson.has($0, "isImplicit") })
-            if !declaresOne && ClangJson.has(ClangJson.get(ClangJson.get(info.node, "definitionData"), "defaultCtor"), "exists") {
+            if !declaresOne && refused.contains("new \(q)") {
+                skipped.append("\(q)'s constructor with no arguments: C++ has it deleted")
+            } else if !declaresOne && ClangJson.has(ClangJson.get(ClangJson.get(info.node, "definitionData"), "defaultCtor"), "exists") {
                 body.append(emitCallable(CppCallable(call: .Constructor, target: q, sableName: "init", parameters: [], result: CppType(isVoid: true), noExcept: false, owner: info), names, externs, "    "))
             }
         }

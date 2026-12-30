@@ -756,3 +756,58 @@ try! Console.flush()
 while true {
     Thread.sleep(.seconds(1000))
 }
+//=== a-dumps-objects-are-those-the-running-program-gives
+//@ steps
+//@ timeout: 600
+//@ stderr: grep ^error
+// #4359: of a program that does nothing meanwhile. What it counts goes on.
+sable build waits.sb -o waits | -
+env SABLE_DIAGNOSTICS=1 SABLE_CHECK_LEAKS=1
+start program $ ./waits
+wait program ^waiting$
+$ {python} -I same.py {sable} {program.pid}
+kill program
+//--- waits.sb
+module Waits
+
+import Sable.Concurrency
+import Sable.IO
+
+final class Kept {
+    var next: Kept? = none
+}
+
+unsafe var kept: Kept[] = []
+
+@main
+fn main() async {
+    unsafe {
+        kept.append(Kept())
+        kept[0].next = Kept()
+    }
+
+    let sleeper = Task.spawn { _ = try? await Task.sleep(nanoseconds: 3_600_000_000_000) }
+    await Task.settle()
+    print("waiting")
+    try! Console.flush()
+    Thread.sleep(.seconds(3600))
+    await sleeper.value
+}
+//--- same.py
+import json, subprocess, sys
+
+def objects(*arguments):
+    done = subprocess.run([sys.argv[1], "--message-format", "json", "diag", *arguments], capture_output=True, encoding="utf-8", check=True)
+    return [json.loads(line) for line in done.stdout.splitlines()]
+
+pid = sys.argv[2]
+objects("dump", pid, "-o", "state.sabledump")
+dump = objects("analyze", "state.sabledump")
+print("text among them:", any(o["type"] == "output" for o in dump))
+of = lambda *types: [o for o in dump if o["type"] in types]
+tasks = objects("tasks", pid)
+print("tasks:", len(tasks) >= 2, tasks == of("task"))
+heap = objects("heap", pid, "--retained")
+print("heap:", any(o.get("typeName") == "Waits.Kept" for o in heap), any(o["type"] == "retainer" for o in heap), heap == of("heap", "retainer"))
+counters = objects("counters", pid)
+print("counters:", [(o["type"], o["pid"], sorted(o["counters"])) for o in counters] == [(o["type"], o["pid"], sorted(o["counters"])) for o in of("counters")])

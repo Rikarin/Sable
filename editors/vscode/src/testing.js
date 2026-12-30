@@ -350,8 +350,37 @@ async function debugTest(folder, id, harness, name, cwd, token) {
   }
 }
 
+/** What the tests' names may take of a command line, of which Windows has 32,767 characters. */
+const COMMAND_LINE = 30000;
+
 /**
- * Runs the selected tests, each package's in one `sable test`; measuring
+ * Tests by name, in as many parts as command lines are needed to name them.
+ * @template T
+ * @param {Map<string, T>} byName
+ * @returns {Map<string, T>[]}
+ */
+function commandLines(byName) {
+  /** @type {Map<string, T>[]} */
+  const parts = [];
+  let room = 0;
+  for (const [name, test] of byName) {
+    // In quotes, after a space, and with each quote and backslash escaped.
+    const size = name.length + 3 + (name.match(/["\\]/g)?.length ?? 0);
+    if (parts.length === 0 || size > room) {
+      parts.push(new Map());
+      room = COMMAND_LINE;
+    }
+
+    parts[parts.length - 1].set(name, test);
+    room -= size;
+  }
+
+  return parts;
+}
+
+/**
+ * Runs the selected tests, each package's in one `sable test`, or in several
+ * where their names are too long for one command line; measuring
  * coverage, it then reports the files of the package the tests ran.
  * @param {vscode.TestController} controller
  * @param {Map<string, vscode.TestItem>} packages
@@ -407,10 +436,21 @@ async function runTests(controller, packages, request, token, measure = false) {
         continue;
       }
 
-      const args = all ? ["test", "--json"] : ["test", ...byName.keys(), "--exact", "--json"];
-      const output = await runPackage(run, root, measure ? [...args, "--coverage"] : args, byName, token);
+      /** What each run covered. @type {coverage.LcovRecord[]} */
+      const covered = [];
+      for (const part of all ? [byName] : commandLines(byName)) {
+        if (token.isCancellationRequested) {
+          part.forEach((test) => run.skipped(test));
+          continue;
+        }
+
+        const args = all ? ["test", "--json"] : ["test", ...part.keys(), "--exact", "--json"];
+        const output = await runPackage(run, root, measure ? [...args, "--coverage"] : args, part, token);
+        covered.push(...(measure ? coverage.read(root, output) : []));
+      }
+
       if (measure && !token.isCancellationRequested) {
-        coverage.report(run, root, await sable.pathRoot(root), output);
+        coverage.report(run, await sable.pathRoot(root), covered);
       }
     }
   } finally {

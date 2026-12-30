@@ -150,28 +150,60 @@ function isSupported() {
 }
 
 /**
- * Reports to the run the coverage that the run of the package at `root`
- * wrote, as its output says where; nothing when it wrote none.
- * @param {any} run The test run.
+ * The coverage that a run of the package at `root` wrote, as its output
+ * says where; nothing when it wrote none.
  * @param {string} root
- * @param {string} base The directory the report's paths are from (`sable.pathRoot`).
  * @param {string} output What `sable test --coverage` printed.
- * @returns {number} How many files were reported.
+ * @returns {LcovRecord[]}
  */
-function report(run, root, base, output) {
+function read(root, output) {
   const file = lcovPath(root, output);
-  if (!file || !fs.existsSync(file)) {
-    return 0;
+  return file && fs.existsSync(file) ? parseLcov(fs.readFileSync(file, "utf8")) : [];
+}
+
+/**
+ * The records of several runs with one for each file: what each run
+ * counted, added up.
+ * @param {LcovRecord[]} records
+ * @returns {LcovRecord[]}
+ */
+function merge(records) {
+  /** @type {Map<string, LcovRecord>} */
+  const files = new Map();
+  for (const { file, lines, branches } of records) {
+    const into = files.get(file);
+    if (!into) {
+      files.set(file, { file, lines: new Map(lines), branches: branches.map((b) => ({ ...b })) });
+      continue;
+    }
+
+    lines.forEach((count, line) => into.lines.set(line, (into.lines.get(line) ?? 0) + count));
+    const known = new Map(into.branches.map((b) => [`${b.line},${b.block},${b.branch}`, b]));
+    for (const branch of branches) {
+      const same = known.get(`${branch.line},${branch.block},${branch.branch}`);
+      if (!same) {
+        into.branches.push({ ...branch });
+      } else if (branch.taken !== undefined) {
+        same.taken = (same.taken ?? 0) + branch.taken;
+      }
+    }
   }
 
-  const records = parseLcov(fs.readFileSync(file, "utf8"));
-  for (const record of records) {
+  return [...files.values()];
+}
+
+/**
+ * Reports to the test run what its runs of a package covered.
+ * @param {any} run The test run.
+ * @param {string} base The directory the records' paths are from (`sable.pathRoot`).
+ * @param {LcovRecord[]} records
+ */
+function report(run, base, records) {
+  for (const record of merge(records)) {
     const { coverage, details } = toFileCoverage(record, base);
     detailed.set(coverage, details);
     run.addCoverage(coverage);
   }
-
-  return records.length;
 }
 
 /**
@@ -183,4 +215,4 @@ function details(coverage) {
   return detailed.get(coverage) ?? [];
 }
 
-module.exports = { parseLcov, lcovPath, toFileCoverage, report, details, isSupported };
+module.exports = { parseLcov, lcovPath, toFileCoverage, read, merge, report, details, isSupported };

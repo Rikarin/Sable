@@ -1588,3 +1588,39 @@ test("a build stopped before the tests are debugged leaves them skipped, not fai
   assert.equal(await resolved, undefined);
   assert.deepEqual(recorded.messages, []);
 });
+
+test("a selection too long for one command line is run in several, its coverage added up", async () => {
+  const root = tree({ "package.sb": PACKAGE });
+  const calls = answering(root, {
+    test: `if (args.includes("--list")) {
+  for (let i = 0; i < 900; i++) {
+    print({ type: "test", name: "Fake.Suite.aTestWithAnOrdinarilyLongName(\\"" + i + "\\")", file: "tests/a.sb", line: 1, suite: "Fake.Suite", tags: [] });
+  }
+} else {
+  const names = args.filter((a) => !a.startsWith("--") && a !== "-");
+  names.forEach((name) => print({ type: "testFinished", name, outcome: "passed", milliseconds: 0 }));
+  fs.writeFileSync("lcov.info", "SF:src/a.sb\\nDA:3," + names.length + "\\nDA:4,0\\nBRDA:3,0,0," + names.length + "\\nBRDA:3,0,1,-\\nend_of_record\\n");
+  console.log("coverage: 50% of lines (1 of 2), 50% of branches (1 of 2); lcov.info");
+}`,
+  });
+  const { modules, recorded } = load({ folders: [root], settings: { "sable.path": process.execPath } });
+  modules.testing.register(context(root));
+  const [controller] = recorded.controllers;
+  await controller.resolveHandler(undefined);
+  const tests = [...testsOf(controller).values()];
+  assert.equal(tests.length, 900);
+  const left = tests[450];
+  const include = [];
+  controller.items.forEach((item) => include.push(item));
+  await controller.profiles.find((p) => p.kind === 3).handler({ include, exclude: [left] }, cancellation().token);
+
+  const runs = calls().filter((c) => !c.includes("--list"));
+  assert.ok(runs.length > 1, "one command line does not hold them");
+  runs.forEach((c) => assert.ok(c.includes("--exact") && c.join(" ").length < 32767));
+  const run = controller.runs[0];
+  const passed = run.events.filter((e) => e.event === "passed").map((e) => e.id);
+  assert.deepEqual(passed, tests.filter((t) => t !== left).map((t) => t.id));
+  assert.deepEqual(run.events.filter((e) => !["passed", "enqueued"].includes(e.event)), []);
+  assert.equal(run.coverage.length, 1);
+  assert.deepEqual(modules.coverage.details(run.coverage[0]).map((s) => [s.executed, s.branches.map((b) => b.executed)]), [[899, [899, 0]], [0, []]]);
+});

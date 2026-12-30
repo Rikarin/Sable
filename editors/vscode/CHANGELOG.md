@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A selection of tests whose names are too long for one command line (32,767 characters on Windows) is
+  run in several, instead of failing with "spawn ENAMETOOLONG".
 - Stop ends the debug session of a test, and a build that was stopped is not reported as failed.
 - The Debug test profile goes on past a package without tests.
 - **Run** and **Debug** above `main` in `src/bin/tool.sb` run that program; on another file of a

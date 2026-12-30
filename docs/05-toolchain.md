@@ -871,7 +871,8 @@ statements are reported as lines not run (their branches are not counted).
 package: `Sable.Collections`, `lib/Sable.Collections` or one file,
 `lib/Sable.Collections/BitSet.sb`, named in the report and the LCOV as the
 library embeds them (`lib/<Module>/<File>.sb`). `--lcov <path>` writes the
-LCOV elsewhere, `--cobertura <path>` writes Cobertura's XML too, and a directory given in place of a file is every `.sb`
+LCOV elsewhere, `--cobertura <path>` writes Cobertura's XML too (each of these
+measures without `--coverage`), and a directory given in place of a file is every `.sb`
 file under it, built as one program — so the library's tests are run as
 `sable test --cover lib/Sable.Collections tests/lib/Sable.Collections/`
 (what `tools/stdlib-coverage.sh` does, CONTRIBUTING.md).

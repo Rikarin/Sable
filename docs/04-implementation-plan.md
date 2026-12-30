@@ -3411,6 +3411,9 @@ member at a time.
   fields, joins, other references and calls by those summaries: `roots()`
   where that is only an object or static storage (#4448). Lowering runs
   only when the requested range has a function returning a reference or a `&`.
+  An editor that takes `workspace/inlayHint/refresh` is sent one when their
+  settings change, and when a change in one file led to a new analysis of
+  others that are open (#4450).
 
 The semantic model grew what an editor needs (`SemanticModel.Tooling.cs`,
 `tests/compiler/symbols/tooling.sb`): member models, which bind one

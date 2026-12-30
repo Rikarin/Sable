@@ -5835,7 +5835,7 @@ What it leaves: the `.sb` files it writes under `$OUT_DIR` are compiled into
 the package's library, and what it prints as `sable:link-lib=NAME`,
 `sable:link-search=DIR`, `sable:rerun-if-changed=PATH` and
 `sable:warning=TEXT` goes to the link (and the test harness's), the cache and
-the user. A C library whose name and folder are known needs no script: the
+the user, a warning in every build, whether the script runs in it or not (a path tool's as its script runs alone). A C library whose name and folder are known needs no script: the
 package names it (§5.2.18). It runs again only when its text, the manifest, the profile, the
 features (its package's, or those of a build-dependency, which are the whole
 graph's), the target, the toolchain (its identity, §5.4, not its version alone), a variable `allowEnv` names, a tool it runs (its locked version and

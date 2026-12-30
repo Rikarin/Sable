@@ -20,8 +20,32 @@ import Compiler.Syntax
 import Sable.Collections
 import Sable.Crypto
 import Sable.IO
+import Sable.Serialize
+import Sable.Serialize.Json
 import Sable.Syntax
 import Sable.Text
+
+/// What is kept of a run ('stamp.json'): the key of what the script is, each
+/// path it depended on with its fingerprint then, the link's arguments, what
+/// it warned of, and the fingerprint of what it wrote.
+@derive(Serializable)
+struct BuildScriptStamp {
+    var key: String
+    var inputs: Dictionary<String, String>
+    var link: String[]
+    var warnings: String[]
+    var output: String
+}
+
+/// Which warnings of a build script are said ('sable:warning='): each, also of
+/// a run whose outcome is reused, as the compiler's own are in a build; those of
+/// a run alone, as of a path tool, which is said to be built and no more; or
+/// none, as of a git tool, whose user cannot change it (#1069).
+enum ScriptWarnings {
+    Every,
+    OfARun,
+    Nothing
+}
 
 struct BuildScripts {
     /// A bound on a script's work, as a manifest has: large, since a
@@ -35,8 +59,8 @@ struct BuildScripts {
     /// graph); 'only' runs only those packages' scripts and what they need
     /// first (with none, every package's). The graph keeps what has run, so
     /// that a tool's package's scripts may run first, as the tool is built.
-    /// 'quietly': what they print as 'sable:warning=' is not said.
-    static fn run(_ graph: PackageGraph, _ profile: Profile, tools given: ToolBuilder? = none, only: String[]? = none, quietly: Bool = false) throws(PackageError) -> Dictionary<String, BuildScriptOutput> {
+    /// 'saying': which of what they print as 'sable:warning=' is said.
+    static fn run(_ graph: PackageGraph, _ profile: Profile, tools given: ToolBuilder? = none, only: String[]? = none, saying: ScriptWarnings = .Every) throws(PackageError) -> Dictionary<String, BuildScriptOutput> {
         let tools = given ?? ToolBuilder(graph, profile)
         var names: String[] = []
         if let chosen = only {
@@ -50,31 +74,31 @@ struct BuildScripts {
         }
 
         for name in names {
-            try BuildScripts.visit(graph, graph.packages[name]!, profile, tools, quietly)
+            try BuildScripts.visit(graph, graph.packages[name]!, profile, tools, saying)
         }
 
         return graph.buildOutputs
     }
 
-    static fn visit(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ profile: Profile, _ tools: ToolBuilder, _ quietly: Bool) throws(PackageError) {
+    static fn visit(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ profile: Profile, _ tools: ToolBuilder, _ saying: ScriptWarnings) throws(PackageError) {
         if graph.scriptsVisited.contains(pkg.name) {
             return
         }
 
         graph.scriptsVisited.insert(pkg.name)
         for dependency in graph.buildClosure(pkg.name) {
-            try BuildScripts.visit(graph, dependency, profile, tools, quietly)
+            try BuildScripts.visit(graph, dependency, profile, tools, saying)
         }
 
         if pkg.pkg.manifest.build != none {
             // A script compiled with a build-dependency's library has what
             // that one's script wrote.
-            let output = try BuildScripts.runOne(graph, pkg, profile, tools, quietly)
+            let output = try BuildScripts.runOne(graph, pkg, profile, tools, saying)
             graph.buildOutputs[pkg.name] = output
         }
     }
 
-    static fn runOne(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ profile: Profile, _ toolBuilder: ToolBuilder, _ quietly: Bool) throws(PackageError) -> BuildScriptOutput {
+    static fn runOne(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ profile: Profile, _ toolBuilder: ToolBuilder, _ saying: ScriptWarnings) throws(PackageError) -> BuildScriptOutput {
         let workspace = graph.workspace
         let spec = pkg.pkg.manifest.build!
         let directory = pkg.pkg.directory
@@ -94,7 +118,7 @@ struct BuildScripts {
         // part of what it is.
         let name = "\(pkg.name)/\(spec.script)"
         let tree = BuildScripts.parse(graph, pkg, text, name)
-        let (built, writtenFor) = try PackageGenerators.forBuildScript(graph, pkg, tree, quietly: quietly)
+        let (built, writtenFor) = try PackageGenerators.forBuildScript(graph, pkg, tree, quietly: saying == .Nothing)
         var libraries = built
         libraries.append(contentsOf: writtenFor)
 
@@ -156,8 +180,12 @@ struct BuildScripts {
             outDirectory,
         ].joined(separator: "\n"))
 
-        if let (kept, written) = BuildScripts.fresh(stampPath, key, outDirectory, workspace.targetDirectory) {
-            return BuildScripts.output(outDirectory, kept, written)
+        if let stamp = BuildScripts.fresh(stampPath, key, outDirectory, workspace.targetDirectory) {
+            if saying == .Every {
+                BuildScripts.warn(pkg.name, stamp.warnings)
+            }
+
+            return BuildScripts.output(outDirectory, stamp.link, stamp.output)
         }
 
         // The stamp goes first: with a script that fails, or a build that is
@@ -206,6 +234,7 @@ struct BuildScripts {
         // What it printed for the build, a line each.
         var link: String[] = []
         var rerun: String[] = []
+        var warnings: String[] = []
         for raw in printed.split(separator: '\n') {
             var line = raw
             while line.hasSuffix("\r") {
@@ -233,8 +262,9 @@ struct BuildScripts {
             } else if directive == "rerun-if-changed" && !value.isEmpty {
                 rerun.append(SourcePath.full(value, from: directory))
             } else if directive == "warning" {
-                if !quietly {
-                    Lines.writeError("warning: \(pkg.name): \(value)\n")
+                warnings.append(value)
+                if saying != .Nothing {
+                    BuildScripts.warn(pkg.name, [value])
                 }
             } else {
                 throw PackageError("\(name) printed '\(line)', which the build does not understand: it takes sable:link-lib=, sable:link-search=, sable:rerun-if-changed= and sable:warning= (docs/05 §5.6)")
@@ -255,7 +285,10 @@ struct BuildScripts {
         }
 
         let output = BuildScripts.outputFingerprint(outDirectory)
-        BuildScripts.writeStamp(stampPath, key, inputs, link, output)
+        if let text = try? Json.encode(BuildScriptStamp(key: key, inputs: inputs, link: link, warnings: warnings, output: output)) {
+            _ = try? File.write(stampPath, text)
+        }
+
         return BuildScripts.output(outDirectory, link, output)
     }
 
@@ -263,7 +296,7 @@ struct BuildScripts {
     /// build-dependencies' generators.
     static fn parse(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ text: String, _ name: String) -> SourceFile {
         let host = NativeTarget.host
-        var options = ParseOptions(targetOs: host.os, targetArch: host.arch, symbols: Set(["DEBUG"]), features: Set(pkg.features))
+        var options = Compiler.Syntax.ParseOptions(targetOs: host.os, targetArch: host.arch, symbols: Set(["DEBUG"]), features: Set(pkg.features))
         PackageGenerators.attributesOf(graph, graph.withHandedOn(pkg.buildDependencies)).apply(to: &options)
         return SourceFile(name, .parse(text, options))
     }
@@ -330,134 +363,30 @@ struct BuildScripts {
         return interpreter.output.build()
     }
 
-    /// The link arguments and output a stamp kept, when everything the
-    /// script depended on is as it was, and what it wrote is there still.
-    static fn fresh(_ stampPath: String, _ key: String, _ outDirectory: String, _ targetDirectory: String) -> (String[], String)? {
-        guard File.exists(stampPath), let text = try? File.read(stampPath) else {
+    /// What the script says as 'sable:warning=', when it runs and, as the
+    /// compiler's own warnings are, in each later build that takes what it
+    /// left (#2440).
+    static fn warn(_ pkg: String, _ warnings: String[]) {
+        for warning in warnings {
+            Lines.writeError("warning: \(pkg): \(warning)\n")
+        }
+    }
+
+    /// The stamp, when everything the script depended on is as it was, and
+    /// what it wrote is there still.
+    static fn fresh(_ stampPath: String, _ key: String, _ outDirectory: String, _ targetDirectory: String) -> BuildScriptStamp? {
+        guard File.exists(stampPath), let text = try? File.read(stampPath), let stamp = try? Json.decode(BuildScriptStamp.self, from: text), stamp.key == key else {
             return none
         }
 
-        var reader = JsonStrings(text)
-        if !reader.take(0x7B) {
-            return none
-        }
-
-        var keptKey: String? = none
-        var link: String[]? = none
-        var output: String? = none
-        var inputs: (String, String)[] = []
-        while true {
-            guard let field = reader.string(), reader.take(0x3A) else {
-                return none
-            }
-
-            if field == "inputs" {
-                if !reader.take(0x7B) {
-                    return none
-                }
-
-                if !reader.take(0x7D) {
-                    while true {
-                        guard let path = reader.string(), reader.take(0x3A), let fingerprint = reader.string() else {
-                            return none
-                        }
-
-                        inputs.append((path, fingerprint))
-                        if reader.take(0x7D) {
-                            break
-                        }
-
-                        if !reader.take(0x2C) {
-                            return none
-                        }
-                    }
-                }
-            } else if field == "link" {
-                if !reader.take(0x5B) {
-                    return none
-                }
-
-                var items: String[] = []
-                if !reader.take(0x5D) {
-                    while true {
-                        guard let item = reader.string() else {
-                            return none
-                        }
-
-                        items.append(item)
-                        if reader.take(0x5D) {
-                            break
-                        }
-
-                        if !reader.take(0x2C) {
-                            return none
-                        }
-                    }
-                }
-
-                link = items
-            } else {
-                guard let value = reader.string() else {
-                    return none
-                }
-
-                if field == "key" {
-                    keptKey = value
-                } else if field == "output" {
-                    output = value
-                }
-            }
-
-            if reader.take(0x7D) {
-                break
-            }
-
-            if !reader.take(0x2C) {
-                return none
-            }
-        }
-
-        guard keptKey == key, let kept = link, let written = output else {
-            return none
-        }
-
-        for (path, fingerprint) in inputs {
+        for (path, fingerprint) in stamp.inputs {
             let isTree = fingerprint.hasPrefix(BuildScripts.treeMark) && Directory.exists(path)
             if (isTree ? BuildScripts.treeFingerprint(path, targetDirectory) : BuildScripts.fingerprint(path)) != fingerprint {
                 return none
             }
         }
 
-        if BuildScripts.outputFingerprint(outDirectory) != written {
-            return none
-        }
-
-        return (kept, written)
-    }
-
-    /// The stamp, as System.Text.Json writes it indented.
-    static fn writeStamp(_ stampPath: String, _ key: String, _ inputs: Dictionary<String, String>, _ link: String[], _ output: String) {
-        let text = TextBuilder()
-        text.append("{\n  \"key\": \(JsonText.quoted(key)),\n  \"inputs\": {")
-        var paths: String[] = []
-        for (path, _) in inputs {
-            paths.append(path)
-        }
-
-        paths.sort()
-        for (i, path) in paths.enumerated() {
-            text.append("\(i > 0 ? "," : "")\n    \(JsonText.quoted(path)): \(JsonText.quoted(inputs[path]!))")
-        }
-
-        text.append(paths.isEmpty ? "}" : "\n  }")
-        text.append(",\n  \"link\": [")
-        for (i, argument) in link.enumerated() {
-            text.append("\(i > 0 ? "," : "")\n    \(JsonText.quoted(argument))")
-        }
-
-        text.append(link.isEmpty ? "]" : "\n  ]")
-        text.append(",\n  \"output\": \(JsonText.quoted(output))\n}\n")
-        _ = try? File.write(stampPath, text.build())
+        return BuildScripts.outputFingerprint(outDirectory) == stamp.output ? stamp : none
     }
 
     static fn output(_ outDirectory: String, _ link: String[], _ fingerprint: String) -> BuildScriptOutput {

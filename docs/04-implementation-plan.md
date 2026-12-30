@@ -3398,7 +3398,9 @@ member at a time.
   where those are; formatting a range or on type leaves the ends of lines
   alone too, where formatting the whole document writes line feeds, as
   `sable fmt` does.
-- Inlay hints: the type of each `let`/`var` written without one; the
+- Inlay hints: the type of each name written without one, whether a
+  `let`/`var`, an `if let`, `guard let` or `while let`, a `for` or a `match`
+  case binds it, alone or in a pattern (#4449); the
   parameter an argument without a label is for, where the call takes more than
   one and the argument is not already that name; a closure's inferred
   parameter and result types; and the inferred roots — after a function's reference result, `roots(a, b)`, the

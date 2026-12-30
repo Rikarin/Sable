@@ -408,37 +408,61 @@ extension LanguageServer {
     ) {
         var localRoots: (local: LocalSymbol, roots: LocalRoots)[] = []
         for node in declaration.descendantNodes() {
-            guard let statement = LocalDeclarationStatementSyntax.cast(node), let bound = model.getBoundNode(node) as? BoundLocalDeclaration else {
+            if LocalDeclarationStatementSyntax.cast(node) != none, let bound = model.getBoundNode(node) as? BoundLocalDeclaration, LanguageServer.holdsReference(bound.local.type), let initializer = bound.initializer {
+                localRoots.append((local: bound.local, roots: LanguageServer.rootsOf(initializer, localRoots, summaries)))
                 continue
             }
 
-            let local = bound.local
-            let holdsReference = LanguageServer.holdsReference(local.type)
-            if holdsReference, let initializer = bound.initializer {
-                let found = LanguageServer.rootsOf(initializer, localRoots, summaries)
-                if let index = localRoots.firstIndex(where: { $0.local === local }) {
-                    localRoots[index] = (local: local, roots: found)
-                } else {
-                    localRoots.append((local: local, roots: found))
-                }
-            }
-
-            guard node.span.end >= start && node.span.start <= end, let binding = BindingPatternSyntax.cast(statement.declarator.pattern.node) else {
+            guard node.span.end >= start && node.span.start <= end, let name = LanguageServer.boundName(node), let local = model.getSymbolOfToken(name) as? LocalSymbol else {
                 continue
             }
 
-            if kinds.types && statement.declarator.typeAnnotation == none && !local.type.isError {
+            if kinds.types && !LanguageServer.hasWrittenType(node) && !local.type.isError {
                 hints.append(.Object(members: [
-                    Member("position", Lsp.position(document.lines.positionOf(binding.identifier.span.end))),
+                    Member("position", Lsp.position(document.lines.positionOf(name.span.end))),
                     Member("label", .Text(value: ": " + SymbolDisplay.type(local.type))),
                     Member("kind", .integer(1)),
                 ]))
             }
 
-            if kinds.roots && holdsReference, let rootedIn = localRoots.first(where: { $0.local === local }), let tooltip = rootedIn.roots.tooltip(local.name) {
-                hints.append(LanguageServer.rootHint(document, binding.identifier.span.end, rootedIn.roots.sorted, tooltip))
+            if kinds.roots, let rootedIn = localRoots.first(where: { $0.local === local }), let tooltip = rootedIn.roots.tooltip(local.name) {
+                hints.append(LanguageServer.rootHint(document, name.span.end, rootedIn.roots.sorted, tooltip))
             }
         }
+    }
+
+    /// The name a part of a pattern binds: 'x', 'let x', '...let x', or the
+    /// field 'x' of '{ x }'.
+    static fn boundName(_ node: SyntaxNode) -> SyntaxToken? {
+        var name: SyntaxToken? = none
+        if let binding = BindingPatternSyntax.cast(node) {
+            name = binding.identifier
+        } else if let rest = RestPatternSyntax.cast(node) {
+            name = rest.identifier
+        } else if let field = FieldPatternSyntax.cast(node), field.pattern == none {
+            name = field.nameToken
+        }
+
+        return name.flatMap { $0.isMissing ? none : $0 }
+    }
+
+    /// Whether the declaration a pattern is of, or is a part of, says its
+    /// type: 'let x: Int', 'let (a, b): (Int, Int)'.
+    static fn hasWrittenType(_ pattern: SyntaxNode) -> Bool {
+        var at = pattern.parent
+        while let node = at {
+            if let declarator = VariableDeclaratorSyntax.cast(node) {
+                return declarator.typeAnnotation != none
+            }
+
+            if StatementSyntax.cast(node) != none || ExpressionSyntax.cast(node) != none {
+                return false
+            }
+
+            at = node.parent
+        }
+
+        return false
     }
 
     /// The parameter an argument written without a label is for, before

@@ -39,7 +39,7 @@ December, after Adler-32 took `multiplyAddAdjacent` and
 | CSV's scans of fields (`CsvReader.sb`, `CsvWriter.sb`) | csv-read | 93.8 ms | 75 ms | 1.25× |
 | | csv-write | 161 ms | 156 ms | 1.03× |
 | `TensorPrimitives` (`VectorKernels.sb`, `@vectorized`) | tensor-primitives | 29.9 ms | 32.7 ms | 0.92× |
-| CRC-32 (folding, Barrett's reduction: `runtime/checksums.c`) | hashing(crc32, 1 MiB) | 5.6 ms | 5.71 ms | 0.98× |
+| CRC-32 (folding, Barrett's reduction: `lib/Sable.IO.Hashing/CrcFolding.sb`) | hashing(crc32, 1 MiB) | 5.6 ms | 5.71 ms | 0.98× |
 | | hashing(crc32, 256 B) | 1.32 ms | 1.24 ms | 1.06× |
 | | hashing(crc32, 16 B) | 945 µs | 878 µs | 1.08× |
 | CRC-32C | hashing(crc32c, 1 MiB) | 5.48 ms | 5.41 ms | 1.01× |

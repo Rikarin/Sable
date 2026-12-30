@@ -7932,7 +7932,7 @@ What crosses:
 
 `--bind` names what to bind by qualified name (a namespace is all of it), so
 that a large library's subset is bound and the rest only read; without it, what
-the headers themselves declare. What is left out is listed at the end of the
+the headers themselves declare. A name that nothing there has is an error. What is left out is listed at the end of the
 module with why: templates (`Ref<T>`, `std::function`), operators, unions,
 variables that are no class's, fields of any other type, functions of any number
 of arguments, `static` or deleted, what a class has of a base that is not bound, pointers and

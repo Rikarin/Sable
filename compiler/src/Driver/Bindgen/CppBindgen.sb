@@ -194,7 +194,9 @@ struct CppBindgen {
     /// bind, by qualified name (a namespace is all of it; none: what the
     /// headers themselves declare); where the shim will be written, so that
     /// it includes the headers from there.
-    static fn generate(_ headers: String[], _ moduleName: String, _ bind: String[], _ shimPath: String?, _ clangArguments: String[]) throws(BindgenError) -> CppBindings {
+    static fn generate(_ headers: String[], _ moduleName: String, _ asked: String[], _ shimPath: String?, _ clangArguments: String[]) throws(BindgenError) -> CppBindings {
+        // '::acme::Real' is C++'s whole name of 'acme::Real'.
+        let bind = asked.map({ $0.hasPrefix("::") ? Lexer.slice($0, 2, $0.utf8Count) : $0 })
         var includes: (String, String, String?)[] = []
         let shimDirectory = Path.directory(NativeBuild.fullPath(shimPath ?? "shim.cpp"))
         for header in headers {
@@ -228,7 +230,11 @@ struct CppBindgen {
             files.append(include.2 ?? include.0.trimmed(where: { $0 == '<' || $0 == '>' }))
         }
 
-        model.select(bind, files)
+        let unknown = model.select(bind, files)
+        if !unknown.isEmpty {
+            throw BindgenError("the headers have no namespace, class, enum or function named \(unknown.map({ "'\($0)'" }).joined(separator: ", ")), which '--bind' asks for")
+        }
+
         model.refused = try CppBindgen.refused(model, parsed, clangArguments)
         var shims: String[] = []
         for include in includes {
@@ -238,7 +244,9 @@ struct CppBindgen {
         return model.emit(shims, headers)
     }
 
-    static fn dump(_ includes: String[], _ bind: String[], _ clangArguments: String[]) throws(BindgenError) -> ClangNode[] {
+    /// What clang says the headers declare: the whole unit, or each declaration
+    /// of the one name to bind, with the scope it is in.
+    static fn dump(_ includes: String[], _ bind: String[], _ clangArguments: String[]) throws(BindgenError) -> (ClangNode, String)[] {
         let directory = try Bindgen.temporaryDirectory("to read the headers in")
 
         defer {
@@ -269,7 +277,8 @@ struct CppBindgen {
             }
         }
 
-        if tops.count == 1 && !tops[0].isEmpty {
+        let filtered = tops.count == 1 && !tops[0].isEmpty
+        if filtered {
             arguments.append(contentsOf: ["-Xclang", "-ast-dump-filter=\(tops[0])"])
         }
 
@@ -303,7 +312,32 @@ struct CppBindgen {
             }
         }
 
-        return values
+        if !filtered {
+            return values.map({ ($0, "") })
+        }
+
+        // Its name is one a namespace or a class within another may have, which the dump does not
+        // say: the other dump names each it matches in full, in the same order.
+        if let json = arguments.firstIndex(of: "-ast-dump=json") {
+            arguments[json] = "-ast-dump-lookups"
+        }
+
+        let (status, named, _) = try CppBindgen.dumpWith(arguments)
+        var scopes: String[] = []
+        for line in named.split(separator: '\n') {
+            let said = "\(line)".trimmedEnd()
+            if said.hasPrefix("Dumping ") && said.hasSuffix(":") && scopes.count < values.count {
+                let whole = Lexer.slice(said, 8, said.utf8Count - 1)
+                let name = ClangJson.string(values[scopes.count], "name") ?? ""
+                scopes.append(whole == name ? "" : whole.hasSuffix("::" + name) ? Lexer.slice(whole, 0, whole.utf8Count - name.utf8Count - 2) : whole)
+            }
+        }
+
+        if status != 0 || scopes.count != values.count {
+            throw BindgenError("clang did not say which '\(tops[0])' each it found is")
+        }
+
+        return zip(values, scopes).map({ $0 }).toArray()
     }
 
     /// What C++'s types are where the headers are read for: the host, or a '--target' of clang's.
@@ -470,10 +504,10 @@ final class CppModel {
         symbolPrefix = "sb_" + CppBindgen.wordsOnly(moduleName)
     }
 
-    fn index(_ values: ClangNode[]) {
-        for value in values {
+    fn index(_ values: (ClangNode, String)[]) {
+        for (value, scope) in values {
             file = none
-            walk(value, "", true)
+            walk(value, scope, true)
         }
     }
 
@@ -661,7 +695,9 @@ final class CppModel {
         return bind.contains(qualified) || bind.contains(short) || spaces.contains(where: { qualified.hasPrefix($0 + "::") || short.hasPrefix($0 + "::") })
     }
 
-    fn select(_ bind: String[], _ files: String[]) {
+    /// Marks what is to be bound, and gives it its name in Sable; the names
+    /// asked for that the headers have nothing of.
+    fn select(_ bind: String[], _ files: String[]) -> String[] {
         // Those of the names that are a namespace's: all that is in it.
         let named = Set(namespaces.map({ withoutInline($0) })).union(namespaces)
         let spaces = bind.filter({ named.contains($0) })
@@ -674,6 +710,15 @@ final class CppModel {
         }
 
         // A function declared again is the one it was, with the defaults either gives.
+        var unknown: String[] = []
+        for asked in bind where !spaces.contains(asked) && !has(asked) {
+            if aliasesByName[asked] != none {
+                skipped.append("\(asked): it is another name of a type")
+            } else if !unknown.contains(asked) {
+                unknown.append(asked)
+            }
+        }
+
         var kept: CppFunctionInfo[] = []
         var places: [String: Int] = [:]
         for f in functions {
@@ -735,6 +780,13 @@ final class CppModel {
         }
 
         typeNames.formUnion(types.names)
+        return unknown
+    }
+
+    /// Whether the headers have a class, an enum, a function or what is not bound by the name.
+    fn has(_ asked: String) -> Bool {
+        let named = { (qualified: String) in qualified == asked || withoutInline(qualified) == asked }
+        return classes.keys.contains(where: named) || enums.keys.contains(where: named) || functions.contains(where: { named($0.qualified) }) || leftOut.contains(where: { named($0.qualified) })
     }
 
     /// How many of a function's parameters have a default.

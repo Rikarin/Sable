@@ -9,6 +9,7 @@ import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
 import Sable.IO
+import Sable.Text
 import Sable.Syntax
 
 struct AffectedScopes {
@@ -71,9 +72,10 @@ struct AffectedScopes {
         }
 
         var changes: AffectedChange[] = []
+        let before = try AffectedScopes.texts(root, mergeBase, files.filter { $0.hasSuffix(".sb") })
         for file in files {
             if file.hasSuffix(".sb") {
-                changes.append(try AffectedScopes.source(root, mergeBase, file))
+                changes.append(try AffectedScopes.source(root, file, before[file]))
             } else if Path.fileName(file) == Workspace.lockName {
                 changes.append(AffectedChange(path: file, lockedChanges: try AffectedScopes.lockChanges(root, mergeBase, file)))
             } else {
@@ -96,21 +98,81 @@ struct AffectedScopes {
         return kept
     }
 
-    /// A changed source file: the systems it is built for, as it is now, or
-    /// as it was if it is gone, with the module it declared then.
-    static fn source(_ root: String, _ mergeBase: String, _ file: String) throws(PackageError) -> AffectedChange {
-        let path = Path.join(root, file)
-        if File.exists(path) {
-            return AffectedChange(path: file, platforms: AffectedTests.platforms(try Library.source(path, named: file)))
+    /// The texts 'files' had at 'commit', those that were there, by their
+    /// paths: one git for all of them, as a change may have thousands.
+    static fn texts(_ root: String, _ commit: String, _ files: String[]) throws(PackageError) -> Dictionary<String, String> {
+        // git reads an object's name to the end of its line.
+        let asked = files.filter { !$0.contains("\n") }
+        if asked.isEmpty {
+            return [:]
         }
 
-        let (code, text, _) = try GitSource.run(root, ["show", "\(mergeBase):\(file)"])
+        let (code, output, error) = try GitSource.run(root, ["cat-file", "--batch"], input: asked.map { "\(commit):\($0)\n" }.joined())
         if code != 0 {
-            return AffectedChange(path: file, platforms: [], goneModule: none, gone: true)
+            throw PackageError("git cat-file --batch failed:\n\(error.trimmedEnd())")
         }
 
-        let tree = SourceFile(file, .parse(text, AffectedScopes.parseOptions))
-        return AffectedChange(path: file, platforms: AffectedTests.platforms(text), goneModule: UnitFacts.of(tree).moduleName, gone: true)
+        // For each, '<object> blob <size>', a line break, the bytes and
+        // another; or '<name> missing'.
+        var texts: Dictionary<String, String> = [:]
+        var at = 0
+        for file in asked {
+            // A slice's indices are its own.
+            guard at < output.count, let length = output[at...].firstIndex(of: 0x0A) else {
+                break
+            }
+
+            let end = at + length
+            let said = String.fromUtf8Lossy(output[at..<end])
+            at = end + 1
+            if said.hasSuffix(" missing") {
+                continue
+            }
+
+            guard let size = try? Int.parse(said.split(separator: ' ').last ?? ""), at + size <= output.count else {
+                throw PackageError("git cat-file --batch said '\(said)' of \(file)")
+            }
+
+            texts[file] = .fromUtf8Lossy(output[at..<(at + size)])
+            at += size + 1
+        }
+
+        return texts
+    }
+
+    /// The module a source file's text declares.
+    static fn moduleOf(_ file: String, _ text: String) -> String? => UnitFacts.of(SourceFile(file, .parse(text, AffectedScopes.parseOptions))).moduleName
+
+    /// A changed source file, 'before' its text at the merge base: the
+    /// systems it is built for, as it is now, or as it was if it is gone,
+    /// with the module it declared then. One that declares another module
+    /// now has left that one, on the systems of either text.
+    static fn source(_ root: String, _ file: String, _ before: String?) throws(PackageError) -> AffectedChange {
+        let path = Path.join(root, file)
+        if !File.exists(path) {
+            guard let text = before else {
+                return AffectedChange(path: file, gone: true)
+            }
+
+            return AffectedChange(path: file, platforms: AffectedTests.platforms(text), goneModule: AffectedScopes.moduleOf(file, text), gone: true)
+        }
+
+        let now = try Library.source(path, named: file)
+        let platforms = AffectedTests.platforms(now)
+        guard let text = before, let left = AffectedScopes.moduleOf(file, text), left != AffectedScopes.moduleOf(file, now) else {
+            return AffectedChange(path: file, platforms: platforms)
+        }
+
+        let earlier = AffectedTests.platforms(text)
+        var either: String[] = []
+        if !platforms.isEmpty && !earlier.isEmpty {
+            either = platforms
+            for system in earlier where !platforms.contains(system) {
+                either.append(system)
+            }
+        }
+
+        return AffectedChange(path: file, platforms: either, goneModule: left)
     }
 
     /// A lock file's change by package: the packages whose entries differ

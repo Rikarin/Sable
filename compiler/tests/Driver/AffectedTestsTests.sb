@@ -154,6 +154,52 @@ fn aFilterTooLongRunsTheWholeHarness() throws {
     })
 }
 
+/// A file that is in another module now (#3060): the tests of the module it
+/// left, which no file declares, on every system, though the file is for one
+/// now.
+@test
+fn aFileInAnotherModuleSelectsTheTestsOfTheOneItLeft() throws {
+    try skip(if: !hasGit(), "no git to make a repository with")
+    try withTemporaryDirectory({ root in
+        let app = try affectedRepository(root)
+        try affectedEdit(app, "src/lexer.sb", "module Lexer\n\n", "module Scanner\n\n#if os(windows)\n")
+        try affectedEdit(app, "src/lexer.sb", "    return 1\n}\n", "    return 1\n}\n#endif\n")
+        let tests = try affectedSelection(app).tests(false)
+        expect(tests.map({ $0.unit.name }) == ["CheckerTests", "LexerTests", "ParserTests"], "\(tests.map({ $0.unit.name }))")
+        for test in tests {
+            expect(test.reason == "src/lexer.sb" && test.platforms.isEmpty, "\(test.reason) \(test.platforms)")
+        }
+    })
+}
+
+/// A reach whose code is in the module a file left.
+@test
+fn aReachIsReachedByAFileThatLeftItsModule() {
+    let files = [
+        declarationsOf("src/emit.sb", "module Back\n\nstruct Emitter {}\n"),
+        declarationsOf("src/lower.sb", "module Front\n\nstruct Lower {}\n"),
+    ]
+    let reach = ReachScope(packageName: "cc", code: PathPatterns(directory: "", patterns: ["src/emit.sb"]), tests: PathPatterns(directory: "", patterns: ["tests/"]), named: ["tests/"], files: files)
+    let left = TestReaches.reached(reach, [AffectedChange(path: "src/lower.sb", goneModule: "Back")])
+    expect(left?.how == "it is gone from Back, which the code it names is in", left?.how ?? "not reached")
+    expect(TestReaches.reached(reach, [AffectedChange(path: "src/lower.sb", goneModule: "Other")]) == none)
+}
+
+/// The texts of files as they were are read by one git, whatever is in them.
+@test
+fn theTextsOfABaseAreReadAtOnce() throws {
+    try skip(if: !hasGit(), "no git to make a repository with")
+    try withTemporaryDirectory({ root in
+        let app = try affectedRepository(root)
+        try writeUnder(root, "app/src/größe a.sb", "// ü missing\n\nmodule A")
+        try writeUnder(root, "app/src/empty.sb", "")
+        _ = try affectedGit(app, ["add", "."])
+        _ = try affectedGit(app, ["commit", "-q", "-m", "more"])
+        let texts = try AffectedScopes.texts(app, "HEAD", ["src/größe a.sb", "src/none.sb", "src/empty.sb", "ci/build.sh"])
+        expect(texts == ["src/größe a.sb": "// ü missing\n\nmodule A", "src/empty.sb": "", "ci/build.sh": "sable test\n"], "\(texts)")
+    })
+}
+
 /// A file's declarations, read as 'sable test --affected' reads them.
 fn declarationsOf(_ path: String, _ text: String) -> FileDeclarations =>
     .of(path, SourceFile(path, .parse(text, AffectedScopes.parseOptions)), FileDeclarations.generatorAttributes())
@@ -210,7 +256,7 @@ fn anExtensionIsFollowedWhateverItExtends(_ text: String, _ expected: String) {
         declarationsOf("src/added.sb", "module Back\n\n\(text)\n"),
     ]
     let reached = TestReaches.closure(files, [0])
-    expect(reached[3] ?? "" == expected, reached[3] ?? "not reached")
+    expect((reached[3] ?? "") == expected, reached[3] ?? "not reached")
 }
 
 /// What an 'alias' and a 'const' declare is followed as what the other

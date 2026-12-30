@@ -2611,9 +2611,10 @@ selection misses.
 
 *The change* is what differs from the merge base of `HEAD` and `<base>`: the
 commits since, staged and unstaged edits, and new files git does not ignore.
-A rename is both of its paths, and a file deleted is the module it declared
-at the base. With no merge base (a shallow checkout: CI fetches with
-`fetch-depth: 0`) every test is selected, and the command says why.
+A rename is both of its paths, a file deleted is the module it declared at
+the base, and a file whose `module` line changed is both of its modules. With
+no merge base (a shallow checkout: CI fetches with `fetch-depth: 0`) every test
+is selected, and the command says why.
 
 *Units.* Each changed file maps to the unit it is part of:
 

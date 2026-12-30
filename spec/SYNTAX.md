@@ -3123,6 +3123,12 @@ value holds: `u as Int` of an `Int | String` and `x as Int` of an `any Any` are
 refused alike (S3066), and `as?` and `as!` ask. To what every value of the type is,
 it converts: `u as any Any`, `u as (Int | String | Bool)`.
 
+Between classes it goes up the line, which every object can: `dog as Animal`. Down,
+`animal as Dog` is refused (S3066), and `animal as? Dog` and `animal as! Dog` ask.
+A class is converted to an existential of what it conforms to, `dog as any Named`;
+of what only a subclass may, `animal as any Named`, and of an existential to a class,
+`named as Dog`, it is asked too.
+
 Of an optional, `is`, `as?`, `as!` and the patterns `is T` and `let x as T` ask
 of the value it holds: `none` is no `T`, and `as!` of it traps.
 

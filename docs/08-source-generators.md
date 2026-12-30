@@ -433,7 +433,11 @@ checked the same way:
   trigger generators. The output of a generator is never another
   generator's input, so the order generators run in cannot matter.
 
-Breaking a rule is S3230, reported at the generator's line.
+Breaking a rule is S3230, reported at the generator's line. `sable check`,
+`sable lint`, `sable test` and `sable publish` type-check the generators of the
+packages they are run for and hold them to these rules, whether or not
+anything uses them; a dependency's are compiled only where a run of them has to
+be made (§8.6).
 
 Build scripts (docs/05 §5.6) are the other way of generating code. They can
 read any file and run tools, inside a sandbox the manifest declares. A

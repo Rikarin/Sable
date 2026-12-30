@@ -31,6 +31,11 @@ struct NewParameter {
     /// The label calls give, '_' for none.
     var passedLabel: String => label ?? name
 
+    /// Its name and its label as they are written, in backticks where they
+    /// have to be.
+    var writtenName: String => SyntaxFacts.written(name)
+    static fn written(label: String) -> String => SyntaxFacts.writtenMember(label)
+
     /// Whether a call may leave the label out.
     var labelIsOptional: Bool => label == none
 }
@@ -202,7 +207,7 @@ extension LanguageServer {
         var asked: NewParameter[] = []
         let declaration = SyntaxNode(parsed.root).descendantNodes().compactMap({ FunctionDeclarationSyntax.cast($0) }).first(where: { _ in true })
         for parameter in declaration?.parameters.parameters.map({ $0 }) ?? [] {
-            let name = parameter.identifier.text
+            let name = parameter.identifier.name
             let old = Lsp.string(Lsp.get(place.options, "renames"), name) ?? name
             let from = function.parameters.firstIndex(where: { $0.name == old })
             let type = TextBuilder()
@@ -215,7 +220,7 @@ extension LanguageServer {
                 throw LspError(LspError.invalidParams, "two parameters '\(name)'")
             }
 
-            asked.append(NewParameter(from: from, label: parameter.label?.text, name: name, type: type.build(), defaultValue: parameter.defaultValue?.value.node.text.trimmed(),
+            asked.append(NewParameter(from: from, label: parameter.label?.name, name: name, type: type.build(), defaultValue: parameter.defaultValue?.value.node.text.trimmed(),
                 value: Lsp.string(Lsp.get(place.options, "values"), name)))
         }
 
@@ -303,9 +308,9 @@ extension LanguageServer {
         var written: ListItem[] = []
         for parameter in parameters {
             guard let from = parameter.from else {
-                let label = parameter.label.map { $0 + " " } ?? ""
+                let label = parameter.label.map { NewParameter.written(label: $0) + " " } ?? ""
                 let tag = "\(LanguageServer.placeOf(source.analysis, member).text) \(parameter.name)"
-                written.append(ListItem("\(label)\(EditPlan.declaring(tag, parameter.name)): \(parameter.type)" + (parameter.defaultValue.map { " = " + $0 } ?? "")))
+                written.append(ListItem("\(label)\(EditPlan.declaring(tag, parameter.writtenName)): \(parameter.type)" + (parameter.defaultValue.map { " = " + $0 } ?? "")))
                 continue
             }
 
@@ -320,17 +325,17 @@ extension LanguageServer {
             let label = parameter.passedLabel
             let labeled = parameter.label != none || name != label ? label : none as String?
             let tag = "\(LanguageServer.placeOf(source.analysis, member).text) \(name)"
-            let shown = name == symbol.name ? plan.copy(document, syntax.identifier.span) : EditPlan.declaring(tag, name)
-            if labeled != syntax.label?.text {
-                plan.change(document, TextSpan(from: syntax.label?.span.start ?? syntax.identifier.span.start, to: syntax.identifier.span.end), (labeled.map { $0 + " " } ?? "") + shown)
+            let shown = name == symbol.name ? plan.copy(document, syntax.identifier.span) : EditPlan.declaring(tag, SyntaxFacts.written(name))
+            if labeled != syntax.label?.name {
+                plan.change(document, TextSpan(from: syntax.label?.span.start ?? syntax.identifier.span.start, to: syntax.identifier.span.end), (labeled.map { NewParameter.written(label: $0) + " " } ?? "") + shown)
             } else if name != symbol.name {
                 plan.change(document, syntax.identifier.span, shown)
             }
 
             if name != symbol.name {
-                for token in declaration.descendantTokens() where token.text == symbol.name && token.span != syntax.identifier.span {
+                for token in declaration.descendantTokens() where token.name == symbol.name && token.span != syntax.identifier.span {
                     if SemanticModel.sameSymbol(model.getSymbolOfToken(token), symbol) {
-                        plan.change(document, token.span, EditPlan.using(tag, name))
+                        plan.change(document, token.span, EditPlan.using(tag, SyntaxFacts.written(name)))
                     }
                 }
             }
@@ -352,7 +357,7 @@ extension LanguageServer {
         // so far (#6517): its place there comes before what is changed in it.
         let at = plan.source(document)
         for (i, symbol) in member.parameters.enumerated() where !parameters.contains(where: { $0.from == i }) {
-            for token in declaration.descendantTokens() where token.text == symbol.name && token.span != own[i].identifier.span {
+            for token in declaration.descendantTokens() where token.name == symbol.name && token.span != own[i].identifier.span {
                 if SemanticModel.sameSymbol(model.getSymbolOfToken(token), symbol) && !plan.changes[at].contains(where: { $0.span.contains(token.span) }) {
                     throw place.no("'\(symbol.name)' is still used at \(LanguageServer.placeText(document, token.span.start))")
                 }
@@ -529,7 +534,7 @@ extension LanguageServer {
             let label = parameter.passedLabel
             guard let from = parameter.from else {
                 if let value = parameter.value {
-                    written.append(ListItem(label == "_" ? value : "\(label): \(value)"))
+                    written.append(ListItem(label == "_" ? value : "\(NewParameter.written(label: label)): \(value)"))
                 } else if parameter.defaultValue == none {
                     throw place.no("nothing says what the call at \(at) gives '\(parameter.name)': it needs a default, or a value for the calls")
                 } else {
@@ -546,14 +551,14 @@ extension LanguageServer {
 
             if trailing.contains(from) {
                 if parameter.passedLabel != function.parameters[from].passedLabel, let labeled = node.parent.flatMap({ LabeledClosureSyntax.cast($0) }) {
-                    plan.change(source.document, source.inDocument(labeled.nameToken.span), label)
+                    plan.change(source.document, source.inDocument(labeled.nameToken.span), NewParameter.written(label: label))
                 }
 
                 continue
             }
 
             guard let argument = argumentOf(node) else {
-                written.append(ListItem(label == "_" ? copy(node.span) : "\(label): \(copy(node.span))"))
+                written.append(ListItem(label == "_" ? copy(node.span) : "\(NewParameter.written(label: label)): \(copy(node.span))"))
                 continue
             }
 
@@ -565,15 +570,15 @@ extension LanguageServer {
             // As it is written, its label another, new or gone.
             let isLabeled = argument.nameToken != none
             let wanted = label != "_" && (!parameter.labelIsOptional || isLabeled || gap) ? label : none as String?
-            if wanted == argument.nameToken?.text {
+            if wanted == argument.nameToken?.name {
                 written.append(ListItem(copy(argument.node.span), of: index))
             } else if let named = argument.nameToken, let new = wanted {
-                plan.change(source.document, source.inDocument(named.span), new)
+                plan.change(source.document, source.inDocument(named.span), NewParameter.written(label: new))
                 written.append(ListItem(copy(argument.node.span), of: index))
                 isSame = false
             } else {
                 let value = copy(TextSpan(from: argument.modifierToken?.span.start ?? argument.expression.node.span.start, to: argument.node.span.end))
-                written.append(ListItem((wanted.map { $0 + ": " } ?? "") + value, of: index))
+                written.append(ListItem((wanted.map { NewParameter.written(label: $0) + ": " } ?? "") + value, of: index))
                 isSame = false
             }
         }
@@ -673,7 +678,7 @@ extension LanguageServer {
         var parameters: NewParameter[] = []
         for (i, parameter) in function.parameters.enumerated() {
             let syntax = ParameterSyntax.cast(parameter.declarations[0])!
-            parameters.append(NewParameter(from: i, label: syntax.label?.text, name: parameter.name, type: LanguageServer.writtenTypeOf(parameter), defaultValue: syntax.defaultValue?.value.node.text.trimmed()))
+            parameters.append(NewParameter(from: i, label: syntax.label?.name, name: parameter.name, type: LanguageServer.writtenTypeOf(parameter), defaultValue: syntax.defaultValue?.value.node.text.trimmed()))
         }
 
         // Before a closure at the end, which calls write after the parentheses.

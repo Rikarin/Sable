@@ -83,6 +83,7 @@ struct Scaffold {
         } else {
             try Scaffold.write(directory, name, library)
             GlobalOptions.status("     Created \(library ? "library" : "binary") package `\(name)` in \(directory)")
+            Scaffold.ignore(directory, library)
         }
 
         Scaffold.joinWorkspace(directory)
@@ -100,6 +101,7 @@ struct Scaffold {
         let chosen = name ?? Scaffold.nameFrom(Path.fileName(directory))
         try Scaffold.write(directory, chosen, library)
         GlobalOptions.status("     Created \(library ? "library" : "binary") package `\(chosen)` in \(directory)")
+        Scaffold.ignore(directory, library)
         Scaffold.joinWorkspace(directory)
     }
 
@@ -193,12 +195,37 @@ struct Scaffold {
                 : "module \(moduleName)\n\nfn main() {\n    print(\"Hello, world!\")\n}\n"
             try Scaffold.writeText(file, text)
         }
+    }
 
-        let ignore = Path.join(directory, ".gitignore")
-        if !File.exists(ignore) {
-            // A library does not commit its lock file (docs/05 §5.3): the
-            // versions it is built with are chosen by whatever depends on it.
-            try Scaffold.writeText(ignore, library ? "/target\n/\(Workspace.lockName)\n" : "/target\n")
+    /// Has git ignore what a build writes, in the package's '.gitignore': a
+    /// new one, or what is missing at the end of one that is there (#4419).
+    static fn ignore(_ directory: String, _ library: Bool) {
+        // A library does not commit its lock file (docs/05 §5.3): the
+        // versions it is built with are chosen by whatever depends on it.
+        let wanted = library ? ["/target", "/\(Workspace.lockName)"] : ["/target"]
+        let file = Path.join(directory, ".gitignore")
+        let isNew = !File.exists(file)
+        do {
+            let text = isNew ? "" : try Scaffold.original(file)
+            let missing = Scaffold.unignored(text, wanted)
+            if missing.isEmpty {
+                return
+            }
+
+            let start = text.isEmpty || text.hasSuffix("\n") || text.hasSuffix("\r\n") ? text : text + "\n"
+            try Scaffold.writeText(file, start + missing.map { "\($0)\n" }.joined(separator: ""))
+            if !isNew {
+                GlobalOptions.status("      Adding \(missing.map { "`\($0)`" }.joined(separator: " and ")) to .gitignore")
+            }
+        } catch {
+            Lines.error("warning: \(error.message); git should ignore \(wanted.map { "`\($0)`" }.joined(separator: " and "))")
         }
+    }
+
+    /// Those of 'wanted' that no line of a '.gitignore' names, however it is
+    /// written: 'target/' is '/target' too, and at any depth.
+    static fn unignored(_ text: String, _ wanted: String[]) -> String[] {
+        let named = text.replacing("\r\n", with: "\n").split(separator: '\n').map { String($0.trimmed().trimmingPrefix("**").trimmingPrefix("/").trimmingSuffix("/")) }
+        return wanted.filter { !named.contains(String($0.trimmingPrefix("/"))) }
     }
 }

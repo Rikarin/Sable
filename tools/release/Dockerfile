@@ -6,7 +6,7 @@
 # which it expects in dist/ beside this file:
 #
 #     docker buildx build --platform linux/amd64,linux/arm64 \
-#         --build-arg VERSION=0.30.0 tools/release
+#         --build-arg VERSION=0.30.1 tools/release
 #
 # Ubuntu 24.04 is what the archives were packaged on, so its clang is the one
 # that warmed their build cache, and a first build compiles only the program.

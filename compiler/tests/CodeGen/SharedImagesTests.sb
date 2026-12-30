@@ -151,3 +151,45 @@ fn aRecordTwoLibrariesHaveSaysWhatBothDo() {
     expect(both.conformances["sable.type.A"]?.sorted() == ["sable.protocol.Q"])
     expect(both.key == "1,2")
 }
+
+/// The symbols of the async functions' parts that the module defines, by the
+/// start's: what is between the quotes of a 'define' line.
+fn definedSymbols(_ ir: String) -> String[] =>
+    ir.split("\n").filter({ $0.hasPrefix("define ") }).compactMap { each in
+        let named = each.split("@").dropFirst(1).first ?? ""
+        return named.hasPrefix("\"") ? named.dropFirst(1).split("\"").first.map { String($0) } : named.split("(").first.map { String($0) }
+    }
+
+/// The frame of an async function is laid out once every pass has run, by each
+/// image that compiles it: so what makes the frame, what runs in it and what
+/// destroys it are one image's (#6706). A start of the program's own, inlined
+/// with the library's resume function called, made a frame of 160 bytes for
+/// one that wrote 208.
+@test
+fn anAsyncFunctionsPartsAreOfOneImage() {
+    let source = "module Test\n\nimport Sable.Concurrency\n\nasync fn later<T>(_ value: T) -> T {\n    await Task.yield()\n    return value\n}\n\nfn main() {\n    print(\"\\(Thread.blockOn { await later(3) })\")\n}\n"
+    let own = definedSymbols(sharing(none, source))
+    guard let resume = own.first(where: { $0.contains("later") && $0.hasSuffix("$resume") }) else {
+        fail("no resume function among \(own)")
+        return
+    }
+
+    let start = String(resume.dropLast(7))
+    let drop = start + "$drop"
+    expect(own.contains(start) && own.contains(drop), "\(own)")
+
+    // The library's, all three: called, and with no body to inline here.
+    let taken = sharing(SharedEdge(exports: false, imports: SharedNames([start, resume, drop], key: "k")), source)
+    let left = definedSymbols(taken)
+    expect(!left.contains(start) && !left.contains(resume) && !left.contains(drop), "\(left)")
+    let declared = line(taken.split("\n").filter({ $0.hasPrefix("declare ") && $0.contains(start) && !$0.contains("$resume") && !$0.contains("$drop") }).joined(separator: "\n"), "declare ")
+    expect(declared.contains("ptr @") && !declared.contains("hidden"), declared)
+
+    // Its start is not among what the library has, which inlined it: the
+    // program's own three, whatever else is there under their names.
+    let kept = sharing(SharedEdge(exports: false, imports: SharedNames([resume, drop], key: "k")), source)
+    for name in [start, resume, drop] {
+        let defined = line(kept.split("\n").filter({ $0.hasPrefix("define ") && ($0.contains("@\"\(name)\"(") || $0.contains("@\(name)(")) }).joined(separator: "\n"), "define ")
+        expect(defined.contains("hidden") && !defined.contains("available_externally"), "\(name): \(defined)")
+    }
+}

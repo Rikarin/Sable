@@ -406,6 +406,7 @@ given another meaning is, and is said in the release's notes. The types:
 | `summary` | `lint` | `lints`, `errors`: how many it found, and how many of them are errors |
 | `explanation` | `explain` | `code`, `title`, and for `explain <code>`, `markdown`, the page |
 | `unformatted` | `fmt --check` | `file` |
+| `fix` | `fix --check`, `fix --dry-run` | `file`, `line`, `lint` (its name), `title`, `edits` (`[{line, column, endLine, endColumn, text}]`, as in a diagnostic's `fixes`): a fix to make |
 | `benchmarkRun` | `bench` | `count` (of benchmarks), `baseline` (its name, or null): the run starts |
 | `benchmarkFinished` | `bench` | `name`, `job` (empty where there is one), `file`, `line`, `outcome`: `measured`, with what `--json=<path>` writes for one (`mean`, `median`, `wall`, `allocations`, `retains`, `ratio` and `verdict` where it is compared…); or `failed`, or `notMeasured` where the benchmark measures nothing or a job has none of that name, with `message` |
 | `benchmarkRunEnded` | `bench` | `measured`, `failed`, `regressed` (slower than what they are compared with), `tooFewSamples` (to tell) |

@@ -544,18 +544,8 @@ struct LintFixer {
         _ configuration: LintConfiguration,
         _ mode: FixMode,
         target: NativeTarget? = none,
-        toError: Bool = false,
         trial: Bool = false
     ) -> Int? {
-        // What the C# writes to its 'output': standard error for a package's fixes.
-        let say = { (line: String) in
-            if toError {
-                Lines.error(line)
-            } else {
-                Lines.out(line)
-            }
-        }
-
         var fixedNames: String[] = []
         var fixedCount: Dictionary<String, Int> = [:]
         var beforePaths: String[] = []
@@ -658,15 +648,7 @@ struct LintFixer {
                 }
 
                 if mode != .Writes {
-                    say("\(tree.path): \(applied) fix(es) to make")
-                    for diagnostic in diagnostics {
-                        if diagnostic.fixes.isEmpty {
-                            continue
-                        }
-
-                        let line = tree.lines.linePosition(diagnostic.span.start).line
-                        say("  \(line): \(diagnostic.fixes[0].title) (\(diagnostic.message))")
-                    }
+                    LintFixer.sayFixes(tree, diagnostics, applied, configuration)
                 } else {
                     if let problem = LintFixer.write(path, text) {
                         Lines.fail("\(problem)")
@@ -701,7 +683,7 @@ struct LintFixer {
         for file in fixedNames {
             total += fixedCount[file]!
             if mode == .Writes {
-                say("    Fixed \(fixedCount[file]!) in \(file.replacing("\\", with: "/"))")
+                Lines.error("    Fixed \(fixedCount[file]!) in \(file.replacing("\\", with: "/"))")
             }
         }
 
@@ -710,10 +692,41 @@ struct LintFixer {
         }
 
         if total > 0 || unwritten.isEmpty {
-            say(total == 0 ? "    Nothing to fix" : "    Fixed \(total) lint(s) in \(fixedNames.count) file(s)")
+            Lines.error(total == 0 ? "    Nothing to fix" : "    Fixed \(total) lint(s) in \(fixedNames.count) file(s)")
         }
 
         return unwritten.isEmpty ? 0 : 1
+    }
+
+    /// The fixes to make in a file, which are the answer of '--check' and
+    /// '--dry-run': a line for the file and one for each; or an object for
+    /// each (docs/05 §5.1, "JSON messages").
+    static fn sayFixes(_ tree: SourceFile, _ diagnostics: SableDiagnostic[], _ applied: Int, _ configuration: LintConfiguration) {
+        let isJson = GlobalOptions.current.messageFormat == "json"
+        if !isJson {
+            Lines.out("\(tree.path): \(applied) fix(es) to make")
+        }
+
+        for diagnostic in diagnostics {
+            guard let fix = diagnostic.fixes.first else {
+                continue
+            }
+
+            let line = tree.lines.linePosition(diagnostic.span.start).line
+            if !isJson {
+                Lines.out("  \(line): \(fix.title) (\(diagnostic.message))")
+                continue
+            }
+
+            let json = JsonLine()
+            json.string("type", "fix")
+            json.string("file", tree.path)
+            json.number("line", line)
+            json.string("lint", configuration.all.first(where: { $0.code == diagnostic.code })?.name ?? "")
+            json.string("title", fix.title)
+            json.raw("edits", LibraryGenerators.edits(fix, tree.lines))
+            Lines.out(json.build())
+        }
     }
 
     /// The file's text replaced, UTF-8 with no byte order mark; why not,

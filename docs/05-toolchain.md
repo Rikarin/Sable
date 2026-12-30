@@ -435,7 +435,7 @@ given another meaning is, and is said in the release's notes. The types:
 | `testRun` | `test` | `count` (of tests): the run starts |
 | `testStarted` | `test` | `name` |
 | `testSlow` | `test` | `name`, `milliseconds`: a test with no time limit has run for so long (a minute), and still does; said once |
-| `testFinished` | `test` | `name`, `file`, `line`, `outcome` (`passed`, `failed`, `skipped`, `unfinished`), `milliseconds`, and where there is any, `message`, `output`, `errors`, `reason`, `attempts`, `attachments` |
+| `testFinished` | `test` | `package` (in a workspace's run, the member), `name`, `file`, `line`, `outcome` (`passed`, `failed`, `skipped`, `unfinished`), `milliseconds`, and where there is any, `message`, `output`, `errors`, `reason`, `attempts`, `attachments` |
 | `testRunEnded` | `test` | `passed`, `failed`, `skipped`, `filteredOut`, `milliseconds`, and where there is any, `notBuilt`, `unfinished`, `notRun`, `stopped` |
 | `test` | `test --list` | §5.1, "Only what a filter can select is built" and after: `name`, `file`, `line`, `suite`, `tags`… |
 | `testList` | `test --list` | the last line: `tests`, `filteredOut`, `seed`, `casesScale`, `notBuilt` |
@@ -831,7 +831,10 @@ are, a JSON object each: `type` (`test`), `name`, `file`, `line`, `suite` and `t
 the same time as) where it has them. That is what an editor runs tests by; a
 reader passes over what it does not know. What a test attaches
 (`TestContext.attach`) is kept in `target/test-attachments`, or in
-`--attachments <dir>`, and named in every report.
+`--attachments <dir>`, and named in every report. In a workspace's run a test is
+its member's: JUnit's suite and class are `<member>/<module>`, and TRX's id is
+of the member and the name. A report that cannot be written is said with the
+reason, and the exit status is 1, whatever the tests came to.
 
 A harness that was not built has run no test, and each report and the events
 say so in place of its tests: one named `<package>.(build)` (or for files,

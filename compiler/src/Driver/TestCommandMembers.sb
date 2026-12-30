@@ -19,7 +19,7 @@ import Sable.Time
 /// ran, as its runner saw it, and the whole's coverage, written once at
 /// the end.
 struct TestWorkspaceRun {
-    let log: Mutex<TestOutcome[]?>
+    let log: Mutex<TestLog?>
     let coverage: Mutex<(lines: CoverageLines[], branches: CoverageBranches[])>
 
     init() {
@@ -58,20 +58,17 @@ extension TestCommand {
         options.workspace = run
         let begun = ZonedDateTime.now()
         let started = TestRunner.now()
-        var ran: (name: String, code: Int?, outcomes: TestOutcome[]?)[] = []
+        var ran: (name: String, code: Int?, log: TestLog?)[] = []
         for member in members {
             TestCommand.say(options, "\(ran.isEmpty ? "" : "\n")\(member.name) (\(SourcePath.shown(member.directory))):\n")
-            run.log.withLock { (kept: inout TestOutcome[]?) in
+            run.log.withLock { (kept: inout TestLog?) in
                 kept = none
             }
 
+            options.member = member.name
             let code = TestCommand.runMember(options, workspace, member, passOverEmpty: true)
-            var outcomes: TestOutcome[]? = none
-            run.log.withLock { (kept: inout TestOutcome[]?) in
-                outcomes = kept
-            }
-
-            ran.append((name: member.name, code: code, outcomes: outcomes))
+            let log = run.log.withLock { (kept: inout TestLog?) in kept }
+            ran.append((name: member.name, code: code, log: log))
         }
 
         return TestCommand.finishedMembers(options, run, ran, workspace.root, begun, TestRunner.now() - started)
@@ -178,18 +175,18 @@ extension TestCommand {
     /// A line for each member, what its tests came to, then the reports
     /// and the coverage of the whole; the worst of the members' exit codes.
     /// TestCommand.finishedMembers.
-    static fn finishedMembers(_ options: TestOptions, _ run: TestWorkspaceRun, _ ran: (name: String, code: Int?, outcomes: TestOutcome[]?)[], _ directory: String, _ begun: ZonedDateTime, _ took: Int) -> Int {
+    static fn finishedMembers(_ options: TestOptions, _ run: TestWorkspaceRun, _ ran: (name: String, code: Int?, log: TestLog?)[], _ directory: String, _ begun: ZonedDateTime, _ took: Int) -> Int {
         var all: TestOutcome[] = []
+        var left = TestsLeft()
         for member in ran {
-            all.append(contentsOf: member.outcomes ?? [])
-        }
-
-        for report in options.reports {
-            report.write(all, begun, took)
+            if let log = member.log {
+                all.append(contentsOf: log.outcomes)
+                left.add(log.left)
+            }
         }
 
         var tested = 0
-        var worst = 0
+        var worst = TestReport.write(options.reports, all, left, begun, took) ? 0 : 1
         for member in ran {
             if let code = member.code {
                 tested += 1
@@ -201,10 +198,11 @@ extension TestCommand {
 
         var said = "\nworkspace: \(tested) of \(ran.count) members tested\n"
         for member in ran {
-            let counts = TestCounts(member.outcomes ?? [])
+            let outcomes = member.log?.outcomes ?? []
+            let counts = TestCounts(outcomes)
             var outcome = "nothing to test"
             if let code = member.code {
-                if member.outcomes != none && member.outcomes!.count > counts.notBuilt {
+                if member.log != none && outcomes.count > counts.notBuilt {
                     let unfinished = counts.unfinished == 0 ? "" : "; \(counts.unfinished) not finished"
                     outcome = "\(counts.failed + counts.unfinished == 0 ? "ok" : "FAILED"). \(counts.passed) passed; \(counts.failed - counts.notBuilt) failed\(counts.skipped == 0 ? "" : "; \(counts.skipped) skipped")\(unfinished)\(counts.notBuilt == 0 ? "" : "; the other tests not built")"
                 } else if code == 0 && options.target != none && !TestCommand.runsHere(options.target!) {
@@ -254,6 +252,7 @@ extension TestCommand {
         settings.events = options.events
         if let run = options.workspace {
             settings.log = run.log
+            settings.package = options.member
         } else {
             settings.reports = options.reports
         }

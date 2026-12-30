@@ -5905,7 +5905,8 @@ the declarations but cannot read, write or run anything.
   that start on that line; on a line of its own, the statement or
   declaration after it; `// sable:allow-file <lint>` among a file's first
   comments, before `module`, the whole file. `sable:warn` and `sable:deny`
-  (an error) are written the same, to raise a lint's level. What follows a
+  (an error) are written the same, to raise a lint's level. A lint set to
+  `allow` is not run over a file where none of these raises it. What follows a
   `:` after the names is the reason, `// sable:allow unused_private: it keeps
   the timer alive`, for whoever reads it. The innermost
   wins: a line's over a statement's, a statement's over the one around it,

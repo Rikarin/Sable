@@ -3,6 +3,8 @@ module Compiler.Symbols
 // How much the lints look at, counted: what the time they take grows with.
 
 import Compiler.Syntax
+import Sable.Collections
+import Sable.Concurrency
 import Sable.Syntax
 import Sable.Testing
 
@@ -30,4 +32,48 @@ fn theFilesAreWalkedOnceForAllUnions() {
     let many = unionsWithFixes(40)
     expect(few.fixes == 10 && many.fixes == 40, "\(few.fixes) \(many.fixes)")
     expect(few.walked > 0 && many.walked == few.walked * 4, "\(few.walked) \(many.walked)")
+}
+
+/// The lints run over a file, by what is said to be timed, and what they
+/// report.
+fn ran(_ text: String, _ configuration: LintConfiguration) -> (lints: Set<String>, reported: String[]) {
+    let compilation = Compilation([SourceFile("m.sb", .parse(text, .host))], .host)
+    let phases: Mutex<Set<String>> = Mutex(Set())
+    compilation.phaseSink = { (phase, _, _) in
+        if phase.hasPrefix("lint: ") {
+            _ = phases.withLock({ $0.insert(phase.slice(from: 6, to: phase.count)) })
+        }
+    }
+
+    let found = Lints.run(compilation, configuration)
+    return (lints: phases.withLock({ $0 }), reported: found.map { $0.message })
+}
+
+// '--allow redundant_types' saved nothing of its 30 s (#2707).
+@test
+fn aLintSetToAllowIsNotRun() {
+    let text = "module M\npublic fn f(_ o: Int?) -> Int {\n    let n: Int = 1\n    return n + o!\n}\n"
+    let configuration = require(LintConfiguration.default.with("redundant_types", .Allow))
+    let quiet = ran(text, configuration)
+    expect(quiet.reported == [], "\(quiet.reported)")
+    // The others that are off by default are not run either.
+    let on = Lints.all.filter { $0.defaultLevel != .Allow }
+    expect(quiet.lints.count == on.count - 1, "\(quiet.lints)")
+    for name in ["redundant_types", "force_unwrap", "force_try", "force_cast"] {
+        expect(!quiet.lints.contains(name), name)
+    }
+}
+
+@test(arguments: [
+    (before: "// sable:warn-file redundant_types\nmodule M\n", around: "", beside: ""),
+    (before: "module M\n", around: "// sable:warn redundant_types\n", beside: ""),
+    (before: "module M\n", around: "", beside: " // sable:deny unused_local, redundant_types: as it says"),
+])
+fn aCommentTurnsOnALintThatIsSetToAllow(before: String, around: String, beside: String) {
+    let text = "\(before)\(around)public fn f() -> Int {\n    let n: Int = 1\(beside)\n    return n\n}\n"
+    let configuration = require(LintConfiguration.default.with("redundant_types", .Allow))
+    let found = ran(text, configuration)
+    expect(found.lints.contains("redundant_types"))
+    expect(!found.lints.contains("force_unwrap"))
+    expect(found.reported.count == 1, "\(found.reported)")
 }

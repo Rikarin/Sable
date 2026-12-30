@@ -142,7 +142,8 @@ public struct Lints {
                 continue
             }
 
-            for unknown in Lints.unknownLintNames(tree, configuration) {
+            let directives = Lints.directives(tree)
+            for unknown in Lints.unknownLintNames(tree, directives, configuration) {
                 found.append((diagnostic: unknown, tree: tree))
             }
 
@@ -151,6 +152,11 @@ public struct Lints {
             let known = kept?.known[tree.path]
             var fresh: Dictionary<String, SableDiagnostic[]> = [:]
             for lint in lints {
+                // Nothing it would report is kept (#2707).
+                if configuration.levelOf(lint) == .Allow && !directives.contains(where: { $0.directive.raises(lint.name) }) {
+                    continue
+                }
+
                 if let earlier = known.map({ $0[lint.name] ?? [] }), !lint.readsOtherFiles || lint.holds(context, earlier) {
                     found.append(contentsOf: earlier.map { (diagnostic: $0, tree: tree) })
                     if !earlier.isEmpty {
@@ -287,59 +293,70 @@ public struct Lints {
         return names
     }
 
+    /// The comments of a file that set lints' levels, each with the token it
+    /// is beside.
+    static fn directives(_ tree: SourceFile) -> (directive: LintDirective, comment: SyntaxTrivia, token: SyntaxToken)[] {
+        var found: (directive: LintDirective, comment: SyntaxTrivia, token: SyntaxToken)[] = []
+        if !tree.text.contains("sable:") {
+            return found
+        }
+
+        for token in tree.root.descendantTokens() {
+            for each in [token.leadingTrivia, token.trailingTrivia].flatMap({ $0 }) {
+                if let directive = LintDirective.read(each) {
+                    found.append((directive: directive, comment: each, token: token))
+                }
+            }
+        }
+
+        return found
+    }
+
     /// A directive no lint can read: a name no lint has, a level there is
     /// not, or a file's directive past the file's first comments, which
     /// would otherwise silently do nothing.
-    static fn unknownLintNames(_ tree: SourceFile, _ configuration: LintConfiguration) -> SableDiagnostic[] {
+    static fn unknownLintNames(_ tree: SourceFile, _ directives: (directive: LintDirective, comment: SyntaxTrivia, token: SyntaxToken)[], _ configuration: LintConfiguration) -> SableDiagnostic[] {
         var found: SableDiagnostic[] = []
         let first = tree.root.firstToken
-        for token in tree.root.descendantTokens() {
-            var trivia = token.leadingTrivia
-            trivia.append(contentsOf: token.trailingTrivia)
-            for each in trivia {
-                guard let directive = LintDirective.read(each) else {
+        for (directive, each, token) in directives {
+            let written = "sable:\(directive.verb)"
+            if directive.level == none {
+                found.append(.warning(.LNT_UnknownLint, each.span,
+                    "'\(written)' sets no level; write 'sable:allow', 'sable:warn' or 'sable:deny', with '-file' for the whole file, as '// sable:allow unused_local'"))
+                continue
+            }
+
+            if directive.wholeFile && (token != first || token.trailingTrivia.contains(where: { $0.span == each.span })) {
+                found.append(.warning(.LNT_UnknownLint, each.span, "'\(written)' is read only among the file's first comments, before 'module'"))
+            }
+
+            if directive.names.isEmpty {
+                found.append(.warning(.LNT_UnknownLint, each.span, "'\(written)' names no lint; write the lint's name, as '// sable:allow unused_local'"))
+            }
+
+            var isUnknown = false
+            for (i, given) in directive.names.enumerated() {
+                let name = given.name
+                let span = given.span
+                // The checker's warning of a cycle, allowed where the
+                // reference that is let go of is declared (CycleChecker).
+                if name == CycleChecker.allowedName {
+                    if directive.verb != "allow" || !Lints.isOnField(token) {
+                        found.append(.warning(
+                            .LNT_UnknownLint,
+                            span,
+                            "'\(name)' is no lint: '// sable:allow \(name)' goes on the stored property of a class that code empties before its objects are to go"
+                        ))
+                    }
+
                     continue
                 }
 
-                let written = "sable:\(directive.verb)"
-                if directive.level == none {
-                    found.append(.warning(.LNT_UnknownLint, each.span,
-                        "'\(written)' sets no level; write 'sable:allow', 'sable:warn' or 'sable:deny', with '-file' for the whole file, as '// sable:allow unused_local'"))
-                    continue
-                }
-
-                if directive.wholeFile && (token != first || token.trailingTrivia.contains(where: { $0.span == each.span })) {
-                    found.append(.warning(.LNT_UnknownLint, each.span, "'\(written)' is read only among the file's first comments, before 'module'"))
-                }
-
-                if directive.names.isEmpty {
-                    found.append(.warning(.LNT_UnknownLint, each.span, "'\(written)' names no lint; write the lint's name, as '// sable:allow unused_local'"))
-                }
-
-                var isUnknown = false
-                for (i, given) in directive.names.enumerated() {
-                    let name = given.name
-                    let span = given.span
-                    // The checker's warning of a cycle, allowed where the
-                    // reference that is let go of is declared (CycleChecker).
-                    if name == CycleChecker.allowedName {
-                        if directive.verb != "allow" || !Lints.isOnField(token) {
-                            found.append(.warning(
-                                .LNT_UnknownLint,
-                                span,
-                                "'\(name)' is no lint: '// sable:allow \(name)' goes on the stored property of a class that code empties before its objects are to go"
-                            ))
-                        }
-
-                        continue
-                    }
-
-                    // One for a comment: the rest is most often the reason,
-                    // written with no ':' before it (#2700).
-                    if !isUnknown && configuration.find(name) == none {
-                        isUnknown = true
-                        found.append(.warning(.LNT_UnknownLint, span, "no lint named '\(name)'\(Lints.meant(name, after: i > 0 ? directive.names[i - 1] : none, span, each, configuration))"))
-                    }
+                // One for a comment: the rest is most often the reason,
+                // written with no ':' before it (#2700).
+                if !isUnknown && configuration.find(name) == none {
+                    isUnknown = true
+                    found.append(.warning(.LNT_UnknownLint, span, "no lint named '\(name)'\(Lints.meant(name, after: i > 0 ? directive.names[i - 1] : none, span, each, configuration))"))
                 }
             }
         }
@@ -402,6 +419,9 @@ struct LintDirective {
 
     /// The lints it names, each where it is written.
     let names: (name: String, span: TextSpan)[]
+
+    /// Whether it turns a lint on, wherever it is written.
+    fn raises(_ lint: String) -> Bool => level.map({ $0 != .Allow }) == true && names.contains(where: { $0.name == lint })
 
     /// The directive a line comment is, if it is one: '//', spaces, then
     /// 'sable:'.

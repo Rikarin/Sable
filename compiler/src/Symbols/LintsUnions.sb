@@ -3,6 +3,7 @@ module Compiler.Symbols
 // The 'union_without_payload' lint (#954): a union that is an enum.
 
 import Compiler.Syntax
+import Sable.Collections
 import Sable.Syntax
 
 /// 'union_without_payload': a union none of whose cases carries a value,
@@ -20,7 +21,7 @@ import Sable.Syntax
 /// is 'Direction.North' of a union and 'North' of an enum. So it is offered
 /// for a union that is not public, whose every use is in the files of the
 /// run, where its text is its own ('format') or nothing makes one
-/// (UnionText), and whose attributes and protocols are none that see what
+/// (UnionTexts), and whose attributes and protocols are none that see what
 /// kind of type it is.
 final class UnionWithoutPayloadLint: Lint {
     init() { }
@@ -143,20 +144,8 @@ final class UnionWithoutPayloadLint: Lint {
             }
         }
 
-        let text = UnionText(type, ownText: ownText)
-        let moduleName = context.tree.moduleName ?? Compilation.impliedEntryModule
-        for tree in context.compilation.syntaxTrees {
-            let header = tree.header
-            if (header.moduleName ?? Compilation.impliedEntryModule) != moduleName && !(context.compilation.getModule(moduleName)?.isImported(by: tree) ?? false) {
-                continue
-            }
-
-            if text.isWritten(in: context.compilation.getSemanticModel(tree), tree) {
-                return false
-            }
-        }
-
-        return true
+        let texts = context.names.unions(context.compilation, context.tree.moduleName ?? Compilation.impliedEntryModule)
+        return !texts.called.contains(type) && (ownText || !texts.named.contains(type.name))
     }
 
     /// Whether a name is in the parameters, or the attributes, of a
@@ -183,128 +172,114 @@ final class UnionWithoutPayloadLint: Lint {
     }
 }
 
-/// Whether a program may write a value of a union as text, or writes what
-/// only a union allows.
+/// Where files may write a value of a union as text, and where they write
+/// what only a union allows, for every union at once.
 ///
 /// A string's hole of the union, or of a type that names it, writes it; so
 /// may a generic function or type given it ('print', 'Set'), and anything
 /// given it as an 'any'. Those are not looked into: each counts. An array,
 /// a tuple and a struct that hold one write it alike either way.
-struct UnionText {
-    let type: NamedTypeSymbol
+final class UnionTexts {
+    /// The names in the types so written: by name, so that one of another
+    /// type that is named alike counts too.
+    var named: Set<String> = Set()
 
-    /// Whether the union writes its own text: it is then the same, and only
-    /// the forms an enum has not are looked for.
-    let ownText: Bool
+    /// The unions a case of which is written '.North()', as an enum's is not.
+    var called: Set<Symbol> = Set()
 
-    init(_ type: NamedTypeSymbol, ownText: Bool) {
-        self.type = type
-        self.ownText = ownText
-    }
+    /// The types whose names are in 'named'.
+    var seen: Set<Symbol> = Set()
 
-    fn isWritten(in model: SemanticModel, _ tree: SourceFile) -> Bool {
+    /// How many nodes were walked, for the tests.
+    var walked: Int = 0
+
+    init() { }
+
+    init(of model: SemanticModel, _ tree: SourceFile) {
         for root in model.getBoundRoots() {
-            if found(root.node) {
-                return true
-            }
+            walk(root.node)
         }
 
         // A parameter's default value is of no body.
         for node in tree.root.descendantNodes() {
-            if let parameter = ParameterSyntax.cast(node), let value = parameter.defaultValue, let bound = model.getBoundNode(value.value.node), found(bound) {
-                return true
+            if let parameter = ParameterSyntax.cast(node), let value = parameter.defaultValue, let bound = model.getBoundNode(value.value.node) {
+                walk(bound)
             }
         }
-
-        return false
     }
 
-    fn found(_ node: BoundNode) -> Bool {
-        if isUnionsAlone(node) || !ownText && mayWrite(node) {
-            return true
-        }
+    fn add(_ other: UnionTexts) {
+        named.formUnion(other.named)
+        called.formUnion(other.called)
+    }
 
+    fn walk(_ node: BoundNode) {
+        walked += 1
+        addCalled(node)
+        addNamed(node)
         for child in node.children {
-            if found(child) {
-                return true
-            }
+            walk(child)
         }
-
-        return false
     }
 
-    /// '.North()', which an enum's case is not written as.
-    fn isUnionsAlone(_ node: BoundNode) -> Bool {
-        if let pattern = node as? BoundUnionCasePattern, isCase(pattern.unionCase), let written = UnionCasePatternSyntax.cast(pattern.syntax) {
-            return written.argumentList != none
+    fn addCalled(_ node: BoundNode) {
+        var unionCase: UnionCaseSymbol? = none
+        if let pattern = node as? BoundUnionCasePattern, let written = UnionCasePatternSyntax.cast(pattern.syntax), written.argumentList != none {
+            unionCase = pattern.unionCase
+        } else if let made = node as? BoundUnionCaseConstruction, InvocationExpressionSyntax.cast(made.syntax) != none {
+            unionCase = made.unionCase
         }
 
-        if let made = node as? BoundUnionCaseConstruction, isCase(made.unionCase) {
-            return InvocationExpressionSyntax.cast(made.syntax) != none
+        if let type = unionCase?.containingSymbol {
+            called.insert(type)
         }
-
-        return false
     }
 
-    fn isCase(_ unionCase: UnionCaseSymbol) -> Bool => unionCase.containingSymbol === type
-
-    fn mayWrite(_ node: BoundNode) -> Bool {
+    fn addNamed(_ node: BoundNode) {
         if let string = node as? BoundInterpolatedString {
-            return string.parts.contains(where: { names($0.type) })
+            for part in string.parts {
+                add(part.type)
+            }
+        } else if let hole = node as? BoundInterpolationHole {
+            add(hole.value.type)
+        } else if let call = node as? BoundCall {
+            add(call.substitution)
+        } else if let reference = node as? BoundFunctionReference {
+            add(reference.substitution)
+        } else if let field = node as? BoundFieldAccess {
+            add(field.substitution)
+        } else if let element = node as? BoundIndexAccess {
+            add(element.substitution)
+        } else if let conversion = node as? BoundConversion, conversion.conversionKind == .Existential {
+            add(conversion.operand.type)
         }
-
-        if let hole = node as? BoundInterpolationHole {
-            return names(hole.value.type)
-        }
-
-        if let call = node as? BoundCall {
-            return names(call.substitution)
-        }
-
-        if let reference = node as? BoundFunctionReference {
-            return names(reference.substitution)
-        }
-
-        if let field = node as? BoundFieldAccess {
-            return names(field.substitution)
-        }
-
-        if let element = node as? BoundIndexAccess {
-            return names(element.substitution)
-        }
-
-        if let conversion = node as? BoundConversion {
-            return conversion.conversionKind == .Existential && names(conversion.operand.type)
-        }
-
-        return false
     }
 
-    fn names(_ substitution: TypeSubstitution) -> Bool {
+    fn add(_ substitution: TypeSubstitution) {
         for parameter in substitution.parameters {
-            if let given = substitution.lookup(parameter), names(given) {
-                return true
+            if let given = substitution.lookup(parameter) {
+                add(given)
             }
         }
-
-        return false
     }
 
-    /// Whether a type is the union or has it in it: by its name, so that
-    /// one of another type that is named alike counts too.
-    fn names(_ other: TypeSymbol) -> Bool {
-        let shown = other.toDisplayString()
+    fn add(_ type: TypeSymbol) {
+        if !seen.insert(type) {
+            return
+        }
+
         var word = ""
-        for c in shown {
+        for c in type.toDisplayString() {
             if c.isLetter || c.isDigit || c == '_' {
                 word += .fromChar(character: c)
-            } else if word == type.name {
-                return true
-            } else {
+            } else if !word.isEmpty {
+                named.insert(word)
                 word = ""
             }
         }
 
-        return word == type.name
+        if !word.isEmpty {
+            named.insert(word)
+        }
     }
 }

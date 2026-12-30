@@ -587,10 +587,36 @@ extension Bindgen {
         }
     }
 
+    /// What asks clang of each macro what it is: a declaration of its own,
+    /// its type the macro's, and an enum's constant, its bits. The macro is
+    /// in no more, as clang's dump has every expression in full (#3036).
+    static fn probeText(_ names: String[], _ unit: String) -> String {
+        let probe = TextBuilder()
+        probe.append(Bindgen.includes(unit))
+        for (i, name) in names.enumerated() {
+            probe.append("static __auto_type __sable_probe_\(i) = (\(name)); enum : unsigned long long { __sable_probe_\(i)_v = (unsigned long long)(\(name)) };\n")
+        }
+
+        return probe.build()
+    }
+
+    /// clang's dump of the declarations of a probe, and of no other. Errors
+    /// are expected: they are what is no constant; but not one that stops
+    /// clang reading the probe at all, or a crash.
+    static fn probeDump(_ file: FilePath, _ given: String[], _ what: String) throws(BindgenError) -> String {
+        var arguments = given
+        arguments.append(contentsOf: ["-Xclang", "-ast-dump=json", "-Xclang", "-ast-dump-filter=__sable_probe_", "-fsyntax-only", "-ferror-limit=0", "-Wno-everything", "\(file)"])
+        let (output, errors, exitCode) = try Bindgen.clang(arguments)
+        if exitCode != 0 && (exitCode != 1 || errors.contains("fatal error")) {
+            throw BindgenError("clang could not read the probe of \(what):\n\(errors.trimmedEnd())")
+        }
+
+        return output
+    }
+
     /// What clang makes of each macro that is neither a literal nor a
-    /// string: each is put in a declaration of its own, its type the
-    /// macro's, and in an enum, the halves of its bits; one that is no
-    /// constant has no value, and one that is no expression is not there.
+    /// string: its type, and its bits where it is a constant; one that is no
+    /// constant has none, and one that is no expression is not there.
     /// A probe that cannot run is an error: none would leave the binding
     /// without the constants and layouts it is asked for (#840).
     static fn probe(_ names: String[], _ unit: String, _ given: String[]) throws(BindgenError) -> [String: Probed] {
@@ -613,71 +639,40 @@ extension Bindgen {
         }
 
         candidates = try Bindgen.contained(candidates, unit, given, directory.path)
-        let probe = TextBuilder()
-        probe.append(Bindgen.includes(unit))
-        for i in 0..<candidates.count {
-            let name = candidates[i]
-            let floating = "_Generic((\(name)), float: (\(name)), double: (\(name)), long double: (\(name)), default: 0.0)"
-            probe.append("static __auto_type __sable_probe_\(i) = (\(name)); ")
-            probe.append("enum { __sable_probe_\(i)_h = (int)(((unsigned long long)(\(name))) >> 32), __sable_probe_\(i)_l = (int)(((unsigned long long)(\(name))) & 0xFFFFFFFFu), ")
-            probe.append("__sable_probe_\(i)_f = __builtin_isinf_sign(\(floating)) * 2 + __builtin_isnan(\(floating)) };\n")
-        }
-
         let file = directory.path.appending("probe.c")
-        try Bindgen.writeProbe(file, probe.build())
+        try Bindgen.writeProbe(file, Bindgen.probeText(candidates, unit))
+        let output = try Bindgen.probeDump(file, given, "the macros' values and the layouts")
 
-        // Errors are expected: they are the macros that are no constants.
-        var arguments = given
-        arguments.append(contentsOf: ["-Xclang", "-ast-dump=json", "-Xclang", "-ast-dump-filter=__sable_probe_", "-fsyntax-only", "-ferror-limit=0", "-Wno-everything", "\(file)"])
-        let (output, errors, exitCode) = try Bindgen.clang(arguments)
+        // Of each declaration no more is kept than what it says.
+        var types: [String: ClangNode] = [:]
+        var bits: [String: U64] = [:]
+        ClangJson.forEach(in: output) { node in
+            guard let named = ClangJson.string(node, "name") else {
+                return
+            }
 
-        // But not one that stops clang reading the probe at all, or a crash.
-        if exitCode != 0 && (exitCode != 1 || errors.contains("fatal error")) {
-            throw BindgenError("clang could not read the probe of the macros' values and the layouts:\n\(errors.trimmedEnd())")
-        }
-
-        var declarations: [String: ClangNode] = [:]
-        for node in ClangJson.parseAll(output) {
-            if let named = ClangJson.string(node, "name") {
-                declarations[named] = node
+            if named.hasSuffix("_v") {
+                bits[named] = Bindgen.firstValue(node).flatMap({ try? U64.parse($0) })
+            } else if !ClangJson.has(node, "isInvalid"), let type = ClangJson.get(node, "type"), let spelled = ClangJson.string(type, "qualType"), spelled != "__auto_type" {
+                types[named] = type
             }
         }
 
-        for i in 0..<candidates.count {
-            guard let declaration = declarations["__sable_probe_\(i)"], !ClangJson.has(declaration, "isInvalid"), let type = ClangJson.get(declaration, "type"), ClangJson.isObject(type) else {
-                continue
+        for (i, name) in candidates.enumerated() {
+            if let type = types["__sable_probe_\(i)"] {
+                probed[name] = Probed(type: type, bits: bits["__sable_probe_\(i)_v"])
             }
-
-            let qualType = ClangJson.string(type, "qualType")
-            if qualType == none || qualType == "__auto_type" {
-                continue
-            }
-
-            let high = declarations["__sable_probe_\(i)_h"].flatMap { Bindgen.firstValue($0) }
-            let low = declarations["__sable_probe_\(i)_l"].flatMap { Bindgen.firstValue($0) }
-            var bits: U64? = none
-            if let h = high, let l = low {
-                let hv = (try? Int.parse(h)) ?? 0
-                let lv = (try? Int.parse(l)) ?? 0
-                bits = (((hv unchecked as U32) as U64) << 32) | ((lv unchecked as U32) as U64)
-            }
-
-            var float = 0
-            if let f = declarations["__sable_probe_\(i)_f"].flatMap({ Bindgen.firstValue($0) }) {
-                float = (try? Int.parse(f)) ?? 0
-            }
-
-            probed[candidates[i]] = Probed(type: type, bits: bits, float: float)
         }
 
         return probed
     }
 
-    /// The values of the names that are constants of a float or a double,
-    /// as clang works them out. It says no float's value, so each is scaled by
+    /// The values of the names, constants of a float or a double, as clang
+    /// works them out; of one 'known' names, whose literal says it, whether it
+    /// is infinite alone. clang says no float's value, so each is scaled by
     /// powers of two until it is from 1 to 2, and is the scale and an integer
     /// of 53 bits.
-    static fn floatValues(_ names: String[], _ unit: String, _ given: String[]) throws(BindgenError) -> [String: F64] {
+    static fn floatValues(_ names: String[], known: Set<String>, _ unit: String, _ given: String[]) throws(BindgenError) -> [String: F64] {
         var values: [String: F64] = [:]
         if names.isEmpty {
             return values
@@ -692,6 +687,11 @@ extension Bindgen {
         for (i, name) in names.enumerated() {
             let shown = "__sable_probe_\(i)"
             let kept = "__sable_float_\(i)"
+            probe.append("enum { \(shown)_f = __builtin_isinf_sign(\(name)) * 2 + __builtin_isnan(\(name)) };\n")
+            if known.contains(name) {
+                continue
+            }
+
             probe.append("static const double \(kept)_s = (double)(\(name)); static const double \(kept)_0 = __builtin_fabs(\(kept)_s); enum { \(shown)_s = __builtin_copysign(1.0, \(kept)_s) < 0 };\n")
             for (step, by) in steps.enumerated() {
                 let last = "\(kept)_\(step)"
@@ -711,16 +711,11 @@ extension Bindgen {
 
         let file = directory.path.appending("floats.c")
         try Bindgen.writeProbe(file, probe.build())
-        var arguments = given
-        arguments.append(contentsOf: ["-Xclang", "-ast-dump=json", "-Xclang", "-ast-dump-filter=__sable_probe_", "-fsyntax-only", "-ferror-limit=0", "-Wno-everything", "\(file)"])
-        let (output, errors, exitCode) = try Bindgen.clang(arguments)
-        if exitCode != 0 && (exitCode != 1 || errors.contains("fatal error")) {
-            throw BindgenError("clang could not read the probe of the macros' values:\n\(errors.trimmedEnd())")
-        }
+        let output = try Bindgen.probeDump(file, given, "the macros' values")
 
         // One that is no constant is an error, and has no values.
         var found: [String: Int] = [:]
-        for node in ClangJson.parseAll(output) {
+        ClangJson.forEach(in: output) { node in
             if let named = ClangJson.string(node, "name"), let value = Bindgen.firstValue(node).flatMap({ try? Int.parse($0) }) {
                 found[named] = value
             }
@@ -728,6 +723,11 @@ extension Bindgen {
 
         for (i, name) in names.enumerated() {
             let value = { (part: String) in found["__sable_probe_\(i)_\(part)"] }
+            if let kind = value("f"), kind != 0 {
+                values[name] = kind == 1 ? .nan : kind == 2 ? .infinity : -F64.infinity
+                continue
+            }
+
             guard let high = value("h"), let low = value("l"), let negative = value("s") else {
                 continue
             }
@@ -905,13 +905,8 @@ extension Bindgen {
     /// Sable writes a float; for another the shortest that is the value clang
     /// works out, and none where it works out none.
     static fn floatConstant(_ type: String, _ probed: Probed?, _ literal: String?) -> String? {
-        let kind = probed?.float ?? 0
-        if kind == 1 {
-            return "\(type).nan"
-        }
-
-        if kind == 2 || kind == -2 {
-            return "\(kind < 0 ? "-" : "")\(type).infinity"
+        if let value = probed?.value, !value.isFinite {
+            return value.isNaN ? "\(type).nan" : "\(value < 0 ? "-" : "")\(type).infinity"
         }
 
         let worked = probed?.value.map({ type == "CFloat" || type == "F32" ? "\(F32($0))" : "\($0)" })

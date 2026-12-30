@@ -449,7 +449,10 @@ What a test said of a `var` holds until it may have been written, by its name or
 by a closure that changes it, wherever that may be called from (docs/03 §3.5);
 `if n != none { n += 1 }` changes what `n` holds.
 Structural unions are bounded — all cases must be known at compile time — and
-are lowered to a nominal tagged union.
+are lowered to a nominal tagged union. Its cases are told apart by what a value of
+each is kept as, so two that are kept alike are refused (S3151): a `@flags` enum
+beside its integer or another of the same one, and two tuples that differ only in
+their labels.
 A union that mentions itself, as `Json` does, is one type and uses no type
 parameter of what it is declared in (S2005): a generic `union` is a type for
 each.

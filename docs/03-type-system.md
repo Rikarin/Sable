@@ -34,6 +34,13 @@ or whose body passes its parameter on to one that has, at any depth: `outer(p)` 
 error is at the call the program writes, and names the function whose union it is. A
 call through a protocol's requirement is not followed to the types that conform.
 
+**Its members are kept apart.** Each value in a union is marked by the type it is
+kept as, so two members that are kept alike cannot be in one: a `@flags` enum is
+kept as its integer, and a tuple without its labels. `Stage | U32` of a `@flags enum
+Stage: U32`, two such enums of one integer, and `(x: Int, y: Int) | (a: Int, b: Int)`
+are refused (S3151), and so is a type argument that makes such a union, as above. A
+declared `union` with a case for each tells them apart.
+
 **An existential holds what the union holds.** A union put in an existential
 — an `any Any`, an `any Error` of a union of errors, as a `catch` has, or an
 `any P` of one whose types are each a `P` — is the value it holds, as the type that

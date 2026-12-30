@@ -4020,7 +4020,8 @@ Default arguments, initial values and accessors are not in the symbols:
 they are expressions and functions, in the source. The symbols say which
 declarations' bodies may lead to a union of a type parameter (`UnionArguments.asking`,
 #1000): those alone are parsed and bound where a program gives one an existential
-(S3150), and the standard library has none. With them goes the SIL of the functions
+(S3150), or a type a union may not have beside another (S3151), and the standard
+library has none. With them goes the SIL of the functions
 other units copy rather than call (`LibraryInterface.copiesSil`, #1108). The
 `interface` fuzz target holds the symbol reader to refusing what it cannot read
 and to writing what it reads back the same.

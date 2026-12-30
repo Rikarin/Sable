@@ -247,7 +247,7 @@ public final class SilInterpreter {
 
         /// The objects '@immortal' globals hold: never released, and what
         /// they keep alive no leak.
-        var immortal: (type: SilType, object: Counted)[] = []
+        var immortal: Counted[] = []
 
         /// The last address given to an object, 0 before the first
         /// (SilInterpreterBytes.sb).
@@ -337,9 +337,26 @@ public final class SilInterpreter {
                 return state.live.count
             }
 
+            // What they hold, and what that holds, strongly.
             var reached = Set<Counted>()
-            for (type, immortal) in state.immortal {
-                SilInterpreter.reach(type, immortal, &reached, root: true)
+            var next = state.immortal
+            while let holder = next.popLast() {
+                var held: Counted[] = []
+                if let instance = holder as? HeapObject {
+                    for i in 0..<instance.fields.count {
+                        SilInterpreter.heldDirectly(instance.type.fields[i].type, instance.fields[i], &held)
+                    }
+                } else if let array = holder as? HeapArray {
+                    for element in array.elements {
+                        SilInterpreter.heldDirectly(array.type.element, element, &held)
+                    }
+                }
+
+                for counted in held {
+                    if reached.insert(counted) {
+                        next.append(counted)
+                    }
+                }
             }
 
             var count = 0
@@ -353,107 +370,16 @@ public final class SilInterpreter {
         }
     }
 
-    /// Every counted object a value holds, and those they hold, strongly.
-    static fn reach(_ type: SilType, _ value: AnyValue, _ reached: inout Set<Counted>, root: Bool = false) {
-        guard let value = value else {
-            return
-        }
-
-        if type.isTrivial || type is WeakStorageType || type is UnownedStorageType {
-            return
-        }
-
-        if type is ThickFunctionType, let closure = value as? ClosureValue {
-            SilInterpreter.reach(.object, closure.context, &reached)
-            return
-        }
-
-        if let counted = value as? Counted {
-            if !root && !reached.insert(counted) {
-                return
-            }
-
-            if let instance = counted as? HeapObject {
-                for i in 0..<instance.fields.count {
-                    SilInterpreter.reach(instance.type.fields[i].type, instance.fields[i], &reached)
-                }
-            } else if let array = counted as? HeapArray {
-                for element in array.elements {
-                    SilInterpreter.reach(array.type.element, element, &reached)
-                }
-            }
-
-            return
-        }
-
-        if let structType = type as? StructType, let fields = value as? AnyValue[] {
-            for i in 0..<fields.count {
-                SilInterpreter.reach(structType.fields[i].type, fields[i], &reached)
-            }
-
-            return
-        }
-
-        if let tuple = type as? TupleType, let elements = value as? AnyValue[] {
-            for i in 0..<elements.count {
-                SilInterpreter.reach(tuple.elements[i], elements[i], &reached)
-            }
-
-            return
-        }
-
-        if let enumType = type as? EnumType, let enumValue = value as? EnumValue {
-            if let payload = enumType.cases[enumValue.caseIndex].payload {
-                SilInterpreter.reach(payload, enumValue.payload, &reached)
-            }
-        }
-    }
-
     /// '@immortal': each object the value holds is made immortal, its count
     /// never touched again, and no longer one of the live objects.
     fn makeImmortal(_ type: SilType, _ value: AnyValue) throws(SilTrap) {
-        guard let value = value else {
-            return
-        }
-
-        if type.isTrivial || type is WeakStorageType || type is UnownedStorageType {
-            return
-        }
-
-        if type is ThickFunctionType, let closure = value as? ClosureValue {
-            try makeImmortal(.object, closure.context)
-            return
-        }
-
-        if let counted = value as? Counted {
+        var held: Counted[] = []
+        SilInterpreter.heldDirectly(type, value, &held)
+        for counted in held {
             if !(try SilInterpreter.alive(counted)).immortal {
                 counted.makeImmortal()
                 state.live.remove(counted)
-                state.immortal.append((type: type, object: counted))
-            }
-
-            return
-        }
-
-        if let structType = type as? StructType, let fields = value as? AnyValue[] {
-            for i in 0..<fields.count {
-                try makeImmortal(structType.fields[i].type, fields[i])
-            }
-
-            return
-        }
-
-        if let tuple = type as? TupleType, let elements = value as? AnyValue[] {
-            for i in 0..<elements.count {
-                try makeImmortal(tuple.elements[i], elements[i])
-            }
-
-            return
-        }
-
-        if let enumType = type as? EnumType, let enumValue = value as? EnumValue {
-            if let payload = enumType.cases[enumValue.caseIndex].payload {
-                try makeImmortal(payload, enumValue.payload)
+                state.immortal.append(counted)
             }
         }
     }

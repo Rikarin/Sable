@@ -144,6 +144,10 @@ final class KeptUnit {
     /// (KeptParts.globalsOf): the shared part has the memory of them all.
     var globals: Dictionary<String, String> = [:]
 
+    /// Of each part, the globals its functions name (KeptParts.readsOf): a
+    /// shared part written again has those of the parts kept too.
+    var reads: Dictionary<String, String[]> = [:]
+
     /// The program's types the code of each instance of a generic function
     /// names, by the instance, of each function no body has, and of the
     /// shared part's functions, by "": no body names them, whose layout that
@@ -219,6 +223,10 @@ final class KeptUnit {
 
         for name in KeptUnit.sorted(globals) {
             written.append("global\t\(name)\t\(globals[name]!)\n")
+        }
+
+        for file in KeptUnit.sorted(reads) {
+            written.append("reads\t\(file)\t\(reads[file]!.joined(separator: "\t"))\n")
         }
 
         for name in KeptUnit.sorted(mentions) {
@@ -337,6 +345,8 @@ final class KeptUnit {
                 kept.registered.append(fields[1])
             } else if word == "global" && fields.count == 3 {
                 kept.globals[fields[1]] = fields[2]
+            } else if word == "reads" && fields.count >= 3 {
+                kept.reads[fields[1]] = fields[2...].toArray()
             } else if word == "mentions" && fields.count == 3 {
                 kept.mentions[fields[1]] = KeptUnit.words(fields[2])
             } else if word == "type" && fields.count == 3 {
@@ -1100,6 +1110,34 @@ struct KeptParts {
         return calls
     }
 
+    /// Of each part of a unit's module, the globals its functions name, in
+    /// order, the parts kept as they were (KeptUnit.reads).
+    static fn readsOf(_ silModule: SilModule, _ plan: KeptPlan?) -> Dictionary<String, String[]> {
+        var found: Dictionary<String, Set<String>> = [:]
+        for function in silModule.functions {
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let address = instruction as? GlobalAddrInst {
+                        found[KeptParts.partOf(function), default: Set<String>()].insert(address.global)
+                    }
+                }
+            }
+        }
+
+        var reads: Dictionary<String, String[]> = [:]
+        for (part, names) in found {
+            reads[part] = names.sorted()
+        }
+
+        if let last = plan, !last.joins {
+            for (part, names) in last.record.reads where !last.reached.contains(part) {
+                reads[part] = names
+            }
+        }
+
+        return reads
+    }
+
     /// Of each part of a unit's module, the types of its layouts the units
     /// agree on that its functions name, the parts kept as they were
     /// (KeptUnit.laidOut).
@@ -1438,11 +1476,16 @@ struct KeptParts {
 
         // The shared part has the memory of each global, of which the linker
         // keeps one unit's: as large as its type is now. One it lacks is had
-        // by the unit that sets it up.
+        // by the unit that sets it up; a table of numbers, set up by none, by
+        // each unit that names it.
         let globals = KeptParts.globalsOf(silModule)
         for name in KeptUnit.sorted(globals) {
-            if let was = kept.globals[name], was != globals[name]! {
-                return "the global \(name) is laid out otherwise, is another constant, or is declared elsewhere, now"
+            if let was = kept.globals[name] {
+                if was != globals[name]! {
+                    return "the global \(name) is laid out otherwise, is another constant, or is declared elsewhere, now"
+                }
+            } else if !plan.joins && !plan.reached.contains("") && silModule.constantTables[name] != none {
+                return "the shared part lacks the constant \(name)"
             }
         }
 
@@ -1596,11 +1639,12 @@ struct KeptParts {
         }
     }
 
-    /// The functions of a unit's module in the order of their names, as a
+    /// A unit's functions and globals in the order of their names, as a
     /// part writes them: the same whichever were lowered now and whichever
     /// taken from what was kept.
     static fn inOrder(_ silModule: SilModule) {
         silModule.functions.sort(by: { $0.name < $1.name })
+        silModule.globals.sort(by: { $0.name < $1.name })
     }
 
     /// Gives the bodies kept of the parts written their SIL from the last
@@ -2166,7 +2210,6 @@ struct KeptParts {
     static fn inAnyOrder(_ silModule: SilModule) {
         KeptParts.inOrder(silModule)
         silModule.types.sort(by: { $0.name < $1.name })
-        silModule.globals.sort(by: { $0.name < $1.name })
         silModule.sortWitnessTables()
     }
 
@@ -3097,6 +3140,15 @@ extension IncrementalBuild {
         unit.wanted = plan.wanted
         unit.saysOrigins = true
         unit.elsewhere = plan.record.elsewhere
+        // An optimized unit's bodies kept have theirs with them (splice).
+        if plan.reached.contains("") && !plan.joins {
+            for (part, names) in plan.record.reads where !plan.reached.contains(part) {
+                for name in names {
+                    unit.keptGlobals.insert(name)
+                }
+            }
+        }
+
         unit.keptSubclasses = plan.record.subclasses
         unit.keptOpensErrors = plan.record.flags.contains("opens")
         unit.keptHoldsErrors = plan.record.flags.contains("holds")
@@ -3328,6 +3380,7 @@ extension IncrementalBuild {
         record.within = lowered.within
         record.registered = lowered.registered
         record.globals = lowered.globals
+        record.reads = lowered.reads
         if let info = lowered.unit {
             record.subclasses = (info.subclasses ?? []).filter { !$0.file.isEmpty }
             for (asker, instances) in info.requests {

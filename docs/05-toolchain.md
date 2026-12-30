@@ -3598,9 +3598,11 @@ always inlined it copies, the print hash of each function of the shared
 part, the functions each part that calls one has its own copy of (those
 always inlined: a part written takes their SIL from the part kept that has
 them, as it has no symbol of theirs to link with), and which instances of generic functions each function asked for,
-with where it is; and what each global is laid out as, whose memory is in
-the shared part: where one's type is another size now, the unit is lowered
-whole. Each part emitted also saves its functions' SIL beside its object
+with where it is; what each global is laid out as, whose memory is in
+the shared part: where one's type is another size now, or it is a new table of
+numbers, which no unit sets up, the unit is lowered
+whole; and the globals each part names, which a shared part written again
+declares though only a part kept names them. Each part emitted also saves its functions' SIL beside its object
 (`<key>.sil`, `SilPrinter.printExact`), its first line naming the types'
 declarations it is read with (`<hash>.head`). A field with the name of one
 of its class's superclass is written with where it is too (`#held, 1`), and

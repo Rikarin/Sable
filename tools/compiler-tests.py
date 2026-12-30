@@ -17,7 +17,8 @@ Options:
                       tools/sable_executable.py)
     --jobs <n>        cases run at once (default: the processor count)
     --filter <text>   only the cases whose name ('<file>::<case>') contains
-                      the text; repeatable, any of them
+                      the text; repeatable, any of them. One that selects no
+                      case is an error, but with --shard or --nightly
     --bless           write what ran as the expected output, rather than
                       comparing with it; a case that fails keeps its own
     --keep            keep each case's directory (printed) for a look
@@ -39,7 +40,9 @@ Options:
 
 The paths are test files or directories (every .sb file under one); the
 default is tests/compiler. Run from the repository root. Exits 0 when every
-case passed, 1 when one failed, 2 on bad usage.
+case passed, 1 when one failed, 2 on bad usage: a path or a --filter that
+gives no case is one (with --shard or --nightly, which may leave none, it is
+not).
 """
 
 import concurrent.futures
@@ -227,8 +230,12 @@ def files_cases(test, case, prefix=""):
     patterns = d["files"].split()
     for pattern in patterns:
         if not pattern.startswith("!"):
-            matched.update(p.replace("\\", "/") for p in glob.glob(pattern, root_dir=ROOT, recursive=True)
-                           if not any(part in SKIPPED for part in p.replace("\\", "/").split("/")))
+            files = [p for p in (p.replace("\\", "/") for p in glob.glob(pattern, root_dir=ROOT, recursive=True))
+                     if not any(part in SKIPPED for part in p.split("/"))]
+            if not files:
+                # Its directory moved or renamed: the case would run on less, or on nothing, without a word.
+                raise BadTest(f"{case.name}: 'files: {pattern}' matches no file")
+            matched.update(files)
     # '!<glob>' leaves out what it matches.
     matched = {p for p in matched if not any(fnmatch.fnmatchcase(p, x[1:]) for x in patterns if x.startswith("!"))}
     cases = []
@@ -249,6 +256,8 @@ def files_cases(test, case, prefix=""):
                 cases.append(Case(test, f"{path}#{n}", d, [], text=block))
         else:
             cases.append(Case(test, path, d, [], text=text, repository_file=path))
+    if not cases:
+        raise BadTest(f"{case.name}: 'files: {d['files']}' gives no case")
     cuts = int(d.get("cuts") or 0)
     for each in [c for c in cases if c.unreadable is None]:
         # As an editor sees the file being typed: its text cut short.
@@ -2695,12 +2704,24 @@ def main(argv):
         if shard is not None:
             plan, _ = shard_plan(tests, shard[1])
             tests = [test for test in tests if plan[test] == shard[0]]
-        cases = {test: read_test(test) for test in tests}
+        cases = {}
+        for test in tests:
+            try:
+                cases[test] = read_test(test)
+            except BadTest as e:
+                raise BadTest(f"{test}: {e}") from e
     except BadTest as e:
         print(f"compiler-tests: {e}", file=sys.stderr)
         return 2
 
     selected = [c for test in tests for c in cases[test] if not filters or any(f in c.id for f in filters)]
+    if shard is None and nightly is None:
+        # A shard, or one kind of the cases, may rightly hold none; a run of
+        # all that was named that runs nothing was given a wrong name.
+        unused = [f for f in filters if not any(f in c.id for c in selected)]
+        if unused or not selected:
+            print("compiler-tests: " + (f"no case's name contains '{unused[0]}'" if unused else "no test file there"), file=sys.stderr)
+            return 2
     if nightly is not None:
         # The cases too long for every push, which a nightly run takes.
         left = [c for c in selected if ("nightly" in c.directives) == (nightly == "only")]

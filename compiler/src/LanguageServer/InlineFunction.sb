@@ -178,26 +178,6 @@ extension LanguageServer {
             throw place.no("the call at \(at) is in no function")
         }
 
-        // The whole of what the call is, its 'try' and 'await' with it where
-        // the value has its own.
-        var whole = call.syntax.node
-        if let value = body.value {
-            var inner = value
-            while let parent = LanguageServer.syntaxParent(whole) {
-                let tries = TryExpressionSyntax.cast(parent).map { $0.questionOrBangToken == none && $0.catchKeyword == none } ?? false
-                let waits = PrefixUnaryExpressionSyntax.cast(parent)?.operatorToken.kind == SableKind.AwaitKeyword.raw
-                if tries, let own = TryExpressionSyntax.cast(inner), own.questionOrBangToken == none, own.catchKeyword == none {
-                    whole = parent
-                    inner = own.expression.node
-                } else if waits, let own = PrefixUnaryExpressionSyntax.cast(inner), own.operatorToken.kind == SableKind.AwaitKeyword.raw {
-                    whole = parent
-                    inner = own.operand.node
-                } else {
-                    break
-                }
-            }
-        }
-
         // The statement it is in, for what goes before it.
         // What goes there is evaluated before what the statement evaluates
         // first, so that may be nothing that could tell (#3125).
@@ -223,9 +203,6 @@ extension LanguageServer {
             if LanguageServer.isCaughtInside(call.syntax.node, statement!), let throwing = body.statements.first(where: { LanguageServer.throwsOn($0) }) {
                 throw place.no("the statement at \(body.source.place(throwing)) may throw, and would no more be in the 'try' of the call at \(at)")
             }
-
-            // What waits or throws in the statements does so there.
-            whole = whole == call.syntax.node ? LanguageServer.outermost(whole) : whole
         }
 
         var taken = Set<String>()
@@ -360,7 +337,7 @@ extension LanguageServer {
             } else if does.clashes(with: first) {
                 throw place.no("the receiver of the call at \(at) would be evaluated in another order")
             } else {
-                if isHeldByTry && LanguageServer.throwsOn(written) {
+                if isHeldByTry && LanguageServer.throwsHere(model, written) {
                     throw place.no("the receiver of the call at \(at) may throw, and would no more be in the 'try' it is in")
                 }
 
@@ -372,6 +349,16 @@ extension LanguageServer {
 
         if statementsDo.clashes(with: first) {
             throw place.no("the call at \(at) is where its statements cannot go: they would run before what comes first in its statement")
+        }
+
+        // What of the value throws or waits once it is in the call's place.
+        let ownMarks = body.value.flatMap { LanguageServer.leavingEffects(body.model, $0) }
+        var stillThrows = ownMarks?.thrown != none
+        var stillWaits = ownMarks?.waits ?? false
+        let staysInPlace = { (argument: SyntaxNode, argumentModel: SemanticModel) in
+            let marks = LanguageServer.leavingEffects(argumentModel, argument)
+            stillThrows = stillThrows || marks?.thrown != none
+            stillWaits = stillWaits || (marks?.waits ?? false)
         }
 
         for (i, parameter) in function.parameters.enumerated() {
@@ -398,6 +385,7 @@ extension LanguageServer {
             if uses.count == 1 && unsteady == 1 && body.statements.isEmpty && receiver == none, let value = body.value, LanguageServer.runsFirst(uses[0], in: value), !inBody.before(uses[0].parent!, in: value).isDelayed,
                 let text = LanguageServer.converted(written, argument, argumentModel, to: parameter.type, at: typePlace) {
                 let isAlone = text != written || !LanguageServer.needsParentheses(argument, at: uses[0].parent!)
+                staysInPlace(argument, argumentModel)
                 replaced.append((span: uses[0].span, text: isAlone ? text : "(\(text))"))
                 continue
             }
@@ -415,7 +403,7 @@ extension LanguageServer {
                 continue
             }
 
-            if isHeldByTry && LanguageServer.throwsOn(argument) {
+            if isHeldByTry && LanguageServer.throwsHere(argumentModel, argument) {
                 throw place.no("the argument for '\(parameter.name)' of the call at \(at) may throw, and would no more be in the 'try' it is in")
             }
 
@@ -430,7 +418,10 @@ extension LanguageServer {
                 annotation = ": \(type)"
             }
 
-            before.append(uses.isEmpty ? "_ = \(written)\n\(margin)" : "let \(EditPlan.declaring(tag, name))\(annotation) = \(written)\n\(margin)")
+            // One 'try' covers the whole of an expression, so the one around
+            // the call may have been for this (#4438).
+            let own = LanguageServer.marked(written, argument, argumentModel)
+            before.append(uses.isEmpty ? "_ = \(own)\n\(margin)" : "let \(EditPlan.declaring(tag, name))\(annotation) = \(own)\n\(margin)")
             for use in uses {
                 replaced.append((span: use.span, text: EditPlan.using(tag, name)))
             }
@@ -500,7 +491,7 @@ extension LanguageServer {
         // the body uses it.
         var held = ""
         if receiverIsHeld, let named = receiver, let access = MemberAccessExpressionSyntax.cast(call.syntax.expression.node) {
-            let written = plan.copy(source.document, access.expression.node.span)
+            let written = LanguageServer.marked(plan.copy(source.document, access.expression.node.span), access.expression.node, model)
             if replaced.contains(where: { $0.text.contains(named) }) {
                 held = "let \(named.replacing("\u{1}U", with: "\u{1}D")) = \(written)\n\(margin)"
             } else if evaluation.effects(of: access.expression.node).mayBeTold {
@@ -534,6 +525,25 @@ extension LanguageServer {
         let lines = held + before.build()
         if let known = statement, !lines.isEmpty {
             plan.insert(source.document, known.span.start, lines)
+        }
+
+        // The whole of what the call is: its 'try' and 'await' with it where
+        // the value has its own, or where nothing of it throws or waits any
+        // more, as that is in the lines before.
+        var whole = call.syntax.node
+        var inner = value
+        while let parent = LanguageServer.syntaxParent(whole) {
+            let tries = TryExpressionSyntax.cast(parent).map { $0.questionOrBangToken == none && $0.catchKeyword == none } ?? false
+            let waits = PrefixUnaryExpressionSyntax.cast(parent)?.operatorToken.kind == SableKind.AwaitKeyword.raw
+            if tries, let own = TryExpressionSyntax.cast(inner), own.questionOrBangToken == none, own.catchKeyword == none {
+                inner = own.expression.node
+            } else if waits, let own = PrefixUnaryExpressionSyntax.cast(inner), own.operatorToken.kind == SableKind.AwaitKeyword.raw {
+                inner = own.operand.node
+            } else if !(tries && !stillThrows) && !(waits && !stillWaits) {
+                break
+            }
+
+            whole = parent
         }
 
         var text = LanguageServer.copied(plan, body.source, value.span, replaced)
@@ -604,6 +614,12 @@ extension LanguageServer {
         }
 
         return false
+    }
+
+    /// Whether an expression may throw to what is around it, its own 'try' or
+    /// one around more than it saying so.
+    static fn throwsHere(_ model: SemanticModel, _ node: SyntaxNode) -> Bool {
+        return LanguageServer.leavingEffects(model, node).map({ $0.thrown != none }) ?? LanguageServer.throwsOn(node)
     }
 
     /// Whether evaluating a node may throw on what is thrown in it.

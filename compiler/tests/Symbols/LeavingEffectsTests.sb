@@ -1,0 +1,111 @@
+module Main
+
+// What leaves a statement as it is evaluated (LeavingEffects): the errors
+// it throws that nothing in it catches, whether it waits, and the marks it
+// would need by itself. Each is said in the row's second part, 'Low' for what is thrown, 'waits', 'try' and 'await'. In
+// module Main, where the library is (SilProgramTests.sb's helpers). Run from
+// the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+import Sable.Testing
+
+let leavingPreamble = """
+    enum Low: Error { One }
+    enum High: Error { Two }
+    fn low(_ n: Int) throws(Low) -> Int { if n > 0 { throw Low.One }; return n }
+    fn high(_ n: Int) throws(High) -> Int { if n > 0 { throw High.Two }; return n }
+    fn any(_ n: Int) throws -> Int { return n }
+    fn plain(_ n: Int) -> Int { return n }
+    fn later(_ n: Int) async -> Int { return n }
+    fn each(_ n: Int, _ make: (Int) throws -> Int) rethrows -> Int { return try make(n) }
+
+    """
+
+/// The model of the body of 'probe', written after the preamble, and its
+/// statements; the test fails where it has an error.
+fn probeOf(_ body: String) -> (model: SemanticModel, statements: SyntaxNode[]) {
+    let tree = parsedFile("m.sb", "module M\n\(leavingPreamble)\nfn probe(_ n: Int, _ c: Bool) async throws {\n\(body)\n}\n")
+    let compilation = kept(compiledWithLibrary([tree]))
+    for (diagnostic, _) in compilation.getAllDiagnosticsByFile(bodiesOf: { $0 === tree }) where diagnostic.severity == .Error {
+        fail("\(diagnostic.id): \(diagnostic.message) in\n\(body)")
+    }
+
+    let function = tree.root.descendantNodes().compactMap({ FunctionDeclarationSyntax.cast($0) }).first(where: { $0.identifier.text == "probe" })
+    return (model: compilation.getSemanticModel(tree), statements: function?.body?.statements.map({ $0.node }) ?? [])
+}
+
+/// What leaves the first statement of a body, as the rows below say it.
+fn leaving(_ body: String) -> String {
+    let (model, statements) = probeOf(body)
+    guard let first = statements.first, let found = LanguageServer.leavingEffects(model, first) else {
+        return "nothing known"
+    }
+
+    var parts: String[] = []
+    if let thrown = found.thrown {
+        parts.append(thrown.toDisplayString())
+    }
+
+    if found.waits {
+        parts.append("waits")
+    }
+
+    if found.needsTry {
+        parts.append("try")
+    }
+
+    if found.needsAwait {
+        parts.append("await")
+    }
+
+    return parts.joined(separator: ", ")
+}
+
+@test(arguments: [
+    ("_ = plain(n)", ""),
+    ("_ = try low(n)", "Low"),
+    ("_ = try plain(low(n))", "Low"),
+    ("_ = try low(high(n))", "High | Low"),
+    ("_ = try? low(n)", ""),
+    ("_ = try! any(n)", ""),
+    ("_ = try any(n)", "any Error"),
+    ("throw Low.One", "Low"),
+    // What a 'rethrows' function throws is what it is given to call.
+    ("_ = each(n, { $0 + 1 })", ""),
+    ("_ = try each(n, low)", "Low"),
+    // A closure and a function in it throw where they are called.
+    ("let f: (Int) throws(Low) -> Int = { try low($0) }", ""),
+    ("fn inner() throws(Low) { _ = try low(1) }", ""),
+    // What a 'do' catches does not leave it, and its 'catch' may throw.
+    ("do { _ = try low(n) } catch { print(1) }", ""),
+    ("do { _ = try low(n) } catch { throw High.Two }", "High"),
+    ("do { _ = try low(n) }", "Low"),
+    ("_ = await later(n)", "waits"),
+    ("_ = try await low(later(n))", "Low, waits"),
+])
+fn whatLeavesAStatement(_ body: String, _ expected: String) {
+    expect(leaving(body) == expected, "\(leaving(body)) leaves\n\(body)")
+}
+
+/// The first argument of the call a body starts with: what marks it needs
+/// where it is written alone.
+@test(arguments: [
+    ("_ = try plain(low(n))", true, false),
+    ("_ = plain(try low(n))", false, false),
+    ("_ = await plain(later(n))", false, true),
+    ("_ = try await plain(low(later(n)))", true, true),
+    ("_ = try await plain(low(await later(n)))", true, false),
+    ("_ = plain(plain(n))", false, false),
+])
+fn whichMarksAnArgumentNeeds(_ body: String, _ tries: Bool, _ awaits: Bool) {
+    let (model, statements) = probeOf(body)
+    let argument = require(statements[0].descendantNodes().compactMap({ ArgumentSyntax.cast($0) }).first(where: { _ in true }))
+    let found = require(LanguageServer.leavingEffects(model, argument.expression.node))
+    expect(found.needsTry == tries, body)
+    expect(found.needsAwait == awaits, body)
+}

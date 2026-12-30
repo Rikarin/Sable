@@ -2951,24 +2951,29 @@ and, more importantly, it produces an explanation when resolution fails:
 ```
 error: cannot resolve dependencies
 
-  Because render-engine depends on image ^0.6 and image 0.6.x depends on
-  color-space ^2.0, render-engine requires color-space ^2.0.
+  Because image depends on color-space ^2.0.0 and platform depends on color-space ^1.8.0, image is incompatible with platform.
+  So, because render-engine depends on both image ^0.6.0 and platform ^1.4.0, resolution failed.
 
-  And because platform 1.4.0 depends on color-space ^1.8 and no version of
-  color-space satisfies both ^2.0 and ^1.8, render-engine and platform 1.4.0
-  are incompatible.
+note: a dependency graph holds one major version of each package, so color-space ^1.8.0 and color-space ^2.0.0 cannot both be used (docs/05 §5.3)
+```
 
-  So, because the root package depends on both, resolution failed.
+A pre-release is chosen only where a requirement names one. Where that is
+why no version of a package is left, it says so (#4416):
 
-help: platform 2.0.0-beta.1 depends on color-space ^2.0
-      try: sable add platform@2.0.0-beta.1
+```
+error: cannot resolve dependencies
+
+  Because render-engine depends on platform ^2.0.0 which doesn't match any versions, resolution failed.
+
+help: platform 2.0.0-beta.1 is a pre-release; name it to use it: sable add platform@2.0.0-beta.1
 ```
 
 Rules:
 - Semver, with `0.x` treated as `0.x.*` (breaking at minor).
 - **One major version of a package per graph** — no two copies of the same
   major, because protocol conformance coherence requires it. This is a real
-  constraint that Cargo does not have and it needs a clear diagnostic.
+  constraint that Cargo does not have, so the `note:` above says it, for two
+  minor versions below 1.0 too.
 - Lock file is committed for binaries, not for libraries.
 - Only one of a package's `dependencies:` may be `optional: true`: a feature
   turns on no development or build dependency, and no tool.

@@ -168,7 +168,11 @@ struct TestSettings {
 
 /// What a process says of the tests it runs, heard as it is said.
 struct Heard {
-    var text: U8[] = []
+    /// The line being written, as much of it as a mark may have.
+    var line: U8[] = []
+
+    /// The line that says the next test begins, once it is asked for.
+    var next: U8[]? = none
     var begun: Int = 0
     var since: Int = 0
     var told: Int? = none
@@ -1270,44 +1274,62 @@ struct TestRunner {
 
     /// What a test process says on standard error, as it says it: when each
     /// test begins, and when one is told it is out of time.
+    ///
+    /// Only what was just read is looked at (#4332), and of a line not ended
+    /// yet no more is kept than tells that it is no mark.
     static fn hear(_ heard: Mutex<Heard>, _ read: U8[]) {
         heard.withLock { (said: inout Heard) in
-            said.text.append(contentsOf: read)
-            var last = -1
-            for i in 0..<said.text.count {
-                if said.text[i] == 0x0A {
-                    last = i
-                }
+            var rest = read[..<read.count]
+            while let end = rest.firstIndex(of: 0x0A) {
+                TestRunner.keep(&said, rest[..<end])
+                TestRunner.ended(&said)
+                rest = rest[(end + 1)..<rest.count]
             }
 
-            if last < 0 {
-                return
-            }
-
-            let complete = TestRunner.slice(said.text, 0, last)
-            var rest: U8[] = []
-            for i in (last + 1)..<said.text.count {
-                rest.append(said.text[i])
-            }
-
-            said.text = rest
-            let begun = String(TestRunner.begunMark.dropFirst(1))
-            let timedOut = String(TestRunner.timedOutMark.dropFirst(1).dropLast(1))
-            for piece in complete.split("\n", maxSplits: .max, omittingEmpty: false) {
-                let line = String(piece)
-                if said.begun < said.names.count && line == begun + said.names[said.begun] {
-                    if said.announces {
-                        TestEvents.print(TestEvents.started(said.names[said.begun]))
-                    }
-
-                    said.since = TestRunner.now()
-                    said.begun += 1
-                    said.told = none
-                } else if line == timedOut && said.told == none {
-                    said.told = TestRunner.now()
-                }
-            }
+            TestRunner.keep(&said, rest)
         }
+    }
+
+    /// The line that says a test is out of time.
+    static let timedOutLine: U8[] = TestRunner.timedOutMark.trimmed(where: { $0 == '\n' }).utf8Bytes()
+
+    /// The line that says the next test begins; empty after the last.
+    static fn nextLine(_ said: inout Heard) -> U8[] {
+        if let known = said.next {
+            return known
+        }
+
+        let made = said.begun < said.names.count ? (TestRunner.begunMark.trimmed(where: { $0 == '\n' }) + said.names[said.begun]).utf8Bytes() : []
+        said.next = made
+        return made
+    }
+
+    /// More of the line being written: up to a byte past the longest mark.
+    static fn keep(_ said: inout Heard, _ more: U8[:]) {
+        let longest = TestRunner.nextLine(&said).count.max(other: TestRunner.timedOutLine.count)
+        let room = longest + 1 - said.line.count
+        if room > 0 {
+            said.line.append(contentsOf: more.prefix(room))
+        }
+    }
+
+    /// The line being written has ended.
+    static fn ended(_ said: inout Heard) {
+        let next = TestRunner.nextLine(&said)
+        if !next.isEmpty && said.line == next {
+            if said.announces {
+                TestEvents.print(TestEvents.started(said.names[said.begun]))
+            }
+
+            said.since = TestRunner.now()
+            said.begun += 1
+            said.next = none
+            said.told = none
+        } else if said.told == none && said.line == TestRunner.timedOutLine {
+            said.told = TestRunner.now()
+        }
+
+        said.line.removeAll(keepingCapacity: true)
     }
 
     /// The exit status as .NET's Process.ExitCode gives it.

@@ -522,7 +522,7 @@ struct Toolchains {
     }
 
     /// Pins the workspace in 'directory' (or the directory itself, outside
-    /// one) to 'version'; returns the file written.
+    /// one) to 'version'; returns the file written, whose other lines stay.
     static fn writePin(_ directory: String, _ version: String) throws(PackageError) -> String {
         try Toolchains.checkVersion(version)
         var root = NativeBuild.fullPath(directory)
@@ -532,12 +532,35 @@ struct Toolchains {
 
         let file = Path.join(root, Toolchains.pinFile)
         do {
-            try FileChanges.write(file, version + "\n")
+            try FileChanges.write(file, Toolchains.repinned((try? File.readBytes(file)) ?? [], version))
         } catch {
             throw PackageError("cannot write '\(file)': \(error.reason)")
         }
 
         return file
+    }
+
+    /// A 'sable-toolchain' of these bytes with 'version' in place of the one
+    /// it names, on a line after the others where it names none (#4340). One
+    /// that is UTF-16 text holds nothing 'pinned' reads, and is written anew.
+    static fn repinned(_ bytes: U8[], _ version: String) -> String {
+        if bytes.starts(with: [0xFF, 0xFE]) || bytes.starts(with: [0xFE, 0xFF]) {
+            return version + "\n"
+        }
+
+        let text = String.fromUtf8Lossy(bytes)
+        var lines = text.split(separator: '\n').map { String($0) }
+        for (i, line) in lines.enumerated() {
+            let held = line.trimmingPrefix("\u{FEFF}").trimmed()
+            if !held.isEmpty && !held.hasPrefix("#") {
+                let mark = i == 0 && line.hasPrefix("\u{FEFF}") ? "\u{FEFF}" : ""
+                lines[i] = mark + version + (line.hasSuffix("\r") ? "\r" : "")
+                let written = lines.joined(separator: "\n")
+                return written.hasSuffix("\n") ? written : written + "\n"
+            }
+        }
+
+        return text.isEmpty || text.hasSuffix("\n") ? "\(text)\(version)\n" : "\(text)\n\(version)\n"
     }
 
     /// Installs the toolchain at 'source' — a build's directory, or a

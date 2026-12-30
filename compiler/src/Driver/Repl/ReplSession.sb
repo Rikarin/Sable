@@ -378,8 +378,11 @@ final class ReplSession {
 
         let bytes = text.utf8Bytes()
         let caret = ReplSession.byteOffset(text, offset)
-        let start = LanguageServer.nameStart(bytes, caret)
-        let typed = ReplSession.slice(bytes, start, caret)
+        let nameStart = LanguageServer.nameStart(bytes, caret)
+        let typed = ReplSession.slice(bytes, nameStart, caret)
+
+        // A backtick before the name is of it.
+        let start = nameStart > 0 && bytes[nameStart - 1] == 0x60 ? nameStart - 1 : nameStart
         last += 1
         let head = moduleHead(last) + "fn __entry() {\n"
         let (compilation, tree) = build!.open("Repl.E\(last)", "\(head)\(text)\n}\n")
@@ -387,7 +390,9 @@ final class ReplSession {
         let at = head.utf8Count + start
         var offers: Offer[] = []
         var names: String[] = []
+        var isMember = false
         if let dot = at > 0 ? SemanticModel.findTokenAt(tree.root, at - 1) : none, dot.kind == SableKind.DotToken.raw || dot.kind == SableKind.QuestionDotToken.raw {
+            isMember = true
             names = LanguageServer.addAfterDot(model, compilation, none, tree.root, dot, at, &offers)
         } else {
             for symbol in model.lookupSymbols(at) where !symbol.name.hasPrefix("__") {
@@ -399,10 +404,15 @@ final class ReplSession {
 
         var items: (name: String, kind: String, detail: String)[] = []
         for offer in offers where offer.importing == none && LanguageServer.matches(typed, offer.symbol.name) {
-            items.append((name: offer.symbol.name, kind: ReplSession.kindOf(offer.symbol), detail: SymbolDisplay.signature(offer.symbol)))
+            // As the language server writes it: a keyword is a bare name in
+            // backticks, and a member's as it is.
+            let name = offer.symbol.name
+            let written = !isMember ? SyntaxFacts.written(name) : offer.symbol is FunctionSymbol ? SyntaxFacts.writtenMember(name) : SyntaxFacts.writtenProperty(name)
+            items.append((name: written, kind: ReplSession.kindOf(offer.symbol), detail: SymbolDisplay.signature(offer.symbol)))
         }
 
-        for name in names where LanguageServer.matches(typed, name) {
+        // After a backtick there is no keyword.
+        for name in names where start == nameStart && LanguageServer.matches(typed, name) {
             items.append((name: name, kind: "keyword", detail: ""))
         }
 
@@ -507,14 +517,14 @@ final class ReplSession {
         var names = SyntaxFacts.keywordTexts
         names.append(contentsOf: ["Int", "String", "Bool", "F64", "Char", "print", "Runtime", "Reflect"])
         names.append(contentsOf: importedModules)
-        names.append(contentsOf: imports.compactMap({ $0.name }))
+        names.append(contentsOf: imports.compactMap({ $0.name.map({ SyntaxFacts.written($0) }) }))
         for (name, _) in owners {
-            names.append(name)
+            names.append(SyntaxFacts.written(name))
         }
 
         var found: String[] = []
         for name in names {
-            if name.hasPrefix(typed) && !found.contains(name) {
+            if LineEditor.completes(name, typed) && !found.contains(name) {
                 found.append(name)
             }
         }

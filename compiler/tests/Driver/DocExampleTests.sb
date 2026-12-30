@@ -9,6 +9,7 @@ module Main
 //
 //     sable test compiler/src compiler/tests
 
+import Compiler.Syntax
 import Sable.Testing
 
 let documentedModule = """
@@ -120,4 +121,74 @@ fn aGeneratorsAttributeIsFoundHoweverItIsSpelled() {
     require(examples.count == 2, "\(examples.count) examples")
     expect(!examples[0].text.contains("struct Point") && examples[0].text.contains("assertEqual(Point(x: 1).x, 1)"), examples[0].text)
     expect(examples[1].text.contains("struct Point") && !examples[1].text.contains("assertEqual"), examples[1].text)
+}
+
+let commentedImports = """
+    module Math
+
+    import Sable.Text.{
+        TextBuilder, // to build with
+        /* and */ Regex as Pattern
+    }
+
+    /// ```sable
+    /// // What a duration is comes from here:
+    /// import Sable.Time // for Duration
+    /// import Sable.IO.{ // two of them
+    ///     File,
+    ///     Path }
+    ///
+    /// assert(Duration.seconds(1) > .zero)
+    /// ```
+    fn half() { }
+    """
+
+// Comments may stand before, between, in and after an example's imports,
+// which go to the header without them (#4363).
+@test
+fn anExamplesImportsMayHaveComments() {
+    let examples = DocExamples.extract([parsedFile("math.sb", commentedImports)])
+    require(examples.count == 1, "\(examples.count) examples")
+    let lines = examples[0].text.split("\n", omittingEmpty: false).map { $0.toString() }
+    expect(lines[0] == "module Math import Sable.Text.{ TextBuilder, Regex as Pattern } import Sable.Testing import Sable.Time import Sable.IO.{ File, Path }")
+    expect(lines[8] == "// What a duration is comes from here:")
+    expect(lines[9].trimmed() == "// for Duration")
+    expect(lines[10...13].joined() == "", lines[10...13].joined())
+    expect(lines[14] == "assert(Duration.seconds(1) > .zero)")
+}
+
+// The info string is read with the lexer's strings (#4362).
+@test
+fn anInfoStringIsReadOnce() {
+    let quoted = DocExampleInfo(#" skip: "needs \"sh\" (or bash)""#)
+    expect(quoted.skip == #"skip: "needs \"sh\" (or bash)""#)
+    expect(quoted.problem == none)
+    let ignoring = DocExampleInfo(#" skip: "we ignore this on CI""#)
+    expect(!ignoring.isIgnored)
+    let both = DocExampleInfo(#" !os(windows, wasi) skip(if: f(1) == 2, "a ) b")"#)
+    expect(both.systems?.names == ["windows", "wasi"])
+    expect(both.systems?.negated == true)
+    expect(both.skip == #"skip(if: f(1) == 2, "a ) b")"#)
+    expect(both.problem == none)
+    expect(DocExampleInfo(" ignore").isIgnored)
+    expect(DocExampleInfo("").problem == none)
+}
+
+@test(arguments: [
+    (" whatever", "whatever"), (" os(linus)", "linus"), (" os(linux macos)", "macos"), (" os()", "os"), (" os", "os"),
+    (" skip(if: true", "("), (" os(linux", "("), (" skip", "skip"), (" skip: why", "skip"), (" skip: \"a\" skip: \"b\"", "skip: \"b\""), (" ignored", "ignored"),
+])
+fn whatAnInfoStringCannotSayIsAProblem(_ info: String, _ place: String) {
+    let problem = require(DocExampleInfo(info).problem)
+    expect(problem.span.of(info) == place, problem.message)
+}
+
+// Said at the fence, and the example is not among those extracted.
+@test
+fn aProblemIsAtTheFence() {
+    let file = parsedFile("math.sb", "module Math\n\n    /// ```sable os(linus)\n    /// assert(true)\n    /// ```\nfn half() { }\n")
+    let problems = DocExamples.problems([file])
+    require(problems.count == 1)
+    expect(problems[0].hasPrefix("error[S3107]: 'linus' is no system: macos, ios, linux, android, windows, wasi, browser\n --> math.sb:3:21\n"), problems[0])
+    expect(DocExamples.extract([file]).isEmpty)
 }

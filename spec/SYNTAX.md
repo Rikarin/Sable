@@ -4708,9 +4708,11 @@ extracted, compiled and executed as tests. The info string after `sable` may say
 test's `@test` does: `os(macos, linux)` compiles it only for those systems and
 `!os(windows)` for every other, the test being skipped elsewhere; `skip(if:
 condition, "why")` (or `skip: "why"`) skips it where the condition holds when
-the tests are listed. `ignore` makes the block no example at all. An example
+the tests are listed. `ignore` makes the block no example at all. Its strings
+are Sable's, and a word that is none of these, a system there is not or a
+parenthesis not closed is an error at the fence (S3107). An example
 sees what its file imports; one that needs another module starts with the
-`import` itself.
+`import` itself, with comments around it as in any file.
 
 ```sable
 /// ```sable skip(if: TimeZone.identifiers().isEmpty, "there is no time zone database")

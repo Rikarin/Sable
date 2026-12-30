@@ -42,6 +42,7 @@ in a suffix saying what kind of thing it is:
                                               then $varying: the variable-size ones, each where the last ends
     T[k]            -> T[k]                   a C array of k, where the value is (lldb's own)
     T[..k]          -> T[..k]$bounded         count, elements (a C array of k, the first count of them elements)
+    S with a deinit -> S$owned                $live (false once moved away or destroyed), then the fields
     BF16            -> BF16$bfloat            $bits (an F32's upper half)
     SIMDMask<n>     -> SIMDMask<n>$mask       $bits (a bit for each lane, the first the lowest)
 
@@ -575,7 +576,7 @@ def _substitute(text, arguments):
 
 # What a type's name ends in that says what kind of thing it is: a PDB names
 # a value's type by it, where DWARF has the typedef over it, the Sable name.
-KIND_SUFFIX = re.compile(r"\$(list|slice|bounded|ref|union|optional|niche|some|closure|existential|inline|generic|mask|bfloat)$")
+KIND_SUFFIX = re.compile(r"\$(list|slice|bounded|ref|union|optional|niche|some|closure|existential|inline|generic|mask|bfloat|owned)$")
 
 
 def _sable_name(name):
@@ -2096,29 +2097,53 @@ def dynamic_summary(valobj, internal_dict):
     return view.text or ""
 
 
-class GenericProvider(object):
-    """A struct of unspecialized code's: its fields, under the name its type has in the frame."""
+class StructProvider(object):
+    """A struct of unspecialized code's, or one with a 'deinit': its fields, under the name its type has in the frame.
+
+    One that was moved away or destroyed has a '[live] = false' before them.
+    """
 
     def __init__(self, valobj, internal_dict):
         self.valobj = valobj
+        self.hidden = 0
+        self.dead = 0
 
     def update(self):
+        live = self.valobj.GetChildAtIndex(0)
+        self.hidden = 1 if live.IsValid() and live.GetName() == "$live" else 0
+        self.dead = 1 if self.hidden and live.GetValueAsUnsigned(1) == 0 else 0
         return False
 
     def num_children(self, max_children=None):
-        return self.valobj.GetNumChildren()
+        return self.valobj.GetNumChildren() - self.hidden + self.dead
 
     def has_children(self):
         return True
 
     def get_child_index(self, name):
-        return self.valobj.GetIndexOfChildWithName(name)
+        if name == "[live]":
+            return 0 if self.dead else -1
+        index = self.valobj.GetIndexOfChildWithName(name)
+        return index - self.hidden + self.dead if self.hidden <= index < self.valobj.GetNumChildren() else -1
 
     def get_child_at_index(self, index):
-        return self.valobj.GetChildAtIndex(index)
+        if self.dead and index == 0:
+            return self.valobj.GetChildAtIndex(0).Clone("[live]")
+        return self.valobj.GetChildAtIndex(index + self.hidden - self.dead) if index >= 0 else None
 
     def get_type_name(self):
         return _type_name(self.valobj)
+
+
+class OwnedPointerProvider(StructProvider):
+    """A pointer to a struct with a 'deinit' from a PDB, 'self' of its methods: as lldb has it, its type named as Sable names it."""
+
+    def update(self):
+        return False
+
+    def get_type_name(self):
+        # The pointer's name or what it points at's, as with StringProvider.
+        return re.sub(r"(\$owned)?( \*)?$", "", self.valobj.GetTypeName() or "", count=1) + " *"
 
 
 # ---------------------------------------------------------------------------
@@ -2250,7 +2275,7 @@ def _register(debugger, module):
         ("\\$inline$", "InlineProvider"),
         ("\\$inline_(bounded[0-9]+|grow)$", "InlineArrayProvider"),
         ("\\$inline_value$", "InlineValueProvider"),
-        ("\\$generic$", "GenericProvider"),
+        ("\\$(generic|owned)$", "StructProvider"),
         ("\\$dynamic$", "DynamicProvider"),
     ]
     # A byte is a number, which lldb 18 shows as a character.
@@ -2260,6 +2285,7 @@ def _register(debugger, module):
         # Only for a PDB, which names a String 'SableString *': lldb shows no
         # struct on one line that has a child with a provider.
         synthetics.append(("^SableString \\*$", "StringProvider"))
+        synthetics.append(("\\$owned \\*$", "OwnedPointerProvider"))
         # A scalar is C's there: named back (SCALAR_NAMES), and a byte shown
         # as its number rather than as a character.
         synthetics.append((SCALARS, "ScalarProvider"))

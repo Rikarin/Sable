@@ -33,6 +33,7 @@ it is:
     T, T?, (T, Int) -> SableValue$dynamic     in unspecialized code: $address (where it is), $metadata (its type's)
     @inline_layout  -> S$inline               $block -> header, length, capacity, fields, then $varying
     T[..k]          -> T[..k]$bounded         count, elements (a C array of k, the first count of them elements)
+    S with a deinit -> S$owned                $live (false once moved away or destroyed), then the fields
     BF16            -> BF16$bfloat            $bits (an F32's upper half)
     SIMDMask<n>     -> SIMDMask<n>$mask       $bits (a bit for each lane, the first the lowest)
 
@@ -1492,6 +1493,17 @@ class DynamicPrinter(_Printer):
         return iter([c for c in view.children if c[1] is not None])
 
 
+class OwnedPrinter(_Printer):
+    """A struct with a 'deinit': its fields, after '[live] = false' once it was moved away or destroyed."""
+
+    def children(self):
+        for field in self.value.type.strip_typedefs().fields():
+            if field.name != "$live":
+                yield field.name, self.value[field]
+            elif _unsigned(self.value[field]) == 0:
+                yield "[live]", "false"
+
+
 class TuplePrinter(_Printer):
     """A tuple: its elements in parentheses, '(1, "one")'."""
 
@@ -1518,6 +1530,7 @@ PRINTERS = [(re.compile(regex), printer) for regex, printer in [
     (r"\$bounded$", BoundedPrinter),
     (r"\$mask$", MaskPrinter),
     (r"\$bfloat$", BfloatPrinter),
+    (r"\$owned$", OwnedPrinter),
     (r"\$inline_(bounded[0-9]+|grow)$", InlineArrayPrinter),
     (r"\$inline_value$", InlineValuePrinter),
     (r"\$inline$", InlinePrinter),

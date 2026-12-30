@@ -43,7 +43,7 @@ sable refactor <what> <place>      rename, or refactor, across the workspace; a 
 sable repl                         interactive: each entry compiled and run at once
 sable lsp                          language server (stdio)
 sable explain <S1234>              print the full documentation for a diagnostic
-sable diag <counters|trace|heap> <pid>  a running program's counters, events and heap (§6.4, "Runtime diagnostics")
+sable diag <counters|trace|heap> <pid>  a running program's counters, events and heap (§6.4, "Runtime diagnostics"); sable diag list for those there are
 sable dump <layer> <file>          a layer's output as text — tree, diagnostics, interface, SIL, IR — for comparing compilers (#496)
 sable toolchain <install|list|default|pin|uninstall>  manage toolchain versions
 sable target <add|list|remove>     the targets there are, and another machine's C library (§5.2.14)
@@ -442,6 +442,7 @@ given another meaning is, and is said in the release's notes. The types:
 | `symbolGraph` | `doc --json` | `formatVersion`, `modules`, `symbols`, `relationships` |
 | `dependency` | `outdated` | §5.2.7 |
 | `dump` | `diag analyze` | first: `pid`, `time` (ISO 8601) of the program dumped (each null where the file does not say), `heap` (whether it kept its objects); then what the dump holds, as `counters`, `thread`, `task`, `heap` and `retainer` |
+| `program` | `diag list` | a program that listens for `sable diag`: `pid`, `name`, `path` and `started` (ISO 8601), these two null where the system does not say |
 | `counters` | `diag counters`, `diag analyze` | `pid`, `counters` (an object of each counter's value by name; with `--uncounted`, only of those that need no counting, without `memory.bytes_allocated`, `memory.retains`, `memory.releases`, `memory.native_allocations`, `memory.native_bytes`, `tasks.most_alive`, `tasks.stolen` and `reactor.wakes`); a line each `--refresh` |
 | `thread` | `diag analyze` | a thread's stack: `number`, `waiting` (blocked in the system, or the runtime's own for `sable diag`), `frames` (the innermost first, `[{name, function, offset, file, line, column}]`): `name` as a backtrace writes it, whole; the `function`, and the `offset` in bytes into it, null where only an image or an address is known; `file` (whole), `line` and `column` from 1, null where there is no debug information, and on Windows no column |
 | `task` | `diag tasks`, `diag analyze` | `number` (-1 is `main`), `parent` and `waitsFor` (or null), `state`, `canceled`, `calls` (`[{function, await}]`) |

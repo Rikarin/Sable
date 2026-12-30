@@ -4984,7 +4984,9 @@ a reference-counted runtime (#244):
   (`\\.\pipe\sable-diagnostics-<pid>`, this user's local clients only), answered by a
   thread of its own, one command a connection: `counters` (`counters 60`, `counters uncounted`), `trace-start`,
   `trace-take`, `trace-stop`, `heap`. It is the standard runtime's (not the minimal one's),
-  and WASI has none: the program says so. `sable diag counters <pid>`
+  and WASI has none: the program says so. `sable diag list` finds them by
+  these names, with what the system says of each process (#4364).
+  `sable diag counters <pid>`
   prints the counters (and `--refresh`): what is only counted while counting
   is on is counted from the first time a tool asks until ten seconds after the
   last, or as many as it gives (`counters 60`), and not at all for

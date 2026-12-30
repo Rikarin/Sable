@@ -21,6 +21,11 @@ A compiler built from compiler/ emits code through that library
 `$SABLE_LLVM_LIBRARY`, then beside itself, then in
 `$SABLE_HOME/llvm/<version>/` (`~/.sable`), where `fetch-llvm` puts it.
 
+With a released `sable` of your own, `cd compiler &&
+SABLE_LIBRARY_SOURCE=$PWD/.. sable build --release` builds it too, as `stages`
+does: without the variable it is built against the library the release
+carries, not the checkout's.
+
 Stage 1 is built against this checkout's `lib/` and `runtime/`, and embeds
 them, so it compiles what the checkout says. From then on the compiler
 builds itself:

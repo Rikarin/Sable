@@ -216,10 +216,53 @@ extension Binder {
         return true
     }
 
-    /// A 'var' that writes through what it holds is given only references that write.
+    /// A 'var' that writes through what it holds is given only references that
+    /// write. One declared without a value writes while all it is given does:
+    /// one that only reads makes it read from there on, and is an error where
+    /// it was written through already, which the store may come before.
     fn checkStoredReference(_ target: BoundExpression, _ converted: BoundExpression, _ right: SyntaxNode) {
+        if let access = target as? BoundLocalAccess, access.local.type is ReferenceTypeSymbol, access.local.isDeclaredEmpty, !converted.hasError {
+            let local = access.local
+            if BoundExpression.isWritableReference(converted) && !(local.isMutable && BoundExpression.isRegionAllocation(converted)) {
+                noteWrittenThrough(converted)
+                local.isWritableReference = !local.isGivenReading
+                return
+            }
+
+            if !local.isWrittenThrough {
+                local.isGivenReading = true
+                local.isWritableReference = false
+                return
+            }
+        }
+
         if let writerAccess = target as? BoundLocalAccess, writerAccess.local.isWritableReference, !converted.hasError, !BoundExpression.isWritableReference(converted) {
             error(.ERR_NotAssignable, right.span, "'\(writerAccess.local.name)' writes through the reference it holds, so it is given only one that writes: '&' of a place that may be written, or what a 'mutating' member returns")
+        }
+    }
+
+    /// Notes that a place is written, or a reference is handed on to one that
+    /// may write: the local that holds the reference it goes through, declared
+    /// without a value, is to hold only references that write.
+    fn noteWrittenThrough(_ place: BoundExpression) {
+        if let access = place as? BoundLocalAccess {
+            if access.local.type is ReferenceTypeSymbol {
+                access.local.isWrittenThrough = true
+            }
+        } else if let field = place as? BoundFieldAccess, let receiver = field.receiver {
+            noteWrittenThrough(receiver)
+        } else if let index = place as? BoundIndexAccess {
+            noteWrittenThrough(index.receiver)
+        } else if let element = place as? BoundTupleElementAccess {
+            noteWrittenThrough(element.receiver)
+        } else if let conversion = place as? BoundConversion {
+            noteWrittenThrough(conversion.operand)
+        } else if let unary = place as? BoundUnaryOperator, unary.operatorKind == .AddressOf {
+            noteWrittenThrough(unary.operand)
+        } else {
+            for value in Binder.givenValues(place) {
+                noteWrittenThrough(value)
+            }
         }
     }
 
@@ -637,6 +680,11 @@ extension Binder {
 
         if let root = Binder.chainRoot(place, core.optional) {
             return Binder.isWritableThroughChain(place, root, core.optional)
+        }
+
+        // A store to the local itself gives it another reference.
+        if place.isAssignable && !(place is BoundLocalAccess) {
+            noteWrittenThrough(place)
         }
 
         return place.isAssignable

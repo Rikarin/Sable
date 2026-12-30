@@ -886,6 +886,10 @@ extension LanguageServer {
         // The parameters: what flows in, and what is changed and was
         // declared before.
         var parameters: (symbol: Symbol, isInOut: Bool)[] = []
+
+        // What was declared before without a value and gets it here, which
+        // comes back as the result (#4477).
+        var given: LocalSymbol[] = []
         for symbol in flow.dataFlowsIn {
             if symbol.name == "self" || declaredInside(symbol) || parameters.contains(where: { $0.symbol === symbol }) {
                 continue
@@ -900,8 +904,11 @@ extension LanguageServer {
             }
 
             if let local = symbol as? LocalSymbol {
-                if !local.isMutable {
-                    throw place.no("they give '\(symbol.name)' its value")
+                let isUnset = LanguageServer.isDeclaredAlone(local) && !flow.dataFlowsIn.contains(where: { $0 === symbol })
+                if isUnset && flow.alwaysAssigned.contains(where: { $0 === symbol }) {
+                    given.append(local)
+                } else if !local.isMutable || isUnset && !LanguageServer.isAssigned(model, local, in: member, before: selected.start) {
+                    throw place.no("they give '\(symbol.name)' its value, and not always")
                 }
             } else if let parameter = symbol as? ParameterSymbol {
                 if parameter.modifier != .InOut {
@@ -915,6 +922,10 @@ extension LanguageServer {
             // copy of it.
             if flow.captured.contains(where: { $0 === symbol }) {
                 throw place.no("a closure keeps '\(symbol.name)', which they change")
+            }
+
+            if given.contains(where: { $0 === symbol }) {
+                continue
             }
 
             if let at = parameters.firstIndex(where: { $0.symbol === symbol }) {
@@ -962,8 +973,14 @@ extension LanguageServer {
         var resultTypes: String[] = []
         var resultNames: String[] = []
         var results: String[] = []
+        var unset: String[] = []
         var mutable = false
-        for symbol in usedAfter {
+        if !given.isEmpty && !usedAfter.isEmpty {
+            throw place.no("they declare '\(usedAfter[0].name)', used after them, and give '\(given[0].name)' its value, and one call cannot do both")
+        }
+
+        given.sort(by: { orderOf($0) < orderOf($1) })
+        for symbol in given.isEmpty ? usedAfter : given.map({ $0 as Symbol }) {
             // A reference to what the function has would outlive it.
             guard let local = symbol as? LocalSymbol, !(local.type is ReferenceTypeSymbol), let type = LanguageServer.typeOf(symbol, at: typePlace) else {
                 throw place.no("'\(symbol.name)', used after them, cannot be given back")
@@ -974,8 +991,20 @@ extension LanguageServer {
                 throw place.no("a closure keeps '\(symbol.name)', which is used after them")
             }
 
+            let name = local.name
             resultTypes.append(type)
-            resultNames.append(local.name)
+            resultNames.append(name)
+            if !given.isEmpty {
+                // Declared in the function, and there already for the call.
+                results.append(name)
+                unset.append("\(local.isMutable ? "var" : "let") \(standing("given", local)): \(type)\n")
+                continue
+            }
+
+            if LanguageServer.isDeclaredAlone(local) && !flow.alwaysAssigned.contains(where: { $0 === symbol }) {
+                throw place.no("'\(symbol.name)', used after them, has no value yet at their end")
+            }
+
             results.append(standing("result", local))
             mutable = mutable || local.isMutable
         }
@@ -1030,6 +1059,10 @@ extension LanguageServer {
             body.append(memberIndent + "    unsafe {\n")
         }
 
+        for each in unset {
+            body.append(inner + each)
+        }
+
         body.append(inner + plan.copy(document, TextSpan(from: first.span.start, to: selectedEnd), from: LanguageServer.indentAt(document, first.span.start), to: inner.utf8Count) + "\n")
         if resultNames.count == 1 {
             body.append(inner + "return " + resultNames[0] + "\n")
@@ -1052,7 +1085,7 @@ extension LanguageServer {
             call = "try " + call
         }
 
-        let keyword = mutable ? "var " : "let "
+        let keyword = !given.isEmpty ? "" : mutable ? "var " : "let "
         if resultNames.count == 1 {
             call = keyword + results[0] + " = " + call
         } else if resultNames.count > 1 {
@@ -1094,6 +1127,24 @@ extension LanguageServer {
         }
 
         return "throws(\(written))"
+    }
+
+    /// Whether a local is declared without a value.
+    static fn isDeclaredAlone(_ local: LocalSymbol) -> Bool {
+        var at = local.declarations.first as SyntaxNode?
+        while let node = at, StatementSyntax.cast(node) == none {
+            at = node.parent
+        }
+
+        return at.flatMap { LocalDeclarationStatementSyntax.cast($0) }.map { $0.declarator.initializer == none } ?? false
+    }
+
+    /// Whether an assignment before an offset in a member gives a local a
+    /// value.
+    static fn isAssigned(_ model: SemanticModel, _ local: LocalSymbol, in member: SyntaxNode, before offset: Int) -> Bool {
+        return member.descendantNodes().contains(where: { node in
+            node.span.end <= offset && (AssignmentExpressionSyntax.cast(node)?.left.node.descendantTokens().contains(where: { $0.name == local.name && model.getSymbolOfToken($0) === local }) ?? false)
+        })
     }
 
     /// The first and last of the statements of one block a selection covers

@@ -425,6 +425,9 @@ final class CppModel {
     /// The 'operator|'s declared: an enum one is for is a set of flags.
     var ors: CppFunctionInfo[] = []
     var namespaces: Set<String> = Set()
+
+    /// The inline namespaces in each scope: a name in one is one of the scope's.
+    var inlined: [String: String[]] = [:]
     var file: String? = none
     let symbolPrefix: String
     let shim = TextBuilder()
@@ -482,7 +485,10 @@ final class CppModel {
         }
 
         if kind == "NamespaceDecl", let q = qualified {
-            namespaces.insert(q)
+            if namespaces.insert(q) && ClangJson.has(node, "isInline") {
+                inlined[scope, default: []].append(q)
+            }
+
             walkInner(node, q, visible)
             return
         }
@@ -589,7 +595,7 @@ final class CppModel {
         }
     }
 
-    fn chosen(_ qualified: String, _ at: String?, _ bind: String[], _ files: String[]) -> Bool {
+    fn chosen(_ qualified: String, _ at: String?, _ bind: String[], _ spaces: String[], _ files: String[]) -> Bool {
         if bind.isEmpty {
             guard let place = at else {
                 return false
@@ -600,21 +606,25 @@ final class CppModel {
             return files.contains(where: { full == $0 || slashed.hasSuffix("/" + $0) })
         }
 
-        return bind.contains(where: { qualified == $0 || (qualified.hasPrefix($0 + "::") && namespaces.contains($0)) })
+        let short = withoutInline(qualified)
+        return bind.contains(qualified) || bind.contains(short) || spaces.contains(where: { qualified.hasPrefix($0 + "::") || short.hasPrefix($0 + "::") })
     }
 
     fn select(_ bind: String[], _ files: String[]) {
+        // Those of the names that are a namespace's: all that is in it.
+        let named = Set(namespaces.map({ withoutInline($0) })).union(namespaces)
+        let spaces = bind.filter({ named.contains($0) })
         for (_, info) in classes {
-            info.bound = info.isPublic && chosen(info.qualified, info.file, bind, files)
+            info.bound = info.isPublic && chosen(info.qualified, info.file, bind, spaces, files)
         }
 
         for (_, info) in enums {
-            info.bound = info.isPublic && chosen(info.qualified, info.file, bind, files)
+            info.bound = info.isPublic && chosen(info.qualified, info.file, bind, spaces, files)
         }
 
         var kept: CppFunctionInfo[] = []
         for f in functions {
-            if chosen(f.qualified, f.file, bind, files) {
+            if chosen(f.qualified, f.file, bind, spaces, files) {
                 kept.append(f)
             }
         }
@@ -703,7 +713,24 @@ final class CppModel {
         return (spelled, isConst)
     }
 
+    /// A name of '<cstdint>' or '<cstddef>' as C has it, 'uint32_t' of
+    /// 'std::uint32_t'; none for another.
+    static fn standard(_ named: String) -> String? {
+        var plain = named.hasPrefix("::") ? Lexer.slice(named, 2, named.utf8Count) : named
+        if plain.hasPrefix("std::") {
+            plain = Lexer.slice(plain, 5, plain.utf8Count)
+        }
+
+        return (plain.hasSuffix("_t") && CppModel.arithmetic(plain) != none) ? plain : none
+    }
+
     fn type(_ type: ClangNode, _ scope: String) -> CppType {
+        // 'size_t' is that, whatever number clang says it is on this target.
+        let (spelled, _) = CppModel.unqualified(ClangJson.string(type, "qualType") ?? "")
+        if !spelled.hasSuffix("*"), CppModel.standard(CppModel.stripQualifiers(spelled.trimmed(where: { $0 == '&' || $0 == ' ' }))) != none {
+            return spelling(spelled, scope, 0)
+        }
+
         if let aliasId = ClangJson.string(type, "typeAliasDeclId"), !ClangJson.has(type, "desugaredQualType"), let (aliasedType, aliasedScope) = aliasesById[aliasId] {
             let direct = self.type(aliasedType, aliasedScope)
             if direct.reason == none {
@@ -749,9 +776,10 @@ final class CppModel {
             return form == .Value ? CppType(isVoid: true) : .no("'void *', an address of nothing known")
         }
 
-        if let sable = CppModel.arithmetic(named) {
+        let number = CppModel.standard(named) ?? named
+        if let sable = CppModel.arithmetic(number) {
             return form == .Value || (form == .Reference && isConst)
-                ? CppType(arithmetic: CppModel.canonical(named), sable: sable, form: form, isConst: isConst, isFixed: isFixed)
+                ? CppType(arithmetic: CppModel.canonical(number), sable: sable, form: form, isConst: isConst, isFixed: isFixed)
                 : .no("a pointer or reference to a number ('\(spelled.trimmed())')")
         }
 
@@ -772,11 +800,11 @@ final class CppModel {
             return .no("'\(named)', a template")
         }
 
-        if let info = CppModel.lookup(classes, named, scope) {
+        if let info = lookup(classes, named, scope) {
             return info.bound ? CppType(classInfo: info, form: form, isConst: isConst, isFixed: isFixed) : .no("'\(info.qualified)', which is \(info.isPublic ? "not bound" : "not public")")
         }
 
-        if let enumInfo = CppModel.lookup(enums, named, scope) {
+        if let enumInfo = lookup(enums, named, scope) {
             if form != .Value && !(form == .Reference && isConst) {
                 return .no("a pointer or reference to an enum ('\(named)')")
             }
@@ -784,7 +812,7 @@ final class CppModel {
             return enumInfo.bound ? CppType(enumInfo: enumInfo, form: form, isConst: isConst, isFixed: isFixed) : .no("'\(enumInfo.qualified)', which is \(enumInfo.isPublic ? "not bound" : "not public")")
         }
 
-        if let (aliased, aliasScope) = CppModel.lookup(aliasesByName, named, scope) {
+        if let (aliased, aliasScope) = lookup(aliasesByName, named, scope) {
             let inner = ClangJson.string(aliased, "desugaredQualType") ?? ClangJson.string(aliased, "qualType") ?? ""
             let suffix = form == .Reference ? " &" : form == .Pointer ? " *" : ""
             // The 'const' of an alias of a pointer is the pointer's, so it goes after.
@@ -796,28 +824,71 @@ final class CppModel {
         return .no("'\(named)', which these headers do not define")
     }
 
-    /// A name as C++ finds it from the scope: in it, then in what encloses it.
-    static fn lookup<T>(_ table: [String: T], _ name: String, _ scope: String) -> T? {
-        if name.hasPrefix("::") {
-            return table[Lexer.slice(name, 2, name.utf8Count)]
-        }
-
-        var at = scope
+    /// A name as C++ finds it from the scope: in it, then in what encloses
+    /// it, each with its inline namespaces and what its bases have.
+    fn lookup<T>(_ table: [String: T], _ name: String, _ scope: String, _ depth: Int = 0) -> T? {
+        let isWhole = name.hasPrefix("::")
+        let parts = (isWhole ? Lexer.slice(name, 2, name.utf8Count) : name).split("::")
+        var at = isWhole ? "" : scope
         while true {
-            if let found = table[at.isEmpty ? name : at + "::" + name] {
-                return found
+            var places = reached(from: at, depth)
+            for (i, part) in parts.enumerated() {
+                let named = places.map({ $0.isEmpty ? "\(part)" : "\($0)::\(part)" })
+                if i < parts.count - 1 {
+                    places = named.flatMap({ reached(from: $0, depth) })
+                    continue
+                }
+
+                for place in named {
+                    if let found = table[place] {
+                        return found
+                    }
+                }
             }
 
             if at.isEmpty {
                 return none
             }
 
-            if let cut = at.lastRange(of: "::") {
-                at = Lexer.slice(at, 0, cut.lowerBound.utf8Offset)
-            } else {
-                at = ""
+            at = at.lastRange(of: "::").map({ Lexer.slice(at, 0, $0.lowerBound.utf8Offset) }) ?? ""
+        }
+    }
+
+    /// The scopes a name in this one may be of: itself, its inline
+    /// namespaces, and a class's bases.
+    fn reached(from scope: String, _ depth: Int = 0) -> String[] {
+        var found = [scope]
+        var i = 0
+        while i < found.count {
+            for each in inlined[found[i]] ?? [] where !found.contains(each) {
+                found.append(each)
+            }
+
+            if depth < 16, let info = classes[found[i]] {
+                for based in ClangJson.objects(info.node, "bases") {
+                    // A base is looked for where the class is, not among its own bases.
+                    if let base = lookup(classes, CppModel.baseSpelling(based), info.scope, depth + 1), !found.contains(base.qualified) {
+                        found.append(base.qualified)
+                    }
+                }
+            }
+
+            i += 1
+        }
+
+        return found
+    }
+
+    /// A qualified name as C++ may write it, without its inline namespaces.
+    fn withoutInline(_ qualified: String) -> String {
+        for (scope, each) in inlined {
+            for inner in each where qualified.hasPrefix(inner + "::") {
+                let rest = Lexer.slice(qualified, inner.utf8Count + 2, qualified.utf8Count)
+                return withoutInline(scope.isEmpty ? rest : scope + "::" + rest)
             }
         }
+
+        return qualified
     }
 
     static fn canonical(_ spelled: String) -> String {
@@ -859,7 +930,12 @@ final class CppModel {
             case "uint32_t"           => "U32"
             case "int64_t"            => "I64"
             case "uint64_t"           => "U64"
+            case "intmax_t"           => "I64"
+            case "uintmax_t"          => "U64"
             case "size_t"             => "CSize"
+            case "uintptr_t"          => "CSize"
+            case "intptr_t"           => "CSignedSize"
+            case "ptrdiff_t"          => "CSignedSize"
             default                   => none
         }
     }
@@ -935,9 +1011,9 @@ final class CppModel {
         var found: ClangNode[] = []
         for b in ClangJson.objects(node, "bases") {
             let spelled = CppModel.baseSpelling(b)
-            if let info = CppModel.lookup(classes, spelled, scope) {
+            if let info = lookup(classes, spelled, scope) {
                 found.append(info.node)
-            } else if let angle = spelled.firstIndex(of: "<"), angle.utf8Offset > 0, let pattern = CppModel.lookup(templates, Lexer.slice(spelled, 0, angle.utf8Offset), scope) {
+            } else if let angle = spelled.firstIndex(of: "<"), angle.utf8Offset > 0, let pattern = lookup(templates, Lexer.slice(spelled, 0, angle.utf8Offset), scope) {
                 found.append(pattern)
             }
         }
@@ -957,7 +1033,7 @@ final class CppModel {
                 continue
             }
 
-            if let based = CppModel.lookup(classes, CppModel.baseSpelling(b), at.scope), !found.contains(where: { $0.qualified == based.qualified }) {
+            if let based = lookup(classes, CppModel.baseSpelling(b), at.scope), !found.contains(where: { $0.qualified == based.qualified }) {
                 found.append(based)
                 visitBases(based, &found)
             }

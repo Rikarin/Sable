@@ -347,6 +347,58 @@ test("Emacs byte-compiles the mode without a warning", { skip: !has("emacs") && 
   assert.equal(run.status, 0, run.stderr);
 });
 
+/** What the forms leave of a Sable buffer with the text in it, in Emacs. */
+function emacs(text, forms) {
+  const file = sableFile(text);
+  const program = `(with-temp-buffer
+    (let ((coding-system-for-read 'utf-8-unix)) (insert-file-contents ${JSON.stringify(file)}))
+    (sable-mode)
+    ${forms}
+    (let ((coding-system-for-write 'utf-8-unix)) (write-region nil nil ${JSON.stringify(file)})))`;
+  const run = cp.spawnSync("emacs", ["-Q", "--batch", "-l", path.join(editors, "emacs", "sable-mode.el"), "--eval", program], { encoding: "utf8", timeout: 30000 });
+  assert.equal(run.status, 0, run.stderr);
+  return fs.readFileSync(file, "utf8");
+}
+
+test("Emacs indents a file 'sable fmt' wrote as it is, at once and line by line", { skip: !has("emacs") && "emacs is not installed" }, () => {
+  const formatted = fs.readFileSync(FORMATTED, "utf8");
+  assert.equal(emacs(formatted, "(indent-region (point-min) (point-max))"), formatted);
+  assert.equal(emacs(formatted, "(while (not (eobp)) (unless (looking-at-p \"$\") (indent-according-to-mode)) (forward-line))"), formatted);
+});
+
+test("Emacs indents code in the wrong columns, and leaves the lines of strings and comments", { skip: !has("emacs") && "emacs is not installed" }, () => {
+  const text = `fn f() {
+run(() => {
+print("a")
+})
+let text = """
+    a {
+      b
+    """
+/* one {
+ two */
+let long = xs.first
+?? 2
+}
+`;
+  const indented = `fn f() {
+    run(() => {
+        print("a")
+    })
+    let text = """
+    a {
+      b
+    """
+    /* one {
+ two */
+    let long = xs.first
+        ?? 2
+}
+`;
+  assert.equal(emacs(text, "(indent-region (point-min) (point-max))"), indented);
+  assert.equal(emacs("fn f() {\n}\n", '(end-of-line) (newline-and-indent) (insert "a +") (newline-and-indent) (insert "b") (newline-and-indent) (insert "c")'), "fn f() {\n    a +\n        b\n    c\n}\n");
+});
+
 // ---- The tree-sitter grammar ----------------------------------------------
 
 /**

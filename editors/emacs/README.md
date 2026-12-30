@@ -2,8 +2,9 @@
 
 `sable-mode.el` is a major mode for `.sb` files: highlighting (keywords,
 types, attributes, directives, numbers, strings, `//`, `///` and nesting `/* */`
-comments), indentation by bracket depth, four spaces as `sable fmt` writes, and
-comment commands. It registers `sable lsp` with Eglot (Emacs 29 and later).
+comments), indentation as `sable fmt` writes it (the lines of a string or a
+block comment stay as they are), and comment commands. It registers `sable lsp`
+with Eglot (Emacs 29 and later).
 
 ```elisp
 (add-to-list 'load-path "/path/to/sable/editors/emacs")
@@ -33,5 +34,5 @@ With lsp-mode instead of Eglot:
                     :server-id 'sable-lsp)))
 ```
 
-Not yet tested in Emacs itself: `editors/test` checks only that its keywords
-are the VS Code grammar's, and byte-compiles it when `emacs` is on the `PATH`.
+`editors/test` checks that its keywords are the VS Code grammar's and, where
+`emacs` is on the `PATH`, byte-compiles it and indents a file `sable fmt` wrote.

@@ -243,6 +243,11 @@ imported later is built then, and given to the same process.
   that an entry starts and does not wait for runs on beside the entries after
   it. A trap in a task ends the entry that started it, as the entry's own
   would, or, where that has ended, is said and ends the task alone.
+- *Standard input* is the terminal, for an entry of a session on one. Where the
+  session reads its entries from a pipe or a file, or is an editor's
+  (`--json`), what is left there is the session's: an entry has an empty input,
+  `Console.readLine()` gives `none`, and the first entry that reads is told so
+  on standard error (#4561).
 - *Ctrl-C* stops the entry that runs, where its own code next calls one of
   its functions or goes round a loop, or where it waits for async code; its
   tasks are canceled. What cannot be stopped so is a call into code that was

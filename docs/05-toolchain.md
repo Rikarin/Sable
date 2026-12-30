@@ -2661,6 +2661,12 @@ the base, and a file whose `module` line changed is both of its modules. With
 no merge base (a shallow checkout: CI fetches with `fetch-depth: 0`) every test
 is selected, and the command says why.
 
+*The runs.* Each package and program selected is a run of its own, given the
+options that say how tests are built and run. One that names a file a run
+writes (`--output`, `--lcov`, `--cobertura`, `--junit`, `--trx`,
+`--json=<path>`) is refused where there are several, as each would write over
+the last (#2918).
+
 *Units.* Each changed file maps to the unit it is part of:
 
 - a module of a package's library, by the module its files under `src/`

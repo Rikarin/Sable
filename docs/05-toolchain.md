@@ -414,6 +414,7 @@ given another meaning is, and is said in the release's notes. The types:
 | `benchmarkList` | `bench --list` | the last line: `benchmarks`, `filteredOut` |
 | `testRun` | `test` | `count` (of tests): the run starts |
 | `testStarted` | `test` | `name` |
+| `testSlow` | `test` | `name`, `milliseconds`: a test with no time limit has run for so long (a minute), and still does; said once |
 | `testFinished` | `test` | `name`, `file`, `line`, `outcome` (`passed`, `failed`, `skipped`, `unfinished`), `milliseconds`, and where there is any, `message`, `output`, `errors`, `reason`, `attempts`, `attachments` |
 | `testRunEnded` | `test` | `passed`, `failed`, `skipped`, `filteredOut`, `milliseconds`, and where there is any, `notBuilt`, `unfinished`, `notRun`, `stopped` |
 | `test` | `test --list` | §5.1, "Only what a filter can select is built" and after: `name`, `file`, `line`, `suite`, `tags`… |

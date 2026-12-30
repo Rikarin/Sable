@@ -7911,7 +7911,7 @@ What crosses:
 - **Overloads stay overloads**, by type and count; a parameter with a default
   gives the overload without it, and one whose type cannot cross is left to
   its default. Two that Sable would see as one (a `const` and a non-`const`
-  method) are bound once.
+  method; an `int` and a `long` on Windows) are bound once.
 - **An enum is a Sable enum** of its underlying integer, `@flags` when the
   headers give it an `operator|`.
 - **At the edge**, `std::string` and `const char *` are `String`, and a

@@ -170,7 +170,7 @@ struct CppBindgen {
         }
 
         let json = try CppBindgen.dump(parsed, bind, clangArguments)
-        let model = CppModel(moduleName, exceptions)
+        let model = CppModel(moduleName, exceptions, try CppBindgen.target(clangArguments))
         model.index(json)
         var files: String[] = []
         for include in includes {
@@ -253,6 +253,19 @@ struct CppBindgen {
         }
 
         return values
+    }
+
+    /// What C++'s types are where the headers are read for: the host, or a '--target' of clang's.
+    static fn target(_ clangArguments: String[]) throws(BindgenError) -> BindgenTarget {
+        let directory = try Bindgen.temporaryDirectory("to ask C++ in")
+        defer {
+            _ = try? directory.remove()
+        }
+
+        let unit = directory.path.appending("target.cpp")
+        try Bindgen.writeProbe(unit, "")
+        let (status, output, _) = try CppBindgen.dumpWith([["-E", "-dM", "-x", "c++"], clangArguments, ["\(unit)"]].flatMap({ $0 }))
+        return BindgenTarget(status == 0 ? Bindgen.defined(output) : none)
     }
 
     /// What C++ refuses of what the shim would say, as clang does: a class
@@ -346,6 +359,7 @@ struct CppBindgen {
 final class CppModel {
     let moduleName: String
     let exceptions: Bool
+    let target: BindgenTarget
     var classes: [String: CppClassInfo] = [:]
     var templates: [String: ClangNode] = [:]
     var enums: [String: CppEnumInfo] = [:]
@@ -366,9 +380,10 @@ final class CppModel {
     /// copied, and 'Derived as Base' where that base is not one alone.
     var refused: Set<String> = Set()
 
-    init(_ moduleName: String, _ exceptions: Bool) {
+    init(_ moduleName: String, _ exceptions: Bool, _ target: BindgenTarget) {
         self.moduleName = moduleName
         self.exceptions = exceptions
+        self.target = target
         symbolPrefix = "sb_" + CppBindgen.wordsOnly(moduleName)
     }
 
@@ -816,6 +831,23 @@ final class CppModel {
             case "CLongLong"         => "I64"
             case "CUnsignedLongLong" => "U64"
             default                  => sable
+        }
+    }
+
+    /// 'same' for the target's own integers too: 'long' is an 'int' on
+    /// Windows, and 'char' a 'signed char' but on Linux's arm64.
+    fn alike(_ sable: String) -> String {
+        if sable.hasSuffix("[:]") {
+            return alike(Lexer.slice(sable, 0, sable.utf8Count - 3)) + "[:]"
+        }
+
+        return match sable {
+            case "CChar"         => target.signedChar ? "I8" : "U8"
+            case "CLong"         => target.longBytes == 4 ? "I32" : "Int"
+            case "CUnsignedLong" => target.longBytes == 4 ? "U32" : "UInt"
+            case "CSize"         => target.pointerBytes == 4 ? "U32" : "UInt"
+            case "CSignedSize"   => target.pointerBytes == 4 ? "I32" : "Int"
+            default              => CppModel.same(sable)
         }
     }
 
@@ -1704,7 +1736,7 @@ final class CppModel {
         var same: String[] = []
         var shown: String[] = []
         for (_, parameterType) in parameters {
-            same.append(CppModel.same(CppModel.sableParameterType(parameterType)))
+            same.append(alike(CppModel.sableParameterType(parameterType)))
             shown.append(CppModel.sableParameterType(parameterType))
         }
 

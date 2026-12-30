@@ -59,12 +59,13 @@ public struct LayoutChecker {
 
     /// An '@inline_layout' struct is its bytes, which 'Bytes.of' and
     /// 'fromBytes' copy as they are (docs/02 §2.5): it cannot be @noncopy,
-    /// nor hold a value that is, which would then be two (#1113).
+    /// nor hold a value that is, which would then be two (#1113); and a field
+    /// is of a type its block has a place for.
     static fn checkInline(_ type: NamedTypeSymbol, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
-        fn report(_ symbol: Symbol, _ message: String) {
+        fn report(_ symbol: Symbol, _ message: String, _ code: ErrorCode = .ERR_CopyOfNoncopyable) {
             let anchor = symbol.declarations.first ?? type.declarations.first
             let previous = diagnostics.anchoredAt(anchor)
-            diagnostics.error(.ERR_CopyOfNoncopyable, symbol.location ?? type.location ?? TextSpan(start: 0, length: 0), message)
+            diagnostics.error(code, symbol.location ?? type.location ?? TextSpan(start: 0, length: 0), message)
             diagnostics.restore(previous)
         }
 
@@ -72,12 +73,67 @@ public struct LayoutChecker {
             report(type, "'\(type.name)' is @inline_layout, bytes that 'Bytes.of' and 'fromBytes' copy as they are, so it cannot be @noncopy")
         }
 
-        for field in type.storedFields where Copyability.isNoncopyable(field.type) {
-            report(
-                field,
-                "'\(type.name)' is @inline_layout, bytes that 'Bytes.of' and 'fromBytes' copy as they are, so its field '\(field.name)' cannot be of @noncopy type '\(field.type.toDisplayString())'"
-            )
+        for field in type.storedFields {
+            if Copyability.isNoncopyable(field.type) {
+                report(
+                    field,
+                    "'\(type.name)' is @inline_layout, bytes that 'Bytes.of' and 'fromBytes' copy as they are, so its field '\(field.name)' cannot be of @noncopy type '\(field.type.toDisplayString())'"
+                )
+            } else if !LayoutChecker.isInlineField(field.type) {
+                report(
+                    field,
+                    "'\(type.name)' is @inline_layout, one block of bytes, which has no place for its field '\(field.name)' of type '\(field.type.toDisplayString())': \(LayoutChecker.instead(of: field.type))",
+                    .ERR_InlineLayoutField
+                )
+            }
         }
+    }
+
+    /// Whether a block holds a field of the type (SilGen.inlineField): a
+    /// scalar, an '@inline_layout' struct, an array of either that says its
+    /// count, or a relative reference to such a struct. One of a type
+    /// parameter's type is asked about where it is given.
+    static fn isInlineField(_ type: TypeSymbol) -> Bool {
+        if let reference = ((type as? OptionalTypeSymbol)?.underlyingType ?? type) as? ReferenceTypeSymbol {
+            return reference.relativeWidth != none && LayoutChecker.isInlineElement(reference.referencedType, scalars: false)
+        }
+
+        if let array = type as? ArrayTypeSymbol, array.arrayKind == .Inline || array.arrayKind == .Grow {
+            return LayoutChecker.isInlineElement(array.elementType)
+        }
+
+        return LayoutChecker.isInlineElement(type)
+    }
+
+    static fn isInlineElement(_ type: TypeSymbol, scalars: Bool = true) -> Bool {
+        if type is ErrorTypeSymbol || type is TypeParameterSymbol {
+            return true
+        }
+
+        guard let named = type as? NamedTypeSymbol else {
+            return false
+        }
+
+        let definition = named.originalDefinition
+        return definition.isInlineLayout || scalars && (definition.isFlags || definition.typeKind == .Builtin && LayoutChecker.scalars.contains(definition.name))
+    }
+
+    /// The builtins of a fixed number of bytes (InlineLayout.scalar).
+    static let scalars: Set<String> = Set([
+        "Bool", "Char", "Int", "UInt", "I8", "U8", "I16", "U16", "I32", "U32", "I64", "U64", "I128", "U128", "F16", "BF16", "F32", "F64",
+    ])
+
+    /// What to write for a field no block holds.
+    static fn instead(of type: TypeSymbol) -> String {
+        if let array = type as? ArrayTypeSymbol, let count = array.capacity, array.arrayKind == .Fixed, LayoutChecker.isInlineElement(array.elementType) {
+            return "write '\(array.elementType.toDisplayString())[..\(count)]', which holds up to \(count) and says how many"
+        }
+
+        if type.name == "String" {
+            return "write 'U8[]', or 'U8[..32]' of at most 32 bytes, for its UTF-8"
+        }
+
+        return "a field is a number, a Bool, a Char, an @inline_layout struct, an array 'T[]' or 'T[..8]' of those, or a relative reference 'T&<u32>?' to such a struct"
     }
 
     /// True when a value of 'type' holds a 'target' inline.

@@ -33,17 +33,50 @@ extension LanguageServer {
         let places = LanguageServer.isOperator(symbol) ? LanguageServer.operatorTokens(model, document.file.root, family).map { $0.span }
             : model.findReferences(family, labels: LanguageServer.labelsArguments(symbol))
         for span in places {
-            // The declaration is where the name is written, as a write is;
-            // every other place reads it, as far as the editor shows.
-            var kind = 2
-            if let name = declaration, name.span == span {
-                kind = 3
-            }
+            // The declaration is where the name is written, as a write is.
+            let isWritten = declaration?.span == span || !LanguageServer.isOperator(symbol) && LanguageServer.writes(model, document.file.root, span)
 
-            highlights.append(.Object(members: [Member("range", Lsp.range(document.lines.rangeOf(span))), Member("kind", .integer(kind))]))
+            highlights.append(.Object(members: [Member("range", Lsp.range(document.lines.rangeOf(span))), Member("kind", .integer(isWritten ? 3 : 2))]))
         }
 
         return .Array(items: highlights)
+    }
+
+    /// Whether a use of a name writes what it names (#4489): it is assigned
+    /// to, or an '&' or 'out' argument, which the callee may write. A part
+    /// of a value that is written, 'p.x' or 'p[0]', writes 'p' as well; a
+    /// part of an object does not write what refers to it.
+    static fn writes(_ model: SemanticModel, _ root: SyntaxNode, _ use: TextSpan) -> Bool {
+        var at = SemanticModel.findTokenAt(root, use.start)?.parent
+        while let node = at, let outer = node.parent {
+            if let assignment = AssignmentExpressionSyntax.cast(outer) {
+                return assignment.left.node == node
+            }
+
+            if let argument = ArgumentSyntax.cast(outer) {
+                return ["&", "out"].contains(argument.modifierToken?.text ?? "") && argument.expression.node == node
+            }
+
+            // The value a written part is of, if it is a value.
+            var whole: SyntaxNode? = none
+            if let access = MemberAccessExpressionSyntax.cast(outer), access.name.node != node {
+                whole = access.expression.node
+            } else if let access = ElementAccessExpressionSyntax.cast(outer) {
+                whole = access.expression.node
+            } else if MemberAccessExpressionSyntax.cast(outer) == none && ParenthesizedExpressionSyntax.cast(outer) == none && ImplicitMemberAccessExpressionSyntax.cast(outer) == none {
+                return false
+            }
+
+            if let part = whole {
+                guard part == node, let bound = model.getBoundNode(part) as? BoundExpression, !(bound is BoundTypeExpression), !bound.type.isReferenceType else {
+                    return false
+                }
+            }
+
+            at = outer
+        }
+
+        return false
     }
 
     // Workspace symbols

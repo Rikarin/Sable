@@ -189,6 +189,19 @@ let d = ""
   assert.equal(vimGroups(text, 'let"#')[8], "sableRawString");
 });
 
+test("Vim ends a block comment at its '*/', after a '//' in it and after the comments in it", { skip: !has("vim") && "vim is not installed" }, () => {
+  const text = `/* see http://example.com/x */
+let a = 1
+/* outer /* let */ let */ let b = 2
+let c = 3
+// see /* x
+let d = 4
+`;
+  assert.deepEqual(vimGroups(text, "let"), ["-", "sableStorage", "sableBlockComment", "sableStorage", "-", "sableStorage"]);
+  assert.equal(vimGroups(text, "let b")[2], "sableStorage");
+  assert.equal(vimGroups(text, "http")[0], "sableBlockComment");
+});
+
 test("Neovim's language server configuration is a table that runs 'sable lsp'", { skip: !has("lua") && "lua is not installed" }, () => {
   const file = path.join(editors, "vim", "lsp", "sable.lua");
   const run = cp.spawnSync("lua", ["-e", `

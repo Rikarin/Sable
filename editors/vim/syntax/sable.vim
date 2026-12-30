@@ -62,13 +62,14 @@ syn region sableString        start=+"""+ end=+"""+ contains=sableEscape,sableIn
 syn region sableRawString     start=+\z(#\+\)"""+ end=+"""\z1+
 syn match  sableChar          "'\([^'\\]\|\\.\|\\u{\x\+}\)'"
 
-" Comments: '///' is documentation; block comments nest.
+" Comments: '///' is documentation; block comments nest, and a '//' in one is
+" nothing, so they are a group of their own.
 syn keyword sableTodo contained TODO FIXME XXX NOTE
 syn match   sableDocKeyword contained "\(///\s*-\s*\)\@<=\(Parameters\=\|Returns\|Throws\|Note\|Warning\|Precondition\|Complexity\)\>"
 syn match   sableDocCode    contained "`[^`]*`"
 syn match   sableDocComment "///.*$" contains=sableTodo,sableDocKeyword,sableDocCode,@Spell
 syn match   sableComment    "//\(/\)\@!.*$" contains=sableTodo,@Spell
-syn region  sableComment    start="/\*" end="\*/" contains=sableComment,sableTodo,@Spell
+syn region  sableBlockComment start="/\*" end="\*/" contains=sableBlockComment,sableTodo,@Spell
 
 syn sync minlines=200
 
@@ -100,6 +101,7 @@ hi def link sableEscape                SpecialChar
 hi def link sableInterpolationDelimiter Delimiter
 hi def link sableTodo                  Todo
 hi def link sableComment               Comment
+hi def link sableBlockComment          Comment
 hi def link sableDocComment            SpecialComment
 hi def link sableDocKeyword            SpecialComment
 hi def link sableDocCode               SpecialComment

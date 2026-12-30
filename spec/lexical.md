@@ -243,7 +243,9 @@ Exponent       = ( "e" | "E" ) [ "+" | "-" ] DecimalLit
 
 Default type `F64`. `1.` and `.5` are **not** valid — a digit is required on
 both sides, so that `1..<5` and `x.0` lex unambiguously. A hexadecimal one
-always has its binary exponent: `0x1.8p3`, `0x1p-1075`.
+always has its binary exponent: `0x1.8p3`, `0x1p-1075`. After one, a `.` and
+letters with no exponent after them are a member, `0xFF.byteSwapped`; a `.` and
+a decimal digit start a fraction, whose exponent is missing (S0016).
 
 A literal is rounded to its type's nearest value, to zero where that is nearest
 (`1e-400`). One so large that it would round to an infinity is a compile error

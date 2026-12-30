@@ -81,11 +81,12 @@ class Provider {
   }
 
   /**
-   * F5 with no launch.json: debug the package the active file is in, or the file.
+   * F5 with no launch.json: debug the package the active file is in (of
+   * several programs, the file's), or the file.
    * @param {vscode.WorkspaceFolder | undefined} _folder
    * @param {vscode.DebugConfiguration} configuration
    */
-  resolveDebugConfiguration(_folder, configuration) {
+  async resolveDebugConfiguration(_folder, configuration) {
     if (!configuration.type && !configuration.request && !configuration.name) {
       const editor = vscode.window.activeTextEditor;
       if (editor?.document.languageId !== "sable") {
@@ -93,9 +94,12 @@ class Provider {
       }
 
       const root = sable.packageRoot(editor.document.uri);
-      return root
-        ? { type: "sable", request: "launch", name: "Debug the package", cwd: root, package: root }
-        : { type: "sable", request: "launch", name: "Debug this file", program: editor.document.uri.fsPath };
+      if (!root) {
+        return { type: "sable", request: "launch", name: "Debug this file", program: editor.document.uri.fsPath };
+      }
+
+      const binary = await sable.binaryFor(root, editor.document.uri.fsPath);
+      return binary && { type: "sable", request: "launch", name: binary.bin ? `Debug ${binary.bin}` : "Debug the package", cwd: root, package: root, ...binary };
     }
 
     return configuration;

@@ -75,7 +75,8 @@ function target(uri) {
 
 /**
  * Runs a sable command as a task in the terminal: over the package the file
- * is in, or over the file alone when it is in none.
+ * is in, or over the file alone when it is in none. Run, on the entry file
+ * of one of a package's several programs, runs that one.
  * @param {string} name
  * @param {vscode.Uri | undefined} uri
  */
@@ -90,8 +91,13 @@ async function runTask(name, uri) {
   const root = sable.packageRoot(file);
   const scope = vscode.workspace.getWorkspaceFolder(file) ?? vscode.TaskScope.Workspace;
   const loose = [path.basename(file.fsPath)];
+  const binary = root && name === "run" ? await sable.binaryFor(root, file.fsPath) : {};
+  if (!binary) {
+    return;
+  }
+
   const created = root
-    ? tasks.task(name, [], root, scope)
+    ? tasks.task(name, binary.bin ? ["--bin", binary.bin] : [], root, scope)
     : tasks.task(name, loose, path.dirname(file.fsPath), scope);
   if (name === "run" || name === "test" || name === "bench") {
     created.presentationOptions = { reveal: vscode.TaskRevealKind.Always, focus: false, clear: true };
@@ -112,8 +118,13 @@ async function debug(uri) {
   await vscode.workspace.saveAll(false);
   const root = sable.packageRoot(file);
   const folder = vscode.workspace.getWorkspaceFolder(file);
+  const binary = root ? await sable.binaryFor(root, file.fsPath) : {};
+  if (!binary) {
+    return;
+  }
+
   await vscode.debug.startDebugging(folder, root
-    ? { type: "sable", request: "launch", name: "Debug the package", package: root, cwd: root }
+    ? { type: "sable", request: "launch", name: binary.bin ? `Debug ${binary.bin}` : "Debug the package", package: root, cwd: root, ...binary }
     : { type: "sable", request: "launch", name: `Debug ${path.basename(file.fsPath)}`, program: file.fsPath, cwd: path.dirname(file.fsPath) });
 }
 

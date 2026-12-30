@@ -876,7 +876,7 @@ test("tasks are offered for every package of every folder", async () => {
 test("Run builds the package a file is in, or the file alone", async () => {
   const root = tree({ "package.sb": PACKAGE, "src/main.sb": MAIN, "scratch/one.sb": MAIN });
   const loose = tree({ "two.sb": MAIN });
-  const { modules, recorded } = load({ folders: [root, loose] });
+  const { modules, recorded } = load({ folders: [root, loose], settings: { "sable.path": process.execPath } });
   await modules.extension.activate(context(os.tmpdir()));
 
   await recorded.commands.get("sable.run")(Uri.file(path.join(root, "src", "main.sb")));
@@ -940,7 +940,7 @@ test("each coded sable diagnostic gets an Explain quick fix, once", async () => 
 test("debug configurations: the first one, and F5 without a launch.json", async () => {
   const root = tree({ "package.sb": PACKAGE, "src/main.sb": MAIN });
   const loose = tree({ "one.sb": MAIN });
-  const { modules, recorded, vscode } = load({ folders: [root, loose] });
+  const { modules, recorded, vscode } = load({ folders: [root, loose], settings: { "sable.path": process.execPath } });
   modules.debug.register(context(os.tmpdir()));
   const [resolver, initial] = recorded.debugProviders.map((p) => p.provider);
 
@@ -948,15 +948,15 @@ test("debug configurations: the first one, and F5 without a launch.json", async 
   assert.equal(initial.provideDebugConfigurations(vscode.workspace.workspaceFolders[1])[0].program, "${file}");
 
   // No editor on a Sable file: nothing to debug.
-  assert.equal(resolver.resolveDebugConfiguration(undefined, {}), undefined);
+  assert.equal(await resolver.resolveDebugConfiguration(undefined, {}), undefined);
   vscode.window.activeTextEditor = { document: document(path.join(loose, "one.sb"), MAIN) };
-  assert.deepEqual(resolver.resolveDebugConfiguration(undefined, {}), { type: "sable", request: "launch", name: "Debug this file", program: path.join(loose, "one.sb") });
+  assert.deepEqual(await resolver.resolveDebugConfiguration(undefined, {}), { type: "sable", request: "launch", name: "Debug this file", program: path.join(loose, "one.sb") });
   vscode.window.activeTextEditor = { document: document(path.join(root, "src", "main.sb"), MAIN) };
-  assert.equal(resolver.resolveDebugConfiguration(undefined, {}).package, root);
+  assert.equal((await resolver.resolveDebugConfiguration(undefined, {})).package, root);
 
   // A configuration that says what it wants is left as it is.
   const given = { type: "sable", request: "launch", name: "mine", program: "/bin/true" };
-  assert.equal(resolver.resolveDebugConfiguration(undefined, given), given);
+  assert.equal(await resolver.resolveDebugConfiguration(undefined, given), given);
 });
 
 test("debugging without an lldb adapter says which to install", async () => {
@@ -1456,4 +1456,36 @@ test("the program debugged is the one the build says it made", async () => {
   fs.rmSync(path.join(root, "target", "dev", "renamed"));
   assert.equal(await resolve({ package: app, bin: "renamed" }), undefined);
   assert.match(recorded.messages.pop().text, /which is not there/);
+});
+
+test("Run and Debug on the entry file of one of several programs run that one, and on another file ask", async () => {
+  const root = tree({ "package.sb": PACKAGE, "src/main.sb": MAIN, "src/bin/tool.sb": MAIN, "src/more.sb": "module Demo\n" });
+  const at = (...parts) => path.join(root, "src", ...parts);
+  const targets = [{ kind: "binary", name: "demo", path: at("main.sb") }, { kind: "binary", name: "tool", path: at("bin", "tool.sb") }];
+  answering(root, { tree: `print(${JSON.stringify({ root, members: [{ name: "demo", directory: root, targets }] })});` });
+  /** @type {any} */
+  const world = { folders: [root], settings: { "sable.path": process.execPath } };
+  const { modules, recorded, vscode } = load(world);
+  await modules.extension.activate(context(scratch("sable-run-")));
+  const [resolver] = recorded.debugProviders.map((p) => p.provider);
+  const ran = async (file) => {
+    await recorded.commands.get("sable.run")(Uri.file(file));
+    await recorded.commands.get("sable.debug")(Uri.file(file));
+    vscode.window.activeTextEditor = { document: document(file, MAIN) };
+    const pressed = await resolver.resolveDebugConfiguration(undefined, {});
+    return [recorded.executedTasks.pop()?.execution.args, recorded.started.pop()?.configuration.bin, pressed?.bin];
+  };
+  assert.deepEqual(await ran(at("bin", "tool.sb")), [["run", "--bin", "tool"], "tool", "tool"]);
+  assert.deepEqual(await ran(at("main.sb")), [["run", "--bin", "demo"], "demo", "demo"]);
+
+  let asked = 0;
+  world.pick = (items) => (asked++, items.find((i) => i.label === "tool"));
+  assert.deepEqual(await ran(at("more.sb")), [["run", "--bin", "tool"], "tool", "tool"]);
+  assert.equal(asked, 3);
+  world.pick = () => undefined;
+  assert.deepEqual(await ran(at("more.sb")), [undefined, undefined, undefined]);
+
+  // The other tasks are the whole package's.
+  await recorded.commands.get("sable.build")(Uri.file(at("bin", "tool.sb")));
+  assert.deepEqual(recorded.executedTasks.pop().execution.args, ["build"]);
 });

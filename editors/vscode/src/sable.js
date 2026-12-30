@@ -266,6 +266,34 @@ function samePath(a, b) {
 }
 
 /**
+ * The `bin` to run or debug for a file of the package at `root`: of a
+ * package with several programs, the one whose entry file it is, or, for
+ * another file, the one the user picks. No `bin` where there is no choice;
+ * undefined when the user picks none.
+ * @param {string} root
+ * @param {string} file
+ * @returns {Promise<{ bin?: string } | undefined>}
+ */
+async function binaryFor(root, file) {
+  const member = (await tree(root))?.members.find((m) => samePath(m.directory, root));
+  const binaries = member?.targets.filter((t) => t.kind === "binary") ?? [];
+  if (binaries.length < 2) {
+    return {};
+  }
+
+  const entry = binaries.find((t) => samePath(t.path, file));
+  if (entry) {
+    return { bin: entry.name };
+  }
+
+  const picked = await vscode.window.showQuickPick(
+    binaries.map((t) => ({ label: t.name, description: path.relative(root, t.path) })),
+    { title: `Which program of ${member?.name}?` },
+  );
+  return picked && { bin: picked.label };
+}
+
+/**
  * The directory the files are named from in what `sable` prints of the
  * package `directory` is in: the root of the workspace the package is a
  * member of, else the package's own. A `workspace.sb` above need not have
@@ -341,4 +369,4 @@ function packageName(root) {
   return declaredName(root)?.split("/").pop();
 }
 
-module.exports = { binary, folderOf, channel, logged, run, stream, packageRoot, packageName, declaredName, isPackage, manifestIn, tree, samePath, pathRoot, MANIFEST_GLOB };
+module.exports = { binary, folderOf, channel, logged, run, stream, packageRoot, packageName, declaredName, isPackage, manifestIn, tree, samePath, binaryFor, pathRoot, MANIFEST_GLOB };

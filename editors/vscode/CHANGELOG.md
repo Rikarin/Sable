@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Run** and **Debug** above `main` in `src/bin/tool.sb` run that program; on another file of a
+  package with several, they ask which.
 - Debugging starts the program the build says it made: that of a workspace's member, of a target with
   a name of its own, or of another profile (`"buildArgs": ["--release"]`). Of several, it asks which.
 - In a member of a workspace, tests, coverage and a task's diagnostics are on the files they are of,

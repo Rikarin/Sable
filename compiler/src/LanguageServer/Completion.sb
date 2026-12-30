@@ -93,11 +93,27 @@ struct Offer {
     /// part of a module's, a tuple's element's place.
     let name: String?
 
+    /// The list of the import that names some of the module's declarations,
+    /// which this one is to go into.
+    var list: ImportItemListSyntax? = none
+
+    /// The name the file gives the module, 'T' of 'import Sable.Text as T',
+    /// which reaches the symbol with no other import.
+    var through: String? = none
+
     init(_ symbol: Symbol, _ rank: Int, _ importing: String? = none, name: String? = none) {
         self.symbol = symbol
         self.rank = rank
         self.importing = importing
         self.name = name
+    }
+
+    /// The same offer, at another rank.
+    fn ranked(_ rank: Int) -> Offer {
+        var made = Offer(symbol, rank, importing, name: name)
+        made.list = list
+        made.through = through
+        return made
     }
 }
 
@@ -849,7 +865,7 @@ extension LanguageServer {
         var rank = 0
         fitting.append(contentsOf: rest)
         for offer in fitting {
-            items.append(Offer(offer.symbol, rank, offer.importing))
+            items.append(offer.ranked(rank))
             rank += 1
         }
     }
@@ -1349,8 +1365,24 @@ extension LanguageServer {
         }
 
         var imported = Set<String>()
+        var lists: Dictionary<String, ImportItemListSyntax> = [:]
+        var aliases: Dictionary<String, String> = [:]
         for each in unit.imports {
-            imported.insert(each.name.node.text.trimmed())
+            let name = each.name.node.text.trimmed()
+            if let list = each.items, !list.items.contains(where: { $0.nameToken.kind == SableKind.StarToken.raw }) {
+                lists[name] = list
+            } else if let given = each.aliasName, LanguageServer.isWritten(given) {
+                aliases[name] = given.text
+            } else {
+                imported.insert(name)
+            }
+        }
+
+        let offer = { (symbol: Symbol, rank: Int, home: String) in
+            var made = Offer(symbol, rank, aliases[home] == none ? home : none)
+            made.list = aliases[home] == none ? lists[home] : none
+            made.through = aliases[home]
+            return made
         }
 
         var modules = analysis.compilation.modules
@@ -1368,7 +1400,7 @@ extension LanguageServer {
 
                 if listed && (!typesOnly || LanguageServer.isType(member)) && member.declaredAccessibility == .Public && !visible.contains(member.name)
                     && LanguageServer.matches(typedName, member.name) {
-                    items.append(Offer(member, rank, declaring.name))
+                    items.append(offer(member, rank, declaring.name))
                     rank += 1
                 }
             }
@@ -1382,7 +1414,7 @@ extension LanguageServer {
         for entry in library ?? [] {
             if !compiled.contains(entry.moduleName) && !isOwn(entry.moduleName) && !imported.contains(entry.moduleName) && (!typesOnly || LanguageServer.isType(entry.symbol))
                 && !visible.contains(entry.symbol.name) && LanguageServer.matches(typedName, entry.symbol.name) {
-                items.append(Offer(entry.symbol, rank, entry.moduleName))
+                items.append(offer(entry.symbol, rank, entry.moduleName))
                 rank += 1
             }
         }
@@ -1664,6 +1696,10 @@ extension LanguageServer {
                 newText = asMember ? (symbol is FunctionSymbol ? SyntaxFacts.writtenMember(name) : SyntaxFacts.writtenProperty(name)) : SyntaxFacts.written(name)
             }
 
+            if let named = offer.through {
+                newText = "\(named).\(SyntaxFacts.writtenMember(name))"
+            }
+
             var snippet = false
 
             // A function, written as a call with a placeholder per argument;
@@ -1675,7 +1711,8 @@ extension LanguageServer {
 
             var detail = SymbolDisplay.signature(symbol)
             if let declaring = offer.importing {
-                detail = "import \(declaring)\n\(SymbolDisplay.signature(symbol))"
+                let named = offer.list == none ? "" : ".{ \(SyntaxFacts.written(name)) }"
+                detail = "import \(declaring)\(named)\n\(SymbolDisplay.signature(symbol))"
             }
 
             var members = [
@@ -1697,7 +1734,10 @@ extension LanguageServer {
             }
 
             // From a module the file does not import: the import comes with it.
-            if let declaring = offer.importing {
+            if let declaring = offer.importing, let list = offer.list {
+                members.append(Member("labelDetails", .Object(members: [Member("description", .Text(value: declaring))])))
+                members.append(Member("additionalTextEdits", .Array(items: [LanguageServer.importItemEdit(document, list, SyntaxFacts.written(name))])))
+            } else if let declaring = offer.importing {
                 let place = importPlace ?? (range: LanguageServer.importRange(document), end: LineStyle(document).returns ? "\r\n" : "\n")
                 importPlace = place
                 members.append(Member("labelDetails", .Object(members: [Member("description", .Text(value: declaring))])))
@@ -1714,6 +1754,19 @@ extension LanguageServer {
         }
 
         return .Object(members: [Member("isIncomplete", .Bool(value: incomplete)), Member("items", .Array(items: items))])
+    }
+
+    /// The edit that adds a name to an import's list, after its last.
+    static fn importItemEdit(_ document: LspDocument, _ list: ImportItemListSyntax, _ name: String) -> JsonValue {
+        var at = list.openBraceToken.span.end
+        var text = " " + name
+        if let last = list.items.toArray().last {
+            at = last.node.span.end
+            text = ", " + name
+        }
+
+        let place = Lsp.range(document.lines.rangeOf(TextSpan(start: at, length: 0)))
+        return .Object(members: [Member("range", place), Member("newText", .Text(value: text))])
     }
 
     /// The start of the line an import goes on, as an edit's range.

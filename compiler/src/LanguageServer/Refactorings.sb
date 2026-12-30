@@ -748,7 +748,8 @@ extension LanguageServer {
     /// it; what they declare and the member reads after comes back as the
     /// result. Not out of a generic function or a closure, nor statements
     /// that return, break or continue out of the selection, yield, defer,
-    /// or declare a type or function. The function may do what the member
+    /// or declare a type or function. The comments above them and after the
+    /// last go with them. The function may do what the member
     /// may: it is as unsafe, and on the same actor.
     fn extractFunction(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
         guard let plan = try extractFunction(place, onMainActor: false) else {
@@ -769,7 +770,8 @@ extension LanguageServer {
         let model = place.model
         let source = document.text
         let bytes = document.lines.bytes
-        let wanted = LanguageServer.trimmedSpan(bytes, place.selection)
+        let chosen = LanguageServer.trimmedSpan(bytes, place.selection)
+        let wanted = LanguageServer.withoutComments(document, chosen)
         guard let member = place.member, !wanted.isEmpty, let function = FunctionDeclarationSyntax.cast(member), function.typeParameters == none, function.body != none else {
             return none
         }
@@ -778,7 +780,14 @@ extension LanguageServer {
             return none
         }
 
-        if !LanguageServer.startsLine(bytes, first.span.start) || !LanguageServer.endsLine(bytes, last.span.end) {
+        // With the comments that were selected, and those that are theirs.
+        var from = LanguageServer.declarationSpan(document, first).start
+        if chosen.start < from && LanguageServer.startsLine(bytes, chosen.start) {
+            from = chosen.start
+        }
+
+        let to = LanguageServer.declarationSpan(document, last).end.max(other: chosen.end)
+        if !LanguageServer.startsLine(bytes, first.span.start) || !LanguageServer.startsLine(bytes, from) || !LanguageServer.endsLine(bytes, to) {
             return none
         }
 
@@ -796,7 +805,6 @@ extension LanguageServer {
         let selected = TextSpan(from: first.span.start, to: last.span.end)
         var throwing = false
         var waiting = false
-        var top = first
         var statements: SyntaxNode[] = []
         if let list = first.parent {
             for each in list.childNodes {
@@ -844,8 +852,6 @@ extension LanguageServer {
                     throw place.no("they have an 'async let'")
                 }
             }
-
-            top = each
         }
 
         let flow = model.analyzeDataFlow(firstStatement, lastStatement)
@@ -1046,9 +1052,9 @@ extension LanguageServer {
             signature = signature + " -> (" + resultTypes.joined(separator: ", ") + ")"
         }
 
-        let selectedStart = LanguageServer.lineStartOf(bytes, first.span.start)
-        let selectedEnd = LanguageServer.lineEndOf(bytes, top.span.end)
-        let indent = TextSpan(from: selectedStart, to: first.span.start).of(source)
+        let selectedStart = LanguageServer.lineStartOf(bytes, from)
+        let selectedEnd = LanguageServer.lineEndOf(bytes, to)
+        let indent = TextSpan(from: selectedStart, to: from).of(source)
         let body = TextBuilder()
         body.append(signature + " {\n")
 
@@ -1063,7 +1069,7 @@ extension LanguageServer {
             body.append(inner + each)
         }
 
-        body.append(inner + plan.copy(document, TextSpan(from: first.span.start, to: selectedEnd), from: LanguageServer.indentAt(document, first.span.start), to: inner.utf8Count) + "\n")
+        body.append(inner + plan.copy(document, TextSpan(from: from, to: selectedEnd), from: LanguageServer.indentAt(document, first.span.start), to: inner.utf8Count) + "\n")
         if resultNames.count == 1 {
             body.append(inner + "return " + resultNames[0] + "\n")
         } else if resultNames.count > 1 {
@@ -1307,6 +1313,22 @@ extension LanguageServer {
         }
 
         return true
+    }
+
+    /// A selection without the comments at its ends, nor the white space.
+    static fn withoutComments(_ document: LspDocument, _ span: TextSpan) -> TextSpan {
+        let bytes = document.lines.bytes
+        let comments = LanguageServer.commentsBetween(document, span.start, span.end)
+        var left = span
+        for each in comments where each.start == left.start && each.end <= left.end {
+            left = LanguageServer.trimmedSpan(bytes, TextSpan(from: each.end, to: left.end))
+        }
+
+        for each in comments.reversed() where each.end == left.end && each.start >= left.start {
+            left = LanguageServer.trimmedSpan(bytes, TextSpan(from: left.start, to: each.start))
+        }
+
+        return left
     }
 
     /// A selection without the white space at its ends.

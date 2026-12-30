@@ -11,7 +11,8 @@ tools/conformance/http/run.py makes of a report with nothing in it;
 what tools/conformance/compression/run.py makes of a compressor that fails, and
 the conformance scripts of data that is not there;
 what tools/bench/compare.py makes of a time the system measures as 0, and what
-fails its comparison with a base; and what
+fails its comparison with a base; where tools/bench/arc_overhead.py finds
+nothing to measure; and what
 tools/bench/sizes.py reads of a program's file, and which growth it fails.
 
     python -I tools/tools_tests.py
@@ -57,6 +58,7 @@ select = load("ci/select.py")
 compiler_tests = load("compiler-tests.py")
 compare = load("bench/compare.py")
 sizes = compare.sizes
+arc_overhead = load("bench/arc_overhead.py")
 
 
 class WhatTheLibrarysTestsLeaveOut(unittest.TestCase):
@@ -772,6 +774,49 @@ class ACompressorThatFailsAtOneLevel(unittest.TestCase):
         self.assertEqual(self.tallied(None), [[10, 0], [10, 0]])
         self.assertEqual(self.tallied(5), [[9, 1], [10, 0]])
         self.assertEqual(self.tallied(0), [[9, 1], [10, 0]])
+
+
+class CountsThatAreNotMeasured(unittest.TestCase):
+    """What tools/bench/arc_overhead.py adds counts to, and what it ends at."""
+
+    IR = """define internal void @sable.%s(ptr %%object) #2 {
+entry:
+  %%none = icmp eq ptr %%object, null
+  br i1 %%none, label %%done, label %%present
+
+present:                                          ; preds = %%entry
+  %%flags = load i32, ptr %%object, align 4
+  br label %%done
+
+done:                                             ; preds = %%present, %%entry
+  ret void
+}
+"""
+
+    def test_both_of_the_compilers_functions_count_more(self):
+        ir = arc_overhead.counting_ir(self.IR % "retain" + "\n" + self.IR % "release")
+        retain, release = ir.split("define internal void @sable.release")
+        self.assertEqual(retain.count("call void @sable_extra_count(ptr %object)"), 1)
+        self.assertEqual(release.count("call void @sable_extra_count(ptr %object)"), 1)
+        self.assertLess(release.index("%extraAlive = "), release.index("%flags = "))
+
+    def test_the_runtimes_functions_count_more(self):
+        memory = pathlib.Path(HERE).parent / "runtime" / "memory.c"
+        source = arc_overhead.counting_memory(memory.read_text(encoding="utf-8"))
+        self.assertEqual(source.count("sable_extra_count(pointer);"), 2)
+
+    def test_nothing_to_add_to_is_an_error(self):
+        for name, more in (("retain", arc_overhead.counting_ir), ("release", arc_overhead.counting_ir), ("sable_retain", arc_overhead.counting_memory)):
+            with self.subTest(name), self.assertRaisesRegex(SystemExit, "is found 0 times, not once"):
+                more({"retain": self.IR % "release", "release": self.IR % "retain"}.get(name, "int main(void);\n"))
+
+    def test_a_program_that_made_no_extra_counts_is_an_error(self):
+        said = "sable: allocations 460001, retains 307234, releases 767235\n"
+        with self.assertRaisesRegex(SystemExit, "extra counts for 0 of its 307234 retains"):
+            arc_overhead.extra_counts("sort", said)
+        self.assertEqual(arc_overhead.extra_counts("sort", f"extra counts {614468 * arc_overhead.TIMES}\n{said}"), 614468)
+        with self.assertRaisesRegex(SystemExit, "says no counts"):
+            arc_overhead.extra_counts("sort", "")
 
 
 class DataThatIsNotThere(unittest.TestCase):

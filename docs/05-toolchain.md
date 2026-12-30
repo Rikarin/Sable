@@ -1641,7 +1641,8 @@ let manifest = Package {
 - `.library(path:, native: .staticLibrary)` (or `.dynamicLibrary`) also
   builds the library as one C links: `sable build` writes `libname.a` or `libname.so`/`.dylib`
   (`name.lib`, `name.dll` on Windows) to `target/<profile>/`, named for the
-  package with `-` made `_`. It holds the library, its dependencies and the
+  package with `-` made `_`. A DLL's debug information is in `name.dll.pdb`,
+  as a program of the same name beside it has `name.pdb`. It holds the library, its dependencies and the
   runtime, compiled whole with no entry point; C calls its `@export`
   functions. As it is loaded, a constructor starts the runtime, takes the
   process's arguments (where the C library passes them to constructors:

@@ -418,7 +418,8 @@ static member is called through it: after `alias Swapped<R, Q> = Call<Q, R>`,
 `String` of `alias Fixed<Q> = Call<Q, String>`, stays fixed. An alias declared in a
 generic type has that type's arguments too: with `alias With<U> = Pair<T, U>` in
 `Base<T>`, `Base<Int>.With<String>(1, "x")` and `Base<Int>.With(1, "x")` make a
-`Pair<Int, String>`.
+`Pair<Int, String>`. `Base.With<String>(1, "x")`, which gives the inner arguments
+and not the outer ones, is S3022.
 
 A static member called through a generic type or alias named bare is held to what
 the type asks of its parameters, as the type written out is: `Need.unary(x)` of a

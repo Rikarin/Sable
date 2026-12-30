@@ -526,9 +526,9 @@ final class DebugInfo {
     /// Where a value is, and its type's metadata: how a variable whose type only metadata knows is described.
     var dynamic: LlvmMetadata {
         get {
-            let address = member("$address", pointer(none), 8, 0)
-            let metadata = member("$metadata", pointer(none), 8, 8)
-            return structure("SableValue$dynamic", 16, [address, metadata])
+            let address = member("$address", pointer(none), DebugInfo.word, 0)
+            let metadata = member("$metadata", pointer(none), DebugInfo.word, DebugInfo.word)
+            return structure("SableValue$dynamic", 2 * DebugInfo.word, [address, metadata])
         }
     }
 
@@ -541,7 +541,10 @@ final class DebugInfo {
     var int64: LlvmMetadata => basic("int64_t", 64, .Signed)
     var uInt32: LlvmMetadata => basic("uint32_t", 32, .Unsigned)
 
-    fn pointer(_ target: LlvmMetadata?) -> LlvmMetadata => builder.pointerType(to: target)
+    /// The bytes a pointer takes on the target: 4 on wasm32.
+    static var word: Int => LlvmEmitter.pointerBytes
+
+    fn pointer(_ target: LlvmMetadata?) -> LlvmMetadata => builder.pointerType(to: target, bits: 8 * DebugInfo.word)
 
     fn typedef(_ name: String, _ target: LlvmMetadata?) -> LlvmMetadata => builder.typedef(name, target)
 
@@ -553,16 +556,17 @@ final class DebugInfo {
     /// the strong count, and the flags.
     var objectHeader: LlvmMetadata {
         get {
-            let destroy = member("destroy", pointer(none), 8, 0)
-            let name = member("name", pointer(basic("char", 8, .SignedChar)), 8, 8)
-            let elementSize = member("element_size", int64, 8, 16)
-            let copyElement = member("copy_element", pointer(none), 8, 24)
-            let destroyElement = member("destroy_element", pointer(none), 8, 32)
-            let metadata = structure("SableMetadata", 40, [destroy, name, elementSize, copyElement, destroyElement])
-            let type = member("type", pointer(metadata), 8, 0)
-            let strong = member("strong", uInt32, 4, 8)
-            let flags = member("flags", uInt32, 4, 12)
-            return structure("SableObject", 16, [type, strong, flags])
+            let word = DebugInfo.word
+            let destroy = member("destroy", pointer(none), word, 0)
+            let name = member("name", pointer(basic("char", 8, .SignedChar)), word, word)
+            let elementSize = member("element_size", int64, 8, 2 * word)
+            let copyElement = member("copy_element", pointer(none), word, 2 * word + 8)
+            let destroyElement = member("destroy_element", pointer(none), word, 3 * word + 8)
+            let metadata = structure("SableMetadata", 4 * word + 8, [destroy, name, elementSize, copyElement, destroyElement])
+            let type = member("type", pointer(metadata), word, 0)
+            let strong = member("strong", uInt32, 4, word)
+            let flags = member("flags", uInt32, 4, word + 4)
+            return structure("SableObject", LlvmEmitter.objectHeaderSize, [type, strong, flags])
         }
     }
 
@@ -629,7 +633,7 @@ final class DebugInfo {
             let reference = builder.reserve()
             types[key] = reference
             let objectType = classObject(classType)
-            let handle = structure((codeView ? DebugInfo.displayName(classType) : classType.name) + "$ref", 8, [member("$object", pointer(objectType), 8, 0)])
+            let handle = structure((codeView ? DebugInfo.displayName(classType) : classType.name) + "$ref", DebugInfo.word, [member("$object", pointer(objectType), DebugInfo.word, 0)])
             return builder.typedef(DebugInfo.displayName(classType), handle, as: reference)
         }
 
@@ -637,12 +641,12 @@ final class DebugInfo {
         if let array = type as? ArrayType {
             let reference = builder.reserve()
             types[key] = reference
-            let header = member("$header", objectHeader, 16, 0, artificial: true)
+            let header = member("$header", objectHeader, LlvmEmitter.objectHeaderSize, 0, artificial: true)
             let count = member("count", int64, 8, 16)
             let capacity = member("capacity", int64, 8, 24)
-            let elements = member("elements", pointer(SilType.isIndirect(array.element) ? none : self.type(array.element)), 8, 32)
+            let elements = member("elements", pointer(SilType.isIndirect(array.element) ? none : self.type(array.element)), DebugInfo.word, 32)
             let body = structure(DebugInfo.displayName(array) + "$buffer", 40, [header, count, capacity, elements])
-            let list = structure(DebugInfo.displayName(array) + "$list", 8, [member("$buffer", pointer(body), 8, 0)])
+            let list = structure(DebugInfo.displayName(array) + "$list", DebugInfo.word, [member("$buffer", pointer(body), DebugInfo.word, 0)])
             return builder.typedef(DebugInfo.displayName(array), list, as: reference)
         }
 
@@ -740,7 +744,7 @@ final class DebugInfo {
         if type == .string {
             let char = basic("char", 8, .SignedChar)
             let bytes = builder.array(of: char, builder.subrange(count: -1))
-            let header = member("$header", objectHeader, 16, 0, artificial: true)
+            let header = member("$header", objectHeader, LlvmEmitter.objectHeaderSize, 0, artificial: true)
             let length = member("length", int64, 8, 16)
             let count = member("count", int64, 8, 24)
             let bytesMember = member("bytes", bytes, 0, 32)
@@ -766,7 +770,7 @@ final class DebugInfo {
         // plugin walks to ('inlineVarying').
         if let inline = type as? StructType, inline.isInline {
             let prefixBytes = InlineLayout.of(inline).prefixSize
-            let header = member("$header", objectHeader, 16, 0, artificial: true)
+            let header = member("$header", objectHeader, LlvmEmitter.objectHeaderSize, 0, artificial: true)
             let length = member("length", int64, 8, 16)
             let capacity = member("capacity", int64, 8, 24)
             let fields = member("fields", inlineFields(inline), prefixBytes, 32)
@@ -778,7 +782,7 @@ final class DebugInfo {
             }
 
             let block = structure(DebugInfo.displayName(inline) + "$block", blockBytes, blockMembers)
-            return typedef(DebugInfo.displayName(inline), structure(DebugInfo.displayName(inline) + "$inline", 8, [member("$block", pointer(block), 8, 0)]))
+            return typedef(DebugInfo.displayName(inline), structure(DebugInfo.displayName(inline) + "$inline", DebugInfo.word, [member("$block", pointer(block), DebugInfo.word, 0)]))
         }
 
         if let inlinePointer = type as? InlinePointerType {
@@ -795,16 +799,17 @@ final class DebugInfo {
         }
 
         if let thick = type as? ThickFunctionType {
-            let function = member("$function", pointer(subroutine(thick.implementation)), 8, 0)
-            let context = member("$context", pointer(objectHeader), 8, 8)
-            let body = structure(DebugInfo.displayName(thick) + "$closure", 16, [function, context])
+            let function = member("$function", pointer(subroutine(thick.implementation)), DebugInfo.word, 0)
+            let context = member("$context", pointer(objectHeader), DebugInfo.word, DebugInfo.word)
+            let body = structure(DebugInfo.displayName(thick) + "$closure", 2 * DebugInfo.word, [function, context])
             return typedef(DebugInfo.displayName(thick), body)
         }
 
         if let weakType = type as? WeakStorageType {
-            let object = member("object", self.type(weakType.referent), 8, 0)
-            let count = member("count", int64, 8, 8)
-            let entry = structure("SableWeakEntry", 16, [object, count])
+            let object = member("object", self.type(weakType.referent), DebugInfo.word, 0)
+            let count = member("count", uInt32, 4, DebugInfo.word)
+            let side = member("side", uInt32, 4, DebugInfo.word + 4)
+            let entry = structure("SableWeakEntry", DebugInfo.word + 8, [object, count, side])
             return typedef(DebugInfo.displayName(weakType), pointer(entry))
         }
 
@@ -891,11 +896,11 @@ final class DebugInfo {
             }
 
             if codeView, let classType = payload as? ClassType, self.type(classType) != none, let objectType = objects[classType.description] {
-                return structure(DebugInfo.displayName(enumType) + "$ref", 8, [member("$object", pointer(objectType), 8, 0)])
+                return structure(DebugInfo.displayName(enumType) + "$ref", DebugInfo.word, [member("$object", pointer(objectType), DebugInfo.word, 0)])
             }
 
             if payload == .string {
-                return typedef(DebugInfo.displayName(enumType), structure(DebugInfo.displayName(enumType) + "$some", 8, [member("$some", self.type(payload), 8, 0)]))
+                return typedef(DebugInfo.displayName(enumType), structure(DebugInfo.displayName(enumType) + "$some", DebugInfo.word, [member("$some", self.type(payload), DebugInfo.word, 0)]))
             }
 
             return typedef(DebugInfo.displayName(enumType), self.type(payload))
@@ -980,7 +985,7 @@ final class DebugInfo {
             }
         }
 
-        return structure(name + "$boxed", 8, [member("$box", pointer(structure(name + "$box", (end + 7) / 8 * 8, members)), 8, 0)])
+        return structure(name + "$boxed", DebugInfo.word, [member("$box", pointer(structure(name + "$box", (end + 7) / 8 * 8, members)), DebugInfo.word, 0)])
     }
 
     /// A case's payload where it is, in the union or in its box.
@@ -1186,7 +1191,7 @@ final class DebugInfo {
             }
 
             if let context = frame.context, context.field == fieldName {
-                members.append(member("$captures", pointer(captures(context.type, in: frame)), 8, offset))
+                members.append(member("$captures", pointer(captures(context.type, in: frame)), DebugInfo.word, offset))
                 continue
             }
 
@@ -1206,7 +1211,7 @@ final class DebugInfo {
 
             var type = self.type(fieldType)
             if let address = fieldType as? AddressType, SilType.isIndirect(address.pointee) {
-                type = typedef(DebugInfo.displayName(address.pointee), structure("SableAddress$indirect", 8, [member("$address", pointer(none), 8, 0)]))
+                type = typedef(DebugInfo.displayName(address.pointee), structure("SableAddress$indirect", DebugInfo.word, [member("$address", pointer(none), DebugInfo.word, 0)]))
             }
 
             if let known = type {
@@ -1276,7 +1281,7 @@ final class DebugInfo {
         builder.flag(.Warning, "Debug Info Version", 3)
         let slots = kept.count + functionNames.count + asyncFrames.count + declaredLines.count + placed.count + 2
         let holderSize = 8 * slots
-        var holderMembers = [member("$dynamic", pointer(dynamic), 8, 0)]
+        var holderMembers = [member("$dynamic", pointer(dynamic), DebugInfo.word, 0)]
         var names: String[] = []
         for (name, _) in kept {
             names.append(name)
@@ -1284,7 +1289,7 @@ final class DebugInfo {
 
         names.sort()
         for i in 0..<names.count {
-            holderMembers.append(member(names[i], pointer(self.type(kept[names[i]]!)), 8, 8 * (i + 1)))
+            holderMembers.append(member(names[i], pointer(self.type(kept[names[i]]!)), DebugInfo.word, 8 * (i + 1)))
         }
 
         var symbols: String[] = []
@@ -1294,7 +1299,7 @@ final class DebugInfo {
 
         symbols.sort()
         for i in 0..<symbols.count {
-            holderMembers.append(member(symbols[i], pointer(structure(functionNames[symbols[i]]!, 0, [])), 8, 8 * (names.count + 1 + i)))
+            holderMembers.append(member(symbols[i], pointer(structure(functionNames[symbols[i]]!, 0, [])), DebugInfo.word, 8 * (names.count + 1 + i)))
         }
 
         // Each async function's frame.
@@ -1306,7 +1311,7 @@ final class DebugInfo {
         resumed.sort()
         for symbol in resumed {
             if let whole = asyncFrame(asyncFrames[symbol]!) {
-                holderMembers.append(member("$frame." + symbol, pointer(whole), 8, 8 * holderMembers.count))
+                holderMembers.append(member("$frame." + symbol, pointer(whole), DebugInfo.word, 8 * holderMembers.count))
             }
         }
 
@@ -1328,14 +1333,14 @@ final class DebugInfo {
             let key = declared.map({ "\($0.name)@\($0.line)" }).joined(separator: "\n")
             let lines = linesMade[key] ?? builder.enumeration("$lines." + symbol, bits: 32, base: uInt32, declared.map { builder.enumerator("\($0.name)@\($0.line)", $0.line) })
             linesMade[key] = lines
-            holderMembers.append(member("$lines." + symbol, pointer(lines), 8, 8 * holderMembers.count))
+            holderMembers.append(member("$lines." + symbol, pointer(lines), DebugInfo.word, 8 * holderMembers.count))
         }
 
         // What a value of no bytes is shown as, which no debugger has values of.
-        holderMembers.append(member("$unit", pointer(structure("()", 1, [])), 8, 8 * holderMembers.count))
+        holderMembers.append(member("$unit", pointer(structure("()", 1, [])), DebugInfo.word, 8 * holderMembers.count))
         let firstPlace = holderMembers.count
         for global in placed {
-            holderMembers.append(member("$global." + global.name, pointer(self.type(global.type)), 8, 8 * holderMembers.count))
+            holderMembers.append(member("$global." + global.name, pointer(self.type(global.type)), DebugInfo.word, 8 * holderMembers.count))
         }
 
         let holder = structure("$SableTypes", holderSize, holderMembers)

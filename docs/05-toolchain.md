@@ -222,8 +222,10 @@ build's own steps and into its cache (§5.2.17), as the session starts;
 imported later is built then, and given to the same process.
 
 - *An expression's* value is bound to `res0`, `res1`…, and shown with its
-  type. A binding at an entry's top level, `let x = …`, is the session's; one
-  whose value needs a name bound in a `guard`, say, is the entry's alone.
+  type. A binding at an entry's top level, `let x = …`, is the session's. One
+  with no value where it is declared, `let x: Int`, is the entry's alone, as are
+  a name bound in a `guard` and what needs one for its value; the session says
+  which names it does not keep, and why (#4560).
 - *A name declared again* means the new declaration in the entries after it.
   What was compiled before goes on using the old one: a function that called
   it still calls the old. An `extension`, which has no name, stays.
@@ -472,7 +474,7 @@ the input's end is a `quit` after them.
 | `result` | once for `eval`, once for each entry of `file` that was begun: `status`, `file`, `line`, `endLine` (where the entry begins and ends), `names` it declared, and for an expression with a value `name` (`res0`), `valueType`, `value` |
 | `type` | `valueType` |
 | `completions` | `start` (where the name being written begins, in UTF-16 units), `items` (`[{name, kind, detail}]`) |
-| `message` | `text`: what was imported, that the process ended and its values are gone, or what is wrong with a request |
+| `message` | `text`: what was imported, which names an entry bound are not kept, that the process ended and its values are gone, or what is wrong with a request |
 | `done` | `status`: the last line about a request, and there is one for each |
 
 A `status` is `ok`; `error`, it did not compile, or threw an error, which a

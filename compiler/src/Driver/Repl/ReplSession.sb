@@ -1290,17 +1290,41 @@ final class ReplSession {
     /// Runs an entry's statements, the bindings and declarations at their top
     /// level kept where they can stand outside a function. What they need may
     /// be had only inside — a name the entry bound in a 'guard', say: the
-    /// entry then runs as it is written, and they last only while it does.
+    /// entry then runs as it is written, and they last only while it does,
+    /// which is said.
     fn statements(_ entry: String) -> ReplResult {
         let (found, failed) = checkStatements(entry, runs: true)
-        guard let (checked, names) = found else {
+        guard let (checked, names, unkept) = found else {
             return failed!
         }
 
-        return run(checked, names, hasExtensions: false, runs: true)
+        var result = run(checked, names, hasExtensions: false, runs: true)
+        if result.status == .Ok {
+            result.message = ReplSession.described(unkept)
+        }
+
+        return result
     }
 
-    fn checkStatements(_ entry: String, runs: Bool) -> (found: (checked: CheckedEntry, names: Dictionary<String, String>)?, failed: ReplResult?) {
+    /// What is said of the names an entry bound that the next do not have: a
+    /// line for each reason.
+    static fn described(_ unkept: (name: String, why: String)[]) -> String {
+        var reasons: String[] = []
+        for (_, why) in unkept where !reasons.contains(why) {
+            reasons.append(why)
+        }
+
+        return reasons.map({ why in
+            var names: String[] = []
+            for (name, reason) in unkept where reason == why && !names.contains("'\(name)'") {
+                names.append("'\(name)'")
+            }
+
+            return "\(names.joined(separator: ", ")) \(names.count == 1 ? "is" : "are") not kept after this entry: \(why)"
+        }).joined(separator: "\n")
+    }
+
+    fn checkStatements(_ entry: String, runs: Bool) -> (found: (checked: CheckedEntry, names: Dictionary<String, String>, unkept: (name: String, why: String)[])?, failed: ReplResult?) {
         let bytes = entry.utf8Bytes()
         let before = ReplSession.opening(throwing: false)
         let parsed = ParsedFile.parse("\(before)\(entry)\n}", ReplSession.parseOptions)
@@ -1312,6 +1336,7 @@ final class ReplSession {
             waits = ReplSession.waits(body.node)
         }
 
+        var unkept = kept.unkept
         if !kept.names.isEmpty || waits && !kept.parts.isEmpty {
             last += 1
             var text = EntryText()
@@ -1333,7 +1358,14 @@ final class ReplSession {
             text.add(ReplSession.closing(throwing: throwing))
             let (checked, failed) = check(text, entry)
             if failed == none {
-                return (found: (checked: checked, names: kept.names), failed: none)
+                return (found: (checked: checked, names: kept.names, unkept: unkept), failed: none)
+            }
+
+            // Why nothing of it can stand outside: a name it lacks there,
+            // before what follows from that.
+            let errors = failed!.errors
+            if let error = errors.first(where: { $0.id == "S2002" }) ?? errors.first {
+                unkept.append(contentsOf: kept.names.values.sorted().map({ (name: $0, why: "outside it, \(error.message)") }))
             }
         }
 
@@ -1345,7 +1377,7 @@ final class ReplSession {
         text.add(bytes, 0, bytes.count)
         text.add((waits ? "\n})" : "") + ReplSession.closing(throwing: throwing))
         let (checked, failed) = check(text, entry)
-        return failed == none ? (found: (checked: checked, names: [:]), failed: none) : (found: none, failed: failed)
+        return failed == none ? (found: (checked: checked, names: [:], unkept: unkept), failed: none) : (found: none, failed: failed)
     }
 
     /// An entry's statements, with what of them is kept written outside its
@@ -1357,6 +1389,9 @@ final class ReplSession {
 
         /// The entries of names this one binds again, which it uses before.
         var earlier: Set<Int> = Set()
+
+        /// The names it binds that only its own code has, and why.
+        var unkept: (name: String, why: String)[] = []
 
         init() { }
 
@@ -1370,6 +1405,51 @@ final class ReplSession {
 
             var names: (name: SyntaxToken, path: String)[] = []
             return ReplSession.Kept.parts(local.declarator.pattern.node, "", &names) ? names : none
+        }
+
+        /// The names a statement binds for what follows it that are none of
+        /// 'bound's, as they are written, and why they are the entry's alone.
+        static fn unkept(by statement: SyntaxNode) -> (name: String, why: String)[] {
+            var names: String[] = []
+            var why = "bound by a 'guard'"
+            if let local = LocalDeclarationStatementSyntax.cast(statement) {
+                if ReplSession.Kept.bound(by: statement) != none {
+                    return []
+                }
+
+                ReplSession.Kept.bindings(local.declarator.pattern.node, bare: true, &names)
+                why = local.asyncKeyword != none ? "an 'async let' is the entry's alone" : local.usingKeyword != none ? "a 'using let' ends with the entry" : local.declarator.initializer == none ? "declared with no value" : "bound by a pattern of more than names"
+            } else if let unless = GuardStatementSyntax.cast(statement) {
+                for condition in unless.conditions {
+                    if let optional = OptionalBindingConditionSyntax.cast(condition.node) {
+                        ReplSession.Kept.bindings(optional.declarator.pattern.node, bare: true, &names)
+                    } else if let one = CasePatternConditionSyntax.cast(condition.node) {
+                        ReplSession.Kept.bindings(one.pattern.node, bare: false, &names)
+                    }
+                }
+            }
+
+            return names.map({ (name: $0, why: why) })
+        }
+
+        /// The names a pattern binds; one with no 'let' of its own where
+        /// 'bare'.
+        static fn bindings(_ pattern: SyntaxNode, bare: Bool, _ names: inout String[]) {
+            if let binding = BindingPatternSyntax.cast(pattern) {
+                if bare || binding.letOrVarKeyword != none {
+                    names.append(binding.identifier.text)
+                }
+            } else if let test = BindingTypeTestPatternSyntax.cast(pattern) {
+                names.append(test.identifier.text)
+            } else if let rest = RestPatternSyntax.cast(pattern), let name = rest.identifier {
+                names.append(name.text)
+            } else if let field = FieldPatternSyntax.cast(pattern), field.pattern == none {
+                names.append(field.nameToken.text)
+            } else if ExpressionSyntax.cast(pattern) == none {
+                for child in LanguageServer.childNodes(pattern) {
+                    ReplSession.Kept.bindings(child, bare: bare, &names)
+                }
+            }
         }
 
         static fn parts(_ pattern: SyntaxNode, _ path: String, _ names: inout (name: SyntaxToken, path: String)[]) -> Bool {
@@ -1485,6 +1565,7 @@ final class ReplSession {
                         text.add("\n")
                     })
                 } else {
+                    kept.unkept.append(contentsOf: ReplSession.Kept.unkept(by: node))
                     let whole = kept.copy(node, bytes, offset, start, end, later)
                     let waits = ReplSession.waits(node)
                     kept.parts.append({ text in

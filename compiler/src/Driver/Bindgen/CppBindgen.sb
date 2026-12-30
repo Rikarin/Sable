@@ -67,8 +67,15 @@ final class CppEnumInfo {
 struct CppFunctionInfo {
     let qualified: String
     let scope: String
-    let node: ClangNode
+    var node: ClangNode
     let file: String?
+}
+
+/// What is not bound whatever it is of, a template or a union: where it is, and why.
+struct CppLeftOut {
+    let qualified: String
+    let file: String?
+    let why: String
 }
 
 enum CppForm {
@@ -422,6 +429,12 @@ final class CppModel {
     var aliasesByName: [String: (ClangNode, String)] = [:]
     var functions: CppFunctionInfo[] = []
 
+    /// The templates, unions and variables no class has, which are not bound.
+    var leftOut: CppLeftOut[] = []
+
+    /// The first declaration of each function declared again, by the later one's id.
+    var firsts: [String: String] = [:]
+
     /// The 'operator|'s declared: an enum one is for is a set of flags.
     var ors: CppFunctionInfo[] = []
     var namespaces: Set<String> = Set()
@@ -516,6 +529,20 @@ final class CppModel {
             return
         }
 
+        if visible, let q = qualified {
+            let why: String? = match kind {
+                case "ClassTemplateDecl", "FunctionTemplateDecl", "TypeAliasTemplateDecl", "VarTemplateDecl" => "it is a template"
+                case "VarDecl"                                                                               => classes[scope] == none ? "it is a variable" : none
+                case "CXXRecordDecl"                                                                         => tag == "union" && ClangJson.has(node, "completeDefinition") && !ClangJson.has(node, "isImplicit") ? "it is a union" : none
+                default                                                                                      => none
+            }
+
+            // A class says its own function templates, with its methods.
+            if let reason = why, kind != "FunctionTemplateDecl" || classes[scope] == none, kind == "CXXRecordDecl" || ClangJson.string(node, "previousDecl") == none {
+                leftOut.append(CppLeftOut(qualified: q, file: at, why: reason))
+            }
+        }
+
         if kind == "ClassTemplateDecl", let q = qualified {
             // A template is not bound; what its pattern declares says whether a class derived from it is counted.
             for n in ClangJson.objects(node, "inner") {
@@ -552,6 +579,10 @@ final class CppModel {
         }
 
         if kind == "FunctionDecl", let q = qualified, visible {
+            if let previous = ClangJson.string(node, "previousDecl") {
+                firsts[ClangJson.id(node)] = firsts[previous] ?? previous
+            }
+
             functions.append(CppFunctionInfo(qualified: q, scope: scope, node: node, file: at))
             if name == "operator|" {
                 ors.append(CppFunctionInfo(qualified: q, scope: scope, node: node, file: at))
@@ -622,11 +653,28 @@ final class CppModel {
             info.bound = info.isPublic && chosen(info.qualified, info.file, bind, spaces, files)
         }
 
+        // A function declared again is the one it was, with the defaults either gives.
         var kept: CppFunctionInfo[] = []
+        var places: [String: Int] = [:]
         for f in functions {
-            if chosen(f.qualified, f.file, bind, spaces, files) {
+            if !chosen(f.qualified, f.file, bind, spaces, files) {
+                continue
+            }
+
+            let id = ClangJson.id(f.node)
+            let first = firsts[id] ?? id
+            if let place = places[first] {
+                if CppModel.defaults(f.node) > CppModel.defaults(kept[place].node) {
+                    kept[place].node = f.node
+                }
+            } else {
+                places[first] = kept.count
                 kept.append(f)
             }
+        }
+
+        for left in leftOut where chosen(left.qualified, left.file, bind, spaces, files) {
+            skipped.append("\(left.qualified): \(left.why)")
         }
 
         functions = kept
@@ -667,6 +715,25 @@ final class CppModel {
         }
 
         typeNames.formUnion(types.names)
+    }
+
+    /// How many of a function's parameters have a default.
+    static fn defaults(_ function: ClangNode) -> Int {
+        return ClangJson.objects(function, "inner").filter({ ClangJson.kind($0) == "ParmVarDecl" && ClangJson.has($0, "init") }).count
+    }
+
+    /// Why a function is not bound, whatever its types; none where that is
+    /// for them to say.
+    static fn unbound(_ function: ClangNode) -> String? {
+        if ClangJson.has(function, "explicitlyDeleted") || ClangJson.string(function, "explicitlyDefaulted") == "deleted" {
+            return "C++ has it deleted"
+        }
+
+        if (ClangJson.string(function, "name") ?? "").hasPrefix("operator") {
+            return "it is an operator"
+        }
+
+        return ClangJson.has(function, "variadic") ? "it takes any number of arguments ('...')" : none
     }
 
     // -- Types --------------------------------------------------------
@@ -1262,19 +1329,7 @@ final class CppModel {
             }
 
             // One C++ gives an operator| is a set of flags, any of which may be given together.
-            var flags = false
-            for o in ors {
-                for p in ClangJson.objects(o.node, "inner") {
-                    if ClangJson.kind(p) == "ParmVarDecl" {
-                        if let parameterType = ClangJson.get(p, "type"), type(parameterType, o.scope).enumInfo?.qualified == info.qualified {
-                            flags = true
-                        }
-
-                        break
-                    }
-                }
-            }
-
+            let flags = ors.contains(where: { firstEnum($0)?.qualified == info.qualified })
             sable.append("\n/// C++'s `\(info.qualified)`.\n\(flags ? "@flags\n" : "@derive(Equatable, Hashable, Debug)\n")public enum \(info.sableName): \(CppModel.enumBase(info.underlying)) {\n\(cases.build())}\n")
         }
 
@@ -1296,7 +1351,12 @@ final class CppModel {
         let scope = CppScope(typeNames)
         for function in functions {
             let name = ClangJson.string(function.node, "name") ?? ""
-            if ClangJson.string(function.node, "storageClass") == "static" || name.hasPrefix("operator") || ClangJson.has(function.node, "variadic") || ClangJson.has(function.node, "explicitlyDeleted") {
+            if let why = CppModel.unbound(function.node) ?? (ClangJson.string(function.node, "storageClass") == "static" ? "it is 'static', each file's own" : none) {
+                // A set of flags has its operators in Sable.
+                if !isOfFlags(function) {
+                    skipped.append("\(function.qualified): \(why)")
+                }
+
                 continue
             }
 
@@ -1315,6 +1375,26 @@ final class CppModel {
         }
 
         return CppBindings(sable: sable.build(), shim: shim.build())
+    }
+
+    /// The enum a function's first parameter is of.
+    fn firstEnum(_ function: CppFunctionInfo) -> CppEnumInfo? {
+        let first = ClangJson.objects(function.node, "inner").first(where: { ClangJson.kind($0) == "ParmVarDecl" })
+        guard let given = first, let parameterType = ClangJson.get(given, "type") else {
+            return none
+        }
+
+        return type(parameterType, function.scope).enumInfo
+    }
+
+    /// Whether it is one of the operators a `@flags` enum has in Sable.
+    fn isOfFlags(_ function: CppFunctionInfo) -> Bool {
+        let name = ClangJson.string(function.node, "name") ?? ""
+        guard ["operator|", "operator&", "operator^", "operator~"].contains(name), let of = firstEnum(function) else {
+            return false
+        }
+
+        return ors.contains(where: { firstEnum($0)?.qualified == of.qualified })
     }
 
     /// The name, with a '_' after it for each of the others it is one of.
@@ -1540,6 +1620,8 @@ final class CppModel {
         for member in members {
             if ClangJson.kind(member) == "AccessSpecDecl" {
                 access = ClangJson.string(member, "access") == "public"
+            } else if access && ClangJson.kind(member) == "FieldDecl" && (ClangJson.string(member, "name") ?? "").isEmpty && !ClangJson.has(member, "isBitfield") {
+                skipped.append("\(q): the members of its struct or union with no name")
             } else if access && !ClangJson.has(member, "isImplicit") {
                 visible.append(member)
                 visibleIds.insert(ClangJson.id(member))
@@ -1614,13 +1696,27 @@ final class CppModel {
         }
 
         for method in visible {
-            if ClangJson.kind(method) != "CXXMethodDecl" {
+            let methodKind = ClangJson.kind(method)
+            if methodKind != "CXXMethodDecl" {
+                if let other = ClangJson.string(method, "name"), methodKind == "CXXConversionDecl" || methodKind == "FunctionTemplateDecl" || methodKind == "UsingDecl" {
+                    skipped.append(methodKind == "UsingDecl" ? "\(q): its 'using \(other)', as what a base has is the base's" : "\(q)::\(other): it is \(methodKind == "CXXConversionDecl" ? "an operator" : "a template")")
+                }
+
                 continue
             }
 
             let methodName = ClangJson.string(method, "name") ?? ""
             // A count is the Sable object's to keep: AddRef and Release are not for its callers.
-            if methodName.hasPrefix("operator") || ClangJson.has(method, "explicitlyDeleted") || ClangJson.has(method, "variadic") || (isCounted && (methodName == "AddRef" || methodName == "Release")) {
+            if isCounted && (methodName == "AddRef" || methodName == "Release") {
+                continue
+            }
+
+            if let why = CppModel.unbound(method) {
+                // That a class is not assigned to is no function of it.
+                if methodName != "operator=" || !why.contains("deleted") {
+                    skipped.append("\(q)::\(methodName): \(why)")
+                }
+
                 continue
             }
 
@@ -1668,6 +1764,46 @@ final class CppModel {
             let firstEnd = Bindgen.scalarEnd(variableName, 0)
             let setter = "set" + Lexer.slice(variableName, 0, firstEnd).uppercased() + Lexer.slice(variableName, firstEnd, variableName.utf8Count)
             body.append("\n    /// `\(q)::\(variableName) = value`.\n    public static fn \(names.function(Bindgen.identifier(setter), alike(CppModel.sableType(variableType)), isStatic: true))(_ value: \(CppModel.sableType(variableType))) {\n        unsafe {\n            \(writeSymbol)(\(CppModel.sableArgument(variableType, value)))\n        }\n    }\n")
+        }
+
+        // A field of a number, a Bool or an enum: a property, read and written where it is.
+        for field in visible {
+            guard ClangJson.kind(field) == "FieldDecl", let fieldName = ClangJson.string(field, "name"), !fieldName.isEmpty else {
+                continue
+            }
+
+            let fieldType = type(ClangJson.get(field, "type") ?? CppModel.emptyNode, q)
+            if fieldType.arithmetic == none && fieldType.enumInfo == none {
+                let spelled = Bindgen.qualType(field)
+                let of = spelled.contains("(unnamed") || spelled.contains("(anonymous") ? "a type with no name" : "'\(spelled)'"
+                skipped.append("\(q)::\(fieldName): it is a field of \(of), and one of a number, 'bool' or an enum is all that is bound")
+                continue
+            }
+
+            let sableField = CppModel.sableType(fieldType)
+            let (cResult, sableC) = cResultOf(fieldType)
+            let place = "static_cast<\(q) *>(self)->\(fieldName)"
+            let readSymbol = symbol("\(q)_get_\(fieldName)")
+            shim.append("\nextern \"C\" \(cResult) \(readSymbol)(void *self) { return \(returnConversion(fieldType, place)); }\n")
+            externs.append("\n@extern(\"c\", \"\(readSymbol)\")\nunsafe fn \(readSymbol)(_ self_: RawPtr<Opaque>) -> \(sableC)\n")
+            body.append("\n    /// `\(q)::\(fieldName)`.\n    public var \(names.fresh(CppBindgen.lower(fieldName))): \(sableField) {\n        get {\n            unsafe {\n                return \(sableResult(fieldType, "\(readSymbol)(handle)"))\n            }\n        }\n")
+            if !fieldType.isFixed {
+                let writeSymbol = symbol("\(q)_set_\(fieldName)")
+                let (cParameter, sableParameter) = CppModel.cParameters(fieldType, CppNames(name: "value", count: "", lent: ""))[0]
+                shim.append("\nextern \"C\" void \(writeSymbol)(void *self, \(cParameter)) { \(place) = \(CppModel.argument(fieldType, CppNames(name: "value", count: "", lent: ""))); }\n")
+                externs.append("\n@extern(\"c\", \"\(writeSymbol)\")\nunsafe fn \(writeSymbol)(_ self_: RawPtr<Opaque>, \(sableParameter))\n")
+                body.append("        set {\n            unsafe {\n                \(writeSymbol)(handle, \(CppModel.sableArgument(fieldType, CppNames(name: "newValue", count: "", lent: ""))))\n            }\n        }\n")
+            }
+
+            body.append("    }\n")
+        }
+
+        for based in ClangJson.objects(info.node, "bases") where ClangJson.string(based, "access") == "public" {
+            let spelled = CppModel.baseSpelling(based)
+            let known = lookup(classes, spelled, info.scope)
+            if known?.bound != true {
+                skipped.append("\(q): what it has of its base '\(known?.qualified ?? spelled)', which is \(spelled.contains(character: '<') ? "a template" : "not bound")")
+            }
         }
 
         // A base, by the same object: what a function taking the base is given.

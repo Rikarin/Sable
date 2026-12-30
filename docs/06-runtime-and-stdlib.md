@@ -7918,6 +7918,8 @@ What crosses:
 - **At the edge**, `std::string` and `const char *` are `String`, and a
   `std::vector` of numbers is an array, copied each way. A `const char *` that
   C++ returns is a `String?`, `none` where it is null.
+- **A public field** of a number, a `bool` or an enum is a property, read and
+  written where it is; one that is `const` is only read.
 - **Static data members** are a function to read and one to write; a static
   object is named where it is, not copied.
 - **A name that is taken** — one of Sable's, of the binding's own (`handle`), or
@@ -7931,7 +7933,9 @@ What crosses:
 `--bind` names what to bind by qualified name (a namespace is all of it), so
 that a large library's subset is bound and the rest only read; without it, what
 the headers themselves declare. What is left out is listed at the end of the
-module with why: templates (`Ref<T>`, `std::function`), operators, pointers and
+module with why: templates (`Ref<T>`, `std::function`), operators, unions,
+variables that are no class's, fields of any other type, functions of any number
+of arguments, `static` or deleted, what a class has of a base that is not bound, pointers and
 references to numbers, a `std::string &` or `std::vector &` a function may
 write to, function pointers, `void *`, unbound types and private
 ones, a class passed by value that has no copy, a method of an object that is

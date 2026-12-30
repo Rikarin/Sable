@@ -113,6 +113,12 @@ or their folder are named (`sable lint .`, `sable doc .`), by `sable fmt`,
 and by `query` and `refactor` (#6198). A line ends with LF on every system
 (#6200).
 
+A folder named stands for every `.sb` file under it, but in `target/` and in
+hidden folders, whichever the command (#2900); for `check`, `test`, `bench` and
+`fuzz`, which make one program of them, without a package's manifest and its
+`generators/`. A file named twice, or beside a folder it is in, is taken once
+(#2851).
+
 **An empty answer** (#6197). A command that finds nothing to list, or nothing
 to do, says so in a line on standard error (`note: nothing is installed`,
 `Nothing to format`) and exits 0. `-q` leaves it out; with `--message-format

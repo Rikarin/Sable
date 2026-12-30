@@ -1,0 +1,197 @@
+module Main
+
+// Which '.sb' files a command takes that is given files and folders: 'fmt',
+// 'lint', 'fix', 'doc', 'check', 'test', 'bench', 'fuzz' and 'dump' ask here,
+// so that a folder stands for the same files in all of them (#2900) and a file
+// named twice is one (#2851). A package's own files are Workspace's.
+
+import Compiler.CodeGen
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+
+struct SourceFolders {
+    /// Whether a path given names nothing, each of which is said.
+    static fn saysMissing(_ paths: String[]) -> Bool {
+        var missing = false
+        for path in paths {
+            if !File.exists(path) && !Directory.exists(path) {
+                Lines.fail("no file or directory '\(path)'")
+                missing = true
+            }
+        }
+
+        return missing
+    }
+
+    /// The files the paths given name; none, having said which, when a path
+    /// names nothing or a folder cannot be read.
+    static fn files(named paths: String[]) -> String[]? {
+        if SourceFolders.saysMissing(paths) {
+            return none
+        }
+
+        var unread: String[] = []
+        let files = SourceFolders.files(paths, &unread)
+        return SourceFolders.saysUnread(unread) ? none : files
+    }
+
+    /// Whether a folder could not be read, each of which is said.
+    static fn saysUnread(_ unread: String[]) -> Bool {
+        for problem in unread {
+            Lines.fail(problem)
+        }
+
+        return !unread.isEmpty
+    }
+
+    /// The files the paths name: a file given, and every source file under a
+    /// folder ('walk'), in a stable order, each once and as every command
+    /// names it (BuildCommand.shown, #6199); and in 'unread' why, for each
+    /// folder that cannot be read.
+    static fn files(_ paths: String[:], _ unread: inout String[]) -> String[] {
+        var files: String[] = []
+        for path in paths {
+            if Directory.exists(path) {
+                SourceFolders.walk(path, &files, &unread)
+            } else if File.exists(path) {
+                files.append(BuildCommand.shown(path))
+            }
+        }
+
+        return SourceFolders.once(files)
+    }
+
+    /// The files without those named before, however each is written: by
+    /// their whole paths, whose letters' case is no matter on Windows, as it
+    /// is none to its files.
+    static fn once(_ files: String[]) -> String[] {
+        var seen = Set<String>()
+        return files.filter { file in
+            let path = SourcePath.full(file)
+            return seen.insert(PathStyle.native == .Windows ? path.lowercased() : path)
+        }
+    }
+
+    /// The files of a program a folder given stands for ('program'), of
+    /// which there is one at least; none, having said why, where there is
+    /// none or a folder cannot be read.
+    static fn program(named folder: String) -> String[]? {
+        var unread: String[] = []
+        let files = SourceFolders.program(under: folder, &unread)
+        if SourceFolders.saysUnread(unread) {
+            return none
+        }
+
+        if files.isEmpty {
+            Lines.fail("no .sb files under '\(folder)'")
+            return none
+        }
+
+        return files
+    }
+
+    /// Every source file under a folder that is of a program: not a package's
+    /// manifest or its generators ('isPackages'), but where 'whole' asks for
+    /// them too, and what a snapshot case of theirs holds. By their paths, as
+    /// the system orders them.
+    static fn program(under folder: String, whole: Bool = false, _ unread: inout String[]) -> String[] {
+        var files: String[] = []
+        SourceFolders.walk(folder, whole: whole, &files, &unread)
+        if !whole {
+            files = files.filter { !SourceFolders.isPackages($0, under: folder) }
+        }
+
+        #if os(windows)
+        files.sort(by: { $0.replacing("/", with: "\\") < $1.replacing("/", with: "\\") })
+        #else
+        files.sort()
+        #endif
+        return files
+    }
+
+    /// Whether a file under a folder is a package's own and no part of a
+    /// program: a manifest, which is evaluated alone, or a generator.
+    static fn isPackages(_ path: String, under folder: String) -> Bool {
+        let relative = SourcePath.shown(path, from: folder)
+        let name = Path.fileName(relative)
+        return name == ManifestFiles.packageFile || name == ManifestFiles.workspaceFile || relative.hasPrefix("generators/") || relative.contains("/generators/")
+    }
+
+    /// A folder's '.sb' files, then its folders', each in ordinal order, but
+    /// for what is no one's source: 'target/', which a build wrote, hidden
+    /// folders, and, unless 'whole', what a generator's snapshot case expects
+    /// ('isSnapshot').
+    static fn walk(_ folder: String, whole: Bool = false, _ files: inout String[], _ unread: inout String[]) {
+        var names: String[] = []
+        var folders: String[] = []
+        do {
+            for try entry in try Directory.entries(folder) {
+                let name = entry.name
+                if entry.isDirectory {
+                    folders.append(name)
+                } else if SourceFolders.isSource(name) {
+                    names.append(name)
+                }
+            }
+        } catch {
+            unread.append("cannot read '\(folder)': \(ErrorText.reason(error))")
+            return
+        }
+
+        names.sort()
+        folders.sort()
+        let shown = BuildCommand.shown(folder)
+        for name in names {
+            files.append(shown == "." ? name : shown.hasSuffix("/") ? shown + name : "\(shown)/\(name)")
+        }
+
+        for name in folders {
+            if name == "target" || name.hasPrefix(".") || !whole && SourceFolders.isSnapshot(folder, name) {
+                continue
+            }
+
+            SourceFolders.walk(SourceFolders.combine(folder, name), whole: whole, &files, &unread)
+        }
+    }
+
+    /// Whether 'name' in 'directory' is a generator snapshot case's
+    /// 'expected/' (docs/08 §8.8): what the generators wrote, held as they
+    /// wrote it, not to the formatter.
+    static fn isSnapshot(_ directory: String, _ name: String) -> Bool {
+        let tests = Path.directory(directory)
+        return name == "expected" && Path.fileName(tests) == "tests" && Path.fileName(Path.directory(tests)) == "generators"
+    }
+
+    /// Whether '*.sb' matches the name, as Windows matches it there: with
+    /// case ignored.
+    static fn isSource(_ name: String) -> Bool {
+        #if os(windows)
+        return name.lowercased().hasSuffix(".sb")
+        #else
+        return name.hasSuffix(".sb")
+        #endif
+    }
+
+    /// Path.Combine: the name after the directory and the system's
+    /// separator, unless the directory ends in one.
+    static fn combine(_ directory: String, _ name: String) -> String {
+        if directory.isEmpty {
+            return name
+        }
+
+        #if os(windows)
+        if directory.hasSuffix("/") || directory.hasSuffix("\\") {
+            return directory + name
+        }
+
+        return directory + "\\" + name
+        #else
+        if directory.hasSuffix("/") {
+            return directory + name
+        }
+
+        return directory + "/" + name
+        #endif
+    }
+}

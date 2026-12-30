@@ -258,6 +258,12 @@ async function debugTests(controller, packages, request, token) {
       const harness = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "sable-debug-")), "harness");
       run.appendOutput(`Building the tests of ${root} with debug information...\r\n`);
       const built = await sable.run(["test", "-g", "--output", harness], { cwd: root, token });
+      if (token.isCancellationRequested) {
+        // Stopped: the build did not fail, whatever its exit code.
+        tests.forEach((test) => run.skipped(test));
+        break;
+      }
+
       if (built.code !== 0) {
         const message = new vscode.TestMessage((built.stderr || built.stdout).trim() || `sable test exited with ${built.code}`);
         tests.forEach((test) => run.errored(test, message));
@@ -270,37 +276,77 @@ async function debugTests(controller, packages, request, token) {
           break;
         }
 
-        const name = test.id.slice(root.length + 2);
         run.started(test);
-        const ended = new Promise((resolve) => {
-          const watch = vscode.debug.onDidTerminateDebugSession((session) => {
-            if (session.configuration?.sableTest === test.id) {
-              watch.dispose();
-              resolve(undefined);
-            }
-          });
-        });
-        const started = await vscode.debug.startDebugging(folder, {
-          type: "sable",
-          request: "launch",
-          name: `Debug ${name}`,
-          program: harness,
-          args: ["--run-test", name],
-          cwd: root,
-          sableTest: test.id,
-        });
-        if (!started) {
+        if (!(await debugTest(folder, test.id, harness, test.id.slice(root.length + 2), root, token))) {
           run.errored(test, new vscode.TestMessage("the debugger did not start"));
           continue;
         }
 
-        await ended;
         // Whether it passed is the debugger's to show; the run only says it ran.
         run.skipped(test);
       }
     }
   } finally {
     run.end();
+  }
+}
+
+/**
+ * Debugs one test in the harness, until its session ends, or the run is
+ * stopped, which stops the session.
+ * @param {vscode.WorkspaceFolder | undefined} folder
+ * @param {string} id The test's item's, by which its session is known.
+ * @param {string} harness
+ * @param {string} name
+ * @param {string} cwd
+ * @param {vscode.CancellationToken} token
+ * @returns {Promise<boolean>} Whether the debugger started, or was stopped before it could.
+ */
+async function debugTest(folder, id, harness, name, cwd, token) {
+  /** @type {vscode.DebugSession | undefined} */
+  let session;
+  /** @type {() => void} */
+  let end = () => {};
+  /** @type {Promise<void>} */
+  const ended = new Promise((resolve) => (end = resolve));
+  // A session may be there only after Stop was pressed: it is stopped then.
+  const stopIfAsked = () => {
+    if (session && token.isCancellationRequested) {
+      vscode.debug.stopDebugging(session);
+      end();
+    }
+  };
+  const watches = [
+    vscode.debug.onDidStartDebugSession((started) => {
+      if (started.configuration?.sableTest === id) {
+        session = started;
+        stopIfAsked();
+      }
+    }),
+    vscode.debug.onDidTerminateDebugSession((terminated) => {
+      if (terminated.configuration?.sableTest === id) {
+        end();
+      }
+    }),
+    token.onCancellationRequested(stopIfAsked),
+  ];
+  try {
+    const started = await vscode.debug.startDebugging(folder, {
+      type: "sable",
+      request: "launch",
+      name: `Debug ${name}`,
+      program: harness,
+      args: ["--run-test", name],
+      cwd,
+      sableTest: id,
+    });
+    if (started) {
+      await ended;
+    }
+
+    return started || token.isCancellationRequested;
+  } finally {
+    watches.forEach((watch) => watch.dispose());
   }
 }
 

@@ -217,6 +217,10 @@ async function build(context, folder, configuration, token) {
   const messages = root ? messagesIn(result.stdout) : [];
   output.append(root ? messages.map(shown).join("") : result.stdout);
   output.append(result.stderr);
+  if (token?.isCancellationRequested) {
+    return undefined; // Stopped by the user: the build did not fail.
+  }
+
   if (result.code !== 0) {
     output.show(true);
     vscode.window.showErrorMessage("Sable: the build failed; the output says why.");

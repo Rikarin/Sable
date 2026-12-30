@@ -1039,7 +1039,7 @@ test("the Test Explorer lists a package's tests and reports a run", { skip: !pos
   assert.deepEqual(tests[0].tags.map((t) => t.id), ["fast"]);
 
   const profile = controller.profiles.find((p) => p.isDefault);
-  await profile.handler({ include: undefined, exclude: [] }, { isCancellationRequested: false, onCancellationRequested: () => {} });
+  await profile.handler({ include: undefined, exclude: [] }, cancellation().token);
   const run = controller.runs[0];
   assert.ok(run.ended);
   const outcome = (id) => run.events.filter((e) => e.id === `${root}::${id}` && !["enqueued", "started"].includes(e.event)).map((e) => e.event);
@@ -1100,7 +1100,7 @@ exit 1
   assert.deepEqual(list(parses).map((t) => t.label), ['("a.b (c)", 1.5)', '("", 0)', '("c", 2)']);
 
   const profile = controller.profiles.find((p) => p.isDefault);
-  const token = { isCancellationRequested: false, onCancellationRequested: () => {} };
+  const token = cancellation().token;
   await profile.handler({ include: [parses], exclude: [] }, token);
   assert.deepEqual(fs.readFileSync(path.join(root, "arguments"), "utf8").trim().split("\n"), ["test", 'Demo.S.parses("a.b (c)", 1.5)', 'Demo.S.parses("", 0)', 'Demo.S.parses("c", 2)', "--exact", "--json"]);
   const run = controller.runs[0];
@@ -1126,7 +1126,7 @@ test("the Test Explorer debugs a test in a harness built with debug information"
   const tests = [];
   packageItem[0].children.forEach((suite) => suite.children.forEach((item) => tests.push(item)));
   const fails = tests.find((t) => t.label === "fails");
-  await debug.handler({ include: [fails], exclude: [] }, { isCancellationRequested: false, onCancellationRequested: () => {} });
+  await debug.handler({ include: [fails], exclude: [] }, cancellation().token);
 
   assert.equal(recorded.started.length, 1);
   const { configuration } = recorded.started[0];
@@ -1222,7 +1222,7 @@ test("the Coverage profile runs the selected tests with --coverage and reports e
   controller.items.forEach((item) => packageItem.push(item));
   const tests = [];
   packageItem[0].children.forEach((suite) => suite.children.forEach((item) => tests.push(item)));
-  await profile.handler({ include: [tests.find((t) => t.label === "adds")], exclude: [] }, { isCancellationRequested: false, onCancellationRequested: () => {} });
+  await profile.handler({ include: [tests.find((t) => t.label === "adds")], exclude: [] }, cancellation().token);
 
   const run = controller.runs[0];
   assert.ok(run.ended);
@@ -1514,4 +1514,77 @@ test("debugging the tests of several packages passes one without tests by", asyn
   await controller.profiles.find((p) => p.kind === 2).handler({ include: undefined, exclude: [] }, cancellation().token);
   assert.deepEqual(recorded.started.map((s) => s.configuration.args[1]), ["T.one", "T.two"]);
   assert.ok(controller.runs[0].ended);
+});
+
+test("Stop ends the debug session of a test, and the run", async () => {
+  const root = tree({ "package.sb": PACKAGE });
+  debuggable(root, ["T.hangs", "T.next"]);
+  /** @type {any} */
+  const world = { folders: [root], settings: { "sable.path": process.execPath } };
+  const { modules, recorded } = load(world);
+  modules.testing.register(context(root));
+  const [controller] = recorded.controllers;
+  await controller.resolveHandler(undefined);
+  const debug = async (stop) => {
+    await controller.profiles.find((p) => p.kind === 2).handler({ include: undefined, exclude: [] }, stop.token);
+    const run = controller.runs.pop();
+    assert.ok(run.ended);
+    assert.equal(recorded.debugListeners() + stop.listeners.size, 0, "nothing listens on");
+    return run.events.map((e) => `${e.event} ${e.id.slice(root.length + 2)}`);
+  };
+
+  // While it runs.
+  let stop = cancellation();
+  world.debugging = (_session, start) => {
+    start();
+    setImmediate(stop.cancel);
+    return true;
+  };
+  assert.deepEqual(await debug(stop), ["started T.hangs", "skipped T.hangs"]);
+  assert.deepEqual(recorded.stopped.map((s) => s.configuration.args[1]), ["T.hangs"]);
+
+  // Before the session is there: stopped as it starts.
+  stop = cancellation();
+  world.debugging = (_session, start) => {
+    stop.cancel();
+    setImmediate(start);
+    return true;
+  };
+  assert.deepEqual(await debug(stop), ["started T.hangs", "skipped T.hangs"]);
+  assert.equal(recorded.stopped.length, 2);
+
+  // A debugger that does not start: an error, and the next test's turn.
+  world.debugging = () => false;
+  assert.deepEqual(await debug(cancellation()), ["started T.hangs", "errored T.hangs", "started T.next", "errored T.next"]);
+  assert.equal(recorded.stopped.length, 2);
+});
+
+test("a build stopped before the tests are debugged leaves them skipped, not failed", async () => {
+  const root = tree({ "package.sb": PACKAGE });
+  const calls = debuggable(root, ["T.one", "T.two"]);
+  const { modules, recorded } = load({ folders: [root], settings: { "sable.path": process.execPath }, extensions: ["llvm-vs-code-extensions.lldb-dap"] });
+  modules.testing.register(context(root));
+  modules.debug.register(context(scratch("sable-stop-")));
+  const [controller] = recorded.controllers;
+  await controller.resolveHandler(undefined);
+
+  // A build that does not end by itself.
+  const hang = "setInterval(() => {}, 1000);";
+  fs.appendFileSync(path.join(root, "test"), hang);
+  const stop = cancellation();
+  const ended = controller.profiles.find((p) => p.kind === 2).handler({ include: undefined, exclude: [] }, stop.token);
+  await until(() => calls().some((c) => c.includes("--output")));
+  stop.cancel();
+  await ended;
+  assert.deepEqual(controller.runs[0].events.map((e) => e.event), ["skipped", "skipped"]);
+  assert.equal(recorded.started.length, 0);
+
+  // The debugger's own build, too.
+  const builds = answering(root, { build: hang });
+  const other = cancellation();
+  const resolved = recorded.debugProviders[0].provider.resolveDebugConfigurationWithSubstitutedVariables(undefined, { type: "sable", request: "launch", name: "x", package: root }, other.token);
+  await until(() => builds().length > 0);
+  other.cancel();
+  assert.equal(await resolved, undefined);
+  assert.deepEqual(recorded.messages, []);
 });

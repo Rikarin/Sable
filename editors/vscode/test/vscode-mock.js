@@ -269,6 +269,7 @@ function createTestController(id, label) {
 function create(world = {}) {
   /** @type {Set<(session: { configuration: unknown }) => void>} */
   const terminated = new Set();
+  const sessionStarts = new EventEmitter();
   const recorded = {
     commands: new Map(),
     executed: [],
@@ -277,6 +278,9 @@ function create(world = {}) {
     debugProviders: [],
     debugTrackers: new Map(),
     started: [],
+    // Debug sessions stopped, and how many listen for one's end.
+    stopped: [],
+    debugListeners: () => terminated.size + sessionStarts.listeners.length,
     codeLensProviders: [],
     codeActionProviders: [],
     messages: [],
@@ -516,12 +520,24 @@ function create(world = {}) {
     debug: {
       registerDebugConfigurationProvider: (type, provider, trigger) => (recorded.debugProviders.push({ type, provider, trigger }), new Disposable()),
       registerDebugAdapterTrackerFactory: (type, factory) => (recorded.debugTrackers.set(type, factory), new Disposable(() => recorded.debugTrackers.delete(type))),
-      // A session ends as soon as it starts: what was started is recorded.
+      // A session ends as soon as it starts, unless `world.debugging(session)` is there: that
+      // answers whether it started, and the session ends when it is stopped. What was started is recorded.
       startDebugging: async (folder, configuration) => {
         recorded.started.push({ folder, configuration });
-        setImmediate(() => terminated.forEach((listener) => listener({ configuration })));
+        const session = { configuration };
+        if (world.debugging) {
+          return world.debugging(session, () => sessionStarts.fire(session));
+        }
+
+        sessionStarts.fire(session);
+        setImmediate(() => terminated.forEach((listener) => listener(session)));
         return true;
       },
+      stopDebugging: async (session) => {
+        recorded.stopped.push(session);
+        terminated.forEach((listener) => listener(session));
+      },
+      onDidStartDebugSession: sessionStarts.event,
       onDidTerminateDebugSession: (listener) => {
         terminated.add(listener);
         return new Disposable(() => terminated.delete(listener));

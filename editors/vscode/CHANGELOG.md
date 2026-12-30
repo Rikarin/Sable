@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Stop ends the debug session of a test, and a build that was stopped is not reported as failed.
 - The Debug test profile goes on past a package without tests.
 - **Run** and **Debug** above `main` in `src/bin/tool.sb` run that program; on another file of a
   package with several, they ask which.

@@ -157,7 +157,8 @@ function run(args, options = {}) {
     child.stderr.setEncoding("utf8").on("data", (chunk) => (stderr += chunk));
     child.on("error", (error) => reject(notFound(error, options.cwd)));
     child.on("close", (code) => resolve({ code, stdout, stderr }));
-    options.token?.onCancellationRequested(() => child.kill());
+    const stop = options.token?.onCancellationRequested(() => child.kill());
+    child.on("close", () => stop?.dispose());
     if (options.input !== undefined) {
       child.stdin.end(options.input);
     } else {
@@ -179,7 +180,8 @@ function stream(args, options) {
     child.stderr.setEncoding("utf8").on("data", options.onOutput);
     child.on("error", (error) => reject(notFound(error, options.cwd)));
     child.on("close", resolve);
-    options.token?.onCancellationRequested(() => child.kill());
+    const stop = options.token?.onCancellationRequested(() => child.kill());
+    child.on("close", () => stop?.dispose());
   });
 }
 

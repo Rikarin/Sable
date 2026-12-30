@@ -570,7 +570,8 @@ of which several members are left stays whole.
 
 `@frozen` unions promise never to gain a case, so downstream modules may match
 them exhaustively without `default`. Non-`@frozen` public unions require a
-`default` in other modules — this is the library-evolution escape valve and it
+`default` in other modules, and a `do` whose catches name each case of one a
+plain `catch` (S3033) — this is the library-evolution escape valve and it
 is worth having from day one.
 
 ---

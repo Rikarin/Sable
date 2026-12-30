@@ -173,6 +173,15 @@ public final class Parser {
     /// others does not read the innermost again and again (bracketEnd).
     var bracketEnds: Dictionary<Int, Int> = [:]
 
+    /// Where the '<' at a place closes, as that of type arguments before a
+    /// record literal's '{' does (anglesEnd): found for all within one at
+    /// once, as 'bracketEnds' is.
+    var angleEnds: Dictionary<Int, GroupEnd> = [:]
+
+    /// Where the '{' at a place closes (braceEnd), by twice the place, and
+    /// one more where a statement's end within it ends the look.
+    var braceEnds: Dictionary<Int, GroupEnd> = [:]
+
     /// The holes of interpolated strings a lookahead has read, by where each
     /// starts. A lookahead into 'a["\([b["\(…"' reads all that follows,
     /// and what it remembers of a hole is the hole's own parser's, gone with
@@ -1746,12 +1755,11 @@ public final class Parser {
 
             // 'Box<Int> { … }' names a constructed type.
             if peekKind(offset) == .LessToken {
-                let past = skipBalancedAngles(offset)
-                if past < 0 {
+                guard let end = anglesEnd(offset) else {
                     return false
                 }
 
-                offset = past
+                offset = end + 1
             }
 
             if peekKind(offset) == .OpenBraceToken {
@@ -1771,27 +1779,57 @@ public final class Parser {
         }
     }
 
-    /// The offset past a balanced group of angle brackets, or -1.
-    fn skipBalancedAngles(_ offset: Int) -> Int {
-        var depth = 0
-        for i in offset..<offset + 64 {
-            let kind = peekKind(i)
-            if kind == .LessToken {
-                depth += 1
-            } else if kind == .GreaterToken {
-                depth -= 1
-            } else if kind == .GreaterGreaterToken {
-                depth -= 2
-            } else if kind == .EndOfFile || kind == .OpenBraceToken || kind == .SemicolonToken {
-                return -1
-            }
-
-            if depth <= 0 {
-                return i + 1
-            }
+    /// The offset of the '>' or '>>' that closes the '<' at an offset; none
+    /// where a brace, a ')' or ']' that opened before it, or the statement's
+    /// end comes first. One look answers for each '<' it goes past, so a
+    /// list of comparisons, none of which a '>' closes, is read once.
+    fn anglesEnd(_ offset: Int) -> Int? {
+        let start = index + offset
+        if angleEnds[start] == none {
+            scanAngles(start)
         }
 
-        return -1
+        guard let end = angleEnds[start] else {
+            return none
+        }
+
+        noteRead(end.at)
+        return end.closes ? end.at - index : none
+    }
+
+    /// Finds where the '<' at a place closes, and each within it.
+    fn scanAngles(_ start: Int) {
+        var open: Int[] = []
+        var brackets = 0
+        var at = start
+        while true {
+            let token = tokens[at]
+            let kind = token.syntaxKind
+            if kind == .LessToken {
+                open.append(at)
+            } else if kind == .GreaterToken || kind == .GreaterGreaterToken {
+                angleEnds[open.removeLast()] = GroupEnd(at: at, closes: true)
+                if kind == .GreaterGreaterToken && !open.isEmpty {
+                    angleEnds[open.removeLast()] = GroupEnd(at: at, closes: true)
+                }
+            } else if kind == .OpenParenToken || kind == .OpenBracketToken {
+                brackets += 1
+            } else if kind == .CloseParenToken || kind == .CloseBracketToken {
+                brackets -= 1
+            }
+
+            let stops = kind == .OpenBraceToken || kind == .CloseBraceToken || kind == .EndOfFile || token.terminatesStatement
+            if open.isEmpty || brackets < 0 || stops {
+                break
+            }
+
+            at += 1
+        }
+
+        readAgain += at - start + 1
+        for unclosed in open {
+            angleEnds[unclosed] = GroupEnd(at: at, closes: false)
+        }
     }
 
     fn parseFieldInitializer() -> GreenNode {

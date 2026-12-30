@@ -112,3 +112,94 @@ fn opensTypeArguments(_ source: String) -> Bool {
 fn typeArgumentsAreToldFromComparisons(_ source: String, _ yes: Bool) {
     expect(opensTypeArguments(source) == yes, "\(source)")
 }
+
+/// The codes of what is wrong in the text, read as a statement.
+fn statementErrors(_ source: String) -> String {
+    return Parser.parsePiece(source, as: .Statement, .host).diagnostics.map({ $0.code.id }).joined(separator: " ")
+}
+
+// Where a '{' opens a statement's body, a closure before it is one however
+// long it is (#6723): said once, and nothing after it.
+@test(arguments: [1, 84, 85, 86, 3_000])
+fn aClosureBeforeABodyIsOneHoweverLongItIs(_ terms: Int) {
+    let sum = "x + ".repeated(terms) + "x"
+    expect(statementErrors("if xs.contains { x in \(sum) > 3 } { }") == "S1020")
+    expect(statementErrors("while xs.contains { x in \(sum) > 3 } { }") == "S1020")
+    expect(statementErrors("match xs.map { x in \(sum) } { case _ => 1 }") == "S1020")
+    expect(statementErrors("for y in xs.map { x in \(sum) } { }") == "S1020")
+    expect(statementErrors("guard xs.contains { x in\n \(sum) > 3\n } else { return }") == "S1020")
+    // A body of as many tokens is one.
+    expect(statementErrors("if a { \(sum) }") == "")
+    expect(statementErrors("if a {\n \(sum) }") == "")
+}
+
+/// What reading the text as a statement reads again.
+fn statementReadAgain(_ source: String) -> Int {
+    let parser = Parser.over(source, .host)
+    _ = parser.parseStatement()
+    return parser.readAgain
+}
+
+// Of braces in braces, each may be a closure before a body: one look tells
+// all of them, on a line and, for a 'guard', over lines.
+@test(arguments: ["if f { ", "while f { ", "guard f { ", "guard f {\n", "if f { guard f { ", "match f { "])
+fn bracesBeforeABodyAreLookedThroughOnce(_ turn: String) {
+    let tail = "x + ".repeated(4_000) + "x"
+    let depth = 60 / turn.split(separator: '{').count
+    let open = turn.repeated(depth) + tail
+    expect(statementReadAgain(open) < 5 * 8_000, "unclosed")
+    expect(statementReadAgain(open + " }".repeated(turn.split(separator: '{').count * depth)) < 5 * 8_000, "closed")
+}
+
+/// Whether the text is one record literal, with nothing wrong in it.
+fn onlyRecord(_ source: String) -> Bool {
+    let parsed = Parser.parsePiece(source, as: .Expression, .host)
+    return parsed.diagnostics.isEmpty && parsed.root.isKind(.RecordExpression)
+}
+
+// So are a record literal's type arguments (#6724).
+@test(arguments: [1, 30, 31, 32, 3_000])
+fn aRecordLiteralIsOneHoweverLongItsTypeArgumentsAre(_ count: Int) {
+    let types = String[](repeating: "Int", count: count).joined(separator: ", ")
+    expect(onlyRecord("Box<(\(types))> { a: 1 }"))
+    expect(onlyRecord("Box<\(types)> { }"))
+    expect(onlyRecord("Box<\n    \(types)\n> { a: 1 }"))
+    expect(onlyRecord("Box<\(types), List<Set<Int>>>.Inner<(\(types)) -> Int> { a: 1 }"))
+}
+
+// Of lists in lists and of comparisons nothing closes, one look tells each.
+@test
+fn anglesAreLookedThroughOnce() {
+    let nested = "A<".repeated(100) + "(" + "Int, ".repeated(4_000) + "Int)" + ">".repeated(100)
+    expect(onlyRecord(nested + " { a: 1 }"))
+    expect(readAgain(nested + " { a: 1 }") < 10 * 8_000)
+    expect(readAgain("f(" + "a < b, ".repeated(4_000) + "c)") < 10 * 8_000)
+    expect(readAgain("(a < ".repeated(100) + "b, ".repeated(4_000) + "c") < 10 * 8_000)
+}
+
+// A comparison is asked about up to its statement's end, so that what comes
+// after is no part of what its parse read.
+@test
+fn aComparisonIsReadNoFurtherThanItsStatement() {
+    let read = ["<", "+"].map({ sign in
+        let parser = Parser.over("a \(sign) b\n" + "c\n".repeated(50) + "d > E { }\n", .host)
+        _ = parser.parseStatement()
+        return parser.highestRead
+    })
+
+    expect(read[0] == read[1])
+}
+
+// And the arguments of an accessor's attribute.
+@test(arguments: [1, 31, 32, 3_000])
+fn anAccessorsAttributeIsPassedHoweverLongItsArgumentsAre(_ count: Int) {
+    let numbers = String[](repeating: "1", count: count).joined(separator: ", ")
+    let text = "var x: Int = f { @inline(\(numbers)) get { 1 } }"
+    let short = Parser.over("var x: Int = f { @inline(1) get { 1 } }", .host)
+    let long = Parser.over(text, .host)
+    short.index = 6
+    long.index = 6
+    expect(short.isAccessorBlockAhead())
+    expect(long.isAccessorBlockAhead())
+    expect(long.readAgain <= 2 * count + 1)
+}

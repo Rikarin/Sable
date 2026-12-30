@@ -8,7 +8,8 @@ tools/lsp-bench.py takes no times of; what tools/ci/select.py runs a change
 on; how tools/compiler-tests.py sends a console event; how tools/spelling/ respells files and
 a branch's commits; what tools/conformance/grpc/run.py makes of a client that ends early; what
 tools/conformance/http/run.py makes of a report with nothing in it;
-what tools/conformance/compression/run.py makes of a compressor that fails;
+what tools/conformance/compression/run.py makes of a compressor that fails, and
+the conformance scripts of data that is not there;
 what tools/bench/compare.py makes of a time the system measures as 0, and what
 fails its comparison with a base; and what
 tools/bench/sizes.py reads of a program's file, and which growth it fails.
@@ -771,6 +772,94 @@ class ACompressorThatFailsAtOneLevel(unittest.TestCase):
         self.assertEqual(self.tallied(None), [[10, 0], [10, 0]])
         self.assertEqual(self.tallied(5), [[9, 1], [10, 0]])
         self.assertEqual(self.tallied(0), [[9, 1], [10, 0]])
+
+
+class DataThatIsNotThere(unittest.TestCase):
+    """#4223: a conformance script that found no case ended with 0."""
+
+    # Loaded as what each script imports it as, so that all share it.
+    common = load("conformance/common.py")
+
+    def finished(self, tally):
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said), self.assertRaises(SystemExit) as end:
+            tally.finish()
+        return end.exception.code, said.getvalue()
+
+    def run_script(self, path, *arguments, answer=lambda line: ""):
+        """A script's exit code and what it says, with no program built: each request is given `answer`'s."""
+        said = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", newline="\n")
+        with (
+            mock.patch.object(self.common, "build", lambda program: program),
+            mock.patch.object(self.common, "ask", lambda program, lines: [answer(line) for line in lines]),
+            mock.patch.object(sys, "argv", [path, *map(str, arguments)]),
+            contextlib.redirect_stdout(said), contextlib.redirect_stderr(said),
+            self.assertRaises(SystemExit) as end,
+        ):
+            script = load("conformance/" + path)
+            # Some run as they are loaded, and end there; some are given their arguments.
+            sys.exit(script.main([str(argument) for argument in arguments]) if script.main.__code__.co_argcount else script.main())
+        said.seek(0)
+        return end.exception.code, said.read()
+
+    def test_a_tally_of_nothing_fails(self):
+        code, said = self.finished(self.common.Tally())
+        self.assertEqual(code, 1)
+        self.assertIn("no case was found", said)
+
+    def test_a_suite_that_is_not_there_is_named_and_is_no_case(self):
+        tally, asked = self.common.Tally(), []
+        tally.suites(asked, {"One": lambda: None, "Two": lambda: None})
+        code, said = self.finished(tally)
+        self.assertEqual(code, 1)
+        self.assertRegex(said, r"One +0 passed +0 failed +1 skipped  \(1 not there\)\nTwo ")
+        # Beside a suite that is, it is a skip like the rest.
+        for there in (lambda: asked.append("a case"), lambda: tally.skip("Two", "for its size")):
+            tally = self.common.Tally()
+            tally.suites(asked, {"One": lambda: None, "Two": there})
+            self.assertEqual(set(tally.parts), {"One"} | ({"Two"} if tally.count() == 2 else set()))
+        self.assertEqual(self.finished(tally)[0], 0)
+
+    def test_a_tally_whose_every_case_is_skipped_passes(self):
+        tally = self.common.Tally()
+        tally.skip("WebP", "no dwebp on PATH")
+        self.assertEqual(self.finished(tally)[0], 0)
+
+    def test_the_scripts_say_so(self):
+        with tempfile.TemporaryDirectory() as directory:
+            nowhere, empty = pathlib.Path(directory, "nowhere"), pathlib.Path(directory, "empty")
+            empty.mkdir()
+            (empty / "index.json").write_text("{}", encoding="utf-8")
+            (empty / "xmlconf.xml").write_text("<TESTSUITE></TESTSUITE>", encoding="utf-8")
+            (empty / "TESTS").mkdir()
+            # Two cases by their submitter: one the library is known not to do, one compared by hand.
+            (empty / "TESTS" / "catalog.xml").write_text(
+                "<s><test-catalog submitter='S'><major-path>m</major-path>" + "".join(
+                    f"<test-case id='{name}'><file-path>f</file-path><scenario operation='standard'><output-file compare='manual'>o</output-file></scenario></test-case>"
+                    for name in ("sort_sort08", "other")) + "</test-catalog></s>", encoding="utf-8")
+            for path, *arguments in (
+                ("ciphers/run.py", empty), ("crypto/run.py", nowhere), ("csv/run.py", nowhere), ("yaml/run.py", nowhere), ("protobuf/run.py", empty),
+                ("publickey/run.py", empty), ("pqc/run.py", empty), ("json/run.py", nowhere), ("jsonschema/run.py", nowhere),
+                ("drawing/font.py", "check"), ("drawing/font.py", "subsets"), ("drawing/svg.py", nowhere), ("drawing/shape.py", nowhere),
+                ("websocket/report.py", empty), ("xml/run.py", empty), ("xml/xslt-run.py", empty, "--only", "misspelled"),
+            ):
+                with self.subTest(script=path):
+                    code, said = self.run_script(path, *arguments)
+                    self.assertEqual(code, 1, said)
+                    self.assertIn("no case was found", said)
+            code, said = self.run_script("crypto/run.py", nowhere)
+            for suite in ("ACVP", "CAVP", "Wycheproof"):
+                self.assertRegex(said, rf"(?m)^{suite} .*\(1 not there\)$")
+            self.assertEqual(self.run_script("xml/xslt-run.py", empty)[0], 0)
+            code, _ = self.run_script("drawing/run.py", "--webp", nowhere)
+            self.assertEqual(code, f"no WebP in {nowhere}")
+
+    def test_a_suite_the_script_has_not_is_an_error(self):
+        code, said = self.run_script("pqc/run.py", "--only", "mlkme", "nowhere")
+        self.assertEqual(code, 2)
+        self.assertIn("no algorithm 'mlkme'", said)
+        code, said = self.run_script("quic/results.py", "--cases", ",", "--peers", "quinn", "nowhere.json")
+        self.assertEqual(code, 2)
 
 
 class WhatACommandCosts(unittest.TestCase):

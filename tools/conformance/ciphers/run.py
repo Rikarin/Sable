@@ -171,9 +171,11 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("data", type=pathlib.Path)
     arguments = parser.parse_args()
-    cavp(arguments.data / "cavp")
-    acvp(arguments.data / "acvp")
-    wycheproof(arguments.data / "wycheproof")
+    tally.suites(asked, {
+        "CAVP": lambda: cavp(arguments.data / "cavp"),
+        "ACVP": lambda: acvp(arguments.data / "acvp"),
+        "Wycheproof": lambda: wycheproof(arguments.data / "wycheproof"),
+    })
     answers = ask(build(pathlib.Path(__file__).resolve().parent / "answer.sb"), [request for _, _, _, request in asked])
     for (part, name, expected, request), answer in zip(asked, answers):
         tally.check(part, answer == expected, f"{name}: {request[:160]} -> {answer[:120]}, not {expected[:120]}")

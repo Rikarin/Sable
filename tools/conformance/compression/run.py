@@ -369,7 +369,10 @@ def main():
             return ask(program, ["\t".join(str(part) for part in parts)])[0]
 
         # Brotli's own streams.
-        for packed in sorted(data.glob("brotli*/**/tests/testdata/*.compressed*")):
+        streams = sorted(data.glob("brotli*/**/tests/testdata/*.compressed*"))
+        if not streams:
+            tally.absent("brotli streams")
+        for packed in streams:
             expected = packed.with_name(packed.name.split(".compressed")[0])
             reply = question("decompress", "brotli", packed, made)
             tally.check("brotli streams", not reply.startswith(("error", "other")) and made.read_bytes() == expected.read_bytes(), f"{packed.name}: {reply}")
@@ -377,7 +380,7 @@ def main():
         # Zstd's golden frames and files.
         tests = next(iter(sorted(data.glob("zstd*/**/tests/golden-decompression"))), None)
         if tests is None:
-            tally.skip("zstd golden", "not there")
+            tally.absent("zstd golden")
         else:
             tests = tests.parent
             for packed in sorted((tests / "golden-decompression").glob("*.zst")):
@@ -404,7 +407,7 @@ def main():
         # refused; the unsupported are refused or read, and never otherwise.
         files = next(iter(sorted(data.glob("xz*/**/tests/files"))), None)
         if files is None:
-            tally.skip("xz files", "not there")
+            tally.absent("xz files")
         else:
             for packed in sorted(files.iterdir()):
                 kind = packed.name.split("-")[0]
@@ -426,7 +429,10 @@ def main():
                     tally.check(f"{codec} unsupported files", reply.startswith("error") or reply.isdigit(), f"{packed.name}: {reply}")
 
         # bzip2's samples, read and written.
-        for packed in sorted(data.glob("bzip2*/**/sample*.bz2")):
+        packs = sorted(data.glob("bzip2*/**/sample*.bz2"))
+        if not packs:
+            tally.absent("bzip2 samples")
+        for packed in packs:
             reference = packed.with_suffix(".ref")
             reply = question("decompress", "bzip2", packed, made)
             tally.check("bzip2 samples", reply.isdigit() and made.read_bytes() == reference.read_bytes(), f"{packed.name}: {reply}")
@@ -435,7 +441,10 @@ def main():
                 tally.check("bzip2 samples written", reply.isdigit(), f"{reference.name} at {level}: {reply}")
 
         # golang/snappy's raw stream.
-        for packed in sorted(data.glob("snappy*/**/*.rawsnappy")):
+        streams = sorted(data.glob("snappy*/**/*.rawsnappy"))
+        if not streams:
+            tally.absent("snappy streams")
+        for packed in streams:
             reply = question("decompress", "snappy-raw", packed, made)
             tally.check("snappy streams", reply.isdigit() and made.read_bytes() == packed.with_suffix("").read_bytes(), f"{packed.name}: {reply}")
 

@@ -253,9 +253,11 @@ def main():
     parser.add_argument("data", type=pathlib.Path)
     parser.add_argument("--large", type=int, default=1)
     arguments = parser.parse_args()
-    cavp(arguments.data / "cavp")
-    acvp(arguments.data / "acvp", arguments.large)
-    wycheproof(arguments.data / "wycheproof")
+    tally.suites(asked, {
+        "CAVP": lambda: cavp(arguments.data / "cavp"),
+        "ACVP": lambda: acvp(arguments.data / "acvp", arguments.large),
+        "Wycheproof": lambda: wycheproof(arguments.data / "wycheproof"),
+    })
     answers = ask(build(pathlib.Path(__file__).resolve().parent / "answer.sb"), [request for _, _, _, request in asked])
     for (part, name, expected, request), answer in zip(asked, answers):
         passed = expected(answer) if callable(expected) else answer == expected.lower()

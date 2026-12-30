@@ -867,13 +867,13 @@ def webp_kind(data):
 
 def webp(program, data, tally, scratch):
     """libwebp's test data, against dwebp."""
+    paths = sorted(data.glob("*.webp"))
+    if not paths:
+        sys.exit(f"no WebP in {data}")
     if shutil.which("dwebp") is None:
         tally.skip("WebP lossless", "no dwebp on PATH")
         tally.skip("WebP lossy", "no dwebp on PATH")
         return
-    paths = sorted(data.glob("*.webp"))
-    if not paths:
-        sys.exit(f"no WebP in {data}")
     expected = {}
     for path in paths:
         reference = scratch / (path.stem + ".pam")

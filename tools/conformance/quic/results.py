@@ -63,6 +63,9 @@ def main():
     cases = [case for case in arguments.cases.split(",") if case]
     peers = [peer for peer in arguments.peers.split(",") if peer]
 
+    if not cases or not peers:
+        parser.error("no case or no peer is named, so nothing would be held to anything")
+
     results = read(arguments.results)
     pairs = [(SABLE, peer) for peer in peers] + [(peer, SABLE) for peer in peers]
     failed = 0

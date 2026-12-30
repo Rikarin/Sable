@@ -68,7 +68,8 @@ python3 -I tools/conformance/webauthn/vectors.py data/webauthn-3.html
 A script builds the Sable program beside it (`answer.sb`, `stream.sb`), which
 only answers, and compares the answers with the data. It prints what failed and
 how many cases of each part passed, failed and were skipped, and why; it exits
-with 1 if any failed. Each suite's directory has only what this says of it, and
+with 1 if any failed, and if none was found, as where the data is at another
+path. A suite of several that is not there is a skip that says so. Each suite's directory has only what this says of it, and
 nothing in it is run but PractRand.
 
 ## sparse: the SuiteSparse Matrix Collection

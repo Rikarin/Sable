@@ -55,7 +55,7 @@ def tally(results):
     for ok, line in results:
         print(("ok     " if ok else "FAILED ") + line)
     print(f"clef: {len(results) - len(failed)} passed, {len(failed)} failed")
-    return 1 if failed else 0
+    return 1 if failed or not results else 0
 
 
 def run_clef(tool, events):

@@ -7919,6 +7919,8 @@ What crosses:
   C++ returns is a `String?`, `none` where it is null.
 - **Static data members** are a function to read and one to write; a static
   object is named where it is, not copied.
+- **A name that is taken** — one of Sable's, of the binding's own (`handle`), or
+  of another method — has a `_` after it: `class String` is `String_`.
 - **Exceptions never cross.** Each shim function catches what C++ throws and
   gives Sable its `what()` (or that it was no `std::exception`); the binding
   throws `CppError`. Headers read with `-fno-exceptions` throw nothing, and

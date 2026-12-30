@@ -2696,16 +2696,19 @@ extension SilInterpreter {
                         next = tryApply.normal
                         incoming = tryApply.normal.arguments.isEmpty ? [] : [result]
                     }
-                } else if let apply = instruction as? ApplyInst, describesOnce(frame.get(apply.callee)!) {
-                    frame.values[apply] = none
                 } else if let apply = instruction as? ApplyInst {
                     var passing: AnyValue[] = []
                     for argument in apply.arguments {
                         passing.append(frame.get(argument))
                     }
 
-                    let (callee, passed) = try callee(frame.get(apply.callee)!, passing)
-                    frame.values[apply] = try call(callee, passed, depth + 1)
+                    let target = frame.get(apply.callee)!
+                    if let answer = try foreignAnswer(target, passing) {
+                        frame.values[apply] = answer.value
+                    } else {
+                        let (callee, passed) = try callee(target, passing)
+                        frame.values[apply] = try call(callee, passed, depth + 1)
+                    }
                 } else if let branch = instruction as? BranchInst {
                     var passing: AnyValue[] = []
                     for operand in branch.operands {
@@ -3125,12 +3128,13 @@ extension SilInterpreter {
         return side
     }
 
-    /// Runs the call when it is of one of the runtime's two functions
-    /// around a description that writes each object once, which
-    /// Sable.Testing calls as C's (runtime/metadata.c); false for any other.
-    fn describesOnce(_ callee: any Any) -> Bool {
+    /// What a C function the interpreter has itself gives: C's 'strlen',
+    /// which Sable.Interop counts a C string with, and the runtime's two
+    /// functions around a description that writes each object once, which
+    /// Sable.Testing calls as C's (runtime/metadata.c). None for any other.
+    fn foreignAnswer(_ callee: any Any, _ arguments: AnyValue[]) throws(SilTrap) -> Answer? {
         guard let name = callee as? String, let foreign = silModule.foreign[name] else {
-            return false
+            return none
         }
 
         match foreign.symbol {
@@ -3141,10 +3145,24 @@ extension SilInterpreter {
                     describedOnce = Set()
                 }
             }
-            default => return false
+            case "strlen" => {
+                // A pointer, or a struct of nothing else (CStr).
+                var text = arguments.first ?? none
+                while let parts = text as? AnyValue[], parts.count == 1 {
+                    text = parts[0]
+                }
+
+                guard let address = text as? Int else {
+                    return none
+                }
+
+                return Answer(SilInterpreter.narrow(I128((try cBytes(address)).count), foreign.type.result))
+            }
+
+            default => return none
         }
 
-        return true
+        return Answer(none)
     }
 
     /// What a call runs: a function by name, or a closure's code with its

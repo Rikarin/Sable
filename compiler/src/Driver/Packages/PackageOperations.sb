@@ -459,28 +459,14 @@ struct PackageOperations {
             readme = named.hasPrefix("./") ? String(named.dropFirst(2)) : named
         }
 
-        var paths: String[] = []
-        try PackageOperations.walk(directory, "", &paths)
-        let include = info?.include ?? []
-        let exclude = info?.exclude ?? []
-        for (key, patterns) in [("include", include), ("exclude", exclude)] {
-            for pattern in patterns where !paths.contains(where: { FileGlob.matches(pattern, $0) }) && !(key == "exclude" && PackageOperations.isNeverPublished(pattern)) {
-                Lines.error("warning: \(ManifestFiles.pathIn(directory)): package.\(key): '\(pattern)' matches no file of the package")
-            }
-        }
-
-        let ignored = try PackageOperations.ignored(directory)
+        let found = try PublishedFiles(directory, info, readme: readme, ignored: try PackageOperations.ignored(directory))
         var files: Dictionary<String, U8[]> = [:]
-        for path in paths {
-            let always = path == ManifestFiles.packageFile || path == readme
-            let included = include.isEmpty ? !ignored.contains(where: { path == $0 || ($0.hasSuffix("/") && path.hasPrefix($0)) }) : FileGlob.matchesAny(include, path)
-            if always || (included && !FileGlob.matchesAny(exclude, path)) {
-                let file = Path.join(directory, path)
-                do {
-                    files[path] = try File.readBytes(file)
-                } catch {
-                    throw PackageError(ErrorText.of(error, at: file))
-                }
+        for path in found.paths where found.publishes(path) {
+            let file = Path.join(directory, path)
+            do {
+                files[path] = try File.readBytes(file)
+            } catch {
+                throw PackageError(ErrorText.of(error, at: file))
             }
         }
 
@@ -501,7 +487,7 @@ struct PackageOperations {
             return []
         }
 
-        // Names as the file system has them, as 'walk' does.
+        // Names as the file system has them, as PublishedFiles has.
         if let output = PackageOperations.git(directory, ["-c", "core.precomposeunicode=false", "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]) {
             return AffectedScopes.fields(output)
         }
@@ -519,43 +505,11 @@ struct PackageOperations {
         throw PackageError("git does not say which files of \(directory) it ignores, and they are not to be published: 'git status' there says why")
     }
 
-    /// Whether what an 'exclude' pattern names is left out anyway ('walk'):
+    /// Whether what an 'exclude' pattern names is left out anyway (PublishedFiles):
     /// it says so for whoever reads it, and matches no file (#2448).
     static fn isNeverPublished(_ pattern: String) -> Bool {
         let parts = FileGlob.trimmed(pattern, start: true).split(separator: '/')
         return parts.contains(where: { $0.hasPrefix(".") }) || ["target", "vendor", Workspace.lockName].contains(parts[0])
-    }
-
-    /// The files a package may publish, by path relative to it with '/': not
-    /// those of a name with a '.' first, of 'target/' and 'vendor/', of a
-    /// package inside it, and its lock file.
-    static fn walk(_ current: String, _ relative: String, _ files: inout String[]) throws(PackageError) {
-        var names: String[] = []
-        do {
-            names = try Directory.list(current)
-        } catch {
-            throw PackageError(ErrorText.of(error, at: current))
-        }
-
-        names.sort()
-        for name in names {
-            let entry = Path.join(current, name)
-            let path = relative.isEmpty ? name : "\(relative)/\(name)"
-            if name.hasPrefix(".") || (relative.isEmpty && (name == "target" || name == "vendor" || name == Workspace.lockName)) {
-                continue
-            }
-
-            if Directory.exists(entry) {
-                // A nested package is its own package.
-                if !ManifestFiles.exists(entry) {
-                    try PackageOperations.walk(entry, path, &files)
-                }
-
-                continue
-            }
-
-            files.append(path)
-        }
     }
 
     /// What a dry run prints: every file and its size, the checksum, and

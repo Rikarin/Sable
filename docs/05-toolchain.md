@@ -1690,9 +1690,17 @@ let manifest = Package {
   `include`, every file but those git ignores, in a repository: an ignored
   file, a key or what a build wrote, is in no commit, and is published only
   where `include:` names it (#3090); the manifest and the readme whatever they
-  say; never what has a name with a `.` first, `target/`, `vendor/` and
-  `sable.lock`; a pattern that matches no file is warned about, but for an
-  `exclude:` of what is never published, #2448);
+  say; what has a name with a `.` first only where a part of an `include:`
+  pattern that begins with one names it, as `.config` and `src/.*` do and
+  `src/**` does not, #4411; a pattern that matches no file is warned about, but
+  for an `exclude:` of what is left out anyway, #2448). Always left out are
+  `target/`, `sable.lock`, `.git`, a package inside the package, what `sable
+  vendor` copied into `vendor/` (its other files are published), and the
+  `.sable-checksum`, `.sable-files` and `.sable-used` of a package that was
+  fetched: an `include:` pattern that names nothing else is an error. An
+  archive holds no links: one to a file or folder in the package is published
+  as a copy of it, and one to a place outside, or to a folder the link is in,
+  is an error, unless `exclude:` leaves it out (#4412);
   and `publish: false`, which `sable publish` refuses.
 
 ### 5.2.3 Workspaces: `workspace.sb`

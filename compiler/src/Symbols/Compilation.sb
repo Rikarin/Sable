@@ -2671,14 +2671,16 @@ public final class Compilation {
     }
 
     /// Whether an accessor's body says 'field', other than as a member's
-    /// name: 'other.field' is not it.
+    /// name, 'other.field', or that of a local or a parameter it declares
+    /// (#2657).
     static fn saysField(_ accessor: AccessorSyntax) -> Bool {
         var body = accessor.body?.node
         if body == none {
             body = accessor.expressionBody?.node
         }
 
-        guard let root = body else {
+        // 'set(field)' names what it is given so.
+        guard let root = body, accessor.parameterName?.name != "field" else {
             return false
         }
 
@@ -2691,10 +2693,98 @@ public final class Compilation {
                 continue
             }
 
-            return true
+            if !Compilation.isDeclaredAround(node, "field", in: root) {
+                return true
+            }
         }
 
         return false
+    }
+
+    /// Whether code in 'root', around a use of a name, declares it as a local,
+    /// a parameter or a local function, by the syntax alone: before anything
+    /// is bound.
+    static fn isDeclaredAround(_ use: SyntaxNode, _ name: String, in root: SyntaxNode) -> Bool {
+        var inner = use
+        while inner != root, let outer = Compilation.syntaxParent(inner) {
+            // Not yet named in what a local or a loop is given, nor where the
+            // condition that names it did not hold.
+            let before = VariableDeclaratorSyntax.cast(outer) != none || ElseClauseSyntax.cast(inner) != none || GuardStatementSyntax.cast(outer)?.body.node == inner
+                || ForStatementSyntax.cast(outer)?.sequence.node == inner
+            if !before {
+                if RegionStatementSyntax.cast(outer)?.body.node == inner, RegionStatementSyntax.cast(outer)?.identifier.name == name {
+                    return true
+                }
+
+                for part in outer.childNodes {
+                    for each in part.isList ? part.childNodes : [part] where each != inner {
+                        if each.span.start < inner.span.start ? Compilation.declaresAfter(each, name) : Compilation.declaresLocalFunction(each, name) {
+                            return true
+                        }
+                    }
+                }
+            }
+
+            inner = outer
+        }
+
+        return false
+    }
+
+    /// Whether a statement is a local function of a name, which the whole
+    /// block sees.
+    static fn declaresLocalFunction(_ part: SyntaxNode, _ name: String) -> Bool {
+        guard let nested = DeclarationStatementSyntax.cast(part), let function = FunctionDeclarationSyntax.cast(nested.declaration.node) else {
+            return false
+        }
+
+        return function.identifier.name == name
+    }
+
+    /// Whether a statement, a pattern, a condition, or a function's or a
+    /// closure's parameters declare a name for what is written after them
+    /// beside them. 'if let x' and '[x]' alone read the name they declare, so
+    /// they are taken for a use of it.
+    static fn declaresAfter(_ part: SyntaxNode, _ name: String) -> Bool {
+        if let binding = BindingPatternSyntax.cast(part) {
+            return binding.identifier.name == name
+        }
+
+        if let parameter = ParameterSyntax.cast(part) {
+            return parameter.identifier.name == name
+        }
+
+        if let parameter = ClosureParameterSyntax.cast(part) {
+            return parameter.identifier.name == name
+        }
+
+        if let captured = CaptureItemSyntax.cast(part) {
+            return captured.expression != none && captured.identifier.name == name
+        }
+
+        if let condition = OptionalBindingConditionSyntax.cast(part) {
+            return condition.declarator.initializer != none && Compilation.declaresAfter(condition.declarator.pattern.node, name)
+        }
+
+        if let local = LocalDeclarationStatementSyntax.cast(part) {
+            return Compilation.declaresAfter(local.declarator.pattern.node, name)
+        }
+
+        if let guarded = GuardStatementSyntax.cast(part) {
+            return guarded.conditions.contains(where: { Compilation.declaresAfter($0.node, name) })
+        }
+
+        // What any other statement or expression names is its own, and so is
+        // what another case or 'catch' does.
+        if StatementSyntax.cast(part) != none || ExpressionSyntax.cast(part) != none {
+            return Compilation.declaresLocalFunction(part, name)
+        }
+
+        if MatchArmSyntax.cast(part) != none || MatchCaseBlockSyntax.cast(part) != none || CatchClauseSyntax.cast(part) != none {
+            return false
+        }
+
+        return part.childNodes.contains(where: { Compilation.declaresAfter($0, name) })
     }
 
     fn declareConstant(_ declaration: ConstDeclarationSyntax, _ container: Symbol) {

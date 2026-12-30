@@ -17,7 +17,11 @@ import Sable.Syntax
 struct SymbolTies {
     var others: Dictionary<SymbolKey, Symbol[]> = [:]
 
+    /// Each two that are bound directly.
+    let pairs: (lower: Symbol, upper: Symbol)[]
+
     init(_ ties: (lower: Symbol, upper: Symbol)[]) {
+        pairs = ties
         for (lower, upper) in ties {
             others[SymbolKey(lower), default: []].append(upper)
             others[SymbolKey(upper), default: []].append(lower)
@@ -108,6 +112,10 @@ extension LanguageServer {
     /// What is bound by name to a member, or to any other of its name and
     /// kind, in an analysis; none for what can be bound to nothing.
     static fn ties(_ analysis: Analysis, _ symbol: Symbol) -> SymbolTies? {
+        if symbol is ParameterSymbol || symbol is LabelSymbol {
+            return LanguageServer.labelTies(analysis, symbol)
+        }
+
         guard symbol.containingSymbol is NamedTypeSymbol || symbol.containingSymbol is ExtensionSymbol else {
             return none
         }
@@ -204,6 +212,33 @@ extension LanguageServer {
         }
 
         return ties
+    }
+
+    /// What is bound to a label (#4470): where a function meets, overrides or
+    /// is a default for another, their parameters at one place have one
+    /// label, whatever the names behind it.
+    static fn labelTies(_ analysis: Analysis, _ symbol: Symbol) -> SymbolTies? {
+        guard LanguageServer.labelsArguments(symbol), let parameter = (symbol as? LabelSymbol)?.parameter ?? symbol as? ParameterSymbol,
+            let function = parameter.containingSymbol as? FunctionSymbol, let functions = LanguageServer.ties(analysis, function) else {
+            return none
+        }
+
+        let labelOf = { (function: Symbol) -> Symbol? in
+            guard let parameters = (function as? FunctionSymbol)?.parameters, parameter.ordinal < parameters.count else {
+                return none
+            }
+
+            return parameters[parameter.ordinal].labeling.flatMap { $0.name == symbol.name ? $0 : none }
+        }
+
+        var found: (lower: Symbol, upper: Symbol)[] = []
+        for (lower, upper) in functions.pairs {
+            if let mine = labelOf(lower), let theirs = labelOf(upper) {
+                found.append((lower: mine, upper: theirs))
+            }
+        }
+
+        return SymbolTies(found)
     }
 
     static fn isAssociatedType(_ symbol: Symbol) -> Bool {

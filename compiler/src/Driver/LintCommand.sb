@@ -221,16 +221,18 @@ struct LintCommand {
             checks.write()
         }
 
+        // One that does not compile keeps no other from being linted; what
+        // it says is not said again of those that depend on it.
+        var isBroken = false
+        var said = Set<String>()
         for member in selected {
-            guard let (reported, errors) = try LintCommand.lintMember(workspace, graph, member, levels, checks) else {
-                return 1
-            }
-
-            found += reported
-            failed += errors
+            let one = try LintCommand.lintMember(workspace, graph, member, levels, checks, &said)
+            found += one.lints
+            failed += one.failed
+            isBroken = isBroken || !one.compiles
         }
 
-        return LintCommand.summarize(found, failed)
+        return LintCommand.summarize(found, failed).max(other: isBroken ? 1 : 0)
     }
 
     /// The lints of files named in a package: those of the members they are
@@ -247,28 +249,27 @@ struct LintCommand {
         let graph = try PackageBuilder.resolve(workspace, request)
         var found = 0
         var failed = 0
+        var isBroken = false
         for (member, named) in groups {
-            guard let (reported, errors) = try LintCommand.lintNamed(graph, member, levels, named) else {
-                return 1
-            }
-
-            found += reported
-            failed += errors
+            let one = try LintCommand.lintNamed(graph, member, levels, named)
+            found += one.lints
+            failed += one.failed
+            isBroken = isBroken || !one.compiles
         }
 
-        return LintCommand.summarize(found, failed)
+        return LintCommand.summarize(found, failed).max(other: isBroken ? 1 : 0)
     }
 
     /// The lints of a member: those 'sable check' has of it, which shares
     /// what its programs have in common and keeps what it says
-    /// (PackageBuilder.checkMember); none, having said so, when it does not
-    /// compile.
-    static fn lintMember(_ workspace: Workspace, _ graph: PackageGraph, _ member: LocalPackage, _ levels: (name: String, level: LintLevel)[], _ checks: MemberChecks) throws(PackageError) -> (Int, Int)? {
+    /// (PackageBuilder.checkMember); where it does not compile, that is said,
+    /// and its errors, but those 'said' of a member before it.
+    static fn lintMember(_ workspace: Workspace, _ graph: PackageGraph, _ member: LocalPackage, _ levels: (name: String, level: LintLevel)[], _ checks: MemberChecks, _ said: inout Set<String>) throws(PackageError) -> (lints: Int, failed: Int, compiles: Bool) {
         graph.reads = PackageReads()
         let generated = PackageLints.generated(graph, member, checkingOwn: true)
         if !PackageLints.reportGenerated(generated) {
             Lines.fail("could not lint \(member.name): it does not compile; fix the errors first")
-            return none
+            return (lints: 0, failed: 0, compiles: false)
         }
 
         let checked = try PackageBuilder.checkMember(workspace, graph, member, generated.library ?? .nothing, none, tests: generated.tests, levels: levels, checks: checks)
@@ -286,15 +287,14 @@ struct LintCommand {
         let lints = Set(checked.lints)
         let errors = checked.errors.filter { !lints.contains($0) }
         if !errors.isEmpty {
-            for error in errors {
+            for error in errors where said.insert(error) {
                 Lines.error(error)
             }
 
             Lines.fail("could not lint \(member.name): it does not compile; fix the errors first")
-            return none
         }
 
-        return (checked.lints.count, failed)
+        return (lints: checked.lints.count, failed: failed, compiles: errors.isEmpty)
     }
 
     /// A lint, formatted, and where more is said of it.
@@ -309,16 +309,15 @@ struct LintCommand {
     }
 
     /// The lints of the files of a member that are named, and others under
-    /// its directory; none, having said so, when what has them does not
-    /// compile.
-    static fn lintNamed(_ graph: PackageGraph, _ member: LocalPackage, _ levels: (name: String, level: LintLevel)[], _ named: String[]) throws(PackageError) -> (Int, Int)? {
+    /// its directory; where what has them does not compile, that is said.
+    static fn lintNamed(_ graph: PackageGraph, _ member: LocalPackage, _ levels: (name: String, level: LintLevel)[], _ named: String[]) throws(PackageError) -> (lints: Int, failed: Int, compiles: Bool) {
         let configuration = member.manifest.lints.configuration.with(levels)
         var found = 0
         var failed = 0
         let generated = PackageLints.generated(graph, member, checkingOwn: true)
         if !PackageLints.reportGenerated(generated) {
             Lines.fail("could not lint \(member.name): it does not compile; fix the errors first")
-            return none
+            return (lints: 0, failed: 0, compiles: false)
         }
 
         let compiled = try PackageLints.visit(graph, member, generated, only: named) { (parse, trial) in
@@ -333,10 +332,9 @@ struct LintCommand {
 
         if !compiled {
             Lines.fail("could not lint \(member.name): it does not compile; fix the errors first")
-            return none
         }
 
-        return (found, failed)
+        return (lints: found, failed: failed, compiles: compiled)
     }
 
     /// A file parsed as SyntaxTree.Parse parses it: ParseOptions.Default,

@@ -3672,8 +3672,12 @@ checked and lowered whole in the same process: each file is checked and
 its warnings compared with those kept and said now; each part written has
 the functions and the IR the whole unit's has; each part kept has the
 functions it had and the key the whole unit's lowering gives it, but for
-the globals and the C functions it does not name and the text of its file,
-which may be another unit's (`UnitPart.like`); the shared part's functions are as kept;
+the globals, the C functions and the witness tables it does not name and the
+text of its file, which may be another unit's (`UnitPart.like`): a key says all
+that the unit declares, more than the part depends on, so that a part of a unit
+lowered whole is never found by a key that says too little, and one kept is
+right though its key would be another now (#2994); the shared part's functions
+are as kept;
 and the unit's roots and types are the same, what it relied on of other
 units, and what it asks, but for what a body that is gone asked before. An
 internal error says which, and writes the IR of a part that differs

@@ -15,13 +15,79 @@ import Compiler.Syntax
 import Sable.Collections
 import Sable.Syntax
 
-/// An extension a file declares: the type extended, the members it adds,
-/// and whether it adds what is used without its name being written (a
-/// conformance, an initializer, a subscript, a deinitializer, an operator).
+/// An extension a file declares: the type extended, as written ('Int[]'),
+/// the first name in it that is no type parameter of the extension's (none
+/// for the 'T[]' of 'extension<T> T[]'), the members it adds, and whether it
+/// adds what is used without its name being written (a conformance, an
+/// initializer, a subscript, a deinitializer, an operator).
 struct FileExtension {
     let extended: String
+    let named: String?
     var members: Set<String> = Set()
     var unnamed: Bool = false
+
+    /// The extension whose keyword is the token at 'at', its
+    /// members not yet read; none where no type follows it.
+    static fn of(_ tokens: SyntaxToken[], _ at: Int) -> FileExtension? {
+        var i = at + 1
+        // The type parameters: every name between the '<' and its '>', but
+        // for those of their constraints, which follow a ':'.
+        var parameters = Set<String>()
+        if i < tokens.count && tokens[i].kind == SableKind.LessToken.raw {
+            var depth = 0
+            var constraint = false
+            while i < tokens.count {
+                let text = tokens[i].text
+                if text == "<" {
+                    depth += 1
+                } else if !text.isEmpty && text.utf8.all({ $0 == 0x3E }) {
+                    depth -= text.utf8Count
+                } else if depth == 1 && text == "," {
+                    constraint = false
+                } else if depth == 1 && text == ":" {
+                    constraint = true
+                } else if depth == 1 && !constraint && SyntaxFacts.canName(tokens[i].kind as SableKind) {
+                    parameters.insert(tokens[i].name)
+                }
+
+                i += 1
+                if depth <= 0 {
+                    break
+                }
+            }
+        }
+
+        // The type, up to a ':', a 'where' or the body, outside brackets: the
+        // ':' of a slice is within them.
+        var extended = ""
+        var named: String? = none
+        var depth = 0
+        while i < tokens.count {
+            let kind = tokens[i].kind
+            if kind == SableKind.OpenBraceToken.raw || kind == SableKind.EndOfFile.raw || (depth == 0 && (kind == SableKind.ColonToken.raw || kind == SableKind.WhereKeyword.raw)) {
+                break
+            }
+
+            if kind == SableKind.OpenBracketToken.raw || kind == SableKind.OpenParenToken.raw {
+                depth += 1
+            } else if kind == SableKind.CloseBracketToken.raw || kind == SableKind.CloseParenToken.raw {
+                depth -= 1
+            }
+
+            if named == none && SyntaxFacts.canName(kind as SableKind) && !parameters.contains(tokens[i].name) {
+                named = tokens[i].name
+            }
+
+            extended += tokens[i].text
+            i += 1
+        }
+
+        if extended.isEmpty {
+            return none
+        }
+
+        return FileExtension(extended: extended, named: named, unnamed: i < tokens.count && tokens[i].kind == SableKind.ColonToken.raw)
+    }
 }
 
 /// What a source file of a package declares and writes, for the graph of
@@ -74,9 +140,9 @@ struct FileDeclarations {
         let declaring = Set([
             SableKind.FnKeyword.raw, SableKind.StructKeyword.raw, SableKind.ClassKeyword.raw, SableKind.EnumKeyword.raw,
             SableKind.ProtocolKeyword.raw, SableKind.TypealiasKeyword.raw, SableKind.LetKeyword.raw, SableKind.VarKeyword.raw,
-            SableKind.ActorKeyword.raw, SableKind.UnionKeyword.raw,
+            SableKind.ActorKeyword.raw, SableKind.UnionKeyword.raw, SableKind.AliasKeyword.raw, SableKind.ConstKeyword.raw,
         ])
-        let unnamed = Set([SableKind.InitKeyword.raw, SableKind.SubscriptKeyword.raw, SableKind.DeinitKeyword.raw])
+        let unnamed = Set([SableKind.InitKeyword.raw, SableKind.SubscriptKeyword.raw, SableKind.DeinitKeyword.raw, SableKind.OperatorKeyword.raw])
         var declared = Set<String>()
         var names = Set<String>()
         var extensions: FileExtension[] = []
@@ -113,16 +179,7 @@ struct FileDeclarations {
                 declared.insert(tokens[i + 1].text)
             }
 
-            // 'extension A.B: P where ...': A, and whether a conformance
-            // follows its name.
-            if depth == 0 && named && kind == SableKind.ExtensionKeyword.raw {
-                var j = i + 2
-                while j + 1 < tokens.count && tokens[j].kind == SableKind.DotToken.raw {
-                    j += 2
-                }
-
-                var added = FileExtension(extended: tokens[i + 1].text)
-                added.unnamed = j < tokens.count && tokens[j].kind == SableKind.ColonToken.raw
+            if depth == 0 && kind == SableKind.ExtensionKeyword.raw, let added = FileExtension.of(tokens, i) {
                 extensions.append(added)
                 opened = extensions.count - 1
             }
@@ -240,7 +297,7 @@ struct TestReaches {
                         break
                     }
 
-                    if !declaredHere.contains(added.extended) && declaring[added.extended] != none {
+                    if let extended = added.named, !declaredHere.contains(extended) && declaring[extended] != none {
                         continue
                     }
 

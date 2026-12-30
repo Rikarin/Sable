@@ -2070,8 +2070,10 @@ from that profile's settings as the manifest has them and changes what it
 writes. `sable build --profile profiling` (and `run`, `check`, `test`,
 `bench`) uses it, and the build goes to `target/profiling/`; `-O` and `-g`
 are over what it says, and leave the build where the profile's goes. A name is
-lower-case, and not one of target/'s own directories (`check`, `doc`,
-`harness`, `coverage`, `bench`, `generated`); a profile of the package's
+lower-case, not one Windows keeps for a device (`nul`), and not one of
+target/'s own directories (`check`, `doc`, `harness`, `test-parts`,
+`test-attachments`, `coverage`, `bench`, `fuzz`, `generated`,
+`generated-for-build-scripts`, `tools`); a profile of the package's
 own that inherits nothing, or `--profile` naming one there is not, is an
 error.
 

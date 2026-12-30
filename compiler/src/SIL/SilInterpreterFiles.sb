@@ -15,9 +15,23 @@ import Sable.Text
 /// bytes: a character may be written in two calls, and what is written need
 /// be no text.
 public final class InterpretedOutput {
+    /// What was written, but for what was passed on.
     public var bytes: U8[] = []
 
+    /// Writes to the process's own stream, where the program's is that one;
+    /// none where what it writes only stays in 'bytes'.
+    public var passOn: ((U8[]) -> ())? = none
+
     init() { }
+
+    /// What was written so far, passed on now rather than as the run ends.
+    public fn flush() {
+        if let write = passOn, !bytes.isEmpty {
+            let written = bytes
+            bytes = []
+            write(written)
+        }
+    }
 
     fn append(_ text: String) {
         bytes.append(utf8: text, from: 0, to: text.utf8Count)
@@ -75,10 +89,61 @@ extension SilInterpreter {
         get {
             if let read = readInput {
                 readInput = none
+                inputSource = read
                 input = read()
             }
 
             return input
+        }
+    }
+
+    /// The file a handle is: one the program opened, or a standard stream
+    /// that is the process's own, with what was written to it so far in it.
+    /// None for one that is not open, and for a stream the interpreter was
+    /// given in place of the process's.
+    fn fileOf(_ operand: AnyValue) -> OpenFile? {
+        let handle = SilInterpreter.integer(operand)
+        if handle == 0 {
+            return readInput == none && inputSource == none ? none : OpenFile(Runtime.fileStandard(0), "", false)
+        }
+
+        if handle == 1 || handle == 2 {
+            let stream = handle == 1 ? output : errorOutput
+            stream.flush()
+            return stream.passOn == none ? none : OpenFile(Runtime.fileStandard(handle), "", false)
+        }
+
+        return openFiles[handle]
+    }
+
+    /// 'file_seek'. Standard input is read to its end at once: what of it
+    /// the program has not read yet is read again, from where it went to.
+    fn seek(_ operands: AnyValue[]) -> AnyValue {
+        guard let file = fileOf(operands[0]) else {
+            return notOpen("file_seek")
+        }
+
+        var offset = SilInterpreter.integer(operands[1])
+        let whence = SilInterpreter.integer(operands[2])
+        let isRead = SilInterpreter.integer(operands[0]) == 0 && readInput == none
+        if isRead && whence == 1 {
+            offset = offset.wrappingSub(input.count - inputAt)
+        }
+
+        let at = noted(Runtime.fileSeek(file.native, offset, whence))
+        if isRead && at >= 0 {
+            readInput = inputSource
+            input = []
+            inputAt = 0
+        }
+
+        return at
+    }
+
+    /// The handle a mapping writes through closed, as its array is no more.
+    fn endMapping(_ array: Counted) {
+        if let mapping = mappings.remove(array), let through = mapping.through {
+            _ = Runtime.fileClose(through)
         }
     }
 
@@ -324,15 +389,11 @@ extension SilInterpreter {
             }
 
             case "file_seek" => {
-                guard let file = openFiles[SilInterpreter.integer(operands[0])] else {
-                    return notOpen(name)
-                }
-
-                return noted(Runtime.fileSeek(file.native, SilInterpreter.integer(operands[1]), SilInterpreter.integer(operands[2])))
+                return seek(operands)
             }
 
             case "file_sync" => {
-                guard let file = openFiles[SilInterpreter.integer(operands[0])] else {
+                guard let file = fileOf(operands[0]) else {
                     return notOpen(name)
                 }
 
@@ -340,7 +401,7 @@ extension SilInterpreter {
             }
 
             case "file_set_length" => {
-                guard let file = openFiles[SilInterpreter.integer(operands[0])] else {
+                guard let file = fileOf(operands[0]) else {
                     return notOpen(name)
                 }
 
@@ -348,7 +409,7 @@ extension SilInterpreter {
             }
 
             case "file_metadata" => {
-                guard let file = openFiles[SilInterpreter.integer(operands[0])] else {
+                guard let file = fileOf(operands[0]) else {
                     return notOpen(name)
                 }
 
@@ -372,7 +433,7 @@ extension SilInterpreter {
             }
 
             case "file_map" => {
-                guard let file = openFiles[SilInterpreter.integer(operands[0])] else {
+                guard let file = fileOf(operands[0]) else {
                     return notOpen(name)
                 }
 

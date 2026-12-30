@@ -2249,17 +2249,18 @@ def _register(debugger, module):
 # Breakpoints
 # ---------------------------------------------------------------------------
 
-# A function's Sable name, with no type arguments: 'Demo.describe', 'Demo.Box.get'.
-SABLE_FUNCTION = re.compile(r"^[A-Za-z_]\w*(\.[A-Za-z_]\w*)+$")
+# A function's Sable name, with no type arguments: 'Demo.describe', 'Demo.Box.get', 'Demo.V.+'.
+SABLE_FUNCTION = re.compile(r"^[A-Za-z_]\w*(\.[A-Za-z_]\w*)*\.([A-Za-z_]\w*|[-+*/%<>=!&|^~]+)$")
 
 
 def break_pattern(name, symbols=False):
     """The regular expression 'b' sets a breakpoint by for a Sable function's name: each part with or without type arguments.
 
     From a PDB (symbols), lldb names a function by its public symbol, the
-    name with 'sable.' before it.
+    name with 'sable.' before it. The arguments of the name's last part
+    start with no sign: 'Demo.V.<<<Int>' is '<<', not '<'.
     """
-    return "^" + ("(sable\\.)?" if symbols else "") + "(<.*>)?\\.".join(re.escape(part) for part in name.split(".")) + "(<.*>)?$"
+    return "^" + ("(sable\\.)?" if symbols else "") + "(<.*>)?\\.".join(re.escape(part) for part in name.split(".")) + "(<[^<>=].*>)?$"
 
 
 def break_command(debugger, command, result, internal_dict):

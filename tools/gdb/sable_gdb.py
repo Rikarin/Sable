@@ -1537,12 +1537,15 @@ def break_pattern(name):
 
     gdb reads it as a POSIX basic one, whose groups are '\\(...\\)'; and it
     matches a function by its linkage name, an instance's: 'Demo.describe<Int>'.
+    The arguments of the name's last part start with no sign:
+    'Demo.V.<<<Int>' is '<<', not '<'.
     """
-    return "^" + "\\(<.*>\\)\\?\\.".join(name.split(".")) + "\\(<.*>\\)\\?$"
+    parts = [re.sub(r"[*^]", r"\\\g<0>", part) for part in name.split(".")]
+    return "^" + "\\(<.*>\\)\\?\\.".join(parts) + "\\(<[^<>=].*>\\)\\?$"
 
 
-# A function's Sable name, with no type arguments: 'Demo.describe', 'Demo.Box.get'.
-SABLE_FUNCTION = re.compile(r"^[A-Za-z_]\w*(\.[A-Za-z_]\w*)+$")
+# A function's Sable name, with no type arguments: 'Demo.describe', 'Demo.Box.get', 'Demo.V.+'.
+SABLE_FUNCTION = re.compile(r"^[A-Za-z_]\w*(\.[A-Za-z_]\w*)*\.([A-Za-z_]\w*|[-+*/%<>=!&|^~]+)$")
 
 
 class SableBreak(gdb.Command):

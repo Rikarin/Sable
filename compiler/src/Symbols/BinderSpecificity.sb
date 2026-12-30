@@ -10,6 +10,57 @@ module Compiler.Symbols
 import Compiler.Syntax
 import Sable.Syntax
 
+/// What the text of a closure says of its type, before it is bound: whether
+/// it awaits, and whether a 'try' or a 'throw' in it may leave it. What a
+/// closure, a function or a type within it does is that one's own.
+struct ClosureEffects {
+    var awaits = false
+    var mayThrow = false
+
+    init(of node: SyntaxNode) {
+        look(at: node, caught: false)
+    }
+
+    /// 'caught' is where no error leaves: under 'try?' and 'try!', on the
+    /// left of 'try … catch', and in a 'do' with a 'catch' for any error.
+    mutating fn look(at node: SyntaxNode, caught: Bool) {
+        var settled: SyntaxNode? = none
+        if let tried = TryExpressionSyntax.cast(node) {
+            if tried.questionOrBangToken != none || tried.catchBody != none {
+                settled = tried.expression.node
+            } else if !caught {
+                mayThrow = true
+            }
+        } else if let block = DoStatementSyntax.cast(node) {
+            if block.catches.contains(where: { $0.pattern == none && $0.whereClause == none }) {
+                settled = block.body.node
+            }
+        } else if !caught && (ThrowStatementSyntax.cast(node) != none || ThrowExpressionSyntax.cast(node) != none || ForStatementSyntax.cast(node)?.tryKeyword != none) {
+            mayThrow = true
+        }
+
+        for child in node.children {
+            if awaits && mayThrow {
+                return
+            }
+
+            match child {
+                case .Node(let inner) => {
+                    if BraceClosureExpressionSyntax.cast(inner) == none && DeclarationStatementSyntax.cast(inner) == none {
+                        look(at: inner, caught: caught || settled == inner)
+                    }
+                }
+                case .Token(let token) => {
+                    if token.kind == SableKind.AwaitKeyword.raw {
+                        awaits = true
+                    }
+                }
+                default => { }
+            }
+        }
+    }
+}
+
 extension Binder {
     /// Of what two extensions of one type, or of one protocol, give, the one
     /// whose extension asks more: 'extension N where Self: K' over a plain
@@ -297,37 +348,10 @@ extension Binder {
 
         let node = Binder.unparenthesized(syntax).node
         if let brace = BraceClosureExpressionSyntax.cast(node) {
-            return (brace.header.map { $0.throwsSpec != none } ?? false) || Binder.throwsWithin(node)
+            return (brace.header.map { $0.throwsSpec != none } ?? false) || ClosureEffects(of: node).mayThrow
         }
 
         return none
-    }
-
-    /// Whether a 'try' or a 'throw' in a closure may leave it. One in a
-    /// closure or a function within it leaves that; 'try?', 'try!' and 'try … catch' leave
-    /// nothing, nor does what a 'do' with a 'catch' for any error holds.
-    static fn throwsWithin(_ node: SyntaxNode) -> Bool {
-        if let tried = TryExpressionSyntax.cast(node), tried.questionOrBangToken == none, tried.catchBody == none {
-            return true
-        }
-
-        if ThrowStatementSyntax.cast(node) != none || ThrowExpressionSyntax.cast(node) != none {
-            return true
-        }
-
-        var caught: SyntaxNode? = none
-        if let block = DoStatementSyntax.cast(node), block.catches.contains(where: { $0.pattern == none && $0.whereClause == none }) {
-            caught = block.body.node
-        }
-
-        for child in node.children {
-            if case .Node(let inner) = child, caught.map({ $0 != inner }) ?? true, BraceClosureExpressionSyntax.cast(inner) == none,
-                DeclarationStatementSyntax.cast(inner) == none, Binder.throwsWithin(inner) {
-                return true
-            }
-        }
-
-        return false
     }
 
     /// Whether 'general' takes whatever 'special' does, for the arguments a

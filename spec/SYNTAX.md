@@ -960,6 +960,8 @@ async one, `await measure { await work() }`, and any other to the one that is
 not. So are two that differ only in whether it may throw: a closure that says
 `throws`, or has a `try` or a `throw` that nothing in it catches, is passed to
 the one that takes a throwing closure, and `q({ 1 })` to the one that does not.
+A `for try` is a `try`, and what a function, a type or a closure inside it
+awaits or throws is not the closure's.
 
 The types a closure's header writes choose as an argument's type does: of
 `each(_ f: (Int) -> Int)` and `each(_ f: (String) -> Int)`,

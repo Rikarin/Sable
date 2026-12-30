@@ -202,6 +202,51 @@ let d = 4
   assert.equal(vimGroups(text, "http")[0], "sableBlockComment");
 });
 
+// A file as 'sable fmt' writes it, with strings and comments of several lines,
+// lists, 'match', 'switch' and continued lines.
+const FORMATTED = path.join(__dirname, "indent.sb");
+
+test("Vim indents a file 'sable fmt' wrote as it is", { skip: !has("vim") && "vim is not installed" }, () => {
+  const formatted = fs.readFileSync(FORMATTED, "utf8");
+  const lines = vim(`
+execute 'edit' ${vimPath(sableFile(formatted))}
+normal! gg=G
+let s:r = getline(1, '$')
+`);
+  assert.equal(lines.join("\n") + "\n", formatted);
+});
+
+test("Vim indents a file whose code is in the wrong columns, and leaves its strings and comments", { skip: !has("vim") && "vim is not installed" }, () => {
+  const formatted = fs.readFileSync(FORMATTED, "utf8");
+  const lines = vim(`
+execute 'edit' ${vimPath(sableFile(formatted))}
+let s:text = filter(range(1, line('$')), 'SableIndent(v:val) < 0')
+for s:i in range(1, line('$'))
+  if index(s:text, s:i) < 0
+    call setline(s:i, substitute(getline(s:i), '^ *', '  ', ''))
+  endif
+endfor
+call add(s:r, join(map(s:text, 'trim(getline(v:val))'), '|'))
+normal! gg=G
+call extend(s:r, getline(1, '$'))
+`);
+  assert.match(lines[0], /^a\|b .*\{ not code \(\|"""\|he said .*\|"""#\|and lines of its own\|\*\/$/);
+  assert.equal(lines.slice(1).join("\n") + "\n", formatted);
+});
+
+test("Vim indents a new line, after a change above it too", { skip: !has("vim") && "vim is not installed" }, () => {
+  assert.deepEqual(
+    vim(`
+execute 'edit' ${vimPath(sableFile("fn f() {\n    a()\n}\n"))}
+execute "normal! 2Gob +\\<CR>c\\<CR>d()"
+execute "normal! ggOunion U {\\<CR>A\\<CR>}"
+execute "normal! Goswitch x {\\<CR>case 1:\\<CR>e()\\<CR>case 2: f()\\<CR>}"
+let s:r = getline(1, '$')
+`),
+    ["union U {", "    A", "}", "fn f() {", "    a()", "    b +", "        c", "    d()", "}", "switch x {", "    case 1:", "        e()", "    case 2: f()", "}"],
+  );
+});
+
 test("Neovim's language server configuration is a table that runs 'sable lsp'", { skip: !has("lua") && "lua is not installed" }, () => {
   const file = path.join(editors, "vim", "lsp", "sable.lua");
   const run = cp.spawnSync("lua", ["-e", `

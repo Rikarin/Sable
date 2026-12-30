@@ -1459,6 +1459,13 @@ Variable-mode values are compact and sequential in arrays, references may point
 into a payload, but the case of an existing value cannot be changed. See
 [../docs/02-memory-model.md §2.5](../docs/02-memory-model.md).
 
+A case may have the name of a type, `Circle(Circle)`. In the union's own
+members the name alone is the case, and the type where only it can be meant:
+before a `.`, `Circle.unit`, and called with labels the case does not have and
+one of the type's initializers has, `Circle(r: 4)`. Where both could be,
+`Int(x)` beside the case `Int(Int)`, it is the case, and the type's name in full
+is the type: `Sable.Core.Int(x)`.
+
 ### Generic and recursive unions
 
 ```sable whole

@@ -1119,3 +1119,95 @@ static const char LATIN[] = "caf\xe9";
 static const char *const NOTHING = 0;
 static const unsigned char BYTES[] = { 1, 2 };
 #define SAME NAME
+//=== an-alignment-of-a-typedef-is-the-fields
+//@ steps
+// #6659: a field of 'v4' was a plain CInt, 4 bytes after the one before it, and nothing was said.
+// A typedef aligned to less than its type is so in a struct but on Windows.
+sable bindgen lib.h --module Lib -o src/lib.sb | -
+file src/lib.sb | grep ^//  |@align|@packed|^public struct
+$ {python} -I native.py
+sable run -q
+sable bindgen lower.h --module Lower -o linux.sb -- --target=x86_64-unknown-linux-gnu | -
+file linux.sb | grep ^//  |@align|@packed|^public struct
+sable bindgen lower.h --module Lower -o windows.sb -- --target=x86_64-pc-windows-msvc | -
+file windows.sb | grep ^//  |@align|@packed|^public struct
+//--- lower.h
+typedef long long loose __attribute__((aligned(4)));
+struct lowered { int c; loose n; };
+struct both { char c; loose n; double d; };
+//--- lib.h
+#include <stddef.h>
+typedef int v4 __attribute__((aligned(16)));
+typedef v4 again;
+typedef struct { int x, y, z, w; } quad __attribute__((aligned(16)));
+typedef int four[4] __attribute__((aligned(16)));
+struct has { char c; v4 n; };
+struct twice { char c; again n; char last; };
+struct several { char c; quad n[2]; };
+struct array { char c; four n; };
+struct arrays { char c; four n[2]; };
+struct inside { char c; struct has n; };
+struct bits { v4 n; int b : 3; };
+union either { v4 n; char c; };
+struct plain { char c; v4 *n; };
+int use(struct has h);
+struct has made(int n);
+int sum(struct several s);
+size_t shape(int which);
+//--- lib.c
+#include "lib.h"
+int use(struct has h) { return h.c * 100 + h.n; }
+struct has made(int n) { struct has h = {1, n}; return h; }
+int sum(struct several s) { return s.c + s.n[0].x * 10 + s.n[1].w * 100; }
+#define SHAPE(T) sizeof(T) * 1000 + offsetof(T, n) * 10 + _Alignof(T)
+size_t shape(int which) {
+    switch (which) {
+    case 0: return SHAPE(struct has);
+    case 1: return SHAPE(struct twice);
+    case 2: return SHAPE(struct several);
+    case 3: return SHAPE(struct array);
+    case 4: return SHAPE(struct arrays);
+    case 5: return SHAPE(struct inside);
+    case 6: return sizeof(union either) * 1000 + _Alignof(union either);
+    }
+    return 0;
+}
+//--- native.py
+import os, shutil, subprocess
+os.makedirs("c", exist_ok=True)
+subprocess.run(["clang", "-O1", "-w", "-I.", "-c", "lib.c", "-o", "lib.o"], check=True)
+made = "c/lib_c.lib" if os.name == "nt" else "c/liblib_c.a"
+subprocess.run([shutil.which("llvm-ar") or "ar", "rcs", made, "lib.o"], check=True, stdout=subprocess.DEVNULL)
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    linkedLibraries: [.library("lib_c", paths: ["c"])],
+}
+//--- src/main.sb
+module Main
+
+import Lib
+import Sable.Interop
+
+fn hold(_ which: CInt, _ size: Int, _ offset: Int, _ alignment: Int) {
+    let ours = size * 1000 + offset * 10 + alignment
+    print("\(which): \(ours == shape(which) as Int ? "as C has it" : "\(ours), C's \(shape(which))")")
+}
+
+fn main() {
+    hold(0, MemoryLayout<has>.size, MemoryLayout<has>.offset(of: \has.n), MemoryLayout<has>.alignment)
+    hold(1, MemoryLayout<twice>.size, MemoryLayout<twice>.offset(of: \twice.n), MemoryLayout<twice>.alignment)
+    hold(2, MemoryLayout<several>.size, MemoryLayout<several>.offset(of: \several.n), MemoryLayout<several>.alignment)
+    hold(3, MemoryLayout<array>.size, MemoryLayout<array>.offset(of: \array.n), MemoryLayout<array>.alignment)
+    hold(4, MemoryLayout<arrays>.size, MemoryLayout<arrays>.offset(of: \arrays.n), MemoryLayout<arrays>.alignment)
+    hold(5, MemoryLayout<inside>.size, MemoryLayout<inside>.offset(of: \inside.n), MemoryLayout<inside>.alignment)
+    hold(6, MemoryLayout<either>.size, 0, MemoryLayout<either>.alignment)
+    print("\(use(has(c: 2, n: 7))) \(made(5).n)")
+    var s = several(c: 1)
+    s.n[0].x = 2
+    s.n[1].w = 3
+    print(sum(s))
+}

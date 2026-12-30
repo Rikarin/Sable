@@ -7,19 +7,51 @@ import Sable.Collections
 
 extension Bindgen {
     /// Whether a record is packed, or aligned, its own way: by '#pragma
-    /// pack', '__attribute__((packed))' or an alignment, its own or a field's.
-    static fn ownLayout(_ record: ClangNode) -> Bool {
+    /// pack', '__attribute__((packed))' or an alignment, its own, a field's or
+    /// that of a typedef a field is of.
+    static fn ownLayout(_ record: ClangNode, _ context: BindgenContext) -> Bool {
         for part in ClangJson.objects(record, "inner") {
             if Bindgen.layoutAttribute(part) {
                 return true
             }
 
             if ClangJson.kind(part) == "FieldDecl" {
+                if Bindgen.typedefAligns(Bindgen.strip(Bindgen.qualType(part)), context) {
+                    return true
+                }
+
                 for inner in ClangJson.objects(part, "inner") {
                     if Bindgen.layoutAttribute(inner) {
                         return true
                     }
                 }
+            }
+        }
+
+        return false
+    }
+
+    /// Whether an alignment is written on a typedef a type is, or is an array
+    /// of, through as many of them as there are: 'typedef int v4
+    /// __attribute__((aligned(16)))'. Sable's type is what it is of.
+    static fn typedefAligns(_ spelled: String, _ context: BindgenContext) -> Bool {
+        var at = spelled
+        for _ in 0..<32 {
+            if let typedef = context.typedefs[at] {
+                if ClangJson.objects(typedef, "inner").contains(where: { ClangJson.kind($0) == "AlignedAttr" }) {
+                    return true
+                }
+
+                let underlying = Bindgen.strip(Bindgen.qualType(typedef))
+                if underlying == at {
+                    return false
+                }
+
+                at = underlying
+            } else if let (element, _) = Bindgen.arrayType(at) {
+                at = Bindgen.strip(element)
+            } else {
+                return false
             }
         }
 
@@ -37,7 +69,7 @@ extension Bindgen {
 
     static fn fieldAlignProbe(_ c: String, _ field: String) -> String => "_Alignof(__typeof__(((\(c) *)0)->\(field)))"
 
-    /// What a field is aligned to by an attribute of its own.
+    /// What a field is aligned to by an attribute of its own, or of its typedef.
     static fn memberAlignProbe(_ c: String, _ field: String) -> String => "_Alignof(((\(c) *)0)->\(field))"
 
     /// A field's type, or what it is an array of, or points at, through so many of them.
@@ -49,7 +81,7 @@ extension Bindgen {
     /// is, or as Sable's '@packed(n)' and '@align(n)' lay one out, is bound
     /// so; another is left out, with how C lays it out.
     static fn ownLayouts(_ records: ClangNode[], _ context: BindgenContext, _ probe: (String[]) throws(BindgenError) -> [String: Probed], _ unbindable: inout [String: String]) throws(BindgenError) {
-        var asked: (String, Bool, String, String[], Bool[])[] = []
+        var asked: (id: String, isUnion: Bool, c: String, fields: (name: String, spelled: String, aligned: Bool, byTypedef: Bool)[])[] = []
         for record in records {
             // One with members of no name, or that is one, is checked whole (checkNameless).
             let id = ClangJson.id(record)
@@ -69,13 +101,15 @@ extension Bindgen {
                 if unnamed {
                     unbindable[id] = "it is packed, or aligned, its own way, and has bit-fields or members with no name, whose offsets C does not give"
                 } else {
-                    var names: String[] = []
+                    var named: (name: String, spelled: String, aligned: Bool, byTypedef: Bool)[] = []
                     for f in fields {
-                        names.append(Bindgen.nameOf(f))
+                        let spelled = Bindgen.strip(Bindgen.qualType(f))
+                        let byTypedef = Bindgen.typedefAligns(spelled, context)
+                        let aligned = byTypedef || ClangJson.objects(f, "inner").contains(where: { ClangJson.kind($0) == "AlignedAttr" })
+                        named.append((name: Bindgen.nameOf(f), spelled: spelled, aligned: aligned, byTypedef: byTypedef))
                     }
 
-                    let aligned = fields.map({ ClangJson.objects($0, "inner").contains(where: { ClangJson.kind($0) == "AlignedAttr" }) })
-                    asked.append((id, ClangJson.string(record, "tagUsed") == "union", c, names, aligned))
+                    asked.append((id: id, isUnion: ClangJson.string(record, "tagUsed") == "union", c: c, fields: named))
                 }
             } else {
                 unbindable[id] = "it is packed, or aligned, its own way, and C has no name for it to ask its layout by"
@@ -87,15 +121,15 @@ extension Bindgen {
         }
 
         var expressions: String[] = []
-        for (_, _, c, fields, aligned) in asked {
+        for (_, _, c, fields) in asked {
             expressions.append("sizeof(\(c))")
             expressions.append("_Alignof(\(c))")
-            for (i, f) in fields.enumerated() {
-                expressions.append(Bindgen.offsetProbe(c, f))
-                expressions.append(Bindgen.fieldSizeProbe(c, f))
-                expressions.append(Bindgen.fieldAlignProbe(c, f))
-                if aligned[i] {
-                    expressions.append(Bindgen.memberAlignProbe(c, f))
+            for f in fields {
+                expressions.append(Bindgen.offsetProbe(c, f.name))
+                expressions.append(Bindgen.fieldSizeProbe(c, f.name))
+                expressions.append(Bindgen.fieldAlignProbe(c, f.name))
+                if f.aligned {
+                    expressions.append(Bindgen.memberAlignProbe(c, f.name))
                 }
             }
         }
@@ -105,17 +139,19 @@ extension Bindgen {
             probed[expression].flatMap { $0.bits }.map { $0 unchecked as Int }
         }
 
-        for (id, isUnion, c, fields, aligned) in asked {
+        for (id, isUnion, c, fields) in asked {
             let size = value("sizeof(\(c))")
             let align = value("_Alignof(\(c))")
             var offsets: Int[] = []
             var types: (size: Int, align: Int)[] = []
             var raised: Int[] = []
-            for (i, f) in fields.enumerated() {
-                if let offset = value(Bindgen.offsetProbe(c, f)), let length = value(Bindgen.fieldSizeProbe(c, f)), let own = value(Bindgen.fieldAlignProbe(c, f)), own > 0 {
+            for f in fields {
+                if let offset = value(Bindgen.offsetProbe(c, f.name)), let length = value(Bindgen.fieldSizeProbe(c, f.name)), let own = value(Bindgen.fieldAlignProbe(c, f.name)), own > 0 {
+                    // A typedef's alignment is not that of Sable's type, which is of what the typedef is of.
+                    let bare = f.byTypedef ? Bindgen.layout(f.spelled, context, 0) : CLayout(size: 0, align: own, scalars: "")
                     offsets.append(offset)
-                    types.append((size: length, align: own))
-                    raised.append(aligned[i] ? value(Bindgen.memberAlignProbe(c, f)) ?? 0 : 0)
+                    types.append((size: length, align: bare.align))
+                    raised.append(f.aligned ? value(Bindgen.memberAlignProbe(c, f.name)) ?? 0 : 0)
                 }
             }
 

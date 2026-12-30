@@ -145,6 +145,8 @@ extern const SableValueWitnesses sable_reference_witnesses;
 
 static SableArrayInstance *array_instances;
 
+bool sable_is_name_wrapped(const SableTypeMetadata *type);
+
 static SableArrayInstance *array_instance(const SableTypeMetadata *element) {
     for (SableArrayInstance *at = __atomic_load_n(&array_instances, __ATOMIC_ACQUIRE); at != NULL; at = at->next) {
         if (at->element == element) {
@@ -153,13 +155,11 @@ static SableArrayInstance *array_instance(const SableTypeMetadata *element) {
     }
 
     // Named as Sable writes it, as the compiler names one it knows
-    // (TypeMetadata.displayName, #894): 'Int[]', 'Int[:]'; a function, a
-    // union or an existential in parentheses, '(() -> Int)[]', but not a
-    // recursive union, which has its alias's name.
+    // (TypeMetadata.displayName, #894): 'Int[]', 'Int[:]', '(() -> Int)[]'.
     SableArrayInstance *made = calloc(1, sizeof *made);
     const char *element_name = type_name_of(element) == NULL ? "" : type_name_of(element);
     size_t length = strlen(element_name);
-    bool wrapped = element->kind == SABLE_KIND_FUNCTION || ((element->flags & SABLE_TYPE_STRUCTURAL) != 0 && strstr(element_name, " | ") != NULL) || strncmp(element_name, "any ", 4) == 0;
+    bool wrapped = sable_is_name_wrapped(element);
     size_t start = wrapped ? 1 : 0;
     size_t end = start + length + (wrapped ? 1 : 0);
     char *name = malloc(end + 3);

@@ -152,10 +152,20 @@ static bool holds_object(const SableTypeMetadata *type) {
 }
 
 // 'any Error', which is held as an object of a class made for its type: not
-// one of the program's. Its name alone tells, and no other starts so.
+// one of the program's. Its name alone tells: no class of a program has a
+// space in its own.
 static inline bool is_any_error(const SableTypeMetadata *type) {
     const char *name = type->kind == SABLE_KIND_CLASS ? type_name_of(type) : NULL;
-    return name != NULL && name[0] == 'a' && strcmp(name, "any$Error") == 0;
+    return name != NULL && name[0] == 'a' && strcmp(name, "any Error") == 0;
+}
+
+// Whether a type's name is in parentheses before '[]' and '?', as
+// TypeMetadata.suffixedName has it: a function's, an existential's, and a
+// union's that is no alias.
+bool sable_is_name_wrapped(const SableTypeMetadata *type) {
+    const char *name = type_name_of(type);
+    return type->kind == SABLE_KIND_FUNCTION || type->kind == SABLE_KIND_EXISTENTIAL || is_any_error(type)
+           || ((type->flags & SABLE_TYPE_STRUCTURAL) != 0 && name != NULL && strstr(name, " | ") != NULL);
 }
 
 // The class of the object a box of that class holds, its value. The class has
@@ -1852,7 +1862,8 @@ static char *aggregate_name(const SableAggregateInstance *made) {
     }
 
     if (shape->kind == SABLE_KIND_OPTIONAL) {
-        return joined_name("", 1, &made->parts[made->some], "?");
+        bool wrapped = sable_is_name_wrapped(made->parts[made->some]);
+        return joined_name(wrapped ? "(" : "", 1, &made->parts[made->some], wrapped ? ")?" : "?");
     }
 
     if (shape->argument_count == 0) {

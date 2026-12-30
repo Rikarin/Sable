@@ -539,7 +539,7 @@ def _is_tuple(value):
         info = _dynamic_info(value)
         return info is not None and info.kind == TUPLE
     name = _canonical_name(value)
-    return (name.startswith("(") and not name.endswith("$closure")) or name.endswith("$case")
+    return (name.startswith("(") and name.endswith(")")) or name.endswith("$case")
 
 
 class _Printer(object):

@@ -1114,7 +1114,7 @@ def _is_tuple(value):
         info = _dynamic_info(value)
         return info is not None and info.kind == TUPLE
     name = value.GetType().GetCanonicalType().GetName() or ""
-    return (name.startswith("(") and not name.endswith("$closure")) or name.endswith("$case")
+    return (name.startswith("(") and name.endswith(")")) or name.endswith("$case")
 
 
 class UnionProvider(object):
@@ -2641,7 +2641,9 @@ def _is_optional(value):
 def _named_unwrapped(value):
     """An optional reference that is one, by the type without the '?': its bits are the same."""
     name = value.GetTypeName() or ""
-    sbtype = value.GetTarget().FindFirstType(name[:-1]) if name.endswith("?") else None
+    # Of a function and 'any Error' in parentheses: '(() -> Int)?'.
+    held = name[1:-2] if re.match(r"^\((.* -> .*|any Error)\)\?$", name) else name[:-1]
+    sbtype = value.GetTarget().FindFirstType(held) if name.endswith("?") else None
     if sbtype is None or not sbtype.IsValid() or sbtype.GetCanonicalType() != value.GetType().GetCanonicalType():
         return value
     unwrapped = value.Cast(sbtype)

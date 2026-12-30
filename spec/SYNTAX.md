@@ -425,7 +425,12 @@ A static member called through a generic type or alias named bare is held to wha
 the type asks of its parameters, as the type written out is: `Need.unary(x)` of a
 `Need<Q: Equatable>` and an `x` that is not `Equatable` is S3023. A static property
 whose type has a parameter in it takes that from its place, `let f: Call<Int,
-String> = Call.zero`; `let f = Call.zero`, where nothing says it, is S3022.
+String> = Call.zero`; `let f = Call.zero`, where nothing says it, is S3022. So is
+any other static member of a generic type named bare whose body reads a parameter
+that its place and arguments do not say: of a `static var name: String =>
+"\(Q.self)"`, `Need.name` is written `Need<Int>.name`. One that reads none, as
+`Task.yield()`, needs none said. Inside the type the name alone is of the type's
+own arguments.
 
 ### Structural unions
 

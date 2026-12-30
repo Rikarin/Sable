@@ -3758,6 +3758,10 @@ in a class with `static fn begin()` and `fn note<T>(_ text: String, _ value: T)
 what `a.count` was. A default and nothing else, and not the first parameter's
 (S3517).
 
+`#module`, and any of these four where it is only a part of a default, tells
+of the place it is written in, not of the call. In a field's initial value
+`#function` is the field's name, whether or not the type writes an `init`.
+
 `assert` checks only where `DEBUG` is defined (an unoptimized build, or a
 profile with `debug-assertions`), in the library's code as in the
 program's. A file that imports Sable.Testing means that module's `assert` by

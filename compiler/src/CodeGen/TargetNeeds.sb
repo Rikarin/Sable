@@ -4,7 +4,10 @@ module Compiler.CodeGen
 // what 'sable target list' says (#1337), so that a person, or an IDE, need
 // not learn it from a build that fails.
 
+import Sable.Collections
+import Sable.Concurrency
 import Sable.IO
+import Sable.Process
 
 /// Something a build for a target needs that this machine has not: its name,
 /// for a program ("windowsSdk", "wasiLibc", "xcode", "androidNdk",
@@ -44,9 +47,10 @@ public struct TargetTools {
         }
     }
 
-    /// The processors with a 'lib' directory in Visual Studio's C++ tools,
-    /// where the linker looks for them: those of the prompt it is run from,
-    /// else of any edition installed.
+    /// The processors Visual Studio's C++ tools have the C runtime for, looked
+    /// for where the linker does: in those of the prompt it is run from, which
+    /// VCToolsInstallDir, LIB or the 'cl.exe' on PATH names, else in those of
+    /// any installation, on whatever drive.
     static fn runtimesHere() -> String[] {
         if NativeBuild.host != .Windows {
             return []
@@ -56,19 +60,60 @@ public struct TargetTools {
         if let chosen = Environment.variable("VCToolsInstallDir"), !chosen.isEmpty {
             tools.append(chosen)
         } else {
-            for variable in ["ProgramFiles", "ProgramFiles(x86)"] {
-                let root = Path.join(Environment.variable(variable) ?? "", "Microsoft Visual Studio")
-                for year in TargetTools.directories(root) {
-                    for edition in TargetTools.directories(year) {
-                        tools.append(contentsOf: TargetTools.directories(Path.join(edition, "VC/Tools/MSVC")))
-                    }
-                }
+            tools = TargetTools.toolsOnPath((Environment.variable("PATH") ?? "").split(separator: ';').map { String($0) })
+            if tools.isEmpty {
+                tools = TargetTools.tools(in: TargetTools.installations())
             }
         }
 
+        var found = TargetTools.runtimes(of: tools)
+        // The prompt's own, for this machine's programs.
+        let host = NativeTarget.host.arch
+        let prompt = (Environment.variable("LIB") ?? "").split(separator: ';')
+        if !found.contains(host) && prompt.contains(where: { !$0.isEmpty && File.exists(Path.join(String($0), "msvcrt.lib")) }) {
+            found.append(host)
+        }
+
+        return found
+    }
+
+    /// The processors there is a 'lib' directory for in one of the C++ tools.
+    static fn runtimes(of tools: String[]) -> String[] {
         return [("arm64", "arm64"), ("x86_64", "x64")].filter { each in
             tools.contains(where: { Directory.exists(Path.join($0, "lib/\(each.1)")) })
         }.map { $0.0 }
+    }
+
+    /// The C++ tools whose compiler is in a directory of PATH,
+    /// '<tools>/bin/Host<arch>/<arch>'.
+    static fn toolsOnPath(_ path: String[]) -> String[] {
+        return path.filter({ !$0.isEmpty && File.exists(Path.join($0, "cl.exe")) }).map { Path.normalized(Path.join($0, "../../..")) }
+    }
+
+    /// The C++ tools of each version in installations of Visual Studio.
+    static fn tools(in installations: String[]) -> String[] {
+        return installations.flatMap { TargetTools.directories(Path.join($0, "VC/Tools/MSVC")) }
+    }
+
+    /// Where Visual Studio is installed: what its setup says, by 'vswhere',
+    /// which every installer since 2017 puts at the same place, on whatever
+    /// drive it installs (#2398); without it, what is under Program Files.
+    static fn installations() -> String[] {
+        let programs = ["ProgramFiles(x86)", "ProgramFiles"].compactMap { Environment.variable($0) }.filter { !$0.isEmpty }.map { Path.join($0, "Microsoft Visual Studio") }
+        for root in programs {
+            let program = Path.join(root, "Installer/vswhere.exe")
+            guard File.exists(program) else {
+                continue
+            }
+
+            let asked = Command(program).arguments(["-all", "-prerelease", "-products", "*", "-property", "installationPath", "-utf8"])
+            if let answer = try? Thread.blockOn({ try await asked.output() }), answer.succeeded {
+                return answer.output.split(separator: '\n').map { $0.trimmed() }.filter { !$0.isEmpty }
+            }
+        }
+
+        // Its directory for each year, and in that one for each edition.
+        return programs.flatMap { TargetTools.directories($0) }.flatMap { TargetTools.directories($0) }
     }
 
     /// The directories in a directory; none where it is not there.
@@ -107,9 +152,9 @@ extension NativeTarget {
             })
         }
 
-        // On Windows, the C runtime for another processor is a part of Visual
-        // Studio of its own.
-        if ownSystem && platform == .Windows && !isThisMachine && !tools.msvcRuntimes.contains(arch) {
+        // On Windows, the C runtime is Visual Studio's, for another processor a
+        // part of its own.
+        if ownSystem && platform == .Windows && sysroot == none && !tools.msvcRuntimes.contains(arch) {
             needs.append(TargetNeed("msvcTools", "Visual Studio's C++ build tools for \(arch == "arm64" ? "ARM64" : "x64"), which its installer adds"))
         }
 

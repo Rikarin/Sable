@@ -2498,7 +2498,10 @@ fetch it as it fetches a Linux sysroot: Microsoft's license lets each user
 download the packages, having accepted it, and nobody redistribute them,
 so there is no pinned archive to check — the user runs xwin, whose
 `--accept-license` is theirs to give. On Windows, clang finds Visual
-Studio's by itself, and `--sysroot` is needed only to use another.
+Studio's by itself, and `--sysroot` is needed only to use another; `sable
+target list` says of this machine's own target too that it needs them where
+they are found neither by the prompt's variables (`VCToolsInstallDir`, `LIB`,
+the `cl.exe` on `PATH`) nor by Visual Studio's setup (`vswhere`).
 
 *The link* is `-fuse-ld=lld`, which for an MSVC triple is `lld-link`; with
 link-time optimization too, as lld reads bitcode. LLVM calls compiler-rt's

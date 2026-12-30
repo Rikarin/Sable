@@ -24,6 +24,39 @@ const coverage = require("./coverage");
  * @typedef {{ type: string, name: string, outcome?: string, milliseconds?: number, message?: string, output?: string, reason?: string, attempts?: number, attachments?: string[] }} Happened
  */
 
+/** How many packages are listed at once: each is a compiler, of some 600 MB where nothing is built. */
+const LISTED_AT_ONCE = 2;
+
+/**
+ * Runs what it is given, at most `limit` at once, the rest in turn.
+ * @param {number} limit
+ * @returns {(work: () => Promise<void>) => Promise<void>}
+ */
+function atMost(limit) {
+  let running = 0;
+  /** @type {(() => void)[]} */
+  const waiting = [];
+  return async (work) => {
+    if (running >= limit) {
+      // Whoever ends hands its place on, so 'running' stays.
+      await new Promise((resolve) => waiting.push(() => resolve(undefined)));
+    } else {
+      running++;
+    }
+
+    try {
+      await work();
+    } finally {
+      const next = waiting.shift();
+      if (next) {
+        next();
+      } else {
+        running--;
+      }
+    }
+  };
+}
+
 /**
  * The JSON object a line is; undefined for a line of anything else.
  * @param {string} line
@@ -73,11 +106,14 @@ function register(context) {
   /** Package root → its item: the tests are its children. */
   const packages = new Map();
 
+  const inTurn = atMost(LISTED_AT_ONCE);
+
   /**
-   * Lists one package's tests.
+   * Lists one package's tests, when its turn comes; its item is there, and
+   * busy, before.
    * @param {string} root
    */
-  async function discover(root) {
+  function discover(root) {
     const name = sable.packageName(root) ?? path.basename(root);
     /** @type {vscode.TestItem} */
     let item = packages.get(root);
@@ -88,6 +124,14 @@ function register(context) {
     }
 
     item.busy = true;
+    return inTurn(() => list(root, item));
+  }
+
+  /**
+   * @param {string} root
+   * @param {vscode.TestItem} item the package's
+   */
+  async function list(root, item) {
     try {
       const { code, stdout, stderr } = await sable.run(["test", "--list", "--json"], { cwd: root });
       if (code !== 0) {

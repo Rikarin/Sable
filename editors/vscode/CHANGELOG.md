@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The Test Explorer lists the tests of two packages at a time, not of every package at once.
 - A selection of tests whose names are too long for one command line (32,767 characters on Windows) is
   run in several, instead of failing with "spawn ENAMETOOLONG".
 - Stop ends the debug session of a test, and a build that was stopped is not reported as failed.

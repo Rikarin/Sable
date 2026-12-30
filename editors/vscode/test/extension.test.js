@@ -1624,3 +1624,36 @@ test("a selection too long for one command line is run in several, its coverage 
   assert.equal(run.coverage.length, 1);
   assert.deepEqual(modules.coverage.details(run.coverage[0]).map((s) => [s.executed, s.branches.map((b) => b.executed)]), [[899, [899, 0]], [0, []]]);
 });
+
+test("the Test Explorer lists a few packages at once, not all of them", async () => {
+  const names = ["a", "b", "c", "d", "e"];
+  const root = tree(Object.fromEntries(names.map((name) => [`${name}/package.sb`, PACKAGE])));
+  const { modules, recorded } = load({ folders: [root] });
+  // Each listing is held until the test lets it end, so how many wait is no matter of time.
+  const held = [];
+  let most = 0;
+  modules.sable.run = (args, { cwd }) => new Promise((resolve) => {
+    const name = path.basename(cwd);
+    held.push(() => resolve({ code: 0, stdout: JSON.stringify({ type: "test", name: `T.${name}`, file: "a.sb", line: 1, suite: "T", tags: [] }), stderr: "" }));
+    most = Math.max(most, held.length);
+  });
+  modules.testing.register(context(root));
+  const [controller] = recorded.controllers;
+  let done = false;
+  const listed = controller.resolveHandler(undefined).then(() => (done = true));
+  await until(() => held.length > 0);
+  // Every package is shown at once, those that wait as busy.
+  const busy = [];
+  controller.items.forEach((item) => busy.push(item.busy));
+  assert.deepEqual(busy, names.map(() => true));
+
+  while (!done) {
+    await new Promise((resolve) => setImmediate(resolve));
+    held.shift()?.();
+  }
+
+  await listed;
+  assert.equal(most, 2);
+  assert.deepEqual([...testsOf(controller).keys()], names.map((name) => `T.${name}`));
+  controller.items.forEach((item) => assert.equal(item.busy, false));
+});

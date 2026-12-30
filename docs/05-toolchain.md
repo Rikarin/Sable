@@ -4566,8 +4566,12 @@ and evaluated manifests no build has used in that many days (default 30; a
 build notes that it used one at most once an hour, so one stays up to an hour
 longer than that, but for `--max-age 0`, which removes all),
 entries that lost a file, and what an interrupted build left
-half-made: a `<hash>.tmp-<pid>-…` directory whose process is gone, or that is
-older than a day. A build removes those too as it starts, and `sable cache
+half-made: a `<hash>.tmp-<pid>-<machine>-…` directory whose process is gone, or
+that is older than a day. The cache may be shared by several machines or
+containers, as a volume for `$SABLE_HOME` that CI jobs mount is, where the file
+system renames a directory in one step: `<machine>` says whose process it is (a
+hash of the host's name and, on Linux, of the start of the system and the
+process namespace), and another's is judged by the day alone (#2322). A build removes those too as it starts, and `sable cache
 list` counts what is unfinished, being made or left, and what is broken in
 its last line (#1414), and the records kept for each compiler, those two and
 the identities (`compiler-identity/`, a file for each executable, and on

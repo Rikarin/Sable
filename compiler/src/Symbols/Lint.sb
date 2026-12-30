@@ -44,9 +44,14 @@ public abstract class Lint {
 
     /// Whether what it finds in a file depends on more than the file and
     /// what the program declares: on the bodies of other files, or what
-    /// names they write. One that does is worked out in each run, and what
-    /// the others found of a file may be kept (KeptLints).
+    /// names they write. What the others found of a file may be kept
+    /// (KeptLints).
     public open var readsOtherFiles: Bool => false
+
+    /// Whether one that reads other files would find in a file, which reads
+    /// as it did, what it 'reported' in the run before, whose files but
+    /// 'context.kept.changed' read as they do.
+    open fn holds(_ _context: LintContext, _ _reported: SableDiagnostic[]) -> Bool => false
 
     /// Reports what it finds in one file through LintContext.report.
     public abstract fn check(_ context: LintContext)
@@ -154,6 +159,9 @@ final class ImportNames {
 final class NameUses {
     var modules: Dictionary<String, NameIndex> = [:]
 
+    /// The same of the files changed since an earlier run (KeptLints).
+    var edited: Dictionary<String, NameIndex> = [:]
+
     /// The classes below each class, at any depth, found once in a run
     /// (subclasses).
     var below: Dictionary<Symbol, NamedTypeSymbol[]>? = none
@@ -222,9 +230,64 @@ final class NameUses {
         }
 
         let index = NameIndex()
+        index.isWhole = true
         modules[moduleName] = index
+        add(compilation, moduleName, index) { _ in true }
+
+        // What a name in a file compiled apart names is not known here: it
+        // may be a declaration of the module, as one in code left out may.
+        for tree in elsewhere {
+            let header = tree.header
+            if (header.moduleName ?? Compilation.impliedEntryModule) != moduleName && !(compilation.getModule(moduleName)?.isImported(by: tree) ?? false) {
+                continue
+            }
+
+            for token in tree.root.descendantTokens() {
+                index.addInactive(token, tree)
+                if let kind = SableKind.of(token.kind), kind == .IdentifierToken || SyntaxFacts.isKeyword(kind) {
+                    index.addInactive(token.name, tree)
+                }
+            }
+        }
+
+        // Nor what one in a module checked after this names, but that it is
+        // none of what is this module's alone, which it does not see. Only
+        // the names this module writes too are asked about.
+        for tree in later?.importers[moduleName] ?? [] {
+            // Its nodes are not kept.
+            for token in SourceFile(tree.path, tree.parsed).root.descendantTokens() {
+                index.addInactive(token, tree)
+                guard let kind = SableKind.of(token.kind), kind == .IdentifierToken || SyntaxFacts.isKeyword(kind), index.places[token.name] != none else {
+                    continue
+                }
+
+                index.written.insert(token.name)
+                if UnusedDeclarations.isUnasked(token) {
+                    index.places[token.name, default: []].append(NamePlace(unseen: tree, token))
+                }
+            }
+        }
+
+        return index
+    }
+
+    /// As 'of', of the files 'changed' alone.
+    fn of(_ compilation: Compilation, _ moduleName: String, changed: Set<String>) -> NameIndex {
+        if let known = edited[moduleName] {
+            return known
+        }
+
+        let index = NameIndex()
+        edited[moduleName] = index
+        add(compilation, moduleName, index) { changed.contains($0.path) }
+        return index
+    }
+
+    /// Adds the names of the files 'picked' picks, of a module and of those
+    /// that import it.
+    private fn add(_ compilation: Compilation, _ moduleName: String, _ index: NameIndex, _ picked: (SourceFile) -> Bool) {
         for tree in compilation.syntaxTrees {
-            if Lints.isCoreLibrary(tree) {
+            if Lints.isCoreLibrary(tree) || !picked(tree) {
                 continue
             }
 
@@ -239,8 +302,7 @@ final class NameUses {
 
             let whole = linted.contains(tree)
             for token in tree.root.descendantTokens() {
-                BodyFacts.addNames(token.leadingTrivia, &index.inactive)
-                BodyFacts.addNames(token.trailingTrivia, &index.inactive)
+                index.addInactive(token, tree)
                 // A keyword may be a name too: 'Pass.region(x)'.
                 guard let kind = SableKind.of(token.kind), kind == .IdentifierToken || SyntaxFacts.isKeyword(kind) else {
                     continue
@@ -249,55 +311,21 @@ final class NameUses {
                 index.places[token.name, default: []].append(NamePlace(tree, token, whole))
             }
         }
-
-        // What a name in a file compiled apart names is not known here: it
-        // may be a declaration of the module, as one in code left out may.
-        for tree in elsewhere {
-            let header = tree.header
-            if (header.moduleName ?? Compilation.impliedEntryModule) != moduleName && !(compilation.getModule(moduleName)?.isImported(by: tree) ?? false) {
-                continue
-            }
-
-            for token in tree.root.descendantTokens() {
-                BodyFacts.addNames(token.leadingTrivia, &index.inactive)
-                BodyFacts.addNames(token.trailingTrivia, &index.inactive)
-                if let kind = SableKind.of(token.kind), kind == .IdentifierToken || SyntaxFacts.isKeyword(kind) {
-                    index.inactive.insert(token.name)
-                }
-            }
-        }
-
-        // Nor what one in a module checked after this names, but that it is
-        // none of what is this module's alone, which it does not see. Only
-        // the names this module writes too are asked about.
-        for tree in later?.importers[moduleName] ?? [] {
-            // Its nodes are not kept.
-            for token in SourceFile(tree.path, tree.parsed).root.descendantTokens() {
-                BodyFacts.addNames(token.leadingTrivia, &index.inactive)
-                BodyFacts.addNames(token.trailingTrivia, &index.inactive)
-                guard let kind = SableKind.of(token.kind), kind == .IdentifierToken || SyntaxFacts.isKeyword(kind), index.places[token.name] != none else {
-                    continue
-                }
-
-                index.written.insert(token.name)
-                if UnusedDeclarations.isUnasked(token) {
-                    index.places[token.name, default: []].append(NamePlace(unseen: tree, token))
-                }
-            }
-        }
-
-        return index
     }
 }
 
 /// The names one module's files write.
 final class NameIndex {
+    /// Whether these are of all the files that may use what the module has.
+    var isWhole: Bool = false
+
     /// Each identifier's and keyword's places, by its name.
     var places: Dictionary<String, NamePlace[]> = [:]
 
     /// The names written where the run does not see what they name: in the
-    /// code an '#if' leaves out, and in the package's files compiled apart.
-    var inactive: Set<String> = Set()
+    /// code an '#if' leaves out, and in the package's files compiled apart;
+    /// the first file of each.
+    var inactive: Dictionary<String, String> = [:]
 
     /// Of the names in 'places', those a module checked after this writes
     /// (LaterModules).
@@ -307,6 +335,25 @@ final class NameIndex {
     var sorted: Dictionary<String, NamedPlaces> = [:]
 
     init() { }
+
+    fn addInactive(_ name: String, _ tree: SourceFile) {
+        if inactive[name] == none {
+            inactive[name] = tree.path
+        }
+    }
+
+    /// Adds the names in what an '#if' leaves out beside a token.
+    fn addInactive(_ token: SyntaxToken, _ tree: SourceFile) {
+        var names = Set<String>()
+        BodyFacts.addNames(token.leadingTrivia, &names)
+        BodyFacts.addNames(token.trailingTrivia, &names)
+        for name in names {
+            addInactive(name, tree)
+        }
+    }
+
+    /// Whether the files write a name anywhere.
+    fn writes(_ name: String) -> Bool => places[name] != none || inactive[name] != none
 
     /// The places of a name, by what they name: one for the name, whichever
     /// of its declarations asks.
@@ -364,10 +411,10 @@ final class NamedPlaces {
         }
     }
 
-    /// Whether a place taken as a use of a symbol of its kind, whatever it
-    /// names, is one 'counts' does.
-    fn isUnasked(_ symbol: Symbol, _ counts: (NamePlace) -> Bool) -> Bool =>
-        ofAny.contains(where: counts) || symbol is FieldSymbol && ofField.contains(where: counts) || symbol is NamedTypeSymbol && ofType.contains(where: counts)
+    /// A place taken as a use of a symbol of its kind, whatever it names,
+    /// that 'counts' picks.
+    fn unasked(_ symbol: Symbol, _ counts: (NamePlace) -> Bool) -> NamePlace? =>
+        ofAny.first(where: counts) ?? (symbol is FieldSymbol ? ofField.first(where: counts) : none) ?? (symbol is NamedTypeSymbol ? ofType.first(where: counts) : none)
 
     /// Gives 'visit' each place that names the symbol (SemanticModel.sameSymbol)
     /// until it says it has enough.
@@ -548,6 +595,9 @@ public final class LintContext {
     /// Where the files of the run that can use the file's declarations
     /// write each name.
     var nameUses: NameIndex => names.of(compilation, tree.moduleName ?? Compilation.impliedEntryModule)
+
+    /// The same of the files changed since the run 'kept' is of.
+    var editedUses: NameIndex => names.of(compilation, tree.moduleName ?? Compilation.impliedEntryModule, changed: kept?.changed ?? Set())
 
     fn takeReports() -> LintReport[] {
         let taken = reports

@@ -242,6 +242,11 @@ and with `agree: interpret` in the interpreter too. What keeps it quicker:
   modules each by itself, against the interfaces of what it imports
   (`ModuleChecks`, docs/05 §5.4), and any other whole; `SABLE_CHECK_MODULES=1`
   checks any package of two modules the first way, and `=0` none, to compare.
+- **A check after an edit.** `sable check` of a package of 200 KB or more goes
+  by what the check before found of the bodies not edited (`BodiesRecord`,
+  docs/05 §5.4); `SABLE_CHECK_BODIES=1` does so for any package, and `=0` for
+  none. `tools/fuzz/checks.py` holds the two to the same answer over random
+  edits.
 - **Both ways of declaring the library.** A build against the cache takes the
   standard library's declarations from its entry rather than its source
   (docs/05 §5.4, "Declarations from the interface").

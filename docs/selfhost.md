@@ -2811,8 +2811,8 @@ so its wall times say little. "Body" is a statement more in a body of
 The largest part of each after an edit to a body:
 
 - `check`: the package's bodies again, bound (132 s of the threads' time),
-  lowered (91 s) and followed for its roots. It costs nearly what one from
-  nothing does.
+  lowered (91 s) and followed for its roots. It cost nearly what one from
+  nothing does, until what was found of the bodies not edited was kept (below).
 - `build`: `sil: globals`, 18.6 s of the 51 s. To know in what order the globals
   end (docs/02 §2.2) every body of the program is bound, for the closures it
   makes (`SilGen.runnable`, 97 % of the stage in samples), though three units
@@ -2850,6 +2850,25 @@ The cache does not help after an edit. One statement more in one body of
 for 1,072 s of processor time of 2,652 s in all; with `lto: .off` the same 14
 units, 3,906 s on a machine more loaded. What costs there is that a release build
 compiles every unit above a changed body, not the kind of link.
+
+A third round kept what `sable check` finds of each body (#4300; docs/05 §5.4,
+"The bodies of a program, kept"). Nothing had been: after an edit every body of
+the package was bound, lowered and followed, for the order in which its globals
+end once more (43 s of the threads' time, which a check now leaves to the
+build), and the lints that read other files, `unused_internal` first, ran over
+all of them (38 s). And all of it twice, once with the tests and once with
+`main.sb`, whose module is theirs. A copy of `compiler/`, one statement more in
+a body of `BinderOverloads.sb`, on Windows, the machine shared; the check before
+it had the same `target/`:
+
+| `check/compiler/body` | wall | processor | peak MB | bodies checked | known |
+|---|---:|---:|---:|---:|---:|
+| before | 130.6 s | 192.4 s | 3,361 | all | none |
+| after | 15.9 s | 17.8 s | 1,603 | 260 | 39,476 |
+
+One from nothing took 189 s (230 s of processor) before and 144 s (203 s)
+after. What is left is reading the files and their keys, the declarations of
+the program, bound twice, and the lints' index of the names written.
 
 ## What the C# compiler uses from .NET
 

@@ -5484,17 +5484,42 @@ dependencies' alone. `sable check` writes the answer of that beside its own
 the tests and the binaries where those change nothing of it: a `sable build`
 after it checks no library again.
 
+**The bodies of a program, kept** (#4300). `target/check/<package>.bodies` has,
+of a program checked without an error, each function lowered, the file it is
+of, what root inference found of it and which functions it calls
+(`BodiesRecord`, `CheckedBodies`). It is under a key that holds the compiler,
+the target and what every file of the program declares, as that of the lints
+does, and it has each file's text, with what `#embed` reads. What is said of a
+function depends on its body, on those declarations and on what was found of
+the functions it calls. So after an edit inside bodies a check binds the bodies
+of the files edited and lowers their functions, and of the other files those
+that call one of which something else is found now, a round at a time until
+nothing else is. It has the lints of the other files as they were too.
+
+The program is checked whole where that does not tell: where a body edited
+declares a class that inherits, as whether a class is inherited from says how
+its methods are called; where no instance of a generic function is left, or
+none is asked for but by itself; where what is found changes many calls away;
+and where anything is wrong on SIL, which is said as a check of the whole says
+it. A declaration changed has every body checked again. `--timings` says why, and counts the `bodies checked` and those `checked
+before`. A program of less than 200 KB keeps none, as a check of it costs no
+more than reading them; `SABLE_CHECK_BODIES=1` keeps them of any, and
+`SABLE_CHECK_BODIES=0` of none.
+
 **The lints of a file, kept** (#4300). `target/check/<package>.lints` has, of
 each linted file, what the lints that look at one file by itself said
 (`LintsRecord`), under the hash of its text and of what every file of the
-program declares (their text without the bodies nothing outside them depends
-on, as a source generator's key has it). After a change of a body, those
-lints run over its file alone; the ones that ask what other files write
-(`Lint.readsOtherFiles`: `unused_private`, `unused_internal`, `unused_import`
-and `union_without_payload`) run over all. A change of a declaration, of a
+program declares (their text without the comments and the bodies nothing outside
+them depends on). After a change of a body, those
+lints run over its file alone. The ones that ask what other files write
+(`Lint.readsOtherFiles`) are asked of each file whether what they said of it
+holds (`Lint.holds`): `unused_private` and `unused_internal` keep, of each
+declaration, the file a use of it was found in, and look again for one whose
+use was in a file edited, and for one that had none; `unused_import` holds
+where no generated file beside the file is edited, and
+`union_without_payload` where it said nothing. A change of a declaration, of a
 lint's level or of the compiler runs every lint over every file.
-`--timings` counts the files linted and those whose lints were kept. The
-bodies are bound and lowered as before.
+`--timings` counts the files linted and those whose lints were kept.
 
 Of a file that is linted again, `redundant_types` is not asked of each member
 again (#6586), as it binds one several times: the record has, of each function,

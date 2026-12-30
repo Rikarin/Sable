@@ -4,6 +4,7 @@ module Compiler.Symbols
 // §5.7) and the entry point that runs it.
 
 import Compiler.Syntax
+import Sable.Collections
 import Sable.Concurrency
 import Sable.Diagnostics
 import Sable.Syntax
@@ -150,8 +151,12 @@ public struct Lints {
             let known = kept?.known[tree.path]
             var fresh: Dictionary<String, SableDiagnostic[]> = [:]
             for lint in lints {
-                if let earlier = known, !lint.readsOtherFiles {
-                    found.append(contentsOf: (earlier[lint.name] ?? []).map { (diagnostic: $0, tree: tree) })
+                if let earlier = known.map({ $0[lint.name] ?? [] }), !lint.readsOtherFiles || lint.holds(context, earlier) {
+                    found.append(contentsOf: earlier.map { (diagnostic: $0, tree: tree) })
+                    if !earlier.isEmpty {
+                        fresh[lint.name] = earlier
+                    }
+
                     continue
                 }
 
@@ -174,15 +179,13 @@ public struct Lints {
                     }
 
                     found.append((diagnostic: diagnostic, tree: tree))
-                    if kept != none && !lint.readsOtherFiles {
+                    if kept != none {
                         fresh[lint.name, default: []].append(diagnostic)
                     }
                 }
             }
 
-            if known == none {
-                kept?.add(tree.path, fresh)
-            }
+            kept?.add(tree.path, fresh)
         }
 
         return found
@@ -462,10 +465,27 @@ struct LintDirective {
     }
 }
 
-/// What the lints that look at one file by itself (Lint.readsOtherFiles)
-/// found of files, by path and then by the lint's name: of an earlier run,
-/// over the same text and the same declarations around it, and of this one
-/// (#4300). The modules of a program are linted on threads of their own.
+/// What the files of a run did with a declaration, and one of them that did:
+/// "" for none (UnusedDeclarations.settled).
+public struct KeptUse: Sendable {
+    public let use: DeclarationUse
+    public let file: String
+
+    /// The names one of which whatever uses it writes.
+    public let names: String[]
+
+    public init(use: DeclarationUse, file: String, names: String[]) {
+        self.use = use
+        self.file = file
+        self.names = names
+    }
+}
+
+/// What the lints found of files, by path and then by the lint's name: of an
+/// earlier run, over the same text and the same declarations around it, and
+/// of this one (#4300). What one that reads other files found holds where
+/// those that changed since leave it so (Lint.holds). The modules of a
+/// program are linted on threads of their own.
 ///
 /// Of a file that reads otherwise, what the longest of them, 'redundant_types',
 /// settled of each member that reads as it did.
@@ -479,10 +499,52 @@ public final class KeptLints {
     public let members: Dictionary<String, Dictionary<String, String>>
     let settled: Mutex<Dictionary<String, Dictionary<String, String>>> = Mutex([:])
 
-    public init(_ known: Dictionary<String, Dictionary<String, SableDiagnostic[]>>, members: Dictionary<String, Dictionary<String, String>> = [:]) {
+    /// The files of the program that read otherwise than in the earlier run,
+    /// and by file, what was found there of its declarations' uses, each by
+    /// the lint that asked and which of the file's declarations it is.
+    public let changed: Set<String>
+    public let uses: Dictionary<String, Dictionary<String, KeptUse>>
+    let used: Mutex<Dictionary<String, Dictionary<String, KeptUse>>> = Mutex([:])
+
+    public init(_ known: Dictionary<String, Dictionary<String, SableDiagnostic[]>>, members: Dictionary<String, Dictionary<String, String>> = [:], changed: Set<String> = Set(), uses: Dictionary<String, Dictionary<String, KeptUse>> = [:]) {
         self.known = known
         self.members = members
+        self.changed = changed
+        self.uses = uses
     }
+
+    fn use(_ path: String, _ key: String, _ found: KeptUse) {
+        used.withLock({ all in
+            all.modify(path, default: [:]) { $0[key] = found }
+        })
+    }
+
+    /// Whether every use the lint found of the declarations of an unchanged
+    /// file is there still, and nothing changed may be one of those it found
+    /// none of; they are this run's too then.
+    fn holdsUses(_ context: LintContext, _ lint: Lint) -> Bool {
+        let path = context.tree.path
+        guard let earlier = uses[path] else {
+            return false
+        }
+
+        let own = earlier.filter { key, _ in key.hasPrefix(lint.name + " ") }
+        let edited = context.editedUses
+        for (_, found) in own {
+            if changed.contains(found.file) || found.use != .Used && (context.names.later != none || found.names.contains(where: { edited.writes($0) })) {
+                return false
+            }
+        }
+
+        for (key, found) in own {
+            use(path, key, found)
+        }
+
+        return true
+    }
+
+    /// What is found of the uses of every file's declarations.
+    public var allUses: Dictionary<String, Dictionary<String, KeptUse>> => used.withLock({ $0 })
 
     fn add(_ path: String, _ found: Dictionary<String, SableDiagnostic[]>) {
         made.withLock({ $0[path] = found })
@@ -492,7 +554,7 @@ public final class KeptLints {
         settled.withLock({ $0[path] = found })
     }
 
-    /// What the run found of the files that were not known.
+    /// What the run found of every file.
     public var fresh: Dictionary<String, Dictionary<String, SableDiagnostic[]>> => made.withLock({ $0 })
 
     /// What is settled of the members of every file: as it was kept of those

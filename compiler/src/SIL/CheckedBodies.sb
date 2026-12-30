@@ -1,0 +1,554 @@
+module Compiler.SIL
+
+// What a check of a program after an edit inside some of its bodies goes by
+// (#4300): every function the check before lowered, with what root inference
+// found of it and what it calls (CheckNotes). What is said of a function
+// depends on its body, on the declarations of the program and on what was
+// found of the functions it calls, by name, and on nothing else. So where the
+// declarations are the same, the functions of the files edited are lowered
+// again, and of the others those that call one of which something else is
+// found now, until nothing else is.
+//
+// An instance of a generic function is lowered where something asks for it.
+// Where one is to be lowered again, so are functions that lead to it from a
+// declared one of a file that was not edited, whose bodies ask as they did.
+
+import Sable.Collections
+import Sable.Text
+
+/// What is lowered again after an edit.
+public struct EditedBodies {
+    /// The files edited, whose bodies are bound and lowered.
+    public let changed: Set<String>
+
+    /// The files whose functions are gone through, though only some of them
+    /// are lowered again: those one of them has to be.
+    public internal(set) var lookedInto: Set<String> = Set()
+
+    /// Of the functions the check before lowered, those that are not to be
+    /// taken as they were.
+    var stale: Bool[]
+
+    /// How often the program was lowered already, each time finding more.
+    var round: Int = 0
+}
+
+/// What came of lowering a program after an edit.
+@frozen
+public union EditedOutcome {
+    /// All that is found holds: the functions of the program as it is.
+    Done(CheckedBodies)
+
+    /// More is to be lowered again.
+    Again(EditedBodies)
+
+    /// It is not told by what was kept: the program is to be checked whole,
+    /// and why.
+    Whole(String)
+}
+
+/// The functions of a program checked without an error.
+public final class CheckedBodies {
+    struct Function {
+        var file: Int
+        var reach: NotedReach
+        var home: Int
+        var line: String
+        var calls: Int[]
+    }
+
+    /// The names functions are known by, and of each the function, or none
+    /// where it is one of a package the program depends on, of which 'taken'
+    /// has the line it was taken by.
+    var names: String[] = []
+    var at: Dictionary<String, Int> = [:]
+    var functions: Function?[] = []
+    var taken: Dictionary<Int, String> = [:]
+
+    /// The files functions are of, and those of their homes.
+    var files: String[] = []
+    var homes: String[] = []
+    var filesAt: Dictionary<String, Int> = [:]
+    var homesAt: Dictionary<String, Int> = [:]
+
+    /// The most rounds an edit is followed for. Each lowers again twice as
+    /// many calls away as the one before: one that changes what is found of
+    /// functions sixty calls away is checked whole.
+    static var mostRounds: Int => 6
+
+    init() { }
+
+    /// How many functions there are.
+    public var count: Int => functions.count - taken.count
+
+    /// What a check that lowered all of the program noted.
+    public init(_ notes: CheckNotes) {
+        reserve(notes.functions.count)
+        for (name, function) in notes.functions where function.home != "" {
+            add(name, function)
+        }
+
+        for (name, line) in notes.taken where at[name] == none {
+            taken[index(name)] = line
+        }
+
+        connect(notes)
+        settle()
+    }
+
+    private fn reserve(_ count: Int) {
+        names.reserveCapacity(count)
+        functions.reserveCapacity(count)
+        at.reserveCapacity(count)
+    }
+
+    private fn index(_ name: String) -> Int {
+        if let known = at[name] {
+            return known
+        }
+
+        at[name] = names.count
+        names.append(name)
+        functions.append(none)
+        return names.count - 1
+    }
+
+    private static fn place(_ text: String, _ all: inout String[], _ places: inout Dictionary<String, Int>) -> Int {
+        if let known = places[text] {
+            return known
+        }
+
+        places[text] = all.count
+        all.append(text)
+        return all.count - 1
+    }
+
+    private fn add(_ name: String, _ function: NotedFunction) {
+        let file = CheckedBodies.place(function.file, &files, &filesAt)
+        let home = function.home.map { CheckedBodies.place($0, &homes, &homesAt) } ?? -1
+        functions[index(name)] = Function(file: file, reach: function.reach, home: home, line: function.line, calls: [])
+    }
+
+    /// The calls of the functions 'notes' has, once all have a place. One of
+    /// no function here is C's or the standard library's, the same always.
+    private fn connect(_ notes: CheckNotes) {
+        for (name, function) in notes.functions {
+            if let i = at[name], functions[i] != none {
+                functions[i]!.calls = function.calls.compactMap { at[$0] }
+            }
+        }
+    }
+
+    /// Whom nothing here is seen to ask for was asked for by something else.
+    private fn settle() {
+        let reached = reach()
+        for i in 0..<functions.count where !reached[i] && functions[i] != none {
+            functions[i]!.reach = .Unowned
+        }
+    }
+
+    static fn isRoot(_ reach: NotedReach) -> Bool {
+        if case .Called = reach {
+            return false
+        }
+
+        return true
+    }
+
+    /// The functions something leads to, those of 'lowered' among them.
+    private fn reach(lowered: Dictionary<String, NotedFunction> = [:]) -> Bool[] {
+        var reached = Bool[](repeating: false, count: functions.count)
+        var left: Int[] = []
+        for i in 0..<functions.count {
+            if let function = functions[i], CheckedBodies.isRoot(function.reach) || lowered.contains(names[i]) {
+                reached[i] = true
+                left.append(i)
+            }
+        }
+
+        while let i = left.popLast() {
+            for other in functions[i]?.calls ?? [] where !reached[other] {
+                reached[other] = true
+                left.append(other)
+            }
+        }
+
+        return reached
+    }
+
+    /// What to lower again after an edit inside bodies of the files
+    /// 'changed'; 'held', the files of the packages known now, whose functions
+    /// are taken as 'lineOf' says; none where the program is to be checked
+    /// whole.
+    public fn edited(_ changed: Set<String>, held: Set<String>, lineOf: (String) -> String?) -> EditedBodies? {
+        var edit = EditedBodies(changed: changed, stale: Bool[](repeating: false, count: functions.count))
+        let edited = files.map { changed.contains($0) || held.contains($0) }
+        var other = Set<Int>()
+        for (i, line) in taken {
+            if let now = lineOf(names[i]), now != line {
+                other.insert(i)
+            }
+        }
+
+        for i in 0..<functions.count {
+            // What a global's initial value is made by is no body's.
+            if let function = functions[i], changed.contains(files[function.file]) && !names[i].hasPrefix("$global") || !other.isEmpty && function.calls.contains(where: { other.contains($0) }) {
+                edit.stale[i] = true
+            }
+        }
+
+        return follow(&edit, edited) ? edit : none
+    }
+
+    /// Adds to what is to be lowered again what leads to it, from declared
+    /// functions of files not edited. What only edited files lead to, they ask
+    /// for if they still want it.
+    private fn follow(_ edit: inout EditedBodies, _ edited: Bool[]) -> Bool {
+        // What leads to each function, the shortest way.
+        var from = Int[](repeating: -1, count: functions.count)
+        var next: Int[] = []
+        for i in 0..<functions.count {
+            if let function = functions[i], case .Declared = function.reach, !edited[function.file] {
+                from[i] = i
+                next.append(i)
+            }
+        }
+
+        var done = 0
+        while done < next.count {
+            let i = next[done]
+            done += 1
+            for other in functions[i]!.calls where from[other] < 0 && functions[other] != none {
+                from[other] = i
+                next.append(other)
+            }
+        }
+
+        var left = (0..<functions.count).filter { edit.stale[$0] }
+        let half = SilGen.initializerName("")
+        while let i = left.popLast() {
+            guard let function = functions[i] else {
+                continue
+            }
+
+            // A class's initializer is lowered with its half.
+            if names[i].hasSuffix(half), let whole = at[names[i].slice(from: 0, to: names[i].count - half.count)], !edit.stale[whole], functions[whole] != none {
+                edit.stale[whole] = true
+                left.append(whole)
+            }
+
+            if case .StoodIn = function.reach, !edited[function.file] {
+                return false
+            }
+
+            // One that an edited file declares is lowered with its file.
+            if case .Declared = function.reach, edited[function.file] {
+                continue
+            }
+
+            if from[i] == i {
+                edit.lookedInto.insert(files[function.file])
+            } else if from[i] >= 0 && !edit.stale[from[i]] {
+                edit.stale[from[i]] = true
+                left.append(from[i])
+            }
+        }
+
+        return true
+    }
+
+    /// Gives a check the functions it takes as they were.
+    public fn give(_ edit: EditedBodies, to known: PackageFunctions) {
+        known.forgetKept()
+        for i in 0..<functions.count {
+            if !edit.stale[i], let function = functions[i], function.home >= 0 {
+                known.keep(names[i], home: homes[function.home], line: function.line)
+            }
+        }
+    }
+
+    /// What lowering the program after 'edit' found, 'notes', makes of all its
+    /// functions. 'program' are its files, 'held' and 'lineOf' as 'edited's.
+    public fn after(_ edit: EditedBodies, _ notes: CheckNotes, program: Set<String>, held: Set<String>, lineOf: (String) -> String?) -> EditedOutcome {
+        if notes.isPartial {
+            return .Whole("a function that cannot be written of")
+        }
+
+        let now = CheckedBodies()
+        now.reserve(functions.count)
+        for (name, function) in notes.functions where function.home != "" {
+            if let i = at[name], !edit.stale[i], let before = functions[i], files[before.file] != function.file {
+                return .Whole("two functions called \(name)")
+            }
+
+            now.add(name, function)
+        }
+
+        // Those left as they were.
+        var same: (old: Int, new: Int)[] = []
+        for i in 0..<functions.count {
+            if edit.stale[i] || now.at[names[i]] != none {
+                continue
+            }
+
+            if let function = functions[i] {
+                let file = CheckedBodies.place(files[function.file], &now.files, &now.filesAt)
+                let home = function.home < 0 ? -1 : CheckedBodies.place(homes[function.home], &now.homes, &now.homesAt)
+                let new = now.index(names[i])
+                now.functions[new] = Function(file: file, reach: function.reach, home: home, line: function.line, calls: [])
+                same.append((old: i, new: new))
+            }
+        }
+
+        for (i, line) in taken where now.at[names[i]] == none {
+            now.taken[now.index(names[i])] = lineOf(names[i]) ?? line
+        }
+
+        for (name, line) in notes.taken where now.at[name] == none {
+            now.taken[now.index(name)] = line
+        }
+
+        now.connect(notes)
+        for (old, new) in same {
+            now.functions[new]!.calls = functions[old]!.calls.compactMap { now.at[self.names[$0]] }
+        }
+
+        // Of what a function left as it was calls, what was found before is
+        // to be what is found now.
+        let reached = now.reach(lowered: notes.functions)
+        var again = edit
+        var other = ""
+        for (old, new) in same where reached[new] {
+            for call in functions[old]!.calls {
+                let before = functions[call].map({ $0.line }) ?? taken[call]
+                let found = now.at[names[call]].flatMap { place in
+                    now.functions[place].map({ $0.line }) ?? lineOf(names[call])
+                }
+
+                if found == none || found != before {
+                    again.stale[old] = true
+                    other = names[call]
+                    break
+                }
+            }
+        }
+
+        if !other.isEmpty {
+            // What calls those most likely changes too.
+            var calling = (0..<functions.count).filter { again.stale[$0] && !edit.stale[$0] }
+            for _ in 1..<(1 << edit.round) {
+                var next = Set<Int>()
+                let found = Set(calling)
+                for (old, new) in same where reached[new] && !again.stale[old] && functions[old]!.calls.contains(where: { found.contains($0) }) {
+                    next.insert(old)
+                }
+
+                for old in next {
+                    again.stale[old] = true
+                }
+
+                calling = next.map { $0 }
+            }
+
+            again.round += 1
+            let edited = files.map { edit.changed.contains($0) || held.contains($0) }
+            return again.round < CheckedBodies.mostRounds && follow(&again, edited) ? .Again(again) : .Whole("what is found of \(other) keeps changing")
+        }
+
+        // What nothing leads to any more.
+        for i in 0..<functions.count {
+            guard let function = functions[i] else {
+                continue
+            }
+
+            let file = files[function.file]
+            let place = now.at[names[i]].flatMap { now.functions[$0] == none ? none : $0 }
+            let isRemade = edit.changed.contains(file) || held.contains(file)
+            if let new = place {
+                if reached[new] {
+                    continue
+                }
+            } else if case .Declared = function.reach {
+                // Of a file not edited it is there still: 'edit' asked for it.
+                if isRemade {
+                    continue
+                }
+
+                return .Whole("\(names[i]) is not there")
+            } else if case .Unowned = function.reach {
+                return .Whole("\(names[i]) may be asked for")
+            }
+
+            let isInstance = names[i].contains("$of$")
+            if isInstance && !isRemade {
+                // With no instance left, a generic function of the program's
+                // is looked into by itself; one of the library's may be asked
+                // for by what is not seen to ask.
+                if program.contains(file) {
+                    return .Whole("\(names[i]) is not asked for")
+                }
+
+                guard let new = place else {
+                    return .Whole("\(names[i]) may be asked for")
+                }
+
+                now.functions[new]!.reach = .Unowned
+            } else if let new = place {
+                now.functions[new] = none
+            }
+        }
+
+        now.settle()
+        return .Done(now.compacted())
+    }
+
+    /// The same without the names of no function.
+    private fn compacted() -> CheckedBodies {
+        let all = CheckedBodies()
+        all.reserve(functions.count)
+        var places = Int[](repeating: -1, count: functions.count)
+        for i in 0..<functions.count where functions[i] != none || taken[i] != none {
+            places[i] = all.index(names[i])
+            all.functions[places[i]] = functions[i]
+            if functions[i] == none {
+                all.taken[places[i]] = taken[i]
+            }
+        }
+
+        for i in 0..<all.functions.count where all.functions[i] != none {
+            all.functions[i]!.calls = all.functions[i]!.calls.compactMap { places[$0] < 0 ? none : places[$0] }
+        }
+
+        all.files = files
+        all.homes = homes
+        all.filesAt = filesAt
+        all.homesAt = homesAt
+        return all
+    }
+
+    /// The functions, as the check of all of them leaves them.
+    public fn checked(library: LibraryFunctions?) -> CheckedFunctions {
+        var shown: Dictionary<String, String> = [:]
+        var found = RootSummaries.empty
+        var owners: Dictionary<String, String> = [:]
+        shown.reserveCapacity(functions.count)
+        for i in 0..<functions.count {
+            if let function = functions[i] {
+                shown[names[i]] = LibraryFunctions.take(names[i], function.line, &found) ?? ""
+                if function.home >= 0 {
+                    owners[names[i]] = homes[function.home]
+                }
+            }
+        }
+
+        return CheckedFunctions(LoweredFunctions(functions: shown, summaries: found, homes: owners), library: library)
+    }
+
+    /// The text they are kept as: how many there are, the files, the homes,
+    /// the functions and what was taken, a line each.
+    public fn write(_ text: TextBuilder) {
+        text.append("\(files.count) \(homes.count) \(functions.count)\n")
+        for file in files {
+            text.append(file + "\n")
+        }
+
+        for home in homes {
+            text.append(home.split(separator: '\n').joined(separator: "\t") + "\n")
+        }
+
+        for i in 0..<functions.count {
+            text.append(names[i])
+            guard let function = functions[i] else {
+                text.append("\t-\t" + (taken[i] ?? "") + "\n")
+                continue
+            }
+
+            text.append("\t\(function.file) \(CheckedBodies.letter(function.reach)) \(function.home)")
+            for call in function.calls {
+                text.append(" \(call)")
+            }
+
+            text.append("\t" + function.line + "\n")
+        }
+    }
+
+    /// Those a text written has, from the line 'from' of 'lines' on; none
+    /// where it is not whole.
+    public static fn read(_ lines: String[], from: Int) -> CheckedBodies? {
+        guard from < lines.count else {
+            return none
+        }
+
+        let counts = lines[from].split(separator: ' ').compactMap { try? Int.parse($0) }
+        guard counts.count == 3, lines.count == from + 1 + counts[0] + counts[1] + counts[2] + 1, lines[lines.count - 1].isEmpty else {
+            return none
+        }
+
+        let all = CheckedBodies()
+        all.reserve(counts[2])
+        var at = from + 1
+        for _ in 0..<counts[0] {
+            _ = CheckedBodies.place(lines[at], &all.files, &all.filesAt)
+            at += 1
+        }
+
+        for _ in 0..<counts[1] {
+            _ = CheckedBodies.place(lines[at].split(separator: '\t').joined(separator: "\n"), &all.homes, &all.homesAt)
+            at += 1
+        }
+
+        for i in 0..<counts[2] {
+            guard let (name, rest) = lines[at].splitOnce("\t"), let (placed, line) = rest.splitOnce("\t"), all.index(name) == i else {
+                return none
+            }
+
+            at += 1
+            if placed == "-" {
+                all.taken[i] = line
+                continue
+            }
+
+            let words = placed.split(separator: ' ')
+            guard words.count >= 3, let file = try? Int.parse(words[0]), let reach = CheckedBodies.reach(of: words[1]), let home = try? Int.parse(words[2]) else {
+                return none
+            }
+
+            var calls: Int[] = []
+            calls.reserveCapacity(words.count - 3)
+            for word in words[3...] {
+                guard let call = try? Int.parse(word), call >= 0 && call < counts[2] else {
+                    return none
+                }
+
+                calls.append(call)
+            }
+
+            if file < 0 || file >= all.files.count || home < -1 || home >= all.homes.count {
+                return none
+            }
+
+            all.functions[i] = Function(file: file, reach: reach, home: home, line: line, calls: calls)
+        }
+
+        return all
+    }
+
+    static fn letter(_ reach: NotedReach) -> String {
+        return match reach {
+            case .Called   => "c"
+            case .Declared => "d"
+            case .StoodIn  => "s"
+            case .Unowned  => "u"
+        }
+    }
+
+    static fn reach(of letter: String) -> NotedReach? {
+        return match letter {
+            case "c" => .Called
+            case "d" => .Declared
+            case "s" => .StoodIn
+            case "u" => .Unowned
+            default  => none
+        }
+    }
+}

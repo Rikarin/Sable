@@ -228,6 +228,9 @@ imported later is built then, and given to the same process.
 - *An entry that fails to compile or traps* declares nothing; the values made
   before stay. What it had already changed in one of them stays changed, and
   what it held as it trapped is not freed (as with `Task.catchingPanic`).
+- *An entry may throw*, as a script's top level may (#3185): an error that
+  nothing in it catches is shown, `error: nothing is at 'nope.txt'`, and the
+  entry has failed as one that traps has.
 - *Async code* is waited for where an entry's own statements `await`; a task
   that an entry starts and does not wait for runs on beside the entries after
   it. A trap in a task ends the entry that started it, as the entry's own
@@ -464,7 +467,8 @@ the input's end is a `quit` after them.
 | `message` | `text`: what was imported, that the process ended and its values are gone, or what is wrong with a request |
 | `done` | `status`: the last line about a request, and there is one for each |
 
-A `status` is `ok`; `error`, it did not compile; `trap`; `stopped`; or `lost`,
+A `status` is `ok`; `error`, it did not compile, or threw an error, which a
+`message` says; `trap`; `stopped`; or `lost`,
 the session's process ended, and the values made so far with it. After any of
 them the session goes on.
 

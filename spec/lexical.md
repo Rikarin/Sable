@@ -392,6 +392,9 @@ semantic analysis exists. It nests 256 levels deep at most, as expressions
 do. A malformed condition disables its region and reports
 a diagnostic rather than derailing the parse. A name in `os(...)` or `arch(...)`
 that no target has is a warning (S0032), and false.
+The message of `#error` and `#warning` is one string literal in parentheses, raw
+or not, its escapes read and nothing interpolated, and only comments may follow
+it (S0034).
 The systems are `macos`, `ios`, `linux`, `android`, `windows`, `wasi` and
 `browser`, the architectures `arm64`, `x86_64` and `wasm32`.
 

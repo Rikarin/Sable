@@ -2108,12 +2108,12 @@ public final class Lexer {
             conditionals.removeLast()
             opened.removeLast()
         } else if name == "error" {
-            if isActive {
-                report(.ERR_UserError, span, Lexer.directiveMessage(argument))
+            if isActive, let message = directiveMessage("#error", argument, span) {
+                report(.ERR_UserError, span, message)
             }
         } else if name == "warning" {
-            if isActive {
-                warning(.WRN_UserWarning, span, Lexer.directiveMessage(argument))
+            if isActive, let message = directiveMessage("#warning", argument, span) {
+                warning(.WRN_UserWarning, span, message)
             }
         } else {
             report(.ERR_UnknownDirective, span, "unknown directive '#\(name)'")
@@ -2192,17 +2192,35 @@ public final class Lexer {
         }
     }
 
-    /// The message of '#error' or '#warning', out of its '("…")'.
-    static fn directiveMessage(_ argument: String) -> String {
-        var message = argument.trimmed()
-        let count = message.utf8Count
-        if count >= 2 && message.utf8[0] == 0x28 && message.utf8[count - 1] == 0x29 {
-            message = Lexer.slice(message, 1, count - 1).trimmed()
+    /// The message of '#error' or '#warning': the one string literal in the
+    /// parentheses after it, which comments alone may follow. None, with an
+    /// error, where that is not what is there.
+    fn directiveMessage(_ directive: String, _ argument: String, _ span: TextSpan) -> String? {
+        var rest = DirectiveCondition(argument, options)
+        let isOpen = rest.matches("(")
+        rest.skipWhitespace()
+        let literalAt = rest.position
+        let lexer = Lexer(argument, options, start: literalAt)
+        let scanned = lexer.scanToken()
+        rest.position = lexer.position
+        let isClosed = !isOpen || rest.matches(")")
+        guard scanned.kind == .StringLiteralToken || scanned.kind == .RawStringLiteralToken, case .Text(let message)? = scanned.value, isOpen, isClosed, rest.atEnd(), !rest.unterminatedComment else {
+            var diagnostic = SableDiagnostic.error(.ERR_DirectiveMessage, span, "'\(directive)' takes its message as one string literal in parentheses: '\(directive)(\"...\")'")
+            // A string alone wants the parentheses only.
+            if !isOpen && literalAt == 0 && lexer.diagnostics.isEmpty && scanned.value != none && rest.atEnd() && !rest.unterminatedComment {
+                diagnostic.fixes = [DiagnosticFix("Put it in parentheses", [
+                    TextChange(TextSpan(from: span.start + directive.utf8Count, to: directiveArgument), "("),
+                    TextChange(TextSpan(start: directiveArgument + lexer.position, length: 0), ")"),
+                ])]
+            }
+
+            diagnostics.append(diagnostic)
+            return none
         }
 
-        let length = message.utf8Count
-        if length >= 2 && message.utf8[0] == 0x22 && message.utf8[length - 1] == 0x22 {
-            message = Lexer.slice(message, 1, length - 1)
+        // What is wrong in the string is said where it is.
+        for problem in lexer.diagnostics {
+            report(problem.code, TextSpan(start: directiveArgument + problem.span.start, length: problem.span.length), problem.message)
         }
 
         return message.isEmpty ? "(no message)" : message

@@ -1802,6 +1802,11 @@ extension SilGen {
                 let of = metadataType(arrayType.elementType, slice.element)
                 return of == slice.element ? loweredType : SliceType(of)
             }
+
+            if let inline = loweredType as? FixedArrayType {
+                let of = metadataType(arrayType.elementType, inline.element)
+                return of == inline.element ? loweredType : FixedArrayType(of, inline.count, inline.isBounded)
+            }
         }
 
         // A tuple of one, each element said as its own metadata has it.
@@ -1810,6 +1815,12 @@ extension SilGen {
             if (0..<parts.count).contains(where: { parts[$0] != tuple.elements[$0] }) {
                 return FlagsType("(\(parts.map({ TypeMetadata.displayName($0) }).joined(separator: ", ")))", loweredType, parts)
             }
+        }
+
+        // A function of one, not in the generic convention, whose own
+        // parameters its type does not write.
+        if let functionType = type as? FunctionTypeSymbol, let thick = loweredType as? ThickFunctionType, !thick.writesResult {
+            return describedFunction(functionType, thick)
         }
 
         // An optional of one, and a union that may hold one (#1652).
@@ -1849,6 +1860,40 @@ extension SilGen {
         }
 
         return loweredType
+    }
+
+    /// A function's type with what it takes, gives and throws as their own
+    /// metadata has them (#2230).
+    fn describedFunction(_ type: FunctionTypeSymbol, _ thick: ThickFunctionType) -> SilType {
+        let signature = thick.signature
+        guard signature.parameters.count == type.parameterTypes.count else {
+            return thick
+        }
+
+        var isSame = true
+        fn described(_ part: TypeSymbol, _ lowered: SilType) -> SilType {
+            if let address = lowered as? AddressType {
+                let of = described(part, address.pointee)
+                return of == address.pointee ? lowered : .address(of)
+            }
+
+            let of = metadataType(part, lowered)
+            isSame = isSame && of == lowered
+            return of
+        }
+
+        var parameters: SilType[] = []
+        for (i, parameter) in signature.parameters.enumerated() {
+            parameters.append(described(type.parameterTypes[i], parameter))
+        }
+
+        let result = described(type.returnType, signature.result)
+        var thrown = signature.thrown
+        if let error = signature.thrown, let thrownType = type.thrownType {
+            thrown = described(thrownType, error)
+        }
+
+        return isSame ? thick : ThickFunctionType(FunctionType(parameters, result, thrown: thrown, owned: signature.owned, isAsync: signature.isAsync))
     }
 
     /// A type argument as an instance's name says it: the type it lowers

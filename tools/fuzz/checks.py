@@ -1,7 +1,7 @@
 """Checks after edits held to checks from nothing (#4300). A small package of
-two modules is edited inside its bodies at random, many times over; after each
-edit `sable check` runs with what the checks before kept
-(target/check/<package>.bodies and .lints), and once more in a copy with
+two modules is edited at random, inside its bodies and what it declares, many
+times over; after each edit `sable check` runs with what the checks before kept
+(target/check/<package>.bodies, .lints and .names), and once more in a copy with
 nothing kept, and the two must say the same and end the same.
 
     python -I -X utf8 tools/fuzz/checks.py --compiler <sable> --work <directory> \\
@@ -24,7 +24,8 @@ import shutil
 import subprocess
 import sys
 
-# The package; '@name@' stands for one of the bodies of that name below.
+# The package; '@name@' stands for one of the bodies or declarations of that
+# name below.
 FILES = {
     'package.sb': '''import Sable.Build
 
@@ -37,7 +38,7 @@ let manifest = Package {
 
 public open class Shape {
     public var name: String = "s"
-    var spareField: Int = 0
+    @field@
 
     public init() { }
 
@@ -66,18 +67,19 @@ public fn hold(_ f: @escaping () -> Int) -> () -> Int {
     @hold@
 }
 
-fn helper(_ n: Int) -> Int {
+@helperHead@
     @helper@
 }
 
-fn spare(_ n: Int) -> Int {
+@spareHead@
     return n
 }
 
 enum Corner {
-    Round
-    Sharp
+    @cases@
 }
+
+@moreOfA@
 
 public fn corners() -> Int {
     @corners@
@@ -113,6 +115,8 @@ public fn sum(_ n: Int) -> Int {
     return helper(n) + twice(Pair(n, n))
 }
 
+@moreOfB@
+
 public let first: Int = makeFirst()
 public let second: Int = makeSecond()
 
@@ -126,7 +130,7 @@ public fn makeSecond() -> Int {
     @makeSecond@
 }
 
-public fn relay(_ n: Int) -> Int {
+@relayHead@
     @relay@
 }
 ''',
@@ -193,6 +197,16 @@ fn itAdds() {
 }
 
 BODIES = {
+    # What is declared.
+    'field': ['var spareField: Int = 0', 'public var spareField: Int = 0', 'var spareField: Int = 0\n    public var more: String = ""', 'var spareField: Int? = 0'],
+    'helperHead': ['fn helper(_ n: Int) -> Int {', 'public fn helper(_ n: Int) -> Int {', '@discardable\nfn helper(_ n: Int, by _m: Int = 1) -> Int {', 'fn helper(_ n: Int) -> Int? {'],
+    'spareHead': ['fn spare(_ n: Int) -> Int {', 'fn spare<T>(_ n: T) -> T {', 'fn spare(_ n: Int, by _m: Int = 1) -> Int {', 'fn spare(_ n: Int) -> Int? {'],
+    'cases': ['Round\n    Sharp', 'Round\n    Sharp\n    Flat', 'Sharp\n    Round'],
+    'moreOfA': ['', 'extension Shape {\n    public fn area() -> Int { return spareField }\n}', 'public protocol Sized { }\n\nextension Shape: Sized { }',
+        'fn spare(_ n: String) -> Int {\n    return n.count\n}', 'fn choose(_ a: Pair&, _ b: Pair&) -> Pair& {\n    return b\n}', 'private fn plain(_ n: Int) -> Int {\n    return n\n}'],
+    'moreOfB': ['', 'extension Pair {\n    public var most: Int => x\n}', 'extension Pair: Comparable {\n    public static operator < (a: Pair, b: Pair) -> Bool => a.x < b.x\n}', 'public alias Id = Int',
+        'extension Pair {\n    public static operator + (a: Pair, b: Pair) -> Pair => Pair(a.x + b.x, a.y + b.y)\n}'],
+    'relayHead': ['public fn relay(_ n: Int) -> Int {', '@discardable\npublic fn relay(_ n: Int) -> Int {', 'public fn relay(_ n: Int, _more: Int = 0) -> Int {'],
     'tested': ['return n', 'return sum(n)', 'return twice(Pair(n, n))', 'return Shape().grown(by: n)'],
     'grown': ['return amount','return spareField + amount','let unused = 1\n        return amount'],
     'label': ['return other','return name','return other.count > 1 ? other : name'],
@@ -200,11 +214,11 @@ BODIES = {
     'choose': ['return a','return b','return corners() > 1 ? a : b'],
     'twice': ['return v.hashValue','var set: Set<Int> = Set()\n    set.insert(v.hashValue)\n    return set.count','let a = v\n    let b = v\n    return a == b ? 1 : 0','return [v].count'],
     'hold': ['return f','return { f() + 1 }','_ = f()\n    return { 1 }'],
-    'helper': ['return n','return spare(n)','return n + 1\n    // spare Round','let deep = { (m: Int) in m + n }\n    return deep(n)','fn local(_ q: Int) -> Int { return q }\n    return local(n)'],
+    'helper': ['return n','return spare(n)','return n + 1\n    // spare Round','let deep = { (m: Int) in m + n }\n    return deep(n)','let m: Int = spare(n)\n    spare(n)\n    return m','fn local(_ q: Int) -> Int { return q }\n    return local(n)'],
     'corners': ['return 3','let c: Corner = first > 0 ? .Round : .Sharp\n    return c == .Round ? 1 : 2','let c: Corner = .Round\n    return c == .Round ? 1 : 2'],
     'hash': ['hasher.combine(x)','hasher.combine(x)\n        hasher.combine(y)','x.hash(into: &hasher)'],
     'makeFirst': ['return 1','return relay(1)','return second'],
-    'makeSecond': ['return 2','return first','return relay(2)'],
+    'makeSecond': ['return 2','helper(1)\n    let m: Int = helper(2)\n    return m','return first','return relay(2)'],
     'relay': ['return n','return first + n','return second + n','class Under: Shape { }\n    return Under().grown(by: n)'],
     'squareGrown': ['return amount * 2','return super.grown(by: amount)','return sum(amount)'],
     'user': ['pick(a, own)','through(a, own)','a','chooseAll(a, own)','choose(a, own)'],
@@ -212,7 +226,7 @@ BODIES = {
     'generic': ['return twice(a) + s.grown(by: 1)','return sum(2)','return twice([1, 2])','let f = hold({ s.grown(by: 1) })\n    return f()','return s.label(a).count'],
     'main': ['print(user("a"))\n    print(generic("b", Square()))\n    print(plain(Pair(1, 2), Pair(3, 4)))\n    print(direct("c"))\n    print(first + second)','print(sum(3))','print(user("a"))\n    let p = Pair(1, 2)\n    print(also(p).x)','print(missing)'],
     'also': ['choose(a, own)','a','chooseAll(own, a)'],
-    'plain': ['return twice(a)','return chooseAll(a, b).x','return a.x','let n: Int = 4\n    return n'],
+    'plain': ['return twice(a)','return chooseAll(a, b).x','return a.x','relay(1)\n    let n: Int = relay(2)\n    return n','let n: Int = 4\n    return n'],
 }
 
 

@@ -706,3 +706,336 @@ enum Corner {
 public fn first(_ n: Int) -> Int {
     return n
 }
+//=== an-edited-declaration-checks-the-files-that-use-it
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ env: SABLE_CHECK_BODIES=1
+//@ env: SABLE_CHECK_MODULES=0
+// #4300: after an edit of a declaration the files that may use it are bound and
+// linted, by the names each has and the types of its expressions, and no other.
+// 'steps.py' makes one edit after another, says of each how many files that
+// was and what is reported, and that a check from nothing says the same. A
+// lint of a file not edited goes by what it uses: 'spare' comes to give another
+// type, 'shown' to be discardable, 'Held' to have a member that two extensions
+// give, 'Reads' a default that 'Held' has its own of.
+$ {python} -I steps.py {sable}
+//--- steps.py
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+EDITS = [
+    ("nothing", "src/base.sb", "", ""),
+    ("a comment", "src/base.sb", "module Base\n", "module Base\n\n// More.\n"),
+    ("a body", "src/base.sb", "return n + 0 * n", "return n + 1 * n"),
+    ("a function nobody uses", "src/base.sb", "fn unused(_ n: Int)", "fn unused(_ n: I64)"),
+    ("a private function", "src/base.sb", "private fn own(_ n: Int) -> Int {", "private fn own(_ n: Int, _ more: Int = 0) -> Int {"),
+    ("a parameter's type", "src/base.sb", "fn spare(_ n: Int)", "fn spare(_ n: Int?)"),
+    ("it as it was", "src/base.sb", "fn spare(_ n: Int?)", "fn spare(_ n: Int)"),
+    ("what it gives", "src/base.sb", "fn count() -> Int {", "fn count() -> Int? {"),
+    ("it as it was", "src/base.sb", "fn count() -> Int? {", "fn count() -> Int {"),
+    ("an attribute", "src/base.sb", "public fn shown", "@discardable\npublic fn shown"),
+    ("another overload", "src/base.sb", "public fn spare", "public fn spare(_ n: Int, more: Int = 0) -> String { return \"\\(n + more)\" }\n\npublic fn spare"),
+    ("a field more", "src/types.sb", "    public var used: Int = 0\n", "    public var used: Int = 0\n    public var most: String = \"\"\n"),
+    ("a field's type", "src/types.sb", "used: Int = 0", "used: I32 = 0"),
+    ("it as it was", "src/types.sb", "used: I32 = 0", "used: Int = 0"),
+    ("a member another file names", "src/types.sb", "lone: Int", "lonely: Int"),
+    ("it as it was", "src/types.sb", "lonely: Int", "lone: Int"),
+    ("a case", "src/types.sb", "    Sharp\n", "    Sharp\n    Flat\n"),
+    ("it as it was", "src/types.sb", "    Flat\n", ""),
+    ("a conformance", "src/types.sb", "struct Held {", "struct Held: Reads {"),
+    ("a default", "src/types.sb", "extension Reads {", "extension Reads {\n    public fn second() -> Int { return 2 }"),
+    ("no conformance", "src/types.sb", "struct Held: Reads {", "struct Held {"),
+    ("an alias", "src/types.sb", "alias Id = Int", "alias Id = I64"),
+    ("it as it was", "src/types.sb", "alias Id = I64", "alias Id = Int"),
+    ("a type more", "src/types.sb", "public alias", "public struct Spare { public init() { } }\n\npublic alias"),
+    ("an operator", "src/types.sb", "public alias", "extension Held {\n    public operator + (a: Held, b: Held) -> Held { return a }\n}\n\npublic alias"),
+    ("a use that goes", "src/uses.sb", "return spare(n)", "return n"),
+    ("a global", "src/base.sb", "module Base\n", "module Base\n\nlet more: String[] = [\"c\"]\n"),
+    ("a global that goes", "src/base.sb", "let more: String[] = [\"c\"]\n", ""),
+    ("a field of what a global holds", "src/boxes.sb", "    var value: T\n", "    var value: T\n    var more: String = \"\"\n"),
+    ("a function more of a generic class", "src/shared.sb", "    init(", "    fn more() -> T {\n        return value\n    }\n\n    init("),
+]
+
+sable = sys.argv[1]
+
+
+def check(directory, bodies, *options):
+    environment = dict(os.environ, SABLE_CHECK_BODIES=bodies)
+    done = subprocess.run([sable, "check", *options], cwd=directory, env=environment, capture_output=True, encoding="utf-8")
+    said = [line for line in (done.stdout + done.stderr).splitlines() if not re.match(r" *(Checking|Finished|Updated) ", line)]
+    return done.returncode, said
+
+
+shutil.copytree("kept", "fresh")
+check("kept", "1", "-q")
+shutil.rmtree("kept/target")
+check("kept", "1", "-q")
+for name, path, before, after in EDITS:
+    for directory in ("kept", "fresh"):
+        with open(f"{directory}/{path}", encoding="utf-8", newline="") as file:
+            text = file.read()
+        assert before in text, name
+        with open(f"{directory}/{path}", "w", encoding="utf-8", newline="") as file:
+            file.write(text.replace(before, after, 1))
+    shutil.rmtree("fresh/target", ignore_errors=True)
+    _, timed = check("kept", "1", "--timings")
+    wanted = ("bodies checked", "files linted", "files' lints kept", "bodies known, and checked again")
+    counts = [" ".join(line.split()) for line in timed if line.strip().startswith(wanted)]
+    kept = check("kept", "1")
+    fresh = check("fresh", "0")
+    print(f"{name}: {', '.join(counts)}")
+    for line in kept[1]:
+        if re.match("error|warning| *-->", line):
+            print("    " + line.strip())
+    if kept != fresh:
+        print("    A CHECK FROM NOTHING SAYS:")
+        for line in fresh[1]:
+            print("    " + line)
+//--- kept/package.sb
+import Sable.Build
+
+let manifest = Package { name: "kept", version: "0.1.0" }
+//--- kept/src/base.sb
+module Base
+
+public fn spare(_ n: Int) -> Int {
+    return n + 0 * n
+}
+
+public fn count() -> Int {
+    return own(3)
+}
+
+public fn shown(_ n: Int) -> Int {
+    return n
+}
+
+public fn unused(_ n: Int) -> Bool {
+    return n > 1
+}
+
+private fn own(_ n: Int) -> Int {
+    return n
+}
+//--- kept/src/types.sb
+module Types
+
+public protocol Reads {
+    fn first() -> Int
+}
+
+extension Reads {
+    public fn first() -> Int { return 1 }
+}
+
+public struct Held {
+    public var used: Int = 0
+    public var lone: Int = 0
+
+    public init() { }
+}
+
+public enum Corner {
+    Round
+    Sharp
+}
+
+public alias Id = Int
+//--- kept/src/uses.sb
+module Uses
+
+import Base
+
+public fn second(_ n: Int) -> Int {
+    return spare(n)
+}
+//--- kept/src/counts.sb
+module Uses
+
+import Base
+
+public fn third() -> Int {
+    let all: Int = count()
+    return all
+}
+//--- kept/src/shows.sb
+module Uses
+
+import Base
+
+public fn fourth(_ n: Int) {
+    shown(n)
+}
+//--- kept/src/holds.sb
+module Uses
+
+import Types
+
+public fn fifth() -> Held {
+    return Held()
+}
+//--- kept/src/reads.sb
+module Uses
+
+// It writes no name of 'Held', whose member it reads.
+public fn sixth() -> Int {
+    return fifth().lone
+}
+//--- kept/src/corners.sb
+module Uses
+
+import Types
+
+public fn seventh(_ corner: Corner) -> Bool {
+    return match corner {
+        case .Round => true
+        case .Sharp => false
+    }
+}
+//--- kept/src/ids.sb
+module Uses
+
+import Types
+
+public fn eighth(_ id: Id) -> Id {
+    return id
+}
+
+public fn ninth() -> Int {
+    return eighth(4)
+}
+//--- kept/src/alone.sb
+module Alone
+
+public fn tenth(_ n: Int) -> Int {
+    return n
+}
+//--- kept/src/globals.sb
+module Alone
+
+import Sable.Concurrency
+
+/// Globals of types that the end of the program lets go of, and what the
+/// compiler makes of a type for no file: a box, a conversion, a description.
+let named: String[] = ["a", "b"]
+let kept = Mutex<Dictionary<String, Box<Int>>>([:])
+let shared: any Named = Box(value: 3)
+
+public fn eleventh() -> String {
+    let made = Shared(named)
+    let first = made.get().map { $0 + shared.name() }
+    return kept.withLock { all in
+        all["a"] = Box(value: first.count)
+        return "\(first) \(all)"
+    }
+}
+//--- kept/src/boxes.sb
+module Alone
+
+protocol Named: Sendable {
+    fn name() -> String
+}
+
+struct Box<T: Sendable>: Named {
+    var value: T
+
+    fn name() -> String {
+        return "box"
+    }
+}
+//--- kept/src/shared.sb
+module Alone
+
+final class Shared<T> {
+    private var value: T
+
+    init(_ value: T) {
+        self.value = value
+    }
+
+    fn get() -> T {
+        return value
+    }
+}
+//=== an-edited-generic-body-that-leads-to-a-union-is-asked-of-its-callers
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ env: SABLE_CHECK_BODIES=1
+//@ env: SABLE_CHECK_MODULES=0
+// #4300: 'outer' comes to pass what it is given on to 'show', whose union with
+// a 'U32' cannot hold a 'Stage' (S3151): said of the call in 'calls.sb', which
+// is not edited, and by way of 'between' too.
+sable check -q
+$ {python} -I -c "import shutil; shutil.rmtree('target')"
+sable check -q
+copy edits/1.sb src/outer.sb
+sable check --timings | grep bodies checked|^error|^ *--> 
+copy edits/2.sb src/outer.sb
+sable check --timings | grep bodies checked|^error|^ *--> 
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "kept", version: "0.1.0" }
+//--- src/show.sb
+module Uses
+
+@flags
+public enum Stage: U32 {
+    One
+    Two
+}
+
+public fn show<T>(_ x: T | U32) -> String {
+    return "\(x)"
+}
+//--- src/outer.sb
+module Uses
+
+public fn outer<T>(_ x: T) -> String {
+    return "\(x)"
+}
+//--- src/between.sb
+module Uses
+
+public fn between<T>(_ x: T) -> String {
+    return outer(x)
+}
+//--- src/calls.sb
+module Uses
+
+public fn calls() -> String {
+    return between(Stage.One)
+}
+//--- src/alone.sb
+module Uses
+
+public fn alone(_ n: Int) -> Int {
+    return n
+}
+//--- src/other.sb
+module Uses
+
+public fn other(_ n: Int) -> Int {
+    return n
+}
+//--- src/last.sb
+module Uses
+
+public fn last(_ n: Int) -> Int {
+    return n
+}
+//--- edits/1.sb
+module Uses
+
+public fn outer<T>(_ x: T) -> String {
+    return show<T>(x)
+}
+//--- edits/2.sb
+module Uses
+
+public fn outer<T>(_ x: T) -> String {
+    return "\(x)!"
+}

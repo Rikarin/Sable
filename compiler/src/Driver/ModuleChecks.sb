@@ -76,6 +76,7 @@ struct ModuleFound: Sendable {
 
     /// What its SIL checks noted, where that is kept (BodiesRecord).
     var notes: CheckNotes? = none
+    var uses: UsedNames = UsedNames()
     var phases: (phase: String, wall: Int, processor: Int, peak: Int)[] = []
 }
 
@@ -407,6 +408,12 @@ final class ModuleChecks {
         let noting = plan.isNoted ? CheckNoting() : none
         let (said, functions) = SilGen.check(compilation, onDemand: { standard.contains($0) }, jobs: plan.jobs, unit: unit, program: .walking(compilation), turn: (turns: turns, at: at), library: plan.functions, noting: noting)
         found.notes = noting?.notes
+        if plan.isNoted {
+            let naming = compilation.phaseStart()
+            found.uses = UsedNames(compilation, own)
+            compilation.phaseEnd("names used", naming)
+        }
+
         guard let checked = functions, !stopped.load(), !said.contains(where: { $0.diagnostic.severity == .Error }) else {
             return none
         }
@@ -483,6 +490,7 @@ extension Pipeline {
         // modules, and let go of before those are checked.
         var cycles: (file: Int, start: Int, text: String)[] = []
         var library: LibraryCheck? = none
+        var protocols = LibraryProtocols()
         var started = BuildTimings.start(timings)
         let declared = {
             let trees = ModuleChecks.unread(program)
@@ -490,6 +498,10 @@ extension Pipeline {
             library = LibraryCheck.checkFor(compilation, trees, closely: true)
             let plan = ModuleChecks.planned(compilation, trees, standard, whole, configuration, asking: parts, timed: timings != none, functions: library?.functions, isNoted: keepsBodies && library?.skipped != none && library?.functions != none)
             if plan != none {
+                if keepsBodies {
+                    protocols = LibraryProtocols(compilation, standard)
+                }
+
                 for (diagnostic, placed) in compilation.getDeclarationDiagnosticsByFile() where diagnostic.code == .WRN_StrongReferenceCycle {
                     if let tree = placed, let at = trees.firstIndex(where: { $0 === tree }) {
                         cycles.append((file: at, start: diagnostic.span.start, text: LibraryGenerators.format(diagnostic, tree, among: compilation.syntaxTrees)))
@@ -579,9 +591,14 @@ extension Pipeline {
             }
         }
 
+        var uses = UsedNames()
+        for found in modules {
+            uses.add(found.uses)
+        }
+
         var warnings = warned
         warnings.append(contentsOf: placed.map { $0.text })
         return ProgramCheck { warnings: warnings, lints: lints, checked: CheckedProgram(program, library: standard, warnings: placed, functions: functions), parts: alone,
-            bodies: bodies.map { FoundBodies(functions: $0, warnings: placed, held: Set(), alone: PartsAlone.names(parts, alone)) } }
+            bodies: bodies.map { FoundBodies(functions: $0, warnings: placed, held: Set(), alone: PartsAlone.names(parts, alone), uses: uses, protocols: protocols) } }
     }
 }

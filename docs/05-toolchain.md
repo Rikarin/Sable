@@ -5647,8 +5647,8 @@ after it checks no library again.
 of a program checked without an error, each function lowered, the file it is
 of, what root inference found of it and which functions it calls
 (`BodiesRecord`, `CheckedBodies`). It is under a key that holds the compiler,
-the target and what every file of the program declares, as that of the lints
-does, and it has each file's text, with what `#embed` reads. What is said of a
+and the target, and it has what every file of the program declares, as that of
+the lints does, and each file's text, with what `#embed` reads. What is said of a
 function depends on its body, on those declarations and on what was found of
 the functions it calls. So after an edit inside bodies a check binds the bodies
 of the files edited and lowers their functions, and of the other files those
@@ -5657,13 +5657,34 @@ nothing else is. It has the lints of the other files as they were too.
 
 The program is checked whole where that does not tell: where a body edited
 declares a class that inherits, as whether a class is inherited from says how
-its methods are called; where no instance of a generic function is left, or
-none is asked for but by itself; where what is found changes many calls away;
+its methods are called; where no instance of a generic function is left; where one that only the
+compiler asks for, as what a value is boxed by does, is not asked for again;
+where what is found changes many calls away;
 and where anything is wrong on SIL, which is said as a check of the whole says
-it. A declaration changed has every body checked again. `--timings` says why, and counts the `bodies checked` and those `checked
+it. `--timings` says why, and counts the `bodies checked` and those `checked
 before`. A program of less than 200 KB keeps none, as a check of it costs no
 more than reading them; `SABLE_CHECK_BODIES=1` keeps them of any, and
 `SABLE_CHECK_BODIES=0` of none.
+
+**What an edited declaration reaches** (#4300). `target/check/<package>.names`
+has what each file declares, a checksum of each declaration with the names it is
+written with, and what each uses: every name written in it, and those of the
+types its expressions have (`DeclaredNames`). After an edit of a declaration the
+files that have none of the names it changes hold as after an edit inside
+bodies, of the bodies and of the lints both: the changed declarations' own, those
+of the declarations written with one, all the way, and of a type that comes to
+conform to a protocol or to inherit, the ones above it. A member is told by its
+name and its type's, or that of a type that inherits from or conforms to it; one
+that the language or the library may call unnamed, an initializer, an operator
+or what a protocol of the library asks for, by the type's alone. A name is not
+resolved, so a file may be checked for another declaration of the same name, and
+none is passed over. The program is checked whole after a change of what every
+file may see without a name: an operator of no type, a `comptime` block, a
+`public import`. The functions of the files that declare a type that changed are
+lowered again, the instances for such a type and those of types that stand in.
+Where the program writes a union with a type parameter in it, an edit inside the body of something
+generic reaches what calls it as an edited declaration does: which unions a call
+leads to is said of the call (S3150, S3151).
 
 **The lints of a file, kept** (#4300). `target/check/<package>.lints` has, of
 each linted file, what the lints that look at one file by itself said
@@ -5676,8 +5697,9 @@ holds (`Lint.holds`): `unused_private` and `unused_internal` keep, of each
 declaration, the file a use of it was found in, and look again for one whose
 use was in a file edited, and for one that had none; `unused_import` holds
 where no generated file beside the file is edited, and
-`union_without_payload` where it said nothing. A change of a declaration, of a
-lint's level or of the compiler runs every lint over every file.
+`union_without_payload` where it said nothing. After a change of a declaration
+they run over the files it reaches too; one of a lint's level or of the compiler
+runs every lint over every file.
 `--timings` counts the files linted and those whose lints were kept.
 
 Of a file that is linted again, `redundant_types` is not asked of each member

@@ -25,6 +25,11 @@ struct FoundBodies {
     /// Those of its parts that are programs which the check of the whole
     /// answers for (PartsAlone.name).
     let alone: Set<String>
+
+    /// The names each file bound uses, and the library's protocols
+    /// (DeclaredNames).
+    let uses: UsedNames
+    let protocols: LibraryProtocols
 }
 
 /// The parts of a program that are programs by themselves, a package's binary
@@ -48,7 +53,7 @@ struct PartsAlone {
 struct BodiesRecord {
     /// Format version: bump when what is kept, or how it is keyed, changes
     /// meaning.
-    static var version: String => "sable-bodies-1"
+    static var version: String => "sable-bodies-2"
 
     /// The fewest bytes of a program's text worth keeping its bodies for.
     static var smallest: Int => 200_000
@@ -56,8 +61,13 @@ struct BodiesRecord {
     let path: String
 
     /// What everything kept depends on: the compiler, how the files are
-    /// parsed, and what every file of the program declares (LintsRecord.front).
+    /// parsed.
     let key: String
+
+    /// What every file of the program declares (LintsRecord.front), and which
+    /// files an edit of that reaches.
+    let front: String
+    let names: DeclaredNames
 
     /// Each file's text and what it embeds, by its path.
     let texts: Dictionary<String, String>
@@ -65,11 +75,12 @@ struct BodiesRecord {
     /// The files a class of a body in which inherits from another: whether a
     /// class is inherited from tells how its methods are called.
     let deriving: Set<String>
+    let program: SourceFile[]
 
-    /// The record of a program, 'front' being what its files declare; none of
+    /// The record of a program, 'names' being what its files declare; none of
     /// one too small to gain by it. 'SABLE_CHECK_BODIES' says so of any ('1')
     /// or none ('0').
-    static fn of(_ path: String, _ program: SourceFile[], _ front: String, _ settings: String) -> BodiesRecord? {
+    static fn of(_ path: String, _ program: SourceFile[], _ names: DeclaredNames, _ settings: String) -> BodiesRecord? {
         let asked = Environment.variable("SABLE_CHECK_BODIES")
         if asked == "0" || asked != "1" && program.reduce(0, { $0 + $1.length }) < BodiesRecord.smallest {
             return none
@@ -84,8 +95,10 @@ struct BodiesRecord {
             }
         }
 
+        let front = names.front
         let packages = program.map({ $0.packageName ?? "" }).joined(separator: "\n")
-        return BodiesRecord(path: path, key: IncrementalBuild.hash("\(BodiesRecord.version)\n\(IncrementalBuild.toolchain)\n\(settings)\n\(front)\n\(packages)"), texts: texts, deriving: deriving)
+        let key = IncrementalBuild.hash("\(BodiesRecord.version)\n\(IncrementalBuild.toolchain)\n\(settings)\n\(packages)")
+        return BodiesRecord(path: path, key: key, front: front, names: names, texts: texts, deriving: deriving, program: program)
     }
 
     static fn derives(_ tree: SourceFile) -> Bool {
@@ -115,17 +128,37 @@ struct BodiesRecord {
         }
 
         let lines = text.split(separator: '\n')
-        guard lines.count > 2, lines[0] == key else {
+        guard lines.count > 3, lines[0] == key else {
             return none
         }
 
-        let counts = lines[1].split(separator: ' ').compactMap { try? Int.parse($0) }
-        guard counts.count == 3, lines.count > 2 + counts[0] + counts[1] + counts[2] else {
+        let counts = lines[2].split(separator: ' ').compactMap { try? Int.parse($0) }
+        guard counts.count == 4, lines.count > 3 + counts[0] + counts[1] + counts[2] else {
             return none
         }
 
-        let files = 2 + counts[2]
+        let files = 3 + counts[2]
         let warned = files + counts[0]
+
+        // Where something is declared otherwise, the files that may use it
+        // are as if they were edited; and so are those that call something
+        // generic, where a union it leads to may be another for its body.
+        let hasUnions = counts[3] == 1
+        if !hasUnions {
+            let kept = Set(lines[files..<warned].map { line in line.split(separator: '\t').dropLast(1).joined(separator: "\t") })
+            if program.contains(where: { !kept.contains("\($0.path)\t\(texts[$0.path]!)") && UnionArguments.areWritten(in: $0) }) {
+                return none
+            }
+        }
+
+        var reached = ReachedFiles()
+        if lines[1] != front || hasUnions {
+            guard let found = names.reached(since: lines[1], throughBodies: hasUnions) else {
+                return none
+            }
+
+            reached = found
+        }
 
         var changed = Set<String>()
         var held = Set<String>()
@@ -141,6 +174,11 @@ struct BodiesRecord {
 
             if now != words[1] {
                 changed.insert(words[0])
+            } else if reached.files.contains(words[0]) && !words[2].contains("h") {
+                changed.insert(words[0])
+            }
+
+            if now != words[1] {
                 if words[2].contains("d") || deriving.contains(words[0]) {
                     return none
                 }
@@ -170,12 +208,13 @@ struct BodiesRecord {
             return none
         }
 
-        return BodiesEdit(functions, changed: changed, held: held, warnings: warnings, alone: Set(lines[2..<files]))
+        return BodiesEdit(functions, changed: changed, held: held, warnings: warnings, alone: Set(lines[3..<files]), declaring: lines[1] == front ? none : reached.declaring)
     }
 
     fn write(_ found: FoundBodies) {
         let text = TextBuilder()
-        text.append("\(key)\n\(texts.count) \(found.warnings.count) \(found.alone.count)\n")
+        let hasUnions = program.contains(where: { UnionArguments.areWritten(in: $0) })
+        text.append("\(key)\n\(front)\n\(texts.count) \(found.warnings.count) \(found.alone.count) \(hasUnions ? 1 : 0)\n")
         for name in found.alone.sorted() {
             text.append(name + "\n")
         }
@@ -192,6 +231,7 @@ struct BodiesRecord {
         _ = try? Directory.create(Path.directory(path), recursive: true)
         // A record that cannot be written is only slower.
         try? File.replaceContents(path, text.build(), sync: false)
+        names.write(found.uses, found.protocols, bodies: hasUnions)
     }
 }
 
@@ -199,11 +239,16 @@ struct BodiesRecord {
 final class BodiesEdit {
     let functions: CheckedBodies
 
-    /// The files edited, and those the check before left as they were known.
+    /// The files edited, and those an edit of declarations reaches; and those
+    /// the check before left as they were known.
     let changed: Set<String>
     let held: Set<String>
     let warnings: PlacedWarning[]
     let alone: Set<String>
+
+    /// The files that declare or extend a type of which something is declared
+    /// otherwise than before; none where the edit is inside bodies.
+    let declaring: Set<String>?
 
     /// The functions of the program as it is, once it is checked.
     var found: CheckedBodies? = none
@@ -211,17 +256,18 @@ final class BodiesEdit {
     /// Why the program is to be checked whole instead.
     var refused: String? = none
 
-    init(_ functions: CheckedBodies, changed: Set<String>, held: Set<String>, warnings: PlacedWarning[], alone: Set<String>) {
+    init(_ functions: CheckedBodies, changed: Set<String>, held: Set<String>, warnings: PlacedWarning[], alone: Set<String>, declaring: Set<String>? = none) {
         self.functions = functions
         self.changed = changed
         self.held = held
         self.warnings = warnings
         self.alone = alone
+        self.declaring = declaring
     }
 
     /// Whether 'part' of the program, a program by itself before the edit,
-    /// is one still: what its files declare is as it was, and those edited
-    /// name nothing another file gives (Compilation.standAlone, which asks it
+    /// is one still: those edited, or that an edit reaches, name nothing
+    /// another file gives (Compilation.standAlone, which asks it
     /// of every body).
     fn standsAlone(_ compilation: Compilation, _ part: SourceFile[], library: SourceFile[], cycles: Bool) -> Bool {
         guard alone.contains(PartsAlone.name(part)), let names = compilation.namesBeside(part, library: library, cycles: cycles) else {
@@ -247,7 +293,7 @@ final class BodiesEdit {
         let paths = Set(held.files.map { $0.path })
         let own = Set(program.map { $0.path })
         let lineOf = { (name: String) in held.functions.line(name) }
-        guard var edit = functions.edited(changed.union(unchecked(held)), held: paths, lineOf: lineOf) else {
+        guard var edit = functions.edited(changed.union(unchecked(held)), declaring: declaring, held: paths, lineOf: lineOf) else {
             refused = "a generic function looked into by itself"
             return (found: [], functions: none)
         }
@@ -260,6 +306,7 @@ final class BodiesEdit {
             let noting = CheckNoting()
             let looked = edit.lookedInto
             noting.lookedInto = Set(program.filter { looked.contains($0.path) })
+            noting.standsAgain = edit.standsAgain
             functions.give(edit, to: held.functions)
             let (said, lowered) = SilGen.check(compilation, onDemand: { skipped($0) && !looked.contains($0.path) }, jobs: jobs, library: library, packages: held.functions, dispatchesOpen: true, noting: noting)
             guard said.isEmpty, lowered != none else {

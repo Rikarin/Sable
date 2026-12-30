@@ -25,6 +25,10 @@ public struct EditedBodies {
     /// are lowered again: those one of them has to be.
     public internal(set) var lookedInto: Set<String> = Set()
 
+    /// The generic functions of those files that are looked into again with
+    /// types that stand in, as the instances the check before made of them.
+    public internal(set) var standsAgain: Set<String> = Set()
+
     /// Of the functions the check before lowered, those that are not to be
     /// taken as they were.
     var stale: Bool[]
@@ -147,6 +151,19 @@ public final class CheckedBodies {
         }
     }
 
+    /// The function that an instance is of, by its name.
+    private static fn generic(_ name: String) -> String {
+        return name.splitOnce("$of$").map { $0.0 } ?? name
+    }
+
+    private static fn isUnowned(_ reach: NotedReach) -> Bool {
+        if case .Unowned = reach {
+            return true
+        }
+
+        return false
+    }
+
     static fn isRoot(_ reach: NotedReach) -> Bool {
         if case .Called = reach {
             return false
@@ -177,16 +194,43 @@ public final class CheckedBodies {
     }
 
     /// What to lower again after an edit inside bodies of the files
-    /// 'changed'; 'held', the files of the packages known now, whose functions
-    /// are taken as 'lineOf' says; none where the program is to be checked
-    /// whole.
-    public fn edited(_ changed: Set<String>, held: Set<String>, lineOf: (String) -> String?) -> EditedBodies? {
+    /// 'changed'; none where the program is to be checked whole. 'declaring',
+    /// where declarations are edited too, are the files that declare or extend
+    /// a type of which something is another now: what was lowered for one of
+    /// those types is lowered again. 'held' are the files of the packages known
+    /// now, whose functions are taken as 'lineOf' says.
+    public fn edited(_ changed: Set<String>, declaring: Set<String>? = none, held: Set<String>, lineOf: (String) -> String?) -> EditedBodies? {
         var edit = EditedBodies(changed: changed, stale: Bool[](repeating: false, count: functions.count))
         let edited = files.map { changed.contains($0) || held.contains($0) }
         var other = Set<Int>()
         for (i, line) in taken {
             if let now = lineOf(names[i]), now != line {
                 other.insert(i)
+            }
+        }
+
+        if let types = declaring {
+            let isTheirs = homes.map { home in
+                home.split(separator: '\n').contains(where: { types.contains($0) })
+            }
+
+            for i in 0..<functions.count {
+                guard let function = functions[i] else {
+                    continue
+                }
+
+                // Without a home an instance is lowered wherever it is asked
+                // for, and what asks for one of a type that changed is of a
+                // file changed. So is what the compiler makes of a type, for no
+                // file. What stands in is picked among the types.
+                let file = files[function.file]
+                if changed.contains(file) {
+                    edit.stale[i] = true
+                } else if function.home >= 0 {
+                    edit.stale[i] = !(file.isEmpty && CheckedBodies.isUnowned(function.reach)) && isTheirs[function.home]
+                } else if case .StoodIn = function.reach {
+                    edit.stale[i] = !types.isEmpty
+                }
             }
         }
 
@@ -238,7 +282,13 @@ public final class CheckedBodies {
             }
 
             if case .StoodIn = function.reach, !edited[function.file] {
-                return false
+                guard let (name, _) = names[i].splitOnce("$of$") else {
+                    return false
+                }
+
+                edit.lookedInto.insert(files[function.file])
+                edit.standsAgain.insert(name)
+                continue
             }
 
             // One that an edited file declares is lowered with its file.
@@ -355,6 +405,12 @@ public final class CheckedBodies {
             return again.round < CheckedBodies.mostRounds && follow(&again, edited) ? .Again(again) : .Whole("what is found of \(other) keeps changing")
         }
 
+        // The generic functions an instance is left of.
+        var instances = Set<String>()
+        for i in 0..<now.functions.count where reached[i] && now.functions[i] != none && now.names[i].contains("$of$") {
+            instances.insert(CheckedBodies.generic(now.names[i]))
+        }
+
         // What nothing leads to any more.
         for i in 0..<functions.count {
             guard let function = functions[i] else {
@@ -376,23 +432,30 @@ public final class CheckedBodies {
 
                 return .Whole("\(names[i]) is not there")
             } else if case .Unowned = function.reach {
+                // All the globals of a file edited are lowered.
+                if isRemade && names[i].hasPrefix("$global") {
+                    continue
+                }
+
                 return .Whole("\(names[i]) may be asked for")
             }
 
-            let isInstance = names[i].contains("$of$")
-            if isInstance && !isRemade {
-                // With no instance left, a generic function of the program's
-                // is looked into by itself; one of the library's may be asked
-                // for by what is not seen to ask.
+            // What is not Unowned only functions seen here asked for, and each of
+            // those is lowered again or gone, or leads to it still.
+            if names[i].contains("$of$") && !isRemade {
                 if program.contains(file) {
-                    return .Whole("\(names[i]) is not asked for")
-                }
+                    // With no instance left, a generic function of the program's
+                    // is looked into by itself.
+                    if !instances.contains(CheckedBodies.generic(names[i])) {
+                        return .Whole("\(names[i]) is not asked for")
+                    }
 
-                guard let new = place else {
-                    return .Whole("\(names[i]) may be asked for")
+                    if let new = place {
+                        now.functions[new] = none
+                    }
+                } else if let new = place {
+                    now.functions[new]!.reach = .Unowned
                 }
-
-                now.functions[new]!.reach = .Unowned
             } else if let new = place {
                 now.functions[new] = none
             }

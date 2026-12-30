@@ -666,7 +666,12 @@ check` runs the lints, so a lint alone fails `check`, not `build`; the
 manifest's `lints:` makes a lint an error everywhere it runs (§5.2.2). A build that
 reuses what it compiled says that unit's warnings again — kept beside its
 object, and with the build's record — so a second build is denied as the
-first was. What a package from a registry or from git warns of in its own code
+first was. All but one: that classes hold one another in a circle (S3460) is
+said of the program, not of a unit. Another package may make or break the
+circle through a class the unit does not name, so no unit keeps it (#6656):
+each build that binds the program finds them again
+(`IncrementalBuild.cyclesOf`), and writes them down for one that finds every
+unit made (`cache/interfaces/<hash>.cycles`). What a package from a registry or from git warns of in its own code
 is neither shown nor counted, by `build`, `check` and `test` alike: who uses it
 cannot change it. A path dependency's warnings are, as a member's.
 
@@ -3488,7 +3493,8 @@ promises, and their SIL is read from the part's saved SIL, moved by the
 lines the bodies above them gained or lost, and spliced in before the
 part is emitted, with the closures and instances it has. Of the saved text only the
 functions taken are parsed (`SilTexts`). A body kept
-keeps its warnings. Every file of the unit is parsed, for its
+keeps its warnings, but for those of circles of classes (S3460), which are
+found again. Every file of the unit is parsed, for its
 declarations (0.2 s of a 5 s rebuild of compiler/'s largest unit, 0.45 s
 of a 6.5 s one of SableLang/Den's). What lowering says of the unit is the last build's for
 what was kept, with what it says now over it; but nothing of the layout of a
@@ -3765,8 +3771,8 @@ then, and from nothing, dev or release by the seed, half of the runs with
 the program prints, both exit codes and each object that both have under one
 key must be the same. What differs is reduced to the fewest builds and
 declarations and written down with its seed. `edits-tests.sb` runs a few
-seeds for a few edits; with 0.29.0, seed 2 finds #6623 at the twelfth edit
-of a dev build.
+seeds for a few edits; with 0.29.0, each of them (4 to 6) finds a difference
+within seven edits of a dev build (`--checks off`).
 
 **A test harness in parts.** `sable test`, unoptimized, with no
 debug information, no coverage, no `--emit llvm-ir`, and for this machine

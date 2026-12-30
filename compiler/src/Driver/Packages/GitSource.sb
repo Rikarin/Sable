@@ -83,7 +83,10 @@ final class GitCheckouts {
     /// dependency, or 'sable new''s template.
     let kind: String
 
+    /// The bare clones fetched into, and those whose repository was asked for
+    /// its default branch too.
     var fetched = Set<String>()
+    var askedForHead = Set<String>()
 
     /// The packages that came from git, by name, each with the commit
     /// chosen and its directory.
@@ -177,8 +180,10 @@ final class GitCheckouts {
     }
 
     /// The bare clone of a repository, fetched once per resolution; offline,
-    /// as it is in the cache, which has it.
-    fn database(_ url: String) throws(PackageError) -> String {
+    /// as it is in the cache, which has it. 'head': with the repository's
+    /// default branch at 'refs/sable/HEAD', which is then not there where the
+    /// repository has none.
+    fn database(_ url: String, head: Bool) throws(PackageError) -> String {
         let database = databasePath(url)
         if offline {
             return database
@@ -197,10 +202,32 @@ final class GitCheckouts {
             }
         }
 
+        if fetched.contains(database) && (!head || askedForHead.contains(database)) {
+            return database
+        }
+
         if !fetched.contains(database) {
-            fetched.insert(database)
             GlobalOptions.status("    Updating git repository `\(url)`")
-            _ = try GitCheckouts.git(database, ["fetch", "--quiet", "--force", "--prune", "--tags", "--", url, "+refs/heads/*:refs/heads/*", "+HEAD:refs/sable/HEAD"])
+        }
+
+        fetched.insert(database)
+        let fetch = ["fetch", "--quiet", "--force", "--prune", "--tags", "--", url, "+refs/heads/*:refs/heads/*"]
+        if head {
+            askedForHead.insert(database)
+            var all = fetch
+            all.append("+HEAD:refs/sable/HEAD")
+            if try GitCheckouts.tryGit(database, all) != none {
+                return database
+            }
+
+            // git fetches nothing where one ref it is asked for is not there,
+            // as a HEAD that names a branch nobody pushed is not (#2443). What
+            // else is wrong, the fetch without it says.
+        }
+
+        _ = try GitCheckouts.git(database, fetch)
+        if head {
+            _ = try GitCheckouts.git(database, ["update-ref", "-d", "refs/sable/HEAD"])
         }
 
         return database
@@ -213,7 +240,7 @@ final class GitCheckouts {
             throw kept(name, url, reference == none ? "the default branch" : what)
         }
 
-        let database = try database(url)
+        let database = try database(url, head: reference == none)
         var spec = "refs/sable/HEAD"
         if let given = reference {
             spec = given.kind == "tag" ? "refs/tags/\(given.value)" : given.kind == "branch" ? "refs/heads/\(given.value)" : given.value
@@ -232,6 +259,10 @@ final class GitCheckouts {
             throw kept(name, url, reference == none ? "the default branch" : what)
         }
 
+        if reference == none {
+            throw PackageError("\(kind) '\(name)': the git repository \(url) has no default branch: its HEAD names none that is there; name \(kind == "template" ? "a commit with --tag, --branch or --rev" : "one of 'tag', 'branch' and 'rev'")")
+        }
+
         throw PackageError("\(kind) '\(name)': the git repository \(url) has no \(what)")
     }
 
@@ -244,7 +275,7 @@ final class GitCheckouts {
                 throw kept(name, url, "commit \(GitCheckout.short(commit))")
             }
 
-            database = try self.database(url)
+            database = try self.database(url, head: false)
             if try GitCheckouts.tryGit(database, ["cat-file", "-e", "\(commit)^{commit}"]) == none, try fetchCommit(database, url, commit) == none {
                 throw PackageError("dependency '\(name)': \(Workspace.lockName) pins commit \(commit), which the git repository \(url) does not have; run 'sable update \(name)'")
             }

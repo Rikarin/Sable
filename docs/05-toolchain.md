@@ -1587,7 +1587,8 @@ let manifest = Package {
   can be imported: not the package's own code, not its dependencies — they
   are what the manifest decides.
 - `.git(name, url)` takes one of `tag:`, `branch:` or `rev:` (a commit),
-  else the repository's default branch, and optionally `version:` for when
+  else the repository's default branch (what its `HEAD` names; one whose
+  `HEAD` names no branch there needs one of the three), and optionally `version:` for when
   the package is published. Any URL git fetches from works (`https://`,
   `ssh://`, `file://`, `git@host:path`); credentials are git's own. The
   repository is fetched into `$SABLE_HOME/cache/git/`, and the package is

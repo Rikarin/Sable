@@ -496,6 +496,13 @@ final class LanguageServer {
             return true
         }
 
+        // The protocol's life cycle: 'initialize' once and first, and after
+        // 'shutdown' nothing but 'exit'. A notification has no answer that
+        // could say so, and is dropped.
+        if method != "exit" && Lsp.get(message, "id") == none && (!initialized || shutdown) {
+            return true
+        }
+
         // The folders 'initialize' gave are read before anything but
         // 'initialized', after which their reading is shown as progress.
         if let pending = deferredLoad, method != "initialized" {
@@ -522,9 +529,27 @@ final class LanguageServer {
         }
 
         if method == "initialize" {
-            respond(id, initialize(parameters))
-            if let client = Lsp.int(parameters, "processId") {
-                LanguageServer.endWith(client)
+            if initialized {
+                sendError(id, LspError.invalidRequest, "the server has been initialized already")
+                return true
+            }
+
+            var client: Int? = none
+            do {
+                let result = try guarded(method, { () throws(LspError) in
+                    client = Lsp.int(parameters, "processId")
+                    return initialize(parameters)
+                })
+
+                initialized = true
+                respond(id, result)
+            } catch {
+                sendError(id, error.code, error.message)
+                return true
+            }
+
+            if let process = client {
+                LanguageServer.endWith(process)
             }
 
             if !folders.isEmpty {
@@ -543,6 +568,7 @@ final class LanguageServer {
 
         if method == "shutdown" {
             shutdown = true
+            due = false
             respond(id, .Null)
             return true
         }
@@ -935,7 +961,6 @@ final class LanguageServer {
     }
 
     fn initialize(_ parameters: JsonValue?) -> JsonValue {
-        initialized = true
         readClient(parameters)
         var unique: String[] = []
         for folder in LanguageServer.foldersOf(parameters) {

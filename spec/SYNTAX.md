@@ -4524,8 +4524,10 @@ called (S3470). Nothing else can be `unsafe` (S3471).
 fn`, `unsafe init` or `unsafe var` in the program's own code, and on any
 `unowned(unsafe)` property, which is read in no `unsafe` block though nothing
 checks that its object is still there (S3472); the standard library and the
-package's dependencies may use them behind safe APIs. `sable check
---deny-unsafe` says the same without building. An allow-list of the
+package's dependencies may use them behind safe APIs. In a workspace the
+program's own code is that of every member that is built, one that another
+member depends on too, and it is held to this before anything is compiled.
+`sable check --deny-unsafe` says the same without building. An allow-list of the
 packages that may is not built yet.
 
 ---

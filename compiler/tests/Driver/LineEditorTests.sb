@@ -44,8 +44,8 @@ fn pressed(_ key: Key) -> KeyEvent => KeyEvent(key)
 
 fn withControl(_ c: Char) -> KeyEvent => KeyEvent(.Character(c), modifiers: .control)
 
-fn lineEditor(_ script: KeyScript, _ complete: @escaping (String) -> String[] = { _ in [] }) -> LineEditor =>
-    LineEditor({ script.read() }, { script.written.append($0) }, complete)
+fn lineEditor(_ script: KeyScript, _ complete: @escaping (String) -> String[] = { _ in [] }, columns: Int = 80, rows: Int = 24) -> LineEditor =>
+    LineEditor({ script.read() }, { script.written.append($0) }, complete, size: { (columns: columns, rows: rows) })
 
 fn readLineOf(_ editor: LineEditor) -> String? => editor.readLine("> ").line
 
@@ -139,4 +139,195 @@ fn theSessionCompletesWhatItKnows() {
     expect(session.completions("re").contains("res0"))
     expect(session.completions("re").contains("return"))
     expect(session.completions(":t").filter({ $0.hasPrefix(":t") }) == [":type"], "\(session.completions(":t"))")
+}
+
+/// What a terminal shows of what an editor wrote: the escapes it writes,
+/// and a character past the last column begins the next row.
+struct ShownRows {
+    let columns: Int
+    var rows: String[][] = [[]]
+    var row: Int = 0
+    var column: Int = 0
+
+    init(_ written: String, columns: Int) {
+        self.columns = columns
+        let clusters = written.graphemes.map({ $0.toString() }).toArray()
+        var i = 0
+        while i < clusters.count {
+            let cluster = clusters[i]
+            i += 1
+            if cluster == "\r\n" {
+                row += 1
+                column = 0
+            } else if cluster == "\r" {
+                column = 0
+            } else if cluster == "\u{1B}" {
+                var count = 0
+                i += 1
+                while let digit = clusters[i].first, digit.isDigit {
+                    count = count * 10 + (digit.codePoint - 48)
+                    i += 1
+                }
+
+                escape(clusters[i], count)
+                i += 1
+            } else {
+                show(cluster)
+            }
+
+            while rows.count <= row {
+                rows.append([])
+            }
+        }
+    }
+
+    mutating fn escape(_ letter: String, _ count: Int) {
+        if letter == "A" {
+            expect(count <= row, "it goes above where it began")
+            row -= count
+        } else if letter == "C" {
+            column = (column < columns ? column : columns - 1) + count
+        } else {
+            expect(letter == "J" || letter == "K", letter)
+            expect(column < columns, "it clears from the last character on")
+            while rows[row].count > column {
+                rows[row].removeLast()
+            }
+
+            while letter == "J" && rows.count > row + 1 {
+                rows.removeLast()
+            }
+        }
+    }
+
+    mutating fn show(_ cluster: String) {
+        let width = cluster.columnWidth()
+        if column + width > columns {
+            row += 1
+            column = 0
+        }
+
+        while rows.count <= row {
+            rows.append([])
+        }
+
+        while rows[row].count < column + width {
+            rows[row].append("")
+        }
+
+        rows[row][column] = cluster
+        column += width
+    }
+
+    var text: String[] => rows.map({ $0.joined() })
+}
+
+/// The line keys give, and what the terminal shows before Enter, with the
+/// cursor's place.
+fn shownAfter(_ keys: KeyEvent[], columns: Int, rows: Int = 24) -> (line: String?, shown: ShownRows) {
+    let script = KeyScript(keys)
+    let editor = lineEditor(script, columns: columns, rows: rows)
+    var written = ""
+    let read = LineEditor({
+        let key = script.read()
+        if key == none {
+            written = script.written.build()
+        }
+
+        return key ?? pressed(.Enter)
+    }, editor.write, editor.complete, size: editor.size)
+
+    let line = read.readLine("> ").line
+    return (line: line, shown: ShownRows(written, columns: columns))
+}
+
+/// A line of several rows is drawn over itself, however the cursor moves.
+@test
+fn aLineLongerThanTheTerminalIsDrawnOverItself() {
+    let (_, end) = shownAfter(typed("abcdefghijklmnopqrstuvwxy"), columns: 10)
+    expect(end.text == ["> abcdefgh", "ijklmnopqr", "stuvwxy"], "\(end.text)")
+    expect(end.row == 2 && end.column == 7)
+
+    var keys = typed("abcdefghijklmnopqrstuvwxy")
+    keys.append(contentsOf: [pressed(.Home), pressed(.Delete), pressed(.Right)])
+    keys.append(contentsOf: typed("!"))
+    let (line, moved) = shownAfter(keys, columns: 10)
+    expect(line == "b!cdefghijklmnopqrstuvwxy")
+    expect(moved.text == ["> b!cdefgh", "ijklmnopqr", "stuvwxy"], "\(moved.text)")
+    expect(moved.row == 0 && moved.column == 4)
+
+    // Rows that are no longer needed go.
+    keys.append(contentsOf: [pressed(.End), withControl('u')])
+    let (_, cut) = shownAfter(keys, columns: 10)
+    expect(cut.text == ["> "], "\(cut.text)")
+}
+
+/// A full row has the cursor after it at the start of the next.
+@test
+fn aFullRowHasTheCursorInTheNext() {
+    let (_, full) = shownAfter(typed("abcdefgh"), columns: 10)
+    expect(full.text == ["> abcdefgh", ""], "\(full.text)")
+    expect(full.row == 1 && full.column == 0)
+
+    var keys = typed("abcdefgh")
+    keys.append(pressed(.Backspace))
+    let (_, less) = shownAfter(keys, columns: 10)
+    expect(less.text == ["> abcdefg"], "\(less.text)")
+    expect(less.row == 0 && less.column == 9)
+}
+
+/// What is entered from the middle of a long line leaves the cursor below it.
+@test
+fn whatFollowsALongLineIsBelowIt() {
+    var keys = typed("abcdefghijklmnopqrst")
+    keys.append(contentsOf: [pressed(.Home), pressed(.Enter)])
+    let script = KeyScript(keys)
+    expect(readLineOf(lineEditor(script, columns: 10)) == "abcdefghijklmnopqrst")
+    let shown = ShownRows(script.written.build(), columns: 10)
+    expect(shown.text == ["> abcdefgh", "ijklmnopqr", "st", ""], "\(shown.text)")
+    expect(shown.row == 3)
+}
+
+/// A line of more rows than the terminal: those by the cursor.
+@test
+fn aLineTallerThanTheTerminalShowsTheCursorsRows() {
+    let keys = typed("abcdefghijklmnopqrstuvwxy")
+    let script = KeyScript(keys)
+    let editor = lineEditor(script, columns: 10, rows: 2)
+    _ = editor.readLine("> ")
+    expect(editor.rowsAbove == 1)
+    let written = script.written.build()
+    expect(written.contains("\u{1B}[1A\rijklmnopqrstuvwxy\u{1B}[J"), written)
+}
+
+/// The cursor goes by what a reader takes for a character, in columns.
+@test
+fn aWideCharacterIsTwoColumns() {
+    var keys = typed("漢字")
+    keys.append(pressed(.Left))
+    let (_, shown) = shownAfter(keys, columns: 80)
+    expect(shown.column == 4)
+
+    // One that does not fit in the last column begins the next row.
+    let (_, wrapped) = shownAfter(typed("ab漢字"), columns: 7)
+    expect(wrapped.text == ["> ab漢", "字"], "\(wrapped.text)")
+    expect(wrapped.row == 1 && wrapped.column == 2)
+}
+
+@test
+fn aCombiningMarkGoesWithItsLetter() {
+    var keys = typed("xe\u{301}y")
+    keys.append(contentsOf: [pressed(.Left), pressed(.Left)])
+    let (_, shown) = shownAfter(keys, columns: 80)
+    expect(shown.column == 3)
+
+    keys.append(contentsOf: [pressed(.Right), pressed(.Backspace)])
+    let (deleted, without) = shownAfter(keys, columns: 80)
+    expect(deleted == "xy")
+    expect(without.text == ["> xy"])
+    expect(without.column == 3)
+
+    var family = typed("a👩‍👩‍👧b")
+    family.append(contentsOf: [pressed(.Home), pressed(.Right), pressed(.Delete)])
+    expect(shownAfter(family, columns: 80).line == "ab")
 }

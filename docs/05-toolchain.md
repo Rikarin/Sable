@@ -4697,6 +4697,16 @@ profile's is `-O3` with ThinLTO, which is what a package's release build is
 unless its manifest says otherwise. Another target's entries are
 made in the user's cache on first use.
 
+**Two builds of one package at once.** Those of one profile and target come one
+after the other: each holds the system's lock on `cache/.lock` while it looks
+at what is kept, compiles and links, and one that has to wait says so
+(`Waiting for another build in 'target/dev'`), then keeps what the first made
+(#4381). Of another profile or target, whose cache is another, they run side by
+side. The lock goes with the process that holds it, whatever ends it. Where a
+file system or a system (WASI) has no locks, or the folder cannot be written,
+none waits: two at once may then compile the program whole, having said that
+the units did not link.
+
 **The same bytes.** A release build of a package is the same, byte for byte,
 in whatever folder it is made and whatever the cache held: the program, its PDB
 and a library alike (#686). A dev build made again from nothing in the same

@@ -227,3 +227,73 @@ fn aLibrarysPartsAreCompiledAsTheyAreWritten() throws {
         expect(try File.read(library.abi) == "C\t1")
     })
 }
+
+/// What no code can reach goes before the passes, a witness of a type whose
+/// metadata nothing names among it. A describer made after them for a type
+/// that is only handed on, '(Mark?, Int)', names that metadata again, by what
+/// the type is made of: the witness's place in its table stays empty, as in a
+/// program compiled whole, and no part names a function that none has (#6668).
+@test
+fn aPartNamesNoWitnessDroppedBeforeADescriberWasMade() throws {
+    let silModule = try SilParser.parse(
+        """
+        sil_struct Mark { n: $Int } conforms("Sable.Core.Equatable")
+        sil_enum Optional$Mark { Some($Mark), None }
+
+        sil_template_table $[@opaque(Element)] : "Sable.Core.Equatable" {
+          "==": @listsEqual : $(@opaque(Self), @opaque(Self), Metadata) -> Bool
+        }
+        sil_witness_table $Mark : "Sable.Core.Equatable" {
+          "==": @marksEqual : $(@opaque(Self), @opaque(Self), Metadata) -> Bool
+        }
+
+        sil @listsEqual : $(@opaque(Self), @opaque(Self), Metadata) -> Bool {
+        bb0(%0 : $@opaque(Self), %1 : $@opaque(Self), %2 : $Metadata):
+          %3 = builtin "witness_table_required:Sable.Core.Equatable"(%2) : $WitnessTable
+          %4 = integer_literal $Bool, 1
+          return %4
+        }
+
+        sil @marksEqual : $(@opaque(Self), @opaque(Self), Metadata) -> Bool {
+        bb0(%0 : $@opaque(Self), %1 : $@opaque(Self), %2 : $Metadata):
+          %3 = integer_literal $Bool, 1
+          return %3
+        }
+
+        sil @text : $(@opaque(T), Metadata) -> String {
+        bb0(%0 : $@opaque(T), %1 : $Metadata):
+          %2 = builtin "generic_describe"(%0, %1) : $String
+          return %2
+        }
+
+        sil @hand : $(Metadata) -> () {
+        bb0(%0 : $Metadata):
+          %1 = function_ref @text : $(@opaque(T), Metadata) -> String
+          return
+        }
+
+        sil @main : $() -> () {
+        bb0:
+          %0 = metadata $(Optional$Mark, Int)
+          %1 = function_ref @hand : $(Metadata) -> ()
+          apply %1(%0) : $()
+          return
+        }
+        """)
+    silModule.entryPoint = "main"
+    SilPassManager.removeUnreachable(silModule)
+    require(silModule.find("marksEqual") == none, "the witness is dropped")
+    try SilPassManager.run(silModule, [])
+    require(silModule.describers["(Optional$Mark, Int)"] != none, "the type has a describer")
+    require(SilPassManager.reachable(silModule)!.contains("marksEqual"), "the describer names the type's parts")
+
+    try withTemporaryDirectory({ root in
+        let context = UnitPartsContext("salt", [:], root)
+        let (parts, problem) = UnitParts.emit(silModule, context, debugDirectory: none, target: .host, optimized: false, sources: none, jobs: 1, timings: none, prepared: HarnessParts.asUnit)
+        expect(problem == none, problem ?? "")
+        expect(!parts.isEmpty)
+        for (part, ir) in parts {
+            expect(!ir!.names.contains("marksEqual"), "\(part.file): \(ir!.names)")
+        }
+    })
+}

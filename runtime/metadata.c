@@ -670,15 +670,30 @@ bool sable_describe_again(void *object) {
     return once->count == before;
 }
 
+static void no_description(const SableTypeMetadata *type) {
+    char message[512];
+    snprintf(message, sizeof message, "a '%s' with no description", type_name_of(type) == NULL ? "?" : type_name_of(type));
+    trap_here(message);
+}
+
 static SableString *described_by(const SableRegistry *registry, void *value, const SableTypeMetadata *type, bool debug) {
     bool entered;
     SableDescriber describe = (SableDescriber)function_for(registry, type, &entered);
     SableString *text = describe != NULL ? describe(value, type) : described_as_made(value, type, debug);
     function_done(entered);
     if (text == NULL) {
-        char message[512];
-        snprintf(message, sizeof message, "a '%s' with no description", type_name_of(type) == NULL ? "?" : type_name_of(type));
-        trap_here(message);
+        no_description(type);
+    }
+
+    return text;
+}
+
+// A value of a type a pass of the compiler named (DescribeBoxes), written
+// from its parts: 'made' is the metadata made here of the same type.
+SableString *sable_describe_made(void *value, const SableTypeMetadata *made, int64_t debug) {
+    SableString *text = described_as_made(value, made, debug != 0);
+    if (text == NULL) {
+        no_description(made);
     }
 
     return text;

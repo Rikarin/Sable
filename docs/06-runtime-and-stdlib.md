@@ -648,7 +648,11 @@ so it is held indirectly, and nothing is allocated on the heap for it.
   that knows its type does. `"\(x:?)"` asks for its **debug describer**
   (`sable_opaque_debug_describe`), made beside it, which writes the value
   as `?` in code that knows its type does; a whole program keeps the debug
-  describers only when something asks for one.
+  describers only when something asks for one. A type only a pass of the
+  compiler names, as `Specialize` does `(String, Int)` in a copy of code that
+  boxes a `(T, Int)`, gets describers once the last pass has run, which write
+  a value from its parts, `sable_describe_made` (`DescribeBoxes`, #6668); a
+  box of a type without a describer is an error of the SIL verifier's.
 - Where the types are known, a call passes each argument of a type
   parameter's type by address, copying nothing: a local, or a stored field
   of one, where it is, when nothing the call evaluates or passes can change

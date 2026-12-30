@@ -2659,7 +2659,8 @@ commits since, staged and unstaged edits, and new files git does not ignore.
 A rename is both of its paths, a file deleted is the module it declared at
 the base, and a file whose `module` line changed is both of its modules. With
 no merge base (a shallow checkout: CI fetches with `fetch-depth: 0`) every test
-is selected, and the command says why.
+is selected, and the command says why. A `<base>` that names no commit, as a
+branch misspelled, is an error (#4378).
 
 *The runs.* Each package and program selected is a run of its own, given the
 options that say how tests are built and run. One that names a file a run

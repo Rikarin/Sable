@@ -1796,6 +1796,15 @@ in a CI or where the lock file is under review. `add`, `remove` and `update`,
 which are there to change it, take none, and neither do files named by
 themselves, which have no lock file.
 
+`--features`, `--no-default-features` and `--all-features` (§5.1) go with every
+command that compiles a package (#3079): `test`, `bench`, `fuzz`, `doc`, `lint`
+and `fix` as `build`, `run` and `check`. `sable test` builds the package's
+executables with them too, and `--affected` hands them to each package it
+tests. With files named to `test`, `bench`, `fuzz` or `doc` they are refused, as
+those are of no package, and so they are where nothing is compiled
+(`sable doc --std`, `sable fuzz --status` without `--coverage`, `--clean`
+without `--fixed`).
+
 `sable new` and `init` inside a workspace add the new package to its
 `members`, unless a glob already covers it or `exclude` names it; where
 `members` is computed rather than a literal list, they say what to add

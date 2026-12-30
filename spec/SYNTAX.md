@@ -2528,6 +2528,11 @@ A type test says what `as?` and `is` say of the same types. `case let d as Dog`
 of a `Cat`, or `case let n as Int` of a `U8`, which no value can match, is
 S3066; `case is Dog` of the `Cat`, S3241.
 
+A `|` after a type test's type goes on with the type where a type follows it:
+`case is Dog | Cat` tests for the union type `Dog | Cat`. Where a pattern that is
+no type follows, it starts the next alternative: `case is Dog | is Cat`,
+`case is Dog | (is Cat)`, `case is Dog | .None`.
+
 ### Alternatives that bind
 
 The alternatives of one case, with `|` anywhere a pattern goes or with `,`

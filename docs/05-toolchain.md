@@ -21,7 +21,7 @@ sable check [--deny-warnings] [--json] [path...]  type-check and lint, no codege
 sable fix [--check | --dry-run]    apply the fixes the lints suggest
 sable fmt [--check]                format; no options, ever
 sable doc [--open] [--json]        generate documentation + symbol graph
-sable add <pkg>[@<ver>] [--dev] [--path|--git] add a dependency, update the lock
+sable add <pkg>[@<ver>] [--dev|--build|--tool] [--path|--git]  add a dependency, update the lock
 sable remove <pkg>
 sable update [pkg] [--dry-run]     re-resolve within semver bounds
 sable outdated                     each dependency: locked, newest allowed, newest there is
@@ -112,6 +112,12 @@ that there is no `package.sb`, and exits 1; loose files are taken where they
 or their folder are named (`sable lint .`, `sable doc .`), by `sable fmt`,
 and by `query` and `refactor` (#6198). A line ends with LF on every system
 (#6200).
+
+A folder named stands for every `.sb` file under it, but in `target/` and in
+hidden folders, whichever the command (#2900); for `check`, `test`, `bench` and
+`fuzz`, which make one program of them, without a package's manifest and its
+`generators/`. A file named twice, or beside a folder it is in, is taken once
+(#2851).
 
 **An empty answer** (#6197). A command that finds nothing to list, or nothing
 to do, says so in a line on standard error (`note: nothing is installed`,
@@ -400,6 +406,7 @@ given another meaning is, and is said in the release's notes. The types:
 | `summary` | `lint` | `lints`, `errors`: how many it found, and how many of them are errors |
 | `explanation` | `explain` | `code`, `title`, and for `explain <code>`, `markdown`, the page |
 | `unformatted` | `fmt --check` | `file` |
+| `fix` | `fix --check`, `fix --dry-run` | `file`, `line`, `lint` (its name), `title`, `edits` (`[{line, column, endLine, endColumn, text}]`, as in a diagnostic's `fixes`): a fix to make |
 | `benchmarkRun` | `bench` | `count` (of benchmarks), `baseline` (its name, or null): the run starts |
 | `benchmarkFinished` | `bench` | `name`, `job` (empty where there is one), `file`, `line`, `outcome`: `measured`, with what `--json=<path>` writes for one (`mean`, `median`, `wall`, `allocations`, `retains`, `ratio` and `verdict` where it is compared…); or `failed`, or `notMeasured` where the benchmark measures nothing or a job has none of that name, with `message` |
 | `benchmarkRunEnded` | `bench` | `measured`, `failed`, `regressed` (slower than what they are compared with), `tooFewSamples` (to tell) |
@@ -407,6 +414,7 @@ given another meaning is, and is said in the release's notes. The types:
 | `benchmarkList` | `bench --list` | the last line: `benchmarks`, `filteredOut` |
 | `testRun` | `test` | `count` (of tests): the run starts |
 | `testStarted` | `test` | `name` |
+| `testSlow` | `test` | `name`, `milliseconds`: a test with no time limit has run for so long (a minute), and still does; said once |
 | `testFinished` | `test` | `name`, `file`, `line`, `outcome` (`passed`, `failed`, `skipped`, `unfinished`), `milliseconds`, and where there is any, `message`, `output`, `errors`, `reason`, `attempts`, `attachments` |
 | `testRunEnded` | `test` | `passed`, `failed`, `skipped`, `filteredOut`, `milliseconds`, and where there is any, `notBuilt`, `unfinished`, `notRun`, `stopped` |
 | `test` | `test --list` | §5.1, "Only what a filter can select is built" and after: `name`, `file`, `line`, `suite`, `tags`… |
@@ -496,7 +504,10 @@ hands on with `public import` among them, by name. A binary among a
 member's `targets` has the `files` of its program (#1423, §5.2.2), the entry
 first, that file's `module`, and as `imports` the modules they import but
 their own. What a
-source generator writes is not read.
+source generator writes is not read. A member's `dependencies` have a `kind`:
+`normal`, `dev`, `build` or `tool`, each of which `sable tree` lists under a
+heading (`[dev-dependencies]`, `[build-dependencies]`, `[tools]`) but the first
+(#4409).
 
 At a workspace's root, a member that no command can work on (§5.2.3) is
 listed in its place with an `error`, and the command exits 0 (#1204, #1205):
@@ -862,7 +873,8 @@ statements are reported as lines not run (their branches are not counted).
 package: `Sable.Collections`, `lib/Sable.Collections` or one file,
 `lib/Sable.Collections/BitSet.sb`, named in the report and the LCOV as the
 library embeds them (`lib/<Module>/<File>.sb`). `--lcov <path>` writes the
-LCOV elsewhere, `--cobertura <path>` writes Cobertura's XML too, and a directory given in place of a file is every `.sb`
+LCOV elsewhere, `--cobertura <path>` writes Cobertura's XML too (each of these
+measures without `--coverage`), and a directory given in place of a file is every `.sb`
 file under it, built as one program — so the library's tests are run as
 `sable test --cover lib/Sable.Collections tests/lib/Sable.Collections/`
 (what `tools/stdlib-coverage.sh` does, CONTRIBUTING.md).
@@ -1417,7 +1429,13 @@ its download (§5.1, "JSON messages").
 the `sable` on the path hands every command there to the pinned toolchain —
 or stops, naming how to install it. A version that is not installed is an
 error naming `sable toolchain install <version>`, for `default` as for a
-pin. `sable --version` there says both (#1750): the pinned toolchain, which
+pin. The toolchain handed a command has `SABLE_TOOLCHAIN_ACTIVE` set to the version
+pinned, which stops it from handing the command on for that pin again; a
+`sable` that one starts where another version is pinned is handed on as any
+other (#4337). The file holds the version on a line of its own, `#` beginning a comment;
+one that cannot be read, or holds none, or something else, stops every command
+there with an error (#4336), but for `sable toolchain` and `sable --version`,
+which warn of it. `sable --version` there says both (#1750): the pinned toolchain, which
 commands run with, by the pin it found and whether it is installed, and then
 the one started, `default: 0.25.0 (89a9a608efd7)`, or `this one:` where it is
 not the default.
@@ -1690,9 +1708,17 @@ let manifest = Package {
   `include`, every file but those git ignores, in a repository: an ignored
   file, a key or what a build wrote, is in no commit, and is published only
   where `include:` names it (#3090); the manifest and the readme whatever they
-  say; never what has a name with a `.` first, `target/`, `vendor/` and
-  `sable.lock`; a pattern that matches no file is warned about, but for an
-  `exclude:` of what is never published, #2448);
+  say; what has a name with a `.` first only where a part of an `include:`
+  pattern that begins with one names it, as `.config` and `src/.*` do and
+  `src/**` does not, #4411; a pattern that matches no file is warned about, but
+  for an `exclude:` of what is left out anyway, #2448). Always left out are
+  `target/`, `sable.lock`, `.git`, a package inside the package, what `sable
+  vendor` copied into `vendor/` (its other files are published), and the
+  `.sable-checksum`, `.sable-files` and `.sable-used` of a package that was
+  fetched: an `include:` pattern that names nothing else is an error. An
+  archive holds no links: one to a file or folder in the package is published
+  as a copy of it, and one to a place outside, or to a folder the link is in,
+  is an error, unless `exclude:` leaves it out (#4412);
   and `publish: false`, which `sable publish` refuses.
 
 ### 5.2.3 Workspaces: `workspace.sb`
@@ -1881,7 +1907,7 @@ surprise later:
   manifest, because a manifest that branched on the machine evaluating it
   would give a different lock file on each one. Platform-specific choices are
   data that the resolver applies per target: `when: .os(.MacOS)`,
-  `when: .target("wasm32-unknown-unknown")`, `when: .feature("metal")`.
+  `when: .target("wasm32-wasip1")`, `when: .feature("metal")`.
 - **Bounded.** 20,000,000 steps, and 64 MB for what its strings, arrays and
   objects hold together; a manifest past either is an error of the manifest.
   A build script and a generator are held to 1 GB so.
@@ -1966,7 +1992,10 @@ in a list of lines; after a comma in a list on one line. An entry for the same
 package is replaced where it is, and keeps what it says besides the version, the
 path or the git reference (`features`, `optional`, `when`); a missing field is
 added at the end of the record. A comment on the line of the last entry stays
-there. `sable remove` takes the entry out, with its line. When the
+there. `--dev`, `--build` and `--tool` (one of them) edit `devDependencies:`,
+`buildDependencies:` and `tools:` instead, where a tool is
+`.package(.registry("gen", "1.0"))` (#4418). `sable remove` takes the entry out
+of the first of the four lists that has it, with its line. When the
 list is not a literal (computed by a function, or concatenated), `sable add`
 does not guess: it prints the entry to add and the line of the expression that
 builds the list.
@@ -2001,7 +2030,7 @@ is an object (§5.1, "JSON messages"):
 {"type":"dependency","member":"app","name":"util","kind":"normal","source":"git","git":"https://example.invalid/util","reference":"branch=main","locked":"0ad5dffb…","compatible":"ac3423e6…","latest":"ac3423e6…"}
 ```
 
-`kind` is `normal`, `dev` or `build`; `source` is `registry`, `git` or
+`kind` is `normal`, `dev`, `build` or `tool`; `source` is `registry`, `git` or
 `path`; `locked`, `compatible` and `latest` are null where they are not
 known (not locked, not reached, a path's), and `reference` (`tag=…`,
 `branch=…`, `rev=…`) where the manifest names none.
@@ -2639,7 +2668,14 @@ commits since, staged and unstaged edits, and new files git does not ignore.
 A rename is both of its paths, a file deleted is the module it declared at
 the base, and a file whose `module` line changed is both of its modules. With
 no merge base (a shallow checkout: CI fetches with `fetch-depth: 0`) every test
-is selected, and the command says why.
+is selected, and the command says why. A `<base>` that names no commit, as a
+branch misspelled, is an error (#4378).
+
+*The runs.* Each package and program selected is a run of its own, given the
+options that say how tests are built and run. One that names a file a run
+writes (`--output`, `--lcov`, `--cobertura`, `--junit`, `--trx`,
+`--json=<path>`) is refused where there are several, as each would write over
+the last (#2918).
 
 *Units.* Each changed file maps to the unit it is part of:
 
@@ -2869,6 +2905,9 @@ against a full run, which only CI's runs of them can measure.
   `leakCheck`) — these are the ones programmers will actually want to toggle.
 - **`edition` is a year, and editions may change syntax** but never ABI. A
   package declares its edition; packages of different editions interoperate.
+  An edition the running toolchain does not have is an error at `edition:`
+  that lists those it has, and says of a later one that a later sable is
+  needed for it (#4408). There is one so far, 2027.
 - **The manifest is Sable**, evaluated before the build and published
   evaluated (§5.2.1).
 
@@ -2928,24 +2967,29 @@ and, more importantly, it produces an explanation when resolution fails:
 ```
 error: cannot resolve dependencies
 
-  Because render-engine depends on image ^0.6 and image 0.6.x depends on
-  color-space ^2.0, render-engine requires color-space ^2.0.
+  Because image depends on color-space ^2.0.0 and platform depends on color-space ^1.8.0, image is incompatible with platform.
+  So, because render-engine depends on both image ^0.6.0 and platform ^1.4.0, resolution failed.
 
-  And because platform 1.4.0 depends on color-space ^1.8 and no version of
-  color-space satisfies both ^2.0 and ^1.8, render-engine and platform 1.4.0
-  are incompatible.
+note: a dependency graph holds one major version of each package, so color-space ^1.8.0 and color-space ^2.0.0 cannot both be used (docs/05 §5.3)
+```
 
-  So, because the root package depends on both, resolution failed.
+A pre-release is chosen only where a requirement names one. Where that is
+why no version of a package is left, it says so (#4416):
 
-help: platform 2.0.0-beta.1 depends on color-space ^2.0
-      try: sable add platform@2.0.0-beta.1
+```
+error: cannot resolve dependencies
+
+  Because render-engine depends on platform ^2.0.0 which doesn't match any versions, resolution failed.
+
+help: platform 2.0.0-beta.1 is a pre-release; name it to use it: sable add platform@2.0.0-beta.1
 ```
 
 Rules:
 - Semver, with `0.x` treated as `0.x.*` (breaking at minor).
 - **One major version of a package per graph** — no two copies of the same
   major, because protocol conformance coherence requires it. This is a real
-  constraint that Cargo does not have and it needs a clear diagnostic.
+  constraint that Cargo does not have, so the `note:` above says it, for two
+  minor versions below 1.0 too.
 - Lock file is committed for binaries, not for libraries.
 - Only one of a package's `dependencies:` may be `optional: true`: a feature
   turns on no development or build dependency, and no tool.
@@ -3099,7 +3143,16 @@ it names none of the program's own globals, and leads to one only through what
 it may call of the program's, a member of a type or a function value. Where
 none of those reads one, or a function value that any `deinit` may call reads
 each that they read, the order is known without the dependencies' bodies
-(`SilGen.leadsNowhereInPackages`, `endReadsOfOwn`, #6589). The
+(`SilGen.leadsNowhereInPackages`, `endReadsOfOwn`, #6589). Where one of the
+program's globals may run any closure as it goes, as a `ThreadLocal` does,
+every body of the program is read for the closures it makes. What each
+function reads, calls and makes is kept beside the interfaces
+(`interfaces/*.order`, `OrderRecord`, `KeptReferences`, #6670), under the hash
+of every file's text without its bodies and comments, and with the files it was
+read from: a build after an edit inside some bodies reads the functions of the
+files edited alone, and every one where a declaration changed, or a body
+declares a type that inherits or conforms. `--timings` counts the `functions
+followed for the globals` and those `followed before`. The
 units are lowered each after those it depends on, and a unit's checks and
 stack promotion take a call to another's function as the whole program's
 would (#1057, #996): beside its object (`<key>.roots`, a library's in its
@@ -3124,7 +3177,10 @@ other unit. Its key does not say what it took, so every build asks it, of
 the units it finds by their keys and again of those it compiles: undo a
 change, and each unit is found, one of them as it was compiled against the
 change (#2938). Its object goes before its records are written again, so
-that no build finds it beside records that are not its own. What the `.sbi` does not hold yet, of what is
+that no build finds it beside records that are not its own. A unit compiled
+again is told what a build from nothing tells it: the summaries of the units
+lowered before it, and not those that are kept of the units lowered after
+(`IncrementalBuild.promisesBefore`, #6671). What the `.sbi` does not hold yet, of what is
 planned above: declarations as symbols rather than source — binding them is
 still the front end's work on each build, over the interfaces' shorter
 text.
@@ -3964,7 +4020,8 @@ Default arguments, initial values and accessors are not in the symbols:
 they are expressions and functions, in the source. The symbols say which
 declarations' bodies may lead to a union of a type parameter (`UnionArguments.asking`,
 #1000): those alone are parsed and bound where a program gives one an existential
-(S3150), and the standard library has none. With them goes the SIL of the functions
+(S3150), or a type a union may not have beside another (S3151), and the standard
+library has none. With them goes the SIL of the functions
 other units copy rather than call (`LibraryInterface.copiesSil`, #1108). The
 `interface` fuzz target holds the symbol reader to refusing what it cannot read
 and to writing what it reads back the same.
@@ -4523,10 +4580,13 @@ an error of `clean`, which then exits with 1 (#2313). `sable cache warm [--targe
 profile needs now: the runtime, and the standard library alone and with each
 module a program may import (`--import <Module>` for one set). With
 `--output <dir>` it writes them to `<dir>` instead: a release of the compiler
-carries the host's library alone (an entry per module set is 5–25 MB, too
-many to ship) in a `cache/` directory beside `sable`, which is read as
+carries the host's library alone, for the dev and the release profile (an
+entry per module set is 5–25 MB, too many to ship), in a `cache/` directory beside `sable`, which is read as
 prebuilt and never written (`tools/release/package.sh`), so a first build
-on a fresh machine compiles only the program. Another target's entries are
+on a fresh machine compiles only the program, and the library where the
+program imports a module of it that Sable.Core does not. The release
+profile's is `-O3` with ThinLTO, which is what a package's release build is
+unless its manifest says otherwise. Another target's entries are
 made in the user's cache on first use.
 
 **The same bytes.** A release build of a package is the same, byte for byte,
@@ -5440,17 +5500,42 @@ dependencies' alone. `sable check` writes the answer of that beside its own
 the tests and the binaries where those change nothing of it: a `sable build`
 after it checks no library again.
 
+**The bodies of a program, kept** (#4300). `target/check/<package>.bodies` has,
+of a program checked without an error, each function lowered, the file it is
+of, what root inference found of it and which functions it calls
+(`BodiesRecord`, `CheckedBodies`). It is under a key that holds the compiler,
+the target and what every file of the program declares, as that of the lints
+does, and it has each file's text, with what `#embed` reads. What is said of a
+function depends on its body, on those declarations and on what was found of
+the functions it calls. So after an edit inside bodies a check binds the bodies
+of the files edited and lowers their functions, and of the other files those
+that call one of which something else is found now, a round at a time until
+nothing else is. It has the lints of the other files as they were too.
+
+The program is checked whole where that does not tell: where a body edited
+declares a class that inherits, as whether a class is inherited from says how
+its methods are called; where no instance of a generic function is left, or
+none is asked for but by itself; where what is found changes many calls away;
+and where anything is wrong on SIL, which is said as a check of the whole says
+it. A declaration changed has every body checked again. `--timings` says why, and counts the `bodies checked` and those `checked
+before`. A program of less than 200 KB keeps none, as a check of it costs no
+more than reading them; `SABLE_CHECK_BODIES=1` keeps them of any, and
+`SABLE_CHECK_BODIES=0` of none.
+
 **The lints of a file, kept** (#4300). `target/check/<package>.lints` has, of
 each linted file, what the lints that look at one file by itself said
 (`LintsRecord`), under the hash of its text and of what every file of the
-program declares (their text without the bodies nothing outside them depends
-on, as a source generator's key has it). After a change of a body, those
-lints run over its file alone; the ones that ask what other files write
-(`Lint.readsOtherFiles`: `unused_private`, `unused_internal`, `unused_import`
-and `union_without_payload`) run over all. A change of a declaration, of a
+program declares (their text without the comments and the bodies nothing outside
+them depends on). After a change of a body, those
+lints run over its file alone. The ones that ask what other files write
+(`Lint.readsOtherFiles`) are asked of each file whether what they said of it
+holds (`Lint.holds`): `unused_private` and `unused_internal` keep, of each
+declaration, the file a use of it was found in, and look again for one whose
+use was in a file edited, and for one that had none; `unused_import` holds
+where no generated file beside the file is edited, and
+`union_without_payload` where it said nothing. A change of a declaration, of a
 lint's level or of the compiler runs every lint over every file.
-`--timings` counts the files linted and those whose lints were kept. The
-bodies are bound and lowered as before.
+`--timings` counts the files linted and those whose lints were kept.
 
 Of a file that is linted again, `redundant_types` is not asked of each member
 again (#6586), as it binds one several times: the record has, of each function,

@@ -281,7 +281,7 @@ let multilineManifest = """
 
 @test
 fn addingToAListOfLinesKeepsItsLayoutAndComments() throws {
-    let edited = try SableManifestEditor.set(multilineManifest, "package.sb", "dependencies", "image", SableManifestEditor.element("image", "0.6", none))
+    let edited = try SableManifestEditor.set(multilineManifest, "package.sb", .Normal, "image", SableManifestEditor.element("image", "0.6", none))
     expect(edited == """
         import Sable.Build
 
@@ -304,13 +304,13 @@ fn addingToAListOfLinesKeepsItsLayoutAndComments() throws {
 ])
 fn addingToAOneLineListStaysOnOneLine(_ before: String, _ after: String) throws {
     let text = "import Sable.Build\nlet manifest = Package {\n    name: \"app\",\n    version: \"0.1.0\",\n    \(before)\n}\n"
-    let edited = try SableManifestEditor.set(text, "package.sb", "dependencies", "util", SableManifestEditor.element("util", none, "../util"))
+    let edited = try SableManifestEditor.set(text, "package.sb", .Normal, "util", SableManifestEditor.element("util", none, "../util"))
     expect(edited == text.replacing(before, with: after), edited)
 }
 
 @test
 fn addingAKindOfDependencyTheManifestDoesNotHaveAddsTheField() throws {
-    let edited = try SableManifestEditor.set(multilineManifest, "package.sb", "devDependencies", "bench", SableManifestEditor.element("bench", "0.3", none))
+    let edited = try SableManifestEditor.set(multilineManifest, "package.sb", .Dev, "bench", SableManifestEditor.element("bench", "0.3", none))
     expect(edited.contains("""
             ],
             devDependencies: [
@@ -329,10 +329,13 @@ fn addingAKindOfDependencyTheManifestDoesNotHaveAddsTheField() throws {
     ("[\n        .path(\"two\", \"../two\") /* a, b */,\n    ]", "[\n        .path(\"two\", \"../two\") /* a, b */,\n        .path(\"util\", \"../util\"),\n    ]"),
     ("[.path(\"two\", \"../two\") /* two, ours */]", "[.path(\"two\", \"../two\"), /* two, ours */ .path(\"util\", \"../util\")]"),
     ("[\n        // none yet\n    ]", "[\n        // none yet\n        .path(\"util\", \"../util\"),\n    ]"),
+    ("[ // none yet\n    ]", "[ // none yet\n        .path(\"util\", \"../util\"),\n    ]"),
+    ("[\n    ]", "[\n        .path(\"util\", \"../util\"),\n    ]"),
+    ("[/* none yet */]", "[/* none yet */ .path(\"util\", \"../util\")]"),
 ])
 fn addingADependencyLeavesTheCommentsWhereTheyAre(_ before: String, _ after: String) throws {
     let lead = "import Sable.Build\n\nlet manifest = Package {\n    name: \"p\", version: \"1.0.0\",\n    dependencies: "
-    let edited = try SableManifestEditor.set(lead + before + ",\n}\n", "package.sb", "dependencies", "util", SableManifestEditor.element("util", none, "../util"))
+    let edited = try SableManifestEditor.set(lead + before + ",\n}\n", "package.sb", .Normal, "util", SableManifestEditor.element("util", none, "../util"))
     expect(edited == lead + after + ",\n}\n", edited)
 }
 
@@ -344,18 +347,44 @@ fn addingADependencyLeavesTheCommentsWhereTheyAre(_ before: String, _ after: Str
 ])
 fn addingAFieldLeavesTheCommentsWhereTheyAre(_ before: String, _ after: String) throws {
     let lead = "import Sable.Build\n\nlet manifest = Package {\n    name: \"p\",\n    version: "
-    let edited = try SableManifestEditor.set(lead + before + "\n}\n", "package.sb", "dependencies", "util", SableManifestEditor.element("util", none, "../util"))
+    let edited = try SableManifestEditor.set(lead + before + "\n}\n", "package.sb", .Normal, "util", SableManifestEditor.element("util", none, "../util"))
     expect(edited == lead + after + "\n}\n", edited)
 }
 
 @test(arguments: [
     ("[\n    \"a\" // the first\n]", "[\n    \"a\", // the first\n    \"b\"\n]"),
     ("[\n    \"a\", /* the first */\n]", "[\n    \"a\", /* the first */\n    \"b\",\n]"),
+    ("[\n    // \"a\", when it builds\n]", "[\n    // \"a\", when it builds\n    \"b\",\n]"),
 ])
 fn addingAMemberLeavesTheCommentsWhereTheyAre(_ before: String, _ after: String) throws {
     let lead = "import Sable.Build\n\nlet workspace = Workspace { members: "
     let edited = try SableManifestEditor.addWorkspaceMember(lead + before + " }\n", "workspace.sb", "b")
     expect(edited == lead + after + " }\n", edited)
+}
+
+/// Each of the four lists is added to and taken from, a tool as a
+/// '.package(...)' of the dependency (#4418).
+@test(arguments: [
+    (DependencyKind.Normal, "dependencies", ".path(\"util\", \"../util\")"),
+    (DependencyKind.Dev, "devDependencies", ".path(\"util\", \"../util\")"),
+    (DependencyKind.Build, "buildDependencies", ".path(\"util\", \"../util\")"),
+    (DependencyKind.Tool, "tools", ".package(.path(\"util\", \"../util\"))"),
+])
+fn eachListIsAddedToAndTakenFrom(_ kind: DependencyKind, _ field: String, _ entry: String) throws {
+    let text = "import Sable.Build\n\nlet manifest = Package {\n    name: \"p\",\n    \(field): [],\n}\n"
+    let added = try SableManifestEditor.set(text, "package.sb", kind, "util", SableManifestEditor.element("util", none, "../util"))
+    expect(added == text.replacing("[]", with: "[\(entry)]"), added)
+    let removed = try SableManifestEditor.remove(added, "package.sb", "util")
+    expect(removed == text, removed ?? "not found")
+}
+
+/// A tool added again keeps the programs it names, and its dependency's settings.
+@test
+fn addingAToolAgainKeepsItsSettings() throws {
+    let lead = "import Sable.Build\n\nlet manifest = Package { name: \"p\", tools: ["
+    let before = ".package(.registry(\"gen\", \"1.0\", features: [\"fast\"]), executables: [\"gen\"])"
+    let edited = try SableManifestEditor.set(lead + before + "] }\n", "package.sb", .Tool, "gen", SableManifestEditor.element("gen", "2.0", none))
+    expect(edited == lead + ".package(.registry(\"gen\", \"2.0\", features: [\"fast\"]), executables: [\"gen\"])] }\n", edited)
 }
 
 /// Adding a package again says where it is anew, and no more (#3103).
@@ -366,7 +395,7 @@ fn addingAMemberLeavesTheCommentsWhereTheyAre(_ before: String, _ after: String)
 ])
 fn addingAPackageAgainKeepsItsSettings(_ before: String, _ after: String) throws {
     let lead = "import Sable.Build\n\nlet manifest = Package { name: \"p\", version: \"1.0.0\", dependencies: ["
-    let edited = try SableManifestEditor.set(lead + before + "] }\n", "package.sb", "dependencies", "util", SableManifestEditor.element("util", "0.2", "../util"))
+    let edited = try SableManifestEditor.set(lead + before + "] }\n", "package.sb", .Normal, "util", SableManifestEditor.element("util", "0.2", "../util"))
     expect(edited == lead + after + "] }\n", edited)
 }
 
@@ -374,7 +403,7 @@ fn addingAPackageAgainKeepsItsSettings(_ before: String, _ after: String) throws
 fn aComputedListIsNotGuessedAt() {
     let text = "import Sable.Build\nfn all() -> Dependency[] { return [] }\nlet manifest = Package { name: \"app\", version: \"0.1.0\", dependencies: all() }\n"
     let message = packageErrorOf({ () throws(PackageError) in
-        _ = try SableManifestEditor.set(text, "package.sb", "dependencies", "a", ".registry(\"a\", \"1\")")
+        _ = try SableManifestEditor.set(text, "package.sb", .Normal, "a", ".registry(\"a\", \"1\")")
         return true
     })
 
@@ -384,7 +413,7 @@ fn aComputedListIsNotGuessedAt() {
 
 @test
 fn removingTakesTheEntryAndItsLine() throws {
-    let added = try SableManifestEditor.set(multilineManifest, "package.sb", "dependencies", "image", SableManifestEditor.element("image", "0.6", none))
+    let added = try SableManifestEditor.set(multilineManifest, "package.sb", .Normal, "image", SableManifestEditor.element("image", "0.6", none))
     expect(try SableManifestEditor.remove(added, "package.sb", "image") == multilineManifest)
     expect(try SableManifestEditor.remove(multilineManifest, "package.sb", "nothing") == none)
 
@@ -424,7 +453,7 @@ fn removingADependencyLeavesTheRestOfItsLine(_ list: String, _ name: String, _ l
 fn aValueWithAnyCharacterIsReadBackFromTheManifest(_ value: String) throws {
     try withTemporaryDirectory({ root in
         let element = SableManifestEditor.element("tool", none, "../\(value)")
-        let edited = try SableManifestEditor.set(multilineManifest, "package.sb", "dependencies", "tool", element)
+        let edited = try SableManifestEditor.set(multilineManifest, "package.sb", .Normal, "tool", element)
         let manifest = try loadedPackageSb(root, edited)
         let read = require(manifest.dependencies.first(where: { $0.name == "tool" }))
         expect(read.path == "../\(value)", edited)

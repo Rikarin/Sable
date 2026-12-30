@@ -389,17 +389,32 @@ extension PackageBuilder {
         // What the lints of one file by itself found, of the files that
         // read as they did in a program that declares what it did (#4300).
         started = BuildTimings.start(timings)
-        let record = LintsRecord(Path.join(Path.join(workspace.targetDirectory, TargetFolders.check), ResultCache.fileName(member.name) + ".lints"), plan.together, "\(graph.builds?.triple ?? "host")|\(lints.fingerprint)")
+        let front = LintsRecord.front(plan.together.files)
+        let beside = Path.join(Path.join(workspace.targetDirectory, TargetFolders.check), ResultCache.fileName(member.name))
+        let record = LintsRecord(beside + ".lints", plan.together, "\(graph.builds?.triple ?? "host")|\(lints.fingerprint)", front: front)
         let kept = levels.isEmpty ? record.read() : KeptLints([:])
         BuildTimings.end(timings, "earlier reports", started)
+        // And what the check before found of the bodies of those files.
+        started = BuildTimings.start(timings)
+        let bodies = BodiesRecord.of(beside + ".bodies", plan.together.files, front, graph.builds?.triple ?? "host")
+        let edit = bodies?.read()
+        BuildTimings.end(timings, "earlier bodies", started)
         var whole = {
             var together = plan.together.unread()
             together.kept = kept
-            return Pipeline.checkAndLint(together, lints, packages: packages, asking: [targets.map { PackageBuilder.part(of: together.files, $0.files) }, unknown.map { packages.program($0, in: together.files) }].flatMap { $0 }, timings: timings)
+            return Pipeline.checkAndLint(together, lints, packages: packages, asking: [targets.map { PackageBuilder.part(of: together.files, $0.files) }, unknown.map { packages.program($0, in: together.files) }].flatMap { $0 },
+                edit: edit, keepsBodies: bodies != none, timings: timings)
         }()
 
         if levels.isEmpty && whole.lints != none {
             record.write(kept)
+        }
+
+        if let record = bodies, let found = whole.bodies {
+            started = BuildTimings.start(timings)
+            record.write(found)
+            whole.bodies = none
+            BuildTimings.end(timings, "bodies kept", started)
         }
 
         timings?.count("files linted", by: plan.together.linted.count - kept.known.count)
@@ -472,7 +487,21 @@ extension PackageBuilder {
             let here = asked.unread()
             let needed = library == none && hasLibrary && i > 0 ? PackageBuilder.part(of: here.files, targets[0].files) : []
             let unasked = packages.unknown
-            var checked = Pipeline.checkAndLint(here, lints, before: library, packages: packages, asking: [[needed], unasked.map { packages.program($0, in: here.files) }].flatMap { $0 }, timings: timings)
+            // Its own record, where the check of the whole or of the library
+            // tells nothing of its bodies.
+            started = BuildTimings.start(timings)
+            let ownBodies = BodiesRecord.of("\(beside).\(i).bodies", here.files, LintsRecord.front(here.files), graph.builds?.triple ?? "host")
+            let ownEdit = ownBodies?.read()
+            BuildTimings.end(timings, "earlier bodies", started)
+            var checked = Pipeline.checkAndLint(here, lints, before: ownEdit == none ? library : none, packages: packages, asking: [[needed], unasked.map { packages.program($0, in: here.files) }].flatMap { $0 },
+                edit: ownEdit, keepsBodies: ownBodies != none, timings: timings)
+            if let record = ownBodies, let found = checked.bodies {
+                started = BuildTimings.start(timings)
+                record.write(found)
+                checked.bodies = none
+                BuildTimings.end(timings, "bodies kept", started)
+            }
+
             library = library ?? (hasLibrary && i == 0 ? checked.checked : checked.parts[0])
             checks.learn(checked.checked, unasked, checked.parts[1...].map { $0 }, &packages)
             checked.checked = none
@@ -604,7 +633,7 @@ extension PackageBuilder {
         let configuration = member.manifest.lints.configuration.with(levels)
         var clean = true
         _ = try PackageLints.visit(graph, member, generated, only: named) { (parse, trial) in
-            guard let code = LintFixer.run(parse, { paths[$0.path]! }, configuration, mode, target: graph.builds, toError: true, trial: trial) else {
+            guard let code = LintFixer.run(parse, { paths[$0.path]! }, configuration, mode, target: graph.builds, trial: trial) else {
                 return false
             }
 

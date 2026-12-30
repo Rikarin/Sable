@@ -15,7 +15,7 @@ import Sable.Syntax
 import Sable.Text
 
 extension LanguageServer {
-    static var url: Regex => try! Regex(#"https?://[^\s<>"'`)\]}]+"#)
+    static var url: Regex => try! Regex(#"https?://[^\s<>"'`]+"#)
 
     // -----------------------------------------------------------------------
     // Code lenses
@@ -98,10 +98,7 @@ extension LanguageServer {
 
         let offset = document.lines.offsetOf(Lsp.readPosition(position))
         let (analysis, edits) = try referenceAnalysis(snapshot, document)
-        var locations: JsonValue[] = []
-        if let symbol = LanguageServer.symbolAt(analysis, document, offset, edits).symbol {
-            locations = try referenceLocations(snapshot, analysis, symbol, document, edits, declaration: false, implementations: false)
-        }
+        let locations = try references(snapshot, document, offset, analysis, edits, declaration: false, implementations: false) ?? []
 
         var parts = [
             Member("title", .Text(value: locations.count == 1 ? "1 reference" : "\(locations.count) references")),
@@ -142,9 +139,13 @@ extension LanguageServer {
                 }
 
                 for found in LanguageServer.url.matches(in: each.text) {
-                    let range = found.range
-                    let span = TextSpan(start: each.span.start + range.lowerBound.utf8Offset, length: range.upperBound.utf8Offset - range.lowerBound.utf8Offset)
-                    links.append(.Object(members: [Member("range", Lsp.range(document.lines.rangeOf(span))), Member("target", .Text(value: LanguageServer.trimmedUrl(String(found.text))))]))
+                    let target = LanguageServer.trimmedUrl(String(found.text))
+                    if target.hasSuffix("://") {
+                        continue
+                    }
+
+                    let span = TextSpan(start: each.span.start + found.range.lowerBound.utf8Offset, length: target.utf8Count)
+                    links.append(.Object(members: [Member("range", Lsp.range(document.lines.rangeOf(span))), Member("target", .Text(value: target))]))
                 }
             }
         }
@@ -192,7 +193,27 @@ extension LanguageServer {
 
     /// A URL without the punctuation that ends the sentence it is in.
     static fn trimmedUrl(_ found: String) -> String {
-        var trimmed = found
+        let bytes = found.utf8Bytes()
+        var open: U8[] = []
+        var end = 0
+        while end < bytes.count {
+            let c = bytes[end]
+            if c == 0x28 || c == 0x5B || c == 0x7B {
+                open.append(c)
+            } else if c == 0x29 || c == 0x5D || c == 0x7D {
+                // One that closes nothing in it is of what the URL is
+                // written in. ')' is one past '(', the others are two.
+                guard let last = open.last, c == last + (c == 0x29 ? 1 : 2) else {
+                    break
+                }
+
+                open.removeLast()
+            }
+
+            end += 1
+        }
+
+        var trimmed = String.fromUtf8Lossy(bytes[..<end])
         while let last = trimmed.last, last == '.' || last == ',' || last == ';' || last == ':' {
             trimmed = String(trimmed[trimmed.startIndex..<trimmed.index(before: trimmed.endIndex)])
         }

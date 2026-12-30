@@ -17,7 +17,7 @@ import Sable.Text
 struct LintsRecord {
     /// Format version: bump when what is kept, or how it is keyed, changes
     /// meaning.
-    static var version: String => "sable-lints-2"
+    static var version: String => "sable-lints-3"
 
     let path: String
 
@@ -25,28 +25,48 @@ struct LintsRecord {
     /// files are parsed, and what every file of the program declares.
     let key: String
 
-    /// Each linted file's text, by its path.
+    /// Each file's text, by its path, and those that are linted.
     let texts: Dictionary<String, String>
+    let linted: Set<String>
 
-    /// The record of the lints of 'program' under 'settings', at 'path'. A
-    /// file's print has all of it but the bodies nothing outside them
-    /// depends on (GeneratorFrontKey), so a lint that reads another file's
-    /// declarations finds in them what it found.
-    init(_ path: String, _ program: LintProgram, _ settings: String) {
-        self.path = path
+    /// What the package's files compiled apart read as, which may use what
+    /// the program's declare.
+    let elsewhere: String
+
+    /// The files in a body of which a class inherits from another
+    /// (BodiesRecord.deriving): it may ask for a member of that by its name.
+    let deriving: Set<String>
+
+    /// What the files of a program declare, and how each is parsed. A file's
+    /// print has all of it but the bodies nothing outside them depends on
+    /// (GeneratorFrontKey) and the comments, so a lint that reads another
+    /// file's declarations finds in them what it found.
+    static fn front(_ program: SourceFile[]) -> String {
         let text = TextBuilder()
-        text.append("\(LintsRecord.version)\n\(IncrementalBuild.toolchain)\n\(settings)\n")
-        for tree in program.files {
-            text.append("\(tree.path)\n\(tree.workspace ?? "")\n\(GeneratorFrontKey.optionsText(tree.options))\n\(GeneratorFrontKey.print(tree))\n")
+        for tree in program {
+            text.append("\(tree.path)\n\(tree.workspace ?? "")\n\(GeneratorFrontKey.optionsText(tree.options))\n")
+            var written = DeclarationsText(tree.text, text)
+            written.add(tree.root)
+            text.append("\n")
         }
 
-        key = IncrementalBuild.hash(text.build())
+        return IncrementalBuild.hash(text.build())
+    }
+
+    /// The record of the lints of 'program' under 'settings', at 'path';
+    /// 'front', what its files declare.
+    init(_ path: String, _ program: LintProgram, _ settings: String, front: String) {
+        self.path = path
+        key = IncrementalBuild.hash("\(LintsRecord.version)\n\(IncrementalBuild.toolchain)\n\(settings)\n\(front)")
         var texts: Dictionary<String, String> = [:]
-        for tree in program.linted {
+        for tree in program.files {
             texts[tree.path] = IncrementalBuild.hash(tree.text)
         }
 
         self.texts = texts
+        linted = Set(program.linted.map { $0.path })
+        deriving = Set(program.files.filter({ BodiesRecord.derives($0) }).map { $0.path })
+        elsewhere = IncrementalBuild.hash(program.elsewhere.map({ "\($0.path)\n\(IncrementalBuild.hash($0.text))" }).joined(separator: "\n"))
     }
 
     /// What is kept of the files that read as they did.
@@ -61,8 +81,31 @@ struct LintsRecord {
             return KeptLints(known)
         }
 
+        // Each file as it read, and whether a class derives in it.
+        let read = fields[LintsRecord.textsOf] ?? []
+        let paths = (0..<read.count / 3).map { read[$0 * 3] }
+        var changed = Set<String>()
+        var isKnown = fields[LintsRecord.elsewhereOf] == [elsewhere]
+        for (i, file) in paths.enumerated() where texts[file] != read[i * 3 + 1] {
+            changed.insert(file)
+            isKnown = isKnown && read[i * 3 + 2].isEmpty && !deriving.contains(file)
+        }
+
         var members: Dictionary<String, Dictionary<String, String>> = [:]
+        var uses: Dictionary<String, Dictionary<String, KeptUse>> = [:]
         for (file, written) in fields {
+            if file.hasPrefix("\n") {
+                continue
+            }
+
+            if file.hasSuffix(LintsRecord.usesOf) {
+                if isKnown, let found = LintsRecord.uses(written, paths) {
+                    uses[file.slice(from: 0, to: file.count - LintsRecord.usesOf.count)] = found
+                }
+
+                continue
+            }
+
             if file.hasSuffix(LintsRecord.membersOf) {
                 var settled: Dictionary<String, String> = [:]
                 for i in 0..<written.count / 2 {
@@ -73,37 +116,89 @@ struct LintsRecord {
                 continue
             }
 
-            if let hash = texts[file], written.first == hash, let found = LintsRecord.lints(written) {
+            if linted.contains(file), let hash = texts[file], written.first == hash, let found = LintsRecord.lints(written) {
                 known[file] = found
             }
         }
 
-        return KeptLints(known, members: members)
+        return KeptLints(known, members: members, changed: changed, uses: uses)
     }
 
     /// What the name of the entry of a file's members ends with (KeptMembers).
     static var membersOf: String => "\n members"
 
+    /// And that of the uses of its declarations (KeptUse).
+    static var usesOf: String => "\n uses"
+
+    /// The entries of every file's text, and of those compiled apart.
+    static var textsOf: String => "\ntexts"
+    static var elsewhereOf: String => "\nelsewhere"
+
     /// Keeps what was read and what the run found besides.
     fn write(_ kept: KeptLints) {
         let text = TextBuilder()
         text.append("{\"\":[\(JsonText.quoted(key))]")
-        for found in [kept.known, kept.fresh] {
-            for file in found.keys.sorted() {
-                text.append(",\n\(JsonText.quoted(file)):[\(LintsRecord.fields(texts[file] ?? "", found[file]!).map({ JsonText.quoted($0) }).joined(separator: ","))]")
-            }
+        let write = { (name: String, fields: String[]) in
+            text.append(",\n\(JsonText.quoted(name)):[\(fields.map({ JsonText.quoted($0) }).joined(separator: ","))]")
+        }
+
+        let paths = texts.keys.sorted()
+        write(LintsRecord.elsewhereOf, [elsewhere])
+        write(LintsRecord.textsOf, paths.flatMap { [$0, texts[$0]!, deriving.contains($0) ? "derives" : ""] })
+        let found = kept.fresh
+        for file in found.keys.sorted() {
+            write(file, LintsRecord.fields(texts[file] ?? "", found[file]!))
+        }
+
+        var places: Dictionary<String, Int> = [:]
+        for (i, file) in paths.enumerated() {
+            places[file] = i
+        }
+
+        let uses = kept.allUses
+        for file in found.keys.sorted() {
+            write(file + LintsRecord.usesOf, LintsRecord.fields(uses[file] ?? [:], places))
         }
 
         let members = kept.allMembers
         for file in members.keys.sorted() {
             let settled = members[file]!
-            text.append(",\n\(JsonText.quoted(file + LintsRecord.membersOf)):[\(settled.keys.sorted().flatMap({ [$0, settled[$0]!] }).map({ JsonText.quoted($0) }).joined(separator: ","))]")
+            write(file + LintsRecord.membersOf, settled.keys.sorted().flatMap { [$0, settled[$0]!] })
         }
 
         text.append("}\n")
         _ = try? Directory.create(Path.directory(path), recursive: true)
         // A record that cannot be written is only slower.
         try? File.replaceContents(path, text.build(), sync: false)
+    }
+
+    /// What was found of the uses of a file's declarations: of each the lint
+    /// that asked and which it is, how it is used, the place of the file that
+    /// does so among 'places' (-1 for one compiled apart, -2 for none) and the
+    /// names to look for.
+    static fn fields(_ uses: Dictionary<String, KeptUse>, _ places: Dictionary<String, Int>) -> String[] {
+        return uses.keys.sorted().map { key in
+            let found = uses[key]!
+            let use = found.use == .Used ? "used" : found.use == .SetOnly ? "set" : "unused"
+            return "\(key)\t\(use)\t\(places[found.file] ?? (found.file.isEmpty ? -2 : -1))\t\(found.names.joined(separator: " "))"
+        }
+    }
+
+    /// What 'fields' wrote; none where it is not that.
+    static fn uses(_ fields: String[], _ paths: String[]) -> Dictionary<String, KeptUse>? {
+        var found: Dictionary<String, KeptUse> = [:]
+        for field in fields {
+            let words = field.split(separator: '\t')
+            guard words.count == 4, let at = try? Int.parse(words[2]), at < paths.count else {
+                return none
+            }
+
+            let use: DeclarationUse = words[1] == "used" ? .Used : words[1] == "set" ? .SetOnly : .Unused
+            // One compiled apart is by no path of the program's.
+            found[words[0]] = KeptUse(use: use, file: at >= 0 ? paths[at] : at == -1 ? "\n" : "", names: words[3].split(separator: ' '))
+        }
+
+        return found
     }
 
     /// A file's entry: its text's hash, then of each report the lint, whether
@@ -167,5 +262,74 @@ struct LintsRecord {
         }
 
         return found
+    }
+}
+
+/// Writes a file's text without the bodies nothing outside them depends on, a
+/// '{…}' for each, and without the comments: between two tokens is a line's
+/// end, a space or nothing, as was in the file, which says how it is parsed. A
+/// comment of several lines is left as it is, and the lines '#if' takes out.
+struct DeclarationsText {
+    let bytes: U8[]
+    let text: TextBuilder
+    var at: Int = 0
+
+    init(_ written: String, _ text: TextBuilder) {
+        bytes = written.utf8Bytes()
+        self.text = text
+    }
+
+    mutating fn add(_ node: SyntaxNode) {
+        let body = GeneratorFrontKey.bodyOf(node)
+        for child in node.children {
+            if let inner = child.node {
+                if InterfaceFingerprint.same(inner, body) {
+                    between(inner.span.start)
+                    text.append("{…}")
+                    at = inner.span.end
+                } else {
+                    add(inner)
+                }
+            } else if let token = child.token {
+                between(token.span.start)
+                text.append(token.text)
+                at = token.span.end
+            }
+        }
+    }
+
+    /// What is written from the last token to the next, at 'next'.
+    private mutating fn between(_ next: Int) {
+        if next <= at {
+            return
+        }
+
+        // A '#' is of a directive where a line begins with it, and '/*' where
+        // it is in no comment of a line.
+        var (hasLine, isBlank, isComment) = (false, true, false)
+        for i in at..<next {
+            let byte = bytes[i]
+            if byte == 0x0A {
+                (hasLine, isBlank, isComment) = (true, true, false)
+                continue
+            }
+
+            if !isComment && i > at && bytes[i - 1] == 0x2F {
+                isComment = byte == 0x2F
+                if byte == 0x2A {
+                    text.append(.fromUtf8Lossy(bytes[at..<next]))
+                    return
+                }
+            }
+
+            if isBlank && byte == 0x23 {
+                text.append(.fromUtf8Lossy(bytes[at..<next]))
+                return
+            }
+
+            isBlank = isBlank && (byte == 0x20 || byte == 0x09 || byte == 0x0D)
+        }
+
+        text.append(hasLine ? "\n" : " ")
     }
 }

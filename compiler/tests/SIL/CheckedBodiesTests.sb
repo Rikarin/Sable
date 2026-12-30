@@ -1,0 +1,117 @@
+module Main
+
+// What a check after an edit goes by (SIL/CheckedBodies.sb, #4300): which
+// functions it lowers again, and when what it finds holds for the program.
+
+import Compiler.SIL
+import Sable.Collections
+import Sable.Testing
+import Sable.Text
+
+fn noted(_ file: String, _ reach: NotedReach, _ line: String, calls: String[] = []) -> NotedFunction => NotedFunction(file: file, reach: reach, home: file, line: line, calls: calls)
+
+/// 'main' calls 'middle', which calls 'last', each of a file of its own.
+fn chain(last: String = "0", middle: String = "0") -> CheckNotes {
+    var notes = CheckNotes()
+    notes.functions = [
+        "main": noted("main.sb", .Declared, "main", calls: ["middle"]),
+        "middle": noted("middle.sb", .Declared, "middle \(middle)", calls: ["last", "sable_retain"]),
+        "last": noted("last.sb", .Declared, "last \(last)"),
+    ]
+    return notes
+}
+
+fn only(_ notes: CheckNotes, _ names: String[]) -> CheckNotes {
+    var picked = CheckNotes()
+    for name in names {
+        picked.functions[name] = notes.functions[name]
+    }
+
+    return picked
+}
+
+let program: Set<String> = Set(["main.sb", "middle.sb", "last.sb"])
+
+fn after(_ known: CheckedBodies, _ edit: EditedBodies, _ notes: CheckNotes) -> EditedOutcome =>
+    known.after(edit, notes, program: program, held: Set(), lineOf: { _ in none })
+
+@test
+fn anEditThatChangesNothingOfWhatIsFoundLowersOnlyItsFile() {
+    let known = CheckedBodies(chain())
+    let edit = require(known.edited(Set(["last.sb"]), held: Set(), lineOf: { _ in none }))
+    expect(edit.lookedInto.isEmpty)
+    guard case .Done(let all) = after(known, edit, only(chain(), ["last"])) else {
+        fail("it is not told that nothing else changed")
+        return
+    }
+
+    expect(all.count == 3)
+}
+
+@test
+fn whatIsFoundOfAFunctionIsFollowedToThoseThatCallIt() {
+    let known = CheckedBodies(chain())
+    let edit = require(known.edited(Set(["last.sb"]), held: Set(), lineOf: { _ in none }))
+    let now = chain(last: "1", middle: "1")
+    guard case .Again(let more) = after(known, edit, only(now, ["last"])) else {
+        fail("'middle' goes by what was found of 'last' before")
+        return
+    }
+
+    expect(more.lookedInto == Set(["middle.sb"]))
+    guard case .Again(let most) = after(known, more, only(now, ["last", "middle"])) else {
+        fail("'main' goes by what was found of 'middle' before")
+        return
+    }
+
+    expect(most.lookedInto == Set(["middle.sb", "main.sb"]))
+    guard case .Done(let all) = after(known, most, now) else {
+        fail("nothing is left to change")
+        return
+    }
+
+    expect(all.count == 3)
+}
+
+@test
+fn aFunctionThatIsGoneLeavesTheOthers() {
+    let known = CheckedBodies(chain())
+    let edit = require(known.edited(Set(["middle.sb"]), held: Set(), lineOf: { _ in none }))
+    var now = CheckNotes()
+    now.functions["middle"] = noted("middle.sb", .Declared, "middle 0")
+    guard case .Done(let all) = after(known, edit, now) else {
+        fail("'last' is declared, and there without a call")
+        return
+    }
+
+    expect(all.count == 3)
+}
+
+@test
+fn anInstanceNothingAsksForAnyMoreHasTheProgramCheckedWhole() {
+    var notes = chain()
+    notes.functions["middle"] = noted("middle.sb", .Declared, "middle", calls: ["made$of$Int"])
+    notes.functions["made$of$Int"] = noted("last.sb", .Called, "made")
+    let known = CheckedBodies(notes)
+    let edit = require(known.edited(Set(["middle.sb"]), held: Set(), lineOf: { _ in none }))
+    var now = CheckNotes()
+    now.functions["middle"] = noted("middle.sb", .Declared, "middle")
+    guard case .Whole(_) = after(known, edit, now) else {
+        fail("a generic function with no instance is looked into by itself")
+        return
+    }
+}
+
+@test
+fn whatIsWrittenIsReadBackAndNoPartOfIt() {
+    var notes = chain()
+    notes.taken["other"] = "other\t1"
+    let text = TextBuilder()
+    CheckedBodies(notes).write(text)
+    let lines = text.build().split(separator: '\n')
+    let again = TextBuilder()
+    require(CheckedBodies.read(lines, from: 0)).write(again)
+    expect(again.build().split(separator: '\n') == lines)
+    expect(CheckedBodies.read(lines[..<(lines.count - 2)].toArray(), from: 0) == none)
+    expect(CheckedBodies.read([], from: 0) == none)
+}

@@ -51,6 +51,9 @@ struct ModulePlan: Sendable {
     /// The library's functions other programs' checks lowered (LibraryCheck.functions).
     let functions: LibraryFunctions?
 
+    /// Whether what each lowers is noted, for the check after an edit.
+    let isNoted: Bool
+
     /// The threads each module's roots are checked on.
     let jobs: Int
 }
@@ -70,6 +73,9 @@ struct ModuleFound: Sendable {
     var alone: Bool[] = []
 
     var functions: LoweredFunctions? = none
+
+    /// What its SIL checks noted, where that is kept (BodiesRecord).
+    var notes: CheckNotes? = none
     var phases: (phase: String, wall: Int, processor: Int, peak: Int)[] = []
 }
 
@@ -171,7 +177,7 @@ final class ModuleChecks {
     /// of the files 'program' and the standard library's 'standard'; none
     /// where a module may be told something by one after it, or is in a ring
     /// of them, or a declaration is wrong: it is to be checked whole.
-    static fn planned(_ compilation: Compilation, _ program: SourceFile[], _ standard: SourceFile[], _ whole: LintProgram, _ configuration: LintConfiguration, asking parts: SourceFile[][], timed: Bool, functions: LibraryFunctions?) -> ModulePlan? {
+    static fn planned(_ compilation: Compilation, _ program: SourceFile[], _ standard: SourceFile[], _ whole: LintProgram, _ configuration: LintConfiguration, asking parts: SourceFile[][], timed: Bool, functions: LibraryFunctions?, isNoted: Bool) -> ModulePlan? {
         let library = Set(standard)
         let (each, cyclic) = SilGen.modulesInOrder(compilation, { library.contains($0) })
         let modules = ModuleChecks.together(each) { $0.length }
@@ -234,7 +240,7 @@ final class ModuleChecks {
         return ModulePlan(program: ModuleChecks.unread(program), standard: standard, modules: modules.map { files in
             files.map { places[$0]! }
         }, symbols: symbols, later: later, linted: linted, kept: whole.kept, elsewhere: whole.elsewhere,
-            configuration: configuration, parts: asked, timed: timed, functions: functions, jobs: GlobalOptions.current.jobs ?? 0)
+            configuration: configuration, parts: asked, timed: timed, functions: functions, isNoted: isNoted, jobs: GlobalOptions.current.jobs ?? 0)
     }
 
     /// Checks every module, several at a time, each started after those
@@ -398,7 +404,9 @@ final class ModuleChecks {
         isLowering = true
         let unit = SilUnit({ mine.contains($0) || standard.contains($0) })
         unit.setsUpGlobals = at == plan.modules.count - 1
-        let (said, functions) = SilGen.check(compilation, onDemand: { standard.contains($0) }, jobs: plan.jobs, unit: unit, program: .walking(compilation), turn: (turns: turns, at: at), library: plan.functions)
+        let noting = plan.isNoted ? CheckNoting() : none
+        let (said, functions) = SilGen.check(compilation, onDemand: { standard.contains($0) }, jobs: plan.jobs, unit: unit, program: .walking(compilation), turn: (turns: turns, at: at), library: plan.functions, noting: noting)
+        found.notes = noting?.notes
         guard let checked = functions, !stopped.load(), !said.contains(where: { $0.diagnostic.severity == .Error }) else {
             return none
         }
@@ -466,7 +474,7 @@ extension Pipeline {
     /// (ModuleChecks), which says the same: none where one finds an error or
     /// a doubt, and the program is to be checked whole. 'warned' is what the
     /// library's generators said of it.
-    static fn checkModules(_ whole: LintProgram, _ program: SourceFile[], _ standard: SourceFile[], _ symbols: LibrarySymbols?, _ configuration: LintConfiguration, asking parts: SourceFile[][], warned: String[], timings: BuildTimings?) -> ProgramCheck? {
+    static fn checkModules(_ whole: LintProgram, _ program: SourceFile[], _ standard: SourceFile[], _ symbols: LibrarySymbols?, _ configuration: LintConfiguration, asking parts: SourceFile[][], keepsBodies: Bool = false, warned: String[], timings: BuildTimings?) -> ProgramCheck? {
         if !ModuleChecks.wants(program, symbols) {
             return none
         }
@@ -480,7 +488,7 @@ extension Pipeline {
             let trees = ModuleChecks.unread(program)
             let compilation = Pipeline.declared(trees, standard, symbols, timings: timings)
             library = LibraryCheck.checkFor(compilation, trees, closely: true)
-            let plan = ModuleChecks.planned(compilation, trees, standard, whole, configuration, asking: parts, timed: timings != none, functions: library?.functions)
+            let plan = ModuleChecks.planned(compilation, trees, standard, whole, configuration, asking: parts, timed: timings != none, functions: library?.functions, isNoted: keepsBodies && library?.skipped != none && library?.functions != none)
             if plan != none {
                 for (diagnostic, placed) in compilation.getDeclarationDiagnosticsByFile() where diagnostic.code == .WRN_StrongReferenceCycle {
                     if let tree = placed, let at = trees.firstIndex(where: { $0 === tree }) {
@@ -508,6 +516,20 @@ extension Pipeline {
             for (phase, wall, processor, peak) in modules.flatMap({ $0.phases }) {
                 owner.add(phase, nanoseconds: wall, processor: processor, peak: peak)
             }
+        }
+
+        var bodies: CheckedBodies? = none
+        if plan.isNoted {
+            started = BuildTimings.start(timings)
+            var notes = CheckNotes()
+            for found in modules {
+                if let more = found.notes {
+                    notes.add(more)
+                }
+            }
+
+            bodies = notes.isPartial ? none : CheckedBodies(notes)
+            BuildTimings.end(timings, "bodies kept", started)
         }
 
         // The warnings in the program's order of files, then by place: of
@@ -559,6 +581,7 @@ extension Pipeline {
 
         var warnings = warned
         warnings.append(contentsOf: placed.map { $0.text })
-        return ProgramCheck { warnings: warnings, lints: lints, checked: CheckedProgram(program, library: standard, warnings: placed, functions: functions), parts: alone }
+        return ProgramCheck { warnings: warnings, lints: lints, checked: CheckedProgram(program, library: standard, warnings: placed, functions: functions), parts: alone,
+            bodies: bodies.map { FoundBodies(functions: $0, warnings: placed, held: Set(), alone: PartsAlone.names(parts, alone)) } }
     }
 }

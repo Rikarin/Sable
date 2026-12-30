@@ -154,6 +154,20 @@ else
     archive=$temporary/$name.tar.gz
 fi
 
+# Runs the sable in a directory, from there, so that no pin of the current
+# directory is in its answer: what it says of its version is 'said', or why it
+# does not start.
+starts() { # <directory>
+    said=$(cd "$1" && SABLE_TOOLCHAIN_ACTIVE=$version ./sable --version 2>&1)
+}
+
+cannot_run() { # <what was done about it>
+    [ -z "$said" ] || say "$said"
+    needs=""
+    [ "$os" != linux ] || needs=" (on Linux a release needs glibc, and none older than it was built with)"
+    fail "sable $version cannot run here$needs: $1"
+}
+
 toolchains=$home/toolchains
 target=$toolchains/$version
 if [ -x "$target/sable" ]; then
@@ -165,15 +179,21 @@ else
     # Moved in whole, so an interrupted install leaves nothing half there.
     rm -rf "$target.tmp"
     mv "$temporary/$name" "$target.tmp"
+    if ! starts "$target.tmp"; then
+        rm -rf "$target.tmp"
+        cannot_run "not installed"
+    fi
     mv "$target.tmp" "$target"
     say "Installed sable $version in $target"
 fi
 
 if [ "$link" = 1 ]; then
+    # Before the default is touched: one that does not start stays as it was.
+    starts "$target" || cannot_run "$home/bin/sable is left as it was"
     mkdir -p "$home/bin"
     ln -sf "../toolchains/$version/sable" "$home/bin/sable.tmp"
     mv -f "$home/bin/sable.tmp" "$home/bin/sable"
-    say "$home/bin/sable is now $("$home/bin/sable" --version)"
+    say "$home/bin/sable is now $said"
 fi
 
 case "$link:$PATH:" in

@@ -1,0 +1,145 @@
+module Compiler.SIL
+
+// What a check notes of each function it lowers, for the next check of the
+// same program after an edit (#4300): the file it is of, what it asks for
+// and calls, and what the check found of it, by which 'CheckedBodies' tells
+// what the edit leaves as it was.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+
+/// What has a check lower a function.
+public enum NotedReach: Sendable {
+    /// What calls it, or asks for the instance it is.
+    Called
+
+    /// Its file is checked: a declared one that is not generic.
+    Declared
+
+    /// Its file is checked, and nothing calls it: a generic one for types that
+    /// stand in for its parameters (SilGen.lowerStandIns).
+    StoodIn
+
+    /// No function: a class's table asked for it, say.
+    Unowned
+}
+
+/// A function a check lowered.
+public struct NotedFunction: Sendable {
+    /// The file its body is written in, "" for none.
+    public let file: String
+
+    /// What has it lowered.
+    public let reach: NotedReach
+
+    /// The files it and its types are declared in, where another check may
+    /// take it without its body (SilGen.homeOf); none where none may.
+    public let home: String?
+
+    /// What the check found of it, as 'CheckedFunctions.line' writes it.
+    public let line: String
+
+    /// The functions it calls, and the instances it asked for.
+    public let calls: String[]
+
+    public init(file: String, reach: NotedReach, home: String?, line: String, calls: String[]) {
+        self.file = file
+        self.reach = reach
+        self.home = home
+        self.line = line
+        self.calls = calls
+    }
+}
+
+/// What the checks of a program's SIL noted.
+public struct CheckNotes: Sendable {
+    public var functions: Dictionary<String, NotedFunction> = [:]
+
+    /// What was gone by of the functions taken without a body from the checks
+    /// of the packages the program depends on (PackageFunctions).
+    public var taken: Dictionary<String, String> = [:]
+
+    /// Whether one could not be written of, and so no check may go by these.
+    public var isPartial: Bool = false
+
+    public init() { }
+
+    /// Adds those of another module of the program.
+    public mutating fn add(_ more: CheckNotes) {
+        for (name, function) in more.functions {
+            functions[name] = function
+        }
+
+        for (name, line) in more.taken {
+            taken[name] = line
+        }
+
+        isPartial = isPartial || more.isPartial
+    }
+}
+
+/// Where the checks of a program's SIL put what they note, and which files'
+/// functions they lower only where a check before asked for it.
+public final class CheckNoting {
+    public var notes: CheckNotes = CheckNotes()
+
+    /// The files whose functions are lowered as those of the files checked,
+    /// but for what is taken of them: their generic functions are not looked
+    /// into with types that stand in, as they were before.
+    public var lookedInto: Set<SourceFile> = Set()
+
+    /// What each function asked for, "" for what none did; the functions
+    /// lowered because their file is checked, and those of types that stand in.
+    var asked: Dictionary<String, Set<String>> = [:]
+    var declared: Set<String> = Set()
+    var stoodIn: Set<String> = Set()
+
+    public init() { }
+}
+
+extension SilGen {
+    /// Notes the functions lowered (CheckNoting), once root inference is done.
+    fn noteLowered(_ noting: CheckNoting, _ summaries: RootSummaries) {
+        var firsts: Dictionary<String, String> = [:]
+        for (first, others) in silModule.alike {
+            for other in others {
+                firsts[other] = first
+            }
+        }
+
+        let named = NamedCallees()
+        let unowned = noting.asked[""] ?? Set()
+        var notes = CheckNotes()
+        for function in silModule.functions {
+            let name = function.name
+            let first = firsts[name]
+            if function.blocks.isEmpty && first == none {
+                if function.checkedBefore, let line = packageFunctions?.found[name] {
+                    notes.taken[name] = line
+                }
+
+                continue
+            }
+
+            guard let line = CheckedFunctions.line(name, function.displayName ?? "", summaries) else {
+                notes.isPartial = true
+                continue
+            }
+
+            var calls = first.map({ [$0] }) ?? named.of(function)
+            if let more = noting.asked[name] {
+                let seen = Set(calls)
+                calls.append(contentsOf: more.filter({ !seen.contains($0) }).sorted())
+            }
+
+            let reach: NotedReach = noting.declared.contains(name) ? .Declared : noting.stoodIn.contains(name) ? .StoodIn : unowned.contains(name) ? .Unowned : .Called
+            notes.functions[name] = NotedFunction(file: function.sourceFile ?? "", reach: reach, home: homes[name], line: line, calls: calls)
+        }
+
+        noting.asked = [:]
+        noting.declared = Set()
+        noting.stoodIn = Set()
+        noting.notes.add(notes)
+    }
+}

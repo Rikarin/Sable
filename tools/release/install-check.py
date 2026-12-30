@@ -3,6 +3,10 @@
 as a network does, and prints what the script said and did:
 
     install-check.py curl|wget|powershell <the script> <folder of its own>
+    install-check.py starts <install.sh> <folder of its own>
+
+'starts' has no server: it gives install.sh archives of a sable that does not
+start, and prints what is the default after each.
 
 The script is run as it is. What it calls is put before it: a curl, a wget
 or an Invoke-WebRequest that asks the server here where the script asked
@@ -28,10 +32,9 @@ RUNS = [
 ]
 
 
-def archive(rid):
-    name = f"sable-{VERSION}-{rid}"
+def archive(rid, version=VERSION, content=b"#!/bin/sh\necho sable\n"):
+    name = f"sable-{version}-{rid}"
     program = "sable.exe" if rid.startswith("win") else "sable"
-    content = b"#!/bin/sh\necho sable\n"
     data = io.BytesIO()
     with tarfile.open(fileobj=data, mode="w:gz") as tar:
         entry = tarfile.TarInfo(f"{name}/{program}")
@@ -159,7 +162,49 @@ def why(reason):
     return f"it says {status[0]}" if status else "it says why"
 
 
+# A sable for each version 'starts' installs, one after another: one that
+# runs, one whose loader is not there, as a glibc program's on musl, and one
+# that ends with an error.
+SABLES = [
+    ("1.0.0", b"#!/bin/sh\necho sable 1.0.0\n"),
+    ("2.0.0", b"#!/no/such/loader\n"),
+    ("3.0.0", b"#!/bin/sh\necho 'version GLIBC_9.9 not found' >&2\nexit 1\n"),
+]
+
+
+def starts(install, folder):
+    os.makedirs(os.path.join(folder, "tools"))
+    script(os.path.join(folder, "tools", "uname"), 'case $1 in -s) echo Linux ;; *) echo x86_64 ;; esac\n')
+    home = os.path.join(folder, "home")
+    environment = {**os.environ, "PATH": os.path.join(folder, "tools") + os.pathsep + os.environ["PATH"], "SABLE_HOME": home}
+
+    def run(title, version, *options):
+        file = os.path.join(folder, f"sable-{version}-linux-x64.tar.gz")
+        done = subprocess.run([shutil.which("sh"), install, "--archive", file, *options], env=environment, capture_output=True, encoding="utf-8", timeout=300)
+        print(f"{title}: exit code {done.returncode}")
+        for line in done.stderr.replace(home, "HOME").splitlines():
+            if re.match(r"error: |Installed |version |HOME/bin/sable is now|sable .* already", line):
+                print("  " + line)
+        print("  installed: " + ", ".join(sorted(os.listdir(os.path.join(home, "toolchains")))))
+        print("  the default: " + os.readlink(os.path.join(home, "bin", "sable")))
+
+    for version, content in SABLES:
+        name, data = archive("linux-x64", version, content)
+        with open(os.path.join(folder, name), "wb") as f:
+            f.write(data)
+        run(version, version)
+    run("3.0.0, not to be the default", "3.0.0", "--no-link")
+    # One an install from before left there.
+    shutil.copytree(os.path.join(home, "toolchains", "1.0.0"), os.path.join(home, "toolchains", "2.0.0"))
+    script(os.path.join(home, "toolchains", "2.0.0", "sable"), "exit 1\n")
+    run("2.0.0, installed already", "2.0.0")
+
+
 def main():
+    if sys.argv[1] == "starts":
+        starts(*map(os.path.abspath, sys.argv[2:4]))
+        return
+
     tool, install, folder = sys.argv[1], *map(os.path.abspath, sys.argv[2:4])
     name, data = archive("win-x64" if tool == "powershell" else "linux-x64")
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)

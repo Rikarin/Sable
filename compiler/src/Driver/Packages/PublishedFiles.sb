@@ -1,0 +1,224 @@
+module Main
+
+// The files 'sable publish' may put in a package's archive (docs/05 §5.2.2):
+// a walk of the package's directory that leaves out what is never published,
+// and reads a link as what it leads to, where that is in the package.
+
+import Compiler.CodeGen
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Text
+
+/// A walk of a package's directory for what it publishes.
+struct PublishedFiles {
+    let directory: String
+
+    /// The directory as the system resolves it, which a link's target is held to.
+    let real: FilePath
+    let manifestPath: String
+    let include: String[]
+    let exclude: String[]
+
+    /// The readme the manifest names, published whatever the patterns say.
+    let readme: String?
+
+    /// What git ignores (PackageOperations.ignored).
+    let ignored: String[]
+
+    /// The files found, by path in the package, with '/'.
+    var paths: String[] = []
+
+    /// What is never published and is there, a directory by its own path,
+    /// each with why.
+    var left: (path: String, why: String)[] = []
+
+    /// The links that cannot be published and that nothing asks for.
+    var passed: String[] = []
+
+    init(_ directory: String, _ info: PackageInfo?, readme: String?, ignored: String[]) throws(PackageError) {
+        self.directory = directory
+        do {
+            real = try FilePath(directory).canonical()
+        } catch {
+            throw PackageError(ErrorText.of(error, at: directory))
+        }
+
+        manifestPath = ManifestFiles.pathIn(directory)
+        include = info?.include ?? []
+        exclude = info?.exclude ?? []
+        self.readme = readme
+        self.ignored = ignored
+        try walk("", [real])
+        try check()
+    }
+
+    /// Whether the manifest and git leave the file in what is published.
+    fn publishes(_ path: String) -> Bool {
+        if path == ManifestFiles.packageFile || path == readme {
+            return true
+        }
+
+        if FileGlob.matchesAny(exclude, path) {
+            return false
+        }
+
+        return include.isEmpty ? !isIgnored(path) : include.contains(where: { FileGlob.matches($0, path) && PublishedFiles.names($0, path) })
+    }
+
+    fn isIgnored(_ path: String) -> Bool => ignored.contains(where: { path == $0 || ($0.hasSuffix("/") && "\(path)/".hasPrefix($0)) })
+
+    /// Whether a pattern names each of a path's parts that begin with '.'
+    /// with one that does: a '*' stands for none of them, as in a shell.
+    static fn names(_ pattern: String, _ path: String) -> Bool {
+        let hidden = path.split(separator: '/').filter { $0.hasPrefix(".") }
+        if hidden.isEmpty {
+            return true
+        }
+
+        let named = pattern.split(separator: '/').filter { $0.hasPrefix(".") }
+        return hidden.allSatisfy({ part in
+            named.contains(where: { FileGlob.matches($0, part) })
+        })
+    }
+
+    /// Why what is at 'path' is not published whatever the manifest says;
+    /// none for what may be.
+    fn neverPublished(_ path: String, _ name: String, _ entry: String) -> String? {
+        if path == "target" {
+            return "it holds what builds write"
+        }
+
+        if path == Workspace.lockName {
+            return "whoever depends on the package chooses the versions it is built with"
+        }
+
+        if name == ".git" {
+            return "it is git's own"
+        }
+
+        if SourceStore.isOwn(path) {
+            return "it is what sable itself keeps in a package it has fetched"
+        }
+
+        if path.hasPrefix("vendor/") && !path.dropFirst(7).contains('/') && PackageOperations.isVendored(entry) {
+            return "'sable vendor' copied it there, and a dependency is fetched from the registry"
+        }
+
+        return none
+    }
+
+    /// Goes through a directory of the package; 'above' is it and those it
+    /// was reached through, each as the system resolves it.
+    mutating fn walk(_ relative: String, _ above: FilePath[]) throws(PackageError) {
+        let current = relative.isEmpty ? directory : Path.join(directory, relative)
+        var names: String[] = []
+        do {
+            names = try Directory.list(current)
+        } catch {
+            throw PackageError(ErrorText.of(error, at: current))
+        }
+
+        names.sort()
+        for name in names {
+            let entry = Path.join(current, name)
+            let path = relative.isEmpty ? name : "\(relative)/\(name)"
+            if let why = neverPublished(path, name, entry) {
+                left.append((path: path, why: why))
+                continue
+            }
+
+            if name.hasPrefix(".") && !include.contains(where: { PublishedFiles.names($0, path) }) {
+                continue
+            }
+
+            var kind = FileKind.File
+            do {
+                kind = try File.metadata(entry, followLinks: false).kind
+            } catch {
+                throw PackageError(ErrorText.of(error, at: entry))
+            }
+
+            var inside = above[above.count - 1].appending(name)
+            if kind == .SymbolicLink {
+                guard let target = try followed(entry, path, above) else {
+                    continue
+                }
+
+                inside = target
+                kind = Directory.exists(entry) ? .Directory : .File
+            }
+
+            if kind != .Directory {
+                paths.append(path)
+            } else if ManifestFiles.exists(entry) {
+                left.append((path: path, why: "it is a package of its own"))
+            } else {
+                var deeper = above
+                deeper.append(inside)
+                try walk(path, deeper)
+            }
+        }
+    }
+
+    /// What a link in the package leads to, which is published in its place:
+    /// an archive holds no links. An error where that is not in the package,
+    /// or is a directory the link is in; none for such a link that nothing
+    /// asks to publish.
+    mutating fn followed(_ entry: String, _ path: String, _ above: FilePath[]) throws(PackageError) -> FilePath? {
+        let target = try? FilePath(entry).canonical()
+        var problem = "which is not there"
+        if let found = target {
+            if !found.starts(with: real) {
+                problem = "outside the package"
+            } else if above.contains(found) {
+                problem = "a folder the link itself is in"
+            } else {
+                return found
+            }
+        }
+
+        if !mayPublish(path) {
+            passed.append(path)
+            return none
+        }
+
+        let shown = target.map { "\($0)" } ?? (try? File.readLink(entry)).map { "\($0)" } ?? "somewhere"
+        throw PackageError("\(entry) is a link to \(shown), \(problem), so it cannot be published: put the files themselves in the package, or leave the link out with 'exclude'")
+    }
+
+    /// Whether a pattern of 'exclude' leaves out the link and all under it,
+    /// as 'data/**' does 'data', whatever is in it.
+    static fn excludes(_ pattern: String, _ link: String) -> Bool => FileGlob.matches(pattern, link) || FileGlob.matches(pattern, "\(link)/\u{1}")
+
+    /// Whether a link, or anything under it, would be published.
+    fn mayPublish(_ path: String) -> Bool {
+        if path == ManifestFiles.packageFile || path == readme || (readme?.hasPrefix("\(path)/") ?? false) {
+            return true
+        }
+
+        if exclude.contains(where: { PublishedFiles.excludes($0, path) }) {
+            return false
+        }
+
+        return include.isEmpty ? !isIgnored(path) : include.contains(where: { FileGlob.matches($0, path) || FileGlob.reaches($0, path) })
+    }
+
+    /// Warns of each pattern that matches nothing. One of 'include' that
+    /// names what is never published is an error: the package would lack what
+    /// it was told to have.
+    fn check() throws(PackageError) {
+        for pattern in include where !paths.contains(where: { FileGlob.matches(pattern, $0) && PublishedFiles.names(pattern, $0) }) {
+            let start = FileGlob.trimmed(pattern, start: true)
+            if let (path, why) = left.first(where: { FileGlob.matches(pattern, $0.path) || start.hasPrefix("\($0.path)/") }) {
+                throw PackageError("\(manifestPath): package.include: '\(pattern)' names \(path), which is never published: \(why)")
+            }
+
+            Lines.error("warning: \(manifestPath): package.include: '\(pattern)' matches no file of the package")
+        }
+
+        for pattern in exclude where !paths.contains(where: { FileGlob.matches(pattern, $0) }) && !passed.contains(where: { PublishedFiles.excludes(pattern, $0) }) && !PackageOperations.isNeverPublished(pattern) {
+            Lines.error("warning: \(manifestPath): package.exclude: '\(pattern)' matches no file of the package")
+        }
+    }
+}

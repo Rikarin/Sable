@@ -449,7 +449,10 @@ What a test said of a `var` holds until it may have been written, by its name or
 by a closure that changes it, wherever that may be called from (docs/03 §3.5);
 `if n != none { n += 1 }` changes what `n` holds.
 Structural unions are bounded — all cases must be known at compile time — and
-are lowered to a nominal tagged union.
+are lowered to a nominal tagged union. Its cases are told apart by what a value of
+each is kept as, so two that are kept alike are refused (S3151): a `@flags` enum
+beside its integer or another of the same one, and two tuples that differ only in
+their labels.
 A union that mentions itself, as `Json` does, is one type and uses no type
 parameter of what it is declared in (S2005): a generic `union` is a type for
 each.
@@ -3758,6 +3761,10 @@ in a class with `static fn begin()` and `fn note<T>(_ text: String, _ value: T)
 what `a.count` was. A default and nothing else, and not the first parameter's
 (S3517).
 
+`#module`, and any of these four where it is only a part of a default, tells
+of the place it is written in, not of the call. In a field's initial value
+`#function` is the field's name, whether or not the type writes an `init`.
+
 `assert` checks only where `DEBUG` is defined (an unoptimized build, or a
 profile with `debug-assertions`), in the library's code as in the
 program's. A file that imports Sable.Testing means that module's `assert` by
@@ -3867,6 +3874,7 @@ actor Counter {
 `async let` is a statement, not an expression: it starts a child task bound to
 the enclosing scope. Its value is the child's work, which may await and throw
 without saying so; reading the name awaits it, and tries when it may throw.
+Each read copies the value, so it may not be of a `@noncopy` type (S3204).
 A child never read, or left behind by a `return` or a throw, is canceled and
 awaited as the scope ends.
 

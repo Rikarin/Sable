@@ -1,0 +1,121 @@
+module Main
+
+// What each function of a program reads, calls and makes (Compiler.SIL's
+// KeptReferences), kept beside the units' interfaces for the build after an
+// edit inside some bodies (#6670, docs/05 §5.4): the order the program's
+// globals end in may take every body of it to tell. What was kept of a
+// function holds while every file declares what it did, and while the files it
+// was read from are as they were.
+
+import Compiler.SIL
+import Compiler.Symbols
+import Sable.Collections
+import Sable.IO
+import Sable.Text
+
+struct OrderRecord {
+    /// Format version: bump when what is kept, or how it is keyed, changes
+    /// meaning.
+    static var version: String => "sable-order-1"
+
+    let path: String
+
+    /// The build's settings, the compiler and the standard library.
+    let key: String
+    let sources: ProgramSources
+
+    /// Each file's text and what it declares, by path, as they were.
+    var before: Dictionary<String, (text: String, front: String)> = [:]
+    var references: KeptReferences = KeptReferences()
+
+    private init(_ path: String, _ key: String, _ sources: ProgramSources) {
+        self.path = path
+        self.key = key
+        self.sources = sources
+    }
+
+    /// The record of a program whose units are 'sources'', its first the one
+    /// the program starts in; none where some of them are no text of its files.
+    static fn of(_ interfaces: String, _ settingsKey: String, _ library: String, _ sources: ProgramSources) -> OrderRecord? {
+        if !sources.blanked.isEmpty {
+            return none
+        }
+
+        var paths: String[] = []
+        for plan in sources.plans {
+            for file in plan.files {
+                paths.append("\(file.name)\t\(file.packageName ?? "")\t\(file.workspace ?? "")")
+            }
+        }
+
+        if Set(sources.plans.flatMap({ $0.files.map { $0.name } })).count != paths.count {
+            return none
+        }
+
+        let key = IncrementalBuild.hash("\(OrderRecord.version)\n\(settingsKey)\n\(library)\n\(paths.joined(separator: "\n"))")
+        var record = OrderRecord(Path.join(interfaces, IncrementalBuild.hash("\(settingsKey)\nlast order \(sources.plans[0].name)") + ".order"), key, sources)
+        if File.exists(record.path), let text = try? File.read(record.path) {
+            record.read(text.split(separator: '\n'), files: paths.count)
+        }
+
+        return record
+    }
+
+    private mutating fn read(_ lines: String[], files: Int) {
+        guard lines.count > files + 1, lines[0] == key else {
+            return
+        }
+
+        for line in lines[1...files] {
+            let words = line.split(separator: '\t')
+            if words.count == 3 {
+                before[words[0]] = (text: words[1], front: words[2])
+            }
+        }
+
+        var changed = Set<String>()
+        for (i, plan) in sources.plans.enumerated() {
+            for (j, file) in plan.files.enumerated() where before[file.name]?.text != IncrementalBuild.hash(sources.texts[i][j]) {
+                if before[file.name]?.front != front(i, j) {
+                    return
+                }
+
+                changed.insert(file.name)
+            }
+        }
+
+        references = KeptReferences.read(lines, from: files + 1, changed: changed) ?? KeptReferences()
+    }
+
+    /// What a file declares, as it is written: its text without its comments
+    /// and the bodies nothing outside them depends on.
+    private fn front(_ unit: Int, _ file: Int) -> String {
+        let tree = sources.trees[unit][file]
+        return LintsRecord.front([sources.writtenOf(tree) ?? tree])
+    }
+
+    /// Keeps what was said, where the globals' order asked for it.
+    fn write() {
+        guard let said = references.said else {
+            return
+        }
+
+        let text = TextBuilder()
+        text.append(key + "\n")
+        for (i, plan) in sources.plans.enumerated() {
+            for (j, file) in plan.files.enumerated() {
+                let now = IncrementalBuild.hash(sources.texts[i][j])
+                var declared: String? = none
+                if let known = before[file.name], known.text == now {
+                    declared = known.front
+                }
+
+                text.append("\(file.name)\t\(now)\t\(declared ?? front(i, j))\n")
+            }
+        }
+
+        text.append(said)
+        // One that cannot be written is only slower.
+        try? File.replaceContents(path, text.build(), sync: false)
+    }
+}

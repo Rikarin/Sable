@@ -2,8 +2,9 @@ module Compiler.Symbols
 
 // S3150 where a type argument makes a union open (#1000): 'T | Int' is
 // closed for any type but an 'any P', which 'Or<any Named>', 'Box<any Named>'
-// and 'f(named)' would put in it. A union written whole is checked where it
-// is written (TypeBinder.bindUnion).
+// and 'f(named)' would put in it. S3151 where it makes one of two members that
+// are kept alike, 'T | U32' of a '@flags enum Stage: U32' (#2229). A union
+// written whole is checked where it is written (TypeBinder.bindUnion).
 //
 // What a declaration writes is asked as it is given its arguments. What its
 // body passes them on to, a function it calls or a type it makes, is known
@@ -99,15 +100,97 @@ struct UnionQuestion {
     let anchor: SyntaxNode?
 }
 
+/// Why a union cannot be, a whole sentence but for how to mend it.
+struct UnionRefusal {
+    let code: ErrorCode
+    let why: String
+}
+
 extension TypeBinder {
-    /// Why a union cannot have the members it has, a whole sentence but for
-    /// how to mend it; none where it can: one that is 'any P', or is no Error
-    /// beside an 'any Error'.
-    fn whyOpen(_ type: TypeSymbol, _ equivalence: TypeEquivalence) -> String? {
+    /// Why a union cannot have the members it has; none where it can: one
+    /// that is 'any P', or is no Error beside an 'any Error', or two that are
+    /// kept alike.
+    fn whyRefused(_ type: TypeSymbol, _ equivalence: TypeEquivalence) -> UnionRefusal? {
         guard let structural = StructuralUnionTypeSymbol.of((type as? OptionalTypeSymbol)?.underlyingType ?? type) else {
             return none
         }
 
+        if let why = whyOpen(structural, equivalence) {
+            return UnionRefusal { code: .ERR_OpenExistentialInUnion, why: why }
+        }
+
+        return whyAlike(structural).map({ UnionRefusal { code: .ERR_UnionMembersAlike, why: $0 } })
+    }
+
+    /// Why a union cannot tell two of its members apart: each value in it is
+    /// marked by the type it is kept as, and both are kept as one (#2194,
+    /// #2229).
+    fn whyAlike(_ structural: StructuralUnionTypeSymbol) -> String? {
+        for (i, member) in structural.cases.enumerated() {
+            let kept = keptAs(member)
+            for earlier in structural.cases[..<i] where keptAs(earlier).equals(kept) {
+                return "a union tells its members apart by what each is kept as, and '\(structural.shown(earlier))' and '\(structural.shown(member))' are both kept as '\(kept.toDisplayString())'"
+            }
+        }
+
+        return none
+    }
+
+    /// The type a value of a type is kept as: a '@flags' enum's integer, a
+    /// tuple without its labels, and an optional or an array of what its
+    /// value or its elements are kept as. Of a generic type's arguments the
+    /// labels alone are lost: a 'Box<Stage>' is no 'Box<U32>'.
+    fn keptAs(_ type: TypeSymbol, asArgument: Bool = false) -> TypeSymbol {
+        if let named = type as? NamedTypeSymbol {
+            if named.isFlags && !asArgument {
+                return compilation.enumRawType(named)
+            }
+
+            return named.isConstructed ? named.originalDefinition.construct(named.typeArguments.map({ self.keptAs($0, asArgument: true) })) : named
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            return TupleTypeSymbol(tuple.elementTypes.map({ self.keptAs($0, asArgument: asArgument) }), [])
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return OptionalTypeSymbol(keptAs(optional.underlyingType, asArgument: asArgument))
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return ArrayTypeSymbol(keptAs(array.elementType, asArgument: asArgument), array.arrayKind, capacity: array.capacity, capacityParameter: array.capacityParameter)
+        }
+
+        return type
+    }
+
+    /// Whether a type given for a type parameter may make a union that is
+    /// refused, whatever the union's other members are: one with an
+    /// existential in it, or that is not kept as itself.
+    static fn mayBeRefused(_ type: TypeSymbol) -> Bool {
+        if type is ExistentialTypeSymbol {
+            return true
+        }
+
+        if let named = type as? NamedTypeSymbol, named.isFlags {
+            return true
+        }
+
+        if let tuple = type as? TupleTypeSymbol, tuple.elementNames.contains(where: { $0 != none }) {
+            return true
+        }
+
+        return type.componentTypes.contains(where: { TypeBinder.mayBeRefused($0) })
+    }
+
+    /// ... or may where another member is one of those: an integer beside a
+    /// '@flags' enum, a tuple beside one with labels.
+    static fn mayBeAlike(_ type: TypeSymbol) -> Bool {
+        return type is TupleTypeSymbol || type.typeKind == .Builtin || type.componentTypes.contains(where: { TypeBinder.mayBeAlike($0) })
+    }
+
+    /// Why a union is open, or none.
+    fn whyOpen(_ structural: StructuralUnionTypeSymbol, _ equivalence: TypeEquivalence) -> String? {
         var holdsError = false
         for member in structural.cases {
             guard let existential = member as? ExistentialTypeSymbol else {
@@ -138,18 +221,22 @@ extension TypeBinder {
         return "a union's cases are closed, and '\(existential.toDisplayString())' is not: anything can conform to '\(existential.constraint.toDisplayString())'"
     }
 
-    /// S3150 where what is given for the type parameters of a declaration, an
-    /// alias, a type or a function, makes a union it writes with one of them
-    /// open, or one of a generic type it gives them to.
+    /// S3150 or S3151 where what is given for the type parameters of a
+    /// declaration, an alias, a type or a function, makes a union it writes
+    /// with one of them open, or of members kept alike, or one of a generic
+    /// type it gives them to.
     public fn checkUnions(_ declaration: Symbol, _ given: TypeSubstitution, _ span: TextSpan, _ context: Symbol?, _ at: SyntaxNode? = none) {
-        guard given.parameters.contains(where: { given.lookup($0).map({ TypeBinder.mentionsExistential($0) }) ?? false }) else {
+        // An integer or a tuple is given to most: only what a function or an
+        // alias writes itself is asked for one.
+        let follows = given.parameters.contains(where: { given.lookup($0).map({ TypeBinder.mayBeRefused($0) }) ?? false })
+        if !follows && (declaration is NamedTypeSymbol || compilation.isTakenFromInterface(declaration) || !given.parameters.contains(where: { given.lookup($0).map({ TypeBinder.mayBeAlike($0) }) ?? false })) {
             return
         }
 
         var seen: Symbol[] = []
         let equivalence: TypeEquivalence = .forSymbol(context)
         guard let found = openUnion(declaration, given, equivalence, &seen) else {
-            if !diagnosticBag.isSuppressed && hasBodies(declaration) {
+            if follows && !diagnosticBag.isSuppressed && hasBodies(declaration) {
                 unionQuestions.append(UnionQuestion(
                     declaration: declaration,
                     given: given,
@@ -164,14 +251,14 @@ extension TypeBinder {
 
         let previous = diagnosticBag.anchoredAt(at)
         diagnosticBag.error(
-            .ERR_OpenExistentialInUnion,
+            found.refusal.code,
             span,
-            "'\(declaration.name)' has the union '\(found.written.toDisplayString())', here '\(found.made.toDisplayString())': \(found.why)"
+            "'\(declaration.name)' has the union '\(found.written.toDisplayString())', here '\(found.made.toDisplayString())': \(found.refusal.why)"
         )
         diagnosticBag.restore(previous)
     }
 
-    fn openUnion(_ declaration: Symbol, _ given: TypeSubstitution, _ equivalence: TypeEquivalence, _ seen: inout Symbol[]) -> (written: TypeSymbol, made: TypeSymbol, why: String)? {
+    fn openUnion(_ declaration: Symbol, _ given: TypeSubstitution, _ equivalence: TypeEquivalence, _ seen: inout Symbol[]) -> (written: TypeSymbol, made: TypeSymbol, refusal: UnionRefusal)? {
         if seen.contains(where: { $0 === declaration }) {
             return none
         }
@@ -180,13 +267,13 @@ extension TypeBinder {
         let uses = genericUses(declaration)
         for written in uses.unions {
             let made = given.apply(written)
-            if let why = whyOpen(made, equivalence) {
-                return (written: written, made: made, why: why)
+            if let refusal = whyRefused(made, equivalence) {
+                return (written: written, made: made, refusal: refusal)
             }
         }
 
         for type in uses.types {
-            guard let made = given.apply(type) as? NamedTypeSymbol, made.typeArguments.contains(where: { TypeBinder.mentionsExistential($0) }) else {
+            guard let made = given.apply(type) as? NamedTypeSymbol, made.typeArguments.contains(where: { TypeBinder.mayBeRefused($0) }) else {
                 continue
             }
 
@@ -216,8 +303,8 @@ extension TypeBinder {
         return type.members.contains(where: { compilation.interfaceLibrary!.asking.contains($0) })
     }
 
-    /// S3150 where a declaration's body passes an existential it is given on
-    /// to a function or a type whose union that makes open, at any depth.
+    /// S3150 or S3151 where a declaration's body passes what it is given on to
+    /// a function or a type whose union that makes one that is refused, at any depth.
     /// Asked once the bodies are bound: one that is not yet is bound here.
     public fn checkGenericCalls() {
         while !unionQuestions.isEmpty {
@@ -236,9 +323,9 @@ extension TypeBinder {
                 }
 
                 var diagnostic = SableDiagnostic.error(
-                    .ERR_OpenExistentialInUnion,
+                    found.refusal.code,
                     question.span,
-                    "'\(question.declaration.name)' leads to '\(found.owner.name)', whose union '\(found.written.toDisplayString())' is here '\(found.made.toDisplayString())': \(found.why)"
+                    "'\(question.declaration.name)' leads to '\(found.owner.name)', whose union '\(found.written.toDisplayString())' is here '\(found.made.toDisplayString())': \(found.refusal.why)"
                 )
                 if let there = found.owner.declaredHere("'\(found.owner.name)' has the union '\(found.written.toDisplayString())'") {
                     diagnostic.related.append(there)
@@ -249,7 +336,7 @@ extension TypeBinder {
         }
     }
 
-    /// The first open union a declaration's bodies, or what they call, lead
+    /// The first union refused that a declaration's bodies, or what they call, lead
     /// to. Each instance is asked about once, so one that calls itself with
     /// the same arguments ends; one that grows its arguments each time round,
     /// as 'struct Grows<T> { next: Grows<(T, T)>? }' may, is given up after a
@@ -260,7 +347,7 @@ extension TypeBinder {
         _ equivalence: TypeEquivalence,
         _ path: inout Symbol[],
         _ asked: inout (declaration: Symbol, given: TypeSymbol[])[]
-    ) -> (owner: Symbol, written: TypeSymbol, made: TypeSymbol, why: String)? {
+    ) -> (owner: Symbol, written: TypeSymbol, made: TypeSymbol, refusal: UnionRefusal)? {
         if asked.count > 500 || path.count(where: { $0 === declaration }) > 3 {
             return none
         }
@@ -303,14 +390,14 @@ extension TypeBinder {
         }
 
         for each in next {
-            guard each.given.parameters.contains(where: { TypeBinder.mentionsExistential(each.given.lookup($0)!) }) else {
+            guard each.given.parameters.contains(where: { TypeBinder.mayBeRefused(each.given.lookup($0)!) }) else {
                 continue
             }
 
             for written in genericUses(each.declaration).unions {
                 let made = each.given.apply(written)
-                if let why = whyOpen(made, equivalence) {
-                    return (owner: each.declaration, written: written, made: made, why: why)
+                if let refusal = whyRefused(made, equivalence) {
+                    return (owner: each.declaration, written: written, made: made, refusal: refusal)
                 }
             }
 
@@ -381,10 +468,6 @@ extension TypeBinder {
         }
 
         return model.bodies(of: declaration, symbol as? FieldSymbol)
-    }
-
-    static fn mentionsExistential(_ type: TypeSymbol) -> Bool {
-        return type is ExistentialTypeSymbol || type.componentTypes.contains(where: { TypeBinder.mentionsExistential($0) })
     }
 
     /// What a generic declaration makes of its type parameters, in its
@@ -478,9 +561,9 @@ extension TypeBinder {
 }
 
 extension Binder {
-    /// S3150 where what a function, or a property of an extension's, is given
+    /// S3150 or S3151 where what a function, or a property of an extension's, is given
     /// for its type parameters, called, read or taken as a value, makes a
-    /// union of its open. Its type's are checked where the type is given
+    /// union of its one that is refused. Its type's are checked where the type is given
     /// them, but for a member of an extension's. In a default value put in at
     /// a call, it is the call that gives them; a field's is the type's own.
     fn checkUnions(_ member: Symbol, _ given: TypeSubstitution, _ written: SyntaxNode) {

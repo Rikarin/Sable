@@ -315,7 +315,8 @@ A file that is not UTF-8 (an image, a font) is read by its `bytes`: in its
 `text` each ill-formed sequence is U+FFFD. This
 gives a generator data from outside the program without breaking §8.5,
 because the files' contents are part of its input and its cache key. A listed
-file that does not exist is a manifest error.
+file that does not exist, or a directory that cannot be listed, is a manifest
+error, placed at the entry.
 
 ## 8.4 What a generator gives back
 

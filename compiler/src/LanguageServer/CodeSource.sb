@@ -125,19 +125,21 @@ extension LanguageServer {
 
     /// The code of each document, and of each example in one, that mentions
     /// a name, in the analyses of 'counterparts': each document once.
-    static fn sources(_ analyses: Analysis[], mentioning name: String) -> CodeSource[] {
+    static fn sources(_ analyses: Analysis[], mentioning name: String) -> CodeSource[] => sources(analyses, mentioning: { $0.contains(name) })
+
+    static fn sources(_ analyses: Analysis[], mentioning isMentioned: (String) -> Bool) -> CodeSource[] {
         var found: CodeSource[] = []
         var seen = Set<String>()
         for analysis in analyses {
             var fresh: LspDocument[] = []
-            for document in analysis.documents where document.text.contains(name) {
+            for document in analysis.documents where isMentioned(document.text) {
                 if seen.insert(LspWorkspace.keyOf(document.uri)) {
                     fresh.append(document)
                     found.append(CodeSource(analysis, document, document.file, analysis.compilation))
                 }
             }
 
-            found.append(contentsOf: LanguageServer.exampleSources(analysis, mentioning: { $0.contains(name) }, of: fresh))
+            found.append(contentsOf: LanguageServer.exampleSources(analysis, mentioning: isMentioned, of: fresh))
         }
 
         return found
@@ -250,6 +252,37 @@ extension LanguageServer {
         }
 
         return found
+    }
+
+    /// The signs in the workspace of the expressions bound to an operator, in
+    /// each analysis as it is searched there.
+    fn operatorUses(in searches: FamilySearch[]) -> CodeUse[] {
+        var found: CodeUse[] = []
+        let signs = LanguageServer.signs(of: searches[0].family.name)
+        for source in LanguageServer.sources(searches.map { $0.analysis }, mentioning: { text in
+            signs.contains(where: { text.contains($0) })
+        }) {
+            let family = searches.first(where: { $0.analysis === source.analysis })!.family
+            for token in LanguageServer.operatorTokens(source.model, source.tree.root, family) where OperatorDeclarationSyntax.cast(token.parent!) == none {
+                found.append(CodeUse(source: source, token: token))
+            }
+
+            analyses.bound(source.analysis)
+        }
+
+        return found
+    }
+
+    /// What the signs that may call an operator start with: 'a != b' calls
+    /// the '==', 'a += b' the '+', and '>' and the others the '<'.
+    static fn signs(of name: String) -> String[] => name == "==" ? ["==", "!="] : name == "<" ? ["<", ">"] : [name]
+
+    /// The signs in a file that declare or call one of a family's operators.
+    static fn operatorTokens(_ model: SemanticModel, _ root: SyntaxNode, _ family: SymbolFamily) -> SyntaxToken[] {
+        let signs = LanguageServer.signs(of: family.name)
+        return root.descendantTokens().filter { token in
+            signs.contains(where: { token.text.hasPrefix($0) }) && family.contains(model.getSymbolOrOperatorOfToken(token))
+        }.toArray()
     }
 
     /// An initializer or a subscript, which no use names, as each analysis

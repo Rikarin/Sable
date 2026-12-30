@@ -139,7 +139,16 @@ struct TestCommand {
 
     /// The options each run of the selection is given as they were, after
     /// its own: how the harness is built and run.
-    static let passedNames: String[] = ["exact", "show-output", "in-process", "explicit", "seed", "cases-scale", "debug", "exclusivity", "target", "bless", "opt-level", "release", "profile", "output", "emit", "function"]
+    static let passedNames: String[] = ["exact", "show-output", "in-process", "explicit", "seed", "cases-scale", "debug", "exclusivity", "target", "bless", "opt-level", "release", "profile", "output", "emit", "function", "imports"]
+
+    /// The options '--affected' reads itself: what chooses the tests, and
+    /// what each run is given in its own form. '--deny-warnings' is of the
+    /// whole command.
+    static let affectedNames: String[] = ["affected", "list", "package", "filter", "doc", "locked", "features", "no-default-features", "all-features", "deny-warnings"]
+
+    /// The options that name one file a run writes, which several runs would
+    /// each write over.
+    static let oneRunNames: String[] = ["junit", "trx", "json", "lcov", "cobertura", "output"]
 
     /// 'sable test' as parsed; with 'generatorCases' and 'harness', as
     /// TestOptions says.
@@ -206,6 +215,7 @@ struct TestCommand {
 
         if let path = parsed.value("lcov") {
             options.lcov = NativeBuild.fullPath(path)
+            options.coverage = true
         }
 
         if let path = parsed.value("cobertura") {
@@ -290,9 +300,7 @@ struct TestCommand {
                 options.files.append(argument)
             } else if Directory.exists(argument) && !SnapshotCases.isName(argument) {
                 // A directory stands for every source file under it, as one program.
-                let under = TestCommand.filesUnder(argument)
-                if under.isEmpty {
-                    Lines.fail("no .sb files under '\(argument)'")
+                guard let under = SourceFolders.program(named: argument) else {
                     return 1
                 }
 
@@ -303,6 +311,7 @@ struct TestCommand {
             }
         }
 
+        options.files = SourceFolders.once(options.files)
         if let problem = HarnessPrograms.lockedFiles(parsed, options.files) {
             return ToolCommands.badUsage("test", problem)
         }
@@ -360,48 +369,6 @@ struct TestCommand {
         }
 
         return written
-    }
-
-    /// Every '.sb' file of a program under a directory: not those in a
-    /// 'target/' there, which a build wrote, a package's manifest or its
-    /// generators ('isPackages'), but where 'whole' asks for them. In the
-    /// order .NET's Directory.GetFiles gives them, as the path it gives.
-    static fn filesUnder(_ directory: String, whole: Bool = false) -> String[] {
-        var found: (key: String, path: String)[] = []
-        do {
-            for try entry in try Directory.glob(directory, "**/*.sb") {
-                let path = entry.path.string ?? ""
-                if TestCommand.isBuilt(path, under: directory) || (!whole && TestCommand.isPackages(path, under: directory)) {
-                    continue
-                }
-
-                #if os(windows)
-                found.append((key: path.replacing("/", with: "\\"), path: path))
-                #else
-                found.append((key: path, path: path))
-                #endif
-            }
-        } catch {
-            return []
-        }
-
-        found.sort(by: { $0.key < $1.key })
-        return found.map { $0.path }
-    }
-
-    /// Whether a file under a directory is in a 'target/' there, as 'sable
-    /// fmt' and 'sable lint' leave them out (FmtCommand.walk).
-    static fn isBuilt(_ path: String, under directory: String) -> Bool {
-        let relative = SourcePath.shown(path, from: directory)
-        return Path.directory(relative).split(separator: '/').contains { $0 == "target" }
-    }
-
-    /// Whether a file under a directory is a package's own and no part of a
-    /// program: a manifest, which is evaluated alone, or a generator.
-    static fn isPackages(_ path: String, under directory: String) -> Bool {
-        let relative = SourcePath.shown(path, from: directory)
-        let name = Path.fileName(relative)
-        return name == ManifestFiles.packageFile || name == ManifestFiles.workspaceFile || relative.hasPrefix("generators/") || relative.contains("/generators/")
     }
 
     /// What '--cover' names, as the prefix of the names the library's files
@@ -694,8 +661,8 @@ struct TestCommand {
             }
 
             if options.emitsIr {
-                if (try? File.write(executable, result.llvmIr!)) == none {
-                    Lines.fail("cannot write '\(executable)'")
+                if let problem = OutputFiles.write(executable, result.llvmIr!) {
+                    Lines.fail(problem)
                     return .Done(1)
                 }
 
@@ -859,8 +826,8 @@ struct TestCommand {
 
         environment.append(("SABLE_COVERAGE", counts))
         let code = TestCommand.execute(executable, options, environment, harness.files)
-        if !options.harnessArguments.contains("--list") {
-            TestCommand.report(options, directory, counters, Coverage.readCounts(counts))
+        if !options.harnessArguments.contains("--list") && !TestCommand.report(options, directory, counters, Coverage.readCounts(counts)) {
+            return code.max(other: 1)
         }
 
         return code
@@ -942,8 +909,9 @@ struct TestCommand {
     /// The lines and branches of each measured file the tests ran: the
     /// share of each, what never ran, and the LCOV file (and Cobertura's,
     /// if asked); a workspace's member's are kept for the whole's, written
-    /// once at the end. TestCommand.Report.
-    static fn report(_ options: TestOptions, _ directory: String, _ counters: CoverageMap, _ counts: Dictionary<Int, Int>) {
+    /// once at the end. False where a file could not be written.
+    /// TestCommand.Report.
+    static fn report(_ options: TestOptions, _ directory: String, _ counters: CoverageMap, _ counts: Dictionary<Int, Int>) -> Bool {
         let files = counters.lines(counts)
         let branches = counters.branches(counts)
         if let run = options.workspace {
@@ -953,24 +921,32 @@ struct TestCommand {
             }
 
             TestCommand.summarize(options, directory, files, branches, none, eachFile: true)
-            return
+            return true
         }
 
-        TestCommand.summarize(options, directory, files, branches, TestCommand.writeCoverage(options, directory, files, branches), eachFile: true)
+        let (lcov, isWritten) = TestCommand.writeCoverage(options, directory, files, branches)
+        TestCommand.summarize(options, directory, files, branches, lcov, eachFile: true)
+        return isWritten
     }
 
-    /// Writes the LCOV file, and Cobertura's if asked; returns the LCOV
-    /// file's path. TestCommand.WriteCoverage.
-    static fn writeCoverage(_ options: TestOptions, _ directory: String, _ files: CoverageLines[], _ branches: CoverageBranches[]) -> String {
+    /// Writes the LCOV file, and Cobertura's if asked, saying why where one
+    /// cannot be written; the LCOV file's path, where it was, and whether
+    /// each was. TestCommand.WriteCoverage.
+    static fn writeCoverage(_ options: TestOptions, _ directory: String, _ files: CoverageLines[], _ branches: CoverageBranches[]) -> (lcov: String?, isWritten: Bool) {
         let lcov = options.lcov ?? Path.join(Path.join(Path.join(directory, "target"), TargetFolders.coverage), "lcov.info")
-        _ = try? Directory.create(Path.directory(lcov), recursive: true)
-        _ = try? File.write(lcov, Coverage.lcov(files, branches))
+        let unwritten = OutputFiles.write(lcov, Coverage.lcov(files, branches))
+        var problems = [unwritten]
         if let cobertura = options.cobertura {
-            _ = try? Directory.create(Path.directory(cobertura), recursive: true)
-            _ = try? File.write(cobertura, CoberturaReport.write(directory, files, branches))
+            problems.append(OutputFiles.write(cobertura, CoberturaReport.write(directory, files, branches)))
         }
 
-        return lcov
+        for problem in problems {
+            if let said = problem {
+                Lines.fail(said)
+            }
+        }
+
+        return (lcov: unwritten == none ? lcov : none, isWritten: problems.allSatisfy { $0 == none })
     }
 
     /// The share of lines and branches run, the whole's and (with

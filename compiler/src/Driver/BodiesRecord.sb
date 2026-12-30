@@ -1,0 +1,284 @@
+module Main
+
+// What the check of a program found of its bodies, kept for the check after
+// an edit inside some of them (#4300, docs/05 §5.4): 'target/check/
+// <package>.bodies' beside what the lints found (LintsRecord). A check of a
+// program that declares what it did binds the bodies of the files edited, and
+// lowers their functions and those that go by something else now
+// (Compiler.SIL's CheckedBodies); what it says is what a check from nothing
+// says, which it leaves the rest to where it cannot tell.
+
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Text
+
+/// What a check found of a program's bodies: its functions, what the compiler
+/// warned of, and the files of the packages it left as they were known.
+struct FoundBodies {
+    let functions: CheckedBodies
+    let warnings: PlacedWarning[]
+    let held: Set<String>
+
+    /// Those of its parts that are programs which the check of the whole
+    /// answers for (PartsAlone.name).
+    let alone: Set<String>
+}
+
+/// The parts of a program that are programs by themselves, a package's binary
+/// beside its tests, say: of which the check of the whole says what a check of
+/// the part does.
+struct PartsAlone {
+    /// What a part is known by from one check to the next: its files.
+    static fn name(_ part: SourceFile[]) -> String => IncrementalBuild.hash(part.map({ $0.path }).joined(separator: "\n"))
+
+    static fn names(_ parts: SourceFile[][], _ answers: CheckedProgram?[]) -> Set<String> {
+        var names = Set<String>()
+        for (i, part) in parts.enumerated() where answers[i] != none {
+            names.insert(PartsAlone.name(part))
+        }
+
+        return names
+    }
+}
+
+/// The record of a program's bodies.
+struct BodiesRecord {
+    /// Format version: bump when what is kept, or how it is keyed, changes
+    /// meaning.
+    static var version: String => "sable-bodies-1"
+
+    /// The fewest bytes of a program's text worth keeping its bodies for.
+    static var smallest: Int => 200_000
+
+    let path: String
+
+    /// What everything kept depends on: the compiler, how the files are
+    /// parsed, and what every file of the program declares (LintsRecord.front).
+    let key: String
+
+    /// Each file's text and what it embeds, by its path.
+    let texts: Dictionary<String, String>
+
+    /// The files a class of a body in which inherits from another: whether a
+    /// class is inherited from tells how its methods are called.
+    let deriving: Set<String>
+
+    /// The record of a program, 'front' being what its files declare; none of
+    /// one too small to gain by it. 'SABLE_CHECK_BODIES' says so of any ('1')
+    /// or none ('0').
+    static fn of(_ path: String, _ program: SourceFile[], _ front: String, _ settings: String) -> BodiesRecord? {
+        let asked = Environment.variable("SABLE_CHECK_BODIES")
+        if asked == "0" || asked != "1" && program.reduce(0, { $0 + $1.length }) < BodiesRecord.smallest {
+            return none
+        }
+
+        var texts: Dictionary<String, String> = [:]
+        var deriving = Set<String>()
+        for tree in program {
+            texts[tree.path] = IncrementalBuild.hash(tree.text + "\n" + EmbeddedFiles.fingerprint(tree.directory, tree.text, tree.options, within: tree.embedsWithin))
+            if BodiesRecord.derives(tree) {
+                deriving.insert(tree.path)
+            }
+        }
+
+        let packages = program.map({ $0.packageName ?? "" }).joined(separator: "\n")
+        return BodiesRecord(path: path, key: IncrementalBuild.hash("\(BodiesRecord.version)\n\(IncrementalBuild.toolchain)\n\(settings)\n\(front)\n\(packages)"), texts: texts, deriving: deriving)
+    }
+
+    static fn derives(_ tree: SourceFile) -> Bool {
+        return tree.text.contains("class ") && tree.declaring.contains(where: { node in
+            guard let written = ClassDeclarationSyntax.cast(node), written.baseTypes != none else {
+                return false
+            }
+
+            var at = node.parent
+            while let parent = at {
+                if BlockSyntax.cast(parent) != none || ExpressionSyntax.cast(parent) != none {
+                    return true
+                }
+
+                at = parent.parent
+            }
+
+            return false
+        })
+    }
+
+    /// What an edit since the record was written changed; none where there is
+    /// no record, or too much is changed for it to be of use.
+    fn read() -> BodiesEdit? {
+        guard File.exists(path), let text = try? File.read(path) else {
+            return none
+        }
+
+        let lines = text.split(separator: '\n')
+        guard lines.count > 2, lines[0] == key else {
+            return none
+        }
+
+        let counts = lines[1].split(separator: ' ').compactMap { try? Int.parse($0) }
+        guard counts.count == 3, lines.count > 2 + counts[0] + counts[1] + counts[2] else {
+            return none
+        }
+
+        let files = 2 + counts[2]
+        let warned = files + counts[0]
+
+        var changed = Set<String>()
+        var held = Set<String>()
+        for line in lines[files..<warned] {
+            let words = line.split(separator: '\t')
+            guard words.count == 3, let now = texts[words[0]] else {
+                return none
+            }
+
+            if words[2].contains("h") {
+                held.insert(words[0])
+            }
+
+            if now != words[1] {
+                changed.insert(words[0])
+                if words[2].contains("d") || deriving.contains(words[0]) {
+                    return none
+                }
+            }
+        }
+
+        // Too much for it to be of use.
+        if counts[0] != texts.count || changed.count * 3 > texts.count + 2 {
+            return none
+        }
+
+        // A warning that names a file edited may be of a line that moved.
+        var warnings: PlacedWarning[] = []
+        let names = changed.map { Path.fileName($0) }
+        for line in lines[warned..<(warned + counts[1])] {
+            guard let warning = KnownPackage.warning(line) else {
+                return none
+            }
+
+            warnings.append(warning)
+            if !changed.contains(warning.path) && names.contains(where: { warning.text.contains($0) }) {
+                changed.insert(warning.path)
+            }
+        }
+
+        guard let functions = CheckedBodies.read(lines, from: warned + counts[1]) else {
+            return none
+        }
+
+        return BodiesEdit(functions, changed: changed, held: held, warnings: warnings, alone: Set(lines[2..<files]))
+    }
+
+    fn write(_ found: FoundBodies) {
+        let text = TextBuilder()
+        text.append("\(key)\n\(texts.count) \(found.warnings.count) \(found.alone.count)\n")
+        for name in found.alone.sorted() {
+            text.append(name + "\n")
+        }
+
+        for file in texts.keys.sorted() {
+            text.append("\(file)\t\(texts[file]!)\t\(found.held.contains(file) ? "h" : "")\(deriving.contains(file) ? "d" : "")\n")
+        }
+
+        for warning in found.warnings {
+            text.append(KnownPackage.line(warning) + "\n")
+        }
+
+        found.functions.write(text)
+        _ = try? Directory.create(Path.directory(path), recursive: true)
+        // A record that cannot be written is only slower.
+        try? File.replaceContents(path, text.build(), sync: false)
+    }
+}
+
+/// An edit since a program was checked, and what the check after it finds.
+final class BodiesEdit {
+    let functions: CheckedBodies
+
+    /// The files edited, and those the check before left as they were known.
+    let changed: Set<String>
+    let held: Set<String>
+    let warnings: PlacedWarning[]
+    let alone: Set<String>
+
+    /// The functions of the program as it is, once it is checked.
+    var found: CheckedBodies? = none
+
+    /// Why the program is to be checked whole instead.
+    var refused: String? = none
+
+    init(_ functions: CheckedBodies, changed: Set<String>, held: Set<String>, warnings: PlacedWarning[], alone: Set<String>) {
+        self.functions = functions
+        self.changed = changed
+        self.held = held
+        self.warnings = warnings
+        self.alone = alone
+    }
+
+    /// Whether 'part' of the program, a program by itself before the edit,
+    /// is one still: what its files declare is as it was, and those edited
+    /// name nothing another file gives (Compilation.standAlone, which asks it
+    /// of every body).
+    fn standsAlone(_ compilation: Compilation, _ part: SourceFile[], library: SourceFile[], cycles: Bool) -> Bool {
+        guard alone.contains(PartsAlone.name(part)), let names = compilation.namesBeside(part, library: library, cycles: cycles) else {
+            return false
+        }
+
+        let own = Set(part)
+        return compilation.leavesUnnamed(part.filter { changed.contains($0.path) }, names, known: { own.contains($0) || CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf($0)) })
+    }
+
+    /// The files of 'program' whose bodies are to be checked: those edited, and
+    /// those only known, by a check of another program, that are not now.
+    fn unchecked(_ held: HeldPackages) -> Set<String> {
+        let now = Set(held.files.map { $0.path })
+        return changed.union(self.held).subtracting(now)
+    }
+
+    /// Checks the SIL of the program: 'skipped' picks the files whose bodies
+    /// are not checked, 'held' are the packages known. What is said is for the
+    /// program to be checked whole by, but nothing.
+    fn check(_ compilation: Compilation, _ program: SourceFile[], skipped: @escaping (SourceFile) -> Bool, held: HeldPackages, jobs: Int, library: LibraryFunctions?)
+        -> (found: (diagnostic: SableDiagnostic, tree: SourceFile?)[], functions: CheckedFunctions?) {
+        let paths = Set(held.files.map { $0.path })
+        let own = Set(program.map { $0.path })
+        let lineOf = { (name: String) in held.functions.line(name) }
+        guard var edit = functions.edited(changed.union(unchecked(held)), held: paths, lineOf: lineOf) else {
+            refused = "a generic function looked into by itself"
+            return (found: [], functions: none)
+        }
+
+        defer {
+            held.functions.forgetKept()
+        }
+
+        while true {
+            let noting = CheckNoting()
+            let looked = edit.lookedInto
+            noting.lookedInto = Set(program.filter { looked.contains($0.path) })
+            functions.give(edit, to: held.functions)
+            let (said, lowered) = SilGen.check(compilation, onDemand: { skipped($0) && !looked.contains($0.path) }, jobs: jobs, library: library, packages: held.functions, dispatchesOpen: true, noting: noting)
+            guard said.isEmpty, lowered != none else {
+                return (found: said, functions: none)
+            }
+
+            match functions.after(edit, noting.notes, program: own, held: paths, lineOf: lineOf) {
+                case .Done(let all) => {
+                    found = all
+                    return (found: said, functions: lowered)
+                }
+                case .Again(let more) => {
+                    edit = more
+                }
+                case .Whole(let reason) => {
+                    refused = reason
+                    return (found: said, functions: none)
+                }
+            }
+        }
+    }
+}

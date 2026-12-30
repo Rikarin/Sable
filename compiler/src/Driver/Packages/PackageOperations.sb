@@ -56,11 +56,11 @@ struct PackageOperations {
         throw PackageError("this is a workspace of several packages: say which with -p <member>")
     }
 
-    /// 'sable add <pkg>[@<req>] [--dev] [--path <dir> | --git <url>
+    /// 'sable add <pkg>[@<req>] [--dev | --build | --tool] [--path <dir> | --git <url>
     /// [--tag|--branch|--rev <name>]]': writes the dependency into the
     /// manifest, and resolves to bring the lock file up to date, which pins
     /// a git dependency's commit. Undone when it does not resolve.
-    static fn add(_ workspace: Workspace, _ member: LocalPackage, _ specification: String, _ dev: Bool, _ path: String?, git: (url: String, reference: GitReference?)? = none) throws(PackageError) {
+    static fn add(_ workspace: Workspace, _ member: LocalPackage, _ specification: String, _ kind: DependencyKind, _ path: String?, git: (url: String, reference: GitReference?)? = none) throws(PackageError) {
         let (name, requirementText) = PackageOperations.splitSpecification(specification)
         if let problem = Manifest.packageNameProblem(name) {
             throw .usage(problem)
@@ -112,29 +112,14 @@ struct PackageOperations {
                     throw PackageError("no version of \(name) matches '\(wanted.text)'; there are \(available.map { $0.version.toString() }.joined(separator: ", "))")
                 }
             } else {
-                var latest: Version? = none
-                for entry in available {
-                    if !entry.version.isPreRelease && (latest == none || entry.version > latest) {
-                        latest = entry.version
-                    }
-                }
-
-                if latest == none {
-                    for entry in available {
-                        if latest == none || entry.version > latest {
-                            latest = entry.version
-                        }
-                    }
-                }
-
-                requirement = try! VersionRequirement.parse(latest!.toString())
+                requirement = try! VersionRequirement.parse(PackageIndex.newest(available)!.version.toString())
             }
 
             element = SableManifestEditor.element(name, requirement!.text, none)
         }
 
         let original = try Scaffold.original(member.manifestPath)
-        let edited = try SableManifestEditor.set(original, member.manifestPath, SableManifestEditor.fieldFor(dev), name, element)
+        let edited = try SableManifestEditor.set(original, member.manifestPath, kind, name, element)
         try PackageOperations.change(member, original, edited)
 
         var what = requirement?.text ?? ""
@@ -144,7 +129,7 @@ struct PackageOperations {
             what = "(path \(given))"
         }
 
-        GlobalOptions.status("      Adding \(name) \(what) to \(dev ? "dev-dependencies" : "dependencies")")
+        GlobalOptions.status("      Adding \(name) \(what) to \(kind.list)")
     }
 
     /// 'sable remove <pkg>': takes the dependency out of the manifest and
@@ -186,10 +171,6 @@ struct PackageOperations {
         }
 
         let graph = try PackageGraph.resolve(workspace, ResolveOptions(update: wanted, dryRun: dryRun))
-        for name in packages where graph.lock.find(name) == none && before?.find(name) == none {
-            throw PackageError("there is no dependency '\(name)' to update")
-        }
-
         var changes: String[] = []
         var old: Dictionary<String, Version> = [:]
         var oldSources: Dictionary<String, String> = [:]
@@ -252,8 +233,7 @@ struct PackageOperations {
         var unreachable: String? = none
         var asked = false
         for member in members {
-            let kinds = [("normal", member.manifest.dependencies), ("dev", member.manifest.devDependencies), ("build", member.manifest.buildDependencies)]
-            for (kind, dependencies) in kinds {
+            for (kind, dependencies) in member.manifest.dependenciesByKind {
                 for dependency in dependencies {
                     asked = true
                     let held = graph.lock.find(dependency.name)
@@ -261,7 +241,7 @@ struct PackageOperations {
                     line.string("type", "dependency")
                     line.string("member", member.name)
                     line.string("name", dependency.name)
-                    line.string("kind", kind)
+                    line.string("kind", kind.key)
                     var row = [member.name, dependency.name, "", "", "", ""]
                     if let url = dependency.git {
                         line.string("source", "git")
@@ -305,8 +285,8 @@ struct PackageOperations {
                         var latest: Version? = none
                         if registry.isAvailable {
                             let entries = try registry.entries(dependency.name)
-                            compatible = PackageOperations.newest(entries.filter { requirement.matches($0.version) })
-                            latest = PackageOperations.newest(entries)
+                            compatible = PackageIndex.newest(entries.filter { requirement.matches($0.version) })?.version
+                            latest = PackageIndex.newest(entries)?.version
                         } else {
                             unreachable = unreachable ?? registry.whyUnavailable
                         }
@@ -363,28 +343,6 @@ struct PackageOperations {
         }
     }
 
-    /// The newest version of the entries that is not yanked: a release
-    /// where there is one, else a pre-release.
-    static fn newest(_ entries: IndexEntry[:]) -> Version? {
-        var release: Version? = none
-        var any: Version? = none
-        for entry in entries {
-            if entry.yanked {
-                continue
-            }
-
-            if any == none || entry.version > any! {
-                any = entry.version
-            }
-
-            if !entry.version.isPreRelease && (release == none || entry.version > release!) {
-                release = entry.version
-            }
-        }
-
-        return release ?? any
-    }
-
     /// A member that is a string, or null.
     static fn optional(_ line: JsonLine, _ name: String, _ value: String?) {
         if let text = value {
@@ -404,24 +362,23 @@ struct PackageOperations {
         }
 
         var dependencies: IndexDependency[] = []
-        let kinds = [("normal", manifest.dependencies), ("dev", manifest.devDependencies), ("build", manifest.buildDependencies), ("tool", manifest.tools)]
-        for (kind, specs) in kinds {
+        for (kind, specs) in manifest.dependenciesByKind {
             for spec in specs {
                 guard let version = spec.version else {
                     // A path-only dev-dependency is dropped, as it means
                     // nothing to whoever downloads the package.
-                    if kind == "dev" {
+                    if kind == .Dev {
                         continue
                     }
 
                     if let url = spec.git {
-                        throw PackageError("\(spec.place(pkg.manifestPath)): \(kind) dependency '\(spec.name)' comes only from git; a published package needs a version requirement for it, which the registry must have, as .git(\"\(spec.name)\", \"\(url)\", version: \"1.0\")")
+                        throw PackageError("\(spec.place(pkg.manifestPath)): \(kind.key) dependency '\(spec.name)' comes only from git; a published package needs a version requirement for it, which the registry must have, as .git(\"\(spec.name)\", \"\(url)\", version: \"1.0\")")
                     }
 
-                    throw PackageError("\(spec.place(pkg.manifestPath)): \(kind) dependency '\(spec.name)' has only a path; a published package needs a version requirement for it, as .path(\"\(spec.name)\", \"\(spec.path ?? "")\", version: \"1.0\")")
+                    throw PackageError("\(spec.place(pkg.manifestPath)): \(kind.key) dependency '\(spec.name)' has only a path; a published package needs a version requirement for it, as .path(\"\(spec.name)\", \"\(spec.path ?? "")\", version: \"1.0\")")
                 }
 
-                dependencies.append(IndexDependency(name: spec.name, requirement: version.text, kind: kind, optional: spec.optional, defaultFeatures: spec.defaultFeatures, features: spec.features))
+                dependencies.append(IndexDependency(name: spec.name, requirement: version.text, kind: kind.key, optional: spec.optional, defaultFeatures: spec.defaultFeatures, features: spec.features))
             }
         }
 
@@ -459,28 +416,14 @@ struct PackageOperations {
             readme = named.hasPrefix("./") ? String(named.dropFirst(2)) : named
         }
 
-        var paths: String[] = []
-        try PackageOperations.walk(directory, "", &paths)
-        let include = info?.include ?? []
-        let exclude = info?.exclude ?? []
-        for (key, patterns) in [("include", include), ("exclude", exclude)] {
-            for pattern in patterns where !paths.contains(where: { FileGlob.matches(pattern, $0) }) && !(key == "exclude" && PackageOperations.isNeverPublished(pattern)) {
-                Lines.error("warning: \(ManifestFiles.pathIn(directory)): package.\(key): '\(pattern)' matches no file of the package")
-            }
-        }
-
-        let ignored = try PackageOperations.ignored(directory)
+        let found = try PublishedFiles(directory, info, readme: readme, ignored: try PackageOperations.ignored(directory))
         var files: Dictionary<String, U8[]> = [:]
-        for path in paths {
-            let always = path == ManifestFiles.packageFile || path == readme
-            let included = include.isEmpty ? !ignored.contains(where: { path == $0 || ($0.hasSuffix("/") && path.hasPrefix($0)) }) : FileGlob.matchesAny(include, path)
-            if always || (included && !FileGlob.matchesAny(exclude, path)) {
-                let file = Path.join(directory, path)
-                do {
-                    files[path] = try File.readBytes(file)
-                } catch {
-                    throw PackageError(ErrorText.of(error, at: file))
-                }
+        for path in found.paths where found.publishes(path) {
+            let file = Path.join(directory, path)
+            do {
+                files[path] = try File.readBytes(file)
+            } catch {
+                throw PackageError(ErrorText.of(error, at: file))
             }
         }
 
@@ -501,7 +444,7 @@ struct PackageOperations {
             return []
         }
 
-        // Names as the file system has them, as 'walk' does.
+        // Names as the file system has them, as PublishedFiles has.
         if let output = PackageOperations.git(directory, ["-c", "core.precomposeunicode=false", "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]) {
             return AffectedScopes.fields(output)
         }
@@ -519,43 +462,11 @@ struct PackageOperations {
         throw PackageError("git does not say which files of \(directory) it ignores, and they are not to be published: 'git status' there says why")
     }
 
-    /// Whether what an 'exclude' pattern names is left out anyway ('walk'):
+    /// Whether what an 'exclude' pattern names is left out anyway (PublishedFiles):
     /// it says so for whoever reads it, and matches no file (#2448).
     static fn isNeverPublished(_ pattern: String) -> Bool {
         let parts = FileGlob.trimmed(pattern, start: true).split(separator: '/')
         return parts.contains(where: { $0.hasPrefix(".") }) || ["target", "vendor", Workspace.lockName].contains(parts[0])
-    }
-
-    /// The files a package may publish, by path relative to it with '/': not
-    /// those of a name with a '.' first, of 'target/' and 'vendor/', of a
-    /// package inside it, and its lock file.
-    static fn walk(_ current: String, _ relative: String, _ files: inout String[]) throws(PackageError) {
-        var names: String[] = []
-        do {
-            names = try Directory.list(current)
-        } catch {
-            throw PackageError(ErrorText.of(error, at: current))
-        }
-
-        names.sort()
-        for name in names {
-            let entry = Path.join(current, name)
-            let path = relative.isEmpty ? name : "\(relative)/\(name)"
-            if name.hasPrefix(".") || (relative.isEmpty && (name == "target" || name == "vendor" || name == Workspace.lockName)) {
-                continue
-            }
-
-            if Directory.exists(entry) {
-                // A nested package is its own package.
-                if !ManifestFiles.exists(entry) {
-                    try PackageOperations.walk(entry, path, &files)
-                }
-
-                continue
-            }
-
-            files.append(path)
-        }
     }
 
     /// What a dry run prints: every file and its size, the checksum, and

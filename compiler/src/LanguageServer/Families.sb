@@ -17,7 +17,11 @@ import Sable.Syntax
 struct SymbolTies {
     var others: Dictionary<SymbolKey, Symbol[]> = [:]
 
+    /// Each two that are bound directly.
+    let pairs: (lower: Symbol, upper: Symbol)[]
+
     init(_ ties: (lower: Symbol, upper: Symbol)[]) {
+        pairs = ties
         for (lower, upper) in ties {
             others[SymbolKey(lower), default: []].append(upper)
             others[SymbolKey(upper), default: []].append(lower)
@@ -75,7 +79,7 @@ struct DeclarationSite {
             if let known = document {
                 same = LanguageServer.symbolAt(analysis, known, at, edits).symbol
             } else if let copy = analysis.compilation.syntaxTrees.first(where: { LspWorkspace.fullPath($0.path) == path && $0.parsed.text == tree.parsed.text }) {
-                same = analysis.model(copy).getSymbolAt(at)
+                same = LanguageServer.named(analysis.model(copy), at)
             }
         }
 
@@ -108,6 +112,10 @@ extension LanguageServer {
     /// What is bound by name to a member, or to any other of its name and
     /// kind, in an analysis; none for what can be bound to nothing.
     static fn ties(_ analysis: Analysis, _ symbol: Symbol) -> SymbolTies? {
+        if symbol is ParameterSymbol || symbol is LabelSymbol {
+            return LanguageServer.labelTies(analysis, symbol)
+        }
+
         guard symbol.containingSymbol is NamedTypeSymbol || symbol.containingSymbol is ExtensionSymbol else {
             return none
         }
@@ -204,6 +212,33 @@ extension LanguageServer {
         }
 
         return ties
+    }
+
+    /// What is bound to a label (#4470): where a function meets, overrides or
+    /// is a default for another, their parameters at one place have one
+    /// label, whatever the names behind it.
+    static fn labelTies(_ analysis: Analysis, _ symbol: Symbol) -> SymbolTies? {
+        guard LanguageServer.labelsArguments(symbol), let parameter = (symbol as? LabelSymbol)?.parameter ?? symbol as? ParameterSymbol,
+            let function = parameter.containingSymbol as? FunctionSymbol, let functions = LanguageServer.ties(analysis, function) else {
+            return none
+        }
+
+        let labelOf = { (function: Symbol) -> Symbol? in
+            guard let parameters = (function as? FunctionSymbol)?.parameters, parameter.ordinal < parameters.count else {
+                return none
+            }
+
+            return parameters[parameter.ordinal].labeling.flatMap { $0.name == symbol.name ? $0 : none }
+        }
+
+        var found: (lower: Symbol, upper: Symbol)[] = []
+        for (lower, upper) in functions.pairs {
+            if let mine = labelOf(lower), let theirs = labelOf(upper) {
+                found.append((lower: mine, upper: theirs))
+            }
+        }
+
+        return SymbolTies(found)
     }
 
     static fn isAssociatedType(_ symbol: Symbol) -> Bool {
@@ -336,10 +371,19 @@ extension LanguageServer {
     }
 
     /// Whether calls label an argument with a symbol's name: a parameter
-    /// with no other label, and a stored property of a struct whose
+    /// with no other label, the label of one that has it, a named part of a
+    /// union case's payload, and a stored property of a struct whose
     /// initializer is the one the compiler makes of its properties.
     static fn labelsArguments(_ symbol: Symbol) -> Bool {
+        if symbol is LabelSymbol {
+            return true
+        }
+
         if let parameter = symbol as? ParameterSymbol {
+            if parameter.containingSymbol is UnionCaseSymbol {
+                return parameter.labeling != none
+            }
+
             return parameter.label == none && ((parameter.containingSymbol as? FunctionSymbol).map { $0.functionKind != .Accessor } ?? false)
         }
 
@@ -350,28 +394,9 @@ extension LanguageServer {
         return type.originalDefinition.members(named: "init").contains(where: { LanguageServer.takesLabel($0, field) })
     }
 
-    /// Whether an argument of a call to a function is labeled by one of a
-    /// family's symbols: a parameter, or the property of the name that the
-    /// function's struct has.
-    static fn takesLabel(_ function: FunctionSymbol, _ family: SymbolFamily) -> Bool {
-        if let parameter = family.symbols[0] as? ParameterSymbol {
-            return LanguageServer.takesLabel(function, parameter)
-        }
-
-        guard function.functionKind == .Initializer, function.isSynthesized, let type = (function.containingSymbol as? NamedTypeSymbol)?.originalDefinition else {
-            return false
-        }
-
-        return type.members(named: family.name).contains(where: { $0 is FieldSymbol && family.contains($0) && LanguageServer.labelsArguments($0) && LanguageServer.takesLabel(function, $0) })
-    }
-
-    /// Whether a function is one whose arguments a symbol of
-    /// 'labelsArguments' labels, and has such an argument.
-    static fn takesLabel(_ function: Symbol, _ symbol: Symbol) -> Bool {
-        if symbol is ParameterSymbol {
-            return SemanticModel.sameSymbol(function, symbol.containingSymbol)
-        }
-
+    /// Whether a function is the initializer the compiler makes of a struct's
+    /// properties, and takes one of them.
+    static fn takesLabel(_ function: Symbol, _ symbol: FieldSymbol) -> Bool {
         guard let made = function as? FunctionSymbol, made.functionKind == .Initializer, made.isSynthesized, SemanticModel.sameSymbol(made.containingSymbol, symbol.containingSymbol) else {
             return false
         }

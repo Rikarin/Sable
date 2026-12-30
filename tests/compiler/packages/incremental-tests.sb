@@ -8601,3 +8601,183 @@ fn main() {
     let value: any Any = [1]
     print(value is any Odd)
 }
+//=== a-unit-compiled-again-is-told-what-a-build-from-nothing-tells-it
+//@ steps
+//@ requires: clang
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1800
+// #6671: two units of one package, as above, optimized. 'lib big-0.1.0 #2' is
+// lowered first, when nothing is known of 'look', so 'through' is not said to
+// only borrow its object. A body of its file edited, it is compiled again with
+// the other unit kept, which says what 'look' does: told that, it said more of
+// 'through', and the other unit, which calls it, was compiled again too.
+$ {python} -I -c "pad = '// ' + 'x' * 96 + '\n'; [open(p, 'a', encoding='utf-8', newline='').write(pad * 13000) for p in ('big/src/a.sb', 'big/src/b.sb')]"
+sable build --release --timings | grep Built app|whole|lowered: lib
+$ target/release/app
+$ {python} -I -c "t = open('big/src/b.sb', encoding='utf-8').read(); open('big/src/b.sb', 'w', encoding='utf-8', newline='').write(t.replace('* 3', '* 5'))"
+sable build --release --timings | grep Built app|whole|lowered: lib
+$ target/release/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("big", "big")],
+}
+//--- src/main.sb
+module App
+
+import Big
+
+fn main() {
+    print(total(4))
+}
+//--- big/package.sb
+import Sable.Build
+
+let manifest = Package { name: "big", version: "0.1.0" }
+//--- big/src/a.sb
+module Big
+
+public final class Held {
+    var numbers: Int[]
+
+    public init(_ count: Int) {
+        numbers = Int[](repeating: 2, count: count)
+    }
+}
+
+@inline(never)
+public fn look(_ held: Held) -> Int => held.numbers.count + held.numbers[0]
+
+@inline(never)
+public fn total(_ count: Int) -> Int {
+    let held = Held(count)
+    return through(held) + through(held)
+}
+//--- big/src/b.sb
+module Big
+
+@inline(never)
+public fn through(_ held: Held) -> Int => look(held) + look(held)
+
+public fn other(_ n: Int) -> Int {
+    var made: Int[] = []
+    for i in 0..<n {
+        made.append(i * 3)
+        if made.count > 100 {
+            made.removeAll()
+        }
+    }
+
+    return made.reduce(0, { $0 + $1 }) + made.count
+}
+//=== a-local-type-of-a-generic-function-opens-in-another-unit
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1800
+// (#2253) Beside a-local-type-opens-in-another-unit: a type declared in a
+// generic function that is itself opened from a Type is made at run time, and
+// its templates by the unit that declares it, as no other can name it.
+sable build | -
+$ target/dev/app
+sable build --release | -
+$ target/release/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("maker", "maker"), .path("opener", "opener")],
+}
+//--- src/main.sb
+module App
+
+import Maker
+import Opener
+
+struct M { }
+
+fn main() {
+    let types: Type[] = [M.self, Int.self]
+    for t in types {
+        print(kindOf(locOf(t)))
+        print(kindOf(locOf2(t)))
+        print(said(valueOf(t)))
+    }
+}
+//--- kinds/package.sb
+import Sable.Build
+
+let manifest = Package { name: "kinds", version: "0.1.0" }
+//--- kinds/src/lib.sb
+module Kinds
+
+public protocol K {
+    static fn kind() -> String
+}
+//--- maker/package.sb
+import Sable.Build
+
+let manifest = Package { name: "maker", version: "0.1.0", dependencies: [.path("kinds", "../kinds")] }
+//--- maker/src/lib.sb
+module Maker
+
+import Kinds
+
+fn mk<T>(_ t: T.Type) -> Type {
+    struct Loc6<U>: K { static fn kind() -> String => "Loc6 \(U.self)" }
+
+    return Loc6<T>.self
+}
+
+public fn locOf(_ t: Type) -> Type => mk(t)
+
+fn mk2<T>(_ t: T.Type) -> Type {
+    struct Loc7: K { static fn kind() -> String => "Loc7 \(T.self)" }
+
+    return Loc7.self
+}
+
+public fn locOf2(_ t: Type) -> Type => mk2(t)
+
+fn mk3<T>(_ t: T.Type) -> any Any {
+    struct Loc8: K {
+        let n: Int
+        static fn kind() -> String => "Loc8 \(T.self)"
+    }
+
+    return Loc8(n: 8)
+}
+
+public fn valueOf(_ t: Type) -> any Any => mk3(t)
+//--- opener/package.sb
+import Sable.Build
+
+let manifest = Package { name: "opener", version: "0.1.0", dependencies: [.path("kinds", "../kinds")] }
+//--- opener/src/lib.sb
+module Opener
+
+import Kinds
+
+fn opened<T: K>(_ t: T.Type) -> String => T.kind()
+
+public fn kindOf(_ t: Type) -> String {
+    guard t.isSubtype(of: (any K).self) else {
+        return "no K"
+    }
+
+    return opened(t)
+}
+
+fn ofValue<T: K>(_ x: T) -> String => T.kind()
+
+public fn said(_ x: any Any) -> String {
+    guard let k = x as? any K else {
+        return "no K"
+    }
+
+    return ofValue(k)
+}

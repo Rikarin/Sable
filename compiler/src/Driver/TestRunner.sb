@@ -533,6 +533,20 @@ struct TestRunner {
         }
     }
 
+    /// That a test has been running for long, as a line above the progress
+    /// line, or as an event; not where what the run prints is not to depend
+    /// on the time ('stable').
+    static fn noteSlow(_ state: Mutex<RunState>, _ name: String, write: (String) -> Void = { LineWriter.writeOut($0) }) {
+        state.withLock { (run: inout RunState) in
+            if run.stable {
+                return
+            }
+
+            let line = run.events ? TestEvents.slow(name, TestRunner.slowTest) : "test \(name) has been running for over \(TestRunner.slowTest / 1_000_000_000) s"
+            ProgressDisplay.above { write(line) }
+        }
+    }
+
     /// A test's line, and its output if asked for.
     static fn say(_ outcome: TestOutcome, _ showOutput: Bool, _ stable: Bool) {
         // Above the progress line, where one is drawn: standard output may
@@ -794,7 +808,7 @@ struct TestRunner {
     static fn runBatch(_ batch: TestEntry[], _ executable: String, _ seed: String[], _ settings: TestSettings, _ state: Mutex<RunState>, _ showOutput: Bool) async {
         var left = batch
         while !left.isEmpty && !Interrupts.isAsked {
-            let ended = await TestRunner.runSome(left, 1, executable, seed, settings)
+            let ended = await TestRunner.runSome(left, 1, executable, seed, settings, state)
             var rest: TestEntry[] = []
             for i in ended.count..<left.count {
                 rest.append(left[i])
@@ -805,7 +819,7 @@ struct TestRunner {
                 var outcome = first
                 var attempt = 2
                 while !settings.inProcess && attempt <= first.test.retries + 1 && outcome.unfinished == none && TestRunner.verdict(outcome) != none && !Interrupts.isAsked {
-                    outcome = (await TestRunner.runSome([first.test], attempt, executable, seed, settings))[0]
+                    outcome = (await TestRunner.runSome([first.test], attempt, executable, seed, settings, state))[0]
                     outcome.attempts = attempt
                     attempt += 1
                 }
@@ -817,7 +831,7 @@ struct TestRunner {
 
     /// A process for the tests: what came of as many as it ran, at least
     /// the first. TestRunner.BatchRun.RunSome.
-    static fn runSome(_ tests: TestEntry[], _ attempt: Int, _ executable: String, _ seed: String[], _ settings: TestSettings) async -> TestOutcome[] {
+    static fn runSome(_ tests: TestEntry[], _ attempt: Int, _ executable: String, _ seed: String[], _ settings: TestSettings, _ state: Mutex<RunState>) async -> TestOutcome[] {
         var arguments = ["--run-tests", "--grace", "60000000000"]
         arguments.append(contentsOf: seed)
         if settings.inProcess {
@@ -904,10 +918,8 @@ struct TestRunner {
                     return await TestRunner.stop(child) ? 1 : 2
                 }
 
-                if let name = slow, !settings.events && !TestRunner.stable() {
-                    var output = StandardOutput()
-                    output.write("test \(name) has been running for over 60 s\n")
-                    _ = try? Console.flush()
+                if let name = slow {
+                    TestRunner.noteSlow(state, name)
                 }
             }
         })

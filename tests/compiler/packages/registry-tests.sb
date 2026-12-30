@@ -314,6 +314,9 @@ sable publish --allow-dirty --allow-untagged --no-verify -q | -
 cd app
 sable check -q
 file sable.lock | grep ^(name|version) =
+// A name that is no dependency's is an error, and nothing is written (#2853).
+sable update numbers nombers
+file sable.lock | grep ^(name|version) =
 sable update numbers
 file sable.lock | grep ^(name|version) = 
 sable update
@@ -1523,3 +1526,186 @@ let manifest = Package { name: "say", version: "0.1.0", targets: [.executable("s
 module Main
 
 fn main() {}
+//=== what-include-names-is-published-or-refused
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// #4411: 'vendor/' and hidden files were left out, whatever 'include' said
+// and without a word. Of 'vendor/' only what 'sable vendor' put there is.
+cd named
+sable publish --dry-run --allow-dirty --allow-untagged --no-verify -q | grep ^\s+\d+ B|^warning|^error
+cd all
+sable publish --dry-run --allow-dirty --allow-untagged --no-verify -q | grep ^\s+\d+ B|^warning|^error
+cd never
+sable publish --dry-run --allow-dirty --allow-untagged --no-verify -q | grep ^\s+\d+ B|^warning|^error
+cd vendored
+sable publish --dry-run --allow-dirty --allow-untagged --no-verify -q | grep ^\s+\d+ B|^warning|^error
+cd inner
+sable publish --dry-run --allow-dirty --allow-untagged --no-verify -q | grep ^\s+\d+ B|^warning|^error
+//--- named/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "named",
+    version: "1.0.0",
+    include: ["src/**", "vendor/**", ".config", ".ci/*.yml"],
+}
+//--- named/src/lib.sb
+module Named
+//--- named/src/.env
+x
+//--- named/vendor/lib/a.c
+int a;
+//--- named/vendor/lib/.keep
+x
+//--- named/vendor/other-1.0.0/.sable-checksum
+sha256:0
+//--- named/vendor/other-1.0.0/src/lib.sb
+module Other
+//--- named/.config
+x
+//--- named/.secret
+x
+//--- named/.ci/build.yml
+x
+//--- named/.ci/notes.txt
+x
+//--- all/package.sb
+import Sable.Build
+
+let manifest = Package { name: "all", version: "1.0.0" }
+//--- all/src/lib.sb
+module All
+//--- all/vendor/lib/a.c
+int a;
+//--- all/vendor/other-1.0.0/.sable-checksum
+sha256:0
+//--- all/.config
+x
+//--- never/package.sb
+import Sable.Build
+
+let manifest = Package { name: "never", version: "1.0.0", include: ["src/**", "/target/made/*.c"] }
+//--- never/src/lib.sb
+module Never
+//--- never/target/made/a.c
+int a;
+//--- vendored/package.sb
+import Sable.Build
+
+let manifest = Package { name: "vendored", version: "1.0.0", include: ["src/**", "vendor/**"] }
+//--- vendored/src/lib.sb
+module Vendored
+//--- vendored/vendor/other-1.0.0/.sable-checksum
+sha256:0
+//--- inner/package.sb
+import Sable.Build
+
+let manifest = Package { name: "inner", version: "1.0.0", include: ["src/**", "inside/src/**"] }
+//--- inner/src/lib.sb
+module Inner
+//--- inner/inside/package.sb
+import Sable.Build
+
+let manifest = Package { name: "inside", version: "1.0.0" }
+//--- inner/inside/src/lib.sb
+module Inside
+//=== a-link-is-published-as-what-it-leads-to-in-the-package
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// #4412: a link was followed wherever it led, out of the package, and round
+// and round where it led back to a folder it is in. On Windows the links are
+// junctions, which need no right to make.
+$ {python} -I links.py
+cd inside
+sable publish --dry-run --allow-dirty --allow-untagged --no-verify -q | grep ^\s+\d+ B|^warning|^error
+cd outside
+sable publish --dry-run --allow-dirty --allow-untagged --no-verify -q | grep ^\s+\d+ B|^warning|^error
+cd round
+sable publish --dry-run --allow-dirty --allow-untagged --no-verify -q | grep ^\s+\d+ B|^warning|^error
+cd excluded
+sable publish --dry-run --allow-dirty --allow-untagged --no-verify -q | grep ^\s+\d+ B|^warning|^error
+//--- links.py
+import os
+
+
+def link(path, target):
+    target = os.path.abspath(target)
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(target, os.path.abspath(path))
+    else:
+        os.symlink(target, path)
+
+
+link("inside/copy", "inside/data")
+link("outside/shared", "shared")
+link("round/data/again", "round/data")
+link("excluded/shared", "shared")
+link("excluded/again", "excluded")
+//--- shared/private.txt
+private
+//--- inside/package.sb
+import Sable.Build
+
+let manifest = Package { name: "inside", version: "1.0.0" }
+//--- inside/src/lib.sb
+module Inside
+//--- inside/data/deep/a.txt
+a
+//--- outside/package.sb
+import Sable.Build
+
+let manifest = Package { name: "outside", version: "1.0.0" }
+//--- outside/src/lib.sb
+module Outside
+//--- round/package.sb
+import Sable.Build
+
+let manifest = Package { name: "round", version: "1.0.0" }
+//--- round/src/lib.sb
+module Round
+//--- round/data/a.txt
+a
+//--- excluded/package.sb
+import Sable.Build
+
+let manifest = Package { name: "excluded", version: "1.0.0", include: ["src/**", "sh*/*.md"], exclude: ["shared/**"] }
+//--- excluded/src/lib.sb
+module Excluded
+//=== a-linked-file-is-published-as-what-it-leads-to-in-the-package
+//@ steps
+//@ requires: os:linux|macos
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// Windows lets only a developer or an administrator link a file.
+$ {python} -I -c "import os; os.symlink('a.txt', 'inside/b.txt'); os.symlink('../../private.txt', 'outside/src/p.txt'); os.symlink('gone.txt', 'nowhere/c.txt')"
+cd inside
+sable publish --dry-run --allow-dirty --allow-untagged --no-verify -q | grep ^\s+\d+ B|^warning|^error
+cd outside
+sable publish --dry-run --allow-dirty --allow-untagged --no-verify -q | grep ^\s+\d+ B|^warning|^error
+cd nowhere
+sable publish --dry-run --allow-dirty --allow-untagged --no-verify -q | grep ^\s+\d+ B|^warning|^error
+//--- private.txt
+private
+//--- inside/package.sb
+import Sable.Build
+
+let manifest = Package { name: "inside", version: "1.0.0" }
+//--- inside/src/lib.sb
+module Inside
+//--- inside/a.txt
+a
+//--- outside/package.sb
+import Sable.Build
+
+let manifest = Package { name: "outside", version: "1.0.0" }
+//--- outside/src/lib.sb
+module Outside
+//--- nowhere/package.sb
+import Sable.Build
+
+let manifest = Package { name: "nowhere", version: "1.0.0" }
+//--- nowhere/src/lib.sb
+module Nowhere

@@ -48,7 +48,7 @@ extension LanguageServer {
         }
 
         let markdown = TextBuilder()
-        if let symbol = model.getSymbolOrOperatorOfToken(token) {
+        if let symbol = model.getDeclarationNamed(by: token) {
             markdown.append("```sable\n")
             markdown.append(SymbolDisplay.signature(symbol))
             markdown.append("\n```")
@@ -146,14 +146,14 @@ extension LanguageServer {
     /// they are only where none there is can answer (EarlierAnalysis.sb).
     fn definition(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
         let (given, offset) = try locate(snapshot, parameters)
-        if let place = knownPlace(snapshot, given, offset), let symbol = place.model.getSymbolOrOperatorOfToken(place.token),
+        if let place = knownPlace(snapshot, given, offset), let symbol = place.model.getDeclarationNamed(by: place.token),
             let found = locationNow(snapshot, given, place.analysis, symbol) {
             return found
         }
 
         let analysis = try analysisOf(snapshot, given)
         let document = analysis.snapshot.find(given.uri) ?? given
-        guard let token = SemanticModel.findToken(document.file.root, offset), let symbol = analysis.model(document.file).getSymbolOrOperatorOfToken(token), !symbol.declarations.isEmpty else {
+        guard let token = SemanticModel.findToken(document.file.root, offset), let symbol = analysis.model(document.file).getDeclarationNamed(by: token), !symbol.declarations.isEmpty else {
             return .Null
         }
 
@@ -522,14 +522,48 @@ extension LanguageServer {
             return .Array(items: found)
         }
 
-        guard let symbol = LanguageServer.symbolAt(analysis, document, offset, edits).symbol else {
+        guard let found = try references(snapshot, document, offset, analysis, edits, declaration: includeDeclaration, implementations: implementations) else {
             return .Null
         }
 
-        return .Array(items: try referenceLocations(snapshot, analysis, symbol, document, edits, declaration: includeDeclaration, implementations: implementations))
+        return .Array(items: found)
     }
 
-    /// The token at an offset of a document as it is, and the symbol it names.
+    /// The references to what is named at an offset of a document; none
+    /// where nothing is. An operator is used by the expressions bound to it,
+    /// 'a != b' of an '==' and 'a += b' of a '+', which are looked for in
+    /// the files as they are.
+    fn references(_ snapshot: LspSnapshot, _ document: LspDocument, _ offset: Int, _ analysis: Analysis, _ edits: BodyEdits?, declaration: Bool, implementations: Bool) throws(LspError) -> JsonValue[]? {
+        guard let symbol = LanguageServer.symbolAt(analysis, document, offset, edits).symbol else {
+            return none
+        }
+
+        if !LanguageServer.isOperator(symbol) {
+            return try referenceLocations(snapshot, analysis, symbol, document, edits, declaration: declaration, implementations: implementations)
+        }
+
+        let own = try analysisOf(snapshot, document)
+        guard let same = LanguageServer.symbolAt(own, document, offset).symbol else {
+            return none
+        }
+
+        let searches = try self.searches(snapshot, own, same, related: implementations, exact: true)
+        var locations: JsonValue[] = []
+        if declaration, let declared = same.declarations.first, let sign = LanguageServer.nameOrSignOf(same, declared), let owner = own.documentOf(declared) {
+            locations.append(LanguageServer.location(owner, sign.span))
+        }
+
+        for use in operatorUses(in: searches) {
+            locations.append(LanguageServer.location(use.source.document, use.source.inDocument(use.token.span)))
+        }
+
+        return locations
+    }
+
+    static fn isOperator(_ symbol: Symbol?) -> Bool => (symbol as? FunctionSymbol)?.functionKind == .Operator
+
+    /// The token at an offset of a document as it is, and what it names, a
+    /// label and an operator's sign among it (getDeclarationNamed).
     static fn symbolAt(_ analysis: Analysis, _ document: LspDocument, _ offset: Int, _ edits: BodyEdits? = none) -> (token: SyntaxToken?, symbol: Symbol?) {
         guard let token = SemanticModel.findToken(document.file.root, offset) else {
             return (token: none, symbol: none)
@@ -537,31 +571,31 @@ extension LanguageServer {
 
         if let edit = edits?.ofCurrent(document) {
             if let member = edit.memberAt(token.span.start) {
-                return (token: token, symbol: edit.speculativeModel(analysis, member).getSymbolOfToken(token))
+                return (token: token, symbol: edit.speculativeModel(analysis, member).getDeclarationNamed(by: token))
             }
 
             guard let old = SemanticModel.findToken(edit.old.file.root, edit.toOld(token.span.start)) else {
                 return (token: token, symbol: none)
             }
 
-            return (token: token, symbol: analysis.model(edit.old.file).getSymbolOfToken(old))
+            return (token: token, symbol: analysis.model(edit.old.file).getDeclarationNamed(by: old))
         }
 
         // A file a generator wrote is the analysis's own.
         if document.compiledIn != none {
-            return (token: token, symbol: analysis.model(document.file).getSymbolAt(offset))
+            return (token: token, symbol: analysis.model(document.file).getDeclarationNamed(by: token))
         }
 
         guard let same = analysis.snapshot.find(document.uri), same.file === document.file else {
             return (token: token, symbol: none)
         }
 
-        return (token: token, symbol: analysis.model(same.file).getSymbolAt(offset))
+        return (token: token, symbol: analysis.model(same.file).getDeclarationNamed(by: token))
     }
 
     /// Every reference to the symbols of a family in the workspace's
     /// documents, their declarations included. A local can only be named in
-    /// its own file, and so can a parameter — but one whose label is its name
+    /// its own file, and so can a parameter — but one that labels arguments
     /// is also named by the label of each argument for it, in any file, as is
     /// a property the memberwise initializer takes. Anything
     /// else is looked for in each file whose text mentions it, once for the
@@ -573,8 +607,8 @@ extension LanguageServer {
         _ analysis: Analysis, _ family: SymbolFamily, _ given: LspDocument, _ edits: BodyEdits? = none, searched: () -> Void = { }
     ) -> (document: LspDocument, span: TextSpan, isDeclaration: Bool)[] {
         let first = family.symbols[0]
-        let labeled = family.symbols.contains(where: { LanguageServer.labelsArguments($0) })
-        let local = first is LocalSymbol || first is ParameterSymbol && !labeled
+        let labels = family.symbols.contains(where: { LanguageServer.labelsArguments($0) })
+        let local = first is LocalSymbol || first is ParameterSymbol && !labels
         let origin = analysis.snapshot.find(given.uri) ?? given
 
         // Where the symbols are declared, in the documents as they are: the
@@ -612,17 +646,11 @@ extension LanguageServer {
 
             searched()
             let model = analysis.model(document.file)
-            let spans = model.findReferences(family)
+            let spans = model.findReferences(family, labels: labels)
             analysis.boundTrees.insert(document.file)
             guard let changed = edit else {
                 for span in spans {
                     add(document, span)
-                }
-
-                if labeled {
-                    for span in LanguageServer.argumentLabels(document.file.root, { member in model.getMemberModel(member) }, family) {
-                        add(document, span)
-                    }
                 }
 
                 continue
@@ -634,80 +662,12 @@ extension LanguageServer {
             let current = changed.document
             var places = spans.filter { !changed.replaces($0) }.map { changed.toNew($0) }
             for member in changed.members {
-                places.append(contentsOf: changed.speculativeModel(analysis, member).findReferences(family).filter { changed.memberAt($0.start) != none })
+                places.append(contentsOf: changed.speculativeModel(analysis, member).findReferences(family, labels: labels).filter { changed.memberAt($0.start) != none })
             }
 
             places.sort(by: { $0.start < $1.start })
             for span in places {
                 add(current, span)
-            }
-
-            if labeled {
-                places = LanguageServer.argumentLabels(document.file.root, { member in model.getMemberModel(member) }, family).filter { !changed.replaces($0) }.map { changed.toNew($0) }
-                for edited in changed.members {
-                    places.append(contentsOf: LanguageServer.argumentLabels(edited, { member in member == edited ? changed.speculativeModel(analysis, member) : none }, family).filter { changed.memberAt($0.start) != none })
-                }
-
-                places.sort(by: { $0.start < $1.start })
-                for span in places {
-                    add(current, span)
-                }
-            }
-        }
-
-        return found
-    }
-
-    /// The node a node is a part of, past the lists between them.
-    static fn ownerOf(_ node: SyntaxNode) -> SyntaxNode? {
-        var at = node.parent
-        while let parent = at, parent.isList {
-            at = parent.parent
-        }
-
-        return at
-    }
-
-    /// The labels of the arguments for a parameter in calls to its
-    /// function — 'x' in 'f(x: 1)' — or for a family's properties in calls to their
-    /// structs' memberwise initializer, under a node, each call bound by the
-    /// model 'modelOf' gives for its member; none skips it.
-    static fn argumentLabels(_ root: SyntaxNode, _ modelOf: (SyntaxNode) -> SemanticModel?, _ family: SymbolFamily) -> TextSpan[] {
-        var found: TextSpan[] = []
-        // Only the nodes around a place that may be a label are walked: the
-        // name before a ':', whatever space or comment is between.
-        let start = root.fullSpan.start
-        let source = root.fullText
-        let bytes = source.utf8Bytes()
-        let length = family.name.utf8Count
-        let places = SemanticModel.placesOf(family.name, in: source).filter { place in
-            var after = place + length
-            while after < bytes.count && (bytes[after] <= 0x20 || bytes[after] == 0x60) {
-                after += 1
-            }
-
-            return after < bytes.count && (bytes[after] == 0x3A || bytes[after] == 0x2F)
-        }
-
-        if places.isEmpty {
-            return []
-        }
-
-        for node in root.descendantNodes(descendInto: { SemanticModel.anyWithin(places, TextSpan(start: $0.fullSpan.start - start, length: $0.fullSpan.length)) }) {
-            guard let argument = ArgumentSyntax.cast(node), let label = argument.nameToken, label.name == family.name else {
-                continue
-            }
-
-            guard let list = LanguageServer.ownerOf(node), let call = LanguageServer.ownerOf(list), InvocationExpressionSyntax.cast(call) != none else {
-                continue
-            }
-
-            guard let member = SemanticModel.findMember(root, call.span.start), let model = modelOf(member) else {
-                continue
-            }
-
-            if let bound = model.getBoundNode(call), let made = SemanticModel.unconverted(bound) as? BoundCall, LanguageServer.takesLabel(made.function, family) {
-                found.append(label.span)
             }
         }
 
@@ -734,6 +694,10 @@ extension LanguageServer {
             throw LspError(LspError.requestFailed, "there is nothing here to rename")
         }
 
+        if LanguageServer.isOperator(symbol) {
+            throw LspError(LspError.requestFailed, "'\(symbol.name)' is an operator, which has no name to change")
+        }
+
         // A local of the member being edited is declared in its new text.
         var inEdit = false
         if let all = edits, !symbol.declarations.isEmpty, all.containing(symbol.declarations[0]) != none {
@@ -744,13 +708,33 @@ extension LanguageServer {
             throw LspError(LspError.requestFailed, "'\(symbol.name)' is built into the compiler and cannot be renamed")
         }
 
-        if !inEdit && (analysis.isLibrary(analysis.treeOf(symbol.declarations[0])!) || analysis.documentOf(symbol.declarations[0]) == none && !analysis.isFromInput(symbol)) {
-            throw LspError(LspError.requestFailed, "'\(symbol.name)' is declared in the standard library and cannot be renamed")
+        if !inEdit, let tree = analysis.treeOf(symbol.declarations[0]) {
+            if analysis.isLibrary(tree) {
+                throw LspError(LspError.requestFailed, "'\(symbol.name)' is declared in the standard library and cannot be renamed")
+            }
+
+            if analysis.documentOf(symbol.declarations[0]) == none && !analysis.isFromInput(symbol) {
+                throw LspError(LspError.requestFailed, "'\(symbol.name)' is declared in \(LanguageServer.homeOf(tree, analysis)), and cannot be renamed")
+            }
         }
 
         if Symbol.nameTokenOf(symbol, symbol.declarations[0]) == none {
             throw LspError(LspError.requestFailed, "'\(symbol.name)' cannot be renamed")
         }
+    }
+
+    /// What a file that is neither the workspace's nor the standard library's
+    /// is of, as a refusal says it.
+    static fn homeOf(_ tree: SourceFile, _ analysis: Analysis) -> String {
+        if analysis.generatedTrees.contains(where: { $0 === tree }) {
+            return "a file that a generator writes"
+        }
+
+        guard let project = analysis.snapshot.layout.projectOf(tree.path) else {
+            return "a package that is not in the workspace"
+        }
+
+        return "the package '\(project.name)', which is not in the workspace"
     }
 
     /// A letter, a decimal digit or '_', as the C#'s char.IsLetterOrDigit

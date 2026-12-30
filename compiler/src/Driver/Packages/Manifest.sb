@@ -17,6 +17,40 @@ import Sable.IO
 import Sable.Process
 import Sable.Text
 
+/// The four lists of packages a package has.
+enum DependencyKind {
+    Normal
+    Dev
+    Build
+    Tool
+
+    static var all: DependencyKind[] => [.Normal, .Dev, .Build, .Tool]
+
+    /// As the registry's index and what is written as JSON call it.
+    var key: String => match self {
+        case .Normal => "normal"
+        case .Dev    => "dev"
+        case .Build  => "build"
+        case .Tool   => "tool"
+    }
+
+    /// The list, as messages call it.
+    var list: String => match self {
+        case .Normal => "dependencies"
+        case .Dev    => "dev-dependencies"
+        case .Build  => "build-dependencies"
+        case .Tool   => "tools"
+    }
+
+    /// The field of a 'Package' with the list.
+    var field: String => match self {
+        case .Normal => "dependencies"
+        case .Dev    => "devDependencies"
+        case .Build  => "buildDependencies"
+        case .Tool   => "tools"
+    }
+}
+
 /// One thing wrong with a manifest: where, which key, and why. 'line' and
 /// 'column' count from 1; a line of 0 is an error of the file as a whole,
 /// written with no place, and a column of 0 one placed by its line alone.
@@ -456,6 +490,16 @@ final class Manifest {
     /// '[tools]': packages whose executables the build runs.
     var tools: DependencySpec[] = []
 
+    /// Every package it depends on, by kind.
+    var dependenciesByKind: (kind: DependencyKind, dependencies: DependencySpec[])[] => DependencyKind.all.map { (kind: $0, dependencies: dependencies(of: $0)) }
+
+    fn dependencies(of kind: DependencyKind) -> DependencySpec[] => match kind {
+        case .Normal => dependencies
+        case .Dev    => devDependencies
+        case .Build  => buildDependencies
+        case .Tool   => tools
+    }
+
     /// Each feature and what it turns on, as written.
     var features: Dictionary<String, String[]> = [:]
 
@@ -478,6 +522,10 @@ final class Manifest {
 
     /// '[generators] inputs' (docs/08 §8.3).
     var generatorInputs: String[] = []
+
+    /// Where the manifest writes each of 'generatorInputs'; none for a
+    /// manifest that no file has.
+    var generatorInputPlaces: ManifestPlace[] = []
 
     /// '[generators] step-limit' (docs/08 §8.5): none for the default.
     var generatorStepLimit: Int? = none
@@ -563,6 +611,7 @@ final class Manifest {
         made.lints = lints
         made.linkedLibraries = linkedLibraries
         made.generatorInputs = generatorInputs
+        made.generatorInputPlaces = generatorInputPlaces.map { places.place($0.line, $0.column) ?? $0 }
         made.generatorStepLimit = generatorStepLimit
         made.tests = tests
         made.modules = modules
@@ -577,8 +626,11 @@ final class Manifest {
     /// member may take from '[workspace.package]'.
     static var packageSettings: String[] => ["version", "edition", "authors", "license", "description", "repository", "readme", "keywords", "include", "exclude", "publish"]
 
+    /// The editions this compiler has, oldest first.
+    static var editions: String[] => ["2027"]
+
     /// The edition a new package is written in.
-    static var defaultEdition: String => "2027"
+    static var defaultEdition: String => editions[editions.count - 1]
 
     /// Whether a package may be called 'name' (packageNameProblem).
     static fn isValidPackageName(_ name: String) -> Bool => Manifest.packageNameProblem(name) == none
@@ -921,11 +973,14 @@ final class ManifestReader {
         }
 
         var generatorInputs: String[] = []
+        var generatorInputPlaces: ManifestPlace[] = []
         var generatorStepLimit: Int? = none
         if let g = table(root, "generators", "generators") {
             warnUnknown(g, "generators", ["inputs", "step-limit"])
             generatorInputs = strings(g, "inputs", "generators.inputs") ?? []
             for (i, input) in generatorInputs.enumerated() {
+                let at = g.get("inputs")!.items[i].position
+                generatorInputPlaces.append(ManifestPlace(file: file, line: at.line, column: at.column))
                 if !ManifestReader.isRelativeWithin(input) {
                     errorAt(g.get("inputs")!.items[i], "generators.inputs", "'\(input)' is not a path inside the package: a generator is given files of its package alone (docs/08 §8.3)")
                 }
@@ -1003,6 +1058,7 @@ final class ManifestReader {
         manifest.lints = lints
         manifest.linkedLibraries = linkedLibraries
         manifest.generatorInputs = generatorInputs
+        manifest.generatorInputPlaces = generatorInputPlaces
         manifest.generatorStepLimit = generatorStepLimit
         manifest.tests = tests
         manifest.modules = modules
@@ -1175,6 +1231,9 @@ final class ManifestReader {
         let edition = string(table, "edition", "package.edition") ?? Manifest.defaultEdition
         if edition.count != 4 || !edition.toArray().allSatisfy({ $0.isAsciiDigit }) {
             error(table, "edition", "package.edition", "'\(edition)' is not an edition: an edition is a year, like \"\(Manifest.defaultEdition)\"")
+        } else if !Manifest.editions.contains(edition) {
+            let later = edition > Manifest.defaultEdition ? ": a later sable is needed for it" : ""
+            error(table, "edition", "package.edition", "this sable (\(CompilerIdentity.version)) has no edition \(edition)\(later); it has \(Manifest.editions.joined(separator: ", "))")
         }
 
         let authors = strings(table, "authors", "package.authors") ?? []

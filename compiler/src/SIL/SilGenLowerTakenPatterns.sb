@@ -202,7 +202,7 @@ extension FunctionLowering {
     /// be, to which the names are lent, and takes it apart where both hold;
     /// elsewhere it is whole, and still its holder's.
     fn takeInPieces(_ pattern: BoundPattern, _ subject: SilValue, _ matched: SilBlock, _ failed: SilBlock, guardedBy condition: BoundExpression? = none) {
-        if pattern is BoundOrPattern {
+        if pattern is BoundOrPattern || condition != none && bindsInAlternatives(pattern) {
             takeAlternativesInPieces(pattern, subject, matched, failed, guardedBy: condition)
             return
         }
@@ -234,13 +234,83 @@ extension FunctionLowering {
         }
     }
 
+    /// Whether a name of the pattern is bound in alternatives somewhere in
+    /// it, '(.A(let f) | .B(let f), let k)': a 'where' is lent another part
+    /// of the subject by each.
+    fn bindsInAlternatives(_ pattern: BoundPattern) -> Bool {
+        if pattern is BoundOrPattern {
+            return FunctionLowering.binds(pattern)
+        }
+
+        return pattern.children.contains(where: { child in
+            (child as? BoundPattern).map({ self.bindsInAlternatives($0) }) ?? false
+        })
+    }
+
+    /// The patterns with no such alternatives in them that match, in order,
+    /// what this one does: '(.A(let f), let k)', then '(.B(let f), let k)'
+    /// (#2202).
+    fn spread(_ pattern: BoundPattern) -> BoundPattern[] {
+        if !bindsInAlternatives(pattern) {
+            return [pattern]
+        }
+
+        if let either = pattern as? BoundOrPattern {
+            var both = spread(either.left)
+            both.append(contentsOf: spread(either.right))
+            return both
+        }
+
+        if let tuple = pattern as? BoundTuplePattern {
+            return spreadAll(tuple.elements).map { BoundTuplePattern(tuple.syntax, tuple.inputType, $0) }
+        }
+
+        if let unionCase = pattern as? BoundUnionCasePattern {
+            return spreadAll(unionCase.payload).map { BoundUnionCasePattern(unionCase.syntax, unionCase.inputType, unionCase.unionCase, $0) }
+        }
+
+        if let present = pattern as? BoundSomePattern, let optional = present.inputType as? OptionalTypeSymbol {
+            return spread(present.payload).map { BoundSomePattern(present.syntax, optional, $0) }
+        }
+
+        if let member = pattern as? BoundUnionMemberPattern {
+            return spread(member.pattern).map { BoundUnionMemberPattern(member.syntax, member.inputType, member.memberType, $0) }
+        }
+
+        return [pattern]
+    }
+
+    fn spreadAll(_ patterns: BoundPattern[]) -> BoundPattern[][] {
+        var all: BoundPattern[][] = [[]]
+        for pattern in patterns {
+            var longer: BoundPattern[][] = []
+            let ways = spread(pattern)
+            for before in all {
+                for way in ways {
+                    var parts = before
+                    parts.append(way)
+                    longer.append(parts)
+                }
+            }
+
+            all = longer
+        }
+
+        return all
+    }
+
     /// 'takeInPieces' of alternatives, '.A(let f) | .B(let f)': each tested,
     /// and the 'where' asked, in turn, and the first that holds takes the
     /// subject apart, as an arm each would (#1099). The 'where' is lowered
     /// for each, as the names are lent another part of the subject in each.
     fn takeAlternativesInPieces(_ pattern: BoundPattern, _ subject: SilValue, _ matched: SilBlock, _ failed: SilBlock, guardedBy condition: BoundExpression?) {
         var alternatives: BoundPattern[] = []
-        FunctionLowering.alternatives(pattern, &alternatives)
+        if condition != none {
+            alternatives = spread(pattern)
+        } else {
+            FunctionLowering.alternatives(pattern, &alternatives)
+        }
+
         for (i, alternative) in alternatives.enumerated() {
             let next = i == alternatives.count - 1 ? failed : function.addBlock()
             let tested = function.addBlock()

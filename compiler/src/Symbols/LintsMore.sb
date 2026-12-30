@@ -247,7 +247,7 @@ final class SelfAssignmentLint: Lint {
 }
 
 /// What the files of a run do with a declaration.
-enum DeclarationUse {
+public enum DeclarationUse: Sendable {
     /// Nothing names it outside its own declaration.
     Unused
 
@@ -256,6 +256,12 @@ enum DeclarationUse {
 
     /// They read it, call it, or name it otherwise.
     Used
+}
+
+/// A use of a declaration, and a file that has it: "" for none.
+struct FoundUse {
+    let use: DeclarationUse
+    let file: String
 }
 
 /// What 'unused_private' and 'unused_internal' share: which declarations
@@ -451,14 +457,47 @@ struct UnusedDeclarations {
         return false
     }
 
-    /// What the files of the run do with a declaration outside it. With
-    /// 'making', a name in a pattern is no use: it matches a case, and does
-    /// not make one.
-    static fn useOf(_ context: LintContext, _ symbol: Symbol, _ declaration: SyntaxNode, making: Bool = false) -> DeclarationUse {
-        let uses = context.nameUses
-        if uses.inactive.contains(symbol.name) {
+    /// What the files of the run do with a declaration outside it, which is
+    /// the 'at'th 'lint' looks at in its file: as an earlier run found it,
+    /// where the files changed since leave it so (KeptLints). 'names' are the
+    /// names that what uses it writes one of, and 'found' looks for a use
+    /// among the names of some files.
+    static fn settled(_ context: LintContext, _ lint: Lint, _ at: Int, _ names: String[], _ found: (NameIndex) -> FoundUse) -> DeclarationUse {
+        let key = "\(lint.name) \(at)"
+        let settle = { (made: FoundUse) in
+            context.kept?.use(context.tree.path, key, KeptUse(use: made.use, file: made.file, names: names))
+            return made.use
+        }
+
+        if let kept = context.kept, let known = kept.uses[context.tree.path]?[key], known.names == names {
+            let edited = context.editedUses
+            let isThere = !kept.changed.contains(known.file)
+            let before = FoundUse(use: known.use, file: known.file)
+            if isThere && known.use == .Used {
+                return settle(before)
+            }
+
+            let more = found(edited)
+            if more.use == .Used {
+                return settle(more)
+            }
+
+            // A module checked by itself does not see all that changed.
+            if isThere && context.names.later == none {
+                return settle(more.use == .Unused ? before : more)
+            }
+        }
+
+        return settle(found(context.nameUses))
+    }
+
+    /// What the files whose names 'uses' has do with a declaration outside
+    /// it. With 'making', a name in a pattern is no use: it matches a case,
+    /// and does not make one.
+    static fn useOf(_ context: LintContext, _ uses: NameIndex, _ symbol: Symbol, _ declaration: SyntaxNode, making: Bool = false) -> FoundUse {
+        if let file = uses.inactive[symbol.name] {
             // An '#if' branch not compiled may use it.
-            return .Used
+            return FoundUse(use: .Used, file: file)
         }
 
         let places = uses.named(symbol.name)
@@ -469,11 +508,12 @@ struct UnusedDeclarations {
         // name hides; and the model is not asked for a constant a type's
         // argument names ('SIMD<F32, lanes>') nor for a generic type a record
         // names ('Pair { first: 1 }').
-        if places.isUnasked(symbol, isOutside) {
-            return .Used
+        if let place = places.unasked(symbol, isOutside) {
+            return FoundUse(use: .Used, file: place.tree.path)
         }
 
         var use = DeclarationUse.Unused
+        var file = ""
         places.each(symbol, context.compilation) { place in
             if !isOutside(place) {
                 return false
@@ -488,10 +528,11 @@ struct UnusedDeclarations {
             }
 
             use = UnusedDeclarations.isAssigned(place.token) ? .SetOnly : .Used
+            file = place.tree.path
             return use == .Used
         }
 
-        return use
+        return FoundUse(use: use, file: file)
     }
 
     /// Whether a name may be taken as a use by how it is written, whatever
@@ -600,13 +641,13 @@ struct UnusedDeclarations {
 
     /// Whether an enum's cases may be made where they are not named: from an
     /// integer ('n as Kind', 'n as? Kind') or by C, which a function
-    /// '@extern' declares returning or taking one.
-    static fn madeUnnamed(_ context: LintContext, _ type: NamedTypeSymbol) -> Bool {
+    /// '@extern' declares returning or taking one: the file they are in.
+    static fn madeUnnamed(_ context: LintContext, _ uses: NameIndex, _ type: NamedTypeSymbol) -> String? {
         if type.typeKind != .Enum {
-            return false
+            return none
         }
 
-        for place in context.nameUses.places[type.name] ?? [] {
+        for place in uses.places[type.name] ?? [] {
             var cast = false
             var at = place.token.parent
             while let node = at {
@@ -624,11 +665,11 @@ struct UnusedDeclarations {
             }
 
             if cast && SemanticModel.sameSymbol(place.symbol(context.compilation), type) {
-                return true
+                return place.tree.path
             }
         }
 
-        return false
+        return none
     }
 
     /// The name in a declaration, which is what is reported; the
@@ -659,8 +700,10 @@ final class UnusedPrivateLint: Lint {
     public override var description: String => "a private function, type, property or constant that nothing outside its own declaration uses, or a stored one only ever set"
     public override var readsOtherFiles: Bool => true
 
+    override fn holds(_ context: LintContext, _ reported: SableDiagnostic[]) -> Bool => context.kept?.holdsUses(context, self) == true
+
     public override fn check(_ context: LintContext) {
-        for (declaration, symbol) in UnusedDeclarations.declarations(context) {
+        for (at, (declaration, symbol)) in UnusedDeclarations.declarations(context).enumerated() {
             if symbol.declaredAccessibility != .Private {
                 continue
             }
@@ -669,7 +712,7 @@ final class UnusedPrivateLint: Lint {
                 continue
             }
 
-            let use = UnusedDeclarations.useOf(context, symbol, declaration)
+            let use = UnusedDeclarations.settled(context, self, at, [symbol.name]) { UnusedDeclarations.useOf(context, $0, symbol, declaration) }
             let stored = UnusedDeclarations.isStored(symbol)
             if use == .Unused {
                 context.report(UnusedDeclarations.nameOf(declaration, symbol), "the private \(kind) '\(symbol.name)' is never used")
@@ -705,9 +748,11 @@ final class UnusedInternalLint: Lint {
     public override var description: String => "a declaration that is not public and that no file of its module uses, or a case of an enum or union not public that nothing makes"
     public override var readsOtherFiles: Bool => true
 
+    override fn holds(_ context: LintContext, _ reported: SableDiagnostic[]) -> Bool => context.kept?.holdsUses(context, self) == true
+
     public override fn check(_ context: LintContext) {
-        var madeUnnamed: Dictionary<NamedTypeSymbol, Bool> = [:]
-        for (declaration, symbol) in UnusedDeclarations.declarations(context) {
+        var madeUnnamed: Dictionary<NamedTypeSymbol, String> = [:]
+        for (at, (declaration, symbol)) in UnusedDeclarations.declarations(context).enumerated() {
             var container: NamedTypeSymbol? = none
             if let enumCase = symbol as? EnumCaseSymbol {
                 container = enumCase.containingSymbol as? NamedTypeSymbol
@@ -721,15 +766,21 @@ final class UnusedInternalLint: Lint {
                     continue
                 }
 
-                if UnusedDeclarations.useOf(context, symbol, declaration, making: true) != .Unused {
-                    continue
+                let use = UnusedDeclarations.settled(context, self, at, [symbol.name, type.name]) { uses in
+                    let made = UnusedDeclarations.useOf(context, uses, symbol, declaration, making: true)
+                    if made.use != .Unused {
+                        return FoundUse(use: .Used, file: made.file)
+                    }
+
+                    let file = (uses.isWhole ? madeUnnamed[type] : none) ?? UnusedDeclarations.madeUnnamed(context, uses, type) ?? ""
+                    if uses.isWhole {
+                        madeUnnamed[type] = file
+                    }
+
+                    return FoundUse(use: file.isEmpty ? .Unused : .Used, file: file)
                 }
 
-                if madeUnnamed[type] == none {
-                    madeUnnamed[type] = UnusedDeclarations.madeUnnamed(context, type)
-                }
-
-                if !madeUnnamed[type]! {
+                if use == .Unused {
                     context.report(UnusedDeclarations.nameOf(declaration, symbol), "the case '\(symbol.name)' of '\(type.name)' is never made")
                 }
 
@@ -744,7 +795,7 @@ final class UnusedInternalLint: Lint {
                 continue
             }
 
-            let use = UnusedDeclarations.useOf(context, symbol, declaration)
+            let use = UnusedDeclarations.settled(context, self, at, [symbol.name]) { UnusedDeclarations.useOf(context, $0, symbol, declaration) }
             let stored = UnusedDeclarations.isStored(symbol)
             if use == .Unused {
                 context.report(UnusedDeclarations.nameOf(declaration, symbol), "the \(kind) '\(symbol.name)' is never used in its module")

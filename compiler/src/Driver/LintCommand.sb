@@ -116,7 +116,7 @@ struct LintCommand {
             return 1
         }
 
-        guard let files = isRead ? paths : FmtCommand.sourceFiles(named: paths) else {
+        guard let files = isRead ? paths : SourceFolders.files(named: paths) else {
             return 1
         }
 
@@ -221,16 +221,18 @@ struct LintCommand {
             checks.write()
         }
 
+        // One that does not compile keeps no other from being linted; what
+        // it says is not said again of those that depend on it.
+        var isBroken = false
+        var said = Set<String>()
         for member in selected {
-            guard let (reported, errors) = try LintCommand.lintMember(workspace, graph, member, levels, checks) else {
-                return 1
-            }
-
-            found += reported
-            failed += errors
+            let one = try LintCommand.lintMember(workspace, graph, member, levels, checks, &said)
+            found += one.lints
+            failed += one.failed
+            isBroken = isBroken || !one.compiles
         }
 
-        return LintCommand.summarize(found, failed)
+        return LintCommand.summarize(found, failed).max(other: isBroken ? 1 : 0)
     }
 
     /// The lints of files named in a package: those of the members they are
@@ -247,28 +249,27 @@ struct LintCommand {
         let graph = try PackageBuilder.resolve(workspace, request)
         var found = 0
         var failed = 0
+        var isBroken = false
         for (member, named) in groups {
-            guard let (reported, errors) = try LintCommand.lintNamed(graph, member, levels, named) else {
-                return 1
-            }
-
-            found += reported
-            failed += errors
+            let one = try LintCommand.lintNamed(graph, member, levels, named)
+            found += one.lints
+            failed += one.failed
+            isBroken = isBroken || !one.compiles
         }
 
-        return LintCommand.summarize(found, failed)
+        return LintCommand.summarize(found, failed).max(other: isBroken ? 1 : 0)
     }
 
     /// The lints of a member: those 'sable check' has of it, which shares
     /// what its programs have in common and keeps what it says
-    /// (PackageBuilder.checkMember); none, having said so, when it does not
-    /// compile.
-    static fn lintMember(_ workspace: Workspace, _ graph: PackageGraph, _ member: LocalPackage, _ levels: (name: String, level: LintLevel)[], _ checks: MemberChecks) throws(PackageError) -> (Int, Int)? {
+    /// (PackageBuilder.checkMember); where it does not compile, that is said,
+    /// and its errors, but those 'said' of a member before it.
+    static fn lintMember(_ workspace: Workspace, _ graph: PackageGraph, _ member: LocalPackage, _ levels: (name: String, level: LintLevel)[], _ checks: MemberChecks, _ said: inout Set<String>) throws(PackageError) -> (lints: Int, failed: Int, compiles: Bool) {
         graph.reads = PackageReads()
         let generated = PackageLints.generated(graph, member, checkingOwn: true)
         if !PackageLints.reportGenerated(generated) {
             Lines.fail("could not lint \(member.name): it does not compile; fix the errors first")
-            return none
+            return (lints: 0, failed: 0, compiles: false)
         }
 
         let checked = try PackageBuilder.checkMember(workspace, graph, member, generated.library ?? .nothing, none, tests: generated.tests, levels: levels, checks: checks)
@@ -286,20 +287,20 @@ struct LintCommand {
         let lints = Set(checked.lints)
         let errors = checked.errors.filter { !lints.contains($0) }
         if !errors.isEmpty {
-            for error in errors {
+            for error in errors where said.insert(error) {
                 Lines.error(error)
             }
 
             Lines.fail("could not lint \(member.name): it does not compile; fix the errors first")
-            return none
         }
 
-        return (checked.lints.count, failed)
+        return (lints: checked.lints.count, failed: failed, compiles: errors.isEmpty)
     }
 
     /// A lint, formatted, and where more is said of it.
     static fn say(_ lint: String) {
-        Lines.out(lint)
+        let isColored = GlobalOptions.current.colorsOutput
+        Lines.out(isColored ? lint.split("\n", omittingEmpty: false).map { ColorWriter.color(String($0)) }.joined(separator: "\n") : lint)
         for line in lint.split(separator: '\n') {
             if line.hasPrefix("error[") || line.hasPrefix("warning["), let (_, after) = line.splitOnce("["), let (code, _) = after.splitOnce("]") {
                 Lines.out("   = 'sable explain \(code)' for more")
@@ -309,16 +310,15 @@ struct LintCommand {
     }
 
     /// The lints of the files of a member that are named, and others under
-    /// its directory; none, having said so, when what has them does not
-    /// compile.
-    static fn lintNamed(_ graph: PackageGraph, _ member: LocalPackage, _ levels: (name: String, level: LintLevel)[], _ named: String[]) throws(PackageError) -> (Int, Int)? {
+    /// its directory; where what has them does not compile, that is said.
+    static fn lintNamed(_ graph: PackageGraph, _ member: LocalPackage, _ levels: (name: String, level: LintLevel)[], _ named: String[]) throws(PackageError) -> (lints: Int, failed: Int, compiles: Bool) {
         let configuration = member.manifest.lints.configuration.with(levels)
         var found = 0
         var failed = 0
         let generated = PackageLints.generated(graph, member, checkingOwn: true)
         if !PackageLints.reportGenerated(generated) {
             Lines.fail("could not lint \(member.name): it does not compile; fix the errors first")
-            return none
+            return (lints: 0, failed: 0, compiles: false)
         }
 
         let compiled = try PackageLints.visit(graph, member, generated, only: named) { (parse, trial) in
@@ -333,10 +333,9 @@ struct LintCommand {
 
         if !compiled {
             Lines.fail("could not lint \(member.name): it does not compile; fix the errors first")
-            return none
         }
 
-        return (found, failed)
+        return (lints: found, failed: failed, compiles: compiled)
     }
 
     /// A file parsed as SyntaxTree.Parse parses it: ParseOptions.Default,
@@ -470,7 +469,7 @@ struct FixCommand {
             return ToolCommands.badUsage("fix", refused)
         }
 
-        guard let named = FmtCommand.sourceFiles(named: paths) else {
+        guard let named = SourceFolders.files(named: paths) else {
             return 1
         }
 
@@ -546,18 +545,8 @@ struct LintFixer {
         _ configuration: LintConfiguration,
         _ mode: FixMode,
         target: NativeTarget? = none,
-        toError: Bool = false,
         trial: Bool = false
     ) -> Int? {
-        // What the C# writes to its 'output': standard error for a package's fixes.
-        let say = { (line: String) in
-            if toError {
-                Lines.error(line)
-            } else {
-                Lines.out(line)
-            }
-        }
-
         var fixedNames: String[] = []
         var fixedCount: Dictionary<String, Int> = [:]
         var beforePaths: String[] = []
@@ -660,15 +649,7 @@ struct LintFixer {
                 }
 
                 if mode != .Writes {
-                    say("\(tree.path): \(applied) fix(es) to make")
-                    for diagnostic in diagnostics {
-                        if diagnostic.fixes.isEmpty {
-                            continue
-                        }
-
-                        let line = tree.lines.linePosition(diagnostic.span.start).line
-                        say("  \(line): \(diagnostic.fixes[0].title) (\(diagnostic.message))")
-                    }
+                    LintFixer.sayFixes(tree, diagnostics, applied, configuration)
                 } else {
                     if let problem = LintFixer.write(path, text) {
                         Lines.fail("\(problem)")
@@ -703,7 +684,7 @@ struct LintFixer {
         for file in fixedNames {
             total += fixedCount[file]!
             if mode == .Writes {
-                say("    Fixed \(fixedCount[file]!) in \(file.replacing("\\", with: "/"))")
+                GlobalOptions.status("    Fixed \(fixedCount[file]!) in \(file.replacing("\\", with: "/"))")
             }
         }
 
@@ -712,10 +693,41 @@ struct LintFixer {
         }
 
         if total > 0 || unwritten.isEmpty {
-            say(total == 0 ? "    Nothing to fix" : "    Fixed \(total) lint(s) in \(fixedNames.count) file(s)")
+            GlobalOptions.status(total == 0 ? "    Nothing to fix" : "    Fixed \(total) lint(s) in \(fixedNames.count) file(s)")
         }
 
         return unwritten.isEmpty ? 0 : 1
+    }
+
+    /// The fixes to make in a file, which are the answer of '--check' and
+    /// '--dry-run': a line for the file and one for each; or an object for
+    /// each (docs/05 §5.1, "JSON messages").
+    static fn sayFixes(_ tree: SourceFile, _ diagnostics: SableDiagnostic[], _ applied: Int, _ configuration: LintConfiguration) {
+        let isJson = GlobalOptions.current.messageFormat == "json"
+        if !isJson {
+            Lines.out("\(tree.path): \(applied) fix(es) to make")
+        }
+
+        for diagnostic in diagnostics {
+            guard let fix = diagnostic.fixes.first else {
+                continue
+            }
+
+            let line = tree.lines.linePosition(diagnostic.span.start).line
+            if !isJson {
+                Lines.out("  \(line): \(fix.title) (\(diagnostic.message))")
+                continue
+            }
+
+            let json = JsonLine()
+            json.string("type", "fix")
+            json.string("file", tree.path)
+            json.number("line", line)
+            json.string("lint", configuration.all.first(where: { $0.code == diagnostic.code })?.name ?? "")
+            json.string("title", fix.title)
+            json.raw("edits", LibraryGenerators.edits(fix, tree.lines))
+            Lines.out(json.build())
+        }
     }
 
     /// The file's text replaced, UTF-8 with no byte order mark; why not,

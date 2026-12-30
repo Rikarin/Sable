@@ -105,7 +105,7 @@ struct CopyCapture {
     ) -> (document: LspDocument, span: TextSpan, isDeclaration: Bool)[] {
         var home: SyntaxNode? = none
         for at in [offset, offset - 1] where at >= 0 && home == none {
-            if let token = SemanticModel.findToken(document.file.root, at), token.name == name, let parent = token.parent {
+            if let token = SemanticModel.findToken(document.file.root, at), token.name == name, !SemanticModel.isLabel(token), let parent = token.parent {
                 home = CopyCapture.item(parent)?.node ?? CopyCapture.around(parent, name)
             }
         }
@@ -113,6 +113,15 @@ struct CopyCapture {
         var kept: (document: LspDocument, span: TextSpan, isDeclaration: Bool)[] = []
         for place in places {
             guard let token = SemanticModel.findToken(place.document.file.root, place.span.start), let parent = token.parent else {
+                continue
+            }
+
+            // A label is of the function's, whatever is copied around it.
+            if SemanticModel.isLabel(token) {
+                if home == none {
+                    kept.append(place)
+                }
+
                 continue
             }
 
@@ -332,7 +341,7 @@ extension LanguageServer {
                 // Each renamed use names a renamed declaration.
                 if !targets.isEmpty {
                     for at in renamedHere {
-                        guard let now = model.getSymbolAt(at) else {
+                        guard let now = LanguageServer.named(model, at) else {
                             continue
                         }
 
@@ -350,11 +359,11 @@ extension LanguageServer {
                     }
 
                     let oldStart = moves?.toOld(token.span.start) ?? token.span.start
-                    guard let then = oldModel.getSymbolAt(oldStart) else {
+                    guard let then = LanguageServer.named(oldModel, oldStart) else {
                         continue
                     }
 
-                    let now = model.getSymbolAt(token.span.start)
+                    let now = LanguageServer.named(model, token.span.start)
                     if placeOf(before, then, false) != placeOf(after, now, true) {
                         let place = "\(Path.fileName(document.file.path)):\(after.positionText(document.file, token.span.start))"
                         return "'\(newName)' at \(place) names \(LanguageServer.described(before, then)), and would then name \(now.map { LanguageServer.described(after, $0) } ?? "nothing")"
@@ -365,6 +374,9 @@ extension LanguageServer {
 
         return none
     }
+
+    /// What a token at an offset names, a label among it.
+    static fn named(_ model: SemanticModel, _ offset: Int) -> Symbol? => SemanticModel.findToken(model.tree.root, offset).flatMap { model.getDeclarationNamed(by: $0) }
 
     /// What a new name clashes with: the declaration of that name in scope
     /// where the renamed one is, if there is one.
@@ -410,15 +422,11 @@ extension LanguageServer {
     static fn exampleReferences(_ analysis: Analysis, _ documents: LspDocument[], _ family: SymbolFamily) -> (document: LspDocument, span: TextSpan, around: RenameAround?)[] {
         var found: (document: LspDocument, span: TextSpan, around: RenameAround?)[] = []
         let name = family.name
+        let labels = family.symbols.contains(where: { LanguageServer.labelsArguments($0) })
         for source in LanguageServer.exampleSources(analysis, mentioning: { $0.contains(name) }, of: documents) {
             let model = source.model
             let root = source.tree.root
-            var uses = model.findReferences(family)
-            if family.symbols.contains(where: { LanguageServer.labelsArguments($0) }) {
-                uses.append(contentsOf: LanguageServer.argumentLabels(root, { member in model.getMemberModel(member) }, family))
-            }
-
-            for use in uses {
+            for use in model.findReferences(family, labels: labels) {
                 let span = source.inDocument(use)
                 if span.end <= source.document.text.utf8Count && LanguageServer.isName(span.of(source.document.text), name) {
                     found.append((document: source.document, span: span, around: RenameAround.at(root, use.start, family.symbols[0])))
@@ -521,8 +529,8 @@ extension LanguageServer {
     /// parameter's elsewhere where it can label an argument, before a ':'.
     static fn disabledUses(_ documents: LspDocument[], _ symbol: Symbol, _ edits: BodyEdits?) -> (document: LspDocument, span: TextSpan)[] {
         var found: (document: LspDocument, span: TextSpan)[] = []
-        let isInMember = symbol is LocalSymbol || symbol is ParameterSymbol
-        let labels = symbol is ParameterSymbol && LanguageServer.labelsArguments(symbol)
+        let isInMember = symbol is LocalSymbol || symbol is ParameterSymbol || symbol is LabelSymbol
+        let labels = LanguageServer.labelsArguments(symbol)
         let member = symbol.declarations.first.flatMap { SemanticModel.findMember($0.root, $0.span.start) }
         for document in documents where document.text.contains("#if") && document.text.contains(symbol.name) {
             var home: TextSpan? = none
@@ -613,8 +621,9 @@ extension LanguageServer {
     static fn mappedUses(_ analysis: Analysis, _ family: SymbolFamily) -> MappedUse[] {
         var found: MappedUse[] = []
         var inputs: Dictionary<String, LspDocument> = [:]
+        let labels = family.symbols.contains(where: { LanguageServer.labelsArguments($0) })
         for tree in analysis.generatedTrees where !tree.mappings.isEmpty && tree.text.contains(family.name) {
-            let spans = analysis.model(tree).findReferences(family)
+            let spans = analysis.model(tree).findReferences(family, labels: labels)
             if spans.isEmpty {
                 continue
             }

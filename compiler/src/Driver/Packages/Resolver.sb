@@ -28,6 +28,14 @@ protocol PackageSource {
 
     /// How to name a package in an explanation.
     fn display(_ pkg: String) -> String
+
+    /// Whether the package's versions are the registry's, to ask for one of
+    /// by name, and not that of a folder or a repository.
+    fn isPublished(_ pkg: String) -> Bool
+}
+
+extension PackageSource {
+    fn isPublished(_ pkg: String) -> Bool => true
 }
 
 /// A statement about a package: it is (or is not) selected at a version in
@@ -1010,6 +1018,12 @@ final class FailureWriter {
             builder.append("\n")
         }
 
+        for help in preReleaseHelp() {
+            builder.append("\n")
+            builder.append(help)
+            builder.append("\n")
+        }
+
         if let note = majorVersionNote() {
             builder.append("\n")
             builder.append(note)
@@ -1019,9 +1033,40 @@ final class FailureWriter {
         return builder.build().trimmedEnd() + "\n"
     }
 
+    /// For each package of which no version matched, though a pre-release
+    /// would have, had a requirement named it: how to ask for the newest.
+    fn preReleaseHelp() -> String[] {
+        var lines: String[] = []
+        for incompatibility in reached where incompatibility.kind == .NoVersions {
+            let term = incompatibility.terms[0]
+            // '^1.0.0' begins after 1.0.0-beta, which is on the way to it.
+            let left = ((try? resolver.versionsOf(term.pkg)) ?? []).filter {
+                $0.isPreRelease && (term.set.contains($0) || term.set.contains(Version($0.major, $0.minor, $0.patch))) && !resolver.prereleaseAllowed(term.pkg, $0)
+            }
+
+            guard let newest = Resolver.descending(left).first else {
+                continue
+            }
+
+            let name = Resolver.named(term.pkg)
+            let how = resolver.source.isPublished(name) ? "name it to use it: sable add \(name)@\(newest)" : "a requirement has to name it to use it, as \"\(newest)\""
+            let help = "help: \(name) \(newest) is a pre-release; \(how)"
+            if !lines.contains(help) {
+                lines.append(help)
+            }
+        }
+
+        return lines
+    }
+
+    /// Whether 'later' is a version that breaks 'earlier': of another major
+    /// version, or below 1.0 of another minor one.
+    static fn breaks(_ earlier: Version, _ later: Version) -> Bool => earlier.major < later.major || (later.major == 0 && earlier.major == 0 && earlier.minor < later.minor)
+
     /// When two dependencies ask for different major versions of one
     /// package: a graph holds one major version of each package, which Cargo
-    /// users will not expect (docs/05 §5.3).
+    /// users will not expect (docs/05 §5.3). Below 1.0 a minor version is as
+    /// a major one.
     fn majorVersionNote() -> String? {
         // Not a self-dependency, whose one term names no dependency.
         var groups: (key: String, sets: VersionSet[])[] = []
@@ -1041,8 +1086,9 @@ final class FailureWriter {
         for group in groups {
             for a in group.sets {
                 for b in group.sets {
-                    if a.isDisjoint(with: b), let x = a.lowerBound, let y = b.lowerBound, x.major < y.major {
-                        return "note: a dependency graph holds one major version of each package, so \(group.key) \(a) and \(group.key) \(b) cannot both be used (docs/05 §5.3)"
+                    if a.isDisjoint(with: b), let x = a.lowerBound, let y = b.lowerBound, FailureWriter.breaks(x, y) {
+                        let below = y.major == 0 ? ", and below 1.0 one minor version" : ""
+                        return "note: a dependency graph holds one major version of each package\(below), so \(group.key) \(a) and \(group.key) \(b) cannot both be used (docs/05 §5.3)"
                     }
                 }
             }

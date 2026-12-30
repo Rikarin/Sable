@@ -17,12 +17,12 @@
 # which clang on this machine makes and every build compiles its runtime
 # from in process (docs/05 §5.8), the runtime of the dev and
 # release profiles and of a file built by itself, the standard library's
-# archive for the dev profile, and for both that the library checks, with
-# its symbols (#703). The compiler reads cache/ beside itself as prebuilt, never
+# archive for each of the two profiles (#4294), and that the library checks,
+# with its symbols (#703). The compiler reads cache/ beside itself as prebuilt, never
 # writing it, so a first build on a fresh machine compiles only the
 # program, and no build of a program without C of its own runs a C
-# compiler. The release profile compiles each program whole, with no
-# library kept to warm.
+# compiler. The release profile's archive is the one a package's release
+# build takes that sets none of its own options: -O3, ThinLTO.
 #
 # On Windows, compiler-rt's builtins (clang_rt.builtins-<arch>.lib, what a
 # program may call that Microsoft's C runtime has not: 128-bit division,
@@ -149,9 +149,11 @@ case $rid in
         ;;
 esac
 
-"$sable" cache warm --profile dev ${imports[@]+"${imports[@]}"} --output "$output/cache"
-for target in $targets; do
-    "$sable" cache warm --target "$target" --profile dev ${imports[@]+"${imports[@]}"} --output "$output/cache"
+for profile in dev release; do
+    "$sable" cache warm --profile "$profile" ${imports[@]+"${imports[@]}"} --output "$output/cache"
+    for target in $targets; do
+        "$sable" cache warm --target "$target" --profile "$profile" ${imports[@]+"${imports[@]}"} --output "$output/cache"
+    done
 done
 
 # sable.exe ends its lines with \r\n.

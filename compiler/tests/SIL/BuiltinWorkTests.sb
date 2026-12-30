@@ -4,6 +4,7 @@ module Compiler.SIL
 // runs (SilBuiltins.runsWork): what is read out of a field before one that
 // does is not borrowed across it (#2045).
 
+import Sable.Collections
 import Sable.Testing
 
 @test
@@ -33,4 +34,42 @@ fn anAtomicThatReleasesLetsAnotherThreadRun(_ name: String, _ ordering: Int, _ r
     let address = IntegerLiteralInst(.int, 0)
     let code = IntegerLiteralInst(.int, ordering)
     expect(SilBuiltins.runsWork(BuiltinInst(name, .unit, name == "atomic_fence" ? [code] : [address, code])) == runs)
+}
+
+// #2218: 'simd_store' was in no list of what changes an array, so nothing saw
+// that a vector was stored into one lent 'inout'. A builtin given the address
+// of an array, a slice or a string changes it, or is named here.
+@test
+fn whatIsGivenAnArraysAddressChangesItOrIsKnownToRead() {
+    let readers = Set(["array_element_ref", "array_append_room"])
+    let array: SilType = ArrayType(.i32)
+    let slice: SilType = SliceType(.i32)
+    let bytes: SilType = ArrayType(.u8)
+    let byteSlice: SilType = SliceType(.u8)
+    let vector: SilType = VectorType(.i32, 4)
+    let rest: SilType[][] = [
+        [], [.int], [.i32], [.string], [array], [slice], [bytes], [byteSlice], [.int, .int], [.int, .i32], [.i32, .int], [.int, .u8], [.int, .bool], [vector, .int], [slice, .int], [.int, slice], [.int, .int, .int],
+        [.int, .int, slice], [.int, .int, .bool],
+    ]
+    var unanswered: String[] = []
+    for name in SilBuiltins.names where ["array_", "slice_", "bytes_", "simd_", "string_", "fixed_"].contains(where: { name.hasPrefix($0) }) {
+        let isGivenOne = [array, slice, bytes, byteSlice, .string].contains(where: { first in
+            rest.contains(where: { others in
+                var operands: SilType[] = [.address(first)]
+                operands.append(contentsOf: others)
+                guard let signature = SilBuiltins.resolve(name, operands) else {
+                    return false
+                }
+
+                return signature.operands.count == others.count + 1 && signature.operands[0] == .address(first)
+            })
+        })
+
+        if isGivenOne && !SilBuiltins.changesArray(name) && !readers.contains(name) {
+            unanswered.append(name)
+        }
+    }
+
+    unanswered.sort()
+    expect(unanswered == [], "SilBuiltins.arrayWrites has no answer for \(unanswered)")
 }

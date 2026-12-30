@@ -120,19 +120,22 @@ extension SemanticModel {
     }
 
     /// Every name that can be used bare at a position, nearest first: the
-    /// locals and parameters in scope there, the enclosing types' members
-    /// and type parameters, the module's declarations, what the file
-    /// imports, and Sable.Core. A name declared twice is listed once, as
-    /// the nearer declaration.
+    /// locals and parameters in scope there, the enclosing type's members,
+    /// the static ones alone where there is no 'self', the types that those
+    /// around it declare, their type parameters, the module's declarations,
+    /// what the file imports, and Sable.Core. A name declared twice is
+    /// listed once, as the nearer declaration.
     public fn lookupSymbols(_ position: Int) -> Symbol[] {
         let at = member ?? SemanticModel.findMember(tree.root, position)
 
         var locals: Symbol[] = []
         var context: Symbol? = none
+        var hasSelf = true
         if let own = at {
             let probe = modelAt(position, own)
             locals = probe.capturedScope ?? []
-            context = probe.declaredSymbol(own)
+            hasSelf = !probe.capturedWithoutSelf
+            context = probe.capturedOwner ?? probe.declaredSymbol(own)
         } else {
             var node = SemanticModel.findToken(tree.root, position)?.parent
             while let found = node, context == none {
@@ -154,7 +157,9 @@ extension SemanticModel {
             add(local)
         }
 
+        let scope = compilation.getFileScope(tree)
         var enclosing = context
+        var isNearest = true
         while let symbol = enclosing {
             if let function = symbol as? FunctionSymbol {
                 for parameter in function.typeParameters {
@@ -165,9 +170,15 @@ extension SemanticModel {
                     add(parameter)
                 }
 
-                for inherited in getMembersOf(type, in: compilation.getFileScope(tree)) {
-                    add(inherited)
+                // As the binder finds a bare name (bindNameAsValue).
+                for inherited in getMembersOf(type, in: scope) {
+                    let isInReach = isNearest ? hasSelf || Binder.isStaticMember(inherited) : inherited is NamedTypeSymbol || inherited is AliasSymbol
+                    if isInReach && isAccessible(inherited, from: context) {
+                        add(inherited)
+                    }
                 }
+
+                isNearest = false
             } else if let extended = symbol as? ExtensionSymbol {
                 for aliased in extended.typeParameterAliases {
                     add(aliased)
@@ -177,8 +188,7 @@ extension SemanticModel {
             enclosing = symbol.containingSymbol
         }
 
-        let scope = compilation.getFileScope(tree)
-        for declared in scope.moduleSymbol.members {
+        for declared in scope.moduleSymbol.members where isAccessible(declared, from: context) {
             add(declared)
         }
 
@@ -207,6 +217,28 @@ extension SemanticModel {
         }
 
         return symbols
+    }
+
+    /// Whether code of this file written in 'context' may use a member: a
+    /// private one only inside its type, an internal one only in its module.
+    public fn isAccessible(_ member: Symbol, from context: Symbol?) -> Bool {
+        return Visibility.isAccessible(member, member.declaredAccessibility, from: context, compilation.getFileScope(tree), compilation)
+    }
+
+    /// What the code at a position is written in: the innermost declaration
+    /// around it that has a symbol.
+    public fn getEnclosingSymbol(_ position: Int) -> Symbol? {
+        let root = member ?? tree.root
+        var node = SemanticModel.findToken(root, position)?.parent
+        while let found = node {
+            if let symbol = declaredSymbol(found) {
+                return symbol
+            }
+
+            node = found == root ? none : found.parent
+        }
+
+        return none
     }
 
     /// The members a value of a type offers after a dot: its own, those it
@@ -514,6 +546,118 @@ extension SemanticModel {
         }
 
         return called
+    }
+
+    /// Which declaration a token names, whatever kind of name it is: what
+    /// getSymbolOrOperatorOfToken finds, or, of a label, the parameter, the
+    /// property or the payload's part it is for (getSymbolLabeled). What an
+    /// editor asks at a place; code that asks which value a name reads asks
+    /// getSymbolOfToken, for a label reads none.
+    public fn getDeclarationNamed(by token: SyntaxToken) -> Symbol? => getSymbolOrOperatorOfToken(token) ?? getSymbolLabeled(by: token)
+
+    /// What a label declares or is for: a parameter whose name is its label
+    /// or the label it has besides (ParameterSymbol.labeling), of a call, an
+    /// element access, a trailing closure and 'f(with:)'; a property, in a
+    /// call of the initializer the compiler makes of a struct's; a part of a
+    /// union case's payload, in a call and in a pattern. None for a token
+    /// that is no label.
+    public fn getSymbolLabeled(by token: SyntaxToken) -> Symbol? {
+        guard SemanticModel.isLabel(token), let parent = token.parent else {
+            return none
+        }
+
+        let model = modelFor(token.span.start)
+        if ParameterSyntax.cast(parent) != none {
+            return (declaredParameter(parent) ?? model.declaredParameter(parent))?.labeling as? LabelSymbol
+        }
+
+        guard var owner = Compilation.syntaxParent(parent) else {
+            return none
+        }
+
+        if ArgumentListSyntax.cast(owner) != none || PatternArgumentListSyntax.cast(owner) != none {
+            guard let above = Compilation.syntaxParent(owner) else {
+                return none
+            }
+
+            owner = above
+        }
+
+        guard let bound = model.getBoundNode(owner) else {
+            return none
+        }
+
+        if UnionCasePatternSyntax.cast(owner) != none {
+            return SemanticModel.casePattern(bound, owner).flatMap { SemanticModel.labeled($0.unionCase.payload, token.name) }
+        }
+
+        let taken = SemanticModel.unconverted(bound)
+        if let made = taken as? BoundUnionCaseConstruction {
+            return SemanticModel.labeled(made.unionCase.payload, token.name)
+        }
+
+        guard let function = (taken as? BoundIndexAccess)?.subscriptFunction ?? model.symbolOf(taken, owner) as? FunctionSymbol else {
+            return none
+        }
+
+        if function.functionKind == .Initializer, function.isSynthesized, let type = function.containingSymbol as? NamedTypeSymbol,
+            let field = type.originalDefinition.members(named: token.name).first(where: { $0 is FieldSymbol && !Binder.isStaticMember($0) }), function.parameters.contains(where: { $0.acceptedLabel == token.name }) {
+            return field
+        }
+
+        return SemanticModel.labeled(function.parameters, token.name)
+    }
+
+    /// Whether a token is a label by where it stands: before a parameter's
+    /// name, an argument, a labeled trailing closure or a part of a case's
+    /// pattern, or in 'f(with:)'.
+    public static fn isLabel(_ token: SyntaxToken) -> Bool {
+        guard let parent = token.parent else {
+            return false
+        }
+
+        let label = ParameterSyntax.cast(parent)?.label ?? ArgumentSyntax.cast(parent)?.nameToken ?? LabeledClosureSyntax.cast(parent)?.nameToken
+            ?? SubPatternSyntax.cast(parent)?.nameToken ?? ReferenceLabelSyntax.cast(parent)?.nameToken
+        return label == token
+    }
+
+    static fn labeled(_ parameters: ParameterSymbol[], _ label: String) -> Symbol? {
+        return parameters.first(where: { $0.acceptedLabel == label })?.labeling
+    }
+
+    /// The parameter a node declares, of a function that has a symbol
+    /// already.
+    fn declaredParameter(_ syntax: SyntaxNode) -> ParameterSymbol? {
+        var at = syntax.parent
+        while let node = at {
+            if let declared = declaredSymbol(node) {
+                return SemanticModel.parametersOf(declared).first(where: { $0.declarations.first == syntax }) as? ParameterSymbol
+            }
+
+            at = node.parent
+        }
+
+        return none
+    }
+
+    /// The case's pattern written at 'syntax', in what it is bound to, as
+    /// recordPattern finds a record's.
+    static fn casePattern(_ node: BoundNode, _ syntax: SyntaxNode) -> BoundUnionCasePattern? {
+        guard node.syntax == syntax else {
+            return none
+        }
+
+        if let found = node as? BoundUnionCasePattern {
+            return found
+        }
+
+        for child in node.children {
+            if let found = SemanticModel.casePattern(child, syntax) {
+                return found
+            }
+        }
+
+        return none
     }
 
     /// The field that a pattern's field names, in 'case Point { x: let a }'
@@ -901,13 +1045,14 @@ extension SemanticModel {
 
     /// Every place in this file that names one of the symbols of a family,
     /// which all have one name: each place is looked at once, however many
-    /// they are (#3139).
+    /// they are (#3139). With 'labels', those where a label is for one of
+    /// them too (getSymbolLabeled).
     ///
     /// A whole file's is searched where its text has the name, the nodes
     /// around no such place not walked (#703): a search of every file of a
     /// workspace for a name most of them have, as a method's often is, went
     /// through each of their tokens.
-    public fn findReferences(_ family: SymbolFamily) -> TextSpan[] {
+    public fn findReferences(_ family: SymbolFamily, labels: Bool = false) -> TextSpan[] {
         let name = family.name
         if name.isEmpty {
             return []
@@ -941,7 +1086,8 @@ extension SemanticModel {
             // '{ x }' in a pattern names the field and declares the local;
             // 'if let x' reads one 'x' and declares another.
             if family.contains(getSymbolOfToken(token)) || family.contains(symbolRead(byShorthand: token))
-                || SemanticModel.shorthandField(token) != none && family.contains(fieldNamed(by: token)) {
+                || SemanticModel.shorthandField(token) != none && family.contains(fieldNamed(by: token))
+                || labels && family.contains(getSymbolLabeled(by: token)) {
                 found.append(token.span)
             }
         }

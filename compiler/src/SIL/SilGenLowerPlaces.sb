@@ -2224,6 +2224,15 @@ extension FunctionLowering {
         return emit(BuiltinInst("or_Bool", .bool, [isClass, emit(BuiltinInst("metadata_equal", .bool, [metadata, emit(MetadataInst(.object))]))]))
     }
 
+    /// Whether a type, by its metadata, is an optional's, or an
+    /// existential's, which may hold one (#1386).
+    fn mayHoldOptional(_ metadata: SilValue) -> SilValue {
+        let kind = emit(BuiltinInst("metadata_kind", .int, [metadata]))
+        let optional = emit(BuiltinInst("cmp_eq_Int", .bool, [kind, emit(IntegerLiteralInst(.int, MetadataKind.Optional.value))]))
+        let existential = emit(BuiltinInst("cmp_eq_Int", .bool, [kind, emit(IntegerLiteralInst(.int, MetadataKind.Existential.value))]))
+        return emit(BuiltinInst("or_Bool", .bool, [optional, existential]))
+    }
+
     /// The box a borrowed existential or 'any Error' keeps its value in:
     /// an error is one itself, whose class has the error's type as its
     /// argument, as a box's has. An existential that may be one of another
@@ -2243,7 +2252,8 @@ extension FunctionLowering {
 
     /// 'x as? AnyObject' of an existential, an 'any Error', or a value of
     /// unspecialized code: the object, copied, where the value's dynamic
-    /// type is a class.
+    /// type is a class, or of an optional, at any depth, that of what it
+    /// holds (#2205).
     fn heldObjectCast(_ conversion: BoundConversion) -> SilValue? {
         if isExistential(conversion.operand.type) {
             return existentialDowncast(conversion)
@@ -2255,6 +2265,7 @@ extension FunctionLowering {
 
         var held = value
         var metadata: SilValue
+        var ownMetadata: SilValue? = none
         if isAnyError(conversion.operand.type) {
             metadata = emit(BuiltinInst("box_dynamic_type", .metadata, [value]))
             held = emit(BuiltinInst("box_held", SilGen.heldValue, [value]))
@@ -2264,6 +2275,7 @@ extension FunctionLowering {
                 return missing(conversion, "the cast from '\(conversion.operand.type.toDisplayString())' to 'AnyObject'")
             }
 
+            ownMetadata = opaqueMetadata
             metadata = emit(BuiltinInst("opaque_held_type", .metadata, [value, opaqueMetadata]))
             held = emit(BuiltinInst("opaque_held", SilGen.heldValue, [value, opaqueMetadata]))
         }
@@ -2286,6 +2298,20 @@ extension FunctionLowering {
         }
 
         current = no
+        if let own = ownMetadata, let opaque = value.type as? OpaqueType {
+            let holder = function.addBlock()
+            let plain = function.addBlock()
+            jump(CondBranchInst(mayHoldOptional(own), holder, [], plain, []))
+            current = holder
+            guard let found = opaqueBoxed(conversion, sub(conversion.operand.type), own, emit(CopyValueInst(value)), opaque) else {
+                return none
+            }
+
+            end(value)
+            branch(after, [owned(found)])
+            current = plain
+        }
+
         end(value)
         if let wrapped = optional {
             branch(after, [emit(EnumInst(wrapped, wrapped.caseIndex("None"), none))])

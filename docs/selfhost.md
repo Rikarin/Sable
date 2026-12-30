@@ -2870,6 +2870,12 @@ One from nothing took 189 s (230 s of processor) before and 144 s (203 s)
 after. What is left is reading the files and their keys, the declarations of
 the program, bound twice, and the lints' index of the names written.
 
+The compiler's `src/main.sb` is a module of its own now (`Command`), which
+starts what the module `Main` does (`src/Driver/CommandLine.sb`). While it was
+of `Main`, as the tests are, it could name what they declare, so the program
+without them was checked by itself. With it, a check from nothing costs 133 s
+of processor (50 s), and one after the edit above 14.2 s (12.4 s).
+
 ## What the C# compiler uses from .NET
 
 From reading `src/` (bin/ and obj/ left out), not from running it; counts

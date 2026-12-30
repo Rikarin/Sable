@@ -4567,10 +4567,13 @@ an error of `clean`, which then exits with 1 (#2313). `sable cache warm [--targe
 profile needs now: the runtime, and the standard library alone and with each
 module a program may import (`--import <Module>` for one set). With
 `--output <dir>` it writes them to `<dir>` instead: a release of the compiler
-carries the host's library alone (an entry per module set is 5–25 MB, too
-many to ship) in a `cache/` directory beside `sable`, which is read as
+carries the host's library alone, for the dev and the release profile (an
+entry per module set is 5–25 MB, too many to ship), in a `cache/` directory beside `sable`, which is read as
 prebuilt and never written (`tools/release/package.sh`), so a first build
-on a fresh machine compiles only the program. Another target's entries are
+on a fresh machine compiles only the program, and the library where the
+program imports a module of it that Sable.Core does not. The release
+profile's is `-O3` with ThinLTO, which is what a package's release build is
+unless its manifest says otherwise. Another target's entries are
 made in the user's cache on first use.
 
 **The same bytes.** A release build of a package is the same, byte for byte,

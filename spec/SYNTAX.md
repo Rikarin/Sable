@@ -3871,6 +3871,7 @@ actor Counter {
 `async let` is a statement, not an expression: it starts a child task bound to
 the enclosing scope. Its value is the child's work, which may await and throw
 without saying so; reading the name awaits it, and tries when it may throw.
+Each read copies the value, so it may not be of a `@noncopy` type (S3204).
 A child never read, or left behind by a `return` or a throw, is canceled and
 awaited as the scope ends.
 

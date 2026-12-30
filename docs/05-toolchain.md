@@ -2332,10 +2332,10 @@ directories named) run the program where it runs (`DeviceRun`):
   certificate by Xcode, and is not run here.
 - Android: the executable is pushed to `/data/local/tmp` and run by `adb
   shell`, whose status is the program's, on `ANDROID_SERIAL` or the first
-  device adb lists — an emulator booted with `emulator -avd <name>
-  -no-window`. A device that does not run the target's ABI
-  (`ro.product.cpu.abilist`: `arm64-v8a`, `x86_64`) is said, with the
-  target that it does run.
+  device adb lists that runs the target's ABI (`ro.product.cpu.abilist`:
+  `arm64-v8a`, `x86_64`) — an emulator booted with `emulator -avd <name>
+  -no-window`. Where none does, each is said with what it runs, and the
+  target to build for it where there is one.
 - WASI (not a phone, but run as one is): the module is run by wasmtime
   (`WASMTIME`, or on the path) with this directory (`--dir=.`), the network
   and name lookups (`-S inherit-network=y,allow-ip-name-lookup=y`), and

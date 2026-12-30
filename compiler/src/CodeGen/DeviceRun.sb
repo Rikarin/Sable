@@ -85,15 +85,9 @@ public struct DeviceRun {
                 return (none, "running for Android needs adb: the SDK's platform-tools (ANDROID_HOME), on the path, or named with ADB")
             }
 
-            let (chosen, problem) = DeviceRun.androidDevice(adb)
+            let (chosen, problem) = DeviceRun.androidDevice(adb, target, named: Environment.variable("ANDROID_SERIAL") ?? "")
             guard let serial = chosen else {
-                return (none, problem ?? "running for Android needs a device or a booted emulator that adb lists: 'emulator -avd <name> -no-window', or name it with ANDROID_SERIAL")
-            }
-
-            let abis = DeviceRun.androidAbis(adb, serial)
-            let wanted = DeviceRun.androidAbi(target)
-            if !abis.isEmpty && !abis.contains(wanted) {
-                return (none, "\(serial) runs \(abis.joined(separator: ", ")), not \(wanted): build for \(abis[0] == "x86_64" ? "x86_64" : "aarch64")-linux-android")
+                return (none, problem)
             }
 
             return DeviceRun.runOnAndroid(adb, serial, executable, arguments, environment, capture)
@@ -453,33 +447,69 @@ public struct DeviceRun {
         return DeviceRun.onPath("adb")
     }
 
-    /// The device to run on: '$ANDROID_SERIAL', else the first that 'adb
-    /// devices' lists as ready, an emulator or a phone; none for none, with
-    /// why where adb did not say.
-    public static fn androidDevice(_ adb: String) -> (String?, String?) {
-        if let named = Environment.variable("ANDROID_SERIAL"), !named.isEmpty {
-            return (named, none)
-        }
-
-        let (exitCode, output, said) = DeviceRun.ran(adb, ["devices"])
-        if exitCode != 0 {
-            return (none, "adb could not list the devices:\n\(output)\(said)")
-        }
-
-        var first = true
-        for line in output.split("\n", maxSplits: .max, omittingEmpty: false) {
-            if first {
-                first = false
-                continue
+    /// The device to run 'target''s program on: 'named' ($ANDROID_SERIAL),
+    /// else the first that 'adb devices' lists as ready, an emulator or a
+    /// phone, and that runs the target's ABI (#2320). None, with why, where
+    /// there is none.
+    public static fn androidDevice(_ adb: String, _ target: NativeTarget, named: String) -> (String?, String?) {
+        var ready = [named]
+        if named.isEmpty {
+            let (exitCode, output, said) = DeviceRun.ran(adb, ["devices"])
+            if exitCode != 0 {
+                return (none, "adb could not list the devices:\n\(output)\(said)")
             }
 
+            ready = DeviceRun.readyDevices(output)
+        }
+
+        // No more are asked than it takes to find one.
+        var asked: (serial: String, abis: String[])[] = []
+        for serial in ready {
+            let abis = DeviceRun.androidAbis(adb, serial)
+            if abis.contains(DeviceRun.androidAbi(target)) {
+                return (serial, none)
+            }
+
+            asked.append((serial: serial, abis: abis))
+        }
+
+        // One that does not say what it runs is tried.
+        if let silent = asked.first(where: { $0.abis.isEmpty }) {
+            return (silent.serial, none)
+        }
+
+        return (none, DeviceRun.noDevice(asked, target))
+    }
+
+    /// The serials 'adb devices' lists as ready: what follows its heading, a
+    /// serial and its state on each line.
+    public static fn readyDevices(_ output: String) -> String[] {
+        var ready: String[] = []
+        for line in output.split("\n", maxSplits: .max, omittingEmpty: false).dropFirst(1) {
             let parts = line.trimmed().split("\t", maxSplits: .max, omittingEmpty: false)
             if parts.count == 2 && parts[1] == "device" {
-                return (parts[0], none)
+                ready.append(parts[0])
             }
         }
 
-        return (none, none)
+        return ready
+    }
+
+    /// Why no device of those asked runs the target's program: what each
+    /// runs, and the target to build for, where there is one it runs.
+    public static fn noDevice(_ asked: (serial: String, abis: String[])[], _ target: NativeTarget) -> String {
+        if asked.isEmpty {
+            return "running for Android needs a device or a booted emulator that adb lists: 'emulator -avd <name> -no-window', or name it with ANDROID_SERIAL"
+        }
+
+        let wanted = DeviceRun.androidAbi(target)
+        let other = wanted == "x86_64" ? "arm64-v8a" : "x86_64"
+        let lines = asked.map { device in
+            let advice = device.abis.contains(other) ? "build for \(other == "x86_64" ? "x86_64" : "aarch64")-linux-android" : "there is no target for it"
+            return "\(device.serial) runs \(device.abis.joined(separator: ", ")), not \(wanted): \(advice)"
+        }
+
+        return lines.count == 1 ? lines[0] : "no device adb lists runs \(wanted):\n  \(lines.joined(separator: "\n  "))"
     }
 
     /// The Android ABI a target's code is, as an APK's 'lib/' and a device's

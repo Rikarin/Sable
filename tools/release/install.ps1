@@ -59,6 +59,39 @@ param(
         [Console]::Error.WriteLine($message)
     }
 
+    # What Invoke-WebRequest answers for the address. What the network or the
+    # server failed at is asked for again, a few times; not what the server
+    # refuses (a 404, for which it fails with $missing), as it would again.
+    function Request([string] $missing, [string] $uri, [hashtable] $options) {
+        foreach ($wait in 2, 4, 8, 0) {
+            try {
+                $answer = Invoke-WebRequest -UseBasicParsing -Uri $uri @options
+                # Windows PowerShell 5.1 takes a file that was cut short.
+                $length = "$($answer.Headers["Content-Length"])"
+                if ($options.OutFile -and $length -and (Get-Item -LiteralPath $options.OutFile).Length -ne [long] $length) {
+                    throw "the connection was closed before the end of the file"
+                }
+
+                return $answer
+            } catch {
+                $reason = $_.Exception.GetBaseException().Message
+                $status = if ($_.Exception.Response) { [int] $_.Exception.Response.StatusCode } else { 0 }
+            }
+
+            if ($status -eq 404) {
+                Fail $missing
+            }
+
+            $refused = $status -ge 400 -and $status -lt 500 -and $status -ne 408 -and $status -ne 429
+            if ($refused -or $wait -eq 0) {
+                Fail "the download of $uri failed: $reason"
+            }
+
+            Say "The download of $uri failed ($reason): trying again in $wait seconds"
+            Start-Sleep -Seconds $wait
+        }
+    }
+
     $repository = if ($env:SABLE_REPOSITORY) { $env:SABLE_REPOSITORY } else { "Rikarin/Sable" }
     # As sable finds it: SABLE_HOME, else .sable in the user's profile.
     $sableHome = if ($env:SABLE_HOME) { $env:SABLE_HOME } else { Join-Path ([Environment]::GetFolderPath("UserProfile")) ".sable" }
@@ -102,7 +135,7 @@ param(
             if (-not $Version) {
                 # The latest release's tag, from where github.com/…/releases/latest
                 # redirects to: no API call, so no rate limit.
-                $response = Invoke-WebRequest -Method Head -UseBasicParsing -Uri "https://github.com/$repository/releases/latest"
+                $response = Request "cannot find the latest release of $repository" "https://github.com/$repository/releases/latest" @{ Method = "Head" }
                 $final = if ($response.BaseResponse.ResponseUri) { $response.BaseResponse.ResponseUri } else { $response.BaseResponse.RequestMessage.RequestUri }
                 $latest = "$final"
                 if ($latest -notmatch "/tag/v([^/]+)$") {
@@ -116,18 +149,9 @@ param(
             $base = "https://github.com/$repository/releases/download/v$Version"
             Say "Downloading sable $Version for $rid"
             $Archive = Join-Path $temporary "$name.tar.gz"
-            try {
-                Invoke-WebRequest -UseBasicParsing -Uri "$base/$name.tar.gz" -OutFile $Archive
-            } catch {
-                Fail "no $name.tar.gz in release v$Version of $repository"
-            }
-
+            Request "no $name.tar.gz in release v$Version of $repository" "$base/$name.tar.gz" @{ OutFile = $Archive; PassThru = $true } | Out-Null
             $sums = Join-Path $temporary "SHA256SUMS"
-            try {
-                Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS" -OutFile $sums
-            } catch {
-                Fail "no SHA256SUMS in release v$Version of $repository"
-            }
+            Request "no SHA256SUMS in release v$Version of $repository" "$base/SHA256SUMS" @{ OutFile = $sums; PassThru = $true } | Out-Null
 
             $expected = Get-Content -LiteralPath $sums |
                 ForEach-Object { $fields = -split $_; if ($fields.Count -eq 2 -and $fields[1].TrimStart("*") -eq "$name.tar.gz") { $fields[0] } } |

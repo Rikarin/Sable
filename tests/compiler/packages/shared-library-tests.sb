@@ -666,6 +666,83 @@ print("small" if os.path.getsize(sys.argv[1]) < 100_000 else "large")
 // The library is made with other settings than a package's, optimized.
 sable build main.sb -O2 --shared-libraries -o one
 $ ./one
+// An async function of the library with an instance here: its frame is made as
+// large as the library's body needs, so nothing after it is written (#6706).
+sable build frames.sb -O2 --shared-libraries -o two
+$ ./two
+//--- frames.sb
+module Main
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net
+import Sable.Text
+
+let mark: U64 = 0x5A5A5A5A5A5A5A5A
+
+fn filled(_ count: Int) -> U64[] {
+    var all: U64[] = []
+    all.reserveCapacity(count)
+    for _ in 0..<count {
+        all.append(mark)
+    }
+
+    return all
+}
+
+fn reading(_ socket: String, waits: Bool) throws {
+    let line = "hello\n".utf8.toArray()
+    _ = try Thread.blockOn {
+        let stream = try await UnixStream.connect(socket)
+        try await stream.write(line)
+        if !waits {
+            stream.close()
+            return "opened\n"
+        }
+
+        var heard: U8[] = []
+        while !heard.contains(10) {
+            let more = try await stream.read(upTo: 4096)
+            if more.isEmpty { break }
+            heard.append(contentsOf: more)
+        }
+
+        stream.close()
+        return .fromUtf8Lossy(heard)
+    }
+}
+
+fn main() {
+    // Its connections wait to be accepted, and none is.
+    let listener = try! UnixListener.bind("s.sock", replacing: true)
+    var kept: U64[][] = []
+    for _ in 0..<40 {
+        for size in 80..<129 {
+            kept.append(filled(size))
+        }
+    }
+
+    // Every other goes, so that what comes has neighbors.
+    var held: U64[][] = []
+    for (at, each) in kept.enumerated() where at % 2 == 0 {
+        held.append(each)
+    }
+
+    kept = []
+    for _ in 0..<20 {
+        try! reading("s.sock", waits: false)
+    }
+
+    listener.close()
+    var wrong = 0
+    for each in held {
+        if each.contains(where: { $0 != mark }) {
+            wrong += 1
+        }
+    }
+
+    print("\(wrong) of \(held.count) arrays changed")
+}
 //--- main.sb
 module App
 

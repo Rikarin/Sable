@@ -2120,7 +2120,7 @@ class LspSession:
 
     def run(self, script, timeout):
         """Plays the session; returns the output, the problems found and the exit status."""
-        out, problems, exited = [], [], False
+        out, problems, exited, alone = [], [], False, False
         decoder = json.JSONDecoder()
 
         def tail(rest):
@@ -2159,6 +2159,11 @@ class LspSession:
         def path(relative):
             return os.path.join(self.cwd, *relative.split("/"))
 
+        if "{ended-process}" in script:
+            # Held until the session is over, so that Windows gives its id to no other.
+            gone = subprocess.Popen([self.sable, "--version"], env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            gone.wait()
+            script = script.replace("{ended-process}", str(gone.pid))
         started = time.monotonic()
         try:
             for line in script.splitlines():
@@ -2269,6 +2274,14 @@ class LspSession:
                 elif word == "check":
                     # The program as it is, for another target.
                     out.extend(line.replace("after:", f"for {rest}:", 1) for line in self.checked(self.edited, "--target", rest))
+                elif word == "ended":
+                    # The server ends by itself, its input still open.
+                    try:
+                        out.append(f"the server ended with status {self.process.wait(timeout=LSP_PATIENCE)}")
+                    except subprocess.TimeoutExpired:
+                        problems.append("session: the server did not end")
+                    alone = True
+                    break
                 elif word == "raw":
                     self.write(raw=json.loads(rest).encode("utf-8"))
                 else:
@@ -2283,7 +2296,8 @@ class LspSession:
                 self.process.stdin.close()
             except OSError:
                 pass
-            status = self.process.wait(timeout=30)
+            # What an 'ended' shows is not shown again.
+            status = 0 if alone else self.process.wait(timeout=30)
         except subprocess.TimeoutExpired:
             problems.append("session: the server did not exit")
             status = None

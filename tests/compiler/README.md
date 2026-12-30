@@ -292,6 +292,7 @@ of these (a line starting `//` is a comment):
 | `run` | `sable run` of the case's package and of the copy: whether they print the same |
 | `check <target>` | what `sable check --target <target>` says of the program as the last edit left it |
 | `raw "<text>"` | the text written to the server as it is, unframed |
+| `ended` | the server ends by itself, its input still open: with what status. The session's last line |
 
 A pattern is JSON that a message matches when it has what the pattern has:
 an object, each of its keys (`null` for a key absent or null); an array,
@@ -304,7 +305,8 @@ object of those keys alone: `result.items[label=x,sum][].label`. A string
 request `<id>` (a completion item to resolve, a hierarchy's item).
 
 `{case-uri}` and `{root-uri}` in the session are the file URIs of the
-case's directory and the repository. A request of the server's (to watch
+case's directory and the repository, and `{ended-process}` is the id of a
+process that has ended. A request of the server's (to watch
 files, to apply an edit) is answered with a null result, as an editor
 would. A session that sends no `exit` ends with `shutdown` and `exit`,
 whose answers are not shown. A request not answered, or a `wait` or `log`

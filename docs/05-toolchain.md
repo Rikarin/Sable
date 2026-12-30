@@ -6226,7 +6226,9 @@ A Windows program or DLL is linked by lld in the process
 (`SableLlvmLink`, `LlvmCompile.link`): the arguments clang's driver is given
 are made lld-link's as clang 23 makes them (`clang -###`: the output, the
 static C runtime's and `oldnames` default libraries, `-nologo`, `-debug`
-for `-g`, `-dll` and its import library, `-Wl,` taken off), and lld-link
+for `-g`, `-dll` and its import library, `-Wl,` taken off, and with `-flto`
+the link's optimizer's level, `-opt:lldlto=`, as ld64.lld's `--lto-O` and
+ld.lld's `-plugin-opt=O` say it: the build's own), and lld-link
 finds Visual Studio's libraries and the Windows SDK itself. Any argument it
 does not know leaves the link to clang. ThinLTO's link is lld's own, in
 the process. The link runs in its directory: one at a time, the

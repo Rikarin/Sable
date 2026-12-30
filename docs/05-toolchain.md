@@ -312,7 +312,9 @@ under another name: where the type derives `Serializable`, with
 where it derives `Debug` or `Validatable`, is `@reflectable`, or has a
 generator's attribute, a package's own among them, it is refused, as the names
 would be other ones there. The text `"\(value)"` gives of a type that derives
-no `Debug` has the new name.
+no `Debug` has the new name. A struct that is made with its properties gets
+the initializer it had of its own written, so that the labels stay, and
+`Point { x: 1 }` becomes `Point(x: 1)` (#4455).
 
 *For a coding agent*, in place of what it would do with text:
 

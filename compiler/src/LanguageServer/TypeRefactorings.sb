@@ -786,6 +786,82 @@ extension LanguageServer {
         return kept
     }
 
+    /// The initializer a struct has of its own, written where something
+    /// gives it a property that is to be stored under another name, so that
+    /// it still takes it under its own (#4455), and where it goes in the
+    /// property's document. 'Point { x: 1 }' becomes a call of it, as it
+    /// would name what is stored.
+    fn keepMemberwise(_ place: RefactoringPlace, _ plan: EditPlan, _ type: NamedTypeSymbol, _ field: FieldSymbol, _ storage: String) throws(LspError) -> (span: TextSpan, text: String)? {
+        guard type.typeKind == .Struct, let made = type.members(named: "init").compactMap({ $0 as? FunctionSymbol }).first, made.declarations.isEmpty, let node = type.declarations.first,
+            let index = made.parameters.firstIndex(where: { $0.name == field.name }) else {
+            return none
+        }
+
+        var records: (source: CodeSource, syntax: RecordExpressionSyntax)[] = []
+        let known = try unnamedCounterparts(place.snapshot, place.analysis, made)
+        for source in LanguageServer.sources(known.map { $0.analysis }, mentioning: field.name) {
+            let same = known.first(where: { $0.analysis === source.analysis })!.symbol.containingSymbol
+            for each in source.tree.root.descendantNodes() {
+                if let record = RecordExpressionSyntax.cast(each), let named = source.modelOf(each).getTypeOf(each) as? NamedTypeSymbol, named.originalDefinition === same, record.fields.contains(where: { $0.nameToken.name == field.name }) {
+                    records.append((source: source, syntax: record))
+                }
+            }
+        }
+
+        let isGiven = try calls(place.snapshot, place.analysis, made).calls.contains(where: { call in
+            LanguageServer.arguments(call).map({ index < $0.count && $0[index] != none }) ?? true
+        })
+
+        if records.isEmpty && !isGiven {
+            return none
+        }
+
+        if let parts = GeneratorRequests.typeParts(node) {
+            try LanguageServer.refuseConditional(place, node, parts, "an initializer")
+        }
+
+        guard let written = LanguageServer.initializer(place.analysis, place.document, node, access: LanguageServer.accessOf(made), tag: "initializer", storage: (field: field, name: EditPlan.using("storage", storage))) else {
+            throw place.no("the initializer '\(type.name)' is made with cannot be written")
+        }
+
+        plan.names.insert(type.name)
+        LanguageServer.standForInitializers(plan, place.analysis, of: type, "initializer")
+
+        // A call's arguments are in the order of the parameters.
+        for (source, record) in records {
+            let order = record.fields.map { each in
+                made.parameters.firstIndex(where: { $0.name == each.nameToken.name }) ?? -1
+            }
+
+            if order != order.sorted() {
+                throw place.no("the fields at \(source.place(record.node)) are in another order than an initializer takes them in")
+            }
+
+            let text = source.tree.text
+            let open = record.openBraceToken.span
+            let close = record.closeBraceToken.span
+            let last = record.fields.map({ $0.node.span.end }).last ?? open.end
+            let first = record.fields.map({ $0.node.span.start }).first ?? close.start
+            let isBlank = { (span: TextSpan) in
+                !span.of(text).contains(where: { $0 != ' ' })
+            }
+
+            let before = TextSpan(from: record.type.node.span.end, to: open.start)
+            let after = TextSpan(from: open.end, to: first)
+            let behind = TextSpan(from: last, to: close.start)
+            plan.change(source.document, source.inDocument(TextSpan(from: isBlank(before) ? before.start : open.start, to: isBlank(after) ? first : open.end)), "(")
+            plan.change(source.document, source.inDocument(TextSpan(from: isBlank(behind) && !record.fields.isEmpty ? last : close.start, to: close.end)), ")")
+
+            // A field's name is an argument's label now, and names nothing.
+            for each in record.fields {
+                let label = SyntaxFacts.writtenMember(each.nameToken.name)
+                plan.change(source.document, source.inDocument(each.nameToken.span), label + (each.expression == none ? ": \(each.nameToken.text)" : ""))
+            }
+        }
+
+        return written
+    }
+
     fn encapsulateField(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
         guard let (syntax, field, type) = LanguageServer.storedAt(place), field.declaredAccessibility != .Private, let keyword = syntax.letOrVarKeyword, let binding = BindingPatternSyntax.cast(syntax.declarator.pattern.node) else {
             return none
@@ -809,6 +885,7 @@ extension LanguageServer {
         let document = place.document
         let plan = EditPlan()
         plan.names.insert(field.name)
+        let initializer = place.offering || field.isStatic ? none : try keepMemberwise(place, plan, type, field, storage)
         let own = LanguageServer.indentAt(document, syntax.node.span.start)
         let margin = LanguageServer.spaces(own)
         let isStatic = field.isStatic
@@ -836,7 +913,17 @@ extension LanguageServer {
             plan.insert(document, whole.start, stored)
         }
 
-        plan.change(document, TextSpan(from: syntax.node.span.start, to: end), (isDocumented ? "" : stored) + computed)
+        // The initializer goes behind the last property, which may be this one.
+        var behind = ""
+        if let made = initializer {
+            if made.span.start == end {
+                behind = made.text
+            } else {
+                plan.change(document, made.span, made.text)
+            }
+        }
+
+        plan.change(document, TextSpan(from: syntax.node.span.start, to: end), (isDocumented ? "" : stored) + computed + behind)
 
         // An initializer sets what is stored.
         for node in document.file.root.descendantNodes() where InitDeclarationSyntax.cast(node) != none && place.analysis.compilation.getDeclaredSymbol(node)?.containingSymbol === type {

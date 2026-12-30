@@ -175,7 +175,11 @@ dependency or a tool is an error of the manifest. A package's build script sees
 the generators of its build-dependencies and of what those hand on.
 
 The error of an attribute no generator the package sees answers to (S3092) names
-the package it depends on, however far down, that has one.
+the package it depends on, however far down, that has one. An attribute only a
+dev-dependency's generators answer to is one in the files under `tests/` and
+`benches/` and in doc examples alone: in any other file it is S3092 too, in every
+command, for `sable build` runs none of these generators, and the program would
+be without what they write.
 
 A generator is given the declarations that carry its attribute:
 

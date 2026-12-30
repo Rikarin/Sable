@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The Debug test profile goes on past a package without tests.
 - **Run** and **Debug** above `main` in `src/bin/tool.sb` run that program; on another file of a
   package with several, they ask which.
 - Debugging starts the program the build says it made: that of a workspace's member, of a target with

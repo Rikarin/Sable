@@ -247,8 +247,12 @@ async function debugTests(controller, packages, request, token) {
   const run = controller.createTestRun(request);
   try {
     for (const [root, tests] of selectedTests(packages, request)) {
-      if (token.isCancellationRequested || tests.length === 0) {
+      if (token.isCancellationRequested) {
         break;
+      }
+
+      if (tests.length === 0) {
+        continue;
       }
 
       const harness = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "sable-debug-")), "harness");

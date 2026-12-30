@@ -1489,3 +1489,29 @@ test("Run and Debug on the entry file of one of several programs run that one, a
   await recorded.commands.get("sable.build")(Uri.file(at("bin", "tool.sb")));
   assert.deepEqual(recorded.executedTasks.pop().execution.args, ["build"]);
 });
+
+/** A package whose `sable` lists the tests named, and builds a harness of them. */
+function debuggable(directory, names) {
+  return answering(directory, {
+    test: `if (args.includes("--list")) {
+  for (const name of ${JSON.stringify(names)}) {
+    print({ type: "test", name, file: "tests/a.sb", line: 1, suite: "T", tags: [] });
+  }
+} else {
+  fs.writeFileSync(args[args.indexOf("--output") + 1], "");
+}`,
+  });
+}
+
+test("debugging the tests of several packages passes one without tests by", async () => {
+  const root = tree({ "a/package.sb": PACKAGE, "b/package.sb": PACKAGE });
+  debuggable(path.join(root, "a"), []);
+  debuggable(path.join(root, "b"), ["T.one", "T.two"]);
+  const { modules, recorded } = load({ folders: [root], settings: { "sable.path": process.execPath } });
+  modules.testing.register(context(root));
+  const [controller] = recorded.controllers;
+  await controller.resolveHandler(undefined);
+  await controller.profiles.find((p) => p.kind === 2).handler({ include: undefined, exclude: [] }, cancellation().token);
+  assert.deepEqual(recorded.started.map((s) => s.configuration.args[1]), ["T.one", "T.two"]);
+  assert.ok(controller.runs[0].ended);
+});

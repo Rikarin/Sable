@@ -4404,7 +4404,8 @@ is copied to an aligned place and back. On an `@inline_layout` struct,
 `@align(n)` puts the struct at a multiple of `n` from the start of a value
 that holds it, and rounds its fixed part up to one.
 
-User-defined attributes are declared as structs conforming to `Attribute` and
+User-defined attributes are declared as structs conforming to `Attribute`,
+itself or through a protocol that refines it, and
 are readable through reflection on `@reflectable` types:
 
 ```sable whole
@@ -4422,7 +4423,9 @@ for route in TypeInfo.of(Users.self).attributes(of: Route.self) { print(route.pa
 
 The attribute's arguments are checked as a call to one of the struct's
 initializers would be, and are constants — literals, cases, and arrays and
-tuples of them (S3511). One may be written on any declaration, and more than
+tuples of them (S3511), whose arithmetic is worked out as a `const`'s is
+(S3201). An attribute is named as a type is: by an alias, or with its module's
+or its outer type's name before it, `@Web.Route("/users")`. One may be written on any declaration, and more than
 once; on a `@reflectable` type, `attributes(of:)` gives the values of those
 of one type in the order written. A name that is neither in this table nor
 such a struct, or `@derive` and `@indirect`, nor, on a

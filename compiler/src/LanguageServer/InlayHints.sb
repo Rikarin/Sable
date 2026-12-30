@@ -406,7 +406,7 @@ extension LanguageServer {
         _ document: LspDocument, _ model: SemanticModel, _ declaration: SyntaxNode, _ start: Int, _ end: Int, _ summaries: RootSummaries?, _ kinds: InlayHintKinds,
         _ hints: inout JsonValue[]
     ) {
-        var localRoots: (local: LocalSymbol, roots: Set<String>)[] = []
+        var localRoots: (local: LocalSymbol, roots: LocalRoots)[] = []
         for node in declaration.descendantNodes() {
             guard let statement = LocalDeclarationStatementSyntax.cast(node), let bound = model.getBoundNode(node) as? BoundLocalDeclaration else {
                 continue
@@ -435,15 +435,8 @@ extension LanguageServer {
                 ]))
             }
 
-            if kinds.roots && holdsReference, let rootedIn = localRoots.first(where: { $0.local === local }), !rootedIn.roots.isEmpty {
-                var names: String[] = []
-                for name in rootedIn.roots {
-                    names.append(name)
-                }
-
-                names.sort(by: { compareText($0, $1) < 0 })
-                hints.append(LanguageServer.rootHint(document, binding.identifier.span.end, names,
-                    "'\(local.name)' refers into \(LanguageServer.quotedNames(names)), and may not be used once " + (names.count == 1 ? "it is" : "they are") + " gone"))
+            if kinds.roots && holdsReference, let rootedIn = localRoots.first(where: { $0.local === local }), let tooltip = rootedIn.roots.tooltip(local.name) {
+                hints.append(LanguageServer.rootHint(document, binding.identifier.span.end, rootedIn.roots.sorted, tooltip))
             }
         }
     }
@@ -590,13 +583,13 @@ extension LanguageServer {
     /// would see it in the front end: the variable a place starts from,
     /// through fields, joins, other references and — by their summaries —
     /// calls.
-    static fn rootsOf(_ expression: BoundExpression, _ locals: (local: LocalSymbol, roots: Set<String>)[], _ summaries: RootSummaries?) -> Set<String> {
-        var roots = Set<String>()
+    static fn rootsOf(_ expression: BoundExpression, _ locals: (local: LocalSymbol, roots: LocalRoots)[], _ summaries: RootSummaries?) -> LocalRoots {
+        var roots = LocalRoots()
         LanguageServer.walkRoots(expression, locals, summaries, &roots)
         return roots
     }
 
-    static fn walkRoots(_ given: BoundExpression?, _ locals: (local: LocalSymbol, roots: Set<String>)[], _ summaries: RootSummaries?, _ roots: inout Set<String>) {
+    static fn walkRoots(_ given: BoundExpression?, _ locals: (local: LocalSymbol, roots: LocalRoots)[], _ summaries: RootSummaries?, _ roots: inout LocalRoots) {
         guard let node = given else {
             return
         }
@@ -609,25 +602,24 @@ extension LanguageServer {
             }
         } else if let access = node as? BoundLocalAccess {
             if let through = locals.first(where: { $0.local === access.local }) {
-                for name in through.roots {
-                    roots.insert(name)
-                }
+                roots.formUnion(through.roots)
             } else {
-                roots.insert(access.local.name)
+                roots.names.insert(access.local.name)
             }
         } else if let parameter = node as? BoundParameterAccess {
-            roots.insert(parameter.parameter.name)
+            roots.names.insert(parameter.parameter.name)
         } else if node is BoundSelfAccess {
-            roots.insert("self")
+            roots.names.insert("self")
         } else if let field = node as? BoundFieldAccess {
             if let receiver = field.receiver {
                 if receiver.type.isReferenceType {
-                    roots.insert("heap")
+                    roots.inObject = true
                 } else {
                     LanguageServer.walkRoots(receiver, locals, summaries, &roots)
                 }
             } else {
-                roots.insert("self")
+                // A global or a static property: 'x' for 'self.x' has 'self'.
+                roots.inStatic = true
             }
         } else if let conditional = node as? BoundConditional {
             LanguageServer.walkRoots(conditional.whenTrue, locals, summaries, &roots)
@@ -659,6 +651,54 @@ extension LanguageServer {
                 }
             }
         }
+    }
+}
+
+/// What a local reference refers into.
+struct LocalRoots {
+    /// The variables whose storage it is in.
+    var names = Set<String>()
+
+    /// It may be into an object's field, or a global or static property,
+    /// none of which ends with a variable.
+    var inObject: Bool = false
+    var inStatic: Bool = false
+
+    mutating fn formUnion(_ other: LocalRoots) {
+        for name in other.names {
+            names.insert(name)
+        }
+
+        inObject = inObject || other.inObject
+        inStatic = inStatic || other.inStatic
+    }
+
+    /// The variables in order.
+    var sorted: String[] {
+        get {
+            var all = names.map({ $0 }).toArray()
+            all.sort(by: { compareText($0, $1) < 0 })
+            return all
+        }
+    }
+
+    /// What the hint of a reference says; none where nothing is known of it.
+    fn tooltip(_ name: String) -> String? {
+        var others: String[] = []
+        if inObject {
+            others.append("an object on the heap, which is kept while the function runs")
+        }
+
+        if inStatic {
+            others.append("static storage, which is never gone")
+        }
+
+        if names.isEmpty {
+            return others.isEmpty ? none : "'\(name)' refers into \(others.joined(separator: ", or into "))"
+        }
+
+        let also = others.isEmpty ? "" : "; or into " + others.joined(separator: ", or into ")
+        return "'\(name)' refers into \(LanguageServer.quotedNames(sorted)), and may not be used once " + (names.count == 1 ? "it is" : "they are") + " gone" + also
     }
 }
 

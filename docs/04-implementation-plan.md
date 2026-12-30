@@ -3406,7 +3406,8 @@ member at a time.
   (`SilFunction.ResultRoots`, read from a separate lowering so the server's
   compilation is not held); and on a local reference, what it refers into
   (`let q = &p` shows `roots(p)`), worked out in the front end through
-  fields, joins, other references and calls by those summaries. Lowering runs
+  fields, joins, other references and calls by those summaries: `roots()`
+  where that is only an object or static storage (#4448). Lowering runs
   only when the requested range has a function returning a reference or a `&`.
 
 The semantic model grew what an editor needs (`SemanticModel.Tooling.cs`,

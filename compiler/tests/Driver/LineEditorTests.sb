@@ -40,11 +40,18 @@ fn typed(_ text: String) -> KeyEvent[] {
     return keys
 }
 
+/// Text, and what is pressed after it.
+fn typed(_ text: String, then more: KeyEvent[]) -> KeyEvent[] {
+    var keys = typed(text)
+    keys.append(contentsOf: more)
+    return keys
+}
+
 fn pressed(_ key: Key) -> KeyEvent => KeyEvent(key)
 
 fn withControl(_ c: Char) -> KeyEvent => KeyEvent(.Character(c), modifiers: .control)
 
-fn lineEditor(_ script: KeyScript, _ complete: @escaping (String) -> String[] = { _ in [] }, columns: Int = 80, rows: Int = 24) -> LineEditor =>
+fn lineEditor(_ script: KeyScript, _ complete: @escaping (String, String) -> String[] = { _, _ in [] }, columns: Int = 80, rows: Int = 24) -> LineEditor =>
     LineEditor({ script.read() }, { script.written.append($0) }, complete, size: { (columns: columns, rows: rows) })
 
 fn readLineOf(_ editor: LineEditor) -> String? => editor.readLine("> ").line
@@ -94,7 +101,7 @@ fn recallsEarlierLinesAndTheOneBeingWritten() {
 @test
 fn tabCompletesAName() {
     let names = ["total", "twice", "print"]
-    let complete = { (start: String) in
+    let complete = { (start: String, before: String) in
         names.filter({ $0.hasPrefix(start) })
     }
 
@@ -111,6 +118,48 @@ fn tabCompletesAName() {
     expect(readLineOf(lineEditor(script, complete)) == "t")
     let written = script.written.build()
     expect(written.contains("total  twice"), written)
+}
+
+/// A command's colon is of the word Tab completes, a type's is not (#4566).
+@test
+fn tabCompletesATypeAfterAColon() {
+    let complete = { (start: String, before: String) in
+        ["Int", ":type"].filter({ $0.hasPrefix(start) })
+    }
+
+    for (given, completed) in [("let a:In", "let a:Int "), ("let a: In", "let a: Int "), (":t", ":type "), ("  :t", "  :type "), ("f(x:t", "f(x:t")] {
+        let keys = typed(given, then: [pressed(.Tab), pressed(.Enter)])
+        expect(readLineOf(lineEditor(KeyScript(keys), complete)) == completed)
+    }
+
+    // A line that goes on with an entry is no command.
+    let keys = typed(":t", then: [pressed(.Tab), pressed(.Enter)])
+    expect(lineEditor(KeyScript(keys), complete).readLine(". ", continues: true).line == ":t")
+}
+
+/// As in code that is pasted.
+@test
+fn tabBeforeAnyWordIndents() {
+    let complete = { (start: String, before: String) in ["and", "as"] }
+    var keys = [pressed(.Tab)]
+    keys.append(contentsOf: typed("a", then: [pressed(.Home), pressed(.Tab), pressed(.Enter)]))
+    let script = KeyScript(keys)
+    expect(readLineOf(lineEditor(script, complete)) == "        a")
+    expect(!script.written.build().contains("and  as"))
+}
+
+@test
+fn tabCompletesAModuleAfterImport() {
+    let session = ReplSession([], ReplCommand.settings(), none, none, { _, _ in })
+    defer {
+        session.close()
+    }
+
+    session.packageModules = ["App.Shapes"]
+    for (given, completed) in [("import Sable.Concu", "import Sable.Concurrency "), ("import Ap", "import App.Shapes "), ("import Sable.Nothing", "import Sable.Nothing")] {
+        let keys = typed(given, then: [pressed(.Tab), pressed(.Enter)])
+        expect(readLineOf(lineEditor(KeyScript(keys), { typed, before in session.completions(typed, after: before) })) == completed)
+    }
 }
 
 @test

@@ -26,7 +26,10 @@ final class LineEditor {
     /// The next key typed; none once input has ended.
     let readKey: () -> KeyEvent?
     let write: (String) -> ()
-    let complete: (String) -> String[]
+
+    /// The names the word before the cursor may become, given that and what is
+    /// before it in the line.
+    let complete: (String, String) -> String[]
 
     /// The terminal's columns and rows, asked at each key; none where it does
     /// not say, and a line is one row.
@@ -40,7 +43,7 @@ final class LineEditor {
     /// The lines entered so far, oldest first.
     var history: String[] = []
 
-    init(_ readKey: @escaping () -> KeyEvent?, _ write: @escaping (String) -> (), _ complete: @escaping (String) -> String[], size: @escaping () -> (columns: Int, rows: Int)?) {
+    init(_ readKey: @escaping () -> KeyEvent?, _ write: @escaping (String) -> (), _ complete: @escaping (String, String) -> String[], size: @escaping () -> (columns: Int, rows: Int)?) {
         self.readKey = readKey
         self.write = write
         self.complete = complete
@@ -92,8 +95,9 @@ final class LineEditor {
     static fn right(of cursor: Int, in line: Char[]) -> Int => LineEditor.boundaries(line).first(where: { $0 > cursor }) ?? line.count
 
     /// Reads a line after the prompt; none at the end of input, and the
-    /// empty string with 'canceled' when Ctrl-C dropped it.
-    fn readLine(_ prompt: String) -> (line: String?, canceled: Bool) {
+    /// empty string with 'canceled' when Ctrl-C dropped it. 'continues' for a
+    /// line that goes on with an entry, and is no command.
+    fn readLine(_ prompt: String, continues: Bool = false) -> (line: String?, canceled: Bool) {
         var line: Char[] = []
         var cursor = 0
 
@@ -170,7 +174,7 @@ final class LineEditor {
                     cursor = line.count
                 }
             } else if key.key == .Tab {
-                cursor = completeAt(prompt, &line, cursor)
+                cursor = completeAt(prompt, &line, cursor, continues)
             } else if let c = letter, c.codePoint >= 0x20, !control {
                 line.insert(c, at: cursor)
                 cursor += 1
@@ -184,11 +188,25 @@ final class LineEditor {
 
     /// Completes the name before the cursor: wholly when one name fits, as
     /// far as they agree when several do — and when that is no further,
-    /// lists them below the line.
-    fn completeAt(_ prompt: String, _ line: inout Char[], _ cursor: Int) -> Int {
+    /// lists them below the line. Where nothing but blanks is before the
+    /// cursor, as in code that is pasted, Tab indents.
+    fn completeAt(_ prompt: String, _ line: inout Char[], _ cursor: Int, _ continues: Bool) -> Int {
+        let first = line.firstIndex(where: { !$0.isWhitespace }) ?? line.count
+        if first >= cursor {
+            line.insert(contentsOf: [' ', ' ', ' ', ' '], at: cursor)
+            return cursor + 4
+        }
+
+        // A module's name has dots.
+        let isImport = LineEditor.text(line[first..<cursor].toArray()).hasPrefix("import ")
         var start = cursor
-        while start > 0 && (line[start - 1].isLetter || line[start - 1].isDigit || line[start - 1] == '_' || line[start - 1] == ':') {
+        while start > first && (line[start - 1].isLetter || line[start - 1].isDigit || line[start - 1] == '_' || isImport && line[start - 1] == '.') {
             start -= 1
+        }
+
+        // A command's colon is of its word; that of a type is not.
+        if !continues && start == first + 1 && line[first] == ':' {
+            start = first
         }
 
         var typedChars: Char[] = []
@@ -198,7 +216,7 @@ final class LineEditor {
 
         let typed = LineEditor.text(typedChars)
         var candidates: String[] = []
-        for candidate in complete(typed) {
+        for candidate in complete(typed, LineEditor.text(line[0..<start].toArray())) {
             if candidate.hasPrefix(typed) && !candidates.contains(candidate) {
                 candidates.append(candidate)
             }

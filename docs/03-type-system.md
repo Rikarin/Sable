@@ -827,7 +827,8 @@ that only its context can type — `.zero`, `Complex.i`, `Complex.polar(…)`,
 (`Complex.i + z`, `two() * x`), as does an empty `[]`. Numbers written out on
 the left take the right's type where it holds them, inside a tuple or an array
 and beside an optional too: `(7, 2) == (small, 2)`, `[7] == [small]` and
-`7 == maybe` are what they are the other way round. An operand that starts with a dot is of the
+`7 == maybe` are what they are the other way round. So does a `none` in a
+compared tuple or array: `(none, 2) == (maybe, 2)`. An operand that starts with a dot is of the
 type an operator that takes the other operand has there, which may be another:
 `instant + .seconds(2)` is a `Duration`'s. Evaluation is still left to right.
 

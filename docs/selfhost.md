@@ -2793,8 +2793,63 @@ symbols of the library's modules made for each new set of them
 test`: the harness of a package of one test has 1,192 functions, the runner's and
 the runtime's, lowered and compiled with it each time.
 
+`compiler/` itself (`commands.py --full`), once each, the machine at full load,
+so its wall times say little. "Body" is a statement more in a body of
+`src/Symbols/BinderOverloads.sb`; `test-one` is
+`sable test src tests --filter <one test>`:
+
+| | processor before | after | peak MB before | after |
+|---|---:|---:|---:|---:|
+| `check/compiler/cold` | 227 s | 188 s | 3,720 | 3,765 |
+| `check/compiler/body` | 212 s | 179 s | 3,585 | 3,292 |
+| `build/compiler/cold` | 477 s | 416 s | 4,210 | 4,190 |
+| `build/compiler/body` | 106 s | 93 s | 4,414 | 4,467 |
+| `test-one/compiler/cold` | 227 s | 268 s | 4,915 | 5,076 |
+| `test-one/compiler/nothing` | 137 s | 146 s | 4,393 | 4,218 |
+| `test-one/compiler/body` | 116 s | 121 s | 4,391 | 4,258 |
+
+The largest part of each after an edit to a body:
+
+- `check`: the package's bodies again, bound (132 s of the threads' time),
+  lowered (91 s) and followed for its roots. It costs nearly what one from
+  nothing does.
+- `build`: `sil: globals`, 18.6 s of the 51 s. To know in what order the globals
+  end (docs/02 §2.2) every body of the program is bound, for the closures it
+  makes (`SilGen.runnable`, 97 % of the stage in samples), though three units
+  alone are compiled. Many of the compiler's globals may run a closure as they
+  go, a `ThreadLocal` or a `Mutex` of an object, so the way around of #6589 is
+  not open to it. What each body reads and makes, kept with its file, would do.
+- `test`: the whole harness is checked (17 s wall), lowered (76,038 functions,
+  24 s) and emitted (1,233 parts, 21 s) for one test. With nothing changed,
+  `sable test --filter <one>` runs the harness kept and took 18 s; with
+  `src tests` named, as files, none is kept, and the same took 121 to 129 s.
+
 A cold release build of `compiler/` took 1,890 s of processor time there, 960 of
 them the linker's link-time optimization.
+
+What that link could be instead (24 threads, the link alone, with nothing in its
+cache but in "all kept"; `check compiler/src` by the compiler each makes, four
+runs in turn, the median, 40 to 52 s from run to run):
+
+| | link, wall | processor | peak | executable | the compiler's check |
+|---|---:|---:|---:|---:|---:|
+| ThinLTO as it is, two runs | 91–104 s | 1,120–1,165 s | 8.2–8.4 GB | 103.6 MB | 40.9 s |
+| 8 jobs (`/opt:lldltojobs=8`) | 160 s | 1,130 s | 3.8 GB | 103.6 MB | the same size |
+| `-import-instr-limit=30` | 66 s | 964 s | 7.7 GB | 99.3 MB | 44.0 s |
+| `-import-instr-limit=10` | 66 s | 899 s | 7.5 GB | 97.4 MB | 44.6 s |
+| all kept in its cache | 4–7 s | 5 s | 1.1 GB | 103.6 MB | |
+| `lto: .off` | 1 s | 1 s | | 98.6 MB | 42.8 s |
+
+Fewer jobs save memory and no processor time; an import limit saves 14 to 20 % of
+the link for a compiler some 8 % slower. Without it the units are compiled to
+machine code before the link instead, so `lto: .off` is no cheaper as a whole by
+as much as its link is, for a compiler some 5 % slower.
+
+The cache does not help after an edit. One statement more in one body of
+`src/Symbols/BinderOverloads.sb` compiled the 14 units above it again and linked
+for 1,072 s of processor time of 2,652 s in all; with `lto: .off` the same 14
+units, 3,906 s on a machine more loaded. What costs there is that a release build
+compiles every unit above a changed body, not the kind of link.
 
 ## What the C# compiler uses from .NET
 

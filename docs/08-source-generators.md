@@ -224,7 +224,7 @@ not the compiler's symbols:
 | `conformances` | Its base list, each as written |
 | `allConformances` | Every protocol it conforms to, by name, its base list's and those declared elsewhere |
 | `superclass` | A class's superclass, by name, or none |
-| `trigger` | The attribute that started this run, with its arguments: an `AttributeUse` (Sable.Core's `Attribute` is the protocol an attribute type conforms to) |
+| `trigger` | The attribute that started this run, with its arguments (one written twice on a declaration starts two; a package generator is given the declaration once, with the first): an `AttributeUse` (Sable.Core's `Attribute` is the protocol an attribute type conforms to) |
 | `attributes` | Every attribute on the declaration, each an `AttributeUse` |
 | `type`, `supertypes` | A type as a `TypeRef`, with its generic parameters as its arguments, and what it derives from and conforms to, with theirs |
 | `constraints` | What a type's generic parameters must be: each `parameter`, and the `type` |

@@ -61,7 +61,11 @@ A type has no module's name: beside a module `App.Color`, `App` declares no type
 `Color`, nor a function `color` with types in its body beside an `App.color`,
 as what each declares would have one name (S2011). `Sable` and the names that
 start with `Sable.` are the standard library's modules: no other file declares
-one (S2012). Packages may not depend on one another in a cycle (docs/05 §5.2).
+one (S2012). A type may still be called what a module's name begins with: beside
+a `struct Sable`, `Sable.Core.Int` is the module's in a type and in an expression
+alike. A type of the file's own module, or of one it imports, comes first; then
+the type's own member; then what else the module has. Packages may not depend on
+one another in a cycle (docs/05 §5.2).
 
 Re-export:
 

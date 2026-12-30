@@ -8,7 +8,8 @@ tools/lsp-bench.py takes no times of; what tools/ci/select.py runs a change
 on; how tools/compiler-tests.py sends a console event; how tools/spelling/ respells files and
 a branch's commits; what tools/conformance/grpc/run.py makes of a client that ends early; what
 tools/conformance/http/run.py makes of a report with nothing in it;
-what tools/bench/compare.py makes of a time the system measures as 0; and what
+what tools/bench/compare.py makes of a time the system measures as 0, and what
+fails its comparison with a base; and what
 tools/bench/sizes.py reads of a program's file, and which growth it fails.
 
     python -I tools/tools_tests.py
@@ -796,10 +797,10 @@ class AProgramThatGrows(unittest.TestCase):
 
     BASE = {f"sable.~a.use{i}": (".text", 400) for i in range(60)} | {f"sable.type.Shop.T{i}": (".rodata", 120) for i in range(60)}
 
-    def compared(self, branch, base=None, allowed="", name="many-types"):
+    def compared(self, branch, base=None, allowed="", name="many-types", changed=()):
         """The exit code and the page of a run in which each side makes these files; None is one that builds nothing."""
         def make(sable, folder, source, build, environment):
-            made = {"base": base or {"": elf(self.BASE)}, "branch": branch}[sable]
+            made = {"base": {"": elf(self.BASE)} if base is None else base, "branch": branch}[sable] or None
             if made is None:
                 raise subprocess.CalledProcessError(1, ["sable"], "", "error")
             return {file: sizes.read_elf(data) for file, data in made.items()}
@@ -812,6 +813,7 @@ class AProgramThatGrows(unittest.TestCase):
                 mock.patch.object(sizes, "make", make),
                 mock.patch.object(sizes, "links_here", return_value=True),
                 mock.patch.object(compare, "two_sides", return_value={"base": ("base", {}), "branch": ("branch", {})}),
+                mock.patch.object(compare, "since_base", return_value=("base", list(changed), None)),
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()),
             ):
                 code = compare.sizes_over_base(arguments, [name])
@@ -864,9 +866,83 @@ class AProgramThatGrows(unittest.TestCase):
         code, page = self.compared(None)
         self.assertEqual(code, 1)
         self.assertIn("does not build on the branch", page)
-        code, page = self.compared({"": elf(self.BASE)}, {"another file": elf({})})
+        code, page = self.compared({"": elf(self.BASE), "another file": elf({})})
         self.assertEqual(code, 0)
-        self.assertIn("nothing to compare with", page)
+        self.assertIn("the base makes no such file: nothing to compare with", page)
+
+    def test_a_base_that_builds_no_program_fails(self):
+        # Of a program that is new there is nothing to compare; of another the base's compiler is broken (#4202).
+        code, page = self.compared({"": elf(self.BASE)}, {})
+        self.assertEqual(code, 1)
+        self.assertIn(compare.NOT_ON_THE_BASE, page)
+        code, page = self.compared({"": elf(self.BASE)}, {}, changed=["tools/bench/sizes.py"])
+        self.assertEqual(code, 1)
+        self.assertNotIn(compare.NOT_ON_THE_BASE, page)
+        self.assertIn(compare.NOTHING_COMPARED, page)
+
+
+class ABranchHeldToItsBase(unittest.TestCase):
+    """compare.py --base, with harnesses that are not built but say these counts."""
+
+    COUNTS = {"allocations": 1, "allocatedBytes": 64, "retains": 2, "releases": 2, "instructions": 1000}
+
+    def held(self, *names, base_builds=(), changed=(), shard=(1, 1), branch=None):
+        """The exit code and the page; `base_builds` are the folders the base's compiler builds."""
+        def build_side(sable, scratch, side, folder, environment):
+            return None if side == "base" and folder.name not in base_builds else pathlib.Path(side)
+
+        def run_both(pair, scratch, options):
+            return {"base": self.COUNTS, "branch": self.COUNTS | (branch or {})}
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            folders = [root / "library" / name for name in names]
+            for folder in folders:
+                folder.mkdir(parents=True)
+                (folder / f"{folder.name}.sb").write_text("@bench\n", encoding="utf-8")
+            arguments = mock.Mock(allow=root / "allowed.tsv", markdown=root / "page.md", instructions_tolerance=1.0, cachegrind="", time_ab="none", jobs=2)
+            affected = mock.Mock()
+            affected.benchmarks_for.return_value = mock.Mock(everything=None, benchmarks={})
+            with (
+                mock.patch.object(compare, "build_side", build_side),
+                mock.patch.object(compare, "run_both", run_both),
+                mock.patch.object(compare, "listing", lambda folder, harness: [compare.Benchmark(folder, "", folder.name, harness, False)]),
+                mock.patch.object(compare, "two_sides", return_value={"base": ("base", {}), "branch": ("branch", {})}),
+                mock.patch.object(compare, "since_base", return_value=("base", list(changed), affected)),
+                mock.patch.object(compare, "version", return_value="0"),
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()),
+            ):
+                code = compare.against_base(arguments, folders, *shard)
+            return code, (root / "page.md").read_text(encoding="utf-8")
+
+    def test_the_same_counts_pass_and_a_rise_fails(self):
+        self.assertEqual(self.held("map", base_builds=["map"])[0], 0)
+        code, page = self.held("map", base_builds=["map"], branch={"retains": 3})
+        self.assertEqual(code, 1)
+        self.assertIn("- `library/map`: retains, 2 → 3", page)
+
+    def test_a_base_that_builds_nothing_fails(self):
+        code, page = self.held("map", "text")
+        self.assertEqual(code, 1)
+        self.assertIn(f"- `library/map`: {compare.NOT_ON_THE_BASE}\n- `library/text`: {compare.NOT_ON_THE_BASE}\n", page)
+        self.assertIn(compare.NOTHING_COMPARED, page)
+
+    def test_one_the_base_does_not_build_is_passed_over_only_where_the_change_wrote_it(self):
+        code, page = self.held("map", "text", base_builds=["map"])
+        self.assertEqual(code, 1)
+        self.assertNotIn(compare.NOTHING_COMPARED, page)
+        code, page = self.held("map", "text", base_builds=["map"], changed=["benchmarks/library/text/text.sb"])
+        self.assertEqual(code, 0)
+        self.assertIn("- `library/text`: new or changed, and the base does not build it", page)
+        self.assertEqual(self.held("map", "text", base_builds=["map"], changed=["benchmarks/library/text-more/text-more.sb"])[0], 1)
+
+    def test_a_run_that_compared_nothing_fails(self):
+        code, page = self.held("text", changed=["benchmarks/library/text/text.sb"])
+        self.assertEqual(code, 1)
+        self.assertIn(compare.NOTHING_COMPARED, page)
+        self.assertEqual(self.held()[0], 1)
+        # A shard's share may be a program measured whole alone, with nothing to compare.
+        self.assertEqual(self.held(shard=(2, 4))[0], 0)
 
 
 if __name__ == "__main__":

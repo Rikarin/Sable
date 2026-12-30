@@ -96,8 +96,9 @@ compiler, two checkouts).
   libraries, first builds the whole standard library as one: minutes, and
   gigabytes of memory.
 
-Exits 1 when a count or a size rose unlisted, or a benchmark does not build or
-run on the branch.
+Exits 1 when a count or a size rose unlisted, when a benchmark does not build
+or run on the branch, or not on the base though the change did not touch it,
+and when nothing was compared.
 """
 
 import argparse
@@ -696,20 +697,43 @@ def two_sides(arguments):
             "branch": (pathlib.Path(sable_executable.sable("Release")).resolve(), dict(os.environ))}
 
 
+NOT_ON_THE_BASE = "the base does not build it, though nothing of it is new"
+
+
 def sizes_over_base(arguments, names):
-    """The programs' sizes, branch over base; whether one grew, or the branch does not build one."""
+    """The programs' sizes, branch over base; whether one grew, or a side does not build one."""
     allowed = read_allowed(arguments.allow)
+    _, changed, _ = since_base(arguments)
     print(f"building {', '.join(names)} on each side, for their sizes", file=sys.stderr, flush=True)
     with tempfile.TemporaryDirectory(prefix="sable-sizes-", ignore_cleanup_errors=True) as scratch, concurrent.futures.ThreadPoolExecutor(min(2, arguments.jobs)) as pool:
         found = sizes.compared(names, two_sides(arguments), pathlib.Path(scratch), lambda keys, group: allowance(allowed, keys, group)[1], arguments.size_tolerance, pool)
+    for program in found:
+        source = sizes.PROGRAMS[program.name][0] if program.unbuilt else None
+        # A program sizes.py writes itself is new where sizes.py is.
+        if source and not {"tools/bench/sizes.py", *([] if callable(source) else [f"examples/{source}"])} & set(changed):
+            program.failed, program.broken = NOT_ON_THE_BASE, True
     page, failing = sizes.report(found, arguments.size_tolerance, ALLOWED_FORM)
     print("\n" + "\n".join(page))
     for each in failing:
         print(f"grew: {each}", file=sys.stderr)
+    nothing = not any(program.sizes for program in found)
+    if nothing:
+        page += ["", NOTHING_COMPARED]
+        print(NOTHING_COMPARED, file=sys.stderr)
     if arguments.markdown:
         with arguments.markdown.open("a", encoding="utf-8") as out:
             out.write("\n" + "\n".join(page) + "\n")
-    return 1 if failing or any(program.broken for program in found) else 0
+    return 1 if failing or nothing or any(program.broken for program in found) else 0
+
+
+NOTHING_COMPARED = "Nothing was compared with the base, so nothing is held to it: the run fails."
+
+
+def since_base(arguments):
+    """What the change is since, the files it changed, and tools/affected-tests.py, which says both."""
+    affected = affected_tests()
+    base_ref = arguments.base_ref or affected.default_base()
+    return base_ref, affected.changed_files(base_ref), affected
 
 
 def against_base(arguments, folders, shard, shards):
@@ -719,9 +743,7 @@ def against_base(arguments, folders, shard, shards):
     folders = [f for f in folders if "@bench" in (f / f"{f.name}.sb").read_text(encoding="utf-8")]
     cachegrinding = [x for x in arguments.cachegrind.split(",") if x]
 
-    affected = affected_tests()
-    base_ref = arguments.base_ref or affected.default_base()
-    changed = affected.changed_files(base_ref)
+    base_ref, changed, affected = since_base(arguments)
     reach = affected.benchmarks_for(changed, affected.Index())
 
     pairs, broken = [], []
@@ -739,9 +761,13 @@ def against_base(arguments, folders, shard, shards):
             for folder, base_harness, branch_harness in building:
                 base_harness, branch_harness = base_harness.result(), branch_harness.result()
                 if branch_harness is None:
-                    broken.append((folder, "does not build on the branch"))
+                    broken.append((folder, "does not build on the branch", True))
                 elif base_harness is None:
-                    broken.append((folder, "new, or the base does not build it: nothing to compare with"))
+                    # Only a benchmark this change wrote may be one the base
+                    # has no answer to: another says the base's compiler does
+                    # not work, and nothing is held to it.
+                    new = any(file.startswith(f"benchmarks/{folder.parent.name}/{folder.name}/") for file in changed)
+                    broken.append((folder, "new or changed, and the base does not build it: nothing to compare with" if new else NOT_ON_THE_BASE, not new))
                 else:
                     harnesses[folder] = (base_harness, branch_harness)
         for folder, (base_harness, branch_harness) in harnesses.items():
@@ -815,14 +841,19 @@ def against_base(arguments, folders, shard, shards):
             print(f"{p.benchmark.key}: {c} rose, {rise(p, c)}", file=sys.stderr)
     if allowed_here := [(p, c, why) for p in pairs for c, (verdict, why) in p.verdicts.items() if verdict == "allowed"]:
         page += ["", "### Increases allowed", "", *[f"- `{p.benchmark.key}`: {c}, {why}" for p, c, why in allowed_here]]
-    problems = [(p.benchmark.key, p.failed) for p in pairs if p.failed] + [(f"{f.parent.name}/{f.name}", why) for f, why in broken]
+    problems = [(p.benchmark.key, p.failed) for p in pairs if p.failed] + [(f"{f.parent.name}/{f.name}", why) for f, why, _ in broken]
     if problems:
         page += ["", "### Not compared", "", *[f"- `{key}`: {why}" for key, why in problems]]
+    # A shard's share may have no benchmark in it; a run of all that was named may not.
+    nothing = all(p.failed for p in pairs) and (bool(folders) or shards == 1)
+    if nothing:
+        page += ["", NOTHING_COMPARED]
+        print(NOTHING_COMPARED, file=sys.stderr)
     if arguments.markdown:
         with arguments.markdown.open("a", encoding="utf-8") as out:
             out.write("\n".join(page) + "\n")
-    branch_failed = any(p.failed for p in pairs) or any(why.startswith("does not build") for _, why in broken)
-    return 1 if failing or branch_failed else 0
+    side_failed = any(p.failed for p in pairs) or any(fails for *_, fails in broken)
+    return 1 if failing or nothing or side_failed else 0
 
 
 def main():

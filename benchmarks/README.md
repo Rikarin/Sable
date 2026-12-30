@@ -187,8 +187,10 @@ the change, nor take a `placement (faster)` for a gain. Where the machine
 counts no instructions the two cannot be told apart, and the flag is `slower`
 or `faster`.
 
-and then *Counts that rose*, *Increases allowed* and *Not compared* (new, or
-not built by the base).
+and then *Counts that rose*, *Increases allowed* and *Not compared*: a
+benchmark or a program the base does not build. That fails the run unless the
+change wrote or changed it, and so does a run that compared nothing: a base
+whose compiler does not work holds nobody to anything.
 
 ### Size of programs
 

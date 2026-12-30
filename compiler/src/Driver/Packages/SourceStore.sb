@@ -253,29 +253,36 @@ final class SourceStore {
         GlobalOptions.status("  Downloading \(name) v\(version)")
         let files = try Registry.unpack(try registry.download(entry))
         let target = SourceStore.cacheDirectory(name, version)
-        let temporary = AtomicDirectory.temporaryFor(target)
-        do {
-            for (path, bytes) in files {
-                let file = Path.join(temporary, path)
-                try Directory.create(Path.directory(file), recursive: true)
-                try File.writeBytes(file, bytes)
-            }
-
-            try Directory.create(temporary, recursive: true)
-            try File.write(Path.join(temporary, SourceStore.filesFile), SourceStore.listed(files))
-            try File.write(Path.join(temporary, SourceStore.checksumFile), entry.checksum + "\n")
-            if Directory.exists(target) {
-                try Directory.remove(target, recursive: true)
-            }
-
-            try Directory.create(Path.directory(target), recursive: true)
-            try File.rename(from: temporary, to: target, overwrite: false)
-        } catch {
-            throw PackageError(ErrorText.of(error, at: target))
-        }
-
+        try SourceStore.put(files, entry.checksum, in: target)
         SourceStore.markUsed(target)
         return target
+    }
+
+    /// Puts a package's files in the cache, whole or not at all. A copy of
+    /// the same archive that another command has put there since it was looked
+    /// for is kept, as that may be compiling from it (#4421); one of another
+    /// archive, or that is not as it was unpacked, is renamed aside and made
+    /// again.
+    static fn put(_ files: Dictionary<String, U8[]>, _ checksum: String, in target: String) throws(PackageError) {
+        let made = AtomicDirectory.getOrCreate(target, whole: { SourceStore.holds($0, checksum) && SourceStore.problem($0) == none }) { temporary in
+            do {
+                for (path, bytes) in files {
+                    let file = Path.join(temporary, path)
+                    try Directory.create(Path.directory(file), recursive: true)
+                    try File.writeBytes(file, bytes)
+                }
+
+                try File.write(Path.join(temporary, SourceStore.filesFile), SourceStore.listed(files))
+                try File.write(Path.join(temporary, SourceStore.checksumFile), checksum + "\n")
+                return NativeBuildResult(true, "")
+            } catch {
+                return NativeBuildResult(false, ErrorText.of(error, at: target))
+            }
+        }
+
+        if !made.succeeded {
+            throw PackageError(made.output)
+        }
     }
 
     /// Notes that a build used the package in 'directory' (PackageCache.MarkUsed):

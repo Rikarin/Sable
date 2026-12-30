@@ -645,3 +645,50 @@ fn aLargePackageHasTimeToBeSent() async throws {
     expect(try await answerAfter(59, bytes: 100).failure == none)
     expect(try await answerAfter(61, bytes: 100).failure != none)
 }
+
+/// What is in a package's directory but the names the store keeps there.
+fn cachedFiles(_ directory: String) throws -> String[] => (try Directory.list(directory)).filter { !SourceStore.isOwn($0) }.sorted()
+
+/// Between the download and the rename another command may have put the same
+/// package in the cache, and be reading it (#4421).
+@test
+fn aPackageAnotherCommandPutInTheCacheIsKept() throws {
+    try withTemporaryDirectory({ root in
+        let target = Path.join(root, "cache/numbers-1.0.0")
+        let files = ["src/lib.sb": "module Numbers\n".utf8Bytes()]
+        try SourceStore.put(files, "sha256:a", in: target)
+        // A file of the first's own, which says whose the directory is.
+        try File.write(Path.join(target, SourceStore.usedFile), "the first's")
+        try SourceStore.put(files, "sha256:a", in: target)
+        expect(try File.read(Path.join(target, SourceStore.usedFile)) == "the first's")
+        expect(try Directory.list(Path.join(root, "cache")) == ["numbers-1.0.0"])
+    })
+}
+
+/// One of another archive is replaced, and so is one whose files changed.
+@test
+fn aPackageInTheCacheThatIsNotTheArchivesIsReplaced() throws {
+    try withTemporaryDirectory({ root in
+        let target = Path.join(root, "cache/numbers-1.0.0")
+        try SourceStore.put(["old.sb": "old".utf8Bytes()], "sha256:a", in: target)
+        try SourceStore.put(["new.sb": "new".utf8Bytes()], "sha256:b", in: target)
+        expect(try cachedFiles(target) == ["new.sb"])
+        try File.write(Path.join(target, "new.sb"), "changed")
+        try SourceStore.put(["new.sb": "new".utf8Bytes()], "sha256:b", in: target)
+        expect(try File.read(Path.join(target, "new.sb")) == "new")
+        expect(SourceStore.holds(target, "sha256:b"))
+        expect(try Directory.list(Path.join(root, "cache")) == ["numbers-1.0.0"])
+    })
+}
+
+/// A package that cannot be written leaves nothing in the cache.
+@test
+fn aPackageThatCannotBeUnpackedLeavesNothingBehind() throws {
+    try withTemporaryDirectory({ root in
+        let target = Path.join(root, "cache/numbers-1.0.0")
+        // A file and a directory of one name.
+        let message = registryErrorOf({ () throws(PackageError) in try SourceStore.put(["a": [], "a/b": []], "sha256:a", in: target) })
+        expect(message != "")
+        expect(try Directory.list(Path.join(root, "cache")).isEmpty)
+    })
+}

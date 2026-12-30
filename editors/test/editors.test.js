@@ -86,23 +86,44 @@ fn add(_ a: Int, _ b: Int) -> Int {
 }
 `;
 
-test("Vim recognizes, highlights and indents a Sable file", { skip: !has("vim") && "vim is not installed" }, () => {
+/** Runs commands in Vim with this repository's files, and gives the lines they add to s:r. */
+function vim(commands) {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "sable-vim-"));
-  const file = path.join(work, "demo.sb");
   const script = path.join(work, "check.vim");
   const out = path.join(work, "out.txt");
-  const shebang = path.join(work, "script");
-  fs.writeFileSync(file, SAMPLE);
-  fs.writeFileSync(shebang, "#!/usr/bin/env sable\nmodule Main\n");
   fs.writeFileSync(script, `
 set nocompatible
-let &runtimepath = ${JSON.stringify(path.join(editors, "vim"))} . ',' . &runtimepath
+let &runtimepath = ${vimPath(path.join(editors, "vim"))} . ',' . &runtimepath
 filetype plugin indent on
 syntax on
 function! s:Group(line, col) abort
   return synIDattr(synID(a:line, a:col, 1), 'name')
 endfunction
-edit ${file}
+let s:r = []
+${commands}
+call writefile(s:r, ${vimPath(out)})
+qall!
+`);
+  const run = cp.spawnSync("vim", ["-Nu", "NONE", "-i", "NONE", "-n", "-es", "-S", script.replaceAll("\\", "/")], { encoding: "utf8", timeout: 30000 });
+  assert.ok(fs.existsSync(out), `vim wrote no results: ${run.stderr}`);
+  return fs.readFileSync(out, "utf8").trimEnd().split("\n");
+}
+
+/** A path as a string of Vim's, in which '/' separates on every system. */
+function vimPath(file) {
+  return `'${file.replaceAll("\\", "/")}'`;
+}
+
+/** The text in a Sable file of its own. */
+function sableFile(text, name = "demo.sb") {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "sable-vim-")), name);
+  fs.writeFileSync(file, text);
+  return file;
+}
+
+test("Vim recognizes, highlights and indents a Sable file", { skip: !has("vim") && "vim is not installed" }, () => {
+  const lines = vim(`
+execute 'edit' ${vimPath(sableFile(SAMPLE))}
 let s:r = ['filetype=' . &filetype, 'shiftwidth=' . &shiftwidth, 'expandtab=' . &expandtab, 'commentstring=' . &commentstring]
 call add(s:r, 'fn=' . s:Group(5, 1))
 call add(s:r, 'Int=' . s:Group(5, 13))
@@ -116,14 +137,10 @@ call add(s:r, 'string=' . s:Group(11, 13))
 call add(s:r, 'interpolated=' . s:Group(11, 20))
 normal! gg=G
 call add(s:r, 'indented=' . join(getline(1, '$'), '\\n'))
-edit ${shebang}
+execute 'edit' ${vimPath(sableFile("#!/usr/bin/env sable\nmodule Main\n", "script"))}
 call add(s:r, 'shebang=' . &filetype)
-call writefile(s:r, ${JSON.stringify(out)})
-qall!
 `);
-  const run = cp.spawnSync("vim", ["-Nu", "NONE", "-i", "NONE", "-n", "-es", "-S", script], { encoding: "utf8", timeout: 30000 });
-  assert.ok(fs.existsSync(out), `vim wrote no results: ${run.stderr}`);
-  const results = Object.fromEntries(fs.readFileSync(out, "utf8").trimEnd().split("\n").map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
+  const results = Object.fromEntries(lines.map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
 
   assert.equal(results.filetype, "sable");
   assert.equal(results.shiftwidth, "4");
@@ -141,6 +158,35 @@ qall!
   assert.notEqual(results.interpolated, "sableString", "an interpolation is code, not text");
   assert.equal(results.indented.replace(/\\n/g, "\n") + "\n", INDENTED);
   assert.equal(results.shebang, "sable");
+});
+
+/** The syntax group of the first place the word is at on each line, in Vim. */
+function vimGroups(text, word) {
+  return vim(`
+execute 'edit' ${vimPath(sableFile(text))}
+for s:i in range(1, line('$'))
+  let s:at = match(getline(s:i), '${word}')
+  call add(s:r, s:at < 0 ? '-' : s:Group(s:i, s:at + 1))
+endfor
+`);
+}
+
+test("Vim highlights the lines of a multi-line string as text", { skip: !has("vim") && "vim is not installed" }, () => {
+  const text = `let a = """
+    let first \\(let) line "let"
+    1 let
+    """
+let b = #"""
+    he said "# let \\(a)
+    let
+    """#
+let c = #"a "b" let"#
+let d = ""
+`;
+  const storage = "sableStorage";
+  assert.deepEqual(vimGroups(text, "let"), [storage, "sableString", "sableString", "-", storage, "sableRawString", "sableRawString", "-", storage, storage]);
+  assert.deepEqual(vimGroups(text, "let)"), ["-", storage, "-", "-", "-", "-", "-", "-", "-", "-"], "an interpolation is code");
+  assert.equal(vimGroups(text, 'let"#')[8], "sableRawString");
 });
 
 test("Neovim's language server configuration is a table that runs 'sable lsp'", { skip: !has("lua") && "lua is not installed" }, () => {

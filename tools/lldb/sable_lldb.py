@@ -42,6 +42,7 @@ in a suffix saying what kind of thing it is:
                                               then $varying: the variable-size ones, each where the last ends
     T[k]            -> T[k]                   a C array of k, where the value is (lldb's own)
     T[..k]          -> T[..k]$bounded         count, elements (a C array of k, the first count of them elements)
+    SIMDMask<n>     -> SIMDMask<n>$mask       $bits (a bit for each lane, the first the lowest)
 
 It also replaces two commands: 'b Demo.describe' stops in every instance of
 a generic function ('Demo.describe<Int>', 'Demo.describe<T>'), and 'p' reads
@@ -573,7 +574,7 @@ def _substitute(text, arguments):
 
 # What a type's name ends in that says what kind of thing it is: a PDB names
 # a value's type by it, where DWARF has the typedef over it, the Sable name.
-KIND_SUFFIX = re.compile(r"\$(list|slice|bounded|ref|union|optional|niche|some|closure|existential|inline|generic)$")
+KIND_SUFFIX = re.compile(r"\$(list|slice|bounded|ref|union|optional|niche|some|closure|existential|inline|generic|mask)$")
 
 
 def _sable_name(name):
@@ -1823,6 +1824,52 @@ def existential_summary(valobj, internal_dict):
     return dynamic
 
 
+def _mask_lanes(value):
+    """A SIMD mask's lanes, a bool each; None where they cannot be read."""
+    raw = _raw(value)
+    count = int(re.search(r"<(\d+)>\$mask$", _canonical_name(value)).group(1))
+    error = lldb.SBError()
+    data = raw.GetData().ReadRawData(error, 0, raw.GetByteSize()) if raw.GetByteSize() * 8 >= count else None
+    if data is None or error.Fail():
+        return None
+    return [data[i // 8] >> (i % 8) & 1 != 0 for i in range(count)]
+
+
+class MaskProvider(object):
+    """A SIMD mask's lanes as children, [0] to [n - 1], each a Bool."""
+
+    def __init__(self, valobj, internal_dict):
+        self.valobj = valobj
+        self.lanes = []
+
+    def update(self):
+        self.lanes = _mask_lanes(self.valobj) or []
+        return False
+
+    def num_children(self, max_children=None):
+        return len(self.lanes)
+
+    def has_children(self):
+        return True
+
+    def get_child_index(self, name):
+        try:
+            return int(name.lstrip("[").rstrip("]"))
+        except ValueError:
+            return -1
+
+    def get_child_at_index(self, index):
+        if index < 0 or index >= len(self.lanes):
+            return None
+        target = self.valobj.GetTarget()
+        data = lldb.SBData()
+        data.SetData(lldb.SBError(), bytes([self.lanes[index]]), target.GetByteOrder(), target.GetAddressByteSize())
+        return self.valobj.CreateValueFromData("[%d]" % index, data, target.GetBasicType(lldb.eBasicTypeBool))
+
+    def get_type_name(self):
+        return _type_name(self.valobj)
+
+
 # ---------------------------------------------------------------------------
 # Values whose type only metadata knows (#297)
 # ---------------------------------------------------------------------------
@@ -2153,6 +2200,7 @@ def _register(debugger, module):
         (STRUCT_COLLECTIONS, "CollectionProvider"),
         ("\\$slice$", "SliceProvider"),
         ("\\$bounded$", "BoundedProvider"),
+        ("\\$mask$", "MaskProvider"),
         ("\\$union$", "UnionProvider"),
         ("\\$optional$", "OptionalProvider"),
         ("\\$niche$", "NicheProvider"),
@@ -2641,6 +2689,9 @@ def _sequence(value, shown):
     elif canonical.endswith("$bounded"):
         count = raw.GetChildMemberWithName("count").GetValueAsSigned(-1)
         marker = None if 0 <= count <= raw.GetChildMemberWithName("elements").GetNumChildren() else "<invalid count: %d>" % count
+    elif canonical.endswith("$mask"):
+        lanes = _mask_lanes(value)
+        count, marker = len(lanes or []), None if lanes is not None else "<unreadable>"
     elif _is_inline_array(raw.GetType()):
         count, _ = _inline_count(raw.GetProcess(), raw.GetType(), raw.GetLoadAddress())
         marker = None if count is not None else "<unreadable>"

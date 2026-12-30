@@ -33,6 +33,7 @@ it is:
     T, T?, (T, Int) -> SableValue$dynamic     in unspecialized code: $address (where it is), $metadata (its type's)
     @inline_layout  -> S$inline               $block -> header, length, capacity, fields, then $varying
     T[..k]          -> T[..k]$bounded         count, elements (a C array of k, the first count of them elements)
+    SIMDMask<n>     -> SIMDMask<n>$mask       $bits (a bit for each lane, the first the lowest)
 
 The printers are chosen by those names, by regular expression, the type's
 own (what its typedefs come to) first, then each typedef's from the
@@ -732,6 +733,19 @@ class BoundedPrinter(_Printer):
         # Storage not written yet may say anything: no more than the room.
         for i in range(count if 0 <= count <= room else 0):
             yield "[%d]" % i, self.value["elements"][i]
+
+    def display_hint(self):
+        return "array"
+
+
+class MaskPrinter(_Printer):
+    """A SIMD mask: each of its lanes, true or false."""
+
+    def children(self):
+        count = int(re.search(r"<(\d+)>\$mask$", _canonical_name(self.value)).group(1))
+        bits = _unsigned(self.value["$bits"])
+        for i in range(count):
+            yield "[%d]" % i, "true" if bits >> i & 1 else "false"
 
     def display_hint(self):
         return "array"
@@ -1494,6 +1508,7 @@ PRINTERS = [(re.compile(regex), printer) for regex, printer in [
     (STRUCT_COLLECTIONS, CollectionPrinter),
     (r"\$slice$", SlicePrinter),
     (r"\$bounded$", BoundedPrinter),
+    (r"\$mask$", MaskPrinter),
     (r"\$inline_(bounded[0-9]+|grow)$", InlineArrayPrinter),
     (r"\$inline_value$", InlineValuePrinter),
     (r"\$inline$", InlinePrinter),

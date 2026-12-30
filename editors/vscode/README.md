@@ -1,6 +1,6 @@
 # Sable for Visual Studio Code
 
-Support for the [Sable](https://github.com/sable-lang/sable) language, from the `sable` toolchain
+Support for the [Sable](https://github.com/Rikarin/Sable) language, from the `sable` toolchain
 itself: the editor features come from `sable lsp`, and building, running, testing and debugging go
 through `sable` too.
 

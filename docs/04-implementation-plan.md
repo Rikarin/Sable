@@ -3508,18 +3508,18 @@ against a stand-in for the `vscode` module and the language client
 against the manifest, the server's command and settings, tasks, Run and
 Debug, lenses, quick fixes, debug configurations (the lldb-dap one included;
 CodeLLDB's only as far as being chosen), and the Test Explorer against a
-`sable` that prints what the real one does. The server takes
-`inlayHints.enable` and `lints.enable` as initialization options or
-configuration, which the extension sets from `sable.inlayHints.enable` and
-`sable.lints.enable`; `sable.path` and `${workspaceFolder}` are those of the
-folder a file, task or test is in. Beyond VS Code, `editors/` has Vim and Neovim (syntax,
-filetype, indentation, and `lsp/sable.lua` for Neovim 0.11), Helix
-(`languages.toml`), Emacs (`sable-mode` with Eglot) and Sublime Text (the
-TextMate grammar, generated from VS Code's), checked by
-`editors/test/editors.test.js` — in Vim itself when it is installed, which
-CI's runner has. Not yet: a tree-sitter grammar (no tree-sitter CLI here to
-generate and test one), and so Zed and highlighting in Helix; Emacs is not
-loaded in any test.
+`sable` that prints what the real one does. The server takes its settings
+(`editors/README.md`) as initialization options or configuration, which the
+extension sets from those under `sable.`; `sable.path` and
+`${workspaceFolder}` are those of the folder a file, task or test is in.
+Beyond VS Code, `editors/` has Vim and Neovim (syntax, filetype, indentation,
+and `lsp/sable.lua` for Neovim 0.11), Helix (`languages.toml`), Emacs
+(`sable-mode` with Eglot) and Sublime Text (the TextMate grammar, generated
+from VS Code's), checked by `editors/test/editors.test.js` — in Vim itself
+when it is installed, which CI's runner has. `editors/tree-sitter-sable` is a
+tree-sitter grammar, for highlighting in Helix and Neovim, whose parser is
+generated where it is used. Not yet: a Zed extension; Emacs is not loaded in
+any test.
 
 ### Formatting, docs, explain, repl and lints, as implemented
 

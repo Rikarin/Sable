@@ -255,34 +255,36 @@ struct InputAnswer {
 }
 
 extension LanguageServer {
-    /// The requests at a place that a place in an input is answered for.
-    static var inputRequests: String[] => [
-        "textDocument/completion", "textDocument/hover", "textDocument/definition", "textDocument/declaration", "textDocument/typeDefinition", "textDocument/implementation",
-        "textDocument/references", "textDocument/documentHighlight", "textDocument/signatureHelp", "textDocument/prepareRename", "textDocument/rename", "sable/placeKind",
-    ]
-
     /// The input a request is about; none for a request about a source, or
     /// about none.
-    static fn inputOf(_ snapshot: LspSnapshot, _ method: String, _ parameters: JsonValue?) -> LspDocument? {
-        guard method.hasPrefix("textDocument/") || method == "sable/placeKind" || method == "sable/onAutoInsert", let uri = Lsp.string(Lsp.get(parameters, "textDocument"), "uri") else {
+    static fn inputOf(_ snapshot: LspSnapshot, _ parameters: JsonValue?) -> LspDocument? {
+        guard let uri = Lsp.string(Lsp.get(parameters, "textDocument"), "uri") else {
             return none
         }
 
         return uri.hasSuffix(".sb") ? none : snapshot.input(uri)
     }
 
-    /// Answers a request about an input: at a place of it, by what was made
-    /// of that place.
-    fn answer(_ input: LspDocument, _ method: String, _ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
-        if method == "textDocument/diagnostic" {
-            return try documentDiagnostics(snapshot, parameters, input)
+    /// The tokens of a source, or of an input.
+    fn semanticTokens(_ input: LspDocument?, _ snapshot: LspSnapshot, _ parameters: JsonValue?, _ range: LspRange?) throws(LspError) -> JsonValue {
+        guard let known = input else {
+            return try semanticTokens(snapshot, parameters, range)
         }
 
-        if method == "textDocument/semanticTokens/full" || method == "textDocument/semanticTokens/range" {
-            return try semanticTokens(of: input, snapshot, Lsp.get(parameters, "range").map { Lsp.readRange($0) })
+        return try semanticTokens(of: known, snapshot, range)
+    }
+
+    /// Answers a request about a place: with an input, by what was made of
+    /// that place, the same request asked there; with 'translates', the
+    /// places in the answer are the input's again.
+    fn atPlace(
+        _ asked: LspDocument?, _ snapshot: LspSnapshot, _ parameters: JsonValue?, translates: Bool = true, _ answer: (LspSnapshot, JsonValue?) throws(LspError) -> JsonValue
+    ) throws(LspError) -> JsonValue {
+        guard let input = asked else {
+            return try answer(snapshot, parameters)
         }
 
-        guard LanguageServer.inputRequests.contains(method), let given = parameters?.members else {
+        guard let given = parameters?.members else {
             return .Null
         }
 
@@ -294,8 +296,8 @@ extension LanguageServer {
 
         // The same request of the generated file, a document for the while.
         let document = LspDocument(LspWorkspace.uriOf(written.tree.path), written.tree, none, false, compiledIn: analysis.key)
-        var asked = snapshot
-        asked.documents[LspWorkspace.keyOf(document.uri)] = document
+        var holding = snapshot
+        holding.documents[LspWorkspace.keyOf(document.uri)] = document
         var members: Member[] = []
         for member in given {
             if member.key == "textDocument" {
@@ -307,8 +309,8 @@ extension LanguageServer {
             }
         }
 
-        let found = try dispatch(method, asked, .Object(members: members))
-        if method == "textDocument/rename" {
+        let found = try answer(holding, .Object(members: members))
+        if !translates {
             // Of the inputs' own places, and the sources', already.
             return found
         }

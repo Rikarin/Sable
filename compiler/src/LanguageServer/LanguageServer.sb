@@ -615,11 +615,6 @@ final class LanguageServer {
             return true
         }
 
-        if !LanguageServer.serves(method) {
-            sendError(id, LspError.methodNotFound, "no method '\(method)'")
-            return true
-        }
-
         let key = Lsp.keyOf(id)
         if canceled.contains(key) {
             canceled.remove(key)
@@ -683,195 +678,54 @@ final class LanguageServer {
         analyses.release(for: parked.map({ $0.snapshot }))
     }
 
-    /// The methods the C# server answers.
-    static fn serves(_ method: String) -> Bool {
-        return LanguageServer.methods.contains(method)
-    }
-
-    static let methods: String[] = [
-        "textDocument/completion", "completionItem/resolve", "textDocument/hover", "textDocument/definition", "textDocument/declaration",
-        "textDocument/typeDefinition", "textDocument/implementation", "textDocument/references", "textDocument/documentHighlight",
-        "workspace/symbol", "textDocument/foldingRange", "textDocument/selectionRange", "textDocument/semanticTokens/full",
-        "textDocument/semanticTokens/range", "textDocument/codeAction", "codeAction/resolve", "textDocument/codeLens", "codeLens/resolve",
-        "textDocument/documentLink", "workspace/executeCommand", "textDocument/prepareCallHierarchy", "callHierarchy/incomingCalls",
-        "callHierarchy/outgoingCalls", "textDocument/prepareTypeHierarchy", "typeHierarchy/supertypes", "typeHierarchy/subtypes",
-        "textDocument/prepareRename", "textDocument/rename", "textDocument/documentSymbol", "textDocument/signatureHelp",
-        "textDocument/inlayHint", "textDocument/formatting", "textDocument/rangeFormatting", "textDocument/onTypeFormatting",
-        "textDocument/diagnostic", "workspace/diagnostic", "sable/target", "sable/onAutoInsert", "sable/buildOnlyDiagnosticCodes",
-        "sable/placeKind", "sable/refactor", "workspace/willRenameFiles",
-    ]
-
+    /// The answer to a request. This is the one list of what is served: a
+    /// method that is not in it is not found.
     fn dispatch(_ method: String, _ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
-        if let input = LanguageServer.inputOf(snapshot, method, parameters) {
-            return try answer(input, method, snapshot, parameters)
+        let input = LanguageServer.inputOf(snapshot, parameters)
+        match method {
+            case "textDocument/completion"                             => return try atPlace(input, snapshot, parameters, { try self.completion($0, $1) })
+            case "completionItem/resolve"                              => return completionResolve(parameters)
+            case "textDocument/signatureHelp"                          => return try atPlace(input, snapshot, parameters, { try self.signatureHelp($0, $1) })
+            case "textDocument/hover"                                  => return try atPlace(input, snapshot, parameters, { try self.hover($0, $1) })
+            case "textDocument/definition", "textDocument/declaration" => return try atPlace(input, snapshot, parameters, { try self.definition($0, $1) })
+            case "textDocument/typeDefinition"                         => return try atPlace(input, snapshot, parameters, { try self.typeDefinition($0, $1) })
+            case "textDocument/implementation"                         => return try atPlace(input, snapshot, parameters, { try self.implementation($0, $1) })
+            case "textDocument/references"                             => return try atPlace(input, snapshot, parameters, { try self.references($0, $1) })
+            case "textDocument/documentHighlight"                      => return try atPlace(input, snapshot, parameters, { try self.documentHighlight($0, $1) })
+            case "textDocument/prepareRename"                          => return try atPlace(input, snapshot, parameters, { try self.prepareRename($0, $1) })
+            case "textDocument/rename"                                 => return try atPlace(input, snapshot, parameters, translates: false, { try self.rename($0, $1) })
+            case "textDocument/documentSymbol"                         => return try input == none ? documentSymbols(snapshot, parameters) : .Null
+            case "workspace/symbol"                                    => return workspaceSymbols(snapshot, parameters)
+            case "textDocument/foldingRange"                           => return try input == none ? foldingRanges(snapshot, parameters) : .Null
+            case "textDocument/selectionRange"                         => return try input == none ? selectionRanges(snapshot, parameters) : .Null
+            case "textDocument/semanticTokens/full"                    => return try semanticTokens(input, snapshot, parameters, none)
+            case "textDocument/semanticTokens/range"                   => return try semanticTokens(input, snapshot, parameters, Lsp.get(parameters, "range").map { Lsp.readRange($0) })
+            case "textDocument/inlayHint"                              => return try input == none ? inlayHints(snapshot, parameters) : .Null
+            case "textDocument/codeAction"                             => return try input == none ? codeActions(snapshot, parameters) : .Null
+            case "codeAction/resolve"                                  => return try resolveCodeAction(snapshot, parameters)
+            case "textDocument/codeLens"                               => return try input == none ? codeLenses(snapshot, parameters) : .Null
+            case "codeLens/resolve"                                    => return try codeLensResolve(snapshot, parameters)
+            case "textDocument/documentLink"                           => return try input == none ? documentLinks(snapshot, parameters) : .Null
+            case "textDocument/formatting"                             => return try input == none ? formatting(snapshot, parameters) : .Null
+            case "textDocument/rangeFormatting"                        => return try input == none ? rangeFormatting(snapshot, parameters) : .Null
+            case "textDocument/onTypeFormatting"                       => return try input == none ? onTypeFormatting(snapshot, parameters) : .Null
+            case "textDocument/prepareCallHierarchy"                   => return try input == none ? prepareCallHierarchy(snapshot, parameters) : .Null
+            case "callHierarchy/incomingCalls"                         => return try incomingCalls(snapshot, parameters)
+            case "callHierarchy/outgoingCalls"                         => return try outgoingCalls(snapshot, parameters)
+            case "textDocument/prepareTypeHierarchy"                   => return try input == none ? prepareTypeHierarchy(snapshot, parameters) : .Null
+            case "typeHierarchy/supertypes"                            => return try supertypesOf(snapshot, parameters)
+            case "typeHierarchy/subtypes"                              => return try subtypesOf(snapshot, parameters)
+            case "textDocument/diagnostic"                             => return try documentDiagnostics(snapshot, parameters, input)
+            case "workspace/diagnostic"                                => return workspaceDiagnostics(snapshot, parameters)
+            case "workspace/executeCommand"                            => return try executeCommand(snapshot, parameters)
+            case "workspace/willRenameFiles"                           => return try willRenameFiles(snapshot, parameters)
+            case "sable/target"                                        => return targetOf(snapshot, parameters)
+            case "sable/buildOnlyDiagnosticCodes"                      => return LanguageServer.buildOnlyDiagnosticCodes()
+            case "sable/placeKind"                                     => return try atPlace(input, snapshot, parameters, { try self.placeKind($0, $1) })
+            case "sable/refactor"                                      => return try refactor(snapshot, parameters)
+            case "sable/onAutoInsert"                                  => return try input == none ? onAutoInsert(snapshot, parameters) : .Null
+            default                                                    => throw LspError(LspError.methodNotFound, "no method '\(method)'")
         }
-
-        if method == "textDocument/completion" {
-            return try completion(snapshot, parameters)
-        }
-
-        if method == "completionItem/resolve" {
-            return completionResolve(parameters)
-        }
-
-        if method == "textDocument/signatureHelp" {
-            return try signatureHelp(snapshot, parameters)
-        }
-
-        if method == "textDocument/hover" {
-            return try hover(snapshot, parameters)
-        }
-
-        if method == "textDocument/definition" || method == "textDocument/declaration" {
-            return try definition(snapshot, parameters)
-        }
-
-        if method == "textDocument/typeDefinition" {
-            return try typeDefinition(snapshot, parameters)
-        }
-
-        if method == "textDocument/references" {
-            return try references(snapshot, parameters)
-        }
-
-        if method == "textDocument/documentHighlight" {
-            return try documentHighlight(snapshot, parameters)
-        }
-
-        if method == "workspace/symbol" {
-            return workspaceSymbols(snapshot, parameters)
-        }
-
-        if method == "textDocument/foldingRange" {
-            return try foldingRanges(snapshot, parameters)
-        }
-
-        if method == "textDocument/selectionRange" {
-            return try selectionRanges(snapshot, parameters)
-        }
-
-        if method == "textDocument/semanticTokens/full" {
-            return try semanticTokens(snapshot, parameters, none)
-        }
-
-        if method == "sable/target" {
-            return targetOf(snapshot, parameters)
-        }
-
-        if method == "sable/buildOnlyDiagnosticCodes" {
-            return LanguageServer.buildOnlyDiagnosticCodes()
-        }
-
-        if method == "sable/placeKind" {
-            return try placeKind(snapshot, parameters)
-        }
-
-        if method == "sable/refactor" {
-            return try refactor(snapshot, parameters)
-        }
-
-        if method == "workspace/willRenameFiles" {
-            return try willRenameFiles(snapshot, parameters)
-        }
-
-        if method == "sable/onAutoInsert" {
-            return try onAutoInsert(snapshot, parameters)
-        }
-
-        if method == "textDocument/semanticTokens/range" {
-            let range = Lsp.get(parameters, "range") != none ? Lsp.readRange(Lsp.get(parameters, "range")) : none
-            return try semanticTokens(snapshot, parameters, range)
-        }
-
-        if method == "textDocument/prepareRename" {
-            return try prepareRename(snapshot, parameters)
-        }
-
-        if method == "textDocument/rename" {
-            return try rename(snapshot, parameters)
-        }
-
-        if method == "textDocument/documentSymbol" {
-            return try documentSymbols(snapshot, parameters)
-        }
-
-        if method == "codeAction/resolve" {
-            return try resolveCodeAction(snapshot, parameters)
-        }
-
-        if method == "textDocument/codeAction" {
-            return try codeActions(snapshot, parameters)
-        }
-
-        if method == "textDocument/diagnostic" {
-            return try documentDiagnostics(snapshot, parameters)
-        }
-
-        if method == "workspace/diagnostic" {
-            return workspaceDiagnostics(snapshot, parameters)
-        }
-
-        if method == "workspace/executeCommand" {
-            return try executeCommand(snapshot, parameters)
-        }
-
-        if method == "textDocument/codeLens" {
-            return try codeLenses(snapshot, parameters)
-        }
-
-        if method == "codeLens/resolve" {
-            return try codeLensResolve(snapshot, parameters)
-        }
-
-        if method == "textDocument/documentLink" {
-            return try documentLinks(snapshot, parameters)
-        }
-
-        if method == "textDocument/formatting" {
-            return try formatting(snapshot, parameters)
-        }
-
-        if method == "textDocument/rangeFormatting" {
-            return try rangeFormatting(snapshot, parameters)
-        }
-
-        if method == "textDocument/onTypeFormatting" {
-            return try onTypeFormatting(snapshot, parameters)
-        }
-
-        if method == "textDocument/inlayHint" {
-            return try inlayHints(snapshot, parameters)
-        }
-
-        if method == "textDocument/implementation" {
-            return try implementation(snapshot, parameters)
-        }
-
-        if method == "textDocument/prepareCallHierarchy" {
-            return try prepareCallHierarchy(snapshot, parameters)
-        }
-
-        if method == "callHierarchy/incomingCalls" {
-            return try incomingCalls(snapshot, parameters)
-        }
-
-        if method == "callHierarchy/outgoingCalls" {
-            return try outgoingCalls(snapshot, parameters)
-        }
-
-        if method == "textDocument/prepareTypeHierarchy" {
-            return try prepareTypeHierarchy(snapshot, parameters)
-        }
-
-        if method == "typeHierarchy/supertypes" {
-            return try supertypesOf(snapshot, parameters)
-        }
-
-        if method == "typeHierarchy/subtypes" {
-            return try subtypesOf(snapshot, parameters)
-        }
-
-        throw LspError(LspError.methodNotFound, "no method '\(method)'")
     }
 
     fn handleNotification(_ method: String, _ parameters: JsonValue?) throws(LspError) {

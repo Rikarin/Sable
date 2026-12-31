@@ -3735,10 +3735,9 @@ static void worker_main(void *argument) {
 // (placement_workers); 0, none — the main thread runs every task, as it
 // always does where there are no threads (WASI).
 static void pool_start(void) {
-    const char *setting = getenv("SABLE_WORKERS");
-    int count = setting != NULL && setting[0] != '\0' ? atoi(setting) : placement_workers(processor_count());
-    if (count < 0 || !PLATFORM_THREADS) {
-        count = 0;
+    int count = PLATFORM_THREADS ? workers_set() : 0;
+    if (count < 0) {
+        count = placement_workers(processor_count());
     }
 
     if (count > 0) {

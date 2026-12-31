@@ -400,8 +400,7 @@ bool sable_thread_pool_place(int64_t reserved, int64_t priority, const SableArra
         ids = NULL;
     }
 
-    const char *setting = getenv("SABLE_WORKERS");
-    bool fixed = !PLATFORM_THREADS || (setting != NULL && setting[0] != '\0');
+    bool fixed = !PLATFORM_THREADS || workers_set() >= 0;
     spin_lock(&placement.lock);
     int32_t *before = placement.processors;
     placement.processors = ids;

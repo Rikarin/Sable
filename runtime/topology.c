@@ -317,7 +317,36 @@ static struct {
     _Alignas(128) char after[1];
 } placement;
 
-// The pool's size as it starts, SABLE_WORKERS not set: one a processor it may
+// More workers than any machine has a use for: a count past it is an error.
+enum { WORKERS_MOST = 4096 };
+
+// The pool's size as SABLE_WORKERS sets it, or -1 where it is not set, or is
+// no whole number from 0 to WORKERS_MOST, which is said once.
+static int workers_set(void) {
+    const char *setting = getenv("SABLE_WORKERS");
+    if (setting == NULL || setting[0] == '\0') {
+        return -1;
+    }
+
+    int count = 0;
+    const char *at = setting;
+    while (*at >= '0' && *at <= '9' && count <= WORKERS_MOST) {
+        count = count * 10 + (*at++ - '0');
+    }
+
+    if (*at == '\0' && count <= WORKERS_MOST) {
+        return count;
+    }
+
+    static int32_t said;
+    if (__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED) == 0) {
+        fprintf(stderr, "sable: SABLE_WORKERS is '%s', not a number of threads from 0 to %d: the pool has its default size\n", setting, WORKERS_MOST);
+    }
+
+    return -1;
+}
+
+// The pool's size as it starts, SABLE_WORKERS not setting it: one a processor it may
 // use, less those reserved, and at least one.
 static int placement_workers(int processors) {
     spin_lock(&placement.lock);

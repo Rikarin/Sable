@@ -8531,8 +8531,9 @@ changed.
   a Chase–Lev deque per worker and priority band, a global injection
   queue, workers parked on a condition each, and one heap of timers that
   whichever worker looks for work serves. `SABLE_WORKERS` sets the size;
-  0 runs every task on the main thread, in a deterministic order. (See
-  docs/04, "Async, as implemented".)
+  0 runs every task on the main thread, in a deterministic order, and what is
+  no whole number from 0 to 4096 is said on standard error and leaves the
+  default. (See docs/04, "Async, as implemented".)
 - An I/O reactor — kqueue, epoll, an I/O completion port, or poll() for
   WASI preview 2's sockets — which the
   parked worker waits in until the earliest timer: a task waiting for a

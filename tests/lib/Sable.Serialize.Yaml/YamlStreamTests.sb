@@ -506,3 +506,50 @@ fn whatAnAliasNamesIsGivenAnAnchorInTheText() throws {
         root["e"] = .aliasOf(root["c"]!)
     }, "a: &b 1 # one\nb:   &a 2\nc: &c 3\nd: *b\ne: *c\n")
 }
+
+/// What does not read back as the nodes is an error, with the reader's reason
+/// (#5261).
+@test
+fn aTextThatWouldNotReadBackIsAnError() throws {
+    let few = YamlOptions(maxDepth: 2)
+    let stream = try YamlStream("a: 1 # c\nb: 2\n", few)
+    let root = stream.documents[0].root
+    root["b"] = .sequence([.sequence([.int(1)])])
+    for _ in 0..<2 {
+        let error = expectThrows(YamlError.self) { _ = try stream.text() }
+        expect(error?.kind == .TooDeep && error?.line == 0)
+        assertEqual(error?.reason ?? "", "what is written of the nodes does not read back: line 3, column 5: nested more than 2 deep")
+    }
+
+    root["b"] = .sequence([.int(1)])
+    assertEqual(try stream.text(), "a: 1 # c\nb:\n  - 1\n")
+
+    // A key twice, and aliases of too much.
+    root.insert(YamlEntry(.string("a"), .int(3)), at: 0)
+    expect(expectThrows(YamlError.self) { _ = try stream.text() }?.kind == .DuplicateKey)
+    let narrow = try YamlStream("a: [1, 2, 3]\nb: 1\n", YamlOptions(maxAliasExpansion: 4))
+    let list = narrow.documents[0].root["a"]!
+    narrow.documents[0].root["b"] = .aliasOf(list)
+    assertEqual(try narrow.text(), "a: &a [1, 2, 3]\nb: *a\n")
+    narrow.documents[0].root["c"] = .aliasOf(list)
+    expect(expectThrows(YamlError.self) { _ = try narrow.text() }?.kind == .TooManyAliases)
+}
+
+/// What is put into a text of YAML 1.1 is written for that schema.
+@test
+fn aStreamOfYaml11IsWrittenForItsSchema() throws {
+    let old = YamlOptions(schema: .Yaml11)
+    let stream = try YamlStream("# h\non:   yes # c\nn: 0755\nz: 1\n", old)
+    let root = stream.documents[0].root
+    let core = try Yaml.parse("[no, 0755, 0o17, 1e3, 1_000, 0x1F, 12, 1., .inf, ~, true, 0xFFFFFFFFFFFFFFFFFF]")
+    root["z"] = core
+    root["w"] = .float(1e300)
+    assertEqual(try stream.text(), "# h\non:   yes # c\nn: 0755\nz: [\"no\", 755, 15, 1.0e+3, \"1_000\", 0x1F, 12, 1., .inf, ~, true, 0xFFFFFFFFFFFFFFFFFF]\nw: 1.0e+300\n")
+
+    // What is written anew has the text it had.
+    root.entries = [root.entries[1], root.entries[0]]
+    assertEqual(try stream.text(), "n: 0755\n# h\non: yes # c\n")
+    root["on"]!.value = "no"
+    assertEqual(try stream.text(), "n: 0755\n# h\non: \"no\" # c\n")
+    expect((try Yaml.parse(try stream.text(), old)) == root)
+}

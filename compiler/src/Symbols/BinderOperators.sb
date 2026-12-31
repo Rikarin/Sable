@@ -1533,7 +1533,7 @@ extension Binder {
                 return BoundError(node, [operand])
             }
 
-            error(.ERR_OperatorNotDefined, node.span, "'\(syntax.operatorToken.text)' is not defined for '\(operand.type.toDisplayString())'\(Binder.namedFunctionHint([operand]))\(genericOperatorHint(syntax.operatorToken.text, [operand], .Prefix))")
+            error(.ERR_OperatorNotDefined, node.span, "'\(syntax.operatorToken.text)' is not defined for '\(operand.type.toDisplayString())'\(Binder.namedFunctionHint([operand]))\(genericOperatorHint(syntax.operatorToken.text, [operand], .Prefix))\(existentialOperatorHint(syntax.operatorToken.text, operand.type, .Prefix))")
             return BoundError(node, [operand])
         }
 
@@ -2603,6 +2603,10 @@ extension Binder {
         checkOperatorUse(found.method, [passed], result, syntax)
         let made = BoundUnaryOperator(syntax, result, .UserDefined, passed, method: found.method)
         made.crosses = callCrosses(found.method, none)
+        if let owners = found.owner, passed.type is ExistentialTypeSymbol {
+            made.owners = owners
+        }
+
         return made
     }
 
@@ -2639,6 +2643,16 @@ extension Binder {
             }
 
             return given
+        }
+
+        // '-x' on an 'any P': the existential opened, as with an infix one.
+        var opened = OperatorChoice()
+        for (requirement, owners) in existentialOperators(symbol, operand, fixity) where Binder.opensAsReceiver(requirement) {
+            choose(UserOperator(requirement, none, none, owners), 0, &opened)
+        }
+
+        if let found = chosen(opened) {
+            return found
         }
 
         // A generic type's operator, seen through the operand's type
@@ -3183,10 +3197,10 @@ extension Binder {
         return type.equals(proto) || (proto.originalDefinition.selfTypeParameter.map({ $0 === type }) ?? false)
     }
 
-    /// The infix operators of the name that the protocols of an 'any P'
-    /// operand require, with what the type parameters of each one's protocol
-    /// stand for there; none for any other type.
-    fn existentialOperators(_ symbol: String, _ operand: TypeSymbol) -> (requirement: FunctionSymbol, owners: TypeSubstitution)[] {
+    /// The operators of the name that the protocols of an 'any P' operand
+    /// require, with what the type parameters of each one's protocol stand
+    /// for there; none for any other type.
+    fn existentialOperators(_ symbol: String, _ operand: TypeSymbol, _ fixity: OperatorFixity = .Infix) -> (requirement: FunctionSymbol, owners: TypeSubstitution)[] {
         guard let existential = conversions.equivalence.canonical(operand) as? ExistentialTypeSymbol else {
             return []
         }
@@ -3201,7 +3215,7 @@ extension Binder {
         var found: (requirement: FunctionSymbol, owners: TypeSubstitution)[] = []
         for proto in Binder.refinedClosure(start) {
             for member in proto.members {
-                if let requirement = member as? FunctionSymbol, requirement.isAbstract, Binder.isInfixOperator(requirement), requirement.name == symbol, !requirement.declaresGeneric,
+                if let requirement = member as? FunctionSymbol, requirement.isAbstract, requirement.functionKind == .Operator, requirement.fixity == fixity, requirement.parameters.count == (fixity == .Infix ? 2 : 1), requirement.name == symbol, !requirement.declaresGeneric,
                     seesOperator(requirement) {
                     found.append((requirement: requirement, owners: .forType(proto)))
                 }
@@ -3233,7 +3247,7 @@ extension Binder {
             resultIsSelf = result === own
         }
 
-        return !Binder.mentionsOwn(requirement.parameters[1].type, ownTypes) && (resultIsSelf || !Binder.mentionsOwn(requirement.returnType, ownTypes))
+        return !requirement.parameters.dropFirst(1).contains(where: { Binder.mentionsOwn($0.type, ownTypes) }) && (resultIsSelf || !Binder.mentionsOwn(requirement.returnType, ownTypes))
             && !(requirement.thrownType.map({ Binder.mentionsOwn($0, ownTypes) }) ?? false) && !requirement.isAsync
     }
 
@@ -3241,6 +3255,15 @@ extension Binder {
     /// for the error that none is defined: '; '*(a: Self, b: Self)' of
     /// 'Adds' takes 'Self' ...'. Empty where no protocol of an operand
     /// requires one.
+    fn existentialOperatorHint(_ symbol: String, _ operand: TypeSymbol, _ fixity: OperatorFixity) -> String {
+        guard let requirement = existentialOperators(symbol, operand, fixity).first?.requirement, let proto = requirement.containingSymbol as? NamedTypeSymbol else {
+            return ""
+        }
+
+        let name = proto.toDisplayString()
+        return "; '\(Binder.signature(requirement))' of '\(name)' gives 'Self' or an associated type of '\(name)' in another type, which '\(operand.toDisplayString())' does not know; reach it through a generic parameter 'T: \(name)' instead"
+    }
+
     fn existentialOperatorHint(_ symbol: String, _ left: TypeSymbol, _ right: TypeSymbol) -> String {
         for (operand, isLeft) in [(left, true), (right, false)] {
             guard let requirement = existentialOperators(symbol, operand).first?.requirement, let proto = requirement.containingSymbol as? NamedTypeSymbol else {

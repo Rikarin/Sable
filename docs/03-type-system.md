@@ -451,7 +451,8 @@ known there: an `Int` on an `any Scales<Int>`. A result of `Self` is erased agai
 as a method's is: `x - 1` of `operator - (a: Self, b: Int) -> Self` is an
 `any P`. Where the other operand is a `Self`, as in `operator * (a: Self,
 b: Self) -> Self`, an `any P` could not say that both are of one type, and
-the message says so (S3009).
+the message says so (S3009). A prefix or postfix operator is of its one
+operand: `-x` of `prefix operator - (a: Self) -> Self` is an `any P` too.
 
 ---
 

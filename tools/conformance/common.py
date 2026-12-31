@@ -2,6 +2,7 @@
 for the library, and asking it."""
 
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -38,6 +39,34 @@ def ask(executable, lines):
         at = lines[len(answers)][:300] if len(answers) < len(lines) else "the end"
         sys.exit(f"{executable} ended with {done.returncode} after {len(answers)} of {len(lines)} answers, at: {at}")
     return answers
+
+
+# Whose NIST's files are, by the names CAVP's archives and ACVP's directories
+# give them: crypto/run.py and ciphers/run.py may be given one directory.
+NIST = {
+    "crypto": re.compile(r"(SHA3_\d+|SHA512_\d+|SHA\d+|SHAKE\d+|HMAC)[^-]*|(SHA1|SHA2|SHA3|SHAKE|HMAC|KMAC)-.*|KDA-HKDF-.*|PBKDF-.*"),
+    "ciphers": re.compile(r"gcm.*|(DVPT|VADT|VNT|VPT|VTT)\d+|KWP?_A[DE]_\d+(_inv)?|(ECB|CBC|CFB128|CFB8|CFB1|OFB)[A-Za-z]+\d{3}|"
+                          r"ACVP-AES-(GCM|CCM|CBC|CTR|ECB|CFB8|CFB128|KW|KWP)-1\.0"),
+}
+
+
+def nist_name(path):
+    """What names a file of NIST's: ACVP-Server's own have their directory's name."""
+    return path.parent.name if path.stem == "internalProjection" else path.stem
+
+
+def nist_files(tally, suite, script, paths):
+    """Those of the paths that are the script's, a key of NIST. The other
+    script's are passed over; one that is neither's is said, as a skip."""
+    own = []
+    for path in paths:
+        whose = next((key for key, names in NIST.items() if names.fullmatch(nist_name(path))), None)
+        if whose == script:
+            own.append(path)
+        elif whose is None:
+            print(f"{suite}: {path} is no file of these suites, by its name")
+            tally.absent(suite, "of a name that no script knows")
+    return own
 
 
 class Tally:

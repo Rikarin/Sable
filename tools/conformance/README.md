@@ -138,7 +138,8 @@ source has vectors for BLAKE2b, BLAKE3, Argon2id, scrypt or MD5.
 
 ## ciphers: NIST's CAVP and ACVP, and Wycheproof
 
-As for crypto, and in the same directories or others. Of CAVP, unzipped each
+As for crypto, and in the same directories or others: each script takes the
+files that are its own by their names, and says which are neither's. Of CAVP, unzipped each
 in a directory of its own: `mac/gcmtestvectors.zip` (SHA-256 `f9fc479e…26a023`),
 `mac/ccmtestvectors.zip` (`0e3c9676…aa673aa`), `mac/kwtestvectors.zip`
 (`04a4a82e…80dfdf3`), `aes/KAT_AES.zip` (`a203b16c…098eb60`),

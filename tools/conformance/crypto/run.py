@@ -14,7 +14,7 @@ import re
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from common import Tally, ask, build
+from common import Tally, ask, build, nist_files, nist_name
 
 tally = Tally()
 # Each: the part of the suite, the request, what must come of the answer (a
@@ -61,7 +61,7 @@ def records(path):
 
 def cavp(root):
     sizes = {"20": "SHA1", "32": "SHA256", "48": "SHA384", "64": "SHA512"}
-    for path in sorted(root.rglob("*.rsp")):
+    for path in nist_files(tally, "CAVP", "crypto", sorted(root.rglob("*.rsp"))):
         match = re.fullmatch(r"(SHA3_\d+|SHA512_\d+|SHA\d+|SHAKE\d+|HMAC)(.*)", path.stem)
         name, kind = match.groups()
         part = f"CAVP {path.stem}"
@@ -145,8 +145,8 @@ def acvp_hkdf(part, group, case):
 
 
 def acvp(root, large):
-    for path in sorted(root.rglob("*.json")):
-        name = path.stem if path.stem != "internalProjection" else path.parent.name
+    for path in nist_files(tally, "ACVP", "crypto", sorted(root.rglob("*.json"))):
+        name = nist_name(path)
         data = json.loads(path.read_text(encoding="utf-8"))
         if "testGroups" not in data:
             continue

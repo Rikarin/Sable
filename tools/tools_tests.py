@@ -1278,6 +1278,35 @@ class DataThatIsNotThere(unittest.TestCase):
                     if code:
                         self.assertIn(f"FAIL opus: testvector02 stereo: ok 40 0 {qualities} ", said)
 
+    def test_crypto_and_ciphers_share_one_directory(self):
+        """#6104: each ended at the first file of the other's."""
+        with tempfile.TemporaryDirectory() as directory:
+            data = pathlib.Path(directory)
+            sha = "[L = 32]\n\nLen = 8\nMsg = d3\nMD = 28\n\n"
+            gcm = f"[Keylen = 128]\n\nCount = 0\nKey = {'0' * 32}\nIV = {'0' * 24}\nCT = \nAAD = \nTag = {'1' * 32}\nPT = \n\n"
+            tests = {"SHA2-256-1.0": {"testType": "AFT", "tests": [{"tcId": 1, "len": 8, "msg": "D3", "md": "28"}]},
+                     "ACVP-AES-ECB-1.0": {"testType": "AFT", "direction": "encrypt", "tests": [{"tcId": 1, "key": "00", "pt": "11", "ct": "22"}]}}
+            files = {"cavp/shabytetestvectors/SHA256ShortMsg.rsp": sha, "cavp/gcmtestvectors/gcmDecrypt128.rsp": gcm, "cavp/HMAC.rsp": "",
+                     "cavp/KAT_AES/CBCGFSbox128.rsp": "", "cavp/KAT_AES/CFB1MCT128.rsp": "", "cavp/ccmtestvectors/DVPT128.rsp": "", "cavp/SHAKE128VariableOut.rsp": "",
+                     **{f"acvp/{name}.json": json.dumps({"testGroups": [group]}) for name, group in tests.items()}}
+            for name, holds in files.items():
+                (data / name).parent.mkdir(parents=True, exist_ok=True)
+                (data / name).write_text(holds, encoding="utf-8")
+            answers = {"hash": "28", "open": "-", "mode": "22"}
+            for script, parts in (("crypto/run.py", ("CAVP SHA256ShortMsg", "ACVP SHA2-256-1.0")), ("ciphers/run.py", ("CAVP gcmDecrypt128", "ACVP AES-ECB"))):
+                with self.subTest(script):
+                    code, said = self.run_script(script, data, answer=lambda line: answers[line.split(" ")[0]])
+                    self.assertEqual(code, 0, said)
+                    for part in parts:
+                        self.assertRegex(said, rf"(?m)^{part} +1 passed +0 failed +0 skipped$")
+                    self.assertNotIn("no script knows", said)
+            (data / "cavp" / "Other.rsp").write_text(sha, encoding="utf-8")
+            (data / "acvp" / "ACVP-TDES-ECB-1.0.json").write_text(json.dumps({"testGroups": [{}]}), encoding="utf-8")
+            for script in ("crypto/run.py", "ciphers/run.py"):
+                _, said = self.run_script(script, data, answer=lambda line: answers[line.split(" ")[0]])
+                self.assertRegex(said, r"(?m)^CAVP: .*Other\.rsp is no file of these suites, by its name$")
+                self.assertRegex(said, r"(?m)^ACVP: .*ACVP-TDES-ECB-1\.0\.json is no file")
+
     def test_a_path_with_a_space_is_one_word_of_a_request(self):
         asked = []
 

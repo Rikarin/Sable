@@ -3838,7 +3838,8 @@ times what the last build of each program built there used, together, or 64
 MB where that is less. Past it the least recently used go, until a quarter
 below, and so does, however little there is, what no build used for 14 days.
 What the last build of a program used, in those 14 days, stays, with the SIL
-its units' next compile takes bodies from. A build does not look at every
+its units' next compile takes bodies from; so do the parts a shared library is
+linked of, in a cache of its own (`cache/shared/<package>`). A build does not look at every
 file for it: it writes what it used, with the sizes, to
 `cache/objects-used/<program>`, and adds what it had not used the time
 before to the sum in `cache/objects-used/total`; only past the limit, or a
@@ -4991,8 +4992,9 @@ code (`KeptParts`), where it reached nothing the library has for other images:
 the tables of its types, which are made of its declarations, and the bodies others
 copy. Where it did, and in `release`, the unit is checked and lowered whole. What the
 parts of an optimized one inline of each other is what a workspace's do.
-Like any unit, one is compiled whole the first time, and in its parts from the
-first change on, which so takes the longest.
+It is in its parts from the first time it is compiled, where a unit of the
+program's is whole or in groups then: it is one unit however large the package is, and
+its first change would else compile all of it once more.
 Of a library's parts in `dev`, the shared one has the records of the types and
 classes the package declares, and every other declares those it names
 (`ModuleFacts.tables`); a program's parts write each what they name, as the linker keeps
@@ -5212,15 +5214,19 @@ A program on shared libraries is built again faster after a change to it, as it 
 linked with nothing of theirs. A change to a package costs what it does in a static
 build and the package's library linked again, which in `dev` has all its debug information.
 A static build cuts a workspace's package into several units, 17 of Anbu, and a library is
-one, so more is read back of what the last build kept. In `dev`, of *window*'s program
-without the wait (#6588, `-j` of 24 on a machine with other work, processor time beside):
+one, so more is read back of what the last build kept. In `dev`, of Anbu's *hello*, built
+for Linux from Windows, the standard library's own build among it the first time (#6588,
+`-j` of 24 on a machine 80 to 99% busy with other work, processor time beside):
 
-| | static | shared | shared, compiled whole (before) |
-|---|---|---|---|
-| Anbu and the program | 131 s, 354 s | 153 s, 464 s | 192 s |
-| after a line of the program | 18.5 s, 45 s | 5.1 s, 7 s | 5.6 s |
-| after the first line of Anbu | 140 to 190 s, 394 to 527 s | 127 s, 281 s | 229 s |
-| after the next ones | 10 to 11 s, 12 s | 17.6 s, 21 s | 229 s |
+| | static | shared |
+|---|---|---|
+| all of it | 257 s, 604 s | 364 s, 1061 s |
+| after the first line of Anbu | 29 s, 16 s | 35 s, 23 s |
+| after the next ones | 5.5 to 6.6 s, 8 s | 18 to 19 s, 24 s |
+| after a line of the program | 22 s, 54 s | 6.5 s, 9 s |
+
+Of the 18 s, linking the library is 3.1 s; what is not in a static build is mostly the
+declarations, constants and keys of one unit of 20,000 bodies.
 
 ### Dependencies by name (#182, stage 9)
 

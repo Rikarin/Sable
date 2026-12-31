@@ -179,7 +179,12 @@ public struct TlsClientConnection: Sendable {
     init(host: String, options: TlsClientOptions, quic: TlsQuic?) {
         let shares = TlsClientConnection.firstShares(options, quic: quic != none)
         let time = options.time ?? UtcDateTime.now()
-        let session = TlsClientConnection.offers(.Tls13, options, quic: quic != none) ? options.sessionCache?.take(host: host, at: time, for: options) : none
+        var session = TlsClientConnection.offers(.Tls13, options, quic: quic != none) ? options.sessionCache?.take(host: host, at: time, for: options) : none
+        // A server's ticket may be too long for a ClientHello to offer.
+        if let kept = session, kept.ticket.count > TlsClientConnection.maximumTicketByteCount {
+            session = none
+        }
+
         var early = false
         if let offered = session, quic != none && options.earlyData && offered.maxEarlyData > 0, let name = offered.applicationProtocol {
             early = options.applicationProtocols.contains(name)
@@ -239,7 +244,13 @@ public struct TlsClientConnection: Sendable {
             records.quic = quic
             records.quic!.send(clientHello)
         } else {
-            appendRecord(&records.outgoing, 22, clientHello, legacyVersion: true)
+            // In one record, but where a session's ticket makes it longer.
+            var sent = 0
+            while sent < clientHello.count {
+                let end = (sent + TlsRecordCipher.maximumContentByteCount).min(other: clientHello.count)
+                appendRecord(&records.outgoing, 22, clientHello[sent..<end], legacyVersion: true)
+                sent = end
+            }
         }
     }
 
@@ -652,8 +663,18 @@ public struct TlsClientConnection: Sendable {
             }
         }
 
+        // The extensions are 65,535 bytes at most.
         if let cookie = retriedCookie {
+            if written.count + 4 + cookie.count > 65535 {
+                throw .Failed(.illegalParameter, reason: "a HelloRetryRequest's cookie of \(cookie.count) bytes, too long to send back")
+            }
+
             appendExtension(&written, 44, cookie)
+        }
+
+        // The pre_shared_key's lengths, age and binder are 63 bytes at most.
+        if let session = offeredSession, written.count + session.ticket.count + 63 > 65535 {
+            offeredSession = none
         }
 
         if let session = offeredSession {
@@ -1015,6 +1036,10 @@ public struct TlsClientConnection: Sendable {
         return false
     }
 
+    /// The longest ticket a ClientHello offers, half of what its extensions
+    /// have room for: a session with a longer one is not resumed.
+    static var maximumTicketByteCount: Int => 32768
+
     /// The ClientHello this client sends: the versions the options offer,
     /// their suites and protocols, the key shares, the host's name unless
     /// it is an address, and the session, if any, with its binder. Where
@@ -1122,7 +1147,8 @@ public struct TlsClientConnection: Sendable {
     }
 
     /// The name server_name has for the host (RFC 6066 §3): without the dot
-    /// at its end, and none for an address, in brackets or not. One whose
+    /// at its end, and none for an address, in brackets or not, or for one
+    /// too long to be a name. One whose
     /// last label is a number is IPv4's, in whichever of the forms the
     /// systems read it.
     static fn serverName(of host: String) -> U8[]? {
@@ -1131,7 +1157,8 @@ public struct TlsClientConnection: Sendable {
             name.removeLast()
         }
 
-        if name.isEmpty || name[0] == 0x5B || name.contains(0x3A) {
+        // No name of a host is longer than 253 (RFC 1035 §2.3.4).
+        if name.isEmpty || name.count > 253 || name[0] == 0x5B || name.contains(0x3A) {
             return none
         }
 

@@ -3041,7 +3041,8 @@ Full design in [05-toolchain.md](05-toolchain.md).
   the body run of its nth death test at that place that wants the same, and no
   other. A property's case in a process of its own is `--role
   property:<n>:<size>`, its choices on standard input; the trap hook starts
-  those, as the process that trapped ends. `TestReport.cs` writes JUnit and TRX.
+  those, as the process that trapped ends. Either is given what is left of the
+  test's time, and no grace, so that none outlives it. `TestReport.cs` writes JUnit and TRX.
 - **Suites, fixtures and the run (#107).** A process is started with
   `--run-tests`, and the tests it is to run named on its standard input; it says
   of each on standard error when it begins (`\n\u{1}test begun <name>`, and on

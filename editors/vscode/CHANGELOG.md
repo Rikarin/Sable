@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **New Package…** takes a name with an organization, `org/name`.
 - **Collect Logs** writes every `sable.*` setting there is.
 - A long trace in the **Sable** output no longer holds up the other extensions: what Collect Logs keeps is cut
   once every 4 MB, not at each line.

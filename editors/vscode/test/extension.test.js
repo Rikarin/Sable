@@ -2107,3 +2107,33 @@ test("what the Sable output showed is kept, its latest 4 MB", () => {
   output.clear();
   assert.equal(modules.sable.logged(), "");
 });
+
+test("New Package takes the names 'sable new' takes, and opens the package's directory", async () => {
+  const parent = tree({});
+  const calls = answering(parent, { new: 'fs.mkdirSync(args[0].split("/").at(-1));' });
+  /** @type {any} */
+  const world = { settings: { "sable.path": process.execPath }, pick: (items) => items[1], openDialog: () => [Uri.file(parent)] };
+  const make = async (folders, name) => {
+    let refused;
+    world.folders = folders;
+    world.input = (options) => {
+      refused = ["9x", "Org/name", "org/", "/name", "a/b/c", ""].filter((bad) => !options.validateInput(bad));
+      assert.equal(options.validateInput(name), undefined);
+      return name;
+    };
+    const { modules, recorded } = load(world);
+    await modules.extension.activate(context(parent));
+    await recorded.commands.get("sable.newPackage")();
+    assert.deepEqual(refused, [], "refused as 'sable new' does");
+    assert.deepEqual(recorded.messages, []);
+    return recorded;
+  };
+
+  const outside = await make([], "org/name");
+  assert.deepEqual(calls(), [["new", "org/name", "--lib"]]);
+  const opened = outside.executed.find((e) => e.id === "vscode.openFolder");
+  assert.equal(opened.args[0].fsPath, path.join(parent, "name"));
+
+  const inside = await make([parent], "plain");
+  assert.deepEqual(inside.shown.map((uri) => uri.fsPath), [path.join(parent, "plain", "src", "lib.sb")]);
+});

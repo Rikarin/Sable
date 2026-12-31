@@ -199,8 +199,8 @@ async function newPackage() {
 
   const name = await vscode.window.showInputBox({
     title: "New Sable package",
-    prompt: "The package's name",
-    validateInput: (value) => (/^[a-z][a-z0-9_-]*$/.test(value) ? undefined : "lower-case letters, digits, '-' and '_', starting with a letter"),
+    prompt: "The package's name, or 'org/name'",
+    validateInput: (value) => (/^([a-z][a-z0-9_-]*\/)?[a-z][a-z0-9_-]*$/.test(value) ? undefined : "lower-case letters, digits, '-' and '_', starting with a letter, optionally 'org/name'"),
   });
   if (!name) {
     return;
@@ -223,7 +223,8 @@ async function newPackage() {
       return;
     }
 
-    const created = vscode.Uri.joinPath(parent[0], name);
+    // The directory of 'org/name' is 'name'.
+    const created = vscode.Uri.joinPath(parent[0], name.split("/").at(-1) ?? name);
     const inWorkspace = vscode.workspace.getWorkspaceFolder(created);
     if (inWorkspace) {
       const main = vscode.Uri.joinPath(created, "src", kind.flag === "--lib" ? "lib.sb" : "main.sb");

@@ -2978,7 +2978,9 @@ casts: in Sable a `union` of value kinds.
    `$SABLE_HOME/cache/compiler-identity/<hash of its path, size and time>`.
 3. **Hashing by identity**: ~170 `ReferenceEqualityComparer` uses key maps
    and sets by object. Closed by Sable.Core's `ObjectIdentity` (#578): an
-   object's identity as a `Hashable` key, equal exactly when `===` is.
+   object's identity as a `Hashable` key, equal exactly when `===` is. Bound
+   nodes, SIL values and the resolver's incompatibilities are keyed by it; a
+   symbol by a number of its own, which also orders it.
 4. **Weak-keyed caches** (`ConditionalWeakTable`, 15 files): closed by
    Sable.Collections' `WeakKeyDictionary` (#578).
 5. **Surviving a crash**: 88 `catch (Exception)`, 16 in the language server,

@@ -4329,7 +4329,8 @@ it is written. A constant's type may not be `@noncopy`, nor hold a `@noncopy` va
 (S3058): each read would make another one, with a `deinit` of its own. Declare
 that with `let`. A constant that holds a dictionary with entries is computed
 again as the program starts, since where they lie depends on that seed. A trap while
-computing one — overflow, division by zero, a loop past the step limit — is
+computing one — overflow, division by zero, a loop past the step limit, more kept
+than the 512 MB the constants of a package may take together — is
 an error at compile time (S3201 for arithmetic, S3221 otherwise), and so is reaching `compileError("...")`
 (S3222). A `comptime` block, at the top level or in a body, runs once, while
 compiling, and leaves no code; one in a body cannot see the function's

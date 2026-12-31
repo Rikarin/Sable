@@ -318,6 +318,12 @@ struct ApiJsonScanner {
     }
 
     mutating fn document() -> ApiJson {
+        // A byte order mark, which RFC 8259 §8.1 lets a reader pass over, as
+        // some Windows tools begin a file with one.
+        if count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+            at = 3
+        }
+
         skipSpace()
         let value = self.value(0)
         skipSpace()
@@ -407,17 +413,59 @@ struct ApiJsonScanner {
             return .Null
         }
 
-        let start = at
-        while at < count && (isDigit(bytes[at]) || bytes[at] == 0x2D || bytes[at] == 0x2B || bytes[at] == 0x2E || bytes[at] == 0x45 || bytes[at] == 0x65) {
-            at += 1
-        }
-
-        if at == start {
+        if b != 0x2D && !isDigit(b) {
             fail("a value was expected")
             return .Null
         }
 
-        return .Number(.fromUtf8Lossy(bytes[start..<at]))
+        return .Number(number())
+    }
+
+    // A number's text, its first digit or its minus at `at`: an integer that
+    // begins with no 0 but its only digit, a fraction and an exponent, each
+    // of a digit at least where it is there.
+    mutating fn number() -> String {
+        let start = at
+        if bytes[at] == 0x2D {
+            at += 1
+        }
+
+        if at < count && bytes[at] == 0x30 {
+            at += 1
+            if at < count && isDigit(bytes[at]) {
+                fail("a number begins with a 0")
+            }
+        } else {
+            digits()
+        }
+
+        if at < count && bytes[at] == 0x2E {
+            at += 1
+            digits()
+        }
+
+        if at < count && (bytes[at] == 0x45 || bytes[at] == 0x65) {
+            at += 1
+            if at < count && (bytes[at] == 0x2B || bytes[at] == 0x2D) {
+                at += 1
+            }
+
+            digits()
+        }
+
+        return problem == none ? .fromUtf8Lossy(bytes[start..<at]) : ""
+    }
+
+    // The digits of a part of a number, of which there is one at least.
+    mutating fn digits() {
+        let start = at
+        while at < count && isDigit(bytes[at]) {
+            at += 1
+        }
+
+        if at == start {
+            fail("a digit was expected")
+        }
     }
 
     // An object's members, its opening brace at `at`.
@@ -608,13 +656,7 @@ struct ApiJsonScanner {
             } else if e == 0x74 {
                 built.append(0x09)
             } else if e == 0x75 {
-                var code = hex4()
-                if code >= 0xD800 && code < 0xDC00 && at + 1 < count && bytes[at] == 0x5C && bytes[at + 1] == 0x75 {
-                    at += 2
-                    let low = hex4()
-                    code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
-                }
-
+                let code = codePoint()
                 if problem != none {
                     return ""
                 }
@@ -630,6 +672,28 @@ struct ApiJsonScanner {
 
         fail("a string is not closed")
         return ""
+    }
+
+    // The character of a \u escape, whose digits are at `at`: of two of them,
+    // where the first is the first half of a surrogate pair.
+    mutating fn codePoint() -> Int {
+        let start = at - 2
+        let code = hex4()
+        if code < 0xD800 || code > 0xDFFF || problem != none {
+            return code
+        }
+
+        if code < 0xDC00 && at + 1 < count && bytes[at] == 0x5C && bytes[at + 1] == 0x75 {
+            at += 2
+            let low = hex4()
+            if problem != none || (low >= 0xDC00 && low <= 0xDFFF) {
+                return 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+            }
+        }
+
+        at = start
+        fail("half of a surrogate pair")
+        return 0
     }
 
     mutating fn hex4() -> Int {

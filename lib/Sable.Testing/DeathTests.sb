@@ -46,6 +46,10 @@ let deathTestReturned = "\u{1}death test returned\n"
 /// — in a run of every test in one, the interpreter, WebAssembly — the body
 /// is not run, and the result is none.
 ///
+/// Tasks that run at the same time may each have one. Those of one line that
+/// want the same, a loop's say, are told apart by the order they are come to,
+/// which is then to be the same each time the test is run.
+///
 /// An expectation of the body's that fails there fails the test. An assertion
 /// that fails there, or a `require`, does too, unless the text is of its
 /// report: that is how a test says what an assertion of its own says.
@@ -56,14 +60,15 @@ let deathTestReturned = "\u{1}death test returned\n"
 /// ```
 @discardable
 public fn expectPanic(_ containing: String = "", file: String = #file, line: Int = #line, _ body: () -> Void) -> ProcessEnd? {
-    switch nextDeathTest() {
-        case 1:
+    let test = DeathTest("a trap with '\(containing)'", file, line)
+    switch test.part {
+        case .Body:
             enterDeathTest(trapping: true)
             body()
             leaveDeathTest()
-        case 2:
-            return panicked(runDeathTest(file, line), containing, file, line)
-        default:
+        case .Starter:
+            return panicked(test.run(file, line), containing, file, line)
+        case .Other:
             return none
     }
 }
@@ -71,14 +76,15 @@ public fn expectPanic(_ containing: String = "", file: String = #file, line: Int
 /// The same of a body that waits.
 @discardable
 public async fn expectPanic(_ containing: String = "", file: String = #file, line: Int = #line, _ body: async () -> Void) -> ProcessEnd? {
-    switch nextDeathTest() {
-        case 1:
+    let test = DeathTest("a trap with '\(containing)'", file, line)
+    switch test.part {
+        case .Body:
             enterDeathTest(trapping: true)
             await body()
             leaveDeathTest()
-        case 2:
-            return panicked(runDeathTest(file, line), containing, file, line)
-        default:
+        case .Starter:
+            return panicked(test.run(file, line), containing, file, line)
+        case .Other:
             return none
     }
 }
@@ -93,14 +99,15 @@ public async fn expectPanic(_ containing: String = "", file: String = #file, lin
 /// ```
 @discardable
 public fn expectExit(_ status: Int, file: String = #file, line: Int = #line, _ body: () -> Void) -> ProcessEnd? {
-    switch nextDeathTest() {
-        case 1:
+    let test = DeathTest("status \(status)", file, line)
+    switch test.part {
+        case .Body:
             enterDeathTest()
             body()
             leaveDeathTest()
-        case 2:
-            return exited(runDeathTest(file, line), status, file, line)
-        default:
+        case .Starter:
+            return exited(test.run(file, line), status, file, line)
+        case .Other:
             return none
     }
 }
@@ -108,29 +115,53 @@ public fn expectExit(_ status: Int, file: String = #file, line: Int = #line, _ b
 /// The same of a body that waits.
 @discardable
 public async fn expectExit(_ status: Int, file: String = #file, line: Int = #line, _ body: async () -> Void) -> ProcessEnd? {
-    switch nextDeathTest() {
-        case 1:
+    let test = DeathTest("status \(status)", file, line)
+    switch test.part {
+        case .Body:
             enterDeathTest()
             await body()
             leaveDeathTest()
-        case 2:
-            return exited(runDeathTest(file, line), status, file, line)
-        default:
+        case .Starter:
+            return exited(test.run(file, line), status, file, line)
+        case .Other:
             return none
     }
 }
 
-// What to do at the test's next death test: 0 to pass it by, one another
-// process is for; 1 to run its body, what this process is for; 2 to start a
-// process for it. One in a property's case is run only as the cases are
-// first run: a process for it makes those again.
-fn nextDeathTest() -> Int {
-    let number = TestState.deathTests.add(1)
-    if TestState.role.isEmpty {
-        return 2
+// What a process is to a death test it comes to.
+enum DeathTestPart {
+    // One another process is for: it is passed by.
+    Other
+
+    // What this process was started for: its body is run.
+    Body
+
+    // The test's own process, which starts one for it.
+    Starter
+}
+
+// A death test the test has come to. One in a property's case is run only as
+// the cases are first run: a process for it makes those again.
+struct DeathTest {
+    // The role of the process that runs its body. It is told from the test's
+    // others by where it is, what it wants and how many such there were
+    // before it, not by how many of any kind: tasks that run at the same time
+    // may come to theirs in another order there (#5978).
+    let role: String
+
+    init(_ wanted: String, _ file: String, _ line: Int) {
+        // Hashed, as it is an argument of the process, which has no NUL in it.
+        let kind = hashed("", "\(file):\(line): \(wanted)")
+        let number = TestState.kept.withLock { (state: inout KeptState) in
+            let before = state.deathTests[kind] ?? 0
+            state.deathTests[kind] = before + 1
+            return before
+        }
+
+        role = "death:\(kind):\(number)"
     }
 
-    return TestState.role == "death:\(number)" ? 1 : 0
+    var part: DeathTestPart => TestState.role.isEmpty ? .Starter : TestState.role == role ? .Body : .Other
 }
 
 fn enterDeathTest(trapping: Bool = false) {
@@ -152,20 +183,22 @@ fn leaveDeathTest() -> Never {
     Runtime.exit(0)
 }
 
-// The body's process, run to its end; none when it cannot be, or when it
-// never came to the body, which is a failure said.
-fn runDeathTest(_ file: String, _ line: Int) -> ProcessEnd? {
-    guard let ended = TestState.runAgain(as: "death:\(TestState.deathTests.load() - 1)") else {
-        Runtime.writeError("a death test was not run: there is no process to run it in (\(file):\(line))\n")
+extension DeathTest {
+    // The body's process, run to its end; none when it cannot be, or when it
+    // never came to the body, which is a failure said.
+    fn run(_ file: String, _ line: Int) -> ProcessEnd? {
+        guard let ended = TestState.runAgain(as: role) else {
+            Runtime.writeError("a death test was not run: there is no process to run it in (\(file):\(line))\n")
+            return none
+        }
+
+        if let begun = ended.errors.firstRange(of: deathTestBegun) {
+            return ProcessEnd { status: ended.status, output: ended.output, errors: ended.errors[begun.upperBound...].toString() }
+        }
+
+        recordFailure("the test, run again, ended before its death test was come to: exit status \(ended.status)\n\(indented(ended.errors))", file: file, line: line)
         return none
     }
-
-    if let begun = ended.errors.firstRange(of: deathTestBegun) {
-        return ProcessEnd { status: ended.status, output: ended.output, errors: ended.errors[begun.upperBound...].toString() }
-    }
-
-    recordFailure("the test, run again, ended before its death test was come to: exit status \(ended.status)\n\(indented(ended.errors))", file: file, line: line)
-    return none
 }
 
 fn panicked(_ ended: ProcessEnd?, _ containing: String, _ file: String, _ line: Int) -> ProcessEnd? {

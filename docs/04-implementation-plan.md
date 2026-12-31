@@ -3037,8 +3037,9 @@ Full design in [05-toolchain.md](05-toolchain.md).
   tags, and last how many were left out. `#expression`
   (`Binder.Expressions.cs`) binds the call as a match on a new capture whose
   one arm is the call, its first argument's parts each put through `note`. A
-  death test is `--run-test <name> --role death:<n>`: the test again, its nth
-  body run and no other. A property's case in a process of its own is `--role
+  death test is `--run-test <name> --role death:<which>:<n>`: the test again,
+  the body run of its nth death test at that place that wants the same, and no
+  other. A property's case in a process of its own is `--role
   property:<n>:<size>`, its choices on standard input; the trap hook starts
   those, as the process that trapped ends. `TestReport.cs` writes JUnit and TRX.
 - **Suites, fixtures and the run (#107).** A process is started with

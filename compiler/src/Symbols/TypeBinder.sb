@@ -964,11 +964,17 @@ public final class TypeBinder {
         }
 
         if let array = ArrayExpressionSyntax.cast(node), !array.elements.isEmpty {
-            if let element = inferFromSyntax(array.elements[0], context, scope) {
-                return ArrayTypeSymbol(element, .Grow)
+            guard var element = inferFromSyntax(array.elements[0], context, scope) else {
+                return none
             }
 
-            return none
+            for other in array.elements.dropFirst(1) {
+                if let type = inferFromSyntax(other, context, scope) {
+                    element = joined(element, type)
+                }
+            }
+
+            return ArrayTypeSymbol(element, .Grow)
         }
 
         // 'Point { x: 0, y: 0 }': a record of the type it names.
@@ -1000,6 +1006,59 @@ public final class TypeBinder {
         }
 
         return none
+    }
+
+    /// The type of two literals together, of one array or one sum: a
+    /// floating-point number's where the other is a whole one, on either side.
+    fn joined(_ one: TypeSymbol, _ other: TypeSymbol) -> TypeSymbol {
+        if one.equals(compilation.core.int) && compilation.core.isFloat(other) {
+            return other
+        }
+
+        if let left = one as? ArrayTypeSymbol, let right = other as? ArrayTypeSymbol, left.arrayKind == .Grow, right.arrayKind == .Grow {
+            return ArrayTypeSymbol(joined(left.elementType, right.elementType), .Grow)
+        }
+
+        return one
+    }
+
+    /// Whether a number is written as a literal, behind a minus or in
+    /// parentheses too: it takes the type of what is beside it.
+    static fn isNumber(_ expression: ExpressionSyntax) -> Bool {
+        if let parenthesized = ParenthesizedExpressionSyntax.cast(expression.node) {
+            return TypeBinder.isNumber(parenthesized.expression)
+        }
+
+        if let unary = PrefixUnaryExpressionSyntax.cast(expression.node), unary.operatorToken.kind == SableKind.MinusToken.raw {
+            return TypeBinder.isNumber(unary.operand)
+        }
+
+        guard let literal = LiteralExpressionSyntax.cast(expression.node) else {
+            return false
+        }
+
+        return literal.token.kind == SableKind.IntegerLiteralToken.raw || literal.token.kind == SableKind.FloatLiteralToken.raw
+    }
+
+    /// The type of two parts of a constant's value that are of one type, the
+    /// sides of an operator or the branches of a conditional: that of the one
+    /// that is no literal, 'Width * 2' being what Width is.
+    fn joined(_ one: ExpressionSyntax, _ other: ExpressionSyntax, _ context: Symbol, _ scope: FileScope?) -> TypeSymbol? {
+        let left = inferConstant(one, context, scope)
+        let right = inferConstant(other, context, scope)
+        guard let l = left, let r = right else {
+            return TypeBinder.isNumber(other) ? left : TypeBinder.isNumber(one) ? right : none
+        }
+
+        if l === r {
+            return l
+        }
+
+        if TypeBinder.isNumber(other) {
+            return TypeBinder.isNumber(one) ? joined(l, r) : l
+        }
+
+        return TypeBinder.isNumber(one) ? r : none
     }
 
     /// A constant's value when it is a whole number known while types are
@@ -1096,29 +1155,16 @@ public final class TypeBinder {
             if kind == SableKind.PlusToken.raw || kind == SableKind.MinusToken.raw || kind == SableKind.StarToken.raw || kind == SableKind.SlashToken.raw
                 || kind == SableKind.PercentToken.raw || kind == SableKind.AmpersandToken.raw || kind == SableKind.PipeToken.raw || kind == SableKind.CaretToken.raw
                 || kind == SableKind.LessLessToken.raw || kind == SableKind.GreaterGreaterToken.raw {
-                // A literal takes the other side's type: 'Width * 2' is what Width is.
-                let left = inferConstant(binary.left, context, scope)
-                let right = inferConstant(binary.right, context, scope)
-                if let l = left, let r = right, l === r {
-                    return l
-                }
-
-                if let l = left, LiteralExpressionSyntax.cast(binary.right.node) != none {
-                    return l
-                }
-
-                if let r = right, LiteralExpressionSyntax.cast(binary.left.node) != none {
-                    return r
-                }
-
-                return none
+                return joined(binary.left, binary.right, context, scope)
             }
 
             return none
         }
 
         if let conditional = ConditionalExpressionSyntax.cast(node) {
-            return inferConstant(conditional.whenTrue, context, scope) ?? inferConstant(conditional.whenFalse, context, scope)
+            return joined(conditional.whenTrue, conditional.whenFalse, context, scope)
+                ?? inferConstant(conditional.whenTrue, context, scope)
+                ?? inferConstant(conditional.whenFalse, context, scope)
         }
 
         if let name = IdentifierNameSyntax.cast(node), let other = lookupValue(name.identifier.name, context, scope) as? FieldSymbol {

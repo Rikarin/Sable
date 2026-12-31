@@ -16,6 +16,41 @@ import Sable.Syntax
 import Sable.Collections
 import Sable.Concurrency
 
+/// What a root is, for the advice an error gives (RootChecker.fix).
+@derive(Equatable)
+enum RootKind {
+    /// 'self' of a member that is not 'mutating'.
+    ValueSelf
+
+    /// A parameter passed by value.
+    Parameter
+
+    Region
+    Local
+    Other
+}
+
+/// A root as an error names it.
+@derive(Equatable)
+struct RootDescription {
+    let text: String
+    let kind: RootKind
+
+    init(_ text: String, _ kind: RootKind = .Other) {
+        self.text = text
+        self.kind = kind
+    }
+
+    static let letters: (kind: RootKind, letter: String)[] = [(.ValueSelf, "s"), (.Parameter, "p"), (.Region, "r"), (.Local, "l"), (.Other, "o")]
+
+    /// The kind's letter and the text, as a kept summary has it; 'from(written:)' reads it.
+    var written: String => RootDescription.letters.first(where: { $0.kind == kind })!.letter + text
+
+    static fn from(written: String) -> RootDescription? {
+        return RootDescription.letters.first(where: { written.hasPrefix($0.letter) }).map({ RootDescription(written.slice(from: 1, to: written.count), $0.kind) })
+    }
+}
+
 /// What a reference is rooted in: the stack slot it points into, a
 /// parameter it came in as, the heap, a value with no storage of its own, or
 /// in a closure's body what it captured.
@@ -25,7 +60,7 @@ union Anchor: Hashable {
     Heap
 
     /// A value with no storage of its own to outlive: a temporary, or a parameter passed by value.
-    Value(SilValue, String)
+    Value(SilValue, RootDescription)
 
     /// In a closure's body, what it captured: reached through its context,
     /// a variable it shares in a box among them. Rooted where the closure
@@ -94,7 +129,7 @@ union Anchor: Hashable {
         } else if case .Value(let value, let description) = self {
             hasher.combine(3)
             hasher.combine(value.serial)
-            hasher.combine(description)
+            hasher.combine(description.text)
         } else if case .Taken(let index) = self {
             hasher.combine(5)
             hasher.combine(index)
@@ -361,7 +396,7 @@ final class ContextSet {
 /// put in.
 public struct RootSummaries: Sendable {
     var summaries: Dictionary<String, Set<Int>>
-    var localResults: Dictionary<String, String>
+    var localResults: Dictionary<String, RootDescription>
     var escapes: Dictionary<String, Set<Int>>
     var stores: Dictionary<String, Set<Int>>
 
@@ -697,7 +732,7 @@ public struct RootChecker {
         }
 
         if box is AllocRefInst {
-            return .Value(box, "the box a closure here shares the caller's variable in, which is copied back")
+            return .Value(box, RootDescription("the box a closure here shares the caller's variable in, which is copied back"))
         }
 
         if let load = box as? LoadInst, let slot = load.address as? AllocStackInst {
@@ -1044,7 +1079,7 @@ public struct RootChecker {
         return false
     }
 
-    static fn partsOf(_ known: RootSummaries) -> (Dictionary<String, Set<Int>>, Dictionary<String, String>, Dictionary<String, Set<Int>>, Dictionary<String, Set<Int>>) =>
+    static fn partsOf(_ known: RootSummaries) -> (Dictionary<String, Set<Int>>, Dictionary<String, RootDescription>, Dictionary<String, Set<Int>>, Dictionary<String, Set<Int>>) =>
         (known.summaries, known.localResults, known.escapes, known.stores)
 
     /// What the functions of a module say of one another, each to a fixed
@@ -1515,14 +1550,14 @@ public struct RootChecker {
     /// 'heapStores': what each function may put of the heap's in the
     /// caller's storage it is given ('heapStores'): a variable lent to one
     /// holds it after the call. None where it is not yet known.
-    static fn anchors(_ function: SilFunction, _ summaries: Dictionary<String, Set<Int>>, _ localResults: Dictionary<String, String>? = none,
+    static fn anchors(_ function: SilFunction, _ summaries: Dictionary<String, Set<Int>>, _ localResults: Dictionary<String, RootDescription>? = none,
         heapStores: Dictionary<String, Set<Int>>? = none) -> Dictionary<SilValue, Set<Anchor>> {
         return RootChecker.walkAnchors(function, summaries, localResults, heapStores).anchors
     }
 
     /// The anchors of each value of the function, and what each of its
     /// variables was given.
-    static fn walkAnchors(_ function: SilFunction, _ summaries: Dictionary<String, Set<Int>>, _ localResults: Dictionary<String, String>?,
+    static fn walkAnchors(_ function: SilFunction, _ summaries: Dictionary<String, Set<Int>>, _ localResults: Dictionary<String, RootDescription>?,
         _ heapStores: Dictionary<String, Set<Int>>?) -> (anchors: Dictionary<SilValue, Set<Anchor>>, contents: Dictionary<AllocStackInst, Set<Anchor>>) {
         let arrivals = Arrivals(function)
         var anchors: Dictionary<SilValue, Set<Anchor>> = [:]
@@ -1803,7 +1838,7 @@ public struct RootChecker {
             if let reference = callee as? FunctionRefInst, let results = localResults, let genericRoot = results[reference.function],
                 arguments.contains(where: { $0.type == .metadata && !($0 is MetadataInst) }) {
                 let generic = RootChecker.genericName(function, reference.function)
-                if hold([.Value(call, "\(genericRoot) (in '\(generic)')")], indirect) {
+                if hold([.Value(call, RootDescription("\(genericRoot.text) (in '\(generic)')", genericRoot.kind))], indirect) {
                     grew = true
                 }
             }
@@ -2320,7 +2355,7 @@ public struct RootChecker {
             }
         }
 
-        return [.Value(block, "a temporary value")]
+        return [.Value(block, RootDescription("a temporary value"))]
     }
 
     /// The variables a call's generic results are given back in: its arguments that are the address of an opaque value.
@@ -2769,7 +2804,7 @@ public struct RootChecker {
                         }
 
                         if case .Value(_, let description) = anchor {
-                            root = description
+                            root = description.text
                             break
                         }
 
@@ -2909,10 +2944,10 @@ public struct RootChecker {
     static fn placeAnchors(_ address: SilValue, _ of: (SilValue) -> Anchor[]) -> Anchor[] {
         let (base, inBuffer) = RootChecker.placeBase(address)
         if base is RefElementAddrInst, of(base).contains(.Heap) {
-            return [.Value(base, RootChecker.unkeptObject)]
+            return [.Value(base, RootDescription(RootChecker.unkeptObject))]
         }
 
-        return inBuffer && base is GlobalAddrInst ? [.Value(base, "an array's element, which a reference to it does not keep")] : []
+        return inBuffer && base is GlobalAddrInst ? [.Value(base, RootDescription("an array's element, which a reference to it does not keep"))] : []
     }
 
     static let unkeptObject: String = "an object, which a reference to a field of it does not keep"
@@ -3023,30 +3058,34 @@ public struct RootChecker {
         return TextSpan(start: 0, length: 0)
     }
 
-    static fn describe(_ slot: AllocStackInst, _ function: SilFunction) -> String {
+    static fn describe(_ slot: AllocStackInst, _ function: SilFunction) -> String => RootChecker.root(slot, function).text
+
+    /// What is in the slot, as an error names it. A local may have the name of
+    /// a parameter it hides.
+    static fn root(_ slot: AllocStackInst, _ function: SilFunction) -> RootDescription {
         guard let name = slot.variableName else {
-            return RootChecker.copiedParameter(slot, function) ?? "a temporary value"
+            return RootChecker.copiedParameter(slot, function) ?? RootDescription("a temporary value")
         }
 
         if name == SilBuiltins.keeperName {
-            return RootChecker.unkeptObject
+            return RootDescription(RootChecker.unkeptObject)
         }
 
         if slot.elementType == .regionType {
-            return "region '\(name)'"
+            return RootDescription("region '\(name)'", .Region)
         }
 
-        if function.parameterNames.contains(name) {
+        if !slot.isDeclaredLocal && function.parameterNames.contains(name) {
             return RootChecker.byValue(name, slot.elementType)
         }
 
-        return "local '\(name)'"
+        return RootDescription("local '\(name)'", .Local)
     }
 
     /// A slot of no name that a parameter passed by value was copied into, to
     /// refer to a part of it: that parameter, 'self' of a member that is not
     /// 'mutating' above all (#1949). None for another.
-    static fn copiedParameter(_ slot: AllocStackInst, _ function: SilFunction) -> String? {
+    static fn copiedParameter(_ slot: AllocStackInst, _ function: SilFunction) -> RootDescription? {
         for block in function.blocks {
             for instruction in block.instructions {
                 guard let store = instruction as? StoreInst, store.address === slot else {
@@ -3082,10 +3121,13 @@ public struct RootChecker {
     }
 
     /// A parameter passed by value, as an error names it.
-    static fn byValue(_ name: String, _ type: SilType) -> String =>
-        name == "self" && !(type is ClassType) ? RootChecker.valueSelf : "parameter '\(name)', which is passed by value"
+    static fn byValue(_ name: String, _ type: SilType) -> RootDescription {
+        if name == "self" && !(type is ClassType) {
+            return RootDescription("'self', which a member that is not 'mutating' is given by value", .ValueSelf)
+        }
 
-    static let valueSelf: String = "'self', which a member that is not 'mutating' is given by value"
+        return RootDescription("parameter '\(name)', which is passed by value", .Parameter)
+    }
 
     static fn describe(_ anchor: Anchor, _ function: SilFunction) -> String {
         match anchor {
@@ -3093,7 +3135,7 @@ public struct RootChecker {
             case .Parameter(let index)      => return "parameter '\(RootChecker.parameterName(function, index))'"
             case .Taken(let index)          => return "parameter '\(RootChecker.parameterName(function, index))'"
             case .Captures                  => return "what the closure captured"
-            case .Value(_, let description) => return description
+            case .Value(_, let description) => return description.text
             case .Heap                      => return "the heap"
             case .Gives(let given)          => return RootChecker.describe(given, function)
         }
@@ -3114,7 +3156,7 @@ public struct RootChecker {
             diagnostics.error(
                 .ERR_ReferenceOutlivesRoot,
                 RootChecker.spanOf(returned.at, source),
-                "cannot return a reference rooted in \(root)\(instance): it dies when the function returns. To fix it: \(RootChecker.fix(root))"
+                "cannot return a reference rooted in \(root.text)\(instance): it dies when the function returns. To fix it: \(RootChecker.fix(root))"
             )
         }
     }
@@ -3202,10 +3244,10 @@ public struct RootChecker {
     }
 
     /// The local, region or temporary a value may be rooted in, which dies with the function, described.
-    static fn localRoot(_ value: SilValue, _ function: SilFunction, _ anchors: Dictionary<SilValue, Set<Anchor>>) -> String? {
+    static fn localRoot(_ value: SilValue, _ function: SilFunction, _ anchors: Dictionary<SilValue, Set<Anchor>>) -> RootDescription? {
         for anchor in anchors[value] ?? Set() {
             if case .Local(let slot) = anchor {
-                return RootChecker.describe(slot, function)
+                return RootChecker.root(slot, function)
             }
 
             if case .Value(_, let description) = anchor {
@@ -3216,28 +3258,22 @@ public struct RootChecker {
         return none
     }
 
-    static fn fix(_ root: String) -> String {
-        if root == RootChecker.valueSelf {
-            return "write a function that takes the value as a 'T&' (fn at(_ s: S&) -> T&), so the reference is rooted in the caller's; or make the member 'mutating', which is lent it; "
+    /// What to write instead of a reference to it.
+    static fn fix(_ root: RootDescription) -> String {
+        match root.kind {
+            case .ValueSelf => return "write a function that takes the value as a 'T&' (fn at(_ s: S&) -> T&), so the reference is rooted in the caller's; or make the member 'mutating', which is lent it; "
                 + "or return an owned copy"
+            case .Parameter => return "take the parameter as a 'T&' (fn f(_ x: T&) -> T&), so the reference is rooted in the caller's value; or return an owned copy"
+            case .Region => return "return a copy of the value, out of the region (r.toOwned()); or allocate it in a region the caller passes (fn f(in r: Region) -> T&)"
+            case .Local, .Other => return "return an owned value instead (copy what it refers to); allocate in the caller's region (fn f(in r: Region) -> T&); or return the whole value"
         }
-
-        if root.hasPrefix("parameter") {
-            return "take the parameter as a 'T&' (fn f(_ x: T&) -> T&), so the reference is rooted in the caller's value; or return an owned copy"
-        }
-
-        if root.hasPrefix("region") {
-            return "return a copy of the value, out of the region (r.toOwned()); or allocate it in a region the caller passes (fn f(in r: Region) -> T&)"
-        }
-
-        return "return an owned value instead (copy what it refers to); allocate in the caller's region (fn f(in r: Region) -> T&); or return the whole value"
     }
 
     /// A generic function compiled once gives its result through '$out',
     /// not knowing whether it is a reference: what it may give that is
     /// rooted in its own local or region, described — for its callers to
     /// refuse where the result is one ('checkGenericResults').
-    static fn localGenericResult(_ function: SilFunction, _ anchors: Dictionary<SilValue, Set<Anchor>>) -> String? {
+    static fn localGenericResult(_ function: SilFunction, _ anchors: Dictionary<SilValue, Set<Anchor>>) -> RootDescription? {
         let outIndex = function.parameterNames.firstIndex(of: "$out") ?? -1
         if !function.isUnspecialized || outIndex < 0 || outIndex >= function.entry.arguments.count {
             return none
@@ -3260,7 +3296,7 @@ public struct RootChecker {
     /// rooted in a region or local of its own ('localGenericResult'), made
     /// with a reference among its types: the reference would outlive its
     /// root.
-    static fn checkGenericResults(_ function: SilFunction, _ localResults: Dictionary<String, String>, _ source: SourceLines,
+    static fn checkGenericResults(_ function: SilFunction, _ localResults: Dictionary<String, RootDescription>, _ source: SourceLines,
         _ diagnostics: Compiler.Syntax.DiagnosticBag) {
         if localResults.isEmpty {
             return
@@ -3295,7 +3331,7 @@ public struct RootChecker {
                 diagnostics.error(
                     .ERR_ReferenceOutlivesRoot,
                     RootChecker.spanOf(instruction, source),
-                    "'\(generic)' would return a reference rooted in \(root), which dies when it returns, as its result here is a reference (\(typeName)). To fix it: \(RootChecker.fix(root))"
+                    "'\(generic)' would return a reference rooted in \(root.text), which dies when it returns, as its result here is a reference (\(typeName)). To fix it: \(RootChecker.fix(root))"
                 )
             }
         }
@@ -3707,7 +3743,7 @@ public struct RootChecker {
                         .ERR_ElementReferenceKept,
                         RootChecker.spanOf(keeper, source),
                         "a reference into \(captured ? "an element of a captured variable's array" : "an object, or into an element of an object's or a global's array,") is used only where it is made: "
-                        + "\(captured ? "another closure that shares the variable" : "another reference to the object, or any code"), may change \(captured ? "the array" : "it") while it is kept. "
+                        + "\(captured ? "another closure that shares the variable" : "another reference to the object, or any code,") may change \(captured ? "the array" : "it") while it is kept. "
                         + "To fix it: change the element where it is ('obj.items[i].v = 1'), or copy it out and store it back"
                     )
                 }
@@ -3739,8 +3775,8 @@ public struct RootChecker {
 
                 var root = "its root"
                 if case .Local(let slot) = first! {
-                    let described = RootChecker.describe(slot, function)
-                    root = described.hasPrefix("local ") ? String(described[String.Index(utf8Offset: 6)...]) : described
+                    let described = RootChecker.root(slot, function)
+                    root = described.kind == .Local ? "'\(slot.variableName!)'" : described.text
                 } else if case .Parameter(let index) = first! {
                     root = "'\(RootChecker.parameterName(function, index))'"
                 }

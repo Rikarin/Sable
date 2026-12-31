@@ -240,10 +240,11 @@ not the compiler's symbols:
 | `isFinal` | Whether nothing derives from it |
 | `packageName` | A dependency's declaration's package (§8.1, `with:`), or `""` |
 | `fields` | A type's stored fields: name, type, `var` or `let`, `isPublic`, `isSettable` (where it can be read: `private(set)` is not), whether it has a default, its attributes |
-| `cases` | A union's cases and their payloads, or an enum's cases and their raw values |
+| `cases` | A union's cases and their payloads, each a field whose `location` is its name, or its type where it has none, or an enum's cases and their raw values |
 | `parameters` | A function's parameters: label, name, type, whether it has a default and which, its attributes, its `modifier` (`"inout"`, `"out"`, `"consuming"`, `"in"` or `""`), `isVariadic`, `isAutoclosure`, `isEscaping` and `isSendable`. A `Member`'s are the same |
 | `returnType`, `returned` | A function's return type, as written and resolved |
-| `isAsync`, `isThrowing` | A function's effects |
+| `isAsync`, `isThrowing`, `thrown` | A function's effects, and the type it says it throws; none for `throws` alone |
+| `isMutating`, `isConsuming` | Whether a method is `mutating`, or `consuming` |
 | `imports` | The imports of the file it is in, each as written after `import`, on one line and without comments: `Sable.Text as Words`, `Sable.Collections.{Deque as Line}` |
 | `importedModules` | The modules that file imports, by name: those `imports` names, and what each hands on by `public import`, through any number of modules, a dependency's and the standard library's too. Output that depends on whether the file has a library asks this |
 | `file` | That file's name, for messages |

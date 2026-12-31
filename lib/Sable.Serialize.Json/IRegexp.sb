@@ -1,0 +1,231 @@
+module Sable.Serialize.Json
+
+import Sable.Text
+
+// The patterns of JSONPath's match and search: I-Regexp (RFC 9485), which is
+// what the regular expressions of most languages have in common.
+
+// An I-Regexp as the library's regex: '.' outside a class is any scalar but a
+// line feed or a carriage return. None for a pattern that is not one. '^' and
+// '$', plain characters in the RFC's grammar, are the text's start and end, as
+// the JSONPath Compliance Test Suite has them.
+fn iRegexp(_ pattern: String, whole: Bool) -> Regex? {
+    if !isIRegexp(pattern.utf8) {
+        return none
+    }
+
+    var written = whole ? "\\A(?:" : "(?:"
+    var inClass = false
+    var escaped = false
+    for c in pattern {
+        if escaped {
+            written += String.fromChar(c)
+            escaped = false
+        } else if c == '\\' {
+            written += "\\"
+            escaped = true
+        } else if inClass {
+            if c == ']' {
+                inClass = false
+            }
+
+            // Two of either are an operation on classes in the library's regex.
+            written += (c == '&' || c == '~' ? "\\" : "") + String.fromChar(c)
+        } else if c == '[' {
+            inClass = true
+            written += "["
+        } else if c == '.' {
+            written += "[^\\n\\r]"
+        } else {
+            written += String.fromChar(c)
+        }
+    }
+
+    written += whole ? ")\\z" : ")"
+    return try? Regex(written)
+}
+
+// Whether the pattern is well formed by the RFC's grammar (§3), all of it.
+fn isIRegexp(_ pattern: Utf8View) -> Bool {
+    var open = 0
+    // Whether there is an atom before, which a quantifier may follow.
+    var hasAtom = false
+    var at = 0
+    while at < pattern.count {
+        var end: Int? = at + 1
+        match pattern[at] {
+            case 0x28 => {
+                open += 1
+                hasAtom = false
+            }
+            case 0x29 => {
+                if open == 0 {
+                    return false
+                }
+
+                open -= 1
+                hasAtom = true
+            }
+            case 0x7C => {
+                hasAtom = false
+            }
+            case 0x2A, 0x2B, 0x3F, 0x7B => {
+                if !hasAtom {
+                    return false
+                }
+
+                if pattern[at] == 0x7B {
+                    end = countEnd(pattern, at)
+                }
+
+                hasAtom = false
+            }
+            case 0x5C => {
+                end = escapeEnd(pattern, at) ?? categoryEnd(pattern, at)
+                hasAtom = true
+            }
+            case 0x5B => {
+                end = classEnd(pattern, at)
+                hasAtom = true
+            }
+            case 0x5D, 0x7D => {
+                return false
+            }
+            default => {
+                hasAtom = true
+            }
+        }
+
+        guard let next = end else {
+            return false
+        }
+
+        at = next
+    }
+
+    return open == 0
+}
+
+// The ends of what starts at an offset, each none where that is not one: a
+// quantifier of a count, '{2}', '{2,}' or '{2,3}'.
+fn countEnd(_ pattern: Utf8View, _ start: Int) -> Int? {
+    var at = digitsAfter(pattern, start + 1)
+    if at == start + 1 {
+        return none
+    }
+
+    if at < pattern.count && pattern[at] == 0x2C {
+        at = digitsAfter(pattern, at + 1)
+    }
+
+    return at < pattern.count && pattern[at] == 0x7D ? at + 1 : none
+}
+
+fn digitsAfter(_ pattern: Utf8View, _ start: Int) -> Int {
+    var at = start
+    while at < pattern.count && pattern[at] >= 0x30 && pattern[at] <= 0x39 {
+        at += 1
+    }
+
+    return at
+}
+
+// A character escaped.
+fn escapeEnd(_ pattern: Utf8View, _ start: Int) -> Int? {
+    if start + 1 >= pattern.count {
+        return none
+    }
+
+    return match pattern[start + 1] {
+        // ()*+ - . ? [\]^ {|} and n, r, t
+        case 0x28, 0x29, 0x2A, 0x2B, 0x2D, 0x2E, 0x3F, 0x5B, 0x5C, 0x5D, 0x5E, 0x7B, 0x7C, 0x7D, 0x6E, 0x72, 0x74 => start + 2
+        case _                                                                                                    => none
+    }
+}
+
+// A general category of Unicode, '\p{Lu}' or '\P{L}'.
+fn categoryEnd(_ pattern: Utf8View, _ start: Int) -> Int? {
+    if start + 4 >= pattern.count || (pattern[start + 1] != 0x70 && pattern[start + 1] != 0x50) || pattern[start + 2] != 0x7B {
+        return none
+    }
+
+    let minors = match pattern[start + 3] {
+        case 0x4C => "lmotu"
+        case 0x4D => "cen"
+        case 0x4E => "dlo"
+        case 0x50 => "cdefios"
+        case 0x5A => "lps"
+        case 0x53 => "ckmo"
+        case 0x43 => "cfno"
+        case _    => ""
+    }
+
+    if minors.isEmpty {
+        return none
+    }
+
+    let end = minors.utf8.contains(pattern[start + 4]) ? start + 5 : start + 4
+    return end < pattern.count && pattern[end] == 0x7D ? end + 1 : none
+}
+
+// A class, '[^a-z\p{Nd}-]': a '-' that is no range's is first or last.
+fn classEnd(_ pattern: Utf8View, _ start: Int) -> Int? {
+    var at = start + 1
+    if at < pattern.count && pattern[at] == 0x5E {
+        at += 1
+    }
+
+    let first = at
+    while at < pattern.count {
+        if pattern[at] == 0x5D {
+            return at == first ? none : at + 1
+        }
+
+        if pattern[at] == 0x2D {
+            if at != first && (at + 1 == pattern.count || pattern[at + 1] != 0x5D) {
+                return none
+            }
+
+            at += 1
+            continue
+        }
+
+        if let end = categoryEnd(pattern, at) {
+            at = end
+            continue
+        }
+
+        guard let end = classCharacterEnd(pattern, at) else {
+            return none
+        }
+
+        at = end
+        if at + 1 < pattern.count && pattern[at] == 0x2D && pattern[at + 1] != 0x5D {
+            guard let last = classCharacterEnd(pattern, at + 1) else {
+                return none
+            }
+
+            at = last
+        }
+    }
+
+    return none
+}
+
+fn classCharacterEnd(_ pattern: Utf8View, _ start: Int) -> Int? {
+    let first = pattern[start]
+    if first == 0x5C {
+        return escapeEnd(pattern, start)
+    }
+
+    if first == 0x2D || first == 0x5B || first == 0x5D {
+        return none
+    }
+
+    var at = start + 1
+    while at < pattern.count && (pattern[at] & 0xC0) == 0x80 {
+        at += 1
+    }
+
+    return at
+}

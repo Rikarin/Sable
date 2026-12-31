@@ -88,6 +88,7 @@ fn writeProtobuf(_ declaration: Declaration, _ pkg: Package, _ output: inout Out
         }
     }
 
+    checkOthersExtensions(declaration, pkg, files, &problems)
     for problem in problems {
         output.error(problem, at: declaration.location)
     }
@@ -109,6 +110,65 @@ fn writeProtobuf(_ declaration: Declaration, _ pkg: Package, _ output: inout Out
     if hasServices && server {
         output.add(file: "\(name).grpc-server.sb", serverFile(own, types, access), inModule: declaration.moduleName)
     }
+}
+
+/// Says which extensions have the name in the generated code that one of an
+/// enum before this one has, of the same message: two enums of one module
+/// that use a third, and neither the other, each name theirs alone.
+fn checkOthersExtensions(_ declaration: Declaration, _ pkg: Package, _ files: ProtoFileSyntax[], _ problems: inout String[]) {
+    if declaration.trigger.argument(named: "using") == none || extensionNames(files).isEmpty {
+        return
+    }
+
+    let own = key(declaration)
+    for other in pkg.declarations {
+        if key(other) == own {
+            return
+        }
+
+        if other.packageName != declaration.packageName || other.moduleName != declaration.moduleName || other.trigger.argument(named: "using") == none {
+            continue
+        }
+
+        // What cannot be read its own run says.
+        var said = Output()
+        var wrong: String[] = []
+        if uses(declaration, other, pkg, []) || uses(other, declaration, pkg, []) {
+            continue
+        }
+
+        guard let loaded = load(other, pkg, [], &said) else {
+            continue
+        }
+
+        var theirs = loaded.files
+        var types = loaded.types
+        for i in 0..<theirs.count {
+            if theirs[i].owner.isEmpty {
+                types.resolve(&theirs[i], &wrong)
+                types.nameExtensions(&theirs[i])
+            }
+        }
+
+        let taken = extensionNames(theirs)
+        for file in files where file.owner.isEmpty {
+            for ext in file.extensions where taken.contains("\(ext.extendeeSable).\(ext.property)") {
+                problems.append("\(file.path):\(ext.field.line): '\(ext.field.name)' extends '\(ext.extendeeFull)' by the name '\(ext.property)', as an extension of '\(other.name)' does: use '\(other.name)' too, or name it otherwise")
+            }
+        }
+    }
+}
+
+/// The properties, `Common.Party.discount`, that the enum's own extensions are.
+fn extensionNames(_ files: ProtoFileSyntax[]) -> [String: Bool] {
+    var names: [String: Bool] = [:]
+    for file in files where file.owner.isEmpty {
+        for ext in file.extensions where !ext.extendeeSable.isEmpty {
+            names["\(ext.extendeeSable).\(ext.property)"] = true
+        }
+    }
+
+    return names
 }
 
 // ---- Files ---------------------------------------------------------------------

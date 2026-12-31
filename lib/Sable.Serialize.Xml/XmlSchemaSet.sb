@@ -256,12 +256,15 @@ final class XsdRun {
 
     fn document(_ root: XmlElement) throws(XmlSchemaError) {
         let key = "{\(root.namespace)}\(root.localName)"
-        guard let declared = loader.elements[key] else {
+        if let declared = loader.elements[key] {
+            try element(root, declared)
+        } else if ownType(root) != none {
+            try undeclared(root)
+        } else {
             error(root, "no element <\(root.name)> is declared")
             return
         }
 
-        try element(root, declared)
         for reference in references {
             if ids[reference.id] == none {
                 error(reference.element, attribute: reference.attribute, "no element has the ID '\(reference.id)'")
@@ -285,17 +288,26 @@ final class XsdRun {
         }
     }
 
-    // An element of a wildcard that no schema declares.
+    // An element that no schema declares: of the type it names itself, where
+    // that is one, or of any (Part 1, §3.3.4, "Schema-Validity Assessment
+    // (Element)").
     fn undeclared(_ element: XmlElement) throws(XmlSchemaError) {
         let first = tables.count
         let around = holders
         holders = 0
-        if constrained > 0 {
-            checked[ObjectIdentity(element)] = XsdChecked(simple: none, complex: loader.anyType)
+        let own = ownType(element)
+        try self.typed(element, own?.simple, own == none ? loader.anyType : own!.complex, none, first)
+        leave(first, around)
+    }
+
+    // The type the element names by its `xsi:type`; none where it names
+    // none, or one that is not declared.
+    fn ownType(_ element: XmlElement) -> XsdChecked? {
+        guard let named = element.attribute("type", namespace: xsdXsi), let key = try? loader.qname(named, element, none), let (simple, complex) = try? loader.type(key) else {
+            return none
         }
 
-        try complex(element, loader.anyType, none)
-        leave(first, around)
+        return XsdChecked(simple: simple, complex: complex)
     }
 
     // The keys of an element that ends, from the first on, made its
@@ -365,19 +377,12 @@ final class XsdRun {
         var simple = declared.simple
         var complex = declared.complex
         if let named = element.attribute("type", namespace: xsdXsi) {
-            guard let key = try? loader.qname(named, element, none) else {
+            guard let own = ownType(element) else {
                 error(element, "the type \(named) is not declared")
                 return
             }
 
-            guard let pair = try? loader.type(key) else {
-                error(element, "the type \(named) is not declared")
-                return
-            }
-
-            let (otherSimple, otherComplex) = pair
-
-            if let other = otherComplex {
+            if let other = own.complex {
                 if complex == none || !other.derives(from: complex) {
                     error(element, "the type \(named) is not derived from the element's")
                     return
@@ -385,7 +390,7 @@ final class XsdRun {
 
                 complex = other
                 simple = none
-            } else if let other = otherSimple {
+            } else if let other = own.simple {
                 let derived = complex == none ? simple != none && other.derives(from: simple) : complex!.name == "anyType" && complex!.namespace == xsdNamespace
                 if !derived {
                     error(element, "the type \(named) is not derived from the element's")
@@ -397,6 +402,12 @@ final class XsdRun {
             }
         }
 
+        try typed(element, simple, complex, declared, first)
+    }
+
+    // The element checked by its type, one of the two, and by its
+    // declaration if it has one.
+    fn typed(_ element: XmlElement, _ simple: XsdSimple?, _ complex: XsdComplex?, _ declaration: XsdElement?, _ first: Int) throws(XmlSchemaError) {
         if let type = complex {
             if type.isAbstract {
                 error(element, "the type of <\(element.name)> is abstract")
@@ -408,7 +419,7 @@ final class XsdRun {
             checked[ObjectIdentity(element)] = XsdChecked(simple: complex == none ? simple : complex!.simple, complex: complex)
         }
 
-        if let nilled = element.attribute("nil", namespace: xsdXsi), xmlBoolean(nilled) == true {
+        if let declared = declaration, let nilled = element.attribute("nil", namespace: xsdXsi), xmlBoolean(nilled) == true {
             if !declared.nillable {
                 error(element, "<\(element.name)> is not nillable")
                 return
@@ -435,12 +446,14 @@ final class XsdRun {
         }
 
         if let type = complex {
-            try self.complex(element, type, declared)
+            try self.complex(element, type, declaration)
         } else {
-            self.simple(element, simple ?? loader.builtins["anySimpleType"]!, declared)
+            self.simple(element, simple ?? loader.builtins["anySimpleType"]!, declaration)
         }
 
-        try constraints(element, declared, first)
+        if let declared = declaration {
+            try constraints(element, declared, first)
+        }
     }
 
     // An element of a simple type: no attributes but the instance's, no
@@ -745,7 +758,7 @@ final class XsdRun {
 
                 if let global = loader.elements["{\(child.namespace)}\(child.localName)"] {
                     try self.element(child, global)
-                } else if wildcard.process == 0 {
+                } else if wildcard.process == 0 && ownType(child) == none {
                     error(child, "no element <\(child.name)> is declared")
                 } else {
                     try undeclared(child)

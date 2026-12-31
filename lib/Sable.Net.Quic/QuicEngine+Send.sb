@@ -259,15 +259,7 @@ extension QuicEngine {
             trace.event(now, "transport:packet_sent", "{\"header\":\(QuicQlogTrace.header(packet.space, early: packet.isEarly, packet.number)),\"raw\":{\"length\":\(size)},\"frames\":\(QuicQlogTrace.frames(packet.frames.toArray()))}")
         }
 
-        if packet.space == 2 && !packet.isEarly {
-            // Well below AES-GCM's confidentiality limit of 2^23 packets
-            // (RFC 9001 §6.6).
-            packetsInPhase += 1
-            if packetsInPhase >= 1 << 22 {
-                _ = updateKeys()
-            }
-        }
-
+        countSealed(packet, now)
         if inFlight {
             congestion.sent(size)
         }
@@ -275,6 +267,37 @@ extension QuicEngine {
         if packet.isAckEliciting && !elicitingSentSinceReceive {
             elicitingSentSinceReceive = true
             lastActivity = now
+        }
+    }
+
+    /// A packet sealed is counted against what its key may seal (RFC 9001
+    /// §6.6): the 1-RTT keys are updated at half of that, and the connection
+    /// is closed where they cannot be, or the key is another. It is closed 64
+    /// packets early, or a quarter of a limit under 256, for the CONNECTION_CLOSE
+    /// itself, which is sent again once for each doubling of what still comes
+    /// and so never as often.
+    mutating fn countSealed(_ packet: PlainPacket, _ now: Instant) {
+        let isUpdated = packet.space == 2 && !packet.isEarly
+        guard let keys = packet.isEarly ? earlyKeys : spaces[packet.space].writeKeys else {
+            return
+        }
+
+        let limit = keys.confidentialityLimit.min(other: options.maxPacketsPerKey ?? .max)
+
+        // Keys but the 1-RTT ones have sealed every packet of their space so
+        // far.
+        var sealed = spaces[packet.space].nextPacketNumber
+        if isUpdated {
+            packetsInPhase += 1
+            if packetsInPhase >= (limit / 2).min(other: 1 << 22) {
+                _ = updateKeys()
+            }
+
+            sealed = packetsInPhase
+        }
+
+        if sealed >= limit - (limit / 4).min(other: 64) {
+            fail(.Transport(.aeadLimitReached, reason: "a key has sealed as many packets as it may", byPeer: false), now)
         }
     }
 

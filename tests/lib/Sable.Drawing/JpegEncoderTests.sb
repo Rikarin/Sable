@@ -11,6 +11,7 @@ module JpegEncoderTests
 import DrawingSupport
 import Sable.Drawing
 import Sable.IO
+import Sable.Math
 import Sable.Testing
 
 fn image(_ name: String) -> U8[] => try! File.readBytes(drawingData("images/" + name))
@@ -235,4 +236,137 @@ fn aProfileIsOfAtMost255Chunks() throws(ImageError) {
     expect(bytes.count > profile.count + 255 * 18)
     expect(try ImageInfo.read(bytes).iccProfile == profile)
     expectPanic("an ICC profile of 16707346 bytes, where a JPEG holds 16707345") { _ = Jpeg.encode(img, iccProfile: U8[](repeating: 1, count: 255 * 65519 + 1)) }
+}
+
+/// The 63 AC coefficients of a block, in zigzag order, that are the symbol
+/// (a run of zeros above its size, 1 or 2) so many times, and then ones to
+/// the end; 0xF0 is a run of sixteen zeros.
+fn coefficients(_ symbol: Int, _ times: Int) -> Int[] {
+    var made: Int[] = []
+    for _ in 0..<times {
+        made.append(contentsOf: Int[](repeating: 0, count: symbol == 0xF0 ? 16 : symbol >> 4))
+        made.append((symbol & 15) == 2 ? 2 : 1)
+    }
+
+    while made.count < 63 {
+        made.append(1)
+    }
+
+    return made
+}
+
+/// The block's samples about 128, of steps so large that its coefficients
+/// come back from the samples rounded: each of its sign by a fixed noise.
+fn samples(_ ac: Int[], _ steps: U8[:], _ cosines: F64[:]) -> U8[] {
+    var row = 0
+    var column = 1
+    var up = false
+    var sums = F64[](repeating: 0, count: 64)
+    var state: U32 = 9
+    for (k, v) in ac.enumerated() {
+        state = state &* 1103515245 &+ 12345
+        let amplitude = F64(v * Int(steps[k + 1])) / 4 * (((state >> 30) & 1) == 0 ? 1 : -1)
+        if v != 0 {
+            for y in 0..<8 {
+                for x in 0..<8 {
+                    sums[y * 8 + x] += amplitude * cosines[row * 8 + y] * cosines[column * 8 + x]
+                }
+            }
+        }
+
+        // The next of the zigzag.
+        if up ? (row == 0 || column == 7) : (column == 0 || row == 7) {
+            if up ? column == 7 : row != 7 {
+                row += 1
+            } else {
+                column += 1
+            }
+
+            up = !up
+        } else {
+            row += up ? -1 : 1
+            column += up ? 1 : -1
+        }
+    }
+
+    return sums.map { U8((128 + $0).rounded().maximum(0).minimum(255)) }
+}
+
+@test
+fn codesLongerThanThirtyTwoBitsAreCutToSixteen() throws(ImageError) {
+    // Thirty-three symbols of AC, used 1, 1, 2, 3, 5, 8, ... times, the
+    // least of the greatest value: each pair the tree puts together is the
+    // one just made and the next, so that the longest code is of 33 bits.
+    var symbols = [0x01, 0x02]
+    for run in 1..<15 {
+        symbols.append(contentsOf: [(run << 4) | 1, (run << 4) | 2])
+    }
+
+    symbols.append(contentsOf: [0xF0, 0xF1, 0xF2])
+    require(symbols.count == 33)
+    var uses = [1, 1]
+    while uses.count < 33 {
+        uses.append(uses[uses.count - 1] + uses[uses.count - 2])
+    }
+
+    // The quantization table the encoder writes, in zigzag order.
+    let small = Jpeg.encode(Image(width: 8, height: 8, fill: L8(value: 0)), quality: 80)
+    var at = 2
+    while small[at + 1] != 0xDB {
+        at += 2 + (Int(small[at + 2]) << 8 | Int(small[at + 3]))
+    }
+
+    let steps = small[at + 5..<at + 69]
+    let cosines = (0..<64).map { i in F64.cos(F64((2 * (i % 8) + 1) * (i / 8)) * F64.pi / 16) * (i < 8 ? 0.5.squareRoot() : 1) }
+    // Blocks of each symbol but the first, as many times as fit; the ones
+    // that fill them are the first's, of which blocks of their own follow.
+    var blocks: (samples: U8[], count: Int)[] = []
+    var ones = uses[32]
+    for i in 1..<33 {
+        let symbol = symbols[i]
+        let most = 63 / (symbol == 0xF0 ? 17 : (symbol >> 4) + 1)
+        let wanted = uses[32 - i]
+        for (times, count) in [(most, wanted / most), (wanted % most, 1)] {
+            if times > 0 && count > 0 {
+                let ac = coefficients(symbol, times)
+                blocks.append((samples: samples(ac, steps, cosines), count: count))
+                let filled = 63 - times * (symbol == 0xF0 ? 16 : (symbol >> 4) + 1)
+                ones -= filled * count
+            }
+        }
+    }
+
+    // To the end of the last row, as a block of none would be one symbol more.
+    let across = 512
+    let others = blocks.reduce(0) { $0 + $1.count }
+    let down = (others + (ones.max(0) + 62) / 63 + across - 1) / across
+    blocks.append((samples: samples(coefficients(0x01, 63), steps, cosines), count: across * down - others))
+    var pixels = L8[](repeating: L8(value: 0), count: across * down * 64)
+    var place = 0
+    for (block, count) in blocks {
+        for _ in 0..<count {
+            let corner = (place / across) * across * 64 + place % across * 8
+            for i in 0..<64 {
+                pixels[corner + i / 8 * across * 8 + i % 8] = L8(value: block[i])
+            }
+
+            place += 1
+        }
+    }
+
+    let img = Image(width: across * 8, height: down * 8, pixels: pixels)
+    let bytes = Jpeg.encode(img, quality: 80, optimizedHuffman: true)
+    // Of the AC table: codes of 16 bits, and every symbol used.
+    at = 2
+    while !(bytes[at + 1] == 0xC4 && bytes[at + 4] == 0x10) {
+        at += 2 + (Int(bytes[at + 2]) << 8 | Int(bytes[at + 3]))
+    }
+
+    let table = bytes[at + 5..<at + 5 + 16 + 33].toArray()
+    assertEqual(table[0..<16].reduce(0) { $0 + Int($1) }, 33)
+    expect(table[15] > 0)
+    assertEqual(table[16...].toArray().sorted().map { Int($0) }, symbols)
+    // And what it says is the image, as with T.81's own tables.
+    let same = try Jpeg.decode(bytes) as Image<L8> == (try Jpeg.decode(Jpeg.encode(img, quality: 80)) as Image<L8>)
+    expect(same)
 }

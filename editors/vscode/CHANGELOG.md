@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `buildArgs` of a debug configuration goes to the build of a `.sb` file too.
 - **Explain** opens a code's page as a document that is only read: nothing asks to be saved, and a code has one page.
 - **Run** and **Debug** are over the function the program starts in: one marked `@main` on the same line too,
   and never a method called `main` or one in a comment or a string.

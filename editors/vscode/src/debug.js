@@ -176,6 +176,7 @@ async function build(context, folder, configuration, token) {
     return program; // Already built, by a preLaunchTask or by hand.
   }
 
+  const buildArgs = Array.isArray(configuration.buildArgs) ? configuration.buildArgs.map(String) : [];
   /** @type {string[]} */
   let args;
   let cwd;
@@ -188,7 +189,7 @@ async function build(context, folder, configuration, token) {
     const directory = path.join(storage, "debug");
     fs.mkdirSync(directory, { recursive: true });
     executable = path.join(directory, path.basename(program, ".sb") + (process.platform === "win32" ? ".exe" : ""));
-    args = ["build", program, "-g", "-o", executable];
+    args = ["build", program, "-g", ...buildArgs, "-o", executable];
     cwd = path.dirname(program);
   } else {
     root = typeof configuration.package === "string" ? configuration.package
@@ -201,7 +202,7 @@ async function build(context, folder, configuration, token) {
     args = [
       "build",
       ...(typeof configuration.bin === "string" ? ["--bin", configuration.bin] : []),
-      ...(Array.isArray(configuration.buildArgs) ? configuration.buildArgs : []),
+      ...buildArgs,
       "--message-format",
       "json",
     ];

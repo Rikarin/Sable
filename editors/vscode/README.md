@@ -107,7 +107,7 @@ the file alone if it is in no package. To keep a configuration, add one of type 
   "cwd": "${workspaceFolder}"
   // "program": "${file}"          a .sb file on its own, instead of the package
   // "bin": "tool"                 a package's binary, when it has several
-  // "buildArgs": ["--features", "extra"]
+  // "buildArgs": ["--release"]    more arguments for `sable build`, of a package or a file
 }
 ```
 

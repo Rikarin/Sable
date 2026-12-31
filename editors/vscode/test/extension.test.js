@@ -2075,3 +2075,15 @@ test("Explain shows a code's page as a document that is only read, the same one 
   await next.modules.extension.activate(context(root));
   assert.match(await next.recorded.contentProviders.get("sable-explain").provideTextDocumentContent(opened[0]), /No conversion/);
 });
+
+test("a file is built for the debugger with the configuration's buildArgs", async () => {
+  const root = tree({ "a.sb": MAIN });
+  const calls = answering(root, { build: 'fs.writeFileSync(args[args.indexOf("-o") + 1], "");' });
+  const { modules, recorded } = load({ folders: [root], settings: { "sable.path": process.execPath }, extensions: ["llvm-vs-code-extensions.lldb-dap"] });
+  modules.debug.register(context(root));
+  const file = path.join(root, "a.sb");
+  const resolved = await recorded.debugProviders[0].provider.resolveDebugConfigurationWithSubstitutedVariables(undefined, {
+    type: "sable", request: "launch", name: "x", program: file, buildArgs: ["--exclusivity=unchecked"],
+  });
+  assert.deepEqual(calls(), [["build", file, "-g", "--exclusivity=unchecked", "-o", resolved.program]]);
+});

@@ -671,6 +671,8 @@ such a build does with it is limited as follows:
 - **After a panic** that `Task.catchingPanic` catches, a place that was lent to
   a call which did not return holds what the call had there as it stopped, moved
   back as if it had returned: whole, whatever it is, and let go of once (#3402).
+  An array or a slice a range of which was lent has its elements, as the call
+  had them; a slice the call put in the range's place is not stored over it.
   A field of the value that the call had assigned and that is counted is the one
   assigned; one that holds nothing counted may still be the one before it. What
   something else stored in the place meanwhile is leaked, as is what the calls

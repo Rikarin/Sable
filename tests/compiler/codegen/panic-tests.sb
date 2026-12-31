@@ -2160,3 +2160,94 @@ fn main() {
     Panic.setHook { _ in fatalError("in\u{0}ner") }
     fatalError("fir\u{0}st")
 }
+//=== an-array-has-its-elements-after-a-caught-panic-in-a-call-lent-a-range-of-it
+//@ run: run
+//@ agree: interpret
+module Test
+// #3728: the call's view of the range is of the array's own buffer, which it
+// had no reference to where the call let the view go. A second panic, a copy
+// made and let go, and a change ask that it has exactly one.
+import Sable.Diagnostics
+
+final class Item {
+    let n: Int
+
+    init(_ n: Int) { self.n = n }
+
+    deinit { print("gone \(n)") }
+}
+
+final class Box {
+    var items: Item[] = [Item(1), Item(2), Item(3), Item(4)]
+
+    init() { }
+}
+
+@inline(never)
+fn change(_ view: inout Item[:]) {
+    view[0] = Item(20)
+    fatalError("changed")
+}
+
+@inline(never)
+fn replace(_ view: inout Item[:], by other: Item[:]) {
+    view = other
+    fatalError("replaced")
+}
+
+@inline(never)
+fn nested(_ view: inout Item[:], by other: Item[:]) {
+    replace(&view[1..<2], by: other[0..<1])
+}
+
+@inline(never)
+fn sorted(_ view: inout Item[:]) {
+    var asked = 0
+    view.sort(by: { a, b in
+        asked += 1
+        if asked == 2 { fatalError("sorted") }
+        return a.n > b.n
+    })
+}
+
+fn caught(_ body: () -> Void) {
+    do { try Task.catchingPanic { body() } } catch { print("caught") }
+}
+
+fn shown(_ items: Item[]) -> String {
+    let copy = items
+    return copy.map({ "\($0.n)" }).joined(separator: " ")
+}
+
+fn local() {
+    var items = [Item(1), Item(2), Item(3), Item(4)]
+    let other = [Item(7), Item(8)]
+    for _ in 0..<3 {
+        caught { replace(&items[1..<3], by: other[0...]) }
+        print(shown(items))
+    }
+
+    caught { nested(&items[1..<4], by: other[0...]) }
+    print(shown(items))
+    caught { change(&items[1..<3]) }
+    print(shown(items))
+    caught { sorted(&items[0..<3]) }
+    print("\(items.count)")
+    items.append(Item(5))
+    print(shown(items))
+}
+
+fn field() {
+    let box = Box()
+    caught { replace(&box.items[1..<3], by: [Item(7), Item(8)][0...]) }
+    caught { change(&box.items[2..<3]) }
+    print(shown(box.items))
+}
+
+@main
+fn main() {
+    local()
+    print("--")
+    field()
+    print("end")
+}

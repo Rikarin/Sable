@@ -49,6 +49,11 @@ public struct HeldStorage {
     /// 'Element[:]' or an inout slice (keepViews), and its place.
     public static let keptView: String = "lent_kept_view"
 
+    /// The view a range of an array or of a slice is lent as, in its slot or
+    /// the value itself, and the place it is a range of; of a slice, also how
+    /// many lent its buffer before (keepRanges).
+    public static let keptRange: String = "lent_kept_range"
+
     static let hold: String = "access_hold"
     static let putBack: String = "access_put_back"
     static let holdWhole: String = "access_hold_whole"
@@ -58,7 +63,7 @@ public struct HeldStorage {
 
     static fn isWhole(_ name: String) -> Bool => name == HeldStorage.holdWhole || name == HeldStorage.putBackWhole
 
-    static fn isKept(_ name: String) -> Bool => name == HeldStorage.kept || name == HeldStorage.keptWithAddresses || name == HeldStorage.keptView
+    static fn isKept(_ name: String) -> Bool => name == HeldStorage.kept || name == HeldStorage.keptWithAddresses || name == HeldStorage.keptView || name == HeldStorage.keptRange
 
     /// Whether the builtin is one the thread's list of what is out of its
     /// place is told by: it reads and writes nothing of the program's.
@@ -268,6 +273,108 @@ public struct HeldStorage {
         for end in ends {
             HeldStorage.insert([BuiltinInst(HeldStorage.back, .unit, [slot])], before: end)
         }
+    }
+
+    /// A range lent for a call ('array_lend_range', 'slice_lend_range':
+    /// 'f(&xs[a..<b])'), whose buffer is marked as lent until it is given back.
+    /// Where nothing until then can give the view another buffer or reach the
+    /// place, it is not marked: the view is the place's own, and giving it back
+    /// is nothing. Else a panic of the call that is caught gives it back, by the
+    /// thread's list (#3728).
+    static fn keepRanges(_ silModule: SilModule) {
+        var reach: ObjectWrites? = none
+        for function in silModule.functions {
+            var lends: BuiltinInst[] = []
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let lend = instruction as? BuiltinInst, lend.name == "array_lend_range" || lend.name == "slice_lend_range" {
+                        lends.append(lend)
+                    }
+                }
+            }
+
+            for lend in lends {
+                let writes = reach ?? ObjectWrites(silModule)
+                reach = writes
+                HeldStorage.keepRange(lend, writes)
+            }
+        }
+    }
+
+    static fn keepRange(_ lend: BuiltinInst, _ writes: ObjectWrites) {
+        let place = lend.operands[0]
+        let block = lend.block!
+        let next = block.instructions[SilEdit.indexOf(block.instructions, lend) + 1]
+        var start: SilInstruction = lend
+        var view: SilValue = lend
+        if let store = next as? StoreInst, store.value === lend {
+            guard store.kind == .Init, store.address is AllocStackInst else {
+                return
+            }
+
+            start = store
+            view = store.address
+        }
+
+        var between: SilInstruction[] = []
+        let ends = HeldStorage.walk(from: start, until: { view === lend ? HeldStorage.givenBack($0, lend) === $0 : HeldStorage.takes($0, view) }, { between.append($0) })
+        var returns: BuiltinInst[] = []
+        for end in ends {
+            guard let given = view === lend ? end as? BuiltinInst : HeldStorage.giving(back: end), HeldStorage.isSame(given.operands[0], place) else {
+                return
+            }
+
+            returns.append(given)
+        }
+
+        if between.contains(where: { AsyncLowering.isSuspension($0) }) {
+            return
+        }
+
+        if !returns.isEmpty && between.allSatisfy({ HeldStorage.keepsBuffer($0, view) && !writes.may($0, reach: place, whole: true) }) {
+            lend.leavesReference = true
+            for given in returns {
+                given.leavesReference = true
+            }
+
+            return
+        }
+
+        if HeldStorage.isOwn(place) {
+            return
+        }
+
+        var noted = [view, place]
+        if lend.name == "slice_lend_range" {
+            noted.append(lend.operands[3])
+        }
+
+        HeldStorage.insert([BuiltinInst(HeldStorage.keptRange, .unit, noted)], before: block.instructions[SilEdit.indexOf(block.instructions, start) + 1])
+        for end in ends {
+            HeldStorage.insert([BuiltinInst(HeldStorage.back, .unit, [view])], before: end)
+        }
+    }
+
+    /// The instruction, where it gives the range 'view' is of back.
+    static fn givenBack(_ instruction: SilInstruction, _ view: SilValue) -> BuiltinInst? {
+        guard let given = instruction as? BuiltinInst, given.name == "array_return_range" || given.name == "slice_return_range", given.operands[given.operands.count - 1] === view else {
+            return none
+        }
+
+        return given
+    }
+
+    /// What gives back the view taken out of its slot, in the block that
+    /// takes it out; none where something else has it.
+    static fn giving(back taken: SilInstruction) -> BuiltinInst? {
+        let block = taken.block!
+        for i in SilEdit.indexOf(block.instructions, taken)..<block.instructions.count {
+            if let given = HeldStorage.givenBack(block.instructions[i], taken as! LoadInst) {
+                return given
+            }
+        }
+
+        return none
     }
 
     /// The instructions from where the view is put in its slot until it is

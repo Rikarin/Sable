@@ -111,6 +111,9 @@ typedef struct SableArray SableArray;
 typedef struct SableSlice SableSlice;
 static SableArray *array_of_view(const SableSlice *view, const SableMetadata *type);
 
+// The buffer of the array, or the slice, at a place given back by a range of it (arrays.c).
+static void lent_range_back(const void *place, bool of_slice, int64_t lenders, const SableSlice *view);
+
 // What is out of its place for a call (HeldStorage.sb's lend and move), in
 // the frame of the function that moved it, the last lent first on each thread.
 // The call returns, and it is put back; or panics, to a place that catches it
@@ -120,20 +123,32 @@ typedef struct SableLent {
     struct SableLent *previous;
     void *place;
     const void *from;
-    int64_t size;
-    int32_t moves; // it may hold addresses of its own parts
+    int64_t size; // of a range, how many lent its buffer before (sable_slice_lend_range)
+    int32_t kind; // LENT_...
     const SableMetadata *view; // the array's, where 'from' is a view of the whole of it (keepViews); else null
 } SableLent;
+
+enum {
+    LENT_BITS,        // moved out
+    LENT_MOVES,       // the same, and it may hold addresses of its own parts
+    LENT_ARRAY_RANGE, // still in its place, which is an array's: 'from' is the view of a range of it
+    LENT_SLICE_RANGE, // the same, of a slice's
+};
 
 static _Thread_local SableLent *lent_places;
 
 void sable_lent_kept(SableLent *lent, void *place, const void *from, int64_t size, int32_t moves) {
-    *lent = (SableLent){ lent_places, place, from, size, moves, NULL };
+    *lent = (SableLent){ lent_places, place, from, size, moves ? LENT_MOVES : LENT_BITS, NULL };
+    lent_places = lent;
+}
+
+void sable_lent_range_kept(SableLent *lent, void *place, const SableSlice *view, int64_t lenders, int32_t kind) {
+    *lent = (SableLent){ lent_places, place, view, lenders, kind, NULL };
     lent_places = lent;
 }
 
 void sable_lent_view_kept(SableLent *lent, void *place, const SableSlice *view, const SableMetadata *array) {
-    *lent = (SableLent){ lent_places, place, view, sizeof(SableArray *), 0, array };
+    *lent = (SableLent){ lent_places, place, view, sizeof(SableArray *), LENT_BITS, array };
     lent_places = lent;
 }
 
@@ -166,8 +181,13 @@ static void lent_put_back(SableLent *outer) {
             continue;
         }
 
+        if (lent->kind >= LENT_ARRAY_RANGE) {
+            lent_range_back(lent->place, lent->kind == LENT_SLICE_RANGE, lent->size, lent->from);
+            continue;
+        }
+
         memcpy(lent->place, lent->from, (size_t)lent->size);
-        if (!lent->moves) {
+        if (lent->kind != LENT_MOVES) {
             continue;
         }
 

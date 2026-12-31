@@ -56,6 +56,8 @@ through `sable` too.
   (Terminal → Run Task → sable). What `build`, `check`, `test` and `bench` report is listed in
   Problems once: an error the language server lists already is not listed again, and a build's own
   (code generation, linking) is. `run`'s diagnostics are matched by `$sable`.
+  A task of your own (`"type": "shell"`) can name the problem matchers: `$sable` for the compiler's
+  diagnostics, `$sable-test` for the tests `sable test` says failed.
 - **The Sable Packages view** (in the Explorer, where the workspace has a package): each package
   with its targets (the library, each binary, `tests/`, `benches/`), its library's modules and its
   dependencies, each with the version `sable.lock` chose, what the manifest requires, and whether it

@@ -1862,3 +1862,53 @@ test("the language configuration is JSON, its patterns compile, and ';' ends a w
   assert.deepEqual(words("var total;"), ["var", "total"]);
   assert.deepEqual(words("größe.x(1.5)"), ["größe", "x", "1.5"]);
 });
+
+/** What a problem matcher of the manifest finds in some output, as VS Code runs it: its patterns on lines that follow each other. */
+function matched(name, output) {
+  const { pattern } = manifest.contributes.problemMatchers.find((m) => m.name === name);
+  const lines = output.split("\n");
+  const found = [];
+  lines.forEach((_line, i) => {
+    const matches = pattern.map((p, n) => new RegExp(p.regexp).exec(lines[i + n] ?? ""));
+    if (matches.every(Boolean)) {
+      const problem = {};
+      pattern.forEach((p, n) => ["severity", "code", "message", "file", "line", "column"].filter((key) => key in p).forEach((key) => (problem[key] = matches[n][p[key]])));
+      found.push(problem);
+    }
+  });
+  return found;
+}
+
+test("the problem matchers find what 'sable' prints: a failed case whose argument has a space too", () => {
+  // As 'sable test' printed it.
+  const output = `test T.each("a b") ... FAILED (162.20 µs)
+test T.each("c") ... ok (7.90 µs)
+
+failures:
+
+---- T.each("a b") (tests/str.sb:4) ----
+    expectation failed: s == "c" (tests/str.sb:5)
+        the values differ
+           left: "a b"
+          right: "c"
+
+---- T.each("x (y.sb:1)") (tests/str.sb:4) ----
+    expectation failed: s == "c" (tests/str.sb:5)
+
+---- T.plain (tests/str.sb:9) ----
+    expectation failed: false (tests/str.sb:10)
+
+failed:
+    T.each("a b")`;
+  assert.deepEqual(matched("sable-test", output), [
+    { code: 'T.each("a b")', file: "tests/str.sb", line: "4", message: 'expectation failed: s == "c" (tests/str.sb:5)' },
+    { code: 'T.each("x (y.sb:1)")', file: "tests/str.sb", line: "4", message: 'expectation failed: s == "c" (tests/str.sb:5)' },
+    { code: "T.plain", file: "tests/str.sb", line: "9", message: "expectation failed: false (tests/str.sb:10)" },
+  ]);
+
+  assert.deepEqual(matched("sable", CHECKED).map((p) => [p.severity, p.code, p.file, p.line, p.column]), [
+    ["error", "S3004", "src/main.sb", "4", "21"],
+    ["error", "S7003", "src/main.sb", "9", "5"],
+    ["warning", "S3300", "../elsewhere/lib.sb", "2", "9"],
+  ]);
+});

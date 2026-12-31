@@ -2241,3 +2241,89 @@ test("nothing runs in a folder that is not trusted, and all of it once it is", a
   assert.equal(untrustedWorkspaces.supported, "limited");
   assert.deepEqual(untrustedWorkspaces.restrictedConfigurations, ["sable.path"]);
 });
+
+test("a server that does not start says so, with a way to the setting and to the output", async () => {
+  /** @type {any} */
+  const world = {
+    folders: [tree({})],
+    settings: { "sable.path": "/no/such/sable" },
+    start: () => {
+      throw new Error("spawn /no/such/sable ENOENT");
+    },
+  };
+  for (const button of ["Open Settings", "Show Output", undefined]) {
+    world.answer = (_text, choices) => {
+      assert.deepEqual(choices, ["Open Settings", "Show Output"]);
+      return button;
+    };
+    const { modules, recorded } = load(world);
+    let outputs = 0;
+    modules.sable.channel().show = () => outputs++;
+    await modules.extension.activate(context(os.tmpdir()));
+    await until(() => recorded.messages.length > 0);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.deepEqual(recorded.messages.map((m) => m.level), ["error"]);
+    assert.match(recorded.messages[0].text, /could not start '\/no\/such\/sable lsp'/);
+    assert.deepEqual(recorded.executed.filter((e) => e.id === "workbench.action.openSettings").map((e) => e.args), button === "Open Settings" ? [["sable.path"]] : []);
+    assert.equal(outputs, button === "Show Output" ? 1 : 0);
+
+    // The status bar has an item, which starts it again.
+    const { failed, item, state } = modules.status.shown();
+    assert.deepEqual([state, failed.visible, failed.command], ["failed", true, "sable.restartServer"]);
+    assert.match(item.detail, /did not start: spawn .* ENOENT/);
+    assert.equal(modules.client.running(), undefined);
+  }
+});
+
+test("the server is restarted by the command, and after 'Restart' for a new path", async () => {
+  /** @type {any} */
+  const world = { folders: [tree({})], settings: { "sable.path": "/one/sable" } };
+  const { modules, recorded } = load(world);
+  await modules.extension.activate(context(os.tmpdir()));
+  await until(() => modules.client.running());
+  const running = () => recorded.clients.filter((c) => c.isRunning());
+  const watchers = [...recorded.watchers];
+
+  // One that stops by itself is shown, and started by the item's command.
+  await recorded.clients[0].stop();
+  assert.deepEqual([modules.status.shown().state, modules.status.shown().failed.visible], ["stopped", true]);
+  await recorded.commands.get(modules.status.shown().failed.command)();
+  assert.deepEqual(running(), [recorded.clients[1]]);
+  assert.deepEqual([modules.status.shown().state, modules.status.shown().failed.visible], ["running", false]);
+
+  // One that runs is stopped, and one is started in its place.
+  await recorded.commands.get("sable.restartServer")();
+  assert.equal(recorded.clients.length, 3);
+  assert.deepEqual(running(), [recorded.clients[2]]);
+
+  // A new path asks: dismissed, nothing; else a server of that path.
+  const changed = { affectsConfiguration: (name) => name === "sable.path" };
+  await recorded.configurationListeners.fire(changed);
+  assert.equal(recorded.clients.length, 3);
+  world.answer = (_text, choices) => choices[0];
+  await recorded.configurationListeners.fire(changed);
+  assert.deepEqual(recorded.messages.map((m) => m.choices), [["Restart"], ["Restart"]]);
+  assert.deepEqual(running(), [recorded.clients[3]]);
+
+  // The servers have the same watchers, one after the other: none more, and none that is gone.
+  assert.deepEqual(recorded.watchers, watchers);
+  assert.ok(watchers.every((w) => !w.disposed));
+  assert.equal(recorded.clients[3].clientOptions.synchronize.fileEvents, recorded.clients[0].clientOptions.synchronize.fileEvents);
+  await modules.extension.deactivate();
+  assert.deepEqual(running(), []);
+});
+
+test("the packages are read again as a folder is opened or closed", async () => {
+  const w = packagesWorkspace();
+  const other = tree({});
+  const { modules, recorded } = load({ folders: [other], settings: w.settings });
+  await modules.extension.activate(context(os.tmpdir()));
+  await modules.packages.refresh();
+  const view = recorded.treeProviders.get("sable.packages");
+  assert.deepEqual(view.getChildren(undefined), []);
+  await recorded.setFolders([other, w.root]);
+  await until(() => view.getChildren(undefined).length === 1);
+  await recorded.setFolders([other]);
+  await until(() => view.getChildren(undefined).length === 0);
+});

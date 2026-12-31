@@ -604,11 +604,18 @@ function create(world = {}) {
 
       onDidChangeState(listener) {
         this.stateListeners.push(listener);
-        return new Disposable();
+        return new Disposable(() => (this.stateListeners = this.stateListeners.filter((l) => l !== listener)));
       }
 
+      // `world.start(client)` may throw, as where the program is not there.
       async start() {
         this.stateListeners.forEach((l) => l({ oldState: 1, newState: 3 }));
+        try {
+          await world.start?.(this);
+        } catch (error) {
+          this.stateListeners.forEach((l) => l({ oldState: 3, newState: 1 }));
+          throw error;
+        }
         this.running = true;
         this.stateListeners.forEach((l) => l({ oldState: 3, newState: 2 }));
       }

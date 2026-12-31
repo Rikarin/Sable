@@ -32,8 +32,12 @@ def main():
     if len(sys.argv) != 3:
         sys.exit(__doc__)
 
+    # OpenSSL runs in the directory, so neither path may be relative to where
+    # this script does. A bare name is PATH's to find.
     openssl = sys.argv[1]
-    directory = pathlib.Path(sys.argv[2])
+    if os.path.dirname(openssl):
+        openssl = str(pathlib.Path(openssl).resolve())
+    directory = pathlib.Path(sys.argv[2]).resolve()
     for part in ("pkcs8", "pkcs12", "cms", "timestamp", "ocsp"):
         (directory / part).mkdir(parents=True, exist_ok=True)
 

@@ -12,6 +12,7 @@ tools/conformance/otel/run.py reads of a collector's log; what
 tools/conformance/http/run.py makes of a report with nothing in it; which events
 tools/conformance/clef/run.py takes for its own; which generators
 tools/conformance/random/run.py passes;
+where tools/conformance/pkcs12/make.py runs OpenSSL;
 what tools/conformance/compression/run.py makes of a compressor that fails, and
 of a file whose bytes no command says, and
 the conformance scripts of data that is not there;
@@ -1915,6 +1916,40 @@ class ABranchHeldToItsBase(unittest.TestCase):
                 self.assertEqual(compare.allowed_at(file, "HEAD"), {("library/map", "retains"): "Why «»"})
                 self.assertEqual(compare.allowed_at(file, "HEAD~1"), {})
                 self.assertEqual(compare.allowed_at(pathlib.Path(HERE, "tools_tests.py"), "HEAD"), {})
+
+
+class WhereOpenSslRuns(unittest.TestCase):
+    """#6084: conformance/pkcs12/make.py runs OpenSSL in the directory it is
+    given, so no path it gives OpenSSL may be relative to where it was run."""
+
+    def runs(self, openssl, directory):
+        make, found = load("conformance/pkcs12/make.py"), []
+
+        def run(command, cwd, env, **_):
+            found.append((command[0], pathlib.Path(cwd), pathlib.Path(env["OPENSSL_CONF"])))
+            self.assertTrue(found[-1][2].is_file())
+            return subprocess.CompletedProcess(command, 1, b"", b"stopped here")
+
+        with mock.patch.object(make.subprocess, "run", run), mock.patch.object(make.sys, "argv", ["make.py", openssl, directory]):
+            self.assertRaises(SystemExit, make.main)
+        return found[0]
+
+    def test_a_relative_directory_and_program_are_resolved(self):
+        before = os.getcwd()
+        with tempfile.TemporaryDirectory() as root:
+            root = pathlib.Path(root).resolve()
+            os.chdir(root)
+            try:
+                program, directory, configuration = self.runs(os.path.join("bin", "openssl"), os.path.join("data", "pkcs12"))
+            finally:
+                os.chdir(before)
+            self.assertEqual(pathlib.Path(program), root / "bin" / "openssl")
+            self.assertEqual(directory, root / "data" / "pkcs12")
+            self.assertEqual(configuration, root / "data" / "pkcs12" / "openssl.cnf")
+
+    def test_a_bare_name_is_left_to_the_path(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.assertEqual(self.runs("openssl", root)[0], "openssl")
 
 
 if __name__ == "__main__":

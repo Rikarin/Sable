@@ -220,32 +220,36 @@ final class XsltCompiler {
             _ = try readModule(document, uri)
         }
 
-        var order: Int[] = []
-        for i in 0..<sheet.rules.count {
-            order.append(i)
-        }
+        for mode in 0..<sheet.rules.count {
+            sheet.rules[mode].sort { x, y in
+                if x.template.precedence != y.template.precedence {
+                    return x.template.precedence > y.template.precedence
+                }
 
-        let rules = sheet.rules
-        order.sort { a, b in
-            let x = rules[a]
-            let y = rules[b]
-            if x.template.precedence != y.template.precedence {
-                return x.template.precedence > y.template.precedence
+                if x.priority != y.priority {
+                    return x.priority > y.priority
+                }
+
+                return x.template.position > y.template.position
             }
+        }
+    }
 
-            if x.priority != y.priority {
-                return x.priority > y.priority
-            }
-
-            return x.template.position > y.template.position
+    // The number of the mode the attribute names, or 0 where there is none.
+    fn mode(_ element: XmlElement, _ scope: [String: String]) -> Int {
+        guard let name = element.attribute("mode") else {
+            return 0
         }
 
-        var sorted: XsltRule[] = []
-        for i in order {
-            sorted.append(rules[i])
+        let expanded = xsltExpand(name, scope) ?? name
+        if let known = sheet.modes[expanded] {
+            return known
         }
 
-        sheet.rules = sorted
+        let number = sheet.rules.count
+        sheet.modes[expanded] = number
+        sheet.rules.append([])
+        return number
     }
 
     // A literal result element as the stylesheet (§2.3): a template for
@@ -428,9 +432,7 @@ final class XsltCompiler {
                     }
                 }
 
-                if let mode = element.attribute("mode") {
-                    template.mode = xsltExpand(mode, scope) ?? mode
-                }
+                template.mode = mode(element, scope)
 
                 if let priority = element.attribute("priority") {
                     let value = xpathNumber(priority)
@@ -445,7 +447,7 @@ final class XsltCompiler {
                     template.pattern = try pattern(matching, element, "xsl:template")
                 } else if template.name == none {
                     throw XsltError("xsl:template: a template has a match or a name")
-                } else if template.mode != none {
+                } else if template.mode != 0 {
                     throw XsltError("xsl:template: a template with a mode has a match")
                 }
 
@@ -665,8 +667,8 @@ final class XsltCompiler {
             return
         }
 
-        for i in 0..<matching.alternatives.count {
-            sheet.rules.append(XsltRule(template: template, pattern: matching.alternatives[i], priority: template.priority ?? matching.priorities[i], index: matching.ids[i]))
+        for each in matching.alternatives {
+            sheet.rules[template.mode].append(XsltRule(template: template, pattern: each, priority: template.priority ?? each.priority))
         }
     }
 
@@ -768,9 +770,7 @@ final class XsltCompiler {
                     made.select = try expression(select, element, at)
                 }
 
-                if let mode = element.attribute("mode") {
-                    made.mode = xsltExpand(mode, scope) ?? mode
-                }
+                made.mode = mode(element, scope)
 
                 for child in element.elements {
                     if child.namespace == xsltNamespace && child.localName == "sort" {
@@ -1173,7 +1173,7 @@ final class XsltCompiler {
         let parsed = try expression(text, element, at)
         var alternatives: XPathExpression[] = []
         xsltAlternatives(parsed, &alternatives)
-        var made = XsltPattern(alternatives: [], priorities: [], ids: [])
+        var made = XsltPattern(alternatives: [])
         for alternative in alternatives {
             match alternative {
                 case .Path(let start, let absolute, let steps, let offset) => {
@@ -1188,16 +1188,13 @@ final class XsltCompiler {
                             throw XsltError("\(at): \(text): a pattern begins with /, id() or key()")
                         }
 
-                        made.alternatives.append(alternative)
-                        made.priorities.append(0.5)
+                        made.alternatives.append(XsltAlternative(alternative, patterns, 0.5))
                     } else if absolute {
-                        made.alternatives.append(alternative)
-                        made.priorities.append(0.5)
+                        made.alternatives.append(XsltAlternative(alternative, patterns, 0.5, steps))
                     } else {
                         var all = [XPathStep(axis: xpathDescendantOrSelf, test: .Node, predicates: [])]
                         all.append(contentsOf: steps)
-                        made.alternatives.append(.Path(start: none, absolute: true, steps: all, offset: offset))
-                        made.priorities.append(xsltDefaultPriority(steps))
+                        made.alternatives.append(XsltAlternative(.Path(start: none, absolute: true, steps: all, offset: offset), patterns, xsltDefaultPriority(steps), all))
                     }
                 }
                 case .Function(_, _, _) => {
@@ -1205,15 +1202,13 @@ final class XsltCompiler {
                         throw XsltError("\(at): \(text): no pattern")
                     }
 
-                    made.alternatives.append(alternative)
-                    made.priorities.append(0.5)
+                    made.alternatives.append(XsltAlternative(alternative, patterns, 0.5))
                 }
                 default => {
                     throw XsltError("\(at): \(text): no pattern")
                 }
             }
 
-            made.ids.append(patterns)
             patterns += 1
         }
 

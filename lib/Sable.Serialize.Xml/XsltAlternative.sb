@@ -1,0 +1,126 @@
+module Sable.Serialize.Xml
+
+// One of a pattern's alternatives (§5.2), as the path from the root of the
+// tree that selects the nodes it matches. Where the path has no predicate,
+// and goes down any number of levels once but for its start, whether a node is
+// one of them is told from the node up, and nothing is evaluated.
+struct XsltAlternative {
+    let path: XPathExpression
+
+    // Which it is, by which the nodes it matches are kept.
+    let id: Int
+
+    // The default priority it has (§5.5).
+    let priority: F64
+
+    // The steps from the root; none for a path from id() or key().
+    let steps: XPathStep[]?
+    let isDirect: Bool
+
+    init(_ path: XPathExpression, _ id: Int, _ priority: F64, _ steps: XPathStep[]? = none) {
+        self.path = path
+        self.id = id
+        self.priority = priority
+        self.steps = steps
+        isDirect = xsltIsDirect(steps)
+    }
+
+    // Whether the node is of the kind and name of the last step: if not, it
+    // does not match.
+    fn mayMatch(_ node: XPathNode) -> Bool {
+        guard let steps = steps else {
+            return true
+        }
+
+        guard let last = steps.last else {
+            return node.kind == .Root
+        }
+
+        if last.axis == xpathAttribute {
+            return node.kind == .Attribute && xpathPasses(last.test, node, .Attribute)
+        }
+
+        if last.axis == xpathDescendantOrSelf {
+            return true
+        }
+
+        return node.kind != .Root && node.kind != .Attribute && node.kind != .Namespace && xpathPasses(last.test, node, .Element)
+    }
+
+    // Whether what the node is in is as the steps before the last have it, of
+    // a node that may match a direct pattern.
+    fn isAbove(_ node: XPathNode) -> Bool {
+        let steps = self.steps!
+        if steps.isEmpty {
+            return true
+        }
+
+        let parent = node.kind == .Element ? node.holder!.parent : node.holder
+        return xsltReaches(steps, steps.count - 2, parent, deep: steps[steps.count - 1].axis == xpathDescendant)
+    }
+}
+
+fn xsltIsDirect(_ steps: XPathStep[]?) -> Bool {
+    guard let steps = steps else {
+        return false
+    }
+
+    var deep = 0
+    for i in 0..<steps.count {
+        let axis = steps[i].axis
+        if !steps[i].predicates.isEmpty || i + 1 < steps.count && axis == xpathAttribute || i + 1 == steps.count && axis == xpathDescendantOrSelf {
+            return false
+        }
+
+        if i > 0 && (axis == xpathDescendant || axis == xpathDescendantOrSelf) {
+            deep += 1
+        }
+    }
+
+    return deep < 2
+}
+
+// Whether the steps up to the last-th select the element from the root, or the
+// root, which is none; or, deep, one that the element is in.
+fn xsltReaches(_ steps: XPathStep[], _ last: Int, _ element: XmlElement?, deep: Bool) -> Bool {
+    var at = element
+    while true {
+        if xsltReaches(steps, last, at) {
+            return true
+        }
+
+        guard deep, let inner = at else {
+            return false
+        }
+
+        at = inner.parent
+    }
+}
+
+fn xsltReaches(_ steps: XPathStep[], _ last: Int, _ element: XmlElement?) -> Bool {
+    if last < 0 {
+        return element == none
+    }
+
+    let step = steps[last]
+    match step.test {
+        case .Node => {
+            if element == none && step.axis != xpathDescendantOrSelf {
+                return false
+            }
+        }
+        case .Name(let namespace, let local) => {
+            guard let element = element, local == none || element.localName == local!, namespace == none || element.namespace == namespace! else {
+                return false
+            }
+        }
+        default => return false
+    }
+
+    if step.axis == xpathChild {
+        return xsltReaches(steps, last - 1, element!.parent)
+    }
+
+    // Everything is below the root.
+    return last == 0 || xsltReaches(steps, last - 1, step.axis == xpathDescendant ? element!.parent : element, deep: true)
+}

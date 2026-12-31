@@ -176,6 +176,9 @@ const TEXTS = [
   ['let t = #"""text"""# + a\nlet next = 1', [[0, "+", "keyword.operator.arithmetic.sable"], [1, "let", "storage.type.sable"]]],
   ['let t = "\\(f("""text"""))"\nlet next = 1', [[0, "text", "string.quoted.triple.sable"], [1, "let", "storage.type.sable"]]],
   ['let q = #"""# + ##"a"#"##\nlet next = 1', [[0, "+", "keyword.operator.arithmetic.sable"], [0, 'a"#', "string.quoted.double.raw.sable"], [1, "let", "storage.type.sable"]]],
+  // A backslash joins two lines of a multi-line string, and is an error in one of a line.
+  ['let t = """\n    one \\\n    two \\q\n    """\nlet next = 1', [[1, "\\", "constant.character.escape.sable", "invalid.illegal.escape.sable"], [2, "\\q", "invalid.illegal.escape.sable"], [4, "let", "storage.type.sable"]]],
+  ['let t = "one \\\nlet next = 1', [[0, "\\", "invalid.illegal.escape.sable"], [1, "let", "storage.type.sable", "string.quoted.double.sable"]]],
 ];
 
 async function main() {

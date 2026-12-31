@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The `\` that joins two lines of a multi-line string is an escape, no longer marked as an error.
 - A `"""` in the middle of a line of a multi-line string is text, and `#"""#` a raw string of one quote.
 - An unfinished `"\(` or `#"` no longer colors what is below it: a hole, a parenthesis in one and a one-line
   raw string end at the end of their line, as in the compiler.

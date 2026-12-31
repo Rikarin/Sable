@@ -86,6 +86,10 @@ public final class DataSource: StatementRunner {
 
     let pool: AsyncPool<Connection>
 
+    // How often it was cleared: a connection opened before the last time is
+    // lent no more.
+    let clearings: Atomic<Int>
+
     // Whether its pool's metrics are collected: from its first connection
     // lent while something collects them.
     let observed: Atomic<Bool> = Atomic(false)
@@ -106,16 +110,28 @@ public final class DataSource: StatementRunner {
         let pooled = options.isPooled
         let enlisted = EnlistedConnections()
         self.enlisted = enlisted
+        let clearings = Atomic(0)
+        self.clearings = clearings
         pool = AsyncPool(
             maximumCount: options.maximumCount, minimumCount: options.minimumCount, idleTimeout: options.idleTimeout, maximumLifetime: options.maximumLifetime,
             waitTimeout: options.waitTimeout, clock: clock,
             create: {
+                // Asked before: one being opened meanwhile may be to the old
+                // server.
+                let clearing = clearings.load()
                 let connection = try await Connection.open(driver, connectionString)
                 connection.keeper = enlisted
+                connection.clearing = clearing
                 return connection
             },
-            recycle: { (connection: inout Connection) in pooled && connection.isReusable },
-            validate: { (connection: inout Connection) in await connection.lendable(ping: validates) }
+            recycle: { (connection: inout Connection) in pooled && connection.isReusable && connection.clearing == clearings.load() },
+            validate: { (connection: inout Connection) in
+                if connection.clearing != clearings.load() {
+                    return false
+                }
+
+                return await connection.lendable(ping: validates)
+            }
         )
     }
 
@@ -253,8 +269,20 @@ public final class DataSource: StatementRunner {
         try await pool.drain()
     }
 
-    /// The idle connections closed: .NET's `ClearPool`, after a failover.
+    /// The connections opened until now lent no more: the idle ones closed,
+    /// and those lent, or being opened, as they come back; one enlisted in an
+    /// ambient transaction as that ends. .NET's `ClearPool`, after a failover.
+    ///
+    /// ```sable
+    /// let driver = TestDriver()
+    /// let source = try! DataSource(driver: driver, connectionString: ConnectionString())
+    /// try! await source.withConnection { connection in
+    ///     source.clear()
+    /// }
+    /// assert(source.count == 0 && driver.openCount == 0)
+    /// ```
     public fn clear() {
+        clearings.add(1)
         pool.trim()
     }
 

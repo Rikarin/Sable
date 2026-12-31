@@ -11,6 +11,7 @@ import Sable.Concurrency
 import Sable.Data
 import Sable.Testing
 import Sable.Time
+import Sable.Transactions
 
 fn source(_ driver: TestDriver, _ options: PoolOptions, clock: TestClock<Instant> = TestClock()) -> DataSource {
     return DataSource(driver: driver, connectionString: ConnectionString(), options: options, clock: clock)
@@ -279,4 +280,32 @@ fn openingWaitsForEverWhereTheLimitIsOff() async throws {
     assertEqual(pool.waitingCount, 1)
     _lease = none
     assertEqual(await waiting.value, 0)
+}
+
+// A connection opened before the pool was cleared is not lent again: lent at
+// the time, being opened, or set aside for an ambient transaction.
+@test
+fn aConnectionLentAsThePoolIsClearedGoesAsItComesBack() async throws {
+    let driver = TestDriver()
+    let pool = source(driver, PoolOptions())
+    try await pool.withConnection { connection in
+        pool.clear()
+        _ = try await connection.execute("STILL")
+    }
+
+    expect(pool.count == 0 && driver.openCount == 0)
+    _ = try await pool.execute("AFTER")
+    _ = try await pool.execute("AGAIN")
+    expect(driver.connectCount == 2 && pool.idleCount == 1)
+
+    try await Transaction.scope {
+        _ = try await pool.execute("IN SCOPE")
+        pool.clear()
+        _ = try await pool.execute("STILL IN SCOPE")
+        expect(driver.connectCount == 2)
+    }
+
+    expect(pool.count == 0 && driver.log.last == "commit")
+    _ = try await pool.execute("AFTER THE SCOPE")
+    expect(driver.connectCount == 3)
 }

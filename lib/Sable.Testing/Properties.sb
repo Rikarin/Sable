@@ -23,6 +23,11 @@ import Sable.Text
 // canceled, as a test's is once its time is up, says nothing of its values:
 // the property ends with it. A trap ends the process: the test run again, in a process for each
 // case, finds the simplest that traps.
+//
+// A property in the body of another is a part of its case: what its own cases
+// are made from is one more choice of that case's, so that they are the same
+// when it is run again; and it is made simpler, and says what fails of it,
+// only as the outer one's simplest case is run for that.
 
 /// Fails the test unless the body holds of arbitrary values of its type,
 /// so many of them: no expectation of it fails, and it neither throws nor
@@ -152,7 +157,14 @@ final class PropertyRun {
     // The most bytes a case may leave the heap grown by; none for no limit.
     let maxHeapGrowth: Int?
 
-    // Which of the test's it is, from 0.
+    // The property whose body this one is in, if it is in one, whether it was
+    // counting failures and saying none, and how what this one's cases are
+    // made from begins.
+    let outer: PropertyRun?
+    var wasQuiet: Bool
+    let seed: U64
+
+    // Which of the test's that are in no other it is, from 0.
     let number: Int
 
     // How many cases have been run, and how many a filter gave up on.
@@ -198,7 +210,16 @@ final class PropertyRun {
         self.maxHeapGrowth = maxHeapGrowth
         self.file = file
         self.line = line
-        number = TestState.properties.add(1)
+        outer = TestState.property
+        wasQuiet = false
+        if let outer {
+            number = outer.number
+            seed = outer.current?.draw(upTo: .max) ?? 0
+        } else {
+            number = TestState.properties.add(1)
+            seed = TestState.seed ^ (U64(number) << 48)
+        }
+
         ran = 0
         rejected = 0
         current = none
@@ -212,7 +233,7 @@ final class PropertyRun {
         isDone = false
         unexplained = none
         isCanceled = false
-        isReplay = TestState.role.hasPrefix("property:\(number):")
+        isReplay = outer == none && TestState.role.hasPrefix("property:\(number):")
         hookBefore = none
         askedBefore = 0
     }
@@ -234,15 +255,20 @@ final class PropertyRun {
         end()
     }
 
+    // Whether this process is for one case of another property, and not for
+    // this one.
+    var isElsewhere: Bool => outer == none && !isReplay && TestState.role.hasPrefix("property:")
+
     fn begin() {
         failedBefore = TestState.failed.load()
-        // A process for one case of another property is not for this one.
-        isDone = TestState.role.hasPrefix("property:") && !isReplay
+        isDone = isElsewhere
         if isDone {
             return
         }
 
         askedBefore = TestFailures.settle(failedBefore)
+        wasQuiet = TestState.quiet
+        TestState.property = self
         TestState.quiet = !isReplay
         hookBefore = Runtime.takeTrapHook(otherwise: { message, site, frames in TestState.report(message, site, frames) })
         Runtime.setTrapHook({ message, site, frames in self.trapped(message, site) })
@@ -266,7 +292,7 @@ final class PropertyRun {
 
         // The first is the smallest, and the last as large as they come.
         size = cases == 1 ? 100 : ran * 100 / (cases - 1)
-        var mixer = SplitMix64(seed: TestState.seed ^ (U64(number) << 48) ^ (U64(ran) << 16) ^ U64(rejected))
+        var mixer = SplitMix64(seed: seed ^ (U64(ran) << 16) ^ U64(rejected))
         let choices = Choices(seed: mixer.next(), size: size)
         current = choices
         arguments = { "a value that was not made" }
@@ -286,6 +312,7 @@ final class PropertyRun {
     fn threw(_ error: any Error) {
         if Task.isCanceled && error is CancellationError {
             isCanceled = true
+            outer?.isCanceled = true
             return
         }
 
@@ -377,6 +404,12 @@ final class PropertyRun {
         isDone = true
         TestState.failed.store(failedBefore)
         firstSeen = arguments()
+        if wasQuiet {
+            // The outer one's case fails by it, and is made simpler.
+            report(firstSeen, 0)
+            return
+        }
+
         found(drawn(choices), firstSeen)
         guard let retry = retry else {
             // An async body is run again where it can be waited for.
@@ -449,21 +482,26 @@ final class PropertyRun {
     fn found(_ failing: Drawn, _ shown: String) {
         simplest = failing
         simplestSeen = shown
-        if TestState.context.deadline != 0 {
+        if TestState.context.deadline != 0 && outer == none {
             let said = description(shown, steps) + "\n    it was being made simpler when the test's time was up"
             TestFailures.keep(unsaid: placed(said, file, line))
         }
     }
 
     fn end() {
-        if TestState.role.hasPrefix("property:") && !isReplay {
+        if isElsewhere {
             return
         }
 
-        TestState.quiet = false
+        TestState.quiet = wasQuiet
+        TestState.property = outer
         if let before = hookBefore {
             hookBefore = none
             Runtime.setTrapHook(before)
+        }
+
+        if let outer {
+            _ = TestFailures.settle(outer.failedBefore)
         }
     }
 
@@ -472,9 +510,12 @@ final class PropertyRun {
     }
 
     fn fail(_ message: String) {
-        TestState.quiet = false
+        TestState.quiet = wasQuiet
         isDone = true
-        TestFailures.keep(unsaid: none)
+        if outer == none {
+            TestFailures.keep(unsaid: none)
+        }
+
         recordFailure(message, file: file, line: line)
     }
 
@@ -507,6 +548,24 @@ final class PropertyRun {
 
     // The case running trapped, and the process is about to end.
     fn trapped(_ message: String, _ site: String) {
+        if let outer {
+            // The outer one's case traps by it: that is what is run again,
+            // and as it is, this one says of what it trapped.
+            if !wasQuiet && current?.isRejected == false {
+                if firstSeen.isEmpty {
+                    ran += 1
+                    firstSeen = arguments()
+                }
+
+                Runtime.writeError("\(placed(description(arguments(), steps), file, line))\n")
+            }
+
+            TestState.quiet = wasQuiet
+            TestState.property = outer
+            outer.trapped(message, site)
+            return
+        }
+
         if TestState.quiet {
             TestFailures.drop(since: askedBefore)
         }
@@ -584,7 +643,7 @@ final class PropertyRun {
     // The simplest case that fails, each tried in a process of its own, and
     // what it says: false where there are none.
     fn shrinkInProcesses(_ failing: Drawn) -> Bool {
-        if !TestState.role.isEmpty || inProcess(failing.choices) == none {
+        if outer != none || !TestState.role.isEmpty || inProcess(failing.choices) == none {
             return false
         }
 

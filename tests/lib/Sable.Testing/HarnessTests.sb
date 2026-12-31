@@ -190,6 +190,31 @@ async fn fails() {
                     throw Oops.Bad
                 }
             }
+        case "nested":
+            forAll(cases: 50) { (n: U8) in
+                forAll(cases: 3) { (m: Bool) in expect(m == m) }
+                expect(n < 10, "too large")
+            }
+        case "nested before a trap":
+            forAll(cases: 50) { (n: U8) in
+                forAll(cases: 3) { (m: Bool) in expect(m == m) }
+                precondition(n < 10, "too large")
+            }
+        case "nested fails":
+            forAll(Gen.number(in: 0...50)) { n in
+                forAll(Gen.number(in: 0...50)) { m in expect(n < 7 || m < 5, "both") }
+            }
+        case "nested traps":
+            forAll(Gen.number(in: 0...50)) { n in
+                forAll(Gen.number(in: 0...50)) { m in precondition(n < 7 || m < 5, "both") }
+            }
+        case "nested later":
+            await forAll(Gen.number(in: 0...50)) { n in
+                await forAll(Gen.number(in: 0...50)) { m in
+                    await Task.yield()
+                    expect(n < 7 || m < 5, "both")
+                }
+            }
         case "property held later":
             await forAll { (b: Bool) in
                 await Task.yield()
@@ -659,4 +684,37 @@ fn aPropertyInOneProcessSaysWhatFails(_ which: String, _ said: String) {
     let errors = Runtime.lastErrorOutput()
     expect(Runtime.lastExitStatus() == 134, errors)
     expect(errors.contains(said), errors)
+}
+
+// #5925: a property in the body of another leaves its set-up as it was: what
+// is said is of the outer one's simplest case, once, and of the inner one's.
+@test(arguments: [
+    ("nested", ["does not hold of 10 (", "n < 10: too large"]),
+    ("nested before a trap", ["does not hold of 10 (", "made simpler from", "fatal error: precondition failed: too large"]),
+    ("nested fails", ["does not hold of 7 (", "does not hold of 5 (", "n < 7 || m < 5: both"]),
+    ("nested traps", ["does not hold of 7 (", "the property does not hold of ", "fatal error: precondition failed: both"]),
+    ("nested later", ["does not hold of 7 (", "the property does not hold of ", "n < 7 || m < 5: both"]),
+])
+fn aPropertyInAnotherIsAPartOfItsCase(_ which: String, _ said: String[]) {
+    let program = Runtime.executablePath()
+    if program.isEmpty {
+        return
+    }
+
+    unsafe {
+        _ = Runtime.setEnvironment("SABLE_TESTING_FAILS", which)
+        _ = Runtime.setEnvironment("SABLE_TEST_SEED", "42")
+    }
+
+    _ = require(Runtime.run(program, ["--run-test", "HarnessTests.fails"], ""))
+    let errors = Runtime.lastErrorOutput()
+    var left = errors
+    for text in said {
+        let found = left.firstRange(of: text)
+        expect(found != none, "\(text) in \(errors)")
+        left = found.map { left[$0.upperBound...].toString() } ?? left
+    }
+
+    // No try is said.
+    expect(errors.split("the property does not hold of ").count == (which.hasPrefix("nested ") && !which.contains("before") ? 3 : 2), errors)
 }

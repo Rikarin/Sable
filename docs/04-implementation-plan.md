@@ -3570,7 +3570,9 @@ any test.
   every link resolves. In a package, with no paths, it documents the
   package's library as a build compiles it — with its dependencies, not its
   `tests/` — into `target/doc` at the workspace root; `--open` opens it in
-  `$BROWSER` or the system's browser. `sable test --doc` runs the examples of
+  `$BROWSER` or the system's browser. A run removes the pages the last one
+  wrote to the folder that are gone, which `.sable-doc-pages` there lists, and
+  no other file. `sable test --doc` runs the examples of
   the doc comments.
 - **`sable repl`** (#1185, #1179; docs/05 §5.2.1 says what a session does):
   the session's program is one of the build's, `SableSession`

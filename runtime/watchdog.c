@@ -93,7 +93,8 @@ static void watchdog_line(const char *format, ...) {
 // was anything to say.
 static bool print_task(SableTask *task, int number) {
     AsyncCall calls[ASYNC_DEPTH];
-    int count = task_calls(task, calls);
+    int64_t outer = 0;
+    int count = task_calls(task, calls, &outer);
     if (count < 0) {
         count = __atomic_load_n(&task->frames.top, __ATOMIC_ACQUIRE) == task->first_frames ? 0 : count;
     }
@@ -107,6 +108,10 @@ static bool print_task(SableTask *task, int number) {
         char line[ASYNC_CALL_LINE];
         async_call_line(line, &calls[i], i, false);
         buffer_add(&watchdog_stacks, line, strlen(line));
+    }
+
+    if (count > 0 && outer > 0) {
+        watchdog_line(OUTER_CALLS_LINE, (long long)outer);
     }
 
     return true;

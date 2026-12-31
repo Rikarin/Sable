@@ -934,3 +934,72 @@ fn main() async {
         log.withLock { $0.removeAll() }
     }
 }
+//=== a-trap-deep-in-async-calls-shows-the-innermost
+//@ run: run -O0
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_BACKTRACE=1 SABLE_WORKERS=0
+//@ stderr: grep -o (?m)fatal error: .*|at [\w.-]+\.sb:\d+:\d+|^async backtrace:$|^ +(?:0|1|2|63|101|102) {2}sable\.[^ +\n]+(?:, at await \d+)?$|^ +\(\d+ outer calls not shown\)$
+module Test
+// #2002: of more calls than are shown, the outer ones are left out, and it says
+// so.
+fn fail(_ values: Int[]) async -> Int {
+    await Task.yield()
+    return values[5]
+}
+
+fn down(_ n: Int) async -> Int {
+    if n == 0 {
+        return await fail([1, 2])
+    }
+
+    return await down(n - 1) + 1
+}
+@main
+fn main() async {
+    print(await down(100))
+}
+//=== a-tasks-calls-are-read-from-any-number-of-chunks
+//@ env: SABLE_DIAGNOSTICS=1 SABLE_WORKERS=2
+module Test
+// #2002: a frame of two kilobytes, so that the calls of one that waits are in
+// more chunks than are shown calls.
+import Sable.Concurrency
+import Sable.IO
+import Sable.IO.Ipc
+import Sable.Net
+import Sable.Process
+import Sable.Text
+
+fn ask(_ command: String) async throws -> String {
+    #if os(windows)
+    let stream = try await LocalStream.connect(name: "sable-diagnostics-\(Process.id())", access: .AnyUser, timeout: .seconds(60))
+    #else
+    let stream = try await UnixStream.connect(Path.join(Environment.variable("TMPDIR") ?? "/tmp", "sable-diagnostics-\(Process.id()).sock"), timeout: .seconds(60))
+    #endif
+    try await stream.write((command + "\n").utf8Bytes())
+    return .fromUtf8Lossy(try await stream.readToEnd())
+}
+
+fn leaf(_ gate: Oneshot<Int>) async -> Int => (await gate.receive()) ?? 0
+
+fn down(_ n: Int, _ gate: Oneshot<Int>) async -> Int {
+    if n == 0 {
+        return await leaf(gate)
+    }
+
+    var held = Int[256](repeating: n)
+    let below = await down(n - 1, gate)
+    held[n % 256] = below
+    return held[n % 256] + held[(n + 1) % 256] - n + 1
+}
+
+@main
+fn main() async throws {
+    let gate = Oneshot<Int>()
+    let task = Task.spawn { await down(1000, gate) }
+    await Task.settle()
+    let calls = try await ask("tasks").lines().filter { $0.hasPrefix("call\t0\t") }
+    print(calls.count)
+    print(calls[calls.count - 1].split('\t')[2])
+    gate.send(1)
+    print(await task.value)
+}

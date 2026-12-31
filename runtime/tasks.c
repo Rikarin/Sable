@@ -5076,8 +5076,9 @@ typedef struct AsyncCall {
 
 // The calls whose frames are in the 'length' bytes at 'from', a chunk's or the
 // task's own, put before the 'count' there are in 'calls', the innermost
-// first: how many there are then, or -1 where the memory has gone.
-static int region_calls(const char *from, size_t length, AsyncCall *calls, int count) {
+// first: how many there are then, or -1 where the memory has gone. '*all'
+// counts those there was no place for too.
+static int region_calls(const char *from, size_t length, AsyncCall *calls, int count, int64_t *all) {
     char *copy = length == 0 ? NULL : malloc(length);
     if (copy == NULL) {
         return count;
@@ -5105,6 +5106,7 @@ static int region_calls(const char *from, size_t length, AsyncCall *calls, int c
     }
 
     free(copy);
+    *all += found;
     for (int64_t i = found - 1; i >= 0 && i >= found - ASYNC_DEPTH && count < ASYNC_DEPTH; i--) {
         calls[count++] = newest[i % ASYNC_DEPTH];
     }
@@ -5113,19 +5115,21 @@ static int region_calls(const char *from, size_t length, AsyncCall *calls, int c
 }
 
 // The calls a slab has frames of, the innermost first, at most ASYNC_DEPTH:
-// how many, or -1 where the slab changed meanwhile.
-static int slab_calls(const FrameSlab *slab, const char *first, AsyncCall *calls) {
+// how many, or -1 where the slab changed meanwhile. '*outer' is how many there
+// are beyond those.
+static int slab_calls(const FrameSlab *slab, const char *first, AsyncCall *calls, int64_t *outer) {
     const char *top = __atomic_load_n(&slab->top, __ATOMIC_ACQUIRE), *end = top;
     FrameChunk *newest = __atomic_load_n(&slab->chunk, __ATOMIC_ACQUIRE);
     int count = 0;
-    for (FrameChunk *chunk = newest; chunk != NULL && count < ASYNC_DEPTH;) {
+    int64_t all = 0;
+    for (FrameChunk *chunk = newest; chunk != NULL;) {
         FrameChunk head;
         const char *start = chunk_frames(chunk);
         if (!copy_if_mapped(&head, chunk, sizeof head) || end < start || (size_t)(end - start) > head.size) {
             return -1;
         }
 
-        count = region_calls(start, (size_t)(end - start), calls, count);
+        count = region_calls(start, (size_t)(end - start), calls, count, &all);
         if (count < 0) {
             return -1;
         }
@@ -5134,30 +5138,28 @@ static int slab_calls(const FrameSlab *slab, const char *first, AsyncCall *calls
         chunk = head.previous;
     }
 
-    if (count < ASYNC_DEPTH) {
-        if (end < first || end - first > FRAME_FIRST_CHUNK) {
-            // Its chunks were not all followed, or are another task's now.
-            return -1;
-        }
-
-        count = region_calls(first, (size_t)(end - first), calls, count);
+    if (end < first || end - first > FRAME_FIRST_CHUNK) {
+        // Its chunks were not all followed, or are another task's now.
+        return -1;
     }
 
+    count = region_calls(first, (size_t)(end - first), calls, count, &all);
+    *outer = all - count;
     bool same = __atomic_load_n(&slab->top, __ATOMIC_ACQUIRE) == top && __atomic_load_n(&slab->chunk, __ATOMIC_ACQUIRE) == newest;
     return same ? count : -1;
 }
 
 // The calls of a task that waits, the innermost first: how many, or -1 where
 // it runs, whose frames change under the reader. One resumed as it is looked
-// at is looked at again. The task is alive.
-static int task_calls(SableTask *task, AsyncCall *calls) {
+// at is looked at again. The task is alive. '*outer' as slab_calls says it.
+static int task_calls(SableTask *task, AsyncCall *calls, int64_t *outer) {
     for (int attempt = 0; attempt < 4; attempt++) {
         int32_t pending = __atomic_load_n(&task->suspended, __ATOMIC_SEQ_CST);
         if (pending == PENDING_NONE) {
             return -1;
         }
 
-        int count = slab_calls(&task->frames, task->first_frames, calls);
+        int count = slab_calls(&task->frames, task->first_frames, calls, outer);
         if (count >= 0 && __atomic_load_n(&task->suspended, __ATOMIC_SEQ_CST) == pending) {
             return count;
         }
@@ -5182,6 +5184,7 @@ static void name_async_call(const AsyncCall *call, char *text, size_t size) {
 // A line for a call of a task, of that number. One that runs is where it is;
 // another is at the await it was last suspended at.
 enum { ASYNC_CALL_LINE = 660 };
+#define OUTER_CALLS_LINE "      (%lld outer calls not shown)\n"
 
 static void async_call_line(char line[ASYNC_CALL_LINE], const AsyncCall *call, int index, bool running) {
     char text[600];
@@ -5234,7 +5237,8 @@ static void print_task_backtrace(void) {
     for (int depth = 0; task != NULL && depth < 16; depth++) {
         // The running task's are this thread's, and its parents are all alive.
         AsyncCall calls[ASYNC_DEPTH];
-        int count = depth == 0 ? slab_calls(&task->frames, task->first_frames, calls) : task_calls(task, calls);
+        int64_t outer = 0;
+        int count = depth == 0 ? slab_calls(&task->frames, task->first_frames, calls, &outer) : task_calls(task, calls, &outer);
         if (count > 0 && index == 0) {
             fprintf(stderr, "async backtrace:\n");
         }
@@ -5247,6 +5251,11 @@ static void print_task_backtrace(void) {
             char line[ASYNC_CALL_LINE];
             async_call_line(line, &calls[i], index++, depth == 0 && i == 0);
             fputs(line, stderr);
+        }
+
+        if (count > 0 && outer > 0) {
+            fprintf(stderr, OUTER_CALLS_LINE, (long long)outer);
+            index += (int)outer;
         }
 
         task = task->parent;
@@ -5322,7 +5331,8 @@ static int64_t task_number(SableTask *task, SableTask *const *kept, int64_t coun
 // task it waits for (-2 for none), and 1 if it was canceled; then a line
 // for each of its async calls, the innermost first: "call", its number, the
 // function, and the await it is suspended at (0 where it runs, or where
-// that is not known). Its calls are read only while it waits (task_calls).
+// that is not known); one more in place of the outer calls there was no room
+// for says how many. Its calls are read only while it waits (task_calls).
 // 'kept' is every task that may be named.
 static void task_write(Buffer *out, SableTask *task, SableTask *const *kept, int64_t kept_count) {
     static const char *const doing[] = {
@@ -5345,7 +5355,8 @@ static void task_write(Buffer *out, SableTask *task, SableTask *const *kept, int
     int64_t parent = task_number(__atomic_load_n(&task->parent, __ATOMIC_ACQUIRE), kept, kept_count);
     bool done = __atomic_load_n(&task->done, __ATOMIC_ACQUIRE);
     AsyncCall calls[ASYNC_DEPTH];
-    int count = done || pending == PENDING_NONE ? -1 : task_calls(task, calls);
+    int64_t outer = 0;
+    int count = done || pending == PENDING_NONE ? -1 : task_calls(task, calls, &outer);
     bool queued = __atomic_load_n(&task->runnable, __ATOMIC_ACQUIRE) != 0;
     const char *state = done ? "done"
         : queued ? "queued"
@@ -5370,6 +5381,11 @@ static void task_write(Buffer *out, SableTask *task, SableTask *const *kept, int
         // A compiled function's symbol, without the prefix every one has.
         buffer_text(out, strncmp(text, "sable.", 6) == 0 ? text + 6 : text);
         snprintf(line, sizeof line, "\t%lld\n", (long long)(calls[i].state > 0 ? calls[i].state : 0));
+        buffer_text(out, line);
+    }
+
+    if (count > 0 && outer > 0) {
+        snprintf(line, sizeof line, "call\t%lld\t(%lld outer calls not shown)\t0\n", (long long)number, (long long)outer);
         buffer_text(out, line);
     }
 }

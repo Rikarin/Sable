@@ -2574,7 +2574,8 @@ with `SABLE_BACKTRACE` set is followed by the *async backtrace*: the
 running task's calls, then those of the task that spawned it, waiting,
 and so on up to the program's own task, read from each task's slab — a
 frame for each call not yet finished, named by its resume function, with
-the await it is at.
+the await it is at. Of a task with more than 64 calls the innermost 64 are
+shown, and how many outer ones are not.
 
 **Measured** — the fourth stage, on an M1 Max (8+2 cores, 64 GB), loaded
 by other work as these ran, with `tools/bench/concurrency.sh` and

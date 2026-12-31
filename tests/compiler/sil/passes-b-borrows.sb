@@ -689,3 +689,126 @@ fn main() {
     both(true)
     both(false)
 }
+//=== a-structs-parts-of-bits-are-read-of-it-after-a-call-that-may-write-its-array
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #6562: an element with references in it, held in registers, bound before a
+// call that may write its array, and then borrowed whole by an inlined helper
+// that reads only parts of bits ('inset'), or lent a part of bits at a time to
+// a function ('edges'), a part within a part too ('nested'): the binding is
+// its bits, copied as it is bound, and none of its references is copied.
+// So it is lent whole to a function that reads no more ('whole'), and so is
+// the one chosen of two ('chosen').
+// 'named' reads one after the call, so its element is copied whole.
+module Test
+
+union Length { Auto, Points(value: F32), Percent(value: F32) }
+
+struct Edges {
+    var left: Length = .Auto
+    var right: Length = .Points(value: 2)
+}
+
+struct Grid {
+    var rows: Int[] = []
+    var flow: Edges = Edges()
+    var areas: String[] = []
+}
+
+struct Style {
+    var grow: F32 = 1
+    var margin: Edges = Edges()
+    var grid: Grid = Grid()
+    var name: String = ""
+}
+
+final class Tree {
+    var styles: Style[] = []
+}
+
+fn resolve(_ length: Length, _ of: F32) -> F32 {
+    return match length {
+        case .Auto => 0
+        case .Points(let value) => value
+        case .Percent(let value) => value * of / 100
+    }
+}
+
+fn inset(_ style: Style, _ of: F32) -> F32 => resolve(style.margin.left, of) + resolve(style.margin.right, of)
+fn within(_ style: Style, _ of: F32) -> F32 => resolve(style.grid.flow.right, of) + style.grow
+
+@inline(never)
+fn edges(_ edges: Edges, _ of: F32) -> F32 => resolve(edges.left, of) + resolve(edges.right, of)
+
+@inline(never)
+fn outer(_ style: Style, _ of: F32) -> F32 => style.grow * of + inset(style, of)
+
+@inline(never)
+fn restyle(_ tree: Tree, _ index: Int) {
+    tree.styles[index] = Style(grow: 50, margin: Edges(left: .Points(value: 60), right: .Auto), name: "another \(index)")
+}
+
+@inline(never)
+fn helped(_ tree: Tree, _ index: Int) -> F32 {
+    let style = tree.styles[index]
+    restyle(tree, index)
+    return inset(style, 10) + style.grow
+}
+
+@inline(never)
+fn lent(_ tree: Tree, _ index: Int) -> F32 {
+    let style = tree.styles[index]
+    restyle(tree, index)
+    return edges(style.margin, 10) + inset(style, 10)
+}
+
+@inline(never)
+fn nested(_ tree: Tree, _ index: Int) -> F32 {
+    let style = tree.styles[index]
+    if style.grow == 0 {
+        return 0
+    }
+
+    restyle(tree, index)
+    return within(style, 10) + edges(style.grid.flow, 10)
+}
+
+@inline(never)
+fn whole(_ tree: Tree, _ index: Int) -> F32 {
+    let style = tree.styles[index]
+    restyle(tree, index)
+    return outer(style, 10) + style.grow
+}
+
+@inline(never)
+fn chosen(_ tree: Tree, _ index: Int, _ isNext: Bool) -> F32 {
+    let style = isNext ? tree.styles[index + 1] : tree.styles[index]
+    restyle(tree, index)
+    restyle(tree, index + 1)
+    return inset(style, 10) + style.grow
+}
+
+@inline(never)
+fn named(_ tree: Tree, _ index: Int) -> String {
+    let style = tree.styles[index]
+    restyle(tree, index)
+    return "\(style.name) \(inset(style, 10))"
+}
+
+fn main() {
+    let tree = Tree()
+    for i in 0..<9 {
+        let flow = Edges(left: .Points(value: 7), right: .Percent(value: 30))
+        tree.styles.append(Style(grow: 3, margin: Edges(left: .Percent(value: 50)), grid: Grid(rows: [i], flow: flow, areas: ["area \(i)"]), name: "style \(i)"))
+    }
+
+    for _ in 0..<2 {
+        print("\(helped(tree, 0)) \(lent(tree, 1)) \(nested(tree, 2)) \(named(tree, 3))")
+        print("\(whole(tree, 4)) \(chosen(tree, 5, false)) \(chosen(tree, 7, true))")
+    }
+}
+//=== a-structs-parts-of-bits-are-read-of-it-after-a-call-that-may-write-its-array-sil
+//@ source: a-structs-parts-of-bits-are-read-of-it-after-a-call-that-may-write-its-array
+//@ run: dump sil -O --function Test.helped --function Test.lent --function Test.nested --function Test.whole --function Test.chosen --function Test.named
+//@ view: grep ^sil @Test\.(helped|lent|nested|whole|chosen|named) |"array_get|destroy_addr|copy_value|load \[copy\]

@@ -216,7 +216,9 @@ public final class BorrowLets: SilFunctionPass {
                 // measure(i); style.b'. The binding is a copy of its bits,
                 // taken as it is bound, as a struct of bits alone is copied:
                 // the references beside them, never read, are not copied,
-                // so nothing is retained nor destroyed (#784).
+                // so nothing is retained nor destroyed (#784). So where it
+                // is borrowed whole and only bits are read of the borrow, as
+                // an inlined 'inset(style)' does (#6562).
                 BorrowLets.unmanage(slot, edits.uses, edits)
                 BorrowLets.readBorrowed(read, stored, edits)
                 edits.commit()
@@ -283,10 +285,11 @@ public final class BorrowLets: SilFunctionPass {
         }
     }
 
-    /// An element held in memory chosen between reads of arrays, 'let style =
-    /// wide ? tree.styles[i] : tree.styles[j]', of which only bits are read:
-    /// the slot holds the bits of the one chosen, stored where each is read,
-    /// and nothing it refers to, as 'bitsAlone' has it of one read (#1767).
+    /// An element held in memory or a struct, chosen between reads of
+    /// arrays, 'let style = wide ? tree.styles[i] : tree.styles[j]', of which
+    /// only bits are read: the slot holds the bits of the one chosen, stored
+    /// where each is read, and nothing it refers to, as 'bitsAlone' has it of
+    /// one read (#1767).
     static fn holdChosen(_ edits: FunctionEdits, _ switches: BlockSwitches) {
         let function = edits.function
         if function.type.isAsync {
@@ -297,7 +300,8 @@ public final class BorrowLets: SilFunctionPass {
             var i = block.arguments.count - 1
             while i >= 0 {
                 let type = block.arguments[i].type
-                if SilType.isInMemory(type) && !type.isTrivial && !SilType.isIndirect(type) && !SilGen.holdsMoveOnly(type) {
+                let isHeld = SilType.isInMemory(type) || type is StructType && !BorrowLets.onePointer(type)
+                if isHeld && !type.isTrivial && !SilType.isIndirect(type) && !SilGen.holdsMoveOnly(type) {
                     BorrowLets.holdChosen(block, i, edits, switches)
                 }
 
@@ -433,21 +437,62 @@ public final class BorrowLets: SilFunctionPass {
     }
 
     /// True when the slot is read only a field of bits at a time — 'style.b',
-    /// 'style.margins[2]', a field holding no reference — besides its one
-    /// store, its destroys and its end: what it holds is bits enough.
+    /// 'style.margins[2]', a field holding no reference — or borrowed whole
+    /// for no more than those (bitsOf), besides its one store, its destroys
+    /// and its end: what it holds is bits enough.
     static fn bitsAlone(_ slot: AllocStackInst, _ stored: StoreInst, _ uses: Uses) -> Bool {
         for user in uses.of(slot) {
             if user === stored || user is DestroyAddrInst || user is DeallocStackInst {
                 continue
             }
 
-            guard user is StructElementAddrInst || user is TupleElementAddrInst, let field = user.type as? AddressType, SilType.isBitwise(field.pointee),
-                BorrowLets.onlyRead(user, uses) else {
+            if let whole = user as? LoadBorrowInst {
+                if !BorrowLets.bitsOf(whole, uses) {
+                    return false
+                }
+            } else if !BorrowLets.readsBits(user, uses) {
                 return false
             }
         }
 
         return true
+    }
+
+    /// True for the address of a part of a slot that only bits are read
+    /// through: a field of bits, or one of those of a field that has
+    /// references beside them.
+    static fn readsBits(_ part: SilInstruction, _ uses: Uses) -> Bool {
+        guard part is StructElementAddrInst || part is TupleElementAddrInst, let field = part.type as? AddressType else {
+            return false
+        }
+
+        return SilType.isBitwise(field.pointee) ? BorrowLets.onlyRead(part, uses) : uses.of(part).allSatisfy({ user in BorrowLets.readsBits(user, uses) })
+    }
+
+    /// True when only bits are read of a borrowed struct or tuple, a part at
+    /// a time, here or by the functions it is lent to: the references beside
+    /// them may be gone.
+    static fn bitsOf(_ borrowed: SilInstruction, _ uses: Uses) -> Bool {
+        let known = BorrowLets.lentOf(borrowed.block?.function.owningModule)
+        return uses.of(borrowed).allSatisfy({ user in
+            if user is EndBorrowInst && borrowed is LoadBorrowInst {
+                return true
+            }
+
+            if let call = user as? ApplyInst {
+                return known?.readsParts(of: borrowed, call) ?? false
+            }
+
+            guard user is StructExtractInst || user is TupleExtractInst, !SilType.isInMemory(user.type) else {
+                return false
+            }
+
+            if user.type.isTrivial || SilType.isBitwise(user.type) && uses.of(user).allSatisfy({ u in BorrowLets.lends(u, user) }) {
+                return true
+            }
+
+            return (user.type is StructType || user.type is TupleType) && BorrowLets.bitsOf(user, uses)
+        })
     }
 
     /// A slot that holds, unretained, an element of an array kept as it is
@@ -2821,10 +2866,10 @@ final class LentIndex {
     }
 }
 
-/// What each function reads of a struct held in memory it is lent, where it
-/// reads it only a part of bits at a time — 'style.edges[k]', 'style.b' —
-/// and does nothing else with it: not lend it on, keep it or copy what it
-/// holds. A call that is lent an element of an array once the array may have
+/// What each function reads of a struct it is lent, one held in memory or
+/// with references in it, where it reads it only a part of bits at a time —
+/// 'style.edges[k]', 'style.b' — and does nothing else with it: not lend it
+/// on, keep it or copy what it holds. A call that is lent an element of an array once the array may have
 /// changed is lent a struct holding those parts alone, copied before the
 /// change, not a copy of all of it (BorrowLets.lendBeforeChange, #1061). So
 /// it is of an inline array of bits lent by itself, 'style.edges' (#1260).
@@ -2903,9 +2948,16 @@ final class LentParts {
         return !waits
     }
 
-    /// A type of parameter whose parts read are looked for.
-    static fn isLent(_ type: SilType) -> Bool =>
-        (type is StructType || type is TupleType || ((type as? FixedArrayType).map({ a in !a.isBounded && SilType.isBitwise(a) }) ?? false)) && SilType.isInMemory(type)
+    /// A type of parameter whose parts read are looked for: one held in
+    /// memory, copied by parts, or a struct with bits and references in it,
+    /// whose references need not be copied for a function that reads none.
+    static fn isLent(_ type: SilType) -> Bool {
+        if SilType.isInMemory(type) {
+            return type is StructType || type is TupleType || ((type as? FixedArrayType).map({ a in !a.isBounded && SilType.isBitwise(a) }) ?? false)
+        }
+
+        return type is StructType && !SilType.isBitwise(type) && !BorrowLets.onePointer(type)
+    }
 
     /// Says what the unit's functions read of what they are lent, for the
     /// units lowered after it: not of a function a hot reload may replace.
@@ -3109,6 +3161,17 @@ final class LentParts {
         }
 
         return true
+    }
+
+    /// Whether a call that is lent 'lent' reads it only a part of bits at a
+    /// time, whichever parameters it is given for.
+    fn readsParts(of lent: SilValue, _ call: ApplyInst) -> Bool {
+        guard BorrowLets.lends(call, lent), let callee = call.callee as? FunctionRefInst, let read = parts[callee.function],
+            let count = arity[callee.function], call.operands.count == count + 1 else {
+            return false
+        }
+
+        return (1..<call.operands.count).allSatisfy({ k in !(call.operands[k] === lent) || read[k - 1] != none })
     }
 
     /// The parts of 'lent', a struct held in memory borrowed in the caller,

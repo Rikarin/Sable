@@ -63,7 +63,7 @@ def main():
             path = (collection.parent / test.get("URI")).resolve()
             mode = "plain" if test.get("NAMESPACE") == "no" else "ns"
             cases.append((part, test.get("ID"), mode, path))
-    answers = ask(build(pathlib.Path(__file__).resolve().parent / "answer.sb"), [f"{mode} {path}" for _, _, mode, path in cases])
+    answers = ask(build(pathlib.Path(__file__).resolve().parent / "answer.sb"), [f"{mode}\t{path}" for _, _, mode, path in cases])
     for (part, name, mode, path), answer in zip(cases, answers):
         wanted_error = part == "not-wf"
         passed = answer.startswith("error") if wanted_error else answer == "ok"

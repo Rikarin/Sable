@@ -1221,6 +1221,85 @@ class DataThatIsNotThere(unittest.TestCase):
             code, _ = self.run_script("drawing/run.py", "--webp", nowhere)
             self.assertEqual(code, f"no WebP in {nowhere}")
 
+    # A silent frame of Layer III, MPEG-1, 128 kbit/s at 44100 Hz.
+    FRAME = b"\xff\xfb\x90\x00" + bytes(413)
+
+    def audio(self, directory, *arguments, qualities="0.5 0.5"):
+        """conformance/audio/run.py, its decoder a stand-in that writes one
+        silent sample of each file, and finds the Opus vectors' `qualities`."""
+        def answer(line):
+            kind, *words = line.split("\t")
+            if kind == "opus":
+                return f"ok 40 0 {qualities if 'testvector02' in words[1] else '0.0 -3.5'}"
+            pathlib.Path(words[1]).write_bytes(bytes(2))
+            return "ok 44100 1 1"
+
+        with mock.patch.object(tempfile, "tempdir", str(directory)):
+            return self.run_script("audio/run.py", *arguments, answer=answer)
+
+    def test_an_audio_suite_that_is_not_there_takes_no_other_with_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data = pathlib.Path(directory, "mp3 dir")
+            data.mkdir()
+            (data / "a.mp3").write_bytes(self.FRAME)
+            (data / "a.pcm").write_bytes(bytes(2))
+            nowhere = data / "nowhere"
+            code, said = self.audio(directory, nowhere, "--opus", nowhere, "--vorbis", nowhere, nowhere, "--mp3", data)
+            self.assertEqual(code, 0, said)
+            self.assertRegex(said, r"mp3 +1 passed +0 failed +0 skipped")
+            for part in ("flac", "opus", "vorbis"):
+                self.assertRegex(said, rf"{part} +0 passed +0 failed +1 skipped  \(1 no .*nowhere")
+            self.assertEqual([path.name for path in pathlib.Path(directory).iterdir()], ["mp3 dir"], "a run leaves nothing")
+            for part in (["--opus", nowhere], ["--mp3", nowhere], ["--vorbis", nowhere, nowhere], [nowhere]):
+                self.assertEqual(self.audio(directory, *part)[0], 1)
+
+    def test_a_layer_3_stream_is_found_behind_a_large_tag_and_another_file_is_named(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data, size = pathlib.Path(directory, "mp3"), 128 << 10
+            data.mkdir()
+            tag = b"ID3\3\0\0" + bytes(size >> 7 * (3 - i) & 0x7F for i in range(4)) + bytes(size)
+            for name, holds in (("cover.mp3", tag + self.FRAME), ("cover.pcm", bytes(2)), ("cut.mp3", tag[:1000]), ("other.bin", b"RIFF")):
+                (data / name).write_bytes(holds)
+            code, said = self.audio(directory, "--mp3", data)
+            self.assertEqual(code, 0, said)
+            self.assertRegex(said, r"mp3 +1 passed +0 failed +2 skipped  \(2 taken for no Layer III stream")
+            (data / "cover.mp3").unlink()
+            self.assertEqual(self.audio(directory, "--mp3", data)[0], 1)
+
+    def test_an_opus_vector_passes_by_a_quality_of_0_or_more(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for vector in ("testvector01.bit", "testvector02.bit"):
+                pathlib.Path(directory, vector).write_bytes(b"")
+            for qualities, code in (("0.0 -7", 0), ("-0.09 -0.09", 1), ("nan nan", 1), ("length-5-not-4 1.5", 0), ("length-5-not-4 length-5-not-4", 1)):
+                with self.subTest(qualities):
+                    ended, said = self.audio(directory, "--opus", directory, qualities=qualities)
+                    self.assertEqual(ended, code, said)
+                    self.assertRegex(said, rf"opus +{4 - 2 * code} passed +{2 * code} failed")
+                    if code:
+                        self.assertIn(f"FAIL opus: testvector02 stereo: ok 40 0 {qualities} ", said)
+
+    def test_a_path_with_a_space_is_one_word_of_a_request(self):
+        asked = []
+
+        def answer(line):
+            asked.append(line)
+            return "0 0 0 1"
+
+        with tempfile.TemporaryDirectory() as directory:
+            data = pathlib.Path(directory).resolve() / "my data"
+            (data / "case").mkdir(parents=True)
+            (data / "xmlconf.xml").write_text('<!ENTITY a SYSTEM "a.xml"><TESTSUITE>&a;</TESTSUITE>', encoding="utf-8")
+            (data / "a.xml").write_text('<TEST TYPE="valid" ID="a" URI="a.xml">a</TEST>', encoding="utf-8")
+            for name, holds in (("in.yaml", ""), ("===", "a case"), ("test.event", ""), ("error", "")):
+                (data / "case" / name).write_text(holds, encoding="utf-8")
+            (data / "a_b.mtx").write_text("", encoding="utf-8")
+            with mock.patch.dict(sys.modules, {"matrices": types.SimpleNamespace(MATRICES={"a/b": ("", "a kind", ["lu"])})}):
+                for script, wanted in (("xml/run.py", f"ns\t{data / 'a.xml'}"), ("yaml/run.py", f"events\t{data / 'case' / 'in.yaml'}"),
+                                       ("sparse/run.py", f"lu\t{data / 'a_b.mtx'}")):
+                    asked.clear()
+                    self.run_script(script, data, answer=answer)
+                    self.assertEqual(asked, [wanted])
+
     def test_a_suite_the_script_has_not_is_an_error(self):
         code, said = self.run_script("pqc/run.py", "--only", "mlkme", "nowhere")
         self.assertEqual(code, 2)

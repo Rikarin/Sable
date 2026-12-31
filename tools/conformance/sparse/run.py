@@ -48,7 +48,7 @@ def main():
         if not file.exists():
             sys.exit(f"{file} is missing: run fetch.py first")
         for solver in solvers:
-            requests.append((path, kind, solver, limit[0] if limit else 1e-6, f"{solver} {file}"))
+            requests.append((path, kind, solver, limit[0] if limit else 1e-6, f"{solver}\t{file}"))
     executable = build(pathlib.Path(__file__).resolve().parent / "answer.sb")
     answers = ask(executable, [line for *_, line in requests])
     tally = Tally()

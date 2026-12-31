@@ -23,7 +23,8 @@ ported into the answer) against the .dec or the m.dec output, as the RFC's
 run_vectors.sh has it.
 
 <compliance> is ISO/IEC 11172-4's streams and reference outputs, unzipped.
-Every stream of Layer III in it (found by its first frame header) is decoded
+Every stream of Layer III in it (found by its first frame header, past any
+ID3v2 tag; another file is skipped, saying so) is decoded
 by Mp3File and held to the reference output beside it of the same name (a
 .wav, or raw 16-bit .pcm, .raw or .dec, read in whichever byte order matches
 better, which is said): the same number of samples, none more than one
@@ -34,8 +35,9 @@ decodings of them, <name>.wav: each file decoded by OggVorbisFile is held to
 its WAV, every sample rounded to 16 bits within one step, a chained file's
 streams one after another as oggdec writes them.
 
-Where a directory is not there, its part is skipped, saying why; nothing is
-downloaded, and nothing in the directories is run."""
+Where a directory is not there, or has no such file, its part is skipped,
+saying why, and the others are run; with none left to run the script fails.
+Nothing is downloaded, and nothing in the directories is run."""
 
 import pathlib
 import sys
@@ -58,7 +60,8 @@ def stream_info(path):
 def flac(program, tally, data):
     files = sorted(data.glob("*.flac"))
     if not files:
-        sys.exit(f"no .flac files in {data}")
+        tally.absent("flac", f"no .flac file in {data}")
+        return
     answers = ask(program, [str(path.resolve()) for path in files])
     for path, answer in zip(files, answers):
         info = stream_info(path)
@@ -71,20 +74,30 @@ def flac(program, tally, data):
         tally.check("flac", got == expected, f"{path.name}: {answer}, not {expected}")
 
 
+def good(quality):
+    """Whether opus_compare passes: a quality of 0 or more, unrounded. What is
+    no number says why there is none: the samples were not as many."""
+    try:
+        return float(quality) >= 0
+    except ValueError:
+        return False
+
+
 def opus(program, tally, data):
     vectors = sorted(data.glob("testvector*.bit"))
     if not vectors:
-        sys.exit(f"no testvector*.bit in {data}")
+        tally.absent("opus", f"no testvector*.bit in {data}")
+        return
     requests = []
     for channels in (2, 1):
         for bit in vectors:
             dec = bit.with_suffix(".dec")
             mdec = bit.with_name(bit.stem + "m.dec")
-            requests.append((f"opus {channels} {bit.resolve()} {dec.resolve()} {mdec.resolve()}", f"{bit.stem} {'stereo' if channels == 2 else 'mono'}"))
+            requests.append((f"opus\t{channels}\t{bit.resolve()}\t{dec.resolve()}\t{mdec.resolve()}", f"{bit.stem} {'stereo' if channels == 2 else 'mono'}"))
     answers = ask(program, [request for request, _ in requests])
     for (_, name), answer in zip(requests, answers):
         words = answer.split(" ")
-        passed = words[0] == "ok" and words[2] == "0" and max(float(words[3]), float(words[4])) >= 0
+        passed = words[0] == "ok" and words[2] == "0" and any(good(quality) for quality in words[3:])
         tally.check("opus", passed, f"{name}: {answer} (ok, packets, wrong final ranges, quality against .dec and m.dec)")
 
 
@@ -127,35 +140,38 @@ def compare(tally, part, name, ours, reference):
 def decoded(program, kind, files):
     """Each file decoded by the library, its samples as 16-bit, or the
     error."""
-    out = pathlib.Path(tempfile.mkdtemp(prefix="sable-audio-"))
-    requests = [f"{kind} {path.resolve()} {out / (str(i) + '.pcm')}" for i, path in enumerate(files)]
-    answers = ask(program, requests)
     results = []
-    for i, answer in enumerate(answers):
-        if answer.startswith("ok"):
-            results.append((answer, pcm16((out / (str(i) + ".pcm")).read_bytes(), False)))
-        else:
-            results.append((answer, None))
+    with tempfile.TemporaryDirectory(prefix="sable-audio-") as directory:
+        outs = [pathlib.Path(directory, f"{i}.pcm") for i in range(len(files))]
+        answers = ask(program, [f"{kind}\t{path.resolve()}\t{out}" for path, out in zip(files, outs)])
+        for answer, out in zip(answers, outs):
+            results.append((answer, pcm16(out.read_bytes(), False) if answer.startswith("ok") else None))
     return results
 
 
 def layer3(path):
     """Whether a file's first frame, past any ID3v2 tag, is Layer III."""
-    data = path.read_bytes()[:65536]
-    at = 0
-    if data[:3] == b"ID3" and len(data) >= 10:
-        at = 10 + sum((data[6 + i] & 0x7F) << (7 * (3 - i)) for i in range(4))
-    return len(data) >= at + 4 and data[at] == 0xFF and data[at + 1] & 0xE0 == 0xE0 and data[at + 1] & 6 == 2
+    with path.open("rb") as f:
+        head = f.read(10)
+        if head[:3] == b"ID3" and len(head) == 10:
+            f.seek(10 + sum((head[6 + i] & 0x7F) << (7 * (3 - i)) for i in range(4)))
+            head = f.read(4)
+    return len(head) >= 4 and head[0] == 0xFF and head[1] & 0xE0 == 0xE0 and head[1] & 6 == 2
 
 
 def mp3(program, tally, data):
     if not data.is_dir():
-        tally.skip("mp3", f"no {data}: ISO/IEC 11172-4's streams are not there; not checked against them, at the user's choice (#517)")
+        tally.absent("mp3", f"no {data}: ISO/IEC 11172-4's streams are not there; not checked against them, at the user's choice (#517)")
         return
-    streams = sorted(path for path in data.rglob("*") if path.is_file() and path.suffix.lower() not in (".wav", ".pcm", ".raw", ".dec", ".txt", ".doc", ".pdf") and layer3(path))
+    given = sorted(path for path in data.rglob("*") if path.is_file() and path.suffix.lower() not in (".wav", ".pcm", ".raw", ".dec", ".txt", ".doc", ".pdf"))
+    streams = [path for path in given if layer3(path)]
     if not streams:
-        tally.skip("mp3", f"no stream of Layer III in {data}")
+        tally.absent("mp3", f"no stream of Layer III in {data}")
         return
+    for path in given:
+        if path not in streams:
+            print(f"{path.name}: taken for no Layer III stream, by its first frame header")
+            tally.skip("mp3", "taken for no Layer III stream, by the first frame header")
     for path, (answer, ours) in zip(streams, decoded(program, "mp3", streams)):
         if ours is None:
             tally.check("mp3", False, f"{path.name}: {answer}")
@@ -182,11 +198,11 @@ def mp3(program, tally, data):
 
 def vorbis(program, tally, files, references):
     if not files.is_dir() or not references.is_dir():
-        tally.skip("vorbis", f"no {files} or {references}: Xiph's files and oggdec's decodings are not there; not checked against them, at the user's choice (#528)")
+        tally.absent("vorbis", f"no {files} or {references}: Xiph's files and oggdec's decodings are not there; not checked against them, at the user's choice (#528)")
         return
     oggs = sorted(files.glob("*.ogg"))
     if not oggs:
-        tally.skip("vorbis", f"no .ogg in {files}")
+        tally.absent("vorbis", f"no .ogg in {files}")
         return
     for path, (answer, ours) in zip(oggs, decoded(program, "vorbis", oggs)):
         reference = references / (path.stem + ".wav")

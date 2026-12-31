@@ -51,7 +51,8 @@ typedef struct SableThread {
     // it pinned in, twice, plus one; how deep it is pinned, and how many
     // times it has pinned.
     int64_t epoch_local;
-    int32_t epoch_depth, epoch_pins;
+    int32_t epoch_depth;
+    uint32_t epoch_pins;
     // How deep its releases nest, and those put off past the limit
     // (memory.c): here rather than a _Thread_local, which on Apple's systems
     // is reached through a call, each last release.

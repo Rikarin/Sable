@@ -26,8 +26,8 @@
 //
 // What it registers is tagged with its image (objects.c), and forgotten as it
 // is unloaded; its globals' deinit, which it registers as an exit hook, runs
-// then. Its objects — those whose metadata is in its image, which hold its
-// code — are tracked from the moment one is loaded (leaks.c), so that an
+// then. Its objects — those whose metadata is in its image, or was made of a
+// type that is, which hold its code — are tracked from the moment one is loaded (leaks.c), so that an
 // unload while any is alive is refused, and the plugin stays loaded, stopped,
 // until an unload finds none.
 
@@ -364,23 +364,34 @@ static bool lists(const char *list, const char *name) {
     return false;
 }
 
-// How many of the image's objects are alive, each type's counted in 'list'.
+// How many objects that need the image are alive, its own and those of a type
+// made of its types, each type's named in 'list'.
 static int64_t image_objects(int64_t image, char *list, size_t size) {
+    ObjectSet leaving = types_leaving(image);
     int64_t count = 0;
     size_t used = 0;
     list[0] = 0;
     spin_lock(&tracked_lock);
     for (size_t i = 0; i < leak_set.capacity; i++) {
         SableObject *object = leak_set.slots[i];
-        if (object == NULL || object == TRACKED_GONE || !image_owns(image, object->type)) {
+        if (object == NULL || object == TRACKED_GONE || !object_needs_image(image, &leaving, object->type)) {
             continue;
         }
 
         count++;
         const char *name = SABLE_AT(object->type->name) != NULL ? SABLE_AT(object->type->name) : "?";
-        // A value an existential holds, by its own type rather than its box's.
-        if (strncmp(name, "any$box$of$", 11) == 0) {
+        // A value an existential holds, by its own type rather than its box's:
+        // 'any$box$of$T' as compiled, 'any$box$of<T>' as made here (box_made).
+        char held[256];
+        size_t length = strlen(name);
+        if (strncmp(name, "any$box$of", 10) == 0 && length > 12) {
+            bool made = name[10] == '<';
             name += 11;
+            if (made && length - 12 < sizeof held) {
+                memcpy(held, name, length - 12);
+                held[length - 12] = 0;
+                name = held;
+            }
         }
 
         if (used + strlen(name) + 3 < size && !lists(list, name)) {
@@ -389,6 +400,7 @@ static int64_t image_objects(int64_t image, char *list, size_t size) {
     }
 
     spin_unlock(&tracked_lock);
+    set_clear(&leaving);
     return count;
 }
 

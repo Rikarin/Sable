@@ -3284,6 +3284,81 @@ static bool forget_made_types(int64_t image) {
     return any;
 }
 
+static bool parts_leave(int64_t image, const ObjectSet *leaving, const SableTypeMetadata *const *parts, int64_t count) {
+    for (int64_t i = 0; i < count; i++) {
+        if (parts[i] != NULL && (image_owns(image, parts[i]) || set_contains(leaving, (const SableObject *)(const void *)parts[i]))) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static void type_leaves(ObjectSet *leaving, const SableTypeMetadata *type) {
+    if (!set_contains(leaving, (const SableObject *)(const void *)type)) {
+        set_insert(leaving, (SableObject *)(uintptr_t)type, 1);
+    }
+}
+
+// The types made as the program ran that go with the image: those
+// forget_made_types forgets, of which an object may be alive.
+static ObjectSet types_leaving(int64_t image) {
+    ObjectSet leaving = { 0 };
+    for (size_t before = SIZE_MAX; before != leaving.count;) {
+        before = leaving.count;
+        spin_lock(&class_lock);
+        for (SableClassInstance *at = class_instances; at != NULL; at = at->next) {
+            if (at->shape != &dead_shape
+                && (image_owns(image, at->shape) || image_owns(image, (const void *)at->deinit)
+                    || parts_leave(image, &leaving, at->parts, at->shape->part_count + at->shape->argument_count))) {
+                type_leaves(&leaving, &at->type);
+            }
+        }
+
+        spin_unlock(&class_lock);
+        for (SableAggregateInstance *at = __atomic_load_n(&aggregate_instances, __ATOMIC_ACQUIRE); at != NULL; at = at->next) {
+            if (at->key_count >= 0 && (image_owns(image, at->shape) || parts_leave(image, &leaving, at->parts, at->key_count))) {
+                type_leaves(&leaving, &at->type);
+            }
+        }
+
+        for (SableFunctionInstance *at = __atomic_load_n(&function_instances, __ATOMIC_ACQUIRE); at != NULL; at = at->next) {
+            if (at->count >= 0 && (image_owns(image, at->like) || parts_leave(image, &leaving, at->parts, at->count + 1 + at->thrown))) {
+                type_leaves(&leaving, &at->type);
+            }
+        }
+
+        for (SableArrayInstance *at = __atomic_load_n(&array_instances, __ATOMIC_ACQUIRE); at != NULL; at = at->next) {
+            if (parts_leave(image, &leaving, &at->argument, 1) && at->element != &dead_element) {
+                type_leaves(&leaving, &at->type);
+                type_leaves(&leaving, &at->slice);
+            }
+        }
+
+        for (SableStructuralUnion *at = __atomic_load_n(&structural_unions, __ATOMIC_ACQUIRE); at != NULL; at = at->next) {
+            if (at->count >= 0 && parts_leave(image, &leaving, at->cases, at->count)) {
+                type_leaves(&leaving, at->type);
+            }
+        }
+    }
+
+    return leaving;
+}
+
+// Whether an object of this metadata needs the image to be destroyed.
+static bool object_needs_image(int64_t image, const ObjectSet *leaving, const SableMetadata *type) {
+    if (image_owns(image, type)) {
+        return true;
+    }
+
+    if (SABLE_AT(type->destroy_element) == witnessed_element_destroy) {
+        const SableTypeMetadata *element = witnessed_element(type);
+        return parts_leave(image, leaving, &element, 1);
+    }
+
+    return SABLE_AT(type->destroy) == class_destroy && set_contains(leaving, (const SableObject *)(const void *)SABLE_AT(type->type));
+}
+
 // The fields kept of other images' classes whose types are the image's own
 // copies, or made of them: asked for again, they are kept anew.
 static void forget_class_fields(int64_t image) {

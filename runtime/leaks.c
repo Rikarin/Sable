@@ -195,9 +195,16 @@ static bool plugins_tracked(void) {
 }
 
 // Into the sets, or out of them: apart, as hardly any program runs with it.
-// With no leak check, only a plugin's objects are kept in the leak set:
-// those whose metadata is in a plugin's image, which hold its code
-// (plugins.c).
+// With no leak check, only what may be a plugin's is kept in the leak set:
+// the objects whose metadata is in a plugin's image, which hold its code, and
+// those whose metadata was made as the program ran, perhaps of a plugin's
+// types (plugins.c).
+static void class_destroy(void *object);
+
+static bool made_at_run_time(const SableMetadata *type) {
+    return SABLE_AT(type->destroy) == class_destroy || SABLE_AT(type->destroy_element) == witnessed_element_destroy;
+}
+
 __attribute__((noinline)) static void track(SableObject *object, bool born) {
     void **frames = NULL;
     if (born && (births_checked || __atomic_load_n(&watch_births, __ATOMIC_RELAXED) > 0)) {
@@ -217,7 +224,7 @@ __attribute__((noinline)) static void track(SableObject *object, bool born) {
         }
 
         uint64_t serial = ++births;
-        if (tracking_all || plugin_owns(object->type)) {
+        if (tracking_all || plugin_owns(object->type) || made_at_run_time(object->type)) {
             set_insert(&leak_set, object, serial);
         }
 

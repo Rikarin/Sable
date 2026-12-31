@@ -1092,3 +1092,80 @@ fn main() {
 //@ run: build {file} --emit patch --emit llvm-ir
 //@ view: grep -o (?m)^define .*@"?sable_(?:print_string|actor_hop|string_concat)"?\(|^@"?sable\.plugin\.(?:import|name)\.sable_(?:print_string|actor_hop|string_concat|processor_known)"? =|^declare .*@"?sable_
 //@ check: clean
+//=== an-object-the-host-made-of-a-plugins-type-keeps-it-in-use
+//@ steps
+//@ view: stdout
+//@ timeout: 600
+// (#2490) A class, or an array, that generic code makes as it is given a
+// plugin's type holds that plugin's values: it is one of the plugin's objects.
+sable build plugin.sb --emit plugin --shared api.sb -o made.plugin | -
+sable build host.sb -O0 --shared api.sb --plugin-host -o host | -
+$ ./host
+sable build host.sb -O2 --shared api.sb --plugin-host -o host | -
+$ ./host
+//--- api.sb
+module Api
+
+public protocol Filter {
+    init()
+}
+
+public class Cell<T> {
+    let items: T[]
+
+    public init(_ items: T[]) { self.items = items }
+
+    deinit { print("a cell goes") }
+}
+//--- plugin.sb
+module Made
+
+import Api
+
+@reflectable(callable)
+public struct Upper: Filter {
+    let kept: Int[]
+
+    public init() { kept = [1, 2] }
+}
+//--- host.sb
+module Host
+
+import Api
+import Sable.Interop
+
+fn one<T: Filter>(_ type: T.Type) -> any Any => Cell([T()])
+
+fn two<T: Filter>(_ type: T.Type) -> any Any => Cell([Cell([T()])])
+
+fn array<T: Filter>(_ type: T.Type) -> any Any => [T()]
+
+struct Own: Filter {
+    init() { }
+}
+
+fn round(_ name: String, _ make: (any Filter.Type) -> any Any) throws {
+    let plugin = try PluginContext.load("./made.plugin")
+    let type = plugin.subtypes(of: (any Filter).self)[0] as! any Filter.Type
+    var kept: (any Any)? = make(type)
+    // Of the program's own, which is no reason to keep it.
+    var other: (any Any)? = make(Own.self as! any Filter.Type)
+    do {
+        try plugin.unload()
+        print("\(name): unloaded under \(kept != none)")
+    } catch .InUse(_, let types) {
+        print("\(name): \(types.split(", ").sorted())")
+    }
+
+    kept = none
+    try plugin.unload()
+    print("\(name): unloaded")
+    other = none
+}
+
+@main
+fn main() throws {
+    try round("a cell") { one($0) }
+    try round("a cell of cells") { two($0) }
+    try round("an array") { array($0) }
+}

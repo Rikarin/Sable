@@ -6407,7 +6407,8 @@ other libraries, differ:
   (`wasmtime run -S inherit-network=y,allow-ip-name-lookup=y`, as `sable run`
   and `sable test` do); its reactor is poll() over wasi:io's pollables, made
   edge-triggered by reporting a direction once until a call finds it would
-  block. An IPv6 socket there takes IPv6 alone, and every listener takes its
+  block. A look reports 64 sockets at most, and the next begins after the last
+  of them, so that each has its turn however busy the others are. An IPv6 socket there takes IPv6 alone, and every listener takes its
   port again past TIME_WAIT. wasi-libc has no `recvmsg`, so a datagram is
   received whole into the runtime's own 64 KiB and cut to what was asked,
   which says whether it was. Unix sockets, multicast, broadcast, linger,

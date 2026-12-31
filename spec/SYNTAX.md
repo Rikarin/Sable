@@ -2690,7 +2690,8 @@ lower one lets through. Over an optional it matches the value held, as a
 literal does. Anything else is no bound (S6000). A number, alone or as a bound,
 must fit the type of the value matched (S3200), and a string has no hole
 (S6000). Exhaustiveness counts what a
-range of literals covers; one with a named bound covers nothing it can count,
+literal or a range of literals of an integer type or of `Char` covers; one of
+another type, or with a named bound, covers nothing it can count,
 so a `match` on them needs a `default` or a `case let`.
 
 ### `match` on multiple values

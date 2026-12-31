@@ -132,9 +132,48 @@ public final class PatternConstructor {
 /// matters, plus "longer") — can be covered without a wildcard. An integer
 /// is split into intervals: every literal and range a column names cuts the
 /// type's domain, and the pieces are its constructors, so '0..<10' and
-/// '10...255' cover a 'U8'. Other literals, ranges and open type tests have
-/// infinitely many constructors and never are.
+/// '10...255' cover a 'U8'. So is a 'Char', by its code point. Other literals,
+/// ranges and open type tests have infinitely many constructors and never are;
+/// of a literal or a range only the same one again is known to be covered.
 public final class Exhaustiveness {
+    /// The values of a type that is split into intervals: an integer's own, or
+    /// a character's, numbered without the gap that the surrogates leave.
+    struct Domain {
+        let low: BigInt
+        let high: BigInt
+        var ofCharacters: Bool = false
+
+        static let firstSurrogate: U32 = 0xD800
+        static let surrogates: U32 = 0x800
+
+        static let characters: Domain = Domain(low: BigInt(0), high: Domain.number(of: '\u{10FFFF}'), ofCharacters: true)
+
+        static fn number(of c: Char) -> BigInt {
+            let scalar = c as U32
+            return BigInt(scalar < firstSurrogate ? scalar : scalar - surrogates)
+        }
+
+        /// The value of a number, as it is written in a pattern.
+        fn text(_ value: BigInt) -> String {
+            if !ofCharacters {
+                return "\(value)"
+            }
+
+            let number = value.wideBitPattern as U32
+            let scalar = number < Domain.firstSurrogate ? number : number + Domain.surrogates
+            match scalar {
+                case 0x09 => return "'\\t'"
+                case 0x0A => return "'\\n'"
+                case 0x0D => return "'\\r'"
+                case 0x27 => return "'\\''"
+                case 0x5C => return "'\\\\'"
+                default   => { }
+            }
+
+            return scalar < 0x20 || scalar >= 0x7F ? "'\\u{\(scalar:X)}'" : "'\(scalar as Char)'"
+        }
+    }
+
     let core: CoreTypes
 
     /// The same-type requirements in force where the match is written.
@@ -200,25 +239,24 @@ public final class Exhaustiveness {
             // An integer literal is the interval of one value; a range, of
             // all it spans. Each splits the type's domain where it begins
             // and ends.
-            if Exhaustiveness.isIntegerLiteral(literal), let domain = core.integerRange(pattern.inputType) {
-                let value = Exhaustiveness.integer(literal)
+            if let domain = domain(of: pattern.inputType), let value = Exhaustiveness.number(literal, in: domain) {
                 if value < domain.low || value > domain.high {
                     return opaque()
                 }
 
-                return Exhaustiveness.leaf(Exhaustiveness.intervalConstructor(value, value, domain.low, domain.high))
+                return Exhaustiveness.leaf(Exhaustiveness.intervalConstructor(value, value, domain))
             }
         }
 
-        if let range = pattern as? BoundRangePattern, let domain = core.integerRange(pattern.inputType), Exhaustiveness.isIntegerBound(range.lower) && Exhaustiveness.isIntegerBound(range.upper) {
+        if let range = pattern as? BoundRangePattern, let domain = domain(of: pattern.inputType), Exhaustiveness.cuts(range.lower, domain) && Exhaustiveness.cuts(range.upper, domain) {
             var low = domain.low
-            if let lower = range.lower as? BoundLiteralPattern {
-                low = Exhaustiveness.integer(lower)
+            if let lower = range.lower as? BoundLiteralPattern, let value = Exhaustiveness.number(lower, in: domain) {
+                low = value
             }
 
             var high = domain.high
-            if let upper = range.upper as? BoundLiteralPattern {
-                high = Exhaustiveness.integer(upper) - BigInt(range.isHalfOpen ? 1 : 0)
+            if let upper = range.upper as? BoundLiteralPattern, let value = Exhaustiveness.number(upper, in: domain) {
+                high = value - BigInt(range.isHalfOpen ? 1 : 0)
             }
 
             if low < domain.low {
@@ -234,12 +272,18 @@ public final class Exhaustiveness {
                 return opaque()
             }
 
-            return Exhaustiveness.leaf(Exhaustiveness.intervalConstructor(low, high, domain.low, domain.high))
+            return Exhaustiveness.leaf(Exhaustiveness.intervalConstructor(low, high, domain))
+        }
+
+        // A range of any other type's values, an 'F64''s or a 'String''s, is
+        // covered by the same range before it.
+        if let range = pattern as? BoundRangePattern, let lower = boundKey(range.lower), let upper = boundKey(range.upper) {
+            return Exhaustiveness.leaf(PatternConstructor(.Literal, "range:\(range.isHalfOpen):\(lower.count):\(lower):\(upper)", "_", []))
         }
 
         if let literal = pattern as? BoundLiteralPattern, StructuralUnionTypeSymbol.of(pattern.inputType) == none {
-            let text = (literal.isNegative ? "-" : "") + Exhaustiveness.literalText(literal.value)
-            let key = "lit:\(Exhaustiveness.literalTypeName(literal.value)):\(text)"
+            let text = Exhaustiveness.signedText(literal)
+            let key = Exhaustiveness.literalKey(literal)
             return Exhaustiveness.leaf(PatternConstructor(.Literal, key, Exhaustiveness.quote(literal.value, text), []))
         }
 
@@ -371,19 +415,52 @@ public final class Exhaustiveness {
         }
     }
 
-    /// A range's bound the domain can be cut at: none, or an integer
-    /// literal.
-    static fn isIntegerBound(_ bound: BoundPattern?) -> Bool {
+    /// The type's values, where it is split into intervals.
+    fn domain(of type: TypeSymbol) -> Domain? {
+        if let range = core.integerRange(type) {
+            return Domain(low: range.low, high: range.high)
+        }
+
+        return type.equals(core.char) ? .characters : none
+    }
+
+    /// The number of a literal's value in a domain; none for a literal of
+    /// another kind.
+    static fn number(_ literal: BoundLiteralPattern, in domain: Domain) -> BigInt? {
+        if !domain.ofCharacters {
+            return isIntegerLiteral(literal) ? integer(literal) : none
+        }
+
+        if let value = literal.value, case .Token(let token) = value, case .Character(let c) = token {
+            return Domain.number(of: c)
+        }
+
+        return none
+    }
+
+    /// Whether a domain can be cut at a range's bound: none, or a literal of
+    /// its values.
+    static fn cuts(_ bound: BoundPattern?, _ domain: Domain) -> Bool {
         guard let known = bound else {
             return true
         }
 
-        guard let literal = known as? BoundLiteralPattern else {
-            return false
+        return (known as? BoundLiteralPattern).flatMap({ number($0, in: domain) }) != none
+    }
+
+    /// What tells a range's bound from others: empty where there is none,
+    /// and none where it is no literal.
+    fn boundKey(_ bound: BoundPattern?) -> String? {
+        guard let known = bound else {
+            return ""
         }
 
         return Exhaustiveness.isIntegerLiteral(literal)
     }
+
+    static fn signedText(_ literal: BoundLiteralPattern) -> String => (literal.isNegative ? "-" : "") + literalText(literal.value)
+
+    static fn literalKey(_ literal: BoundLiteralPattern) -> String => "lit:\(literalTypeName(literal.value)):\(signedText(literal))"
 
     static fn integer(_ literal: BoundLiteralPattern) -> BigInt {
         var value = BigInt(0)
@@ -524,16 +601,16 @@ public final class Exhaustiveness {
         return PatternConstructor(.UnionCase, "case:\(unionCase.name)", unionCase.name, types)
     }
 
-    /// The integers from 'low' to 'high', both included, of a type whose
-    /// values run from 'min' to 'max'.
-    static fn intervalConstructor(_ low: BigInt, _ high: BigInt, _ min: BigInt, _ max: BigInt) -> PatternConstructor {
-        var name = "\(low)...\(high)"
+    /// The values from 'low' to 'high', both included, of a type with this
+    /// domain.
+    static fn intervalConstructor(_ low: BigInt, _ high: BigInt, _ domain: Domain) -> PatternConstructor {
+        var name = "\(domain.text(low))...\(domain.text(high))"
         if low == high {
-            name = "\(low)"
-        } else if low == min {
-            name = "...\(high)"
-        } else if high == max {
-            name = "\(low)..."
+            name = domain.text(low)
+        } else if low == domain.low {
+            name = "...\(domain.text(high))"
+        } else if high == domain.high {
+            name = "\(domain.text(low))..."
         }
 
         let constructor = PatternConstructor(.Interval, "int:\(low):\(high)", name, [])
@@ -544,7 +621,7 @@ public final class Exhaustiveness {
 
     /// Cuts 'low'...'high' wherever an interval in the column begins or
     /// ends, so each piece is inside every interval it touches.
-    static fn split(_ low: BigInt, _ high: BigInt, _ column: LoweredPattern[], _ min: BigInt, _ max: BigInt) -> PatternConstructor[] {
+    static fn split(_ low: BigInt, _ high: BigInt, _ column: LoweredPattern[], _ domain: Domain) -> PatternConstructor[] {
         var found = [low, high + BigInt(1)]
         for pattern in column {
             guard let constructed = pattern as? ConstructorPattern, constructed.constructor.kind == .Interval else {
@@ -573,7 +650,7 @@ public final class Exhaustiveness {
         var pieces: PatternConstructor[] = []
         var start = low
         for i in 1..<cuts.count {
-            pieces.append(Exhaustiveness.intervalConstructor(start, cuts[i] - BigInt(1), min, max))
+            pieces.append(Exhaustiveness.intervalConstructor(start, cuts[i] - BigInt(1), domain))
             start = cuts[i]
         }
 
@@ -707,10 +784,10 @@ public final class Exhaustiveness {
                 return constructors
             }
 
-            // An integer named by literals and ranges: its whole domain, cut
-            // where each of them begins and ends.
-            if let domain = core.integerRange(type), Exhaustiveness.hasKind(column, .Interval) {
-                return Exhaustiveness.split(domain.low, domain.high, column, domain.low, domain.high)
+            // An integer or a character named by literals and ranges: its
+            // whole domain, cut where each of them begins and ends.
+            if let domain = domain(of: type), Exhaustiveness.hasKind(column, .Interval) {
+                return Exhaustiveness.split(domain.low, domain.high, column, domain)
             }
 
             // A record has one constructor, so a pattern that names its
@@ -888,8 +965,8 @@ public final class Exhaustiveness {
             // after '0...5' and '6...10' is useful only if one of the pieces
             // is.
             let interval = constructed.constructor
-            if interval.kind == .Interval, let domain = core.integerRange(types[0]) {
-                for piece in Exhaustiveness.split(interval.low, interval.high, Exhaustiveness.expandColumn(rows), domain.low, domain.high) {
+            if interval.kind == .Interval, let domain = domain(of: types[0]) {
+                for piece in Exhaustiveness.split(interval.low, interval.high, Exhaustiveness.expandColumn(rows), domain) {
                     if let witness = usefulThrough(rows, piece, rest, types) {
                         return witness
                     }
@@ -1032,7 +1109,7 @@ public final class Exhaustiveness {
     static fn areLengths(_ constructors: PatternConstructor[]) -> Bool =>
         constructors.contains(where: { $0.kind == .Length || $0.kind == .LengthAtLeast })
 
-    /// Whether they are the pieces of an integer's domain, in order (split).
+    /// Whether they are the pieces of a type's domain, in order (split).
     static fn arePieces(_ constructors: PatternConstructor[]) -> Bool => constructors.first?.kind == .Interval
 
     /// Usefulness of a vector whose head is 'constructor', its arguments

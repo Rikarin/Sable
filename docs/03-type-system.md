@@ -545,6 +545,14 @@ note: '.Poly' was added to 'union Shape' in module Geometry
 help: add a case, or 'default => ...'
 ```
 
+The literals and ranges of an integer type and of `Char` count towards covering
+a match: `case 0..<10` and `case 10...` cover a `U8`, and `case ...'m'` and
+`case 'n'...` a `Char`, whose values are the code points without the surrogates.
+A case that lies wholly in what those before it cover is warned of (S6006). Of
+every other type, `F64` and `String` among them, literals and ranges cover no
+match, however many: it needs a `default`, and a literal or a range is warned of
+only where the same one is written before it.
+
 The alternatives of a case, `.A(let n) | .B(let n)` or `case .A(let n), .B(let n)`,
 are checked as an arm each would be: an alternative that the arms or the
 alternatives before it cover is warned of (S6006), and a `where` is asked of

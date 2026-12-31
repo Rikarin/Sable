@@ -1030,7 +1030,7 @@ JSON files and the `--json -` events are the C#'s but for times and GUIDs
 (the TRX test ids the same); a workspace's member headers and summary,
 and the several-members refusals, are the C#'s.
 Every JSON the port writes escapes strings as `JsonText.quoted`
-(`Docs/JsonDocWriter.sb`) does, which was compared with the C#'s
+(`JsonText.sb`) does, which was compared with the C#'s
 `JavaScriptEncoder.UnsafeRelaxedJsonEscaping` on every Unicode scalar;
 what the C# wrote with its default encoder (the symbol graph, the
 registry's files) is escaped so too since #2456, its values the same.

@@ -20,6 +20,7 @@ import Sable.Crypto
 import Sable.IO
 import Sable.Net
 import Sable.Net.Http
+import Sable.Serialize.Json
 import Sable.Text
 import Sable.Time
 import Sable.Web.Server
@@ -74,14 +75,14 @@ struct RegistryTokens {
     /// as no other begins with, 8 digits at least.
     static fn list(_ root: String) throws(PackageError) -> IssuedToken[] {
         let all = try RegistryTokens.load(root)
-        let hashes = all.map { ClangJson.string($0, "sha256") ?? "" }
+        let hashes = all.map { $0["sha256"]?.string ?? "" }
         var digits = 8
         while digits < 64 && Set(hashes.map({ String($0.prefix(digits)) })).count < hashes.count {
             digits += 1
         }
 
         return all.enumerated().map { (i, token) in
-            IssuedToken(id: String(hashes[i].prefix(digits)), user: RegistryTokens.userOf(token), issued: ClangJson.string(token, "issued"))
+            IssuedToken(id: String(hashes[i].prefix(digits)), user: RegistryTokens.userOf(token), issued: token["issued"]?.string)
         }
     }
 
@@ -101,10 +102,10 @@ struct RegistryTokens {
         let all = try RegistryTokens.load(root)
         let kept = all.filter { token in
             if let given = id {
-                return !(ClangJson.string(token, "sha256") ?? "").hasPrefix(given)
+                return !(token["sha256"]?.string ?? "").hasPrefix(given)
             }
 
-            return ClangJson.string(token, "user") != user
+            return token["user"]?.string != user
         }
 
         let revoked = all.count - kept.count
@@ -120,7 +121,7 @@ struct RegistryTokens {
         return revoked
     }
 
-    static fn save(_ root: String, _ all: ClangNode[]) throws(PackageError) {
+    static fn save(_ root: String, _ all: JsonValue[]) throws(PackageError) {
         let path = RegistryTokens.pathIn(root)
         do {
             // Whole, so that no one reads half of it and nothing is lost where
@@ -135,7 +136,7 @@ struct RegistryTokens {
     static fn find(_ root: String, _ token: String) throws(PackageError) -> RegistryUser? {
         let hash = RegistryTokens.hash(token)
         for t in try RegistryTokens.load(root) {
-            guard let known = ClangJson.string(t, "sha256"), RegistryTokens.same(known, hash) else {
+            guard let known = t["sha256"]?.string, RegistryTokens.same(known, hash) else {
                 continue
             }
 
@@ -145,8 +146,8 @@ struct RegistryTokens {
         return none
     }
 
-    static fn userOf(_ token: ClangNode) -> RegistryUser =>
-        RegistryUser(name: ClangJson.string(token, "user") ?? "", organizations: RegistryJson.stringsOf(ClangJson.get(token, "orgs")) ?? [], reserved: ClangJson.bool(token, "reserved") ?? false)
+    static fn userOf(_ token: JsonValue) -> RegistryUser =>
+        RegistryUser(name: token["user"]?.string ?? "", organizations: RegistryJson.stringsOf(token["orgs"]) ?? [], reserved: token["reserved"]?.bool ?? false)
 
     /// Whether two texts are the same, in a time that does not say where
     /// they differ.
@@ -168,7 +169,7 @@ struct RegistryTokens {
     /// The tokens issued: none where there is no file of them. One that
     /// cannot be read, or is damaged, is an error and not an empty one, which
     /// the next token would be written over (#3094).
-    static fn load(_ root: String) throws(PackageError) -> ClangNode[] {
+    static fn load(_ root: String) throws(PackageError) -> JsonValue[] {
         let path = RegistryTokens.pathIn(root)
         if !File.exists(path) {
             return []
@@ -182,7 +183,7 @@ struct RegistryTokens {
         }
 
         let (parsed, why) = RegistryJson.parse(text)
-        guard let all = ClangJson.get(parsed, "tokens")?.items else {
+        guard let all = parsed?["tokens"]?.items else {
             throw PackageError("\(path) is damaged (\(why.isEmpty ? "it has no list of tokens" : why)), and is left as it is: put back a copy of it, or remove it, and issue every token again")
         }
 
@@ -344,7 +345,7 @@ struct RegistryServer {
 
     static fn noEndpoint(_ method: String, _ path: String) -> RegistryRefusal => RegistryRefusal(status: 404, message: "no such endpoint: \(method) /\(path)")
 
-    static fn json(_ node: ClangNode) -> RegistryReply => RegistryReply(status: 200, body: RegistryJson.compact(node).utf8Bytes(), type: "application/json")
+    static fn json(_ node: JsonValue) -> RegistryReply => RegistryReply(status: 200, body: RegistryJson.compact(node).utf8Bytes(), type: "application/json")
 
     static fn error(_ status: Int, _ message: String) -> RegistryReply =>
         RegistryReply(status: status, body: RegistryJson.compact(RegistryJson.object([("error", RegistryJson.string(message))])).utf8Bytes(), type: "application/json")
@@ -393,7 +394,7 @@ struct RegistryServer {
                 }
             }
 
-            var hits: ClangNode[] = []
+            var hits: JsonValue[] = []
             for hit in try store.search(query, limit) {
                 hits.append(RegistryJson.object([
                     ("name", RegistryJson.string(hit.name)),
@@ -414,7 +415,7 @@ struct RegistryServer {
             let body = try RegistryServer.read(given)
             let name = try RegistryServer.field(body, "name")
             try RegistryServer.checkNamespace(user, name)
-            let (read, why) = IndexEntry.read(name, ClangJson.get(body, "entry") ?? RegistryJson.nothing)
+            let (read, why) = IndexEntry.read(name, body["entry"] ?? RegistryJson.nothing)
             guard let entry = read else {
                 throw RegistryRefusal(status: 400, message: "a malformed request: \(why)")
             }
@@ -432,7 +433,7 @@ struct RegistryServer {
         if method == "POST" && path == "api/v1/yank" {
             let body = try RegistryServer.read(given)
             let versionText = try RegistryServer.field(body, "version")
-            guard let version = try? Version.parse(versionText), let yanked = ClangJson.bool(body, "yanked") else {
+            guard let version = try? Version.parse(versionText), let yanked = body["yanked"]?.bool else {
                 throw RegistryRefusal(status: 400, message: "a malformed request: no version or yanked")
             }
 
@@ -461,17 +462,17 @@ struct RegistryServer {
         throw RegistryServer.noEndpoint(method, path)
     }
 
-    static fn read(_ body: U8[]) throws(RegistryRefusal) -> ClangNode {
+    static fn read(_ body: U8[]) throws(RegistryRefusal) -> JsonValue {
         let (parsed, why) = RegistryJson.parse(.fromUtf8Lossy(body))
-        guard let root = parsed, ClangJson.isObject(root) else {
+        guard let root = parsed, root.members != none else {
             throw RegistryRefusal(status: 400, message: "a malformed request: \(why)")
         }
 
         return root
     }
 
-    static fn field(_ body: ClangNode, _ key: String) throws(RegistryRefusal) -> String {
-        guard let value = ClangJson.string(body, key) else {
+    static fn field(_ body: JsonValue, _ key: String) throws(RegistryRefusal) -> String {
+        guard let value = body[key]?.string else {
             throw RegistryRefusal(status: 400, message: "a malformed request: no '\(key)'")
         }
 

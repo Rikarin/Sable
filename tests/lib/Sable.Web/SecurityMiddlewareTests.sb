@@ -759,3 +759,55 @@ fn whatIsBoundAsAFormNeedsAToken(_ type: String, _ isForm: Bool) async throws {
     // The reader takes any multipart type.
     expect((MultipartReader.boundary(of: type) == "b") == type.asciiLowercased().hasPrefix("multipart/"))
 }
+
+// A form past a limit of its size is 413 and a malformed one 400, whether the
+// handler reads it or the antiforgery check did.
+@test(arguments: ["parts", "head", "field", "file", "text", "cut"])
+fn aFormPastALimitIsToldFromAMalformedOne(_ kind: String) async throws {
+    let value = kind == "field" ? "123456" : "12345"
+    let file = kind == "file" ? "12345678" : "1234567"
+    let name = kind == "head" ? "a name longer than most.txt" : "a.txt"
+    let text = "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n\(value)\r\n--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"\(name)\"\r\n\r\n\(file)"
+        + (kind == "parts" ? "\r\n--b\r\n\r\n1" : "") + (kind == "cut" ? "" : "\r\n--b--")
+    var limits = FormOptions()
+    limits.maxParts = 2
+    limits.maxPartHeadSize = 70
+    limits.maxFieldSize = 5
+    limits.maxFileSize = 7
+    let options = limits
+    let isUrl = kind == "text"
+    let fields = [HttpField("Content-Type", isUrl ? "application/x-www-form-urlencoded" : "multipart/form-data; boundary=b"), HttpField("Cookie", "")]
+    let sent = isUrl ? "a=1234" : text
+    let expected: HttpStatus = kind == "cut" ? .badRequest : .contentTooLarge
+    let app = WebApplication()
+    app.post("/") { (context: RequestContext) in "\((try await context.form(options)).fields.count)" }
+    expect((await send(app, .post, "/", fields, body: sent)).status == expected)
+
+    let antiforgery = Antiforgery(formOptions: options)
+    let checked = WebApplication()
+    checked.use(ExceptionHandlerMiddleware())
+    checked.use(AntiforgeryMiddleware(antiforgery))
+    checked.post("/") { (form: FormData) in "\(form.fields.count)" }
+    let page = RequestContext(HttpServerRequest(.get, "/"))
+    _ = try antiforgery.tokens(for: page)
+    let cookie = HttpField("Cookie", page.responseHeaders["Set-Cookie"]!.split(';')[0].toString())
+    expect((await send(checked, .post, "/", [fields[0], cookie], body: sent)).status == expected)
+
+    if isUrl {
+        return
+    }
+
+    // A program that reads the parts itself is told by the error.
+    let reader = MultipartReader(HttpBody(text: text), boundary: "b", options: options)
+    let error = await expectThrows(MultipartError.self) {
+        while let part = try await reader.nextPart() {
+            _ = try await part.bytes(limit: part.fileName == none ? options.maxFieldSize : options.maxFileSize)
+        }
+    }
+
+    if case .LimitExceeded(_)? = error {
+        expect(kind != "cut")
+    } else {
+        expect(kind == "cut")
+    }
+}

@@ -185,6 +185,7 @@ static void lent_put_back(SableLent *outer) {
 // (sable_panic_catch).
 typedef struct PanicCatch {
     struct PanicCatch *previous;
+    uintptr_t frame;              // where the frames a trap drops end: sable_panic_catch's own
     int32_t barrier;              // panic_barrier as it was set
 #if SABLE_CAN_JUMP
     PlatformJump place;
@@ -232,6 +233,8 @@ static inline void panic_barrier_leave(void) {
     panic_barrier--;
 }
 
+static void frames_dropped(uintptr_t low, uintptr_t high); // leaks.c
+
 // The trap, gone back to the innermost place to catch it at, if there is
 // one it can go back to; 'own' as for print_backtrace. Returns if not.
 __attribute__((noinline)) static void catch_trap(const char *message, int message_length, const char *site, int own) {
@@ -263,6 +266,7 @@ __attribute__((noinline)) static void catch_trap(const char *message, int messag
     globals_unmake(point->globals);
     handlers_leave(point->handlers);
     lent_put_back(point->lent);
+    frames_dropped((uintptr_t)__builtin_frame_address(0), point->frame);
     platform_jump_back(point->place);
 #else
     (void)message, (void)message_length, (void)site, (void)own;

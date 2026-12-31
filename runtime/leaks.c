@@ -366,6 +366,40 @@ static void object_gone(SableObject *object) {
     object_gone_on(current_thread(), object);
 }
 
+// Some of the set's objects made in frames between the two addresses, at
+// most as many as asked for: how many. Under the set's lock.
+static int set_between(const ObjectSet *set, uintptr_t low, uintptr_t high, SableObject **found, int most) {
+    int count = 0;
+    for (size_t i = 0; i < set->capacity && count < most; i++) {
+        uintptr_t at = (uintptr_t)set->slots[i];
+        if (at > low && at < high) {
+            found[count++] = set->slots[i];
+        }
+    }
+
+    return count;
+}
+
+// A caught panic drops the frames between the two addresses (traps.c's
+// catch_trap): the objects made in them are gone, nothing having said so, and
+// no leak. A walk that still had one would read what later calls write there.
+static void frames_dropped(uintptr_t low, uintptr_t high) {
+    enum { AT_ONCE = 64 };
+    SableObject *found[AT_ONCE];
+    for (int count = 1; tracking && count > 0;) {
+        spin_lock(&tracked_lock);
+        count = set_between(&leak_set, low, high, found, AT_ONCE);
+        if (count == 0) {
+            count = set_between(&watch_set, low, high, found, AT_ONCE);
+        }
+
+        spin_unlock(&tracked_lock);
+        for (int i = 0; i < count; i++) {
+            object_gone(found[i]);
+        }
+    }
+}
+
 // The walk: the objects looked at sorted by address, with the number each
 // was made with, and the references found from the one being visited.
 static SableObject **leaked;

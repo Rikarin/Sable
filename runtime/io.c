@@ -411,6 +411,7 @@ __attribute__((noinline)) SableArray *sable_backtrace_capture(void) {
 SableArray *sable_panic_catch(void (*code)(void *), void *context) {
     PanicCatch point;
     point.previous = panic_catches;
+    point.frame = (uintptr_t)__builtin_frame_address(0);
     point.barrier = panic_barrier;
     point.accesses = sable_access_state.count;
     SableThread *thread = current_thread();

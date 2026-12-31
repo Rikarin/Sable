@@ -44,6 +44,10 @@ struct SvgRender {
     /// How many elements bounding boxes were found of.
     var measured: Int = 0
 
+    /// How many elements were searched for references that go in circles, of
+    /// this document and of those it is drawn in.
+    var searched: Int
+
     /// What measures the paths text is put along: as many curves, and
     /// halves of them, as elements may be drawn.
     var curveMeter: SvgCurveMeter
@@ -87,15 +91,18 @@ struct SvgRender {
     var deviceBox: RectF? = none
 
     /// A render of the document, with what another of it kept, where there
-    /// was one.
-    init(_ doc: SvgDocument, _ options: SvgRenderOptions, nesting: Int, kept: SvgKept = SvgKept()) {
+    /// was one; `searched` those of the documents it is drawn in.
+    init(_ doc: SvgDocument, _ options: SvgRenderOptions, nesting: Int, kept: SvgKept = SvgKept(), searched: Int = 0) {
         self.doc = doc
         self.options = options
         self.nesting = nesting
         curveMeter = SvgCurveMeter(limit: options.maxElementsDrawn)
         self.kept = kept
+        self.searched = searched
         if kept.cycles == none {
-            kept.cycles = findCycles()
+            var left = options.maxElementsDrawn - searched
+            kept.cycles = findCycles(&left)
+            self.searched = options.maxElementsDrawn - left
         }
     }
 
@@ -384,7 +391,7 @@ struct SvgRender {
             return
         }
 
-        drawn += 1
+        drawn += 1 + node.weight
         level += 1
         defer {
             level -= 1
@@ -669,6 +676,7 @@ struct SvgRender {
     /// own, else of the viewport it is in.
     mutating fn usedViewport<S: DrawingSink>(_ sink: inout S, _ target: Int, _ style: SvgStyle, _ width: F32?, _ height: F32?) {
         let name = doc.nodes[target].name
+        drawn += doc.nodes[target].weight
         var own = style.child(doc.nodes[target], diagonal)
         let w = width ?? optionalLength(target, "width", viewport.width, style.fontSize) ?? viewport.width
         let h = height ?? optionalLength(target, "height", viewport.height, style.fontSize) ?? viewport.height
@@ -938,7 +946,7 @@ struct SvgRender {
         }
 
         for i in vertices {
-            let p = segments[i].kind == 3 ? subpathStart(segments, i) : segments[i].p
+            let p = segments[i].kind == 3 ? segments[i].start : segments[i].p
             var angle = fixed
             if orient == "auto" || orient == "auto-start-reverse" {
                 angle = vertexAngle(segments, i)
@@ -967,6 +975,7 @@ struct SvgRender {
             references += 1
             applying.append(marker)
             bases.append(uses.count)
+            drawn += doc.nodes[marker].weight
             children(&sink, marker, markerStyle)
             bases.removeLast()
             applying.removeLast()
@@ -1013,6 +1022,8 @@ struct SvgRender {
             return
         }
 
+        // Every shape that inherits the dashes resolves each of them.
+        drawn += style.dashArray.count / 128
         guard let stroke = strokeOf(style) else { return }
         paintArea(&sink, path, style.stroke, style.strokeOpacity, style, bbox, stroke)
     }
@@ -1184,6 +1195,26 @@ struct SvgRender {
         return at
     }
 
+    /// What a gradient or a pattern is made of, found once.
+    fn server(_ index: Int) -> SvgServer {
+        if let known = kept.servers[index] {
+            return known
+        }
+
+        var found = SvgServer(holder: serverChildren(index, doc.nodes[index].name == "pattern" ? none : "stop"), weight: 0)
+        var at = index
+        var hops = 0
+        while hops < 16 {
+            found.weight += doc.nodes[at].weight
+            guard let next = referenced(at) else { break }
+            at = next
+            hops += 1
+        }
+
+        kept.servers[index] = found
+        return found
+    }
+
     /// A coordinate of a server: a fraction of the box where its units are
     /// the bounding box's, else a length of the viewport.
     fn serverCoordinate(_ index: Int, _ name: String, _ fallback: String, _ boxUnits: Bool, _ axis: Int) -> F32 {
@@ -1199,12 +1230,11 @@ struct SvgRender {
 
     /// The gradient's paint for a shape of the bounding box: none where it
     /// paints nothing (no stops, or a box of no area in its units).
-    fn gradientPaint(_ index: Int, _ bbox: RectF, _ opacity: F32) -> Paint? {
-        var stops = gradientStops(index)
-        if opacity != 1 {
-            stops = stops.map { GradientStop($0.offset, $0.color.withAlpha($0.color.a * opacity)) }
-        }
-
+    mutating fn gradientPaint(_ index: Int, _ bbox: RectF, _ opacity: F32) -> Paint? {
+        let source = server(index)
+        let holder = source.holder
+        drawn += source.weight
+        let stops = opacity == 1 ? gradientStops(holder) : fadedStops(holder, opacity)
         if stops.isEmpty {
             return none
         }
@@ -1263,11 +1293,21 @@ struct SvgRender {
         return .Radial(RadialGradient(center: PointF(x: cx, y: cy), radius: r, focus: PointF(x: fx, y: fy), focalRadius: fr.maximum(0), stops: stops, spread: spread, transform: transform, interpolation: .Straight))
     }
 
-    /// The stops of the gradient, or of the one its `href` names where it has
-    /// none: read once, for whatever is painted with them.
-    fn gradientStops(_ index: Int) -> GradientStop[] {
-        let holder = kept.stopHolders[index] ?? serverChildren(index, "stop")
-        kept.stopHolders[index] = holder
+    /// The stops of the gradient with the opacity: shapes of the same one in a
+    /// row share them, which a canvas then prepares once.
+    fn fadedStops(_ holder: Int, _ opacity: F32) -> GradientStop[] {
+        if kept.fadedHolder != holder || kept.fadedOpacity != opacity {
+            kept.faded = gradientStops(holder).map { GradientStop($0.offset, $0.color.withAlpha($0.color.a * opacity)) }
+            kept.fadedHolder = holder
+            kept.fadedOpacity = opacity
+        }
+
+        return kept.faded
+    }
+
+    /// The stops of the gradient that has them: read once, for whatever is
+    /// painted with them.
+    fn gradientStops(_ holder: Int) -> GradientStop[] {
         if let found = kept.stops[holder] {
             return found
         }
@@ -1311,7 +1351,7 @@ struct SvgRender {
     /// resvg has it: the pattern has no content, no area in its own units,
     /// or is in the units of a bounding box the shape has none of.
     fn patternFallsBack(_ index: Int, _ bbox: RectF) -> Bool {
-        let holder = serverChildren(index, none)
+        let holder = server(index).holder
         if !doc.nodes[holder].children.contains(where: { doc.nodes[$0].name != "" }) {
             return true
         }
@@ -1333,6 +1373,8 @@ struct SvgRender {
         if references >= options.maxNesting || applying.contains(index) {
             return
         }
+
+        drawn += server(index).weight
 
         let boxUnits = (serverAttribute(index, "patternUnits") ?? "objectBoundingBox").trimmed() != "userSpaceOnUse"
         let contentBox = (serverAttribute(index, "patternContentUnits") ?? "userSpaceOnUse").trimmed() == "objectBoundingBox"
@@ -1381,7 +1423,7 @@ struct SvgRender {
             content = Matrix3x2(bbox.width, 0, 0, bbox.height, 0, 0)
         }
 
-        let holder = serverChildren(index, none)
+        let holder = server(index).holder
         let holderStyle = styleOf(holder)
         // As one tile's image repeated for a sink of pixels, and for one of
         // vectors past so many tiles, each of which it would be given.
@@ -1502,13 +1544,14 @@ struct SvgRender {
                 break
             }
 
-            drawn += 1
+            drawn += 1 + node.weight
             var target = c
             var shift = Matrix3x2.identity
             let style = styleOf(c)
             if node.name == "use" {
                 guard let t = referenced(c) else { continue }
                 target = t
+                drawn += doc.nodes[t].weight
                 shift = Matrix3x2(translation: Vector2(lengthX(c, "x", 0, style.fontSize), lengthY(c, "y", 0, style.fontSize)))
             }
 
@@ -1563,6 +1606,7 @@ struct SvgRender {
             return false
         }
 
+        drawn += doc.nodes[index].weight
         var t = transformOf(index) ?? Matrix3x2(0, 0, 0, 0, 0, 0)
         if (prop(index, "clipPathUnits") ?? "").trimmed() == "objectBoundingBox" {
             guard let box = bbox else { return false }
@@ -1650,6 +1694,7 @@ struct SvgRender {
             return false
         }
 
+        drawn += doc.nodes[index].weight
         let boxUnits = (prop(index, "maskUnits") ?? "objectBoundingBox").trimmed() != "userSpaceOnUse"
         let contentBox = (prop(index, "maskContentUnits") ?? "").trimmed() == "objectBoundingBox"
         var x = serverCoordinate(index, "x", "-10%", boxUnits, 0)
@@ -1734,6 +1779,7 @@ struct SvgRender {
             return known
         }
 
+        measured += doc.nodes[index].weight
         let cut = kept.cutBoxes
         level += 1
         defer {
@@ -1844,10 +1890,16 @@ class SvgKept {
     var boxes: [Int: SvgFoundBox] = [:]
     var cutBoxes: Int = 0
 
-    /// The element whose `stop`s each gradient has, and the stops of each,
-    /// without the opacity of what is painted.
-    var stopHolders: [Int: Int] = [:]
+    /// What each gradient and pattern is made of, and the stops of each
+    /// element that has some, without the opacity of what is painted.
+    var servers: [Int: SvgServer] = [:]
     var stops: [Int: GradientStop[]] = [:]
+
+    /// The stops of `fadedHolder` with the opacity they were last painted
+    /// with, where that is not 1.
+    var faded: GradientStop[] = []
+    var fadedHolder: Int = -1
+    var fadedOpacity: F32 = 1
 
     /// What each `href` of an image gave, and which of them each element
     /// that has one names, which saves going through a long URL again.
@@ -1856,6 +1908,15 @@ class SvgKept {
     var imageOf: [Int: Int] = [:]
 
     init() { }
+}
+
+/// What a gradient or a pattern paints with: the element whose children (its
+/// `stop`s, or the pattern's content) it has, itself or one its `href` leads
+/// to, and the weight of all of those, whose attributes are read for each
+/// shape it paints.
+struct SvgServer {
+    var holder: Int
+    var weight: Int
 }
 
 /// The bounding box of an element, as found in the style and the viewport.
@@ -1899,9 +1960,11 @@ fn blendModeOf(_ name: String) -> BlendMode {
 }
 
 /// A segment of a path as markers see it: 0 a move, 1 a line, 2 a cubic
-/// (a quadratic raised to one), 3 a close; its control points and end.
+/// (a quadratic raised to one), 3 a close; its control points and end, and
+/// where the subpath of the segment before it starts.
 struct SvgSegment {
     var kind: Int
+    var start: PointF
     var c1: PointF = .zero
     var c2: PointF = .zero
     var p: PointF = .zero
@@ -1930,26 +1993,26 @@ fn markerSegments(_ path: Path2D) -> SvgSegment[] {
     for e in path.steps {
         match e {
             case .MoveTo(let p) => {
-                found.append(SvgSegment(kind: 0, p: p))
+                found.append(SvgSegment(kind: 0, start: start, p: p))
                 previous = p
                 start = p
             }
             case .LineTo(let p) => {
-                found.append(SvgSegment(kind: 1, p: p))
+                found.append(SvgSegment(kind: 1, start: start, p: p))
                 previous = p
             }
             case .QuadTo(let c, let p) => {
                 let c1 = PointF(x: (previous.x + 2 * c.x) / 3, y: (previous.y + 2 * c.y) / 3)
                 let c2 = PointF(x: (p.x + 2 * c.x) / 3, y: (p.y + 2 * c.y) / 3)
-                found.append(SvgSegment(kind: 2, c1: c1, c2: c2, p: p))
+                found.append(SvgSegment(kind: 2, start: start, c1: c1, c2: c2, p: p))
                 previous = p
             }
             case .CubicTo(let c1, let c2, let p) => {
-                found.append(SvgSegment(kind: 2, c1: c1, c2: c2, p: p))
+                found.append(SvgSegment(kind: 2, start: start, c1: c1, c2: c2, p: p))
                 previous = p
             }
             case .Close => {
-                found.append(SvgSegment(kind: 3))
+                found.append(SvgSegment(kind: 3, start: start))
                 previous = start
             }
         }
@@ -1958,24 +2021,10 @@ fn markerSegments(_ path: Path2D) -> SvgSegment[] {
     return found
 }
 
-/// Where the subpath of the segment before the index starts.
-fn subpathStart(_ segments: SvgSegment[], _ index: Int) -> PointF {
-    var i = index - 1
-    while i >= 0 {
-        if segments[i].kind == 0 {
-            return segments[i].p
-        }
-
-        i -= 1
-    }
-
-    return .zero
-}
-
 /// The vertex before the index.
 fn previousVertex(_ segments: SvgSegment[], _ index: Int) -> PointF {
     let s = segments[index - 1]
-    return s.kind == 3 ? subpathStart(segments, index) : s.p
+    return s.kind == 3 ? segments[index].start : s.p
 }
 
 /// Whether two coordinates are the same, to a few units in the last place.
@@ -2017,7 +2066,7 @@ fn vertexAngle(_ s: SvgSegment[], _ i: Int) -> F32 {
         }
 
         if b.kind == 3 {
-            let next = subpathStart(s, i)
+            let next = s[i].start
             if a.kind == 1 {
                 return lineAngle(a.p, next)
             }
@@ -2055,7 +2104,7 @@ fn vertexAngle(_ s: SvgSegment[], _ i: Int) -> F32 {
     }
 
     if b.kind == 3 {
-        let next = subpathStart(s, i)
+        let next = s[i].start
         return a.kind == 1 ? angleBetween(prev, a.p, a.p, next) : lineAngle(prev, next)
     }
 

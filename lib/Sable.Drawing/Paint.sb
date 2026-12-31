@@ -325,6 +325,18 @@ struct ShaderStops {
     var offsets: F32[] = []
     var colors: F32[] = []
 
+    /// The stops the buffers were made ready of, and whether their colors
+    /// were kept straight: a fill with the same array of them, as the shapes
+    /// of an SVG that share a gradient have, then finds them ready. None
+    /// where they are few, which costs less than to hold the array.
+    var source: GradientStop[] = []
+    var straight: Bool = false
+
+    /// Whether the array is the one held, which no other is at the address of.
+    fn isReady(of stops: GradientStop[]) -> Bool {
+        return source.count == stops.count && source.withPointer { $0.address } == stops.withPointer { $0.address }
+    }
+
     /// The buffers of the shader made with them, back, once it is done.
     mutating fn keep(_ shader: Shader) {
         offsets = shader.offsets
@@ -387,9 +399,8 @@ struct Shader {
     init(_ paint: Paint, _ device: Matrix3x2, _ opacity: F32, _ stops: inout ShaderStops) {
         offsets = stops.offsets
         colors = stops.colors
-        stops = ShaderStops()
-        offsets.removeAll(keepingCapacity: true)
-        colors.removeAll(keepingCapacity: true)
+        stops.offsets = []
+        stops.colors = []
         self.opacity = opacity
         var local = Matrix3x2.identity
         match paint {
@@ -401,7 +412,7 @@ struct Shader {
             case .Linear(let g) => {
                 kind = 1
                 local = g.transform
-                prepareStops(g.stops, g.spread, g.interpolation)
+                prepareStops(g.stops, g.spread, g.interpolation, &stops)
                 let dx = g.end.x - g.start.x
                 let dy = g.end.y - g.start.y
                 let squared = dx * dx + dy * dy
@@ -418,7 +429,7 @@ struct Shader {
             case .Radial(let g) => {
                 kind = 2
                 local = g.transform
-                prepareStops(g.stops, g.spread, g.interpolation)
+                prepareStops(g.stops, g.spread, g.interpolation, &stops)
                 p0 = g.focus.x
                 p1 = g.focus.y
                 p2 = g.center.x - g.focus.x
@@ -434,7 +445,7 @@ struct Shader {
             case .Conic(let g) => {
                 kind = 3
                 local = g.transform
-                prepareStops(g.stops, g.spread, g.interpolation)
+                prepareStops(g.stops, g.spread, g.interpolation, &stops)
                 p0 = g.center.x
                 p1 = g.center.y
                 p2 = g.startAngle
@@ -477,20 +488,37 @@ struct Shader {
     }
 
     /// The stops in order, each offset within 0 to 1 and no less than the
-    /// one before, as SVG reads them; their colors premultiplied.
-    mutating fn prepareStops(_ stops: GradientStop[], _ spread: Spread, _ interpolation: GradientInterpolation) {
+    /// one before, as SVG reads them; their colors premultiplied. Nothing is
+    /// done where the buffers were last made ready of the same array.
+    mutating fn prepareStops(_ stops: GradientStop[], _ spread: Spread, _ interpolation: GradientInterpolation, _ last: inout ShaderStops) {
         self.spread = spread
         straight = interpolation == .Straight
-        offsets.reserveCapacity(stops.count)
-        colors.reserveCapacity(stops.count * 4)
-        var last: F32 = 0
-        for stop in stops {
-            var at = stop.offset < 0 ? 0 : (stop.offset > 1 ? 1 : stop.offset)
-            if !(at == at) || at < last {
-                at = last
+        let many = stops.count > 16
+        if !last.source.isEmpty {
+            if many && last.straight == straight && last.isReady(of: stops) {
+                return
             }
 
-            last = at
+            last.source = []
+        }
+
+        if many {
+            last.source = stops
+            last.straight = straight
+        }
+
+        offsets.removeAll(keepingCapacity: true)
+        colors.removeAll(keepingCapacity: true)
+        offsets.reserveCapacity(stops.count)
+        colors.reserveCapacity(stops.count * 4)
+        var before: F32 = 0
+        for stop in stops {
+            var at = stop.offset < 0 ? 0 : (stop.offset > 1 ? 1 : stop.offset)
+            if !(at == at) || at < before {
+                at = before
+            }
+
+            before = at
             offsets.append(at)
             let a = stop.color.a < 0 ? 0 : (stop.color.a > 1 ? 1 : stop.color.a)
             let k = straight ? 1 : a
@@ -588,7 +616,7 @@ struct Shader {
         }
 
         // Some offset after the first is more than s: the last is.
-        var i = 1
+        var i = n > 16 ? stopNear(s) : 1
         while s >= offsets[i] {
             i = i &+ 1
         }
@@ -598,6 +626,24 @@ struct Shader {
         let c0 = SIMD<F32, 4>.load(from: colors, at: (i - 1) * 4)
         let c1 = SIMD<F32, 4>.load(from: colors, at: i * 4)
         return premultiplied(c0 + (c1 - c0) * f)
+    }
+
+    /// A stop after the first at most a few before the one after the
+    /// parameter: of many, half are left out at a time.
+    @inline(never)
+    fn stopNear(_ s: F32) -> Int {
+        var i = 1
+        var end = offsets.count - 1
+        while end - i > 8 {
+            let middle = (i + end) / 2
+            if s >= offsets[middle] {
+                i = middle + 1
+            } else {
+                end = middle
+            }
+        }
+
+        return i
     }
 
     /// The stops' color mixed, premultiplied where it was kept straight.

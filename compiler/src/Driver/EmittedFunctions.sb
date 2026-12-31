@@ -8,6 +8,7 @@ module Main
 import Compiler.CodeGen
 import Compiler.SIL
 import Sable.Collections
+import Sable.Text
 
 /// Which stages '--emit' asks for, and the functions '--function' names: each a
 /// SIL name ('Module.Type.method'), which takes it and its closures and
@@ -54,7 +55,7 @@ struct EmittedFunctions: Sendable {
             for line in (emitted.isTaken ? built.again!() : emitted).text.split("\n", maxSplits: .max, omittingEmpty: false) {
                 let text = String(line)
                 if let symbol = functionName(text, true), symbol.hasPrefix("sable.") {
-                    isPrinted = EmittedFunctions.wanted(String(symbol.dropFirst(6)), chosen, named, &inIr)
+                    isPrinted = EmittedFunctions.wanted(EmittedFunctions.silName(symbol), chosen, named, &inIr)
                 }
 
                 if isPrinted {
@@ -124,6 +125,42 @@ struct EmittedFunctions: Sendable {
     static fn takes(_ name: String, _ symbol: String) -> Bool {
         return name.hasSuffix("*") ? symbol.hasPrefix(String(name.dropLast(1))) : name == symbol
     }
+
+    /// The SIL name of the function an IR symbol is of: without 'sable.',
+    /// and with what SymbolNames shortened written out.
+    static fn silName(_ symbol: String) -> String {
+        return symbol.hasPrefix("sable.") ? SymbolNames.demangle(String(symbol.dropFirst(6))) : symbol
+    }
+
+    /// Whether a name is that of an IR function: its SIL name or its symbol,
+    /// either with 'sable.' before it or without.
+    static fn takesInIr(_ name: String, _ symbol: String) -> Bool {
+        let sil = EmittedFunctions.silName(symbol)
+        return [symbol, String(symbol.trimmingPrefix("sable.")), sil, "sable." + sil].contains(where: { EmittedFunctions.takes(name, $0) })
+    }
+
+    /// A name in quotes in IR, read: LLVM writes a byte that is no printable
+    /// ASCII, a quote and a backslash as '\XX', in hexadecimal.
+    static fn unescaped(_ quoted: String) -> String {
+        if !quoted.contains(character: '\\') {
+            return quoted
+        }
+
+        let given = quoted.utf8Bytes()
+        var bytes: U8[] = []
+        var i = 0
+        while i < given.count {
+            if given[i] == 0x5C && i + 2 < given.count, let byte = try? U8.parse(String.fromUtf8Lossy(given[(i + 1)...(i + 2)]), radix: 16) {
+                bytes.append(byte)
+                i += 3
+            } else {
+                bytes.append(given[i])
+                i += 1
+            }
+        }
+
+        return .fromUtf8Lossy(bytes)
+    }
 }
 
 /// The name a line declares a function of: 'sil @name :', or 'define ...
@@ -150,7 +187,8 @@ fn functionName(_ line: String, _ ir: Bool) -> String? {
             return none
         }
 
-        return String(rest[..<close.lowerBound])
+        let name = String(rest[..<close.lowerBound])
+        return ir ? EmittedFunctions.unescaped(name) : name
     }
 
     if !ir {

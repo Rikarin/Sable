@@ -13,9 +13,17 @@ import Sable.Collections
 import Sable.Text
 
 struct InterfaceDump {
-    /// The interface of a module of the standard library, as DumpCommand
-    /// writes it; none when there is no such module or it does not compile.
-    static fn of(_ name: String, _ options: ParseOptions) -> String? {
+    /// The errors among some diagnostics, each with its place; none where
+    /// there is none.
+    static fn refused(_ found: (diagnostic: SableDiagnostic, tree: SourceFile?)[], _ compilation: Compilation) -> String? {
+        let errors = found.filter { $0.diagnostic.severity == .Error }
+        return errors.isEmpty ? none : errors.map { IncrementalBuild.formatted($0.diagnostic, $0.tree, among: compilation.syntaxTrees) + "\n\n" }.joined(separator: "")
+    }
+
+    /// The interface of a module of the standard library, as 'sable dump'
+    /// writes it, or, of one that does not compile, its errors; none when
+    /// there is no such module.
+    static fn of(_ name: String, _ options: ParseOptions) -> (text: String, compiles: Bool)? {
         var files: SourceFile[] = []
         if name == CoreLibrary.moduleName {
             files = Library.module(CoreLibrary.moduleName, options)
@@ -36,25 +44,16 @@ struct InterfaceDump {
             CoreLibrary.moduleOf(tree) == name && tree.workspace == "sable"
         }
 
-        for (diagnostic, tree) in compilation.getAllDiagnosticsByFile(bodiesOf: owns) {
-            if diagnostic.severity != .Error {
-                continue
-            }
-
-            if let file = tree, !owns(file) {
-                continue
-            }
-
-            return none
+        let errors = compilation.getAllDiagnosticsByFile(bodiesOf: owns).filter { $0.tree.map(owns) ?? true }
+        if let refused = InterfaceDump.refused(errors, compilation) {
+            return (text: refused, compiles: false)
         }
 
         let unit = SilUnit(owns)
         unit.compilesGenerics = true
-        let (silModule, lowering) = SilGen.lowerUnit(compilation, unit, program: .index(compilation))
-        for diagnostic in lowering {
-            if diagnostic.severity == .Error {
-                return none
-            }
+        let (silModule, lowering) = SilGen.lowerUnitByFile(compilation, unit, program: .index(compilation))
+        if let refused = InterfaceDump.refused(lowering, compilation) {
+            return (text: refused, compiles: false)
         }
 
         let output = TextBuilder()
@@ -126,7 +125,7 @@ struct InterfaceDump {
             output.append("\n")
         }
 
-        return output.build()
+        return (text: output.build(), compiles: true)
     }
 
     /// StringComparer.Ordinal: by UTF-16 code unit.

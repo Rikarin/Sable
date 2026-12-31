@@ -713,6 +713,10 @@ public abstract class SilType: Hashable, Formattable {
     /// or a struct, tuple or enum that holds only such.
     public static fn isBitwise(_ type: SilType) -> Bool {
         return SilType.everyPart(type) { part in
+            if let known = (part as? NominalType)?.settled {
+                return known.bitwise
+            }
+
             if part.isTrivial {
                 return true
             }
@@ -774,18 +778,23 @@ public abstract class SilType: Hashable, Formattable {
     }
 
     /// Whether an aggregate, or what it holds, is all trivial.
-    static fn holdsTrivial(_ type: SilType) -> Bool {
-        return SilType.everyPart(type) { part in
-            if let structType = part as? StructType {
-                return structType.isInline || structType.isNoncopyable ? false : none
-            }
+    static fn holdsTrivial(_ type: SilType) -> Bool => SilType.everyPart(type, { SilType.trivialAlone($0) })
 
-            if let enumType = part as? EnumType {
-                return enumType.isNoncopyable ? false : none
-            }
-
-            return part is TupleType ? none : part.isTrivial
+    /// Whether a type is trivial, where that is known without its parts.
+    static fn trivialAlone(_ part: SilType) -> Bool? {
+        if let known = (part as? NominalType)?.settled {
+            return known.trivial
         }
+
+        if let structType = part as? StructType {
+            return structType.isInline || structType.isNoncopyable ? false : none
+        }
+
+        if let enumType = part as? EnumType {
+            return enumType.isNoncopyable ? false : none
+        }
+
+        return part is TupleType ? none : part.isTrivial
     }
 
     /// Whether it holds a fixed array, the types seen kept in a set made at
@@ -1395,12 +1404,45 @@ public abstract class NominalType: SilType {
     // sable:allow reference_cycle
     public var typeArguments: SilType[] = []
 
+    /// Whether it is trivial and bitwise (SilType.isBitwise), of a struct or
+    /// an enum that has all its members; none until then, or where one of
+    /// them is not known yet.
+    var settled: (trivial: Bool, bitwise: Bool)? = none
+
     init(_ name: String) {
         self.name = name
         super.init()
     }
 
     public override var description: String => name
+
+    /// Notes what asking its parts gives, once a struct or an enum has them
+    /// all: every pass asks it of nearly every value. A type that holds one
+    /// still being made, as a union's boxed case may, is asked as before.
+    fn settle() {
+        if settled != none || !(self is StructType || self is EnumType) {
+            return
+        }
+
+        let trivial = SilType.holdsTrivial(self)
+        let bitwise = SilType.isBitwise(self)
+        // A part added later takes neither away.
+        let isWhole = !trivial && !bitwise || SilType.everyPart(self, { part in
+            if part === self || part is TupleType || part is FixedArrayType {
+                return none
+            }
+
+            guard part is StructType || part is EnumType, let nominal = part as? NominalType else {
+                return true
+            }
+
+            return nominal.settled != none
+        })
+
+        if isWhole {
+            settled = (trivial: trivial, bitwise: bitwise)
+        }
+    }
 
     /// Lets go of the types of its members, as what made it goes
     /// (SilTypeOwner): a class whose field is an optional of it, an enum
@@ -1504,7 +1546,7 @@ public final class StructType: NominalType {
 
     public fn fieldIndex(_ field: String) -> Int => fields.firstIndex(where: { $0.name == field }) ?? -1
 
-    public override var isTrivial: Bool => SilType.holdsTrivial(self)
+    public override var isTrivial: Bool => settled?.trivial ?? SilType.holdsTrivial(self)
 }
 
 /// An inline array field of an '@inline_layout' struct: 'T[..k]', bounded
@@ -1622,7 +1664,7 @@ public final class EnumType: NominalType {
 
     public fn caseIndex(_ name: String) -> Int => cases.firstIndex(where: { $0.name == name }) ?? -1
 
-    public override var isTrivial: Bool => SilType.holdsTrivial(self)
+    public override var isTrivial: Bool => settled?.trivial ?? SilType.holdsTrivial(self)
 }
 
 /// A class: a reference to a counted heap object with identity, whose

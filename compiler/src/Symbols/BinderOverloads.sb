@@ -560,25 +560,7 @@ extension Binder {
             return true
         }
 
-        return Binder.awaits(node)
-    }
-
-    /// What a closure within it awaits is that closure's.
-    static fn awaits(_ node: SyntaxNode) -> Bool {
-        for child in node.children {
-            var found = false
-            match child {
-                case .Node(let inner)  => found = BraceClosureExpressionSyntax.cast(inner) == none && Binder.awaits(inner)
-                case .Token(let token) => found = token.kind == SableKind.AwaitKeyword.raw
-                default                => found = false
-            }
-
-            if found {
-                return true
-            }
-        }
-
-        return false
+        return ClosureEffects(of: node).awaits
     }
 
     /// What a protocol's requirement is declared on, or its default's
@@ -3136,7 +3118,7 @@ extension Binder {
 
     /// The parameter each argument is passed to, in order. Arguments fill
     /// the parameters left to right, but a labeled one may pass over
-    /// parameters with defaults to reach the one its label names:
+    /// parameters with defaults, and variadic ones, to reach the one its label names:
     /// 'connect(host: h, timeout: t)' leaves 'port' its default. A
     /// memberwise initializer's parameter for a field with an initial value
     /// is passed over the same way: 'D(b: 2)' leaves 'a' its initial value.
@@ -3161,35 +3143,22 @@ extension Binder {
                 // none, is passed over by the same rule: 's(1, 2) { … }' of
                 // 's(_ xs: Int..., by: () -> Int)' is 'by' (#1591).
                 while next < parameters.count - 1
-                    && (parameters[next].isVariadic || parameters[next].hasDefaultValue && parameters[next].isDeclared || Binder.memberwiseField(parameters[next]) != none)
+                    && Binder.mayBeLeftOut(parameters[next])
                     && (parameters[next].isAutoclosure || !Binder.resemblesFunction(Binder.elementPassed(parameters[next])) || Binder.laterNeedsClosure(parameters, next + 1, before: i + 1 < labels.count ? labels[i + 1] : none)) {
                     next += 1
                 }
             } else if let label = written {
+                // A label ends a variadic parameter's elements, and reaches
+                // the parameter it names past others that need none and ones
+                // with defaults, in any order: 'log(tail: 4)' of 'log(_ name:
+                // String = "d", _ xs: Int..., tail: Int = 3)'.
                 var reach = next
-                while reach < parameters.count
-                    && (parameters[reach].hasDefaultValue && !parameters[reach].isVariadic && parameters[reach].isDeclared
-                        || Binder.memberwiseField(parameters[reach]) != none)
-                    && !Binder.namesParameter(parameters[reach], label) {
+                while reach < parameters.count && Binder.mayBeLeftOut(parameters[reach]) && !Binder.namesParameter(parameters[reach], label) {
                     reach += 1
                 }
 
                 if reach < parameters.count && Binder.namesParameter(parameters[reach], label) {
                     next = reach
-                } else if next < parameters.count && parameters[next].isVariadic && !Binder.namesParameter(parameters[next], label) {
-                    // A label ends a variadic parameter's elements, reaching
-                    // the parameter after it that it names, past ones with
-                    // defaults: 'f(1, 2, file: f)' of 'f(_ xs: Int..., file: String = #file)'.
-                    reach = next + 1
-                    while reach < parameters.count
-                        && parameters[reach].hasDefaultValue && parameters[reach].isDeclared
-                        && !Binder.namesParameter(parameters[reach], label) {
-                        reach += 1
-                    }
-
-                    if reach < parameters.count && Binder.namesParameter(parameters[reach], label) {
-                        next = reach
-                    }
                 }
             } else {
                 // An argument without a label passes over a labeled parameter
@@ -3232,6 +3201,12 @@ extension Binder {
         }
 
         return slots
+    }
+
+    /// A parameter a call may pass nothing for: a variadic one, one with a
+    /// default, or a memberwise initializer's for a field with an initial value.
+    static fn mayBeLeftOut(_ parameter: ParameterSymbol) -> Bool {
+        return parameter.isVariadic || parameter.hasDefaultValue && parameter.isDeclared || Binder.memberwiseField(parameter) != none
     }
 
     /// A declared parameter with a default, not variadic, that asks for a label.

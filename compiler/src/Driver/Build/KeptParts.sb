@@ -44,15 +44,24 @@ import Sable.Time
 
 /// A body of a unit's file as the last build lowered it (BodyPrint's key):
 /// the hash of its text as written, of what it embeds and of what is
-/// written around it (BodySurroundings), the line and column it starts at and
-/// the line it ends at, and whether checking it said something.
+/// written around it (BodySurroundings), the column it starts at, whether
+/// checking it said something, and where it is.
 struct KeptBody {
     let key: String
     let hash: String
-    let line: Int
-    let end: Int
     let column: Int
     var warned: Bool = false
+
+    /// The first and last line of each piece it is written in: of top-level
+    /// code, its statements, between which other declarations may be; of any
+    /// other body, all of it.
+    let pieces: (line: Int, end: Int)[]
+
+    /// The line it starts at.
+    var line: Int => pieces[0].line
+
+    /// Whether it has the code at a line.
+    fn holds(_ line: Int) -> Bool => pieces.contains(where: { $0.line <= line && line <= $0.end })
 }
 
 /// An instance of a generic function a unit has: where the code it is
@@ -67,7 +76,7 @@ struct KeptInstance {
 /// What a unit compiled in parts left for the next build to keep of it,
 /// 'cache/fronts/<unit>.kept', under the unit's name.
 final class KeptUnit {
-    static let header = "sable-kept 13"
+    static let header = "sable-kept 14"
 
     /// What the unit was compiled with: its key but for its own files and
     /// the declarations of other units it sees; and the hash of those.
@@ -103,6 +112,9 @@ final class KeptUnit {
     var functions: Dictionary<String, String[]> = [:]
     var copies: Dictionary<String, String[]> = [:]
 
+    /// The part each function was in, made as the record is read.
+    var home: Dictionary<String, String> = [:]
+
     /// The hash of each file's imports and module declaration: what the
     /// file's bodies find by name (KeptParts.importsOf).
     var imports: Dictionary<String, String> = [:]
@@ -134,6 +146,10 @@ final class KeptUnit {
     /// What each global the unit's code is written with is laid out as
     /// (KeptParts.globalsOf): the shared part has the memory of them all.
     var globals: Dictionary<String, String> = [:]
+
+    /// Of each part, the globals its functions name (KeptParts.readsOf): a
+    /// shared part written again has those of the parts kept too.
+    var reads: Dictionary<String, String[]> = [:]
 
     /// The program's types the code of each instance of a generic function
     /// names, by the instance, of each function no body has, and of the
@@ -178,7 +194,7 @@ final class KeptUnit {
         for path in KeptUnit.sorted(texts) {
             written.append("file\t\(path)\t\(texts[path]!)\t\(imports[path] ?? "")\n")
             for body in bodies[path] ?? [] {
-                written.append("body\t\(path)\t\(body.key)\t\(body.hash)\t\(body.line)\t\(body.end)\t\(body.column)\t\(body.warned ? 1 : 0)\n")
+                written.append("body\t\(path)\t\(body.key)\t\(body.hash)\t\(body.column)\t\(body.warned ? 1 : 0)\t\(body.pieces.map({ "\($0.line)-\($0.end)" }).joined(separator: " "))\n")
             }
 
             if let said = warnings[path], !said.isEmpty {
@@ -210,6 +226,10 @@ final class KeptUnit {
 
         for name in KeptUnit.sorted(globals) {
             written.append("global\t\(name)\t\(globals[name]!)\n")
+        }
+
+        for file in KeptUnit.sorted(reads) {
+            written.append("reads\t\(file)\t\(reads[file]!.joined(separator: "\t"))\n")
         }
 
         for name in KeptUnit.sorted(mentions) {
@@ -287,12 +307,21 @@ final class KeptUnit {
             } else if word == "file" && fields.count == 4 {
                 kept.texts[fields[1]] = fields[2]
                 kept.imports[fields[1]] = fields[3]
-            } else if word == "body" && fields.count == 8 {
-                guard let line = try? Int.parse(fields[4]), let end = try? Int.parse(fields[5]), let column = try? Int.parse(fields[6]) else {
+            } else if word == "body" && fields.count == 7 {
+                guard let column = try? Int.parse(fields[4]), !fields[6].isEmpty else {
                     return none
                 }
 
-                kept.bodies[fields[1], default: []].append(KeptBody(key: fields[2], hash: fields[3], line: line, end: end, column: column, warned: fields[7] == "1"))
+                var pieces: (line: Int, end: Int)[] = []
+                for piece in KeptUnit.words(fields[6]) {
+                    guard let (from, to) = piece.splitOnce("-"), let first = try? Int.parse(from), let last = try? Int.parse(to) else {
+                        return none
+                    }
+
+                    pieces.append((line: first, end: last))
+                }
+
+                kept.bodies[fields[1], default: []].append(KeptBody(key: fields[2], hash: fields[3], column: column, warned: fields[5] == "1", pieces: pieces))
             } else if word == "warn" && fields.count >= 3 {
                 guard let said = IncrementalBuild.readPlaced(fields[2...].joined(separator: "\t")) else {
                     return none
@@ -303,7 +332,12 @@ final class KeptUnit {
                 kept.order.append(fields[1])
                 kept.keys[fields[1]] = fields[2]
                 kept.wholeKeys[fields[1]] = fields[3]
-                kept.functions[fields[1]] = KeptUnit.words(fields[4])
+                let functions = KeptUnit.words(fields[4])
+                kept.functions[fields[1]] = functions
+                for function in functions {
+                    kept.home[function] = fields[1]
+                }
+
                 kept.copies[fields[1]] = KeptUnit.words(fields[5])
             } else if word == "ask" && fields.count == 5 {
                 let asker = fields[1] == "*" ? "" : fields[1]
@@ -319,6 +353,8 @@ final class KeptUnit {
                 kept.registered.append(fields[1])
             } else if word == "global" && fields.count == 3 {
                 kept.globals[fields[1]] = fields[2]
+            } else if word == "reads" && fields.count >= 3 {
+                kept.reads[fields[1]] = fields[2...].toArray()
             } else if word == "mentions" && fields.count == 3 {
                 kept.mentions[fields[1]] = KeptUnit.words(fields[2])
             } else if word == "type" && fields.count == 3 {
@@ -433,7 +469,7 @@ final class KeptPlan {
     /// it, is in a body kept.
     fn keptAt(_ file: String, _ line: Int) -> Bool {
         for body in record.bodies[file] ?? [] {
-            if body.line <= line && line <= body.end && keptKeys.contains(body.key) {
+            if body.holds(line) && keptKeys.contains(body.key) {
                 return true
             }
         }
@@ -454,12 +490,7 @@ final class KeptPlan {
 
     /// Finds 'wanted', of the bodies kept as they are now.
     fn want() {
-        var home: Dictionary<String, String> = [:]
-        for file in record.order {
-            for function in record.functions[file] ?? [] {
-                home[function] = file
-            }
-        }
+        let home = record.home
 
         wanted = []
         for asker in KeptUnit.sorted(record.requests) {
@@ -530,7 +561,7 @@ final class KeptPlan {
         }
 
         var shifted: (line: Int, end: Int, by: Int)[] = []
-        for (body, node) in KeptParts.bodiesOf(tree) {
+        for (body, node) in FileBodies(tree).kept() {
             if reachedBodies[body.key] != none {
                 continue
             }
@@ -540,7 +571,7 @@ final class KeptPlan {
                 continue
             }
 
-            if was.hash != body.hash || was.column != body.column {
+            if !was.isStill(body) {
                 reachedBodies[body.key] = "changed"
                 continue
             }
@@ -557,7 +588,9 @@ final class KeptPlan {
 
             keptKeys.insert(body.key)
             keptNodes.insert(node)
-            shifted.append((line: was.line, end: was.end, by: body.line - was.line))
+            for piece in was.pieces {
+                shifted.append((line: piece.line, end: piece.end, by: body.line - was.line))
+            }
         }
 
         if !asWritten.contains(tree.path) {
@@ -591,10 +624,8 @@ final class KeptPlan {
         reach(tree, why: why)
         keptKeys.remove(key)
         reachedBodies[key] = why
-        for (body, node) in KeptParts.bodiesOf(tree) {
-            if body.key == key {
-                keptNodes.remove(node)
-            }
+        for body in FileBodies(tree).bodies where body.key == key {
+            keptNodes.remove(body.node)
         }
     }
 }
@@ -713,72 +744,6 @@ struct KeptParts {
     /// writes now.
     static var checking: Bool => Environment.variable("SABLE_CHECK_FRONT") == "1"
 
-    /// A file's bodies (DeclarationFingerprints.bodies, by the same keys),
-    /// each with its declaration — the file's root for its top-level code:
-    /// the hash of its text as written, and where it starts and ends.
-    static fn bodiesOf(_ tree: SourceFile) -> (body: KeptBody, node: SyntaxNode)[] {
-        let lines = SourceLines(tree.text)
-        var seen: Dictionary<String, Int> = [:]
-        var found: (body: KeptBody, node: SyntaxNode)[] = []
-        var topLevel: SyntaxNode[] = []
-        KeptParts.walk(tree.root, [], BodySurroundings(), tree, lines, &seen, &found, &topLevel)
-        if !topLevel.isEmpty {
-            found.append((body: KeptParts.body(tree, lines, "top-level code", topLevel, BodySurroundings(), &seen), node: tree.root))
-        }
-
-        return found
-    }
-
-    static fn walk(_ node: SyntaxNode, _ path: String[], _ around: BodySurroundings, _ tree: SourceFile, _ lines: SourceLines, _ seen: inout Dictionary<String, Int>, _ found: inout (body: KeptBody, node: SyntaxNode)[], _ topLevel: inout SyntaxNode[]) {
-        for child in InterfaceFingerprint.children(node) {
-            guard let inner = child.node else {
-                continue
-            }
-
-            if TopLevelStatementSyntax.cast(inner) != none {
-                topLevel.append(inner)
-                continue
-            }
-
-            if let name = DeclarationFingerprints.bodyName(inner) {
-                var shown = path
-                shown.append(name)
-                found.append((body: KeptParts.body(tree, lines, shown.joined(separator: "."), [inner], around, &seen), node: inner))
-                continue
-            }
-
-            var inside = path
-            if let name = DeclarationFingerprints.containerName(inner) {
-                inside.append(name)
-            }
-
-            KeptParts.walk(inner, inside, around.within(inner), tree, lines, &seen, &found, &topLevel)
-        }
-    }
-
-    static fn body(_ tree: SourceFile, _ lines: SourceLines, _ shown: String, _ nodes: SyntaxNode[], _ around: BodySurroundings, _ seen: inout Dictionary<String, Int>) -> KeptBody {
-        let text = TextBuilder()
-        text.append(around.text)
-        for node in nodes {
-            text.append(node.span.of(tree.text))
-            text.append("\n")
-        }
-
-        text.append(FingerprintWriter.embedded(nodes, in: tree))
-        var key = "\(tree.path): \(shown)"
-        let count = (seen[key] ?? 0) + 1
-        seen[key] = count
-        if count > 1 {
-            key += " #\(count)"
-        }
-
-        let first = nodes[0].span
-        let last = nodes[nodes.count - 1].span
-        let (line, column) = lines.linePosition(first.start)
-        let end = lines.linePosition(last.start + last.length).line
-        return KeptBody(key: key, hash: CacheKey.checksum(text.build()), line: line, end: end, column: column)
-    }
-
     /// The part a function is written in (UnitParts.plan): its source
     /// file's, or the shared one ("").
     static fn partOf(_ function: SilFunction) -> String => function.name.hasPrefix(SilGen.globalInitPrefix) || function.name == SilGen.globalsInit || function.vectorized ? "" : function.sourceFile ?? ""
@@ -827,7 +792,7 @@ struct KeptParts {
         var trees: Dictionary<String, SourceFile> = [:]
         var changed: SourceFile[] = []
         for file in files {
-            guard let text = kept.texts[file.tree.path], kept.bodies[file.tree.path] != none || text == file.text else {
+            guard let text = kept.texts[file.tree.path] else {
                 return (plan: none, why: "its files changed")
             }
 
@@ -855,7 +820,7 @@ struct KeptParts {
         // finds there may be another declaration now (#992).
         for tree in changed {
             if kept.imports[tree.path] != KeptParts.importsOf(tree) {
-                for (body, _) in KeptParts.bodiesOf(tree) {
+                for body in FileBodies(tree).bodies {
                     plan.reachedBodies[body.key] = "its file's imports changed"
                 }
             }
@@ -891,12 +856,7 @@ struct KeptParts {
             }
         }
 
-        var home: Dictionary<String, String> = [:]
-        for file in kept.order {
-            for function in kept.functions[file] ?? [] {
-                home[function] = file
-            }
-        }
+        let home = kept.home
 
         // An instance, or the shared part, whose code names a type declared
         // otherwise now: written again with what the type is, its layout
@@ -974,7 +934,7 @@ struct KeptParts {
 
                 plan.reach(tree, why: "asks for \(instance)")
                 for body in kept.bodies[at.file] ?? [] {
-                    if body.line <= at.line && at.line <= body.end && plan.keptKeys.contains(body.key) {
+                    if body.holds(at.line) && plan.keptKeys.contains(body.key) {
                         plan.unkeep(body.key, tree, why: "asks for \(instance)")
                     }
                 }
@@ -1070,6 +1030,34 @@ struct KeptParts {
         }
 
         return calls
+    }
+
+    /// Of each part of a unit's module, the globals its functions name, in
+    /// order, the parts kept as they were (KeptUnit.reads).
+    static fn readsOf(_ silModule: SilModule, _ plan: KeptPlan?) -> Dictionary<String, String[]> {
+        var found: Dictionary<String, Set<String>> = [:]
+        for function in silModule.functions {
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let address = instruction as? GlobalAddrInst {
+                        found[KeptParts.partOf(function), default: Set<String>()].insert(address.global)
+                    }
+                }
+            }
+        }
+
+        var reads: Dictionary<String, String[]> = [:]
+        for (part, names) in found {
+            reads[part] = names.sorted()
+        }
+
+        if let last = plan, !last.joins {
+            for (part, names) in last.record.reads where !last.reached.contains(part) {
+                reads[part] = names
+            }
+        }
+
+        return reads
     }
 
     /// Of each part of a unit's module, the types of its layouts the units
@@ -1349,12 +1337,7 @@ struct KeptParts {
             return "no unit"
         }
 
-        var home: Dictionary<String, String> = [:]
-        for file in kept.order {
-            for function in kept.functions[file] ?? [] {
-                home[function] = file
-            }
-        }
+        let home = kept.home
 
         var lowered = Set<String>()
         for function in silModule.functions {
@@ -1410,11 +1393,16 @@ struct KeptParts {
 
         // The shared part has the memory of each global, of which the linker
         // keeps one unit's: as large as its type is now. One it lacks is had
-        // by the unit that sets it up.
+        // by the unit that sets it up; a table of numbers, set up by none, by
+        // each unit that names it.
         let globals = KeptParts.globalsOf(silModule)
         for name in KeptUnit.sorted(globals) {
-            if let was = kept.globals[name], was != globals[name]! {
-                return "the global \(name) is laid out otherwise, is another constant, or is declared elsewhere, now"
+            if let was = kept.globals[name] {
+                if was != globals[name]! {
+                    return "the global \(name) is laid out otherwise, is another constant, or is declared elsewhere, now"
+                }
+            } else if !plan.joins && !plan.reached.contains("") && silModule.constantTables[name] != none {
+                return "the shared part lacks the constant \(name)"
             }
         }
 
@@ -1492,13 +1480,6 @@ struct KeptParts {
     /// and metadata name —, kept beside its object (UnitPartsContext.marker);
     /// a name the unit's last build had in no part is another unit's.
     static fn lacking(_ plan: KeptPlan, _ parts: (part: UnitPart, ir: EmittedIr?)[], _ context: UnitPartsContext) -> String? {
-        var had = Set<String>()
-        for file in plan.record.order {
-            for function in plan.record.functions[file] ?? [] {
-                had.insert(function)
-            }
-        }
-
         var has = Set<String>()
         for (part, _) in parts {
             for function in part.functions {
@@ -1508,7 +1489,7 @@ struct KeptParts {
 
         for (part, ir) in parts {
             for name in ir?.names ?? context.namesOf(part.key) {
-                if !has.contains(name) && had.contains(name) {
+                if !has.contains(name) && plan.record.home[name] != none {
                     return "the part of '\(part.file)' names \(name), which no part has now"
                 }
             }
@@ -1568,11 +1549,12 @@ struct KeptParts {
         }
     }
 
-    /// The functions of a unit's module in the order of their names, as a
+    /// A unit's functions and globals in the order of their names, as a
     /// part writes them: the same whichever were lowered now and whichever
     /// taken from what was kept.
     static fn inOrder(_ silModule: SilModule) {
         silModule.functions.sort(by: { $0.name < $1.name })
+        silModule.globals.sort(by: { $0.name < $1.name })
     }
 
     /// Gives the bodies kept of the parts written their SIL from the last
@@ -1590,12 +1572,7 @@ struct KeptParts {
 
         plan.spliced = Set()
 
-        var home: Dictionary<String, String> = [:]
-        for file in plan.record.order {
-            for function in plan.record.functions[file] ?? [] {
-                home[function] = file
-            }
-        }
+        let home = plan.record.home
 
         // Each part written's SIL, read with the declarations it was
         // written with; of its functions, those taken.
@@ -2022,13 +1999,6 @@ struct KeptParts {
             return "no declarations"
         }
 
-        var home = Set<String>()
-        for file in plan.record.order {
-            for function in plan.record.functions[file] ?? [] {
-                home.insert(function)
-            }
-        }
-
         // Whether a table may name a function: one the unit has, or one of
         // another unit's, which lowering declared (SilUnit.elsewhere).
         fn has(_ name: String, _ type: FunctionType?) -> Bool {
@@ -2036,7 +2006,7 @@ struct KeptParts {
                 return true
             }
 
-            if home.contains(name) {
+            if plan.record.home[name] != none {
                 return false
             }
 
@@ -2138,7 +2108,6 @@ struct KeptParts {
     static fn inAnyOrder(_ silModule: SilModule) {
         KeptParts.inOrder(silModule)
         silModule.types.sort(by: { $0.name < $1.name })
-        silModule.globals.sort(by: { $0.name < $1.name })
         silModule.sortWitnessTables()
     }
 
@@ -2149,12 +2118,7 @@ struct KeptParts {
         // lowering made a function of it (an instance a body asks for now).
         var changed: Set<String>? = none
         if let last = plan {
-            var home: Dictionary<String, String> = [:]
-            for file in last.record.order {
-                for function in last.record.functions[file] ?? [] {
-                    home[function] = file
-                }
-            }
+            let home = last.record.home
 
             var parts = last.reached
             for function in silModule.functions where !function.blocks.isEmpty && !last.spliced.contains(function.name) {
@@ -2296,8 +2260,11 @@ struct KeptParts {
         var by: Int? = none
         for moved in moves {
             if moved.line <= function.line && function.line <= moved.end {
+                if by.map({ $0 != moved.by }) ?? false {
+                    return "\(function.name) is on a line of two bodies of '\(file)', which moved apart"
+                }
+
                 by = moved.by
-                break
             }
         }
 
@@ -2339,12 +2306,7 @@ struct KeptParts {
         // the unit asks, and the types it laid out.
         var lastRoots: Dictionary<String, String> = [:]
         IncrementalBuild.readRoots(plan.base + ".roots", into: &lastRoots)
-        var home: Dictionary<String, String> = [:]
-        for file in plan.record.order {
-            for function in plan.record.functions[file] ?? [] {
-                home[function] = file
-            }
-        }
+        let home = plan.record.home
 
         // A function is kept if its part is, its SIL is, or its body is
         // (declared, not lowered); one the last build had and this one has
@@ -3066,6 +3028,15 @@ extension IncrementalBuild {
         unit.wanted = plan.wanted
         unit.saysOrigins = true
         unit.elsewhere = plan.record.elsewhere
+        // An optimized unit's bodies kept have theirs with them (splice).
+        if plan.reached.contains("") && !plan.joins {
+            for (part, names) in plan.record.reads where !plan.reached.contains(part) {
+                for name in names {
+                    unit.keptGlobals.insert(name)
+                }
+            }
+        }
+
         unit.keptSubclasses = plan.record.subclasses
         unit.keptOpensErrors = plan.record.flags.contains("opens")
         unit.keptHoldsErrors = plan.record.flags.contains("holds")
@@ -3257,7 +3228,7 @@ extension IncrementalBuild {
 
             let starts = (warnings[tree.path] ?? []).map({ $0.start })
             var bodies: KeptBody[] = []
-            for (body, node) in KeptParts.bodiesOf(tree) {
+            for (body, node) in FileBodies(tree).kept() {
                 var made = body
                 let span = node.span
                 if node == tree.root {
@@ -3297,6 +3268,7 @@ extension IncrementalBuild {
         record.within = lowered.within
         record.registered = lowered.registered
         record.globals = lowered.globals
+        record.reads = lowered.reads
         if let info = lowered.unit {
             record.subclasses = (info.subclasses ?? []).filter { !$0.file.isEmpty }
             for (asker, instances) in info.requests {
@@ -3326,7 +3298,7 @@ extension IncrementalBuild {
         // (FrontRecords.add).
         var inBody = Set<String>()
         for layout in lowered.unit?.layouts ?? [] {
-            if !layout.function.contains("$of$"), (record.bodies[layout.file] ?? []).contains(where: { $0.line <= layout.line && layout.line <= $0.end }) {
+            if !layout.function.contains("$of$"), (record.bodies[layout.file] ?? []).contains(where: { $0.holds(layout.line) }) {
                 inBody.insert(layout.function)
             }
         }

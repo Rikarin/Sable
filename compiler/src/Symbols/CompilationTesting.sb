@@ -280,7 +280,10 @@ public struct TestMaking {
     public let isAsync: Bool
     public let isThrowing: Bool
 
-    public init(_ type: NamedTypeSymbol, _ moduleName: String, _ path: String, _ tree: SourceFile?, _ parameters: TestFixture[], _ isAsync: Bool, _ isThrowing: Bool) {
+    /// Whether only the type itself may call the initializer.
+    public let isPrivate: Bool
+
+    public init(_ type: NamedTypeSymbol, _ moduleName: String, _ path: String, _ tree: SourceFile?, _ parameters: TestFixture[], _ isAsync: Bool, _ isThrowing: Bool, isPrivate: Bool = false) {
         self.type = type
         self.moduleName = moduleName
         self.path = path
@@ -288,7 +291,13 @@ public struct TestMaking {
         self.parameters = parameters
         self.isAsync = isAsync
         self.isThrowing = isThrowing
+        self.isPrivate = isPrivate
     }
+
+    /// Whether the harness makes a fixture in an extension of its type, as it
+    /// makes a suite, and not where it is passed: one made from others, or by
+    /// an initializer that is private.
+    public var isMadeInType: Bool => !parameters.isEmpty || isPrivate
 
     public var qualifiedName: String => moduleName.isEmpty ? path : "\(moduleName).\(path)"
 
@@ -309,6 +318,10 @@ final class TestOptions {
     var isExplicit: Bool = false
     var skip: TestSkip? = none
 
+    /// What the argument 'read' gave back is to be, where it is one of the
+    /// attribute's with a wrong value (takes).
+    var wanted: String? = none
+
     /// Whether it is a '@suite''s, which takes neither arguments nor a trap.
     let onSuite: Bool
 
@@ -323,7 +336,7 @@ final class TestOptions {
     static let common = "'tags: [\"text\"]', 'timeout: .seconds(5)', 'retry: 3', 'skip: \"why\"' or 'skip(if: condition, \"why\")', 'collection: \"name\"', 'serialized' and 'explicit'"
 
     /// Reads the attribute's arguments; gives the one that is not one '@test'
-    /// takes, or none.
+    /// takes, or none; 'wanted' then says what its value is to be.
     fn read(_ attribute: AttributeSyntax) -> SyntaxNode? {
         guard let list = attribute.argumentList else {
             return none
@@ -362,6 +375,8 @@ final class TestOptions {
                 return argument.node
             }
 
+            wanted = TestOptions.takes(name)
+
             if name == "traps" && !onSuite, let text = TestOptions.text(argument.expression) {
                 trap = text
             } else if name == "leaks" && !onSuite, let why = TestOptions.text(argument.expression), !why.trimmed().isEmpty {
@@ -381,9 +396,20 @@ final class TestOptions {
             } else {
                 return argument.node
             }
+
+            wanted = none
         }
 
         return none
+    }
+
+    /// What an option's value is, where a wrong one is told by that alone.
+    static fn takes(_ name: String) -> String? {
+        return match name {
+            case "timeout" => "'timeout:' takes a number above 0 in '.milliseconds(200)', '.seconds(5)' or '.minutes(2)', written as a literal"
+            case "retry"   => "'retry:' takes how many more times the test is tried, an integer literal from 1 to 100"
+            default        => none
+        }
     }
 
     /// 'tags: [...]' of plain strings that are each a tag; none otherwise.
@@ -406,26 +432,11 @@ final class TestOptions {
 
     /// 'retry: 3': an integer literal from 1 to 100.
     static fn retryCount(_ expression: ExpressionSyntax) -> Int? {
-        guard let literal = LiteralExpressionSyntax.cast(expression.node), literal.token.kind == SableKind.IntegerLiteralToken.raw else {
+        guard let count = Compilation.integerLiteral(expression.node), count >= 1 && count <= 100 else {
             return none
         }
 
-        // int.TryParse: decimal digits alone, as a literal is written.
-        var value = 0
-        var digits = 0
-        for c in literal.token.text {
-            if !c.isAsciiDigit {
-                return none
-            }
-
-            value = value * 10 + (c.codePoint - 0x30)
-            digits += 1
-            if value > 100 {
-                return none
-            }
-        }
-
-        return digits > 0 && value > 0 ? value : none
+        return Int(count)
     }
 
     /// 'skip(if: condition, "why")'; without the reason, the condition is it.
@@ -482,69 +493,43 @@ final class TestOptions {
     }
 
     /// '.seconds(5)', '.milliseconds(200)' or '.minutes(2)', as Sable.Time's
-    /// Duration has them, of a literal: nanoseconds, a whole number of ticks
-    /// as TimeSpan.FromSeconds gives them (truncated).
+    /// Duration has them, or with 'Duration' before it, of a literal:
+    /// nanoseconds, a whole number of 100 ns ticks (truncated), and at least
+    /// one.
     static fn duration(_ expression: ExpressionSyntax) -> Int? {
-        // Trimmed, without the ')'s it ends with, and split at each '('.
-        var written = expression.node.text.trimmed()
-        while written.hasSuffix(")") {
-            written = written.trimmingSuffix(")")
-        }
-
-        let parts = written.split(separator: '(')
-        if parts.count != 2 {
+        guard let call = InvocationExpressionSyntax.cast(expression.node), call.questionToken == none && call.trailingClosure == none && call.labeledClosures.isEmpty,
+            let list = call.argumentList, list.arguments.count == 1 && list.arguments[0].nameToken == none,
+            let literal = LiteralExpressionSyntax.cast(list.arguments[0].expression.node), let given = literal.token.green.value else {
             return none
         }
 
-        let unit = parts[0]
-        // double.TryParse with AllowDecimalPoint: digits, and a point among
-        // them, once the separators are gone.
-        let number = TextBuilder()
-        var digits = 0
-        var points = 0
-        for c in parts[1] {
-            if c == '_' {
-                continue
-            }
-
-            if c.isAsciiDigit {
-                digits += 1
-            } else if c == '.' {
-                points += 1
-            } else {
-                return none
-            }
-
-            number.append(c)
+        var unit = ""
+        if let implicit = ImplicitMemberAccessExpressionSyntax.cast(call.expression.node) {
+            unit = implicit.name.node.text.trimmed()
+        } else if let access = MemberAccessExpressionSyntax.cast(call.expression.node), access.operatorToken.kind == SableKind.DotToken.raw,
+            let named = IdentifierNameSyntax.cast(access.expression.node), named.identifier.name == "Duration" {
+            unit = access.name.node.text.trimmed()
         }
 
-        if digits == 0 || points > 1 {
+        let value = match given {
+            case .Integer(let whole) => F64(whole)
+            case .Float(let real)    => real
+            default                  => 0.0
+        }
+
+        let seconds = match unit {
+            case "milliseconds" => value / 1000
+            case "seconds"      => value
+            case "minutes"      => value * 60
+            default             => 0.0
+        }
+
+        if !(seconds < 1e9) {
             return none
         }
 
-        var cleaned = number.build()
-        if cleaned.hasSuffix(".") {
-            cleaned += "0"
-        }
-
-        guard let value = try? F64.parse(cleaned), value > 0 else {
-            return none
-        }
-
-        var seconds: F64? = none
-        if unit == ".seconds" {
-            seconds = value
-        } else if unit == ".milliseconds" {
-            seconds = value / 1000
-        } else if unit == ".minutes" {
-            seconds = value * 60
-        }
-
-        if let length = seconds, length < 1e9 {
-            return Int.clamping(length * 10_000_000.0) * 100
-        }
-
-        return none
+        let ticks = Int.clamping(seconds * 10_000_000.0)
+        return ticks > 0 ? ticks * 100 : none
     }
 }
 
@@ -757,7 +742,8 @@ extension Compilation {
                 report.report(
                     .ERR_TestAttributeArguments,
                     bad.span,
-                    "'@test' takes nothing, or 'traps' for a test that must trap, or 'traps: \"text\"' for one whose trap must say that; 'leaks: \"why\"' for one that leaks by design; "
+                    options.wanted
+                    ?? "'@test' takes nothing, or 'traps' for a test that must trap, or 'traps: \"text\"' for one whose trap must say that; 'leaks: \"why\"' for one that leaks by design; "
                     + "'arguments: [...]', the values it is run with; and \(TestOptions.common)"
                 )
             }
@@ -765,6 +751,13 @@ extension Compilation {
 
         guard let function = getDeclaredSymbol(declaration.node) as? FunctionSymbol, !(function.containingSymbol is FunctionSymbol) else {
             report.report(.ERR_TestIsLocal, first.node.span, "\(marker) marks a function of a module or a static method; the harness cannot reach a function declared inside a body")
+            return none
+        }
+
+        // Asked of the syntax: the harness's tests are collected before any
+        // body is bound.
+        if Compilation.isInBody(declaration.node) {
+            report.report(.ERR_TestIsLocal, first.node.span, "\(marker) marks a method of a type declared inside a body, which the harness cannot reach; declare the type outside it")
             return none
         }
 
@@ -821,6 +814,7 @@ extension Compilation {
             }
         } else if kind == .Bench && !options.arguments.isEmpty {
             takesBencher = !function.parameters.isEmpty && Compilation.isBencher(function.parameters[0].type)
+            Compilation.checkBencher(function, declaration, report)
             var taken: ParameterSymbol[] = []
             var i = takesBencher ? 1 : 0
             while i < function.parameters.count {
@@ -849,6 +843,7 @@ extension Compilation {
             checkFuzzTarget(function, declaration, report)
         } else if function.parameters.count == 1 && Compilation.isBencher(function.parameters[0].type) {
             takesBencher = true
+            Compilation.checkBencher(function, declaration, report)
         } else if !function.parameters.isEmpty {
             report.report(
                 .ERR_BenchParameters,
@@ -901,6 +896,12 @@ extension Compilation {
                 return none
             }
 
+            if let (hidden, outer) = Compilation.privateType(owner) {
+                let whose = hidden === owner ? "of '\(owner.name)'" : "in '\(hidden.name)'"
+                report.report(.ERR_TestNotReachable, declaration.identifier.span, "\(marker) marks a method \(whose), which is private to '\(outer.name)', and the harness cannot name it from outside; make it internal")
+                return none
+            }
+
             if !function.isStatic {
                 var within: NamedTypeSymbol[] = []
                 var problem: String? = none
@@ -909,6 +910,11 @@ extension Compilation {
                     report.report(.ERR_SuiteInit, declaration.identifier.span, "the suite '\(owner.name)' cannot be made for its tests: \(problem ?? "")")
                     return none
                 }
+            }
+
+            if let (hidden, outer) = Compilation.privateFixture(fixtures, from: owner) ?? Compilation.privateFixture(suiteMaking?.parameters ?? [], from: owner) {
+                report.report(.ERR_TestNotReachable, declaration.identifier.span, "\(marker) marks a method that needs the fixture '\(hidden.name)', which is private to '\(outer.name)', and the harness cannot name it from outside; make it internal")
+                return none
             }
 
             callPath = "\(path).\(function.name)"
@@ -960,6 +966,65 @@ extension Compilation {
         return test
     }
 
+    /// Whether a declaration, or a type it is in at any depth, is one of a
+    /// body's statements.
+    static fn isInBody(_ declaration: SyntaxNode) -> Bool {
+        var here = declaration.parent
+        while let node = here {
+            if DeclarationStatementSyntax.cast(node) != none {
+                return true
+            }
+
+            here = node.parent
+        }
+
+        return false
+    }
+
+    /// The type, or one it is in, that is private to another type, and that
+    /// one, where 'user' is not in it: what the harness writes there cannot
+    /// name it. A private type of the module's own is seen in all of it.
+    static fn privateType(_ type: NamedTypeSymbol, from user: NamedTypeSymbol? = none) -> (type: NamedTypeSymbol, owner: NamedTypeSymbol)? {
+        var here = type
+        while let owner = here.containingSymbol as? NamedTypeSymbol {
+            if here.declaredAccessibility == .Private && !Compilation.isWithin(user, owner) {
+                return (type: here, owner: owner)
+            }
+
+            here = owner
+        }
+
+        return none
+    }
+
+    static fn isWithin(_ type: NamedTypeSymbol?, _ owner: NamedTypeSymbol) -> Bool {
+        var here = type
+        while let named = here {
+            if named === owner {
+                return true
+            }
+
+            here = named.containingSymbol as? NamedTypeSymbol
+        }
+
+        return false
+    }
+
+    /// The first of the fixtures 'user' takes, or of those they are made
+    /// from, that the harness cannot name: one made in an extension of its
+    /// type is asked for from outside every type, any other where it is
+    /// passed.
+    static fn privateFixture(_ fixtures: TestFixture[], from user: NamedTypeSymbol?) -> (type: NamedTypeSymbol, owner: NamedTypeSymbol)? {
+        for fixture in fixtures {
+            let making = fixture.making
+            if let found = Compilation.privateType(making.type, from: making.isMadeInType ? none : user) ?? Compilation.privateFixture(making.parameters, from: making.type) {
+                return found
+            }
+        }
+
+        return none
+    }
+
     /// What '@suite(…)' says of a type; none for one that is none.
     static fn suiteOptions(_ declaration: SyntaxNode, _ report: TestReport) -> TestOptions? {
         var found: AttributeSyntax? = none
@@ -976,7 +1041,7 @@ extension Compilation {
 
         let options = TestOptions(onSuite: true)
         if attribute.argumentList != none, let bad = options.read(attribute), report.reporting {
-            report.diagnostics.append(.error(.ERR_TestAttributeArguments, bad.span, "'@suite' takes nothing, or \(TestOptions.common)"))
+            report.diagnostics.append(.error(.ERR_TestAttributeArguments, bad.span, options.wanted ?? "'@suite' takes nothing, or \(TestOptions.common)"))
         }
 
         return options
@@ -1024,15 +1089,14 @@ extension Compilation {
     }
 
     /// The fixtures of an initializer a class inherits (#2670), whose
-    /// parameters are written in the base's file: each named from the
-    /// class's own module instead.
+    /// parameters are written in the base's file: each named by its module
+    /// instead, which finds it whatever the class or its module declares
+    /// (#5313).
     fn inheritedFixtures(_ initializer: FunctionSymbol, _ home: ModuleSymbol, _ within: inout NamedTypeSymbol[], _ problem: inout String?) -> TestFixture[] {
         let types = initializer.parameters.map { $0.type.toDisplayString() }
         let given = fixturesOf(initializer.parameters, types, &within, &problem)
         return given.map { fixture in
-            fixture.making.moduleName == home.name
-                ? TestFixture(fixture.label, fixture.making.path, fixture.making)
-                : TestFixture(fixture.label, fixture.making.qualifiedName, fixture.making, through: fixture.making.moduleName)
+            TestFixture(fixture.label, fixture.making.qualifiedName, fixture.making, through: fixture.making.moduleName == home.name ? none : fixture.making.moduleName)
         }
     }
 
@@ -1107,7 +1171,7 @@ extension Compilation {
             }
 
             if why == none {
-                made.append(TestMaking(type, home.name, path, scope.tree, parameters, initializer.isAsync, initializer.thrownType != none))
+                made.append(TestMaking(type, home.name, path, scope.tree, parameters, initializer.isAsync, initializer.thrownType != none, isPrivate: initializer.declaredAccessibility == .Private))
             }
         }
 
@@ -1188,6 +1252,29 @@ extension Compilation {
             case .Test  => "test"
             case .Bench => "benchmark"
             case .Fuzz  => "fuzz target"
+        }
+    }
+
+    /// That the 'Bencher' a benchmark takes first is a plain parameter: the
+    /// harness hands it one of its own, and keeps it.
+    static fn checkBencher(_ function: FunctionSymbol, _ declaration: FunctionDeclarationSyntax, _ report: TestReport) {
+        guard let bencher = function.parameters.first, let syntax = declaration.parameters.parameters.first, Compilation.isBencher(bencher.type) else {
+            return
+        }
+
+        let modifier = match bencher.modifier {
+            case .InOut     => "inout"
+            case .Out       => "out"
+            case .Consuming => "consuming"
+            default         => ""
+        }
+
+        if !modifier.isEmpty {
+            report.report(
+                .ERR_BenchParameters,
+                syntax.node.span,
+                "a benchmark's 'Bencher' is a plain parameter, not '\(modifier)': 'iterate' is called on the one the harness has"
+            )
         }
     }
 

@@ -18,6 +18,9 @@ enum LookaheadKind {
 
     /// Whether a 'where' item is a constraint; errors do not matter.
     WhereConstraint
+
+    /// Whether a type is after the '|' of a pattern's type; any error says no.
+    AlternativeType
 }
 
 /// What an answer depends on besides the tokens and the nesting limit.
@@ -161,6 +164,24 @@ public final class Parser {
 
     var answers: Dictionary<LookaheadKey, LookaheadAnswer> = [:]
 
+    /// Whether the '<' at a place opens type arguments, of each one that was
+    /// looked past (tryScanTypeArgumentList).
+    var angleAnswers: Dictionary<Int, AngleAnswer> = [:]
+
+    /// Where the bracket at a place closes, -1 where none closes it: found for
+    /// all those within one at once, so that asking it of each that nests in
+    /// others does not read the innermost again and again (bracketEnd).
+    var bracketEnds: Dictionary<Int, Int> = [:]
+
+    /// Where the '<' at a place closes, as that of type arguments before a
+    /// record literal's '{' does (anglesEnd): found for all within one at
+    /// once, as 'bracketEnds' is.
+    var angleEnds: Dictionary<Int, GroupEnd> = [:]
+
+    /// Where the '{' at a place closes (braceEnd), by twice the place, and
+    /// one more where a statement's end within it ends the look.
+    var braceEnds: Dictionary<Int, GroupEnd> = [:]
+
     /// The holes of interpolated strings a lookahead has read, by where each
     /// starts. A lookahead into 'a["\([b["\(…"' reads all that follows,
     /// and what it remembers of a hole is the hole's own parser's, gone with
@@ -207,6 +228,10 @@ public final class Parser {
     /// Whether a '?' with a space before it is no optional's, wherever in the
     /// type being parsed it is: one written where an expression goes.
     var optionalsTouch: Bool = false
+
+    /// Whether the type being parsed is a pattern's, 'is B', where a '|' may
+    /// start the next alternative instead of going on with a union type.
+    var inPatternType: Bool = false
 
     /// How many of the diagnostics are warnings, which take no error's place.
     var warned: Int = 0
@@ -422,13 +447,36 @@ public final class Parser {
     /// At a link past 'maxChain': says so, and skips the rest of the
     /// expression, up to what ends it.
     fn skipLongChain() {
+        reportLongChain()
+        skipToChainEnd({ kind in kind == .OpenBraceToken && self.noBrace })
+    }
+
+    /// The same in a type, 'A.B.C' or 'A | B | C', which ends at a '=', a
+    /// '{' or a '>' too.
+    fn skipLongTypeChain() {
+        reportLongChain()
+        skipToChainEnd({ Parser.endsTypeChain($0) })
+    }
+
+    static fn endsTypeChain(_ kind: SableKind) -> Bool {
+        return match kind {
+            case .OpenBraceToken, .EqualsToken, .FatArrowToken, .WhereKeyword, .InKeyword, .AsKeyword                               => true
+            case .GreaterToken, .GreaterGreaterToken, .GreaterEqualsToken, .GreaterGreaterEqualsToken, .ColonToken, .SemicolonToken => true
+            default                                                                                                                 => false
+        }
+    }
+
+    fn reportLongChain() {
         giveUpIfWrong()
         tooDeepCount += 1
         reportUnexpected(.ERR_NestedTooDeeply, "this is a chain of more than \(Parser.maxChain) operators, calls or members; the rest of it is not parsed")
+    }
+
+    fn skipToChainEnd(_ isEnd: (SableKind) -> Bool) {
         var depth = 0
         while !at(.EndOfFile) {
             let kind = currentKind
-            if depth == 0 && (atStatementStart || kind == .CommaToken || kind == .OpenBraceToken && noBrace) {
+            if depth == 0 && (atStatementStart || kind == .CommaToken || isEnd(kind)) {
                 return
             }
 
@@ -495,7 +543,7 @@ public final class Parser {
         reportedAt = -1
         missingAt = -1
         reportedTooDeep = false
-        errorLimit = kind == .CompoundType ? errors : -1
+        errorLimit = kind == .WhereConstraint ? -1 : errors
         deepest = nesting
         lowestRead = .max
         highestRead = -1
@@ -1149,7 +1197,14 @@ public final class Parser {
             return KeyPathExpressionSyntax.make(body: MemberAccessExpressionSyntax.make(expression: body, operatorToken: dot, name: parseSimpleName(true)))
         }
 
+        var links = 0
         while (at(.DotToken) || at(.QuestionDotToken)) && !atStatementStart {
+            links += 1
+            if links > Parser.maxChain {
+                skipLongChain()
+                break
+            }
+
             let op = eatToken()
             body = Parser.isTupleIndexPath(current) ? parseTupleIndexPath(body, op) : MemberAccessExpressionSyntax.make(expression: body, operatorToken: op, name: parseSimpleName(true))
         }
@@ -1404,7 +1459,8 @@ public final class Parser {
         }
     }
 
-    /// How far ahead to look for the '.self' of a metatype.
+    /// How far ahead to look for the '.self' of a metatype, outside of the
+    /// brackets on the way, which may hold any number of types.
     static let metatypeScanLimit: Int = 64
 
     /// Whether a compound type written where an expression goes starts here:
@@ -1426,8 +1482,27 @@ public final class Parser {
         var found = false
         var writesHeapArray = false
         var onlyType = false
-        for offset in 0..<Parser.metatypeScanLimit {
+        var depth = 0
+        var left = Parser.metatypeScanLimit
+        var hasAngles = false
+        var offset = -1
+        while left > 0 {
+            offset += 1
             let kind = peekKind(offset)
+            left -= depth == 0 ? 1 : 0
+            if kind == .OpenParenToken || kind == .OpenBracketToken {
+                depth += 1
+            } else if kind == .CloseParenToken || kind == .CloseBracketToken {
+                depth -= 1
+            }
+
+            // What the type would be in ends here, or goes on after it: the
+            // elements of a list are each asked about, and none reads on.
+            hasAngles = hasAngles || kind == .LessToken
+            if depth < 0 || depth == 0 && !hasAngles && (kind == .CommaToken || kind == .ColonToken) {
+                return false
+            }
+
             if (kind == .DotToken || kind == .QuestionDotToken) && (peekKind(offset + 1) == .SelfKeyword || onlyType) {
                 found = true
                 break
@@ -1680,12 +1755,11 @@ public final class Parser {
 
             // 'Box<Int> { … }' names a constructed type.
             if peekKind(offset) == .LessToken {
-                let past = skipBalancedAngles(offset)
-                if past < 0 {
+                guard let end = anglesEnd(offset) else {
                     return false
                 }
 
-                offset = past
+                offset = end + 1
             }
 
             if peekKind(offset) == .OpenBraceToken {
@@ -1705,27 +1779,57 @@ public final class Parser {
         }
     }
 
-    /// The offset past a balanced group of angle brackets, or -1.
-    fn skipBalancedAngles(_ offset: Int) -> Int {
-        var depth = 0
-        for i in offset..<offset + 64 {
-            let kind = peekKind(i)
-            if kind == .LessToken {
-                depth += 1
-            } else if kind == .GreaterToken {
-                depth -= 1
-            } else if kind == .GreaterGreaterToken {
-                depth -= 2
-            } else if kind == .EndOfFile || kind == .OpenBraceToken || kind == .SemicolonToken {
-                return -1
-            }
-
-            if depth <= 0 {
-                return i + 1
-            }
+    /// The offset of the '>' or '>>' that closes the '<' at an offset; none
+    /// where a brace, a ')' or ']' that opened before it, or the statement's
+    /// end comes first. One look answers for each '<' it goes past, so a
+    /// list of comparisons, none of which a '>' closes, is read once.
+    fn anglesEnd(_ offset: Int) -> Int? {
+        let start = index + offset
+        if angleEnds[start] == none {
+            scanAngles(start)
         }
 
-        return -1
+        guard let end = angleEnds[start] else {
+            return none
+        }
+
+        noteRead(end.at)
+        return end.closes ? end.at - index : none
+    }
+
+    /// Finds where the '<' at a place closes, and each within it.
+    fn scanAngles(_ start: Int) {
+        var open: Int[] = []
+        var brackets = 0
+        var at = start
+        while true {
+            let token = tokens[at]
+            let kind = token.syntaxKind
+            if kind == .LessToken {
+                open.append(at)
+            } else if kind == .GreaterToken || kind == .GreaterGreaterToken {
+                angleEnds[open.removeLast()] = GroupEnd(at: at, closes: true)
+                if kind == .GreaterGreaterToken && !open.isEmpty {
+                    angleEnds[open.removeLast()] = GroupEnd(at: at, closes: true)
+                }
+            } else if kind == .OpenParenToken || kind == .OpenBracketToken {
+                brackets += 1
+            } else if kind == .CloseParenToken || kind == .CloseBracketToken {
+                brackets -= 1
+            }
+
+            let stops = kind == .OpenBraceToken || kind == .CloseBraceToken || kind == .EndOfFile || token.terminatesStatement
+            if open.isEmpty || brackets < 0 || stops {
+                break
+            }
+
+            at += 1
+        }
+
+        readAgain += at - start + 1
+        for unclosed in open {
+            angleEnds[unclosed] = GroupEnd(at: at, closes: false)
+        }
     }
 
     fn parseFieldInitializer() -> GreenNode {

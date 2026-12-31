@@ -4,7 +4,7 @@ module Compiler.Syntax
 // test --doc' runs as tests with the file's imports. A block whose info string
 // says 'ignore' ('```sable ignore'), and one of another language, is not one.
 // What else the info string says after 'sable' is the example's: the systems
-// it is for, and when it is skipped (DocExamples, #665). And the text of a
+// it is for, and when it is skipped (DocExampleInfo, #665). And the text of a
 // declaration's doc comment, which hover, completion and 'sable doc' show: the
 // lines of both are read here, by one rule (#6226).
 
@@ -60,6 +60,151 @@ public struct DocComment {
 
         return lines[start...end].joined(separator: "\n")
     }
+}
+
+/// What an example's info string says after 'sable', read with the lexer's
+/// strings (#4362): 'ignore'; the systems it is for, 'os(macos, linux)', or
+/// is not for, '!os(windows)'; and when it is skipped, as '@test' says it,
+/// 'skip: "<why>"' or 'skip(if: <condition>, "<why>")'.
+public struct DocExampleInfo {
+    public private(set) var isIgnored: Bool = false
+
+    /// The systems named, and whether it is for all but those.
+    public private(set) var systems: (names: String[], negated: Bool)? = none
+
+    /// The '@test' option that skips it, as written.
+    public private(set) var skip: String? = none
+
+    /// The first thing wrong with it, and where in the text.
+    public private(set) var problem: (span: TextSpan, message: String)? = none
+
+    public init(_ text: String) {
+        let (green, diagnostics) = Lexer.tokenize(text, ParseOptions(targetOs: "", targetArch: ""))
+        var tokens: (kind: U16, text: String, span: TextSpan)[] = []
+        var end = 0
+        for token in green {
+            let start = end + token.leadingWidth
+            end += token.width
+            if token.kind != SableKind.EndOfFile.raw {
+                tokens.append((kind: token.kind, text: token.text, span: TextSpan(from: start, to: end - token.trailingWidth)))
+            }
+        }
+
+        if let wrong = diagnostics.first {
+            problem = (span: wrong.span, message: wrong.message)
+        }
+
+        var i = 0
+        while i < tokens.count {
+            let word = tokens[i]
+            let negated = word.kind == SableKind.BangToken.raw && i + 1 < tokens.count && tokens[i + 1].text == "os"
+            let at = negated ? i + 1 : i
+            let next = at + 1 < tokens.count ? tokens[at + 1].kind : SableKind.EndOfFile.raw
+            if tokens[at].text == "ignore" {
+                isIgnored = true
+                i = at + 1
+                continue
+            }
+
+            let isSkip = tokens[at].text == "skip"
+            if isSkip && next == SableKind.ColonToken.raw && at + 2 < tokens.count && tokens[at + 2].kind == SableKind.StringLiteralToken.raw {
+                take(skip: TextSpan(from: word.span.start, to: tokens[at + 2].span.end), text)
+                i = at + 3
+                continue
+            }
+
+            guard isSkip || tokens[at].text == "os", next == SableKind.OpenParenToken.raw else {
+                let message = isSkip
+                    ? "'skip' says why the example is skipped: 'skip: \"…\"' or 'skip(if: …, \"…\")'"
+                    : tokens[at].text == "os"
+                    ? "'os' names the systems the example is for: 'os(macos, linux)', or '!os(windows)'"
+                    : "'\(word.text)' is nothing an example's info string says: 'ignore', 'os(…)', '!os(…)', 'skip: \"…\"' or 'skip(if: …, \"…\")'"
+                report(word.span, message)
+                return
+            }
+
+            // To the parenthesis that closes it.
+            var depth = 0
+            var close = at + 1
+            while close < tokens.count {
+                if tokens[close].kind == SableKind.OpenParenToken.raw {
+                    depth += 1
+                } else if tokens[close].kind == SableKind.CloseParenToken.raw {
+                    depth -= 1
+                    if depth == 0 {
+                        break
+                    }
+                }
+
+                close += 1
+            }
+
+            if close == tokens.count {
+                report(tokens[at + 1].span, "'\(tokens[at].text)(' is not closed: there is no ')'")
+                return
+            }
+
+            if isSkip {
+                take(skip: TextSpan(from: word.span.start, to: tokens[close].span.end), text)
+            } else {
+                take(systems: tokens[(at + 2)..<close].map({ (text: $0.text, span: $0.span) }), negated, word.span)
+            }
+
+            i = close + 1
+        }
+    }
+
+    mutating fn report(_ span: TextSpan, _ message: String) {
+        if problem == none {
+            problem = (span: span, message: message)
+        }
+    }
+
+    mutating fn take(skip span: TextSpan, _ text: String) {
+        if skip != none {
+            report(span, "'skip' is said twice")
+        }
+
+        skip = span.of(text)
+    }
+
+    /// The names between 'os(' and ')', with a comma between two.
+    mutating fn take(systems written: (text: String, span: TextSpan)[], _ negated: Bool, _ at: TextSpan) {
+        if systems != none {
+            report(at, "'os' is said twice")
+        }
+
+        var names: String[] = []
+        for (i, part) in written.enumerated() {
+            if i % 2 == 1 {
+                if part.text != "," {
+                    report(part.span, "expected ',' or ')' after '\(written[i - 1].text)'")
+                }
+            } else if ParseOptions.systems.contains(part.text) {
+                names.append(part.text)
+            } else {
+                report(part.span, "'\(part.text)' is no system: \(ParseOptions.systems.joined(separator: ", "))")
+            }
+        }
+
+        if written.isEmpty {
+            report(at, "'os()' names no system: \(ParseOptions.systems.joined(separator: ", "))")
+        }
+
+        systems = (names: names, negated: negated)
+    }
+}
+
+/// An example of a doc comment.
+public struct DocExample {
+    /// The file's line its code starts on, from 1; its fence is on the one
+    /// before.
+    public let line: Int
+    public let code: String
+    public let info: DocExampleInfo
+
+    /// How many bytes of the fence's line come before what 'info' was read of.
+    public let column: Int
 }
 
 /// The examples of doc comments.
@@ -183,19 +328,17 @@ public struct DocExampleBlocks {
     public static fn codes(in root: SyntaxNode) -> String[] {
         var found: String[] = []
         for comment in DocExampleBlocks.comments(of: root) {
-            for (_, code, _) in DocExampleBlocks.examples(comment) {
-                found.append(code)
+            for example in DocExampleBlocks.examples(comment) {
+                found.append(example.code)
             }
         }
 
         return found
     }
 
-    /// The examples of a doc comment: the line each one's code starts on,
-    /// from 1, the code, and what its info string says after 'sable'
-    /// ('```sable os(macos, linux)': ' os(macos, linux)').
-    public static fn examples(_ comment: DocComment) -> (line: Int, code: String, info: String)[] {
-        var found: (line: Int, code: String, info: String)[] = []
+    /// The examples of a doc comment, in order, but those to be ignored.
+    public static fn examples(_ comment: DocComment) -> DocExample[] {
+        var found: DocExample[] = []
         let lines = comment.lines
         var i = 0
         while i < lines.count {
@@ -205,14 +348,9 @@ public struct DocExampleBlocks {
                 continue
             }
 
-            let written = String(text.dropFirst(3)).trimmed()
-            var info: String[] = []
-            for word in written.split(separator: ' ') {
-                if !word.isEmpty {
-                    info.append(String(word))
-                }
-            }
-
+            let written = text.dropFirst(3).trimmed().toString()
+            let isSable = written == "sable" || written.hasPrefix("sable ") || written.hasPrefix("sable\t")
+            let column = lines[i].prefix + lines[i].text.trimmedEnd().utf8Count - (written.utf8Count - 5)
             let code = TextBuilder()
             let first = lines[i].line + 1
             i += 1
@@ -222,8 +360,11 @@ public struct DocExampleBlocks {
                 i += 1
             }
 
-            if !info.isEmpty && info[0] == "sable" && !info.contains("ignore") {
-                found.append((line: first, code: code.build(), info: String(written.dropFirst(5))))
+            if isSable {
+                let info = DocExampleInfo(Lexer.slice(written, 5, written.utf8Count))
+                if !info.isIgnored || info.problem != none {
+                    found.append(DocExample(line: first, code: code.build(), info: info, column: column))
+                }
             }
 
             i += 1

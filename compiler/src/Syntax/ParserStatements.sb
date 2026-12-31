@@ -186,9 +186,10 @@ extension Parser {
                 return FallthroughStatementSyntax.make(fallthroughKeyword: fallthroughKeyword, semicolonToken: tryEatToken(.SemicolonToken))
             }
             // A declaration used as a statement: a nested function or type.
-            case .FnKeyword, .StructKeyword, .ClassKeyword, .ActorKeyword, .ProtocolKeyword, .UnionKeyword, .EnumKeyword, .ExtensionKeyword, .AliasKeyword, .TypealiasKeyword, .ConstKeyword => {
+            case .FnKeyword, .StructKeyword, .ClassKeyword, .ActorKeyword, .ProtocolKeyword, .UnionKeyword, .EnumKeyword, .ExtensionKeyword, .AliasKeyword, .TypealiasKeyword => {
                 return DeclarationStatementSyntax.make(declaration: parseMemberDeclaration(.list([]), isFree: true))
             }
+            case .ConstKeyword where pastModifiers(0) == 0 => return DeclarationStatementSyntax.make(declaration: parseMemberDeclaration(.list([]), isFree: true))
             // Attributes on a local ('@marked var x = 0', which the binder
             // refuses: a local takes none), or on a nested declaration.
             case .AtToken => {
@@ -229,7 +230,7 @@ extension Parser {
 
         // 'unsafe fn' in a body: a local function the caller must vouch for.
         if kind == .UnsafeKeyword {
-            if isUnsafeFunctionModifier() {
+            if pastModifiers(0) > 0 {
                 return DeclarationStatementSyntax.make(declaration: parseMemberDeclaration(.list([]), isFree: true))
             }
 
@@ -243,7 +244,7 @@ extension Parser {
             return ComptimeStatementSyntax.make(comptimeKeyword: comptimeKeyword, body: parseBlock())
         }
 
-        if SyntaxFacts.canName(kind) && peekKind(1) == .ColonToken && Parser.isLabelTarget(peekKind(2)) {
+        if isLabel(0) {
             let label = eatToken()
             let colon = eatToken(.ColonToken)
             return LabeledStatementSyntax.make(label: label, colonToken: colon, statement: parseStatement())
@@ -271,20 +272,13 @@ extension Parser {
     /// line is an expression ('open(path)' above 'class C'). But 'final' and
     /// 'abstract', which a local class may have, lead to one on the next line.
     fn localDeclarationAfterModifiers() -> SableKind? {
+        let end = pastModifiers(0)
         var offset = 0
         var soft = false
         var broken = false
-        while true {
+        while offset < end {
             let kind = peekKind(offset)
-            var length = modifierLength(offset)
-            if length == 0 {
-                if kind != .UnsafeKeyword && !(kind == .ConstKeyword && peekKind(offset + 1) == .FnKeyword) {
-                    break
-                }
-
-                length = 1
-            }
-
+            let length = kind == .UnsafeKeyword || kind == .ConstKeyword ? 1 : modifierLength(offset)
             let applies = kind == .FinalKeyword || kind == .AbstractKeyword
             soft = soft || (SyntaxFacts.isSoftKeyword(kind) && !applies)
             // A soft keyword's line break ends the statement (the lexer's
@@ -324,9 +318,11 @@ extension Parser {
     fn parseModifiedLocalDeclaration(_ attributes: GreenNode, _ declared: SableKind) -> GreenNode {
         let variable = declared == .LetKeyword || declared == .VarKeyword
         var modifiers: GreenNode[] = []
+        var before: (SableKind, String?)[] = []
         var asyncKeyword: GreenNode? = none
         var overridable: SableKind? = none
-        while !at(declared) && !at(.EndOfFile) {
+        let end = index + pastModifiers(0)
+        while index < end {
             if isSealedClass(0) {
                 modifiers.append(eatSealed())
                 continue
@@ -338,11 +334,14 @@ extension Parser {
                 continue
             }
 
-            let written = peekKind(1) == .OpenParenToken && peekKind(3) == .CloseParenToken ? 4 : 1
-            if let why = Parser.localModifierRefusal(kind, variable) {
+            let taken = modifierLength(0)
+            let written = taken == 0 ? 1 : taken
+            if let why = ModifierTable.refusal(kind, argument: modifierArgument, on: Parser.modifiedKind(declared), in: .Local) ?? ModifierTable.conflict(kind, argument: modifierArgument, with: before) {
                 skipModifier(written, why)
                 continue
             }
+
+            before.append((kind, modifierArgument))
 
             if let why = finalRefusal(&overridable) {
                 skipModifier(1, why)
@@ -361,49 +360,23 @@ extension Parser {
         return DeclarationStatementSyntax.make(declaration: parseDeclaration(attributes, .list(modifiers), isFree: true))
     }
 
-    /// Why a modifier does not apply to a local declaration, or none where it
-    /// does: 'final class', 'unsafe fn' and 'async fn' in a body.
-    static fn localModifierRefusal(_ kind: SableKind, _ variable: Bool) -> String? {
-        let word = kind.text ?? "\(kind)"
-        return match kind {
-            case .PublicKeyword, .PackageKeyword, .InternalKeyword, .PrivateKeyword, .OpenKeyword                                                       => "'\(word)' does not apply to a local declaration: one in a body is seen only there, so it has no access level"
-            case .StaticKeyword                                                                                                                         => "'static' does not apply to a local declaration: it belongs to no type"
-            case .OverrideKeyword, .RequiredKeyword, .ConvenienceKeyword, .MutatingKeyword, .NonmutatingKeyword, .NonisolatedKeyword, .ConsumingKeyword => "'\(word)' does not apply to a local declaration: it marks a member of a type"
-            case .LazyKeyword, .WeakKeyword, .UnownedKeyword                                                                                            => "'\(word)' does not apply to a local declaration: it marks a stored property of a type"
-            default                                                                                                                                     => variable ? "'\(word)' does not apply to a local variable" : none
+    /// What a declaration's keyword declares, for the table of modifiers.
+    static fn modifiedKind(_ declared: SableKind) -> ModifiedKind {
+        return match declared {
+            case .LetKeyword                                       => .Let
+            case .VarKeyword                                       => .Var
+            case .FnKeyword                                        => .Function
+            case .SubscriptKeyword                                 => .Subscript
+            case .OperatorKeyword, .PrefixKeyword, .PostfixKeyword => .Operator
+            case .ConstKeyword                                     => .Constant
+            case .AliasKeyword, .TypealiasKeyword                  => .Alias
+            case .ClassKeyword                                     => .Class
+            default                                                => .OtherType
         }
     }
 
-    /// Why a modifier does not apply to an operator or a subscript, or
-    /// 'async' to a property or a global (#2612), where that is what the
-    /// modifiers lead to, or none where it does: it would do nothing (#2517).
-    static fn operatorModifierRefusal(_ kind: SableKind, _ declared: SableKind, takesArgument: Bool) -> String? {
-        let word = kind.text ?? "\(kind)"
-        if kind == .AsyncKeyword && (declared == .LetKeyword || declared == .VarKeyword) {
-            return "'async' does not apply to a property or a global: 'async let' starts a child task, in a body; a getter that waits is written '{ async get { … } }'"
-        }
-
-        let isSubscript = declared == .SubscriptKeyword
-        guard isSubscript || declared == .OperatorKeyword || declared == .PrefixKeyword || declared == .PostfixKeyword else {
-            return none
-        }
-
-        let what = isSubscript ? "a subscript" : "an operator"
-        let isAccess = kind == .PublicKeyword || kind == .PackageKeyword || kind == .InternalKeyword || kind == .PrivateKeyword
-        if isAccess && takesArgument && !isSubscript {
-            return "'\(word)(set)' does not apply to an operator: it has no 'set'"
-        }
-
-        return match kind {
-            case .AsyncKeyword                                                   => "'async' does not apply to \(what): its uses do not wait for it; write an 'async fn'"
-            case .MutatingKeyword, .NonmutatingKeyword                           => "'\(word)' does not apply to \(what): \(isSubscript ? "its 'get' only reads the value and its 'set' may change it" : "it is static, so it has no 'self' to change")"
-            case .ConsumingKeyword                                               => "'consuming' does not apply to \(what): it marks a method that takes the value it is called on"
-            case .RequiredKeyword, .ConvenienceKeyword                           => "'\(word)' does not apply to \(what): it marks an initializer"
-            case .LazyKeyword, .WeakKeyword, .UnownedKeyword                     => "'\(word)' does not apply to \(what): it marks a stored property"
-            case .OpenKeyword, .FinalKeyword, .OverrideKeyword, .AbstractKeyword => isSubscript ? none : "'\(word)' does not apply to an operator: it is static, so no subclass overrides it"
-            default                                                              => none
-        }
-    }
+    /// The word in parentheses after the modifier here, 'private(set)'.
+    var modifierArgument: String? => modifierLength(0) == 4 ? peek(2).text : none
 
     /// Reports a modifier that does not apply, 'length' tokens of it, with a
     /// fix that removes it, and skips it: what it is written on is read
@@ -431,15 +404,21 @@ extension Parser {
         return Parser.canStartExpression(kind) || (at(.UnderscoreToken) && peekKind(1) == .EqualsToken) || Parser.isPrefixOperator(kind) || Parser.isRangeOperator(kind) || atCompoundTypeExpression()
     }
 
-    /// Whether a label before a statement of this kind is read as one: a
-    /// loop's, or what a 'break' might be meant to leave, which binding
-    /// refuses (Binder.bindLabeled).
-    static fn isLabelTarget(_ kind: SableKind) -> Bool {
-        return match kind {
-            case .ForKeyword, .WhileKeyword, .RepeatKeyword                             => true
-            case .DoKeyword, .OpenBraceToken, .IfKeyword, .SwitchKeyword, .MatchKeyword => true
-            default                                                                     => false
+    /// Whether a name and a ':' at an offset label the statement after them,
+    /// in a body and at the top level of a file, where 'x: F32' is a field: a
+    /// loop, or what a 'break' might be meant to leave, which binding refuses
+    /// (Binder.bindLabeled). No type begins with one of these.
+    fn isLabel(_ offset: Int) -> Bool {
+        if isLoopLabel(offset) {
+            return true
         }
+
+        if !SyntaxFacts.canName(peekKind(offset)) || peekKind(offset + 1) != .ColonToken {
+            return false
+        }
+
+        let labeled = peekKind(offset + 2)
+        return labeled == .OpenBraceToken || labeled == .IfKeyword || labeled == .SwitchKeyword || labeled == .MatchKeyword
     }
 
     fn parseLocalDeclaration(_ attributes: GreenNode, _ asyncKeyword: GreenNode?, _ usingKeyword: GreenNode?) -> GreenNode {
@@ -677,7 +656,7 @@ extension Parser {
         var moduleDeclaration: GreenNode? = none
         if at(.ModuleKeyword) {
             let moduleKeyword = eatToken()
-            moduleDeclaration = ModuleDeclarationSyntax.make(attributes: attributes, moduleKeyword: moduleKeyword, name: parseTypeName())
+            moduleDeclaration = ModuleDeclarationSyntax.make(attributes: attributes, moduleKeyword: moduleKeyword, name: parseModuleName())
             attributes = .list([])
         }
 
@@ -686,18 +665,18 @@ extension Parser {
             imports.append(parseImportDeclaration())
         }
 
+        let members = parseMembers(attributes, { pending in self.parseTopLevelMember(pending) }, .EndOfFile, .TopLevel)
+        let eof = eatToken()
+        if !Parser.holdsStatements(members) {
+            return CompilationUnitSyntax.make(moduleName: moduleDeclaration, imports: .list(imports), members: members, endOfFileToken: eof)
+        }
+
         var start = moduleDeclaration?.width ?? 0
         for declaration in imports {
             start += declaration.width
         }
 
-        let members = parseMembers(attributes, { pending in self.parseTopLevelMember(pending) }, .EndOfFile, .TopLevel)
-        let eof = eatToken()
-        if !Parser.holdsStatements(members) {
-            reportStraySemicolons(members, start)
-            return CompilationUnitSyntax.make(moduleName: moduleDeclaration, imports: .list(imports), members: members, endOfFileToken: eof)
-        }
-
+        checkDeclarationEnds(members, start)
         return CompilationUnitSyntax.make(moduleName: moduleDeclaration, imports: .list(imports), members: Parser.topLevelBindings(members), endOfFileToken: eof)
     }
 
@@ -709,16 +688,20 @@ extension Parser {
         // 'async let' starts a child task: a statement, as no global is one.
         if at(.AsyncKeyword) && (peekKind(1) == .LetKeyword || peekKind(1) == .VarKeyword) {
             let asyncKeyword = eatToken()
-            return TopLevelStatementSyntax.make(statement: parseLocalDeclaration(leading, asyncKeyword, none))
+            return parseTopLevelStatement({ self.parseLocalDeclaration(leading, asyncKeyword, none) })
         }
 
         if leading.slotCount > 0 || !atTopLevelStatement() {
             return parseMemberDeclaration(leading, isFree: true)
         }
 
+        return parseTopLevelStatement({ self.parseStatement() })
+    }
+
+    fn parseTopLevelStatement(_ parse: () -> GreenNode) -> GreenNode {
         let reported = diagnostics.count - warned
         let before = index
-        let statement = parseStatement()
+        let statement = parse()
 
         // Two statements on one line need a ';' between them, as in a block;
         // a token nothing could start ('let a = _') was reported already.
@@ -733,14 +716,64 @@ extension Parser {
         return TopLevelStatementSyntax.make(statement: statement)
     }
 
+    /// Reports each declaration of a file that holds statements which another
+    /// member follows on its line with no ';' between them (S1010), as
+    /// parseTopLevelStatement does a statement, unless it ends on a '}' or an
+    /// error was said of it or of what follows. Told from the members, as
+    /// whether a file's 'let' is a statement is known only once all are read.
+    fn checkDeclarationEnds(_ members: GreenNode, _ start: Int) {
+        var errors = diagnostics.items.filter({ $0.severity == .Error }).map({ $0.span.start })
+        errors.sort()
+        var error = 0
+        var at = start
+        var before: GreenNode? = none
+        var beforeAt = start
+        for i in 0..<members.slotCount {
+            guard let member = members.slot(i), member.width > 0 else {
+                continue
+            }
+
+            if let previous = before, !previous.isKind(.TopLevelStatement), let last = Parser.outerToken(previous, last: true), let first = Parser.outerToken(member, last: false), !last.terminatesStatement {
+                while error < errors.count && errors[error] < beforeAt {
+                    error += 1
+                }
+
+                let place = at + first.leadingTriviaWidth
+                let isEnded = last.isKind(.CloseBraceToken) || last.isKind(.SemicolonToken) || first.isKind(.SemicolonToken)
+                if !isEnded && !first.isKind(.BadToken) && !(error < errors.count && errors[error] <= place) {
+                    diagnostics.error(.ERR_ExpectedStatementEnd, TextSpan(start: place, length: first.text.utf8Count), "expected a new line or ';' before '\(first.text)'")
+                }
+            }
+
+            before = member
+            beforeAt = at
+            at += member.width
+        }
+    }
+
+    /// The first or the last token of a node that takes a byte.
+    static fn outerToken(_ node: GreenNode, last: Bool) -> GreenNode? {
+        var at: GreenNode? = node
+        while let here = at, !here.isToken {
+            at = none
+            for i in 0..<here.slotCount {
+                if let child = here.slot(last ? here.slotCount - 1 - i : i), child.width > 0 {
+                    at = child
+                    break
+                }
+            }
+        }
+
+        return at
+    }
+
     /// Whether what follows at the top level of a file is a statement rather
     /// than a declaration: it starts with neither a declaration's keyword,
     /// a modifier nor an attribute, and is not the terse field 'x: F32'
     /// ('outer: for' is a labeled loop). A 'let' or 'var' is parsed as a
     /// declaration here, and made a statement once the file is known to
-    /// hold statements (topLevelBindings). A ';' is an empty statement, and
-    /// an error where the file turns out to hold no other
-    /// (reportStraySemicolons).
+    /// hold statements (topLevelBindings). A ';' is an empty statement,
+    /// which makes no file a program's (holdsStatements).
     fn atTopLevelStatement() -> Bool {
         if atSoftKeywordAsValue() {
             return true
@@ -756,19 +789,14 @@ extension Parser {
             case .InitKeyword, .DeinitKeyword, .SubscriptKeyword, .OperatorKeyword, .PrefixKeyword, .PostfixKeyword                         => return false
             case .ImportKeyword, .ModuleKeyword, .AtToken, .CaseKeyword, .DefaultKeyword, .ElseKeyword, .CatchKeyword, .WhereKeyword        => return false
             case .CloseBraceToken, .CloseParenToken, .CloseBracketToken, .BadToken, .EndOfFile                                              => return false
-            case let kind where SyntaxFacts.canName(kind) && peekKind(1) == .ColonToken                                                     => return atTopLevelLabel()
+            case let kind where SyntaxFacts.canName(kind) && peekKind(1) == .ColonToken                                                     => return isLabel(0)
             default                                                                                                                         => return true
         }
     }
 
-    /// Whether the name here and the ':' after it label a loop, or a 'do',
-    /// whose label is an error of its own (S3681).
-    fn atTopLevelLabel() -> Bool {
-        return isLoopLabel(0)
-    }
-
     /// Whether what is at an offset labels a loop or a 'do', none of which
-    /// begins a value: 'outer: for'.
+    /// begins a value: 'outer: for'. Where a value may come after the ':', in
+    /// 'Point { x: { 1 } }', only this tells the label.
     fn isLoopLabel(_ offset: Int) -> Bool {
         if !SyntaxFacts.canName(peekKind(offset)) || peekKind(offset + 1) != .ColonToken {
             return false
@@ -791,7 +819,7 @@ extension Parser {
         let next = peekKind(1)
         let isModifier = Parser.isModifier(kind)
         if next == .ColonToken {
-            return atTopLevelLabel()
+            return isLabel(0)
         }
 
         if !isModifier && kind != .PrefixKeyword && kind != .PostfixKeyword && kind != .ComptimeKeyword && kind != .AssociatedtypeKeyword {
@@ -817,19 +845,16 @@ extension Parser {
 
     /// Whether a declaration comes after the modifiers here.
     fn modifiersLeadToDeclaration() -> Bool {
-        var offset = 0
-        while true {
-            let length = modifierLength(offset)
-            if length == 0 {
-                break
-            }
+        let offset = pastModifiers(0)
+        return beginsDeclaration(offset) || peekKind(offset) == .ConstKeyword
+    }
 
-            offset += length
-        }
-
+    /// Whether a declaration's keyword is at an offset, but for 'const',
+    /// which is a modifier too.
+    fn beginsDeclaration(_ offset: Int) -> Bool {
         return match peekKind(offset) {
             case .FnKeyword, .StructKeyword, .ClassKeyword, .ActorKeyword, .ProtocolKeyword, .UnionKeyword, .EnumKeyword, .ExtensionKeyword => true
-            case .AliasKeyword, .TypealiasKeyword, .AssociatedtypeKeyword, .ConstKeyword, .LetKeyword, .VarKeyword, .UnsafeKeyword          => true
+            case .AliasKeyword, .TypealiasKeyword, .AssociatedtypeKeyword, .LetKeyword, .VarKeyword                                         => true
             case .InitKeyword, .DeinitKeyword, .SubscriptKeyword, .OperatorKeyword                                                          => true
             case .PrefixKeyword, .PostfixKeyword                                                                                            => peekKind(offset + 1) == .OperatorKeyword
             default                                                                                                                         => false
@@ -851,23 +876,6 @@ extension Parser {
     /// Whether a member of a file is a ';' on its own.
     static fn isStraySemicolon(_ member: GreenNode) -> Bool {
         return member.isKind(.TopLevelStatement) && (member.slot(0)?.isKind(.EmptyStatement) ?? false)
-    }
-
-    /// Among declarations alone a ';' separates nothing, as among a type's
-    /// members: each is no declaration.
-    fn reportStraySemicolons(_ members: GreenNode, _ start: Int) {
-        var at = start
-        for i in 0..<members.slotCount {
-            guard let member = members.slot(i) else {
-                continue
-            }
-
-            if Parser.isStraySemicolon(member) {
-                diagnostics.error(.ERR_ExpectedDeclaration, TextSpan(start: at + member.leadingWidth, length: 1), "expected a declaration but found ';'")
-            }
-
-            at += member.width
-        }
     }
 
     /// The members of a file that holds statements, its 'let' and 'var'
@@ -915,7 +923,7 @@ extension Parser {
     fn parseImportDeclaration() -> GreenNode {
         let publicKeyword = tryEatToken(.PublicKeyword)
         let importKeyword = eatToken(.ImportKeyword)
-        let name = parseTypeName()
+        let name = parseModuleName()
         var items: GreenNode? = none
         if at(.DotToken) && peekKind(1) == .OpenBraceToken {
             let dot = eatToken()
@@ -988,7 +996,40 @@ extension Parser {
     }
 
     fn atModifier() -> Bool {
-        return modifierLength(0) > 0 || isConstFunctionModifier() || isUnsafeFunctionModifier()
+        return pastModifiers(0) > 0
+    }
+
+    /// The offset past the modifiers that start at an offset, in any order.
+    /// 'const' and 'unsafe' are among them where a declaration comes after
+    /// them all, 'const static fn' and 'unsafe const init'; otherwise the last
+    /// 'const' declares a constant, 'static const lazy = 1', and an 'unsafe'
+    /// is one only before another modifier, and not a block's.
+    fn pastModifiers(_ start: Int) -> Int {
+        var offset = start
+        var constant: Int? = none
+        var block: Int? = none
+        while true {
+            let kind = peekKind(offset)
+            if kind == .ConstKeyword {
+                constant = offset
+                offset += 1
+            } else if kind == .UnsafeKeyword {
+                if block == none && !Parser.isModifier(peekKind(offset + 1)) {
+                    block = offset
+                }
+
+                offset += 1
+            } else {
+                let length = modifierLength(offset)
+                if length == 0 {
+                    break
+                }
+
+                offset += length
+            }
+        }
+
+        return beginsDeclaration(offset) ? offset : constant ?? block ?? offset
     }
 
     /// How many tokens a modifier at an offset is: four with its argument,
@@ -1046,19 +1087,20 @@ extension Parser {
             return .list([])
         }
 
-        // An operator or a subscript these lead to takes few of them, and a
-        // property all but 'async'.
-        var declaredAt = 0
-        while modifierLength(declaredAt) > 0 {
-            declaredAt += modifierLength(declaredAt)
-        }
-
-        let declared = peekKind(declaredAt)
+        // What an operator or a subscript these lead to takes in no place is
+        // skipped here, and a property's 'async'; declaring checks the rest,
+        // as it knows the place (Compilation.checkModifiers).
+        let past = pastModifiers(0)
+        let kind = Parser.modifiedKind(peekKind(past))
+        let isSkipped = kind == .Operator || kind == .Subscript
+        let end = index + past
         var items: GreenNode[] = []
         var overridable: SableKind? = none
-        while atModifier() {
-            let length = modifierLength(0)
-            if let why = Parser.operatorModifierRefusal(currentKind, declared, takesArgument: length == 4) {
+        while index < end {
+            // 'const' and 'unsafe' are one token each.
+            let taken = modifierLength(0)
+            let length = taken == 0 ? 1 : taken
+            if isSkipped || currentKind == .AsyncKeyword && kind.isVariable, let why = ModifierTable.refusal(currentKind, argument: modifierArgument, on: kind, in: .Class) {
                 skipModifier(length, why)
                 continue
             }
@@ -1111,24 +1153,6 @@ extension Parser {
         return overridable == .AbstractKeyword
             ? "'final' does not apply beside 'abstract': what is 'abstract' is left to subclasses, and 'final' allows none"
             : "'final' does not apply beside 'open': 'open' lets other modules subclass or override it, and 'final' lets none"
-    }
-
-    /// 'const fn', 'const init', 'const subscript' and, of a computed
-    /// property, 'const var'.
-    fn isConstFunctionModifier() -> Bool {
-        return at(.ConstKeyword) && (peekKind(1) == .FnKeyword || peekKind(1) == .InitKeyword || peekKind(1) == .VarKeyword || peekKind(1) == .SubscriptKeyword)
-    }
-
-    /// 'unsafe fn', 'unsafe static fn', 'unsafe init', 'unsafe var': where a
-    /// function, an initializer, a variable or another modifier follows it,
-    /// not a brace.
-    fn isUnsafeFunctionModifier() -> Bool {
-        if !at(.UnsafeKeyword) {
-            return false
-        }
-
-        let next = peekKind(1)
-        return next == .FnKeyword || next == .InitKeyword || next == .VarKeyword || next == .LetKeyword || Parser.isModifier(next) || (next == .ConstKeyword && peekKind(2) == .FnKeyword)
     }
 
     static fn isModifier(_ kind: SableKind) -> Bool {
@@ -1213,6 +1237,7 @@ extension Parser {
         }
 
         if pending.slotCount > 0 {
+            reportNothingDeclared(pending)
             items.append(IncompleteDeclarationSyntax.make(attributes: pending, modifiers: .list([])))
         }
 
@@ -1227,6 +1252,12 @@ extension Parser {
 
     /// A declaration whose attributes and modifiers are read.
     fn parseDeclaration(_ attributes: GreenNode, _ modifiers: GreenNode, isFree: Bool = false) -> GreenNode {
+        // 'fn f() { }; fn g() { }': the members with no separator of their
+        // own have one between them, as statements have.
+        if at(.SemicolonToken) && attributes.slotCount == 0 && modifiers.slotCount == 0 {
+            return EmptyDeclarationSyntax.make(semicolonToken: eatToken())
+        }
+
         // The terse field form inside a type body: 'x: F32', 'lazy: Bool'.
         if SyntaxFacts.canName(currentKind) && peekKind(1) == .ColonToken {
             return parseFieldDeclaration(attributes, modifiers, none)
@@ -1308,6 +1339,7 @@ extension Parser {
         }
 
         if attributes.slotCount > 0 || modifiers.slotCount > 0 {
+            reportNothingDeclared(modifiers.slotCount > 0 ? modifiers : attributes)
             return IncompleteDeclarationSyntax.make(attributes: attributes, modifiers: modifiers)
         }
 
@@ -1316,6 +1348,35 @@ extension Parser {
         }
 
         return IncompleteDeclarationSyntax.make(attributes: .list([]), modifiers: .list([]))
+    }
+
+    /// Says that a declaration is missing after the attributes or the
+    /// modifiers just read, at the last of them: what follows, which may be a
+    /// statement, is not said to be wrong too.
+    fn reportNothingDeclared(_ before: GreenNode) {
+        // Text skipped after them was said to be wrong already.
+        if reportedAt == index || missingAt == tokenPosition || !skipped.isEmpty {
+            return
+        }
+
+        // A modifier's argument, 'private(set)', is written with it.
+        let count = before.slotCount
+        let first = before.slot(count - 1)!.isKind(.CloseParenToken) ? count - 4 : count - 1
+        var width = 0
+        for i in first..<count {
+            width += before.slot(i)!.width
+        }
+
+        let last = before.slot(first)!
+        let text = Parser.textOf(last)
+        let start = tokenPosition - width + last.leadingWidth
+        // Nor is one that is wrong itself, '@ (x)'.
+        if let said = diagnostics.items.last, said.span.start >= start && said.span.start < tokenPosition {
+            return
+        }
+
+        diagnostics.error(.ERR_ExpectedDeclaration, TextSpan(start: start, length: text.utf8Count), "expected a declaration after '\(text)'")
+        reportedAt = index
     }
 
     fn parseFieldDeclaration(_ attributes: GreenNode, _ modifiers: GreenNode, _ keyword: GreenNode?) -> GreenNode {
@@ -1346,7 +1407,8 @@ extension Parser {
     }
 
     /// What separates the fields and the cases of a type's one-line body:
-    /// ',' or ';' (spec/SYNTAX.md §6).
+    /// ',' or ';' (spec/SYNTAX.md §6). After any other member a ';' is an
+    /// EmptyDeclaration.
     fn eatMemberSeparator() -> GreenNode? {
         return at(.CommaToken) || at(.SemicolonToken) ? eatToken() : none
     }
@@ -2076,7 +2138,7 @@ extension Parser {
 
     fn parseAccessor(ofSubscript: Bool) -> GreenNode {
         let attributes = parseAttributes()
-        if ofSubscript && at(.AsyncKeyword), let why = Parser.operatorModifierRefusal(currentKind, .SubscriptKeyword, takesArgument: false) {
+        if ofSubscript && at(.AsyncKeyword), let why = ModifierTable.refusal(currentKind, on: .Subscript, in: .Class) {
             skipModifier(1, why)
         }
 

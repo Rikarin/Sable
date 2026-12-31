@@ -47,3 +47,179 @@ fn aHoleALookaheadReadSaysItsErrorsOnce() {
     expect(parsed.diagnostics.count == 1)
     expect(parsed.diagnostics[0].span.start == 22)
 }
+
+/// Whether the text is one closure, with nothing wrong in it.
+fn onlyClosure(_ source: String) -> Bool {
+    let parsed = Parser.parsePiece(source, as: .Expression, .host)
+    return parsed.diagnostics.isEmpty && parsed.root.isKind(.BraceClosureExpression)
+}
+
+// A closure is told from a block, an array and a tuple however far it takes
+// to read what tells it (#2820).
+@test(arguments: [1, 15, 16, 40, 3_000])
+fn aClosureIsReadHoweverLongWhatComesBeforeItsBodyIs(_ count: Int) {
+    let names = (0..<count).map({ "p\($0)" })
+    let parameters = names.map({ "\($0): Int" }).joined(separator: ", ")
+    expect(onlyClosure("{ (\(parameters)) -> Int in p0 }"))
+    expect(onlyClosure("[\(names.joined(separator: ", "))] { p0 }"))
+    expect(onlyClosure("{ \(names.joined(separator: ", ")) in p0 }"))
+}
+
+// Where nothing closes a bracket, each around it is not looked through again.
+@test
+fn bracketsAreLookedThroughOnce() {
+    let deep = "[a, ".repeated(200)
+    let parser = Parser.over(deep + "b, ".repeated(20_000), .host)
+    _ = parser.parseExpression()
+    expect(parser.bracketEnds.count == 200)
+}
+
+// Nothing closes the '<' of a comparison, and each of a list was asked how
+// far its '>' is (#2826).
+@test
+fn comparisonsInAListAreReadOnce() {
+    let list = "[" + "a < b, ".repeated(32_000) + "]"
+    expect(readAgain(list) < 10 * 32_000)
+    expect(readAgain("f(" + "a < b, ".repeated(32_000) + "c)") < 10 * 32_000)
+    expect(readAgain("a < b && ".repeated(4_000) + "c") < 10 * 4_000)
+}
+
+/// Whether the parser takes the '<' after the first name for one that opens
+/// type arguments.
+fn opensTypeArguments(_ source: String) -> Bool {
+    var left = [Parser.parsePiece(source, as: .Expression, .host).root]
+    while let node = left.popLast() {
+        if node.isKind(.TypeArgumentList) {
+            return true
+        }
+
+        for i in 0..<node.slotCount {
+            if let child = node.slot(i) {
+                left.append(child)
+            }
+        }
+    }
+
+    return false
+}
+
+@test(arguments: [
+    ("f(a < b, c > (d))", true), ("f(a<-1, b>(c))", false), ("f<-1>(c)", true), ("[a < b, c]", false), ("[a < b, c > d]", false),
+    ("L<[String: Box<Int>]>()", true), ("L<(Int, B<U8>) -> B<Int>>()", true), ("L<(a, b)>(c)", true), ("L<(a)>(c)", false),
+    ("L<Int[4], U8[..8]>()", true), ("L<B<B<Int>>>()", true), ("L<Int??, 4>()", true), ("L<async () throws -> Int>()", true),
+    ("L<Int\n", false), ("(a < b\n) > (c)", false), ("L<Int,\n U8>()", true), ("L<\n Int\n>()", true), ("f(a < b) > (c)", false),
+])
+fn typeArgumentsAreToldFromComparisons(_ source: String, _ yes: Bool) {
+    expect(opensTypeArguments(source) == yes, "\(source)")
+}
+
+/// The codes of what is wrong in the text, read as a statement.
+fn statementErrors(_ source: String) -> String {
+    return Parser.parsePiece(source, as: .Statement, .host).diagnostics.map({ $0.code.id }).joined(separator: " ")
+}
+
+// Where a '{' opens a statement's body, a closure before it is one however
+// long it is (#6723): said once, and nothing after it.
+@test(arguments: [1, 84, 85, 86, 3_000])
+fn aClosureBeforeABodyIsOneHoweverLongItIs(_ terms: Int) {
+    let sum = "x + ".repeated(terms) + "x"
+    expect(statementErrors("if xs.contains { x in \(sum) > 3 } { }") == "S1020")
+    expect(statementErrors("while xs.contains { x in \(sum) > 3 } { }") == "S1020")
+    expect(statementErrors("match xs.map { x in \(sum) } { case _ => 1 }") == "S1020")
+    expect(statementErrors("for y in xs.map { x in \(sum) } { }") == "S1020")
+    expect(statementErrors("guard xs.contains { x in\n \(sum) > 3\n } else { return }") == "S1020")
+    // A body of as many tokens is one.
+    expect(statementErrors("if a { \(sum) }") == "")
+    expect(statementErrors("if a {\n \(sum) }") == "")
+}
+
+/// What reading the text as a statement reads again.
+fn statementReadAgain(_ source: String) -> Int {
+    let parser = Parser.over(source, .host)
+    _ = parser.parseStatement()
+    return parser.readAgain
+}
+
+// Of braces in braces, each may be a closure before a body: one look tells
+// all of them, on a line and, for a 'guard', over lines.
+@test(arguments: ["if f { ", "while f { ", "guard f { ", "guard f {\n", "if f { guard f { ", "match f { "])
+fn bracesBeforeABodyAreLookedThroughOnce(_ turn: String) {
+    let tail = "x + ".repeated(4_000) + "x"
+    let depth = 60 / turn.split(separator: '{').count
+    let open = turn.repeated(depth) + tail
+    expect(statementReadAgain(open) < 5 * 8_000, "unclosed")
+    expect(statementReadAgain(open + " }".repeated(turn.split(separator: '{').count * depth)) < 5 * 8_000, "closed")
+}
+
+/// Whether the text is one record literal, with nothing wrong in it.
+fn onlyRecord(_ source: String) -> Bool {
+    let parsed = Parser.parsePiece(source, as: .Expression, .host)
+    return parsed.diagnostics.isEmpty && parsed.root.isKind(.RecordExpression)
+}
+
+// So are a record literal's type arguments (#6724).
+@test(arguments: [1, 30, 31, 32, 3_000])
+fn aRecordLiteralIsOneHoweverLongItsTypeArgumentsAre(_ count: Int) {
+    let types = String[](repeating: "Int", count: count).joined(separator: ", ")
+    expect(onlyRecord("Box<(\(types))> { a: 1 }"))
+    expect(onlyRecord("Box<\(types)> { }"))
+    expect(onlyRecord("Box<\n    \(types)\n> { a: 1 }"))
+    expect(onlyRecord("Box<\(types), List<Set<Int>>>.Inner<(\(types)) -> Int> { a: 1 }"))
+}
+
+// Of lists in lists and of comparisons nothing closes, one look tells each.
+@test
+fn anglesAreLookedThroughOnce() {
+    let nested = "A<".repeated(100) + "(" + "Int, ".repeated(4_000) + "Int)" + ">".repeated(100)
+    expect(onlyRecord(nested + " { a: 1 }"))
+    expect(readAgain(nested + " { a: 1 }") < 10 * 8_000)
+    expect(readAgain("f(" + "a < b, ".repeated(4_000) + "c)") < 10 * 8_000)
+    expect(readAgain("(a < ".repeated(100) + "b, ".repeated(4_000) + "c") < 10 * 8_000)
+}
+
+// A comparison is asked about up to its statement's end, so that what comes
+// after is no part of what its parse read.
+@test
+fn aComparisonIsReadNoFurtherThanItsStatement() {
+    let read = ["<", "+"].map({ sign in
+        let parser = Parser.over("a \(sign) b\n" + "c\n".repeated(50) + "d > E { }\n", .host)
+        _ = parser.parseStatement()
+        return parser.highestRead
+    })
+
+    expect(read[0] == read[1])
+}
+
+// And the arguments of an accessor's attribute.
+@test(arguments: [1, 31, 32, 3_000])
+fn anAccessorsAttributeIsPassedHoweverLongItsArgumentsAre(_ count: Int) {
+    let numbers = String[](repeating: "1", count: count).joined(separator: ", ")
+    let text = "var x: Int = f { @inline(\(numbers)) get { 1 } }"
+    let short = Parser.over("var x: Int = f { @inline(1) get { 1 } }", .host)
+    let long = Parser.over(text, .host)
+    short.index = 6
+    long.index = 6
+    expect(short.isAccessorBlockAhead())
+    expect(long.isAccessorBlockAhead())
+    expect(long.readAgain <= 2 * count + 1)
+}
+
+/// The codes of what is wrong in the text, read as an expression.
+fn errors(_ source: String) -> String {
+    return Parser.parsePiece(source, as: .Expression, .host).diagnostics.map({ $0.code.id }).joined(separator: " ")
+}
+
+// A reserved word that names a closure's parameter is said to be one, once
+// (#6716).
+@test(arguments: [
+    "{ class in 1 }", "{ (class) in 1 }", "{ a, class in 1 }", "{ class, a in 1 }", "{ (class: Int) in 1 }", "{ (a: Int, for: Int) -> Int in 1 }",
+    "{ self in 1 }", "{ in, a in 1 }", "{ async, a in 1 }", "{ (inout) in 1 }", "{\n    class in\n    1\n}", "f { if in 1 }", "{ class: Int in 1 }",
+])
+fn aReservedWordAsAClosuresParameterIsSaidOnce(_ source: String) {
+    expect(errors(source) == "S1017", "\(source): \(errors(source))")
+}
+
+@test(arguments: ["{ async in 1 }", "{ () async throws in 1 }", "{ f(self, for: x) }", "{ f(in: x) }", "{ g(for: x, in: y) }", "{ `class` in 1 }"])
+fn aClosuresOwnWordsAreNoParameters(_ source: String) {
+    expect(errors(source) == "", "\(source): \(errors(source))")
+}

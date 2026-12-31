@@ -1,0 +1,118 @@
+module Main
+
+// What 'sable test' reports besides its text (Driver/JUnitReport.sb,
+// TrxReport.sb, TestEvents.sb): each read back with the library's own
+// reader. Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Sable.Serialize.Json
+import Sable.Serialize.Xml
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+
+fn reported(_ name: String, package: String = "", errors: String = "", output: String = "", tags: String[] = []) -> TestOutcome {
+    let test = TestEntry(index: 0, name: name, function: name, location: "tests/a & b.sb:12", traps: none, limit: none, tags: tags, suite: "Some", skip: none, group: none, serial: none, retries: 0)
+    var outcome = TestOutcome(test: test, started: true, status: errors.isEmpty ? 0 : 1, output: output, errors: errors, took: 1_234_567_800, limit: none, stuck: false)
+    outcome.saidEnd = true
+    outcome.saidFailed = !errors.isEmpty
+    outcome.package = package
+    return outcome
+}
+
+/// What no XML may have as it is, and what it may not have at all.
+fn awkward() -> TestOutcome[] {
+    var skipped = reported("Tests.skipped")
+    skipped.skipped = "no \"<db>\" & none\u{1}"
+    return [
+        reported("Tests.of(\"<a.b> & 'c'\u{1B}\")", errors: "expectation failed: a < b && \"x\u{0}\" (a.sb:1)\n", tags: ["slow & <big>"]),
+        skipped,
+        reported("Tests.prints", output: "one ]]> <two>\r\nthree\n"),
+    ]
+}
+
+fn begun() -> ZonedDateTime => (try! OffsetDateTime.parseRfc3339("2026-03-04T05:06:07.123456789+02:00")).zoned(in: .utc)
+
+@test
+fn jUnitsReportIsXmlWhateverTheTestsSay() throws {
+    let root = (try Xml.parse(try JUnitReport.text(awkward(), begun(), 2_000_000))).root
+    expect(root.name == "testsuites")
+    expect(root.attribute("tests") == "3")
+    expect(root.attribute("time") == "0.002000")
+    let suite = require(root.element("testsuite"))
+    expect(suite.attribute("name") == "Tests")
+    expect(suite.attribute("timestamp") == "2026-03-04T03:06:07")
+    expect(suite.attribute("time") == "3.703703")
+    let cases = suite.elements("testcase")
+    expect(cases[0].attribute("name") == "of(\"<a.b> & 'c'\u{FFFD}\")")
+    expect(cases[0].attribute("file") == "tests/a & b.sb")
+    expect(cases[0].attribute("line") == "12")
+    expect(cases[0].element("properties")?.element("property")?.attribute("value") == "slow & <big>")
+    expect((cases[0].element("failure")?.text ?? "").contains("a < b && \"x\u{FFFD}\" (a.sb:1)"))
+    expect(cases[1].element("skipped")?.attribute("message") == "no \"<db>\" & none\u{FFFD}")
+    expect(cases[2].element("system-out")?.text == "one ]]> <two>\nthree\n")
+}
+
+@test
+fn visualStudiosReportIsXmlWhateverTheTestsSay() throws {
+    let root = (try Xml.parse(try TrxReport.text(awkward(), begun(), 2_000_000))).root
+    expect(root.name == "TestRun")
+    expect(root.namespace == "http://microsoft.com/schemas/VisualStudio/TeamTest/2010")
+    // To the 100 ns .NET's times are kept in.
+    expect(root.element("Times")?.attribute("start") == "2026-03-04T03:06:07.1234567+00:00")
+    expect(root.element("Times")?.attribute("finish") == "2026-03-04T03:06:07.1254567+00:00")
+    let results = require(root.element("Results")).elements("UnitTestResult")
+    expect(results.map({ $0.attribute("outcome") ?? "" }) == ["Failed", "NotExecuted", "Passed"])
+    expect(results[0].attribute("testName") == "Tests.of(\"<a.b> & 'c'\u{FFFD}\")")
+    expect(results[0].attribute("duration") == "00:00:01.2345678")
+    expect(results[2].element("Output")?.element("StdOut")?.text == "one ]]> <two>\nthree\n")
+    let definitions = require(root.element("TestDefinitions")).elements("UnitTest")
+    expect(definitions.map({ $0.attribute("id") ?? "" }) == results.map({ $0.attribute("testId") ?? "" }))
+    expect(definitions[0].element("TestCategory")?.element("TestCategoryItem")?.attribute("TestCategory") == "slow & <big>")
+    expect(root.element("ResultSummary")?.element("Counters")?.attribute("executed") == "2")
+}
+
+/// The id is the same in every run, as readers match runs by it.
+@test
+fn theIdOfATestIsOfItsNameAndItsPackage() {
+    expect(TrxReport.id(reported("Tests.works")) == "1c5e5c9a-3d55-ca17-3651-471a9b2753fc")
+    expect(TrxReport.id(reported("Tests.works", package: "one")) != TrxReport.id(reported("Tests.works", package: "two")))
+}
+
+@test(arguments: [(0, "00:00:00"), (100, "00:00:00.0000001"), (3_723_000_000_000, "01:02:03"), (90_061_500_000_000, "1.01:01:01.5000000")])
+fn aDurationIsWrittenAsDotNetReadsIt(_ nanoseconds: Int, _ written: String) {
+    expect(TrxReport.duration(nanoseconds) == written)
+}
+
+/// Two members may have a module, and a test, of one name (#4333).
+@test
+fn aSuiteIsOfOneMember() throws {
+    let outcomes = [reported("Tests.works", package: "one"), reported("Tests.works", package: "two", errors: "no")]
+    let suites = (try Xml.parse(try JUnitReport.text(outcomes, begun(), 0))).root.elements("testsuite")
+    expect(suites.map({ $0.attribute("name") ?? "" }) == ["one/Tests", "two/Tests"])
+    expect(suites.map({ $0.attribute("failures") ?? "" }) == ["0", "1"])
+}
+
+@test
+fn anEventIsJsonWhateverTheTestSays() throws {
+    var outcomes = awkward()
+    outcomes.append(reported("Tests.works", package: "one"))
+    let lines = TestReport.json(outcomes, TestsLeft(filteredOut: 7, notBuilt: 3), 1_500_000).trimmedEnd().split("\n")
+    let events = try lines.map { try JsonValue.parse($0.toString()) }
+    expect(events.map({ $0["type"]?.string ?? "" }) == ["testRun", "testFinished", "testFinished", "testFinished", "testFinished", "testRunEnded"])
+    expect(events[1]["name"]?.string == "Tests.of(\"<a.b> & 'c'\u{1B}\")")
+    expect(events[1]["package"] == none)
+    expect(events[2]["reason"]?.string == "no \"<db>\" & none\u{1}")
+    expect(events[3]["output"]?.string == "one ]]> <two>\r\nthree\n")
+    expect(events[4]["package"]?.string == "one")
+    expect(events[4]["milliseconds"]?.float == 1234.568)
+    expect(events[5]["filteredOut"]?.int == 7)
+    expect(events[5]["notBuilt"]?.int == 3)
+    expect(events[5]["milliseconds"]?.float == 1.5)
+}
+
+@test(arguments: [(0, "0"), (499, "0"), (12_000, "0.012"), (1_500_000, "1.5"), (2_000_000, "2"), (10_100_000, "10.1")])
+fn aTimeIsInMillisecondsToTheMicrosecond(_ nanoseconds: Int, _ written: String) {
+    expect(TestEvents.milliseconds(nanoseconds) == written)
+}

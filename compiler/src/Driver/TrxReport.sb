@@ -1,0 +1,214 @@
+module Main
+
+// A run of 'sable test' as Visual Studio's test results ('--trx'), as
+// 'dotnet test --logger trx' writes them: the results, then what each test
+// is, and which result is which test's, by their ids.
+
+import Compiler.CodeGen
+import Sable.Collections
+import Sable.Crypto
+import Sable.Process
+import Sable.Serialize.Xml
+import Sable.Text
+import Sable.Time
+
+/// A test's result, and the ids of the two.
+struct TrxEntry {
+    let outcome: TestOutcome
+    let test: String
+    let execution: String
+}
+
+struct TrxReport {
+    /// The GUID Visual Studio knows a unit test by, as a type of test.
+    static let unitTestType: String = "13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b"
+
+    /// The list tests are in that are in no other: Visual Studio's own.
+    static let resultsNotInAList: String = "8c84fa94-04c1-424b-9868-57a2d4851a1d"
+
+    static fn text(_ outcomes: TestOutcome[], _ begun: ZonedDateTime, _ took: Int) throws(XmlError) -> String {
+        let entries = outcomes.map { TrxEntry(outcome: $0, test: TrxReport.id($0), execution: UUID.random().toString()) }
+
+        // The finish at the start's offset, both to the 100 ns .NET's times
+        // are kept in.
+        let start = begun.offsetDateTime
+        let finish = start.adding(.nanoseconds(took))
+        let xml = try XmlWriter.report()
+        try xml.startElement("TestRun", namespace: "http://microsoft.com/schemas/VisualStudio/TeamTest/2010")
+        try xml.add("id", UUID.random().toString())
+        try xml.add("name", "sable test \(begun.local.truncated(to: .seconds(1)).toString().replacing("T", with: " "))")
+        try xml.startElement("Times")
+        for name in ["creation", "queuing", "start"] {
+            try xml.add(name, TrxReport.time(start))
+        }
+
+        try xml.add("finish", TrxReport.time(finish))
+        try xml.endElement()
+
+        let machine = TrxReport.machine()
+        try xml.startElement("Results")
+        for entry in entries {
+            try TrxReport.result(xml, entry, machine)
+        }
+
+        try xml.endElement()
+        try xml.startElement("TestDefinitions")
+        for entry in entries {
+            try TrxReport.definition(xml, entry)
+        }
+
+        try xml.endElement()
+        try xml.startElement("TestEntries")
+        for entry in entries {
+            try xml.startElement("TestEntry")
+            try xml.add("testId", entry.test)
+            try xml.add("executionId", entry.execution)
+            try xml.add("testListId", TrxReport.resultsNotInAList)
+            try xml.endElement()
+        }
+
+        try xml.endElement()
+        try xml.startElement("TestLists")
+        try xml.startElement("TestList")
+        try xml.add("name", "Results Not in a List")
+        try xml.add("id", TrxReport.resultsNotInAList)
+        try xml.endElement()
+        try xml.endElement()
+
+        let counts = TestCounts(outcomes)
+        try xml.startElement("ResultSummary")
+        try xml.add("outcome", counts.failed + counts.unfinished == 0 ? "Completed" : "Failed")
+        try xml.startElement("Counters")
+        let counters = [
+            ("total", outcomes.count), ("executed", outcomes.count - counts.skipped), ("passed", counts.passed), ("failed", counts.failed),
+            ("error", 0), ("timeout", 0), ("aborted", counts.unfinished), ("inconclusive", 0), ("passedButRunAborted", 0), ("notRunnable", 0),
+            ("notExecuted", counts.skipped), ("disconnected", 0), ("warning", 0), ("completed", 0), ("inProgress", 0), ("pending", 0),
+        ]
+        for (name, count) in counters {
+            try xml.add(name, count)
+        }
+
+        try xml.endElement()
+        try xml.endElement()
+        try xml.endElement()
+        return try xml.finish()
+    }
+
+    /// How a test went, and what it wrote.
+    static fn result(_ xml: XmlWriter, _ entry: TrxEntry, _ machine: String) throws(XmlError) {
+        let test = entry.outcome
+        let failed = TestRunner.verdict(test) != none
+        try xml.startElement("UnitTestResult")
+        try xml.add("executionId", entry.execution)
+        try xml.add("testId", entry.test)
+        try xml.add("testName", test.test.name)
+        try xml.add("computerName", machine)
+        try xml.add("duration", TrxReport.duration(test.took))
+        try xml.add("testType", TrxReport.unitTestType)
+        try xml.add("outcome", test.skipped != none ? "NotExecuted" : test.unfinished != none ? "Aborted" : failed ? "Failed" : "Passed")
+        try xml.add("testListId", TrxReport.resultsNotInAList)
+        let errors = TestRunner.said(test)
+        if failed || !test.output.isEmpty || !errors.isEmpty || test.skipped != none {
+            try xml.startElement("Output")
+            if !test.output.isEmpty {
+                try xml.element("StdOut", test.output)
+            }
+
+            if !errors.isEmpty {
+                try xml.element("StdErr", errors)
+            }
+
+            if let reason = test.skipped {
+                try xml.startElement("ErrorInfo")
+                try xml.element("Message", reason)
+                try xml.endElement()
+            }
+
+            if failed {
+                let (file, line) = TestReport.place(test.test.location)
+                try xml.startElement("ErrorInfo")
+                try xml.element("Message", TestReport.trimmedLines(TestRunner.details(test)))
+                try xml.element("StackTrace", "at \(test.test.name) in \(file):line \(line)")
+                try xml.endElement()
+            }
+
+            try xml.endElement()
+        }
+
+        if !test.attachments.isEmpty {
+            try xml.startElement("ResultFiles")
+            for attachment in test.attachments {
+                try xml.startElement("ResultFile")
+                try xml.add("path", NativeBuild.fullPath(attachment))
+                try xml.endElement()
+            }
+
+            try xml.endElement()
+        }
+
+        try xml.endElement()
+    }
+
+    /// What a test is: its name, tags and class.
+    static fn definition(_ xml: XmlWriter, _ entry: TrxEntry) throws(XmlError) {
+        let test = entry.outcome.test
+        let (type, name) = TestReport.split(entry.outcome)
+        try xml.startElement("UnitTest")
+        try xml.add("name", test.name)
+        try xml.add("id", entry.test)
+        if !test.tags.isEmpty {
+            try xml.startElement("TestCategory")
+            for tag in test.tags {
+                try xml.startElement("TestCategoryItem")
+                try xml.add("TestCategory", tag)
+                try xml.endElement()
+            }
+
+            try xml.endElement()
+        }
+
+        try xml.startElement("Execution")
+        try xml.add("id", entry.execution)
+        try xml.endElement()
+        try xml.startElement("TestMethod")
+        try xml.add("codeBase", TestReport.place(test.location).0)
+        try xml.add("adapterTypeName", "executor://sable/test")
+        try xml.add("className", type)
+        try xml.add("name", name)
+        try xml.endElement()
+        try xml.endElement()
+    }
+
+    /// The machine, as .NET names it: on Windows the NetBIOS name, upper
+    /// case and at most 15 characters.
+    static fn machine() -> String {
+        #if os(windows)
+        return String(Platform.hostName.uppercased().prefix(15))
+        #else
+        return Platform.hostName
+        #endif
+    }
+
+    static fn time(_ at: OffsetDateTime) -> String => at.truncated(to: .nanoseconds(100)).toString()
+
+    /// A duration as .NET writes one: '[d.]hh:mm:ss[.fffffff]'.
+    static fn duration(_ nanoseconds: Int) -> String {
+        let ticks = nanoseconds / 100
+        let seconds = ticks / 10_000_000
+        let fraction = ticks % 10_000_000
+        let days = seconds / 86400
+        return "\(days > 0 ? "\(days)." : "")\(seconds / 3600 % 24:02):\(seconds / 60 % 60:02):\(seconds % 60:02)\(fraction > 0 ? ".\(fraction:07)" : "")"
+    }
+
+    /// An id that is the same for the same test in every run, as TRX's
+    /// readers match runs by: the first 16 bytes of the SHA-256 of its name,
+    /// with its package's before it where the run has several, as .NET's
+    /// Guid of those bytes writes them, whose first three parts have their
+    /// lowest byte first.
+    static fn id(_ outcome: TestOutcome) -> String {
+        let test = outcome.test
+        let owner = test.name.hasPrefix(SnapshotCases.prefix) ? test.suite : outcome.package
+        let b = HashAlgorithm.Sha256.digest(of: "test:\(owner.isEmpty ? "" : owner + "/")\(test.name)".utf8Bytes()).bytes
+        return UUID(bytes: [b[3], b[2], b[1], b[0], b[5], b[4], b[7], b[6], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]).toString()
+    }
+}

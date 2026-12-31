@@ -916,7 +916,7 @@ public final class Compilation {
             }
 
             if let aliasSymbol = importing.aliasName {
-                scope.importAliases[aliasSymbol.text] = moduleSymbol
+                scope.importAliases[aliasSymbol.name] = moduleSymbol
             } else {
                 scope.bring(moduleSymbol)
             }
@@ -971,8 +971,8 @@ public final class Compilation {
                             scope.bring(found, as: written)
                         }
                     }
-                } else if wholly, let aliased = importing.aliasName, scope.importAliases[aliased.text] == none {
-                    scope.importAliases[aliased.text] = given
+                } else if wholly, let aliased = importing.aliasName, scope.importAliases[aliased.name] == none {
+                    scope.importAliases[aliased.name] = given
                 }
 
                 if whole && !isOwn {
@@ -1030,6 +1030,7 @@ public final class Compilation {
     }
 
     fn declareMember(_ member: SyntaxNode, _ container: Symbol) {
+        checkModifiers(member, container)
         checkNonisolated(member, container)
         checkAbstract(member, container)
         checkConsuming(member, container)
@@ -3373,6 +3374,11 @@ public final class Compilation {
             typeBinder.defer(about: ext, [unowned self] {
                 for baseType in baseTypes.types {
                     let bound = self.typeBinder.bindType(baseType, ext, written)
+                    if extended.typeKind == .Enum, let named = bound as? NamedTypeSymbol, self.core.isInteger(named) {
+                        self.reportDeclaration(.error(.ERR_NotAProtocol, baseType.node.span, "'\(named.toDisplayString())' is no protocol: the integer type an enum is of is written where it is declared"), self.treeOf(declaration.node))
+                        continue
+                    }
+
                     if !self.checkCoherence(extended, bound, written, baseType.node.span) {
                         self.misplaced.insert(ext)
                     }
@@ -3521,6 +3527,138 @@ public final class Compilation {
 
         reportDeclaration(.ERR_CannotExtend, declaration.type.node.span, "only a named type, an array type or an optional can be extended")
         return none
+    }
+
+    /// Reports each modifier that means nothing on a declaration where it is
+    /// (S1016): what ModifierTable says, one written twice, a second access
+    /// level, and a setter's level wider than the declaration's own.
+    fn checkModifiers(_ member: SyntaxNode, _ container: Symbol) {
+        guard let kind = Compilation.modifiedKind(member) else {
+            return
+        }
+
+        let field = FieldDeclarationSyntax.cast(member)
+        let accessors = field?.accessors ?? SubscriptDeclarationSyntax.cast(member)?.accessors
+        let modifiers = Compilation.modifiersOf(member) ?? ComptimeDeclarationSyntax.cast(member)?.modifiers
+        if (modifiers?.count ?? 0) == 0 && accessors == none {
+            return
+        }
+
+        let place = Compilation.modifiedPlace(container)
+        if let written = modifiers {
+            let hasSet = accessors.map({ list in
+                list.accessors.contains(where: { $0.keyword.kind != SableKind.GetKeyword.raw })
+            }) ?? (kind == .Var)
+
+            let isStatic = Symbol.hasModifier(written, .StaticKeyword)
+            checkModifiers(written, kind, place, isStatic: isStatic, isReadOnly: !hasSet)
+            checkSetterLevel(written, container)
+        }
+
+        for accessor in accessors?.accessors.toArray() ?? [] {
+            let word = accessor.keyword.kind
+            let accessorKind: ModifiedKind = word == SableKind.GetKeyword.raw ? .Getter : word == SableKind.SetKeyword.raw ? .Setter : accessor.keyword.text == "modify" ? .Modifier : .Observer
+            checkModifiers(accessor.modifiers, accessorKind, place, isStatic: false, isReadOnly: false)
+        }
+    }
+
+    fn checkModifiers(_ modifiers: SyntaxTokenList, _ kind: ModifiedKind, _ place: ModifiedPlace, isStatic: Bool, isReadOnly: Bool) {
+        var before: (SableKind, String?)[] = []
+        var i = 0
+        while i < modifiers.count {
+            let modifier = modifiers[i]
+            let hasArgument = i + 3 < modifiers.count && modifiers[i + 1].kind == SableKind.OpenParenToken.raw
+            let argument = hasArgument ? modifiers[i + 2].text : none
+            let last = hasArgument ? modifiers[i + 3] : modifier
+            i += hasArgument ? 4 : 1
+            // The 'sealed' of another language, which the parser refused.
+            guard let word = SableKind.of(modifier.kind), word != .IdentifierToken else {
+                continue
+            }
+
+            var why = ModifierTable.refusal(word, argument: argument, on: kind, in: place, isStatic: isStatic)
+            if why == none && argument == "set" && isReadOnly {
+                why = "'\(modifier.text)(set)' does not apply to \(kind == .Subscript ? "a subscript" : "a property") that is only read: it has no 'set'"
+            }
+
+            if let said = why ?? ModifierTable.conflict(word, argument: argument, with: before) {
+                reportModifier(modifier, through: last, said, currentScope?.tree)
+            }
+
+            before.append((word, argument))
+        }
+    }
+
+    /// Reports a 'public(set)' beside 'private': who may not read what is
+    /// declared cannot set it.
+    fn checkSetterLevel(_ modifiers: SyntaxTokenList, _ container: Symbol) {
+        guard let setter = Compilation.setterAccessibilityOf(modifiers), (setter as U8) > (Compilation.accessibilityOf(modifiers, container) as U8) else {
+            return
+        }
+
+        for i in 0..<modifiers.count where i + 3 < modifiers.count && modifiers[i + 2].kind == SableKind.SetKeyword.raw && modifiers[i + 1].kind == SableKind.OpenParenToken.raw {
+            let level = Compilation.accessibilityOf(modifiers, container)
+            let own = level == .Private ? "private" : level == .Internal ? "internal" : "package"
+            reportModifier(modifiers[i], through: modifiers[i + 3], "'\(modifiers[i].text)(set)' does not apply to what is '\(own)': who may not read it cannot set it", currentScope?.tree)
+            return
+        }
+    }
+
+    /// Reports a modifier that does not apply, with a fix that removes it and
+    /// what it has in parentheses.
+    fn reportModifier(_ modifier: SyntaxToken, through last: SyntaxToken, _ why: String, _ tree: SourceFile?) {
+        var diagnostic = SableDiagnostic.error(.ERR_ModifierDoesNotApply, modifier.span, why)
+        diagnostic.fixes = [DiagnosticFix("Remove '\(modifier.text)'", [TextChange(TextSpan(start: modifier.span.start, length: last.fullSpan.end - modifier.span.start), "")])]
+        reportDeclaration(diagnostic, tree)
+    }
+
+    /// What a declaration is to the table of modifiers; none for what takes
+    /// none.
+    static fn modifiedKind(_ member: SyntaxNode) -> ModifiedKind? {
+        if let field = FieldDeclarationSyntax.cast(member) {
+            return field.letOrVarKeyword?.kind == SableKind.LetKeyword.raw ? .Let : .Var
+        }
+
+        guard let declared = SableKind.of(member.kind) else {
+            return none
+        }
+
+        return match declared {
+            case .FunctionDeclaration                                                                             => .Function
+            case .InitDeclaration                                                                                 => .Initializer
+            case .DeinitDeclaration                                                                               => .Deinitializer
+            case .SubscriptDeclaration                                                                            => .Subscript
+            case .OperatorDeclaration                                                                             => .Operator
+            case .ConstDeclaration                                                                                => .Constant
+            case .AliasDeclaration                                                                                => .Alias
+            case .AssociatedTypeDeclaration                                                                       => .AssociatedType
+            case .ClassDeclaration                                                                                => .Class
+            case .StructDeclaration, .ActorDeclaration, .ProtocolDeclaration, .UnionDeclaration, .EnumDeclaration => .OtherType
+            case .ExtensionDeclaration                                                                            => .Extension
+            case .ComptimeDeclaration                                                                             => .Comptime
+            default                                                                                               => none
+        }
+    }
+
+    static fn modifiedPlace(_ container: Symbol) -> ModifiedPlace {
+        if container is FunctionSymbol {
+            return .Local
+        }
+
+        if container is ModuleSymbol {
+            return .File
+        }
+
+        guard let type = (container as? ExtensionSymbol)?.extendedType.originalDefinition ?? (container as? NamedTypeSymbol) else {
+            return .Value
+        }
+
+        return match type.typeKind {
+            case .Class    => .Class
+            case .Actor    => .Actor
+            case .Protocol => container is ExtensionSymbol ? .ProtocolExtension : .Protocol
+            default        => .Value
+        }
     }
 
     /// Reports a 'nonisolated' that changes nothing, on what no actor
@@ -4122,7 +4260,7 @@ public final class Compilation {
                     return .Package
                 }
 
-                return none
+                return kind == SableKind.PublicKeyword.raw ? .Public : none
             }
 
             i += 1

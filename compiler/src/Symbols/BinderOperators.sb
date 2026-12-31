@@ -313,11 +313,12 @@ extension Binder {
     /// gives the tuple type they make: an element that is '_' or does not
     /// bind is an error type in it.
     fn bindTuplePlaces(_ places: TupleExpressionSyntax, _ targets: inout (place: SyntaxNode, target: BoundExpression)[], _ discards: inout Bool) -> TypeSymbol {
+        reportRepeats(places.elements.compactMap({ $0.nameToken }).toArray())
         var types: TypeSymbol[] = []
         var names: String?[] = []
         for element in places.elements {
             let written = Binder.unparenthesized(element.expression)
-            names.append(element.nameToken.map { $0.text })
+            names.append(element.nameToken.map { $0.name })
             if DiscardExpressionSyntax.cast(written.node) != none {
                 discards = true
                 types.append(ErrorTypeSymbol.instance)
@@ -368,11 +369,11 @@ extension Binder {
             var patterns: BoundPattern[] = []
             for (i, element) in elements.enumerated() {
                 let given = i < tupleType.elementNames.count ? tupleType.elementNames[i] : none
-                if let label = element.nameToken, let given, given != label.text {
+                if let label = element.nameToken, let given, given != label.name {
                     error(
                         .ERR_TypeMismatch,
                         label.span,
-                        "this place is labeled '\(label.text)', and the value given to it '\(given)': a tuple is taken apart by position, and a label is never changed"
+                        "this place is labeled '\(label.name)', and the value given to it '\(given)': a tuple is taken apart by position, and a label is never changed"
                     )
                     failed = true
                 }
@@ -1699,7 +1700,9 @@ extension Binder {
             return bindBinaryOperator(node, shared, then, first, syntax.operatorToken, expectedType: expectedType)
         }
 
-        if !isTold && Binder.sharesOperandType(operatorKind) && takesTypeFromContext(syntax.left) && !takesTypeFromContext(syntax.right) && !Binder.isClosure(syntax.right) {
+        // '[] == xs' too: an empty literal says nothing of its elements.
+        let isUntold = takesTypeFromContext(syntax.left) || Binder.isEmptyCollection(syntax.left) && !Binder.isEmptyCollection(syntax.right) && !Binder.isNoneSyntax(syntax.right)
+        if !isTold && Binder.sharesOperandType(operatorKind) && isUntold && !takesTypeFromContext(syntax.right) && !Binder.isClosure(syntax.right) {
             if let early = Binder.binaryKindOf(operatorKind) {
                 let first = bindExpression(syntax.right)
                 let wanted = operandType(syntax.left, early, syntax.operatorToken.text, beside: first.type, isRight: false, isLiteral: Binder.isLiteral(first))
@@ -1712,7 +1715,7 @@ extension Binder {
             }
         }
 
-        let left = bindExpression(syntax.left, expectedType: operandExpected)
+        var left = bindExpression(syntax.left, expectedType: operandExpected)
         let isCoalesce = operatorKind == SableKind.QuestionQuestionToken.raw
         if isCoalesce && Binder.givesNoneOnly(left) {
             let right = bindExpression(syntax.right, expectedType: expectedType)
@@ -1744,7 +1747,7 @@ extension Binder {
                 return BoundError(node, [left])
             }
 
-            expected = wanted
+            expected = tellsItsOwn(syntax.right, wanted, besideNumbers: left, syntax.left) ? none : wanted
         }
 
         // The right side of 'a && b' is evaluated only when 'a' holds, and
@@ -1761,8 +1764,22 @@ extension Binder {
             pushNarrowing(frame)
         }
 
+        // '(none, 2) == (o, 2)': the 'none' is of what is beside it.
+        if Binder.comparesOperands(operatorKind), let settled = settledNones(left, beside: syntax.right) {
+            if Binder.holdsUntypedNone(settled) {
+                error(.ERR_CannotInferType, syntax.left.node.span, "a 'none' here does not say what it is optional of, and what it is compared with has no optional in its place")
+                return BoundError(node, [left])
+            }
+
+            left = made(left, settled)
+            expected = settled
+        }
+
         let right = bindExpression(syntax.right, expectedType: expected)
         let leftKnown = shortCircuit != none ? popNarrowing() : none
+        if Binder.sharesOperandType(operatorKind) {
+            left = takingNumbers(left, syntax.left, from: right, isEquality: operatorKind == SableKind.EqualsEqualsToken.raw || operatorKind == SableKind.BangEqualsToken.raw)
+        }
 
         guard let kind = Binder.binaryKindOf(operatorKind) else {
             return BoundError(node, [left, right])
@@ -1779,6 +1796,10 @@ extension Binder {
     /// An operator whose result has its left operand's type.
     static fn passesContextToLeft(_ kind: U16) -> Bool {
         return kind == SableKind.PlusToken.raw || kind == SableKind.MinusToken.raw || kind == SableKind.StarToken.raw || kind == SableKind.SlashToken.raw || kind == SableKind.PercentToken.raw || kind == SableKind.AmpersandToken.raw || kind == SableKind.PipeToken.raw || kind == SableKind.CaretToken.raw || kind == SableKind.LessLessToken.raw || kind == SableKind.GreaterGreaterToken.raw || kind == SableKind.AmpersandPlusToken.raw || kind == SableKind.AmpersandMinusToken.raw || kind == SableKind.AmpersandStarToken.raw
+    }
+
+    static fn comparesOperands(_ kind: U16) -> Bool {
+        return kind == SableKind.EqualsEqualsToken.raw || kind == SableKind.BangEqualsToken.raw || kind == SableKind.LessToken.raw || kind == SableKind.LessEqualsToken.raw || kind == SableKind.GreaterToken.raw || kind == SableKind.GreaterEqualsToken.raw
     }
 
     /// An operator whose operands are, as written in Sable.Core, of one

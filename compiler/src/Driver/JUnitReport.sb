@@ -1,0 +1,110 @@
+module Main
+
+// A run of 'sable test' as JUnit's XML ('--junit'): a suite for each class,
+// with a case for each of its tests. JUnit has no place for a test's tags,
+// so its 'properties' hold one each.
+
+import Compiler.CodeGen
+import Sable.Collections
+import Sable.Serialize.Xml
+import Sable.Time
+
+struct JUnitReport {
+    static fn text(_ outcomes: TestOutcome[], _ begun: ZonedDateTime, _ took: Int) throws(XmlError) -> String {
+        // By class, in the order each first comes.
+        var suites: (name: String, tests: TestOutcome[])[] = []
+        for outcome in outcomes {
+            let (suite, _) = TestReport.split(outcome)
+            if let at = suites.firstIndex(where: { $0.name == suite }) {
+                suites[at].tests.append(outcome)
+            } else {
+                suites.append((name: suite, tests: [outcome]))
+            }
+        }
+
+        // In UTC, with no offset: what the schema of Ant's reports says.
+        let timestamp = begun.withZone(.utc).local.truncated(to: .seconds(1)).toString()
+        let xml = try XmlWriter.report()
+        try xml.startElement("testsuites")
+        try JUnitReport.counts(xml, outcomes, took)
+        for suite in suites {
+            try xml.startElement("testsuite")
+            try xml.add("name", suite.name)
+            try JUnitReport.counts(xml, suite.tests, suite.tests.map({ $0.took }).sum())
+            try xml.add("timestamp", timestamp)
+            for test in suite.tests {
+                try JUnitReport.write(xml, test)
+            }
+
+            try xml.endElement()
+        }
+
+        try xml.endElement()
+        return try xml.finish()
+    }
+
+    /// The counts JUnit's suites have, as attributes.
+    static fn counts(_ xml: XmlWriter, _ tests: TestOutcome[], _ took: Int) throws(XmlError) {
+        let counts = TestCounts(tests)
+        try xml.add("tests", tests.count)
+        try xml.add("failures", counts.failed - counts.notBuilt)
+        try xml.add("errors", counts.unfinished + counts.notBuilt)
+        try xml.add("skipped", counts.skipped)
+        try xml.add("time", JUnitReport.seconds(took))
+    }
+
+    static fn write(_ xml: XmlWriter, _ test: TestOutcome) throws(XmlError) {
+        let (type, name) = TestReport.split(test)
+        let (file, line) = TestReport.place(test.test.location)
+        try xml.startElement("testcase")
+        try xml.add("classname", type)
+        try xml.add("name", name)
+        try xml.add("file", file)
+        try xml.add("line", line)
+        try xml.add("time", JUnitReport.seconds(test.took))
+        if !test.test.tags.isEmpty {
+            try xml.startElement("properties")
+            for tag in test.test.tags {
+                try xml.startElement("property")
+                try xml.add("name", "tag")
+                try xml.add("value", tag)
+                try xml.endElement()
+            }
+
+            try xml.endElement()
+        }
+
+        if let reason = test.skipped {
+            try xml.startElement("skipped")
+            try xml.add("message", reason)
+            try xml.endElement()
+        }
+
+        if TestRunner.verdict(test) != none {
+            let element = test.unfinished != none || test.isNotBuilt ? "error" : "failure"
+            try xml.startElement(element)
+            try xml.add("message", TestReport.message(test))
+            try xml.add("type", test.timedOut ? "timeout" : element)
+            try xml.say(TestReport.trimmedLines(TestRunner.details(test)))
+            try xml.endElement()
+        }
+
+        let output = test.output + test.attachments.map({ "[[ATTACHMENT|\(NativeBuild.fullPath($0))]]\n" }).joined()
+        if !output.isEmpty {
+            try xml.element("system-out", output)
+        }
+
+        let errors = TestRunner.said(test)
+        if !errors.isEmpty {
+            try xml.element("system-err", errors)
+        }
+
+        try xml.endElement()
+    }
+
+    /// Nanoseconds as seconds with six places.
+    static fn seconds(_ nanoseconds: Int) -> String {
+        let micro = (nanoseconds + 500) / 1000
+        return "\(micro / 1_000_000).\(micro % 1_000_000:06)"
+    }
+}

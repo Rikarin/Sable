@@ -1,0 +1,154 @@
+module Main
+
+// The second step of a pass of a build compiled separately
+// (IncrementalBuild.pass): from the units' keys and what is kept to the units
+// that are compiled now, and those that wait for them.
+
+import Compiler.CodeGen
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+
+/// The units compiled by a pass of a build. Why each is not kept is said of the
+/// unit (BuildUnit.missed).
+final class StaleUnits {
+    let keys: UnitKeys
+    let made: LibrariesMade
+    let stale: BuildUnit[]
+
+    /// Whether libraries are made, and the program by a later pass.
+    let makesLibraries: Bool
+
+    /// How many units the build compiles, and how many it has kept, as it says.
+    let compiledNow: Int
+    let reusedNow: Int
+
+    /// 'anew': IncrementalBuild.pass.
+    init(_ keys: UnitKeys, _ made: LibrariesMade, _ anew: Set<String>) {
+        let own = keys.own
+        let units = keys.units
+        let standard = keys.standard
+        let plans = keys.plans
+        let settings = keys.settings
+        let cache = keys.request.cache
+        let timings = keys.request.timings
+        let cacheDirectory = keys.request.cacheDirectory
+        IncrementalBuild.findKept(units, made, settings, keys.objects, keys.partsContext, cache)
+
+        IncrementalBuild.findMissed(units, own, plans, standard, anew, keys.fileHash, keys.everyShape)
+
+        // The libraries before the program (LibrariesMade): of those not
+        // kept, the ones that need none that is not.
+        var lacking = Set<String>()
+        for unit in units {
+            if unit.isLibrary && !unit.cached {
+                lacking.insert(unit.name)
+            }
+        }
+
+        makesLibraries = !lacking.isEmpty
+        var found: BuildUnit[] = []
+        for unit in units {
+            if unit.cached {
+                continue
+            }
+
+            unit.waits = makesLibraries && (!unit.isLibrary || unit !== standard && (!standard.cached || IncrementalBuild.needsOf(unit, own, plans).contains(where: { lacking.contains($0) })))
+            if !unit.waits {
+                found.append(unit)
+            }
+        }
+
+        stale = found
+
+        // The standard library's units are one of those said, compiled where
+        // any of them is: how many there are goes by what it imports itself.
+        let ofStandard = Set(standard.everyUnit.map { $0.name })
+        let madeOfStandard = stale.contains(where: { $0.isStandard }) || made.records.contains(where: { ofStandard.contains($0.0) })
+        compiledNow = stale.count(where: { !$0.isStandard }) + made.records.count(where: { !ofStandard.contains($0.0) }) + (madeOfStandard ? 1 : 0)
+        reusedNow = own.count + 1 - compiledNow
+        let staleNow = stale.count(where: { !$0.isStandard }) + (stale.contains(where: { $0.isStandard }) && !made.records.contains(where: { ofStandard.contains($0.0) }) ? 1 : 0)
+
+        // Said by the last pass, in the place of the first.
+        timings?.count("units reused", by: makesLibraries ? 0 : reusedNow)
+        timings?.count("units compiled", by: staleNow)
+        if made.records.isEmpty {
+            IncrementalBuild.sayLooked(own, standard, cacheDirectory, cache, settings.profile)
+        }
+
+        self.keys = keys
+        self.made = made
+    }
+
+    /// Compiles the standard library's units that are not kept, where it is
+    /// more than one: what the pass then gives. None where there are none.
+    fn makeStandard() -> BuildOutcome? {
+        let own = keys.own
+        let standard = keys.standard
+        let settings = keys.settings
+        let prints = keys.prints
+        let sources = keys.request.sources
+        let library = keys.request.library
+        let cache = keys.request.cache
+        let timings = keys.request.timings
+        let progress = keys.request.progress
+        let ofLibrary = standard.everyUnit.filter({ !$0.cached }).toArray()
+        if standard.rest.isEmpty || ofLibrary.isEmpty {
+            return none
+        }
+
+        // A declaration of the program's own that is wrong is said before
+        // the library is compiled for it.
+        for k in 0..<own.count {
+            if !own[k].cached {
+                own[k].trees = sources.full(k)
+            }
+        }
+
+        let started = BuildTimings.start(timings)
+        let wrong = IncrementalBuild.wrongDeclarations(own, sources.program, library)
+        BuildTimings.end(timings, "bind", started)
+        if !wrong.isEmpty {
+            return .failed(wrong, isWrong: true)
+        }
+
+        progress.add(ofLibrary.count)
+        let compiling = settings.compiling(isLocal: false)
+        let errors = IncrementalBuild.makeUnits(standard, ofLibrary, sources.program[0].options, compiling, Pipeline.embeddedSources(library, []), cache, made.staging, made.pool, timings, with: prints.library == "none" ? [] : sources.program)
+        if !errors.isEmpty {
+            _ = made.pool.finish()
+            return .failed(errors)
+        }
+
+        for unit in ofLibrary {
+            made.records[unit.name] = Path.join(made.staging, unit.entry!.hash)
+        }
+
+        return BuildOutcome(true, [], "libraries", ofLibrary.count, 0)
+    }
+
+    /// Parses what is compiled now from its source.
+    fn parse() {
+        let own = keys.own
+        let sources = keys.request.sources
+        let timings = keys.request.timings
+        let progress = keys.request.progress
+        if !stale.isEmpty {
+            // The program checked, and each unit compiled.
+            progress.add(makesLibraries ? stale.count : 1 + stale.count)
+        }
+
+        // A unit compiled again is checked and lowered from its source; the
+        // others are bound from their interfaces, which is all of them that
+        // another unit sees.
+        let started = BuildTimings.start(timings)
+        for k in 0..<own.count {
+            if !own[k].cached {
+                own[k].trees = sources.full(k)
+            }
+        }
+
+        BuildTimings.end(timings, "parse (compiled units)", started)
+    }
+}

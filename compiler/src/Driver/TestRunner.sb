@@ -10,8 +10,8 @@ module Main
 //
 // Times are nanoseconds (Int).
 //
-// The run as JSON events ('--json') and the reports ('--junit', '--trx',
-// '--json=<path>') are TestReport.sb's.
+// The run as JSON events ('--json') is TestEvents.sb's, and the reports
+// ('--junit', '--trx', '--json=<path>') TestReport.sb's.
 
 import Compiler.CodeGen
 import Sable.Collections
@@ -82,6 +82,9 @@ struct TestOutcome {
 
     /// A generator snapshot case whose 'expected/' was written.
     var isBlessed: Bool = false
+
+    /// The member of the workspace it is of, in a run of several; else "".
+    var package: String = ""
 
     /// The build of a harness, failed: none of its tests could run, and a
     /// report says so in their place (#2913).
@@ -154,6 +157,9 @@ struct TestSettings {
     /// Files to write the results to besides.
     var reports: TestReport[] = []
 
+    /// The member of the workspace tested, in a run of several; else "".
+    var package: String = ""
+
     /// Whether all of them are run in one process, one after another, which
     /// the first failure ends ('--in-process').
     var inProcess: Bool = false
@@ -161,14 +167,23 @@ struct TestSettings {
     /// What finds the snapshots no test came to, once every test has run.
     var snapshots: SnapshotReview? = none
 
-    /// Given each test's outcome once all have run: a workspace's run sums
-    /// its members' (TestRunner.Settings.Ended).
-    var log: Mutex<TestOutcome[]?>? = none
+    /// Given what the run came to: a workspace's sums its members'.
+    var log: Mutex<TestLog?>? = none
+}
+
+/// What a run came to: how each test did, and the tests it did not run.
+struct TestLog {
+    let outcomes: TestOutcome[]
+    let left: TestsLeft
 }
 
 /// What a process says of the tests it runs, heard as it is said.
 struct Heard {
-    var text: U8[] = []
+    /// The line being written, as much of it as a mark may have.
+    var line: U8[] = []
+
+    /// The line that says the next test begins, once it is asked for.
+    var next: U8[]? = none
     var begun: Int = 0
     var since: Int = 0
     var told: Int? = none
@@ -187,6 +202,9 @@ struct RunState {
 
     /// Whether the run is printed as JSON events.
     var events: Bool = false
+
+    /// The member of the workspace the tests are of (TestSettings.package).
+    var package: String = ""
 
     /// Whether what the run prints is the same whatever the time and the
     /// order the tests ended in (TestRunner.stable).
@@ -339,6 +357,7 @@ struct TestRunner {
         let stable = TestRunner.stable()
         var initial = RunState()
         initial.events = settings.events
+        initial.package = settings.package
         initial.stable = stable
         initial.progress = settings.events || isQuiet ? none : TestProgress.start(chosen.count)
         let progress = initial.progress
@@ -444,7 +463,8 @@ struct TestRunner {
         }
 
         // Its build has said why, on standard error.
-        if let outcome = notBuilt {
+        if var outcome = notBuilt {
+            outcome.package = settings.package
             ended.append(outcome)
             if settings.events {
                 TestEvents.print(TestEvents.finished(outcome))
@@ -454,26 +474,25 @@ struct TestRunner {
         let took = TestRunner.now() - started
         let counts = TestCounts(ended)
 
+        let left = TestsLeft(filteredOut: filteredOut, notBuilt: leftOut, notRun: notRun)
         if let log = settings.log {
-            log.withLock { (kept: inout TestOutcome[]?) in
-                kept = ended
+            log.withLock { (kept: inout TestLog?) in
+                kept = TestLog(outcomes: ended, left: left)
             }
         }
 
         // One of a run that was stopped would say nothing of the rest of it.
-        if stopped == none {
-            for report in settings.reports {
-                report.write(ended, begun, took)
-            }
-        }
+        let isReported = stopped != none || TestReport.write(settings.reports, ended, left, begun, took)
 
-        let code = failures.isEmpty && unfinished.isEmpty && notRun == 0 && notBuilt == none ? 0 : 1
+        // A report asked for and not written fails the command, not a test.
+        let isPassed = failures.isEmpty && unfinished.isEmpty && notRun == 0 && notBuilt == none
+        let code = isPassed && isReported ? 0 : 1
         // Every test there is has run to its end, and passed: a snapshot none
         // came to is one no test uses.
-        let review = code == 0 && stopped == none && filteredOut == 0 && counts.skipped == 0 ? settings.snapshots : none
+        let review = isPassed && stopped == none && filteredOut == 0 && counts.skipped == 0 ? settings.snapshots : none
         if settings.events {
             review?.finish(ended)
-            TestEvents.print(TestEvents.end(counts, filteredOut, took, leftOut: leftOut, notRun: notRun, stopped: stopped))
+            TestEvents.print(TestEvents.end(counts, left, took, stopped: stopped))
             return code
         }
 
@@ -485,9 +504,9 @@ struct TestRunner {
             output.write("\nthe run was stopped (\(TestRunner.nameOf(signal)))\n")
         }
 
-        let left = (counts.unfinished == 0 ? "" : "\(counts.unfinished) not finished; ") + (notRun == 0 ? "" : "\(notRun) not run; ") + (counts.notBuilt == 0 ? "" : "the other tests not built; ")
-        let skippedText = (counts.skipped == 0 ? "" : "\(counts.skipped) skipped; ") + left
-        let result = stopped != none ? "STOPPED" : code == 0 ? "ok" : "FAILED"
+        let others = (counts.unfinished == 0 ? "" : "\(counts.unfinished) not finished; ") + (notRun == 0 ? "" : "\(notRun) not run; ") + (counts.notBuilt == 0 ? "" : "the other tests not built; ")
+        let skippedText = (counts.skipped == 0 ? "" : "\(counts.skipped) skipped; ") + others
+        let result = stopped != none ? "STOPPED" : isPassed ? "ok" : "FAILED"
         let finished = stable ? "" : "; finished in \(TestRunner.formatDuration(took))"
         output.write("\ntest result: \(result). \(counts.passed) passed; \(counts.failed - counts.notBuilt) failed; \(skippedText)\(filteredOut) filtered out\(leftOut == 0 ? "" : ", \(leftOut) of them not built")\(finished)\n")
         if progress != none {
@@ -513,8 +532,10 @@ struct TestRunner {
     }
 
     /// A test's end, said as the harness's runner says it.
-    static fn note(_ state: Mutex<RunState>, _ outcome: TestOutcome, _ showOutput: Bool) {
+    static fn note(_ state: Mutex<RunState>, _ ended: TestOutcome, _ showOutput: Bool) {
         state.withLock { (run: inout RunState) in
+            var outcome = ended
+            outcome.package = run.package
             run.outcomes[outcome.test.index] = outcome
             if run.events {
                 TestEvents.print(TestEvents.finished(outcome))
@@ -1188,7 +1209,12 @@ struct TestRunner {
         }
 
         for test in snapshots.tests {
-            output.write("{\"type\":\"test\",\"name\":\(JsonText.quoted(test.name)),\(TestEvents.place(test.location)),\"suite\":\(JsonText.quoted(test.suite)),\"tags\":[]}\n")
+            let json = TestEvents.of("test")
+            json.string("name", test.name)
+            TestEvents.place(json, test.location)
+            json.string("suite", test.suite)
+            json.strings("tags", [])
+            output.write(json.build() + "\n")
         }
 
         for line in described.output.split("\n") where line.hasPrefix("{\"type\":\"test\",") {
@@ -1270,44 +1296,62 @@ struct TestRunner {
 
     /// What a test process says on standard error, as it says it: when each
     /// test begins, and when one is told it is out of time.
+    ///
+    /// Only what was just read is looked at (#4332), and of a line not ended
+    /// yet no more is kept than tells that it is no mark.
     static fn hear(_ heard: Mutex<Heard>, _ read: U8[]) {
         heard.withLock { (said: inout Heard) in
-            said.text.append(contentsOf: read)
-            var last = -1
-            for i in 0..<said.text.count {
-                if said.text[i] == 0x0A {
-                    last = i
-                }
+            var rest = read[..<read.count]
+            while let end = rest.firstIndex(of: 0x0A) {
+                TestRunner.keep(&said, rest[..<end])
+                TestRunner.ended(&said)
+                rest = rest[(end + 1)..<rest.count]
             }
 
-            if last < 0 {
-                return
-            }
-
-            let complete = TestRunner.slice(said.text, 0, last)
-            var rest: U8[] = []
-            for i in (last + 1)..<said.text.count {
-                rest.append(said.text[i])
-            }
-
-            said.text = rest
-            let begun = String(TestRunner.begunMark.dropFirst(1))
-            let timedOut = String(TestRunner.timedOutMark.dropFirst(1).dropLast(1))
-            for piece in complete.split("\n", maxSplits: .max, omittingEmpty: false) {
-                let line = String(piece)
-                if said.begun < said.names.count && line == begun + said.names[said.begun] {
-                    if said.announces {
-                        TestEvents.print(TestEvents.started(said.names[said.begun]))
-                    }
-
-                    said.since = TestRunner.now()
-                    said.begun += 1
-                    said.told = none
-                } else if line == timedOut && said.told == none {
-                    said.told = TestRunner.now()
-                }
-            }
+            TestRunner.keep(&said, rest)
         }
+    }
+
+    /// The line that says a test is out of time.
+    static let timedOutLine: U8[] = TestRunner.timedOutMark.trimmed(where: { $0 == '\n' }).utf8Bytes()
+
+    /// The line that says the next test begins; empty after the last.
+    static fn nextLine(_ said: inout Heard) -> U8[] {
+        if let known = said.next {
+            return known
+        }
+
+        let made = said.begun < said.names.count ? (TestRunner.begunMark.trimmed(where: { $0 == '\n' }) + said.names[said.begun]).utf8Bytes() : []
+        said.next = made
+        return made
+    }
+
+    /// More of the line being written: up to a byte past the longest mark.
+    static fn keep(_ said: inout Heard, _ more: U8[:]) {
+        let longest = TestRunner.nextLine(&said).count.max(other: TestRunner.timedOutLine.count)
+        let room = longest + 1 - said.line.count
+        if room > 0 {
+            said.line.append(contentsOf: more.prefix(room))
+        }
+    }
+
+    /// The line being written has ended.
+    static fn ended(_ said: inout Heard) {
+        let next = TestRunner.nextLine(&said)
+        if !next.isEmpty && said.line == next {
+            if said.announces {
+                TestEvents.print(TestEvents.started(said.names[said.begun]))
+            }
+
+            said.since = TestRunner.now()
+            said.begun += 1
+            said.next = none
+            said.told = none
+        } else if said.told == none && said.line == TestRunner.timedOutLine {
+            said.told = TestRunner.now()
+        }
+
+        said.line.removeAll(keepingCapacity: true)
     }
 
     /// The exit status as .NET's Process.ExitCode gives it.

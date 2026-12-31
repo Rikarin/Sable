@@ -129,10 +129,10 @@ for name in names {
 ## 2. Declarations and visibility
 
 ```sable whole
-public    // visible to every consumer of the package
-package   // visible within the workspace (all packages in workspace.sb members)
-internal  // visible within the module  — DEFAULT
-private   // visible within the enclosing declaration (and its extensions in-module)
+public fn a() { }    // visible to every consumer of the package
+package fn b() { }   // visible within the workspace (all packages in workspace.sb members)
+internal fn c() { }  // visible within the module  — DEFAULT
+private fn d() { }   // visible within the enclosing declaration (and its extensions in-module)
 ```
 
 One before `extension` is what each member that has none of its own is (§11).
@@ -406,7 +406,8 @@ to one of the same element types, in the same order, with labels added or
 taken away, so `let p: (from: Int, to: Int) = (1, 3)` holds, `(Int, Int)` takes
 `p` back, and `p == (1, 3)` compares them. Labels never reorder: where both
 tuples name an element, the names must be the same, so `(a: 1, b: 2)` is no
-`(b: Int, a: Int)`. The same holds of tuples within tuples.
+`(b: Int, a: Int)`. The same holds of tuples within tuples. A label is of one
+element: `(a: 1, a: 2)` and `(a: Int, a: Int)` are errors (S2000).
 
 ### Type aliases
 
@@ -808,6 +809,21 @@ level, `static`, a member's modifier (`override`, `mutating`, ...) or a
 stored property's (`lazy`, `weak`, `unowned`) does not apply to a local
 declaration (S1016); a local `let` or `var` takes none but `async`.
 
+### Modifiers
+
+A modifier is written where it says something, and is an error (S1016) on any
+other declaration: `mutating fn` in a class, `static struct`, `override fn` of no
+type, `lazy fn`. `static` marks a member of a type, and a `let` or `var` of a file,
+which is a global then even in a script (docs/01 §1.7); `open` and `final` a class
+and its members, `override` its members and its `init`s; `required` an `init` of a
+class and `convenience` an `init`; `mutating` a method of a value or of a
+protocol; `lazy`, `weak` and `unowned` a stored property; `const` a function, an
+`init`, a subscript or a computed `var`; `async` a function, an `init` or a
+`get`, which is all an accessor takes. A `(set)` after an access level is of a
+`var` or a subscript that can be set, at a level no wider than its own. None is
+written twice, and a declaration has one access level. The page of S1016 has the
+table.
+
 ### Generators
 
 A function (a local one too), method, computed property or closure whose
@@ -959,6 +975,8 @@ async one, `await measure { await work() }`, and any other to the one that is
 not. So are two that differ only in whether it may throw: a closure that says
 `throws`, or has a `try` or a `throw` that nothing in it catches, is passed to
 the one that takes a throwing closure, and `q({ 1 })` to the one that does not.
+A `for try` is a `try`, and what a function, a type or a closure inside it
+awaits or throws is not the closure's.
 
 The types a closure's header writes choose as an argument's type does: of
 `each(_ f: (Int) -> Int)` and `each(_ f: (String) -> Int)`,
@@ -1017,9 +1035,10 @@ struct Vec3 { x: F32, y: F32, z: F32 }      // three immutable stored fields
 ```
 
 A bare `name: Type` declares an immutable stored field; `var` is written when
-the field is mutable. Members of a one-line body are separated by `,` or `;`;
-members on their own lines need no separator. The same holds for union and
-enum cases.
+the field is mutable. Fields of a one-line body are separated by `,` or `;`, and
+any other member may have a `;` after it, as a statement may:
+`struct Two { fn a() -> Int => 1; fn b() -> Int => 2 }`. Members on their own
+lines need no separator. Union and enum cases are separated as fields are.
 
 - `mutating` is required on methods that modify `self`.
 - `consuming` marks a method that takes the value it is called on, as a
@@ -1456,6 +1475,13 @@ Variable-mode values are compact and sequential in arrays, references may point
 into a payload, but the case of an existing value cannot be changed. See
 [../docs/02-memory-model.md §2.5](../docs/02-memory-model.md).
 
+A case may have the name of a type, `Circle(Circle)`. In the union's own
+members the name alone is the case, and the type where only it can be meant:
+before a `.`, `Circle.unit`, and called with labels the case does not have and
+one of the type's initializers has, `Circle(r: 4)`. Where both could be,
+`Int(x)` beside the case `Int(Int)`, it is the case, and the type's name in full
+is the type: `Sable.Core.Int(x)`.
+
 ### Generic and recursive unions
 
 ```sable whole
@@ -1551,6 +1577,8 @@ out without a limit and never wraps, so `C` in `enum E: U8 { A = 254, B, C }`
 is refused, and so is `A << 9`. `~` turns over the type's own bits.
 Outside `@flags` no two cases share a value (S3142).
 
+- The base list names one integer type at most, beside protocols, and an
+  extension's names none (S3024).
 - `Status.Closed as U8` is the integer a case is; `9 as Status` is the case
   an integer is, and traps when no case is it; `n as? Status` is that case,
   or `none` when no case is it. A cast to or from a type parameter makes no
@@ -2094,7 +2122,7 @@ it:
 ```sable
 var tracked: Int = 0 { willSet { } }    // accessors
 var level: Int = 0 { @inline(always) didSet { } }
-var count: Int = 0 { get private set }  // accessors, which want bodies (S3112)
+var count: Int = 0 { get set }          // accessors, which want bodies (S3112)
 let onClose: Handler = makeHandler { }  // trailing closure
 let first: Int = run { get }            // and so is this: a 'let' has no 'get'
 var next: Int = run { set(0) }          // and this: 'set' is called
@@ -2515,6 +2543,11 @@ A type test says what `as?` and `is` say of the same types. `case let d as Dog`
 of a `Cat`, or `case let n as Int` of a `U8`, which no value can match, is
 S3066; `case is Dog` of the `Cat`, S3241.
 
+A `|` after a type test's type goes on with the type where a type follows it:
+`case is Dog | Cat` tests for the union type `Dog | Cat`. Where a pattern that is
+no type follows, it starts the next alternative: `case is Dog | is Cat`,
+`case is Dog | (is Cat)`, `case is Dog | .None`.
+
 ### Alternatives that bind
 
 The alternatives of one case, with `|` anywhere a pattern goes or with `,`
@@ -2712,8 +2745,10 @@ print(join(_:with:)("a", "b"))
 `\.address.city` is how to get from a value to a part of it, as a value: a
 `KeyPath<Customer, String>` (Sable.Core) where that is wanted. What it starts
 from is the context's to say, or written before the first dot,
-`\Customer.address.city`; what it leads to is the last member's type. A
-member is a stored or computed property or a tuple's element, and `?.`
+`\Customer.address.city`, or a type nested in another with the names around
+it, `\Order.Line.price`, `\Tree<Int>.Node.value`: the first names that are
+types are what the path starts from. What it leads to is the last member's
+type. A member is a stored or computed property or a tuple's element, and `?.`
 reaches through an optional as it does anywhere, so that the path leads to
 an optional.
 
@@ -4392,7 +4427,8 @@ is copied to an aligned place and back. On an `@inline_layout` struct,
 `@align(n)` puts the struct at a multiple of `n` from the start of a value
 that holds it, and rounds its fixed part up to one.
 
-User-defined attributes are declared as structs conforming to `Attribute` and
+User-defined attributes are declared as structs conforming to `Attribute`,
+itself or through a protocol that refines it, and
 are readable through reflection on `@reflectable` types:
 
 ```sable whole
@@ -4410,7 +4446,9 @@ for route in TypeInfo.of(Users.self).attributes(of: Route.self) { print(route.pa
 
 The attribute's arguments are checked as a call to one of the struct's
 initializers would be, and are constants — literals, cases, and arrays and
-tuples of them (S3511). One may be written on any declaration, and more than
+tuples of them (S3511), whose arithmetic is worked out as a `const`'s is
+(S3201). An attribute is named as a type is: by an alias, or with its module's
+or its outer type's name before it, `@Web.Route("/users")`. One may be written on any declaration, and more than
 once; on a `@reflectable` type, `attributes(of:)` gives the values of those
 of one type in the order written. A name that is neither in this table nor
 such a struct, or `@derive` and `@indirect`, nor, on a
@@ -4693,9 +4731,11 @@ extracted, compiled and executed as tests. The info string after `sable` may say
 test's `@test` does: `os(macos, linux)` compiles it only for those systems and
 `!os(windows)` for every other, the test being skipped elsewhere; `skip(if:
 condition, "why")` (or `skip: "why"`) skips it where the condition holds when
-the tests are listed. `ignore` makes the block no example at all. An example
+the tests are listed. `ignore` makes the block no example at all. Its strings
+are Sable's, and a word that is none of these, a system there is not or a
+parenthesis not closed is an error at the fence (S3107). An example
 sees what its file imports; one that needs another module starts with the
-`import` itself.
+`import` itself, with comments around it as in any file.
 
 ```sable
 /// ```sable skip(if: TimeZone.identifiers().isEmpty, "there is no time zone database")

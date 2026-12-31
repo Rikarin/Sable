@@ -1,0 +1,285 @@
+module Compiler.Syntax
+
+// Which modifiers each kind of declaration takes in each place (S1016): one
+// table for the parser, which skips one on a local declaration, an operator
+// or a subscript, and for declaring, which knows what an extension extends.
+
+/// What a modifier may be written on.
+public enum ModifiedKind {
+    Function
+    Initializer
+    Deinitializer
+    Subscript
+    Operator
+    Let
+    Var
+    Constant
+    Alias
+    AssociatedType
+    Class
+
+    // A struct, a union, an enum, an actor or a protocol.
+    OtherType
+    Extension
+    Comptime
+    Getter
+    Setter
+    Observer
+    Modifier
+
+    /// What messages call one.
+    var described: String => match self {
+        case .Function          => "a function"
+        case .Initializer       => "an initializer"
+        case .Deinitializer     => "a 'deinit'"
+        case .Subscript         => "a subscript"
+        case .Operator          => "an operator"
+        case .Let, .Var         => "a property"
+        case .Constant          => "a constant"
+        case .Alias             => "an alias"
+        case .AssociatedType    => "an associated type"
+        case .Class, .OtherType => "a type"
+        case .Extension         => "an extension"
+        case .Comptime          => "a 'comptime' block"
+        case .Getter            => "a 'get'"
+        case .Setter            => "a 'set'"
+        case .Observer          => "an observer"
+        case .Modifier          => "a 'modify'"
+    }
+
+    var isAccessor: Bool => match self {
+        case .Getter, .Setter, .Observer, .Modifier => true
+        default                                     => false
+    }
+
+    var isVariable: Bool => self == .Let || self == .Var
+}
+
+/// Where a declaration is.
+public enum ModifiedPlace {
+    // In a body.
+    Local
+    File
+
+    // In a struct, a union, an enum or a built-in type, or an extension of one.
+    Value
+    Class
+    Actor
+    Protocol
+    ProtocolExtension
+
+    /// Whether a member there may be one that a subclass overrides.
+    var isClass: Bool => self == .Class
+}
+
+public struct ModifierTable {
+    /// Why a modifier does not apply to a declaration, as the message says it,
+    /// or none where it does, or where a check of its own says more:
+    /// 'nonisolated', 'consuming' and 'abstract' of a member, which depend on
+    /// what isolates it, on its type and on its body (S1016 too), 'override'
+    /// of what overrides nothing (S3043), 'lazy', 'weak' and 'unowned' of a
+    /// property (S3113, S3055, S3056), 'unsafe' (S3471) and 'const' of a
+    /// stored one (S3215). 'argument' is what it has in parentheses,
+    /// 'private(set)'.
+    public static fn refusal(_ modifier: SableKind, argument: String? = none, on kind: ModifiedKind, in place: ModifiedPlace, isStatic: Bool = false) -> String? {
+        let word = modifier.text ?? "\(modifier)"
+        if place == .Local, let why = localRefusal(modifier, kind) {
+            return "'\(word)' does not apply to \(why)"
+        }
+
+        if let within = argument, let why = argumentRefusal(modifier, within, kind) {
+            return "'\(word)(\(within))' does not apply to \(why)"
+        }
+
+        let why = kind.isAccessor ? accessorRefusal(modifier, kind) : memberRefusal(modifier, kind, place, isStatic)
+        return why.map({ "'\(word)' does not apply to \($0)" })
+    }
+
+    /// Why a modifier does not apply after the others of its declaration: it
+    /// is there already, or says otherwise than one that is.
+    public static fn conflict(_ modifier: SableKind, argument: String? = none, with before: (SableKind, String?)[]) -> String? {
+        let word = (modifier.text ?? "\(modifier)") + (argument == "set" ? "(set)" : "")
+        for (other, given) in before {
+            let isSetter = argument == "set"
+            if isSetter != (given == "set") {
+                continue
+            }
+
+            if other == modifier {
+                return "'\(word)' is written twice: once says it"
+            }
+
+            if isAccessLevel(modifier) && isAccessLevel(other) {
+                return "'\(word)' does not apply beside '\(other.text ?? "")\(isSetter ? "(set)" : "")': \(isSetter ? "a property is set at one access level" : "a declaration has one access level")"
+            }
+
+            let isWeak = modifier == .WeakKeyword && other == .UnownedKeyword || modifier == .UnownedKeyword && other == .WeakKeyword
+            if isWeak {
+                return "'\(word)' does not apply beside '\(other.text ?? "")': a reference is one or the other"
+            }
+        }
+
+        return none
+    }
+
+    public static fn isAccessLevel(_ modifier: SableKind) -> Bool {
+        return modifier == .PublicKeyword || modifier == .PackageKeyword || modifier == .InternalKeyword || modifier == .PrivateKeyword
+    }
+
+    static fn localRefusal(_ modifier: SableKind, _ kind: ModifiedKind) -> String? {
+        return match modifier {
+            case .PublicKeyword, .PackageKeyword, .InternalKeyword, .PrivateKeyword, .OpenKeyword                                                       => "a local declaration: one in a body is seen only there, so it has no access level"
+            case .StaticKeyword                                                                                                                         => "a local declaration: it belongs to no type"
+            case .OverrideKeyword, .RequiredKeyword, .ConvenienceKeyword, .MutatingKeyword, .NonmutatingKeyword, .NonisolatedKeyword, .ConsumingKeyword => "a local declaration: it marks a member of a type"
+            case .LazyKeyword, .WeakKeyword, .UnownedKeyword                                                                                            => "a local declaration: it marks a stored property of a type"
+            case .FinalKeyword, .AbstractKeyword where kind != .Class && !kind.isVariable                                                               => "a local declaration that is no class: no subclass overrides it"
+            case .UnsafeKeyword where !kind.isVariable && kind != .Function                                                                             => "a local declaration that is no function: what its user would vouch for is a call"
+            default                                                                                                                                     => kind.isVariable ? "a local variable" : none
+        }
+    }
+
+    /// Of '(set)', '(safe)' and '(unsafe)', after an access level and after
+    /// 'unowned'.
+    static fn argumentRefusal(_ modifier: SableKind, _ argument: String, _ kind: ModifiedKind) -> String? {
+        if modifier == .UnownedKeyword && (argument == "safe" || argument == "unsafe") {
+            return none
+        }
+
+        if !isAccessLevel(modifier) || argument != "set" {
+            return "a declaration: only an access level has a '(set)', and only 'unowned' a '(safe)' or an '(unsafe)'"
+        }
+
+        return match kind {
+            case .Var, .Subscript => none
+            case .Let             => "a 'let': nothing sets it once it has its value"
+            default               => "\(kind.described): it has no 'set'"
+        }
+    }
+
+    static fn accessorRefusal(_ modifier: SableKind, _ kind: ModifiedKind) -> String? {
+        return match modifier {
+            case .AsyncKeyword where kind == .Getter => none
+            // Declaring says what a 'modify' is (S3669).
+            case .AsyncKeyword, .MutatingKeyword, .NonmutatingKeyword where kind == .Modifier => none
+            case .AsyncKeyword                                                                => "\(kind.described): only a 'get' waits"
+            case .MutatingKeyword, .NonmutatingKeyword                                        => "\(kind.described): a 'get' only reads the value, and a 'set' and an observer may change it"
+            case .PublicKeyword, .PackageKeyword, .InternalKeyword, .PrivateKeyword           => "\(kind.described): the level a property is set at is written before it, 'private(set) var'"
+            default                                                                           => "\(kind.described): write it before the property or the subscript"
+        }
+    }
+
+    static fn memberRefusal(_ modifier: SableKind, _ kind: ModifiedKind, _ place: ModifiedPlace, _ isStatic: Bool) -> String? {
+        let what = kind.described
+        if modifier == .UnsafeKeyword {
+            return none
+        }
+
+        if kind == .Deinitializer && modifier != .NonisolatedKeyword && modifier != .ConsumingKeyword && modifier != .AbstractKeyword {
+            return "a 'deinit': nothing calls it by name, and each class has its own"
+        }
+
+        if kind == .Comptime {
+            return "a 'comptime' block: it declares nothing by itself"
+        }
+
+        if kind == .Extension && !isAccessLevel(modifier) && modifier != .NonisolatedKeyword && modifier != .ConsumingKeyword && modifier != .AbstractKeyword {
+            return "an extension: only an access level, which its members have, is written on one"
+        }
+
+        let isMember = kind == .Function || kind == .Subscript || kind.isVariable
+        match modifier {
+            case .StaticKeyword => {
+                if place == .File && kind != .Operator && !kind.isVariable {
+                    return "a declaration of no type: every one at the top level of a file is used without a value"
+                }
+
+                return isMember || kind == .Operator || kind == .Constant ? none : "\(what): it is used without a value as it is"
+            }
+            case .OpenKeyword, .FinalKeyword, .OverrideKeyword => {
+                if kind == .Class {
+                    return modifier == .OverrideKeyword ? "a type: it marks a member that takes the place of a base class's" : none
+                }
+
+                if kind == .Operator {
+                    return "an operator: it is static, so no subclass overrides it"
+                }
+
+                if kind == .Initializer {
+                    return modifier == .OverrideKeyword && place.isClass ? none : "an initializer: a subclass has its own, 'override init' where it is as a base class's"
+                }
+
+                if !isMember {
+                    return "\(what): only a class and its members are overridden"
+                }
+
+                if place.isClass || modifier == .OverrideKeyword && (place == .Value || place == .Actor) {
+                    return none
+                }
+
+                return match place {
+                    case .File              => "a declaration of no type: only a member of a class is overridden"
+                    case .Protocol          => "a requirement: only a member of a class is overridden, and what conforms gives each requirement"
+                    case .ProtocolExtension => "a member of a protocol's extension: only a member of a class is overridden"
+                    default                 => "a member of a type that no other inherits from: only one of a class is overridden"
+                }
+            }
+            case .RequiredKeyword, .ConvenienceKeyword => {
+                if kind != .Initializer {
+                    return "\(what): it marks an initializer"
+                }
+
+                if place == .Protocol {
+                    return "a requirement: what conforms gives the initializer, as it needs to"
+                }
+
+                return modifier == .RequiredKeyword && !place.isClass ? "an initializer of what is no class: no subclass is there to declare it too" : none
+            }
+            case .MutatingKeyword, .NonmutatingKeyword => {
+                if kind == .Operator {
+                    return "an operator: it is static, so it has no 'self' to change"
+                }
+
+                if kind == .Subscript {
+                    return "a subscript: its 'get' only reads the value and its 'set' may change it"
+                }
+
+                if kind != .Function {
+                    return "\(what): it marks a method that changes the value it is called on"
+                }
+
+                if place == .File {
+                    return "a function of no type: it has no 'self' to change"
+                }
+
+                if isStatic {
+                    return "a static function: it has no 'self' to change"
+                }
+
+                if place == .Class || place == .Actor {
+                    return "a method of an object: it may change what the object holds without it"
+                }
+
+                return modifier == .NonmutatingKeyword ? "a method: one that is not 'mutating' does not change its value" : none
+            }
+            case .LazyKeyword, .WeakKeyword, .UnownedKeyword => return kind.isVariable ? none : "\(what): it marks a stored property"
+            case .AsyncKeyword => {
+                if kind.isVariable {
+                    return "a property or a global: 'async let' starts a child task, in a body; a getter that waits is written '{ async get { … } }'"
+                }
+
+                if kind == .Subscript || kind == .Operator {
+                    return "\(what): its uses do not wait for it; write an 'async fn'"
+                }
+
+                return kind == .Function || kind == .Initializer ? none : "\(what): it marks a function that waits"
+            }
+            case .ConstKeyword => {
+                return kind == .Function || kind == .Initializer || kind == .Subscript || kind.isVariable ? none : "\(what): it marks what the compiler may run, a function, an initializer, a subscript or a computed property"
+            }
+            // The parser asks of these two; of the rest, declaring does.
+            case .ConsumingKeyword => return kind == .Subscript || kind == .Operator ? "\(what): it marks a method that takes the value it is called on" : none
+            case .AbstractKeyword  => return kind == .Operator ? "an operator: it is static, so no subclass overrides it" : none
+            default                => return none
+        }
+    }
+}

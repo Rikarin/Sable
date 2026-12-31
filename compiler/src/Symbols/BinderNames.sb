@@ -244,22 +244,32 @@ extension Binder {
             return BoundLocalAccess(node, captured, narrowing(of: captured))
         }
 
-        if let type = enclosingType() {
-            if inStaticMember {
-                error(.ERR_SelfOutsideType, node.span, "a static member of '\(type.name)' has no 'self': its type is 'Self'")
-                return BoundError(node)
-            }
-
-            if inMemberDefault {
-                error(.ERR_SelfOutsideType, node.span, "a parameter's default value has no 'self': the caller works it out, before the member has one\(Binder.insteadOfDefault)")
-                return BoundError(node)
-            }
-
-            return consumedSelf(node) ?? BoundSelfAccess(node, ownSelf(type), isMutable: selfIsMutable(type))
+        guard !reportNoSelf(node.span), let type = enclosingType() else {
+            return BoundError(node)
         }
 
-        error(.ERR_SelfOutsideType, node.span, "'self' is only available inside a type")
-        return BoundError(node)
+        return consumedSelf(node) ?? BoundSelfAccess(node, ownSelf(type), isMutable: selfIsMutable(type))
+    }
+
+    /// Reports a 'self', named or captured, where there is none: outside any
+    /// type, in a static member, and in a member's default value (S3019).
+    fn reportNoSelf(_ span: TextSpan) -> Bool {
+        guard let type = enclosingType() else {
+            error(.ERR_SelfOutsideType, span, "'self' is only available inside a type")
+            return true
+        }
+
+        if inStaticMember {
+            error(.ERR_SelfOutsideType, span, "a static member of '\(type.name)' has no 'self': its type is 'Self'")
+            return true
+        }
+
+        if inMemberDefault {
+            error(.ERR_SelfOutsideType, span, "a parameter's default value has no 'self': the caller works it out, before the member has one\(Binder.insteadOfDefault)")
+            return true
+        }
+
+        return false
     }
 
     fn bindSuper(_ syntax: SuperExpressionSyntax) -> BoundExpression {
@@ -441,8 +451,8 @@ extension Binder {
         }
 
         if let inherited = ofOwnType {
-            // An enum's case of the same name as a type is no function.
-            if inherited.members.count == 1, let enumCase = inherited.members[0] as? EnumCaseSymbol, let type = typeNamedLike(enumCase, name, syntax) {
+            // A case of the same name as a type, where only the type can be meant.
+            if inherited.members.count == 1, let type = typeNamedLike(inherited.members[0], name, syntax) {
                 return BoundTypeExpression(syntax, type)
             }
 
@@ -616,15 +626,20 @@ extension Binder {
         return none
     }
 
-    /// The type a name hidden by an enum's case names, where what is done
-    /// with the name a type allows and a case does not.
-    fn typeNamedLike(_ enumCase: EnumCaseSymbol, _ name: String, _ syntax: SyntaxNode) -> NamedTypeSymbol? {
+    /// The type a name hidden by an enum's or a union's case names, where
+    /// what is done with the name a type allows and a case does not.
+    fn typeNamedLike(_ member: Symbol, _ name: String, _ syntax: SyntaxNode) -> NamedTypeSymbol? {
+        let withPayload = (member as? UnionCaseSymbol).flatMap({ $0.hasPayload ? $0 : none })
+        guard withPayload != none || member is EnumCaseSymbol || member is UnionCaseSymbol else {
+            return none
+        }
+
         let parent = Compilation.syntaxParent(syntax)
-        var called = false
+        var called: InvocationExpressionSyntax? = none
         var reached: SimpleNameSyntax? = none
         if let at = parent {
             if let call = InvocationExpressionSyntax.cast(at), call.expression.node == syntax {
-                called = true
+                called = call
             }
 
             if let access = MemberAccessExpressionSyntax.cast(at), access.expression.node == syntax {
@@ -632,19 +647,108 @@ extension Binder {
             }
         }
 
-        guard called || reached != none, let type = compilation.typeBinder.lookup(name, containingSymbol, scope, syntax.span, report: false) as? NamedTypeSymbol else {
+        guard called != none || reached != none, let type = typeHidden(by: name, syntax) else {
             return none
         }
 
-        if called {
+        if let call = called {
+            // 'Circle(r: 4)' beside the case 'Circle(Circle)': the type where
+            // the call is one of its initializers' and not the case's.
+            guard let unionCase = withPayload else {
+                return type
+            }
+
+            let labels = Binder.labels(of: call)
+            return !Binder.fits(labels, unionCase.payload) && Binder.isMade(type, with: labels) ? type : none
+        }
+
+        // A case with a payload has no members.
+        if withPayload != none {
             return type
         }
 
-        guard let written = reached, let member = IdentifierNameSyntax.cast(written.node), let owner = enumCase.containingSymbol as? NamedTypeSymbol else {
+        guard let written = reached, let used = IdentifierNameSyntax.cast(written.node), let owner = member.containingSymbol as? NamedTypeSymbol else {
             return none
         }
 
-        return lookupMemberOfKind(owner, member.identifier.name, instance: true) == none ? type : none
+        return lookupMemberOfKind(owner, used.identifier.name, instance: true) == none ? type : none
+    }
+
+    /// The type a name written here would name if no case had it.
+    fn typeHidden(by name: String, _ syntax: SyntaxNode) -> NamedTypeSymbol? {
+        let found = compilation.typeBinder.lookup(name, containingSymbol, scope, syntax.span, report: false)
+        return (found as? AliasSymbol)?.aliasedType as? NamedTypeSymbol ?? found as? NamedTypeSymbol
+    }
+
+    /// The labels of a call's arguments, the closures after it among them.
+    static fn labels(of call: InvocationExpressionSyntax) -> String?[] {
+        var labels: String?[] = []
+        if let list = call.argumentList {
+            labels.append(contentsOf: list.arguments.map({ $0.nameToken?.name }))
+        }
+
+        if call.trailingClosure != none {
+            labels.append(Binder.trailingClosureLabel)
+        }
+
+        for closure in call.labeledClosures {
+            labels.append(closure.nameToken.name)
+        }
+
+        return labels
+    }
+
+    /// Whether a call with these labels may be one of a case with this payload.
+    static fn fits(_ labels: String?[], _ payload: ParameterSymbol[]) -> Bool {
+        return labels.count == payload.count && (0..<labels.count).allSatisfy({ labels[$0] == none || labels[$0] == Binder.trailingClosureLabel || labels[$0] == payload[$0].name })
+    }
+
+    /// Whether a type, or a class it derives from, has an initializer that a
+    /// call with these labels may be of.
+    static fn isMade(_ type: NamedTypeSymbol, with labels: String?[]) -> Bool {
+        let initializers = type.originalDefinition.members(named: "init").compactMap({ $0 as? FunctionSymbol })
+        if initializers.contains(where: { Binder.takes($0, labels) }) {
+            return true
+        }
+
+        guard type.typeKind == .Class, let base = type.baseTypes.first(where: { $0.typeKind == .Class }) as? NamedTypeSymbol, base.originalDefinition !== type.originalDefinition else {
+            return false
+        }
+
+        return Binder.isMade(base, with: labels)
+    }
+
+    /// Whether each of a call's arguments has a parameter of its label, and
+    /// each parameter that needs an argument has one.
+    static fn takes(_ function: FunctionSymbol, _ labels: String?[]) -> Bool {
+        let parameters = function.parameters
+        let slots = Binder.align(function, labels, labels.count)
+        for (slot, label) in zip(slots, labels) {
+            if slot >= parameters.count || label != none && label != Binder.trailingClosureLabel && !Binder.namesParameter(parameters[slot], label!) {
+                return false
+            }
+        }
+
+        return (0..<parameters.count).allSatisfy({ slots.contains($0) || Binder.mayBeLeftOut(parameters[$0]) })
+    }
+
+    /// For the message of a value a case made: that its name, written alone,
+    /// is the case's and not the type's it hides; or nothing.
+    fn hiddenTypeHint(_ made: BoundExpression) -> String {
+        guard made is BoundUnionCaseConstruction, let call = InvocationExpressionSyntax.cast(made.syntax) else {
+            return ""
+        }
+
+        return hiddenTypeHint(calling: call)
+    }
+
+    fn hiddenTypeHint(calling call: InvocationExpressionSyntax) -> String {
+        guard let name = IdentifierNameSyntax.cast(call.expression.node)?.identifier.name, let type = typeHidden(by: name, call.expression.node) else {
+            return ""
+        }
+
+        let path = type.qualifiedName
+        return "; '\(name)' is the case here, as '.\(name)' is: the type of the name is '\(path)'"
     }
 
     /// Whether a name means something here other than a module, which it

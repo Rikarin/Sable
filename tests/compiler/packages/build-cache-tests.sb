@@ -4131,3 +4131,95 @@ public fn wrapped(_ type: Type) -> String {
 }
 
 fn opened(_ type: Type) -> any Any => made(type)
+//=== builds-of-one-package-at-once-wait-for-one-another
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// (#4381) Three of a new package together, and of one just edited: one took
+// away the object another was about to link, which then compiled the program
+// whole ('did not link').
+sable build | -
+$ {python} -I together.py {sable}
+//--- together.py
+import os, re, shutil, subprocess, sys
+
+said = []
+for turn in range(6):
+    if turn % 2 == 0:
+        shutil.rmtree("target")
+    with open("src/main.sb", "w", encoding="utf-8", newline="\n") as file:
+        file.write("module App\n\nimport Low\nimport Mid\n\nfn main() {\n    print(\"%d \\(low()) \\(mid())\")\n}\n" % turn)
+    three = [subprocess.Popen([sys.argv[1], "build"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT) for _ in range(3)]
+    for one in three:
+        said.append(one.communicate(timeout=1000)[0].decode("utf-8", "replace"))
+        if one.returncode != 0:
+            print("exit", one.returncode, said[-1][:400])
+    print(subprocess.run([os.path.abspath("target/dev/app") + (".exe" if os.name == "nt" else "")], stdout=subprocess.PIPE).stdout.decode().strip())
+for text in said:
+    for line in re.findall("(?m)^(?:note|warning|error).*", text):
+        print(line)
+print("waited", any("Waiting for another build in 'target/dev'" in text for text in said))
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("low", "low"), .path("mid", "mid")],
+}
+//--- src/main.sb
+module App
+
+fn main() { }
+//--- low/package.sb
+import Sable.Build
+
+let manifest = Package { name: "low", version: "0.1.0" }
+//--- low/src/low.sb
+module Low
+
+public fn low() -> Int => 1
+//--- mid/package.sb
+import Sable.Build
+
+let manifest = Package { name: "mid", version: "0.1.0" }
+//--- mid/src/mid.sb
+module Mid
+
+public fn mid() -> Int => 2
+//=== what-a-link-writes-beside-a-program-is-made-again-where-it-is-gone
+//@ steps
+//@ requires: os:windows
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 900
+// (#4379) A DLL's import library and a PDB, of a build that is otherwise up
+// to date: nothing is compiled for it, only linked.
+sable build | -
+sable build --timings | grep units compiled
+$ {python} -I gone.py mylib.lib mylib.dll.pdb app.pdb
+sable build --timings | grep units compiled
+$ {python} -I gone.py
+//--- gone.py
+import os, sys
+for name in sys.argv[1:]:
+    os.remove(os.path.join("target", "dev", name))
+print(*[name for name in ["mylib.dll", "mylib.lib", "mylib.dll.pdb", "app.exe", "app.pdb"] if os.path.exists(os.path.join("target", "dev", name))])
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "mylib",
+    version: "0.1.0",
+    targets: [.library(path: "src/lib.sb", native: .dynamicLibrary), .executable("app", path: "src/app.sb")],
+}
+//--- src/lib.sb
+module MyLib
+
+@export("mylib_one")
+public fn one() -> I32 => 1
+//--- src/app.sb
+module App
+
+fn main() {
+    print("app")
+}

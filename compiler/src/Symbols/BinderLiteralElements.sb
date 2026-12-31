@@ -217,9 +217,159 @@ extension Binder {
         return none
     }
 
+    /// The left operand of an operator with the numbers written out in it of
+    /// the right one's type, as they are the other way round: '(7, 2) ==
+    /// (small, 2)', '1 + 6 == small', '7 == optional'. A number alone beside
+    /// what is no optional takes it as the operator is bound.
+    fn takingNumbers(_ left: BoundExpression, _ syntax: ExpressionSyntax, from right: BoundExpression, isEquality: Bool) -> BoundExpression {
+        if left.hasError || right.hasError || !Binder.isOfNumbers(syntax) {
+            return left
+        }
+
+        var given = conversions.equivalence.canonical(Binder.readAs(right.type))
+        let isOptional = given is OptionalTypeSymbol
+        if isOptional && !isEquality || left is BoundLiteral && !isOptional {
+            return left
+        }
+
+        while let optional = given as? OptionalTypeSymbol {
+            given = optional.underlyingType
+        }
+
+        let wanted = Binder.labeled(given, as: left.type)
+        return !wanted.isError && !wanted.equals(left.type) && becomes(left, wanted) ? made(left, wanted) : left
+    }
+
+    /// The type of a left operand that is a tuple or an array with a 'none'
+    /// nothing has given a type, each of them of what the right operand has
+    /// in its place. None where it has no such 'none', or the two are not of
+    /// one shape.
+    fn settledNones(_ left: BoundExpression, beside right: ExpressionSyntax) -> TypeSymbol? {
+        if left.hasError || Binder.isUntypedOptional(left.type) || !Binder.holdsUntypedNone(left.type) {
+            return none
+        }
+
+        var given = conversions.equivalence.canonical(Binder.readAs(speculate(right, none).type))
+        while let optional = given as? OptionalTypeSymbol {
+            given = optional.underlyingType
+        }
+
+        guard let settled = Binder.settled(left.type, by: given) else {
+            return none
+        }
+
+        return Binder.holdsUntypedNone(settled) || becomes(left, settled) ? settled : none
+    }
+
+    /// Whether a type is, or is a tuple or an array of, that of a 'none'
+    /// nothing has given a type.
+    static fn holdsUntypedNone(_ type: TypeSymbol) -> Bool {
+        if let tuple = type as? TupleTypeSymbol {
+            return tuple.elementTypes.contains(where: { Binder.holdsUntypedNone($0) })
+        }
+
+        return (type as? ArrayTypeSymbol).map { Binder.holdsUntypedNone($0.elementType) } ?? Binder.isUntypedOptional(type)
+    }
+
+    /// A type with each untyped 'none' in it of the type another has in its
+    /// place, where that is an optional; none where the two differ in shape.
+    static fn settled(_ type: TypeSymbol, by other: TypeSymbol) -> TypeSymbol? {
+        if Binder.isUntypedOptional(type) {
+            return other is OptionalTypeSymbol ? other : type
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            guard let beside = other as? TupleTypeSymbol, beside.elementTypes.count == tuple.elementTypes.count else {
+                return none
+            }
+
+            var parts: TypeSymbol[] = []
+            for i in 0..<tuple.elementTypes.count {
+                guard let part = Binder.settled(tuple.elementTypes[i], by: beside.elementTypes[i]) else {
+                    return none
+                }
+
+                parts.append(part)
+            }
+
+            return TupleTypeSymbol(parts, tuple.elementNames)
+        }
+
+        if let array = type as? ArrayTypeSymbol, Binder.holdsUntypedNone(array.elementType) {
+            guard let beside = other as? ArrayTypeSymbol, let element = Binder.settled(array.elementType, by: beside.elementType) else {
+                return none
+            }
+
+            return ArrayTypeSymbol(element, array.arrayKind, capacity: array.capacity, capacityParameter: array.capacityParameter)
+        }
+
+        return type
+    }
+
+    /// Whether the right operand of an operator is bound with nothing to
+    /// expect, for the numbers written out in the left one to take its type:
+    /// the '[small]' of '[7] == [small]', which is no array of what the left
+    /// is without it.
+    fn tellsItsOwn(_ right: ExpressionSyntax, _ expected: TypeSymbol, besideNumbers left: BoundExpression, _ syntax: ExpressionSyntax) -> Bool {
+        if left.hasError || !Binder.isOfNumbers(syntax) || !Binder.holdsArrayOfOthers(right) {
+            return false
+        }
+
+        let before = diagnosticBag.suppressedErrors
+        _ = speculate(right, expected)
+        let after = diagnosticBag.suppressedErrors
+        if after == before {
+            return false
+        }
+
+        let own = speculate(right, none)
+        return diagnosticBag.suppressedErrors == after && becomes(left, Binder.labeled(own.type, as: left.type))
+    }
+
+    /// Whether an operand is, or is a tuple with, an array literal with an
+    /// element that is no number written out.
+    static fn holdsArrayOfOthers(_ operand: ExpressionSyntax) -> Bool {
+        let node = Binder.unparenthesized(operand).node
+        if let tuple = TupleExpressionSyntax.cast(node) {
+            return tuple.elements.contains(where: { Binder.holdsArrayOfOthers($0.expression) })
+        }
+
+        return ArrayExpressionSyntax.cast(node) != none && !Binder.isNumbersAlone(node)
+    }
+
+    static fn isNumbersAlone(_ node: SyntaxNode) -> Bool {
+        if let array = ArrayExpressionSyntax.cast(node) {
+            return array.elements.allSatisfy({ Binder.isNumbersAlone(Binder.unparenthesized($0).node) })
+        }
+
+        if let tuple = TupleExpressionSyntax.cast(node) {
+            return tuple.elements.allSatisfy({ Binder.isNumbersAlone(Binder.unparenthesized($0.expression).node) })
+        }
+
+        return Binder.isLiteralOnly(node)
+    }
+
+    /// A type with the labels its tuples have in another: a number takes a
+    /// type and never a label.
+    static fn labeled(_ type: TypeSymbol, as other: TypeSymbol) -> TypeSymbol {
+        if let tuple = type as? TupleTypeSymbol, let named = other as? TupleTypeSymbol, tuple.elementTypes.count == named.elementTypes.count {
+            return TupleTypeSymbol(zip(tuple.elementTypes, named.elementTypes).map({ each in Binder.labeled(each.0, as: each.1) }).toArray(), named.elementNames)
+        }
+
+        if let array = type as? ArrayTypeSymbol, let named = other as? ArrayTypeSymbol {
+            return ArrayTypeSymbol(Binder.labeled(array.elementType, as: named.elementType), array.arrayKind, capacity: array.capacity, capacityParameter: array.capacityParameter)
+        }
+
+        return type
+    }
+
     /// Whether an element, bound with nothing to say what its numbers are,
     /// is of the type once they take it.
     fn becomes(_ element: BoundExpression, _ type: TypeSymbol) -> Bool {
+        if Binder.isUntypedNone(element) {
+            return type is OptionalTypeSymbol
+        }
+
         if element.type.equals(type) {
             return true
         }
@@ -246,6 +396,11 @@ extension Binder {
             return becomes(conditional.whenTrue, type) && becomes(conditional.whenFalse, type)
         }
 
+        // '(7, 2)' beside a '(U8?, Int)'.
+        if let optional = type as? OptionalTypeSymbol, !(element.type is OptionalTypeSymbol) {
+            return becomes(element, optional.underlyingType)
+        }
+
         if element is BoundLiteral {
             return conversions.classify(element.type, type, Binder.isLiteral(element)) == .LiteralTyping
         }
@@ -263,8 +418,16 @@ extension Binder {
 
     /// The element with its numbers of the type it 'becomes'.
     fn made(_ element: BoundExpression, _ type: TypeSymbol) -> BoundExpression {
+        if Binder.isUntypedNone(element) {
+            return bindExpression(ExpressionSyntax.cast(element.syntax)!, expectedType: type)
+        }
+
         if element.type.equals(type) {
             return element
+        }
+
+        if let optional = type as? OptionalTypeSymbol, !(element.type is OptionalTypeSymbol) {
+            return convert(made(element, optional.underlyingType), type, element.syntax)
         }
 
         var result = element

@@ -888,6 +888,10 @@ final class FormatWriter {
             return false
         }
 
+        if token.kind == SableKind.DotToken.raw && previousKind == SableKind.IntegerLiteralToken.raw {
+            return startsFraction(token)
+        }
+
         guard let last = previousText.utf8.last, let first = token.text.utf8.first, Shape.isOperatorByte(last), Shape.isOperatorByte(first) else {
             return false
         }
@@ -899,6 +903,18 @@ final class FormatWriter {
 
         let (read, _) = Lexer.tokenize(previousText + token.text, ParseOptions(targetOs: "", targetArch: ""))
         return read.count != 3 || read[0].kind != previousKind || read[1].kind != token.kind
+    }
+
+    /// Whether the integer written last, this '.' and the name after it would
+    /// be read as one number: '0xF' and '.ap3' as '0xF.ap3'. The elements of
+    /// a tuple in another, '.0' and '.1', are what they were either way.
+    fn startsFraction(_ dot: SyntaxToken) -> Bool {
+        guard let name = dot.next, previousParent == SableKind.LiteralExpression.raw || name.kind != SableKind.IntegerLiteralToken.raw else {
+            return false
+        }
+
+        let (read, _) = Lexer.tokenize(previousText + "." + name.text, ParseOptions(targetOs: "", targetArch: ""))
+        return read[0].text != previousText
     }
 
     /// 'beginsOperand': the token is the first of an operand, whatever its
@@ -1340,8 +1356,9 @@ struct Shape {
     /// line: 'var x: Int { get }' and 'xs.filter { $0 > 1 }'. Anything
     /// holding statements gets the indented form, except a declaration's
     /// body of one simple statement that its author wrote on one line.
-    /// Whether an expression with a body, a closure or a 'match', or the
-    /// loop a label is of, begins at or after a place in the text.
+    /// Whether an expression with a body, a closure, a 'match' or an 'if'
+    /// that gives a value among them, or the loop a label is of, begins at or
+    /// after a place in the text.
     static fn beginsAfter(_ given: SyntaxNode?, _ start: Int) -> Bool {
         guard let owner = given else {
             return false
@@ -1351,11 +1368,35 @@ struct Shape {
             return owner.span.start >= start
         }
 
-        guard owner.kind == SableKind.Block.raw, let loop = Shape.parentOf(owner), let labeled = Shape.parentOf(loop) else {
+        guard owner.kind == SableKind.Block.raw, let holder = Shape.parentOf(owner), let around = Shape.parentOf(holder) else {
             return false
         }
 
-        return labeled.kind == SableKind.LabeledStatement.raw && loop.span.start >= start
+        // The value an 'if', an 'unsafe' or a 'try' with a 'catch' gives.
+        if let value = Shape.valueOfBlock(owner) {
+            return value.span.start >= start
+        }
+
+        return around.kind == SableKind.LabeledStatement.raw && holder.span.start >= start
+    }
+
+    /// The expression a block is a branch of: an 'if' that gives a value, an
+    /// 'unsafe' that does, or a 'try' whose 'catch' the block is.
+    static fn valueOfBlock(_ block: SyntaxNode) -> SyntaxNode? {
+        var node = Shape.parentOf(block)
+        while let here = node {
+            if here.kind == SableKind.IfExpression.raw || here.kind == SableKind.UnsafeExpression.raw || here.kind == SableKind.TryExpression.raw {
+                return here
+            }
+
+            if here.kind != SableKind.IfStatement.raw && here.kind != SableKind.ElseClause.raw && here.kind != SableKind.UnsafeStatement.raw {
+                return none
+            }
+
+            node = Shape.parentOf(here)
+        }
+
+        return none
     }
 
     static fn opensABody(_ given: SyntaxNode?) -> Bool {
@@ -1515,11 +1556,13 @@ struct Shape {
 
     /// A statement with no declaration and no braces of its own.
     static fn isSimple(_ statement: SyntaxNode) -> Bool {
-        if statement.kind == SableKind.DeclarationStatement.raw {
+        if statement.kind == SableKind.DeclarationStatement.raw || statement.kind == SableKind.SwitchStatement.raw {
             return false
         }
 
-        return !Shape.anyNode(statement, includingSelf: false, { n in n.kind == SableKind.Block.raw || n.kind == SableKind.BraceClosureExpression.raw || n.kind == SableKind.MatchExpression.raw })
+        return !Shape.anyNode(statement, includingSelf: false, { n in
+            n.kind == SableKind.Block.raw || n.kind == SableKind.BraceClosureExpression.raw || n.kind == SableKind.MatchExpression.raw || n.kind == SableKind.SwitchStatement.raw
+        })
     }
 
     static fn isOneLineIf(_ block: BlockSyntax) -> Bool {

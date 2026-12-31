@@ -36,11 +36,33 @@ struct ParenGroupType {
     }
 }
 
-/// An open parenthesis met while scanning a list of type arguments: whether
-/// what it holds could be a type so far, and how deep in '<' it opened.
-struct OpenParen {
-    var isType: Bool
-    let depth: Int
+/// A bracket open where the parser looks for the end of type arguments, a
+/// '<', a '(' or a '['.
+struct OpenBracket {
+    let at: Int
+    var isAngle: Bool = false
+    var isParen: Bool = false
+
+    /// Whether the innermost '<' or '[' around what is in it is a '['.
+    let isInBrackets: Bool
+
+    /// Whether what a parenthesis holds can only be a type.
+    var isType: Bool = false
+    var hasNegative: Bool = false
+    var hasComma: Bool = false
+}
+
+/// Whether a '<' opens type arguments, and how far that was read for.
+struct AngleAnswer {
+    let yes: Bool
+    let highest: Int
+}
+
+/// Where what opens a group, a '{' or a '<', closes, or where a look for
+/// that stopped.
+struct GroupEnd {
+    let at: Int
+    let closes: Bool
 }
 
 extension Parser {
@@ -63,12 +85,47 @@ extension Parser {
         }
 
         var left = parseIntersectionType(inExpression, beforeMember: beforeMember)
-        while at(.PipeToken) && !isOperatorAfterType(inExpression) {
+        var links = 0
+        while at(.PipeToken) && !isOperatorAfterType(inExpression) && !(inPatternType && isAlternativeAhead()) {
+            links += 1
+            if links > Parser.maxChain {
+                skipLongTypeChain()
+                break
+            }
+
             let pipe = eatToken()
             left = UnionTypeSyntax.make(left: left, pipeToken: pipe, right: parseIntersectionType(inExpression, beforeMember: beforeMember))
         }
 
         return left
+    }
+
+    /// The type of a pattern, 'is B' or 'let x as B'.
+    fn parsePatternType() -> GreenNode {
+        let saved = inPatternType
+        inPatternType = true
+        defer {
+            inPatternType = saved
+        }
+
+        return parseType()
+    }
+
+    /// Whether what follows the '|' here, after a pattern's type, is another
+    /// pattern: what no type starts with ('is', 'let', '.', a literal), or a
+    /// bracket that holds no type, '(is C)'. A name is a type's, so that
+    /// 'is B | C' tests the union.
+    fn isAlternativeAhead() -> Bool {
+        let next = peekKind(1)
+        if next != .OpenParenToken && next != .OpenBracketToken {
+            return Parser.isRangeOperator(next) || Parser.canStartPattern(next) && !SyntaxFacts.canName(next)
+        }
+
+        return !lookahead(.AlternativeType, { parser in
+            _ = parser.eatToken()
+            _ = parser.parseIntersectionType()
+            return true
+        })
     }
 
     /// Whether a '?' or '??' continues the type: one that does is written
@@ -157,7 +214,14 @@ extension Parser {
     /// composes them in an expression too, 'x is any P & Q'.
     fn parseIntersectionType(_ inExpression: Bool = false, beforeMember: Bool = false, isConstraint: Bool = false) -> GreenNode {
         var left = parsePostfixType(inExpression, beforeMember: beforeMember)
+        var links = 0
         while at(.AmpersandToken) && (isConstraint || !isOperatorAfterType(inExpression)) && Parser.canFollowCompositionAmpersand(peekKind(1)) && !atReferenceEndingLine {
+            links += 1
+            if links > Parser.maxChain {
+                skipLongTypeChain()
+                break
+            }
+
             let ampersand = eatToken()
             left = CompositionTypeSyntax.make(left: left, ampersandToken: ampersand, right: parsePostfixType(inExpression, beforeMember: beforeMember))
         }
@@ -167,12 +231,25 @@ extension Parser {
 
     fn parsePostfixType(_ inExpression: Bool = false, beforeMember: Bool = false) -> GreenNode {
         var type = parsePrimaryType(inExpression)
+        var links = -1
         while true {
+            links += 1
             let kind = currentKind
+            if links >= Parser.maxChain && Parser.isTypeSuffix(kind) && !atStatementStart {
+                skipLongTypeChain()
+                return type
+            }
+
             if kind == .QuestionToken && isOptionalSuffix(inExpression) {
                 type = OptionalTypeSyntax.make(elementType: type, questionToken: eatToken())
             } else if kind == .QuestionQuestionToken && isOptionalSuffix(inExpression) {
-                // 'Int??' is an optional of an optional, lexed as one token.
+                // 'Int??' is an optional of an optional, lexed as one token,
+                // the operator '??', which ends no statement; the type's
+                // does: 'let y: Int??' above 'y = 5'.
+                if hasNewLineAfterCurrent && !SyntaxFacts.continuesStatement(peekKind(1)) {
+                    markEndsStatement()
+                }
+
                 type = OptionalTypeSyntax.make(elementType: type, questionToken: splitLeadingCharacter(.QuestionToken, .QuestionToken))
             } else if kind == .QuestionDotToken && (peekKind(1) == .SelfKeyword || (peekKind(1) == .IdentifierToken && peek(1).text == "Type")) {
                 // 'Int?.self': the '?' is the type's, the '.' the metatype's.
@@ -199,6 +276,13 @@ extension Parser {
             } else {
                 return type
             }
+        }
+    }
+
+    static fn isTypeSuffix(_ kind: SableKind) -> Bool {
+        return match kind {
+            case .QuestionToken, .QuestionQuestionToken, .QuestionDotToken, .BangToken, .OpenBracketToken, .DotToken => true
+            default                                                                                                  => false
         }
     }
 
@@ -435,12 +519,49 @@ extension Parser {
     /// A dotted type name without any suffixes.
     fn parseTypeName() -> GreenNode {
         var type = parseSimpleNameType()
+        var links = 0
         while at(.DotToken) && peekKind(1) == .IdentifierToken {
+            links += 1
+            if links > Parser.maxChain {
+                skipLongTypeChain()
+                break
+            }
+
             let dot = eatToken()
             type = QualifiedNameSyntax.make(left: type, dotToken: dot, right: parseSimpleNameType())
         }
 
         return type
+    }
+
+    /// The name of a module, 'Sable.Text': what 'module' and 'import' name,
+    /// which takes no type arguments.
+    fn parseModuleName() -> GreenNode {
+        var name = SimpleNameTypeSyntax.make(identifier: eatIdentifier(), typeArgumentList: none)
+        var links = 0
+        while true {
+            if at(.LessToken) && !atStatementStart {
+                reportUnexpected(.ERR_ExpectedToken, "a module's name takes no type arguments")
+                let end = index + afterTypeArguments(0)
+                while index < end {
+                    skipCurrentToken()
+                }
+            }
+
+            if !at(.DotToken) || peekKind(1) != .IdentifierToken {
+                return name
+            }
+
+            links += 1
+            if links > Parser.maxChain {
+                skipLongTypeChain()
+                return name
+            }
+
+            let dot = eatToken()
+            let right = SimpleNameTypeSyntax.make(identifier: eatIdentifier(), typeArgumentList: none)
+            name = QualifiedNameSyntax.make(left: name, dotToken: dot, right: right)
+        }
     }
 
     fn parseTypeArgumentList() -> GreenNode {
@@ -489,128 +610,185 @@ extension Parser {
         }
     }
 
-    /// Whether a '<' where an expression goes opens type arguments: a balanced
-    /// '>' followed by what may follow a generic name (the C# rule).
+    /// Whether a '<' where an expression goes opens type arguments: a
+    /// balanced '>' followed by what may follow a generic name.
+    /// One look answers for each '<' it goes past, so a list of comparisons,
+    /// none of which a '>' closes, is read once.
     fn tryScanTypeArgumentList() -> Bool {
-        let start = index
-        defer {
-            index = start
+        if let known = angleAnswers[index] {
+            noteRead(known.highest)
+            return known.yes
         }
 
-        var depth = 0
-        // Inside an array type's brackets, '>' and '..' spell its kind.
-        var brackets = 0
-        // A negative number, and a ',' between two arguments: together they
-        // are two comparisons too, 'f(a<-1, b>(c))'.
-        var hasNegative = false
-        var hasComma = false
-        var parens: OpenParen[] = []
+        let start = index
+        scanTypeArguments()
+        readAgain += index - start + 1
+        index = start
+        return angleAnswers[start]?.yes ?? false
+    }
+
+    /// Reads from the '<' here to the '>' that closes it, or to what no type
+    /// arguments have in them, and leaves an answer for each '<' on the way.
+    fn scanTypeArguments() {
+        var open: OpenBracket[] = []
         while true {
             let kind = lexedTokenAt(index).syntaxKind
-            if brackets > 0 && (kind == .GreaterToken || kind == .DotDotToken || kind == .DotDotLessToken || kind == .IntegerLiteralToken) {
-                index += 1
-                continue
+            let isInBrackets = open.last?.isInBrackets ?? false
+            // Inside an array type's brackets, '>' and '..' spell its kind.
+            let spellsArray = isInBrackets && (kind == .GreaterToken || kind == .DotDotToken || kind == .DotDotLessToken || kind == .IntegerLiteralToken)
+            if !spellsArray && !readsAsTypeArguments(kind, &open) {
+                break
             }
 
-            var plausible = true
-            match kind {
-                case .LessToken         => { depth += 1 }
-                case .OpenBracketToken  => { brackets += 1 }
-                case .CloseBracketToken => { brackets -= 1 }
-                case .GreaterToken => {
-                    depth -= 1
-                    if depth == 0 {
-                        return parens.isEmpty && isTypeArgumentListAhead() && !(hasNegative && hasComma && startsOperandAhead())
-                    }
-                }
-                case .GreaterGreaterToken => {
-                    depth -= 2
-                    if depth <= 0 {
-                        return parens.isEmpty && isTypeArgumentListAhead() && !(hasNegative && hasComma && startsOperandAhead())
-                    }
-                }
-                case .OpenParenToken => { parens.append(OpenParen(isType: peekKind(1) == .CloseParenToken, depth: depth)) }
-                case .CommaToken => {
-                    hasComma = true
-                    if !parens.isEmpty && parens[parens.count - 1].depth == depth {
-                        parens[parens.count - 1].isType = true
-                    }
-                }
-                case .CloseParenToken => {
-                    if parens.isEmpty {
-                        return false
-                    }
-
-                    let last = parens.removeLast()
-                    let after = peekKind(1)
-                    if !last.isType && after != .ArrowToken && after != .ThrowsKeyword && after != .RethrowsKeyword {
-                        return false
-                    }
-                }
-                // What is in parentheses with an arrow in it is a type.
-                case .ArrowToken => {
-                    let before = peekKind(-1)
-                    if before == .CloseParenToken || before == .ThrowsKeyword || before == .RethrowsKeyword {
-                        Parser.holds(&parens)
-                    } else {
-                        plausible = false
-                    }
-                }
-                // '(Int) throws -> Int', 'throws(E) -> Int'.
-                case .ThrowsKeyword, .RethrowsKeyword => {
-                    let after = peekKind(1)
-                    if peekKind(-1) == .CloseParenToken && (after == .ArrowToken || after == .OpenParenToken) {
-                        Parser.holds(&parens)
-                    } else {
-                        plausible = false
-                    }
-                }
-                // 'async (Int) -> Int': no expression has 'async' before '('.
-                case .AsyncKeyword => {
-                    if peekKind(1) == .OpenParenToken {
-                        Parser.holds(&parens)
-                    } else {
-                        plausible = false
-                    }
-                }
-                // 'Int??' written against its type, followed by what may follow
-                // a type.
-                case .QuestionQuestionToken => {
-                    let after = peekKind(1)
-                    plausible = !hasSpaceBeforeCurrent && (after == .GreaterToken || after == .GreaterGreaterToken || after == .CommaToken || after == .CloseParenToken || after == .CloseBracketToken || after == .QuestionToken || after == .AmpersandToken)
-                }
-                // 'Buf<Int, 4>': a value given to a value generic parameter.
-                case .IntegerLiteralToken => {
-                    let before = peekKind(-1) == .MinusToken ? peekKind(-2) : peekKind(-1)
-                    plausible = (before == .LessToken || before == .CommaToken) && (parens.isEmpty || parens[parens.count - 1].depth < depth)
-                }
-                // 'Buf<-1>': the number after it says whether it is one.
-                case .MinusToken => {
-                    hasNegative = true
-                    plausible = peekKind(1) == .IntegerLiteralToken
-                }
-                case .IdentifierToken, .DotToken, .QuestionToken, .AmpersandToken, .PipeToken, .ColonToken, .RefKeyword, .CapitalSelfKeyword => { }
-                // Nor does an expression begin with 'any': '(any P)?'.
-                case .SomeKeyword, .AnyKeyword => { Parser.holds(&parens) }
-                default                        => { plausible = false }
+            if open.isEmpty {
+                return
             }
 
-            if !plausible {
-                return false
-            }
-
-            if index >= tokens.count - 1 {
-                return false
+            // The statement ends here, unless a bracket goes on.
+            if lexedTokenAt(index).terminatesStatement && !open.contains(where: { !$0.isAngle }) || index >= tokens.count - 1 {
+                break
             }
 
             index += 1
         }
+
+        // What nothing closed is no list, and neither is what it is in.
+        for bracket in open where bracket.isAngle {
+            answerAngle(bracket.at, false)
+        }
     }
 
-    /// The innermost open parenthesis holds what can only be a type.
-    static fn holds(_ parens: inout OpenParen[]) {
-        if !parens.isEmpty {
-            parens[parens.count - 1].isType = true
+    /// Keeps the answer for the '<' at a place, found at the token here and
+    /// the few after it.
+    fn answerAngle(_ at: Int, _ yes: Bool) {
+        let highest = index + 3 < tokens.count ? index + 3 : tokens.count - 1
+        noteRead(highest)
+        angleAnswers[at] = AngleAnswer(yes: yes, highest: highest)
+    }
+
+    /// Whether the token here may be among type arguments, after the brackets
+    /// that are open: it opens or closes one too.
+    fn readsAsTypeArguments(_ kind: SableKind, _ open: inout OpenBracket[]) -> Bool {
+        let last = open.count - 1
+        match kind {
+            case .LessToken => {
+                open.append(OpenBracket(at: index, isAngle: true, isInBrackets: false))
+                return true
+            }
+            case .OpenBracketToken => {
+                open.append(OpenBracket(at: index, isInBrackets: true))
+                return true
+            }
+            case .OpenParenToken => {
+                open.append(OpenBracket(at: index, isParen: true, isInBrackets: last >= 0 && open[last].isInBrackets, isType: peekKind(1) == .CloseParenToken))
+                return true
+            }
+            default => { }
+        }
+
+        if last < 0 {
+            return false
+        }
+
+        match kind {
+            case .CloseBracketToken => {
+                if open[last].isAngle || open[last].isParen {
+                    return false
+                }
+
+                open.removeLast()
+                return true
+            }
+            case .CloseParenToken => {
+                let after = peekKind(1)
+                if !open[last].isParen || !open[last].isType && after != .ArrowToken && after != .ThrowsKeyword && after != .RethrowsKeyword {
+                    return false
+                }
+
+                open.removeLast()
+                return true
+            }
+            case .GreaterToken => return closeAngle(&open)
+            case .GreaterGreaterToken => {
+                if !closeAngle(&open) {
+                    return false
+                }
+
+                return open.isEmpty || closeAngle(&open)
+            }
+            case .CommaToken => {
+                open[last].hasComma = true
+                open[last].isType = open[last].isType || open[last].isParen
+                return true
+            }
+            // What is in parentheses with an arrow in it is a type.
+            case .ArrowToken => {
+                let before = peekKind(-1)
+                Parser.holds(&open)
+                return before == .CloseParenToken || before == .ThrowsKeyword || before == .RethrowsKeyword
+            }
+            // '(Int) throws -> Int', 'throws(E) -> Int'.
+            case .ThrowsKeyword, .RethrowsKeyword => {
+                let after = peekKind(1)
+                Parser.holds(&open)
+                return peekKind(-1) == .CloseParenToken && (after == .ArrowToken || after == .OpenParenToken)
+            }
+            // 'async (Int) -> Int': no expression has 'async' before '('.
+            case .AsyncKeyword => {
+                Parser.holds(&open)
+                return peekKind(1) == .OpenParenToken
+            }
+            // 'Int??' written against its type, followed by what may follow
+            // a type.
+            case .QuestionQuestionToken => {
+                let after = peekKind(1)
+                return !hasSpaceBeforeCurrent && (after == .GreaterToken || after == .GreaterGreaterToken || after == .CommaToken || after == .CloseParenToken || after == .CloseBracketToken || after == .QuestionToken || after == .AmpersandToken)
+            }
+            // 'Buf<Int, 4>': a value given to a value generic parameter.
+            case .IntegerLiteralToken => {
+                let before = peekKind(-1) == .MinusToken ? peekKind(-2) : peekKind(-1)
+                return (before == .LessToken || before == .CommaToken) && open[last].isAngle
+            }
+            // 'Buf<-1>': the number after it says whether it is one.
+            case .MinusToken => {
+                open[last].hasNegative = true
+                return peekKind(1) == .IntegerLiteralToken
+            }
+            case .IdentifierToken, .DotToken, .QuestionToken, .AmpersandToken, .PipeToken, .ColonToken, .RefKeyword, .CapitalSelfKeyword => return true
+            // Nor does an expression begin with 'any': '(any P)?'.
+            case .SomeKeyword, .AnyKeyword => {
+                Parser.holds(&open)
+                return true
+            }
+            default => return false
+        }
+    }
+
+    /// The '>' here closes the innermost '<', where nothing else is open in
+    /// it, and what follows says whether it was one of type arguments. One of
+    /// a negative number and two arguments may be two comparisons too,
+    /// 'f(a<-1, b>(c))'.
+    fn closeAngle(_ open: inout OpenBracket[]) -> Bool {
+        guard let angle = open.last, angle.isAngle else {
+            return false
+        }
+
+        open.removeLast()
+        let yes = isTypeArgumentListAhead() && !(angle.hasNegative && angle.hasComma && startsOperandAhead())
+        answerAngle(angle.at, yes)
+        if !open.isEmpty {
+            open[open.count - 1].hasNegative = open[open.count - 1].hasNegative || angle.hasNegative
+            open[open.count - 1].hasComma = open[open.count - 1].hasComma || angle.hasComma
+        }
+
+        return true
+    }
+
+    /// The innermost bracket, where it is a parenthesis, holds what can only
+    /// be a type.
+    static fn holds(_ open: inout OpenBracket[]) {
+        if let last = open.last, last.isParen {
+            open[open.count - 1].isType = true
         }
     }
 
@@ -693,25 +871,49 @@ extension Parser {
             return false
         }
 
-        var depth = 0
-        for offset in 0..<256 {
-            let kind = peekKind(offset)
-            if kind == .OpenBraceToken {
-                depth += 1
-            } else if kind == .CloseBraceToken {
-                depth -= 1
-            }
-
-            if depth == 0 {
-                return !peek(offset).terminatesStatement && continues(after: peekKind(offset + 1))
-            }
-
-            if kind == .EndOfFile || peek(offset).terminatesStatement && bodyOf != .GuardKeyword {
-                return false
-            }
+        guard let close = braceEnd(onLine: bodyOf != .GuardKeyword) else {
+            return false
         }
 
-        return false
+        return !peek(close).terminatesStatement && continues(after: peekKind(close + 1))
+    }
+
+    /// The offset of the '}' that closes the '{' here; with 'onLine', none
+    /// where a statement ends within it. One look answers for each '{' it
+    /// goes past, so that those within others, 'if f { if g { … } }', are not
+    /// read again and again.
+    fn braceEnd(onLine: Bool) -> Int? {
+        let mode = onLine ? 1 : 0
+        if let known = braceEnds[2 * index + mode] {
+            noteRead(known.at)
+            return known.closes ? known.at - index : none
+        }
+
+        var open: Int[] = []
+        var at = index
+        while true {
+            let token = tokens[at]
+            let kind = token.syntaxKind
+            if kind == .OpenBraceToken {
+                open.append(at)
+            } else if kind == .CloseBraceToken {
+                braceEnds[2 * open.removeLast() + mode] = GroupEnd(at: at, closes: true)
+            }
+
+            if open.isEmpty || kind == .EndOfFile || onLine && token.terminatesStatement {
+                break
+            }
+
+            at += 1
+        }
+
+        readAgain += at - index + 1
+        for unclosed in open {
+            braceEnds[2 * unclosed + mode] = GroupEnd(at: at, closes: false)
+        }
+
+        noteRead(at)
+        return open.isEmpty ? at - index : none
     }
 
     /// Whether a token after a '}' on its line is one no body has after it.
@@ -786,11 +988,11 @@ extension Parser {
         while peekKind(next) == .AtToken && SyntaxFacts.canName(peekKind(next + 1)) {
             next += 2
             if peekKind(next) == .OpenParenToken {
-                guard let past = afterParentheses(next) else {
+                guard let close = bracketEnd(next), peekKind(close) == .CloseParenToken else {
                     return none
                 }
 
-                next = past
+                next = close + 1
             }
         }
 
@@ -808,25 +1010,6 @@ extension Parser {
         }
 
         return next
-    }
-
-    /// The offset past the parentheses that open at an offset, or none where
-    /// they do not close nearby.
-    fn afterParentheses(_ offset: Int) -> Int? {
-        var depth = 0
-        for next in offset..<offset + 64 {
-            let kind = peekKind(next)
-            if kind == .OpenParenToken {
-                depth += 1
-            } else if kind == .CloseParenToken {
-                depth -= 1
-                if depth == 0 {
-                    return next + 1
-                }
-            }
-        }
-
-        return none
     }
 
     static fn isAccessorKeyword(_ kind: SableKind) -> Bool {
@@ -870,35 +1053,79 @@ extension Parser {
 
     /// The offset of the ']' that ends the brackets here, where they may be
     /// a capture list. A brace is only in the value an item is given,
-    /// '[n = xs.map { $0 + 1 }]', which may be of any length: without one it
-    /// is an array's.
+    /// '[n = xs.map { $0 + 1 }]': without one it is an array's.
     fn captureListEnd() -> Int? {
         if !canStartCapture(1) {
             return none
         }
 
-        var depth = 0
+        guard let close = bracketEnd(0), peekKind(close) == .CloseBracketToken else {
+            return none
+        }
+
         var hasValue = false
-        var offset = 0
-        while offset < 64 || hasValue {
+        var offset = 1
+        while offset < close {
             let kind = peekKind(offset)
-            if kind == .OpenBracketToken || kind == .OpenParenToken || kind == .OpenBraceToken && hasValue {
-                depth += 1
-            } else if kind == .CloseBracketToken || kind == .CloseParenToken || kind == .CloseBraceToken {
-                depth -= 1
-                if depth == 0 {
-                    return kind == .CloseBracketToken ? offset : none
-                }
-            } else if kind == .EndOfFile || kind == .OpenBraceToken {
-                return none
-            } else if depth == 1 && (kind == .EqualsToken || kind == .CommaToken) {
+            if kind == .EqualsToken || kind == .CommaToken {
                 hasValue = kind == .EqualsToken
             }
 
-            offset += 1
+            // What an item is given may hold anything.
+            let past = (bracketEnd(offset) ?? offset) + 1
+            while !hasValue && offset < past {
+                if peekKind(offset) == .OpenBraceToken {
+                    return none
+                }
+
+                offset += 1
+            }
+
+            offset = past
         }
 
-        return none
+        return close
+    }
+
+    /// The offset of the token that closes the bracket of any kind at an
+    /// offset, whichever kind it is; none where the token there opens none,
+    /// or nothing closes it.
+    fn bracketEnd(_ offset: Int) -> Int? {
+        let start = index + offset
+        if !Parser.isOpener(peekKind(offset)) {
+            return none
+        }
+
+        if bracketEnds[start] == none {
+            var open: Int[] = []
+            var at = start
+            while at < tokens.count - 1 {
+                let kind = tokens[at].syntaxKind
+                if Parser.isOpener(kind) {
+                    open.append(at)
+                } else if kind == .CloseParenToken || kind == .CloseBracketToken || kind == .CloseBraceToken {
+                    bracketEnds[open.removeLast()] = at
+                    if open.isEmpty {
+                        break
+                    }
+                }
+
+                at += 1
+            }
+
+            readAgain += at - start + 1
+            for unclosed in open {
+                bracketEnds[unclosed] = -1
+            }
+        }
+
+        let close = bracketEnds[start] ?? -1
+        noteRead(close < 0 ? tokens.count - 1 : close)
+        return close < 0 ? none : close - index
+    }
+
+    static fn isOpener(_ kind: SableKind) -> Bool {
+        return kind == .OpenParenToken || kind == .OpenBracketToken || kind == .OpenBraceToken
     }
 
     /// Whether an item of the brackets that end at 'close' is one only a
@@ -949,12 +1176,13 @@ extension Parser {
         // '{ (inout v: Int) in ... }' is not Sable: 'inout' goes after the colon,
         // where its fix moves it.
         var early: RemovedWord[] = []
-        while at(.InoutKeyword) || at(.ConsumingKeyword) {
+        let isKeyword = isKeywordParameter(0)
+        while !isKeyword && (at(.InoutKeyword) || at(.ConsumingKeyword)) {
             early.append(removedKeyword())
         }
 
         // '_', of a value the closure is given and does not use.
-        let identifier = at(.UnderscoreToken) ? eatToken() : eatDeclaredName()
+        let identifier = isKeyword ? eatKeywordAsName() : at(.UnderscoreToken) ? eatToken() : eatDeclaredName()
         let colon = tryEatToken(.ColonToken)
         var modifier = colon == none ? none : (tryEatToken(.InoutKeyword) ?? tryEatToken(.ConsumingKeyword))
         let typeStart = currentSpan.start
@@ -1055,10 +1283,18 @@ extension Parser {
     }
 
     /// Whether the tokens from 'start' on, after '{', are a parameter list
-    /// ending in 'in'. The scan stops at the first token no header has.
+    /// ending in 'in'. The scan stops at the first token no header has, a '{'
+    /// among them, so what one closure's reads no other's does.
     fn hasClosureHeader(_ start: Int) -> Bool {
-        for offset in start..<start + 64 {
+        var offset = start - 1
+        while true {
+            offset += 1
             let kind = peekKind(offset)
+            // '{ class in ... }': reported as the parameter it is meant as.
+            if isKeywordParameter(offset) {
+                continue
+            }
+
             if kind == .InKeyword {
                 // 'in:' is a label, of a call the body starts with.
                 return peekKind(offset + 1) != .ColonToken
@@ -1078,8 +1314,28 @@ extension Parser {
                 return false
             }
         }
+    }
 
-        return false
+    /// Whether a reserved keyword stands where a closure's head names a
+    /// parameter: after its '{', a '(' or a ',', and before what follows a
+    /// parameter's name. A word a head has of its own, '{ async in ... }', is
+    /// one only before a ','.
+    fn isKeywordParameter(_ offset: Int) -> Bool {
+        let kind = peekKind(offset)
+        if !SyntaxFacts.isReservedKeyword(kind) {
+            return false
+        }
+
+        let before = peekKind(offset - 1)
+        if before != .OpenBraceToken && before != .OpenParenToken && before != .CommaToken {
+            return false
+        }
+
+        return match peekKind(offset + 1) {
+            case .CommaToken                               => true
+            case .ColonToken, .InKeyword, .CloseParenToken => kind != .InKeyword && kind != .AsyncKeyword && kind != .ThrowsKeyword && kind != .RethrowsKeyword
+            default                                        => false
+        }
     }
 
     static fn canBeInClosureHeader(_ kind: SableKind) -> Bool {
@@ -1099,7 +1355,7 @@ extension Parser {
     fn parseClosureHeader(_ captures: GreenNode?) -> GreenNode {
         let openToken = tryEatToken(.OpenParenToken)
         var items: GreenNode[] = []
-        while !at(.InKeyword) && !at(.ArrowToken) && !at(.AsyncKeyword) && !at(.ThrowsKeyword) && !at(.RethrowsKeyword) && !at(.CloseParenToken) && !at(.EndOfFile) {
+        while isKeywordParameter(0) || !at(.InKeyword) && !at(.ArrowToken) && !at(.AsyncKeyword) && !at(.ThrowsKeyword) && !at(.RethrowsKeyword) && !at(.CloseParenToken) && !at(.EndOfFile) {
             items.append(parseClosureParameter())
             guard let comma = tryEatToken(.CommaToken) else {
                 break
@@ -1262,8 +1518,10 @@ extension Parser {
 
         // 'let v?' is '.Some(let v)'.
         var pattern = parsePrimaryPatternCore()
-        while at(.QuestionToken) {
-            pattern = OptionalPatternSyntax.make(pattern: pattern, questionToken: eatToken())
+        while at(.QuestionToken) || at(.QuestionQuestionToken) {
+            // 'let v??' is lexed with the operator '??', as 'Int??' is.
+            let question = at(.QuestionToken) ? eatToken() : splitLeadingCharacter(.QuestionToken, .QuestionToken)
+            pattern = OptionalPatternSyntax.make(pattern: pattern, questionToken: question)
         }
 
         return pattern
@@ -1280,11 +1538,11 @@ extension Parser {
                 }
 
                 let asKeyword = eatToken()
-                return BindingTypeTestPatternSyntax.make(letOrVarKeyword: keyword, identifier: identifier, asKeyword: asKeyword, type: parseType())
+                return BindingTypeTestPatternSyntax.make(letOrVarKeyword: keyword, identifier: identifier, asKeyword: asKeyword, type: parsePatternType())
             }
             case .IsKeyword => {
                 let isKeyword = eatToken()
-                return TypeTestPatternSyntax.make(isKeyword: isKeyword, type: parseType())
+                return TypeTestPatternSyntax.make(isKeyword: isKeyword, type: parsePatternType())
             }
             case .DotToken => {
                 let dot = eatToken()
@@ -1375,8 +1633,9 @@ extension Parser {
                     }
 
                     return match peekKind(at + 1) {
-                        case .OpenBraceToken, .WhereKeyword, .EqualsToken, .InKeyword, .CommaToken, .FatArrowToken, .ColonToken, .QuestionToken => true
-                        default                                                                                                                 => false
+                        case .OpenBraceToken, .WhereKeyword, .EqualsToken, .InKeyword, .CommaToken, .FatArrowToken, .ColonToken => true
+                        case .QuestionToken, .QuestionQuestionToken                                                             => true
+                        default                                                                                                 => false
                     }
                 }
             }
@@ -1420,7 +1679,19 @@ extension Parser {
 
     fn parseTypeNameSegments(_ count: Int, generic: Bool = false) -> GreenNode {
         var type = parseTypeNameSegment(generic)
-        for _ in 1..<count {
+        for link in 1..<count {
+            if link > Parser.maxChain {
+                reportLongChain()
+                for _ in link..<count {
+                    let end = index + (generic && peekKind(2) == .LessToken ? afterTypeArguments(2) : 2)
+                    while index < end {
+                        skipCurrentToken()
+                    }
+                }
+
+                break
+            }
+
             let dot = eatToken(.DotToken)
             type = QualifiedNameSyntax.make(left: type, dotToken: dot, right: parseTypeNameSegment(generic))
         }

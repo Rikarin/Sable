@@ -1,0 +1,227 @@
+module Main
+
+// The bodies of a file, as it is written now: the one list of them, by keys
+// that the same body has in the next build, and what each is told apart by.
+// Two records keep something of each between builds under those keys: how it
+// reads (BodyPrint, the '.front'), and how it was lowered and where it was
+// (KeptBody, the '.kept').
+//
+// How a body reads is its tokens: moved by a line, or written with other
+// spaces, it is the same one, and nothing is wrong with it that was not
+// ('BodyPrint.reads'). What its code was lowered to has its lines and columns
+// too, so that it is kept only where its text is the same, letter for letter,
+// at the same column, and its pieces as far apart ('KeptBody.isStill').
+
+import Compiler.CodeGen
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+import Sable.Text
+
+/// A body of a file: a function's, an initializer's, a deinit's, an
+/// operator's, an accessor's, a subscript's of its own, or an entry file's
+/// top-level code. A body inside another (a local function, a closure) is that
+/// one's.
+struct WrittenBody {
+    /// Its file, the declarations around it and its own name, then '#n' for
+    /// the n-th of the same; and that without the file, for a person.
+    let key: String
+    let shown: String
+
+    /// Its declaration, or the file's root for its top-level code, which is
+    /// written in 'pieces', its statements; any other is one.
+    let node: SyntaxNode
+    let pieces: SyntaxNode[]
+    let around: BodySurroundings
+}
+
+/// The bodies of one file, in order, its top-level code last.
+struct FileBodies {
+    static let topLevelCode: String = "top-level code"
+
+    let tree: SourceFile
+    var bodies: WrittenBody[] = []
+    private var seen: Dictionary<String, Int> = [:]
+    private var statements: SyntaxNode[] = []
+
+    init(_ tree: SourceFile) {
+        self.tree = tree
+        walk(tree.root, [], BodySurroundings())
+        if !statements.isEmpty {
+            add(FileBodies.topLevelCode, tree.root, statements, BodySurroundings())
+        }
+    }
+
+    private mutating fn walk(_ node: SyntaxNode, _ path: String[], _ around: BodySurroundings) {
+        for child in InterfaceFingerprint.children(node) {
+            guard let inner = child.node else {
+                continue
+            }
+
+            if TopLevelStatementSyntax.cast(inner) != none {
+                statements.append(inner)
+                continue
+            }
+
+            var inside = path
+            if let name = FileBodies.bodyName(inner) {
+                inside.append(name)
+                add(inside.joined(separator: "."), inner, [inner], around)
+                continue
+            }
+
+            if let name = FileBodies.containerName(inner) {
+                inside.append(name)
+            }
+
+            walk(inner, inside, around.within(inner))
+        }
+    }
+
+    private mutating fn add(_ shown: String, _ node: SyntaxNode, _ pieces: SyntaxNode[], _ around: BodySurroundings) {
+        var key = "\(tree.path): \(shown)"
+        let count = (seen[key] ?? 0) + 1
+        seen[key] = count
+        if count > 1 {
+            key += " #\(count)"
+        }
+
+        bodies.append(WrittenBody(key: key, shown: shown, node: node, pieces: pieces, around: around))
+    }
+
+    /// The name of a declaration with a body of its own; none for anything
+    /// else.
+    static fn bodyName(_ node: SyntaxNode) -> String? {
+        if let f = FunctionDeclarationSyntax.cast(node) {
+            return f.body != none || f.expressionBody != none ? f.identifier.name : none
+        }
+
+        if let i = InitDeclarationSyntax.cast(node) {
+            return i.body != none ? "init" : none
+        }
+
+        if DeinitDeclarationSyntax.cast(node) != none {
+            return "deinit"
+        }
+
+        if let o = OperatorDeclarationSyntax.cast(node) {
+            return o.body != none || o.expressionBody != none ? "operator" : none
+        }
+
+        if let a = AccessorSyntax.cast(node) {
+            return a.body != none || a.expressionBody != none ? (a.keyword.text.isEmpty ? "get" : a.keyword.text) : none
+        }
+
+        if let s = SubscriptDeclarationSyntax.cast(node) {
+            return s.expressionBody != none ? "subscript" : none
+        }
+
+        return none
+    }
+
+    /// The name a declaration holding others adds to their keys.
+    static fn containerName(_ node: SyntaxNode) -> String? {
+        if let extended = ExtensionDeclarationSyntax.cast(node) {
+            return "extension " + (InterfaceFingerprint.extendedName(extended) ?? "?")
+        }
+
+        if SubscriptDeclarationSyntax.cast(node) != none {
+            return "subscript"
+        }
+
+        if let field = FieldDeclarationSyntax.cast(node) {
+            guard let binding = BindingPatternSyntax.cast(field.declarator.pattern.node) else {
+                return "field"
+            }
+
+            return binding.identifier.name
+        }
+
+        if !InterfaceFingerprint.membersOf(node).isEmpty {
+            let name = InterfaceFingerprint.declaredName(node)
+            return name == DeclarationPrint.everyone ? none : name
+        }
+
+        return none
+    }
+
+    /// What a file's module and imports are, which say what its bodies'
+    /// names find: part of each body's print.
+    fn header() -> String {
+        let text = TextBuilder()
+        for member in InterfaceFingerprint.members(tree.root) {
+            if ImportDeclarationSyntax.cast(member) != none || ModuleDeclarationSyntax.cast(member) != none {
+                for token in member.descendantTokens() {
+                    text.append("\(token.text) ")
+                }
+
+                text.append("\n")
+            }
+        }
+
+        return text.build()
+    }
+
+    /// How a body reads: the hash of its tokens, without their places, after
+    /// 'header', what the file's module and imports are, and what is written
+    /// around it; and of what it embeds. The names it writes are added to
+    /// 'names'.
+    fn print(_ body: WrittenBody, _ header: String, _ names: inout Set<String>) -> String {
+        let text = TextBuilder()
+        text.append(header)
+        text.append(body.around.text)
+        for piece in body.pieces {
+            for token in piece.descendantTokens() {
+                text.append("\(token.kind) \(token.text)\n")
+                if InterfaceFingerprint.isName(token) {
+                    names.insert(token.name)
+                }
+            }
+        }
+
+        text.append(FingerprintWriter.embedded(body.pieces, in: tree))
+        return CacheKey.checksum(text.build())
+    }
+
+    /// What the next build keeps each body's SIL by, with its declaration.
+    fn kept() -> (body: KeptBody, node: SyntaxNode)[] {
+        let lines = SourceLines(tree.text)
+        return bodies.map({ (body: kept($0, lines), node: $0.node) })
+    }
+
+    private fn kept(_ body: WrittenBody, _ lines: SourceLines) -> KeptBody {
+        let text = TextBuilder()
+        text.append(body.around.text)
+        for piece in body.pieces {
+            text.append(piece.span.of(tree.text))
+            text.append("\n")
+        }
+
+        text.append(FingerprintWriter.embedded(body.pieces, in: tree))
+        var places: (line: Int, end: Int)[] = []
+        for piece in body.pieces {
+            let (line, column) = lines.linePosition(piece.span.start)
+            // A body kept is moved whole ('KeptParts.shift'): statements that
+            // moved apart are another one.
+            if let first = places.first {
+                text.append("\n\(line - first.line):\(column)")
+            }
+
+            places.append((line: line, end: lines.linePosition(piece.span.start + piece.span.length).line))
+        }
+
+        return KeptBody(key: body.key, hash: CacheKey.checksum(text.build()), column: lines.linePosition(body.pieces[0].span.start).column, pieces: places)
+    }
+}
+
+extension KeptBody {
+    /// Whether what this body was lowered to is what it would be now, but for
+    /// the line it is on.
+    fn isStill(_ now: KeptBody) -> Bool => hash == now.hash && column == now.column
+}
+
+extension BodyPrint {
+    /// Whether this body reads as another one did.
+    fn reads(as before: BodyPrint) -> Bool => print == before.print
+}

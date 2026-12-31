@@ -1015,7 +1015,7 @@ extension Compilation {
                 message += ": the package '\(package)' has it, whose generators this one does not see; add it to the dependencies, or have the dependency that uses it hand it on with 'isPublic: true' (docs/08 §8.2)"
             }
 
-            if let other = attributeType(attribute, scope) as? NamedTypeSymbol, core.attribute != none {
+            if let other = namedType(attribute, scope), core.attribute != none {
                 message = "'\(other.toDisplayString())' is not an attribute: an attribute of the program's own is a struct conforming to 'Attribute'"
             }
 
@@ -1023,7 +1023,7 @@ extension Compilation {
             return
         }
 
-        if type.isGenericDefinition {
+        if !type.originalDefinition.typeParameters.isEmpty {
             reportDeclaration(.ERR_MalformedAttribute, attribute.node.span, "'@\(name)' is generic, and an attribute's type is not")
             return
         }
@@ -1044,6 +1044,18 @@ extension Compilation {
         if let call = value as? BoundCall, let variable = Compilation.firstNonConstant(call.arguments) {
             reportDeclaration(.ERR_AttributeArgumentNotConstant, variable.syntax.span, "an argument of '@\(name)' is a constant — a literal, a case, or an array or tuple of them — and this is not")
             return
+        }
+
+        // Worked out where it is written, not where it is read (S3201).
+        if let call = value as? BoundCall {
+            let overflows = Compilation.overflows(call.arguments, core)
+            for diagnostic in overflows {
+                reportDeclaration(diagnostic, tree)
+            }
+
+            if !overflows.isEmpty {
+                return
+            }
         }
 
         userAttributes[attribute.node] = (type: type, value: value)
@@ -1082,23 +1094,63 @@ extension Compilation {
         return none
     }
 
+    /// The first overflow or division by zero in each argument that is a
+    /// constant ('firstNonConstant'), of what it is made of too.
+    static fn overflows(_ arguments: BoundExpression[], _ core: CoreTypes) -> SableDiagnostic[] {
+        var found: SableDiagnostic[] = []
+        for argument in arguments {
+            let own = ConstantFolding.check(argument, core)
+            if !own.isEmpty {
+                found.append(contentsOf: own)
+            } else if let conversion = argument as? BoundConversion {
+                found.append(contentsOf: Compilation.overflows([conversion.operand], core))
+            } else if let unary = argument as? BoundUnaryOperator {
+                found.append(contentsOf: Compilation.overflows([unary.operand], core))
+            } else if let binary = argument as? BoundBinaryOperator {
+                found.append(contentsOf: Compilation.overflows([binary.left, binary.right], core))
+            } else if let array = argument as? BoundArray {
+                found.append(contentsOf: Compilation.overflows(array.elements, core))
+            } else if let tuple = argument as? BoundTuple {
+                found.append(contentsOf: Compilation.overflows(tuple.elements, core))
+            } else if let construction = argument as? BoundUnionCaseConstruction {
+                found.append(contentsOf: Compilation.overflows(construction.arguments, core))
+            }
+        }
+
+        return found
+    }
+
     /// What an attribute's name names, if it is a type.
     fn attributeType(_ attribute: AttributeSyntax, _ scope: FileScope) -> Symbol? {
+        let context = attributeContext(attribute) ?? scope.moduleSymbol
+        if let qualified = QualifiedNameSyntax.cast(attribute.name.node), qualified.right.typeArgumentList == none {
+            // Said to be no attribute where it names nothing, not to be no type.
+            typeBinder.diagnosticBag.suppress()
+            let named = typeBinder.bindDefinition(qualified, context, scope)
+            typeBinder.diagnosticBag.unsuppress()
+            return named.isError ? none : named
+        }
+
         guard let simple = SimpleNameTypeSyntax.cast(attribute.name.node), simple.typeArgumentList == none else {
             return none
         }
 
-        let context = attributeContext(attribute) ?? scope.moduleSymbol
         return typeBinder.lookup(simple.identifier.name, context, scope, simple.node.span, report: false)
     }
 
     /// The struct conforming to 'Attribute' an attribute names, if one.
     fn userAttributeType(_ attribute: AttributeSyntax, _ scope: FileScope) -> NamedTypeSymbol? {
-        guard let type = attributeType(attribute, scope) as? NamedTypeSymbol, type.typeKind == .Struct, let proto = core.attribute else {
+        guard let type = namedType(attribute, scope), type.typeKind == .Struct, let proto = core.attribute else {
             return none
         }
 
-        return type.baseTypes.contains(where: { $0.equals(proto) }) ? type : none
+        return Conversions.satisfies(type, proto) ? type : none
+    }
+
+    /// The type an attribute names, itself or by an alias of it.
+    fn namedType(_ attribute: AttributeSyntax, _ scope: FileScope) -> NamedTypeSymbol? {
+        let named = attributeType(attribute, scope)
+        return (named as? AliasSymbol)?.aliasedType as? NamedTypeSymbol ?? named as? NamedTypeSymbol
     }
 
     /// The declaration an attribute is written on, as a symbol, if it is one.

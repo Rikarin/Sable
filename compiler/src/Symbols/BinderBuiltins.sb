@@ -577,6 +577,19 @@ extension Binder {
             root = writtenType(sub(compilation.typeBinder.bindType(written, containingSymbol, scope)), written.node.span)
         }
 
+        // '\Outer.Inner.x' starts from the type nested in the one written.
+        var nested: BoundTypeExpression[] = []
+        if let written = root, Binder.rootOf(syntax).type != none {
+            guard let names = nestedRoot(syntax, written) else {
+                return BoundError(node)
+            }
+
+            nested = names
+            root = nested.last?.referencedType ?? written
+        }
+
+        let starts = nested.last?.syntax
+
         guard let start = root, !mentionsOpen(start) else {
             error(.ERR_CannotInferType, node.span, "what this key path starts from cannot be inferred here, so write its type, as in '\\Customer.name'")
             return BoundError(node)
@@ -602,9 +615,16 @@ extension Binder {
         }
 
         // A KeyPath is Sendable, so any task may read through it.
+        let savedStart = keyPathStart
+        keyPathStart = starts
         let closure = asTaskBody(node, function == none, {
             self.bindClosure(ExpressionSyntax.cast(node)!, none, SeparatedSyntaxList(none), false, none, none, syntax.body.node, reading, hasParameterList: false)
         })
+        keyPathStart = savedStart
+        for name in nested {
+            bound[name.syntax] = name
+        }
+
         openTypeParameters = savedOpen
         if function != none {
             return closure
@@ -622,7 +642,48 @@ extension Binder {
             return makeFieldPath(node, start, read.returnType, made)
         }
 
-        return makeKeyPath(node, start, read.returnType, Binder.keyPathText(syntax.body), serialized: Binder.serializedKeyPathText(syntax.body, made), closure)
+        return makeKeyPath(node, start, read.returnType, Binder.keyPathText(syntax.body, from: starts), serialized: Binder.serializedKeyPathText(syntax.body, made, from: starts), closure)
+    }
+
+    /// The types the first members after a key path's written root name, each
+    /// nested in the one before, which are part of the root: 'Outer.Inner' of
+    /// '\Outer.Inner.x'. The last member is always what the path leads to.
+    /// None where one is refused, which is reported.
+    fn nestedRoot(_ syntax: KeyPathExpressionSyntax, _ root: TypeSymbol) -> BoundTypeExpression[]? {
+        var accesses: MemberAccessExpressionSyntax[] = []
+        var expression = syntax.body
+        while let access = MemberAccessExpressionSyntax.cast(expression.node) {
+            accesses.append(access)
+            expression = access.expression
+        }
+
+        var types: BoundTypeExpression[] = []
+        var type = root
+        while accesses.count > 1, let access = accesses.popLast(), access.operatorToken.kind == SableKind.DotToken.raw {
+            let found = lookupMemberOfKind(type, Binder.writtenName(access.name.node), instance: true)
+            guard let named = found, named.members.allSatisfy({ $0 is NamedTypeSymbol || $0 is AliasSymbol }) else {
+                break
+            }
+
+            guard let seen = accessible(named.members, access.name.node) else {
+                return none
+            }
+
+            guard let nested = bindMemberGroup(access.node, none, seen, named.owner, named.substitution) as? BoundTypeExpression else {
+                return none
+            }
+
+            if nested.openAlias != none || Binder.isBareGeneric(nested.referencedType) {
+                let count = nested.openAlias?.parameters.count ?? (nested.referencedType as? NamedTypeSymbol)?.typeParameters.count ?? 0
+                error(.ERR_MissingTypeArguments, access.name.node.span, "'\(Binder.writtenName(access.name.node))' takes \(count) type argument(s)")
+                return none
+            }
+
+            types.append(nested)
+            type = nested.referencedType
+        }
+
+        return types
     }
 
     /// 'KeyPath(path: …, read: …)', as the compiler writes it, with
@@ -751,12 +812,12 @@ extension Binder {
         return keyPathArguments(speculated.type)?.value
     }
 
-    fn bindKeyPathRoot(_ syntax: KeyPathRootExpressionSyntax) -> BoundExpression {
+    fn bindKeyPathRoot(_ syntax: SyntaxNode) -> BoundExpression {
         if let parameter = lookupLocal(Binder.keyPathRootName) as? ParameterSymbol {
-            return BoundParameterAccess(syntax.node, parameter)
+            return BoundParameterAccess(syntax, parameter)
         }
 
-        return BoundError(syntax.node)
+        return BoundError(syntax)
     }
 
     static fn rootOf(_ syntax: KeyPathExpressionSyntax) -> KeyPathRootExpressionSyntax {
@@ -770,16 +831,16 @@ extension Binder {
 
     /// 'address.city' for '\.address?.city': the members' names, from the
     /// root on.
-    static fn keyPathText(_ body: ExpressionSyntax) -> String {
-        return keyPathText(body, { access, name in name })
+    static fn keyPathText(_ body: ExpressionSyntax, from start: SyntaxNode?) -> String {
+        return keyPathText(body, from: start, { access, name in name })
     }
 
     /// The same, of each member's name as the closure has it; one that is ""
     /// is left out.
-    static fn keyPathText(_ body: ExpressionSyntax, _ said: (SyntaxNode, String) -> String) -> String {
+    static fn keyPathText(_ body: ExpressionSyntax, from start: SyntaxNode?, _ said: (SyntaxNode, String) -> String) -> String {
         var names: String[] = []
         var expression = body
-        while let access = MemberAccessExpressionSyntax.cast(expression.node) {
+        while let access = MemberAccessExpressionSyntax.cast(expression.node), access.node != start {
             var name = access.name.node.text.trimmed()
             if let identifier = IdentifierNameSyntax.cast(access.name.node) {
                 name = identifier.identifier.name
@@ -805,10 +866,10 @@ extension Binder {
 
     /// The path by the keys '@serialize' gives the members, from the closure
     /// that reads it.
-    static fn serializedKeyPathText(_ body: ExpressionSyntax, _ read: BoundClosure) -> String {
+    static fn serializedKeyPathText(_ body: ExpressionSyntax, _ read: BoundClosure, from start: SyntaxNode?) -> String {
         var keys: (node: SyntaxNode, key: String)[] = []
         Binder.collectKeys(read.body, &keys)
-        return keyPathText(body, { access, name in
+        return keyPathText(body, from: start, { access, name in
             keys.first(where: { $0.node == access })?.key ?? name
         })
     }
@@ -1042,15 +1103,15 @@ final class ExpressionCapture {
         return noted(parts(expression), expression)
     }
 
-    /// An optional chain, or what may be one: '?' in what it is written as,
-    /// through a member, a call or an index.
+    /// An optional chain: a member, a call or an index reached through a '?'
+    /// of its own.
     static fn isChain(_ expression: BoundExpression) -> Bool {
         var through = expression is BoundCall || expression is BoundIndirectCall || expression is BoundFieldAccess || expression is BoundIndexAccess
         if let conversion = expression as? BoundConversion, conversion.conversionKind == .OptionalWrap {
             through = true
         }
 
-        return through && expression.syntax.text.contains("?")
+        return through && RecursionWalk.isChained(expression.syntax)
     }
 
     /// The expression with its parts noted, and not itself.

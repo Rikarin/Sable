@@ -1,0 +1,292 @@
+module Main
+
+// The third step of a pass of a build compiled separately
+// (IncrementalBuild.pass): the program bound, and of the units compiled now,
+// the bodies a change reached checked.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+
+/// The program as it is checked for the units compiled now, and what was said
+/// of it.
+final class UnitChecking {
+    let keys: UnitKeys
+    let stale: StaleUnits
+
+    /// What each of the program's units compiled now is checked against
+    /// (FrontRecords), and where that is kept; and of each compiled in parts
+    /// before, by its name, what of it is kept.
+    let frontsDirectory: String
+    let fronts: FrontRecords
+    var keeping: Dictionary<String, KeptPlan> = [:]
+
+    /// The libraries' declarations, and where the program's cycles are kept.
+    let symbols: LibrarySymbols[]
+    let cyclesPath: String
+
+    /// The program and the library as bound, and the files that are checked.
+    var compilation: Compilation? = none
+    var checking = Set<SourceFile>()
+
+    /// What the build says; and of each unit compiled now, by its name, what
+    /// was said of each file.
+    var warnings: String[] = []
+    var fileWarnings: Dictionary<String, Dictionary<String, PlacedWarning[]>> = [:]
+
+    init(_ stale: StaleUnits) {
+        let keys = stale.keys
+        let own = keys.own
+        let standard = keys.standard
+        let plans = keys.plans
+        let interfaces = keys.interfaces
+        let sources = keys.request.sources
+        let settingsKey = keys.request.settingsKey
+        let cacheDirectory = keys.request.cacheDirectory
+        // What each of the program's units compiled now was checked
+        // against, and what a change reached of it (#1228); and of each
+        // compiled in parts before, the files a change reached, the others'
+        // parts kept, neither checked nor lowered (KeptParts).
+        frontsDirectory = Path.join(cacheDirectory, "fronts")
+        fronts = FrontRecords(frontsDirectory, IncrementalBuild.hash("\(settingsKey)\n\(standard.contentHash)"), keys.declared.faces)
+
+        // The libraries' declarations from their symbols, where each is kept:
+        // the standard library's, then each dependency's after those it was
+        // compiled against — as far as each is kept and has them.
+        symbols = IncrementalBuild.librariesOf(standard, own, plans, sources)
+        // The cycles the program's classes are in, by all of its files: kept
+        // for a build that finds every unit made and binds nothing.
+        cyclesPath = Path.join(interfaces, IncrementalBuild.hash("\(settingsKey)\ncycles\n\(standard.contentHash)\n\(own.map({ $0.name + " " + $0.contentHash }).joined(separator: "\n"))") + ".cycles")
+        self.keys = keys
+        self.stale = stale
+    }
+
+    /// Where no unit is compiled: what was said of each last.
+    fn takeKept() {
+        let own = keys.own
+        let sources = keys.request.sources
+        let library = keys.request.library
+        let program = sources.program
+        var cycles: PlacedWarning[] = []
+        if let text = try? File.read(cyclesPath), let kept = IncrementalBuild.readPlaced(text) {
+            cycles = kept
+        } else {
+            var all = program
+            all.append(contentsOf: library)
+            cycles = IncrementalBuild.cyclesOf(.create(all, program[0].options, libraries: symbols), own, sources)
+            _ = try? File.write(cyclesPath, IncrementalBuild.writePlaced(cycles))
+        }
+
+        warnings = IncrementalBuild.saidOf(own, IncrementalBuild.unitWarnings(own, stale.made, none), cycles)
+    }
+
+    /// Binds the program and checks what is compiled now: what the pass gives
+    /// where something is wrong, else none.
+    fn check() -> BuildOutcome? {
+        let own = keys.own
+        let makesLibraries = stale.makesLibraries
+        let sources = keys.request.sources
+        let timings = keys.request.timings
+        let progress = keys.request.progress
+        let program = sources.program
+        let steps = BuildSteps.current
+        let all = self.all
+        let started = BuildTimings.start(timings)
+        let binding = steps.begin(.Bind, counts: "files", total: all.count)
+        defer {
+            binding.end()
+        }
+
+        let declare = BuildTimings.start(timings)
+        let compilation = Compilation.create(all, program[0].options, libraries: symbols)
+        if let owner = timings {
+            compilation.phaseSink = { phase, wall, processor in
+                owner.add(phase, nanoseconds: wall, processor: processor)
+            }
+        }
+
+        BuildTimings.end(timings, "bind: declare", declare)
+        let signatures = BuildTimings.start(timings)
+        _ = compilation.getDiagnostics()
+        BuildTimings.end(timings, "bind: signatures", signatures)
+        binding.end()
+        self.compilation = compilation
+        keepBodies(compilation)
+
+        // Every unit compiled now is checked: a library's too, the
+        // standard library's among them.
+        checking = Set()
+        for unit in stale.stale {
+            let plan = keeping[unit.name]
+            for tree in unit.trees {
+                if plan == none || !plan!.keeps(tree.path) || KeptParts.checking {
+                    checking.insert(tree)
+                }
+            }
+        }
+
+        let bodies = steps.isShown ? compilation.bodyCount(checking.map { $0 }) : 0
+        let bodiesChecked = steps.begin(.Check, counts: "bodies", total: bodies)
+        defer {
+            bodiesChecked.end()
+        }
+
+        compilation.meter = bodiesChecked.meter
+        var errors = IncrementalBuild.diagnostics(compilation, all, program, checking, .Error)
+        if makesLibraries && !errors.isEmpty {
+            // A declaration of the program's own is wrong: said with what
+            // else is, as where the libraries were kept.
+            for unit in own {
+                if unit.waits {
+                    for tree in unit.trees {
+                        checking.insert(tree)
+                    }
+
+                    unit.waits = false
+                }
+            }
+
+            errors = IncrementalBuild.diagnostics(compilation, all, program, checking, .Error)
+        }
+
+        // The program's own: the standard library's are not the
+        // program's to act on. A unit of the workspace's is reused with
+        // those it had (unitWarnings).
+        var programFiles = Set<SourceFile>()
+        for tree in program {
+            programFiles.insert(tree)
+        }
+
+        var checkedFiles = Set<SourceFile>()
+        for tree in checking {
+            if programFiles.contains(tree) {
+                checkedFiles.insert(tree)
+            }
+        }
+
+        let checked = checkedFiles
+
+        var warningsDiffer: String? = none
+        let unitsSaid = IncrementalBuild.unitWarnings(own, stale.made, { unit in
+            var mine = Set<SourceFile>()
+            for tree in unit.trees {
+                if checked.contains(tree) {
+                    mine.insert(tree)
+                }
+            }
+
+            var byFile = warnedOf(mine, compilation, all)
+
+            // Of a file kept, what was said of it last.
+            if let plan = keeping[unit.name] {
+                let whole = byFile
+                for tree in unit.trees {
+                    if plan.keeps(tree.path) {
+                        byFile[tree.path] = plan.record.warnings[tree.path]
+                    }
+                }
+
+                if KeptParts.checking && warningsDiffer == none && IncrementalBuild.inOrder(unit.trees, whole).map({ $0.text }) != IncrementalBuild.inOrder(unit.trees, byFile).map({ $0.text }) {
+                    warningsDiffer = "SABLE_CHECK_FRONT: the warnings of unit '\(unit.name)', with those of its files kept as they were, are not what checking it whole says"
+                }
+            }
+
+            fileWarnings[unit.name] = byFile
+            return IncrementalBuild.inOrder(unit.trees, byFile)
+        })
+
+        let cycles = makesLibraries ? [] : IncrementalBuild.cyclesOf(compilation, own, sources)
+        if !makesLibraries && errors.isEmpty {
+            _ = try? File.write(cyclesPath, IncrementalBuild.writePlaced(cycles))
+        }
+
+        warnings = IncrementalBuild.saidOf(own, unitsSaid, cycles)
+        if let problem = warningsDiffer {
+            return .failed(["internal error: \(problem)"], warnings: warnings)
+        }
+
+        BuildTimings.end(timings, "bind", started)
+        bodiesChecked.end()
+        compilation.meter = none
+        if !errors.isEmpty {
+            return .failed(errors, warnings: warnings, isWrong: true)
+        }
+
+        // Said now, above the bar, while the units are lowered and
+        // compiled; with no bar, by the caller once the build is done.
+        if !makesLibraries && ProgressDisplay.isShown && !warnings.isEmpty {
+            keys.request.warned?.early(warnings)
+        }
+
+        if !makesLibraries {
+            progress.step()
+        }
+
+        return none
+    }
+
+    /// Finds of each unit compiled in parts before what a change reached: the
+    /// rest is neither bound, checked nor lowered (KeptParts).
+    private fn keepBodies(_ compilation: Compilation) {
+        let own = keys.own
+        let plans = keys.plans
+        let settings = keys.settings
+        let objects = keys.objects
+        let partsContext = keys.partsContext
+        let fileHashes = keys.request.fileHashes
+        let timings = keys.request.timings
+        if let context = partsContext, settings.keepsBodies {
+            let reaching = BuildTimings.start(timings)
+            for k in 0..<own.count {
+                let unit = own[k]
+                // One that tries each type that conforms to a protocol has
+                // what every unit declares in its code (#953).
+                if unit.cached || unit.waits || unit.isLibrary && !(settings.makesShared && settings.inParts) || !context.seen(unit.name) || unit.triesEach {
+                    continue
+                }
+
+                let (plan, why) = IncrementalBuild.keptPlan(unit, entry: k == 0 && !unit.isLibrary, plans[k].files.map { $0.name }, fileHashes[k], objects, frontsDirectory, fronts, context, joins: settings.splitsOptimized)
+                if let made = plan {
+                    keeping[unit.name] = made
+                } else if timings != none && GlobalOptions.current.verbosity == .Verbose {
+                    timings?.count("kept none: \(unit.name): \(why)")
+                }
+            }
+
+            BuildTimings.end(timings, "parts reached", reaching)
+        }
+
+        if !keeping.isEmpty && !KeptParts.checking {
+            let keptPlans = keeping
+            compilation.keepsBody = { node in
+                for (_, plan) in keptPlans {
+                    if plan.keepsBody(node) {
+                        return true
+                    }
+                }
+
+                return false
+            }
+        }
+    }
+
+    /// What checking those files said, and where.
+    fn warnedOf(_ mine: Set<SourceFile>, _ compilation: Compilation, _ all: SourceFile[]) -> Dictionary<String, PlacedWarning[]> {
+        var byFile: Dictionary<String, PlacedWarning[]> = [:]
+        for each in IncrementalBuild.placedDiagnostics(compilation, all, keys.request.sources.program, mine, .Warning) {
+            byFile[each.path, default: []].append(each)
+        }
+
+        return byFile
+    }
+
+    /// The program's files and the library's, as they are bound.
+    var all: SourceFile[] {
+        get {
+            var all = keys.request.sources.program
+            all.append(contentsOf: keys.request.library)
+            return all
+        }
+    }
+}

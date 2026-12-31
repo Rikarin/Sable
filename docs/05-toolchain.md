@@ -435,7 +435,7 @@ given another meaning is, and is said in the release's notes. The types:
 | `testRun` | `test` | `count` (of tests): the run starts |
 | `testStarted` | `test` | `name` |
 | `testSlow` | `test` | `name`, `milliseconds`: a test with no time limit has run for so long (a minute), and still does; said once |
-| `testFinished` | `test` | `name`, `file`, `line`, `outcome` (`passed`, `failed`, `skipped`, `unfinished`), `milliseconds`, and where there is any, `message`, `output`, `errors`, `reason`, `attempts`, `attachments` |
+| `testFinished` | `test` | `package` (in a workspace's run, the member), `name`, `file`, `line`, `outcome` (`passed`, `failed`, `skipped`, `unfinished`), `milliseconds`, and where there is any, `message`, `output`, `errors`, `reason`, `attempts`, `attachments` |
 | `testRunEnded` | `test` | `passed`, `failed`, `skipped`, `filteredOut`, `milliseconds`, and where there is any, `notBuilt`, `unfinished`, `notRun`, `stopped` |
 | `test` | `test --list` | §5.1, "Only what a filter can select is built" and after: `name`, `file`, `line`, `suite`, `tags`… |
 | `testList` | `test --list` | the last line: `tests`, `filteredOut`, `seed`, `casesScale`, `notBuilt` |
@@ -831,7 +831,10 @@ are, a JSON object each: `type` (`test`), `name`, `file`, `line`, `suite` and `t
 the same time as) where it has them. That is what an editor runs tests by; a
 reader passes over what it does not know. What a test attaches
 (`TestContext.attach`) is kept in `target/test-attachments`, or in
-`--attachments <dir>`, and named in every report.
+`--attachments <dir>`, and named in every report. In a workspace's run a test is
+its member's: JUnit's suite and class are `<member>/<module>`, and TRX's id is
+of the member and the name. A report that cannot be written is said with the
+reason, and the exit status is 1, whatever the tests came to.
 
 A harness that was not built has run no test, and each report and the events
 say so in place of its tests: one named `<package>.(build)` (or for files,
@@ -2353,8 +2356,9 @@ The defaults, and the oldest the library is for, are iOS 17 and API 28
 iphonesimulator` (`iphoneos` for a device) and given as `-isysroot`.
 Android's is the NDK's `toolchains/llvm/prebuilt/<host>/sysroot`, found
 through `ANDROID_NDK_HOME`, `ANDROID_NDK_ROOT` or the newest under an SDK's
-`ndk/` (`ANDROID_HOME`, `ANDROID_SDK_ROOT`, `~/Library/Android/sdk`,
-`~/Android/Sdk`). The clang that builds for the host builds for it too:
+`ndk/`. An SDK is looked for in `ANDROID_HOME`, `ANDROID_SDK_ROOT` and where
+Android Studio puts it: `~/Library/Android/sdk`, `~/Android/Sdk` and, on
+Windows, `%LOCALAPPDATA%\Android\Sdk`. The clang that builds for the host builds for it too:
 the NDK's toolchain gives the clang resource directory (compiler-rt's
 builtins, libunwind), and its `ld.lld` (`--ld-path`). The
 NDK it was built and tested with is r30, `ndk;30.0.16248370`.
@@ -3587,15 +3591,18 @@ units' declarations it sees, and the program's extensions as its key
 takes them), its key (where its `.roots`, `.relied`, `.asks` and `.abi`
 are), the hash of the `.front` written with it (#2940: a build that fails
 writes neither, and two that are not of one build keep nothing), each
-file's text hash, each body's place and the hash of its text and of what it
-embeds (#2807), whether it was warned of, the hash of each file's imports, each part with its key, its functions and the functions
+file's text hash, each body's place (of top-level code, that of each of its
+statements, between which other bodies may be) and the hash of its text and of
+what it embeds (#2807), whether it was warned of, the hash of each file's imports, each part with its key, its functions and the functions
 always inlined it copies, the print hash of each function of the shared
 part, the functions each part that calls one has its own copy of (those
 always inlined: a part written takes their SIL from the part kept that has
 them, as it has no symbol of theirs to link with), and which instances of generic functions each function asked for,
-with where it is; and what each global is laid out as, whose memory is in
-the shared part: where one's type is another size now, the unit is lowered
-whole. Each part emitted also saves its functions' SIL beside its object
+with where it is; what each global is laid out as, whose memory is in
+the shared part: where one's type is another size now, or it is a new table of
+numbers, which no unit sets up, the unit is lowered
+whole; and the globals each part names, which a shared part written again
+declares though only a part kept names them. Each part emitted also saves its functions' SIL beside its object
 (`<key>.sil`, `SilPrinter.printExact`), its first line naming the types'
 declarations it is read with (`<hash>.head`). A field with the name of one
 of its class's superclass is written with where it is too (`#held, 1`), and
@@ -3603,7 +3610,8 @@ a body whose SIL does not fit the types it is read with is not taken: the
 unit is lowered whole (#6623).
 
 The next build of the unit with the same settings reaches: each body that
-is new, whose text or column changed, that was warned of, that takes a
+is new, whose text or column changed, or whose top-level statements moved
+apart (#4384), that was warned of, that takes a
 `#line` (written in it, or the default of what it calls: `precondition`'s) and
 moved (#3065), or that uses a name whose fingerprint (above) changed; each instance of a generic function whose code names
 a type of the program declared otherwise now, whose layout it has though the
@@ -3624,8 +3632,9 @@ be asked for again without lowering what asks (`SilUnit.wanted`,
 asked for by the body that holds it, which is reached with it. A place is in a name's
 fingerprint only where code a body lowers carries it (a generic's body, a
 field's initial value), so a line added above a declaration reaches only
-the bodies that lower its code. The parts of the files with no body reached are kept whole. Of a
-file with one, only the bodies reached are bound, checked and lowered
+the bodies that lower its code. The parts of the files with no body reached are kept whole; a changed file
+that has no body (structs, constants) reaches by the names it declares, as any
+other does (#4385). Of a file with one, only the bodies reached are bound, checked and lowered
 (`Compilation.keepsBody`, `SilUnit.keepsBody`): the others are declared,
 as checked before, with what root inference said of them last as #1057's
 promises, and their SIL is read from the part's saved SIL, moved by the
@@ -4692,6 +4701,24 @@ five 60 and 21 MB, Sable.Core 19 and 6.) The release
 profile's is `-O3` with ThinLTO, which is what a package's release build is
 unless its manifest says otherwise. Another target's entries are
 made in the user's cache on first use.
+
+**Nothing to build.** `cache/builds/<program>.txt` says what the last build of a
+program was made of (the settings, and each unit's files), the program's size,
+time and hash, its warnings, and the names of what its link wrote beside it: a
+PDB, a DLL's import library, a `.dSYM`. A build of the same with all of them
+there does no more than say the warnings again. One of them that is gone, or a
+program that is not the one written, is linked again of the objects kept
+(#4379).
+
+**Two builds of one package at once.** Those of one profile and target come one
+after the other: each holds the system's lock on `cache/.lock` while it looks
+at what is kept, compiles and links, and one that has to wait says so
+(`Waiting for another build in 'target/dev'`), then keeps what the first made
+(#4381). Of another profile or target, whose cache is another, they run side by
+side. The lock goes with the process that holds it, whatever ends it. Where a
+file system or a system (WASI) has no locks, or the folder cannot be written,
+none waits: two at once may then compile the program whole, having said that
+the units did not link.
 
 **The same bytes.** A release build of a package is the same, byte for byte,
 in whatever folder it is made and whatever the cache held: the program, its PDB

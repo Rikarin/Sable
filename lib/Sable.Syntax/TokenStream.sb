@@ -81,9 +81,8 @@ public struct LexedToken<Kind: Equatable & Sendable>: Sendable {
 /// assert(stream.kind == 1 && stream.peek(1).text == ">>" && stream.reach == 4)
 /// ```
 public final class TokenStream<Kind: Equatable & Sendable> {
-    /// The tokens, trivia included, the end of the text last: the lexer's,
-    /// but for the splits made.
-    public private(set) var tokens: LexedToken<Kind>[]
+    // The tokens, but for the splits made the lexer's.
+    var all: SplicedList<LexedToken<Kind>>
 
     /// The index of the token the parser stands on: one it sees. A split
     /// before it moves it, so what goes back takes a `mark()`.
@@ -93,7 +92,7 @@ public final class TokenStream<Kind: Equatable & Sendable> {
     public private(set) var reachIndex: Int = 0
 
     // Which tokens were skipped in recovery: trivia of the next one taken.
-    var skipped: Bool[]
+    var skipped: SplicedList<Bool>
 
     // The skips and splits made, for a reset to take back, and how many were
     // ever made: each has a number of its own.
@@ -113,7 +112,7 @@ public final class TokenStream<Kind: Equatable & Sendable> {
     /// one the tree has as a token.
     public init(_ tokens: LexedToken<Kind>[], triviaKind: @escaping (LexedToken<Kind>, Bool) -> U16?) {
         precondition(!tokens.isEmpty && !tokens[tokens.count - 1].isTrivia, "the tokens end with the end of the text")
-        self.tokens = tokens
+        self.all = SplicedList(tokens)
         self.triviaKind = triviaKind
         var flags: Bool[] = []
         flags.reserveCapacity(tokens.count)
@@ -121,36 +120,42 @@ public final class TokenStream<Kind: Equatable & Sendable> {
             flags.append(false)
         }
 
-        self.skipped = flags
+        self.skipped = SplicedList(flags)
         self.index = seen(from: 0)
         self.reachIndex = index
     }
 
+    /// The tokens, trivia included, the end of the text last: the lexer's,
+    /// but for the splits made. Asked for after a split, it takes as long as
+    /// there are tokens after that, and so does the split after it: what
+    /// looks at a token or two asks `current` and `peek`.
+    public var tokens: LexedToken<Kind>[] => all.whole()
+
     // ---- Looking ----------------------------------------------------------
 
     /// The token it stands on.
-    public var current: LexedToken<Kind> => tokens[index]
+    public var current: LexedToken<Kind> => all[index]
 
     /// The kind of the token it stands on.
-    public var kind: Kind => tokens[index].kind
+    public var kind: Kind => kind(at: index)
 
     /// Whether the token it stands on is of that kind.
     public fn at(_ kind: Kind) -> Bool {
-        return tokens[index].kind == kind
+        return self.kind(at: index) == kind
     }
 
     /// Whether it stands on the end of the text.
-    public var isAtEnd: Bool => index == tokens.count - 1
+    public var isAtEnd: Bool => index == all.count - 1
 
     /// The n-th token the parser sees after the current one (0 the current
     /// one), or the end of the text.
     public fn peek(_ n: Int) -> LexedToken<Kind> {
-        return tokens[peekIndex(n)]
+        return all[peekIndex(n)]
     }
 
     /// The kind of `peek(n)`.
     public fn peekKind(_ n: Int) -> Kind {
-        return tokens[peekIndex(n)].kind
+        return kind(at: peekIndex(n))
     }
 
     /// The index of `peek(n)`.
@@ -158,7 +163,7 @@ public final class TokenStream<Kind: Equatable & Sendable> {
         precondition(n >= 0, "a token ahead, not behind")
         var at = index
         var left = n
-        while left > 0 && at < tokens.count - 1 {
+        while left > 0 && at < all.count - 1 {
             at = seen(from: at + 1)
             left -= 1
         }
@@ -168,7 +173,7 @@ public final class TokenStream<Kind: Equatable & Sendable> {
     }
 
     /// The offset just past the furthest token looked at.
-    public var reach: Int => tokens[reachIndex].end
+    public var reach: Int => all[reachIndex].end
 
     // ---- Moving -----------------------------------------------------------
 
@@ -176,7 +181,7 @@ public final class TokenStream<Kind: Equatable & Sendable> {
     /// text, it stays there.
     public fn advance() -> Int {
         let consumed = index
-        if consumed < tokens.count - 1 {
+        if consumed < all.count - 1 {
             index = seen(from: consumed + 1)
             reachIndex = reachIndex.max(other: index)
         }
@@ -206,7 +211,7 @@ public final class TokenStream<Kind: Equatable & Sendable> {
     /// ```
     public fn reset(to mark: TokenMark) {
         let kept = mark.changes == 0 ? 0 : mark.changes <= changes.count ? changes[mark.changes - 1].number : -1
-        precondition(mark.index < tokens.count && kept == mark.last, "a mark of the stream, taken before what it goes back over")
+        precondition(mark.index < all.count && kept == mark.last, "a mark of the stream, taken before what it goes back over")
         while changes.count > mark.changes {
             let change = changes.removeLast()
             let at = change.index
@@ -216,8 +221,8 @@ public final class TokenStream<Kind: Equatable & Sendable> {
                 continue
             }
 
-            tokens[at] = LexedToken(whole, tokens[at].text + tokens[at + 1].text, tokens[at].position, isTrivia: tokens[at].isTrivia)
-            tokens.remove(at: at + 1)
+            all[at] = LexedToken(whole, all[at].text + all[at + 1].text, all[at].position, isTrivia: all[at].isTrivia)
+            all.remove(at: at + 1)
             skipped.remove(at: at + 1)
             forgetRun(from: at)
             if reachIndex > at {
@@ -232,7 +237,7 @@ public final class TokenStream<Kind: Equatable & Sendable> {
     /// Goes on from the first token the parser sees at that index or after
     /// it: where a node taken whole from an old tree ends is often trivia.
     public fn resume(at position: Int) {
-        precondition(position >= 0 && position < tokens.count, "an index of the stream")
+        precondition(position >= 0 && position < all.count, "an index of the stream")
         index = seen(from: position)
         reachIndex = reachIndex.max(other: index)
     }
@@ -272,22 +277,24 @@ public final class TokenStream<Kind: Equatable & Sendable> {
     /// Splits the current token in two, the first that many bytes wide, and
     /// stays on the first: `>>` is one token where it closes two lists. Every
     /// index past it moves up by one. Going back to a mark taken before makes
-    /// it one token again.
+    /// it one token again. It takes as long as there are tokens between it and
+    /// the split before, whatever comes after, so splits made on the way
+    /// through a text take no longer than going through it; the first alone
+    /// goes over all that is left.
     public fn split(first: Kind, width: Int, second: Kind) {
         let token = current
         precondition(width > 0 && width < token.width, "a split leaves both halves of the token")
         let head = TextSpan(start: 0, length: width).of(token.text)
         let tail = TextSpan(from: width, to: token.width).of(token.text)
-        tokens[index] = LexedToken(first, head, token.position, isTrivia: token.isTrivia)
+        all[index] = LexedToken(first, head, token.position, isTrivia: token.isTrivia)
         if reachIndex > index {
             reachIndex += 1
         }
 
         note(index, whole: token.kind)
         let next = index + 1
-        // An empty range replaced: an insertion.
-        tokens.replaceSubrange(next..<next, with: [LexedToken(second, tail, token.position + width, isTrivia: token.isTrivia)])
-        skipped.replaceSubrange(next..<next, with: [false])
+        all.insert(LexedToken(second, tail, token.position + width, isTrivia: token.isTrivia), at: next)
+        skipped.insert(false, at: next)
         forgetRun(from: index)
     }
 
@@ -307,17 +314,17 @@ public final class TokenStream<Kind: Equatable & Sendable> {
         if first < position {
             leading.reserveCapacity(position - first)
             for i in first..<position {
-                leading.append(.trivia(triviaKind(tokens[i], skipped[i])!, tokens[i].text))
+                leading.append(.trivia(triviaKind(all[i], skipped[i])!, all[i].text))
             }
         }
 
-        return .token(kind, tokens[position].text, leading: leading, diagnostics: diagnostics)
+        return .token(kind, all[position].text, leading: leading, diagnostics: diagnostics)
     }
 
     /// Where the trivia before the current token starts: where what is
     /// parsed next starts, its trivia counted, which is where a reparse asks
     /// SyntaxReuse for an old node.
-    public var fullStart: Int => tokens[triviaStart(of: index)].position
+    public var fullStart: Int => all[triviaStart(of: index)].position
 
     // The index of the first of the run of tokens just before that index
     // that the tree has as trivia.
@@ -333,7 +340,7 @@ public final class TokenStream<Kind: Equatable & Sendable> {
                 break
             }
 
-            if triviaKind(tokens[first - 1], skipped[first - 1]) == none {
+            if triviaKind(all[first - 1], skipped[first - 1]) == none {
                 break
             }
 
@@ -361,12 +368,23 @@ public final class TokenStream<Kind: Equatable & Sendable> {
         }
     }
 
+    // What is asked most of a token, without a copy of it.
+    fn kind(at place: Int) -> Kind {
+        let split = all.before.count
+        return place < split ? all.before[place].kind : all.after[all.count - 1 - place].kind
+    }
+
+    fn isTrivia(at place: Int) -> Bool {
+        let split = all.before.count
+        return place < split ? all.before[place].isTrivia : all.after[all.count - 1 - place].isTrivia
+    }
+
     // The first token at that index or after it that the parser sees: the
     // last one is.
     fn seen(from position: Int) -> Int {
-        let last = tokens.count - 1
+        let last = all.count - 1
         var at = position
-        while at < last && tokens[at].isTrivia {
+        while at < last && isTrivia(at: at) {
             at += 1
         }
 
@@ -390,4 +408,60 @@ struct TokenChange<Kind: Equatable & Sendable> {
     let index: Int
     let whole: Kind?
     let number: Int
+}
+
+// A list that things are put into and taken out of near one place, which
+// goes along it: what is before the place in order, and what is after it the
+// other way round, so that both change at the place without moving the rest.
+struct SplicedList<Element> {
+    var before: Element[]
+    var after: Element[] = []
+    var count: Int
+
+    init(_ elements: Element[]) {
+        before = elements
+        count = elements.count
+    }
+
+    subscript(_ at: Int) -> Element {
+        get {
+            return at < before.count ? before[at] : after[count - 1 - at]
+        }
+        set(value) {
+            if at < before.count {
+                before[at] = value
+            } else {
+                after[count - 1 - at] = value
+            }
+        }
+    }
+
+    mutating fn insert(_ element: Element, at place: Int) {
+        move(to: place)
+        before.append(element)
+        count += 1
+    }
+
+    mutating fn remove(at place: Int) {
+        move(to: place + 1)
+        before.removeLast()
+        count -= 1
+    }
+
+    // All of it, in order.
+    mutating fn whole() -> Element[] {
+        move(to: count)
+        return before
+    }
+
+    // Makes the place where it changes that one.
+    mutating fn move(to place: Int) {
+        while before.count > place {
+            after.append(before.removeLast())
+        }
+
+        while before.count < place {
+            before.append(after.removeLast())
+        }
+    }
 }

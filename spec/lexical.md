@@ -101,9 +101,10 @@ one that a newline could not stand for: `a; -b` is two statements, and `-b` on
 the next line would go on with the first, and one between two statements in a
 string's interpolation, which is one line (§6). A `;` with no statement before it
 (after a block's `}`, or a second `;`) is an empty statement, in a body and at
-the top level of a file that holds statements alike. It is as if it were not
-written: `{ f(); ; }` is a closure of one expression, which it returns. Among declarations, a type's
-members or those of a file that holds no statement, it is an error (S1008).
+the top level of a file alike. It is as if it were not
+written: `{ f(); ; }` is a closure of one expression, which it returns. Among
+declarations, a type's members or those of a file, it separates them as it does
+statements, and one that follows none is as if it were not written too.
 
 ## 5. Keywords
 

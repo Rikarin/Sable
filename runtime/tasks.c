@@ -3060,10 +3060,10 @@ static void complete(SableTask *task) {
             }
 
             spin_unlock(&hot.tree_lock);
-            while (waiters != NULL) {
-                SableTask *after = waiters->next_waiter;
-                schedule(waiters);
-                waiters = after;
+            while (first != NULL) {
+                SableTask *after = first->next_waiter;
+                schedule(first);
+                first = after;
             }
         }
 
@@ -3098,6 +3098,40 @@ static void complete(SableTask *task) {
         task_release(task);
         task = parent != NULL && __atomic_sub_fetch(&parent->live, 1, __ATOMIC_ACQ_REL) == 0 ? parent : NULL;
     }
+}
+
+// The tasks above the one a walk down a tree of them is at, each with the
+// children it has still to go to: in memory of its own past the first few, as
+// tasks that wait for their children may be nested deeper than a stack is.
+typedef struct WalkedTask {
+    SableTask *task, *first, *next;
+    bool shielded;
+} WalkedTask;
+
+typedef struct TaskWalk {
+    int64_t depth, capacity; // those in 'more', from where 'few' ends
+    WalkedTask *more;
+    WalkedTask few[16];
+} TaskWalk;
+
+static WalkedTask *walk_top(TaskWalk *walk) {
+    const int64_t few = sizeof walk->few / sizeof walk->few[0];
+    return walk->depth <= few ? &walk->few[walk->depth - 1] : &walk->more[walk->depth - 1 - few];
+}
+
+// A place for the next task down.
+static WalkedTask *walk_down(TaskWalk *walk) {
+    const int64_t few = sizeof walk->few / sizeof walk->few[0];
+    walk->depth++;
+    if (walk->depth - few > walk->capacity) {
+        walk->capacity = walk->capacity == 0 ? 64 : walk->capacity * 2;
+        walk->more = realloc(walk->more, (size_t)walk->capacity * sizeof(WalkedTask));
+        if (walk->more == NULL) {
+            sable_trap("out of memory");
+        }
+    }
+
+    return walk_top(walk);
 }
 
 // The list of children from here, the other way about. Under tree_lock, where
@@ -3135,25 +3169,71 @@ static void escalate_children(SableTask *task, const SableGroup *group, int64_t 
     siblings_reversed(first);
 }
 
-// Raised to at least this priority, with what it waits for and its
-// children: a higher-priority task waits for it. One queued already moves
-// to its new band now, and one that waits for an actor as that is let go of
-// next, whose holder is raised as what it waits for. Under tree_lock.
+// Raised to at least this priority, if it had a lower one: whether it had.
+// One queued already moves to its new band now.
+static bool raise_priority(SableTask *task, int64_t priority) {
+    if (task == NULL || __atomic_load_n(&task->done, __ATOMIC_ACQUIRE) || __atomic_load_n(&task->priority, __ATOMIC_RELAXED) >= priority) {
+        return false;
+    }
+
+    bool higher_band = band_of(priority) < band_of(task->priority);
+    __atomic_store_n(&task->priority, priority, __ATOMIC_SEQ_CST);
+    if (higher_band) {
+        requeue(task);
+    }
+
+    return true;
+}
+
+// What a task raised waits for, which is raised next: a task, or the holder
+// of an actor.
+static SableTask *raised_next(SableTask *task, int64_t priority) {
+    SableTask *holder = executor_escalated(task);
+    if (holder != NULL && __atomic_load_n(&holder->priority, __ATOMIC_RELAXED) < priority) {
+        actor_escalations++;
+    }
+
+    return holder != NULL ? holder : task_awaited(task);
+}
+
+// Raised to at least this priority, with its children and then what it waits
+// for: a higher-priority task waits for it. One that waits for an actor moves
+// to its new band as that is let go of next. Under tree_lock.
 static void escalate(SableTask *task, int64_t priority) {
-    while (task != NULL && !__atomic_load_n(&task->done, __ATOMIC_ACQUIRE) && __atomic_load_n(&task->priority, __ATOMIC_RELAXED) < priority) {
-        bool higher_band = band_of(priority) < band_of(task->priority);
-        __atomic_store_n(&task->priority, priority, __ATOMIC_SEQ_CST);
-        if (higher_band) {
-            requeue(task);
+    TaskWalk walk;
+    walk.depth = walk.capacity = 0;
+    walk.more = NULL;
+    for (;;) {
+        while (raise_priority(task, priority)) {
+            SableTask *last = __atomic_load_n(&task->children, __ATOMIC_ACQUIRE);
+            if (last != NULL) {
+                // As escalate_children goes through them.
+                SableTask *first = siblings_reversed(last);
+                *walk_down(&walk) = (WalkedTask){ .task = task, .first = first, .next = first };
+                break;
+            }
+
+            task = raised_next(task, priority);
         }
 
-        escalate_children(task, NULL, priority);
-        SableTask *holder = executor_escalated(task);
-        if (holder != NULL && __atomic_load_n(&holder->priority, __ATOMIC_RELAXED) < priority) {
-            actor_escalations++;
+        if (walk.depth == 0) {
+            break;
         }
 
-        task = holder != NULL ? holder : task_awaited(task);
+        WalkedTask *above = walk_top(&walk);
+        task = above->next;
+        if (task != NULL) {
+            above->next = task->next_sibling;
+            continue;
+        }
+
+        siblings_reversed(above->first);
+        task = raised_next(above->task, priority);
+        walk.depth--;
+    }
+
+    if (walk.more != NULL) {
+        free(walk.more);
     }
 }
 
@@ -4068,10 +4148,12 @@ static void handler_finish(SableHandler *handler) {
     mutex_unlock(&handler_lock);
 }
 
-static void cancel(SableTask *task, HandlerList *handlers) {
+// One task canceled, of those below: whether it was not before. In a shield, which
+// '*shielded_now' says, it is once it is out of it.
+static bool cancel_one(SableTask *task, HandlerList *handlers, bool *shielded_now) {
     if (__atomic_load_n(&task->done, __ATOMIC_ACQUIRE) || __atomic_load_n(&task->canceled, __ATOMIC_RELAXED)
         || __atomic_load_n(&task->cancel_held, __ATOMIC_RELAXED)) {
-        return;
+        return false;
     }
 
     bool shielded = __atomic_load_n(&task->shields, __ATOMIC_RELAXED) > 0;
@@ -4113,10 +4195,39 @@ static void cancel(SableTask *task, HandlerList *handlers) {
         }
     }
 
-    for (SableTask *child = __atomic_load_n(&task->children, __ATOMIC_SEQ_CST); child != NULL; child = child->next_sibling) {
-        if (!shielded || child->made_in != task->shield) {
-            cancel(child, handlers);
+    *shielded_now = shielded;
+    return true;
+}
+
+static void cancel(SableTask *task, HandlerList *handlers) {
+    TaskWalk walk;
+    walk.depth = walk.capacity = 0;
+    walk.more = NULL;
+    for (;;) {
+        bool shielded;
+        if (task != NULL && cancel_one(task, handlers, &shielded)) {
+            *walk_down(&walk) = (WalkedTask){ .task = task, .next = __atomic_load_n(&task->children, __ATOMIC_SEQ_CST), .shielded = shielded };
         }
+
+        if (walk.depth == 0) {
+            break;
+        }
+
+        WalkedTask *above = walk_top(&walk);
+        task = above->next;
+        if (task == NULL) {
+            walk.depth--;
+            continue;
+        }
+
+        above->next = task->next_sibling;
+        if (above->shielded && task->made_in == above->task->shield) {
+            task = NULL; // made in the shield, which keeps it too
+        }
+    }
+
+    if (walk.more != NULL) {
+        free(walk.more);
     }
 }
 

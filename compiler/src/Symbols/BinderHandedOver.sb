@@ -294,13 +294,86 @@ extension Binder {
     /// Whether a type is one every task may share whatever it holds: an
     /// '@immutable' class, as 'Mutex' is, or a '@noncopy' struct that says
     /// nothing of what it is of, as a pool's 'Lease' is, which is given back
-    /// while what it lent may be kept (#1748). Asked of its definition.
+    /// while what it lent may be kept (#1748). A class that can hold nothing
+    /// of its type parameters, as a key that names a value, has none of it to
+    /// share. Asked of its definition.
     static fn sharesWhatItHolds(_ type: NamedTypeSymbol) -> Bool {
         if type.typeParameters.isEmpty {
             return false
         }
 
-        return type.typeKind == .Class ? Sendability.has(type, "immutable") : type.typeKind == .Struct && type.isNoncopyable && Sendability.isSendable(type)
+        return type.typeKind == .Class ? Sendability.has(type, "immutable") && Binder.canHoldItsOwn(type) : type.typeKind == .Struct && type.isNoncopyable && Sendability.isSendable(type)
+    }
+
+    /// Whether an object of a class can hold what is of the class's type
+    /// parameters: one of its fields is of one, or is what may hold any value
+    /// unseen, as a closure, an 'any P' and an object of a class that others
+    /// may derive from do. So may be the object itself, where others may
+    /// derive from its class.
+    static fn canHoldItsOwn(_ type: NamedTypeSymbol) -> Bool {
+        if !type.isFinal {
+            return true
+        }
+
+        var seen = Set([type])
+        var pending = Binder.heldParts(of: type)
+        while let part = pending.popLast() {
+            // Another type's parameter is what its argument there says.
+            if part is FunctionTypeSymbol || part is OpaqueTypeSymbol || type.typeParameters.contains(where: { $0 === part }) {
+                return true
+            }
+
+            if let existential = part as? ExistentialTypeSymbol {
+                if existential.metatypeOf == none {
+                    return true
+                }
+
+                continue
+            }
+
+            pending.append(contentsOf: part.componentTypes)
+            guard let named = part as? NamedTypeSymbol else {
+                continue
+            }
+
+            let definition = named.originalDefinition
+            if named.typeKind == .Protocol {
+                return true
+            }
+
+            // Only the main actor or its own reaches what it holds.
+            if named.typeKind == .Actor || definition.saysMainActor {
+                continue
+            }
+
+            if named.typeKind == .Class && !definition.isFinal {
+                return true
+            }
+
+            if seen.insert(definition) {
+                pending.append(contentsOf: Binder.heldParts(of: definition))
+            }
+        }
+
+        return false
+    }
+
+    /// The types of what a value of the type holds, in the parameters of its
+    /// definition: its fields, those it inherits, and its cases' payloads.
+    static fn heldParts(of definition: NamedTypeSymbol) -> TypeSymbol[] {
+        var held = definition.storedFields.map { $0.type }
+        for member in definition.members {
+            if let unionCase = member as? UnionCaseSymbol {
+                held.append(contentsOf: unionCase.payload.map { $0.type })
+            }
+        }
+
+        if let base = definition.superclass {
+            held.append(contentsOf: base.typeArguments)
+            held.append(contentsOf: Binder.heldParts(of: base.originalDefinition))
+        }
+
+        return held
     }
 
     /// What the initializer of a type that is Sendable whatever it holds is

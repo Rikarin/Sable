@@ -8376,7 +8376,8 @@ Where a key is a name, an integer key of CBOR or MessagePack goes by its digits:
 though what it writes is the text. The integer 5 and the text `"5"` are still two
 keys, which a map may both have: the field is the text then, and a dictionary, or
 whatever else reads the map whole, throws `InvalidValue` rather than keep one of the
-two values. A `CborValue` or a `MessagePackValue` keeps them apart.
+two values. A flattened map beside a field with a number has the text of its digits,
+which is not that field's: `excluding(_:)` takes the fields' `FieldKey`s. A `CborValue` or a `MessagePackValue` keeps them apart.
 
 MessagePack has a second form of a struct, an array of its fields' values with no
 keys, which rmp-serde and MessagePack-CSharp write unless told otherwise:

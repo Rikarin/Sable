@@ -12,7 +12,8 @@ says the format. A test runs a binary rather than a library: the compiler
 written in Sable, as built or released.
 
 Options:
-    --sable <binary>  the `sable` that runs the tests (default: $SABLE, else
+    --sable <binary>  the `sable` that runs the tests: a path, a command on
+                      PATH, or a command with arguments (default: $SABLE, else
                       compiler/target/dev/sable, else the release one's:
                       tools/sable_executable.py)
     --jobs <n>        cases run at once, 1 or more (default: the processor count)
@@ -2782,8 +2783,8 @@ def main(argv):
     if weighing is not None:
         return weigh(weighing)
 
-    command = [os.path.abspath(sable)] if os.path.exists(sable) else shlex.split(sable)
-    if not listing and not os.path.exists(command[0]) and not shutil.which(command[0]):
+    command = sable_executable.command(sable)
+    if not listing and command is None:
         print(f"compiler-tests: no such sable binary: {sable}", file=sys.stderr)
         return 2
 

@@ -563,6 +563,44 @@ if "leaves" not in sys.argv:
 """
 
 
+class WhatNamesTheCompiler(unittest.TestCase):
+    """#6022: $SABLE and --sable, a path with a space and no extension."""
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.home = pathlib.Path(scratch.name).resolve() / "sp ace"
+        self.home.mkdir()
+        self.file = self.home / ("sable.cmd" if os.name == "nt" else "sable")
+        self.file.write_text("@echo test result: ok. 1 passed\n" if os.name == "nt" else "#!/bin/sh\necho 'test result: ok. 1 passed'\n", encoding="utf-8")
+        self.file.chmod(0o755)
+
+    def test_it_is_a_path_then_a_command_and_its_arguments(self):
+        command = compiler_tests.sable_executable.command
+        self.assertEqual(command(str(self.home / "sable")), [str(self.file)])
+        self.assertEqual(command((self.home / "sable").as_posix()), [str(self.file)])
+        with mock.patch.dict(os.environ, {"PATH": str(self.home)}):
+            self.assertEqual(command("sable"), [str(self.file)])
+        python = pathlib.Path(sys.executable).as_posix()
+        self.assertEqual(command(f"'{python}' -I 'a script.py'"), [python, "-I", "a script.py"])
+        for none in (str(self.home / "other"), "no-such-command -x", "it's", ""):
+            self.assertIsNone(command(none), none)
+
+    def test_both_scripts_run_it(self):
+        test = self.home / "one.sb"
+        test.write_text("//" + "@ run: check\n//" + "@ view: none\n", encoding="utf-8")
+        given = str(self.home / "sable")
+        for environment, option in ((given, []), ("elsewhere", ["--sable", given])):
+            with mock.patch.dict(os.environ, {"SABLE": environment}):
+                for script, arguments, says in ((library_tests, ["--modes", "default", "Sable.Text"], "ok   Sable.Text:default"),
+                                                (compiler_tests, [str(test)], "1 passed, 0 failed, 0 skipped")):
+                    said = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+                    with contextlib.redirect_stdout(said):
+                        self.assertEqual(script.main([*option, *arguments]), 0)
+                    said.seek(0)
+                    self.assertIn(says, said.read())
+
+
 class TheShardsWeights(unittest.TestCase):
     def test_a_record_that_cannot_be_read_writes_nothing(self):
         """#6012: it was passed over, and the weights written without it."""

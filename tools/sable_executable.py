@@ -11,10 +11,14 @@ same for shell scripts):
 
 The result is the executable's absolute path, as a string. With no
 compiler to be found the script stops, saying how to get one.
+
+`command(value)` is what a script's `--sable` names: a path or a command on
+PATH, as $SABLE, else a command with arguments.
 """
 
 import os
 import pathlib
+import shlex
 import shutil
 import sys
 
@@ -29,6 +33,21 @@ def _given(value):
     if os.sep in value or "/" in value:
         return str(pathlib.Path(value).resolve())
     return value
+
+
+def command(value):
+    """The words of the command the value names, or None where there is none:
+    a path (of a file whose extension may be left out on Windows, and with
+    spaces in it or not) or a command on PATH, and only where it is neither, a
+    command with arguments, as a shell splits it: `"python" -I "a stand-in.py"`."""
+    path = _given(value)
+    if os.path.isfile(path):
+        return [os.path.abspath(path)]
+    try:
+        words = shlex.split(value)
+    except ValueError:  # a quote with no other
+        return None
+    return words if words and (os.path.isfile(words[0]) or shutil.which(words[0])) else None
 
 
 def sable(configuration="Debug", missing_ok=False):

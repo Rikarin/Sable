@@ -43,8 +43,6 @@ skipped, 1 when one failed, 2 on bad usage.
 import importlib.util
 import os
 import re
-import shlex
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -85,6 +83,7 @@ _spec = importlib.util.spec_from_file_location("compiler_tests", os.path.join(RO
 compiler_tests = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(compiler_tests)
 import process_tree  # noqa: E402
+import sable_executable  # noqa: E402
 
 
 def modules():
@@ -162,7 +161,7 @@ def run_unit(arguments, env, limit):
 
 def main(argv):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    sable = os.environ.get("SABLE") or compiler_tests.default_sable()
+    sable = compiler_tests.default_sable()
     shard, record, listing, planning, timeout = None, None, False, False, 120
     modes, names = list(MODES), []
     i = 0
@@ -226,8 +225,8 @@ def main(argv):
                                  for reason, tests in skips(unit)))
         return 0
 
-    runner = [os.path.abspath(sable)] if os.path.exists(sable) else shlex.split(sable)
-    if not os.path.exists(runner[0]) and not shutil.which(runner[0]):
+    runner = sable_executable.command(sable)
+    if runner is None:
         print(f"library-tests: no such sable binary: {sable}", file=sys.stderr)
         return 2
 

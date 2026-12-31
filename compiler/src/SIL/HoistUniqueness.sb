@@ -33,7 +33,10 @@ import Sable.Collections
 /// change in ('grid[i][j] = v' as j goes, ArrayRow): once the outer array is
 /// known to be unique there, the row is made so before the loop, where the
 /// loop surely writes it and neither shares a row nor puts another in its
-/// place (#4322).
+/// place. Its address is taken there too, where the loop's first turn asks for
+/// the row before it does anything that can be told: the loop then has a place
+/// as an inout parameter is one, whose indices VersionLoops can check before
+/// it (#4322).
 public final class HoistUniqueness: SilFunctionPass {
     public init() { }
 
@@ -375,9 +378,28 @@ public final class HoistUniqueness: SilFunctionPass {
             HoistUniqueness.makeUnique(place, making, making.instructions.count, location)
         }
 
+        // Where the row is out of range, asking for its address traps, as the
+        // loop's first turn does. Without a turn there is none to ask for.
+        var left = rows
         var last = making
-        for row in rows {
+        if !rows.isEmpty && HoistUniqueness.usedOnlyInside(function, header, body) {
+            while let next = left.firstIndex(where: { HoistUniqueness.firstAsked($0, header, body) != none }) {
+                let row = left.remove(at: next)
+                HoistUniqueness.takeRowBefore(row, HoistUniqueness.firstAsked(row, header, body)!, last, body)
+            }
+        }
+
+        for row in left {
             last = HoistUniqueness.makeRowUnique(function, row, last, location)
+        }
+
+        if left.count < rows.count {
+            let leaves = entersWhenTrue ? test.whenFalse : test.whenTrue
+            let handed = (entersWhenTrue ? test.falseArguments : test.trueArguments).map({ values[$0] ?? $0 })
+            let skipping = CondBranchInst(condition, entersWhenTrue ? making : leaves, entersWhenTrue ? [] : handed, entersWhenTrue ? leaves : making, entersWhenTrue ? handed : [])
+            skipping.location = location
+            asking.instructions.removeLast()
+            _ = asking.append(skipping)
         }
 
         let made = BranchInst(entering, [])
@@ -386,6 +408,139 @@ public final class HoistUniqueness: SilFunctionPass {
         let onward = BranchInst(header, given)
         onward.location = location
         _ = entering.append(onward)
+    }
+
+    /// Whether what the loop's top works out is used in the loop alone, but
+    /// for what its test hands on as it is left.
+    static fn usedOnlyInside(_ function: SilFunction, _ header: SilBlock, _ body: NaturalLoop) -> Bool {
+        return function.blocks.allSatisfy({ block in
+            body.contains(block) || block.instructions.allSatisfy({ user in
+                user.operands.allSatisfy({ used in
+                    (used as? SilArgument)?.block !== header && (used as? SilInstruction)?.block !== header
+                })
+            })
+        })
+    }
+
+    /// What asks for the row first in the loop's first turn, where that is
+    /// surely done, and nothing before it can trap or be told to have been
+    /// done; else none.
+    static fn firstAsked(_ row: ArrayRow, _ header: SilBlock, _ body: NaturalLoop) -> BuiltinInst? {
+        let test = header.terminator as! CondBranchInst
+        var block = body.contains(test.whenTrue) ? test.whenTrue : test.whenFalse
+        for _ in 0..<body.blocks.count {
+            for instruction in block.instructions {
+                if let asked = instruction as? BuiltinInst, HoistUniqueness.rowAsked(asked)?.same(row) ?? false {
+                    return asked
+                }
+
+                if instruction is IntegerLiteralInst || instruction is FloatLiteralInst || instruction is StructExtractInst || instruction is TupleExtractInst || instruction is StructElementAddrInst
+                    || instruction is TupleElementAddrInst || instruction is LoadBorrowInst || instruction is EndBorrowInst || (instruction as? LoadInst)?.kind == .Trivial
+                    || instruction is BranchInst {
+                    continue
+                }
+
+                guard let builtin = instruction as? BuiltinInst, builtin.name == "array_count" || Simplify.pure(builtin) else {
+                    return none
+                }
+            }
+
+            guard let onward = block.terminator as? BranchInst, onward.target !== header, body.contains(onward.target) else {
+                return none
+            }
+
+            block = onward.target
+        }
+
+        return none
+    }
+
+    /// The row whose address the builtin takes, or that it borrows out of the
+    /// outer array.
+    static fn rowAsked(_ builtin: BuiltinInst) -> ArrayRow? {
+        if builtin.name == "array_element_addr_unique", let array = HoistUniqueness.placeOf(builtin.operands[0]) {
+            return ArrayRow(array: array, index: builtin.operands[1], elementType: builtin.type)
+        }
+
+        guard builtin.name == "array_get_borrowed", let (borrowed, steps) = HoistUniqueness.borrowed(builtin.operands[0]), let place = HoistUniqueness.placeOf(borrowed.address) else {
+            return none
+        }
+
+        var path = place.steps
+        path.append(contentsOf: steps)
+        return ArrayRow(array: ArrayPlace(place.root, path), index: builtin.operands[1], elementType: .address(builtin.type))
+    }
+
+    /// The borrow a value is, or is a field of, and the steps to it.
+    static fn borrowed(_ value: SilValue) -> (borrow: LoadBorrowInst, steps: PathStep[])? {
+        var steps: PathStep[] = []
+        var at = value
+        while at is StructExtractInst || at is TupleExtractInst {
+            let projection = at as! SilInstruction
+            steps.insert(HoistUniqueness.stepOf(projection)!, at: 0)
+            at = projection.operands[0]
+        }
+
+        return (at as? LoadBorrowInst).map({ (borrow: $0, steps: steps) })
+    }
+
+    /// The row's address taken, and the row made unique, at the end of the
+    /// block before the loop, and used in the loop in the stead of each asked
+    /// for there. 'first' is the one that would trap.
+    static fn takeRowBefore(_ row: ArrayRow, _ first: BuiltinInst, _ block: SilBlock, _ body: NaturalLoop) {
+        fn placed(_ instruction: SilInstruction) -> SilInstruction {
+            instruction.location = first.location
+            instruction.inlinedSite = first.inlinedSite
+            return block.append(instruction)
+        }
+
+        var at = row.array.root
+        for step in row.array.steps {
+            at = placed(HoistUniqueness.projection(at, step))
+        }
+
+        var index = row.index
+        if let literal = index as? IntegerLiteralInst {
+            index = placed(literal.clone({ $0 }, { $0 }))
+        }
+
+        let address = placed(BuiltinInst("array_element_addr_unique", row.elementType, [at, index])) as! BuiltinInst
+        address.isRow = true
+        _ = placed(BuiltinInst("array_make_unique", .unit, [address]))
+
+        var replaced: Dictionary<SilValue, SilValue> = [:]
+        for inside in body.blocks {
+            for instruction in inside.instructions {
+                guard let asked = instruction as? BuiltinInst, HoistUniqueness.rowAsked(asked)?.same(row) ?? false else {
+                    continue
+                }
+
+                if asked.name == "array_element_addr_unique" {
+                    replaced[asked] = address
+                    inside.instructions.remove(at: SilEdit.indexOf(inside.instructions, asked))
+                    continue
+                }
+
+                // Borrowed at the address, for as long as the outer array was.
+                let (outer, _) = HoistUniqueness.borrowed(asked.operands[0])!
+                let own = SilEdit.placed(LoadBorrowInst(address), inside, asked.location)
+                inside.instructions[SilEdit.indexOf(inside.instructions, asked)] = own
+                replaced[asked] = own
+                for ending in body.blocks {
+                    for end in ending.instructions {
+                        if let ended = end as? EndBorrowInst, ended.operands[0] === outer {
+                            ending.instructions.insert(SilEdit.placed(EndBorrowInst(own), ending, ended.location), at: SilEdit.indexOf(ending.instructions, ended))
+                        }
+                    }
+                }
+            }
+        }
+
+        for inside in body.blocks {
+            for instruction in inside.instructions {
+                Simplify.replaceOperands(instruction, replaced)
+            }
+        }
     }
 
     /// Makes the row unique at the end of a block, where the outer array has

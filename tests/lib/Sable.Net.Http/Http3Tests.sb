@@ -541,6 +541,11 @@ struct Http3Script: Sendable {
     /// Whether requests are left unanswered.
     var hold: Bool = false
 
+    /// The type of the server's stream that is reset once a request has
+    /// come that is left unanswered: its control stream, or one of
+    /// `streams`.
+    var aborts: Int? = none
+
     /// Whether both ends' QPACK may use a dynamic table of 4096 bytes.
     var dynamic: Bool = false
 
@@ -1008,6 +1013,10 @@ fn serveHttp3(_ listener: QuicListener, _ script: Http3Script = Http3Script(), _
 
         if script.hold {
             pending.append(request)
+            if let type = script.aborts {
+                await abortOnceRead(type == Http3Frame.controlStream ? control : others[script.streams.firstIndex(of: type)!], type)
+            }
+
             continue
         }
 
@@ -1049,6 +1058,28 @@ fn serveHttp3(_ listener: QuicListener, _ script: Http3Script = Http3Script(), _
     _ = control.id
     _ = others.count
     return answered
+}
+
+/// The stream reset once the client has read some of it, as it has once all
+/// of more than its window has come: a stream reset before its type is read
+/// is none of any type.
+fn abortOnceRead(_ stream: QuicStream, _ type: Int) async {
+    // What changes nothing: frames of a type that is not known, a table's
+    // capacity, and the cancellation of a stream that refers to no entry.
+    let filler = match type {
+        case Http3Frame.controlStream      => Http3Frame(0x21, payload: U8[](repeating: 0, count: 16000)).encoded()
+        case Http3Frame.qpackEncoderStream => [0x3F, 0xE1, 0x1F]
+        default                            => [0x40]
+    }
+
+    var bytes: U8[] = []
+    while bytes.count <= 1 << 20 {
+        bytes.append(contentsOf: filler)
+    }
+
+    _ = try? await stream.write(bytes)
+    _ = try? await stream.flush()
+    stream.abortWrite(errorCode: 7)
 }
 
 /// The stream of push 0: its response, "pushed".
@@ -3486,4 +3517,17 @@ fn aRequestWhoseHttp3ConnectionFailsIsSentAgainWhereItMayBe(_ method: String, _ 
     await listener.close()
     await server.value
     expect(served.load() == (isRepeated ? 2 : 1))
+}
+
+/// A reset of the server's control stream, or of one of its QPACK streams,
+/// is its closure (RFC 9114 §6.2.1, RFC 9204 §4.2): the requests under way
+/// fail with it, and wait for no answer.
+@test(arguments: [Http3Frame.controlStream, Http3Frame.qpackEncoderStream, Http3Frame.qpackDecoderStream], timeout: .seconds(60))
+fn aCriticalStreamThatIsResetEndsTheConnection(_ type: Int) async {
+    var script = Http3Script()
+    script.hold = true
+    script.streams = [Http3Frame.qpackEncoderStream, Http3Frame.qpackDecoderStream]
+    script.aborts = type
+    let error = await failure(script, method: .post)
+    expect(code(error) == .closedCriticalStream, "\(error:?)")
 }

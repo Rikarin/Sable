@@ -530,6 +530,10 @@ for an `inout` or `out` argument, while `peek(m)` takes the plain argument.
 Anywhere else `&expr` makes a reference value, root-checked like any other:
 `let first = &bag.items[0]` is an `Item&`.
 
+An argument for a `T&` parameter that is no place (`peek(n + 1)`, `peek(xs[1])`)
+is a value the call holds in a temporary for as long as it takes, whether a
+function is called by its name or as a value.
+
 A `@noncopy` value an `inout` parameter refers to may be read, called on and
 passed on to what borrows it, and replaced, but not moved out: the caller
 still has it. So may a closure that does not escape, or a local function, use

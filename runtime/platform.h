@@ -587,7 +587,9 @@ static bool socket_name(PlatformSocket socket, bool peer, PlatformAddress *addre
 // in 'bytes', how many went; received: into slots of 'slot' bytes each, how
 // many came, each one's count, source, truncation, codepoint and segment
 // size as socket_receive gives them ('ecn' and 'segment' of the first say,
-// as there, whether to ask). IO_WOULD_BLOCK or IO_FAILED if none.
+// as there, whether to ask). IO_WOULD_BLOCK or IO_FAILED if none; 'failed'
+// is set, and net_last_failure says how, where a failure the socket will not
+// report again ended it after some had come.
 enum { NET_MANY_MOST = 64 };
 typedef struct {
     int64_t count;
@@ -597,9 +599,9 @@ typedef struct {
     int64_t segment;
 } NetReceived;
 static int64_t socket_send_many(PlatformSocket socket, const char *bytes, const int64_t *sizes, int64_t count, const PlatformAddress *address, uint8_t ecn);
-static int64_t socket_receive_many(PlatformSocket socket, char *bytes, int64_t slot, int64_t most, NetReceived *received);
+static int64_t socket_receive_many(PlatformSocket socket, char *bytes, int64_t slot, int64_t most, NetReceived *received, bool *failed);
 static int64_t socket_send_each(PlatformSocket socket, const char *bytes, const int64_t *sizes, int64_t count, const PlatformAddress *address, uint8_t ecn);
-static int64_t socket_receive_each(PlatformSocket socket, char *bytes, int64_t slot, int64_t most, NetReceived *received);
+static int64_t socket_receive_each(PlatformSocket socket, char *bytes, int64_t slot, int64_t most, NetReceived *received, bool *failed);
 
 enum {
     NET_OPTION_NO_DELAY = 1,

@@ -413,7 +413,7 @@ SableArray *sable_net_receive(int64_t handle, int64_t most, const SableMetadata 
     most = most < 0 ? 0 : most > (int64_t)sizeof buffer ? (int64_t)sizeof buffer : most;
     net_last_ecn = source->ecn;
     net_last_segment = source->coalesce;
-    int64_t got = socket_receive(at, buffer, most, &net_last_address, &net_last_truncated, &net_last_ecn, &net_last_segment);
+    int64_t got = io_take_failure(source) ? IO_FAILED : socket_receive(at, buffer, most, &net_last_address, &net_last_truncated, &net_last_ecn, &net_last_segment);
     if (got == IO_WOULD_BLOCK) {
         io_would_block(source, 0, ticks);
     }
@@ -437,7 +437,7 @@ int64_t sable_net_receive_into(int64_t handle, char *into, int64_t most) {
 
     net_last_ecn = source->ecn;
     net_last_segment = source->coalesce;
-    int64_t got = socket_receive(at, into, most < 0 ? 0 : most, &net_last_address, &net_last_truncated, &net_last_ecn, &net_last_segment);
+    int64_t got = io_take_failure(source) ? IO_FAILED : socket_receive(at, into, most < 0 ? 0 : most, &net_last_address, &net_last_truncated, &net_last_ecn, &net_last_segment);
     if (got == IO_WOULD_BLOCK) {
         io_would_block(source, 0, ticks);
     }
@@ -465,8 +465,8 @@ static int64_t socket_send_each(PlatformSocket socket, const char *bytes, const 
 }
 
 // The datagrams waiting received one by one, as a system with no recvmmsg
-// receives them: how many came before one would block.
-static int64_t socket_receive_each(PlatformSocket socket, char *bytes, int64_t slot, int64_t most, NetReceived *received) {
+// receives them: how many came before one would block or failed.
+static int64_t socket_receive_each(PlatformSocket socket, char *bytes, int64_t slot, int64_t most, NetReceived *received, bool *failed) {
     bool askEcn = received[0].ecn != 0;
     int64_t askSegment = received[0].segment;
     for (int64_t i = 0; i < most; i++) {
@@ -474,6 +474,7 @@ static int64_t socket_receive_each(PlatformSocket socket, char *bytes, int64_t s
         received[i].segment = askSegment;
         int64_t got = socket_receive(socket, bytes + i * slot, slot, &received[i].from, &received[i].truncated, &received[i].ecn, &received[i].segment);
         if (got < 0) {
+            *failed = i > 0 && got != IO_WOULD_BLOCK;
             return i > 0 ? i : got;
         }
 
@@ -488,8 +489,8 @@ static int64_t socket_send_many(PlatformSocket socket, const char *bytes, const 
     return socket_send_each(socket, bytes, sizes, count > NET_MANY_MOST ? NET_MANY_MOST : count, address, ecn);
 }
 
-static int64_t socket_receive_many(PlatformSocket socket, char *bytes, int64_t slot, int64_t most, NetReceived *received) {
-    return socket_receive_each(socket, bytes, slot, most > NET_MANY_MOST ? NET_MANY_MOST : most, received);
+static int64_t socket_receive_many(PlatformSocket socket, char *bytes, int64_t slot, int64_t most, NetReceived *received, bool *failed) {
+    return socket_receive_each(socket, bytes, slot, most > NET_MANY_MOST ? NET_MANY_MOST : most, received, failed);
 }
 #endif
 
@@ -566,7 +567,12 @@ int64_t sable_net_receive_many(int64_t handle, char *into, int64_t length, int64
 
     net_received[0].ecn = source->ecn;
     net_received[0].segment = source->coalesce;
-    int64_t got = socket_receive_many(at, into, slot, most, net_received);
+    bool failed = false;
+    int64_t got = io_take_failure(source) ? IO_FAILED : socket_receive_many(at, into, slot, most, net_received, &failed);
+    if (failed) {
+        io_hold_failure(source, net_last_failure);
+    }
+
     if (got == IO_WOULD_BLOCK) {
         io_would_block(source, 0, ticks);
     }

@@ -3350,8 +3350,9 @@ static int64_t socket_send_many(PlatformSocket socket, const char *bytes, const 
 }
 
 // The datagrams waiting, up to 'most', in one recvmmsg: returns once one has
-// come (MSG_WAITFORONE), the socket not blocking.
-static int64_t socket_receive_many(PlatformSocket socket, char *bytes, int64_t slot, int64_t most, NetReceived *received) {
+// come (MSG_WAITFORONE), the socket not blocking. A failure after some have
+// is the kernel's to keep: its next receive reports it.
+static int64_t socket_receive_many(PlatformSocket socket, char *bytes, int64_t slot, int64_t most, NetReceived *received, bool *failed) {
     most = most > NET_MANY_MOST ? NET_MANY_MOST : most;
     bool askEcn = received[0].ecn != 0;
     bool askSegment = received[0].segment != 0;
@@ -3395,7 +3396,7 @@ static int64_t socket_receive_many(PlatformSocket socket, char *bytes, int64_t s
         }
 
         if (errno == ENOSYS) {
-            return socket_receive_each(socket, bytes, slot, most, received);
+            return socket_receive_each(socket, bytes, slot, most, received, failed);
         }
 
         return socket_blocks() ? IO_WOULD_BLOCK : socket_fail();

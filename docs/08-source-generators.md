@@ -229,7 +229,7 @@ not the compiler's symbols:
 | `isPackage` | Whether every module of its package sees it: it and each type it is in is `public` or `package`. A `Member` has it too |
 | `typeParameters` | Its generic parameters' names, in order |
 | `conformances` | Its base list, each as written |
-| `allConformances` | Every protocol it conforms to, by name, its base list's and those declared elsewhere |
+| `allConformances` | Every protocol it conforms to, by name, its base list's and those declared elsewhere: `"Source"` for `Source<Int>`, whose arguments `supertypes` has |
 | `superclass` | A class's superclass, by name, or none |
 | `trigger` | The attribute that started this run, with its arguments (one written twice on a declaration starts two; a package generator is given the declaration once, with the first): an `AttributeUse` (Sable.Core's `Attribute` is the protocol an attribute type conforms to) |
 | `attributes` | Every attribute on the declaration, each an `AttributeUse` |
@@ -266,7 +266,7 @@ compiler resolved it to:
 | `argumentMarks` | What it says of each of its `arguments`: a tuple's label, or a function parameter's `inout`, `@escaping` and `@Sendable`; else `""` |
 | `thrown` | The one type a function says that it throws; empty for `throws` alone |
 | `isPublic`, `isFinal` | Whether it and all it is made of is public, and whether nothing derives from it |
-| `conformances` | Every protocol it conforms to, by name |
+| `conformances` | Every protocol it conforms to, by name: `"Source"` for `Source<Int>` |
 | `attributes` | The attributes on its declaration, by name |
 | `identity`, `short` | The type written with the modules its names are in, which tells it from every other, and without them, for a message |
 

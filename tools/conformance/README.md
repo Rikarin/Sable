@@ -202,8 +202,9 @@ decapsulation of ciphertexts as made and of the same with a byte changed
 two keys of random messages. |t| over 10 is a leak; a check over 10 is
 measured again, up to three times, so that a burst of a loaded machine's
 noise is not one, and a leak is a check over 10 every time. Its last line
-is the result, "no leak" with status 0, or "leak:" and the checks with
-status 1. A decapsulation that hashed 200 bytes more when it rejected, 2% of
+is the result, "no leak" with status 0, "leak:" and the checks with
+status 1, or "not measured:" and the checks of which a class had too few
+times with status 2; it takes 1000 samples at least (`./timing 1000`). A decapsulation that hashed 200 bytes more when it rejected, 2% of
 its time, came to |t| of 30 in 4000 samples. Of 20000 samples (1000 of
 SLH-DSA's), on Windows 11 x64 in December 2026, the greatest |t| was 1.98
 (ML-KEM-768), 2.58 (ML-DSA-65) and 1.51 (SLH-DSA-SHAKE-128f): no leak.

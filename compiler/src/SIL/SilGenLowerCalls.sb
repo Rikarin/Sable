@@ -624,9 +624,10 @@ extension FunctionLowering {
 
                 if callee.parameters[i].modifier == .Out {
                     outArguments.append(arguments.count)
+                    arguments.append(assignedAfter(call.arguments[i], inoutAddress, &borrows))
+                } else {
+                    arguments.append(inoutAddress)
                 }
-
-                arguments.append(inoutAddress)
 
                 // To unspecialized code, a type parameter's: the same storage, seen as the callee's.
                 let changed = type.parameters[arguments.count - 1]
@@ -1207,6 +1208,35 @@ extension FunctionLowering {
         return UnitValue.instance
     }
 
+    /// What an 'out' argument passes for a place: a field of the object an
+    /// initializer makes has no value before its first, so the call writes a
+    /// slot of its own, which is assigned to the field as it returns and let
+    /// go of as it throws (#2598). Any other place, itself.
+    fn assignedAfter(_ argument: BoundExpression, _ place: SilValue, _ borrows: inout SilValue[]) -> SilValue {
+        guard initializing, let field = place as? RefElementAddrInst, let access = argument as? BoundFieldAccess, access.receiver is BoundSelfAccess, let fieldType = (field.type as? AddressType)?.pointee else {
+            return place
+        }
+
+        // The field itself is not the call's to have.
+        borrows.removeAll { ($0 as? AccessMarker)?.address === place }
+
+        let slot = newSlot(fieldType)
+        var failed = false
+        borrows.append(WriteBack({
+            if failed {
+                failed = false
+                if !fieldType.isTrivial {
+                    _ = self.emit(DestroyAddrInst(slot))
+                }
+            } else {
+                _ = self.emit(StoreInst(self.emit(LoadInst(slot, fieldType.isTrivial ? .Trivial : .Take)), place, .Assign))
+            }
+        }))
+
+        borrows.append(OnError({ failed = true }))
+        return slot
+    }
+
     /// Invoke's 'Release': already off the temporaries, a borrow of a
     /// place is ended, an access closed, a temporary destroyed.
     fn releaseBorrow(_ borrow: SilValue, failing: Bool = false) {
@@ -1643,7 +1673,8 @@ extension FunctionLowering {
                 return none
             }
 
-            arguments.append(given)
+            let isOut = requirement.map { i < $0.parameters.count && $0.parameters[i].modifier == .Out } ?? false
+            arguments.append(isOut ? assignedAfter(argumentExpressions[i], given, &borrows) : given)
         }
 
         if gathers {

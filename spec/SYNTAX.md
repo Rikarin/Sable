@@ -1190,7 +1190,7 @@ public open class Document: Node, Equatable {
   may be left to it: one that never calls `super.init` has that `init()`
   called for it, before the body begins.
 - A `let` field gets its value in the initializer once on every path, by `=` or
-  as an `out` argument, `fill(out size)`, and is no `inout` argument there or
+  as an `out` argument, `fill(out size)` or `fill(out self.size)`, and is no `inout` argument there or
   anywhere (S3010), as that reads and changes one it has.
 - The order is the fields, then `super.init(…)`, then the rest. Each of the
   class's own fields without an initial value is set before `super.init(…)`

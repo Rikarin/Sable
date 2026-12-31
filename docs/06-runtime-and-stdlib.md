@@ -8537,10 +8537,10 @@ became of the element is one rule (#6356):
   element of an array, a `Deque`, a `SmallVec` or a `SlabPool`, an optional's
   value, and what a `modify` closure is given.
 
-A `Tensor` whose elements were lent (`withMutableView`) keeps its shape and
-has no elements: reading one traps. A closure that throws comes back through
-the function that called it, so nothing is lost, and what it had changed is
-changed.
+A `Tensor` whose elements were lent (`withMutableView`), and an array lent as
+one (`withTensorView`), has them all, those the body had written changed. A
+closure that throws comes back through the function that called it, so nothing
+is lost, and what it had changed is changed.
 
 ## 6.7 Concurrency runtime
 

@@ -306,7 +306,7 @@ fn anyTreeIsAFormatOfItsOwn() throws {
     let json = try Json.decode(YamlNode.self, from: "{\"a\":[1,2.5,\"no\",null,false,18446744073709551615]}")
     assertEqual(try Yaml.encode(json), "a:\n  - 1\n  - 2.5\n  - \"no\"\n  - null\n  - false\n  - 18446744073709551615\n")
     assertEqual(try Json.encode(try Yaml.parse("[18446744073709551616, 1234567890123456789.12]")), "[18446744073709551616,1234567890123456789.12]")
-    for text in ["[a]: 1", "!!binary '?'", "0x" + "F".repeated(33)] {
+    for text in ["[a]: 1", "!!binary '?'"] {
         require((try? Json.encode(try! Yaml.parse(text))) == none, text)
     }
 }
@@ -445,8 +445,47 @@ fn aFloatPastAnF64IsTheNumberItIs() throws {
     expect(failure("{1e400: a, 10e399: b}").contains("'10e399' is in the mapping twice"))
     assertEqual(try Json.encode(try Yaml.parse("[1e400, -1e400, !!float 0xFFFFFFFFFFFFFFFFFF]")), "[1e400,-1e400,4722366482869645213695]")
 
-    // Past the 128 bits a hexadecimal integer has.
+    // Past 128 bits, and past an F64.
     let long = "!!float 0x1" + "0".repeated(32)
     expect((try Yaml.parse(long)) != (try Yaml.parse("0.0")))
-    expectThrows(SerializeError.InvalidValue(path: "$", reason: "0x1" + "0".repeated(32) + " is out of range")) { _ = try Json.encode(try Yaml.parse(long)) }
+    assertEqual(try Json.encode(try Yaml.parse(long)), "340282366920938463463374607431768211456")
+    assertEqual(try Json.encode(try Yaml.parse("!!float 0x1" + "0".repeated(31) + "1")), "340282366920938463463374607431768211457")
+}
+
+/// An integer is the number it is, whatever its size and spelling (#5085).
+@test(arguments: [
+    ("36893488147419103232", "+36893488147419103232"), ("36893488147419103232", "0x20000000000000000"),
+    ("0o4000000000000000000000", "0x20000000000000000"), ("0036893488147419103232", "36893488147419103232"),
+    ("-18446744073709551616", "-0018446744073709551616"), ("0x000000000000000000F", "15"),
+    ("0x1" + "0".repeated(32), "340282366920938463463374607431768211456"),
+])
+fn integersPast64BitsAreComparedByTheirValue(a: String, b: String) throws {
+    expect((try Yaml.parse(a)) == (try Yaml.parse(b)))
+    expect(failure("{\(a): 1, \(b): 2}").contains("'\(b)' is in the mapping twice"))
+    assertEqual(try Json.encode(try Yaml.parse(a)), try Json.encode(try Yaml.parse(b)))
+}
+
+@test(arguments: [("36893488147419103232", "-36893488147419103232"), ("36893488147419103232", "36893488147419103233"), ("0x20000000000000000", "36893488147419103233"), ("36893488147419103232", "36893488147419103232.0")])
+fn otherNumbersPast64BitsAreOtherKeys(a: String, b: String) throws {
+    expect((try Yaml.parse(a)) != (try Yaml.parse(b)))
+    expect((try Yaml.parse("{\(a): 1, \(b): 2}")).count == 2)
+}
+
+/// A hexadecimal or octal integer of any length is its nearest float
+/// (#5291).
+@test
+fn aLongPrefixedIntegerIsItsNearestFloat() throws {
+    expect((try Yaml.parse("0x10000000000000000")).float == 18446744073709551616.0)
+    expect((try Yaml.parse("0o2000000000000000000000")).float == 18446744073709551616.0)
+    expect((try Yaml.parse("!!float 0xFFFFFFFFFFFFFFFFFF")).float == 4722366482869645213696.0)
+    expect((try Yaml.decode(F64.self, from: "0x10000000000000000")) == 18446744073709551616.0)
+    // The greatest there is, of 256 digits, and those past it.
+    let greatest = "0xFFFFFFFFFFFFF8" + "0".repeated(242)
+    expect((try Yaml.parse(greatest)).float == F64.greatestFiniteMagnitude)
+    expect((try Yaml.parse("0x1" + "0".repeated(256))).float == none)
+    expect((try Yaml.parse("0x" + "1".repeated(300))).float == none)
+    expect((try Yaml.parse("0x" + "0".repeated(299) + "7")).float == 7.0)
+    expectThrows(SerializeError.self) { _ = try Yaml.decode(F64.self, from: "0x" + "1".repeated(300)) }
+    // Rounded once: halfway between two F32s and a bit more.
+    expect((try Yaml.decode(F32.self, from: "0x1000001000000000000000001")) == F32(79228172021158137000000000000.0))
 }

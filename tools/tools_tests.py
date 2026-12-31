@@ -464,6 +464,33 @@ class WhatACaseReadsRunsIt(unittest.TestCase):
         self.assertFalse(affected_tests.matcher("lib").fullmatch("library/File.sb"))
 
 
+class WhatALibraryTestReadsRunsIt(unittest.TestCase):
+    """A file out of tests/lib a test of the library reads is one a reach of
+    lib/package.sb names, and its change runs the module's tests (#5958)."""
+
+    index = affected_tests.Index()
+
+    def modules(self, file):
+        return affected_tests.plan_for([file], self.index, end_to_end=False, unit_tests={}).modules
+
+    def test_a_reach_names_each_file_read(self):
+        read = 0
+        for test in sorted((affected_tests.ROOT / "tests/lib").glob("*/*.sb")):
+            for path in re.findall(r'"\.\./\.\./\.\./([^"]+)"', test.read_text(encoding="utf-8")):
+                if (affected_tests.ROOT / path).is_file():
+                    read += 1
+                    self.assertIn(test.parent.name, self.modules(path), f"{test.name} reads {path}: name it in a reach of lib/package.sb")
+        self.assertGreater(read, 0)
+
+    def test_what_a_reach_selects_is_run_and_nothing_is_unmapped(self):
+        file = "tools/fuzz/targets/fuzz/FuzzDrawing.ico/regression-e2816a46"
+        lib = {"tests": [{"name": "tests/lib/Sable.Drawing", "kind": "program", "reason": file}], "everything": None}
+        chosen = select.choose([file], lib, {"tests": [], "reached": []}, ["Sable.Drawing", "Sable.Text"])
+        self.assertEqual(chosen.library, {"Sable.Drawing": file})
+        self.assertEqual(chosen.unmapped, [])
+        self.assertNotIn("Sable.Drawing", self.modules("tools/fuzz/targets/fuzz/FuzzText.csv/seed"))
+
+
 class WhichSystemsAChangeRunsOn(unittest.TestCase):
     def systems(self, text, was="", file="lib/Sable.Text/Some.sb"):
         """What a file that says `text` after the change, None where it is

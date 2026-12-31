@@ -43,6 +43,8 @@ and new files. Each changed file is mapped to what tests it:
   --list --json`'s selection, run in lib/ (docs/05 §5.2.17), when a
   compiler is built and the change is a branch's; else this script's own
   scan of the library's imports;
+- a file a reach of lib/package.sb names to the tests of the modules it
+  names;
 - a file a case of tests/compiler names, `{root}/<path>` in it or in its
   '//@ files:', itself, by a directory it is in or by a pattern, to that
   case's file (#4196); but for the cases marked nightly and the one that
@@ -222,6 +224,16 @@ def paths_named(text: str) -> list[str]:
     return sorted(pattern for pattern in found if not pattern.startswith("**"))
 
 
+def reaches_named(manifest: str) -> list[tuple[list[re.Pattern], list[str]]]:
+    """The reaches of lib/package.sb that name modules' tests: the files each
+    names, and the modules (docs/05 §5.2.17)."""
+    found = []
+    for code, tests in re.findall(r"TestReach \{ code: \[([^\]]*)\], tests: \[([^\]]*)\] \}", manifest):
+        paths = [matcher(path.removeprefix("../").rstrip("/")) for path in re.findall(r'"([^"]*)"', code)]
+        found.append((paths, re.findall(r'"\.\./tests/lib/([^"/]+)', tests)))
+    return found
+
+
 def words(name: str) -> set[str]:
     """'StackPromotionTests' -> {'stack', 'promotion'}; 'platform_ipc_posix' -> {'ipc'};
     a plural is its singular too: 'LintsMore' -> {'lints', 'lint', 'more'}."""
@@ -286,6 +298,7 @@ class Index:
                 for m in IMPORT.finditer(path.read_text(encoding="utf-8", errors="replace")):
                     if m.group(1) != module:
                         self.imports[module].add(m.group(1))
+        self.reaches = reaches_named((ROOT / "lib/package.sb").read_text(encoding="utf-8"))
 
     def importers(self, module: str) -> set[str]:
         """Every module that imports `module`, directly or through another."""
@@ -499,6 +512,12 @@ def plan_for(files: list[str], index: Index, selection: dict[str, set[str]] | No
                     if "generator" in test:
                         plan.add_test(test, f)
             mapped = True
+
+        for paths, modules in index.reaches:
+            if any(path.fullmatch(f) for path in paths):
+                for module in modules:
+                    plan.add_module(module, f)
+                mapped = True
 
         m = re.match(r"tests/lib/(Sable\.[A-Za-z0-9.]+?)/", f)
         if m:

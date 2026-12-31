@@ -2903,7 +2903,8 @@ branch of its `#if`s, so that what one names, imports or declares, its tests
 among them, counts whichever system or feature the branch is for. A file whose
 whole body, after its module and imports, is one `#if os(a) || os(b)` without
 an `#else` is built for those systems alone, and what it reaches is selected on
-them alone.
+them alone; one that has changed is read as it was at the base too, and is for
+the systems of either text.
 
 *Output.* With `--list`, the selection and, for each test, the changed file
 that reached it, each reach reached and its tests run apart; with `--list

@@ -388,7 +388,7 @@ def run_unit(unit, sable, keep):
         return [Result(first, failure=first.unreadable)]
     if "skip" in d:
         return [Result(c, skipped=d["skip"] or "skipped") for c in unit]
-    lacking = missing(d.get("requires", []))
+    lacking = missing(d.get("requires", []), sable[0])
     if lacking:
         return [Result(c, skipped=f"this machine lacks {lacking}") for c in unit]
     if "agree" in d:
@@ -1226,7 +1226,7 @@ def bad_need(need):
     return None if value else f"'{kind}:' needs a value"
 
 
-def missing(requirements):
+def missing(requirements, sable):
     """The first of a case's `requires:` this machine lacks, or None: a
     program on PATH (`gdb`), `os:<linux|macos|windows>`, `arch:<x64|arm64>`,
     `env:<NAME>` (a variable set, as CI sets one for what it installs), or
@@ -1278,7 +1278,7 @@ def missing(requirements):
                 return f"{need} ({problem})"
             continue
         elif kind == "llvm" and value:
-            problem = llvm_problem(value)
+            problem = llvm_problem(value, sable)
             if problem:
                 return f"{need} ({problem})"
             continue
@@ -1426,20 +1426,18 @@ def sanitizers_problem():
 
 
 @functools.cache
-def llvm_problem(symbol):
-    """Why the sable-llvm the compiler loads does not export the symbol, or
-    None: the library is looked for where the compiler looks
-    (compiler/src/CodeGen/LlvmLibrary.sb): $SABLE_LLVM_LIBRARY, beside
-    $SABLE, then $SABLE_HOME/llvm/<the pinned version>/, and its bytes are
+def llvm_problem(symbol, sable):
+    """Why the sable-llvm the compiler under test, `sable`, loads does not
+    export the symbol, or None: the library is looked for where that compiler
+    looks (compiler/src/CodeGen/LlvmLibrary.sb): $SABLE_LLVM_LIBRARY, beside
+    the compiler, then $SABLE_HOME/llvm/<the pinned version>/, and its bytes are
     searched for the symbol's name, which its export table holds."""
     names = {"win32": "sable-llvm.dll", "darwin": "sable-llvm.dylib"}
     name = names.get(sys.platform, "sable-llvm.so")
     candidates = []
     if os.environ.get("SABLE_LLVM_LIBRARY"):
         candidates.append(os.environ["SABLE_LLVM_LIBRARY"])
-    sable = os.environ.get("SABLE") or default_sable()
-    if sable:
-        candidates.append(os.path.join(os.path.dirname(os.path.realpath(sable)), name))
+    candidates.append(os.path.join(os.path.dirname(os.path.realpath(shutil.which(sable) or sable)), name))
     version = None
     pin = os.path.join(os.path.dirname(os.path.abspath(__file__)), "llvm", "release.txt")
     if os.path.isfile(pin):

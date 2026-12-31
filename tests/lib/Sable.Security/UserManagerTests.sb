@@ -753,3 +753,32 @@ async fn aPhoneNumberThatCouldAddToAMessageIsRefused(_ number: String) throws {
     ada.phoneNumber = "+1 (555) 555-0100"
     assertEqual(try await users.update(ada).phoneNumber, "+1 (555) 555-0100")
 }
+
+@test
+async fn aPasswordIsJudgedAndHashedInOneForm() throws {
+    let policy = PasswordPolicy(minimumLength: 4, maximumLength: 5) { password in
+        password == "caf\u{E9}" ? "refused" : none
+    }
+
+    // Four characters as they are hashed, of five typed.
+    assertEqual(await policy.problem("cafe\u{301}"), IdentityError.PasswordRejected(reason: "refused"))
+    assertEqual(await policy.problem("bafe\u{301}"), none)
+    assertEqual(await policy.problem("afe\u{301}"), IdentityError.PasswordTooShort(minimum: 4))
+    // One character that is typed as four.
+    assertEqual(await policy.problem("\u{3B1}\u{313}\u{300}\u{345}".repeated(5)), none)
+    assertEqual(await policy.problem("\u{3B1}\u{313}\u{300}\u{345}".repeated(6)), IdentityError.PasswordTooLong(maximum: 5))
+    assertEqual(await policy.problem("e" + "\u{301}\u{323}".repeated(100_000)), IdentityError.PasswordTooLong(maximum: 5))
+
+    // One hashed as it was typed is hashed again as its user signs in.
+    let users = manager(TestClock(at: start))
+    var ada = try await users.create(userName: "ada", password: "correct caf\u{E9}")
+    expect(try await users.signIn("ada", password: "correct cafe\u{301}").succeeded)
+    let raw = (try Argon2id(memoryKiB: 64, iterations: 1, parallelism: 1)).hash(password: "correct cafe\u{301}")
+    ada = try await users.findById(ada.id)!
+    ada.passwordHash = raw
+    _ = try await users.update(ada)
+    assertEqual(try await users.signIn("ada", password: "correct caf\u{E9}"), .Failed)
+    expect(try await users.signIn("ada", password: "correct cafe\u{301}").succeeded)
+    expect(try await users.findById(ada.id)!.passwordHash != raw)
+    expect(try await users.signIn("ada", password: "correct caf\u{E9}").succeeded)
+}

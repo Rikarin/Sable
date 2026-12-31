@@ -6200,7 +6200,8 @@ value: each method that changes one takes it and gives it as it is saved.
    with `Throttled` before anything is checked where it failed too often. The
    password is checked by the `PasswordHasher` (Argon2id, or PBKDF2 where FIPS
    asks for it; a hash of older parameters, .NET Identity's too, is checked and
-   made anew). A wrong one is `Failed`, the same for a user who is not
+   made anew), in Unicode's NFC, so that an accent may be typed either way. A
+   wrong one is `Failed`, the same for a user who is not
    there, and counts towards the `Lockout`, which answers `LockedOut` until its
    time is over. A user who may not sign in yet, whose address is to be
    confirmed first (`requireConfirmedEmail`), is `NotAllowed`.

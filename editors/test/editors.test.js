@@ -721,3 +721,12 @@ test(
     assert.doesNotMatch(captures.stdout, / keyword\.modifier, .*text: `get`/);
   },
 );
+
+test("Vim ends an interpolation at the end of its line", { skip: !has("vim") && "vim is not installed" }, () => {
+  const storage = "sableStorage";
+  for (const line of ['print("a \\(foo(', 'print("a \\(foo((1)', 'print("a \\(foo', 'print("a \\(', 'print("\\(f("b', 'print(#"a']) {
+    assert.deepEqual(vimGroups(`${line}\nlet a = 1\n`, "let"), ["-", storage], line);
+  }
+  assert.deepEqual(vimGroups('let t = """\n    \\(foo(\n    let\n    """\nlet a = 1\n', "let"), [storage, "-", "sableString", "-", storage]);
+  assert.deepEqual(vimGroups('let t = "\\(f("""\n    let\n    """)) let"\nlet a = 1\n', "let"), [storage, "sableString", "sableString", storage]);
+});

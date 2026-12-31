@@ -153,6 +153,24 @@ const EXPECTATIONS = [
   ["typealias Pair = (Int, Int)", "typealias", "invalid.illegal.reserved.sable"],
 ];
 
+/**
+ * Lines of source, and what is looked for in them: the line it is on, its
+ * text and its scope as above, and one it must not have.
+ * @type {[lines: string, checks: [line: number, text: string, scope: string | undefined, not?: string][]][]}
+ */
+const TEXTS = [
+  // What is not finished on its line ends there: a hole, a parenthesis in one, a raw string.
+  ['print("a \\(foo(\nlet next = 1', [[1, "let", "storage.type.sable", "string.quoted.double.sable"]]],
+  ['print("a \\(foo\nlet next = 1', [[1, "let", "storage.type.sable", "string.quoted.double.sable"]]],
+  ['let s = #"abc\nlet next = 1', [[0, "abc", "string.quoted.double.raw.sable"], [1, "let", "storage.type.sable", "string.quoted.double.raw.sable"]]],
+  ['let t = """\n    a \\(foo(\n    let\n    """\nlet next = 1', [[2, "    let", "string.quoted.triple.sable", "meta.embedded.interpolation.sable"], [4, "let", "storage.type.sable"]]],
+  ['let s = "\\(a /* b\nlet next = 1', [[0, " b", "comment.block.sable"], [1, "let", "storage.type.sable", "comment.block.sable"]]],
+  // A '//' in a hole is no comment.
+  ['let s = "\\(d:dd//MM) x"\nlet next = 1', [[0, "//", "invalid.illegal.comment.sable"], [0, " x", "string.quoted.double.sable", "meta.embedded.interpolation.sable"], [1, "let", "storage.type.sable"]]],
+  // A multi-line string in a hole has more lines.
+  ['let s = "\\(f("""\n    let\n    """)) x"\nlet next = 1', [[1, "    let", "string.quoted.triple.sable"], [2, " x", "string.quoted.double.sable", "meta.embedded.interpolation.sable"], [3, "let", "storage.type.sable", "string.quoted.double.sable"]]],
+];
+
 async function main() {
   const grammar = await load();
   let failures = 0;
@@ -164,6 +182,18 @@ async function main() {
       failures++;
       console.error(`FAIL  ${JSON.stringify(line)}\n      ${JSON.stringify(text)} should be ${scope ?? "without a scope"}; it is ${token ? token.scopes.join(" ") : "not a token"}`);
       console.error(`      tokens: ${tokens.map((t) => JSON.stringify(t.text)).join(" ")}`);
+    }
+  }
+
+  for (const [lines, checks] of TEXTS) {
+    const { tokens } = tokenize(grammar, lines);
+    for (const [line, text, scope, not] of checks) {
+      const token = tokens.find((t) => t.line === line && (scope ? t.text : t.text.trim()) === text);
+      if (!token || !(scope ? token.scopes.includes(scope) : token.scopes.length === 1) || (not && token.scopes.includes(not))) {
+        failures++;
+        console.error(`FAIL  ${JSON.stringify(lines)}\n      ${JSON.stringify(text)} on line ${line + 1} should be ${scope ?? "without a scope"}${not ? `, not ${not}` : ""}; it is ${token ? token.scopes.join(" ") : "not a token"}`);
+        console.error(`      tokens: ${tokens.filter((t) => t.line === line).map((t) => JSON.stringify(t.text)).join(" ")}`);
+      }
     }
   }
 
@@ -190,7 +220,7 @@ async function main() {
     }
   }
 
-  console.log(`${EXPECTATIONS.length + 1} expectations, ${files} files tokenized, ${failures} failures`);
+  console.log(`${EXPECTATIONS.length + TEXTS.length + 1} expectations, ${files} files tokenized, ${failures} failures`);
   process.exitCode = failures === 0 ? 0 : 1;
 }
 

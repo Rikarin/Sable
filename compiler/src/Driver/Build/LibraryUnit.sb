@@ -194,6 +194,10 @@ final class LibraryCompiler {
 
     /// How many parts were written.
     var written: Int = 0
+
+    /// Of the unit that joins the standard library's (BuildUnit.joins), what
+    /// it is split by and where its parts are kept.
+    var joined: JoinedParts? = none
     let failed: Atomic<Bool> = Atomic(false)
     let records: OnceCell<LibraryRecords> = OnceCell()
 
@@ -221,9 +225,9 @@ final class LibraryCompiler {
         let place = written
         written += 1
         let partName = place == 0 ? unit : "\(unit) \(place)"
-        let (native, object, left, failed, entry) = (self.native, objects[place], self.left, self.failed, entry())
+        let (native, object, left, failed, entry, kept) = (self.native, objects[place], self.left, self.failed, entry(), joined?.cache)
         pool.start(partName, making, library: true, waitsForTasks: true) {
-            let compiled = LlvmCompile.compile(part, object, native, unit: partName)
+            let compiled = kept?.compile(part, object, native, unit: partName) ?? LlvmCompile.compile(part, object, native, unit: partName)
             if !compiled.succeeded {
                 failed.store(true)
             }
@@ -243,6 +247,65 @@ final class LibraryCompiler {
     }
 
     fn entry() -> LibraryEntryWriter => LibraryEntryWriter(library, target, objects, records)
+}
+
+/// The unit that joins the standard library's, which is another for each set of
+/// modules a program reaches: 'modules' are theirs, each after those it
+/// depends on, and each part has what only a program that reaches the same one
+/// has (UnitParts.moduleGroups), so that most parts are what they were in
+/// another set, and kept ('cache').
+struct JoinedParts {
+    let modules: String[]
+    let cache: PartCache
+}
+
+/// Objects in the build cache, each under the module it is compiled from, as
+/// LLVM prints it, and the options (#4296).
+@immutable
+final class PartCache {
+    let cache: BuildCache
+    let profile: String
+    let triple: String
+    let options: String[]
+
+    init(_ cache: BuildCache, _ profile: String, _ triple: String, _ options: String[]) {
+        self.cache = cache
+        self.profile = profile
+        self.triple = triple
+        self.options = options
+    }
+
+    /// Compiles 'part' to 'object', or takes the object an equal one was
+    /// compiled to.
+    fn compile(_ part: EmittedIr, _ object: String, _ native: NativeOptions, unit: String) -> NativeBuildResult {
+        let named = "std across"
+        guard let hash = part.printedHash() else {
+            return LlvmCompile.compile(part, object, native, unit: unit)
+        }
+
+        let key = cache.key(PartCache.kind, "sable-std", CompilerIdentity.version, hash, triple, options)
+        let (directory, compiled) = cache.getOrCreate(key, profile, { temporary in LlvmCompile.compile(part, Path.join(temporary, PartCache.object), native, unit: unit, objectName: named) })
+        if !compiled.succeeded {
+            return compiled
+        }
+
+        cache.markUsed(directory)
+        do {
+            try File.copy(from: Path.join(directory, PartCache.object), to: object)
+        } catch {
+            // Pruned meanwhile, say.
+            let why = ErrorText.of(error)
+            return part.isTaken ? NativeBuildResult(false, "'\(directory)' cannot be copied from: \(why)") : LlvmCompile.compile(part, object, native, unit: unit, objectName: named)
+        }
+
+        part.discard()
+        return compiled
+    }
+
+    static var object: String => "part.o"
+
+    /// What the cache calls such an entry.
+    static var kind: String => "library part"
 }
 
 /// What writes the entry of a library's unit compiled in parts, once their

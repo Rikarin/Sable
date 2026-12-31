@@ -4407,9 +4407,13 @@ module's unit can say is in a last one, of no file, that sees them all
 (`BuildUnit.joins`) and is made for each set of modules: what one asks of the
 types of another it does not see, and the metadata of each type that another
 module than its own conforms to something (`extension Int: Serializable`),
-which is linked before theirs. That one is compiled again for a new set: some
-2 seconds with Sable.IO, 10 with Sable.Collections too, 60 with Sable.Web's 43
-modules, in a dev build. A program whose extensions conform a type of
+which is linked before theirs. That one is lowered again for a new set, but
+most of it is compiled once: it is split by module (`UnitParts.moduleGroups`),
+a function in the part of the last module it is of or names, and each part's
+object is an entry of the cache (`library part`) under what LLVM prints of the
+module it is compiled from and the options (`PartCache`). A program that reaches
+one module more has that one's part to compile, and the shared part, with the
+metadata. A program whose extensions conform a type of
 the library's has each module compiled with it, in entries of its own.
 `--timings` counts all of the library as one unit. A program with a shared library, a plugin, a hot program, a session
 and a library for C have the library as one unit, of the modules reached.

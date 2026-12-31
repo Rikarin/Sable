@@ -536,6 +536,47 @@ struct UnitParts {
         return parts
     }
 
+    /// The parts of the unit that joins the standard library's (#4296): the
+    /// shared one, and one for each of 'modules' that is the last of those a
+    /// function is of or names. A program that reaches a module more has the
+    /// functions that name it in that one's, and the others' as they were.
+    static fn moduleGroups(_ silModule: SilModule, _ modules: String[]) -> UnitGroup[] {
+        var rank: Dictionary<String, Int> = [:]
+        for (i, name) in modules.enumerated() {
+            rank[name] = i
+        }
+
+        var members: SilFunction[][] = modules.map { _ in [] }
+        var shared: SilFunction[] = []
+        for function in silModule.functions {
+            // One of no file, a witness's thunk say, is of any part here.
+            if KeptParts.isShared(function) {
+                shared.append(function)
+                continue
+            }
+
+            var last = 0
+            for name in function.name.split(separator: '$') {
+                // 'Sable.Net' and 'Sable.Net.Http' of 'Sable.Net.Http.Url'.
+                var reached = ""
+                for part in name.trimmingPrefix("sable.").split(separator: '.') {
+                    reached += reached.isEmpty ? part : "." + part
+                    last = last.max(other: rank[reached] ?? 0)
+                }
+            }
+
+            members[last].append(function)
+        }
+
+        var groups = [UnitGroup(file: "", functions: shared)]
+        for functions in members where !functions.isEmpty {
+            // Debug information names it for the part's; 'std' where none is.
+            groups.append(UnitGroup(file: functions.compactMap({ $0.sourceFile }).min() ?? "std", functions: functions))
+        }
+
+        return groups
+    }
+
     /// The functions always inlined, or copied from another unit, with a
     /// body, that the part's code calls and another part has, and those that those call, in the module's
     /// order (EmitPart.copies).
@@ -907,11 +948,19 @@ struct UnitParts {
     /// A library's unit of a dev build, after its SIL passes, written in the
     /// parts 'groups' gives, the shared one first (docs/05 §5.4, "Libraries
     /// compiled optimized"): how it is split hangs on its code alone, never
-    /// on how many are compiled at once. Each is given to 'compiling' as it is
+    /// on how many are compiled at once. The one that joins the standard
+    /// library's is split by module ('moduleGroups'). Each is given to 'compiling' as it is
     /// written, before the next is. Whether it was split: not one too small.
     static fn emitLibrary(_ silModule: SilModule, _ name: String, debugDirectory: String?, target: NativeTarget, sources: Dictionary<String, String>?, _ compiling: LibraryCompiler) -> Bool {
         LlvmEmitter.prepareParts(silModule)
-        let groups = UnitParts.groups(silModule, size: UnitParts.optimizedSize, most: UnitParts.libraryMost)
+        var groups: UnitGroup[] = []
+        if let joined = compiling.joined {
+            KeptParts.inOrder(silModule)
+            groups = UnitParts.moduleGroups(silModule, joined.modules)
+        } else {
+            groups = UnitParts.groups(silModule, size: UnitParts.optimizedSize, most: UnitParts.libraryMost)
+        }
+
         if groups.isEmpty {
             return false
         }

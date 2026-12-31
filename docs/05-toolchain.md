@@ -433,7 +433,7 @@ given another meaning is, and is said in the release's notes. The types:
 | `unformatted` | `fmt --check` | `file` |
 | `fix` | `fix --check`, `fix --dry-run` | `file`, `line`, `lint` (its name), `title`, `edits` (`[{line, column, endLine, endColumn, text}]`, as in a diagnostic's `fixes`): a fix to make |
 | `benchmarkRun` | `bench` | `count` (of benchmarks), `baseline` (its name, or null): the run starts |
-| `benchmarkFinished` | `bench` | `name`, `job` (empty where there is one), `file`, `line`, `outcome`: `measured`, with what `--json=<path>` writes for one (`mean`, `median`, `wall`, `allocations`, `retains`, `ratio` and `verdict` where it is compared…); or `failed`, or `notMeasured` where the benchmark measures nothing or a job has none of that name, with `message` |
+| `benchmarkFinished` | `bench` | `name`, `job` (empty where there is one), `file`, `line`, `outcome`: `measured`, with what `--json=<path>` writes for one (`mean`, `median`, `wall`, `allocations`, `retains`, `ratio`, null from 0 ns, and `verdict` where it is compared…); or `failed`, or `notMeasured` where the benchmark measures nothing or a job has none of that name, with `message` |
 | `benchmarkRunEnded` | `bench` | `measured`, `failed`, `regressed` (slower than what they are compared with), `tooFewSamples` (to tell) |
 | `benchmark` | `bench --list` | `name`, `file`, `line`, `tags` |
 | `benchmarkList` | `bench --list` | the last line: `benchmarks`, `filteredOut` |
@@ -977,7 +977,10 @@ hardly a rank. A benchmark *regressed* when p < 0.001 — exactly for up to 20
 samples each without ties, else by the normal approximation — and its median
 is slower by more than `--threshold` (5 %): where the linker puts code moves a
 time by a few percent, and samples of one process share that, so a small
-difference may be certain and mean nothing. Of fewer than seven samples each no
+difference may be certain and mean nothing. From a median of 0 ns, which a body
+no slower than an empty loop has, any certain rise is a regression, written
+`from 0 ns to 1.00 ms`; its `ratio` in JSON is null and its `change` in CSV
+empty. Of fewer than seven samples each no
 difference has so small a p, so what is said of them, `--quick`'s or
 `--samples 3`'s, is *too few samples*, never *within noise* (#4174). Only
 `--fail-on-regression` makes the command exit 1 for a regression, and where

@@ -128,10 +128,14 @@ public struct SvgDocument {
     /// The root `<svg>`'s width, height and view box.
     public let size: SvgSize
 
-    init(nodes: SvgNode[], ids: [String: Int], size: SvgSize) {
+    /// How it was read.
+    let reading: SvgReading
+
+    init(nodes: SvgNode[], ids: [String: Int], size: SvgSize, reading: SvgReading) {
         self.nodes = nodes
         self.ids = ids
         self.size = size
+        self.reading = reading
     }
 
     /// The document of the text, which must be XML whose root element is
@@ -144,7 +148,7 @@ public struct SvgDocument {
             throw .NotXml(error.description())
         }
 
-        return try SvgDocument(xml, options)
+        return try SvgDocument(xml, options, decompressed: 0)
     }
 
     /// The document of the bytes, UTF-8 (or as the XML declaration says),
@@ -157,14 +161,21 @@ public struct SvgDocument {
     /// ```
     public static fn parse(bytes: U8[], _ options: SvgOptions = SvgOptions()) throws(SvgError) -> SvgDocument {
         var text = bytes
+        var decompressed = 0
         if isGzip(bytes) {
             do {
                 text = try Gzip.decompress(bytes, limits: DecompressionLimits(maximumLength: options.maxDecompressedLength))
+                decompressed = text.count
             } catch {
                 throw .NotXml("gzip: \(error.description())")
             }
         }
 
+        return try parse(text, options, decompressed: decompressed)
+    }
+
+    /// The document of the bytes, so many of them as decompressed.
+    static fn parse(_ text: U8[], _ options: SvgOptions, decompressed: Int) throws(SvgError) -> SvgDocument {
         var xml: XmlDocument
         do {
             xml = try Xml.parse(bytes: text, options.xml)
@@ -172,16 +183,16 @@ public struct SvgDocument {
             throw .NotXml(error.description())
         }
 
-        return try SvgDocument(xml, options)
+        return try SvgDocument(xml, options, decompressed: decompressed)
     }
 
-    init(_ xml: XmlDocument, _ options: SvgOptions) throws(SvgError) {
+    init(_ xml: XmlDocument, _ options: SvgOptions, decompressed: Int) throws(SvgError) {
         let root = xml.root
         if root.localName != "svg" || !(root.namespace == svgNamespace || root.namespace == "") {
             throw .NotSvg("the root element is <\(root.name)>, not <svg>")
         }
 
-        var builder = SvgBuilder(limit: options.maxElements)
+        var builder = SvgBuilder(limit: options.maxElements.max(1))
         builder.add(root, parent: -1)
         builder.cascade()
         let top = builder.nodes[0]
@@ -193,7 +204,9 @@ public struct SvgDocument {
         let width = parseRootLength(top.props["width"])
         let height = parseRootLength(top.props["height"])
         let aspect = parseAspect(top.props["preserveAspectRatio"])
-        self.init(nodes: builder.nodes, ids: builder.ids, size: SvgSize(width: width, height: height, viewBox: viewBox, preserveAspectRatio: aspect))
+        let left = SvgReadingLeft(elements: options.maxElements - builder.elements, decompressed: options.maxDecompressedLength - decompressed)
+        let reading = SvgReading(options, left, isCut: builder.isCut)
+        self.init(nodes: builder.nodes, ids: builder.ids, size: SvgSize(width: width, height: height, viewBox: viewBox, preserveAspectRatio: aspect), reading: reading)
     }
 
     /// The `id`s of the document's elements, in document order.
@@ -466,6 +479,9 @@ struct SvgBuilder {
     var limit: Int
     var elements: Int = 0
 
+    /// Whether elements were left out for the limit.
+    var isCut: Bool = false
+
     /// The elements' attributes as they are written, which selectors are
     /// matched against, where one tests any; and those left out of an
     /// element's properties, as CSS alone gives it them.
@@ -481,6 +497,7 @@ struct SvgBuilder {
 
     mutating fn add(_ element: XmlElement, parent: Int) {
         if elements >= limit {
+            isCut = true
             return
         }
 

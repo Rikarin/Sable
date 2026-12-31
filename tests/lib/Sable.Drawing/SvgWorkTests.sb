@@ -6,6 +6,7 @@ module SvgWorkTests
 
 import DrawingSupport
 import Sable.Drawing
+import Sable.IO.Compression
 import Sable.Math.Geometry
 import Sable.Testing
 import Sable.Text
@@ -479,4 +480,64 @@ fn aFilterOfThousandsOfBlursIsNotDrawn() {
     options.maxFilterPixels = 400 * 400 * (6 + 3 * 15)
     expect(drawnWithin(options, blurred(3), side: 400).1 == .None)
     expect(drawnWithin(options, blurred(4), side: 400).1 == .FilterPixels)
+}
+
+/// An `<image>` of the document of so many red rectangles and a lime one
+/// over them, compressed.
+fn redThenLime(_ red: Int, _ more: String = "") -> String {
+    let rect = "<rect width='20' height='20' fill='red'/>"
+    let text = "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>\(rect.repeated(red))\(rect.replacing("red", with: "lime"))\(more)</svg>"
+    return "<image width='20' height='20' href='data:image/svg+xml;base64,\(Base64.encode(Gzip.compress(text.utf8Bytes())))'/>"
+}
+
+fn readWith(_ body: String, _ options: SvgOptions) -> SvgDocument => try! .parse("<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>\(body)</svg>", options)
+
+@test
+fn aDocumentInAnImageIsReadWithTheOptionsOfTheOuterOne() {
+    let lime = Rgba8(r: 0, g: 255, b: 0)
+    let red = Rgba8(r: 255, g: 0, b: 0)
+    let (whole, told) = drawnWithin(SvgRenderOptions(), readWith(redThenLime(100), SvgOptions()))
+    expect(told == .None && whole.image[10, 10] == lime)
+    // Twenty elements: the root, the image, and of the inner one its root
+    // and 17 red rectangles.
+    let few = readWith(redThenLime(100), SvgOptions(maxElements: 20))
+    let (cut, reached) = drawnWithin(SvgRenderOptions(), few)
+    expect(reached == .Reading && cut.image[10, 10] == red)
+    // More than it may be decompressed to: not read at all.
+    let (empty, long) = drawnWithin(SvgRenderOptions(), readWith(redThenLime(100), SvgOptions(maxDecompressedLength: 4096)))
+    expect(long == .Reading && empty.image[10, 10].a == 0)
+    // The limits of the XML as well: a DOCTYPE is not allowed.
+    let plain = "<image width='20' height='20' href=\"data:image/svg+xml,%3C!DOCTYPE svg%3E%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='20'%3E%3Crect width='20' height='20'/%3E%3C/svg%3E\"/>"
+    expect(drawnWithin(SvgRenderOptions(), readWith(plain, SvgOptions())).0.image[10, 10].a == 255)
+    expect(drawnWithin(SvgRenderOptions(), readWith(plain, SvgOptions(xml: .init(allowsDocumentType: false)))).0.image[10, 10].a == 0)
+}
+
+@test
+fn theDocumentsInImagesShareWhatTheOuterOneMayKeep() {
+    // Each image is of another document, of 13 elements and more: the first
+    // fits in 32 with the outer three, the second does not, and another use
+    // of the first is not counted again.
+    let first = redThenLime(11)
+    let second = redThenLime(12, "<desc/><desc/><rect x='10' width='10' height='20' fill='blue'/>")
+    let document = readWith(first + second + first, SvgOptions(maxElements: 32))
+    let (canvas, reached) = drawnWithin(SvgRenderOptions(), document)
+    expect(reached == .Reading && canvas.image[5, 10] == Rgba8(r: 0, g: 255, b: 0) && canvas.image[15, 10] == Rgba8(r: 0, g: 255, b: 0))
+    expect(drawnWithin(SvgRenderOptions(), readWith(first + second, SvgOptions(maxElements: 32))).0.image[15, 10] != Rgba8(r: 0, g: 0, b: 255))
+    expect(drawnWithin(SvgRenderOptions(), readWith(first + second, SvgOptions(maxElements: 33))).0.image[15, 10] == Rgba8(r: 0, g: 0, b: 255))
+    // A document in a document in it, and what each is decompressed to.
+    let inner = redThenLime(3)
+    let nested = redThenLime(3, inner)
+    expect(drawnWithin(SvgRenderOptions(), readWith(nested, SvgOptions(maxElements: 13))).1 == .None)
+    expect(drawnWithin(SvgRenderOptions(), readWith(nested, SvgOptions(maxElements: 12))).1 == .Reading)
+    // Drawn each time from its URL, where there is no room to keep it, it is
+    // the same each time.
+    var options = SvgRenderOptions()
+    options.imageLimits.maximumBytes = 100
+    let (again, limits) = drawnWithin(options, readWith("<g id='a'>\(redThenLime(11))</g>" + "<use href='#a'/>".repeated(5), SvgOptions(maxElements: 21)))
+    expect(limits == .None && again.image[10, 10] == Rgba8(r: 0, g: 255, b: 0), "\(limits)")
+}
+
+@test
+fn theRootIsAlwaysKept() {
+    expect(readWith("<rect/>", SvgOptions(maxElements: 0)).elementCount == 1)
 }

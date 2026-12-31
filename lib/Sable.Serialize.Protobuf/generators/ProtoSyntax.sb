@@ -432,9 +432,10 @@ struct ProtoMessageSyntax {
     var enums: ProtoEnumSyntax[] = []
 
     /// The numbers its extensions may have: (first, last); and the options
-    /// of each range.
+    /// and the line of each range.
     var extensionRanges: (Int, Int)[] = []
     var extensionOptions: ProtoGiven[] = []
+    var extensionLines: Int[] = []
     var line: Int = 0
     var reserved: ProtoReserved = ProtoReserved()
 
@@ -679,6 +680,9 @@ struct ProtoParser {
     /// number it: 1 of `local`, 2 of `export`, 0 of neither.
     var visibility: Int = 0
 
+    /// The line of the option's name read last.
+    var nameLine: Int = 0
+
     init(_ tokens: ProtoToken[], path: String) {
         self.tokens = tokens
         file = ProtoFileSyntax(path: path)
@@ -686,9 +690,11 @@ struct ProtoParser {
 
     var current: ProtoToken => tokens[at]
 
-    mutating fn fail(_ why: String) {
+    /// What is wrong, at the current token, or, where what it names is gone
+    /// past, at its line.
+    mutating fn fail(_ why: String, at line: Int? = none) {
         if problem == none {
-            problem = "\(current.line): \(why)"
+            problem = "\(line ?? current.line): \(why)"
         }
 
         at = tokens.count - 1
@@ -843,6 +849,7 @@ struct ProtoParser {
     mutating fn ranges(_ max: Int) -> (Int, Int)[] {
         var found: (Int, Int)[] = []
         while problem == none {
+            let line = current.line
             let first = integer()
             var last = first
             if take("to") {
@@ -850,7 +857,7 @@ struct ProtoParser {
             }
 
             if problem == none && first > last {
-                fail("the numbers \(first) to \(last) are none")
+                fail("the numbers \(first) to \(last) are none", at: line)
             }
 
             found.append((first, last))
@@ -915,6 +922,7 @@ struct ProtoParser {
     /// An option's name: `name`, `(ext.name)`, `(ext).name`,
     /// `features.(ext).name`.
     mutating fn optionName() -> String {
+        nameLine = current.line
         var name = ""
         while true {
             if take("(") {
@@ -949,7 +957,7 @@ struct ProtoParser {
         }
 
         if file.syntax != "editions" {
-            fail("features are given in a file of editions, not of \(file.syntax)")
+            fail("features are given in a file of editions, not of \(file.syntax)", at: nameLine)
             return
         }
 
@@ -966,9 +974,9 @@ struct ProtoParser {
     /// The value of an option that is true or false, kept in the options.
     mutating fn flag(_ name: String, _ options: inout ProtoOptions) {
         if !options.has(name) {
-            fail("the option '\(name)' is not one of \(options.place)")
+            fail("the option '\(name)' is not one of \(options.place)", at: nameLine)
         } else if options.given.flag(name) != none {
-            fail("the option '\(name)' is given twice")
+            fail("the option '\(name)' is given twice", at: nameLine)
         } else if !isAt("true") && !isAt("false") {
             fail("the option '\(name)' is true or false, not '\(current.text)'")
         } else {
@@ -983,6 +991,7 @@ struct ProtoParser {
     /// 'text': whether it is one of a FeatureSet in text format, where a
     /// value may be given by its number.
     mutating fn feature(_ name: String, _ options: inout ProtoOptions, text: Bool = false) {
+        let line = current.line
         var value = ""
         if text && (current.kind == "int" || current.kind == "symbol" && current.text == "-") {
             let number = integer()
@@ -999,23 +1008,23 @@ struct ProtoParser {
         }
 
         guard let feature = protoFeatures.first(where: { $0.name == name }) else {
-            fail("there is no feature '\(name)'")
+            fail("there is no feature '\(name)'", at: nameLine)
             return
         }
 
         guard let index = feature.values.firstIndex(of: value) else {
-            fail("the feature '\(name)' has no value '\(value)'")
+            fail("the feature '\(name)' has no value '\(value)'", at: line)
             return
         }
 
         if feature.edition == "2024" && file.edition == "2023" {
-            fail("the feature '\(name)' is of edition 2024, not of 2023")
+            fail("the feature '\(name)' is of edition 2024, not of 2023", at: nameLine)
         } else if !feature.targets.isEmpty && !feature.targets.contains(options.place) {
-            fail("the feature '\(name)' is not one of \(options.place), but of \(feature.targets.joined(", "))")
+            fail("the feature '\(name)' is not one of \(options.place), but of \(feature.targets.joined(", "))", at: nameLine)
         } else if options.given.feature(feature.number) != none {
-            fail("the feature '\(name)' is given twice")
+            fail("the feature '\(name)' is given twice", at: nameLine)
         } else if name == "field_presence" && value == "LEGACY_REQUIRED" && options.place == "a file" {
-            fail("a file's fields are not required by default")
+            fail("a file's fields are not required by default", at: line)
         } else {
             options.features.set(feature, value)
             options.given.features.append((feature.number, feature.first + index))
@@ -1034,6 +1043,7 @@ struct ProtoParser {
                 _ = take(":")
                 skipConstant()
             } else {
+                nameLine = current.line
                 let name = ident()
                 expect(":")
                 feature(name, &options, text: true)
@@ -1124,12 +1134,13 @@ struct ProtoParser {
 
     mutating fn parse() {
         // What the file is written in is its first declaration, or not said.
+        let first = current.line
         if take("syntax") {
             expect("=")
             file.syntax = string()
             expect(";")
             if file.syntax != "proto2" && file.syntax != "proto3" {
-                fail("the syntax '\(file.syntax)' is not proto2 or proto3")
+                fail("the syntax '\(file.syntax)' is not proto2 or proto3", at: first)
             }
         } else if take("edition") {
             expect("=")
@@ -1137,7 +1148,7 @@ struct ProtoParser {
             expect(";")
             file.syntax = "editions"
             if file.edition != "2023" && file.edition != "2024" {
-                fail("the edition '\(file.edition)' is not 2023 or 2024")
+                fail("the edition '\(file.edition)' is not 2023 or 2024", at: first)
             }
         }
 
@@ -1154,9 +1165,10 @@ struct ProtoParser {
                 file.protoPackage = dottedName()
                 expect(";")
             } else if take("import") {
+                let line = current.line
                 let kind = isAt("public") || isAt("weak") || isAt("option") ? ident() : ""
                 if kind == "option" && file.edition != "2024" {
-                    fail("an 'import option' is of edition 2024")
+                    fail("an 'import option' is of edition 2024", at: line)
                 }
 
                 file.imports.append(ProtoImportSyntax(name: string(), kind: kind))
@@ -1186,13 +1198,14 @@ struct ProtoParser {
     }
 
     mutating fn parseMessage(_ scope: String, _ outer: ProtoFeatures) -> ProtoMessageSyntax {
+        let line = current.line
         let name = ident()
-        return parseMessageBody(name, scope, outer)
+        return parseMessageBody(name, line, scope, outer)
     }
 
-    mutating fn parseMessageBody(_ name: String, _ scope: String, _ outer: ProtoFeatures) -> ProtoMessageSyntax {
+    mutating fn parseMessageBody(_ name: String, _ line: Int, _ scope: String, _ outer: ProtoFeatures) -> ProtoMessageSyntax {
         var message = ProtoMessageSyntax(name: name, fullName: qualified(scope, name))
-        message.line = current.line
+        message.line = line
         message.visibility = visibility
         visibility = 0
         nesting += 1
@@ -1202,7 +1215,7 @@ struct ProtoParser {
 
         // protoc's own limit.
         if nesting > 32 {
-            fail("messages are declared in one another more than 32 deep")
+            fail("messages are declared in one another more than 32 deep", at: line)
         }
 
         expect("{")
@@ -1284,6 +1297,7 @@ struct ProtoParser {
 
     /// A field's label, which editions take only as `repeated`.
     mutating fn parseLabel() -> String {
+        let line = current.line
         var label = ""
         if take("optional") {
             label = "optional"
@@ -1294,11 +1308,11 @@ struct ProtoParser {
         }
 
         if file.syntax == "editions" && (label == "optional" || label == "required") {
-            fail("a field of editions is not '\(label)': its presence is the feature 'field_presence'")
+            fail("a field of editions is not '\(label)': its presence is the feature 'field_presence'", at: line)
         }
 
         if file.syntax == "proto3" && label == "required" {
-            fail("a field of proto3 is not 'required'")
+            fail("a field of proto3 is not 'required'", at: line)
         }
 
         if file.syntax == "proto2" && label.isEmpty {
@@ -1315,7 +1329,7 @@ struct ProtoParser {
         let line = current.line
         expect("group")
         if file.syntax != "proto2" {
-            fail("groups are of proto2; editions write a message field as one with the feature 'message_encoding = DELIMITED'")
+            fail("groups are of proto2; editions write a message field as one with the feature 'message_encoding = DELIMITED'", at: line)
             return ProtoFieldSyntax(name: "", number: 0, label: label, type: "")
         }
 
@@ -1330,7 +1344,7 @@ struct ProtoParser {
         var field = ProtoFieldSyntax(name: .fromUtf8Lossy(lower), number: number, label: label, type: name)
         field.line = line
         parseFieldOptions(&field, features)
-        let inner = parseMessageBody(name, message.fullName, features)
+        let inner = parseMessageBody(name, line, message.fullName, features)
         message.messages.append(inner)
         field.delimited = true
         return field
@@ -1338,8 +1352,9 @@ struct ProtoParser {
 
     /// `extensions 100 to 199, 500, 1000 to max;`.
     mutating fn parseExtensionRanges(_ message: inout ProtoMessageSyntax) {
+        let line = current.line
         if file.syntax == "proto3" {
-            fail("a message of proto3 has no extensions")
+            fail("a message of proto3 has no extensions", at: line)
             return
         }
 
@@ -1348,6 +1363,7 @@ struct ProtoParser {
         for range in found {
             message.extensionRanges.append(range)
             message.extensionOptions.append(given)
+            message.extensionLines.append(line)
         }
 
         expect(";")
@@ -1368,6 +1384,7 @@ struct ProtoParser {
                 continue
             }
 
+            let line = current.line
             let label = parseLabel()
             var field: ProtoFieldSyntax
             if isAt("group") {
@@ -1380,7 +1397,7 @@ struct ProtoParser {
             }
 
             if label == "required" {
-                fail("an extension is not 'required'")
+                fail("an extension is not 'required'", at: line)
             }
 
             file.extensions.append(ProtoExtensionSyntax(extendee: extendee, field: field, scope: scope, scopeName: scopeName))
@@ -1408,11 +1425,11 @@ struct ProtoParser {
     /// enum's is the name of its value, to be found with it.
     mutating fn defaultValue(_ field: inout ProtoFieldSyntax) {
         if field.defaultBytes != none {
-            fail("the default of '\(field.name)' is given twice")
+            fail("the default of '\(field.name)' is given twice", at: nameLine)
         } else if file.syntax == "proto3" {
-            fail("a field of proto3 gives no default")
+            fail("a field of proto3 gives no default", at: nameLine)
         } else if field.label == "repeated" || field.isMap {
-            fail("a repeated field or a map has no default")
+            fail("a repeated field or a map has no default", at: nameLine)
         }
 
         if problem != none {
@@ -1515,7 +1532,7 @@ struct ProtoParser {
                 expect("=")
                 if option == "packed" {
                     if file.syntax == "editions" {
-                        fail("a field of editions is packed by the feature 'repeated_field_encoding'")
+                        fail("a field of editions is packed by the feature 'repeated_field_encoding'", at: nameLine)
                         return
                     }
 
@@ -1531,7 +1548,7 @@ struct ProtoParser {
                     field.json = string()
                     field.hasJsonName = true
                     if field.json.utf8Bytes().contains(0) {
-                        fail("the JSON name of '\(field.name)' has a null character")
+                        fail("the JSON name of '\(field.name)' has a null character", at: nameLine)
                     }
                 } else {
                     optionValue(option, &options)
@@ -1600,7 +1617,7 @@ struct ProtoParser {
         }
 
         if enumeration.values.isEmpty {
-            fail("the enum '\(name)' has no values")
+            fail("the enum '\(name)' has no values", at: line)
         }
 
         return enumeration

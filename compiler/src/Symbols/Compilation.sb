@@ -2125,6 +2125,7 @@ public final class Compilation {
             // 'var value: T { async get }': reading it is awaited.
             var asyncGetter = false
             var setter = false
+            var nonmutating = false
             for accessor in list.accessors {
                 if accessor.keyword.kind == SableKind.GetKeyword.raw && Symbol.hasModifier(accessor.modifiers, .AsyncKeyword) {
                     asyncGetter = true
@@ -2132,12 +2133,17 @@ public final class Compilation {
 
                 if accessor.keyword.kind == SableKind.SetKeyword.raw {
                     setter = true
+                    nonmutating = Compilation.isNonmutatingSetter(accessor)
+                    if nonmutating && list.accessors.contains(where: { Compilation.saysField($0) }) {
+                        checkNonmutatingSetter(accessor, container, isStatic: field.isStatic)
+                    }
                 }
             }
 
             field.saysSelf = field.isStatic && !setter && Compilation.mayHaveSubclass(container) && Compilation.saysSelf(list.node)
             field.isAsyncGetter = asyncGetter
             field.hasSetter = setter
+            field.hasNonmutatingSetter = nonmutating
             field.isAbstract = Compilation.isBodiless(list)
         } else {
             field.hasSetter = true
@@ -2366,6 +2372,24 @@ public final class Compilation {
     /// Whether no accessor has a body: a requirement's, or an 'abstract' member's.
     static fn isBodiless(_ list: AccessorListSyntax) -> Bool => list.accessors.allSatisfy({ $0.body == none && $0.expressionBody == none })
 
+    /// Whether an accessor is a 'nonmutating set'.
+    static fn isNonmutatingSetter(_ accessor: AccessorSyntax) -> Bool => accessor.keyword.kind == SableKind.SetKeyword.raw && Symbol.hasModifier(accessor.modifiers, .NonmutatingKeyword)
+
+    /// A plain 'nonmutating set' stores to 'field', which is part of the
+    /// value it may not change; an object's it may.
+    fn checkNonmutatingSetter(_ accessor: AccessorSyntax, _ container: Symbol, isStatic: Bool) {
+        let owner = (container as? ExtensionSymbol)?.extendedType ?? container as? NamedTypeSymbol
+        guard accessor.body == none, accessor.expressionBody == none, !isStatic, let type = owner, type.typeKind != .Protocol, !type.isReferenceType else {
+            return
+        }
+
+        reportDeclaration(
+            .ERR_NotAssignable,
+            accessor.keyword.span,
+            "a 'nonmutating set' leaves the value it is called on as it is, and one with no body stores to 'field', which is part of that value: write 'set' alone, or give it a body that stores elsewhere"
+        )
+    }
+
     /// A subscript's 'modify' gives a reference to the value its 'get' reads
     /// and its 'set' writes, so it is written with both, once, in a type's
     /// own subscript, and does not wait.
@@ -2377,6 +2401,7 @@ public final class Compilation {
         var modifies: AccessorSyntax[] = []
         var hasGet = false
         var hasSet = false
+        var setsWithoutMutating = false
         for accessor in list.accessors {
             if SyntaxFacts.isModifyAccessor(accessor.keyword) {
                 modifies.append(accessor)
@@ -2388,6 +2413,7 @@ public final class Compilation {
 
             if accessor.keyword.kind == SableKind.SetKeyword.raw {
                 hasSet = true
+                setsWithoutMutating = Compilation.isNonmutatingSetter(accessor)
             }
         }
 
@@ -2405,8 +2431,12 @@ public final class Compilation {
             wrong = "a static subscript has no value to give a reference into"
         } else if !hasGet || !hasSet {
             wrong = "a subscript with a 'modify' has a 'get' and a 'set' too: reading calls the one, storing the other, and changing part of the value 'modify'"
-        } else if Symbol.hasModifier(modify.modifiers, .AsyncKeyword) || Symbol.hasModifier(modify.modifiers, .MutatingKeyword) || Symbol.hasModifier(modify.modifiers, .NonmutatingKeyword) {
-            wrong = "'modify' is written alone: it is mutating, and does not wait"
+        } else if Symbol.hasModifier(modify.modifiers, .AsyncKeyword) || Symbol.hasModifier(modify.modifiers, .MutatingKeyword) {
+            wrong = "'modify' is written alone, or 'nonmutating': it is mutating otherwise, and does not wait"
+        } else if setsWithoutMutating && !Symbol.hasModifier(modify.modifiers, .NonmutatingKeyword) {
+            wrong = "the 'set' of this subscript is 'nonmutating', so its 'modify' is too: write 'nonmutating modify'"
+        } else if !setsWithoutMutating && Symbol.hasModifier(modify.modifiers, .NonmutatingKeyword) {
+            wrong = "the 'set' of this subscript may change the value it is called on, so its 'modify' is not 'nonmutating': write 'nonmutating' before both or neither"
         } else if modify.openParenToken != none {
             wrong = "'modify' takes no value: it gives a reference to the value where it is kept"
         } else if Compilation.yieldsInPlace(modify) {

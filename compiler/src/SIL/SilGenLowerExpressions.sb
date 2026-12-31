@@ -1504,7 +1504,8 @@ extension FunctionLowering {
     }
 
     /// What an assignment's place is made of, in the order it is written: an
-    /// object it is in, and the indices along it.
+    /// object it is in, or the value of a 'nonmutating' setter, and the
+    /// indices along it.
     fn targetParts(_ node: BoundExpression, isWhole: Bool = false, _ parts: inout BoundExpression[]) {
         // What a yielding 'modify' gave: there already.
         if standIn(node) != none {
@@ -1517,14 +1518,25 @@ extension FunctionLowering {
         if !isWhole && (kind == .Class || kind == .Actor) {
             parts.append(node)
         } else if let index = node as? BoundIndexAccess {
-            targetParts(index.receiver, &parts)
+            settingParts(index.receiver, changes: !(index.subscriptFunction?.hasNonmutatingSetter ?? false), &parts)
             parts.append(contentsOf: index.indices)
         } else if let access = node as? BoundFieldAccess, let receiver = access.receiver {
-            targetParts(receiver, &parts)
+            settingParts(receiver, changes: !access.field.hasNonmutatingSetter, &parts)
         } else if let element = node as? BoundTupleElementAccess {
             targetParts(element.receiver, &parts)
         } else if let conversion = node as? BoundConversion, conversion.conversionKind == .Identity || conversion.isForceUnwrap {
             targetParts(conversion.operand, &parts)
+        }
+    }
+
+    /// The parts of what a place is reached from: that itself where setting
+    /// the place 'changes' nothing in it, as an object is, but for a value
+    /// that cannot be copied, which is lent where it is (openedPlace).
+    fn settingParts(_ receiver: BoundExpression, changes: Bool, _ parts: inout BoundExpression[]) {
+        if changes || (lowerType(sub(receiver.type)).map({ SilGen.isMoveOnly($0) }) ?? true) {
+            targetParts(receiver, &parts)
+        } else {
+            parts.append(receiver)
         }
     }
 
@@ -1973,7 +1985,9 @@ extension FunctionLowering {
         // handed to the setter. The whole of one, 'p.count += f()', is read
         // by its getter and stored by its setter below, each once, after
         // the right side (#869).
-        if let container = FunctionLowering.container(assigning.target), writesBack(container), let operands = compoundOperands(assigning) {
+        // So is a place set through a value that cannot be copied and is made
+        // here, 'make().count += 1', which is made once.
+        if let container = FunctionLowering.container(assigning.target), writesBack(container) || setsThroughMade(container, assigning.target), let operands = compoundOperands(assigning) {
             return compoundInPlace(assigning, operands, assigning.target)
         }
 
@@ -1983,6 +1997,13 @@ extension FunctionLowering {
         }
 
         return afterRightSide(assigning, { self.assignmentStored(assigning) })
+    }
+
+    /// Whether a place is set by a 'nonmutating' setter of a value that
+    /// cannot be copied and is more than a read.
+    fn setsThroughMade(_ receiver: BoundExpression, _ place: BoundExpression) -> Bool {
+        let isNonmutating = (place as? BoundFieldAccess)?.field.hasNonmutatingSetter ?? (place as? BoundIndexAccess)?.subscriptFunction?.hasNonmutatingSetter ?? false
+        return isNonmutating && !FunctionLowering.isRead(receiver, none) && (lowerType(sub(receiver.type)).map({ SilGen.isMoveOnly($0) }) ?? false)
     }
 
     /// Whether a place is stored to by a call: a subscript's setter, a
@@ -3026,7 +3047,7 @@ extension FunctionLowering {
     /// and 'didSet' run once, for the whole change.
     fn readForWriteBack(_ property: BoundFieldAccess, _ setter: FunctionSymbol, _ borrows: inout SilValue[]) -> SilValue? {
         let receiver = property.receiver
-        let opened = openedPlace(receiver, &borrows)
+        let opened = openedPlace(receiver, &borrows, changes: setter.isMutating)
         guard !opened.failed, let currentValue = readOnOpened(receiver, opened.address, { self.expression(property) }) else {
             return none
         }
@@ -3038,7 +3059,7 @@ extension FunctionLowering {
 
         let taken = BoundUnaryOperator(property.syntax, property.type, .Move, BoundLocalAccess(property.syntax, temporary, narrowed: property.type))
         let writeCall = setterCall(property, setter, taken, property.syntax)
-        borrows.append(WriteBack({ _ = self.writtenOnOpened(receiver, opened.address, { self.expression(writeCall) }) }))
+        borrows.append(WriteBack({ _ = self.writtenOnOpened(receiver, opened.address, changes: setter.isMutating, { self.expression(writeCall) }) }))
         return slot
     }
 
@@ -3048,7 +3069,7 @@ extension FunctionLowering {
     /// value's address, the box made the existential's own — once the
     /// caller ends 'borrows'. Each witness runs once for the whole change.
     fn existentialForWriteBack(_ property: BoundFieldAccess, _ holder: BoundExpression, _ borrows: inout SilValue[]) -> SilValue? {
-        let opened = openedPlace(holder, &borrows)
+        let opened = openedPlace(holder, &borrows, changes: !property.field.hasNonmutatingSetter)
         guard !opened.failed, let currentValue = readOnOpened(holder, opened.address, { self.expression(property) }) else {
             return none
         }
@@ -3060,7 +3081,7 @@ extension FunctionLowering {
 
         let taken = BoundUnaryOperator(property.syntax, property.type, .Move, BoundLocalAccess(property.syntax, temporary, narrowed: property.type))
         let setter = SilGen.setterSlot(property.field)
-        borrows.append(WriteBack({ _ = self.writtenOnOpened(holder, opened.address, { self.existentialCall(holder, setter, [taken], property) }) }))
+        borrows.append(WriteBack({ _ = self.writtenOnOpened(holder, opened.address, changes: !property.field.hasNonmutatingSetter, { self.existentialCall(holder, setter, [taken], property) }) }))
         return slot
     }
 
@@ -3070,14 +3091,15 @@ extension FunctionLowering {
     /// setter's call, and its setter after theirs. An object that is more
     /// than a read — 'p.owner' of 'p.owner.box', 'owner' computed — is
     /// evaluated once for both, and held until the setter's call is made
-    /// (#869). None for any other receiver, read and written as it is;
+    /// (#869); so is the value of a 'nonmutating' setter, which 'changes'
+    /// nothing in it. None for any other receiver, read and written as it is;
     /// failed when it cannot be opened.
-    fn openedPlace(_ place: BoundExpression?, _ borrows: inout SilValue[]) -> (failed: Bool, address: SilValue?) {
+    fn openedPlace(_ place: BoundExpression?, _ borrows: inout SilValue[], changes: Bool) -> (failed: Bool, address: SilValue?) {
         guard let receiver = place else {
             return (failed: false, address: none)
         }
 
-        if sub(receiver.type).isReferenceType {
+        if !changes || sub(receiver.type).isReferenceType {
             guard evaluated[receiver] == none, standIn(receiver) == none, !FunctionLowering.isRead(receiver, BoundSelfAccess(receiver.syntax, receiver.type)),
                 lowerType(sub(receiver.type)) != none else {
                 return (failed: false, address: none)
@@ -3085,6 +3107,15 @@ extension FunctionLowering {
 
             guard let object = expression(receiver) else {
                 return (failed: true, address: none)
+            }
+
+            // What cannot be copied is lent from a place of its own, to the
+            // getter and to the setter, until the change is done.
+            if SilGen.isMoveOnly(object.type) {
+                let slot = newSlot(object.type, "$receiver")
+                _ = emit(StoreInst(owned(object), slot, .Init))
+                borrows.append(WriteBack({ _ = self.emit(DestroyAddrInst(slot)) }))
+                return (failed: false, address: slot)
             }
 
             let held = hold(owned(object))
@@ -3130,8 +3161,12 @@ extension FunctionLowering {
 
     /// What 'evaluate' gives with an opened place (openedPlace) stored to
     /// where it is, as the setter's call takes it; with an object, that
-    /// object.
-    fn writtenOnOpened<T>(_ place: BoundExpression?, _ at: SilValue?, _ evaluate: () -> T) -> T {
+    /// object. A setter that 'changes' nothing there reads it.
+    fn writtenOnOpened<T>(_ place: BoundExpression?, _ at: SilValue?, changes: Bool, _ evaluate: () -> T) -> T {
+        if !changes {
+            return readOnOpened(place, at, evaluate)
+        }
+
         guard let receiver = place, let receiverAddress = at else {
             return evaluate()
         }

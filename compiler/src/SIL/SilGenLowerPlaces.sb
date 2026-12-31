@@ -113,7 +113,7 @@ extension FunctionLowering {
     fn modifiedPlace(_ subscripted: BoundIndexAccess, _ modify: FunctionSymbol, _ borrows: inout SilValue[]) -> SilValue? {
         let receiver = subscripted.receiver
         let kind = sub(receiver.type).typeKind
-        let isPlaced = !(receiver is BoundSelfAccess) && kind != .Class && kind != .Actor
+        let isPlaced = modify.isMutating && !(receiver is BoundSelfAccess) && kind != .Class && kind != .Actor
         if isPlaced {
             guard let receiverAddress = address(receiver, &borrows) else {
                 return none
@@ -555,7 +555,8 @@ extension FunctionLowering {
     static fn isObject(_ type: TypeSymbol) -> Bool => type.isReferenceType || ((type as? OptionalTypeSymbol)?.underlyingType.isReferenceType ?? false)
 
     /// The local or parameter a place is part of; none for self's, an
-    /// object's or a global's (leavesAlone).
+    /// object's or a global's, nor for one a 'nonmutating' accessor keeps
+    /// outside the value it is called on (leavesAlone).
     static fn rootOf(_ expression: BoundExpression) -> Symbol? {
         if let access = expression as? BoundLocalAccess {
             return access.local
@@ -565,11 +566,11 @@ extension FunctionLowering {
             return access.parameter.modifier == .InOut ? access.parameter : none
         }
 
-        if let fieldAccess = expression as? BoundFieldAccess, let receiver = fieldAccess.receiver, !FunctionLowering.isObject(receiver.type) {
+        if let fieldAccess = expression as? BoundFieldAccess, let receiver = fieldAccess.receiver, !fieldAccess.field.hasNonmutatingSetter, !FunctionLowering.isObject(receiver.type) {
             return FunctionLowering.rootOf(receiver)
         }
 
-        if let index = expression as? BoundIndexAccess, !FunctionLowering.isObject(index.receiver.type) {
+        if let index = expression as? BoundIndexAccess, !(index.subscriptFunction?.hasNonmutatingSetter ?? false), !FunctionLowering.isObject(index.receiver.type) {
             return FunctionLowering.rootOf(index.receiver)
         }
 
@@ -643,7 +644,7 @@ extension FunctionLowering {
         }
 
         let receiver = subscripted.receiver
-        let opened = openedPlace(receiver, &borrows)
+        let opened = openedPlace(receiver, &borrows, changes: setter.isMutating)
         if opened.failed {
             return none
         }
@@ -669,7 +670,7 @@ extension FunctionLowering {
         // their slots are emptied once it is made: a loop fills them again.
         let emptied = indexSlots
         borrows.append(WriteBack({
-            _ = self.writtenOnOpened(receiver, opened.address, { self.expression(setterCall) })
+            _ = self.writtenOnOpened(receiver, opened.address, changes: setter.isMutating, { self.expression(setterCall) })
             for indexSlot in emptied {
                 _ = self.emit(DestroyAddrInst(indexSlot))
             }

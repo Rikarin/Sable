@@ -2072,6 +2072,33 @@ Either accessor may be `=> e` rather than a block; a setter's is an
 assignment, and its incoming value is `newValue` (or the name it gives in
 `set(name)`).
 
+A `set` may change the value it is called on, so a store through it needs a
+place that can change, a `var`. One that leaves the value as it is, as a
+handle's does, which writes what the handle refers to, is a `nonmutating set`,
+and a store through it needs none: the value may be a `let`, a `let` field or
+what a call gives, and is evaluated once for a compound assignment. In its body
+`self` is as in a method that is not `mutating`. A subscript's `set` may be
+`nonmutating` too.
+
+```sable whole
+final class Counter { var count: Int = 0 }
+
+struct Handle {
+    let counter: Counter
+    var count: Int {
+        get => counter.count
+        nonmutating set { counter.count = newValue }
+    }
+}
+
+fn advance(_ handle: Handle) { handle.count += 1 }
+```
+
+A protocol's requirement may say it, `var count: Int { get nonmutating set }`:
+then an `any P` or a `T: P` need not be a `var` to be set through, and a `set`
+that may change the value, or a stored `var` of a struct, does not meet it; a
+class's or an actor's property does. A plain `{ get set }` is met by either.
+
 A property's accessors may say `field`: storage of the property's own, which
 only they can name. The property is then stored — laid out with the type's
 other fields, starting from its initializer, which it must have — but read and
@@ -2187,6 +2214,10 @@ subscript(key: Key, default fallback: Value) -> Value {
     }
 }
 ```
+
+Beside a `nonmutating set` it is a `nonmutating modify`, and beside any other
+`set` it is not (S3669): it changes nothing in `self`, and gives a place in what
+`self` refers to, `yield &counter.items[i]`.
 
 What `modify` returns is a reference that writes, rooted in `self`
 (docs/02 §2.4): a local's is refused (S3061). The reference holds an access

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `;` ends a word: a double click on `total` in `var total;` selects the name alone.
 - **Choose What the Package Is Analyzed For…** offers every system `#if os(...)` knows, iOS, Android
   and a browser too, each with its own architectures, and this machine, the default, again.
 - A keyword used as a name is not highlighted as a keyword: a label (`in:`, `for:`), a member

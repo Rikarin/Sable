@@ -1845,3 +1845,20 @@ test("the Test Explorer lists a few packages at once, not all of them", async ()
   assert.deepEqual([...testsOf(controller).keys()], names.map((name) => `T.${name}`));
   controller.items.forEach((item) => assert.equal(item.busy, false));
 });
+
+test("the language configuration is JSON, its patterns compile, and ';' ends a word", () => {
+  const configuration = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "language-configuration.json"), "utf8"));
+  const patterns = [
+    configuration.wordPattern,
+    configuration.folding.markers.start,
+    configuration.folding.markers.end,
+    ...Object.values(configuration.indentationRules),
+    ...configuration.onEnterRules.flatMap((rule) => [rule.beforeText, rule.afterText ?? ""]),
+  ];
+  patterns.forEach((pattern) => new RegExp(pattern));
+
+  const words = (text) => text.match(new RegExp(configuration.wordPattern, "g"));
+  assert.deepEqual(words("a;b"), ["a", "b"]);
+  assert.deepEqual(words("var total;"), ["var", "total"]);
+  assert.deepEqual(words("größe.x(1.5)"), ["größe", "x", "1.5"]);
+});

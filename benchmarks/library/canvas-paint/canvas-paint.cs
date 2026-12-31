@@ -153,7 +153,7 @@ static class LibraryCanvasPaint {
                     p3 = s.B - s.E;
                     p4 = s.F;
                     p5 = s.C - s.F;
-                    p6 = p2 * p2 + p3 * p3 - p5 * p5;
+                    p6 = FocalQuadratic(s);
                     break;
                 default:
                     p0 = s.A;
@@ -162,6 +162,19 @@ static class LibraryCanvasPaint {
                     p3 = (s.C + 2 * MathF.PI) - s.C;
                     break;
             }
+        }
+
+        /// The a of a radial gradient's quadratic, 0 where the focus is on the
+        /// circle's edge but for the rounding of its coordinates.
+        static float FocalQuadratic(Shape s) {
+            var x = (double)s.A - s.D;
+            var y = (double)s.B - s.E;
+            var r = (double)s.C - s.F;
+            var a = x * x + y * y - r * r;
+            double size = MathF.Max(MathF.Max(MathF.Abs(s.A), MathF.Abs(s.B)), MathF.Max(MathF.Abs(s.D), MathF.Abs(s.E)));
+            const double Epsilon = 1.1920929e-7f;
+            var rounding = Epsilon * (size * (Math.Abs(x) + Math.Abs(y)) + 4 * r * r);
+            return Math.Abs(a) <= rounding ? 0 : (float)a;
         }
 
         float Parameter(float x, float y) {
@@ -185,8 +198,9 @@ static class LibraryCanvasPaint {
                         return float.NaN;
                     }
                     var root = MathF.Sqrt(d);
-                    var t1 = (b + root) / p6;
-                    var t2 = (b - root) / p6;
+                    var q = b >= 0 ? b + root : b - root;
+                    var t1 = q / p6;
+                    var t2 = q == 0 ? 0 : c / q;
                     var hi = t1 > t2 ? t1 : t2;
                     var lo = t1 > t2 ? t2 : t1;
                     if (p4 + hi * p5 >= 0) {

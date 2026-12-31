@@ -784,7 +784,8 @@ fn parses(_ text: String, _ value: Int) throws { expect(try Int.parse(text) == v
 - `skip: "why"`, or `skip(if: condition, "why")`, an expression of where the
   test is: it is not run, and said not to be. What is only found as a test
   runs, `skip("why")` and `skip(if:)` of Sable.Testing say, which throw.
-- `explicit`: run only when it is asked for, by `--exact` or with `--explicit`.
+- `explicit`: run only when it is asked for, by its name with `--exact` or
+  with `--explicit`.
 - `serialized`: not run at the same time as another so marked of its suite (its
   type, or its module). `collection: "database"`: not at the same time as
   another of the collection, whatever its suite.

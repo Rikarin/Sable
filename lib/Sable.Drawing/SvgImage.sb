@@ -83,7 +83,7 @@ struct SvgImage {
     var height: F32 = 0
 
     /// What the renders of the document kept, where it is kept itself.
-    var kept: SvgKept = SvgKept()
+    var kept: SvgKept? = none
 
     /// How many bytes it takes, and whether it is kept: where there was no
     /// room it is read again each time, from the URL, or from the bytes
@@ -162,7 +162,8 @@ extension SvgRender {
         guard let k = imageIndex(index, href) else { return }
         guard let found = image(at: k) else { return }
         if let inner = found.document {
-            if nesting >= options.maxNesting {
+            if nesting >= kept.options.maxNesting {
+                kept.reached |= .Nesting
                 return
             }
 
@@ -175,16 +176,13 @@ extension SvgRender {
             let box = RectF(x: 0, y: 0, width: found.width, height: found.height)
             let place = aspect.transform(from: box, to: rect)
             pushTransform(&sink, place)
-            // What a nested document refers to outside itself is not
-            // looked for, as resvg does not: only `data:` URLs are read.
-            var nested = options
-            nested.resources = { _ in none }
-            var r = SvgRender(inner, nested, nesting: nesting + 1, kept: found.kept, searched: searched)
+            var r = SvgRender(inner, found.kept!, nesting: nesting + 1, searched: searched)
             r.makesPixels = makesPixels
             r.keptBytes = keptBytes
             r.ctms = [ctm]
             r.drawn = drawn
             r.filterPixels = filterPixels
+            r.kept.layerPixels = kept.layerPixels
             r.measured = measured
             r.curveMeter = curveMeter
             r.laidOut = laidOut
@@ -192,6 +190,8 @@ extension SvgRender {
             r.root(&sink, box)
             drawn = r.drawn
             filterPixels = r.filterPixels
+            kept.layerPixels = r.kept.layerPixels
+            kept.reached |= r.kept.reached
             measured = r.measured
             curveMeter = r.curveMeter
             laidOut = r.laidOut
@@ -245,7 +245,7 @@ extension SvgRender {
             found.url = href
         } else if href.hasPrefix("#") {
             return none
-        } else if let data = options.resources(href) {
+        } else if let data = kept.options.resources(href) {
             found = read(data, false)
             if !found.isKept && keep(data.count) {
                 found.data = data
@@ -277,7 +277,8 @@ extension SvgRender {
             return found
         }
 
-        if drawn >= options.maxElementsDrawn {
+        if drawn >= kept.options.maxElementsDrawn {
+            kept.reached |= .Elements
             return none
         }
 
@@ -290,7 +291,7 @@ extension SvgRender {
             return read(data, isSvg)
         }
 
-        return options.resources(found.url).map { read($0, false) }
+        return kept.options.resources(found.url).map { read($0, false) }
     }
 
     /// The image or the document of the bytes, and whether there is room to
@@ -303,8 +304,13 @@ extension SvgRender {
             found.width = document.size.pixels.width
             found.height = document.size.pixels.height
             found.document = document
+            // What a nested document refers to outside itself is not
+            // looked for, as resvg does not: only `data:` URLs are read.
+            var nested = kept.options
+            nested.resources = { _ in none }
+            found.kept = SvgKept(nested)
         } else {
-            guard let image = try? Image<Rgba8>.decode(bytes, limits: options.imageLimits) else { return found }
+            guard let image = try? Image<Rgba8>.decode(bytes, limits: kept.options.imageLimits) else { return found }
             found.size = image.width * image.height * 4
             found.width = F32(image.width)
             found.height = F32(image.height)
@@ -317,7 +323,7 @@ extension SvgRender {
 
     /// Whether there is room to keep so many bytes more, which are then kept.
     mutating fn keep(_ size: Int) -> Bool {
-        if size > options.imageLimits.maximumBytes - keptBytes {
+        if size > kept.options.imageLimits.maximumBytes - keptBytes {
             return false
         }
 

@@ -323,3 +323,100 @@ fn aMarkerIsOnEachVertexOfAPathOfManySubpaths() {
     // Up from (2, 2), the way it came: right of the line, two long.
     expect(image[2, 1].g == 255 && image[2, 0].g == 255 && image[2, 2].a == 0 && image[9, 8].a == 0, "\(image[2, 1]), \(image[2, 2])")
 }
+
+/// What is drawn within the limits, those that left something out, and the
+/// pixels its layers made.
+fn drawnWithin(_ given: SvgRenderOptions, _ document: SvgDocument, side: Int = 20) -> (Canvas, SvgRenderLimits) {
+    var reached = SvgRenderLimits.None
+    var options = given
+    options.limitsReached = { reached = $0 }
+    var canvas = Canvas(width: side, height: side)
+    document.render(into: &canvas, options: options)
+    return (canvas, reached)
+}
+
+@test(arguments: [
+    ("a mask", "<rect width='20' height='20' fill='lime' mask='url(#m)'/>"),
+    ("a clip path of clips", "<rect width='20' height='20' fill='lime' clip-path='url(#c)'/>"),
+    ("a group's opacity", "<g opacity='.9'><rect width='20' height='20' fill='lime'/></g>"),
+    ("a blend mode", "<rect width='20' height='20' fill='lime' style='mix-blend-mode:multiply'/>"),
+    ("a pattern's opacity", "<rect width='20' height='20' fill='url(#p)' fill-opacity='.9'/>"),
+    ("a mask in a pattern", "<rect width='20' height='20' fill='url(#q)'/>"),
+    ("a mask in a filter", "<g filter='url(#f)'><rect width='20' height='20' fill='lime' mask='url(#m)'/></g>"),
+    ("a mask in a document", "<image width='20' height='20' href=\"data:image/svg+xml,&lt;svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>&lt;mask id='m'>&lt;rect width='20' height='20' fill='white'/>&lt;/mask>&lt;rect width='20' height='20' fill='lime' mask='url(%23m)'/>&lt;/svg>\"/>"),
+])
+fn thePixelsOfLayersHaveALimit(_ what: String, _ element: String) {
+    let servers = "<mask id='m'><rect width='20' height='20' fill='white'/></mask><clipPath id='a'><rect width='20' height='20'/></clipPath><clipPath id='c'><rect width='20' height='20' clip-path='url(#a)'/><rect width='5' height='5'/></clipPath><pattern id='p' width='1' height='1'><rect width='20' height='20' fill='lime'/></pattern><pattern id='q' width='1' height='1'><rect width='20' height='20' fill='lime' mask='url(#m)'/></pattern><filter id='f' x='0' y='0' width='1' height='1'><feOffset dx='0'/></filter>"
+    let document = svg(servers + element.repeated(100))
+    let (whole, told) = drawnWithin(SvgRenderOptions(), document)
+    // Each makes and composites 400 pixels at least.
+    expect(told == .None && whole.image[10, 10].g > 200, "\(what): \(told), \(whole.image[10, 10])")
+    var options = SvgRenderOptions()
+    options.maxLayerPixels = 4000
+    let (cut, reached) = drawnWithin(options, document)
+    expect(reached == .LayerPixels, "\(what): \(reached)")
+    // The last begun may go past it by what it has.
+    expect(cut.layerPixels() <= 4000 + 4 * 400, "\(what): \(cut.layerPixels())")
+    expect(cut.image[10, 10].g > 200, "\(what): the first are drawn")
+}
+
+@test
+fn onlyWhatIsDrawnOnALayerCounts() {
+    // A thousand groups of a pixel each, in a picture of a million.
+    let document = svg("<g opacity='.5'><rect width='.02' height='.02'/><rect width='.01' height='.01'/></g>".repeated(1000))
+    var options = SvgRenderOptions()
+    options.maxLayerPixels = 1000 * (9 * 9 + 1)
+    var canvas = Canvas(width: 1000, height: 1000)
+    var reached = SvgRenderLimits.None
+    options.limitsReached = { reached = $0 }
+    document.render(into: &canvas, viewport: RectF(x: 0, y: 0, width: 1000, height: 1000), options: options)
+    expect(reached == .None && canvas.layerPixels() <= 82000, "\(canvas.layerPixels())")
+    // What a canvas made before is not the document's.
+    document.render(into: &canvas, viewport: RectF(x: 0, y: 0, width: 1000, height: 1000), options: options)
+    expect(reached == .None && canvas.layerPixels() > 82000)
+}
+
+@test
+fn masksThatUseMasksEndAtTheLimitOfLayers() {
+    // Each mask's group and rectangle are masked by the one before: 2^k of
+    // the kth, 13 deep.
+    var masks = ""
+    for k in 1...13 {
+        masks += "<mask id='m\(k)'><g mask='url(#m\(k - 1))'><rect width='20' height='20' fill='#fff' mask='url(#m\(k - 1))'/></g></mask>"
+    }
+
+    var options = SvgRenderOptions()
+    options.maxLayerPixels = 100000
+    let (canvas, reached) = drawnWithin(options, svg("\(masks)<rect width='20' height='20' mask='url(#m13)'/>"))
+    // Those open as the limit is reached are composited still: three times
+    // the picture for each of 26 at most.
+    expect(reached == .LayerPixels && canvas.layerPixels() <= 100000 + 26 * 1200, "\(reached), \(canvas.layerPixels())")
+}
+
+@test
+fn theLimitsReachedAreTold() {
+    let rects = "<rect width='1' height='1'/>".repeated(3)
+    // As many as there may be, and nothing left out: the root and three.
+    expect(drawnWithin(limited(4), svg(rects)).1 == .None)
+    expect(drawnWithin(limited(3), svg(rects)).1 == .Elements)
+    var shallow = SvgRenderOptions()
+    shallow.maxNesting = 1
+    let uses = "<g id='a'>\(rects)</g><use id='b' href='#a'/><use id='c' href='#b'/>"
+    expect(drawnWithin(shallow, svg(uses)).1 == .Nesting)
+    shallow.maxNesting = 2
+    expect(drawnWithin(shallow, svg(uses)).1 == .None)
+    var filters = SvgRenderOptions()
+    filters.maxFilterPixels = 10
+    let blurred = "<filter id='f'><feGaussianBlur stdDeviation='2'/></filter><rect width='20' height='20' filter='url(#f)'/>"
+    expect(drawnWithin(filters, svg(blurred)).1 == .FilterPixels)
+    // Of an element drawn alone as well, and none where nothing is.
+    var asked = 0
+    filters.limitsReached = { limits in
+        asked += limits == .FilterPixels ? 1 : 100
+    }
+
+    var canvas = Canvas(width: 20, height: 20)
+    let document = svg(blurred.replacing("<rect", with: "<rect id='r'"))
+    expect(document.render(element: "r", into: &canvas, options: filters) && asked == 1)
+    expect(!document.render(element: "x", into: &canvas, options: filters) && asked == 1)
+}

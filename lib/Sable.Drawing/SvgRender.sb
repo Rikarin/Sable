@@ -17,7 +17,6 @@ let gradientGeometry = ["x1", "y1", "x2", "y2", "cx", "cy", "r", "fx", "fy", "fr
 /// what is nested, how much is drawn.
 struct SvgRender {
     let doc: SvgDocument
-    let options: SvgRenderOptions
 
     /// The transforms from user space to the sink's, innermost last.
     var ctms: Matrix3x2[] = [.identity]
@@ -90,19 +89,43 @@ struct SvgRender {
     /// known, as for an element drawn alone.
     var deviceBox: RectF? = none
 
-    /// A render of the document, with what another of it kept, where there
-    /// was one; `searched` those of the documents it is drawn in.
-    init(_ doc: SvgDocument, _ options: SvgRenderOptions, nesting: Int, kept: SvgKept = SvgKept(), searched: Int = 0) {
+    /// A render of the document, with the options and what another render of
+    /// it kept, where there was one; `searched` those of the documents it is
+    /// drawn in.
+    init(_ doc: SvgDocument, _ kept: SvgKept, nesting: Int, searched: Int = 0) {
         self.doc = doc
-        self.options = options
         self.nesting = nesting
-        curveMeter = SvgCurveMeter(limit: options.maxElementsDrawn)
+        curveMeter = SvgCurveMeter(limit: kept.options.maxElementsDrawn)
         self.kept = kept
         self.searched = searched
         if kept.cycles == none {
-            var left = options.maxElementsDrawn - searched
+            var left = kept.options.maxElementsDrawn - searched
             kept.cycles = findCycles(&left)
-            self.searched = options.maxElementsDrawn - left
+            self.searched = kept.options.maxElementsDrawn - left
+            if left <= 0 {
+                kept.reached = .Elements
+            }
+        }
+    }
+
+    /// Whether another layer may be begun in the sink.
+    mutating fn mayLayer<S: DrawingSink>(_ sink: S) -> Bool {
+        if kept.layerPixels + sink.layerPixels() < kept.options.maxLayerPixels {
+            return true
+        }
+
+        kept.reached |= .LayerPixels
+        return false
+    }
+
+    /// Tells the caller the limits for which something was left out.
+    mutating fn tellLimits() {
+        if curveMeter.isSpent {
+            kept.reached |= .Elements
+        }
+
+        if kept.reached != .None {
+            kept.options.limitsReached(kept.reached)
         }
     }
 
@@ -119,8 +142,8 @@ struct SvgRender {
 
     fn initialStyle() -> SvgStyle {
         var s = SvgStyle()
-        s.color = options.color
-        s.fontSize = options.fontSize
+        s.color = kept.options.color
+        s.fontSize = kept.options.fontSize
         return s
     }
 
@@ -208,7 +231,7 @@ struct SvgRender {
         // of it.
         let lower = text.lowercased()
         let ofFont = lower.contains("em") || lower.contains("ex")
-        return SvgTransformUnits(viewport: viewport, fontSize: ofFont ? styleOf(index).fontSize : options.fontSize)
+        return SvgTransformUnits(viewport: viewport, fontSize: ofFont ? styleOf(index).fontSize : kept.options.fontSize)
     }
 
     /// The transform about the element's `transform-origin`.
@@ -280,7 +303,7 @@ struct SvgRender {
                     continue
                 }
 
-                for wanted in options.languages {
+                for wanted in kept.options.languages {
                     if tag == wanted || tag.hasPrefix(wanted + "-") || wanted.hasPrefix(tag + "-") {
                         return true
                     }
@@ -325,7 +348,7 @@ struct SvgRender {
 
     mutating fn root<S: DrawingSink>(_ sink: inout S, _ rect: RectF) {
         if deviceBox == none {
-            let rs = options.rasterScale
+            let rs = kept.options.rasterScale
             deviceBox = (ctm * Matrix3x2(scale: Vector2(rs, rs))).transform(rect)
         }
 
@@ -397,7 +420,8 @@ struct SvgRender {
             return
         }
 
-        if drawn >= options.maxElementsDrawn || isTooDeep {
+        if drawn >= kept.options.maxElementsDrawn || isTooDeep {
+            kept.reached |= isTooDeep ? .Nesting : .Elements
             return
         }
 
@@ -517,6 +541,10 @@ struct SvgRender {
             style.fillOpacity *= opacity
             style.strokeOpacity *= opacity
         } else if opacity < 1 || blend != .SourceOver || isolate {
+            if !mayLayer(sink) {
+                return false
+            }
+
             sink.pushLayer(opacity: opacity, blend: blend)
             pushed.append(3)
         }
@@ -640,7 +668,11 @@ struct SvgRender {
     /// a `<use>` being drawn, nor deeper than `maxNesting`.
     mutating fn use<S: DrawingSink>(_ sink: inout S, _ index: Int, _ style: SvgStyle) {
         guard let target = usedElement(index) else { return }
-        if uses.count >= options.maxNesting || uses.contains(index) {
+        if uses.count >= kept.options.maxNesting || uses.contains(index) {
+            if !uses.contains(index) {
+                kept.reached |= .Nesting
+            }
+
             return
         }
 
@@ -904,7 +936,11 @@ struct SvgRender {
     /// on the vertex, scaled by its view box and the stroke's width, turned
     /// as `orient` says, clipped to its box unless its overflow shows.
     mutating fn drawMarker<S: DrawingSink>(_ sink: inout S, _ marker: Int, _ kind: Int, _ segments: SvgSegment[], _ style: SvgStyle) {
-        if applying.contains(marker) || references >= options.maxNesting {
+        if applying.contains(marker) || references >= kept.options.maxNesting {
+            if !applying.contains(marker) {
+                kept.reached |= .Nesting
+            }
+
             return
         }
 
@@ -1394,7 +1430,11 @@ struct SvgRender {
     /// as they are, clipped to it, over all the path covers.
     mutating fn patternFill<S: DrawingSink>(_ sink: inout S, _ index: Int, _ path: Path2D, _ style: SvgStyle, _ bbox: RectF, _ opacity: F32, _ stroke: Stroke?, _ outer: Matrix3x2 = Matrix3x2.identity) {
         // A pattern drawn within itself paints nothing there.
-        if references >= options.maxNesting || applying.contains(index) {
+        if references >= kept.options.maxNesting || applying.contains(index) {
+            if !applying.contains(index) {
+                kept.reached |= .Nesting
+            }
+
             return
         }
 
@@ -1456,6 +1496,10 @@ struct SvgRender {
             return
         }
 
+        if opacity < 1 && !mayLayer(sink) {
+            return
+        }
+
         var pushed: U8[] = []
         if let s = stroke {
             sink.pushClip(path.stroked(s), rule: .NonZero)
@@ -1504,24 +1548,29 @@ struct SvgRender {
     /// bicubically.
     mutating fn rasterPattern<S: DrawingSink>(_ sink: inout S, _ index: Int, _ holder: Int, _ holderStyle: SvgStyle, _ path: Path2D, _ style: SvgStyle, _ stroke: Stroke?, _ tile: RectF, _ transform: Matrix3x2, _ content: Matrix3x2, _ opacity: F32) {
         let total = transform * ctm
-        let rs = options.rasterScale
+        let rs = kept.options.rasterScale
         let scaleX = (total.m11 * total.m11 + total.m21 * total.m21).squareRoot() * rs
         let scaleY = (total.m12 * total.m12 + total.m22 * total.m22).squareRoot() * rs
         let fw = (tile.width * scaleX).rounded()
         let fh = (tile.height * scaleY).rounded()
-        let limit = F32(options.imageLimits.maximumWidth < 16384 ? options.imageLimits.maximumWidth : 16384)
+        let limit = F32(kept.options.imageLimits.maximumWidth < 16384 ? kept.options.imageLimits.maximumWidth : 16384)
         if !(fw >= 1) || !(fh >= 1) || fw > limit || fh > limit {
             return
         }
 
         let iw = Int(fw)
         let ih = Int(fh)
-        if iw * ih * 4 > options.imageLimits.maximumBytes {
+        if iw * ih * 4 > kept.options.imageLimits.maximumBytes {
+            return
+        }
+
+        if opacity < 1 && !mayLayer(sink) {
             return
         }
 
         let kx = fw / tile.width
         let ky = fh / tile.height
+        kept.layerPixels += sink.layerPixels()
         var canvas = Canvas(width: iw, height: ih)
         let saved = ctms
         ctms = [Matrix3x2(scale: Vector2(1 / rs, 1 / rs))]
@@ -1532,6 +1581,7 @@ struct SvgRender {
         children(&canvas, holder, holderStyle)
         bases.removeLast()
         popTransform(&canvas)
+        kept.layerPixels += canvas.layerPixels() - sink.layerPixels()
         applying.removeLast()
         references -= 1
         ctms = saved
@@ -1564,7 +1614,8 @@ struct SvgRender {
                 }
             }
 
-            if drawn >= options.maxElementsDrawn {
+            if drawn >= kept.options.maxElementsDrawn {
+                kept.reached |= .Elements
                 break
             }
 
@@ -1626,7 +1677,8 @@ struct SvgRender {
     /// Pushes the clip path for an element of the bounding box; false
     /// where nothing of it is drawn.
     mutating fn pushClipPath<S: DrawingSink>(_ sink: inout S, _ index: Int, _ bbox: RectF?, _ pushed: inout U8[]) -> Bool {
-        if references >= options.maxNesting || drawn >= options.maxElementsDrawn {
+        if references >= kept.options.maxNesting || drawn >= kept.options.maxElementsDrawn {
+            kept.reached |= references >= kept.options.maxNesting ? .Nesting : .Elements
             return false
         }
 
@@ -1688,6 +1740,10 @@ struct SvgRender {
             return true
         }
 
+        if !mayLayer(sink) {
+            return false
+        }
+
         sink.pushMask(.Alpha)
         for e in entries {
             guard let c = e.clip else {
@@ -1714,7 +1770,12 @@ struct SvgRender {
     /// Pushes the mask for an element of the bounding box: its content
     /// drawn within its region; false where nothing of it is drawn.
     mutating fn pushMask<S: DrawingSink>(_ sink: inout S, _ index: Int, _ bbox: RectF?, _ pushed: inout U8[]) -> Bool {
-        if references >= options.maxNesting {
+        if references >= kept.options.maxNesting {
+            kept.reached |= .Nesting
+            return false
+        }
+
+        if !mayLayer(sink) {
             return false
         }
 
@@ -1792,7 +1853,8 @@ struct SvgRender {
     /// geometry. One asked for again in the same style and viewport is not
     /// looked for again.
     mutating fn boundingBox(_ index: Int, _ style: SvgStyle) -> RectF? {
-        if measured >= options.maxElementsDrawn || isTooDeep {
+        if measured >= kept.options.maxElementsDrawn || isTooDeep {
+            kept.reached |= isTooDeep ? .Nesting : .Elements
             kept.cutBoxes += 1
             return none
         }
@@ -1820,7 +1882,11 @@ struct SvgRender {
             case "svg" => { result = index == 0 ? childrenBox(index, style) : viewportBox(index, style, nestedViewport(index, style)) }
             case "use" => {
                 guard let target = usedElement(index) else { return none }
-                if uses.count >= options.maxNesting || uses.contains(index) {
+                if uses.count >= kept.options.maxNesting || uses.contains(index) {
+                    if !uses.contains(index) {
+                        kept.reached |= .Nesting
+                    }
+
                     kept.cutBoxes += 1
                     return none
                 }
@@ -1932,9 +1998,13 @@ let graphicElements = ["g", "a", "svg", "switch", "use", "image", "text", "path"
 let basicShapes = ["path", "rect", "circle", "ellipse", "line", "polyline", "polygon"]
 
 /// What a render reads of a document once and keeps, as it does not change
-/// from one use to the next. A class, as without the optimizer each element
-/// within another takes the stack of some copies of a `SvgRender`.
+/// from one use to the next, and its options. A class, as without the
+/// optimizer each element within another takes the stack of some copies of a
+/// `SvgRender`.
 class SvgKept {
+    /// The options the render was given.
+    let options: SvgRenderOptions
+
     /// The references resvg ignores as circular (`findCycles`).
     var cycles: [String: Bool]? = none
 
@@ -1943,6 +2013,14 @@ class SvgKept {
     /// on where it was asked for.
     var boxes: [Int: SvgFoundBox] = [:]
     var cutBoxes: Int = 0
+
+    /// How many pixels layers made (`SvgRenderOptions.maxLayerPixels`) in the
+    /// canvases that are done, those of filters and patterns, less what the
+    /// sink had made before.
+    var layerPixels: Int = 0
+
+    /// The limits for which something was left out.
+    var reached: SvgRenderLimits = .None
 
     /// What each gradient and pattern is made of, and the stops of each
     /// element that has some, without the opacity of what is painted.
@@ -1961,7 +2039,9 @@ class SvgKept {
     var hrefs: [String: Int] = [:]
     var imageOf: [Int: Int] = [:]
 
-    init() { }
+    init(_ options: SvgRenderOptions) {
+        self.options = options
+    }
 }
 
 /// What a gradient or a pattern paints with: the element whose children (its

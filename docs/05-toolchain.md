@@ -927,7 +927,8 @@ has the API):
 2. *Warm-up*, for `--warm-up` (100 ms), and on until two runs have been no
    faster than the one before, for at most three times that.
 3. *Overhead.* An empty body is run as often, five times, when an iteration
-   takes under a microsecond; the median is taken from every sample.
+   takes under a microsecond; the least of the five, as an interruption only
+   ever adds to one, is taken from every sample.
 4. *Samples.* 15 at least and 100 at most, until half the mean's 99.9 %
    confidence interval is within 2 % of it, or `--budget` (3 s) is up,
    which it may be from the eighth on; `--samples n` asks for a number. Where a

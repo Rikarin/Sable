@@ -406,8 +406,9 @@ fn aTileIsUnpackedOnlyAsFarDownAsTheImageReaches() throws(ImageError) {
 
     let twice = (0..<32).map { row[$0 % 16] }
     // The last row of tiles, of which one row is in the image; and the limit
-    // is on what is unpacked, not on the whole tile.
-    let two = try Tiff.decode(tiles(16, 3, 16, 2, compression: 1, twice), limits: ImageLimits(maximumBytes: 48)) as Image<L8>
+    // is on what is unpacked, not on the whole tile: 48 bytes of samples, 32
+    // of a tile, two tiles' places and 48 of pixels.
+    let two = try Tiff.decode(tiles(16, 3, 16, 2, compression: 1, twice), limits: ImageLimits(maximumBytes: 48 + 32 + 2 * 16 + 48)) as Image<L8>
     expect((0..<48).allSatisfy { two[$0 % 16, $0 / 16].value == row[$0 % 16] })
 }
 
@@ -431,9 +432,11 @@ fn whatTilesHavePastTheRightEdgeIsBoundedTogether() throws(ImageError) {
     expectThrows(ImageError.TooLarge(width: 1, height: 1)) { _ = try Tiff.decodeAnimation(pages, limits: ImageLimits(maximumBytes: 3001)) as Animation<L8> }
 
     // A tile wider than the image only to be a multiple of 16 counts for
-    // nothing, so an image that just fits the limit still does.
+    // nothing, so an image that just fits the limit still does: 2,000 bytes
+    // of samples and as many of pixels, a tile of 512 and seven tiles' places.
     let narrow = tiles(20, 100, 32, 16, compression: 1, U8[](repeating: 9, count: 512))
-    expect((try Tiff.decode(narrow, limits: ImageLimits(maximumBytes: 2000)) as Image<L8>)[19, 99].value == 9)
+    expect((try Tiff.decode(narrow, limits: ImageLimits(maximumBytes: 4624)) as Image<L8>)[19, 99].value == 9)
+    expectThrows(ImageError.TooLarge(width: 20, height: 100)) { _ = try Tiff.decode(narrow, limits: ImageLimits(maximumBytes: 4623)) as Image<L8> }
 }
 
 /// Codes of 9 bits, the high bit first.
@@ -508,4 +511,34 @@ fn thePredictorIsOfLzwAndDeflateAlone() throws(ImageError) {
             expectThrows(error) { _ = try ImageInfo.read(gray(false, entries, compression: compression)) }
         }
     }
+}
+
+@test
+fn whatIsHeldTogetherIsWithinTheLimit() throws(ImageError) {
+    fn decodes<P: Pixel>(_ bytes: U8[], _ limit: Int, _ kind: P, applyOrientation: Bool = true) throws(ImageError) {
+        let image: Image<P> = try Tiff.decode(bytes, limits: ImageLimits(maximumBytes: limit), applyOrientation: applyOrientation)
+        expect(image == Image(width: 64, height: 64, fill: kind))
+        expectThrows(ImageError.TooLarge(width: 64, height: 64)) { _ = try Tiff.decode(bytes, limits: ImageLimits(maximumBytes: limit - 1), applyOrientation: applyOrientation) as Image<P> }
+    }
+
+    fn page(_ entries: (Int, Int, Int, Int)[], _ data: U8[]) -> U8[] {
+        let start = 8 + 2 + 12 * (entries.count + 6) + 4
+        var all = [(256, 3, 1, 64), (257, 3, 1, 64), (258, 3, 1, 8), (273, 4, 1, start), (277, 3, 1, 1), (279, 4, 1, data.count)]
+        all.append(contentsOf: entries)
+        return tiff(false, all.sorted { $0.0 < $1.0 }, data)
+    }
+
+    // 4,096 bytes of samples in a strip, as many of pixels, and its place.
+    let plain = U8[](repeating: 7, count: 4096)
+    let deflated = Zlib.compress(plain)
+    let gray = L8(value: 7)
+    try decodes(page([(259, 3, 1, 1), (262, 3, 1, 1)], plain), 4096 + 16 + 4096, gray)
+    try decodes(page([(259, 3, 1, 8), (262, 3, 1, 1)], deflated), 4096 + 16 + 4096, gray)
+    // Pixels of four bytes, which a turned image has twice, without the
+    // samples.
+    let sideways = page([(259, 3, 1, 8), (262, 3, 1, 1), (274, 3, 1, 6)], deflated)
+    try decodes(sideways, 4096 + 16 + 4 * 4096, Rgba8(r: 7, g: 7, b: 7), applyOrientation: false)
+    try decodes(sideways, 2 * 4 * 4096, Rgba8(r: 7, g: 7, b: 7))
+    // Two tiles of 64 by 48, of 3,072 bytes each: one is held as well.
+    try decodes(tiles(64, 64, 64, 48, compression: 8, Zlib.compress(plain[0..<3072])), 4096 + 3072 + 2 * 16 + 4096, gray)
 }

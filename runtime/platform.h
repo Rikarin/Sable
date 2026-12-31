@@ -1234,8 +1234,8 @@ static PlatformPipe process_end(int64_t id);
 // may not be, 3 the signal is not this system's.
 static int process_signal_id(int64_t id, int signal);
 
-// Bytes read (0 at the end) or written; or IO_WOULD_BLOCK, IO_FAILED. A
-// write to a pipe no one reads fails, and raises no signal. A write that
+// Bytes read (0 at the end) or written; or IO_WOULD_BLOCK; or IO_FAILED,
+// net_last_failure saying why. A write to a pipe no one reads fails, and raises no signal. A write that
 // would block is tried again with the same bytes.
 static int64_t pipe_read(PlatformPipe pipe, void *bytes, int64_t size);
 static int64_t pipe_write(PlatformPipe pipe, const void *bytes, int64_t size);

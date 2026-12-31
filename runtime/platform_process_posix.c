@@ -66,6 +66,13 @@ static bool make_nonblocking(int fd) {
     return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
+// Why a read or a write failed, kept for the caller to be told. A terminal
+// or a serial port whose other end has gone fails with EIO, and one that was
+// pulled out with ENXIO or ENODEV.
+static int pipe_fail(void) {
+    return errno == EIO || errno == ENXIO || errno == ENODEV ? socket_fail_as(NET_ERROR_DISCONNECTED) : socket_fail();
+}
+
 static int64_t pipe_read(PlatformPipe pipe, void *bytes, int64_t size) {
     for (;;) {
         ssize_t got = read((int)pipe, bytes, (size_t)size);
@@ -74,7 +81,7 @@ static int64_t pipe_read(PlatformPipe pipe, void *bytes, int64_t size) {
         }
 
         if (errno != EINTR) {
-            return errno == EAGAIN || errno == EWOULDBLOCK ? IO_WOULD_BLOCK : IO_FAILED;
+            return errno == EAGAIN || errno == EWOULDBLOCK ? IO_WOULD_BLOCK : pipe_fail();
         }
     }
 }
@@ -87,7 +94,7 @@ static int64_t write_retrying(int fd, const void *bytes, int64_t size) {
         }
 
         if (errno != EINTR) {
-            return errno == EAGAIN || errno == EWOULDBLOCK ? IO_WOULD_BLOCK : IO_FAILED;
+            return errno == EAGAIN || errno == EWOULDBLOCK ? IO_WOULD_BLOCK : pipe_fail();
         }
     }
 }

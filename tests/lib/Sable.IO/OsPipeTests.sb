@@ -133,3 +133,56 @@ fn aChildsEndIsClosedOnceEitherOfTwoThreadsHasClosedIt() throws {
     expect(!end.isOpen && end.handle == -1)
     writer.close()
 }
+
+@extern("c", "sable_ipc_pipe")
+unsafe fn rawPipe(_ children: Int, _ ends: Int) -> Bool
+
+/// Why a pipe's read or write failed is what `lastSystemError` says after it,
+/// not what a call before it failed with, and not that the other end has gone
+/// where it has not (#6218). Here the end that is written is read, and the
+/// one that is read is written.
+@test
+fn whyAPipesReadOrWriteFailedIsKept() throws {
+    var ends = [0, 0]
+    require(ends.withMutablePointer { at in
+        unsafe {
+            rawPipe(0, at.address)
+        }
+    })
+
+    let (reader, writer) = (ends[0], ends[1])
+    for fails in [{ _ = Runtime.readSocket(writer, 8) }, { _ = Runtime.writeSocket(reader, [1]) }] as (() -> Void)[] {
+        // One that is closed is no socket's or pipe's.
+        _ = Runtime.readSocket(-1, 1)
+        expect(Runtime.socketStatus() == 2 && "\(IoError.lastSystemError("the pipe"))" == "IoError.Disconnected")
+        fails()
+        expect(Runtime.socketStatus() == 2)
+        let error = IoError.lastSystemError("the pipe")
+        if Platform.os == "windows" {
+            guard case .PermissionDenied(let what) = error else {
+                fail("\(error)")
+                return
+            }
+
+            expect(what == "the pipe")
+        } else {
+            guard case .Os(let what, let code) = error else {
+                fail("\(error)")
+                return
+            }
+
+            // EBADF.
+            expect(what == "the pipe" && code == 9)
+        }
+    }
+
+    // Its other end gone, a write says that it has.
+    Runtime.closeSocket(reader)
+    _ = Runtime.writeSocket(writer, [1])
+    while Runtime.socketStatus() == 1 {
+        _ = Runtime.writeSocket(writer, [1])
+    }
+
+    expect("\(IoError.lastSystemError("the pipe"))" == "IoError.Disconnected")
+    Runtime.closeSocket(writer)
+}

@@ -1603,14 +1603,14 @@ static int64_t pipe_read(PlatformPipe pipe, void *bytes, int64_t size) {
     (void)pipe;
     (void)bytes;
     (void)size;
-    return IO_FAILED;
+    return socket_unsupported();
 }
 
 static int64_t pipe_write(PlatformPipe pipe, const void *bytes, int64_t size) {
     (void)pipe;
     (void)bytes;
     (void)size;
-    return IO_FAILED;
+    return socket_unsupported();
 }
 
 static void pipe_close(PlatformPipe pipe) {

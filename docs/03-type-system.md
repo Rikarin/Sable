@@ -822,6 +822,15 @@ nothing. A `T&` parameter takes the place an argument names, so `T` is what the
 place is of. An overload that fits without either is chosen over one that needs
 it.
 
+So it is with a union that has one type parameter in it: where nothing else
+says what the T of a `T | Int` is, it is what the argument's type leaves once
+the union's other types, and the classes derived from them, are taken out.
+`desc(u)` of an `Int | String` for `fn desc<T>(_ u: T | Int)` makes `T` a
+`String`, of an `Int | String | Bool` a `Bool | String`, and `desc("x")` a
+`String` too; `(T | Int)[]` is matched by its elements. `desc(3)` leaves
+nothing, so `T` is written, `desc<String>(3)`, or taken from the context
+(S3022 where neither says it), and so are both of a `T | U`.
+
 Inference goes both ways. A generic call, initializer or static member
 whose type parameters its arguments do not settle takes them from the type
 the context asks for: `let v: SIMD<F32, 4> = SIMD(repeating: 1)`,

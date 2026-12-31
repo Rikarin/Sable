@@ -125,6 +125,57 @@ extension Binder {
         }
     }
 
+    /// Settles the open parameter of a union wanted, the T of 'T | Int', by
+    /// the types given that are none of the union's others: 'String' of an
+    /// 'Int | String', 'Bool | String' of an 'Int | String | Bool'. Where
+    /// none is left, or two of the union's types are open, nothing is said.
+    /// A union inside an array, a tuple, an optional, a function's result or
+    /// a type's arguments is asked where the one given has its place.
+    fn inferFromUnion(
+        _ wanted: TypeSymbol,
+        of given: TypeSymbol,
+        _ inferrable: TypeParameterSymbol[],
+        _ map: inout Dictionary<TypeParameterSymbol, TypeSymbol>
+    ) {
+        if !Binder.mentionsOpen(wanted, inferrable, map) || TypeSubstitution.containsError(given) {
+            return
+        }
+
+        if let joined = wanted as? StructuralUnionTypeSymbol {
+            let known = TypeSubstitution(map)
+            let types = joined.cases.map({ known.apply($0) }).toArray()
+            let open = types.filter { Binder.mentionsOpen($0, inferrable, map) }
+            guard open.count == 1, let parameter = open[0] as? TypeParameterSymbol else {
+                return
+            }
+
+            let others = StructuralUnionTypeSymbol(types.filter { $0 !== parameter })
+            let left = (StructuralUnionTypeSymbol.of(given)?.cases ?? [given]).filter { !conversions.isOne($0, of: others) }
+            if !left.isEmpty {
+                saidByUnion = true
+                map[parameter] = left.count == 1 ? left[0] : StructuralUnionTypeSymbol(left)
+            }
+
+            return
+        }
+
+        if let optional = wanted as? OptionalTypeSymbol {
+            inferFromUnion(optional.underlyingType, of: (given as? OptionalTypeSymbol)?.underlyingType ?? given, inferrable, &map)
+        } else if let array = wanted as? ArrayTypeSymbol, let givenArray = given as? ArrayTypeSymbol {
+            inferFromUnion(array.elementType, of: givenArray.elementType, inferrable, &map)
+        } else if let function = wanted as? FunctionTypeSymbol, let givenFunction = given as? FunctionTypeSymbol {
+            inferFromUnion(function.returnType, of: givenFunction.returnType, inferrable, &map)
+        } else if let tuple = wanted as? TupleTypeSymbol, let givenTuple = given as? TupleTypeSymbol, tuple.elementTypes.count == givenTuple.elementTypes.count {
+            for i in 0..<tuple.elementTypes.count {
+                inferFromUnion(tuple.elementTypes[i], of: givenTuple.elementTypes[i], inferrable, &map)
+            }
+        } else if let named = wanted as? NamedTypeSymbol, let givenNamed = given as? NamedTypeSymbol, named.originalDefinition === givenNamed.originalDefinition, named.typeArguments.count == givenNamed.typeArguments.count {
+            for i in 0..<named.typeArguments.count {
+                inferFromUnion(named.typeArguments[i], of: givenNamed.typeArguments[i], inferrable, &map)
+            }
+        }
+    }
+
     /// A type and everything it derives from or conforms to, as what the
     /// code around says of a type parameter, or an existential of what it
     /// holds, has it.

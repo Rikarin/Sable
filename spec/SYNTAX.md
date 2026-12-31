@@ -1772,6 +1772,15 @@ several it meets the one that asks more; where neither does it is ambiguous
 (S3008). Two properties of one name under the same condition, or one beside a
 property that has none, are S2000.
 
+A type's own method hides one that a protocol's extension, or its superclass,
+gives by the same name and labels, and a call means the type's own. It hides
+none with a parameter of a type that its own is never the same as: beside
+`fn view(_ d: Dog)` those that take an `Int[]`, an `Int?` or a `Box<Dog>` are
+there to call too, and beside `fn view(_ b: Box<Cat>)` the one that takes a
+`Box<Dog>`. One that may be the same, a `T` or a `Box<T>` beside a `Box<Dog>`,
+is hidden, and so is one where either parameter takes values of many types: an
+`any P`, a union or a function.
+
 ### What a file sees of them
 
 A member an extension gives a type is seen in a file where the extension is in

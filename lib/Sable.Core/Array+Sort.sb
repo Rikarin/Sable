@@ -367,11 +367,12 @@ extension<Element> Element[:] {
         if (Element.self).isNoncopyable {
             try self.insertInPlace(low, high, start, by: before)
         } else {
-            let type: Type = Element.self
-            if !type.isTrivial {
+            if Element.self.isTrivial {
+                if start < high {
+                    try self.insertBits(low, high, start, by: before)
+                }
+            } else {
                 try self.insertInPlace(low, high, start, by: before)
-            } else if start < high {
-                try self.insertBits(low, high, start, by: before)
             }
         }
     }
@@ -435,15 +436,7 @@ extension<Element> Element[:] {
         unsafe {
             let stride = MemoryLayout<Element>.stride
             let base = RawMemory.arrayAddress(&self)
-            let first = base &+ to &* stride
-            var at = base &+ from &* stride
-            let held: Element = RawMemory.take(at)
-            while at > first {
-                RawMemory.copy(to: at, from: at &- stride, stride)
-                at = at &- stride
-            }
-
-            RawMemory.initialize(first, held)
+            bringLastFirst(base &+ to &* stride, (from &- to) &* stride, stride)
             RawMemory.addressEnd(&self)
         }
     }
@@ -659,7 +652,6 @@ extension<Element> Element[:] {
     // moved back. The array is only read while anything is compared. Where
     // none goes before the pivot, nothing is moved.
     mutating fn stablePartition(_ low: Int, _ high: Int, _ pivot: Int, _ scratch: Int, by before: (Element, Element) throws -> Bool) rethrows -> Int {
-        let type: Type = Element.self
         let stride = MemoryLayout<Element>.stride
         // Where the first go; and with 'first' bytes of them written, the
         // next of the rest goes as far past 'rest'.
@@ -667,7 +659,7 @@ extension<Element> Element[:] {
         unsafe {
             let base = RawMemory.sliceAddress(self)
             var rest = scratch &+ (high &- low &- 1) &* stride
-            if type.isTrivial {
+            if Element.self.isTrivial {
                 let held = self[pivot]
                 var from = base &+ low &* stride
                 let end = base &+ high &* stride
@@ -697,13 +689,12 @@ extension<Element> Element[:] {
     // As 'stablePartition', with the elements the pivot does not go before
     // first: after a pivot none goes before, those equal to it.
     mutating fn stablePartitionEqual(_ low: Int, _ high: Int, _ pivot: Int, _ scratch: Int, by before: (Element, Element) throws -> Bool) rethrows -> Int {
-        let type: Type = Element.self
         let stride = MemoryLayout<Element>.stride
         var first = 0
         unsafe {
             let base = RawMemory.sliceAddress(self)
             var rest = scratch &+ (high &- low &- 1) &* stride
-            if type.isTrivial {
+            if Element.self.isTrivial {
                 let held = self[pivot]
                 var from = base &+ low &* stride
                 let end = base &+ high &* stride
@@ -777,8 +768,7 @@ extension<Element> Element[:] {
         try self.mergeHalves(low, middle, scratch, by: before)
         try self.mergeHalves(middle, high, scratch, by: before)
         if try before(self[middle], self[middle - 1]) {
-            let type: Type = Element.self
-            if type.isTrivial {
+            if Element.self.isTrivial {
                 try self.mergeFromBothEnds(low, high, scratch, by: before)
             } else {
                 try self.merge(low, middle, high, scratch, by: before)
@@ -851,14 +841,13 @@ extension<Element> Element[:] {
     // out, the rest of the right is where it belongs, and the rest of the
     // left goes last. The array is only read while anything is compared.
     mutating fn merge(_ low: Int, _ middle: Int, _ high: Int, _ scratch: Int, by before: (Element, Element) throws -> Bool) rethrows {
-        let type: Type = Element.self
         let stride = MemoryLayout<Element>.stride
         var to = scratch
         // How much of the left run is left, in bytes.
         var left = 0
         unsafe {
             let base = RawMemory.sliceAddress(self)
-            if type.isTrivial {
+            if Element.self.isTrivial {
                 var x = base &+ low &* stride
                 let endOfLeft = base &+ middle &* stride
                 var y = endOfLeft
@@ -1028,25 +1017,24 @@ extension<Element> Element[:] {
             return try self.partitionInPlace(low, high, by: before)
         }
 
-        let type: Type = Element.self
-        if !type.isTrivial {
-            return try self.partitionInPlace(low, high, by: before)
+        if Element.self.isTrivial {
+            var store = low + 1
+            var k = low + 1
+            let pivot = self[low]
+            while k < high {
+                let value = self[k]
+                let below = try before(value, pivot)
+                self[k] = self[store]
+                self[store] = value
+                store = store + (below ? 1 : 0)
+                k = k + 1
+            }
+
+            self.swapAt(low, store - 1)
+            return store - 1
         }
 
-        var store = low + 1
-        var k = low + 1
-        let pivot = self[low]
-        while k < high {
-            let value = self[k]
-            let below = try before(value, pivot)
-            self[k] = self[store]
-            self[store] = value
-            store = store + (below ? 1 : 0)
-            k = k + 1
-        }
-
-        self.swapAt(low, store - 1)
-        return store - 1
+        return try self.partitionInPlace(low, high, by: before)
     }
 
     // The same with each element compared where it is, and moved.
@@ -1071,24 +1059,23 @@ extension<Element> Element[:] {
             return try self.partitionEqualInPlace(low, high, by: before)
         }
 
-        let type: Type = Element.self
-        if !type.isTrivial {
-            return try self.partitionEqualInPlace(low, high, by: before)
+        if Element.self.isTrivial {
+            var store = low + 1
+            var k = low + 1
+            let pivot = self[low]
+            while k < high {
+                let value = self[k]
+                let notAfter = !(try before(pivot, value))
+                self[k] = self[store]
+                self[store] = value
+                store = store + (notAfter ? 1 : 0)
+                k = k + 1
+            }
+
+            return store
         }
 
-        var store = low + 1
-        var k = low + 1
-        let pivot = self[low]
-        while k < high {
-            let value = self[k]
-            let notAfter = !(try before(pivot, value))
-            self[k] = self[store]
-            self[store] = value
-            store = store + (notAfter ? 1 : 0)
-            k = k + 1
-        }
-
-        return store
+        return try self.partitionEqualInPlace(low, high, by: before)
     }
 
     // The same with each element compared where it is, and moved.

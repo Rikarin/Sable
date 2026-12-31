@@ -1893,8 +1893,12 @@ extension<Element, N: Int> Element[N] {
   as an object has, and has an `ObjectIdentity`, the object's identity as a
   `Hashable` value (#578). An `any Delegate`, of a protocol limited to
   classes, can be held `weak` or `unowned` too: its object is, and makes an
-  `any Delegate` again when it is read. Of a protocol that is not limited so it
-  cannot (S3055, S3056).
+  `any Delegate` again when it is read. That object is what `===` compares, so
+  `listeners.firstIndex(where: { $0 === listener })` finds one in an
+  `(any Delegate)[]`; it is an `AnyObject` where one is wanted, as an object is,
+  and has an `ObjectIdentity`. So of an `(any Delegate)?`, and `none` is
+  identical to `none` alone. Of a protocol that is not limited so it
+  cannot (S3055, S3056, S3009).
 - It may conform the arrays to protocols, `extension<Element: Debug>
   Element[:]: Debug`, and conforms them where its element meets its
   constraints. So every kind of array, and a slice, is Equatable, Hashable and

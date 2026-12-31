@@ -84,6 +84,7 @@ SKIPS = []
 _spec = importlib.util.spec_from_file_location("compiler_tests", os.path.join(ROOT, "tools", "compiler-tests.py"))
 compiler_tests = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(compiler_tests)
+import process_tree  # noqa: E402
 
 
 def modules():
@@ -139,35 +140,21 @@ def has_run(unit, out):
     return bool(skips(unit)) or any(int(count) for count in re.findall(r"(\d+) (?:passed|skipped)\b", said))
 
 
-def stop(process):
-    """Ends a process run_unit started, and what it started."""
-    if os.name == "nt":
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    else:
-        try:
-            os.killpg(process.pid, 9)
-        except OSError:
-            pass
-    if process.poll() is None:
-        process.kill()
-    process.wait()
-
-
 def run_unit(arguments, env, limit):
     """Runs a unit's command for at most so many seconds: its exit status
     (None when it was stopped) and its output. The output goes to a file, not
     a pipe, whose end would come only once all that holds it had ended."""
     with tempfile.TemporaryFile() as out:
-        process = subprocess.Popen(arguments, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
-                                   stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+        process = process_tree.Program(arguments, cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
         note = ""
         try:
             status = process.wait(timeout=limit)
+            process.leave()
         except subprocess.TimeoutExpired:
-            stop(process)
+            process.end()
             status, note = None, f"\n(stopped after {limit} seconds)\n"
         except BaseException:  # Ctrl-C, which a session of its own does not get
-            stop(process)
+            process.end()
             raise
         out.seek(0)
         return status, out.read().decode("utf-8", errors="replace") + note

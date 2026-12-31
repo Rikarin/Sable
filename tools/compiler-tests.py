@@ -62,6 +62,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.append(os.path.join(ROOT, "tools"))
 import git_environment  # noqa: E402
+import process_tree  # noqa: E402
 import sable_executable  # noqa: E402
 
 git_environment.leave_repository()
@@ -487,10 +488,7 @@ def run_unit(unit, sable, keep):
         try:
             # A case given no input reads none: not the runner's own, which
             # may be a pipe left open that a read would wait on (#763).
-            completed = subprocess.run(
-                sable + arguments, cwd=cwd, env=env, input=stdin,
-                stdin=subprocess.DEVNULL if stdin is None else None,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+            completed = process_tree.run(sable + arguments, timeout, input=stdin, cwd=cwd, env=env)
             stdout, stderr, status = completed.stdout, completed.stderr, completed.returncode
         except subprocess.TimeoutExpired:
             return [Result(c, failure=f"timed out after {timeout:g}s") for c in unit]
@@ -759,8 +757,7 @@ def run_steps(case, sable, directory):
                 while True:
                     left = deadline - time.monotonic()
                     try:
-                        completed = subprocess.run(program, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                                   timeout=max(left, 1))
+                        completed = process_tree.run(program, max(left, 1), cwd=cwd, env=env)
                     except subprocess.TimeoutExpired:
                         return Result(case, failure=f"timed out after {timeout:g}s in '{text}'")
                     except OSError as e:
@@ -940,7 +937,8 @@ def send_console_event(pid, event, sender=WINDOWS_SENDER):
 class Background:
     """A program a case's steps started in the background: its standard
     input open for 'send', each line of its standard output and error kept
-    as it comes, for 'wait' to take and 'end' to show what is left. On POSIX
+    as it comes, for 'wait' to take and 'end' to show what is left. It is
+    ended with what it started (process_tree.py). On POSIX
     it is a session of its own, so that a signal goes to it alone; on
     Windows it has a console of its own (hidden), so that a console's event
     goes to it and what it starts, not to the runner."""
@@ -959,9 +957,7 @@ class Background:
             # the program is to be told.
             import ctypes
             ctypes.WinDLL("kernel32").SetConsoleCtrlHandler(None, False)
-        else:
-            options = {"start_new_session": True}
-        self.process = subprocess.Popen(program, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
+        self.process = process_tree.Program(program, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
         self.lines = {"stdout": [], "stderr": []}  # [text, taken]
         self.open = {"stdout": True, "stderr": True}
         self.changed = threading.Condition()
@@ -1058,26 +1054,19 @@ class Background:
             return self.left("stdout"), self.left("stderr"), None
         for reader in self.readers:
             reader.join(max(deadline - time.monotonic(), 1))
+        self.process.leave()
         with self.changed:
             return self.left("stdout"), self.left("stderr"), status
 
     def kill(self):
-        if self.process.poll() is None:
-            if os.name == "nt":
-                # What it started too: its console's programs.
-                subprocess.run(["taskkill", "/T", "/F", "/PID", str(self.process.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            else:
-                try:
-                    os.killpg(self.process.pid, 9)
-                except OSError:
-                    pass
-            if self.process.poll() is None:
-                self.process.kill()
-        try:
-            self.process.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            pass
-        for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
+        """Ends it, if it still runs, and what it started."""
+        self.process.end()
+        for reader in self.readers:
+            reader.join(process_tree.ENDING)
+        reading = [reader.is_alive() for reader in self.readers]
+        for stream, held in zip((self.process.stdin, self.process.stdout, self.process.stderr), (False, *reading)):
+            if held:
+                continue  # by one that left the tree: closing it would wait for the reader
             try:
                 stream.close()
             except OSError:
@@ -1928,8 +1917,8 @@ class LspSession:
         self.sable, self.env = command[0], env
         # A copy of the case's directory with the last workspace edit made.
         self.edited = None
-        self.process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE,
-                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.process = process_tree.Program(command, cwd=cwd, env=env, stdin=subprocess.PIPE,
+                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.received, self.taken, self.log, self.logged = [], set(), [], set()
         # The server's requests the session answers itself, by their methods.
         self.held = set()
@@ -2101,8 +2090,7 @@ class LspSession:
         return out
 
     def command(self, directory, *arguments):
-        return subprocess.run([self.sable, *arguments], cwd=directory, env=self.env, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
+        return process_tree.run([self.sable, *arguments], 300, cwd=directory, env=self.env)
 
     def checked(self, directory, *options):
         """The errors of the program in a directory, or that it has none."""
@@ -2309,8 +2297,9 @@ class LspSession:
             status = None
         finally:
             if self.process.poll() is None:
-                self.process.kill()
-                status = self.process.wait()
+                self.process.end()
+                status = self.process.returncode
+            self.process.leave()
             if self.edited is not None:
                 shutil.rmtree(self.edited, ignore_errors=True)
         if (problems or status) and self.log:
@@ -2397,8 +2386,7 @@ def check_tiles(out, err, status, *_):
 
 
 def again(sable, arguments, cwd, env, data):
-    run = subprocess.run(sable + arguments, cwd=cwd, env=env, input=data, stdin=subprocess.DEVNULL if data is None else None,
-                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
+    run = process_tree.run(sable + arguments, 300, input=data, cwd=cwd, env=env)
     return run.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n")
 
 
@@ -2779,15 +2767,21 @@ def main(argv):
 
         seconds = {}
         futures = {pool.submit(timed, u): u for u in units(selected)}
-        for future in concurrent.futures.as_completed(futures):
-            unit = futures[future]
-            try:
-                for result in future.result():
-                    results[result.case.id] = result
-            except BadTest as e:
-                results.update((c.id, Result(c, failure=f"bad test: {e}")) for c in unit)
-            except Exception as e:  # a crash reading output is the cases' failure, not the run's
-                results.update((c.id, Result(c, failure=f"{type(e).__name__}: {e}")) for c in unit)
+        try:
+            for future in concurrent.futures.as_completed(futures):
+                unit = futures[future]
+                try:
+                    for result in future.result():
+                        results[result.case.id] = result
+                except BadTest as e:
+                    results.update((c.id, Result(c, failure=f"bad test: {e}")) for c in unit)
+                except Exception as e:  # a crash reading output is the cases' failure, not the run's
+                    results.update((c.id, Result(c, failure=f"{type(e).__name__}: {e}")) for c in unit)
+        except KeyboardInterrupt:
+            # Those not begun are dropped, and what the others run is ended.
+            pool.shutdown(wait=False, cancel_futures=True)
+            process_tree.stop()
+            raise
 
     passed = failed = skipped = blessed = 0
     for test in tests:

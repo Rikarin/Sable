@@ -78,7 +78,7 @@ CLANG20_CASE = "tests/compiler/codegen/vectorization-tests.sb"
 
 # What CI is run by: a change here runs everything.
 CI_INPUTS = (".github/", "tools/ci/select.py", "tools/compiler-tests.py", "tools/library-tests.py",
-             "tools/affected-tests.py", "tools/sable_executable.py", "tools/git_environment.py",
+             "tools/affected-tests.py", "tools/sable_executable.py", "tools/git_environment.py", "tools/process_tree.py",
              "tools/bootstrap/", "action.yml", "tools/llvm/release.txt")
 
 # The jobs that run only some of the library's tests, by the modules they run.

@@ -6,7 +6,7 @@ tools/conformance/drawing/run.py makes of a TIFF too large for its reader;
 what tools/affected-tests.py plans and runs; what
 tools/selfhost/baseline.py --hold compares, and what it takes no times of; which answers of a language server
 tools/lsp-bench.py takes no times of; what tools/ci/select.py runs a change
-on; how tools/compiler-tests.py sends a console event; how tools/spelling/ respells files and
+on; what tools/process_tree.py ends; how tools/compiler-tests.py sends a console event; how tools/spelling/ respells files and
 a branch's commits; what tools/conformance/grpc/run.py makes of a client that ends early; what
 tools/conformance/otel/run.py reads of a collector's log; what
 tools/conformance/http/run.py makes of a report with nothing in it; which events
@@ -64,6 +64,7 @@ commands = load("bench/commands.py")
 lsp_bench = load("lsp-bench.py")
 select = load("ci/select.py")
 compiler_tests = load("compiler-tests.py")
+process_tree = compiler_tests.process_tree
 check_jobs = load("check-jobs.py")
 compare = load("bench/compare.py")
 sizes = compare.sizes
@@ -549,6 +550,73 @@ class ABackgroundProgramsReader(unittest.TestCase):
         said, match = background.wait(re.compile("ready"), time.monotonic() + 60)
         self.assertIsNone(match)
         self.assertIn("one\n(the runner could not read its stdout: ValueError: no buffer)", said)
+
+
+# Starts a process that holds its output and says its own number, and hangs
+# with it, or with 'leaves' ends at once.
+STARTS_ANOTHER = """
+import subprocess, sys, time
+child = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(600)"])
+print(child.pid, flush=True)
+if "leaves" not in sys.argv:
+    time.sleep(600)
+"""
+
+
+class AProgramAndWhatItStarted(unittest.TestCase):
+    """#6007: tools/process_tree.py, which runs the cases' programs."""
+
+    def gone(self, pid):
+        for _ in range(50):  # the system may take a moment to end it
+            if not runs(pid):
+                return True
+            time.sleep(0.1)
+        return False
+
+    def test_both_end_at_the_limit(self):
+        with self.assertRaises(subprocess.TimeoutExpired) as past:
+            process_tree.run([sys.executable, "-I", "-c", STARTS_ANOTHER], 10)
+        self.assertTrue(self.gone(int(past.exception.output)))
+
+    def test_what_a_program_left_holds_its_output_no_longer_once_it_is_ended(self):
+        program = process_tree.Program([sys.executable, "-I", "-c", STARTS_ANOTHER, "leaves"], stdout=subprocess.PIPE)
+        child = int(program.stdout.readline())
+        self.assertEqual(program.wait(), 0)
+        self.assertTrue(runs(child))
+        program.end()
+        self.assertTrue(self.gone(child))
+        self.assertEqual(program.stdout.read(), b"")
+        program.stdout.close()
+        self.assertEqual(program.returncode, 0)
+
+    def test_what_a_program_leaves_as_it_ends_runs_on(self):
+        done = process_tree.run([sys.executable, "-I", "-c", """
+import subprocess, sys
+child = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(600)"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+print(child.pid)
+"""], 600)
+        child = int(done.stdout)
+        try:
+            self.assertTrue(runs(child))
+        finally:
+            os.kill(child, 9 if os.name != "nt" else 15)
+
+    def test_an_interrupted_script_ends_all_and_starts_no_more(self):
+        program = process_tree.Program([sys.executable, "-I", "-c", "import time; time.sleep(600)"])
+        with mock.patch.object(process_tree, "_stopped", False):
+            process_tree.stop()
+            self.assertIsNotNone(program.returncode)
+            with self.assertRaisesRegex(RuntimeError, "stopped"):
+                process_tree.Program([sys.executable, "-I", "-c", "import time; time.sleep(600)"])
+
+    @unittest.skipIf(os.name == "nt", "a job object is no number that may be another's")
+    def test_a_number_given_to_another_since_is_left_alone(self):
+        program = process_tree.Program([sys.executable, "-I", "-c", "pass"])
+        program.wait()
+        program.pid = os.getpid()
+        with mock.patch.object(process_tree.os, "killpg") as ended:
+            program.end()
+        ended.assert_not_called()
 
 
 class AConsoleEventsSender(unittest.TestCase):

@@ -1,0 +1,73 @@
+module XsltBench
+
+import Sable.Serialize.Xml
+import Sable.Testing
+
+// XSLT 1.0 over a document of 1000 orders, with a stylesheet compiled once:
+// an identity copy, a template for each node; a table sorted by two keys,
+// its cells written by calls of a template; and the orders and what is in
+// them numbered, by their siblings and by the nodes before them.
+
+let orders = 1000
+
+let copy = """
+    <xsl:template match="@*|node()"><xsl:copy><xsl:apply-templates select="@*|node()"/></xsl:copy></xsl:template>
+    """
+
+let table = """
+    <xsl:template match="/">
+      <table>
+        <xsl:apply-templates select="orders/order"><xsl:sort select="item/price" data-type="number" order="descending"/><xsl:sort select="@customer"/></xsl:apply-templates>
+      </table>
+    </xsl:template>
+    <xsl:template match="order">
+      <xsl:variable name="price" select="item/price"/>
+      <tr id="r{@id}">
+        <xsl:call-template name="cell"><xsl:with-param name="text" select="@customer"/></xsl:call-template>
+        <xsl:call-template name="cell"><xsl:with-param name="text" select="item/@sku"/><xsl:with-param name="kind">sku</xsl:with-param></xsl:call-template>
+        <xsl:choose>
+          <xsl:when test="$price &gt; 25"><td>high</td></xsl:when>
+          <xsl:otherwise><td>low</td></xsl:otherwise>
+        </xsl:choose>
+      </tr>
+    </xsl:template>
+    <xsl:template name="cell">
+      <xsl:param name="text"/>
+      <xsl:param name="kind" select="'name'"/>
+      <td class="{$kind}"><xsl:value-of select="$text"/></td>
+    </xsl:template>
+    """
+
+let numbers = """
+    <xsl:template match="/"><list><xsl:apply-templates select="orders/order"/></list></xsl:template>
+    <xsl:template match="order"><o n="{@id}"><xsl:number/>/<xsl:apply-templates select="item/price"/></o></xsl:template>
+    <xsl:template match="price"><xsl:number level="any"/>/<xsl:number level="multiple" count="order|item" format="1.1"/></xsl:template>
+    """
+
+fn document() -> XmlDocument {
+    var text = "<orders>"
+    for i in 0..<orders {
+        text += "<order id='\(i)' customer='c\(i / 3)'><item sku='s\(i % 7)'><price>\(i % 50).5</price></item><!-- \(i) --></order> "
+    }
+
+    return try! Xml.parse(text + "</orders>")
+}
+
+fn run(_ transform: XslTransform, _ document: XmlDocument) -> String {
+    let text = try! transform.transform(document)
+    var sum = 0
+    for b in text.utf8 {
+        sum = (sum * 31 + Int(b)) % 1_000_003
+    }
+
+    return "\(text.utf8Count) \(sum)"
+}
+
+@bench(arguments: ["copy", "table", "numbers"])
+fn measure(_ b: Bencher, _ name: String) {
+    let body = name == "copy" ? copy : name == "table" ? table : numbers
+    let stylesheet = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'><xsl:output omit-xml-declaration='yes'/>" + body + "</xsl:stylesheet>"
+    let transform = try! XslTransform(try! Xml.parse(stylesheet))
+    let source = document()
+    b.check(b.iterate { run(transform, source) })
+}

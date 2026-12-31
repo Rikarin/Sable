@@ -6,7 +6,8 @@ import Sable.Net.Http
 import Sable.Text
 import Sable.Web.Server
 
-/// The limits a form is read within.
+/// The limits a form is read within. One past any of them is answered 413,
+/// but one of more fields than `maxFields` 400.
 ///
 /// ```sable
 /// var options = FormOptions()
@@ -35,6 +36,36 @@ public struct FormOptions: Sendable {
     public init() { }
 }
 
+/// Why a multipart body, or a part of it, could not be read.
+///
+/// ```sable
+/// var options = FormOptions()
+/// options.maxParts = 1
+/// let reader = MultipartReader(HttpBody(text: "--b\r\n\r\nx\r\n--b\r\n\r\ny\r\n--b--"), boundary: "b", options: options)
+/// do {
+///     while (try await reader.nextPart()) != none { }
+/// } catch {
+///     assert(error == .LimitExceeded(what: "more than 1 parts"))
+/// }
+/// ```
+@derive(Equatable, Debug)
+public union MultipartError: Error {
+    /// It is past a limit, of `FormOptions` or of `MultipartPart.bytes`:
+    /// which.
+    LimitExceeded(what: String)
+
+    /// It is malformed or ends early (`InvalidData`), or what it is read from
+    /// failed.
+    Unreadable(IoError)
+
+    public fn description() -> String {
+        return match self {
+            case .LimitExceeded(let what) => what
+            case .Unreadable(let error)   => error.description()
+        }
+    }
+}
+
 /// A file of a multipart form, read whole.
 @derive(Equatable, Debug)
 public struct FormFile: Sendable {
@@ -47,8 +78,34 @@ public struct FormFile: Sendable {
     public var bytes: U8[]
 }
 
+/// The media types a form is sent in, and no other (`FormData`).
+enum FormEncoding {
+    /// `application/x-www-form-urlencoded`.
+    Url
+
+    /// `multipart/form-data`.
+    Multipart
+
+    /// The one the request's `Content-Type` names, whatever its parameters
+    /// are; none if it is not a form. What is bound as a form is by this
+    /// what `AntiforgeryMiddleware` asks a token of.
+    static fn of(_ request: HttpServerRequest) -> FormEncoding? {
+        guard let field = request.headers["Content-Type"] else {
+            return none
+        }
+
+        let end = field.firstIndex(of: ';') ?? field.endIndex
+        let type = field[..<end].trimmed()
+        if HttpHeaders.sameName(type.toString(), "application/x-www-form-urlencoded") {
+            return .Url
+        }
+
+        return HttpHeaders.sameName(type.toString(), "multipart/form-data") ? .Multipart : none
+    }
+}
+
 /// A form's fields and files: of `application/x-www-form-urlencoded` or
-/// `multipart/form-data`.
+/// `multipart/form-data`. A body of any other type is 415.
 ///
 /// ```sable
 /// let form = FormData(fields: [QueryItem("a", "1")], files: [])
@@ -110,8 +167,11 @@ public struct FormData: Sendable {
     /// The request's form, read whole within the limits.
     static fn read(_ request: HttpServerRequest, _ options: FormOptions) async throws(BindingError) -> ReadForm {
         let type = request.headers["Content-Type"] ?? ""
-        let lower = type.asciiLowercased()
-        if lower.hasPrefix("application/x-www-form-urlencoded") {
+        guard let encoding = FormEncoding.of(request) else {
+            throw .UnsupportedMediaType(type)
+        }
+
+        if encoding == .Url {
             var text = ""
             do {
                 text = try await request.body.text(limit: options.maxFieldSize)
@@ -140,7 +200,7 @@ public struct FormData: Sendable {
                     files.append(FormFile(name: part.name ?? "", fileName: fileName, contentType: part.contentType ?? "application/octet-stream", bytes: bytes))
                 } else {
                     if fields.count >= options.maxFields {
-                        throw IoError.InvalidData(what: "more than \(options.maxFields) fields")
+                        throw MultipartError.Unreadable(.InvalidData(what: "more than \(options.maxFields) fields"))
                     }
 
                     let bytes = try await part.bytes(limit: options.maxFieldSize)
@@ -148,6 +208,11 @@ public struct FormData: Sendable {
                 }
             }
         } catch {
+            if case .LimitExceeded(_) = error {
+                // Answered 413, as a body past its limit is.
+                request.body.isPastLimit = true
+            }
+
             throw .Body(error.description())
         }
 
@@ -177,7 +242,7 @@ final class ReadForm {
     fn check(_ request: HttpServerRequest, _ options: FormOptions) throws(BindingError) {
         if let count = length {
             if count > options.maxFieldSize {
-                // Answered as a body past its limit is.
+                // Answered 413, as a body past its limit is.
                 request.body.isPastLimit = true
                 throw .Body(HttpError.ContentTooLarge(options.maxFieldSize).description())
             }
@@ -193,7 +258,7 @@ final class ReadForm {
         if form.fields.count + form.files.count > options.maxParts {
             why = "more than \(options.maxParts) parts"
         } else if form.fields.count > options.maxFields {
-            why = "more than \(options.maxFields) fields"
+            throw .Body(IoError.InvalidData(what: "more than \(options.maxFields) fields").description())
         } else if longestHead > options.maxPartHeadSize {
             why = "a part's header fields are longer than \(options.maxPartHeadSize) bytes"
         } else if form.fields.contains(where: { $0.value.utf8Count > options.maxFieldSize }) {
@@ -203,7 +268,8 @@ final class ReadForm {
         }
 
         if let what = why {
-            throw .Body(IoError.InvalidData(what: what).description())
+            request.body.isPastLimit = true
+            throw .Body(MultipartError.LimitExceeded(what: what).description())
         }
     }
 }
@@ -261,17 +327,23 @@ public final class MultipartPart: AsyncReader {
         return try await reader.readPart(into: &bytes)
     }
 
-    /// Every byte of it: InvalidData past the limit.
-    public fn bytes(limit: Int = Int.max) async throws(IoError) -> U8[] {
+    /// Every byte of it: `LimitExceeded` past the limit.
+    public fn bytes(limit: Int = Int.max) async throws(MultipartError) -> U8[] {
         var all: U8[] = []
         while true {
-            let step = try await read(upTo: 65536)
+            var step: U8[] = []
+            do {
+                step = try await read(upTo: 65536)
+            } catch {
+                throw .Unreadable(error)
+            }
+
             if step.isEmpty {
                 return all
             }
 
             if all.count + step.count > limit {
-                throw .InvalidData(what: "a part longer than \(limit) bytes")
+                throw .LimitExceeded(what: "a part longer than \(limit) bytes")
             }
 
             all.append(contentsOf: step)
@@ -402,7 +474,29 @@ public final class MultipartReader {
     }
 
     /// The next part, the one before read past: none after the last.
-    public fn nextPart() async throws(IoError) -> MultipartPart? {
+    /// `LimitExceeded` for one part too many, or one of a head too long.
+    public fn nextPart() async throws(MultipartError) -> MultipartPart? {
+        do {
+            if !(try await toNextPart()) {
+                return none
+            }
+        } catch {
+            throw .Unreadable(error)
+        }
+
+        parts += 1
+        if parts > options.maxParts {
+            throw .LimitExceeded(what: "more than \(options.maxParts) parts")
+        }
+
+        let headers = try await readHead()
+        inPart = true
+        return MultipartPart(headers, self, parts)
+    }
+
+    /// Past what is left of the part before and its delimiter: false where
+    /// that ends the body.
+    fn toNextPart() async throws(IoError) -> Bool {
         // What is left of the part before passed over where it lies; the
         // count is taken before 'start' is moved by it, as finding the
         // delimiter or reading more moves it too.
@@ -412,7 +506,7 @@ public final class MultipartReader {
         }
 
         if finished {
-            return none
+            return false
         }
 
         if !begun {
@@ -436,17 +530,10 @@ public final class MultipartReader {
 
         if buffer[start] == 0x2D && buffer[start + 1] == 0x2D {
             finished = true
-            return none
+            return false
         }
 
-        parts += 1
-        if parts > options.maxParts {
-            throw .InvalidData(what: "more than \(options.maxParts) parts")
-        }
-
-        let headers = try await readHead()
-        inPart = true
-        return MultipartPart(headers, self, parts)
+        return true
     }
 
     /// The bytes read past up to and through the next delimiter.
@@ -474,7 +561,7 @@ public final class MultipartReader {
 
     /// A part's header fields: past the line's end after the delimiter, up
     /// to an empty line.
-    fn readHead() async throws(IoError) -> HttpHeaders {
+    fn readHead() async throws(MultipartError) -> HttpHeaders {
         // How many of the bytes from 'start' on begin no empty line.
         var looked = 0
         while true {
@@ -483,7 +570,7 @@ public final class MultipartReader {
             while i + 3 < buffer.count {
                 if buffer[i] == 13 && buffer[i + 1] == 10 && buffer[i + 2] == 13 && buffer[i + 3] == 10 {
                     if i - start > options.maxPartHeadSize {
-                        throw .InvalidData(what: "a part's header fields are longer than \(options.maxPartHeadSize) bytes")
+                        throw .LimitExceeded(what: "a part's header fields are longer than \(options.maxPartHeadSize) bytes")
                     }
 
                     if i - start > longestHead {
@@ -500,18 +587,25 @@ public final class MultipartReader {
 
             looked = i - start
             if buffer.count - start > options.maxPartHeadSize {
-                throw .InvalidData(what: "a part's header fields are longer than \(options.maxPartHeadSize) bytes")
+                throw .LimitExceeded(what: "a part's header fields are longer than \(options.maxPartHeadSize) bytes")
             }
 
-            if !(try await fill()) {
-                throw .InvalidData(what: "the multipart body ended within a part's header fields")
+            var isMore = false
+            do {
+                isMore = try await fill()
+            } catch {
+                throw .Unreadable(error)
+            }
+
+            if !isMore {
+                throw .Unreadable(.InvalidData(what: "the multipart body ended within a part's header fields"))
             }
         }
     }
 
     /// The header fields of a part's head: the first line is what is left
     /// of the delimiter's (transport padding), the rest "Name: value".
-    static fn fields(_ head: String) throws(IoError) -> HttpHeaders {
+    static fn fields(_ head: String) throws(MultipartError) -> HttpHeaders {
         var headers = HttpHeaders()
         var first = true
         for line in head.split('\n') {
@@ -526,7 +620,7 @@ public final class MultipartReader {
             }
 
             guard let colon = text.firstIndex(of: ':') else {
-                throw .InvalidData(what: "a part's header field has no ':'")
+                throw .Unreadable(.InvalidData(what: "a part's header field has no ':'"))
             }
 
             headers.add(text[..<colon].trimmed().toString(), text[text.index(after: colon)...].trimmed().toString())

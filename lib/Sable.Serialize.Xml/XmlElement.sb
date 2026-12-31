@@ -114,6 +114,15 @@ public final class XmlElement {
         children = [.Text(text)]
     }
 
+    // The element a reader is at, its name in the parts it was read in.
+    init(name: String, bound: String, local: String, namespace: String, attributes: XmlAttribute[]) {
+        self.written = name
+        self.localName = local
+        self.prefix = bound
+        self.namespace = namespace
+        self.attributes = attributes
+    }
+
     // ---- Attributes ------------------------------------------------------
 
     /// The value of the attribute of that name as written, or of that local
@@ -484,17 +493,10 @@ public final class XmlElement {
     }
 
     fn appendDescendants(_ all: inout XmlElement[], _ name: String?, _ namespace: String?) {
-        for child in children {
-            if let element = child.element {
-                if let name = name {
-                    if element.matches(name, namespace) {
-                        all.append(element)
-                    }
-                } else {
-                    all.append(element)
-                }
-
-                element.appendDescendants(&all, name, namespace)
+        var walk = XmlTreeWalk(self)
+        while let child = walk.next() {
+            if let element = child.element, name == none || element.matches(name!, namespace) {
+                all.append(element)
             }
         }
     }
@@ -523,12 +525,11 @@ public final class XmlElement {
     }
 
     fn appendText(_ made: inout U8[]) {
-        for child in children {
+        var walk = XmlTreeWalk(self)
+        while let child = walk.next() {
             match child {
-                case .Text(let text)       => made.append(utf8: text)
-                case .CData(let text)      => made.append(utf8: text)
-                case .Element(let element) => element.appendText(&made)
-                default                    => { }
+                case .Text(let text), .CData(let text) => made.append(utf8: text)
+                default                                => { }
             }
         }
     }
@@ -609,6 +610,41 @@ public final class XmlElement {
         return none
     }
 
+    // The prefixes bound where the element is, the nearest's first, and their
+    // namespaces: `xml` only where it is declared or used, and a default
+    // namespace of "" left out.
+    fn namespacesInScope() -> (String, String)[] {
+        var all: (String, String)[] = []
+        var hasDefault = false
+        var each: XmlElement? = self
+        while let element = each {
+            each = element.parent
+            if element.prefix.isEmpty && element.attributes.allSatisfy({ $0.prefix.isEmpty && !$0.isNamespaceDeclaration }) {
+                // It binds the default namespace alone, to its own.
+                if !hasDefault && !element.namespace.isEmpty {
+                    all.append(("", element.namespace))
+                }
+
+                hasDefault = true
+                continue
+            }
+
+            for (name, namespace) in element.bindings() {
+                if name.isEmpty {
+                    if !hasDefault && !namespace.isEmpty {
+                        all.append((name, namespace))
+                    }
+
+                    hasDefault = true
+                } else if name != "xmlns" && !all.contains(where: { $0.0 == name }) {
+                    all.append((name, namespace))
+                }
+            }
+        }
+
+        return all
+    }
+
     // The prefixes this element binds, and their namespaces, declarations
     // first.
     fn bindings() -> (String, String)[] {
@@ -630,6 +666,44 @@ public final class XmlElement {
         }
 
         return all
+    }
+}
+
+// The nodes in an element at any depth, each before what is in it. The
+// elements that are open are kept in an array, so that a tree of any depth
+// takes no stack; one with no element in it makes none.
+struct XmlTreeWalk {
+    var nodes: XmlNode[]
+    var index: Int = 0
+    var open: (XmlNode[], Int)[] = []
+
+    init(_ element: XmlElement) {
+        nodes = element.children
+    }
+
+    mutating fn next() -> XmlNode? {
+        while index == nodes.count {
+            guard let (outer, next) = open.popLast() else {
+                return none
+            }
+
+            nodes = outer
+            index = next
+        }
+
+        let node = nodes[index]
+        index += 1
+        if let element = node.element, !element.children.isEmpty {
+            // What was the last of its element needs no coming back to.
+            if index < nodes.count {
+                open.append((nodes, index))
+            }
+
+            nodes = element.children
+            index = 0
+        }
+
+        return node
     }
 }
 

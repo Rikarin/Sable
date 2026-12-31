@@ -30,11 +30,19 @@ public final class YamlNode {
     public var tag: String?
 
     /// The name other nodes' aliases have for this one; of an alias, the
-    /// name it was written with.
+    /// name it was written with. None of a node that `aliasOf` gave none, whose
+    /// name is chosen when it is written.
     public var anchor: String?
+
+    // Whether an alias may name it with no anchor given.
+    var isAliased: Bool = false
 
     /// A scalar's content.
     public var value: String
+
+    // A plain scalar's text as it is written, where YAML 1.1's schema made
+    // another of it: 'on', whose value is 'true'.
+    var written: String? = none
 
     /// A scalar's style.
     public var style: YamlScalarStyle
@@ -55,8 +63,15 @@ public final class YamlNode {
     public var target: YamlNode? = none
 
     /// The comment on the lines before a sequence's element or a mapping's
-    /// key (the key has it), without the '#'s, a line for each; a document's
-    /// nodes have theirs when it was read as a YamlStream's.
+    /// key (the key has it), without the `# ` of each line; a line written
+    /// otherwise, as `#cloud-config` or `## x`, has its `#`, and is written
+    /// again as it is. A document's nodes have theirs when it was read as a
+    /// YamlStream's.
+    ///
+    /// ```sable
+    /// let root = (try! YamlStream("#cloud-config\n# who\nusers: [a]\n")).documents[0].root
+    /// assert(root.entries[0].key.comment == "#cloud-config\nwho")
+    /// ```
     public var comment: String? = none
 
     /// The comment after it on its line: of a block collection, after the
@@ -80,7 +95,8 @@ public final class YamlNode {
     var bytes: Int = 0
     var height: Int = 0
 
-    // Its hash, when it was a key; 0 before.
+    // Its hash, where it is a collection that was a key, while its document is
+    // read; 0 before and after, as it may be changed then.
     var keyHash: U64 = 0
 
     init(_ kind: YamlNodeKind, value: String = "", style: YamlScalarStyle = .Plain, collectionStyle: YamlCollectionStyle = .Block, tag: String? = none, anchor: String? = none, line: Int = 0, column: Int = 0) {
@@ -139,12 +155,22 @@ public final class YamlNode {
         return node
     }
 
-    /// An alias of the node, which is given the anchor if it has none.
-    public static fn aliasOf(_ target: YamlNode, anchor: String = "a") -> YamlNode {
+    /// An alias of the node. One that has no anchor is given this one; with
+    /// none given either, it is written with a name that no other node of its
+    /// document has: `a`, `b`, and so on.
+    ///
+    /// ```sable
+    /// let x = YamlNode.sequence([.int(1)], style: .Flow)
+    /// let y = YamlNode.sequence([.int(2)], style: .Flow)
+    /// let all = YamlNode.sequence([x, y, .aliasOf(x), .aliasOf(y)])
+    /// assert(try! Yaml.print(all) == "- &a [1]\n- &b [2]\n- *a\n- *b\n")
+    /// ```
+    public static fn aliasOf(_ target: YamlNode, anchor: String? = none) -> YamlNode {
         let node = YamlNode(.Alias)
         let named = target.resolved
         if named.anchor == none {
             named.anchor = anchor
+            named.isAliased = anchor == none
         }
 
         node.anchor = named.anchor
@@ -268,6 +294,25 @@ public final class YamlNode {
     /// A scalar's content, whatever it is.
     public var text: String? => resolved.kind == .Scalar ? resolved.value : none
 
+    // The text a mapping's key is known by: a scalar's as it is written,
+    // whatever the schema read it as, while its value is still that.
+    var keyText: String? {
+        get {
+            let node = resolved
+            if node.kind != .Scalar {
+                return none
+            }
+
+            if let written = node.written {
+                if let read = yaml11Plain(written), read.value == node.value {
+                    return written
+                }
+            }
+
+            return node.value
+        }
+    }
+
     /// `!!binary`'s bytes, if they are base64.
     public var binary: U8[]? => type == .Binary ? yamlBytes(resolved.value) : none
 
@@ -293,7 +338,6 @@ public final class YamlNode {
             node.tag = none
             node.items = []
             node.entries = []
-            node.keyHash = 0
         }
 
         return node
@@ -306,7 +350,7 @@ public final class YamlNode {
 
         var i = 0
         while i < entries.count {
-            if entries[i].key.text == key {
+            if entries[i].key.keyText == key {
                 return i
             }
 
@@ -316,8 +360,9 @@ public final class YamlNode {
         return -1
     }
 
-    /// The value of a mapping's key, by the key's text: none when it has
-    /// none, or this is no mapping. Setting one changes it or adds it at the
+    /// The value of a mapping's key, by the key's text as it is written — `on`
+    /// is `node["on"]` where YAML 1.1's schema has it as true, too: none when
+    /// it has none, or this is no mapping. Setting one changes it or adds it at the
     /// end; setting none removes the entry. A null, as the empty value of
     /// `web:`, becomes a mapping of what is set; a key set on any other
     /// scalar, or on a sequence, ends the program.
@@ -408,14 +453,27 @@ public final class YamlNode {
 
     // ---- Equality ------------------------------------------------------------
 
+    // The tag that makes it other data than a node with none: none for one
+    // that has none, or '!', or its kind's own ('!!map' of a mapping).
+    var ownTag: String? {
+        get {
+            guard let tag = tag else {
+                return none
+            }
+
+            let plain = kind == .Sequence ? "tag:yaml.org,2002:seq" : kind == .Mapping ? "tag:yaml.org,2002:map" : "tag:yaml.org,2002:str"
+            return tag == "!" || tag == plain ? none : tag
+        }
+    }
+
     // A scalar's type and canonical content, so that 10 and 0xA are one key.
     var canonical: String => match type {
         case .Null   => "n"
         case .Bool   => bool == true ? "b1" : "b0"
         case .Int    => canonicalInt
         case .Float  => canonicalFloat
-        case .Binary => "y" + value
-        case _       => (tag == none || tag == "!" || tag == "tag:yaml.org,2002:str" ? "s" : "t" + tag! + "\u{0}") + value
+        case .Binary => "y" + yamlBinaryDigits(value)
+        case _       => (ownTag.map { "t" + $0 + "\u{0}" } ?? "s") + value
     }
 
     var canonicalInt: String {
@@ -424,7 +482,9 @@ public final class YamlNode {
                 return (integer.negative && integer.magnitude != 0 ? "i-" : "i") + "\(integer.magnitude)"
             }
 
-            return "i" + value
+            // Past 64 bits: its digits in decimal, with no '+' and no zeros
+            // before them.
+            return "i" + (yamlNumberText(value) ?? value)
         }
     }
 
@@ -458,6 +518,10 @@ public final class YamlNode {
                 hasher.combine(node.canonical)
             } else if node.kind == .Sequence {
                 hasher.combine(1)
+                if let tag = node.ownTag {
+                    hasher.combine(tag)
+                }
+
                 for item in node.items {
                     hasher.write(item.hash)
                 }
@@ -471,19 +535,24 @@ public final class YamlNode {
                 }
 
                 hasher.combine(2)
+                if let tag = node.ownTag {
+                    hasher.combine(tag)
+                }
+
                 hasher.write(sum)
             }
 
-            let hash = U64.truncating(hasher.finalize()) | 1
-            return hash
+            return U64.truncating(hasher.finalize()) | 1
         }
     }
 }
 
 extension YamlNode: Equatable {
-    /// Whether the two are the same data: type and content, not style,
+    /// Whether the two are the same data: type, tag and content, not style,
     /// anchors or comments, an alias being what it names; a mapping's
-    /// entries in any order.
+    /// entries in any order. A tag that says what the node is without it, as
+    /// `!!map` of a mapping, is as none, and `!!binary` is compared without
+    /// its white space.
     public operator == (lhs: YamlNode, rhs: YamlNode) -> Bool {
         let a = lhs.resolved
         let b = rhs.resolved
@@ -497,6 +566,10 @@ extension YamlNode: Equatable {
 
         if a.kind == .Scalar {
             return a.canonical == b.canonical
+        }
+
+        if a.ownTag != b.ownTag {
+            return false
         }
 
         if a.kind == .Sequence {

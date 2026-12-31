@@ -153,6 +153,19 @@ extension QuicEngine {
             return false
         }
 
+        // The keys of Initial packets are anyone's who saw the first, so what
+        // else is asked of them is part of what keeps others' out: a
+        // client's come in datagrams of 1200 bytes at least (RFC 9000
+        // §14.1), and every packet of a long header has the Source
+        // Connection ID of the peer's first (§7.2).
+        if !isClient && header.kind == QuicPacketHeader.initial && receivingCount < QuicEngine.datagramSize {
+            return false
+        }
+
+        if header.isLong, let source = initialPeerSource, !sameBytes(source, header.source) {
+            return false
+        }
+
         let space = header.kind == QuicPacketHeader.initial ? 0 : header.kind == QuicPacketHeader.handshake ? 1 : 2
         if spaces[space].isDiscarded {
             return false
@@ -200,6 +213,11 @@ extension QuicEngine {
         }
 
         if !isOpen {
+            failedPackets += 1
+            if failedPackets > keys.integrityLimit.min(other: options.maxFailedPackets ?? .max) {
+                throw .Transport(.aeadLimitReached, reason: "too many packets that did not open", byPeer: false)
+            }
+
             return false
         }
 
@@ -425,10 +443,7 @@ extension QuicEngine {
             return
         }
 
-        if chosen != firstVersion {
-            throw .Transport(.versionNegotiationError, reason: "the client's Chosen Version is not its Initial's", byPeer: false)
-        }
-
+        try checkClientChose(chosen)
         var choice = firstVersion
         for each in versions {
             if offered.availableVersions.contains(each) || each == firstVersion {
@@ -449,6 +464,14 @@ extension QuicEngine {
         var parameters = localParameters!
         parameters.chosenVersion = choice
         tls = .Server(TlsServerConnection(options: serverTls!, quicTransportParameters: parameters.encoded(), earlyDataContext: QuicEngine.earlyDataContext(parameters)))
+    }
+
+    /// A client's Chosen Version is the version its first Initial is of (RFC
+    /// 9368 §4): another is an attacker's, who changed one of them.
+    fn checkClientChose(_ chosen: QuicVersion) throws(QuicError) {
+        if chosen != firstVersion {
+            throw .Transport(.versionNegotiationError, reason: "the client's Chosen Version is not its Initial's", byPeer: false)
+        }
     }
 
     /// The bytes of quic_transport_parameters in a ClientHello message
@@ -803,6 +826,10 @@ extension QuicEngine {
                     peerIds.append(PeerConnectionId(sequence: 1, id: preferred.connectionId, token: preferred.statelessResetToken))
                 }
             }
+        } else if let chosen = parameters.chosenVersion {
+            // Here too, and not only as a version is chosen: a server that
+            // prefers the client's first above all has none to choose.
+            try checkClientChose(chosen)
         }
 
         peerParameters = parameters

@@ -162,6 +162,10 @@ final class Evaluation {
     /// say only that it found nothing there.
     var readAFailure: Bool = false
 
+    /// Whether the memory all the constants together may take was used up,
+    /// which is said once, at the one that did: none after it is computed.
+    var ranOutOfMemory: Bool = false
+
     init() { }
 }
 
@@ -169,6 +173,12 @@ extension SilGen {
     /// Enough for a table any program would compute; a loop that never
     /// ends stops here.
     static var constantStepLimit: Int => 20_000_000
+
+    /// What the constants of one compilation may keep and take together, in
+    /// bytes, as the interpreter counts them: code of a package it depends
+    /// on runs in the compiler's own process, whose memory is not its to use
+    /// up.
+    static var constantMemoryLimit: Int => 512 * 1024 * 1024
 
     static var compileErrorPrefix: String => "compile error"
 
@@ -390,7 +400,7 @@ extension SilGen {
             }
         }
 
-        let interpreter = SilInterpreter(silModule, SilGen.constantStepLimit)
+        let interpreter = SilInterpreter(silModule, SilGen.constantStepLimit, memoryLimit: SilGen.constantMemoryLimit)
         interpreter.isCompileTime = true
         awaitConstants(interpreter)
         evaluation.interpreter = interpreter
@@ -693,8 +703,23 @@ extension SilGen {
             return false
         }
 
-        table.diagnostics.append((diagnostic: SilGen.trapSaid(trap, at, what), tree: tree))
+        if !isSaid(trap) {
+            table.diagnostics.append((diagnostic: SilGen.trapSaid(trap, at, what), tree: tree))
+        }
+
         return false
+    }
+
+    /// Whether a trap is the memory being used up still, as an error said
+    /// already.
+    fn isSaid(_ trap: SilTrap) -> Bool {
+        guard trap.kind == .Memory, let evaluation = self.evaluation else {
+            return false
+        }
+
+        let said = evaluation.ranOutOfMemory
+        evaluation.ranOutOfMemory = true
+        return said
     }
 
     /// The error for a trap of code run while compiling.
@@ -713,7 +738,9 @@ extension SilGen {
         // Arithmetic that overflows or divides by zero is what the binder's
         // folding of plain arithmetic reports too (S3201): one code,
         // whether the arithmetic was written here or in a const fn.
-        let reason = trap.kind == .Steps ? "computing it took more than 20,000,000 steps" : message
+        let reason = trap.kind == .Steps ? "computing it took more than \(constantStepLimit:,) steps"
+            : trap.kind == .Memory ? "it and the constants before it took more than \(constantMemoryLimit / (1024 * 1024)) MB of memory"
+            : message
         return .error(trap.kind == .Arithmetic ? .ERR_ConstantOverflow : .ERR_ConstantEvaluationFailed, at.span, "\(what) cannot be computed while compiling: \(reason)")
     }
 

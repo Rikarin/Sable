@@ -62,7 +62,7 @@ fn commentsAreGiven() throws {
     assertEqual(root["script"]!.trailingComment ?? "", "run")
     expect(root.entries[0].key.comment == none && root["tail"]!.trailingComment == none && root.entries[4].key.comment == none)
     let top = (try YamlStream("# one\n#two\nk: &a !!map # on\n  # in\n  x: 1\n")).documents[0].root
-    assertEqual(top.entries[0].key.comment ?? "", "one\ntwo")
+    assertEqual(top.entries[0].key.comment ?? "", "one\n#two")
     assertEqual(top["k"]!.trailingComment ?? "", "on")
     assertEqual(top["k"]!.entries[0].key.comment ?? "", "in")
     let scalar = (try YamlStream("# s\nx # t\n")).documents[0].root
@@ -273,7 +273,7 @@ struct Edits {
     fn pick(_ node: YamlNode) -> YamlNode {
         var at = node
         while true {
-            if at.kind == .Scalar || at.count == 0 || below(3) == 0 {
+            if at.kind == .Scalar || at.kind == .Alias || at.count == 0 || below(3) == 0 {
                 return at
             }
 
@@ -285,6 +285,10 @@ struct Edits {
     fn change(_ root: YamlNode) {
         let node = pick(root)
         let choice = below(5)
+        if node.kind == .Alias {
+            return
+        }
+
         if node.kind == .Scalar {
             node.value = scalar().value
             if node.style == .Plain {
@@ -463,4 +467,592 @@ fn aBracketUnderItsKeyIsEditedAround() throws {
     }, "a: [\n  5,\n  2\n]\nb: {\n  c: 6\n}\n")
 
     assertEqual(try edited("a: [\n  1\n]\nb: 2\n") { $0["b"] = .int(3) }, "a: [\n  1\n]\nb: 3\n")
+}
+
+/// A comment is written as it was read, whichever way its entry is (#5252).
+@test(arguments: ["#x", "##x", "## x", "#!x", "# #x", "#", "# x", "#  x", "#\tx", "# ", "# #", "#x\n# y\n#\n#!z"])
+fn aCommentKeepsTheFormItHas(comment: String) throws {
+    let last = comment.split('\n').last!
+    let text = "a: 1 \(last)\n\(comment)\nb: 2 \(last)\nc: {} \(last)\n"
+    let stream = try YamlStream(text)
+    let root = stream.documents[0].root
+    assertEqual(try Yaml.print(root), text)
+    let entries = root.entries
+    root.entries = [entries[1], entries[0], entries[2]]
+    assertEqual(try stream.text(), "\(comment)\nb: 2 \(last)\na: 1 \(last)\nc: {} \(last)\n")
+
+    // Set to what it is where there was none.
+    let other = try YamlStream("- 1\n- 2\n")
+    let items = other.documents[0].root
+    items.items[1].comment = entries[1].key.comment
+    items.items[0].trailingComment = entries[0].value.trailingComment
+    assertEqual(try other.text(), "- 1 \(last)\n\(comment)\n- 2\n")
+}
+
+@test
+fn aMarkAtTheTopIsKeptWhereItsEntryMoves() throws {
+    let after = try edited("#cloud-config\nusers: [a]\nhost: b\n") { root in
+        let entries = root.entries
+        root.entries = [entries[1], entries[0]]
+    }
+
+    assertEqual(after, "host: b\n#cloud-config\nusers: [a]\n")
+    assertEqual(try edited("## two\na: 1\n") { root in
+        root.entries[0].key.comment = root.entries[0].key.comment! + " more"
+    }, "## two more\na: 1\n")
+}
+
+/// A node that an alias comes to name is given an anchor in the text (#5292).
+@test
+fn whatAnAliasNamesIsGivenAnAnchorInTheText() throws {
+    assertEqual(try edited("a:   1   # one\nb:   &a 2\nc:   3\nd: 4\n") { root in
+        root["d"] = .aliasOf(root["a"]!)
+        root["e"] = .aliasOf(root["c"]!)
+    }, "a: &b 1 # one\nb:   &a 2\nc: &c 3\nd: *b\ne: *c\n")
+}
+
+/// What does not read back as the nodes is an error, with the reader's reason
+/// (#5261).
+@test
+fn aTextThatWouldNotReadBackIsAnError() throws {
+    let few = YamlOptions(maxDepth: 2)
+    let stream = try YamlStream("a: 1 # c\nb: 2\n", few)
+    let root = stream.documents[0].root
+    root["b"] = .sequence([.sequence([.int(1)])])
+    for _ in 0..<2 {
+        let error = expectThrows(YamlError.self) { _ = try stream.text() }
+        expect(error?.kind == .TooDeep && error?.line == 0)
+        assertEqual(error?.reason ?? "", "what is written of the nodes does not read back: line 3, column 5: nested more than 2 deep")
+    }
+
+    root["b"] = .sequence([.int(1)])
+    assertEqual(try stream.text(), "a: 1 # c\nb:\n  - 1\n")
+
+    // A key twice, and aliases of too much.
+    root.insert(YamlEntry(.string("a"), .int(3)), at: 0)
+    expect(expectThrows(YamlError.self) { _ = try stream.text() }?.kind == .DuplicateKey)
+    let narrow = try YamlStream("a: [1, 2, 3]\nb: 1\n", YamlOptions(maxAliasExpansion: 4))
+    let list = narrow.documents[0].root["a"]!
+    narrow.documents[0].root["b"] = .aliasOf(list)
+    assertEqual(try narrow.text(), "a: &a [1, 2, 3]\nb: *a\n")
+    narrow.documents[0].root["c"] = .aliasOf(list)
+    expect(expectThrows(YamlError.self) { _ = try narrow.text() }?.kind == .TooManyAliases)
+}
+
+/// What is put into a text of YAML 1.1 is written for that schema.
+@test
+fn aStreamOfYaml11IsWrittenForItsSchema() throws {
+    let old = YamlOptions(schema: .Yaml11)
+    let stream = try YamlStream("# h\non:   yes # c\nn: 0755\nz: 1\n", old)
+    let root = stream.documents[0].root
+    let core = try Yaml.parse("[no, 0755, 0o17, 1e3, 1_000, 0x1F, 12, 1., .inf, ~, true, 0xFFFFFFFFFFFFFFFFFF]")
+    root["z"] = core
+    root["w"] = .float(1e300)
+    assertEqual(try stream.text(), "# h\non:   yes # c\nn: 0755\nz: [\"no\", 755, 15, 1.0e+3, \"1_000\", 0x1F, 12, 1., .inf, ~, true, 0xFFFFFFFFFFFFFFFFFF]\nw: 1.0e+300\n")
+
+    // What is written anew has the text it had.
+    root.entries = [root.entries[1], root.entries[0]]
+    assertEqual(try stream.text(), "n: 0755\n# h\non: yes # c\n")
+    root["on"]!.value = "no"
+    assertEqual(try stream.text(), "n: 0755\n# h\non: \"no\" # c\n")
+    expect((try Yaml.parse(try stream.text(), old)) == root)
+}
+
+// The stream's text, which is read back as its documents.
+fn read(_ stream: YamlStream) throws -> String {
+    let text = try stream.text()
+    let roots = try Yaml.parseAll(text)
+    expect(roots.count == stream.documents.count, text)
+    for i in 0..<roots.count {
+        expect(roots[i] == stream.documents[i].root, text)
+    }
+
+    return text
+}
+
+/// A byte order mark is the stream's, and is written before whatever is first
+/// (#5295).
+@test
+fn aByteOrderMarkStaysFirst() throws {
+    let text = "\u{FEFF}a: 1\n---\nb: 2\n"
+    let before = try YamlStream(text)
+    before.documents.insert(YamlDocument(.int(5)), at: 0)
+    assertEqual(try read(before), "\u{FEFF}5\n---\na: 1\n---\nb: 2\n")
+    let swapped = try YamlStream(text)
+    swapped.documents = [swapped.documents[1], swapped.documents[0]]
+    assertEqual(try read(swapped), "\u{FEFF}---\nb: 2\n---\na: 1\n")
+    let without = try YamlStream(text)
+    without.documents.remove(at: 0)
+    assertEqual(try read(without), "\u{FEFF}---\nb: 2\n")
+    without.documents.remove(at: 0)
+    assertEqual(try read(without), "\u{FEFF}")
+
+    // One before a later document goes with it, where it may be.
+    let later = try YamlStream("a\n...\n\u{FEFF}b: 1\n...\n# c\n\u{FEFF}%YAML 1.2\n--- d\n")
+    assertEqual(try later.text(), "a\n...\n\u{FEFF}b: 1\n...\n# c\n\u{FEFF}%YAML 1.2\n--- d\n")
+    let all = later.documents
+    later.documents = [all[1], all[0], all[2]]
+    assertEqual(try read(later), "b: 1\n...\na\n...\n# c\n\u{FEFF}%YAML 1.2\n--- d\n")
+    later.documents = [all[2], all[1]]
+    assertEqual(try read(later), "# c\n\u{FEFF}%YAML 1.2\n--- d\n---\nb: 1\n...\n")
+    let marked = try YamlStream("a\n...\n# c\n\u{FEFF}b: 1\n")
+    marked.documents = [YamlDocument(.int(1)), marked.documents[1]]
+    assertEqual(try read(marked), "1\n...\n# c\n\u{FEFF}b: 1\n")
+}
+
+/// The first line's column is counted after the mark.
+@test
+fn whatIsAfterAByteOrderMarkIsEditedWhereItIs() throws {
+    assertEqual(try edited("\u{FEFF}# top\na:   1 # c\nb: 2\n") { root in
+        expect(root.entries[0].key.comment == "top")
+        root["c"] = .int(3)
+        root["b"] = none
+    }, "\u{FEFF}# top\na:   1 # c\nc: 3\n")
+
+    assertEqual(try edited("\u{FEFF}a:   1 # c\nb: 2\n") { root in
+        root.insert(YamlEntry(.string("z"), .int(0)), at: 0)
+        root["c"] = .int(3)
+    }, "\u{FEFF}z: 0\na:   1 # c\nb: 2\nc: 3\n")
+
+    assertEqual(try edited("\u{FEFF}a: 1\nb:   2\n") { $0["a"] = none }, "\u{FEFF}b:   2\n")
+    assertEqual(try edited("\u{FEFF}%YAML 1.2\n---\na: 1\n") { $0["a"] = .int(2) }, "\u{FEFF}%YAML 1.2\n---\na: 2\n")
+}
+
+@test
+fn documentsMovedKeepTheirValues() throws {
+    // A block scalar that keeps the blank lines after it, before a document
+    // that starts with some, and before what is after the last.
+    let stream = try YamlStream("a\n...\n\n\n--- b\n...\n\n# end\n")
+    let kept = YamlDocument(.string("x\n\n", style: .Literal))
+    stream.documents = [kept, stream.documents[1]]
+    assertEqual(try stream.text(), "|+\n  x\n\n...\n\n\n--- b\n...\n\n# end\n")
+    stream.documents = [stream.documents[1], kept]
+    assertEqual(try stream.text(), "\n\n--- b\n...\n|+\n  x\n\n...\n\n# end\n")
+
+    // One that is written as '---' alone.
+    let empty = try YamlStream("a: 1\n")
+    empty.documents.append(YamlDocument(try Yaml.parse("")))
+    empty.documents.append(YamlDocument(try Yaml.parse("")))
+    assertEqual((try Yaml.parseAll(try empty.text())).count, 3)
+
+    // One from a stream whose last line has no break.
+    let other = try YamlStream("a\n...\n# end")
+    other.documents.append((try YamlStream("b")).documents[0])
+    assertEqual(try other.text(), "a\n...\nb\n...\n# end")
+
+    // One that this stream's options refuse.
+    let few = try YamlStream("a\n", YamlOptions(maxDepth: 1))
+    few.documents.append(YamlDocument(.sequence([.sequence([.int(1)])])))
+    expect(expectThrows(YamlError.self) { _ = try few.text() }?.kind == .TooDeep)
+}
+
+/// A stream's documents may all be another's, which are read back for the
+/// stream they are in.
+@test
+fn anotherStreamsDocumentsAreReadBack() throws {
+    for _ in 0..<20 {
+        let stream = try YamlStream("a: 1\n", YamlOptions(maxDepth: 2))
+        stream.documents = []
+        stream.documents = (try YamlStream("[[[[1]]]]\n")).documents
+        expectThrows { _ = try stream.text() }
+    }
+}
+
+/// A tag is written with the document's own handles (#5260).
+@test(arguments: [
+    ("!x", "b: !b 2", "b: !b 3"), ("tag:e.com,2000:", "b: !b 2", "b: !b 3"), ("!x", "b: !!str 2", "b: !!str 3"),
+])
+fn anEditedValueKeepsItsTagUnderADirective(prefix: String, before: String, after: String) throws {
+    let text = "# top\n%TAG ! \(prefix)\n---\n# c\na:   1 # one\n"
+    assertEqual(try edited(text + before + "\n") { $0["b"]!.value = "3" }, text + after + "\n")
+}
+
+@test
+fn aTagIsWrittenWithTheHandleThatFitsIt() throws {
+    let text = "%TAG !! tag:x.org,1:\n%TAG !e! tag:e.com,2000:\n%TAG !ea! tag:e.com,2000:a/\n---\na:   1 # one\n"
+    let after = try edited(text) { root in
+        for (key, tag) in [("b", "tag:yaml.org,2002:str"), ("c", "tag:x.org,1:y"), ("d", "tag:e.com,2000:b"), ("e", "tag:e.com,2000:a/b"), ("f", "tag:e.com,2000:"), ("g", "!é"), ("h", "!"), ("i", "tag:e.com,2000:a/")] {
+            let node = YamlNode.string("v")
+            node.tag = tag
+            root[key] = node
+        }
+    }
+
+    assertEqual(after, text + "b: !<tag:yaml.org,2002:str> v\nc: !!y v\nd: !e!b v\ne: !ea!b v\nf: !<tag:e.com,2000:> v\ng: !%C3%A9 v\nh: ! v\ni: !e!a/ v\n")
+
+    // One document's directives are not the next's, nor a stream's that it
+    // comes from.
+    let stream = try YamlStream("%TAG ! !x\n---\n!b 1\n---\n!b 1\n")
+    stream.documents[0].root.value = "2"
+    stream.documents[1].root.value = "2"
+    assertEqual(try stream.text(), "%TAG ! !x\n---\n!b 2\n---\n!b 2\n")
+    expect(stream.documents[0].root.tag == "!xb" && stream.documents[1].root.tag == "!b")
+    stream.documents[1].root = stream.documents[0].root
+    assertEqual(try stream.text(), "%TAG ! !x\n---\n!b 2\n---\n!xb 2\n")
+}
+
+/// A comment set on an element that takes another's place, and on a root, is
+/// written (#5249).
+@test
+fn aNewElementsCommentIsWritten() throws {
+    let noted = { (value: Int, comment: String?) in
+        let node = YamlNode.int(value)
+        node.comment = comment
+        return node
+    }
+
+    assertEqual(try edited("- 1\n- 2\n") { $0.items[1] = noted(3, "new") }, "- 1\n# new\n- 3\n")
+    assertEqual(try edited("- 1\n# old\n- 2 # two\n") { $0.items[1] = noted(3, "new\nof two") }, "- 1\n# new\n# of two\n- 3 # two\n")
+    assertEqual(try edited("- 1\n# old\n- 2 # two\n") { $0.items[1] = noted(3, none) }, "- 1\n# old\n- 3 # two\n")
+    assertEqual(try edited("- 1\n# old\n- 2\n") { $0.items[1].comment = none }, "- 1\n- 2\n")
+    assertEqual(try edited("a:\n    # old\n    - 1\n    -   2\n") { $0["a"]!.items[0] = noted(3, "new") }, "a:\n    # new\n    - 3\n    -   2\n")
+    assertEqual(try edited("- - 1\n  - 2\n") { $0[0]!.items[0] = noted(3, "new") }, "- # new\n  - 3\n  - 2\n")
+}
+
+@test(arguments: [
+    ("x", "# new\nx"), ("a: 1", "# new\na: 1"), ("- 1\n-   2\n", "# new\n- 1\n-   2\n"), ("[1,  2]\n", "# new\n[1,  2]\n"),
+    ("--- x # t\n", "---\n# new\nx # t\n"), ("---\nx\n", "---\n# new\nx\n"), ("--- # t\na:   1\n...\n", "--- # t\n# new\na:   1\n...\n"),
+    ("# old\nx\n", "# new\nx\n"), ("# top\n\n# old\n[1,  2]\n", "# top\n\n# new\n[1,  2]\n"), ("# top\n\nx\n", "# top\n\n# new\nx\n"),
+    ("# first\na:   1\n", "# new\n# first\na:   1\n"), ("--- |\n  x\n", "---\n# new\n|\n  x\n"), ("--- !t\na: 1\n", "---\n# new\n!t\na: 1\n"),
+    ("&k\n# first\na:   1\n", "# new\n&k\n# first\na:   1\n"), ("---\n", "---\n# new\n"), ("\u{FEFF}# old\r\nx\r\n", "\u{FEFF}# new\r\nx\r\n"),
+])
+fn aRootsCommentIsWrittenAboveIt(text: String, expected: String) throws {
+    assertEqual(try edited(text) { $0.comment = "new" }, expected)
+}
+
+@test
+fn aRootsCommentIsWrittenWithWhatElseIsChanged() throws {
+    assertEqual(try edited("# first\na:   1\nb:   2\n") { root in
+        root.comment = "new"
+        root.entries[0].key.comment = "one"
+        root.insert(YamlEntry(.string("z"), .int(0)), at: 0)
+        root["b"] = .int(3)
+    }, "# new\nz: 0\n# one\na:   1\nb: 3\n")
+
+    assertEqual(try edited("# old\nx # t\n") { root in
+        root.comment = "new"
+        root.value = "y"
+    }, "# new\ny # t\n")
+
+    assertEqual(try edited("# old\nx\n") { $0.comment = none }, "x\n")
+    assertEqual(try edited("# h\n&a\n# first\nk:   1\n") { $0.tag = "!t" }, "# h\n&a !t\n# first\nk: 1\n")
+
+    // Another root's, and the one there was where it has none.
+    let other = YamlNode.sequence([.int(1)])
+    for (text, comment, expected) in [
+        ("# old\nx\n", "", "# old\n- 1\n"), ("# old\nx\n", "new", "# new\n- 1\n"), ("--- x\n", "new", "---\n# new\n- 1\n"),
+        ("# h\na: 1\n", "new", "# h\n# new\n- 1\n"), ("--- 2 # t\n", "new", "---\n# new\n# t\n- 1\n"),
+    ] {
+        let stream = try YamlStream(text)
+        other.comment = comment.isEmpty ? none : comment
+        stream.documents[0].root = other
+        assertEqual(try stream.text(), expected)
+    }
+}
+
+/// A null that is the root becomes a collection where it is.
+@test(arguments: [("~\n", "- 1\n"), ("# c\n~ # t\n", "# c\n# t\n- 1\n"), ("---\nnull\n", "---\n- 1\n")])
+fn aNullRootBecomesWhatIsPutIntoIt(text: String, expected: String) throws {
+    assertEqual(try edited(text) { $0.append(.int(1)) }, expected)
+}
+
+let lined = "a: [\n  1, # one\n  2, # two\n  3 # three\n  ]\n"
+
+/// An entry of a flow collection that is alone on its line is taken out with
+/// it, and the others keep their comments (#5251).
+@test(arguments: [
+    (lined, [0], "a: [\n  2, # two\n  3 # three\n  ]\n"),
+    (lined, [1], "a: [\n  1, # one\n  3 # three\n  ]\n"),
+    (lined, [2], "a: [\n  1, # one\n  2 # two\n  ]\n"),
+    (lined, [0, 1], "a: [\n  3 # three\n  ]\n"),
+    (lined, [1, 2], "a: [\n  1 # one\n  ]\n"),
+    (lined, [0, 2], "a: [\n  2 # two\n  ]\n"),
+    ("a: [\n  1, # one\n  # of two\n  2, # two\n\n  3, # three\n]\n", [1], "a: [\n  1, # one\n\n  3, # three\n]\n"),
+    ("a: [\n  1, # one\n  2, # two\n]\n", [1], "a: [\n  1, # one\n]\n"),
+    ("a: [ 1, # one\n  2, # two\n  3 ] # all\n", [0], "a: [\n  2, # two\n  3 ] # all\n"),
+    ("a: [ 1, # one\n  2, # two\n  3 ] # all\n", [2], "a: [ 1, # one\n  2 # two\n  ] # all\n"),
+    ("a: [\n  1, 2, # row\n  3, 4 # last\n]\n", [1], "a: [\n  1, # row\n  3, 4 # last\n]\n"),
+    ("a: [\n  1, 2, # row\n  3, 4 # last\n]\n", [0], "a: [\n  2, # row\n  3, 4 # last\n]\n"),
+    ("a: [\n  1, 2, # row\n  3, 4 # last\n]\n", [0, 1], "a: [\n  3, 4 # last\n]\n"),
+    ("a: [\n  1, 2, # row\n  3, 4 # last\n]\n", [3], "a: [\n  1, 2, # row\n  3 # last\n]\n"),
+    ("a: [\n  1, 2, # row\n  3, 4 # last\n]\n", [2, 3], "a: [\n  1, 2 # row\n]\n"),
+    ("a: [ 1 # one\n  , 2 # two\n  , 3 # three\n  ]\n", [1], "a: [ 1 # one\n  , 3 # three\n  ]\n"),
+    ("a: [1, 2,  3, 4]\n", [1, 2], "a: [1, 4]\n"),
+    ("a: [1, 2,  3, 4 ]\n", [2, 3], "a: [1, 2 ]\n"),
+    ("a: [1, 2, ]\n", [1], "a: [1, ]\n"),
+    ("a: [\n  1,\n  [x, # in\n   y], # two\n  3\n]\n", [1], "a: [\n  1,\n  3\n]\n"),
+])
+fn aFlowEntryIsTakenOutWithWhatIsSaidOfIt(text: String, places: Int[], expected: String) throws {
+    assertEqual(try edited(text) { root in
+        for place in places.reversed() {
+            root["a"]!.remove(at: place)
+        }
+    }, expected)
+}
+
+@test
+fn aMappingsFlowEntriesAreTakenOutAndAdded() throws {
+    let text = "{\n  a: 1, # one\n  b: 2, # two\n  c: 3 # three\n}\n"
+    assertEqual(try edited(text) { $0["b"] = none }, "{\n  a: 1, # one\n  c: 3 # three\n}\n")
+    assertEqual(try edited(text) { root in
+        root["c"] = none
+        root["d"] = .int(4)
+        root["e"] = .int(5)
+    }, "{\n  a: 1, # one\n  b: 2, # two\n  d: 4,\n  e: 5\n}\n")
+
+    assertEqual(try edited("{a: 1, b: 2}\n") { root in
+        root["b"] = none
+        root["c"] = .int(3)
+    }, "{a: 1, c: 3}\n")
+}
+
+/// Beside entries on lines of their own a new one has its own too, and no
+/// other's comment.
+@test
+fn aFlowEntryIsAddedOnALineOfItsOwn() throws {
+    assertEqual(try edited(lined) { root in
+        root["a"]!.append(.int(4))
+        root["a"]!.insert(.string("x, y"), at: 1)
+        root["a"]!.insert(.int(0), at: 0)
+    }, "a: [\n  0,\n  1, # one\n  \"x, y\",\n  2, # two\n  3, # three\n  4\n  ]\n")
+
+    assertEqual(try edited("a: [\n  # of one\n  1,\n]\n") { root in
+        root["a"]!.insert(.int(0), at: 0)
+        root["a"]!.append(.int(2))
+        root["a"]!.append(.sequence([.int(3)]))
+    }, "a: [\n  0,\n  # of one\n  1,\n  2,\n  [3],\n]\n")
+
+    assertEqual(try edited("a: [ 1, # one\n  2 ] # all\n") { $0["a"]!.append(.int(3)) }, "a: [ 1, # one\n  2, 3 ] # all\n")
+    assertEqual(try edited("a: [\r\n  1 # one\r\n]\r\n") { $0["a"]!.append(.int(2)) }, "a: [\r\n  1, # one\r\n  2\r\n]\r\n")
+}
+
+// Texts of every layout that a stream may have, and changes of them.
+struct Layouts {
+    let edits: Edits
+
+    fn below(_ n: Int) -> Int {
+        return edits.below(n)
+    }
+
+    fn comment(_ lead: String) -> String {
+        return below(3) == 0 ? lead + ["# c", "#c", "## c", "#"][below(4)] : ""
+    }
+
+    fn tag() -> String {
+        return ["", "", "", "!l ", "!e!g ", "!!str ", "! "][below(7)]
+    }
+
+    fn scalar() -> String {
+        return ["a", "'b'", "\"c\\n\"", "1", "~", "no", "0755", "1.5e3", "x y", "é", "''", "true"][below(12)]
+    }
+
+    // A flow collection on one line or many.
+    fn flow(_ depth: Int, _ indent: String) -> String {
+        let isMap = below(2) == 0
+        let inner = indent + "  "
+        let lines = below(2) == 0
+        var text = isMap ? "{" : "["
+        let count = below(4)
+        for i in 0..<count {
+            text += lines && below(4) > 0 ? comment(" ") + "\n" + (below(5) == 0 ? inner + "# above\n" : "") + inner : " "
+            text += isMap ? "k\(i): " : ""
+            text += depth < 2 && below(4) == 0 ? flow(depth + 1, inner) : tag() + scalar()
+            text += i + 1 < count || below(3) == 0 ? "," : ""
+        }
+
+        return text + (lines ? comment(" ") + "\n" + inner : below(2) == 0 ? " " : "") + (isMap ? "}" : "]")
+    }
+
+    fn block(_ depth: Int, _ indent: String) -> String {
+        let isMap = below(2) == 0
+        var text = ""
+        for i in 0...below(4) {
+            text += below(6) == 0 ? "\n" : ""
+            text += below(4) == 0 ? indent + ["# above\n", "#above\n"][below(2)] : ""
+            text += indent + (isMap ? "k\(i):" : "-")
+            let choice = below(8)
+            if choice == 0 && depth < 3 {
+                text += comment(" ") + "\n" + block(depth + 1, indent + "  ")
+            } else if choice == 1 {
+                text += " " + flow(0, indent + "  ") + comment(" ") + "\n"
+            } else if choice == 2 {
+                text += " " + ["|", ">-", "|+"][below(3)] + comment("  ") + "\n" + indent + "    x\n" + indent + "    y\n" + ["", "\n"][below(2)]
+            } else {
+                text += " ".repeated(1 + below(3)) + tag() + scalar() + comment("   ") + "\n"
+            }
+        }
+
+        return text
+    }
+
+    fn text() -> String {
+        let directives = ["", "%TAG ! !x\n", "%TAG !! tag:e.com,1:\n"][below(3)]
+        let root = below(5) == 0 ? flow(0, "") + comment(" ") + "\n" : below(8) == 0 ? scalar() + comment(" ") + "\n" : block(0, "")
+        return "# top\n%TAG !e! tag:e.com,2000:\n" + directives + "---" + comment(" ") + "\n" + (below(2) == 0 ? "# head\n" : "") + root + "# bottom\n"
+    }
+
+    fn change(_ root: YamlNode) {
+        let node = edits.pick(root)
+        let choice = below(12)
+        // An alias has no parts of its own.
+        let count = node.kind == .Alias ? 0 : node.count
+        if choice == 0 {
+            node.trailingComment = ["new", "#new", none][below(3)]
+        } else if choice == 1 && count > 0 {
+            let i = below(count)
+            (node.kind == .Sequence ? node.items[i] : node.entries[i].key).comment = ["new", "#new\nof two", none][below(3)]
+        } else if choice == 2 {
+            root.comment = ["new", none][below(2)]
+        } else if choice == 3 {
+            node.tag = ["!l", "!xl", "tag:e.com,1:t", "tag:e.com,2000:é", none][below(5)]
+        } else if choice == 4 {
+            // Of what is before it, or after it.
+            let target = edits.pick(root)
+            let other = edits.pick(root)
+            if other.kind == .Sequence && !(target === root) && !holds(target, other) {
+                other.append(.aliasOf(target))
+            }
+        } else if choice == 5 && count > 0 {
+            node.collectionStyle = node.collectionStyle == .Block ? .Flow : .Block
+        } else if choice == 6 && count > 1 && node.kind == .Mapping {
+            let entries = node.entries
+            node.entries = [entries[1], entries[0]]
+            for entry in entries[2...] {
+                node.entries.append(entry)
+            }
+        } else if choice == 7 && count > 0 {
+            node.remove(at: below(count))
+        } else {
+            edits.change(root)
+        }
+    }
+
+    // Whether the node, or what it names, has the other in it.
+    fn holds(_ node: YamlNode, _ other: YamlNode) -> Bool {
+        return node.resolved === other.resolved || node.resolved.items.contains(where: { holds($0, other) }) || node.resolved.entries.contains(where: { holds($0.value, other) })
+    }
+}
+
+/// Whatever is changed in whatever text, what is written is the nodes, and is
+/// their text with pieces changed and not one written from nothing.
+@test
+fn anyEditsOfAnyLayoutReadBack() {
+    let texts = Gen({ choices in
+        let layouts = Layouts { edits: Edits { choices: choices } }
+        var script: U64[] = []
+        for _ in 0...layouts.below(4) {
+            script.append(choices.draw(upTo: .max))
+        }
+
+        return (layouts.text(), layouts.below(4), script)
+    })
+
+    forAll(texts, cases: 1500) { made in
+        let text = (made.1 == 0 ? "\u{FEFF}" : "") + (made.1 == 1 ? made.0.replacing("\n", with: "\r\n") : made.0)
+        for schema in [YamlSchema.Core, .Yaml11] {
+            let options = YamlOptions(schema: schema)
+            let stream = try YamlStream(text, options)
+            assertEqual(try stream.text(), text)
+            let root = stream.documents[0].root
+            for seed in made.2 {
+                Layouts { edits: Edits { choices: Choices(seed: seed) } }.change(root)
+            }
+
+            let after = try stream.text()
+            let read = try YamlStream(after, options)
+            expect(read.documents[0].root == root, text + "\nbecame\n" + after)
+            expect(after.hasPrefix(made.1 == 0 ? "\u{FEFF}# top" : "# top") && after.contains("%TAG !e! ") && after.contains("# bottom"), text + "\nbecame\n" + after)
+            assertEqual(try read.text(), after)
+        }
+    }
+}
+
+/// The comment at the end of a line stays with what stays of its line, the
+/// comment above an entry with the entry, and none stays of what is gone.
+@test
+fn anyFlowEntryThatStaysKeepsItsComments() {
+    struct Entry {
+        var isFirst: Bool
+        var hasAbove: Bool
+        var hasOn: Bool
+        var isGone: Bool
+    }
+
+    let cases = Gen({ choices in
+        var all: Entry[] = []
+        for i in 0...choices.below(6) {
+            let first = i == 0 || choices.below(3) > 0
+            all.append(Entry { isFirst: first, hasAbove: first && choices.below(3) == 0, hasOn: choices.below(2) == 0, isGone: choices.below(2) == 0 })
+        }
+
+        return (all, choices.below(2) == 0, choices.below(3))
+    })
+
+    forAll(cases, cases: 3000) { made in
+        let all = made.0
+        var text = "{"
+        // The number of the line's comment, for each entry.
+        var lines: Int[] = []
+        for i in 0..<all.count {
+            text += all[i].isFirst ? "\n" + (all[i].hasAbove ? "  # up\(i).\n" : "") + "  " : " "
+            text += "v\(i): x" + (i + 1 == all.count && made.1 ? "" : ",")
+            let ends = i + 1 == all.count || all[i + 1].isFirst
+            text += ends && all[i].hasOn ? " # on\(i)." : ""
+            var last = i
+            while last + 1 < all.count && !all[last + 1].isFirst {
+                last += 1
+            }
+
+            lines.append(all[last].hasOn ? last : -1)
+        }
+
+        let stream = try YamlStream(text + "\n}\n")
+        let root = stream.documents[0].root
+        for i in (0..<all.count).reversed() where all[i].isGone {
+            root.remove(at: i)
+        }
+
+        if root.count == 0 {
+            return
+        }
+
+        for _ in 0..<made.2 {
+            root["new\(root.count)"] = .int(1)
+        }
+
+        let after = try stream.text()
+        let shown = text + "\n}\nbecame\n" + after
+        let now = after.split('\n')
+        for i in 0..<all.count {
+            let found = now.firstIndex(where: { $0.contains("v\(i):") })
+            expect((found == none) == all[i].isGone, shown)
+            guard let line = found else {
+                continue
+            }
+
+            if lines[i] >= 0 {
+                expect(now[line].contains("# on\(lines[i])."), shown)
+            }
+
+            if all[i].hasAbove {
+                expect(now[line - 1] == "  # up\(i).", shown)
+            }
+        }
+
+        // A line's comment goes with the last entry of it.
+        for i in 0..<all.count where all[i].hasOn && lines[i] == i {
+            let stays = (0..<all.count).contains(where: { lines[$0] == i && !all[$0].isGone })
+            expect(after.contains("# on\(i).") == stays, shown)
+            if !stays {
+                let first = (0...i).last(where: { all[$0].isFirst })!
+                expect(!after.contains("up\(first)."), shown)
+            }
+        }
+
+        // A new one is on no line of one that has its own.
+        let last = (0..<all.count).last(where: { !all[$0].isGone })!
+        if all[last].isFirst && (last + 1 == all.count || all[last + 1].isFirst) {
+            expect(!now.contains(where: { $0.contains("new") && $0.contains("v\(last):") }), shown)
+        }
+    }
 }

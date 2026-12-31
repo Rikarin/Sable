@@ -54,8 +54,10 @@ public struct JsonArrayIterator<T: Serializable, R: AsyncReader>: AsyncIterator 
 
     // Within a comment, where the options let there be any: 0 in none, 1
     // after its '/', 2 in one to the line's end, 3 in one to a '*/' and 4
-    // after a '*' in that.
+    // after a '*' in that. And of one between elements, which nothing reads
+    // again, where what is not known to be UTF-8 begins.
     var comment = 0
+    var unchecked = 0
 
     init(source: R, options: ParseOptions) {
         self.source = source
@@ -78,6 +80,10 @@ public struct JsonArrayIterator<T: Serializable, R: AsyncReader>: AsyncIterator 
                     throw syntax("the text ends inside a comment")
                 }
 
+                if comment == 2 {
+                    try checkComment(isWhole: true)
+                }
+
                 if state == 4 && at == buffer.count {
                     return none
                 }
@@ -86,11 +92,16 @@ public struct JsonArrayIterator<T: Serializable, R: AsyncReader>: AsyncIterator 
             }
 
             // What is behind the element being scanned, or behind 'at', goes.
-            let keep = elementStart >= 0 ? elementStart : at
+            if comment != 0 && elementStart < 0 {
+                try checkComment(isWhole: false)
+            }
+
+            let keep = elementStart >= 0 ? elementStart : comment != 0 ? unchecked : at
             if keep > 0 {
                 jsonDropFront(&buffer, keep)
                 dropped += keep
                 at -= keep
+                unchecked -= keep
                 if elementStart >= 0 {
                     elementStart = 0
                 }
@@ -186,6 +197,7 @@ public struct JsonArrayIterator<T: Serializable, R: AsyncReader>: AsyncIterator 
     mutating fn beginComment() throws(JsonStreamError) -> Bool {
         comment = 1
         at += 1
+        unchecked = at
         return try passComment()
     }
 
@@ -200,6 +212,10 @@ public struct JsonArrayIterator<T: Serializable, R: AsyncReader>: AsyncIterator 
 
                 comment = b == 0x2F ? 2 : 3
             } else if comment == 2 ? b == 0x0A : comment == 4 && b == 0x2F {
+                if elementStart < 0 {
+                    try checkComment(isWhole: true)
+                }
+
                 comment = 0
                 at += 1
                 return true
@@ -211,6 +227,18 @@ public struct JsonArrayIterator<T: Serializable, R: AsyncReader>: AsyncIterator 
         }
 
         return false
+    }
+
+    // Refuses what of a comment is there and is no UTF-8, as `Json.decode`
+    // does; a scalar that the bytes there are end in is left for later,
+    // unless they are all of it. An element's own are checked with it.
+    mutating fn checkComment(isWhole: Bool) throws(JsonStreamError) {
+        let bad = Runtime.validateUtf8(bytes: buffer[unchecked..<at])
+        unchecked = bad < 0 ? at : unchecked + bad
+        if bad >= 0 && (isWhole || at - unchecked > 3) {
+            at = unchecked
+            throw syntax("ill-formed UTF-8")
+        }
     }
 
     fn checkLength(_ count: Int, _ index: Int) throws(JsonStreamError) {

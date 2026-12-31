@@ -49,7 +49,7 @@ fn aFileIsServedWithItsTypeAndValidators() async throws {
     let css = await get(app, "/site.css")
     expect(css.status == .ok && css.contentType == "text/css; charset=utf-8")
     expect(css.headers["Last-Modified"] == "Thu, 01 Jan 1970 00:00:00 GMT" && css.headers["Accept-Ranges"] == "bytes")
-    expect(css.headers["ETag"] == "\"13-0\"" && css.headers["Content-Length"] == "19")
+    expect(css.headers["ETag"] == "\"13-0.0\"" && css.headers["Content-Length"] == "19")
     expect(try await css.body.text() == "body { color: red }")
     let head = await get(app, "/site.css", method: .head)
     expect(head.status == .ok && head.headers["Content-Length"] == "19" && try await head.body.bytes().isEmpty)
@@ -186,8 +186,15 @@ fn ifRangeServesTheRangeOnlyOfTheSameFile() async throws {
     expect((await get(app, "/docs/guide.txt", [HttpField("Range", "bytes=0-1"), HttpField("If-Range", "Thu, 01 Jan 1970 00:00:00 GMT")])).status == .partialContent)
     expect((await get(app, "/docs/guide.txt", [HttpField("Range", "bytes=0-1"), HttpField("If-Range", "Fri, 02 Jan 1970 00:00:00 GMT")])).status == .ok)
     expect((await get(app, "/docs/guide.txt", [HttpField("Range", "bytes=0-1"), HttpField("If-Range", "garbage")])).status == .ok)
-    let head = await get(app, "/docs/guide.txt", [HttpField("Range", "bytes=0-1")], method: .head)
-    expect(head.status == .partialContent && try await head.body.bytes().isEmpty)
+}
+
+@test(arguments: ["bytes=0-1", "bytes=-3", "bytes=100-"])
+async fn aHeadIsOfTheWholeFileWhateverItsRange(_ range: String) throws {
+    for fields in [[HttpField("Range", range)], [HttpField("Range", range), HttpField("If-Range", "\"old\"")]] {
+        let head = await get(files(), "/docs/guide.txt", fields, method: .head)
+        expect(head.status == .ok && head.headers["Content-Length"] == "10" && head.headers["Content-Range"] == none)
+        expect(head.headers["Accept-Ranges"] == "bytes" && try await head.body.bytes().isEmpty)
+    }
 }
 
 @test
@@ -223,7 +230,7 @@ fn mediaTypesAreKnownByExtension(_ name: String, _ media: String) {
 fn assetsAreServedFingerprintedAndCompressed() async throws {
     let text = "body { margin: 0 } ".repeated(40)
     let files = InMemoryFileSystem([
-        "www/css/site.css": text, "www/img/logo.png": "png", "www/LICENSE": "free", "www/.hidden/x.css": "x", "www/app.js.gz": "old", "www/tiny.css": "a{}",
+        "www/css/site.css": text, "www/img/logo.png": "png", "www/LICENSE": "free", "www/.hidden/x.css": "x", "www/tiny.css.gz": "old", "www/tiny.css": "a{}",
     ])
     let assets = try StaticAssets.scan(files, root: "www", requestPath: "/assets")
     expect(assets.count == 3)
@@ -396,7 +403,7 @@ fn aFileOnDiskIsReadAsItIsSentAndOnlyWhereItIs() async throws {
     app.use(StaticFileMiddleware(files, root: temp.path))
     let etag = (await get(app, "/digits.txt", method: .head)).headers["ETag"]!
     let unread: (HttpField, HttpMethod, Int)[] = [
-        (HttpField("Accept", "*/*"), .head, 200), (HttpField("Range", "bytes=0-0"), .head, 206), (HttpField("If-None-Match", etag), .get, 304),
+        (HttpField("Accept", "*/*"), .head, 200), (HttpField("Range", "bytes=0-0"), .head, 200), (HttpField("If-None-Match", etag), .get, 304),
         (HttpField("If-Modified-Since", "Fri, 31 Dec 2100 00:00:00 GMT"), .get, 304), (HttpField("If-Match", "\"other\""), .get, 412),
         (HttpField("Range", "bytes=10-"), .get, 416),
     ]
@@ -575,4 +582,54 @@ fn theDisksRootIsServedAsAsked() async throws {
     let app = WebApplication()
     app.use(StaticFileMiddleware(root: drive + "/", options: options))
     expect(try await (await get(app, whole.slice(from: drive.count, to: whole.count))).body.text() == "open")
+}
+
+// Two contents of one size, written within a second.
+@test
+async fn aFileWrittenTwiceInASecondHasTwoTags() throws {
+    let time = Atomic(100)
+    let disk = InMemoryFileSystem(["www/a.txt": "one"], now: { .fromUnixMilliseconds(5_000 + time.load()) })
+    let app = WebApplication()
+    app.use(StaticFileMiddleware(disk, root: "www"))
+    let old = await get(app, "/a.txt")
+    time.store(200)
+    try disk.write("www/a.txt", "two")
+    let new = await get(app, "/a.txt")
+    expect(old.headers["Last-Modified"] == new.headers["Last-Modified"] && old.headers["ETag"] != new.headers["ETag"])
+    let again = await get(app, "/a.txt", [HttpField("If-None-Match", old.headers["ETag"]!)])
+    expect(again.status == .ok && try await again.body.text() == "two")
+    let part = await get(app, "/a.txt", [HttpField("Range", "bytes=1-"), HttpField("If-Range", old.headers["ETag"]!)])
+    expect(part.status == .ok && try await part.body.text() == "two")
+}
+
+@test
+async fn anArchiveIsAnAssetAndACompressedCopyIsNot() throws {
+    let disk = InMemoryFileSystem([
+        "www/site.css": "a { }", "www/site.css.gz": "copy", "www/d/data.tar.gz": "tar", "www/data.gz": "data", "www/data.gz.gz": "twice", "www/dir.txt/x.css": "b { }",
+        "www/dir.txt.gz": "dir",
+    ])
+    let app = WebApplication()
+    let assets = try StaticAssets.scan(disk, root: "www")
+    app.use(assets)
+    expect(assets.count == 5 && assets.asset("site.css.gz") == none && assets.asset("data.gz.gz") == none)
+    for (path, text) in [("/site.css", "a { }"), ("/d/data.tar.gz", "tar"), ("/data.gz", "data"), ("/dir.txt.gz", "dir")] {
+        let response = await get(app, path)
+        expect(response.status == .ok && try await response.body.text() == text)
+    }
+}
+
+@test
+async fn aFileIsNotServedAtItsPathWithASlashAfterIt() throws {
+    let assets = WebApplication()
+    let scanned = try StaticAssets.scan(site(), root: "www")
+    assets.use(scanned)
+    for app in [files(), assets] {
+        expect((await get(app, "/site.css")).status == .ok && (await get(app, "/docs//guide.txt")).status == .ok)
+        for path in ["/site.css/", "/site.css//", "/docs/guide.txt/"] {
+            expect((await get(app, path)).status == .notFound)
+        }
+    }
+
+    expect((await get(assets, scanned.url("site.css")! + "/")).status == .notFound)
+    expect((await get(files(), "/")).status == .ok)
 }

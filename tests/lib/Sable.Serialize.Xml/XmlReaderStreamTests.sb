@@ -685,3 +685,237 @@ fn aStreamsElementIsReadOnlyAtItsStart() async {
     expect(await expectThrows(XmlStreamError.self) { _ = try await XmlReader.streaming().element(from: from) }?.description().contains(reason) == true)
     expect(await expectThrows(XmlStreamError.self) { _ = try await XmlReader.streaming().elementText(from: from) }?.description().contains(reason) == true)
 }
+
+// The nodes of the bytes, whichever way they are given.
+fn everyWay(_ bytes: U8[]) -> String[] {
+    let read = whole(bytes)
+    for size in [1, 3, 1000] {
+        let cut = pieces(bytes, size)
+        expect(cut.last == read.last && (cut.count == read.count || read.count == 1), "\(size): \(cut) is not \(read)")
+    }
+
+    return read
+}
+
+// Only `<?xml` and white space start a declaration (XML 1.0 §2.8), and only
+// the word outside quotes, after white space and before '=', is its encoding
+// (§4.3.3).
+@test(arguments: [
+    ("<?xml-stylesheet href='a.xsl' title='encoding: \"x\"'?><a>é</a>", ["ProcessingInstruction 1:1 xml-stylesheet {} 'href='a.xsl' title='encoding: \"x\"''", "StartElement 1:54 a {} ''", "Text 1:57  {} 'é'", "EndElement 1:58 a {} ''"]),
+    ("<?xml-stylesheet encoding='iso-8859-1'?><a>é</a>", ["ProcessingInstruction 1:1 xml-stylesheet {} 'encoding='iso-8859-1''", "StartElement 1:41 a {} ''", "Text 1:44  {} 'é'", "EndElement 1:45 a {} ''"]),
+    ("<?xml version='1.0' encoding \t=\n 'utf8'?><a>é</a>", ["Declaration 1:1  {} '' utf8", "StartElement 2:10 a {} ''", "Text 2:13  {} 'é'", "EndElement 2:14 a {} ''"]),
+    ("<?xml version=' encoding=\"latin1\"'?><a/>", ["error line 1, column 35: the version  encoding=\"latin1\", where 1.0 is wanted"]),
+    ("<?xml version='1.0' xencoding='latin1'?><a>é</a>", ["error line 1, column 21: '?>' is wanted to end the declaration"]),
+])
+fn onlyADeclarationSaysTheEncoding(_ text: String, _ expected: String[]) {
+    assertEqual(everyWay(utf8(text)), expected)
+}
+
+// The bytes, the last of them bad, are read alike all at once and in pieces:
+// a name of UTF-8 with a mark or without, an error's place past the mark, and
+// UTF-16 with no mark, told by the zero beside the first '<'.
+@test
+fn anEncodingIsToldAlikeOfBytesAndOfPieces() {
+    assertEqual(everyWay([0xEF, 0xBB, 0xBF, 0x3C, 0x61, 0x3E, 0xFF, 0x3C, 0x2F, 0x61, 0x3E]).last, "error ill-formed UTF-8 at byte 6")
+    assertEqual(everyWay(utf8("\u{FEFF}<?xml version='1.0' encoding='utf8'?><a>é</a>")).count, 4)
+    let marked = utf16("<é>x</é>")
+    var little: U8[] = []
+    little.append(contentsOf: marked[2..<marked.count])
+    var big: U8[] = []
+    for i in 0..<little.count / 2 {
+        big.append(little[i * 2 + 1])
+        big.append(little[i * 2])
+    }
+
+    for bytes in [marked, little, big] {
+        assertEqual(everyWay(bytes), ["StartElement 1:1 é {} ''", "Text 1:4  {} 'x'", "EndElement 1:5 é {} ''"])
+    }
+
+    assertEqual((try! XmlReader(bytes: little)).encoding, "UTF-16LE")
+    assertEqual((try! XmlReader(bytes: big)).encoding, "UTF-16BE")
+}
+
+// What the declaration says must be what the bytes are.
+@test(arguments: [
+    ("UTF-16", "none"),
+    ("utf-16le", "none"),
+    ("UTF-16BE", "error line 1, column 40: the encoding UTF-16BE, where the text is UTF-16LE"),
+    ("latin1", "error line 1, column 38: the encoding latin1, where the text is UTF-16LE"),
+])
+fn aDeclarationsEncodingIsTheBytes(_ name: String, _ expected: String) {
+    let read = everyWay(utf16("<?xml version='1.0' encoding='\(name)'?><a/>"))
+    assertEqual(read.last!.hasPrefix("error") ? read.last! : "none", expected)
+}
+
+// How many elements each ID finds in the document, its bytes cut there.
+fn found(_ ids: String[], _ bytes: U8[], cut: Int) throws -> String[] {
+    let reader = XmlReader.streaming()
+    try reader.append(bytes[0..<cut])
+    var kind = try reader.next()
+    if kind == none {
+        try reader.append(bytes[cut..<bytes.count])
+        try reader.finish()
+        let document = try XmlDocument.read(from: reader)
+        return try ids.map { try document.evaluate("count(id('\($0)'))").string }
+    }
+
+    return []
+}
+
+// Which attribute is an element's ID does not depend on where the DOCTYPE was
+// cut, and an attribute is what its first declaration says (XML 1.0 §3.3).
+@test
+fn aDocumentTypesIdsAreTheSameWhereverItIsCut() throws {
+    let bytes = utf8("<!DOCTYPE a [<!ATTLIST b r IDREF #IMPLIED s IDREFS '' k ID #IMPLIED><!ATTLIST c k CDATA ''><!ATTLIST c k ID #IMPLIED>]><a><b r='q' k='z'/><c k='y'/></a>")
+    for cut in 0..<bytes.count - "<a><b r='q' k='z'/><c k='y'/></a>".utf8Count {
+        assertEqual(try found(["z", "q", "y"], bytes, cut: cut), ["1", "0", "0"], "\(cut)")
+    }
+}
+
+// Gives as many bytes as it is asked for, and no more.
+final class AsyncBytes: AsyncReader {
+    let bytes: U8[]
+    var at: Int = 0
+
+    init(_ bytes: U8[]) {
+        self.bytes = bytes
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        var given: U8[] = []
+        while given.count < count && at < bytes.count {
+            given.append(bytes[at])
+            at += 1
+        }
+
+        return given
+    }
+}
+
+// A source asked for no bytes is asked for one: that it gives none is not the
+// document's end.
+@test(arguments: [0, -3])
+fn aSourceIsAskedForAByteAtLeast(_ count: Int) async throws {
+    let bytes = utf8("<a><b>1</b>x</a>")
+    var source = MemoryStream(bytes)
+    let reader = XmlReader.streaming()
+    var kinds: XmlNodeKind[] = []
+    while let kind = try reader.next(from: &source, upTo: count) {
+        if kind == .StartElement && reader.name == "b" {
+            try reader.skip(from: &source, upTo: count)
+        }
+
+        kinds.append(reader.kind)
+    }
+
+    assertEqual(kinds, [.StartElement, .EndElement, .Text, .EndElement])
+    let asked = AsyncBytes(bytes)
+    let other = XmlReader.streaming()
+    var again: XmlNodeKind[] = []
+    while let kind = try await other.next(from: asked, upTo: count) {
+        if kind == .StartElement && other.name == "b" {
+            try await other.skip(from: asked, upTo: count)
+        }
+
+        again.append(other.kind)
+    }
+
+    assertEqual(again, kinds)
+}
+
+// ---- Values to a stream and back ---------------------------------------------------
+
+@derive(Serializable, Equatable, Debug)
+struct Streamed {
+    @serialize(rename: "@name")
+    var name: String
+
+    var ports: Int[]
+}
+
+let streamed = Streamed(name: "é", ports: [80, 443])
+let streamedText = "<Streamed name=\"é\"><ports><item>80</item><item>443</item></ports></Streamed>"
+
+// A sink of a task's, which fails when it is told to.
+final class AsyncSink: AsyncWriter {
+    var bytes: U8[] = []
+    let fails: Bool
+
+    init(fails: Bool = false) {
+        self.fails = fails
+    }
+
+    fn write(_ bytes: U8[:]) async throws(IoError) {
+        if fails {
+            throw .Interrupted
+        }
+
+        self.bytes.append(contentsOf: bytes)
+    }
+}
+
+@test
+fn aValueIsWrittenToASinkAndReadFromASource() async throws {
+    assertEqual(try Xml.encodeBytes(streamed), utf8(streamedText))
+    assertEqual(try Xml.decode(Streamed.self, fromBytes: utf8(streamedText)), streamed)
+
+    var memory = MemoryStream([])
+    try Xml.write(streamed, to: &memory)
+    assertEqual(memory.bytes, utf8(streamedText))
+    var source = MemoryStream(memory.bytes)
+    assertEqual(try Xml.read(Streamed.self, from: &source), streamed)
+
+    let sink = AsyncSink()
+    try await Xml.write(streamed, to: sink, root: "s", XmlPrintOptions(declaration: true))
+    assertEqual(sink.bytes, utf8("<?xml version=\"1.0\" encoding=\"UTF-8\"?>" + streamedText.replacing("Streamed", with: "s")))
+    let half = sink.bytes.count / 2
+    let pieces = AsyncTrickle([U8[](sink.bytes[0..<half]), U8[](sink.bytes[half..<sink.bytes.count])])
+    assertEqual(try await Xml.read(Streamed.self, from: pieces), streamed)
+}
+
+// The bytes' encoding is what a reader finds it to be, the mark left out, in
+// a document with a DOCTYPE too, which is read twice.
+@test
+fn aValueIsDecodedFromBytesOfAnyEncoding() throws {
+    var utf16: U8[] = [0xFF, 0xFE]
+    for unit in "<!DOCTYPE a [<!ENTITY e 'é'>]><a>&e;</a>".utf16 {
+        utf16.append(U8(unit & 0xFF))
+        utf16.append(U8(unit >> 8))
+    }
+
+    assertEqual(try Xml.decode(String.self, fromBytes: utf16), "é")
+    var latin = utf8("<?xml version='1.0' encoding='ISO-8859-1'?><a>")
+    latin.append(0xE9)
+    latin.append(contentsOf: utf8("</a>"))
+    assertEqual(try Xml.decode(String.self, fromBytes: latin), "é")
+    assertEqual(try Xml.decode(String.self, fromBytes: utf8("\u{FEFF}<a>é</a>")), "é")
+    assertEqual(try Xml.decode(String.self, fromBytes: utf8("\u{FEFF}<!DOCTYPE a><a>é</a>")), "é")
+}
+
+@test
+fn whatFailsOfAValuesStreamIsSaid() async {
+    var source = MemoryStream(utf8("<s name=''><ports><item>x</item></ports></s>"))
+    do {
+        _ = try Xml.read(Streamed.self, from: &source)
+        expect(false)
+    } catch {
+        guard case .Value(let why) = error else {
+            expect(false, "\(error)")
+            return
+        }
+
+        assertEqual(error.description(), why.description())
+        assertEqual(why.description(), "$.ports[0]: 'x' is not an Int")
+    }
+
+    source = MemoryStream(utf8("<a><b></a>"))
+    expectThrows(saying: "line 1, column 7: </a> where </b> is wanted") { _ = try Xml.read(Int.self, from: &source) }
+    expectThrows(saying: "not XML: line 1, column 7: </a> where </b> is wanted") { _ = try Xml.decode(Int.self, fromBytes: utf8("<a><b></a>")) }
+    await expectThrows(saying: IoError.Interrupted.description()) { _ = try await Xml.read(Int.self, from: AsyncTrickle([utf8("<a>"), []])) }
+    await expectThrows(saying: IoError.Interrupted.description()) { try await Xml.write(1, to: AsyncSink(fails: true)) }
+
+    // Nothing is written of a value that cannot be.
+    var sink = MemoryStream([])
+    expectThrows(saying: "$: a noncharacter, which XML does not have") { try Xml.write("x\u{FFFF}", to: &sink) }
+    expect(sink.bytes.isEmpty)
+}

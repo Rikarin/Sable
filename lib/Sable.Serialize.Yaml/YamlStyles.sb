@@ -22,6 +22,12 @@ fn yamlCommentLines(_ text: String) throws(YamlError) -> String[] {
     return (text.contains('\r') ? text.replacing("\r\n", with: "\n").replacing("\r", with: "\n") : text).split('\n')
 }
 
+// A comment's line as it is written: after '# ', and as it is where it has a
+// '#' of its own.
+fn yamlCommentLine(_ text: String) -> String {
+    return text.isEmpty ? "#" : text.hasPrefix("#") ? text : "# " + text
+}
+
 // The style that can hold a scalar where it is: the event's own, or the
 // nearest to it.
 fn yamlStyle(_ event: YamlEvent, flow: Bool, key: Bool) -> YamlScalarStyle {
@@ -165,38 +171,52 @@ fn yamlDoubleQuoted(_ value: String) -> String {
     }
 }
 
-// A whole tag as it is written: '!!str', '!local', '!' or '!<uri>'.
-fn yamlTagText(_ tag: String) -> String {
-    let core = "tag:yaml.org,2002:"
+// A whole tag as it is written: '!!str', '!local', '!' or '!<uri>', or with
+// a handle of the document's own %TAG directives, which are handles to
+// prefixes. A character the form does not have is escaped.
+fn yamlTagText(_ tag: String, _ handles: [String: String] = [:]) -> String {
     if tag == "!" {
         return tag
     }
 
-    var text = ""
-    var rest = tag
-    var strict = true
-    if tag.hasPrefix("!") {
-        text = "!"
-        rest = tag.slice(1, tag.count)
-    } else if tag.hasPrefix(core) && tag.count > core.count {
-        text = "!!"
-        rest = tag.slice(core.count, tag.count)
-    } else {
-        text = "!<"
-        strict = false
+    // The handle whose prefix is the longest of the tag's, and of two the
+    // shorter one.
+    var handle = ""
+    var prefix = ""
+    let consider = { (name: String, lead: String) in
+        let longer = lead.utf8Count > prefix.utf8Count || lead.utf8Count == prefix.utf8Count && (name.utf8Count < handle.utf8Count || name.utf8Count == handle.utf8Count && name < handle)
+        if tag.utf8Count > lead.utf8Count && tag.hasPrefix(lead) && longer {
+            handle = name
+            prefix = lead
+        }
     }
 
+    for (name, lead) in handles {
+        consider(name, lead)
+    }
+
+    if handles["!"] == none {
+        consider("!", "!")
+    }
+
+    if handles["!!"] == none {
+        consider("!!", "tag:yaml.org,2002:")
+    }
+
+    let whole = handle.isEmpty
     var written: U8[] = []
-    written.append(utf8: text)
-    for b in rest.utf8 {
-        if b != 0x25 && yamlIsTagChar(b) || !strict && yamlIsUriChar(b) {
+    written.append(utf8: whole ? "!<" : handle)
+    let bytes = tag.utf8
+    for i in prefix.utf8Count..<bytes.count {
+        let b = bytes[i]
+        if b != 0x25 && (whole ? yamlIsUriChar(b) : yamlIsTagChar(b)) {
             written.append(b)
         } else {
             written.append(utf8: "%" + yamlHex(Int(b), 2))
         }
     }
 
-    if !strict {
+    if whole {
         written.append(0x3E)
     }
 
@@ -219,5 +239,38 @@ fn yamlFloatText(_ value: F64) -> String {
 }
 
 fn yamlFloatText(digits text: String) -> String {
-    return yamlTypeOf(text) == .Int ? text + ".0" : text
+    return yamlTypeOf(text) == .Int ? text + ".0" : yamlWithPoint(text)
+}
+
+// A number in JSON's grammar that YAML 1.1 reads as one too: with an exponent,
+// its float has a point, and the exponent a sign.
+fn yamlWithPoint(_ text: String) -> String {
+    let bytes = text.utf8
+    var i = 0
+    var point = false
+    while i < bytes.count && bytes[i] != 0x65 && bytes[i] != 0x45 {
+        point = point || bytes[i] == 0x2E
+        i += 1
+    }
+
+    if i + 1 >= bytes.count {
+        return text
+    }
+
+    let signed = bytes[i + 1] == 0x2B || bytes[i + 1] == 0x2D
+    if point && signed {
+        return text
+    }
+
+    var written: U8[] = []
+    written.append(utf8: text, from: 0, to: i)
+    written.append(utf8: point ? "e" : ".0e")
+    if !signed {
+        written.append(0x2B)
+    }
+
+    written.append(utf8: text, from: i + 1, to: bytes.count)
+    unsafe {
+        return .fromUtf8Unchecked(written)
+    }
 }

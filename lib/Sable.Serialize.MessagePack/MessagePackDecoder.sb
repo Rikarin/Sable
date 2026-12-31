@@ -5,9 +5,16 @@ import Sable.Time
 
 /// The Decoder that reads MessagePack, as MessagePackEncoder writes it: a
 /// value of an indexed document, at a path (`$.items[3].name`) that every
-/// error names. A map's keys are strings, or integers, which are read as
-/// their digits; a struct may be an array of its fields' values; a timestamp reads as the string a UtcDateTime is in other
-/// formats, too. What `MessagePack.decode` uses.
+/// error names. A map's keys are strings, or integers; a struct may be an
+/// array of its fields' values; a timestamp reads as the string a UtcDateTime
+/// is in other formats, too. What `MessagePack.decode` uses.
+///
+/// An integer key goes by its digits wherever keys are names: `field("5")`
+/// finds the integer key 5, and a dictionary has it as "5". A map may have
+/// the text "5" beside it, another key: `field("5")` is the text then, and
+/// `decodeMap()`, so a dictionary or whatever else reads the map whole, is an
+/// error rather than one value for the two. A field that has a number
+/// (`FieldKey`, `@serialize(key: 5)`) is the integer key alone.
 ///
 /// ```sable
 /// let root = try! MessagePackDecoder.parse([0x81, 0xA1, 0x61, 0x92, 0x01, 0xC0])
@@ -268,9 +275,10 @@ public final class MessagePackDecoder: Decoder {
 
     // The value as it is, which is there; of a map, without the keys left
     // out (`excluding(_:)`).
-    fn wholeValue() -> MessagePackValue {
+    fn wholeValue() throws(SerializeError) -> MessagePackValue {
         scope?.readWhole()
         if let scope = scope, scope.leavesOut && holds(.Map) {
+            try requireDistinctNames()
             var rest: MessagePackEntry[] = []
             let end = document.afters[node]
             var child = node + 1
@@ -344,17 +352,26 @@ public final class MessagePackDecoder: Decoder {
     // ---- Maps and structs ----------------------------------------------------
 
     /// The map's entries, in order, a key's that is there twice too, of
-    /// which the last counts; a key that is neither a string nor an
-    /// integer is an error.
+    /// which the last counts. An integer key is its digits: a map that has it
+    /// and the text of them is an error, as is a key that is neither a string
+    /// nor an integer.
     public fn decodeMap() throws(SerializeError) -> DecodedMember<MessagePackDecoder>[] {
         try expect(.Map, "a map")
         var all: DecodedMember<MessagePackDecoder>[] = []
+        var texts = 0
+        var integers = 0
         let end = document.afters[node]
         var child = node + 1
         while child < end {
             let value = document.afters[child]
             guard let name = document.name(child) else {
                 throw invalid("a key is neither a string nor an integer")
+            }
+
+            if document.kind(child) == .String {
+                texts += 1
+            } else {
+                integers += 1
             }
 
             if !excludes(name) {
@@ -364,7 +381,18 @@ public final class MessagePackDecoder: Decoder {
             child = document.afters[value]
         }
 
+        if texts > 0 && integers > 0 {
+            try requireDistinctNames()
+        }
+
         return all
+    }
+
+    // Throws where an integer key and a text key of the map have one name.
+    fn requireDistinctNames() throws(SerializeError) {
+        if let name = document.sharedName(node) {
+            throw invalid("the key '\(name)' is there as an integer and as text")
+        }
     }
 
     /// Throws unless the value is a map, or an array of the fields' values.
@@ -378,10 +406,15 @@ public final class MessagePackDecoder: Decoder {
     }
 
     /// The value of the last entry of that key, as a Dictionary has it too,
-    /// or a missing decoder when the map has none (or this is not a map).
+    /// or a missing decoder when the map has none (or this is not a map). The
+    /// digits of an integer name that key, where no text is them.
     public fn field(_ key: String) -> MessagePackDecoder {
         if holds(.Map) && !excludes(key) {
-            let value = document.find(key, in: node)
+            var value = document.find(key, in: node)
+            if value < 0 {
+                value = document.findInteger(named: key, in: node)
+            }
+
             if value >= 0 {
                 return MessagePackDecoder(document, value, parent: self, key: key, index: -1, scope: scope?.member(key))
             }
@@ -395,7 +428,7 @@ public final class MessagePackDecoder: Decoder {
     var isArrayStruct: Bool => holds(.Array) && !(document.tried == node && document.structs == .Maps) && !(scope?.leavesOut ?? false)
 
     /// The value of the last entry of that number, an integer, where the key
-    /// has one; the text of its digits is another key. In an array, the
+    /// has one: the text of its digits is another key. In an array, the
     /// element in the key's place.
     public fn field(_ key: FieldKey) -> MessagePackDecoder {
         if let place = key.place, isArrayStruct {

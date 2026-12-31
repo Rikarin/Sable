@@ -1522,7 +1522,13 @@ try plugin.unload()     // PluginError.InUse while any of its objects is alive
 - *The program has its own tables.* Built with `--plugin-host` it has the
   witness tables of its types for each protocol of its own modules, cast to in
   its code or not, as a plugin may cast its values to any: what the plugin's
-  code would look up in its own tables would go with it.
+  code would look up in its own tables would go with it. Of the standard
+  library's protocols it has those tables for the ones a `--shared` module's
+  interface names, in a declaration's type, among what a type conforms to or
+  in an alias (`public alias Shown = any Formattable`), since tables for all
+  of them would make every program larger. A cast of the plugin's to another
+  of them may miss the program's value, and is a warning as the plugin is
+  built (S3692).
 - *While other threads run.* The registries (runtime/objects.c) are read
   with no lock: a block of records is only added to past its count, and
   replaced whole where it grows or loses an image's, the old one freed once
@@ -2159,7 +2165,9 @@ Sable.Serialize.Xml XML 1.0 and Namespaces 1.0: XmlReader (a node at a
                     XPath 1.0 (XPath, XPathNode, XPathValue: every axis
                     and core function), XmlEncoder and XmlDecoder
                     (fields as elements, `@name` attributes, `#text`),
-                    Xml.encode/decode; XmlReader.streaming, which reads a
+                    Xml.encode/decode, as text or bytes, to a Writer and
+                    from a Reader (`write(_:to:)`, `read(_:from:)`), sync
+                    and async; XmlReader.streaming, which reads a
                     document from a Reader or an AsyncReader as its bytes
                     come; XML Schema 1.0 (XmlSchemaSet: documents checked
                     against schemas added to it, none fetched; no
@@ -6192,7 +6200,8 @@ value: each method that changes one takes it and gives it as it is saved.
    with `Throttled` before anything is checked where it failed too often. The
    password is checked by the `PasswordHasher` (Argon2id, or PBKDF2 where FIPS
    asks for it; a hash of older parameters, .NET Identity's too, is checked and
-   made anew). A wrong one is `Failed`, the same for a user who is not
+   made anew), in Unicode's NFC, so that an accent may be typed either way. A
+   wrong one is `Failed`, the same for a user who is not
    there, and counts towards the `Lockout`, which answers `LockedOut` until its
    time is over. A user who may not sign in yet, whose address is to be
    confirmed first (`requireConfirmedEmail`), is `NotAllowed`.
@@ -8358,6 +8367,13 @@ map, worked out as the map is written, while a field's key is part of the type,
 known as it is compiled. What they write is the same, though, so a `[Int: V]`
 reads a struct of numbered fields, and the struct what a `[Int: V]` wrote.
 
+Where a key is a name, an integer key of CBOR or MessagePack goes by its digits: a
+`[String: V]` has the key 5 as `"5"`, and a field `@serialize(rename: "5")` reads it,
+though what it writes is the text. The integer 5 and the text `"5"` are still two
+keys, which a map may both have: the field is the text then, and a dictionary, or
+whatever else reads the map whole, throws `InvalidValue` rather than keep one of the
+two values. A `CborValue` or a `MessagePackValue` keeps them apart.
+
 MessagePack has a second form of a struct, an array of its fields' values with no
 keys, which rmp-serde and MessagePack-CSharp write unless told otherwise:
 `MessagePack.encode(value, structs: .Arrays)`, read by `MessagePack.decode` as it
@@ -8386,7 +8402,9 @@ flattened is anything written as a struct or a map — a derived struct, an
 internally or adjacently tagged union, a dictionary, a type parameter's value,
 which is asked as it is encoded — and a field of another type, or one that
 would write a key twice, is an error where it is declared (S3071), as are two
-fields or two cases of one key. A key that
+fields or two cases of one key. A type parameter's value that is written as
+anything else, an externally tagged union's case among it, is `InvalidValue` as
+it is encoded, since nothing could read it back. A key that
 only the value tells — a dictionary's, or a type parameter's field — that the
 struct around it has too is `InvalidValue` as it is encoded, in every format:
 a map of keys from outside cannot replace the struct's own fields.
@@ -8403,7 +8421,8 @@ base64 string, a `Duration` its whole nanoseconds and a `UtcDateTime` an ISO
 (`"2026-11-17"`), a `TimeOfDay` (`"09:05:03"`) and a `LocalDateTime`
 (`"2026-11-17T09:05:03"`) are ISO 8601's strings with no offset, an
 `OffsetDateTime` one with its offset, and a `ZonedDateTime` RFC 9557's, with
-its time zone after it.
+its time zone after it; a year that is not from 0 to 9999, which RFC 3339 has no
+form of, is refused in all of them, written and read.
 
 Bytes are a `U8[]`, wherever one is: a field, in an optional, an array or a
 dictionary. CBOR and MessagePack write its bytes, YAML `!!binary`, and JSON,

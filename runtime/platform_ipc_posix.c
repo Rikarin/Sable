@@ -1115,6 +1115,13 @@ static int connections_list(int protocol, PlatformConnection **rows) {
         snprintf(path, sizeof path, "/proc/net/%s%s", protocol == 6 ? "tcp" : "udp", six ? "6" : "");
         FILE *file = fopen(path, "rb");
         if (file == NULL) {
+            // With no descriptor left, the family is not missing.
+            if (proc_wanting(errno)) {
+                int code = errno;
+                free(inodes);
+                return ipc_fail_with(code);
+            }
+
             failure = failure != 0 ? failure : errno;
             continue;
         }
@@ -1180,11 +1187,12 @@ static int connections_list(int protocol, PlatformConnection **rows) {
 
 // UDP's counters of IPv6, which the kernel keeps apart in /proc/net/snmp6, a
 // name and its value a line, added to IPv4's. (TCP's are of both already.)
-static void protocol_counters_six(int64_t counters[8]) {
+// False where it could not be read for want of a descriptor.
+static bool protocol_counters_six(int64_t counters[8]) {
     static const char *const wanted[] = { "Udp6InDatagrams", "Udp6OutDatagrams", "Udp6NoPorts", "Udp6InErrors" };
     FILE *file = fopen("/proc/net/snmp6", "r");
     if (file == NULL) {
-        return;
+        return !proc_wanting(errno);
     }
 
     char line[256], name[64];
@@ -1202,6 +1210,7 @@ static void protocol_counters_six(int64_t counters[8]) {
     }
 
     fclose(file);
+    return true;
 }
 
 // The value under the name in /proc/net/snmp's lines of the protocol: a
@@ -1249,8 +1258,9 @@ static bool protocol_counters(int protocol, int64_t counters[8]) {
         value = strtok_r(NULL, " \n", &value_state);
     }
 
-    if (protocol != 6) {
-        protocol_counters_six(counters);
+    if (protocol != 6 && !protocol_counters_six(counters)) {
+        ipc_fail();
+        return false;
     }
 
     return true;
@@ -1558,13 +1568,23 @@ static bool diagnostics_write(intptr_t connection, const char *bytes, size_t siz
 #ifdef MSG_NOSIGNAL
     flags |= MSG_NOSIGNAL;
 #endif
+    int64_t until = sable_time_monotonic() + (int64_t)milliseconds * 1000000;
     while (size > 0) {
-        if (!diagnostics_ready(connection, POLLOUT, milliseconds)) {
+        // Counted from the last byte taken, not from each look: where 'poll'
+        // says that there is room and 'send' that there is none, as two buffers
+        // are asked, the looks alone would never end.
+        int64_t left = until - sable_time_monotonic();
+        if (left <= 0 || !diagnostics_ready(connection, POLLOUT, (int)((left + 999999) / 1000000))) {
             return false;
         }
 
         ssize_t sent = send((int)connection, bytes, size, flags);
-        if (sent < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+        if (sent < 0 && errno == EINTR) {
+            continue;
+        }
+
+        if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            poll(NULL, 0, 1);
             continue;
         }
 
@@ -1574,6 +1594,7 @@ static bool diagnostics_write(intptr_t connection, const char *bytes, size_t siz
 
         bytes += sent;
         size -= (size_t)sent;
+        until = sable_time_monotonic() + (int64_t)milliseconds * 1000000;
     }
 
     return true;

@@ -625,3 +625,97 @@ fn everyByteToEscapeAtEveryPlaceFromEveryStartIsEscapedAsAByteLoopDoes() {
         }
     }
 }
+
+/// Documents that are equal have one canonical text, whichever way they are
+/// written.
+@test(arguments: [
+    ("[-0, 1]", "[0,1]", "[0,1]"), ("-0.0", "0", "0"), ("-0e5", "0.00", "0"), ("1e2", "100", "100"), ("1e400", "10e399", "1e+400"),
+    (#"{"b": 1, "a": -0}"#, #"{"a": 0, "b": 1.0}"#, #"{"a":0,"b":1}"#), ("-0.5", "-5e-1", "-0.5"),
+])
+fn equalDocumentsHaveOneCanonicalText(_ one: String, _ other: String, _ text: String) throws {
+    let values = [try JsonValue.parse(one), try JsonValue.parse(other)]
+    expect(values[0] == values[1])
+    for value in values {
+        assertEqual(value.text(options: canonical()), text)
+        assertEqual(try Json.encode(value, options: canonical()), text)
+    }
+}
+
+@test
+fn onlyCanonicalTextLosesTheSignOfZero() throws {
+    assertEqual((try JsonValue.parse("[-0]")).text(), "[-0]")
+    assertEqual(try Json.encode([-0.0]), "[-0.0]")
+    assertEqual(try Json.encode([-0.0, 0.0, -1.5], options: canonical()), "[0,0,-1.5]")
+    assertEqual(try Json.encode([F32(-0.0)], options: canonical()), "[0]")
+    for (number, wanted) in [("-0.00", "0"), ("-0e9", "0"), ("-0.01", "-0.01"), ("-10", "-10"), ("0.0", "0.0")] {
+        let encoder = JsonEncoder(options: canonical())
+        try encoder.encodeNumber(text: number)
+        assertEqual(encoder.text(), wanted)
+    }
+}
+
+/// A sink of either kind that fails as often as it is told, and then keeps
+/// what it is given.
+final class Failing: AsyncWriter {
+    var failures: Int
+    var taken: U8[][] = []
+
+    init(failures: Int) {
+        self.failures = failures
+    }
+
+    fn take(_ bytes: U8[:]) throws(IoError) {
+        if failures > 0 {
+            failures -= 1
+            throw .TimedOut
+        }
+
+        taken.append(bytes.toArray())
+    }
+
+    fn write(_ bytes: U8[:]) async throws(IoError) {
+        try take(bytes)
+    }
+
+    fn flush() async throws(IoError) { }
+}
+
+struct FailingWriter: Writer {
+    let sink: Failing
+
+    mutating fn write(_ bytes: U8[:]) throws(IoError) {
+        try sink.take(bytes)
+    }
+
+    mutating fn flush() throws(IoError) { }
+}
+
+@test
+fn aFailedFlushLeavesWhatWasWrittenPending() async throws {
+    let waiting = Failing(failures: 2)
+    var sink = FailingWriter { sink: Failing(failures: 2) }
+    var one = JsonWriter()
+    var other = JsonWriter()
+    one.writeBeginArray()
+    other.writeBeginArray()
+    for i in [12345, 6] {
+        one.writeInt(i)
+        other.writeInt(i)
+        await expectThrows(IoError.TimedOut) { try await one.flush(to: waiting) }
+        expectThrows(IoError.TimedOut) { try other.flush(to: &sink) }
+        assertEqual(one.toString(), i == 6 ? "[12345,6" : "[12345")
+        assertEqual(other.toString(), one.toString())
+        assertEqual(one.writtenCount, one.pendingCount)
+        assertEqual(other.writtenCount, one.writtenCount)
+    }
+
+    one.writeEndArray()
+    other.writeEndArray()
+    try await one.flush(to: waiting)
+    try await waiting.flush()
+    try other.flush(to: &sink)
+    assertEqual(waiting.taken.map({ $0.toString() }), ["[12345,6]"])
+    assertEqual(sink.sink.taken.map({ $0.toString() }), ["[12345,6]"])
+    assertEqual(one.pendingCount, 0)
+    assertEqual(one.writtenCount, 9)
+}

@@ -329,6 +329,10 @@ extension Binder {
 
         if let literal = LiteralPatternSyntax.cast(node) {
             let before = diagnosticBag.items.count + diagnosticBag.suppressedErrors
+            if core.isSubstring(inputType), let type = literalType(literal), type.equals(core.string), !Parser.hasInterpolation(literal.token.green) {
+                return comparedPattern(node, inputType, BoundLiteral(node, type, literal.token.green.value.map { LiteralValue.Token($0) }), literal.token, kind, symbol)
+            }
+
             let written = bindLiteralPattern(literal, inputType)
 
             // A number's or a Char's is compared as it is; another type's
@@ -480,6 +484,12 @@ extension Binder {
             }
 
             return BoundUnionMemberPattern(pattern.node, inputType, member, bindLiteralPattern(pattern, member))
+        }
+
+        // A piece of a string is a type of its own, whose '==' with a String
+        // compares the text of both and copies neither.
+        if let type = written, type.equals(core.string), core.isSubstring(inputType) {
+            return comparedPattern(pattern.node, inputType, BoundLiteral(pattern.node, type, token.green.value.map { LiteralValue.Token($0) }), token)
         }
 
         if let type = written, !inputType.isError && !conversions.hasImplicitConversion(type, inputType, sourceIsLiteral: true) {
@@ -971,7 +981,8 @@ extension Binder {
         let subject = asAskedBy(asked, asRead(bindExpression(syntax.expression)))
         var arms: BoundMatchArm[] = []
 
-        var given = GivenValues(expectedType)
+        let waits = waitsForType(syntax.node)
+        var given = GivenValues(expectedType, holdsNone: !dropsValue && Binder.mayBeNone(syntax.node))
         var sawValue = false
 
         // What the arms so far have left of the subject: a bare binding binds
@@ -1020,11 +1031,9 @@ extension Binder {
                     if value.type.equals(core.never) {
                         body = value
                     } else {
-                        let wanted = given.type ?? value.type
-                        given.type = wanted
                         sawValue = true
 
-                        if !value.type.equals(wanted) {
+                        if let wanted = given.type, !value.type.equals(wanted) {
                             // An array literal bends as a number does: '[1, 0]'
                             // is the 'F64[2]' wanted.
                             if conversions.hasImplicitConversion(value.type, wanted, sourceIsLiteral: Binder.isLiteral(value)) {
@@ -1090,7 +1099,7 @@ extension Binder {
 
         var type: TypeSymbol = core.void
         if sawValue {
-            type = given.type ?? core.void
+            type = given.result(otherwise: core.void)
         } else if leaves {
             type = core.never
         }
@@ -1114,7 +1123,7 @@ extension Binder {
         }
 
         checkExhaustive(bound)
-        return sawValue ? finishGiven(bound, given) : bound
+        return sawValue ? finishGiven(bound, given, waits: waits) : bound
     }
 
     /// A pattern that compares by the program's own '==' may have run what a

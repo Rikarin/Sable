@@ -561,7 +561,7 @@ fn layout(_ png: U8[]) -> (U8, U8, Bool) {
     ([0, 255], 1),
     ([0, 85, 170, 255], 2),
     ([0, 17, 34, 255], 4),
-    ([0, 17, 18], 8),
+    ([0, 17, 18, 19, 20], 8),
 ])
 fn grayIsWrittenAtTheFewestBitsItsValuesAllow(_ values: U8[], _ depth: U8) throws(ImageError) {
     let img = Image(width: 13, height: 3) { x, y in L8(value: values[(x + y) % values.count]) }
@@ -594,9 +594,9 @@ fn fewColorsAreWrittenThroughAPalette() throws(ImageError) {
 
 @test
 fn aPaletteIsNotWrittenWhereItIsLarger() throws(ImageError) {
-    // Of 257 colors, and of 1 pixel: as they are.
+    // Of 257 colors, and of 1 pixel: as RGB.
     let wide = Image(width: 257, height: 1) { x, y in Rgba8(r: U8(x % 256), g: U8(x / 256), b: 0, a: 255) }
-    expect(layout(Png.encode(wide)) == (8, 6, false))
+    expect(layout(Png.encode(wide)) == (8, 2, false))
     expect(try Png.decode(Png.encode(wide)) as Image<Rgba8> == wide)
     let one = Image(width: 1, height: 1, fill: Rgb8(r: 1, g: 2, b: 3))
     expect(layout(Png.encode(one)) == (8, 2, false))
@@ -608,8 +608,8 @@ fn aPaletteIsNotWrittenWhereItIsLarger() throws(ImageError) {
 fn imageInfoReadsHeadersAlone() throws(ImageError) {
     let rgba = Image(width: 7, height: 5) { x, y in Rgba8(r: U8(x * 30), g: U8(y * 40), b: U8(x * y), a: U8(x * 20)) }
     expect(try ImageInfo.read(Qoi.encode(rgba)) == ImageInfo(width: 7, height: 5, format: .Qoi, bitDepth: 8, hasAlpha: true))
-    expect(try ImageInfo.read(Bmp.encode(rgba)) == ImageInfo(width: 7, height: 5, format: .Bmp, bitDepth: 8, hasAlpha: true))
-    expect(try ImageInfo.read(Png.encode(Image<Rgba16>(converting: rgba))) == ImageInfo(width: 7, height: 5, format: .Png, bitDepth: 16, hasAlpha: true, png: PngInfo(colorType: 6, interlaced: false)))
+    expect(try ImageInfo.read(Bmp.encode(rgba)) == ImageInfo(width: 7, height: 5, format: .Bmp, bitDepth: 8, hasAlpha: true, resolution: ImageResolution(horizontal: 2835, vertical: 2835, unit: .Meter)))
+    expect(try ImageInfo.read(Png.encode(Image<Rgba16>(converting: rgba))) == ImageInfo(width: 7, height: 5, format: .Png, bitDepth: 8, hasAlpha: true, png: PngInfo(colorType: 6, interlaced: false)))
     expect(try ImageInfo.read(bitmap(2, 1, 16, rows: [0, 0, 0, 0])).bitDepth == 5)
     expect(try ImageInfo.read(bitmap(1, 1, 16, compression: 3, masks: [0xF800, 0x07E0, 0x001F], rows: [0, 0, 0, 0])).bitDepth == 6)
     // A key, of gray or of color, is alpha.
@@ -726,4 +726,304 @@ fn pngImageDataIsTheIdatChunksJoined() throws(ImageError) {
     expect(raw.count == 3 * 13)
     expect(try ImageInfo.read(image("basi0g02.png")).png?.interlaced == true)
     expectThrows(ImageError.Corrupt("no IDAT")) { _ = try Png.imageData(png([ihdr(1, 1), iend()])) }
+}
+
+/// The bytes of a row as a filter makes them, by the definitions of PNG §9.2.
+fn filteredRow(_ filter: Int, _ row: U8[], _ above: U8[], _ bpp: Int) -> U8[] {
+    return (0..<row.count).map { i in
+        let a = i >= bpp ? Int(row[i - bpp]) : 0
+        let b = Int(above[i])
+        let c = i >= bpp ? Int(above[i - bpp]) : 0
+        let p = a + b - c
+        let (pa, pb, pc) = ((p - a).abs(), (p - b).abs(), (p - c).abs())
+        let paeth = pa <= pb && pa <= pc ? a : (pb <= pc ? b : c)
+        let predicted = [0, a, b, (a + b) / 2, paeth][filter]
+        return U8((Int(row[i]) - predicted) & 255)
+    }
+}
+
+@test(arguments: [1, 5, 16, 23])
+fn eachRowHasTheFilterThatSumsLeast(_ width: Int) throws(ImageError) {
+    var state: U32 = 11
+    let img = Image(width: width, height: 40) { x, y in
+        state = state &* 1103515245 &+ 12345
+        // Rows of noise, of gradients either way and both, and flat ones, and
+        // enough colors for no palette.
+        let n = U8(state >> 24)
+        return match y % 5 {
+            case 0 => Rgba8(r: n, g: n &* 3, b: n &* 7, a: n | 1)
+            case 1 => Rgba8(r: U8(x * 9 & 255), g: U8(x * 5 & 255), b: U8(x * 3 & 255), a: 200)
+            case 2 => Rgba8(r: U8(x * 9 & 255) &+ (n & 1), g: U8(x * 5 & 255), b: U8(x * 3 & 255), a: 201)
+            case 3 => Rgba8(r: U8((x * 9 + y * 11) & 255), g: U8((x * y) & 255), b: n & 3, a: 202)
+            case _ => Rgba8(r: 7, g: n & 1, b: U8(y), a: 203)
+        }
+    }
+
+    let bytes = Png.encode(img, level: 1)
+    expect(try Image<Rgba8>.decode(bytes) == img)
+    // Of few pixels there are few colors, and the rows are not filtered.
+    if bytes[25] != 6 {
+        expect(width < 16)
+        return
+    }
+
+    let raw = try! Zlib.decompress(Png.imageData(bytes))
+    var above = U8[](repeating: 0, count: width * 4)
+    for y in 0..<40 {
+        let row = img.row(y).flatMap { [$0.r, $0.g, $0.b, $0.a] }
+        let made = (0..<5).map { filteredRow($0, row, above, 4) }
+        let scores = made.map { $0.reduce(0) { $0 + ($1 < 128 ? Int($1) : 256 - Int($1)) } }
+        let start = y * (width * 4 + 1)
+        let filter = Int(raw[start])
+        require(scores[filter] == scores.min()! && U8[](raw[start + 1..<start + 1 + width * 4]) == made[filter], "row \(y), filter \(filter)")
+        above = row
+    }
+
+    // Nothing is compressed at level 0, and so nothing filtered.
+    let stored = try! Zlib.decompress(Png.imageData(Png.encode(img, level: 0)))
+    expect((0..<40).allSatisfy { stored[$0 * (width * 4 + 1)] == 0 })
+    expect(try Image<Rgba8>.decode(Png.encode(img, level: 0)) == img)
+}
+
+/// A smooth channel, of many values and no palette.
+fn smooth(_ x: Int, _ y: Int) -> U8 => U8((x * x + 3 * y * y + 5 * x) / 97 & 255)
+
+@test
+fn theLayoutIsOfWhatThePixelsNeedNotOfTheirKind() throws(ImageError) {
+    let gray = Image(width: 90, height: 70) { x, y in L8(value: smooth(x, y)) }
+    let color = Image(width: 90, height: 70) { x, y in Rgb8(r: smooth(x, y), g: smooth(y, x), b: smooth(x + y, y)) }
+    // The same file for each kind that holds the picture.
+    let ofGray = Png.encode(gray)
+    expect(layout(ofGray) == (8, 0, false))
+    expect(Png.encode(Image<Rgba8>(converting: gray)) == ofGray)
+    expect(Png.encode(Image<Bgra8>(converting: gray)) == ofGray)
+    expect(Png.encode(Image<La8>(converting: gray)) == ofGray)
+    expect(Png.encode(Image<Rgba16>(converting: gray)) == ofGray)
+    expect(try Png.decode(ofGray) as Image<Rgba8> == Image<Rgba8>(converting: gray))
+    let ofColor = Png.encode(color)
+    expect(layout(ofColor) == (8, 2, false))
+    expect(Png.encode(Image<Rgba8>(converting: color)) == ofColor)
+    expect(Png.encode(Image<Rgba16>(converting: color)) == ofColor)
+    expect(try Png.decode(ofColor) as Image<Rgba16> == Image<Rgba16>(converting: color))
+    // A gray of a few levels, and of few values between them.
+    let levels = Image(width: 90, height: 70) { x, y in Rgba8(rgba8: L8(value: U8(x % 4 * 85)).rgba8) }
+    expect(layout(Png.encode(levels)) == (2, 0, false))
+    let few = Image(width: 90, height: 70) { x, y in L8(value: U8(x % 4 * 80)) }
+    expect(layout(Png.encode(few)) == (2, 3, false))
+    expect(try Png.decode(Png.encode(few)) as Image<L8> == few)
+    // One translucent pixel, the last, keeps alpha: gray with it, or RGB.
+    var veiled = Image<Rgba8>(converting: gray)
+    veiled[89, 69].a = 254
+    veiled[88, 69].a = 3
+    expect(layout(Png.encode(veiled)).1 == 3 || layout(Png.encode(veiled)) == (8, 4, false))
+    expect(try Png.decode(Png.encode(veiled)) as Image<Rgba8> == veiled)
+    let translucent = Image(width: 90, height: 70) { x, y in Rgba8(r: smooth(x, y), g: smooth(x, y), b: smooth(x, y), a: smooth(y, x)) }
+    expect(layout(Png.encode(translucent)) == (8, 4, false))
+    expect(try Png.decode(Png.encode(translucent)) as Image<Rgba8> == translucent)
+    var pane = Image<Rgba8>(converting: color)
+    pane[89, 69].a = 254
+    expect(layout(Png.encode(pane)) == (8, 6, false))
+    expect(try Png.decode(Png.encode(pane)) as Image<Rgba8> == pane)
+    // A color after 256 grays, in the last row.
+    var tinted = Image<Rgba8>(converting: gray)
+    tinted[89, 69].b ^= 1
+    expect(layout(Png.encode(tinted)).1 != 0)
+    expect(try Png.decode(Png.encode(tinted)) as Image<Rgba8> == tinted)
+}
+
+@test
+fn sixteenBitsAreWrittenOnlyWhereASampleNeedsThem() throws(ImageError) {
+    let gray = Image(width: 40, height: 40) { x, y in
+        let v = U16(x * 1000 + y)
+        return Rgba16(r: v, g: v, b: v, a: 65535)
+    }
+
+    expect(layout(Png.encode(gray)) == (16, 0, false))
+    expect(try Png.decode(Png.encode(gray)) as Image<Rgba16> == gray)
+    var veiled = gray
+    veiled[39, 39].a = 65534
+    expect(layout(Png.encode(veiled)) == (16, 4, false))
+    expect(try Png.decode(Png.encode(veiled)) as Image<Rgba16> == veiled)
+    var tinted = gray
+    tinted[39, 39].b = 9
+    expect(layout(Png.encode(tinted)) == (16, 2, false))
+    expect(try Png.decode(Png.encode(tinted)) as Image<Rgba16> == tinted)
+    // Every value of 8 bits, in kinds of pixels of more, comes back the same.
+    let bytes = Image(width: 256, height: 1) { x, _ in Rgba8(r: U8(x), g: U8(255 - x), b: 0, a: 255).rgbaF32 }
+    expect(layout(Png.encode(bytes)).0 == 8)
+    expect(try Png.decode(Png.encode(bytes)) as Image<RgbaF32> == bytes)
+}
+
+@test
+fn theFramesOfAnAnimationShareTheLayoutOfThemAll() throws(ImageError) {
+    let gray = Image(width: 30, height: 30) { x, y in L8(value: smooth(x, y)).rgba8 }
+    var colored = gray
+    colored[3, 3] = Rgba8(r: 1, g: 2, b: 3)
+    let still = Animation(frames: [AnimationFrame(image: gray, delay: 1), AnimationFrame(image: gray.flipped(.Horizontal), delay: 1)], loopCount: 0)
+    expect(layout(Png.encodeAnimation(still)).1 == 0)
+    expect(try Png.decodeAnimation(Png.encodeAnimation(still)) as Animation<Rgba8> == still)
+    let turns = Animation(frames: [AnimationFrame(image: gray, delay: 1), AnimationFrame(image: colored, delay: 1)], loopCount: 0)
+    expect(layout(Png.encodeAnimation(turns)).1 != 0)
+    expect(try Png.decodeAnimation(Png.encodeAnimation(turns)) as Animation<Rgba8> == turns)
+}
+
+/// The start of an ICC profile of a color space, and some bytes more.
+fn profile(_ space: String) -> U8[] {
+    var bytes = (0..<400).map { U8($0 * 7 % 256) }
+    for (i, b) in latin1(space).enumerated() {
+        bytes[16 + i] = b
+    }
+
+    return bytes
+}
+
+@test
+fn aProfileAResolutionAndTextsAreWrittenAndRead() throws(ImageError) {
+    let img = Image(width: 40, height: 30) { x, y in Rgb8(r: smooth(x, y), g: smooth(y, x), b: 9) }
+    let long = "worth compressing; ".repeated(100)
+    let texts = ["Title": "Two words", "Author": "Zoë", "Comment": "日本 and\na line", "Description": long, "Long name": "日本" + long, "Empty": ""]
+    let bytes = Png.encode(img, iccProfile: profile("RGB "), resolution: ImageResolution(pixelsPerInch: 300), texts: texts)
+    let info = try ImageInfo.read(bytes)
+    expect(info.iccProfile == profile("RGB "))
+    expect(info.resolution == ImageResolution(horizontal: 11811, vertical: 11811, unit: .Meter))
+    expect(info.png?.texts == texts)
+    expect(try Png.decode(bytes) as Image<Rgb8> == img)
+    // Each in the chunk that holds it: Latin-1, UTF-8, compressed where long.
+    let kinds = ["iCCP", "pHYs", "tEXt", "zTXt", "iTXt"].map { kind in
+        (0..<bytes.count - 4).filter { bytes[$0..<$0 + 4] == latin1(kind) }.count
+    }
+
+    expect(kinds == [1, 1, 3, 1, 2])
+    expect(bytes.count < 4000)
+    // Of no unit, the sides of a pixel compared; and nothing where nothing is
+    // given.
+    let wide = ImageResolution(horizontal: 4, vertical: 3, unit: .None)
+    expect(try ImageInfo.read(Png.encode(img, resolution: wide)).resolution == wide)
+    let plain = try ImageInfo.read(Png.encode(img))
+    expect(plain.resolution == none && plain.iccProfile.isEmpty && plain.png!.texts.isEmpty)
+    // An animation's as well.
+    let twice = Animation(frames: [AnimationFrame(image: img, delay: 1), AnimationFrame(image: img.flipped(.Vertical), delay: 1)], loopCount: 0)
+    let moving = Png.encodeAnimation(twice, iccProfile: profile("RGB "), resolution: wide, texts: ["Title": "Turned"])
+    let read = try ImageInfo.read(moving)
+    expect(read.frameCount == 2 && read.iccProfile == profile("RGB ") && read.resolution == wide && read.png?.texts == ["Title": "Turned"])
+    expect(try Png.decodeAnimation(moving) as Animation<Rgb8> == twice)
+}
+
+@test
+fn aProfileIsWrittenWithSamplesOfItsColorSpace() throws(ImageError) {
+    // libpng passes over a profile of RGB in a PNG of gray, and the other way.
+    let gray = Image(width: 90, height: 70) { x, y in L8(value: smooth(x, y)) }
+    let two = Image(width: 90, height: 70) { x, y in L8(value: (x + y) % 2 == 0 ? 3 : 80) }
+    for img in [gray, two] {
+        let colored = Png.encode(img, iccProfile: profile("RGB "))
+        expect(layout(colored).1 == 2 || layout(colored).1 == 3)
+        expect(try Png.decode(colored) as Image<L8> == img)
+        let ofGray = Png.encode(img, iccProfile: profile("GRAY"))
+        expect(layout(ofGray).1 == 0)
+        expect(try Png.decode(ofGray) as Image<L8> == img)
+    }
+}
+
+/// The arrays one after another.
+fn joined<T>(_ parts: T[][]) -> T[] => parts.flatMap { $0 }
+
+/// A zTXt chunk of a text.
+fn ztxt(_ keyword: String, _ text: U8[]) -> U8[] {
+    var body = latin1(keyword)
+    body.append(contentsOf: [0, 0])
+    body.append(contentsOf: Zlib.compress(text, level: 1))
+    return chunk("zTXt", body)
+}
+
+@test
+fn aTextThatExpandsWithoutEndIsPassedOver() throws(ImageError) {
+    let most = U8[](repeating: 0x61, count: 8 << 20)
+    let bomb = ztxt("Bomb", U8[](repeating: 0x61, count: (8 << 20) + 1))
+    expect(bomb.count < 100_000)
+    var itxt = latin1("Other")
+    itxt.append(contentsOf: [0, 1, 0, 0, 0])
+    itxt.append(contentsOf: Zlib.compress(U8[](repeating: 0x61, count: 9 << 20), level: 1))
+    let texts = try ImageInfo.read(png([ihdr(1, 1), bomb, chunk("iTXt", itxt), ztxt("Large", most), ztxt("Title", latin1("small")), data([0, 0]), iend()])).png!.texts
+    expect(texts.count == 2 && texts["Large"]?.utf8.count == 8 << 20 && texts["Title"] == "small")
+    // Eight of them are all that is decompressed.
+    var chunks = [ihdr(1, 1)]
+    for i in 0..<8 {
+        chunks.append(ztxt("Bomb \(i)", U8[](repeating: 0x61, count: (8 << 20) + 1)))
+    }
+
+    chunks.append(contentsOf: [ztxt("Late", latin1("late")), chunk("tEXt", latin1("Plain\0plain")), data([0, 0]), iend()])
+    expect(try ImageInfo.read(png(chunks)).png!.texts == ["Plain": "plain"])
+}
+
+@test
+fn textsAreReadAsTheyAreAndBrokenOnesPassedOver() throws(ImageError) {
+    let good = [
+        chunk("tEXt", joined([latin1("Title"), [0, 0x63, 0x61, 0x66, 0xE9]])),
+        chunk("tEXt", latin1("Title\0again")),
+        chunk("iTXt", joined([latin1("Place\0\0\0de\0Ort\0"), "Zürich".utf8Bytes()])),
+        chunk("tEXt", latin1("Empty\0")),
+    ]
+    let broken = [
+        chunk("tEXt", latin1("no end")),
+        chunk("tEXt", latin1("\0no keyword")),
+        chunk("tEXt", joined([U8[](repeating: 0x61, count: 80), [0, 0x61]])),
+        chunk("zTXt", latin1("Cut\0")),
+        chunk("zTXt", joined([latin1("Method\0"), [1], Zlib.compress([0x61])])),
+        chunk("zTXt", latin1("Data\0\0abc")),
+        chunk("iTXt", latin1("Short\0\0")),
+        chunk("iTXt", latin1("Fields\0\0\0de\0")),
+        chunk("iTXt", joined([latin1("Flag\0"), [2, 0, 0, 0, 0x61]])),
+        chunk("iTXt", joined([latin1("Utf8\0\0\0\0\0"), [0xFF]])),
+        damaged(chunk("tEXt", latin1("Crc\0a"))),
+    ]
+    // Before the image data and after it.
+    let expected = ["Title": "café", "Place": "Zürich", "Empty": ""]
+    expect(try ImageInfo.read(png(joined([[ihdr(1, 1)], broken, good, [data([0, 0]), iend()]]))).png!.texts == expected)
+    expect(try ImageInfo.read(png(joined([[ihdr(1, 1), data([0, 0])], good, broken, [iend()]]))).png!.texts == expected)
+}
+
+@test
+fn resolutionsAreReadOfEachFormatThatHasOne() throws(ImageError) {
+    fn phys(_ x: Int, _ y: Int, _ unit: U8) -> U8[] => chunk("pHYs", joined([be32(x), be32(y), [unit]]))
+    fn ofPng(_ chunks: U8[][]) throws(ImageError) -> ImageResolution? => (try ImageInfo.read(png(joined([[ihdr(1, 1)], chunks, [iend()]])))).resolution
+    let screen = ImageResolution(horizontal: 3780, vertical: 3779, unit: .Meter)
+    expect(try ofPng([phys(3780, 3779, 1), phys(1, 1, 1), data([0, 0])]) == screen)
+    // Late, of a unit there is none of, of 0, or of the wrong length.
+    expect(try ofPng([phys(3780, 3780, 2), phys(0, 1, 1), chunk("pHYs", [1]), data([0, 0]), phys(1, 1, 1)]) == none)
+    // JFIF's density, in inches, centimeters and none; EXIF's where JFIF has
+    // no length.
+    var jpeg = Jpeg.encode(Image(width: 8, height: 8, fill: L8(value: 9)))
+    expect(try ImageInfo.read(jpeg).resolution == none)
+    require(jpeg[6..<11] == [0x4A, 0x46, 0x49, 0x46, 0])
+    for (unit, expected) in [(1, .Inch), (2, .Centimeter), (0, .None)] as (Int, ResolutionUnit)[] {
+        jpeg[13] = U8(unit)
+        jpeg[15] = 72
+        jpeg[17] = 96
+        expect(try ImageInfo.read(jpeg).resolution == ImageResolution(horizontal: 72, vertical: 96, unit: expected))
+    }
+
+    // XResolution 300/1, YResolution 599/2, and centimeters.
+    let ifd: U8[] = [0x4D, 0x4D, 0, 42, 0, 0, 0, 8, 0, 3, 1, 26, 0, 5, 0, 0, 0, 1, 0, 0, 0, 50, 1, 27, 0, 5, 0, 0, 0, 1, 0, 0, 0, 58, 1, 40, 0, 3, 0, 0, 0, 1, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 1, 44, 0, 0, 0, 1, 0, 0, 2, 87, 0, 0, 0, 2]
+    let exif = joined([latin1("Exif\0\0"), ifd])
+    let camera = ImageResolution(horizontal: 300, vertical: 299.5, unit: .Centimeter)
+    fn with(_ jpeg: U8[], _ segment: U8[]) -> U8[] => joined([jpeg[0..<20].toArray(), [0xFF, 0xE1, 0, U8(segment.count + 2)], segment, jpeg[20...].toArray()])
+    expect(try ImageInfo.read(with(jpeg, exif)).resolution == camera)
+    jpeg[13] = 1
+    expect(try ImageInfo.read(with(jpeg, exif)).resolution == ImageResolution(horizontal: 72, vertical: 96, unit: .Inch))
+    // Cut short anywhere, it is passed over.
+    jpeg[13] = 0
+    jpeg[17] = 72
+    for end in 0..<ifd.count {
+        expect(try ImageInfo.read(with(jpeg, exif[0..<6 + end].toArray())).resolution == none, "\(end) bytes")
+    }
+
+    // A bitmap says pixels a meter, or 0 for none.
+    var bitmap = Bmp.encode(Image(width: 1, height: 1, fill: L8(value: 9)))
+    bitmap[38] = 0x1B
+    expect(try ImageInfo.read(bitmap).resolution == ImageResolution(horizontal: 2835 + 8, vertical: 2835, unit: .Meter))
+    for i in 38..<46 {
+        bitmap[i] = 0
+    }
+
+    expect(try ImageInfo.read(bitmap).resolution == none)
 }

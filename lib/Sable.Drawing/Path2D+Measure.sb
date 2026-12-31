@@ -1,0 +1,580 @@
+module Sable.Drawing
+
+import Sable.Math
+import Sable.Math.Geometry
+
+extension Path2D {
+    /// Whether the path filled by the rule covers the point: a hit test. Each
+    /// contour left open is closed, as a fill does, and the curves are
+    /// taken as they are, not as lines near them. Of a point on the outline
+    /// itself, one on a left or a top edge is in and one on a right or a
+    /// bottom edge is out, so that of shapes side by side one has it.
+    ///
+    /// Whether a stroke covers the point is `stroked(_:tolerance:)`'s to say.
+    ///
+    /// ```sable
+    /// var ring = Path2D.circle(center: PointF(x: 8, y: 8), radius: 8)
+    /// ring.append(.circle(center: PointF(x: 8, y: 8), radius: 4))
+    /// let middle = PointF(x: 8, y: 8)
+    /// assert(ring.contains(middle) && !ring.contains(middle, rule: .EvenOdd))
+    /// assert(ring.contains(PointF(x: 8, y: 2), rule: .EvenOdd) && !ring.contains(PointF(x: 1, y: 1)))
+    /// ```
+    public fn contains(_ point: PointF, rule: FillRule = .NonZero) -> Bool {
+        var pieces = PathPieces(self, closing: true)
+        var winding = 0
+        while let piece = pieces.next() {
+            winding += piece.crossings(point)
+        }
+
+        return rule == .NonZero ? winding != 0 : winding % 2 != 0
+    }
+
+    /// How long the path is: its lines and its curves, and of a closed contour
+    /// the line back to its start. The curves are measured along themselves,
+    /// to about seven digits, whatever the path's units.
+    ///
+    /// ```sable
+    /// assert(Path2D.rect(RectF(x: 0, y: 0, width: 3, height: 4)).length() == 14)
+    /// let circle = Path2D.circle(center: PointF(x: 0, y: 0), radius: 10)
+    /// assert((circle.length() / (2 * F32.pi) - 10).abs() < 0.003)
+    /// ```
+    public fn length() -> F32 => F32(measured())
+
+    /// The point so far along the path from its start, as `length` measures
+    /// it, and the direction the path goes there, of length 1: to set
+    /// something on the path, or to move it along. A distance below 0 is the
+    /// start and one past the end the end; none where the path has no line or
+    /// curve. The direction is zero where the path has no length.
+    ///
+    /// ```sable
+    /// var path = Path2D()
+    /// path.moveTo(PointF(x: 0, y: 0))
+    /// path.lineTo(PointF(x: 10, y: 0))
+    /// path.lineTo(PointF(x: 10, y: 10))
+    /// let (point, direction) = path.point(atLength: 15)!
+    /// assert(point == PointF(x: 10, y: 5) && direction == Vector2(0, 1))
+    /// assert(path.point(atLength: 99)!.point == PointF(x: 10, y: 10))
+    /// ```
+    public fn point(atLength distance: F32) -> (point: PointF, direction: Vector2)? {
+        var pieces = PathPieces(self)
+        // The end of the last piece of a length, or of any.
+        var last: PathPiece? = none
+        var seenLength = false
+        var left = F64(distance)
+        while let piece = pieces.next() {
+            let length = piece.length()
+            if length > 0 && left <= length {
+                return piece.place(piece.parameter(at: left))
+            }
+
+            if length > 0 || !seenLength {
+                last = piece
+                seenLength = length > 0
+            }
+
+            left -= length
+        }
+
+        return last?.place(1)
+    }
+
+    /// The part of the path between two shares of its length, from 0, its
+    /// start, to 1, its end: a stroke of it, `to` going from 0 to 1, is the
+    /// path being drawn. Curves stay curves. A contour that is all in the part
+    /// stays closed; one that is not is open. What is outside 0 to 1 is taken
+    /// to the nearer end, and a part that is empty is the empty path.
+    ///
+    /// ```sable
+    /// let square = Path2D.rect(RectF(x: 0, y: 0, width: 10, height: 10))
+    /// let half = square.trimmed(from: 0.125, to: 0.5)
+    /// assert(half.elements == [.MoveTo(PointF(x: 5, y: 0)), .LineTo(PointF(x: 10, y: 0)), .LineTo(PointF(x: 10, y: 10))])
+    /// assert(square.trimmed(from: 0, to: 1) == square)
+    /// ```
+    public fn trimmed(from: F32, to: F32) -> Path2D {
+        let start = F64(from).maximum(0)
+        let end = F64(to).minimum(1)
+        var result = Path2D()
+        if !(start < end) {
+            return result
+        }
+
+        if start == 0 && end == 1 {
+            return self
+        }
+
+        let total = measured()
+        let low = start * total
+        let high = end * total
+        var pieces = PathPieces(self)
+        var at = 0.0
+        // Whether the contour is in the result from its start on, and whether
+        // some of it is.
+        var whole = false
+        var begun = false
+        while let piece = pieces.next() {
+            if piece.first {
+                begun = false
+                whole = false
+            }
+
+            let length = piece.length()
+            let next = at + length
+            // One of no length, as a dot is, goes with what is before it.
+            let reached = length > 0 ? next > low && at < high : (begun || piece.first) && at >= low && at <= high
+            if reached {
+                let t0 = at >= low ? 0.0 : piece.parameter(at: low - at)
+                let t1 = next <= high ? 1.0 : piece.parameter(at: high - at)
+                let part = piece.part(t0, t1)
+                if !begun {
+                    result.moveTo(part.start)
+                    begun = true
+                    whole = piece.first && t0 == 0
+                }
+
+                if piece.closes && whole && t1 == 1 {
+                    result.close()
+                } else if !piece.closes || length > 0 {
+                    part.add(to: &result)
+                }
+            }
+
+            at = next
+        }
+
+        return result
+    }
+
+    /// The path gone through from its end to its start: the same outline, each
+    /// contour turning the other way, which a nonzero fill takes as a hole in
+    /// what is around it, and a dash pattern or a text on the path starts from.
+    ///
+    /// ```sable
+    /// var line = Path2D()
+    /// line.moveTo(PointF(x: 0, y: 0))
+    /// line.quadTo(PointF(x: 5, y: 8), PointF(x: 10, y: 0))
+    /// line.lineTo(PointF(x: 20, y: 0))
+    /// assert(line.reversed().elements == [.MoveTo(PointF(x: 20, y: 0)), .LineTo(PointF(x: 10, y: 0)), .QuadTo(PointF(x: 5, y: 8), PointF(x: 0, y: 0))])
+    /// var ring = Path2D.circle(center: PointF(x: 8, y: 8), radius: 8)
+    /// ring.append(Path2D.circle(center: PointF(x: 8, y: 8), radius: 4).reversed())
+    /// assert(!ring.contains(PointF(x: 8, y: 8)))
+    /// ```
+    public fn reversed() -> Path2D {
+        var result = Path2D()
+        result.reserveCapacity(verbs: verbs.count, points: points.count)
+        // The ends of the contours not yet gone through.
+        var verbEnd = verbs.count
+        var pointEnd = points.count
+        while verbEnd > 0 {
+            var first = verbEnd - 1
+            var start = pointEnd - pointCount(verbs[first])
+            while verbs[first] != .MoveTo {
+                first -= 1
+                start -= pointCount(verbs[first])
+            }
+
+            let closed = verbs[verbEnd - 1] == .Close
+            let origin = points[start]
+            var to = pointEnd - 1
+            // A closed contour starts where it did, with the line that closed
+            // it.
+            result.moveTo(closed ? origin : points[to])
+            if closed && points[to] != origin {
+                result.lineTo(points[to])
+            }
+
+            var i = verbEnd - (closed ? 2 : 1)
+            while i > first {
+                match verbs[i] {
+                    case .QuadTo  => result.quadTo(points[to - 1], points[to - 2])
+                    case .CubicTo => result.cubicTo(points[to - 1], points[to - 2], points[to - 3])
+                    case _ => {
+                        // The last line of a closed contour is its closing.
+                        if !closed || i > first + 1 {
+                            result.lineTo(points[to - 1])
+                        }
+                    }
+                }
+
+                to -= pointCount(verbs[i])
+                i -= 1
+            }
+
+            if closed {
+                result.close()
+            }
+
+            verbEnd = first
+            pointEnd = start
+        }
+
+        return result
+    }
+
+    fn measured() -> F64 {
+        var pieces = PathPieces(self)
+        var total = 0.0
+        while let piece = pieces.next() {
+            total += piece.length()
+        }
+
+        return total
+    }
+}
+
+/// Goes through a path's lines and curves, each with where it starts, and
+/// the line that closes a contour, of no length too: of each contour where
+/// `closing`, of a closed one else. It allocates nothing.
+struct PathPieces {
+    let verbs: PathVerb[]
+    let points: PointF[]
+    let closing: Bool
+    var verb: Int = 0
+    var at: Int = 0
+
+    /// The contour's start, the point reached, and whether nothing was drawn
+    /// of it yet and whether it is still to be closed.
+    var origin: PointF = .zero
+    var last: PointF = .zero
+    var first: Bool = false
+    var open: Bool = false
+
+    init(_ path: Path2D, closing: Bool = false) {
+        verbs = path.verbs
+        points = path.points
+        self.closing = closing
+    }
+
+    mutating fn next() -> PathPiece? {
+        while true {
+            if verb == verbs.count || (verbs[verb] == .MoveTo && open) {
+                if closing && open {
+                    open = false
+                    return closed()
+                }
+
+                if verb == verbs.count {
+                    return none
+                }
+            }
+
+            let kind = verbs[verb]
+            let start = at
+            verb += 1
+            at += pointCount(kind)
+            match kind {
+                case .MoveTo => {
+                    origin = points[start]
+                    last = origin
+                    first = true
+                    open = true
+                    continue
+                }
+                case .Close => {
+                    open = false
+                    return closed()
+                }
+                case _ => { }
+            }
+
+            let end = points[at - 1]
+            let piece = PathPiece(verb: kind, start: last, control1: points[start], control2: points[start + (kind == .CubicTo ? 1 : 0)], end: end, first: first, closes: false)
+            last = end
+            first = false
+            return piece
+        }
+    }
+
+    mutating fn closed() -> PathPiece {
+        let piece = PathPiece(verb: .LineTo, start: last, control1: origin, control2: origin, end: origin, first: first, closes: true)
+        last = origin
+        first = false
+        return piece
+    }
+}
+
+/// A point or a vector of F64, in which a path is measured.
+struct Point64 {
+    let x: F64
+    let y: F64
+
+    init(_ x: F64, _ y: F64) {
+        self.x = x
+        self.y = y
+    }
+
+    init(_ point: PointF) {
+        x = F64(point.x)
+        y = F64(point.y)
+    }
+
+    var pointF: PointF => PointF(x: F32(x), y: F32(y))
+
+    var length: F64 => (x * x + y * y).squareRoot()
+
+    operator - (lhs: Point64, rhs: Point64) -> Point64 => Point64(lhs.x - rhs.x, lhs.y - rhs.y)
+
+    /// The point so far of the way to the other.
+    fn toward(_ other: Point64, _ t: F64) -> Point64 => Point64(x + (other.x - x) * t, y + (other.y - y) * t)
+}
+
+/// A line or a curve of a path. A line's control points are its end, and a
+/// quadratic's are both its one.
+struct PathPiece {
+    let verb: PathVerb
+    let start: PointF
+    let control1: PointF
+    let control2: PointF
+    let end: PointF
+
+    /// Whether it is the first of its contour.
+    let first: Bool
+
+    /// Whether it is the line back to its contour's start.
+    let closes: Bool
+
+    /// The two control points of the cubic that it is: a line's a third of
+    /// the way from each end, so that equal steps of the parameter are equal.
+    fn controls() -> (Point64, Point64) {
+        let a = Point64(start)
+        let b = Point64(end)
+        return match verb {
+            case .CubicTo => (Point64(control1), Point64(control2))
+            case .QuadTo  => (a.toward(Point64(control1), 2.0 / 3), b.toward(Point64(control1), 2.0 / 3))
+            case _        => (a.toward(b, 1.0 / 3), b.toward(a, 1.0 / 3))
+        }
+    }
+
+    /// How long it is.
+    fn length() -> F64 {
+        if verb == .LineTo {
+            return (Point64(end) - Point64(start)).length
+        }
+
+        return CurveSpeed(self).length(0, 1)
+    }
+
+    /// The parameter of the point so far along it, which is less than its
+    /// length.
+    fn parameter(at distance: F64) -> F64 {
+        if !(distance > 0) {
+            return 0
+        }
+
+        if verb == .LineTo {
+            return (distance / length()).minimum(1)
+        }
+
+        // Newton's steps, halving where one leaves what is known to hold it.
+        let speed = CurveSpeed(self)
+        let whole = speed.length(0, 1)
+        if distance >= whole {
+            return 1
+        }
+
+        var low = 0.0
+        var high = 1.0
+        var t = distance / whole
+        for _ in 0..<40 {
+            let off = speed.length(0, t) - distance
+            if off.abs() <= whole * 1e-8 {
+                break
+            }
+
+            if off > 0 {
+                high = t
+            } else {
+                low = t
+            }
+
+            let next = t - off / speed.at(t)
+            t = next > low && next < high ? next : (low + high) / 2
+        }
+
+        return t
+    }
+
+    /// The point at the parameter, and the direction there.
+    fn place(_ t: F64) -> (point: PointF, direction: Vector2) {
+        let a = Point64(start)
+        let b = Point64(end)
+        let (c1, c2) = controls()
+        let point = t <= 0 ? start : (t >= 1 ? end : cubic64(a, c1, c2, b, t).pointF)
+        var way = CurveSpeed(self).velocity(t)
+        // Where a curve stands still, as at an end whose control point is
+        // there too: toward the first point that is elsewhere, or from the
+        // last.
+        let least = 1e-6 * ((c1 - a).length + (c2 - c1).length + (b - c2).length)
+        if way.length <= least {
+            for other in t < 0.5 ? [c1 - a, c2 - a, b - a] : [b - c2, b - c1, b - a] as Point64[3] {
+                way = other
+                if way.length > least {
+                    break
+                }
+            }
+        }
+
+        let size = way.length
+        return (point: point, direction: size > 0 ? Vector2(F32(way.x / size), F32(way.y / size)) : .zero)
+    }
+
+    /// The part between two parameters, of the same kind.
+    fn part(_ t0: F64, _ t1: F64) -> PathPiece {
+        if t0 == 0 && t1 == 1 {
+            return self
+        }
+
+        let a = Point64(start)
+        let b = Point64(end)
+        let from = t0 == 0 ? start : place(t0).point
+        let to = t1 == 1 ? end : place(t1).point
+        if verb == .LineTo {
+            return PathPiece(verb: verb, start: from, control1: to, control2: to, end: to, first: first, closes: closes)
+        }
+
+        // The curve's blossom: a control point takes some of its parameters at
+        // one end of the part and the rest at the other.
+        if verb == .QuadTo {
+            let c = Point64(control1)
+            let control = a.toward(c, t0).toward(c.toward(b, t0), t1).pointF
+            return PathPiece(verb: verb, start: from, control1: control, control2: control, end: to, first: first, closes: closes)
+        }
+
+        let c1 = Point64(control1)
+        let c2 = Point64(control2)
+        fn blossom(_ r: F64, _ s: F64, _ t: F64) -> PointF {
+            let (p, q, w) = (a.toward(c1, r), c1.toward(c2, r), c2.toward(b, r))
+            return p.toward(q, s).toward(q.toward(w, s), t).pointF
+        }
+
+        return PathPiece(verb: verb, start: from, control1: blossom(t0, t0, t1), control2: blossom(t0, t1, t1), end: to, first: first, closes: closes)
+    }
+
+    /// Its step, from the path's current point.
+    fn add(to path: inout Path2D) {
+        match verb {
+            case .QuadTo  => path.quadTo(control1, end)
+            case .CubicTo => path.cubicTo(control1, control2, end)
+            case _        => path.lineTo(end)
+        }
+    }
+
+    /// How many times it crosses the ray from the point to the right, down
+    /// less up.
+    fn crossings(_ point: PointF) -> Int {
+        let (px, py) = (F64(point.x), F64(point.y))
+        let a = Point64(start)
+        let b = Point64(end)
+        if verb == .LineTo {
+            if (a.y <= py) == (b.y <= py) || !(a.x + (py - a.y) / (b.y - a.y) * (b.x - a.x) > px) {
+                return 0
+            }
+
+            return a.y <= py ? 1 : -1
+        }
+
+        let (c1, c2) = controls()
+        let above = (a.y <= py ? 1 : 0) + (c1.y <= py ? 1 : 0) + (c2.y <= py ? 1 : 0) + (b.y <= py ? 1 : 0)
+        if above == 0 || above == 4 || !(a.x.maximum(b.x).maximum(c1.x.maximum(c2.x)) > px) {
+            return 0
+        }
+
+        // The pieces between the turns of its y, in each of which it crosses
+        // at most once.
+        var turns: (F32, F32) = verb == .QuadTo ? (quadExtreme(start.y, control1.y, end.y) ?? -1, -1) : cubicExtremes(start.y, control1.y, control2.y, end.y)
+        if turns.1 < turns.0 {
+            turns = (turns.1, turns.0)
+        }
+
+        var count = 0
+        var t = 0.0
+        var inside = a.y <= py
+        for turn in [F64(turns.0), F64(turns.1), 1] as F64[3] {
+            if turn <= t {
+                continue
+            }
+
+            let next = turn == 1 ? b.y <= py : cubic64(a, c1, c2, b, turn).y <= py
+            if next != inside {
+                var low = t
+                var high = turn
+                for _ in 0..<52 {
+                    let middle = (low + high) / 2
+                    if (cubic64(a, c1, c2, b, middle).y <= py) == inside {
+                        low = middle
+                    } else {
+                        high = middle
+                    }
+                }
+
+                if cubic64(a, c1, c2, b, high).x > px {
+                    count += inside ? 1 : -1
+                }
+            }
+
+            inside = next
+            t = turn
+        }
+
+        return count
+    }
+}
+
+fn cubic64(_ a: Point64, _ c1: Point64, _ c2: Point64, _ b: Point64, _ t: F64) -> Point64 {
+    let u = 1 - t
+    let (k0, k1, k2, k3) = (u * u * u, 3 * u * u * t, 3 * u * t * t, t * t * t)
+    return Point64(k0 * a.x + k1 * c1.x + k2 * c2.x + k3 * b.x, k0 * a.y + k1 * c1.y + k2 * c2.y + k3 * b.y)
+}
+
+/// How fast a curve goes along its parameter, whose integral is its length.
+struct CurveSpeed {
+    // The control points of its derivative.
+    let d0: Point64
+    let d1: Point64
+    let d2: Point64
+
+    /// The length of the lines through its control points, no less than its
+    /// own.
+    let most: F64
+
+    init(_ piece: PathPiece) {
+        let (c1, c2) = piece.controls()
+        d0 = c1 - Point64(piece.start)
+        d1 = c2 - c1
+        d2 = Point64(piece.end) - c2
+        most = d0.length + d1.length + d2.length
+    }
+
+    fn velocity(_ t: F64) -> Point64 {
+        let u = 1 - t
+        let (k0, k1, k2) = (3 * u * u, 6 * u * t, 3 * t * t)
+        return Point64(k0 * d0.x + k1 * d1.x + k2 * d2.x, k0 * d0.y + k1 * d1.y + k2 * d2.y)
+    }
+
+    fn at(_ t: F64) -> F64 => velocity(t).length
+
+    /// The length between two parameters.
+    fn length(_ a: F64, _ b: F64) -> F64 => refined(a, b, sum(a, b), 0)
+
+    /// The sum over the part, which was `whole` in one: in halves, and halves
+    /// of those, until that changes nothing that counts. A cusp is at most 20
+    /// halvings away.
+    fn refined(_ a: F64, _ b: F64, _ whole: F64, _ depth: Int) -> F64 {
+        let middle = (a + b) / 2
+        let left = sum(a, middle)
+        let right = sum(middle, b)
+        if depth == 20 || !((left + right - whole).abs() > most * 1e-9) {
+            return left + right
+        }
+
+        return refined(a, middle, left, depth + 1) + refined(middle, b, right, depth + 1)
+    }
+
+    /// Gauss and Legendre's sum at five points.
+    fn sum(_ a: F64, _ b: F64) -> F64 {
+        let half = (b - a) / 2
+        let middle = (a + b) / 2
+        let near = half * 0.5384693101056831
+        let far = half * 0.906179845938664
+        return half * (0.5688888888888889 * at(middle) + 0.47862867049936647 * (at(middle - near) + at(middle + near)) + 0.23692688505618908 * (at(middle - far) + at(middle + far)))
+    }
+}

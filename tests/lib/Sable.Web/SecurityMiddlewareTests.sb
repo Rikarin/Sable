@@ -5,6 +5,7 @@ module SecurityMiddlewareTests
 // with '@test': run with
 //     tools/stdlib-coverage.sh Sable.Web
 
+import Sable.Caching
 import Sable.Concurrency
 import Sable.Crypto.DataProtection
 import Sable.Net
@@ -631,5 +632,182 @@ fn anErrorsAnswerSaysStrictTransportSecurityToo(_ place: String) async throws {
             let response = try await client.get(path)
             expect(response.status == status && response.headers.values(for: "Strict-Transport-Security").joined(separator: "|") == sent, "\(base)\(path)")
         }
+    }
+}
+
+// What a cache of its own rules would keep of one user and give to another.
+fn withoutStoring(_ response: HttpResponse) -> Bool {
+    return response.headers.values(for: "Cache-Control") == ["no-store"] && !response.headers.contains("CDN-Cache-Control") && !response.headers.contains("Surrogate-Control")
+}
+
+@test
+fn aResponseThatSetsRenewsOrRemovesASignInIsNotStored() async throws {
+    let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+    let app = WebApplication()
+    app.use(AuthenticationMiddleware(Authentication([CookieScheme(clock: clock)])))
+    // Each says itself that it may be kept, in both places it can.
+    fn kept(_ context: RequestContext, _ text: String) -> HttpResponse {
+        context.responseHeaders.set("Cache-Control", "public, max-age=60")
+        context.responseHeaders.add("CDN-Cache-Control", "max-age=600")
+        var response = TypedResults.text(text)
+        response.headers.add("Cache-Control", "public")
+        response.headers.add("Surrogate-Control", "max-age=600")
+        return response
+    }
+
+    app.post("/login") { (context: RequestContext) in
+        try await context.signIn(.authenticated("ada", scheme: "Cookies"))
+        return kept(context, "in")
+    }
+
+    app.post("/logout") { (context: RequestContext) in
+        try await context.signOut()
+        return kept(context, "out")
+    }
+
+    app.get("/page") { (context: RequestContext) in kept(context, "page") }
+    app.get("/fails") { () throws -> String in
+        throw ParseError.Empty
+    }
+
+    let login = await app.handle(HttpServerRequest(.post, "/login"))
+    expect(login.status == .ok && login.headers.contains("Set-Cookie") && withoutStoring(login))
+    let cookie = HttpHeaders([HttpField("Cookie", login.headers["Set-Cookie"]!.split(';')[0].toString())])
+    // One that sets nothing is as its handler says.
+    let page = await app.handle(HttpServerRequest(.get, "/page", headers: cookie))
+    expect(!page.headers.contains("Set-Cookie") && page.headers.values(for: "Cache-Control") == ["public", "public, max-age=60"] && page.headers.contains("CDN-Cache-Control"))
+    let logout = await app.handle(HttpServerRequest(.post, "/logout", headers: cookie))
+    expect(logout.headers.contains("Set-Cookie") && withoutStoring(logout))
+    await clock.advance(by: .days(8))
+    for path in ["/page", "/fails"] {
+        let renewed = await app.handle(HttpServerRequest(.get, path, headers: cookie))
+        expect(renewed.headers.contains("Set-Cookie") && withoutStoring(renewed), path)
+    }
+}
+
+@test
+fn aPageOfAntiforgeryTokensIsNotStored() async throws {
+    let antiforgery = Antiforgery()
+    let app = WebApplication()
+    app.get("/form") { (context: RequestContext) in
+        _ = try antiforgery.tokens(for: context)
+        var response = TypedResults.text("form")
+        response.headers.set("Cache-Control", "public, max-age=60")
+        return response
+    }
+
+    let first = await app.handle(HttpServerRequest(.get, "/form"))
+    expect(first.headers.contains("Set-Cookie") && withoutStoring(first))
+    // The token is in the page where the cookie is there already.
+    let cookie = HttpField("Cookie", first.headers["Set-Cookie"]!.split(';')[0].toString())
+    let again = await app.handle(HttpServerRequest(.get, "/form", headers: HttpHeaders([cookie])))
+    expect(!again.headers.contains("Set-Cookie") && withoutStoring(again))
+}
+
+@test
+fn aResponseThatSetsOrRemovesASessionsCookieIsNotStored() async throws {
+    let app = WebApplication()
+    app.use(SessionMiddleware(MemoryDistributedCache()))
+    fn kept() -> HttpResponse {
+        var response = TypedResults.text("done")
+        response.headers.set("Cache-Control", "public, max-age=60")
+        return response
+    }
+
+    app.get("/set") { (context: RequestContext) in
+        context.session!["a"] = "1"
+        return kept()
+    }
+
+    app.get("/clear") { (context: RequestContext) in
+        context.session!.clear()
+        return kept()
+    }
+
+    app.get("/") { () in kept() }
+    let set = await app.handle(HttpServerRequest(.get, "/set"))
+    expect(set.headers.contains("Set-Cookie") && withoutStoring(set))
+    let cookie = HttpHeaders([HttpField("Cookie", set.headers["Set-Cookie"]!.split(';')[0].toString())])
+    let plain = await app.handle(HttpServerRequest(.get, "/", headers: cookie))
+    expect(plain.headers.values(for: "Cache-Control") == ["public, max-age=60"])
+    let cleared = await app.handle(HttpServerRequest(.get, "/clear", headers: cookie))
+    expect(cleared.headers.contains("Set-Cookie") && withoutStoring(cleared))
+}
+
+// What is bound as a form is what a token is asked of, and nothing else is.
+@test(arguments: [
+    ("multipart/form-data; boundary=b", true), ("Multipart/Form-Data;boundary=b", true), ("application/x-www-form-urlencoded", true),
+    ("application/x-www-form-urlencoded ; charset=utf-8", true), ("application/x-www-form-urlencoded; ;", true),
+    ("multipart/mixed; boundary=b", false), ("multipart/form-database; boundary=b", false), ("application/x-www-form-urlencodedness", false), ("application/json", false),
+])
+fn whatIsBoundAsAFormNeedsAToken(_ type: String, _ isForm: Bool) async throws {
+    let body = type.asciiLowercased().hasPrefix("multipart") ? "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\none\r\n--b--" : "a=one"
+    for isChecked in [false, true] {
+        let app = WebApplication()
+        if isChecked {
+            app.use(AntiforgeryMiddleware(Antiforgery()))
+        }
+
+        app.post("/") { (form: FormData) in form["a"] ?? "none" }
+        let answer = await send(app, .post, "/", [HttpField("Content-Type", type)], body: body)
+        expect(answer.status == (!isForm ? .unsupportedMediaType : isChecked ? .badRequest : .ok))
+        if isForm && !isChecked {
+            expect(try await answer.body.text() == "one")
+        }
+    }
+
+    // The reader takes any multipart type.
+    expect((MultipartReader.boundary(of: type) == "b") == type.asciiLowercased().hasPrefix("multipart/"))
+}
+
+// A form past a limit of its size is 413 and a malformed one 400, whether the
+// handler reads it or the antiforgery check did.
+@test(arguments: ["parts", "head", "field", "file", "text", "cut"])
+fn aFormPastALimitIsToldFromAMalformedOne(_ kind: String) async throws {
+    let value = kind == "field" ? "123456" : "12345"
+    let file = kind == "file" ? "12345678" : "1234567"
+    let name = kind == "head" ? "a name longer than most.txt" : "a.txt"
+    let text = "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n\(value)\r\n--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"\(name)\"\r\n\r\n\(file)"
+        + (kind == "parts" ? "\r\n--b\r\n\r\n1" : "") + (kind == "cut" ? "" : "\r\n--b--")
+    var limits = FormOptions()
+    limits.maxParts = 2
+    limits.maxPartHeadSize = 70
+    limits.maxFieldSize = 5
+    limits.maxFileSize = 7
+    let options = limits
+    let isUrl = kind == "text"
+    let fields = [HttpField("Content-Type", isUrl ? "application/x-www-form-urlencoded" : "multipart/form-data; boundary=b"), HttpField("Cookie", "")]
+    let sent = isUrl ? "a=1234" : text
+    let expected: HttpStatus = kind == "cut" ? .badRequest : .contentTooLarge
+    let app = WebApplication()
+    app.post("/") { (context: RequestContext) in "\((try await context.form(options)).fields.count)" }
+    expect((await send(app, .post, "/", fields, body: sent)).status == expected)
+
+    let antiforgery = Antiforgery(formOptions: options)
+    let checked = WebApplication()
+    checked.use(ExceptionHandlerMiddleware())
+    checked.use(AntiforgeryMiddleware(antiforgery))
+    checked.post("/") { (form: FormData) in "\(form.fields.count)" }
+    let page = RequestContext(HttpServerRequest(.get, "/"))
+    _ = try antiforgery.tokens(for: page)
+    let cookie = HttpField("Cookie", page.responseHeaders["Set-Cookie"]!.split(';')[0].toString())
+    expect((await send(checked, .post, "/", [fields[0], cookie], body: sent)).status == expected)
+
+    if isUrl {
+        return
+    }
+
+    // A program that reads the parts itself is told by the error.
+    let reader = MultipartReader(HttpBody(text: text), boundary: "b", options: options)
+    let error = await expectThrows(MultipartError.self) {
+        while let part = try await reader.nextPart() {
+            _ = try await part.bytes(limit: part.fileName == none ? options.maxFieldSize : options.maxFileSize)
+        }
+    }
+
+    if case .LimitExceeded(_)? = error {
+        expect(kind != "cut")
+    } else {
+        expect(kind == "cut")
     }
 }

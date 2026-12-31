@@ -9,6 +9,7 @@ module QuicPacketTests
 // Run with
 //     tools/stdlib-coverage.sh Sable.Net.Quic
 
+import QuicRogue
 import QuicSupport
 import Rfc9001
 import Sable.Crypto
@@ -502,4 +503,127 @@ fn theLargestVarintTakesEightBytes() {
     expect(QuicVarint.length(of: QuicVarint.max) == 8)
     var at = 0
     expect(QuicVarint.read(bytes, at: &at) == QuicVarint.max)
+}
+
+// ---- What the AEAD allows (RFC 9001 §6.6) -------------------------------------------------------
+
+/// The error of a connection closed for a limit of its AEAD.
+fn isAeadLimit(_ error: QuicError?) -> Bool {
+    return error?.code == QuicTransportError.aeadLimitReached.code
+}
+
+@test
+fn packetsThatDoNotOpenAreCountedOverTheConnectionsLife() {
+    let identity = QuicTestIdentity()
+    var options = identity.serverOptions()
+    options.connection.maxFailedPackets = 3
+    var rogue = RogueClient(identity, serverOptions: options)
+    for i in 0..<4 {
+        // One that opens between two takes nothing from the count.
+        let received = rogue.server.packetsReceived
+        rogue.send([0x01])
+        expect(rogue.server.packetsReceived == received + 1 && rogue.server.error == none)
+        var forged = rogue.packet([0x01])
+        forged[forged.count - 1] ^= 1
+        rogue.server.receive(forged, from: clientAddress, now: rogue.now)
+        expect(isAeadLimit(rogue.server.error) == (i == 3), "\(i): \(rogue.server.error:?)")
+    }
+
+    expect(rogue.server.isClosing)
+
+    // With the suite's own limit they are only dropped.
+    rogue = RogueClient(identity)
+    for _ in 0..<100 {
+        var forged = rogue.packet([0x01])
+        forged[forged.count - 1] ^= 1
+        rogue.server.receive(forged, from: clientAddress, now: rogue.now)
+    }
+
+    expect(rogue.server.error == none)
+}
+
+/// Both ends handshaken, the client's keys sealing 40 packets at most.
+fn pairOfFewPackets() -> QuicPair {
+    let identity = QuicTestIdentity()
+    var options = identity.clientOptions()
+    options.connection.maxPacketsPerKey = 40
+    var pair = QuicPair(clientOptions: options, serverOptions: identity.serverOptions())
+    pair.exchange()
+    pair.advance(.milliseconds(100))
+    return pair
+}
+
+@test
+fn aKeyThatMayNotBeUpdatedClosesTheConnectionAtItsLimit() throws {
+    var pair = pairOfFewPackets()
+    expect(pair.client.isEstablished && pair.client.error == none)
+    let id = try require(pair.client.openStream(bidirectional: true))
+
+    // The server's answers are lost: the update made after 20 packets is
+    // never answered, and another may not follow.
+    pair.lose = { isClient, _ in !isClient }
+    var written = 0
+    while !pair.client.isClosing && written < 200 {
+        try pair.client.write(id, [1])
+        pair.exchange()
+        pair.advance(.milliseconds(1))
+        written += 1
+    }
+
+    expect(isAeadLimit(pair.client.error), "\(pair.client.error:?) after \(written)")
+
+    // The peer is told, in a packet the key could still seal.
+    expect(pair.server.error?.code == QuicTransportError.aeadLimitReached.code, "\(pair.server.error:?)")
+}
+
+@test
+fn aKeyThatIsUpdatedSealsNoMoreThanItsLimit() throws {
+    var pair = pairOfFewPackets()
+    let id = try require(pair.client.openStream(bidirectional: true))
+    for _ in 0..<200 {
+        try pair.client.write(id, [1])
+        pair.exchange()
+    }
+
+    let accepted = require(pair.server.acceptStream())
+    expect(try pair.server.read(accepted, upTo: 1000).count == 200)
+    expect(pair.client.error == none && pair.server.error == none, "\(pair.client.error:?) \(pair.server.error:?)")
+}
+
+// ---- Initial packets that are not the peer's ----------------------------------------------------
+
+@test
+fn aServerDropsAnInitialInASmallDatagramOrFromAnotherSource() {
+    let identity = QuicTestIdentity()
+    let id = pattern(8)
+    let first = initialDatagram(destination: id, source: [9, 9, 9, 9], frames: [1])
+    var server = require(QuicEngine.accepting(first, from: clientAddress, options: identity.serverOptions(), now: .origin))
+    expect(server.packetsReceived == 1)
+
+    // RFC 9000 §14.1, and §7.2.
+    server.receive(initialDatagram(destination: id, source: [9, 9, 9, 9], frames: [1], number: 1, size: 1199), from: clientAddress, now: .origin)
+    expect(server.packetsReceived == 1)
+    server.receive(initialDatagram(destination: id, source: [7, 7, 7], frames: [1], number: 2), from: clientAddress, now: .origin)
+    expect(server.packetsReceived == 1)
+
+    server.receive(initialDatagram(destination: id, source: [9, 9, 9, 9], frames: [1], number: 3), from: clientAddress, now: .origin)
+    expect(server.packetsReceived == 2 && server.error == none)
+}
+
+@test
+fn aClientDropsAnInitialFromAnotherSourceThanTheServersFirst() {
+    let identity = QuicTestIdentity()
+    var client = QuicEngine(host: "localhost", address: serverAddress, options: identity.clientOptions(), now: .origin)
+    let sent = require(client.poll(now: .origin))
+    let destination = sent[6..<14].toArray()
+    let source = sent[15..<23].toArray()
+
+    // A server's need no 1200 bytes, unless they elicit an ACK, which is the
+    // server's to see to.
+    client.receive(initialDatagram(destination: source, source: [5, 5, 5, 5], frames: [1], size: 100, serverOf: destination), from: serverAddress, now: .origin)
+    expect(client.packetsReceived == 1)
+    client.receive(initialDatagram(destination: source, source: [6, 6, 6, 6], frames: [1], number: 1, serverOf: destination), from: serverAddress, now: .origin)
+    expect(client.packetsReceived == 1)
+    client.receive(initialDatagram(destination: source, source: [5, 5, 5, 5], frames: [1], number: 2, serverOf: destination), from: serverAddress, now: .origin)
+    expect(client.packetsReceived == 2 && client.error == none)
 }

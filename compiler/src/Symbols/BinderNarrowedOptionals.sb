@@ -22,10 +22,26 @@ struct GivenValues {
     /// type a test narrowed a binding to, are to be read as optionals too.
     var asDeclared = false
 
-    init(_ expected: TypeSymbol?) {
-        type = expected
+    /// Whether one of the values, as they are written, is 'none' or may be:
+    /// they are optionals then, of what the others are.
+    let holdsNone: Bool
+
+    /// The type of the 'none's bound before a value said what they are
+    /// optional of; none where there was no such 'none'.
+    var untypedNone: TypeSymbol? = none
+
+    init(_ expected: TypeSymbol?, holdsNone: Bool = false) {
+        self.holdsNone = holdsNone
         typeFromContext = expected != none
+
+        // As with 'c ? x : none': where a Stroke is wanted it is a Stroke?,
+        // which the context then finds is not one.
+        type = holdsNone ? expected.map { Binder.optional($0) } : expected
     }
+
+    /// The type of what gives the values: 'otherwise' where no value came
+    /// back.
+    fn result(otherwise: TypeSymbol) -> TypeSymbol => type ?? untypedNone ?? otherwise
 }
 
 extension Binder {
@@ -100,10 +116,16 @@ extension Binder {
 
     /// The 'none' beside a narrowed 'p' in 'p === none': bound where what
     /// 'p' holds was wanted, it has no type until 'p' is read as 'type', the
-    /// optional it is declared.
+    /// optional it is declared. So has the first of 'if c { none } else
+    /// { 1 }', and what gives nothing but 'none's.
     fn asNoneOf(_ value: BoundExpression, _ type: TypeSymbol) -> BoundExpression {
-        guard let literal = value as? BoundLiteral, Binder.isUntypedOptional(literal.type) else {
+        guard Binder.isUntypedOptional(value.type) else {
             return value
+        }
+
+        guard let literal = value as? BoundLiteral else {
+            let held = Binder.givenValues(value)
+            return held.isEmpty ? value : giving(value, held.map { self.asNoneOf($0, type) }, type)
         }
 
         let typed = BoundLiteral(literal.syntax, type, literal.value)
@@ -173,7 +195,7 @@ extension Binder {
     fn givingDeclared(_ expression: BoundExpression, _ type: TypeSymbol) -> BoundExpression {
         var values: BoundExpression[] = []
         for value in Binder.givenValues(expression) {
-            values.append(convert(asDeclaredOptional(value), type, value.syntax))
+            values.append(convert(Binder.isUntypedOptional(value.type) ? asNoneOf(value, type) : asDeclaredOptional(value), type, value.syntax))
         }
 
         return giving(expression, values, type)
@@ -302,15 +324,48 @@ extension Binder {
             given.asDeclared = true
         }
 
+        if given.type == none && given.holdsNone && Binder.mayBeNone(expression) {
+            untypedNoneAt = Binder.unparenthesized(expression).node
+        }
+
         let value = bindExpression(expression, expectedType: given.type)
-        given.values.append(value)
+        untypedNoneAt = none
+        takeGiven(value, &given)
         return value
     }
 
+    /// Notes a value of a 'match' or an 'if': the first that has a type says
+    /// what type the others have, an optional of its own where one of them
+    /// may be 'none'.
+    fn takeGiven(_ value: BoundExpression, _ given: inout GivenValues) {
+        given.values.append(value)
+        if given.type != none || value.type.equals(core.never) {
+            return
+        }
+
+        if Binder.isUntypedOptional(value.type) && !value.hasError {
+            given.untypedNone = value.type
+        } else {
+            given.type = given.holdsNone ? Binder.optional(value.type) : value.type
+        }
+    }
+
     /// The 'match' or the 'if' whose values were bound, those before an
-    /// optional read as the optionals they are declared.
-    fn finishGiven(_ expression: BoundExpression, _ given: GivenValues) -> BoundExpression {
-        return given.asDeclared && !expression.type.isError ? givingDeclared(expression, expression.type) : expression
+    /// optional read as the optionals they are declared, and a 'none' before
+    /// the value that says what it is optional of as one of that. Where no
+    /// value says so it is an error, unless 'waits': what it is itself a
+    /// value of may.
+    fn finishGiven(_ expression: BoundExpression, _ given: GivenValues, waits: Bool) -> BoundExpression {
+        if given.type == none && given.untypedNone != none {
+            if waits || expression.hasError {
+                return expression
+            }
+
+            error(.ERR_CannotInferType, expression.syntax.span, "the type of this cannot be found: 'none' alone does not say what it is optional of")
+            return BoundError(expression.syntax, [expression])
+        }
+
+        return (given.asDeclared || given.untypedNone != none) && !expression.type.isError ? givingDeclared(expression, expression.type) : expression
     }
 
     /// The optional the 'earlier' values are to be read as for the next one

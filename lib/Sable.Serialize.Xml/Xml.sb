@@ -1,5 +1,6 @@
 module Sable.Serialize.Xml
 
+import Sable.IO
 import Sable.Serialize
 
 /// XML 1.0 with Namespaces (docs/06 §6.4): a document read as nodes
@@ -39,19 +40,150 @@ public struct Xml {
     /// The value as an XML document, its root element named `root` or, for
     /// a struct, after its type.
     public static fn encode<T: Serializable>(_ value: T, root: String? = none, _ options: XmlPrintOptions = XmlPrintOptions()) throws(SerializeError) -> String {
-        let encoder = XmlEncoder(root: root, options, reusing: takeXmlScratch())
+        let encoder = XmlEncoder(root: root, options, reusing: takeThreadScratch())
         try value.encode(to: encoder)
         let text = try encoder.text()
-        keepXmlScratch(encoder.writer.takeBuffer())
+        keepThreadScratch(encoder.writer.takeBuffer())
         return text
+    }
+
+    /// The value as an XML document, UTF-8.
+    ///
+    /// ```sable
+    /// import Sable.Text
+    ///
+    /// assert(try! Xml.encodeBytes(7, root: "n") == "<n>7</n>".utf8Bytes())
+    /// ```
+    public static fn encodeBytes<T: Serializable>(_ value: T, root: String? = none, _ options: XmlPrintOptions = XmlPrintOptions()) throws(SerializeError) -> U8[] {
+        let encoder = XmlEncoder(root: root, options)
+        try value.encode(to: encoder)
+        return try encoder.takeBytes()
+    }
+
+    /// The value written to the sink as an XML document, which is not itself
+    /// flushed. Nothing is written of a value that cannot be.
+    ///
+    /// ```sable
+    /// import Sable.Text
+    ///
+    /// var sink = MemoryStream([])
+    /// try! Xml.write(7, to: &sink, root: "n")
+    /// assert(sink.bytes == "<n>7</n>".utf8Bytes())
+    /// ```
+    public static fn write<T: Serializable, W: Writer>(_ value: T, to sink: inout W, root: String? = none, _ options: XmlPrintOptions = XmlPrintOptions()) throws(XmlStreamError) {
+        let bytes = try bytesToWrite(value, root, options)
+        do {
+            try sink.write(bytes)
+        } catch {
+            throw .Write(error: error)
+        }
+    }
+
+    /// The value written to the sink as an XML document, the task suspended
+    /// while it waits: a response's body, say.
+    ///
+    /// ```sable
+    /// fn send<W: AsyncWriter>(_ sink: W) async throws(XmlStreamError) {
+    ///     try await Xml.write([1, 2], to: sink, root: "numbers")
+    /// }
+    /// ```
+    public static fn write<T: Serializable, W: AsyncWriter>(_ value: T, to sink: W, root: String? = none, _ options: XmlPrintOptions = XmlPrintOptions()) async throws(XmlStreamError) {
+        let bytes = try bytesToWrite(value, root, options)
+        do {
+            try await sink.write(bytes)
+        } catch {
+            throw .Write(error: error)
+        }
+    }
+
+    static fn bytesToWrite<T: Serializable>(_ value: T, _ root: String?, _ options: XmlPrintOptions) throws(XmlStreamError) -> U8[] {
+        do {
+            return try encodeBytes(value, root: root, options)
+        } catch {
+            throw .Value(error: error)
+        }
     }
 
     /// The value of the type the document's root element holds.
     public static fn decode<T: Serializable>(_ type: T.Type, from text: String, _ options: XmlOptions = XmlOptions()) throws(SerializeError) -> T {
-        let decoder = try XmlDecoder.parse(text, options)
+        return try decode(T.self, reading: try XmlDecoder.parse(text, options))
+    }
+
+    /// The value of the type the document's root element holds, its bytes in
+    /// UTF-8, UTF-16, US-ASCII or ISO-8859-1.
+    ///
+    /// ```sable
+    /// let utf16: U8[] = [0xFF, 0xFE, 0x3C, 0, 0x61, 0, 0x3E, 0, 0x37, 0, 0x3C, 0, 0x2F, 0, 0x61, 0, 0x3E, 0]
+    /// assert(try! Xml.decode(Int.self, fromBytes: utf16) == 7)
+    /// ```
+    public static fn decode<T: Serializable>(_ type: T.Type, fromBytes bytes: U8[:], _ options: XmlOptions = XmlOptions()) throws(SerializeError) -> T {
+        return try decode(T.self, reading: try XmlDecoder.parse(bytes: bytes, options))
+    }
+
+    static fn decode<T: Serializable>(_ type: T.Type, reading decoder: XmlDecoder) throws(SerializeError) -> T {
         let value = try T.decode(from: decoder)
-        keepXmlScratch(decoder.source.takeBytes())
+        keepThreadScratch(decoder.source.takeBytes())
         return value
+    }
+
+    /// The value of the type the root element of the document holds that the
+    /// source reads, up to its end, in any encoding `decode(_:fromBytes:)`
+    /// takes. All of it is held at once: an XmlReader goes through a document
+    /// a part at a time. Give a source that is not trusted a bound
+    /// (`take(_:)`).
+    ///
+    /// ```sable
+    /// import Sable.Text
+    ///
+    /// var source = MemoryStream("<n>7</n>".utf8Bytes())
+    /// assert(try! Xml.read(Int.self, from: &source) == 7)
+    /// ```
+    public static fn read<T: Serializable, R: Reader>(_ type: T.Type, from source: inout R, _ options: XmlOptions = XmlOptions()) throws(XmlStreamError) -> T {
+        var bytes: U8[] = []
+        do {
+            bytes = try source.readToEnd()
+        } catch {
+            throw .Read(error: error)
+        }
+
+        return try readWhole(T.self, bytes, options)
+    }
+
+    /// The value of the type the root element of the document holds that the
+    /// source reads, up to its end, the task suspended while it waits: a
+    /// request's body, say.
+    ///
+    /// ```sable
+    /// fn numbers<R: AsyncReader>(_ body: R) async throws(XmlStreamError) -> Int[] {
+    ///     return try await Xml.read(Int[].self, from: body)
+    /// }
+    /// ```
+    public static fn read<T: Serializable, R: AsyncReader>(_ type: T.Type, from source: R, _ options: XmlOptions = XmlOptions()) async throws(XmlStreamError) -> T {
+        var bytes: U8[] = []
+        do {
+            bytes = try await source.readToEnd()
+        } catch {
+            throw .Read(error: error)
+        }
+
+        return try readWhole(T.self, bytes, options)
+    }
+
+    // A document that is not XML is a Syntax error, one that is no value of
+    // the type a Value error.
+    static fn readWhole<T: Serializable>(_ type: T.Type, _ bytes: U8[], _ options: XmlOptions) throws(XmlStreamError) -> T {
+        var decoder: XmlDecoder? = none
+        do {
+            decoder = try .checked(bytes, options)
+        } catch {
+            throw .Syntax(error: error)
+        }
+
+        do {
+            return try decode(T.self, reading: decoder!)
+        } catch {
+            throw .Value(error: error)
+        }
     }
 
     // ---- Documents -------------------------------------------------------
@@ -110,9 +242,41 @@ public struct Xml {
         }
     }
 
-    /// The element written, its namespace declared where its attributes
-    /// do not declare it.
+    /// The element written, with what is in it. The elements that are open are
+    /// kept in an array, so that a tree of any depth takes no stack.
     static fn write(_ element: XmlElement, to writer: XmlWriter) throws(XmlError) {
+        try Xml.start(element, to: writer)
+        var at = element
+        var index = 0
+        var open: (XmlElement, Int)[] = []
+        while true {
+            if index == at.children.count {
+                try writer.endElement()
+                guard let (outer, next) = open.popLast() else {
+                    return
+                }
+
+                at = outer
+                index = next
+                continue
+            }
+
+            let child = at.children[index]
+            index += 1
+            if let inner = child.element {
+                try Xml.start(inner, to: writer)
+                open.append((at, index))
+                at = inner
+                index = 0
+            } else {
+                try Xml.write(child, to: writer)
+            }
+        }
+    }
+
+    /// The element's start tag, its namespace declared where its attributes
+    /// do not declare it.
+    static fn start(_ element: XmlElement, to writer: XmlWriter) throws(XmlError) {
         try writer.startElement(element.name)
         for attribute in element.attributes {
             if attribute.isNamespaceDeclaration && attribute.namespace == xmlNamespaceXmlns {
@@ -130,11 +294,5 @@ public struct Xml {
                 try writer.attribute(attribute.name, attribute.value, namespace: attribute.namespace.isEmpty ? none : attribute.namespace)
             }
         }
-
-        for child in element.children {
-            try Xml.write(child, to: writer)
-        }
-
-        try writer.endElement()
     }
 }

@@ -304,7 +304,7 @@ fn decodersSayWhereAndWhatIsWrong() throws {
     expect(root.kind == .Map && !root.isNull && !root.isMissing)
     assertEqual(root.field("a").element(1).path, "$.a[1]")
     expect(root.field("a").element(2).isMissing && root.field("a").element(-1).isMissing && root.element(0).isMissing)
-    expect(root.hasField("a") && !root.hasField("c") && !root.hasField("5") && !root.field("a").hasField("a"))
+    expect(root.hasField("a") && !root.hasField("c") && root.hasField("5") && !root.field("a").hasField("a"))
     expect(!root.excluding(["a"]).hasField("a"))
     assertEqual(try root.excluding(["a"]).excluding(["5"]).decodeMap().count, 1)
     expect(root.field("zz").kind == .Missing && root.field("zz").kindName == "nothing")
@@ -491,4 +491,79 @@ fn aValueIsAskedWhatItIs(_ value: MessagePackValue, _ kind: String) {
     expect(value.items?.count == (kind == "an array" ? 2 : none) && value.entries?.count == (kind == "a map" ? 1 : none))
     expect(value.count == (kind == "an array" ? 2 : kind == "a map" ? 1 : 0))
     expect(value[1]?.bool == (kind == "an array" ? true : none) && value[2] == none && value[-1] == none && value["a"] == none)
+}
+
+// Conformances written by hand that write nothing, or two values.
+struct Nothing: Serializable {
+    fn encode<E: Encoder>(to encoder: E) throws(SerializeError) { }
+    static fn decode<D: Decoder>(from decoder: D) throws(SerializeError) -> Nothing { return Nothing() }
+}
+
+struct Two: Serializable {
+    var a: Int
+    var b: Int
+
+    fn encode<E: Encoder>(to encoder: E) throws(SerializeError) {
+        try encoder.encodeInt(a)
+        try encoder.encodeInt(b)
+    }
+
+    static fn decode<D: Decoder>(from decoder: D) throws(SerializeError) -> Two { return Two { a: 0, b: 0 } }
+}
+
+@test
+fn aTypeWritesOneValue() throws {
+    expectThrows(saying: "$: the type's 'encode' wrote 0 values, not one") { _ = try MessagePack.encode(Nothing()) }
+    expectThrows(saying: "$: the type's 'encode' wrote 2 values, not one") { _ = try MessagePack.encode(Two { a: 1, b: 2 }) }
+
+    // One value after another is what an encoder alone may write.
+    let encoder = MessagePackEncoder()
+    try Two { a: 1, b: 2 }.encode(to: encoder)
+    expect(try encoder.bytes() == [1, 2])
+    expect(try MessagePackEncoder().bytes().isEmpty)
+}
+
+@test
+fn whatIsToBeFlattenedHasToFollow() throws {
+    let encoder = MessagePackEncoder()
+    try encoder.flattenNext()
+    expectThrows(saying: "$: what was to be flattened was not written") { _ = try encoder.bytes() }
+    let inner = MessagePackEncoder()
+    try inner.beginMap(count: none)
+    try inner.flattenNext()
+    try inner.endMap()
+    expectThrows(saying: "$: what was to be flattened was not written") { _ = try inner.bytes() }
+}
+
+// An error of an end leaves the array or the map open: no bytes are given
+// that no reader takes.
+@test
+fn anArrayOrAMapEndedWrongIsNoDocument() throws {
+    let sequence = MessagePackEncoder()
+    try sequence.beginSequence(count: 2)
+    try sequence.encodeNull()
+    for _ in 0..<2 {
+        expectThrows(saying: "$: 2 elements were declared and 1 written") { try sequence.endSequence() }
+        expectThrows(saying: "$: an array or a map was begun and not ended") { _ = try sequence.bytes() }
+    }
+
+    // The element that was missing makes it one.
+    try sequence.encodeNull()
+    try sequence.endSequence()
+    expect(try sequence.bytes() == [0x92, 0xC0, 0xC0])
+
+    let map = MessagePackEncoder()
+    try map.beginSequence(count: 1)
+    try map.beginMap(count: 1)
+    expectThrows(saying: "$[0]: 1 entries were declared and 0 written") { try map.endMap() }
+    expectThrows(SerializeError.self) { _ = try map.bytes() }
+    try map.encodeKey("a")
+    expectThrows(saying: "$[0]: a key was written without its value") { try map.endMap() }
+    expectThrows(SerializeError.self) { try map.endSequence() }
+    expectThrows(SerializeError.self) { _ = try map.bytes() }
+    expectThrows(saying: "$[0].a: MessagePack has no array or map of -1") { try map.beginSequence(count: -1) }
+    try map.encodeNull()
+    try map.endMap()
+    try map.endSequence()
+    expect(Hex.encode(try map.bytes()) == "9181a161c0")
 }

@@ -453,6 +453,9 @@ fn anF32IsWrittenInItsOwnDigits(_ format: (String, String, String)) throws {
         var digits = "\(x)"
         if name == "XML" {
             digits = digits.trimmingSuffix(".0").replacing("e", with: "E")
+        } else if name == "YAML" && !digits.contains(".") {
+            // YAML 1.1's floats have a point.
+            digits = digits.replacing("e", with: ".0e")
         }
 
         // TOML's floats are held as F64s until they are written.
@@ -499,7 +502,7 @@ fn aNumberPastAnF32IsOutOfRange(_ format: (String, String, String)) throws {
 
 // Halfway between 1 and the F32 after it, and a little past: which an F64
 // does not tell apart, and would round to 1.
-@test(arguments: ["JSON", "YAML", "XML", "CSV"])
+@test(arguments: ["JSON", "TOML", "YAML", "XML", "CSV"])
 fn anF32IsRoundedOnce(_ name: String) throws {
     let (_, before, after) = textFormats.first { $0.0 == name }!
     let cases: (String, U32)[] = [
@@ -634,12 +637,14 @@ fn aDecimalIsReadHoweverItsFormatWritesNumbers(_ name: String) throws {
 fn aLargeNumberOfADocumentKeepsItsDigits() throws {
     for digits in ["12345678901234567890123", "-0.12345678901234567890123", "1e+400"] {
         let value = try Json.decode(JsonValue.self, from: digits)
-        assertEqual(try Yaml.encode(value), digits + "\n")
+        // YAML 1.1's floats have a point.
+        let yaml = digits.replacing("1e", with: "1.0e") + "\n"
+        assertEqual(try Yaml.encode(value), yaml)
         assertEqual(try Csv.encode([[value]], dialect: CsvDialect(hasHeader: false)), digits + "\r\n")
         assertEqual((try Yaml.decode(JsonValue.self, from: digits)).text(), digits)
         assertEqual((try Cbor.decode(JsonValue.self, from: try Cbor.encode(value))).text(), digits)
-        assertEqual(try Json.encode(try Yaml.decode(YamlNode.self, from: digits)), digits)
-        assertEqual(try Yaml.encode(try Json.decode(YamlNode.self, from: digits)), digits + "\n")
+        assertEqual(try Json.encode(try Yaml.decode(YamlNode.self, from: digits)) + "\n", yaml)
+        assertEqual(try Yaml.encode(try Json.decode(YamlNode.self, from: digits)), yaml)
     }
 }
 
@@ -1147,7 +1152,7 @@ fn aValueAFormatHasNotIsSaidWhereItIs() {
         _ = try Toml.encode(["a": [1, none]] as [String: Int?[]])
     }
     assertEqual(pathOf({ () throws(SerializeError) in _ = try Xml.encode(["a": ["b", "\u{1}"]]) }), "$.a[1]")
-    assertEqual(pathOf({ () throws(SerializeError) in _ = try Xml.encode(["a": ["\u{1}": 1]]) }), "$.a['\u{1}']")
+    assertEqual(pathOf({ () throws(SerializeError) in _ = try Xml.encode(["a": ["\u{1}": 1]]) }), "$.a['\\u0001']")
     assertEqual(pathOf({ () throws(SerializeError) in _ = try Csv.encode([["a": [1]]]) }), "$[0].a")
 }
 
@@ -1311,4 +1316,208 @@ fn whatIsNoBytesSaysSo() {
 fn theSchemaOfBytesIsOfBytes() {
     let schema = JsonSchema.of(BlobRow.self).schema.text()
     expect(schema.contains("\"data\":{\"type\":\"string\",\"contentEncoding\":\"base64\"}"), schema)
+}
+
+// ---- What cannot be flattened (#5191) ---------------------------------------------
+
+@derive(Serializable, Equatable, Debug)
+union Outline {
+    Circle(F64)
+    Idle
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Logged<T: Serializable> {
+    var at: Int
+
+    @serialize(flatten)
+    var what: T
+}
+
+// A case's name among the struct's own keys could not be told from them, so
+// that it is refused as it is written, and not first as it is read.
+@test
+fn aCaseIsNotFlattenedInAnyFormat() {
+    let carrying = encodingErrors(Logged<Outline> { at: 1, what: .Circle(2.5) })
+    let bare = encodingErrors(Logged<Outline> { at: 1, what: .Idle })
+    for name in ["JSON", "TOML", "YAML", "CBOR", "MessagePack", "XML"] {
+        expect(carrying[name]!.hasSuffix(": only a struct or a map can be flattened"), "\(name): \(carrying[name]!)")
+        expect(bare[name]!.hasSuffix(": only a struct or a map can be flattened"), "\(name): \(bare[name]!)")
+    }
+
+    assertEqual(carrying["CSV"], "$[0].at: the case 'Circle' of Outline carries a payload, which a CSV field cannot hold")
+}
+
+// ---- The path of an error is JSONPath (#5192) --------------------------------------
+
+/// The path of the error of a value that is no Int.
+fn pathOfMismatch(_ decode: () throws -> ()) -> String {
+    do {
+        try decode()
+    } catch let error as SerializeError {
+        if case .TypeMismatch(let path, _, _) = error {
+            return path
+        }
+
+        return error.description()
+    } catch {
+        return error.description()
+    }
+
+    return "nothing thrown"
+}
+
+@test(arguments: [
+    ("name", "$.name"), ("_a1", "$._a1"), ("1a", "$['1a']"), ("8080", "$['8080']"), ("a\\b", "$['a\\\\b']"),
+    ("\\", "$['\\\\']"), ("a\nb", "$['a\\nb']"), ("\u{8}\u{c}\r\t", "$['\\b\\f\\r\\t']"), ("\u{1b}[31m\u{0}", "$['\\u001b[31m\\u0000']"),
+    ("it's", "$['it\\'s']"), ("é", "$['é']"), ("", "$['']"), ("a.b", "$['a.b']"),
+])
+fn thePathOfAnErrorFindsTheValueItIsAbout(_ key: String, _ path: String) throws {
+    let document = [key: "x", "other": "y"]
+    let json = try Json.encode(document)
+    assertEqual(pathOfMismatch({ _ = try Json.decode([String: Int].self, from: try Json.encode([key: "x"])) }), path)
+    assertEqual(pathOfMismatch({ _ = try Yaml.decode([String: Int].self, from: try Yaml.encode([key: "x"])) }), path)
+    assertEqual(pathOfMismatch({ _ = try Toml.decode([String: Int].self, from: try Toml.encode([key: "x"])) }), path)
+    assertEqual(pathOfMismatch({ _ = try Cbor.decode([String: Int].self, from: try Cbor.encode([key: "x"])) }), path)
+    assertEqual(pathOfMismatch({ _ = try MessagePack.decode([String: Int].self, from: try MessagePack.encode([key: "x"])) }), path)
+    let found = try JsonPath(path).query(try JsonValue.parse(json))
+    assertEqual(found.map({ $0.text() }), ["\"x\""])
+}
+
+// ---- A number's text (#5197) --------------------------------------------------------
+
+struct NumberText: Serializable {
+    var text: String
+
+    fn encode<E: Encoder>(to encoder: E) throws(SerializeError) {
+        try encoder.encodeNumber(text: text)
+    }
+
+    static fn decode<D: Decoder>(from decoder: D) throws(SerializeError) -> NumberText {
+        return NumberText { text: try decoder.decodeNumberText() }
+    }
+}
+
+@test(arguments: ["01", "NaN", "1,2", "", "-", "+1", ".5", "1.", "1e", "1e+", "-01", " 1", "1 ", "0x1", "inf", "1\n", "1}"])
+fn aTextThatIsNoNumberIsNotWrittenAsOne(_ text: String) {
+    for (name, error) in encodingErrors(["n": NumberText { text: text }]) {
+        assertEqual(error, "\(name == "CSV" ? "$[0]" : "$").n: '\(text)' is not a number")
+    }
+}
+
+@test(arguments: ["0", "-0", "10", "0.5", "-1.50", "1e5", "1E+05", "0.0e-0", "123456789012345678901234567890"])
+fn aNumbersTextIsWritten(_ text: String) throws {
+    for (_, error) in encodingErrors(["n": NumberText { text: text }]) {
+        assertEqual(error, "none")
+    }
+
+    assertEqual(try Json.encode(NumberText { text: text }), text)
+}
+
+// ---- A key a format's own value repeats (#5088) ------------------------------------
+
+@test
+fn aValueMadeByHandWritesNoKeyOfTheStructAroundIt() throws {
+    let twice = "$: the key 'name' was written twice"
+    let json = JsonValue.Object(members: [Member("name", .Null)])
+    expectThrows(saying: twice) { _ = try Json.encode(Keeping<JsonValue> { name: "n", rest: json }) }
+    expectThrows(saying: twice) { _ = try Yaml.encode(Keeping<YamlNode> { name: "n", rest: try Yaml.parse("name: 1") }) }
+    expectThrows(saying: twice) { _ = try Toml.encode(Keeping<TomlValue> { name: "n", rest: .Table(table: try Toml.parse("name = 1")) }) }
+    let cbor = [CborEntry(key: .Text(value: "name"), value: .Null)]
+    expectThrows(saying: twice) { _ = try Cbor.encode(Keeping<CborValue> { name: "n", rest: .Map(entries: cbor) }) }
+    let pack = [MessagePackEntry(key: .Text(value: "name"), value: .Null)]
+    expectThrows(saying: twice) { _ = try MessagePack.encode(Keeping<MessagePackValue> { name: "n", rest: .Map(entries: pack) }) }
+}
+
+// Two of its own keys, an integer's among them, are as much one key.
+@test
+fn aFlattenedValueRepeatsNoKeyOfItsOwn() {
+    let cbor = [CborEntry(key: .Unsigned(value: 7), value: .Null), CborEntry(key: .Unsigned(value: 7), value: .Null)]
+    expectThrows(saying: "$: the key '7' was written twice") { _ = try Cbor.encode(Keeping<CborValue> { name: "n", rest: .Map(entries: cbor) }) }
+    let pack = [MessagePackEntry(key: .Integer(value: -7), value: .Null), MessagePackEntry(key: .Integer(value: -7), value: .Null)]
+    expectThrows(saying: "$: the key '-7' was written twice") { _ = try MessagePack.encode(Keeping<MessagePackValue> { name: "n", rest: .Map(entries: pack) }) }
+}
+
+// ---- Members of a value passed over (#5195) ----------------------------------------
+
+@derive(Serializable, Equatable, Debug)
+struct Inner {
+    var x: Int
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Holder {
+    var p: Inner
+}
+
+/// Only the last value of a key is read, and only its members have to be.
+@test(arguments: [
+    ("[[\"x\",1]]", "[[\"x\",2]]", ""), ("[[\"y\",1]]", "[[\"x\",2]]", ""), ("[[\"x\",1]]", "[[\"x\",2],[\"y\",1]]", "$.p: 'y' is not a member of the type"),
+    ("[[\"y\",{\"z\":1}]]", "[[\"x\",2]]", ""),
+])
+fn aMemberOfAValuePassedOverIsNotUnknown(_ first: String, _ last: String, _ said: String) throws {
+    let entries = try [first, last].map({ text in try Json.decode(JsonValue[][].self, from: text) })
+    let json = JsonValue.Object(members: entries.map({ all in
+        Member("p", .Object(members: all.map({ Member($0[0].string!, $0[1]) })))
+    }))
+
+    let options = ParseOptions(rejectUnknownMembers: true)
+    let cbor = try Cbor.encode(json)
+    let pack = try MessagePack.encode(json)
+    if said.isEmpty {
+        let wanted = Holder { p: Inner { x: 2 } }
+        assertEqual(try Json.decode(Holder.self, from: json.text(), options: options), wanted)
+        assertEqual(try Cbor.decode(Holder.self, from: cbor, rejectUnknownMembers: true), wanted)
+        assertEqual(try MessagePack.decode(Holder.self, from: pack, rejectUnknownMembers: true), wanted)
+    } else {
+        expectThrows(saying: said) { _ = try Json.decode(Holder.self, from: json.text(), options: options) }
+        expectThrows(saying: said) { _ = try Cbor.decode(Holder.self, from: cbor, rejectUnknownMembers: true) }
+        expectThrows(saying: said) { _ = try MessagePack.decode(Holder.self, from: pack, rejectUnknownMembers: true) }
+    }
+}
+
+/// Many keys, each given twice: a look at the rest of the map for each would
+/// not end.
+@test
+fn manyValuesPassedOverAreLookedAtOnce() throws {
+    var members: Member[] = []
+    for value in [JsonValue.Object(members: [Member("x", .integer(1)), Member("y", .Null)]), .Object(members: [Member("x", .integer(2))])] {
+        for i in 0..<50_000 {
+            members.append(Member("k\(i)", value))
+        }
+    }
+
+    let json = JsonValue.Object(members: members)
+    let options = ParseOptions(rejectUnknownMembers: true)
+    assertEqual(try Json.decode([String: Inner].self, from: json.text(), options: options).count, 50_000)
+    assertEqual(try Cbor.decode([String: Inner].self, from: try Cbor.encode(json), rejectUnknownMembers: true).count, 50_000)
+}
+
+// ---- The buffer a thread keeps (#5228) ----------------------------------------------
+
+/// A document longer than what is kept, a short one after it, and one written
+/// inside another's encoding are each whole, of either format.
+@test
+fn aLongDocumentLeavesNothingInTheNext() throws {
+    let long = "é1".repeated(700_000)
+    for _ in 0..<2 {
+        assertEqual((try Json.encode(long)).utf8.count, long.utf8.count + 2)
+        assertEqual(try Json.encode([1]), "[1]")
+        expect(try Xml.decode(String.self, from: try Xml.encode(long)) == long)
+        assertEqual(try Xml.decode(Int.self, from: "<n>2</n>"), 2)
+        assertEqual(try JsonLines.encode([[2], [3]]), "[2]\n[3]\n")
+        assertEqual(try Json.encode(Nested { text: long }), "\"\(long.utf8.count + 2)\"")
+    }
+}
+
+struct Nested: Serializable {
+    var text: String
+
+    fn encode<E: Encoder>(to encoder: E) throws(SerializeError) {
+        try encoder.encodeString("\((try Json.encode(text)).utf8.count)")
+    }
+
+    static fn decode<D: Decoder>(from decoder: D) throws(SerializeError) -> Nested {
+        return Nested { text: try decoder.decodeString() }
+    }
 }

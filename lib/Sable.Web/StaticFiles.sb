@@ -165,6 +165,13 @@ struct FileRepresentation {
     }
 }
 
+/// The entity tag of a file: its size and when it was modified, to the
+/// nanosecond, or two contents of one size written within a second would have
+/// the same. A coding has a tag of its own.
+fn fileTag(_ found: FileMetadata, coding: String? = none) -> EntityTag {
+    return EntityTag("\(found.size:x)-\(found.modified.secondsSinceEpoch:x).\(found.modified.nanosecond:x)\(coding == none ? "" : "-" + coding!)")
+}
+
 /// What a request of a representation is answered: the offset and count of
 /// the bytes that are the body, none where none is (a HEAD's, a 304's).
 struct FileAnswer {
@@ -227,9 +234,10 @@ struct FileResponder {
         }
 
         let total = file.total
+        // A range is for GET alone (§14.2): a HEAD asks for all of it.
         let head = request.method == .head
         if let range = request.headers["Range"] {
-            if file.ranges && FileResponder.rangeStillApplies(request, file) {
+            if request.method == .get && file.ranges && FileResponder.rangeStillApplies(request, file) {
                 guard let span = FileResponder.span(range, total) else {
                     headers.add("Content-Range", "bytes */\(total)")
                     return FileResponder.empty(HttpStatus(code: 416), headers)
@@ -238,7 +246,7 @@ struct FileResponder {
                 if span.0 >= 0 {
                     headers.add("Content-Range", "bytes \(span.0)-\(span.1)/\(total)")
                     headers.add("Content-Length", "\(span.1 - span.0 + 1)")
-                    return FileAnswer(status: .partialContent, headers: headers, part: head ? none : (span.0, span.1 - span.0 + 1))
+                    return FileAnswer(status: .partialContent, headers: headers, part: (span.0, span.1 - span.0 + 1))
                 }
             }
         }
@@ -312,6 +320,12 @@ struct FileResponder {
 
     /// Whether If-Range lets the range be served: none, or its validator
     /// the representation's (a strong tag, or the exact date).
+    ///
+    /// A date is of a whole second, and a file does not say whether it
+    /// changed twice in it, so it is for the client not to send one that is
+    /// weak: RFC 9110 §13.1.5 forbids it a date that is not strong as §8.8.2.2
+    /// has it, one it was given within a second of the change. Every file has
+    /// a tag too, which tells such two apart.
     static fn rangeStillApplies(_ request: HttpServerRequest, _ file: FileRepresentation) -> Bool {
         guard let condition = request.headers["If-Range"] else {
             return true
@@ -350,8 +364,10 @@ struct FileResponder {
 }
 
 /// The path's segments, percent-decoded; none for one that is not a
-/// file's (empty or dot segments, control characters, '\', ':', names of
-/// Windows' devices, bad escapes).
+/// file's (dot segments, control characters, '\', ':', names of Windows'
+/// devices, bad escapes). Empty ones are passed over: "a//b" is "a/b", and
+/// one that ends in '/' is as without it, so whoever asks looks whether the
+/// path may.
 fn fileSegments(_ path: String, hidden: Bool) -> String[]? {
     var segments: String[] = []
     for part in path.split('/') {
@@ -594,7 +610,8 @@ public final class StaticFileMiddleware: Middleware {
             return try await next.run(context)
         }
 
-        if !found.isFile {
+        // Only a directory's path ends in '/'.
+        if !found.isFile || request.path.hasSuffix("/") {
             return try await next.run(context)
         }
 
@@ -662,7 +679,7 @@ public final class StaticFileMiddleware: Middleware {
         let describe = { (found: FileMetadata) in
             let seconds = found.modified.secondsSinceEpoch
             var file = FileRepresentation(
-                bytes: [], contentType: media, etag: "\"\(found.size:x)-\(seconds:x)\(coding == none ? "" : "-" + coding!)\"", lastModified: .fromUnix(seconds),
+                bytes: [], contentType: media, etag: "\(fileTag(found, coding: coding))", lastModified: .fromUnix(seconds),
                 cacheControl: cacheControl, encoding: coding, varies: varies)
             file.size = found.size
             return file
@@ -763,7 +780,9 @@ public final class StaticAsset: Sendable {
 /// gzip, and served so to a client that takes them.
 ///
 /// The same rules of which files are served hold as for
-/// `StaticFileMiddleware`: no hidden names, no unknown media types.
+/// `StaticFileMiddleware`: no hidden names, no unknown media types. The
+/// ".br" or ".gz" of an asset beside it is left out, as each is compressed
+/// anew.
 ///
 /// ```sable
 /// let files = InMemoryFileSystem(["wwwroot/css/site.css": "body { color: red }"])
@@ -821,16 +840,7 @@ public final class StaticAssets: Middleware {
                     continue
                 }
 
-                if name.hasSuffix(".br") || name.hasSuffix(".gz") {
-                    continue
-                }
-
-                var known = MediaTypes.of(name, extra: options.contentTypes)
-                if known == none && options.serveUnknownFileTypes {
-                    known = "application/octet-stream"
-                }
-
-                guard let media = known else {
+                guard let media = StaticAssets.mediaType(name, options), !StaticAssets.isCompressedCopy(files, path, name, options) else {
                     continue
                 }
 
@@ -855,6 +865,28 @@ public final class StaticAssets: Middleware {
         }
 
         return StaticAssets(requestPath, found)
+    }
+
+    /// The media type a file of the name is served with; none where it is not.
+    static fn mediaType(_ name: String, _ options: StaticFileOptions) -> String? {
+        return MediaTypes.of(name, extra: options.contentTypes) ?? (options.serveUnknownFileTypes ? "application/octet-stream" : none)
+    }
+
+    /// Whether the file is the ".br" or ".gz" of an asset beside it, and so
+    /// no asset itself: "site.css.gz" is where there is a "site.css", and
+    /// "data.tar.gz" is not where there is no "data.tar".
+    static fn isCompressedCopy(_ files: any FileSystem, _ path: String, _ name: String, _ options: StaticFileOptions) -> Bool {
+        if !name.hasSuffix(".br") && !name.hasSuffix(".gz") {
+            return false
+        }
+
+        let whole = name.dropLast(3).toString()
+        let wholePath = path.dropLast(3).toString()
+        if StaticAssets.mediaType(whole, options) == none || !((try? files.metadata(wholePath))?.isFile ?? false) {
+            return false
+        }
+
+        return !StaticAssets.isCompressedCopy(files, wholePath, whole, options)
     }
 
     /// The machine's files under the root.
@@ -906,7 +938,8 @@ public final class StaticAssets: Middleware {
 
     public async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
         let request = context.request
-        if request.method != .get && request.method != .head {
+        // A path that ends in '/' is a directory's.
+        if request.method != .get && request.method != .head || request.path.hasSuffix("/") {
             return try await next.run(context)
         }
 

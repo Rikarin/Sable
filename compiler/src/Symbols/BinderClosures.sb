@@ -21,10 +21,10 @@ extension Binder {
         let bare = Binder.unparenthesized(syntax).node
 
         // '{ x }' is a closure already, and not the T it would be wrapped
-        // as: the argument is written as the value.
-        if BraceClosureExpressionSyntax.cast(bare) != none {
-            let closure = bindExpression(syntax)
-            return convert(closure, type.returnType, syntax.node)
+        // as, unless T is a function or holds one: the argument is written
+        // as the value.
+        if BraceClosureExpressionSyntax.cast(bare) != none && conversions.classify(speculate(syntax, type.returnType).type, type.returnType, false) == none {
+            return convert(bindExpression(syntax), type.returnType, syntax.node)
         }
 
         // 'assert(c)' for an '@autoclosure' 'c' passes a closure where its
@@ -62,26 +62,6 @@ extension Binder {
         let closure = BoundClosure(syntax.node, FunctionTypeSymbol([], type.returnType, isAsync: false, thrownType: type.thrownType == none ? none : closureThrows), symbol, [], body)
         closure.isAutoclosure = true
         closure.rethrowsOnly = closureRethrowsOnly
-        return closure
-    }
-
-    /// An argument already bound, wrapped as an '@autoclosure''s closure:
-    /// for a call whose arguments were not bound as a question first, as
-    /// an operator's are not.
-    fn wrapAutoclosure(_ argument: BoundExpression, _ type: FunctionTypeSymbol) -> BoundExpression {
-        let value = convert(argument, type.returnType, argument.syntax)
-        let symbol = FunctionSymbol("", containingSymbol, argument.syntax, .Private, .Ordinary)
-        symbol.parameters = []
-        symbol.thrownTypeResolver = { none }
-        let returnType = type.returnType
-        symbol.returnTypeResolver = { returnType }
-        var statement: BoundStatement = BoundReturn(argument.syntax, value)
-        if type.returnType.equals(core.void) {
-            statement = BoundExpressionStatement(argument.syntax, value)
-        }
-
-        let closure = BoundClosure(argument.syntax, FunctionTypeSymbol([], type.returnType, isAsync: false, thrownType: none), symbol, [], BoundBlock(argument.syntax, [], [statement]))
-        closure.isAutoclosure = true
         return closure
     }
 
@@ -591,6 +571,7 @@ extension Binder {
         // '{ unsafe { e } }' is '{ e }' vouched for. Of more lines, the
         // block gives its last where the closure is known to give a value.
         if said.count == 1, let vouched = Binder.unsafeValue(said[0]), inferring ? Binder.soleValue(said) != none : !returnType.equals(core.void) {
+            untypedNoneAt = vouched.node
             var value = bindUnsafeValue(vouched, vouched.node, inferring ? none : returnType)
             value = inferring ? inferredResult(value, vouched.node) : convert(value, returnType, vouched.node)
             let statement: BoundStatement = returnType.equals(core.void) ? BoundExpressionStatement(vouched.node, value) : BoundReturn(vouched.node, value)
@@ -1502,7 +1483,12 @@ extension Binder {
     fn inferFromFunctionType(_ candidate: FunctionSymbol, _ known: TypeSubstitution, _ wanted: FunctionTypeSymbol) -> TypeSubstitution? {
         var own = candidate.ownTypeParameters.filter { known.lookup($0) == none }
         own.append(contentsOf: Binder.unsaidOfType(candidate, known))
-        if own.isEmpty {
+
+        // 'let f: (Int) -> String = Need.g', a static function of a 'Need<Q>'
+        // named bare: Q is what the type wanted makes it, as a call's
+        // arguments would.
+        let unsaid = unsaidOfOwner(candidate, known)
+        if own.isEmpty && unsaid.isEmpty {
             return known
         }
 
@@ -1515,7 +1501,9 @@ extension Binder {
 
         let type = Binder.ownFunctionType(candidate, TypeSubstitution(itself))
         var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
-        let unified = TypeSubstitution.unify(Binder.apply(type, known), wanted, own, &map)
+        var open = own
+        open.append(contentsOf: unsaid.map { $0.open })
+        let unified = TypeSubstitution.unify(Binder.apply(type, known), wanted, open, &map)
 
         // 'fn run<E: Error>(_ f: () throws(E) -> Int)' where one that takes a
         // '() -> Int' is wanted: nothing is thrown, as in a call (#1709).
@@ -1530,7 +1518,17 @@ extension Binder {
             return none
         }
 
-        let inferred = Binder.combine(known, TypeSubstitution(map))
+        // One that stays open is reported where the function reads it.
+        for each in unsaid {
+            if let settled = map[each.open] {
+                map[each.parameter] = settled
+                own.append(each.parameter)
+            }
+        }
+
+        // What is known of a type named by an open alias names the alias's
+        // parameters: '[Q: A]' and '[A: Int]' make '[Q: Int, A: Int]'.
+        let inferred = unsaid.isEmpty || !known.instances.isEmpty ? Binder.combine(known, TypeSubstitution(map)) : TypeSubstitution(map).compose(known)
         for typeParameter in own {
             let settled = map[typeParameter]!
             var constraints = typeParameter.constraints

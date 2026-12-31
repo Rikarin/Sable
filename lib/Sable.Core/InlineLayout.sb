@@ -78,6 +78,13 @@ extension Bytes {
 struct InlineCheck {
     let bytes: U8[:]
     let layouts: Int[:]
+
+    /// Whether the table has a relative reference: 'places' is for those
+    /// alone, and is left empty without.
+    let hasReferences: Bool
+
+    /// How many elements of no bytes the arrays found so far have.
+    var byteless = 0
     var places: Int[] = []
     var links: Int[] = []
     var targets: Int[] = []
@@ -86,6 +93,18 @@ struct InlineCheck {
     init(_ bytes: U8[:], _ layouts: Int[:]) {
         self.bytes = bytes
         self.layouts = layouts
+        var found = false
+        var record = 0
+        while record < layouts.count {
+            let slots = layouts[record + 2]
+            for i in 0..<slots {
+                found = found || layouts[record + 3 + 8 * i + 1] == inlineReference
+            }
+
+            record += 3 + 8 * slots
+        }
+
+        hasReferences = found
     }
 
     /// The first failure's reason kept: false, to return.
@@ -141,7 +160,10 @@ struct InlineCheck {
             return fail("truncated")
         }
 
-        places.append(at * layouts.count + record)
+        if hasReferences {
+            places.append(at * layouts.count + record)
+        }
+
         var q = at + layouts[record]
         var i = 0
         while i < layouts[record + 2] {
@@ -240,12 +262,22 @@ struct InlineCheck {
             element = at + i + 1
         }
 
-        // Every element takes a byte at least, or the count is a lie.
+        // Every element takes a byte at least, or the count is a lie. Elements
+        // of a struct with no fields take none, so nothing in the bytes says
+        // how many are too many: 65,536 over the whole value, or every three
+        // bytes of input could ask for as much work again.
         let elementKind = layouts[slot + 5]
         let elementWidth = layouts[slot + 6]
         let least = elementKind == inlineStruct ? layouts[layouts[slot + 7] + 1] : elementWidth
-        if least > 0 ? count > (bytes.count - element) / least : count > 65536 {
+        if least > 0 && count > (bytes.count - element) / least {
             return fail("a count longer than the bytes")
+        }
+
+        if least == 0 {
+            byteless += count
+            if byteless > 65_536 {
+                return fail("more than 65536 elements that take no bytes")
+            }
         }
 
         var i = 0

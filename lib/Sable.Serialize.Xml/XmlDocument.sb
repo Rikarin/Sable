@@ -14,11 +14,21 @@ import Sable.IO
 /// assert(try! Xml.print(document) == "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!-- hi --><a/>")
 /// ```
 public final class XmlDocument {
-    /// Whether it starts with a declaration, and the declaration's parts.
+    /// Whether it starts with a declaration, and the declaration's
+    /// `standalone`, none if it says none: both are written.
     public var hasDeclaration: Bool = false
-    public var version: String = "1.0"
-    public var encoding: String = "UTF-8"
     public var standalone: Bool? = none
+
+    /// The version and encoding the declaration that was read says. They are
+    /// not written: a document is always printed as XML 1.0 in UTF-8.
+    ///
+    /// ```sable
+    /// let document = try! Xml.parse("<?xml version='1.0' encoding='latin1'?><a/>")
+    /// assert(document.version == "1.0" && document.encoding == "latin1")
+    /// assert(try! Xml.print(document) == "<?xml version=\"1.0\" encoding=\"UTF-8\"?><a/>")
+    /// ```
+    public private(set) var version: String = "1.0"
+    public private(set) var encoding: String = "UTF-8"
 
     /// The DOCTYPE's name, if it has one, and its internal subset as written.
     public var documentType: String? = none
@@ -48,6 +58,9 @@ public final class XmlDocument {
 
     // Of each element, the attribute its DTD declares of type ID.
     var idAttributes: [String: String] = [:]
+
+    // Of each unparsed entity its DTD declares, the system identifier.
+    var unparsedEntities: [String: String] = [:]
 
     init(fragment: Bool) {
         isFragment = fragment
@@ -94,30 +107,52 @@ public final class XmlDocument {
         insert(node, at: children.count)
     }
 
-    /// Puts the node among the children at that index. An element that is
-    /// in a tree is moved; a document has one element, and text only of
-    /// white space, so another is a mistake.
+    /// Puts the node among the children at that index, those from there on
+    /// after it. An element that is in a tree is moved, the root element
+    /// too; a document has one element, and text only of white space, so
+    /// another is a mistake. The DOCTYPE stays before the root element.
+    ///
+    /// ```sable
+    /// let document = try! Xml.parse("<a/><!--c-->")
+    /// document.append(.Element(document.root))
+    /// assert(try! Xml.print(document) == "<!--c--><a/>")
+    /// ```
     public fn insert(_ node: XmlNode, at index: Int) {
-        if isFragment {
-            if let element = node.element {
-                _ = element.removeFromParent()
-                element.owner = self
-            }
-
-            children.insert(node, at: index)
-            return
+        if !isFragment {
+            checkChild(node)
         }
 
+        var at = index
+        if let element = node.element {
+            if let was = element.owner === self ? element.index : none {
+                remove(at: was)
+                if was < at {
+                    at -= 1
+                }
+            } else {
+                _ = element.removeFromParent()
+            }
+
+            element.owner = self
+            element.place = at
+            documentTypeAt = documentTypeAt.min(at)
+        } else if at < documentTypeAt {
+            documentTypeAt += 1
+        }
+
+        children.insert(node, at: at)
+    }
+
+    // A mistake if the node may not be a document's child, beside those it
+    // has: a second element, or text.
+    fn checkChild(_ node: XmlNode) {
         match node {
             case .Element(let element) => {
                 for child in children {
-                    if child.element != none {
+                    if let other = child.element, other !== element {
                         fatalError("a document with two root elements")
                     }
                 }
-
-                _ = element.removeFromParent()
-                element.owner = self
             }
             case .Text(let text) => {
                 if !xmlTrimmed(text).isEmpty {
@@ -127,12 +162,6 @@ public final class XmlDocument {
             case .CData(_), .EntityReference(_) => fatalError("text outside the root element")
             default                             => { }
         }
-
-        if index < documentTypeAt {
-            documentTypeAt += 1
-        }
-
-        children.insert(node, at: index)
     }
 
     /// Takes the child at that index away, and gives it back.
@@ -175,6 +204,16 @@ public final class XmlDocument {
         }
     }
 
+    // What the DTD, which has been read, declares that a tree is asked for.
+    fn declare(as reader: XmlReader) {
+        idAttributes = reader.declaredIds
+        for (name, entity) in reader.entities {
+            if let id = entity.unparsed {
+                unparsedEntities[name] = id
+            }
+        }
+    }
+
     // A node read, after the others.
     fn add(_ node: XmlNode) {
         children.append(node)
@@ -195,7 +234,7 @@ public final class XmlDocument {
         let document = XmlDocument()
         while let kind = try reader.next() {
             if kind == .StartElement {
-                document.idAttributes = reader.declaredIds
+                document.declare(as: reader)
                 document.append(.Element(try reader.element()))
             } else {
                 document.add(kind, of: reader)
@@ -211,7 +250,7 @@ public final class XmlDocument {
 
     /// The document a streaming reader reads, from where it is to the end,
     /// its bytes read from the source as they are needed, at most that many
-    /// at a time.
+    /// at a time, and one at least.
     ///
     /// ```sable
     /// var source = MemoryStream([0x3C, 0x61, 0x3E, 0x68, 0x69, 0x3C, 0x2F, 0x61, 0x3E])
@@ -228,7 +267,7 @@ public final class XmlDocument {
         let document = XmlDocument()
         while let kind = try reader.next(from: &source, upTo: count) {
             if kind == .StartElement {
-                document.idAttributes = reader.declaredIds
+                document.declare(as: reader)
                 document.append(.Element(try reader.element(from: &source, upTo: count)))
             } else {
                 document.add(kind, of: reader)
@@ -258,7 +297,7 @@ public final class XmlDocument {
         let document = XmlDocument()
         while let kind = try await reader.next(from: source, upTo: count) {
             if kind == .StartElement {
-                document.idAttributes = reader.declaredIds
+                document.declare(as: reader)
                 document.append(.Element(try await reader.element(from: source, upTo: count)))
             } else {
                 document.add(kind, of: reader)
@@ -330,9 +369,7 @@ struct XmlTextBuilder {
 
 // The element the reader is at the start of, with its attributes.
 fn xmlElement(of reader: XmlReader) -> XmlElement {
-    let element = XmlElement(reader.name, namespace: reader.namespace)
-    element.attributes = reader.attributes
-    return element
+    return XmlElement(name: reader.name, bound: reader.prefix, local: reader.localName, namespace: reader.namespace, attributes: reader.attributes)
 }
 
 // The node the reader is at, if it is one of a tree and no element.

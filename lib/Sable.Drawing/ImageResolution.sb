@@ -1,0 +1,132 @@
+module Sable.Drawing
+
+/// What an image's resolution is counted to: the unit its file says it in.
+@derive(Equatable, Hashable, Debug)
+public enum ResolutionUnit {
+    /// Pixels to an inch, as EXIF, TIFF and JFIF say it.
+    Inch
+
+    /// Pixels to a centimeter, as they may too.
+    Centimeter
+
+    /// Pixels to a meter, as PNG and BMP say it.
+    Meter
+
+    /// No length: the two numbers only say how a pixel's sides compare.
+    None
+}
+
+/// How many pixels there are to a length across and down an image, as its
+/// file says for a printer, a word processor or a PDF writer to size it by.
+///
+/// It is kept in the unit it was stored in. Some formats hold it only as
+/// whole numbers: a PNG's is in pixels a meter, so 300 to an inch is read
+/// back as 11811 to a meter.
+///
+/// ```sable
+/// let img = Image(width: 600, height: 300, fill: Rgb8(r: 1, g: 2, b: 3))
+/// let png = Png.encode(img, resolution: ImageResolution(pixelsPerInch: 300))
+/// let read = (try! ImageInfo.read(png)).resolution!
+/// assert(read == ImageResolution(horizontal: 11811, vertical: 11811, unit: .Meter))
+/// let inches = 600 / read.converted(to: .Inch)!.horizontal
+/// assert(inches > 1.999 && inches < 2.001)
+/// ```
+@derive(Equatable, Debug)
+public struct ImageResolution {
+    /// How many pixels to the unit across.
+    public let horizontal: F64
+
+    /// How many pixels to the unit down.
+    public let vertical: F64
+
+    /// What they are counted to.
+    public let unit: ResolutionUnit
+
+    /// So many pixels to the unit across and down.
+    public init(horizontal: F64, vertical: F64, unit: ResolutionUnit) {
+        self.horizontal = horizontal
+        self.vertical = vertical
+        self.unit = unit
+    }
+
+    /// So many pixels to an inch, both ways.
+    public init(pixelsPerInch: F64) {
+        self.init(horizontal: pixelsPerInch, vertical: pixelsPerInch, unit: .Inch)
+    }
+
+    /// The same resolution counted to another unit: none from or to
+    /// `ResolutionUnit.None`, which is no length, but where both are.
+    ///
+    /// ```sable
+    /// let screen = ImageResolution(pixelsPerInch: 254)
+    /// assert(screen.converted(to: .Centimeter)! == ImageResolution(horizontal: 100, vertical: 100, unit: .Centimeter))
+    /// assert(screen.converted(to: .None) == none)
+    /// ```
+    public fn converted(to unit: ResolutionUnit) -> ImageResolution? {
+        if unit == self.unit {
+            return self
+        }
+
+        if unit == .None || self.unit == .None {
+            return none
+        }
+
+        let from = ImageResolution.perUnit(self.unit)
+        let to = ImageResolution.perUnit(unit)
+        return ImageResolution(horizontal: horizontal * to / from, vertical: vertical * to / from, unit: unit)
+    }
+
+    /// The unit's length in tenths of a millimeter.
+    static fn perUnit(_ unit: ResolutionUnit) -> F64 => match unit {
+        case .Inch       => 254
+        case .Centimeter => 100
+        case .Meter      => 10000
+        case .None       => 1
+    }
+}
+
+/// The resolution an EXIF's TIFF structure, or a TIFF, says in its first IFD
+/// (XResolution, YResolution and ResolutionUnit, 282, 283 and 296): none
+/// where it says none, or where it is broken, as it is not the image.
+fn exifResolution(_ tiff: U8[:]) -> ImageResolution? {
+    var horizontal: F64? = none
+    var vertical: F64? = none
+    // Inches where it does not say.
+    var unit: ResolutionUnit? = .Inch
+    exifEntries(tiff) { little, entry in
+        let tag = exifU16(tiff, little, entry)
+        let type = exifU16(tiff, little, entry + 2)
+        if tag == 282 && type == 5 {
+            horizontal = exifRational(tiff, little, entry)
+        } else if tag == 283 && type == 5 {
+            vertical = exifRational(tiff, little, entry)
+        } else if tag == 296 && type == 3 {
+            unit = match exifU16(tiff, little, entry + 8) {
+                case 1 => .None
+                case 2 => .Inch
+                case 3 => .Centimeter
+                case _ => none
+            }
+        }
+
+        return true
+    }
+
+    if let x = horizontal, let y = vertical, let counted = unit {
+        return ImageResolution(horizontal: x, vertical: y, unit: counted)
+    }
+
+    return none
+}
+
+/// The entry's rational, where it is more than 0.
+fn exifRational(_ tiff: U8[:], _ little: Bool, _ entry: Int) -> F64? {
+    let at = exifU32(tiff, little, entry + 8)
+    if at > tiff.count - 8 {
+        return none
+    }
+
+    let numerator = exifU32(tiff, little, at)
+    let denominator = exifU32(tiff, little, at + 4)
+    return numerator == 0 || denominator == 0 ? none : F64(numerator) / F64(denominator)
+}

@@ -71,7 +71,7 @@ public struct XmlDecoder: Decoder {
     /// assert(try! Int.decode(from: try! XmlDecoder(order).field("id")) == 7)
     /// ```
     public init(_ element: XmlElement) throws(SerializeError) {
-        var bytes = takeXmlScratch()
+        var bytes = takeThreadScratch()
         do {
             bytes.append(utf8: try Xml.print(element))
         } catch {
@@ -91,7 +91,7 @@ public struct XmlDecoder: Decoder {
     /// holds no elements; SerializeError.Syntax when it is not
     /// well-formed.
     public static fn parse(_ text: String, _ options: XmlOptions = XmlOptions()) throws(SerializeError) -> XmlDecoder {
-        var bytes = takeXmlScratch()
+        var bytes = takeThreadScratch()
         bytes.append(utf8: text)
         var reading = options
         reading.ignoresWhitespace = true
@@ -101,6 +101,32 @@ public struct XmlDecoder: Decoder {
         } catch {
             throw .Syntax(reason: "not XML: " + error.description())
         }
+    }
+
+    /// A decoder of the root element of the document the bytes are, in
+    /// UTF-8, UTF-16, US-ASCII or ISO-8859-1.
+    ///
+    /// ```sable
+    /// import Sable.Text
+    ///
+    /// let latin = "<?xml version='1.0' encoding='ISO-8859-1'?><a>x</a>".utf8Bytes()
+    /// assert(try! XmlDecoder.parse(bytes: latin).decodeString() == "x")
+    /// ```
+    public static fn parse(bytes: U8[:], _ options: XmlOptions = XmlOptions()) throws(SerializeError) -> XmlDecoder {
+        do {
+            return try checked(bytes, options)
+        } catch {
+            throw .Syntax(reason: "not XML: " + error.description())
+        }
+    }
+
+    static fn checked(_ bytes: U8[:], _ options: XmlOptions) throws(XmlError) -> XmlDecoder {
+        var held = takeThreadScratch()
+        held.append(contentsOf: bytes)
+        var reading = options
+        reading.ignoresWhitespace = true
+        let source = try XmlSource.checked(try XmlReader(bytes: held, reading), reading)
+        return XmlDecoder(source, source.root, xmlReadsElement, 0, none, -1)
     }
 
     /// Where the value is, from the document's root.
@@ -151,7 +177,7 @@ public struct XmlDecoder: Decoder {
 
     public var isMissing: Bool => reads == xmlReadsNothing
 
-    /// Whether it is an element of `xsi:nil="true"`.
+    /// Whether it is an element whose `xsi:nil` is `true` or `1`.
     public var isNull: Bool => reads == xmlReadsElement && source.isNil(at)
 
     public var kind: DecodedKind {
@@ -348,11 +374,24 @@ public struct XmlDecoder: Decoder {
         return try text("text")
     }
 
-    /// Bytes, from base64.
+    /// Bytes, from base64, in which there may be white space anywhere, as in
+    /// an xs:base64Binary (XML Schema Part 2, §3.2.16): it is written in lines.
+    ///
+    /// ```sable
+    /// assert(try! XmlDecoder.parse("<a>aGVs\n  bG8=</a>").decodeBytes().count == 5)
+    /// ```
     public fn decodeBytes() throws(SerializeError) -> U8[] {
-        let text = try trimmed("base64")
-        guard let bytes = try? Base64.decode(text) else {
-            throw invalid("'\(text)' is not base64")
+        let text = try text("base64")
+        var digits: U8[] = []
+        digits.reserveCapacity(text.utf8Count)
+        for byte in text.utf8 {
+            if !xmlIsSpace(byte) {
+                digits.append(byte)
+            }
+        }
+
+        guard let bytes = try? Base64.decode(bytes: digits) else {
+            throw invalid("'\(xmlTrimmed(text))' is not base64")
         }
 
         return bytes

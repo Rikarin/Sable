@@ -191,6 +191,7 @@ static void images_restore(int32_t depth) {
 
     images_depth = depth;
     if (depth == 0) {
+        image_ending = 0;
         __atomic_store_n(&images_thread, NULL, __ATOMIC_RELAXED);
         spin_unlock(&images_lock);
     }

@@ -6,7 +6,8 @@ import Sable.Serialize
 /// (`$.items[3].name`) that every error names. Scalars are what YAML 1.2's
 /// core schema says: `no` is a string and `0x1F` an integer. An alias is
 /// what it names, within YamlOptions' budget, and a tag chooses no type. A
-/// map's key is its text, whatever it is. What `Yaml.decode` uses.
+/// map's key is its text as it is written, whatever it is: `on` and `0755` are
+/// those of YAML 1.1's schema too. What `Yaml.decode` uses.
 ///
 /// ```sable
 /// let root = try! YamlDecoder.parse("base: &b {x: 1}\nitem: *b\n")
@@ -214,9 +215,9 @@ public final class YamlDecoder: Decoder {
         let wide = try decodeFloat()
         var value = F32(wide)
         if isBetweenF32s(wide) {
-            let text = resolved!.value
-            let signed = text.hasPrefix("-") || text.hasPrefix("+")
-            value = (try? F32.parse(yamlDecimal(text, signed ? 1 : 0, wide < 0.0))) ?? value
+            if let digits = yamlNumberText(resolved!.value) {
+                value = (try? F32.parse(digits)) ?? value
+            }
         }
 
         if value.isInfinite && !wide.isInfinite {
@@ -227,7 +228,7 @@ public final class YamlDecoder: Decoder {
     }
 
     /// The number with every digit it is written with; a hexadecimal or an
-    /// octal integer, of up to 128 bits, in decimal.
+    /// octal integer in decimal.
     public fn decodeNumberText() throws(SerializeError) -> String {
         if type != .Int && type != .Float {
             throw mismatch("a number")
@@ -236,10 +237,6 @@ public final class YamlDecoder: Decoder {
         let text = resolved!.value
         if let digits = yamlNumberText(text) {
             return digits
-        }
-
-        if type == .Int {
-            throw invalid("\(text) is out of range")
         }
 
         return formatNumber(try decodeFloat())
@@ -286,11 +283,69 @@ public final class YamlDecoder: Decoder {
 
     // ---- Maps and structs ----------------------------------------------------
 
+    // Keys that are other nodes but one text, as '1' and '"1"': a reader that
+    // takes the first and one that takes the last would see other values.
+    fn requireDistinctKeys(_ node: YamlNode) throws(SerializeError) {
+        // Few texts are alike in a length and two bytes, so most mappings of
+        // a type's size are seen to have none without a look at two of them.
+        var marks: U64 = 0
+        var alike = false
+        for entry in node.entries {
+            if let key = entry.key.keyText {
+                let bytes = key.utf8
+                let count = bytes.count
+                let mark = count == 0 ? 0 : (count * 37 + Int(bytes[0]) * 7 + Int(bytes[count - 1])) & 63
+                alike = alike || (marks >> mark & 1) != 0
+                marks |= U64(1) << mark
+            }
+        }
+
+        if !alike {
+            return
+        }
+
+        if node.entries.count <= 32 {
+            for i in 1..<node.entries.count {
+                if let key = node.entries[i].key.keyText {
+                    for j in 0..<i {
+                        if node.entries[j].key.keyText == key {
+                            throw invalid(twice(key))
+                        }
+                    }
+                }
+            }
+
+            return
+        }
+
+        var seen: [String: Bool] = [:]
+        seen.reserveCapacity(node.entries.count)
+        for entry in node.entries {
+            if let key = entry.key.keyText, !seen.insert(true, forKey: key) {
+                throw invalid(twice(key))
+            }
+        }
+    }
+
+    fn twice(_ key: String) -> String {
+        return "two keys of the mapping have the text '\(key)'"
+    }
+
+    /// The mapping's entries, by their keys' texts. Two keys of one text, as
+    /// `1` and `"1"`, or `a` and `!x a`, are an error, as they are to a
+    /// struct (`beginStruct`): YAML has them as two keys, and decoding cannot
+    /// tell them apart.
+    ///
+    /// ```sable
+    /// let error = try? Yaml.decode([String: Int].self, from: "1: 1\n\"1\": 2\n")
+    /// assert(error == none)
+    /// ```
     public fn decodeMap() throws(SerializeError) -> DecodedMember<YamlDecoder>[] {
         let node = try take(.Mapping, "a mapping")
+        try requireDistinctKeys(node)
         var all: DecodedMember<YamlDecoder>[] = []
         for entry in node.entries {
-            guard let key = entry.key.text else {
+            guard let key = entry.key.keyText else {
                 throw invalid("a key that is a collection")
             }
 
@@ -303,7 +358,7 @@ public final class YamlDecoder: Decoder {
     }
 
     public fn beginStruct(_ name: String) throws(SerializeError) {
-        _ = try take(.Mapping, "a mapping (\(name))")
+        try requireDistinctKeys(try take(.Mapping, "a mapping (\(name))"))
     }
 
     public fn field(_ key: String) -> YamlDecoder {
@@ -338,7 +393,7 @@ public final class YamlDecoder: Decoder {
             }
 
             if resolved.kind == .Mapping && resolved.entries.count == 1 {
-                if let name = resolved.entries[0].key.text {
+                if let name = resolved.entries[0].key.keyText {
                     _ = scope?.member(name)
                     return name
                 }
@@ -352,7 +407,7 @@ public final class YamlDecoder: Decoder {
         if let resolved = resolved {
             if resolved.kind == .Mapping && resolved.entries.count == 1 {
                 let entry = resolved.entries[0]
-                let name = entry.key.text ?? ""
+                let name = entry.key.keyText ?? ""
                 return YamlDecoder(entry.value, parent: self, key: name, index: -1, scope: scope?.member(name))
             }
         }

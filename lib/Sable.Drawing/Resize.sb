@@ -226,91 +226,118 @@ struct Weights {
     }
 }
 
-/// An image's pixels as F32, four a pixel (red, green, blue, alpha, from 0
-/// to 1), premultiplied, in the working space; what the filters work on.
-struct Working {
-    let width: Int
-    let height: Int
-    var values: F32[]
+/// Reads an image's rows as F32, four a pixel (red, green, blue, alpha, from
+/// 0 to 1), premultiplied, in the working space: what the filters work on.
+struct RowReader {
+    let linear: Bool
+    let premultiplied: Bool
 
-    /// The highest of the colors' channels, straight and in the space: 1, but
-    /// where an F32 image has some above it. What the filters make is held to
-    /// it, as a kernel with negative lobes goes beyond what it is given.
-    var brightest: F32 = 1
+    /// What each 8-bit value is in the space, for pixels of 8 bits.
+    let table: F32[]
 
-    /// The image's pixels, premultiplied in the space.
-    static fn of<P: Pixel>(_ image: Image<P>, _ space: WorkingSpace) -> Working {
-        let w = image.width
-        let h = image.height
-        var values = F32[](repeating: 0, count: w * h * 4)
-        let linear = space == .Linear
-        let premultiplied = image.alphaMode == .Premultiplied
-        var brightest: F32 = 1
+    init<P: Pixel>(_ image: Image<P>, _ space: WorkingSpace) {
+        linear = space == .Linear
+        premultiplied = image.alphaMode == .Premultiplied
+        var table: F32[] = []
         if P.bitDepth == 8 {
-            var table = F32[](repeating: 0, count: 256)
+            table = F32[](repeating: 0, count: 256)
             for i in 0..<256 {
                 let v = F32(i) / 255
                 table[i] = linear ? decodeSrgb(v) : v
             }
+        }
 
-            for y in 0..<h {
-                let row = image.row(y)
-                var at = y * w * 4
-                for x in 0..<w {
-                    var q = row[x].rgba8
-                    if premultiplied && linear {
-                        q = q.unpremultiplied()
-                    }
+        self.table = table
+    }
 
-                    let a = F32(q.a) / 255
-                    let k = premultiplied && !linear ? 1 : a
-                    var v = SIMD<F32, 4>()
-                    v[0] = table[Int(q.r)] * k
-                    v[1] = table[Int(q.g)] * k
-                    v[2] = table[Int(q.b)] * k
-                    v[3] = a
-                    values.store(v, at: at)
-                    at = at &+ 4
+    /// The row's pixels in the space, written from `start` on.
+    fn read<P: Pixel>(_ row: P[:], _ values: inout F32[], _ start: Int) {
+        var at = start
+        if P.bitDepth == 8 {
+            for x in 0..<row.count {
+                var q = row[x].rgba8
+                if premultiplied && linear {
+                    q = q.unpremultiplied()
                 }
-            }
-        } else {
-            for y in 0..<h {
-                let row = image.row(y)
-                var at = y * w * 4
-                for x in 0..<w {
-                    var q = row[x].rgbaF32
-                    if premultiplied && linear {
-                        q = q.unpremultiplied()
-                    }
 
-                    let k = premultiplied && !linear ? 1 : q.a
-                    var v = SIMD<F32, 4>()
-                    v[0] = (linear ? decodeSrgb(q.r) : q.r) * k
-                    v[1] = (linear ? decodeSrgb(q.g) : q.g) * k
-                    v[2] = (linear ? decodeSrgb(q.b) : q.b) * k
-                    v[3] = q.a
-                    values.store(v, at: at)
-                    at = at &+ 4
-                    if P.bitDepth == 32 && q.a > 0 {
-                        let high = v[0].maximum(v[1]).maximum(v[2]) / q.a
-                        brightest = high > brightest ? high : brightest
-                    }
+                let a = F32(q.a) / 255
+                let k = premultiplied && !linear ? 1 : a
+                var v = SIMD<F32, 4>()
+                v[0] = table[Int(q.r)] * k
+                v[1] = table[Int(q.g)] * k
+                v[2] = table[Int(q.b)] * k
+                v[3] = a
+                values.store(v, at: at)
+                at = at &+ 4
+            }
+
+            return
+        }
+
+        for x in 0..<row.count {
+            values.store(convert(row[x].rgbaF32), at: at)
+            at = at &+ 4
+        }
+    }
+
+    @inline(always)
+    fn convert(_ pixel: RgbaF32) -> SIMD<F32, 4> {
+        let q = premultiplied && linear ? pixel.unpremultiplied() : pixel
+        let k = premultiplied && !linear ? 1 : q.a
+        var v = SIMD<F32, 4>()
+        v[0] = (linear ? decodeSrgb(q.r) : q.r) * k
+        v[1] = (linear ? decodeSrgb(q.g) : q.g) * k
+        v[2] = (linear ? decodeSrgb(q.b) : q.b) * k
+        v[3] = q.a
+        return v
+    }
+
+    /// The highest of the colors' channels, straight and in the space: 1, but
+    /// where an F32 image has some above it. What the filters make is held to
+    /// it, as a kernel with negative lobes goes beyond what it is given.
+    fn brightest<P: Pixel>(_ image: Image<P>) -> F32 {
+        var brightest: F32 = 1
+        if P.bitDepth != 32 {
+            return brightest
+        }
+
+        for y in 0..<image.height {
+            for p in image.row(y) {
+                let q = p.rgbaF32
+                // A straight channel is above 1 where the stored one is above
+                // that, or above its alpha where it is premultiplied.
+                let one = premultiplied ? q.a : 1
+                if q.a > 0 && (q.r > one || q.g > one || q.b > one) {
+                    let v = convert(q)
+                    let high = v[0].maximum(v[1]).maximum(v[2]) / q.a
+                    brightest = high > brightest ? high : brightest
                 }
             }
         }
 
-        return Working(width: w, height: h, values: values, brightest: brightest)
+        return brightest
     }
+}
 
-    /// The image of the pixels, of the kind and the alpha mode: alpha
-    /// clamped to 0 to 1 and each color to its alpha, or to its alpha times
-    /// the brightest.
-    fn image<P: Pixel>(_ space: WorkingSpace, _ mode: AlphaMode) -> Image<P> {
-        let linear = space == .Linear
-        // sRGB's encoding at 4096 steps of linear light, read between
-        // steps: within 1/50 000 of the curve.
-        var encode = F32[](repeating: 0, count: 4098)
+/// Writes rows of values in the working space as pixels of a kind and an
+/// alpha mode: alpha clamped to 0 to 1 and each color to its alpha, or to its
+/// alpha times the brightest.
+struct RowWriter {
+    let linear: Bool
+    let mode: AlphaMode
+    let brightest: F32
+
+    /// sRGB's encoding at 4096 steps of linear light, read between steps:
+    /// within 1/50 000 of the curve.
+    let encode: F32[]
+
+    init(_ space: WorkingSpace, _ mode: AlphaMode, _ brightest: F32) {
+        linear = space == .Linear
+        self.mode = mode
+        self.brightest = brightest
+        var encode: F32[] = []
         if linear {
+            encode = F32[](repeating: 0, count: 4098)
             for i in 0..<4097 {
                 encode[i] = encodeSrgb(F32(i) / 4096)
             }
@@ -318,14 +345,16 @@ struct Working {
             encode[4097] = 1
         }
 
-        var all: P[] = []
-        all.reserveCapacity(width * height)
-        let count = width * height
+        self.encode = encode
+    }
+
+    /// The pixels of `count` values of four from `start` on.
+    fn write<P: Pixel>(_ values: F32[], _ start: Int, _ count: Int, _ all: inout P[]) {
         let zero = SIMD<F32, 4>()
         let isFloat = P.bitDepth == 32
         let most = SIMD<F32, 4>(repeating: isFloat ? brightest : 1)
         for i in 0..<count {
-            var v = SIMD<F32, 4>.load(from: values, at: i * 4).clamped(lower: zero, upper: most)
+            var v = SIMD<F32, 4>.load(from: values, at: start + i * 4).clamped(lower: zero, upper: most)
             let a = isFloat ? v[3].minimum(1) : v[3]
             if linear || mode == .Straight {
                 if a > 0 {
@@ -366,53 +395,24 @@ struct Working {
                 all.append(P(rgbaF32: RgbaF32(r: v[0], g: v[1], b: v[2], a: v[3])))
             }
         }
-
-        return Image(width: width, height: height, pixels: all, alphaMode: mode)
     }
+}
 
-    /// Each row resampled by the weights, to a width of their count.
-    fn horizontally(_ weights: Weights) -> Working {
-        let m = weights.starts.count
-        let taps = weights.taps
-        var result = F32[](repeating: 0, count: m * height * 4)
-        for y in 0..<height {
-            let base = y * width * 4
-            var at = y * m * 4
-            for i in 0..<m {
-                let s = base + weights.starts[i] * 4
-                let wb = i * taps
-                var sum = SIMD<F32, 4>()
-                for k in 0..<taps {
-                    sum = sum + SIMD.load(from: values, at: s + k * 4) * weights.values[wb + k]
-                }
-
-                result.store(sum, at: at)
-                at = at &+ 4
-            }
+/// The row at `base` resampled by the weights, to as many pixels as there are
+/// of them, written from `start` on.
+fn resampleRow(_ row: F32[], _ base: Int, _ weights: Weights, _ result: inout F32[], _ start: Int) {
+    let taps = weights.taps
+    var at = start
+    for i in 0..<weights.starts.count {
+        let s = base + weights.starts[i] * 4
+        let wb = i * taps
+        var sum = SIMD<F32, 4>()
+        for k in 0..<taps {
+            sum = sum + SIMD.load(from: row, at: s + k * 4) * weights.values[wb + k]
         }
 
-        return Working(width: m, height: height, values: result, brightest: brightest)
-    }
-
-    /// Each column resampled by the weights, to a height of their count: a
-    /// row of the result at a time, each source row it takes in added in
-    /// one loop over its values.
-    fn vertically(_ weights: Weights) -> Working {
-        let m = weights.starts.count
-        let taps = weights.taps
-        let n = width * 4
-        var result = F32[](repeating: 0, count: m * n)
-        for y in 0..<m {
-            let to = y * n
-            for k in 0..<taps {
-                let w = weights.values[y * taps + k]
-                if w != 0 {
-                    addRow(&result, to, values, (weights.starts[y] + k) * n, n, w)
-                }
-            }
-        }
-
-        return Working(width: width, height: m, values: result, brightest: brightest)
+        result.store(sum, at: at)
+        at = at &+ 4
     }
 }
 
@@ -429,8 +429,9 @@ extension Image {
     /// (linear light unless said): separable, its rows and then its columns,
     /// each through a table of weights worked out once. Its alpha mode is
     /// kept. What the filter makes is held to 0 to 1, for `RgbaF32` to 0 to
-    /// the brightest channel of the image where that is above 1. A size of no pixels gives an empty image; an empty image has
-    /// nothing to give any other.
+    /// the brightest channel of the image where that is above 1. A size of no
+    /// pixels gives an empty image; an empty image has nothing to give any
+    /// other.
     ///
     /// ```sable
     /// let img = Image(width: 8, height: 6, fill: Rgba8(r: 10, g: 200, b: 30, a: 128))
@@ -450,16 +451,74 @@ extension Image {
             return nearest(size)
         }
 
-        var work = Working.of(self, space)
-        if size.width != width {
-            work = work.horizontally(.resampling(from: width, to: size.width, filter: filter))
+        return resampled(size.width == width ? none : .resampling(from: width, to: size.width, filter: filter), size.height == height ? none : .resampling(from: height, to: size.height, filter: filter), space)
+    }
+
+    /// The image with its rows and then its columns resampled by the weights,
+    /// or left as they are. It is done a row of the result at a time, and holds
+    /// no more of the source in the working space than the rows its weights
+    /// take in, each read when the first row of the result needs it.
+    ///
+    /// Where `sharpening` is not 0 the result is the image itself moved away
+    /// from what the weights make, by so much of the difference: both are
+    /// there then, and keep its size.
+    fn resampled(_ across: Weights?, _ down: Weights?, _ space: WorkingSpace, sharpening: F32 = 0) -> Image<P> {
+        let columns = across?.starts.count ?? width
+        let rows = down?.starts.count ?? height
+        let n = columns * 4
+        let reader = RowReader(self, space)
+        let writer = RowWriter(space, alphaMode, reader.brightest(self))
+        // Row r of the source, resampled across, is at r modulo the taps: the
+        // rows start where the one before does, or below.
+        let taps = down?.taps ?? 1
+        var held = F32[](repeating: 0, count: taps * n)
+        var next = 0
+        // The rows as they are: the last, or for sharpening as many as `held`.
+        let kept = sharpening == 0 ? 1 : taps
+        var source = F32[](repeating: 0, count: across == none ? 0 : kept * width * 4)
+        var sum = F32[](repeating: 0, count: down == none ? 0 : n)
+        var all: P[] = []
+        all.reserveCapacity(columns * rows)
+        for y in 0..<rows {
+            let start = down?.starts[y] ?? y
+            next = next.max(start)
+            while next < start + taps {
+                let to = next % taps * n
+                if let weights = across {
+                    let from = next % kept * width * 4
+                    reader.read(self.row(next), &source, from)
+                    resampleRow(source, from, weights, &held, to)
+                } else {
+                    reader.read(self.row(next), &held, to)
+                }
+
+                next += 1
+            }
+
+            guard let weights = down else {
+                writer.write(held, 0, columns, &all)
+                continue
+            }
+
+            for j in 0..<n {
+                sum[j] = 0
+            }
+
+            for k in 0..<taps {
+                let w = weights.values[y * taps + k]
+                if w != 0 {
+                    addRow(&sum, 0, held, (start + k) % taps * n, n, w)
+                }
+            }
+
+            if sharpening != 0 {
+                unsharpen(&sum, source, y % kept * n, n, sharpening)
+            }
+
+            writer.write(sum, 0, columns, &all)
         }
 
-        if size.height != height {
-            work = work.vertically(.resampling(from: height, to: size.height, filter: filter))
-        }
-
-        return work.image(space, alphaMode)
+        return Image(width: columns, height: rows, pixels: all, alphaMode: alphaMode)
     }
 
     fn nearest(_ size: Size) -> Image<P> {

@@ -755,3 +755,51 @@ fn aValueIsAskedWhatItIs() throws {
         expect(value[1]?.bool == (key == "a" ? true : none) && value[2] == none && value[-1] == none)
     }
 }
+
+// An error's line and column are the same with a byte order mark before the
+// text, and its offset is the place in the bytes.
+@test(arguments: ["é = 1", "\"é\" = 1 x", "a = 1\n\n  b = é", "a = \"open"])
+fn aByteOrderMarkIsNoColumn(_ text: String) {
+    guard let plain = expectThrows(TomlError.self, text, { _ = try Toml.parse(text) }), let marked = expectThrows(TomlError.self, text, { _ = try Toml.parse("\u{feff}" + text) }) else {
+        return
+    }
+
+    assertEqual(marked.description(), plain.description())
+    assertEqual(marked.position.offset, plain.position.offset + 3)
+}
+
+// An offset is whole minutes, and less than a day.
+@test
+fn anOffsetTomlHasNotIsRefused() throws {
+    let local = LocalDateTime(date: Date.of(year: 2026, month: 1, day: 2)!, time: TimeOfDay.of(hour: 3, minute: 4)!)
+    for seconds in [1172, 90000, 86400, 86399, -86399, -1] {
+        var table = TomlTable()
+        table["v"] = .Array(items: [.OffsetDateTime(value: local.withOffset(UtcOffset.of(seconds: seconds)!))])
+        guard let error = expectThrows(SerializeError.self, "\(seconds)", { _ = try Toml.write(table) }) else {
+            continue
+        }
+
+        expect(error.description().hasPrefix("$.v[0]: TOML has no offset "), "\(error)")
+        assertEqual(expectThrows(SerializeError.self, "\(seconds)", { _ = try Toml.encode(table) })?.description() ?? "", error.description())
+    }
+
+    for seconds in [0, 86340, -86340, 5400] {
+        var table = TomlTable()
+        table["v"] = .OffsetDateTime(value: local.withOffset(UtcOffset.of(seconds: seconds)!))
+        assertEqual(try Toml.parse(try Toml.write(table)), table)
+    }
+}
+
+// An integer and a float past an F64's digits, as the F32 nearest to them.
+@test
+fn anF32IsRoundedOnceFromWhatIsWritten() throws {
+    let cases: (String, U32)[] = [
+        ("1152921573326323713", 0x5D80_0001), ("-1152921573326323713", 0xDD80_0001), ("+1.000_000_059_604_644_775_40", 0x3F80_0001),
+    ]
+    for (text, bits) in cases {
+        expect(try TomlDecoder.parse("a = [" + text + "]").field("a").element(0).decodeF32().bits == bits, "\(text)")
+    }
+
+    expect(try TomlDecoder.parse("a = -inf").field("a").decodeF32() == -F32.infinity)
+    expectThrows(saying: "$.a: 1e+40 is out of range") { _ = try TomlDecoder.parse("a = 1e40").field("a").decodeF32() }
+}

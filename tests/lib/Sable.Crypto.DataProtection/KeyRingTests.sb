@@ -8,6 +8,7 @@ import DataProtectionSupport
 import Sable.Concurrency
 import Sable.Crypto.DataProtection
 import Sable.IO
+import Sable.Serialize.Json
 import Sable.Testing
 import Sable.Text
 import Sable.Time
@@ -717,4 +718,65 @@ fn aLifetimeOfNothingStoresNoKey() async throws {
     }
 
     assertEqual(shared.writes.load(), 0)
+}
+
+/// A repository that gives the arrays it keeps.
+struct KeptDocuments: KeyRepository {
+    let stored = Mutex<KeyDocument[]>([])
+
+    fn documents() throws -> KeyDocument[] {
+        return stored.withLock { $0 }
+    }
+
+    fn store(_ document: U8[:], name: String) throws {
+        stored.withLock { $0.append(KeyDocument(name: name, bytes: document.toArray())) }
+    }
+}
+
+// The ring zeroes what it read and wrote of a secret, and nothing of the
+// repository's: its documents are as they were, for the next ring to read.
+@test
+fn aRepositorysOwnDocumentsAreNotZeroed() throws {
+    let documents = KeptDocuments()
+    let clock = testClock()
+    let ring = KeyRing(repository: documents, clock: clock)
+    let protected = try DataProtector(purpose: "test", keyRing: ring).protect([1, 2, 3])
+    let before = try documents.documents()
+    assertEqual(before.count, 1)
+
+    for _ in 0..<2 {
+        let other = KeyRing(repository: documents, clock: clock)
+        expect(try DataProtector(purpose: "test", keyRing: other).unprotect(protected) == [1, 2, 3])
+        expect(try documents.documents()[0].bytes == before[0].bytes)
+    }
+
+    // The document is JSON like any other's.
+    let document = try JsonValue.parse(before[0].bytes.toString())
+    assertEqual(document["kind"]?.string, "key")
+    assertEqual(document["id"]?.string, try ring.defaultKey().id.toString())
+    assertEqual(try Base64.decode(document["secret"]?.string ?? "").count, 32)
+}
+
+// A key's document is read as JSON is: its text with escapes, of a member
+// written twice the last; and one with a member that is no text, or with
+// more after it, is damaged.
+@test
+fn aDocumentIsReadAsItsJsonSays() throws {
+    let dates = "\"creation\":\"2026-01-01T00:00:00Z\",\"activation\":\"2026-01-01T00:00:00Z\",\"expiration\":\"2027-01-01T00:00:00Z\""
+    let secret = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+    for (rest, isRead) in [
+        ("\"secret\":\"\(secret)\"}", true),
+        ("\"secret\":\"\\u0041AECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"}\n", true),
+        ("\"secret\":\"!!\",\"secret\":\"\(secret)\"}", true),
+        ("\"secret\":\"\(secret)\",\"secret\":\"!!\"}", false),
+        ("\"secret\":\"\(secret)\",\"n\":1}", false),
+        ("\"secret\":\"\(secret)\"} {}", false),
+        ("\"secret\":\"\(secret)\"", false),
+        ("\"secret\":[]}", false),
+    ] {
+        let documents = KeptDocuments()
+        let text = "{\"kind\":\"key\",\"id\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\(dates),\(rest)"
+        try documents.store(text.utf8Bytes(), name: "key-1")
+        assertEqual(try KeyRing(repository: documents, clock: testClock()).keys().count, isRead ? 1 : 0, rest)
+    }
 }

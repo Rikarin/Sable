@@ -117,24 +117,24 @@ async fn aPasswordIsCheckedByThePolicy() {
 async fn aPasswordIsChangedAddedRemovedAndReset() {
     let users = manager(TestClock(at: start))
     var ada = try! await users.create(userName: "ada", password: "correct horse")
-    expect(try! await users.checkPassword(ada, "correct horse"))
-    expect(!(try! await users.checkPassword(ada, "battery staple")))
+    expect((try! await users.checkPassword(ada, "correct horse")) != none)
+    expect((try! await users.checkPassword(ada, "battery staple")) == none)
     await expectThrows(IdentityError.PasswordMismatch) { _ = try await users.changePassword(ada, from: "wrong", to: "battery staple") }
     let stamp = ada.securityStamp
     ada = try! await users.changePassword(ada, from: "correct horse", to: "battery staple")
     expect(ada.securityStamp != stamp)
-    expect(try! await users.checkPassword(ada, "battery staple") && !(try! await users.checkPassword(ada, "correct horse")))
+    expect((try! await users.checkPassword(ada, "battery staple")) != none && (try! await users.checkPassword(ada, "correct horse")) == none)
     await expectThrows(IdentityError.UserAlreadyHasPassword) { _ = try await users.addPassword(ada, "another one") }
     ada = try! await users.removePassword(ada)
-    expect(!ada.hasPassword && !(try! await users.checkPassword(ada, "battery staple")))
+    expect(!ada.hasPassword && (try! await users.checkPassword(ada, "battery staple")) == none)
     ada = try! await users.addPassword(ada, "another one")
-    expect(try! await users.checkPassword(ada, "another one"))
+    expect((try! await users.checkPassword(ada, "another one")) != none)
     // Reset by a token, once.
     let token = users.passwordResetToken(for: ada)
     await expectThrows(IdentityError.InvalidToken) { _ = try await users.resetPassword(ada, token: "nonsense", to: "a new one") }
     await expectThrows(IdentityError.PasswordTooShort(minimum: 8)) { _ = try await users.resetPassword(ada, token: token, to: "short") }
     let reset = try! await users.resetPassword(ada, token: token, to: "a new one")
-    expect(try! await users.checkPassword(reset, "a new one"))
+    expect((try! await users.checkPassword(reset, "a new one")) != none)
     await expectThrows(IdentityError.InvalidToken) { _ = try await users.resetPassword(reset, token: token, to: "yet another") }
 }
 
@@ -232,7 +232,7 @@ async fn aFailedSignInIsTheSameWorkForAnyName() throws {
     // A password changed or checked of a user of none, too.
     let bare = try await users.findByName("passkeys-only")!
     let before = hashes.load()
-    expect(!(try await users.checkPassword(bare, "wrong")))
+    expect((try await users.checkPassword(bare, "wrong")) == none)
     assertEqual(hashes.load() - before, 1)
 }
 
@@ -268,7 +268,7 @@ async fn aSuccessForgetsTheFailuresBeforeIt() throws {
 }
 
 @test
-async fn aUserWithLockoutDisabledIsNeverLockedOut() throws {
+async fn aUserWithLockoutDisabledIsLockedOutByHandAlone() throws {
     let clock = TestClock(at: start)
     let users = manager(clock, options: IdentityOptions(lockout: .disabled))
     var ada = try await users.create(userName: "ada", password: "correct horse")
@@ -279,8 +279,11 @@ async fn aUserWithLockoutDisabledIsNeverLockedOut() throws {
 
     ada = try await users.findById(ada.id)!
     assertEqual(ada.accessFailedCount, 0)
-    ada = try await users.setLockoutEnd(ada, start.adding(.hours(1)))
-    expect(!users.isLockedOut(ada))
+    let end = start.adding(.hours(1))
+    ada = try await users.setLockoutEnd(ada, end)
+    expect(users.isLockedOut(ada) && !ada.lockoutEnabled)
+    assertEqual(try await users.signIn("ada", password: "correct horse"), .LockedOut(until: end))
+    await clock.advance(by: .hours(1))
     expect(try await users.signIn("ada", password: "correct horse").succeeded)
 }
 
@@ -406,7 +409,7 @@ async fn theAccountsTokensExpireAndEndWithANewStamp() throws {
     let reset2 = users.passwordResetToken(for: stamped)
     await clock.advance(by: .minutes(59))
     let done = try await users.resetPassword(stamped, token: reset2, to: "a new one")
-    expect(try await users.checkPassword(done, "a new one"))
+    expect((try await users.checkPassword(done, "a new one")) != none)
     // The reset changed the stamp, so a token of the old one is no more.
     await expectThrows(IdentityError.InvalidToken) { _ = try await users.confirmEmail(done, token: users.emailConfirmationToken(for: stamped)) }
 }
@@ -752,4 +755,47 @@ async fn aPhoneNumberThatCouldAddToAMessageIsRefused(_ number: String) throws {
     await expectThrows(invalid) { _ = try await users.update(ada) }
     ada.phoneNumber = "+1 (555) 555-0100"
     assertEqual(try await users.update(ada).phoneNumber, "+1 (555) 555-0100")
+}
+
+@test
+async fn aPasswordIsJudgedAndHashedInOneForm() throws {
+    let policy = PasswordPolicy(minimumLength: 4, maximumLength: 5) { password in
+        password == "caf\u{E9}" ? "refused" : none
+    }
+
+    // Four characters as they are hashed, of five typed.
+    assertEqual(await policy.problem("cafe\u{301}"), IdentityError.PasswordRejected(reason: "refused"))
+    assertEqual(await policy.problem("bafe\u{301}"), none)
+    assertEqual(await policy.problem("afe\u{301}"), IdentityError.PasswordTooShort(minimum: 4))
+    // One character that is typed as four.
+    assertEqual(await policy.problem("\u{3B1}\u{313}\u{300}\u{345}".repeated(5)), none)
+    assertEqual(await policy.problem("\u{3B1}\u{313}\u{300}\u{345}".repeated(6)), IdentityError.PasswordTooLong(maximum: 5))
+    assertEqual(await policy.problem("e" + "\u{301}\u{323}".repeated(100_000)), IdentityError.PasswordTooLong(maximum: 5))
+
+    // One hashed as it was typed is hashed again as its user signs in.
+    let users = manager(TestClock(at: start))
+    var ada = try await users.create(userName: "ada", password: "correct caf\u{E9}")
+    expect(try await users.signIn("ada", password: "correct cafe\u{301}").succeeded)
+    let raw = (try Argon2id(memoryKiB: 64, iterations: 1, parallelism: 1)).hash(password: "correct cafe\u{301}")
+    ada = try await users.findById(ada.id)!
+    ada.passwordHash = raw
+    _ = try await users.update(ada)
+    assertEqual(try await users.signIn("ada", password: "correct caf\u{E9}"), .Failed)
+    expect(try await users.signIn("ada", password: "correct cafe\u{301}").succeeded)
+    expect(try await users.findById(ada.id)!.passwordHash != raw)
+    expect(try await users.signIn("ada", password: "correct caf\u{E9}").succeeded)
+}
+
+@test
+async fn aCheckThatHashesAgainGivesTheUserToChange() throws {
+    let store = MemoryUserStore()
+    let clock = TestClock(at: start)
+    let old = manager(clock, store: store)
+    let users = UserManager(store: store, hasher: .pbkdf2Sha256(iterations: 200), clock: clock)
+    let ada = try await old.create(userName: "ada", password: "correct horse")
+    let checked = try await users.checkPassword(ada, "correct horse")!
+    expect(checked.passwordHash != ada.passwordHash && checked.concurrencyStamp != ada.concurrencyStamp)
+    _ = try await users.updateSecurityStamp(checked)
+    // The copy of before is out of date.
+    await expectThrows(IdentityError.ConcurrencyFailure) { _ = try await users.updateSecurityStamp(ada) }
 }

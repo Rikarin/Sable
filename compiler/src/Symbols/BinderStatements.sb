@@ -87,9 +87,10 @@ extension Binder {
     /// line is its value, and they all have one type — the one the context
     /// asks for, or else the first branch's.
     fn bindIfExpression(_ syntax: IfExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
-        var given = GivenValues(expectedType)
+        let waits = waitsForType(syntax.node)
+        var given = GivenValues(expectedType, holdsNone: Binder.mayBeNone(syntax.node))
         let body = bindIfValue(syntax.statement, &given)
-        return finishGiven(BoundIfExpression(syntax.node, given.type ?? core.never, body), given)
+        return finishGiven(BoundIfExpression(syntax.node, given.result(otherwise: core.never), body), given, waits: waits)
     }
 
     /// 'unsafe { … }' where a value is wanted: the block's last line is its
@@ -103,14 +104,23 @@ extension Binder {
     /// expression, or the block itself where it is written as the last
     /// statement of a block that gives a value.
     fn bindUnsafeValue(_ statement: UnsafeStatementSyntax, _ node: SyntaxNode, _ expectedType: TypeSymbol?) -> BoundExpression {
-        var given = GivenValues(expectedType)
+        let waits = waitsForType(node)
+        var given = GivenValues(expectedType, holdsNone: Binder.mayBeNone(statement))
         unsafeDepth += 1
         let block = bindValueBlock(statement.body, &given, "an 'unsafe' block")
         unsafeDepth -= 1
 
         let body = BoundScopedBlock(statement.node, .Unsafe, none, none, block)
         record(statement.node, body)
-        return BoundUnsafeExpression(node, given.type ?? core.never, body)
+        return finishGiven(BoundUnsafeExpression(node, given.result(otherwise: core.never), body), given, waits: waits)
+    }
+
+    /// Whether what is about to be bound may give only 'none' and leave it to
+    /// what it is a value of to say, or report, what it is optional of.
+    fn waitsForType(_ node: SyntaxNode) -> Bool {
+        let waits = untypedNoneAt == node
+        untypedNoneAt = none
+        return waits
     }
 
     /// An 'unsafe' block that ends a block which gives a value, and has a
@@ -160,6 +170,13 @@ extension Binder {
         }
 
         return values.filter { ThrowExpressionSyntax.cast($0.node) == none }
+    }
+
+    /// Whether an 'unsafe' block that gives a value may give 'none'.
+    static fn mayBeNone(_ vouched: UnsafeStatementSyntax) -> Bool {
+        var values: ExpressionSyntax[] = []
+        Binder.addValue(of: vouched.body, &values)
+        return values.contains(where: { Binder.mayBeNone($0) })
     }
 
     static fn addValue(of block: BlockSyntax, _ values: inout ExpressionSyntax[]) {
@@ -226,8 +243,9 @@ extension Binder {
             // A branch that never comes back, 'fatal("…")', gives no type.
             var value: BoundExpression
             if let block = vouched {
+                untypedNoneAt = given.type == none && given.holdsNone ? block.node : none
                 value = bindUnsafeValue(block, block.node, given.type)
-                given.values.append(value)
+                takeGiven(value, &given)
             } else {
                 value = bindGivenValue(last!.expression, &given)
             }
@@ -249,8 +267,6 @@ extension Binder {
                         given.type = ErrorTypeSymbol.instance
                     }
                 }
-            } else {
-                given.type = value.type
             }
 
             let ending = BoundExpressionStatement(statement.node, value)

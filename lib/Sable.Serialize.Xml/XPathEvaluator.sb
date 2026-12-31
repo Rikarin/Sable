@@ -1,5 +1,7 @@
 module Sable.Serialize.Xml
 
+import Sable.Collections
+
 // Evaluating an expression's tree (XPathParser.sb) at a context: a node, its
 // position among the nodes it was chosen from, and how many those were
 // (XPath 1.0 §1).
@@ -46,7 +48,7 @@ final class XPathEvaluator {
             case .Union(_, _)       => return try united(expression, node, position, size)
             case .Filter(_, _, _)   => return try filtered(expression, node, position, size)
             case .Negate(_)         => return try negated(expression, node, position, size)
-            case .Variable(_, _)    => return try variable(expression)
+            case .Variable(_, _, _) => return try variable(expression)
             default                 => return literal(expression)
         }
     }
@@ -64,12 +66,12 @@ final class XPathEvaluator {
     }
 
     fn variable(_ expression: XPathExpression) throws(XPathError) -> XPathValue {
-        guard case .Variable(let name, let offset) = expression else {
+        guard case .Variable(let name, let written, let offset) = expression else {
             return .Text("")
         }
 
         if let host = host {
-            return try host.variable(name, offset)
+            return try host.variable(name, written, offset)
         }
 
         guard let value = variables[name] else {
@@ -164,14 +166,18 @@ final class XPathEvaluator {
         }
 
         var all: XPathNode[] = []
+        var isFirst = false
         if let start = start {
             all = try nodes(start, node, position, size, offset, "/")
-        } else {
+        } else if steps.isEmpty {
             all.append(absolute ? xpathRoot(node) : node)
+        } else {
+            isFirst = true
         }
 
         for step in steps {
-            all = try apply(step, all)
+            all = isFirst ? try take(step, from: absolute ? xpathRoot(node) : node, isAlone: true) : try apply(step, all)
+            isFirst = false
         }
 
         return .Nodes(all)
@@ -214,38 +220,39 @@ final class XPathEvaluator {
 
     // The step taken from each of the nodes: in document order, each once.
     fn apply(_ step: XPathStep, _ contexts: XPathNode[]) throws(XPathError) -> XPathNode[] {
-        var all: XPathNode[] = []
-        for context in contexts {
-            // The place a first predicate names: no node after it is made.
-            let place = step.predicates.isEmpty ? 0 : xpathPlace(step.predicates[0])
-            var chosen = xpathAxis(step.axis, context, step.test, upTo: place > 0 ? place : .max)
-            var isFirst = place > 0
-            if place > 0 {
-                chosen = chosen.count < place ? [] : [chosen[place - 1]]
-            }
-
-            for predicate in step.predicates {
-                if isFirst {
-                    isFirst = false
-                } else {
-                    chosen = try filter(chosen, predicate)
-                }
-            }
-
-            all.append(contentsOf: chosen)
+        if contexts.count == 1 {
+            return try take(step, from: contexts[0], isAlone: true)
         }
 
-        let reverse = step.axis == xpathAncestor || step.axis == xpathAncestorOrSelf || step.axis == xpathParent
-            || step.axis == xpathPreceding || step.axis == xpathPrecedingSibling
-        if contexts.count == 1 {
-            if reverse {
-                all.reverse()
-            }
-
-            return all
+        var all: XPathNode[] = []
+        for context in contexts {
+            all.append(contentsOf: try take(step, from: context, isAlone: false))
         }
 
         return xpathSorted(all)
+    }
+
+    // The step taken from the node; in document order, where it is alone, and
+    // not only the axis's.
+    fn take(_ step: XPathStep, from context: XPathNode, isAlone: Bool) throws(XPathError) -> XPathNode[] {
+        // The place a first predicate names: no node after it is made.
+        let place = step.predicates.isEmpty ? 0 : xpathPlace(step.predicates[0])
+        var chosen = xpathAxis(step.axis, context, step.test, upTo: place > 0 ? place : .max)
+        if place > 0 {
+            chosen = chosen.count < place ? [] : [chosen[place - 1]]
+        }
+
+        for i in (place > 0 ? 1 : 0)..<step.predicates.count {
+            chosen = try filter(chosen, step.predicates[i])
+        }
+
+        let isReverse = step.axis == xpathAncestor || step.axis == xpathAncestorOrSelf || step.axis == xpathParent
+            || step.axis == xpathPreceding || step.axis == xpathPrecedingSibling
+        if isAlone && isReverse {
+            chosen.reverse()
+        }
+
+        return chosen
     }
 
     // ---- Functions (§4) --------------------------------------------------
@@ -305,18 +312,17 @@ final class XPathEvaluator {
 
                 return .Text(made)
             }
-            case "starts-with" => return .Boolean(xpathFind(xpathText(values, node, 0), xpathText(values, node, 1)) == 0)
-            case "contains"    => return .Boolean(xpathFind(xpathText(values, node, 0), xpathText(values, node, 1)) >= 0)
+            case "starts-with" => return .Boolean(xpathText(values, node, 0).hasPrefix(xpathText(values, node, 1)))
+            case "contains"    => return .Boolean(xpathText(values, node, 0).contains(xpathText(values, node, 1)))
             case "substring-before" => {
                 let s = xpathText(values, node, 0)
-                let at = xpathFind(s, xpathText(values, node, 1))
-                return .Text(at < 0 ? "" : xmlSlice(s, 0, at))
+                let at = s.firstIndex(of: xpathText(values, node, 1))
+                return .Text(at.map({ String(s[..<$0]) }) ?? "")
             }
             case "substring-after" => {
                 let s = xpathText(values, node, 0)
-                let t = xpathText(values, node, 1)
-                let at = xpathFind(s, t)
-                return .Text(at < 0 ? "" : xmlSlice(s, at + t.utf8Count, s.utf8Count))
+                let found = s.firstRange(of: xpathText(values, node, 1))
+                return .Text(found.map({ String(s[$0.upperBound...]) }) ?? "")
             }
             case "substring" => {
                 let codes = xpathScalars(xpathText(values, node, 0))
@@ -559,10 +565,30 @@ struct XPathWalk {
         }
     }
 
-    // The nodes from that one on, or back.
-    mutating fn walk(_ nodes: XmlNode[], from start: Int, by step: Int, _ deep: Bool) {
+    // The nodes from that one on, or back. The elements that are open are
+    // kept in an array, their indices in the path, so that a tree of any
+    // depth takes no stack.
+    mutating fn walk(_ first: XmlNode[], from start: Int, by step: Int, _ deep: Bool) {
+        var nodes = first
         var i = start
-        while i >= 0 && i < nodes.count && !isFull {
+        var open: (XmlNode[], XmlElement?)[] = []
+        while !isFull {
+            if i < 0 || i >= nodes.count {
+                guard let (outer, above) = open.popLast() else {
+                    return
+                }
+
+                nodes = outer
+                holder = above
+                i = path.removeLast()
+                if step < 0, let element = nodes[i].element {
+                    self.element(element, i)
+                }
+
+                i += step
+                continue
+            }
+
             match nodes[i] {
                 case .Element(let element) => {
                     // An element comes before what is in it.
@@ -571,15 +597,15 @@ struct XPathWalk {
                     }
 
                     if deep && !isFull && !element.children.isEmpty {
-                        let outer = holder
+                        open.append((nodes, holder))
                         holder = element
                         path.append(i)
-                        walk(element.children, from: step > 0 ? 0 : element.children.count - 1, by: step, deep)
-                        path.removeLast()
-                        holder = outer
+                        nodes = element.children
+                        i = step > 0 ? 0 : nodes.count - 1
+                        continue
                     }
 
-                    if step < 0 && !isFull {
+                    if step < 0 {
                         self.element(element, i)
                     }
                 }
@@ -822,24 +848,6 @@ fn xpathString(_ codes: Int[]) -> String {
     return xmlString(bytes)
 }
 
-// Where the pattern first is in the text, in bytes; -1 if it is not.
-fn xpathFind(_ text: String, _ pattern: String) -> Int {
-    var bytes: U8[] = []
-    bytes.append(utf8: text)
-    var wanted: U8[] = []
-    wanted.append(utf8: pattern)
-    var at = 0
-    while at + wanted.count <= bytes.count {
-        if xmlMatches(bytes, at, wanted) {
-            return at
-        }
-
-        at += 1
-    }
-
-    return -1
-}
-
 // The text with no white space at its ends, and each run of it one space.
 fn xpathNormalized(_ text: String) -> String {
     var made: U8[] = []
@@ -892,10 +900,12 @@ fn xpathLang(_ node: XPathNode, _ wanted: String) -> Bool {
     return false
 }
 
-// The elements whose xml:id is one of the value's words (§4.1): the words
-// of each node's string value, or of the value as a string.
+// The elements whose ID is one of the value's words (§4.1): the words of
+// each node's string value, or of the value as a string. Of the elements
+// with the same ID the first in the document has it, and the others none
+// (§5.2.1).
 fn xpathIds(_ value: XPathValue, _ node: XPathNode) -> XPathNode[] {
-    var words: String[] = []
+    var words = Set<String>()
     var texts: String[] = []
     if let nodes = value.nodes {
         for each in nodes {
@@ -908,7 +918,7 @@ fn xpathIds(_ value: XPathValue, _ node: XPathNode) -> XPathNode[] {
     for text in texts {
         for word in xpathNormalized(text).split(separator: ' ') {
             if !word.isEmpty {
-                words.append(word)
+                words.insert(word)
             }
         }
     }
@@ -916,6 +926,10 @@ fn xpathIds(_ value: XPathValue, _ node: XPathNode) -> XPathNode[] {
     var found: XPathNode[] = []
     let declared = node.document?.idAttributes ?? [:]
     for each in xpathAxis(xpathDescendant, xpathRoot(node), .Node) {
+        if words.isEmpty {
+            break
+        }
+
         if each.kind == .Element {
             var id = each.holder!.attribute("id", namespace: xmlNamespaceXml)
             if id == none {
@@ -925,7 +939,7 @@ fn xpathIds(_ value: XPathValue, _ node: XPathNode) -> XPathNode[] {
             }
 
             if let id = id {
-                if words.contains(xpathNormalized(id)) {
+                if words.remove(xpathNormalized(id)) {
                     found.append(each)
                 }
             }

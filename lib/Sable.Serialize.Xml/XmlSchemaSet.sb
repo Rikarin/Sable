@@ -12,8 +12,12 @@ module Sable.Serialize.Xml
 /// (empty, simple, elements by sequence, choice and all with their
 /// occurrences, substitution groups and wildcards, or mixed), its text as
 /// a simple type (the built-in types, restrictions by every facet, lists
-/// and unions; a year, or the years of a duration, of up to 16 digits); `xsi:type` and `xsi:nil`; IDs and IDREFs; and the unique,
-/// key and keyref constraints. `xs:redefine` is not supported, and groups,
+/// and unions; a year, or the years of a duration, of up to 16 digits);
+/// `xsi:type` and `xsi:nil`, and what `block` keeps from standing for an
+/// element or its type; IDs and IDREFs; and the unique, key and keyref
+/// constraints. A substitute whose type does not derive from its head's, and a
+/// type or a substitution that `final` forbids, are errors of the schema.
+/// `xs:redefine` is not supported, and groups,
 /// simple types and bases of types may lead through 500 others at most,
 /// and through 1000 with what is inside each.
 ///
@@ -256,12 +260,15 @@ final class XsdRun {
 
     fn document(_ root: XmlElement) throws(XmlSchemaError) {
         let key = "{\(root.namespace)}\(root.localName)"
-        guard let declared = loader.elements[key] else {
+        if let declared = loader.elements[key] {
+            try element(root, declared)
+        } else if ownType(root) != none {
+            try undeclared(root)
+        } else {
             error(root, "no element <\(root.name)> is declared")
             return
         }
 
-        try element(root, declared)
         for reference in references {
             if ids[reference.id] == none {
                 error(reference.element, attribute: reference.attribute, "no element has the ID '\(reference.id)'")
@@ -285,17 +292,26 @@ final class XsdRun {
         }
     }
 
-    // An element of a wildcard that no schema declares.
+    // An element that no schema declares: of the type it names itself, where
+    // that is one, or of any (Part 1, §3.3.4, "Schema-Validity Assessment
+    // (Element)").
     fn undeclared(_ element: XmlElement) throws(XmlSchemaError) {
         let first = tables.count
         let around = holders
         holders = 0
-        if constrained > 0 {
-            checked[ObjectIdentity(element)] = XsdChecked(simple: none, complex: loader.anyType)
+        let own = ownType(element)
+        try self.typed(element, own?.simple, own == none ? loader.anyType : own!.complex, none, first)
+        leave(first, around)
+    }
+
+    // The type the element names by its `xsi:type`; none where it names
+    // none, or one that is not declared.
+    fn ownType(_ element: XmlElement) -> XsdChecked? {
+        guard let named = element.attribute("type", namespace: xsdXsi), let key = try? loader.qname(named, element, none), let (simple, complex) = try? loader.type(key) else {
+            return none
         }
 
-        try complex(element, loader.anyType, none)
-        leave(first, around)
+        return XsdChecked(simple: simple, complex: complex)
     }
 
     // The keys of an element that ends, from the first on, made its
@@ -365,38 +381,32 @@ final class XsdRun {
         var simple = declared.simple
         var complex = declared.complex
         if let named = element.attribute("type", namespace: xsdXsi) {
-            guard let key = try? loader.qname(named, element, none) else {
+            guard let own = ownType(element) else {
                 error(element, "the type \(named) is not declared")
                 return
             }
 
-            guard let pair = try? loader.type(key) else {
-                error(element, "the type \(named) is not declared")
+            guard let steps = xsdSteps(own.simple, own.complex, to: simple, complex) else {
+                error(element, "the type \(named) is not derived from the element's")
                 return
             }
 
-            let (otherSimple, otherComplex) = pair
-
-            if let other = otherComplex {
-                if complex == none || !other.derives(from: complex) {
-                    error(element, "the type \(named) is not derived from the element's")
-                    return
-                }
-
-                complex = other
-                simple = none
-            } else if let other = otherSimple {
-                let derived = complex == none ? simple != none && other.derives(from: simple) : complex!.name == "anyType" && complex!.namespace == xsdNamespace
-                if !derived {
-                    error(element, "the type \(named) is not derived from the element's")
-                    return
-                }
-
-                simple = other
-                complex = none
+            let blocked = steps.ways & (declared.blocks | (complex?.blocks ?? 0))
+            if blocked != 0 {
+                error(element, "the type \(named) is derived from the element's by \(xsdWays(blocked)), which is blocked")
+                return
             }
+
+            simple = own.simple
+            complex = own.complex
         }
 
+        try typed(element, simple, complex, declared, first)
+    }
+
+    // The element checked by its type, one of the two, and by its
+    // declaration if it has one.
+    fn typed(_ element: XmlElement, _ simple: XsdSimple?, _ complex: XsdComplex?, _ declaration: XsdElement?, _ first: Int) throws(XmlSchemaError) {
         if let type = complex {
             if type.isAbstract {
                 error(element, "the type of <\(element.name)> is abstract")
@@ -408,8 +418,7 @@ final class XsdRun {
             checked[ObjectIdentity(element)] = XsdChecked(simple: complex == none ? simple : complex!.simple, complex: complex)
         }
 
-        let nilled = element.attribute("nil", namespace: xsdXsi)
-        if nilled == "true" || nilled == "1" {
+        if let declared = declaration, let nilled = element.attribute("nil", namespace: xsdXsi), xmlBoolean(nilled) == true {
             if !declared.nillable {
                 error(element, "<\(element.name)> is not nillable")
                 return
@@ -428,35 +437,44 @@ final class XsdRun {
 
             if let type = complex {
                 attributes(element, type)
+            } else {
+                noAttributes(element)
             }
 
             return
         }
 
         if let type = complex {
-            try self.complex(element, type, declared)
+            try self.complex(element, type, declaration)
         } else {
-            self.simple(element, simple ?? loader.builtins["anySimpleType"]!, declared)
+            self.simple(element, simple ?? loader.builtins["anySimpleType"]!, declaration)
         }
 
-        try constraints(element, declared, first)
+        if let declared = declaration {
+            try constraints(element, declared, first)
+        }
     }
 
     // An element of a simple type: no attributes but the instance's, no
     // elements, and its text a value of the type.
     fn simple(_ element: XmlElement, _ type: XsdSimple, _ declared: XsdElement?) {
-        for attribute in element.attributes {
-            if !xsdIsInstanceAttribute(attribute) {
-                error(element, attribute: attribute.name, "the attribute \(attribute.name) is not allowed")
-            }
-        }
-
+        noAttributes(element)
         if !element.elements.isEmpty {
             error(element, "<\(element.name)> may hold only text")
             return
         }
 
         text(element, type, declared)
+    }
+
+    // The attributes of an element of a simple type: those that every element
+    // may have (Part 1, §3.3.4).
+    fn noAttributes(_ element: XmlElement) {
+        for attribute in element.attributes {
+            if !xsdIsInstanceAttribute(attribute) {
+                error(element, attribute: attribute.name, "the attribute \(attribute.name) is not allowed")
+            }
+        }
     }
 
     fn text(_ element: XmlElement, _ type: XsdSimple, _ declared: XsdElement?) {
@@ -739,7 +757,7 @@ final class XsdRun {
 
                 if let global = loader.elements["{\(child.namespace)}\(child.localName)"] {
                     try self.element(child, global)
-                } else if wildcard.process == 0 {
+                } else if wildcard.process == 0 && ownType(child) == none {
                     error(child, "no element <\(child.name)> is declared")
                 } else {
                     try undeclared(child)

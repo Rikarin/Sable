@@ -14,10 +14,12 @@ import Sable.IO
 import Sable.Text
 
 /// A reference among the objects a report is of: to which, and by which
-/// field (none for an array's element).
+/// field (none for an array's element); 'within' where the field is no
+/// reference but a value that has it.
 struct HeapEdge {
     let to: Int
     let field: String?
+    var within: Bool = false
 }
 
 extension SilInterpreter {
@@ -88,10 +90,12 @@ extension SilInterpreter {
                 for f in 0..<instance.fields.count {
                     let field = instance.type.fields[f].name
                     var held: Counted[] = []
-                    SilInterpreter.heldDirectly(instance.type.fields[f].type, instance.fields[f], &held)
+                    let type = instance.type.fields[f].type
+                    SilInterpreter.heldDirectly(type, instance.fields[f], &held)
+                    let within = TypeMetadata.fieldKind(type) == 2
                     for c in held {
                         if let to = index[c] {
-                            found.append(HeapEdge(to: to, field: field))
+                            found.append(HeapEdge(to: to, field: field, within: within))
                         }
                     }
                 }
@@ -384,9 +388,15 @@ extension SilInterpreter {
         return holder.hasSuffix("$context") || isNamedClass(holder) && isNamedClass(held) && !held.hasSuffix("$context")
     }
 
+    /// Whether an object is the box an existential holds a value in
+    /// (leaks.c's is_existential_box).
+    static fn isExistentialBox(_ object: Counted) -> Bool => typeName(object).hasPrefix("any$box$of")
+
     /// The shortest cycle through 'start' in its component, found breadth
     /// first as the runtime finds it: "cycle", the step suggested to be weak
-    /// — the last that can be (canBeWeak) — and each step's type and field.
+    /// — the last that can be (canBeWeak) — and each step's type and field,
+    /// an existential's box being none; then "within" and each step whose
+    /// field is no reference itself.
     static fn writeCycle(_ text: TextBuilder, _ objects: Counted[], _ edges: HeapEdge[][], _ component: Int[], _ start: Int) {
         var parent = Int[](repeating: -1, count: objects.count)
         var queue = [start]
@@ -422,32 +432,33 @@ extension SilInterpreter {
 
         path.append(start)
         path.reverse()
-        var fields: String?[] = []
+        var steps: (object: Counted, held: HeapEdge)[] = []
         for i in 0..<path.count {
             let to = path[(i + 1) % path.count]
-            var field: String? = none
-            for edge in edges[path[i]] {
-                if edge.to == to {
-                    field = edge.field
-                    break
-                }
+            if !isExistentialBox(objects[path[i]]), let held = edges[path[i]].first(where: { $0.to == to }) {
+                steps.append((object: objects[path[i]], held: held))
             }
+        }
 
-            fields.append(field)
+        if steps.isEmpty {
+            return
         }
 
         var suggested = -1
-        for i in 0..<fields.count {
-            if fields[i] != none && canBeWeak(objects[path[i]], objects[path[(i + 1) % path.count]]) {
+        for (i, step) in steps.enumerated() {
+            if step.held.field != none && canBeWeak(step.object, steps[(i + 1) % steps.count].object) {
                 suggested = i
             }
         }
 
         text.append("cycle\t\(suggested)")
-        for i in 0..<path.count {
-            text.append("\t\(shownType(SilInterpreter.typeName(objects[path[i]])))\t\(fields[i] ?? "")")
+        for step in steps {
+            text.append("\t\(shownType(SilInterpreter.typeName(step.object)))\t\(step.held.field ?? "")")
         }
 
         text.append("\n")
+        for (i, step) in steps.enumerated() where step.held.within && !typeName(step.object).hasSuffix("$context") {
+            text.append("within\t\(i)\n")
+        }
     }
 }

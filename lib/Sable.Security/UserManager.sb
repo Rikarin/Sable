@@ -198,9 +198,10 @@ public final class UserManager: Sendable {
 
     // ---- Passwords -----------------------------------------------------------------
 
-    /// Whether the password is the user's: asked of one who is signed in,
-    /// before something that matters. A hash of other parameters than the
-    /// hasher's is made again and saved.
+    /// The user, if the password is theirs, else none: asked of one who is
+    /// signed in, before something that matters. A hash of other parameters
+    /// than the hasher's is made again and saved, so the user given back, and
+    /// not the copy given, is what a change that follows is made of.
     ///
     /// A wrong one does not count as a failure to sign in, as it does to
     /// `signIn`, so that whoever has a session of the user's cannot lock them
@@ -214,7 +215,7 @@ public final class UserManager: Sendable {
     /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
     /// let ada = try! await users.create(userName: "ada", password: "correct horse")
     /// for _ in 0..<users.options.maximumPasswordTries {
-    ///     assert(!(try! await users.checkPassword(ada, "wrong")))
+    ///     assert((try! await users.checkPassword(ada, "wrong")) == none)
     /// }
     /// do {
     ///     _ = try await users.checkPassword(ada, "correct horse")
@@ -223,8 +224,17 @@ public final class UserManager: Sendable {
     /// }
     /// assert(try! await users.signIn("ada", password: "correct horse").succeeded)
     /// ```
-    public fn checkPassword(_ user: User, _ password: String) async throws(IdentityError) -> Bool {
-        return try await tryPassword(user, password) != none
+    public fn checkPassword(_ user: User, _ password: String) async throws(IdentityError) -> User? {
+        try await requirePasswordTry(of: user)
+        guard let checked = try await verifyPassword(user, password) else {
+            try await takePasswordTry(of: user)
+            return none
+        }
+
+        // Of many at once, the right one among them is answered as another
+        // wrong one is, once those before it were as many.
+        try await requirePasswordTry(of: user)
+        return checked
     }
 
     /// The user with a new password, given the one they have; a new
@@ -235,10 +245,10 @@ public final class UserManager: Sendable {
     /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
     /// var ada = try! await users.create(userName: "ada", password: "correct horse")
     /// ada = try! await users.changePassword(ada, from: "correct horse", to: "battery staple")
-    /// assert(try! await users.checkPassword(ada, "battery staple"))
+    /// assert((try! await users.checkPassword(ada, "battery staple")) != none)
     /// ```
     public fn changePassword(_ user: User, from current: String, to new: String) async throws(IdentityError) -> User {
-        guard let checked = try await tryPassword(user, current) else {
+        guard let checked = try await checkPassword(user, current) else {
             throw .PasswordMismatch
         }
 
@@ -281,7 +291,7 @@ public final class UserManager: Sendable {
     /// let ada = try! await users.create(userName: "ada", password: "forgotten password")
     /// let token = users.passwordResetToken(for: ada)
     /// let reset = try! await users.resetPassword(ada, token: token, to: "a new password")
-    /// assert(try! await users.checkPassword(reset, "a new password"))
+    /// assert((try! await users.checkPassword(reset, "a new password")) != none)
     /// assert(!users.verifyToken(token, for: reset, purpose: "ResetPassword"))
     /// ```
     public fn resetPassword(_ user: User, token: String, to password: String) async throws(IdentityError) -> User {
@@ -528,10 +538,6 @@ public final class UserManager: Sendable {
 
     /// Whether the user is locked out now.
     public fn isLockedOut(_ user: User) -> Bool {
-        if !user.lockoutEnabled {
-            return false
-        }
-
         if let end = user.lockoutEnd {
             return end > now
         }
@@ -539,7 +545,17 @@ public final class UserManager: Sendable {
         return false
     }
 
-    /// The user locked out until then, or no longer, for none.
+    /// The user locked out until then, or no longer, for none: also one
+    /// whose failures lock nobody out (`User.lockoutEnabled`).
+    ///
+    /// ```sable
+    /// let options = IdentityOptions(lockout: .disabled)
+    /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000), options: options)
+    /// let ada = try! await users.create(userName: "ada", password: "correct horse")
+    /// let locked = try! await users.setLockoutEnd(ada, users.now.adding(.days(365)))
+    /// assert(users.isLockedOut(locked))
+    /// assert(!(try! await users.signIn("ada", password: "correct horse").succeeded))
+    /// ```
     public fn setLockoutEnd(_ user: User, _ end: UtcDateTime?) async throws(IdentityError) -> User {
         var changed = user
         changed.lockoutEnd = end
@@ -772,7 +788,7 @@ public final class UserManager: Sendable {
     // against: as long as a user's would take, so as not to say who has an
     // account, or how they sign in.
     fn hashForNothing(_ password: String) {
-        _ = hasher.hash(password: password)
+        hasher.hashForNothing(password)
     }
 
     // The user, if the password is theirs, with the hash made again and
@@ -804,20 +820,6 @@ public final class UserManager: Sendable {
         }
 
         return user
-    }
-
-    // The same of someone who has a session of the user's, and has so many
-    // tries at it. Of many at once, the right one among them is answered as
-    // another wrong one is, once those before it were as many.
-    fn tryPassword(_ user: User, _ password: String) async throws(IdentityError) -> User? {
-        try await requirePasswordTry(of: user)
-        guard let checked = try await verifyPassword(user, password) else {
-            try await takePasswordTry(of: user)
-            return none
-        }
-
-        try await requirePasswordTry(of: user)
-        return checked
     }
 
     fn setPassword(_ user: User, _ password: String) async throws(IdentityError) -> User {

@@ -11,7 +11,14 @@ import Sable.Time
 /// names. A tag is read through to the value it tags; an integer tagged as a
 /// bignum that fits reads as one, and a moment tagged by its seconds, as the
 /// string a UtcDateTime is in other formats, too. A map's keys are text, or
-/// integers, which are read as their digits. What `Cbor.decode` uses.
+/// integers. What `Cbor.decode` uses.
+///
+/// An integer key goes by its digits wherever keys are names: `field("5")`
+/// finds the integer key 5, and a dictionary has it as "5". A map may have
+/// the text "5" beside it, another key: `field("5")` is the text then, and
+/// `decodeMap()`, so a dictionary or whatever else reads the map whole, is an
+/// error rather than one value for the two. A field that has a number
+/// (`FieldKey`, `@serialize(key: 5)`) is the integer key alone.
 ///
 /// ```sable
 /// let root = try! CborDecoder.parse([0xA1, 0x61, 0x61, 0x9F, 0xC2, 0x41, 0x05, 0xF7, 0xFF])
@@ -321,12 +328,11 @@ public final class CborDecoder: Decoder {
         }
 
         if isBignum {
-            var value = 0.0
-            for byte in document.data(node) {
-                value = value * 256.0 + F64(byte)
+            guard let value = nearestFloat(document.data(node), negative: tag == 3) else {
+                throw invalid("the bignum is out of range")
             }
 
-            return tag == 3 ? -1.0 - value : value
+            return value
         }
 
         if holds(.Unsigned) {
@@ -334,7 +340,7 @@ public final class CborDecoder: Decoder {
         }
 
         if holds(.Negative) {
-            return -1.0 - F64(document.head(node).argument)
+            return negativeFloat(document.head(node).argument)
         }
 
         try expect(.Float, "a number")
@@ -367,8 +373,11 @@ public final class CborDecoder: Decoder {
             let value = try decodeFloat()
             if value >= F64(range.lowerBound) && value < F64(range.upperBound) {
                 let whole = value.rounded(.Down)
-                let nanoseconds = ((value - whole) * 1000000000.0).rounded(.Down)
-                return UtcDateTime { secondsSinceEpoch: whole as Int, nanosecond: nanoseconds as Int }
+                let seconds = whole as Int
+                let nanoseconds = ((value - whole) * 1000000000.0).rounded(.Down) as Int
+
+                // Just below a whole second, what is over it rounds to one.
+                return nanoseconds < 1000000000 ? UtcDateTime { secondsSinceEpoch: seconds, nanosecond: nanoseconds } : .fromUnix(seconds + 1)
             }
         } else {
             let seconds = try decodeInt()
@@ -395,6 +404,7 @@ public final class CborDecoder: Decoder {
 
         scope?.readWhole()
         if let scope = scope, scope.leavesOut && holds(.Map) {
+            try requireDistinctNames()
             var rest: CborEntry[] = []
             let end = document.afters[node]
             var child = node + 1
@@ -468,17 +478,26 @@ public final class CborDecoder: Decoder {
     // ---- Maps and structs ----------------------------------------------------
 
     /// The map's entries, in order, a key's that is there twice too, of
-    /// which the last counts; a key that is neither text nor an
-    /// integer is an error.
+    /// which the last counts. An integer key is its digits: a map that has it
+    /// and the text of them is an error, as is a key that is neither text nor
+    /// an integer.
     public fn decodeMap() throws(SerializeError) -> DecodedMember<CborDecoder>[] {
         try expect(.Map, "a map")
         var all: DecodedMember<CborDecoder>[] = []
+        var texts = 0
+        var integers = 0
         let end = document.afters[node]
         var child = node + 1
         while child < end {
             let value = document.afters[child]
             guard let name = document.name(child) else {
                 throw invalid("a key is neither a string nor an integer")
+            }
+
+            if document.kind(child) == .Text {
+                texts += 1
+            } else {
+                integers += 1
             }
 
             if !excludes(name) {
@@ -488,7 +507,18 @@ public final class CborDecoder: Decoder {
             child = document.afters[value]
         }
 
+        if texts > 0 && integers > 0 {
+            try requireDistinctNames()
+        }
+
         return all
+    }
+
+    // Throws where an integer key and a text key of the map have one name.
+    fn requireDistinctNames() throws(SerializeError) {
+        if let name = document.sharedName(node) {
+            throw invalid("the key '\(name)' is there as an integer and as text")
+        }
     }
 
     /// Throws unless the value is a map.
@@ -497,10 +527,15 @@ public final class CborDecoder: Decoder {
     }
 
     /// The value of the last entry of that key, as a Dictionary has it too,
-    /// or a missing decoder when the map has none (or this is not a map).
+    /// or a missing decoder when the map has none (or this is not a map). The
+    /// digits of an integer name that key, where no text is them.
     public fn field(_ key: String) -> CborDecoder {
         if holds(.Map) && !excludes(key) {
-            let value = document.find(key, in: node)
+            var value = document.find(key, in: node)
+            if value < 0 {
+                value = document.findInteger(named: key, in: node)
+            }
+
             if value >= 0 {
                 return CborDecoder(document, value, parent: self, key: key, index: -1, scope: scope?.member(key))
             }
@@ -510,7 +545,7 @@ public final class CborDecoder: Decoder {
     }
 
     /// The value of the last entry of that number, an integer, where the key
-    /// has one; the text of its digits is another key.
+    /// has one: the text of its digits is another key.
     public fn field(_ key: FieldKey) -> CborDecoder {
         guard let number = key.number else {
             return field(key.name)
@@ -564,4 +599,46 @@ public final class CborDecoder: Decoder {
 
         return CborDecoder(document, -1, parent: self, key: none, index: -1)
     }
+}
+
+// The F64 nearest to -1 - n, of which one more than the largest n is 2^64.
+fn negativeFloat(_ n: U64) -> F64 {
+    return n == .max ? -18446744073709551616.0 : -F64(n + 1)
+}
+
+// The F64 nearest to the integer of those bytes, the greatest first, or for a
+// negative one to -1 less it; none past an F64's range. Rounded once: of more
+// than 64 bits, the first 57 at least say which it is, with whether any after
+// them is set.
+fn nearestFloat(_ bytes: U8[], negative: Bool) -> F64? {
+    var magnitude = bytes
+    if negative {
+        var i = magnitude.count - 1
+        while i >= 0 && magnitude[i] == 0xFF {
+            magnitude[i] = 0
+            i -= 1
+        }
+
+        if i >= 0 {
+            magnitude[i] += 1
+        } else {
+            magnitude.insert(1, at: 0)
+        }
+    }
+
+    let start = magnitude.firstIndex(where: { $0 != 0 }) ?? magnitude.count
+    let width = (magnitude.count - start).min(8)
+    var first = readBigEndian(magnitude, start, width)
+    let after = magnitude[(start + width)...]
+    if after.contains(where: { $0 != 0 }) {
+        first |= 1
+    }
+
+    // Past 2^1024, as the first of them is 2^56 at least.
+    if after.count > 120 {
+        return none
+    }
+
+    let value = F64(first) * F64.fromBits(U64(1023 + after.count * 8) << 52)
+    return value.isInfinite ? none : negative ? -value : value
 }

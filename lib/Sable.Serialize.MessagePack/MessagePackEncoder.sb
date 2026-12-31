@@ -33,6 +33,9 @@ public final class MessagePackEncoder: Encoder {
     // The keys written, for what is flattened to write none again.
     var names: MemberNames = MemberNames()
 
+    // How many values have been written that are in no other.
+    var items: Int = 0
+
     let structs: MessagePackStructs
 
     /// An encoder that has written nothing.
@@ -40,10 +43,26 @@ public final class MessagePackEncoder: Encoder {
         self.structs = structs
     }
 
-    /// The MessagePack written: an array or a map still open is an error.
+    /// The MessagePack written: an array or a map still open, as one is whose
+    /// end threw, or a `flattenNext()` with nothing after it is an error. The
+    /// values may be more than one, one after another.
     public fn bytes() throws(SerializeError) -> U8[] {
         if !frames.isEmpty || !flattened.isEmpty {
             throw .InvalidValue(path: "$", reason: "an array or a map was begun and not ended")
+        }
+
+        if flattening {
+            throw invalid("what was to be flattened was not written")
+        }
+
+        return written
+    }
+
+    // The MessagePack written, which is to be one value.
+    fn oneItem() throws(SerializeError) -> U8[] {
+        let written = try bytes()
+        if items != 1 {
+            throw invalid("the type's 'encode' wrote \(items) values, not one")
         }
 
         return written
@@ -73,6 +92,8 @@ public final class MessagePackEncoder: Encoder {
 
         if !frames.isEmpty {
             frames[frames.count - 1].written += 1
+        } else {
+            items += 1
         }
     }
 
@@ -211,7 +232,7 @@ public final class MessagePackEncoder: Encoder {
     fn header(_ isMap: Bool, _ count: Int) throws(SerializeError) -> U8[] {
         var bytes: U8[] = []
         if count < 0 || count > 0xFFFFFFFF {
-            throw counted("MessagePack has no array or map of \(count)")
+            throw invalid("MessagePack has no array or map of \(count)")
         }
 
         if count < 16 {
@@ -228,9 +249,15 @@ public final class MessagePackEncoder: Encoder {
     }
 
     fn begin(_ isMap: Bool, _ count: Int?) throws(SerializeError) {
+        // Refused before it counts as a value of what is open.
+        var head: U8[] = []
+        if let count = count {
+            head = try header(isMap, count)
+        }
+
         try beginItem()
         if let count = count {
-            written.append(contentsOf: try header(isMap, count))
+            written.append(contentsOf: head)
             frames.append(BinaryFrame(start: written.count, isMap: isMap, count: isMap ? count * 2 : count))
         } else {
             frames.append(BinaryFrame(start: written.count, isMap: isMap, count: none))
@@ -242,9 +269,12 @@ public final class MessagePackEncoder: Encoder {
             throw invalid("ended what was not begun")
         }
 
+        // What is wrong leaves it open, so that it is no document.
         let frame = frames.removeLast()
         if let reason = frameFault(frame) {
-            throw counted(reason)
+            let error = counted(reason)
+            frames.append(frame)
+            throw error
         }
 
         if frame.count == none {
@@ -279,11 +309,13 @@ public final class MessagePackEncoder: Encoder {
             throw invalid("ended what was not begun")
         }
 
-        let isPart = flattened.removeLast()
-        names.close(flattened: isPart)
+        let isPart = flattened[flattened.count - 1]
         if !isPart {
             try close(true)
         }
+
+        flattened.removeLast()
+        names.close(flattened: isPart)
     }
 
     // Whether a map is open whose next item is a key.
@@ -297,6 +329,14 @@ public final class MessagePackEncoder: Encoder {
         }
 
         try encodeString(name)
+    }
+
+    // The same of a key that a value of the format writes itself, where the
+    // keys are kept, as what is flattened into one map is.
+    fn checkKept(_ name: @autoclosure () -> String?) throws(SerializeError) {
+        if names.keepsKeys, let name = name() {
+            try checkKey(name)
+        }
     }
 
     fn checkKey(_ name: String) throws(SerializeError) {
@@ -382,8 +422,14 @@ public final class MessagePackEncoder: Encoder {
 
     public fn endStruct() throws(SerializeError) {
         if isInArrayStruct {
+            // One that ends wrong is open still, and a struct.
             frames[frames.count - 1].isStruct = false
-            try close(false)
+            do {
+                try close(false)
+            } catch {
+                frames[frames.count - 1].isStruct = true
+                throw error
+            }
         } else {
             try closeMap()
         }
@@ -408,6 +454,10 @@ public final class MessagePackEncoder: Encoder {
 
     /// A map of one entry, the case's name, whose value is the payload.
     public fn beginCase(_ name: String, of type: String) throws(SerializeError) {
+        if flattening {
+            throw invalid("only a struct or a map can be flattened")
+        }
+
         try openMap(1)
         try key(name)
     }

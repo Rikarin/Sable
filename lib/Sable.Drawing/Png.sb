@@ -8,10 +8,10 @@ import Sable.Text
 /// every color type at every bit depth the format allows, with a palette's
 /// or a color key's transparency (tRNS), and Adam7 interlacing. An APNG reads as its default image with `decode`, and
 /// as its frames with `decodeAnimation`. `ImageInfo.read` gives its color
-/// chunks (iCCP's profile, sRGB, gAMA, cHRM) and its layout (`PngInfo`),
-/// and `imageData` its compressed rows as they are. It writes 8 bits a
-/// channel, or 16 for pixels of more, gray or color, with alpha where the
-/// pixels have it, each row with the filter that suits it best.
+/// chunks (iCCP's profile, sRGB, gAMA, cHRM), its resolution (pHYs), its
+/// texts and its layout (`PngInfo`), and `imageData` its compressed rows as
+/// they are. It writes the smallest layout that holds the pixels exactly,
+/// each row with the filter that suits it best.
 ///
 /// What the pixels are made of is held to its checks: a wrong CRC in a
 /// critical chunk (IHDR, PLTE, IDAT, IEND), an unknown critical chunk, a
@@ -167,24 +167,35 @@ public struct Png {
     }
 
     /// The image in PNG, compressed at a level from 0 to 9, in the smallest
-    /// layout that holds it exactly: gray for pixels of one channel, at 1, 2
-    /// or 4 bits where its values allow; a palette (PLTE, with tRNS for its
-    /// alphas) for pixels of more where there are 256 colors or fewer and
-    /// it is smaller; else gray and alpha for two channels, RGB for three
-    /// and RGBA for four. Pixels of more than 8 bits a channel are written at
-    /// 16. A premultiplied image is written straight.
+    /// layout that holds its pixels exactly, whatever their kind: gray where
+    /// all are gray, at 1, 2 or 4 bits where their values allow, and RGB
+    /// otherwise, each with alpha only where a pixel is not opaque; or a
+    /// palette (PLTE, with tRNS for its alphas) where there are 256 colors or
+    /// fewer and it is smaller. Samples are written at 16 bits where one of
+    /// them needs more than 8. A premultiplied image is written straight.
+    ///
+    /// An `iccProfile` is written in iCCP, a `resolution` in pHYs, in whole
+    /// pixels a meter (or as two whole numbers, of no unit), and the `texts`
+    /// by their keywords, each of 1 to 79 characters of Latin-1 without
+    /// spaces at its ends or two together (`Title`, `Author`, `Description`,
+    /// `Copyright` and `Comment` are some PNG gives a meaning to). A profile
+    /// says what the samples are: with one of RGB a gray image is written as
+    /// RGB, and with one of gray a gray image is without a palette.
     ///
     /// ```sable
     /// let two = Image<Rgb8>(width: 64, height: 64) { x, y in (x + y) % 2 == 0 ? Rgb8(r: 255, g: 0, b: 0) : Rgb8(r: 0, g: 0, b: 255) }
     /// let bytes = Png.encode(two)
     /// assert(bytes[24] == 1 && bytes[25] == 3)  // 1 bit a pixel, through a palette
     /// assert((try! Png.decode(bytes) as Image<Rgb8>) == two)
+    /// let titled = try! ImageInfo.read(Png.encode(two, resolution: ImageResolution(pixelsPerInch: 254), texts: ["Title": "Two colors"]))
+    /// assert(titled.resolution == ImageResolution(horizontal: 10000, vertical: 10000, unit: .Meter))
+    /// assert(titled.png!.texts == ["Title": "Two colors"])
     /// ```
-    public static fn encode<P: Pixel>(_ image: Image<P>, level: Int = 6) -> U8[] {
+    public static fn encode<P: Pixel>(_ image: Image<P>, level: Int = 6, iccProfile: U8[:] = [], resolution: ImageResolution? = none, texts: [String: String] = [:]) -> U8[] {
         let source = image.unpremultiplied()
-        let layout = PngLayout.choose([source])
+        let layout = PngLayout.choose([source], iccProfile)
         var output = ByteBuffer(endian: .Big)
-        layout.writeHeader(&output, source.width, source.height)
+        layout.writeHeader(&output, source.width, source.height, iccProfile, resolution, texts)
         writeChunk(&output, [0x49, 0x44, 0x41, 0x54], layout.compress(source.view, level))
         writeChunk(&output, [0x49, 0x45, 0x4E, 0x44], [])
         return output.takeBytes()
@@ -195,7 +206,8 @@ public struct Png {
     /// written as the rectangle in which it differs from the one before it.
     /// The frames are written in one layout, as `encode` chooses for them
     /// all; each delay as the fraction of the fewest sixty-five-thousandths
-    /// that is equal to it, or else as near as thousandths are.
+    /// that is equal to it, or else as near as thousandths are. The profile,
+    /// the resolution and the texts are written as `encode` does.
     ///
     /// ```sable
     /// let frames = (0..<3).map { k in AnimationFrame(image: Image<L8>(width: 4, height: 4) { x, y in L8(value: x == k ? (255 as U8) : 0) }, delay: 0.25) }
@@ -203,7 +215,7 @@ public struct Png {
     /// let read = try! Png.decodeAnimation(bytes) as Animation<L8>
     /// assert(read.frames == frames && (try! Png.decode(bytes) as Image<L8>) == frames[0].image)
     /// ```
-    public static fn encodeAnimation<P: Pixel>(_ animation: Animation<P>, level: Int = 6) -> U8[] {
+    public static fn encodeAnimation<P: Pixel>(_ animation: Animation<P>, level: Int = 6, iccProfile: U8[:] = [], resolution: ImageResolution? = none, texts: [String: String] = [:]) -> U8[] {
         precondition(!animation.frames.isEmpty, "an animation of no frames")
         precondition(animation.loopCount >= 0 && animation.loopCount <= 0x7FFF_FFFF, "an animation played \(animation.loopCount) times")
         let images = animation.frames.map { $0.image.unpremultiplied() }
@@ -213,9 +225,9 @@ public struct Png {
             precondition(image.width == width && image.height == height, "a frame of \(image.width) by \(image.height) in an animation of \(width) by \(height)")
         }
 
-        let layout = PngLayout.choose(images)
+        let layout = PngLayout.choose(images, iccProfile)
         var output = ByteBuffer(endian: .Big)
-        layout.writeHeader(&output, width, height)
+        layout.writeHeader(&output, width, height, iccProfile, resolution, texts)
         var actl = ByteBuffer(endian: .Big)
         actl.writeU32(U32(images.count))
         actl.writeU32(U32(animation.loopCount))
@@ -303,6 +315,14 @@ fn delayFraction(_ seconds: F64) -> (U16, U16) {
     return thousandths <= 65535 ? (U16(thousandths), 1000) : (U16((seconds * 100).rounded().minimum(65535)), 100)
 }
 
+/// A color as one number.
+@inline(always)
+fn colorKey(_ c: Rgba8) -> U32 => U32(c.r) << 24 | U32(c.g) << 16 | U32(c.b) << 8 | U32(c.a)
+
+/// Whether a 16-bit sample is one of 8 bits widened.
+@inline(always)
+fn isByte(_ v: U16) -> Bool => (v >> 8) == (v & 0xFF)
+
 /// How a PNG's pixels are written: its color type, bits a sample, and
 /// palette, which every image written in it fits.
 struct PngLayout {
@@ -312,65 +332,102 @@ struct PngLayout {
     var palette: Rgba8[] = []
     var indices: [U32: U8] = [:]
 
-    /// The smallest layout that holds every pixel of the images exactly.
-    static fn choose<P: Pixel>(_ images: Image<P>[:]) -> PngLayout {
-        var layout = PngLayout()
-        let channels = P.channelCount
-        layout.channels = channels
-        layout.colorType = match channels {
-            case 1 => 0
-            case 2 => 4
-            case 3 => 2
-            case _ => 6
-        }
-
+    /// The smallest layout that holds every pixel of the images exactly,
+    /// whatever their kind of pixel, and that a color profile of the image
+    /// may be of: iCCP's is of gray with gray samples, and of RGB with others
+    /// (PNG §11.3.2.3), a palette's among them.
+    static fn choose<P: Pixel>(_ images: Image<P>[:], _ iccProfile: U8[:]) -> PngLayout {
+        // The color space its header says, at 16.
+        let space = iccProfile.count < 20 ? 0 : readU32BigEndian(iccProfile, 16)
+        var isGray = space != 0x5247_4220
+        var isOpaque = true
         if P.bitDepth > 8 {
-            layout.depth = 16
-            return layout
-        }
-
-        if channels == 1 {
-            // The fewest bits whose levels, 255 / (2^bits - 1) apart, are
-            // every value.
-            var depth = 1
-            for image in images {
+            // Whether each sample is one of 8 bits, times 257.
+            var isNarrow = true
+            scan: for image in images {
                 for y in 0..<image.height {
                     for p in image.row(y) {
-                        let v = Int(p.rgba8.r)
-                        while depth < 8 && v % (255 / ((1 << depth) - 1)) != 0 {
-                            depth *= 2
-                        }
+                        let c = p.rgba16
+                        isGray = isGray && c.r == c.g && c.g == c.b
+                        isOpaque = isOpaque && c.a == 65535
+                        isNarrow = isNarrow && isByte(c.r) && isByte(c.g) && isByte(c.b) && isByte(c.a)
+                    }
 
-                        if depth == 8 {
-                            return layout
-                        }
+                    if !isGray && !isOpaque && !isNarrow {
+                        break scan
                     }
                 }
             }
 
-            layout.depth = depth
-            return layout
+            if !isNarrow {
+                return PngLayout(isGray: isGray, isOpaque: isOpaque, depth: 16)
+            }
         }
 
+        // The colors, up to 256, until there are more.
         var colors: Rgba8[] = []
-        var seen: [U32: U8] = [:]
+        var seen: [U32: Bool] = [:]
+        var last: U32? = none
+        var isPalette = true
         var pixelCount = 0
         for image in images {
             pixelCount += image.width * image.height
             for y in 0..<image.height {
-                for p in image.row(y) {
-                    let c = p.rgba8
-                    let key = U32(c.r) << 24 | U32(c.g) << 16 | U32(c.b) << 8 | U32(c.a)
-                    if seen[key] == none {
-                        if colors.count == 256 {
-                            return layout
+                let row = image.row(y)
+                if isPalette {
+                    for p in row {
+                        let key = colorKey(p.rgba8)
+                        if key != last && seen[key] == none {
+                            if colors.count == 256 {
+                                isPalette = false
+                                break
+                            }
+
+                            seen[key] = true
+                            colors.append(p.rgba8)
                         }
 
-                        seen[key] = 0
-                        colors.append(c)
+                        last = key
                     }
                 }
+
+                if !isPalette && (isGray || isOpaque) {
+                    var different: U8 = 0
+                    var alpha: U8 = 255
+                    for p in row {
+                        let c = p.rgba8
+                        different |= (c.r ^ c.g) | (c.g ^ c.b)
+                        alpha &= c.a
+                    }
+
+                    isGray = isGray && different == 0
+                    isOpaque = isOpaque && alpha == 255
+                }
             }
+        }
+
+        // Those of the rows before the 257th color, and of all where there is
+        // none.
+        isGray = isGray && colors.allSatisfy { $0.r == $0.g && $0.g == $0.b }
+        isOpaque = isOpaque && colors.allSatisfy { $0.a == 255 }
+        var layout = PngLayout(isGray: isGray, isOpaque: isOpaque, depth: 8)
+        if !isPalette {
+            return layout
+        }
+
+        if isGray && isOpaque {
+            // The fewest bits whose levels, 255 / (2^bits - 1) apart, are
+            // every value.
+            layout.depth = 1
+            for c in colors {
+                while layout.depth < 8 && Int(c.r) % (255 / ((1 << layout.depth) - 1)) != 0 {
+                    layout.depth *= 2
+                }
+            }
+        }
+
+        if isGray && space == 0x4752_4159 {
+            return layout
         }
 
         var bits = 1
@@ -385,7 +442,7 @@ struct PngLayout {
         // PLTE and tRNS cost their bytes and two chunks; the pixels save
         // what they are smaller by.
         let cost = ordered.count * 3 + 12 + (translucent > 0 ? translucent + 12 : 0)
-        if pixelCount * channels - (pixelCount * bits + 7) / 8 <= cost {
+        if (pixelCount * layout.channels * layout.depth + 7) / 8 - (pixelCount * bits + 7) / 8 <= cost {
             return layout
         }
 
@@ -393,15 +450,23 @@ struct PngLayout {
         layout.depth = bits
         layout.channels = 1
         for (i, c) in ordered.enumerated() {
-            layout.indices[U32(c.r) << 24 | U32(c.g) << 16 | U32(c.b) << 8 | U32(c.a)] = U8(i)
+            layout.indices[colorKey(c)] = U8(i)
         }
 
         layout.palette = ordered
         return layout
     }
 
-    /// The signature, IHDR, and the palette's PLTE and tRNS.
-    fn writeHeader<W: BufferWriter>(_ output: inout W, _ width: Int, _ height: Int) {
+    /// A layout of no palette, of the samples a pixel needs.
+    init(isGray: Bool, isOpaque: Bool, depth: Int) {
+        channels = (isGray ? 1 : 3) + (isOpaque ? 0 : 1)
+        colorType = (isGray ? 0 : 2) + (isOpaque ? 0 : 4)
+        self.depth = depth
+    }
+
+    /// The signature, IHDR, iCCP, pHYs, the texts, and the palette's PLTE
+    /// and tRNS.
+    fn writeHeader<W: BufferWriter>(_ output: inout W, _ width: Int, _ height: Int, _ iccProfile: U8[:], _ resolution: ImageResolution?, _ texts: [String: String]) {
         output.write(bytes: [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
         var ihdr = ByteBuffer(endian: .Big)
         ihdr.writeU32(U32(width))
@@ -410,6 +475,22 @@ struct PngLayout {
         ihdr.writeU8(colorType)
         ihdr.write(bytes: [0, 0, 0])
         writeChunk(&output, [0x49, 0x48, 0x44, 0x52], ihdr.bytes)
+        if !iccProfile.isEmpty {
+            // Of the name libpng's own programs give one, compressed.
+            var iccp = "ICC Profile".utf8Bytes()
+            iccp.append(contentsOf: [0, 0])
+            iccp.append(contentsOf: Zlib.compress(iccProfile))
+            writeChunk(&output, [0x69, 0x43, 0x43, 0x50], iccp)
+        }
+
+        if let stored = resolution {
+            writeResolution(&output, stored)
+        }
+
+        for (keyword, text) in texts {
+            writeText(&output, keyword, text)
+        }
+
         if colorType != 3 {
             return
         }
@@ -438,25 +519,31 @@ struct PngLayout {
         let pixelBytes = (channels * depth + 7) / 8
         var raw: U8[] = []
         raw.reserveCapacity((rowBytes + 1) * source.height)
-        var previous = U8[](repeating: 0, count: rowBytes)
-        var row = U8[](repeating: 0, count: rowBytes)
+        // With a pixel of zeros before each, which is not packed into.
+        var previous = U8[](repeating: 0, count: pixelBytes + rowBytes)
+        var row = previous
         var trial = U8[](repeating: 0, count: rowBytes)
         var best = U8[](repeating: 0, count: rowBytes)
         for y in 0..<source.height {
-            pack(source.row(y), &row)
-            if depth < 8 || colorType == 3 {
+            pack(source.row(y), &row[pixelBytes..<pixelBytes + rowBytes])
+            if level == 0 || depth < 8 || colorType == 3 {
                 // Images of a palette, or of fewer bits than a byte, are
-                // best left unfiltered (PNG's third edition, §12.7).
+                // best left unfiltered (PNG's third edition, §12.7), and
+                // what is not compressed gains nothing.
                 raw.append(0)
-                raw.append(contentsOf: row)
+                raw.append(contentsOf: row[pixelBytes..<pixelBytes + rowBytes])
                 continue
             }
 
+            let current = row[pixelBytes..<pixelBytes + rowBytes]
+            let left = row[0..<rowBytes]
+            let up = previous[pixelBytes..<pixelBytes + rowBytes]
+            let corner = previous[0..<rowBytes]
             // The filter whose bytes, read as signed, sum least (§12.8).
             var bestFilter: U8 = 0
             var bestScore = Int.max
             for filter in (0 as U8)..<5 {
-                let score = applyFilter(filter, row, previous, pixelBytes, &trial)
+                let score = applyFilter(filter, current, left, up, corner, &trial)
                 if score < bestScore {
                     bestScore = score
                     bestFilter = filter
@@ -477,7 +564,7 @@ struct PngLayout {
     }
 
     /// The pixels as the bytes of a row in the layout.
-    fn pack<P: Pixel>(_ pixels: P[:], _ row: inout U8[]) {
+    fn pack<P: Pixel>(_ pixels: P[:], _ row: inout U8[:]) {
         if colorType == 3 || depth < 8 {
             for i in 0..<row.count {
                 row[i] = 0
@@ -487,7 +574,7 @@ struct PngLayout {
             var bit = 0
             for p in pixels {
                 let c = p.rgba8
-                let value = colorType == 3 ? indices[U32(c.r) << 24 | U32(c.g) << 16 | U32(c.b) << 8 | U32(c.a)]! : U8(Int(c.r) / scale)
+                let value = colorType == 3 ? indices[colorKey(c)]! : U8(Int(c.r) / scale)
                 row[bit >> 3] |= value << U8(8 - depth - (bit & 7))
                 bit += depth
             }
@@ -527,6 +614,62 @@ struct PngLayout {
             }
         }
     }
+}
+
+/// pHYs: the pixels to a meter each way, or two numbers that compare them.
+fn writeResolution<W: BufferWriter>(_ output: inout W, _ resolution: ImageResolution) {
+    let stored = resolution.converted(to: .Meter) ?? resolution
+    precondition(stored.horizontal > 0 && stored.vertical > 0 && stored.horizontal.isFinite && stored.vertical.isFinite, "a resolution of \(resolution.horizontal) by \(resolution.vertical)")
+    var phys = ByteBuffer(endian: .Big)
+    // A number of PNG's is at most 2^31 - 1.
+    phys.writeU32(U32(stored.horizontal.rounded().clamped(to: 1...2147483647)))
+    phys.writeU32(U32(stored.vertical.rounded().clamped(to: 1...2147483647)))
+    phys.writeU8(stored.unit == .None ? 0 : 1)
+    writeChunk(&output, [0x70, 0x48, 0x59, 0x73], phys.bytes)
+}
+
+/// A text: tEXt where it is of Latin-1, zTXt where that is smaller
+/// compressed, and iTXt, of UTF-8 and compressed or not, for any other.
+fn writeText<W: BufferWriter>(_ output: inout W, _ keyword: String, _ text: String) {
+    guard let name = keyword.latin1Bytes() else {
+        fatalError("a PNG's keyword '\(keyword)' is not of Latin-1")
+    }
+
+    precondition(isKeyword(name), "'\(keyword)' is not a PNG's keyword: 1 to 79 characters that print, with no space first, last or after another")
+    let latin = text.latin1Bytes()
+    let plain = latin ?? text.utf8Bytes()
+    precondition(!plain.contains(0), "a zero in the PNG's text '\(keyword)'")
+    var data = name
+    data.append(0)
+    // libpng's advice: worth compressing from 1024 bytes on.
+    let packed = plain.count < 1024 ? [] : Zlib.compress(plain)
+    let compressed = !packed.isEmpty && packed.count < plain.count
+    if latin == none {
+        // Whether it is compressed, method 0, no language and no keyword of it.
+        data.append(contentsOf: [compressed ? 1 : 0, 0, 0, 0])
+    } else if compressed {
+        data.append(0)
+    }
+
+    data.append(contentsOf: compressed ? packed : plain)
+    let kind: U8[4] = latin == none ? [0x69, 0x54, 0x58, 0x74] : (compressed ? [0x7A, 0x54, 0x58, 0x74] : [0x74, 0x45, 0x58, 0x74])
+    writeChunk(&output, kind, data)
+}
+
+/// Whether the bytes are a keyword as PNG §11.3.3.2 has it.
+fn isKeyword(_ name: U8[:]) -> Bool {
+    if name.isEmpty || name.count > 79 || name[0] == 0x20 || name[name.count - 1] == 0x20 {
+        return false
+    }
+
+    for i in 0..<name.count {
+        let c = name[i]
+        if c < 0x20 || (c > 0x7E && c < 0xA1) || (c == 0x20 && name[i - 1] == 0x20) {
+            return false
+        }
+    }
+
+    return true
 }
 
 fn writeChunk<W: BufferWriter>(_ output: inout W, _ kind: U8[:], _ data: U8[:]) {
@@ -696,22 +839,59 @@ fn unfilter(_ filter: U8, _ rows: inout U8[:], _ hasAbove: Bool, _ n: Int, _ bpp
 }
 
 /// The row filtered so into the output: the sum of its bytes' magnitudes,
-/// read as signed.
-fn applyFilter(_ filter: U8, _ row: U8[], _ above: U8[], _ bpp: Int, _ output: inout U8[]) -> Int {
-    var score = 0
-    for i in 0..<row.count {
-        let left = i >= bpp ? row[i - bpp] : 0
-        let corner = i >= bpp ? above[i - bpp] : 0
-        let value = match filter {
-            case 0 => row[i]
-            case 1 => row[i] &- left
-            case 2 => row[i] &- above[i]
-            case 3 => row[i] &- U8((Int(left) + Int(above[i])) >> 1)
-            case _ => row[i] &- paeth(left, above[i], corner)
+/// read as signed. The bytes a pixel to the left, in the row above and to
+/// the left in that are as many as the row's, so that a loop is checked once.
+fn applyFilter(_ filter: U8, _ current: U8[:], _ left: U8[:], _ up: U8[:], _ corner: U8[:], _ output: inout U8[]) -> Int {
+    let n = current.count
+    match filter {
+        case 0 => {
+            for i in 0..<n {
+                output[i] = current[i]
+            }
         }
+        case 1 => {
+            for i in 0..<n {
+                output[i] = current[i] &- left[i]
+            }
+        }
+        case 2 => {
+            for i in 0..<n {
+                output[i] = current[i] &- up[i]
+            }
+        }
+        case 3 => {
+            for i in 0..<n {
+                output[i] = current[i] &- U8((U16(left[i]) &+ U16(up[i])) >> 1)
+            }
+        }
+        case _ => {
+            // Sixteen bytes at a time, as `paeth` chooses. The distance of the
+            // corner is the sum of the other two where both are to the same
+            // side of it, and so no less than either: 255 will do.
+            var i = 0
+            while i + 16 <= n {
+                let a = SIMD<U8, 16>.load(from: left, at: i)
+                let b = SIMD<U8, 16>.load(from: up, at: i)
+                let c = SIMD<U8, 16>.load(from: corner, at: i)
+                let pa = b.max(c) &- b.min(c)
+                let pb = a.max(c) &- a.min(c)
+                let pc = (pa.max(pb) &- pa.min(pb)).replacing(with: SIMD(repeating: 255), where: ~(b.lanesGreater(than: c) ^ a.lanesGreater(than: c)))
+                let near = SIMD.select(pb.lanesLessOrEqual(to: pc), b, c)
+                let predicted = SIMD.select(pa.lanesLessOrEqual(to: pb.min(pc)), a, near)
+                output.store(SIMD<U8, 16>.load(from: current, at: i) &- predicted, at: i)
+                i += 16
+            }
 
-        output[i] = value
-        score += value < 128 ? Int(value) : 256 - Int(value)
+            while i < n {
+                output[i] = current[i] &- paeth(left[i], up[i], corner[i])
+                i += 1
+            }
+        }
+    }
+
+    var score = 0
+    for v in output {
+        score &+= Int(v < 128 ? v : 0 &- v)
     }
 
     return score
@@ -742,6 +922,13 @@ struct PngHeader {
     var renderingIntent: Int? = none
     var gamma: Int? = none
     var chromaticities: Int[] = []
+
+    // pHYs's, the first before IDAT.
+    var resolution: ImageResolution? = none
+
+    // Where the data of the texts' chunks are, and which chunk each is by
+    // its name's first letter.
+    var textData: (kind: U8, range: Range<Int>)[] = []
 
     // An APNG's: whether it has an acTL, how many frames and plays it says,
     // each frame's fcTL with where its data is, and the sequence number the
@@ -850,6 +1037,16 @@ struct PngHeader {
                         }
                     }
                 }
+                case "pHYs" => {
+                    if data.count == 9 && data[8] <= 1 && header.resolution == none && !seenData {
+                        let horizontal = readU32BigEndian(data, 0)
+                        let vertical = readU32BigEndian(data, 4)
+                        if horizontal != 0 && vertical != 0 {
+                            header.resolution = ImageResolution(horizontal: F64(horizontal), vertical: F64(vertical), unit: data[8] == 1 ? .Meter : .None)
+                        }
+                    }
+                }
+                case "tEXt", "zTXt", "iTXt" => header.textData.append((kind: kind[0], range: at - 4 - length..<at - 4))
                 case "IDAT" => {
                     seenData = true
                     header.data.append(at - 4 - length..<at - 4)
@@ -918,6 +1115,87 @@ struct PngHeader {
         }
 
         return profile.takeBytes()
+    }
+
+    /// The texts by their keywords, the first of each: `PngInfo.texts`. A
+    /// text decompresses to at most 8 MiB, as libpng allows a chunk, and all
+    /// of them to at most 64, one that fails counted as the most it could
+    /// have been: a small file could else say more than memory holds.
+    fn texts(_ bytes: U8[:]) -> [String: String] {
+        var texts: [String: String] = [:]
+        var left = 64 << 20
+        for (kind, range) in textData {
+            let chunk = bytes[range]
+            guard let end = chunk.firstIndex(of: 0) else {
+                continue
+            }
+
+            if end == 0 || end > 79 {
+                continue
+            }
+
+            let keyword = String.fromLatin1(chunk[0..<end])
+            if texts[keyword] != none {
+                continue
+            }
+
+            var start = end + 1
+            var compressed = kind == 0x7A
+            if kind == 0x69 {
+                // Whether it is compressed, how, the language and the
+                // keyword in it.
+                if start + 2 > chunk.count || chunk[start] > 1 {
+                    continue
+                }
+
+                compressed = chunk[start] == 1
+                if compressed && chunk[start + 1] != 0 {
+                    continue
+                }
+
+                start += 2
+                var zeros = 0
+                while start < chunk.count && zeros < 2 {
+                    zeros += chunk[start] == 0 ? 1 : 0
+                    start += 1
+                }
+
+                if zeros < 2 {
+                    continue
+                }
+            } else if compressed {
+                if start >= chunk.count || chunk[start] != 0 {
+                    continue
+                }
+
+                start += 1
+            }
+
+            var text = chunk[start..<chunk.count]
+            if compressed {
+                let limit = left.min(8 << 20)
+                do {
+                    text = try Zlib.decompress(text, limits: DecompressionLimits(maximumLength: limit))
+                } catch {
+                    left -= limit
+                    continue
+                }
+
+                left -= text.count
+            }
+
+            if kind == 0x69 {
+                do {
+                    texts[keyword] = try .fromUtf8(text)
+                } catch {
+                    continue
+                }
+            } else {
+                texts[keyword] = .fromLatin1(text)
+            }
+        }
+
+        return texts
     }
 
     mutating fn fail(_ why: String) {

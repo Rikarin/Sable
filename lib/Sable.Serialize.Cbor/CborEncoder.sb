@@ -46,6 +46,9 @@ public final class CborEncoder: Encoder {
 
     // The tag just written, if one was.
     var lastTag: U64 = 0
+
+    // How many items have been written that are in no other.
+    var items: Int = 0
     let conformance: CborConformance
 
     /// An encoder that has written nothing.
@@ -53,8 +56,9 @@ public final class CborEncoder: Encoder {
         self.conformance = conformance
     }
 
-    /// The CBOR written: an array or a map still open, or a tag of nothing,
-    /// is an error.
+    /// The CBOR written: an array or a map still open, as one is whose end
+    /// threw, a tag of nothing, or a `flattenNext()` with nothing after it is
+    /// an error. The items may be more than one, a sequence (RFC 8742).
     public fn bytes() throws(SerializeError) -> U8[] {
         if !frames.isEmpty || !flattened.isEmpty {
             throw .InvalidValue(path: "$", reason: "an array or a map was begun and not ended")
@@ -62,6 +66,20 @@ public final class CborEncoder: Encoder {
 
         if afterTag {
             throw invalid("a tag was written without its value")
+        }
+
+        if flattening {
+            throw invalid("what was to be flattened was not written")
+        }
+
+        return written
+    }
+
+    // The CBOR written, which is to be one item.
+    fn oneItem() throws(SerializeError) -> U8[] {
+        let written = try bytes()
+        if items != 1 {
+            throw invalid("the type's 'encode' wrote \(items) values, not one")
         }
 
         return written
@@ -100,6 +118,8 @@ public final class CborEncoder: Encoder {
             if conformance != .Lax && frames[last].isMap {
                 frames[last].starts.append(written.count)
             }
+        } else {
+            items += 1
         }
     }
 
@@ -171,6 +191,7 @@ public final class CborEncoder: Encoder {
     /// assert(try! CborDecoder.parse(bytes).decodeNumberText() == "184467440737095516.17")
     /// ```
     public fn encodeNumber(text: String) throws(SerializeError) {
+        try requireNumber(text)
         if let whole = try? Int.parse(text) {
             try encodeInt(whole)
             return
@@ -335,12 +356,12 @@ public final class CborEncoder: Encoder {
     // ---- Arrays and maps -----------------------------------------------------
 
     fn begin(_ isMap: Bool, _ count: Int?) throws(SerializeError) {
+        if let count = count, count < 0 {
+            throw invalid("CBOR has no array or map of \(count)")
+        }
+
         try beginItem()
         if let count = count {
-            if count < 0 {
-                throw counted("CBOR has no array or map of \(count)")
-            }
-
             appendHead(U8(isMap ? 5 : 4), U64(count))
             frames.append(BinaryFrame(start: written.count, isMap: isMap, count: isMap ? count * 2 : count))
         } else {
@@ -361,13 +382,21 @@ public final class CborEncoder: Encoder {
             throw invalid("ended what was not begun")
         }
 
+        // What is wrong leaves it open, so that it is no document.
         let frame = frames.removeLast()
         if let reason = frameFault(frame) {
-            throw counted(reason)
+            let error = counted(reason)
+            frames.append(frame)
+            throw error
         }
 
         if conformance != .Lax && isMap {
-            try sortEntries(frame)
+            do {
+                try sortEntries(frame)
+            } catch {
+                frames.append(frame)
+                throw error
+            }
         }
 
         if frame.count == none {
@@ -460,11 +489,13 @@ public final class CborEncoder: Encoder {
             throw invalid("ended what was not begun")
         }
 
-        let isPart = flattened.removeLast()
-        names.close(flattened: isPart)
+        let isPart = flattened[flattened.count - 1]
         if !isPart {
             try close(true)
         }
+
+        flattened.removeLast()
+        names.close(flattened: isPart)
     }
 
     // Whether a map is open whose next item is a key.
@@ -478,6 +509,14 @@ public final class CborEncoder: Encoder {
         }
 
         try encodeString(name)
+    }
+
+    // The same of a key that a value of the format writes itself, where the
+    // keys are kept, as what is flattened into one map is.
+    fn checkKept(_ name: @autoclosure () -> String?) throws(SerializeError) {
+        if names.keepsKeys, let name = name() {
+            try checkKey(name)
+        }
     }
 
     fn checkKey(_ name: String) throws(SerializeError) {
@@ -559,6 +598,10 @@ public final class CborEncoder: Encoder {
 
     /// A map of one entry, the case's name, whose value is the payload.
     public fn beginCase(_ name: String, of type: String) throws(SerializeError) {
+        if flattening {
+            throw invalid("only a struct or a map can be flattened")
+        }
+
         try beginAnyMap(1)
         try key(name)
     }

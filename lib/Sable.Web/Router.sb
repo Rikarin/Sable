@@ -7,8 +7,11 @@ import Sable.Text
 // The router: a trie of the templates' segments. A path is matched segment
 // by segment, a literal before a constrained parameter, a constrained one
 // before one of no constraint, and a catch-all last, going back to try the
-// next when a branch matches no endpoint. Literals are matched whatever
-// their case, parameters' values after percent-decoding (Router.decoded).
+// next when a branch matches no endpoint. An endpoint whose last parameter
+// may be left out is at two nodes, with it and without; no other of the same
+// method may be at either, so the order they were added in tells nothing.
+// Literals are matched whatever their case, parameters' values after
+// percent-decoding (Router.decoded).
 
 /// A node of the trie: what follows a path's segments so far.
 final class RouteNode {
@@ -78,6 +81,9 @@ public final class Router {
     let root: RouteNode = RouteNode()
     var all: Endpoint[] = []
 
+    /// The endpoints by what their templates match (`RouteTemplate.shapes`).
+    var byShape: Dictionary<String, Endpoint[]> = Dictionary()
+
     public init() { }
 
     /// The endpoints, in the order they were added.
@@ -85,16 +91,31 @@ public final class Router {
 
     /// The endpoint added: `Ambiguous` if another answers the same
     /// requests, or has its name; `InvalidTimeout` if its time limit is no
-    /// number.
+    /// number. A template whose last parameter may be left out answers those
+    /// without it too: `/b/{x?}` is ambiguous with `/b` and with `/b/{x}`.
+    ///
+    /// ```sable
+    /// let router = Router()
+    /// try! router.add(Endpoint(try! RouteTemplate.parse("/b/{x?}"), methods: [.get]) { _ in HttpResponse(.ok) })
+    /// do {
+    ///     try router.add(Endpoint(try! RouteTemplate.parse("/b"), methods: [.get]) { _ in HttpResponse(.ok) })
+    /// } catch {
+    ///     assert(error == .Ambiguous("/b/{x?}", "/b"))
+    /// }
+    /// ```
     public fn add(_ endpoint: Endpoint) throws(RouteError) {
         _ = try RequestTimeoutMiddleware.limit(of: endpoint, otherwise: none)
-        let shape = endpoint.template.shape
-        for other in all {
-            if other.template.shape == shape && Router.overlap(other.methods, endpoint.methods) {
-                throw .Ambiguous(other.template.text, endpoint.template.text)
+        let shapes = endpoint.template.shapes
+        for shape in shapes {
+            for other in byShape[shape] ?? [] {
+                if Router.overlap(other.methods, endpoint.methods) {
+                    throw .Ambiguous(other.template.text, endpoint.template.text)
+                }
             }
+        }
 
-            if let name = endpoint.name {
+        if let name = endpoint.name {
+            for other in all {
                 if other.name == name {
                     throw .Ambiguous(other.template.text, endpoint.template.text)
                 }
@@ -102,6 +123,10 @@ public final class Router {
         }
 
         all.append(endpoint)
+        for shape in shapes {
+            byShape[shape, default: []].append(endpoint)
+        }
+
         var node = root
         for segment in endpoint.template.segments {
             match segment {

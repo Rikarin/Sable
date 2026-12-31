@@ -11,13 +11,13 @@ struct XmlFrame {
 }
 
 // An entity the internal subset declares: its replacement text, or that it
-// is external (never fetched) or unparsed.
+// is external (never fetched), and of an unparsed one its system identifier.
 let xmlPublicIdCharacters: U8[] = [0x2D, 0x27, 0x28, 0x29, 0x2B, 0x2C, 0x2E, 0x2F, 0x3A, 0x3D, 0x3F, 0x3B, 0x21, 0x2A, 0x23, 0x40, 0x24, 0x5F, 0x25]
 
 struct XmlEntity {
     var text: U8[]
     var isExternal: Bool
-    var isUnparsed: Bool
+    var unparsed: String?
 }
 
 // What the DOCTYPE's lists declare of an element's attributes, by their
@@ -134,8 +134,8 @@ public final class XmlReader {
     var skippedDeclarations: Bool = false
     var sawParameterReference: Bool = false
 
-    // What the bytes' byte order mark or zeros say they are, if anything.
-    var detected: String = ""
+    // Whether it was given text, which is in no encoding, and not bytes.
+    var isText: Bool = true
 
     // The attribute list declarations, by the element's name's number.
     var declaredLists: [Int: XmlAttributeList] = [:]
@@ -254,7 +254,6 @@ public final class XmlReader {
         self.origin = origin
         self.at = origin
         self.placeOffset = origin
-        self.detected = "text"
     }
 
     // The document's bytes, none left: what a reader that has read it all
@@ -266,8 +265,9 @@ public final class XmlReader {
     }
 
     /// A reader of the bytes: UTF-8 or UTF-16, told apart by a byte order
-    /// mark or the zeros of the first '<', or US-ASCII or ISO-8859-1 as the
-    /// declaration says. UTF-8 is read where it is, not copied.
+    /// mark or the zero before or after the first '<', or US-ASCII or
+    /// ISO-8859-1 as the declaration says. UTF-8 is read where it is, not
+    /// copied.
     ///
     /// ```sable
     /// let utf16: U8[] = [0xFF, 0xFE, 0x3C, 0, 0x61, 0, 0x3E, 0, 0xE9, 0, 0x3C, 0, 0x2F, 0, 0x61, 0, 0x3E, 0]
@@ -277,17 +277,16 @@ public final class XmlReader {
     /// assert(reader.value == "é" && reader.encoding == "UTF-16LE")
     /// ```
     public init(bytes: U8[], _ options: XmlOptions = XmlOptions()) throws(XmlError) {
-        var encoding = ""
-        var origin = 0
-        let text = try xmlUtf8(bytes, &encoding, &origin)
+        var input = XmlInput()
+        let (text, origin) = try input.whole(bytes)
         self.options = options
         self.bytes = text
         self.origin = origin
         self.at = origin
         self.placeOffset = origin
-        self.encoding = encoding
-        let b0 = !bytes.isEmpty ? bytes[0] : 0
-        self.detected = encoding.hasPrefix("UTF-16") ? encoding : b0 == 0xEF ? "UTF-8" : ""
+        self.input = input
+        self.encoding = xmlFormName(input.form)
+        self.isText = false
     }
 
     /// A reader given the document's bytes as they come: by `append` and
@@ -311,7 +310,7 @@ public final class XmlReader {
     public static fn streaming(_ options: XmlOptions = XmlOptions()) -> XmlReader {
         let reader = XmlReader("", options)
         reader.isFinal = false
-        reader.detected = ""
+        reader.isText = false
         return reader
     }
 
@@ -348,8 +347,7 @@ public final class XmlReader {
     fn takeEncoding() {
         if !tookEncoding && input.isDecided {
             tookEncoding = true
-            encoding = input.encoding
-            detected = input.detected
+            encoding = xmlFormName(input.form)
         }
     }
 
@@ -516,12 +514,14 @@ public final class XmlReader {
     // ---- Attributes ------------------------------------------------------
 
     /// The value of the start tag's attribute of that name as written, or
-    /// of that local name in that namespace.
+    /// of that local name in that namespace: with `XmlOptions.namespaces`
+    /// off, a local name is the whole name and the namespace "".
     public fn attribute(_ name: String, namespace: String? = none) -> String? {
         for i in 0..<attributeNames.count {
             let id = attributeNames[i]
             if let namespace = namespace {
-                if nameLocal[id] == name && attributeNamespaces[i] == namespace {
+                // Compared where it is, which no copy is made for.
+                if (options.namespaces ? nameLocal[id] == name : nameText[id] == name) && attributeNamespaces[i] == namespace {
                     return attributeValue(at: i)
                 }
             } else if nameText[id] == name {
@@ -539,11 +539,17 @@ public final class XmlReader {
             var all: XmlAttribute[] = []
             for i in 0..<attributeNames.count {
                 let id = attributeNames[i]
-                all.append(XmlAttribute(name: nameText[id], bound: namePrefix[id], local: nameLocal[id], namespace: attributeNamespaces[i], value: attributeValue(at: i)))
+                all.append(XmlAttribute(name: nameText[id], bound: options.namespaces ? namePrefix[id] : "", local: localName(of: id), namespace: attributeNamespaces[i], value: attributeValue(at: i)))
             }
 
             return all
         }
+    }
+
+    // The name's local name, as an element's is and an attribute's: all of it
+    // where namespaces are not read.
+    fn localName(of id: Int) -> String {
+        return options.namespaces ? nameLocal[id] : nameText[id]
     }
 
     fn attributeValue(at i: Int) -> String {
@@ -1155,7 +1161,7 @@ public final class XmlReader {
                     return reference(name)
                 }
 
-                if entity.isUnparsed {
+                if entity.unparsed != none {
                     throw fail("a reference to the unparsed entity \(name)")
                 }
 
@@ -1375,13 +1381,13 @@ public final class XmlReader {
     fn quoted(_ what: String) throws(XmlError) -> String {
         let quote = peek(0)
         if quote != 0x22 && quote != 0x27 {
-            throw fail("a quoted \(what) is wanted here")
+            throw fail("\(what) in quotes is wanted here")
         }
 
         at += 1
-        let start = at
+        var text: U8[] = []
         while at < bytes.count && Int(bytes[at]) != quote {
-            at += 1
+            try character(&text)
         }
 
         if at >= bytes.count {
@@ -1389,7 +1395,7 @@ public final class XmlReader {
         }
 
         at += 1
-        return xmlString(bytes[start..<at - 1])
+        return xmlString(text)
     }
 
     fn pseudo(_ name: String) throws(XmlError) -> String {
@@ -1436,10 +1442,14 @@ public final class XmlReader {
                 throw fail("the encoding name '\(encoding)'")
             }
 
-            let lower = xmlLower(encoding)
-            let sixteen = lower.hasPrefix("utf-16") || lower == "iso-10646-ucs-2"
-            if detected.hasPrefix("UTF-16") && !sixteen || detected == "UTF-8" && lower != "utf-8" || detected == "" && sixteen {
-                throw fail("the encoding \(encoding), where the text is \(detected == "" ? "not UTF-16" : detected)")
+            // Text is in no encoding, whatever it says; bytes are in the one
+            // they were read in (§4.3.3).
+            if !isText {
+                let named = xmlForm(encoding)
+                let isUtf16 = input.form == xmlFormUtf16BigEndian || input.form == xmlFormUtf16LittleEndian
+                if named != input.form && !(named == xmlFormUtf16 && isUtf16) {
+                    throw fail("the encoding \(encoding), where the text is \(xmlFormName(input.form))")
+                }
             }
 
             self.encoding = encoding
@@ -1754,6 +1764,11 @@ public final class XmlReader {
 
         self.prefix = namePrefix[qualified]
         localName = nameLocal[qualified]
+        if (flags & xmlNameXmlnsPrefixed) != 0 {
+            // Namespaces in XML 1.0, §3.
+            throw fail("the element \(name), whose prefix may be only a declaration's", at: nodeStart)
+        }
+
         guard let uri = self.namespace(forPrefix: self.prefix) else {
             throw fail("the prefix \(self.prefix), which is not bound to a namespace", at: nodeStart)
         }
@@ -1850,7 +1865,7 @@ public final class XmlReader {
                     throw fail("the entity \(name), which is not declared")
                 }
 
-                if entity.isExternal || entity.isUnparsed {
+                if entity.isExternal {
                     throw fail("a reference to the external entity \(name) in an attribute's value")
                 }
 
@@ -1952,6 +1967,7 @@ public final class XmlReader {
         let entities = self.entities
         let parameters = self.parameters
         let declaredLists = self.declaredLists
+        let declaredIds = self.declaredIds
         do {
             try readDocumentType()
         } catch {
@@ -1964,6 +1980,7 @@ public final class XmlReader {
             self.entities = entities
             self.parameters = parameters
             self.declaredLists = declaredLists
+            self.declaredIds = declaredIds
             throw error
         }
     }
@@ -2122,11 +2139,11 @@ public final class XmlReader {
         }
 
         try requireSpace("after the entity's name")
-        var entity = XmlEntity { text: [], isExternal: false, isUnparsed: false }
+        var entity = XmlEntity { text: [], isExternal: false, unparsed: none }
         if peek(0) == 0x22 || peek(0) == 0x27 {
             entity.text = try entityValue()
         } else {
-            _ = try externalIdentifier(systemOptional: false)
+            let ids = try externalIdentifier(systemOptional: false)
             entity.isExternal = true
             let spaced = space()
             if starts("NDATA") {
@@ -2137,7 +2154,7 @@ public final class XmlReader {
                 at += 5
                 try requireSpace("after NDATA")
                 _ = try readName()
-                entity.isUnparsed = true
+                entity.unparsed = ids[1]
             }
         }
 
@@ -2295,11 +2312,7 @@ public final class XmlReader {
             let name = try readName()
             try requireSpace("after the attribute's name")
             let isTokenized = !starts("CDATA")
-            if starts("ID") && !starts("IDREF") && declaredIds[element] == none && keep {
-                declaredIds[element] = nameText[name]
-            }
-
-            try attributeType()
+            let isId = try attributeType() == "ID"
             try requireSpace("after the attribute's type")
             var value: String? = none
             if starts("#REQUIRED") {
@@ -2318,9 +2331,15 @@ public final class XmlReader {
             }
 
             if keep {
-                // The first declaration of an attribute is the one that counts.
+                // The first declaration of an attribute is the one that counts
+                // (§3.3).
+                let isFirst = declaredLists[number]?.tokenized[name] == none
+                if isFirst && isId && declaredIds[element] == none {
+                    declaredIds[element] = nameText[name]
+                }
+
                 declaredLists.modify(number, default: XmlAttributeList()) { list in
-                    if list.tokenized[name] == none {
+                    if isFirst {
                         list.tokenized[name] = isTokenized
                         if let given = value {
                             list.defaults.append((name, isTokenized ? xmlCollapsed(given) : given))
@@ -2331,11 +2350,12 @@ public final class XmlReader {
         }
     }
 
-    fn attributeType() throws(XmlError) {
+    // The attribute's type gone past: the keyword it is, or "".
+    fn attributeType() throws(XmlError) -> String {
         for keyword in ["CDATA", "IDREFS", "IDREF", "ID", "ENTITIES", "ENTITY", "NMTOKENS", "NMTOKEN"] {
             if starts(keyword) {
                 at += keyword.utf8Count
-                return
+                return keyword
             }
         }
 
@@ -2370,6 +2390,7 @@ public final class XmlReader {
         }
 
         try expect(0x29, "')' to end the enumeration")
+        return ""
     }
 
     fn notationDeclaration() throws(XmlError) {

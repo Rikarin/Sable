@@ -1718,3 +1718,320 @@ fn whatIsInsideEachOfAChainCounts(_ kind: String) {
     let answer = verdict(schemaOf(chainedDeep(kind, 400, 60)), "<doc/>")
     expect(answer.contains("nested deeper than") || answer.contains("reached through more than"), answer)
 }
+
+let xsi = "xmlns:xsi='http://www.w3.org/2001/XMLSchema-instance' \(xs)"
+
+// A schema's booleans are xs:boolean: `1` is true, white space at the ends
+// is left out, and what is no boolean is an error.
+@test(arguments: [
+    ("<xs:element name='a' nillable='?' type='xs:int'/>", "nillable", "<a \(xsi) xsi:nil='true'/>", "/a: <a> is not nillable"),
+    ("<xs:element name='a' nillable='?' type='xs:int'/>", "nillable", "<a \(xsi) xsi:nil=' 1 '/>", "/a: <a> is not nillable"),
+    ("<xs:element name='a'><xs:complexType mixed='?'><xs:sequence/></xs:complexType></xs:element>", "mixed", "<a>text</a>", "/a: <a> may hold no text"),
+    ("<xs:element name='a'><xs:complexType><xs:complexContent mixed='?'><xs:restriction base='xs:anyType'><xs:sequence/></xs:restriction></xs:complexContent></xs:complexType></xs:element>", "mixed", "<a>text</a>", "/a: <a> may hold no text"),
+    ("<xs:element name='a' abstract='?' type='xs:int'/>", "abstract", "<a>1</a>", ""),
+    ("<xs:complexType name='t' abstract='?'/><xs:element name='a' type='t'/>", "abstract", "<a/>", ""),
+])
+fn aSchemasBooleansAreRead(_ body: String, _ name: String, _ document: String, _ whenFalse: String) {
+    let isAbstract = whenFalse.isEmpty
+    for text in ["true", "1", " 1\n"] {
+        let answer = verdict(schemaOf(body.replacing("?", with: text)), document)
+        expect(isAbstract ? answer.contains("abstract") : answer == "ok", "\(text): \(answer)")
+    }
+
+    for text in ["false", "0", " 0 "] {
+        assertEqual(verdict(schemaOf(body.replacing("?", with: text)), document), isAbstract ? "ok" : whenFalse)
+    }
+
+    for text in ["yes", "", "TRUE"] {
+        assertEqual(verdict(schemaOf(body.replacing("?", with: text)), document), "error \(name) of '\(text)', which is not a boolean")
+    }
+}
+
+// The content's own `mixed` is before the type's.
+@test
+fn theContentsMixedIsBeforeTheTypes() {
+    let body = "<xs:element name='a'><xs:complexType mixed='true'><xs:complexContent mixed='false'><xs:restriction base='xs:anyType'><xs:sequence/></xs:restriction></xs:complexContent></xs:complexType></xs:element>"
+    assertEqual(verdict(schemaOf(body), "<a>text</a>"), "/a: <a> may hold no text")
+    assertEqual(verdict(schemaOf(body.replacing(" mixed='false'", with: "")), "<a>text</a>"), "ok")
+}
+
+// An element of a simple type has no attributes, nil or not.
+@test(arguments: [
+    ("<a \(xsi) xsi:nil='true'/>", "ok"),
+    ("<a \(xsi) xsi:nil='true' xsi:type='xs:int' xsi:schemaLocation='urn:a a.xsd'/>", "ok"),
+    ("<a \(xsi) xsi:nil='true' bogus='1' xml:lang='en'/>", "/a/@bogus: the attribute bogus is not allowed\n/a/@xml:lang: the attribute xml:lang is not allowed"),
+    ("<a \(xsi) xsi:nil='false' bogus='1'>1</a>", "/a/@bogus: the attribute bogus is not allowed"),
+])
+fn aNilOfASimpleTypeHasNoAttributes(_ document: String, _ expected: String) {
+    assertEqual(verdict(schemaOf("<xs:element name='a' nillable='true' type='xs:int'/>"), document), expected)
+}
+
+@test(arguments: [
+    ("minOccurs='-1'", "error minOccurs of '-1', which is less than 0"),
+    ("minOccurs='0' maxOccurs='-1'", "error maxOccurs of '-1', which is less than 0"),
+    ("minOccurs='-2' maxOccurs='-1'", "error minOccurs of '-2', which is less than 0"),
+    ("maxOccurs='many'", "error maxOccurs of 'many'"),
+    ("minOccurs='0' maxOccurs='0'", "/a: <x> where nothing more is expected"),
+    ("minOccurs='0' maxOccurs=' 2 '", "ok"),
+])
+fn anElementIsThereNoFewerThanNoTimes(_ occurs: String, _ expected: String) {
+    for each in ["<xs:element name='x' \(occurs)/>", "<xs:sequence \(occurs)><xs:element name='x'/></xs:sequence>", "<xs:any processContents='skip' \(occurs)/>"] {
+        assertEqual(verdict(schemaOf("<xs:element name='a'><xs:complexType><xs:sequence>\(each)</xs:sequence></xs:complexType></xs:element>"), "<a><x/><x/></a>"), expected)
+    }
+}
+
+// As http://www.w3.org/2001/xml.xsd declares them.
+let xmlSchema = """
+    <xs:schema \(xs) targetNamespace='http://www.w3.org/XML/1998/namespace'>
+      <xs:attribute name='lang'><xs:simpleType><xs:union memberTypes='xs:language'><xs:simpleType><xs:restriction base='xs:string'><xs:enumeration value=''/></xs:restriction></xs:simpleType></xs:union></xs:simpleType></xs:attribute>
+      <xs:attribute name='space'><xs:simpleType><xs:restriction base='xs:NCName'><xs:enumeration value='default'/><xs:enumeration value='preserve'/></xs:restriction></xs:simpleType></xs:attribute>
+    </xs:schema>
+    """
+let withXml = "<xs:schema \(xs)><xs:element name='a'><xs:complexType><xs:attribute ref='xml:lang'/><xs:attribute ref='xml:space'/></xs:complexType></xs:element></xs:schema>"
+
+// `xml:lang` may be empty, for a language that is not known, and `xml:space`
+// is `default` or `preserve`, as xml.xsd says, whether it is added or not.
+@test(arguments: [
+    ("<a xml:lang='' xml:space='default'/>", true),
+    ("<a xml:lang='en-GB' xml:space=' preserve '/>", true),
+    ("<a xml:lang='a b'/>", false),
+    ("<a xml:space='other'/>", false),
+    ("<a xml:space=''/>", false),
+])
+fn theAttributesOfXmlAreAsXmlXsdSays(_ document: String, _ isValid: Bool) throws {
+    for set in [schemas([withXml]), schemas([xmlSchema, withXml]), schemas([withXml, xmlSchema])] {
+        assertEqual(try set.validate(document).isEmpty, isValid)
+    }
+}
+
+@test
+fn anErrorOfAnAttributeOfXmlSaysWhatItIs() {
+    assertEqual(verdict(schemas([withXml]), "<a xml:lang='a b' xml:space='other'/>"), "/a/@xml:lang: 'a b' is not a language\n/a/@xml:space: 'other' is not one of 'default', 'preserve'")
+}
+
+// The declaration that is added is the one used, by a reference and by a
+// wildcard, though a document was validated before it.
+@test
+fn anAddedDeclarationOfAnAttributeOfXmlIsTheOneUsed() throws {
+    let own = "<xs:schema \(xs) targetNamespace='http://www.w3.org/XML/1998/namespace'><xs:attribute name='lang'><xs:simpleType><xs:restriction base='xs:string'><xs:enumeration value='Klingon!'/></xs:restriction></xs:simpleType></xs:attribute></xs:schema>"
+    let any = "<xs:schema \(xs)><xs:element name='b'><xs:complexType><xs:anyAttribute/></xs:complexType></xs:element></xs:schema>"
+    let set = schemas([withXml, any])
+    for name in ["a", "b"] {
+        assertEqual(verdict(set, "<\(name) xml:lang='en'/>"), "ok")
+    }
+
+    try set.add(own)
+    for name in ["a", "b"] {
+        assertEqual(verdict(set, "<\(name) xml:lang='Klingon!' xml:space='default'/>"), "ok")
+        assertEqual(verdict(set, "<\(name) xml:lang='en'/>"), "/\(name)/@xml:lang: 'en' is not one of 'Klingon!'")
+    }
+}
+
+// An element that no schema declares is of the type it says itself, behind a
+// wildcard that is strict or lax, and as the root; one whose type is not
+// known is no better than one with none.
+@test(arguments: ["strict", "lax", "root"])
+fn anUndeclaredElementMaySayItsType(_ place: String) {
+    let types = "<xs:complexType name='c'><xs:sequence><xs:element name='x' type='xs:int'/></xs:sequence><xs:attribute name='y' use='required'/></xs:complexType><xs:complexType name='v' abstract='true'/>"
+    let set = schemaOf(types + (place == "root" ? "" : "<xs:element name='a'><xs:complexType><xs:sequence><xs:any processContents='\(place)'/></xs:sequence></xs:complexType></xs:element>"))
+    let at = place == "root" ? "/b" : "/a/b"
+    let asked = [
+        ("<b xsi:type='xs:int'>1</b>", "ok"),
+        ("<b xsi:type='xs:int'>x</b>", "\(at): 'x' is not an int"),
+        ("<b xsi:type='xs:int' z='1'>1</b>", "\(at)/@z: the attribute z is not allowed"),
+        ("<b xsi:type='c' y='1'><x>1</x></b>", "ok"),
+        ("<b xsi:type='c'><x>u</x></b>", "\(at): the attribute y is missing\n\(at)/x: 'u' is not an int"),
+        ("<b xsi:type='v'/>", "\(at): the type of <b> is abstract"),
+        ("<b xsi:type='xs:int' xsi:nil='true'/>", "\(at): '' is not an int"),
+        ("<b xsi:type='unknown'/>", place == "lax" ? "ok" : "\(at): no element <b> is declared"),
+        ("<b xsi:type='q:c'/>", place == "lax" ? "ok" : "\(at): no element <b> is declared"),
+        ("<b/>", place == "lax" ? "ok" : "\(at): no element <b> is declared"),
+    ]
+    for (element, expected) in asked {
+        let document = place == "root" ? element.replacing("<b ", with: "<b \(xsi) ") : "<a \(xsi)>\(element)</a>"
+        assertEqual(verdict(set, document), expected)
+    }
+}
+
+@test
+fn theReferencesOfAnUndeclaredRootAreFollowed() {
+    assertEqual(verdict(schemaOf(""), "<b \(xsi) xsi:type='xs:IDREF'>i</b>"), "/b: no element has the ID 'i'")
+}
+
+// The type of a member of a union, or one that restricts it, may stand for
+// the union, in a union in it too.
+@test(arguments: [
+    ("xs:int", "1", "ok"),
+    ("xs:int", "x", "/a: 'x' is not an int"),
+    ("xs:short", "1", "ok"),
+    ("xs:boolean", "true", "ok"),
+    ("xs:date", "2020-01-01", "ok"),
+    ("u", "1", "ok"),
+    ("inner", "2020-01-01", "ok"),
+    ("xs:long", "1", "/a: the type xs:long is not derived from the element's"),
+    ("xs:string", "1", "/a: the type xs:string is not derived from the element's"),
+])
+fn aMembersTypeMayStandForTheUnion(_ type: String, _ value: String, _ expected: String) {
+    let set = schemaOf("<xs:simpleType name='inner'><xs:union memberTypes='xs:date'/></xs:simpleType><xs:simpleType name='u'><xs:union memberTypes='xs:int xs:boolean inner'/></xs:simpleType><xs:element name='a' type='u'/>")
+    assertEqual(verdict(set, "<a \(xsi) xsi:type='\(type)'>\(value)</a>"), expected)
+}
+
+// Each member is asked once, in however many unions it is.
+@test
+fn aTypeIsFoundInUnionsInUnionsOnce() {
+    let set = schemaOf(doubled(60, lists: false))
+    assertEqual(verdict(set, "<v \(xsi) xsi:type='xs:duration'>P1D</v>"), "/v: the type xs:duration is not derived from the element's")
+    assertEqual(verdict(set, "<v \(xsi) xsi:type='b0'>2020-01-01</v>"), "ok")
+}
+
+// ---- block and final -------------------------------------------------------------------
+
+// b, c that extends it, d that restricts c, and s that extends xs:int.
+fn derivedTypes(_ onB: String = "", _ onC: String = "") -> String {
+    return "<xs:complexType name='b' \(onB)/>"
+        + "<xs:complexType name='c' \(onC)><xs:complexContent><xs:extension base='b'><xs:attribute name='x'/></xs:extension></xs:complexContent></xs:complexType>"
+        + "<xs:complexType name='d'><xs:complexContent><xs:restriction base='c'><xs:attribute name='x' use='required'/></xs:restriction></xs:complexContent></xs:complexType>"
+        + "<xs:complexType name='s'><xs:simpleContent><xs:extension base='xs:int'><xs:attribute name='x'/></xs:extension></xs:simpleContent></xs:complexType>"
+}
+
+fn notDerived(_ type: String, by ways: String) -> String {
+    return "/a: the type \(type) is derived from the element's by \(ways), which is blocked"
+}
+
+// What an element, its type or `blockDefault` blocks is not put for it by
+// `xsi:type`; an attribute that is there, though empty, is before the default.
+@test(arguments: [
+    ("", "", "type='b'", "c", "ok"),
+    ("", "", "type='b' block='extension'", "c", notDerived("c", by: "extension")),
+    ("", "", "type='b' block='extension'", "b", "ok"),
+    ("", "", "type='b' block='restriction'", "c", "ok"),
+    ("", "", "type='b' block='restriction'", "d", notDerived("d", by: "restriction")),
+    ("", "", "type='b' block=' restriction  extension '", "d", notDerived("d", by: "extension and restriction")),
+    ("", "", "type='c' block='extension'", "d", "ok"),
+    ("", "", "type='b' block='#all'", "c", notDerived("c", by: "extension")),
+    ("", "", "type='b' block='substitution'", "c", "ok"),
+    ("", "block='extension'", "type='b'", "c", notDerived("c", by: "extension")),
+    ("", "block='#all'", "type='b' block=''", "d", notDerived("d", by: "extension and restriction")),
+    ("blockDefault='extension'", "", "type='b'", "c", notDerived("c", by: "extension")),
+    ("blockDefault='#all'", "", "type='b' block=''", "c", notDerived("c", by: "extension")),
+    ("blockDefault='#all'", "block=''", "type='b' block=''", "c", "ok"),
+    ("", "", "type='xs:int'", "s", "ok"),
+    ("", "", "type='xs:int' block='extension'", "s", notDerived("s", by: "extension")),
+    ("", "", "type='xs:integer' block='restriction'", "xs:int", notDerived("xs:int", by: "restriction")),
+    ("", "", "type='xs:integer' block='extension'", "xs:int", "ok"),
+    ("", "", "type='xs:short'", "s", "/a: the type s is not derived from the element's"),
+    ("", "", "", "xs:int", "ok"),
+    ("", "", "block='restriction'", "xs:int", notDerived("xs:int", by: "restriction")),
+])
+fn aBlockedTypeIsNotPutForAnother(_ root: String, _ onB: String, _ element: String, _ type: String, _ expected: String) {
+    let set = schemas(["<xs:schema \(xs) \(root)>\(derivedTypes(onB))<xs:element name='a' \(element)/></xs:schema>"])
+    let isValue = type == "s" || type == "xs:int"
+    assertEqual(verdict(set, "<a \(xsi) xsi:type='\(type)'\(type == "d" ? " x='1'" : "")>\(isValue ? "1" : "")</a>"), expected)
+}
+
+// An element of a group is not put for a head that blocks it: any, or one
+// whose type derives from the head's in a way that the head, its type or a
+// type between the two blocks.
+@test(arguments: [
+    ("", "", "", "", "ok"),
+    ("", "block='substitution'", "", "", "blocked"),
+    ("", "block='extension'", "", "", "blocked"),
+    ("", "block='restriction'", "", "", "blocked"),
+    ("", "block='#all'", "", "", "blocked"),
+    ("blockDefault='substitution'", "", "", "", "blocked"),
+    ("blockDefault='#all'", "block=''", "block=''", "block=''", "ok"),
+    ("", "", "block='extension'", "", "blocked"),
+    ("", "", "", "block='restriction'", "blocked"),
+    ("", "", "", "block='#all'", "blocked"),
+])
+fn aBlockedElementIsNotPutForItsHead(_ root: String, _ head: String, _ onB: String, _ onC: String, _ expected: String) {
+    // e's type restricts c, which extends the head's.
+    let elements = "<xs:element name='h' type='b' \(head)/><xs:element name='m' type='c' substitutionGroup='h'/><xs:element name='e' type='d' substitutionGroup='m'/>"
+    let content = "<xs:element name='a'><xs:complexType><xs:sequence><xs:element ref='h'/></xs:sequence></xs:complexType></xs:element>"
+    let set = schemas(["<xs:schema \(xs) \(root)>\(derivedTypes(onB, onC))\(elements)\(content)</xs:schema>"])
+    assertEqual(verdict(set, "<a><h/></a>"), "ok")
+    assertEqual(verdict(set, "<a><e x='1'/></a>"), expected == "ok" ? "ok" : "/a: <e> where <h> is expected")
+}
+
+@test
+fn aBlockedElementOfTheSameTypeOrOfAnAll() {
+    let elements = "<xs:element name='h' type='xs:int' block='?'/><xs:element name='s' type='xs:int' substitutionGroup='h'/><xs:element name='a'><xs:complexType><xs:all><xs:element ref='h'/></xs:all></xs:complexType></xs:element>"
+    assertEqual(verdict(schemaOf(elements.replacing("?", with: "extension restriction")), "<a><s>1</s></a>"), "ok")
+    assertEqual(verdict(schemaOf(elements.replacing("?", with: "substitution")), "<a><s>1</s></a>"), "/a: <s> is not expected here")
+}
+
+// What a type, an element or `finalDefault` is final for is an error of the
+// schema that does it.
+@test(arguments: [
+    ("", "<xs:complexType name='b' final='extension'/><xs:complexType name='c'><xs:complexContent><xs:extension base='b'/></xs:complexContent></xs:complexType>", "the type {}b is final for extension"),
+    ("", "<xs:complexType name='b' final='restriction'/><xs:complexType name='c'><xs:complexContent><xs:extension base='b'/></xs:complexContent></xs:complexType>", ""),
+    ("", "<xs:complexType name='b' final='#all'/><xs:complexType name='c'><xs:complexContent><xs:restriction base='b'/></xs:complexContent></xs:complexType>", "the type {}b is final for restriction"),
+    ("finalDefault='extension'", "<xs:complexType name='b'/><xs:complexType name='c'><xs:complexContent><xs:extension base='b'/></xs:complexContent></xs:complexType>", "the type {}b is final for extension"),
+    ("finalDefault='#all'", "<xs:complexType name='b' final=''/><xs:complexType name='c'><xs:complexContent><xs:extension base='b'/></xs:complexContent></xs:complexType>", ""),
+    ("", "<xs:complexType name='b' final='extension'><xs:simpleContent><xs:extension base='xs:int'/></xs:simpleContent></xs:complexType><xs:complexType name='c'><xs:simpleContent><xs:extension base='b'/></xs:simpleContent></xs:complexType>", "the type {}b is final for extension"),
+    ("", "<xs:simpleType name='t' final='restriction'><xs:restriction base='xs:int'/></xs:simpleType><xs:simpleType name='u'><xs:restriction base='t'/></xs:simpleType>", "the type {}t is final for restriction"),
+    ("", "<xs:simpleType name='t' final='list'><xs:restriction base='xs:int'/></xs:simpleType><xs:simpleType name='u'><xs:list itemType='t'/></xs:simpleType>", "the type {}t is final for list"),
+    ("", "<xs:simpleType name='t' final='union'><xs:restriction base='xs:int'/></xs:simpleType><xs:simpleType name='u'><xs:union memberTypes='xs:date t'/></xs:simpleType>", "the type {}t is final for union"),
+    ("", "<xs:simpleType name='t' final='list union'><xs:restriction base='xs:int'/></xs:simpleType><xs:simpleType name='u'><xs:restriction base='t'/></xs:simpleType>", ""),
+    ("finalDefault='list'", "<xs:simpleType name='t'><xs:restriction base='xs:int'/></xs:simpleType><xs:simpleType name='u'><xs:list itemType='t'/></xs:simpleType>", "the type {}t is final for list"),
+    ("finalDefault='extension'", "<xs:simpleType name='t'><xs:restriction base='xs:int'/></xs:simpleType><xs:complexType name='u'><xs:simpleContent><xs:extension base='t'/></xs:simpleContent></xs:complexType>", ""),
+    ("", "<xs:element name='h' type='xs:integer' final='restriction'/><xs:element name='s' type='xs:int' substitutionGroup='h'/>", "the element {}s is in the group of {}h, which is final for restriction"),
+    ("", "<xs:element name='h' type='xs:integer' final='extension'/><xs:element name='s' type='xs:int' substitutionGroup='h'/>", ""),
+    ("", "<xs:element name='h' type='xs:integer' final='#all'/><xs:element name='s' substitutionGroup='h'/>", ""),
+    ("finalDefault='#all'", "<xs:element name='h' type='xs:integer'/><xs:element name='s' type='xs:int' substitutionGroup='h'/>", "the element {}s is in the group of {}h, which is final for restriction"),
+])
+fn whatIsFinalIsNotDerivedFrom(_ root: String, _ body: String, _ why: String) {
+    let set = schemas(["<xs:schema \(xs) \(root)>\(body)<xs:element name='a'/></xs:schema>"])
+    assertEqual(verdict(set, "<a/>"), why.isEmpty ? "ok" : "error " + why)
+}
+
+@test(arguments: [
+    ("<xs:element name='a' block='frob'/>", "block of 'frob', which may be #all, extension, restriction, substitution"),
+    ("<xs:element name='a' final='substitution'/>", "final of 'substitution', which may be #all, extension, restriction"),
+    ("<xs:complexType name='a' block='extension list'/>", "block of 'extension list', which may be #all, extension, restriction"),
+    ("<xs:simpleType name='a' final='extension'><xs:restriction base='xs:int'/></xs:simpleType>", "final of 'extension', which may be #all, restriction, list, union"),
+])
+fn aWayThatIsNoneIsAnError(_ body: String, _ why: String) {
+    assertEqual(verdict(schemaOf(body), "<a/>"), "error " + why)
+}
+
+// The defaults are read as the schema is added, which leaves nothing of one
+// that is wrong.
+@test
+fn aDefaultWayThatIsNoneIsAnErrorOfAdd() {
+    let set = XmlSchemaSet()
+    expectThrows(saying: "blockDefault of 'list', which may be #all, extension, restriction, substitution") { try set.add("<xs:schema \(xs) blockDefault='list'><xs:element name='a'/></xs:schema>") }
+    expectThrows(saying: "finalDefault of 'x', which may be #all, extension, restriction, list, union") { try set.add("<xs:schema \(xs) finalDefault='x'><xs:element name='a'/></xs:schema>") }
+    assertEqual(verdict(set, "<a/>"), "/a: no element <a> is declared")
+}
+
+// A substitute's type is its head's or derives from it (Part 1, §3.3.6).
+@test(arguments: [
+    ("type='xs:int'", "type='xs:date'", "", "of the type {http://www.w3.org/2001/XMLSchema}date is in the group of {}h of the type {http://www.w3.org/2001/XMLSchema}int"),
+    ("type='xs:int'", "type='xs:integer'", "", "of the type {http://www.w3.org/2001/XMLSchema}integer is in the group of {}h of the type {http://www.w3.org/2001/XMLSchema}int"),
+    ("type='xs:int'", "", "<xs:simpleType><xs:restriction base='xs:date'/></xs:simpleType>", "of a type with no name is in the group of {}h of the type {http://www.w3.org/2001/XMLSchema}int"),
+    ("type='c'", "type='d'", "", "of the type {}d is in the group of {}h of the type {}c"),
+    ("type='c'", "type='xs:int'", "", "of the type {http://www.w3.org/2001/XMLSchema}int is in the group of {}h of the type {}c"),
+    ("type='xs:int'", "type='c'", "", "of the type {}c is in the group of {}h of the type {http://www.w3.org/2001/XMLSchema}int"),
+    ("type='xs:int'", "type='ints'", "", "of the type {}ints is in the group of {}h of the type {http://www.w3.org/2001/XMLSchema}int"),
+    ("type='xs:int'", "", "", ""), ("type='xs:int'", "type='xs:int'", "", ""), ("type='xs:integer'", "type='xs:int'", "", ""),
+    ("type='xs:int'", "", "<xs:simpleType><xs:restriction base='xs:int'/></xs:simpleType>", ""),
+    ("type='xs:int'", "type='sized'", "", ""), ("type='c'", "type='e'", "", ""), ("type='c'", "type='f'", "", ""),
+    ("type='xs:anySimpleType'", "type='ints'", "", ""), ("type='xs:anySimpleType'", "type='sized'", "", ""),
+    ("type='either'", "type='xs:date'", "", ""), ("type='either'", "type='xs:short'", "", ""),
+    ("", "type='xs:date'", "", ""), ("", "type='c'", "", ""), ("type='xs:anyType'", "", "", ""),
+])
+fn aSubstitutesTypeDerivesFromItsHeads(_ head: String, _ own: String, _ inside: String, _ why: String) {
+    let types = "<xs:complexType name='c'/><xs:complexType name='d'/><xs:complexType name='e'><xs:complexContent><xs:extension base='c'/></xs:complexContent></xs:complexType><xs:complexType name='f'><xs:complexContent><xs:restriction base='c'/></xs:complexContent></xs:complexType><xs:complexType name='sized'><xs:simpleContent><xs:extension base='xs:int'><xs:attribute name='n'/></xs:extension></xs:simpleContent></xs:complexType><xs:simpleType name='ints'><xs:list itemType='xs:int'/></xs:simpleType><xs:simpleType name='either'><xs:union memberTypes='xs:int xs:date'/></xs:simpleType>"
+    let set = schemaOf(types + "<xs:element name='h' \(head)/><xs:element name='s' \(own) substitutionGroup='h'>\(inside)</xs:element><xs:element name='a'/>")
+    assertEqual(verdict(set, "<a/>"), why.isEmpty ? "ok" : "error the element {}s \(why), which its type does not derive from")
+}
+
+// One with no type has its head's, and is checked by it.
+@test
+fn aSubstituteWithNoTypeHasItsHeads() {
+    let set = schemaOf("<xs:element name='h' type='xs:int'/><xs:element name='s' substitutionGroup='h'/><xs:element name='u' type='xs:short' substitutionGroup='s'/><xs:element name='a'><xs:complexType><xs:sequence><xs:element ref='h'/></xs:sequence></xs:complexType></xs:element>")
+    assertEqual(verdict(set, "<a><s>1</s></a>"), "ok")
+    assertEqual(verdict(set, "<a><u>1</u></a>"), "ok")
+    assertNotEqual(verdict(set, "<a><s>x</s></a>"), "ok")
+}

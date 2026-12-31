@@ -9,6 +9,7 @@ final class YamlEditor: YamlLayout {
     var splices: YamlSplice[] = []
     var options: YamlPrintOptions = YamlPrintOptions()
     var named: [String: YamlNode] = [:]
+    var names: YamlNames? = none
 
     init(_ parser: YamlParser, _ document: YamlDocument) {
         self.document = document
@@ -21,7 +22,9 @@ final class YamlEditor: YamlLayout {
         let kept = origin(document.first)
         collectNames(document.root)
         options = YamlPrintOptions(indent: indent(document.first, 0) ?? 2, indentSequences: indentsSequences(document.first) ?? true)
-        let done = !whole && document.root === document.first && !isChanged(document.first) ? try edit(document.first) : false
+        var done = !whole && document.root === document.first && !isChanged(document.first)
+        done = done && (try rootComment(kept))
+        done = done && (try edit(document.first))
         if !done {
             splices = []
             try replaceRoot(kept)
@@ -65,8 +68,12 @@ final class YamlEditor: YamlLayout {
     // ---- What the text's layout is -------------------------------------------
 
     fn collectNames(_ node: YamlNode) {
+        if names == none && (node.kind == .Alias ? node.resolved.isAliased : node.isAliased) {
+            names = YamlNames(document.root)
+        }
+
         if node.kind != .Alias {
-            if let anchor = node.anchor {
+            if let anchor = anchor(node) {
                 named[anchor] = node
             }
         }
@@ -79,6 +86,10 @@ final class YamlEditor: YamlLayout {
             collectNames(entry.key)
             collectNames(entry.value)
         }
+    }
+
+    fn anchor(_ node: YamlNode) -> String? {
+        return node.anchor ?? names?.anchor(node)
     }
 
     // How far the first block mapping in another is indented.
@@ -141,7 +152,7 @@ final class YamlEditor: YamlLayout {
     // Whether the node itself, not its parts, is other than it was read.
     fn isChanged(_ node: YamlNode) -> Bool {
         let kept = origin(node)
-        if node.kind != kept.kind || node.tag != kept.tag || node.anchor != kept.anchor || node.trailingComment != kept.trailingComment {
+        if node.kind != kept.kind || node.tag != kept.tag || anchor(node) != kept.anchor || node.trailingComment != kept.trailingComment {
             return true
         }
 
@@ -250,6 +261,30 @@ final class YamlEditor: YamlLayout {
         }
     }
 
+    // Where the comment lines right above the root start, not before the
+    // document's own text.
+    fn rootTop(_ kept: YamlOrigin) -> Int {
+        return commentStart(lineStart(kept.start), document.startsExplicitly ? document.content : document.start)
+    }
+
+    // The root's comment, where it is another than was read: in the place of
+    // that one, or above what is above a mapping's or a sequence's first entry,
+    // whose comment that is. False where the root is not first on its line.
+    fn rootComment(_ kept: YamlOrigin) throws(YamlError) -> Bool {
+        let comment = document.root.comment
+        if comment == kept.comment {
+            return true
+        }
+
+        if !isFirst(kept.start) {
+            return false
+        }
+
+        let top = rootTop(kept)
+        splice(top, kept.comment == none ? top : lineStart(kept.start), try commentLines(comment, 0))
+        return true
+    }
+
     fn valueOf(_ kept: YamlOrigin, _ i: Int) -> YamlNode {
         return kept.kind == .Sequence ? kept.items[i] : kept.entries[i].value
     }
@@ -293,17 +328,21 @@ final class YamlEditor: YamlLayout {
                 continue
             }
 
+            let placed = next
             let first = firstOf(kept, i)
-            if first.comment != origin(first).comment {
+            let old = origin(first).comment
+            let now = sequence ? node.items[placed] : first
+            // Another in its place that has none keeps the one there was.
+            let comment = now === first ? first.comment : now.comment ?? old
+            if comment != old {
                 if !isFirst(all[i]) {
                     return false
                 }
 
                 let line = lineStart(all[i])
-                splice(commentStart(line, bound), line, try commentLines(first.comment, at))
+                splice(commentStart(line, bound), line, try commentLines(comment, at))
             }
 
-            let placed = next
             while next + 1 < was.count && was[next + 1] < 0 {
                 next += 1
             }
@@ -350,7 +389,7 @@ final class YamlEditor: YamlLayout {
 
         var parts: String[] = []
         for line in try yamlCommentLines(comment) {
-            parts.append(" ".repeated(at) + (line.isEmpty ? "#" : "# " + line) + "\n")
+            parts.append(" ".repeated(at) + yamlCommentLine(line) + "\n")
         }
 
         return parts.joined()
@@ -359,7 +398,7 @@ final class YamlEditor: YamlLayout {
     // New entries, after one that was there or before the first.
     fn insertBlock(_ node: YamlNode, _ from: Int, _ to: Int, _ kept: YamlOrigin, _ all: Int[], _ at: Int, after i: Int) throws(YamlError) {
         let emitter = piece(YamlLevel(isMap: node.kind == .Mapping, isFlow: false, column: at, compact: i < 0 && !isFirst(all[0])))
-        let printer = YamlPrinter(emitter)
+        let printer = YamlPrinter(emitter, document.root, parser.options.schema, names)
         printer.anchors = named
         var j = from
         while j < to {
@@ -463,6 +502,9 @@ final class YamlEditor: YamlLayout {
             if !ends {
                 body = text + "\n"
             }
+        } else if text.hasSuffix("\n\n") && end < parser.count {
+            splice(from, afterBlank(parser.afterBreak(end), text), text)
+            return
         } else if ends && end < parser.count {
             body = text.slice(0, text.count - 1)
         }
@@ -496,43 +538,66 @@ final class YamlEditor: YamlLayout {
     }
 
     fn replaceRoot(_ kept: YamlOrigin) throws(YamlError) {
-        let emitter = YamlEmitter(options)
+        let emitter = newEmitter()
         emitter.state = 2
         var from = document.content
+        let isSame = document.root === document.first
+        // Another root that has no comment keeps the one there was.
+        let comment = isSame ? document.root.comment : document.root.comment ?? kept.comment
+        var above: String[] = []
         if document.startsExplicitly && lineEnd(document.content) >= kept.start {
             emitter.afterMarker = true
             emitter.needsSpace = true
+            if let comment = comment {
+                above.append(comment)
+            }
         } else {
             from = lineStart(kept.start)
             from = from < document.content ? document.content : from
-            if document.root === document.first && document.root.count > 0 {
+            if comment != kept.comment {
+                if kept.comment != none {
+                    from = rootTop(kept)
+                }
+
+                if let comment = comment {
+                    above.append(comment)
+                }
+            }
+
+            if isSame && document.root.count > 0 && kept.items.count + kept.entries.count > 0 {
                 // The comment above its first entry is written with it.
                 let first = origin(firstOf(kept, 0))
-                if first.comment != none {
-                    from = commentStart(from, document.startsExplicitly ? document.content : document.start)
+                if first.comment != none && lineStart(first.start) == lineStart(kept.start) {
+                    from = rootTop(kept)
                 }
             }
         }
 
         // A block collection's, on the marker's line, stays there.
         let block = kept.kind != .Scalar && kept.kind != .Alias && kept.collectionStyle == .Block
-        if !block && document.root.trailingComment == none && !(document.root === document.first) {
-            if let comment = kept.trailingComment {
-                let root = document.root
+        if !block {
+            let root = document.root
+            if let comment = root.trailingComment ?? (isSame ? none : kept.trailingComment) {
                 if root.count > 0 && root.kind != .Alias && root.collectionStyle == .Block {
                     // It has no line of its own to go after: above it.
-                    if emitter.afterMarker {
-                        emitter.written.append(0x0A)
-                    }
-
-                    try emitter.comment(comment)
+                    above.append(comment)
                 } else {
                     try emitter.trailingComment(comment)
                 }
             }
         }
 
-        try YamlPrinter(emitter).node(document.root)
+        if !above.isEmpty {
+            if emitter.afterMarker {
+                emitter.written.append(0x0A)
+            }
+
+            for comment in above {
+                try emitter.comment(comment)
+            }
+        }
+
+        try YamlPrinter(emitter, document.root, parser.options.schema, names).node(document.root)
         replace(from, kept, emitter.text())
     }
 
@@ -545,23 +610,27 @@ final class YamlEditor: YamlLayout {
         }
 
         if next > 0 {
-            splice(all[0], all[0], (try flowEntries(node, 0, next)) + ", ")
+            if let line = ownLine(kept, all, 0, 0) {
+                splice(line.start, line.start, try flowLines(node, 0, next, column(all[0]), isClosed: false))
+            } else {
+                splice(all[0], all[0], (try flowEntries(node, 0, next)) + ", ")
+            }
         }
 
-        // Where the last kept entry ended.
-        var end = -1
+        let lastKept = isKept.lastIndex(of: true) ?? -1
+        // The entry kept last so far.
+        var before = -1
         var i = 0
         while i < all.count {
-            let value = origin(valueOf(kept, i))
             if !isKept[i] {
-                if end >= 0 {
-                    splice(end, value.end, "")
-                    end = value.end
-                } else {
-                    splice(all[i], all[i + 1], "")
+                // Those beside one another on a line go together.
+                var last = i
+                while last + 1 < all.count && !isKept[last + 1] && isSameLine(flowEnd(kept, last), all[last + 1]) {
+                    last += 1
                 }
 
-                i += 1
+                cutFlow(kept, all, i, last, before: before, isLast: i > lastKept, hasNew: next > 0 && was[next - 1] < 0)
+                i = last + 1
                 continue
             }
 
@@ -576,6 +645,7 @@ final class YamlEditor: YamlLayout {
                 }
             } else {
                 let entry = kept.entries[i]
+                let value = origin(entry.value)
                 if isChanged(entry.key) {
                     return false
                 }
@@ -593,10 +663,22 @@ final class YamlEditor: YamlLayout {
             }
 
             if next > placed {
-                splice(value.end, value.end, ", " + (try flowEntries(node, placed + 1, next + 1)))
+                let end = flowEnd(kept, i)
+                if let line = ownLine(kept, all, i, i) {
+                    // On lines of their own too, a comma after each but the
+                    // last where the last had none.
+                    if comma(end) < 0 {
+                        splice(end, end, ",")
+                    }
+
+                    let isLast = i == lastKept && comma(flowEnd(kept, all.count - 1)) < 0
+                    splice(line.end, line.end, try flowLines(node, placed + 1, next + 1, column(all[i]), isClosed: isLast))
+                } else {
+                    splice(end, end, ", " + (try flowEntries(node, placed + 1, next + 1)))
+                }
             }
 
-            end = value.end
+            before = i
             next += 1
             i += 1
         }
@@ -604,9 +686,113 @@ final class YamlEditor: YamlLayout {
         return true
     }
 
+    fn flowEnd(_ kept: YamlOrigin, _ i: Int) -> Int {
+        return origin(valueOf(kept, i)).end
+    }
+
+    // The comma after an entry that ends there; -1 where there is none.
+    fn comma(_ end: Int) -> Int {
+        let at = skip(end, commas: false)
+        return parser.byte(at) == 0x2C ? at : -1
+    }
+
+    fn isSameLine(_ a: Int, _ b: Int) -> Bool {
+        return lineEnd(a) >= b
+    }
+
+    fn afterWhite(_ at: Int) -> Int {
+        var i = at
+        while parser.isWhite(i) {
+            i += 1
+        }
+
+        return i
+    }
+
+    // Whether nothing but a comment is from there to the line's end.
+    fn endsHere(_ at: Int) -> Bool {
+        let i = afterWhite(at)
+        return i >= parser.count || parser.isBreak(i) || parser.byte(i) == 0x23 && i > at
+    }
+
+    // The lines of a flow collection's entries, with the comment above and the
+    // comma and the comment after them, where nothing else is on them; none
+    // where something is.
+    fn ownLine(_ kept: YamlOrigin, _ all: Int[], _ first: Int, _ last: Int) -> (start: Int, end: Int)? {
+        let end = flowEnd(kept, last)
+        let comma = self.comma(end)
+        let after = comma >= 0 && isSameLine(end, comma) ? comma + 1 : end
+        if !isFirst(all[first]) || !endsHere(after) || comma >= 0 && after == end || lineEnd(after) >= parser.count {
+            return none
+        }
+
+        return (start: commentStart(lineStart(all[first]), kept.content), end: parser.afterBreak(lineEnd(after)))
+    }
+
+    // The entries from the first to the last, which are beside one another,
+    // taken out with their comma and what is said of them alone. 'before': the
+    // entry kept before them; isLast: none is kept after; hasNew: new ones are
+    // written between.
+    fn cutFlow(_ kept: YamlOrigin, _ all: Int[], _ first: Int, _ last: Int, before: Int, isLast: Bool, hasNew: Bool) {
+        let end = flowEnd(kept, last)
+        let comma = self.comma(end)
+        var from = all[first]
+        let line = ownLine(kept, all, first, last)
+        if before >= 0 && first == before + 1 && isLast && self.comma(flowEnd(kept, all.count - 1)) < 0 {
+            // The last had no comma after it, and what is the last now has
+            // none: but one that new entries on lines of their own are after.
+            let own = self.comma(flowEnd(kept, before))
+            if !hasNew || ownLine(kept, all, before, before) == none {
+                if line == none && isSameLine(own, from) {
+                    from = own
+                } else {
+                    splice(own, own + 1, "")
+                }
+            }
+        }
+
+        if let line = line {
+            splice(line.start, line.end, "")
+            return
+        }
+
+        if comma >= 0 && !isSameLine(end, comma) {
+            // Its comma starts a line, with what is after it.
+            splice(from, last + 1 < all.count ? all[last + 1] : comma + 1, "")
+            return
+        }
+
+        let after = comma >= 0 ? comma + 1 : end
+        if !endsHere(after) {
+            // Something is beside it: the next, or the closing bracket.
+            splice(from, from < all[first] ? after : afterWhite(after), "")
+            return
+        }
+
+        while from > 0 && parser.isWhite(from - 1) {
+            from -= 1
+        }
+
+        // The comment at the line's end is of what stays on the line, if
+        // anything does.
+        let stays = before >= 0 && isSameLine(flowEnd(kept, before), from)
+        splice(from, stays ? after : lineEnd(after), "")
+    }
+
+    // New entries, each on a line indented so far; isClosed: with no comma
+    // after the last.
+    fn flowLines(_ node: YamlNode, _ from: Int, _ to: Int, _ at: Int, isClosed: Bool) throws(YamlError) -> String {
+        var parts: String[] = []
+        for i in from..<to {
+            parts.append(" ".repeated(at) + (try flowEntries(node, i, i + 1)) + (isClosed && i == to - 1 ? "\n" : ",\n"))
+        }
+
+        return parts.joined()
+    }
+
     fn flowEntries(_ node: YamlNode, _ from: Int, _ to: Int) throws(YamlError) -> String {
         let emitter = piece(YamlLevel(isMap: node.kind == .Mapping, isFlow: true, column: 0, compact: false))
-        let printer = YamlPrinter(emitter)
+        let printer = YamlPrinter(emitter, document.root, parser.options.schema, names)
         printer.anchors = named
         var j = from
         while j < to {
@@ -650,15 +836,29 @@ final class YamlEditor: YamlLayout {
 
     // ---- Pieces --------------------------------------------------------------
 
-    fn piece(_ level: YamlLevel) -> YamlEmitter {
+    // One of the text's layout, that writes tags with the handles it has.
+    fn newEmitter() -> YamlEmitter {
         let emitter = YamlEmitter(options)
+        if document.hasDirectives {
+            // Those its %TAG directives declare.
+            let head = YamlParser(parser.text(document.start, document.content), parser.options)
+            while let event = try? head.next(), event.kind != .DocumentStart { }
+
+            emitter.handles = head.tags
+        }
+
+        return emitter
+    }
+
+    fn piece(_ level: YamlLevel) -> YamlEmitter {
+        let emitter = newEmitter()
         emitter.state = 3
         emitter.levels = [level]
         return emitter
     }
 
     fn printWith(_ emitter: YamlEmitter, _ node: YamlNode) throws(YamlError) {
-        let printer = YamlPrinter(emitter)
+        let printer = YamlPrinter(emitter, document.root, parser.options.schema, names)
         printer.anchors = named
         try printer.node(node)
     }

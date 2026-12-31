@@ -1286,6 +1286,7 @@ extension Binder {
 
     fn bindConditionalExpression(_ syntax: ConditionalExpressionSyntax, _ expected: TypeSymbol? = none) -> BoundExpression {
         let node = syntax.node
+        let waits = waitsForType(node)
         var expectedType = expected
         let condition = convert(bindExpression(syntax.condition, expectedType: core.bool), core.bool, syntax.condition.node)
 
@@ -1353,6 +1354,10 @@ extension Binder {
         // '??' for a later stage to stop at. A branch in error has said why.
         if Binder.isUntypedOptional(type) {
             if !condition.hasError && !whenTrue.hasError && !whenFalse.hasError {
+                if waits {
+                    return BoundConditional(node, type, condition, whenTrue, whenFalse)
+                }
+
                 error(.ERR_CannotInferType, node.span, "the conditional's type cannot be found: 'none' alone does not say what it is optional of")
             }
 
@@ -1380,10 +1385,13 @@ extension Binder {
         return optional.underlyingType.isError
     }
 
-    /// A 'none', or a conditional with one among its branches at any depth:
-    /// an optional of whatever its other branches are.
+    /// A 'none', or a conditional, a 'match' or an 'if' with one among what
+    /// it may give at any depth: an optional of whatever the others are.
     static fn mayBeNone(_ expression: ExpressionSyntax) -> Bool {
-        let node = Binder.unparenthesized(expression).node
+        return Binder.mayBeNone(Binder.unparenthesized(expression).node)
+    }
+
+    static fn mayBeNone(_ node: SyntaxNode) -> Bool {
         if let literal = LiteralExpressionSyntax.cast(node) {
             return literal.token.kind == SableKind.NoneKeyword.raw
         }
@@ -1392,7 +1400,7 @@ extension Binder {
             return Binder.mayBeNone(conditional.whenTrue) || Binder.mayBeNone(conditional.whenFalse)
         }
 
-        return false
+        return Binder.valuesGiven(node)?.contains(where: { Binder.mayBeNone($0) }) ?? false
     }
 
     /// An array literal in an arm, converted to the array type the context
@@ -1938,6 +1946,9 @@ extension Binder {
         return false
     }
 
+    /// Whether a type is 'any P.Type'.
+    static fn isAnyMetatype(_ type: TypeSymbol) -> Bool => (type as? ExistentialTypeSymbol)?.metatypeOf != none
+
     static fn isEquality(_ kind: BinaryOperatorKind) -> Bool {
         return kind == .Equal || kind == .NotEqual
     }
@@ -2033,6 +2044,17 @@ extension Binder {
         // answer is known in each instance of the code (SYNTAX.md §16).
         if Binder.isEquality(kind) && left.type is MetatypeTypeSymbol && right.type is MetatypeTypeSymbol {
             return BoundBinaryOperator(syntax, core.bool, kind, left, right)
+        }
+
+        // 'ap == A.self' of an 'ap: any P.Type': which type one holds is
+        // known as the program runs, so both are compared as the 'Type's
+        // they are.
+        if Binder.isEquality(kind) && (Binder.isAnyMetatype(left.type) || Binder.isAnyMetatype(right.type)) {
+            let isType = { (type: TypeSymbol) in Binder.isAnyMetatype(type) || type is MetatypeTypeSymbol || type.equals(self.core.type) }
+            if isType(left.type) && isType(right.type) {
+                left = convert(left, core.type, left.syntax)
+                right = convert(right, core.type, right.syntax)
+            }
         }
 
         // A type of the program's own, or a type parameter, uses the operators

@@ -1,0 +1,324 @@
+module Sable.Serialize.Xml
+
+// What an xsl:number counts (§7.7), found once for each parent and tree and
+// kept, so that numbering a list takes a time that grows with its length.
+
+// How many nodes before one are gone through each time: of more, the numbers
+// of all in the parent are found at once.
+const xsltFewSiblings = 16
+
+// What a node counts as where no count pattern is given: those of one kind and
+// name are counted together.
+@derive(Hashable)
+struct XsltName {
+    let kind: Int
+    let namespace: String
+    let local: String
+
+    init(_ kind: Int, _ namespace: String = "", _ local: String = "") {
+        self.kind = kind
+        self.namespace = namespace
+        self.local = local
+    }
+
+    init(_ node: XPathNode) {
+        kind = match node.kind {
+            case .Root                  => 0
+            case .Element               => 1
+            case .Attribute             => 2
+            case .Namespace             => 3
+            case .Text                  => 4
+            case .Comment               => 5
+            case .ProcessingInstruction => 6
+        }
+
+        // A processing instruction's target; a text and a comment have none.
+        namespace = node.kind == .Element || node.kind == .Attribute ? node.namespace : ""
+        local = node.localName
+    }
+
+    // The test that nodes in a tree which count as this one pass, those with
+    // no name of this one's kind.
+    var test: XPathTest => match kind {
+        case 1 => .Name(namespace: namespace, local: local)
+        case 4 => .Text
+        case 5 => .Comment
+        case _ => .ProcessingInstruction(target: local)
+    }
+}
+
+// What the node at that index counts as; none for what is no node of its own:
+// text after other text, or empty, and a reference to an entity.
+fn xsltName(_ nodes: XmlNode[], _ index: Int) -> XsltName? {
+    match nodes[index] {
+        case .Element(let element)                 => return XsltName(1, element.namespace, element.localName)
+        case .Text(_), .CData(_)                   => return xpathStartsRun(nodes, index) && !xpathRunIsEmpty(nodes, index) ? XsltName(4) : none
+        case .Comment(_)                           => return XsltName(5)
+        case .ProcessingInstruction(let target, _) => return XsltName(6, "", target)
+        case .EntityReference(_)                   => return none
+    }
+}
+
+// The numbers of the nodes in a parent: by the xsl:number whose count pattern
+// says which count, or, with none, among those of their kind and name.
+@derive(Hashable)
+struct XsltSiblingsKey {
+    let number: ObjectIdentity?
+    let parent: ObjectIdentity
+}
+
+// The numbers of level='any' in a tree, of an xsl:number, and with no count
+// pattern of the nodes of a kind and name.
+@derive(Hashable)
+struct XsltTreeKey {
+    let number: ObjectIdentity
+    let tree: Int
+    let name: XsltName?
+}
+
+// The nodes that count in a tree or begin the count again, in document order,
+// by their paths, and the number each is.
+struct XsltMarks {
+    var paths: Int[][] = []
+    var numbers: Int[] = []
+
+    // The number of the last of them that is the node of that path or before
+    // it, 0 where there is none.
+    fn number(at path: Int[]) -> Int {
+        var low = 0
+        var high = paths.count
+        while low < high {
+            let middle = (low + high) / 2
+            if xpathPrecedes(path, paths[middle]) {
+                high = middle
+            } else {
+                low = middle + 1
+            }
+        }
+
+        return low == 0 ? 0 : numbers[low - 1]
+    }
+}
+
+extension XsltContext {
+    // The numbers of the node, as the level has it, outermost first.
+    fn count(_ at: XsltInstruction, _ node: XPathNode) throws(XPathError) -> Int[] {
+        let numbering = at.number!
+        if numbering.level == "any" {
+            return [try countInTree(at, node)]
+        }
+
+        // The node and its ancestors that count, nearest first: of the
+        // ancestors, those below the nearest that matches `from`.
+        var chain: XPathNode[] = []
+        var each: XPathNode? = node
+        var isAncestor = false
+        while let ancestor = each {
+            if isAncestor && try isFrom(numbering, ancestor) {
+                break
+            }
+
+            if try counts(numbering, ancestor, node) {
+                chain.append(ancestor)
+                if numbering.level == "single" {
+                    break
+                }
+            }
+
+            isAncestor = true
+            each = ancestor.parent
+        }
+
+        if numbering.from != none && numbering.level == "single" && !chain.isEmpty {
+            // The counted node must be below a from.
+            var above = chain[0].parent
+            var found = false
+            while let ancestor = above {
+                if try isFrom(numbering, ancestor) {
+                    found = true
+                    break
+                }
+
+                above = ancestor.parent
+            }
+
+            if !found {
+                return []
+            }
+        }
+
+        var numbers: Int[] = []
+        for counted in chain.reversed() {
+            numbers.append(try countInParent(at, counted))
+        }
+
+        return numbers
+    }
+
+    // Whether the node counts: where no count pattern is given, as one of the
+    // same kind and name as the one numbered.
+    fn counts(_ numbering: XsltNumbering, _ node: XPathNode, _ like: XPathNode) throws(XPathError) -> Bool {
+        if let pattern = numbering.count {
+            return try matches(pattern, node)
+        }
+
+        return node.kind == like.kind && XsltName(node) == XsltName(like)
+    }
+
+    fn isFrom(_ numbering: XsltNumbering, _ node: XPathNode) throws(XPathError) -> Bool {
+        if let pattern = numbering.from {
+            return try matches(pattern, node)
+        }
+
+        return false
+    }
+
+    // The number of the node, which counts, among those of its parent that do.
+    fn countInParent(_ at: XsltInstruction, _ node: XPathNode) throws(XPathError) -> Int {
+        guard node.kind != .Attribute && node.kind != .Namespace, let parent = node.parent else {
+            return 1
+        }
+
+        let pattern = at.number!.count
+        let children = parent.holder?.children ?? parent.document!.children
+        let index = node.path[node.path.count - 1]
+        if index <= xsltFewSiblings {
+            var number = 1
+            if pattern == none {
+                let own = XsltName(node)
+                for i in 0..<index {
+                    if xsltName(children, i) == own {
+                        number += 1
+                    }
+                }
+
+                return number
+            }
+
+            for sibling in xpathAxis(xpathPrecedingSibling, node, .Node) {
+                if try counts(at.number!, sibling, node) {
+                    number += 1
+                }
+            }
+
+            return number
+        }
+
+        let holder = if let element = parent.element { ObjectIdentity(element) } else { ObjectIdentity(parent.document!) }
+        let key = XsltSiblingsKey(number: pattern == none ? none : ObjectIdentity(at), parent: holder)
+        if let known = siblings[key], known.parent.kind == parent.kind {
+            return known.numbers[index]
+        }
+
+        var numbers = Int[](repeating: 0, count: children.count)
+        if let pattern = pattern {
+            var number = 0
+            for child in parent.children {
+                if try matches(pattern, child) {
+                    number += 1
+                }
+
+                numbers[child.path[child.path.count - 1]] = number
+            }
+        } else {
+            var each: [XsltName: Int] = [:]
+            for i in 0..<children.count {
+                if let name = xsltName(children, i) {
+                    let number = (each[name] ?? 0) + 1
+                    each[name] = number
+                    numbers[i] = number
+                }
+            }
+        }
+
+        siblings[key] = XsltSiblings(parent: parent, numbers: numbers)
+        return numbers[index]
+    }
+
+    // How many nodes of the tree count, the node's ancestors and what is
+    // before it and the node, since the last that matches `from`.
+    fn countInTree(_ at: XsltInstruction, _ node: XPathNode) throws(XPathError) -> Int {
+        let numbering = at.number!
+        let index = tree(node)
+        let key = XsltTreeKey(number: ObjectIdentity(at), tree: index, name: numbering.count == none ? XsltName(node) : none)
+        var number = 0
+        if let known = marks[key] {
+            number = known.number(at: node.path)
+        } else {
+            let made = try marksOfTree(numbering, node, index)
+            marks[key] = made
+            number = made.number(at: node.path)
+        }
+
+        // Attributes and namespaces are before nothing: each counts for itself.
+        if node.kind == .Attribute || node.kind == .Namespace {
+            if try isFrom(numbering, node) {
+                number = 0
+            }
+
+            if try counts(numbering, node, node) {
+                number += 1
+            }
+        }
+
+        return number
+    }
+
+    fn marksOfTree(_ numbering: XsltNumbering, _ node: XPathNode, _ index: Int) throws(XPathError) -> XsltMarks {
+        var counted: XPathNode[] = []
+        if let pattern = numbering.count {
+            counted = try nodes(pattern, index)
+        } else if node.kind == .Root {
+            counted = [trees[index]]
+        } else if node.kind != .Attribute && node.kind != .Namespace {
+            counted = xpathAxis(xpathDescendant, trees[index], XsltName(node).test)
+        }
+
+        let starts = if let pattern = numbering.from { try nodes(pattern, index) } else { XPathNode[]() }
+        var made = XsltMarks()
+        var number = 0
+        var i = 0
+        var j = 0
+        while i < counted.count || j < starts.count {
+            // Where a node does both, the count begins again with it.
+            let isStart = j < starts.count && (i == counted.count || !counted[i].precedes(starts[j]))
+            let isCounted = i < counted.count && (!isStart || counted[i].path == starts[j].path)
+            made.paths.append(isStart ? starts[j].path : counted[i].path)
+            if isStart {
+                number = 0
+                j += 1
+            }
+
+            if isCounted {
+                number += 1
+                i += 1
+            }
+
+            made.numbers.append(number)
+        }
+
+        return made
+    }
+
+    // The nodes of a tree the pattern matches, in document order, attributes
+    // left out.
+    fn nodes(_ pattern: XsltPattern, _ index: Int) throws(XPathError) -> XPathNode[] {
+        var all: XPathNode[] = []
+        for each in pattern.alternatives {
+            for node in try nodes(each, index) {
+                if node.kind != .Attribute {
+                    all.append(node)
+                }
+            }
+        }
+
+        return xpathSorted(all)
+    }
+}
+
+// The numbers of a parent's nodes, by their indices. The parent is kept, as
+// its identity is what they are found by.
+struct XsltSiblings {
+    let parent: XPathNode
+    let numbers: Int[]
+}

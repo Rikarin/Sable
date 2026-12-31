@@ -45,8 +45,22 @@ fn localUrl(_ path: String, _ query: String) -> String {
 /// ```
 public final class RequestContext {
     /// The request; a middleware may hand on another in its place
-    /// (`HttpServerRequest.replacing`).
-    public var request: HttpServerRequest
+    /// (`HttpServerRequest.replacing`), whose query and form are then what
+    /// `query` and `form` read.
+    public var request: HttpServerRequest {
+        get => heldRequest
+        set {
+            queryCache = none
+            // A form is read once: of the same body there is no other.
+            if heldRequest.body !== newValue.body {
+                formCache = none
+            }
+
+            heldRequest = newValue
+        }
+    }
+
+    private var heldRequest: HttpServerRequest
 
     /// The values of the route's parameters, by name: percent-decoded, but
     /// for an encoded '/' or '\\' ("%2F", "%5C"), which is left as it was
@@ -88,12 +102,16 @@ public final class RequestContext {
     /// its own, whatever it is.
     var answersErrors = false
 
+    /// Whether the response is one user's alone and is to say `no-store`,
+    /// whatever its handler says (`forbidStoring`).
+    var isStoringForbidden = false
+
     /// Canceled when the client gives up on the request, or when a
     /// middleware's limit on it (`RequestTimeoutMiddleware`) runs out.
     public var cancellation: CancellationToken
 
     public init(_ request: HttpServerRequest, services: ServiceScope? = none) {
-        self.request = request
+        heldRequest = request
         self.services = services
         cancellation = request.aborted
     }
@@ -231,6 +249,30 @@ public final class RequestContext {
     fn dropContentFields() {
         for name in RequestContext.contentFields {
             responseHeaders.remove(name)
+        }
+    }
+
+    /// The response sets a cookie that is one user's, or has a token of
+    /// theirs in it: it says `Cache-Control: no-store`, in place of what its
+    /// handler may set, so that no cache on the way gives it to another. RFC
+    /// 6265 §3 leaves a cache free to store a response with a `Set-Cookie`.
+    fn forbidStoring() {
+        isStoringForbidden = true
+        responseHeaders.set("Cache-Control", "no-store")
+    }
+
+    /// The fields of `responseHeaders` added to the response made.
+    fn finish(_ response: inout HttpResponse) {
+        for field in responseHeaders {
+            response.headers.add(field.name, field.value)
+        }
+
+        if isStoringForbidden {
+            response.headers.set("Cache-Control", "no-store")
+            // What a cache of the site's own goes by before `Cache-Control`
+            // (RFC 9213).
+            response.headers.remove("CDN-Cache-Control")
+            response.headers.remove("Surrogate-Control")
         }
     }
 

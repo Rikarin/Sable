@@ -4,7 +4,9 @@ module JpegTests
 // ImageInfo; JpegEncoderTests has the encoder, and JPEG in ImageFormat.
 // images/jpeg-*.jpg are made, and their .ppm beside them decoded by
 // libjpeg-turbo's djpeg -dct int, by
-// tools/conformance/drawing/jpeg-fixtures.py; the rest are built here.
+// tools/conformance/drawing/jpeg-fixtures.py, as are the .pam, the samples
+// the libjpeg-turbo in Pillow gives, its raw ones and those it converts; the
+// rest are built here.
 
 import DrawingSupport
 import Sable.Drawing
@@ -813,4 +815,60 @@ fn differencesThatAddUpPastSixteenBitsNeverTrap() {
     // The first block's coefficient is 32767, the second's 65534, which is
     // -2 in 16 bits: white and black, as libjpeg has them.
     expect(image[0, 0].value == 255 && image[8, 0].value == 0)
+}
+
+/// The samples of a PAM whose header is as the script writes it.
+fn samplesOf(_ name: String, components: Int) -> JpegSamples {
+    let bytes = image(name)
+    let count = 37 * 23 * components
+    return JpegSamples(width: 37, height: 23, components: components, bytes: U8[](bytes[bytes.count - count..<bytes.count]))
+}
+
+@test(arguments: [
+    // CMYK, as it is, whether by its marker or as asked.
+    ("cmyk", none, "cmyk-raw", 4),
+    ("cmyk", false, "cmyk-raw", 4),
+    // YCCK, subsampled: by its marker and as asked CMYK, and as it is.
+    ("ycck", none, "ycck", 4),
+    ("ycck", true, "ycck", 4),
+    ("ycck", false, "ycck-raw", 4),
+    // YCbCr said by JFIF, not converted; RGB said by Adobe, converted.
+    ("420", false, "420-raw", 3),
+    ("rgb", true, "rgb-converted", 3),
+])
+fn samplesAreThoseOfLibjpeg(_ name: String, _ transform: Bool?, _ expected: String, _ components: Int) throws(ImageError) {
+    let samples = try Jpeg.decodeSamples(image("jpeg-\(name).jpg"), transform: transform)
+    expect(samples == samplesOf("jpeg-\(expected).pam", components: components), "\(name), transform \(transform:?): exactly as libjpeg")
+}
+
+@test(arguments: ["420", "rgb", "411", "progressive", "gray"])
+fn samplesConvertedAsTheMarkersSayAreThePixels(_ name: String) throws(ImageError) {
+    let samples = try Jpeg.decodeSamples(image("jpeg-\(name).jpg"))
+    let pixels = try Jpeg.decode(image("jpeg-\(name).jpg")) as Image<Rgb8>
+    let n = samples.components
+    expect(n == (name == "gray" ? 1 : 3) && samples.width == 37 && samples.height == 23)
+    for (i, p) in pixels.pixels.enumerated() {
+        require(samples.bytes[i * n] == p.r && samples.bytes[i * n + n - 1] == p.b, "\(name): pixel \(i)")
+    }
+
+    // One component is not converted, whatever is asked.
+    if n == 1 {
+        expect(try Jpeg.decodeSamples(image("jpeg-gray.jpg"), transform: true) == samples)
+    }
+}
+
+@test
+fn samplesAreNotTurnedAndAreHeldToTheLimits() throws(ImageError) {
+    let bytes = image("jpeg-exif6.jpg")
+    expect(try Jpeg.decodeSamples(bytes) == (try Jpeg.decodeSamples(image("jpeg-420.jpg"))))
+    // The planes, 48 by 32 and twice 24 by 16, and three bytes a pixel.
+    let size = 48 * 32 + 2 * 24 * 16 + 37 * 23 * 3
+    expect(try Jpeg.decodeSamples(bytes, limits: ImageLimits(maximumBytes: size)).width == 37)
+    expectThrows(ImageError.TooLarge(width: 37, height: 23)) { _ = try Jpeg.decodeSamples(bytes, limits: ImageLimits(maximumBytes: size - 1)) }
+    expectThrows(ImageError.TooLarge(width: 37, height: 23)) { _ = try Jpeg.decodeSamples(bytes, limits: ImageLimits(maximumHeight: 22)) }
+    // CMYK: four planes of 40 by 24, and four bytes a pixel.
+    let cmyk = 4 * 40 * 24 + 37 * 23 * 4
+    expect(try Jpeg.decodeSamples(image("jpeg-cmyk.jpg"), limits: ImageLimits(maximumBytes: cmyk)).components == 4)
+    expectThrows(ImageError.TooLarge(width: 37, height: 23)) { _ = try Jpeg.decodeSamples(image("jpeg-cmyk.jpg"), limits: ImageLimits(maximumBytes: cmyk - 1)) }
+    expectThrows(ImageError.Unsupported("arithmetic-coded JPEG")) { _ = try Jpeg.decodeSamples(image("jpeg-arithmetic.jpg")) }
 }

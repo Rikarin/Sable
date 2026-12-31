@@ -103,7 +103,7 @@ fn aBadLineIsReportedByItsNumber() async {
         _ = try await lines(#"{"sensor": "a", "value": 1}"# + "\n\n" + #"{"sensor": "b", "value": "2"}"#, size: 5)
     }
 
-    await expectThrows(saying: "line 1: not JSON: line 1, column 2: found 'x' where a value was expected") {
+    await expectThrows(saying: "line 1, column 2: found 'x' where a value was expected") {
         _ = try await lines("[x]\n", size: 5)
     }
 
@@ -299,7 +299,7 @@ fn aByteOrderMarkAnywhereElseIsAnError(text: String) async {
 @test
 fn aByteOrderMarkOnALaterLineIsAnError() async {
     let text = "1\n" + mark + "2\n"
-    expectThrows(saying: "line 2: not JSON: line 1, column 1: found '\u{FEFF}' where a value was expected") {
+    expectThrows(saying: "line 2, column 1: found '\u{FEFF}' where a value was expected") {
         _ = try JsonLines.decode(Int.self, from: text)
     }
     _ = await expectThrows(JsonStreamError.self) { _ = try await total(JsonLines.values(of: Int.self, reading: Pieces(text, size: 2))) }
@@ -480,4 +480,70 @@ fn aCommentAndALastCommaAreForTheOptions() async {
     assertEqual(await relaxedElements("[1,/**/2]", size: 1, ParseOptions(allowComments: true)), "[1,2]")
     assertEqual(await relaxedElements("/**/[1]", size: 1, ParseOptions(allowTrailingCommas: true)), "byte 0: found something other than an array")
     assertEqual(await relaxedElements("[1]//", size: 1, strict()), "byte 3: text after the array")
+}
+
+/// What is no UTF-8 in a comment between two elements, or outside the array,
+/// is refused as `Json.decode` refuses it, wherever the bytes are cut.
+@test(arguments: [
+    ([0x5B, 0x31, 0x2C, 0x2F, 0x2A, 0x61, 0xFF, 0x2A, 0x2F, 0x32, 0x5D], 6),
+    ([0x5B, 0x2F, 0x2F, 0xC3, 0x0A, 0x31, 0x5D], 3),
+    ([0x2F, 0x2A, 0xF0, 0x9F, 0x98, 0x2A, 0x2F, 0x5B, 0x5D], 2),
+    ([0x5B, 0x5D, 0x2F, 0x2F, 0x61, 0xE2, 0x82], 5),
+    ([0x5B, 0x5D, 0x2F, 0x2F, 0x80, 0x61, 0x61, 0x61, 0x61], 4),
+])
+fn aCommentThatIsNoUtf8IsRefused(_ bytes: U8[], _ at: Int) async {
+    expectThrows { _ = try Json.decode(Int[].self, fromBytes: bytes, options: relaxed()) }
+    for size in [1, 2, 3, 1000] {
+        let pieces = Pieces(chunks: bytes.chunks(of: size).map({ $0.toArray() }).toArray())
+        await expectThrows(saying: "byte \(at): ill-formed UTF-8") {
+            for try await _ in Json.elements(of: Int.self, reading: pieces, options: relaxed()) { }
+        }
+    }
+}
+
+@test
+fn aCommentOfAnyTextIsPassedOver() async {
+    let text = "/* é€😀 */[1,// 😀é\n2/*€*/,/*😀*/]//€😀"
+    for size in [1, 2, 3, 5, 1000] {
+        assertEqual(await relaxedElements(text, size: size), "[1,2]")
+    }
+}
+
+/// A line that is not JSON is said once, where that is in the whole text, as
+/// a reader of the text has it.
+@test(arguments: [
+    ("1\n\n[3\n", 5, 3, 3, "the text ends where ',' or ']' was expected"),
+    ("\u{FEFF}\"é€\"\r\n\n  [2,\"😀\" x]\n1", 16, 3, 10, "found 'x' where ',' or ']' was expected"),
+    ("\u{FEFF}x", 0, 1, 1, "found 'x' where a value was expected"),
+    ("{}\n{\"a\":1,\"a\":2}", 10, 2, 8, "the key \"a\" appears twice"),
+    ("1\n2 3", 4, 2, 3, "text after the value"),
+])
+fn aLineThatIsNotJsonIsReportedWhereItIs(_ text: String, _ offset: Int, _ line: Int, _ column: Int, _ why: String) async {
+    let options = ParseOptions(rejectDuplicateKeys: true)
+    let whole = expectThrows(JsonStreamError.self) { _ = try JsonLines.decode(JsonValue.self, from: text, options: options) }
+    guard case .Some(.Syntax(let error)) = whole else {
+        fail("\(whole:?) was thrown")
+        return
+    }
+
+    assertEqual(error.position, Position(offset: offset, line: line, column: column))
+    assertEqual(error.description(), "line \(line), column \(column): \(why)")
+    for size in [1, 2, 3, 7, 1000] {
+        let read = await expectThrows(JsonStreamError.self) {
+            for try await _ in JsonLines.values(of: JsonValue.self, reading: Pieces(text, size: size), options: options) { }
+        }
+
+        expect(read == .Syntax(error: error))
+    }
+}
+
+/// Each kind of error is moved whole.
+@test
+fn anErrorOfALineKeepsWhatItSays() {
+    for (text, limit) in [("[", 64), ("x", 64), ("01", 64), (#""\q""#, 64), (#""\ud800""#, 64), ("\"\u{1}\"", 64), ("[[1]]", 1), ("1 1", 64)] {
+        let options = ParseOptions(maxDepth: limit)
+        let alone = expectThrows(JsonError.self) { _ = try JsonValue.parse(text, options: options) }
+        let error = expectThrows(JsonStreamError.self) { _ = try JsonLines.decode(JsonValue.self, from: "\n" + text, options: options) }
+        assertEqual(error?.description(), alone?.description().replacing("line 1", with: "line 2"))
+    }
 }

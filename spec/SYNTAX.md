@@ -441,12 +441,16 @@ A static member called through a generic type or alias named bare is held to wha
 the type asks of its parameters, as the type written out is: `Need.unary(x)` of a
 `Need<Q: Equatable>` and an `x` that is not `Equatable` is S3023. A static property
 whose type has a parameter in it takes that from its place, `let f: Call<Int,
-String> = Call.zero`; `let f = Call.zero`, where nothing says it, is S3022. So is
+String> = Call.zero`, and a static function taken as a value from the function
+type wanted, `let t: (Int) -> String = Need.g`; `let f = Call.zero`, where
+nothing says it, is S3022. So is
 any other static member of a generic type named bare whose body reads a parameter
 that its place and arguments do not say: of a `static var name: String =>
 "\(Q.self)"`, `Need.name` is written `Need<Int>.name`. One that reads none, as
-`Task.yield()`, needs none said. Inside the type the name alone is of the type's
-own arguments.
+`Task.yield()`, needs none said. A type nested in a generic one is another type
+for each of its arguments, whether or not it mentions them, so it needs them said:
+`Need.In(a: 3)` is S3022, and `Need<Int>.In(a: 3)` is not. Inside the type the
+name alone is of the type's own arguments.
 
 ### Structural unions
 
@@ -1090,7 +1094,9 @@ lines need no separator. Union and enum cases are separated as fields are.
   (§19): what is stored in it, by an initializer, an assignment or its
   initial value, is checked as an argument to such a parameter is, so the
   struct may be Sendable, and what is read from it may be captured by a task
-  or passed on as `@Sendable`. A class's `let` may be one too.
+  or passed on as `@Sendable`. A class's `let` may be one too, and a `lazy`
+  property or one with observers; not one whose own `get` or `set` says
+  `field`, which may give any closure.
 
 ```sable whole
 struct Work: Sendable {
@@ -2477,8 +2483,9 @@ if let a = p, let b = q, a.id == b.id { }           // multiple + condition
 if case .Circle(let r) = shape { }                  // pattern condition
 
 // Where a value is wanted, an 'if' with an 'else' gives one: each
-// branch's last line, all of one type
+// branch's last line, all of one type, or 'none', which makes it an optional
 let size = if n > 3 { "big" } else { "small" }
+let kept = if n > 3 { n } else { none }             // an Int?
 
 guard let user = findUser(id) else { return .notFound }
 guard x > 0 else { throw .invalid("x must be positive") }
@@ -2685,8 +2692,12 @@ lower one lets through. Over an optional it matches the value held, as a
 literal does. Anything else is no bound (S6000). A number, alone or as a bound,
 must fit the type of the value matched (S3200), and a string has no hole
 (S6000). Exhaustiveness counts what a
-range of literals covers; one with a named bound covers nothing it can count,
+literal or a range of literals of an integer type or of `Char` covers; one of
+another type, or with a named bound, covers nothing it can count,
 so a `match` on them needs a `default` or a `case let`.
+
+A string literal in a case also matches a `Substring` of that text, by its `==`
+with a `String`, which copies neither.
 
 ### `match` on multiple values
 
@@ -2991,7 +3002,8 @@ A type known to conform is an `any P.Type`, for a protocol `P` that is not
 generic: what a `T.Type` of a conforming `T` converts to, and what a `Type` is
 cast to (`as?`, `as!`, `is`), the registry asked. It converts to `Type`, and to
 an `any Q.Type` of a protocol `P` refines, and is opened as a `Type` is, when
-the conformance is there to be found.
+the conformance is there to be found. `==` compares it as the `Type` it is with
+a metatype, a `Type` or another protocol's.
 
 ```sable
 if let zero = t as? any Zero.Type {
@@ -4326,7 +4338,8 @@ it is written. A constant's type may not be `@noncopy`, nor hold a `@noncopy` va
 (S3058): each read would make another one, with a `deinit` of its own. Declare
 that with `let`. A constant that holds a dictionary with entries is computed
 again as the program starts, since where they lie depends on that seed. A trap while
-computing one — overflow, division by zero, a loop past the step limit — is
+computing one — overflow, division by zero, a loop past the step limit, more kept
+than the 512 MB the constants of a package may take together — is
 an error at compile time (S3201 for arithmetic, S3221 otherwise), and so is reaching `compileError("...")`
 (S3222). A `comptime` block, at the top level or in a body, runs once, while
 compiling, and leaves no code; one in a body cannot see the function's

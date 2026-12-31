@@ -89,18 +89,30 @@ public struct JsonDecoder: Decoder {
     public static fn parse(_ text: String, options: ParseOptions = strict()) throws(SerializeError) -> JsonDecoder {
         var bytes: U8[] = []
         bytes.append(utf8: text)
-        return try checked(bytes[0..<bytes.count], options, isText: true)
+        do {
+            return try checked(bytes[0..<bytes.count], options, isText: true)
+        } catch {
+            throw .Syntax(reason: "not JSON: \(error.description())")
+        }
     }
 
     /// A decoder of the JSON document the UTF-8 bytes are.
     public static fn parse(bytes: U8[:], options: ParseOptions = strict()) throws(SerializeError) -> JsonDecoder {
-        return try checked(bytes, options, isText: false)
+        return try parse(bytes: bytes, options: options, reusing: none)
+    }
+
+    static fn parse(bytes: U8[:], options: ParseOptions, reusing kept: JsonInput?) throws(SerializeError) -> JsonDecoder {
+        do {
+            return try checked(bytes, options, isText: false, reusing: kept)
+        } catch {
+            throw .Syntax(reason: "not JSON: \(error.description())")
+        }
     }
 
     // The bytes read through once as the options have JSON: a decoder of
     // the value they are, or why they are not one. Those read with an input
     // kept are a part of a stream, whose byte order mark was passed over.
-    static fn checked(_ bytes: U8[:], _ options: ParseOptions, isText: Bool, reusing kept: JsonInput? = none) throws(SerializeError) -> JsonDecoder {
+    static fn checked(_ bytes: U8[:], _ options: ParseOptions, isText: Bool, reusing kept: JsonInput? = none) throws(JsonError) -> JsonDecoder {
         let input = kept ?? JsonInput(bytes, comments: options.allowComments)
         if kept != none {
             input.reset(bytes, comments: options.allowComments)
@@ -110,38 +122,34 @@ public struct JsonDecoder: Decoder {
         reader.isWhole = kept == none
         let mayRepeat = !options.rejectDuplicateKeys
         var values = 0
-        do {
-            while true {
-                let outside = reader.depth == 0
-                // Not 'next', which holds a token to a limit: there is none
-                // for a reader that has all its bytes.
-                guard let token = try reader.read() else {
-                    break
-                }
-
-                if mayRepeat {
-                    input.noteKeys(token, reader)
-                }
-
-                // The token first, as it is at hand: most are none of these.
-                if (token == .BeginObject || token == .EndObject || token == .BeginArray || token == .EndArray) && reader.depth >= jsonShallowDepth {
-                    input.noteSpan(token, reader)
-                }
-
-                if outside && token != .Comment && token != .EndObject && token != .EndArray {
-                    values += 1
-                    if values > 1 {
-                        // A second value, where the options let there be one.
-                        throw JsonError.TrailingText(at: reader.position)
-                    }
-                }
+        while true {
+            let outside = reader.depth == 0
+            // Not 'next', which holds a token to a limit: there is none for a
+            // reader that has all its bytes.
+            guard let token = try reader.read() else {
+                break
             }
 
-            if values == 0 {
-                throw reader.unexpected(reader.at, "a value")
+            if mayRepeat {
+                input.noteKeys(token, reader)
             }
-        } catch {
-            throw .Syntax(reason: "not JSON: \(error.description())")
+
+            // The token first, as it is at hand: most are none of these.
+            if (token == .BeginObject || token == .EndObject || token == .BeginArray || token == .EndArray) && reader.depth >= jsonShallowDepth {
+                input.noteSpan(token, reader)
+            }
+
+            if outside && token != .Comment && token != .EndObject && token != .EndArray {
+                values += 1
+                if values > 1 {
+                    // A second value, where the options let there be one.
+                    throw .TrailingText(at: reader.position)
+                }
+            }
+        }
+
+        if values == 0 {
+            throw reader.unexpected(reader.at, "a value")
         }
 
         if options.rejectUnknownMembers {
@@ -179,6 +187,8 @@ public struct JsonDecoder: Decoder {
             return
         }
 
+        // Asked for only where a value has a member that nothing read.
+        var lasts: [String: Int]? = none
         var item = input.firstItem(value)
         while !input.isClose(item) {
             var element = item
@@ -190,7 +200,22 @@ public struct JsonDecoder: Decoder {
                 element = input.memberValue(item)
             }
 
-            try requireRead(element)
+            do {
+                try requireRead(element)
+            } catch {
+                // Of a key given twice nothing reads the value passed over.
+                if bracket != 0x7B || !input.repeats {
+                    throw error
+                }
+
+                let known = lasts ?? input.lastKeys(from: item)
+                if known[input.string(item)] == item {
+                    throw error
+                }
+
+                lasts = known
+            }
+
             item = input.itemAfter(input.valueEnd(element))
         }
     }

@@ -13,6 +13,13 @@ import Sable.Text
 /// and MSXML's `node-set()`. Expressions are XPath 1.0, as `XPath` reads
 /// them.
 ///
+/// An `xsl:sort` with a `lang` orders text as that language does (`Collator`);
+/// with none, letters are in the order of their code points whatever their
+/// case, and the upper case first of two that differ in that alone. An
+/// `xsl:number` in letters (`format="a"`) has those from a to z, whatever
+/// `lang` says, and one of a language that is not written in Latin letters is
+/// an error.
+///
 /// Templates call each other to any depth in what they end with, so a loop
 /// may be written as a template whose last instruction calls it: the call
 /// takes the place of the one that makes it, up to 1,000,000 times. What is
@@ -78,9 +85,12 @@ public final class XslTransform {
 
     /// The document transformed, written as the stylesheet's `xsl:output`
     /// has it. The XML declaration names the encoding `xsl:output` does:
-    /// `transformToBytes` gives the text in it. Parameters are the global `xsl:param`s', by name. `message`
-    /// is given what each `xsl:message` says as it is said, so those before
-    /// an error too, and that of one that ends the transformation.
+    /// `transformToBytes` gives the text in it. Parameters are the global
+    /// `xsl:param`s', by name: of one in a namespace, `{namespace}local`,
+    /// whatever its prefix in the stylesheet. `message` is given what each
+    /// `xsl:message` says as it is said, so those before an error too, and
+    /// that of one that ends the transformation: the text of what it holds,
+    /// that in elements too.
     ///
     /// ```sable
     /// let transform = try! XslTransform(try! Xml.parse("""
@@ -210,66 +220,41 @@ final class XsltCompiler {
 
     fn compile(_ document: XmlDocument, _ uri: String) throws(XsltError) {
         sheet.base = uri
-        guard let root = xsltRootElement(document) else {
-            throw XsltError("a stylesheet with no element")
-        }
+        try readModule(document, uri)
+        for mode in 0..<sheet.rules.count {
+            sheet.rules[mode].sort { x, y in
+                if x.template.precedence != y.template.precedence {
+                    return x.template.precedence > y.template.precedence
+                }
 
-        if root.namespace != xsltNamespace || root.localName != "stylesheet" && root.localName != "transform" {
-            try simplified(root, document, uri)
-        } else {
-            _ = try readModule(document, uri)
-        }
+                if x.priority != y.priority {
+                    return x.priority > y.priority
+                }
 
-        var order: Int[] = []
-        for i in 0..<sheet.rules.count {
-            order.append(i)
-        }
-
-        let rules = sheet.rules
-        order.sort { a, b in
-            let x = rules[a]
-            let y = rules[b]
-            if x.template.precedence != y.template.precedence {
-                return x.template.precedence > y.template.precedence
+                return x.template.position > y.template.position
             }
-
-            if x.priority != y.priority {
-                return x.priority > y.priority
-            }
-
-            return x.template.position > y.template.position
         }
-
-        var sorted: XsltRule[] = []
-        for i in order {
-            sorted.append(rules[i])
-        }
-
-        sheet.rules = sorted
     }
 
-    // A literal result element as the stylesheet (§2.3): a template for
-    // the root node.
-    fn simplified(_ root: XmlElement, _ document: XmlDocument, _ uri: String) throws(XsltError) {
-        if root.attribute("version", namespace: xsltNamespace) == none {
-            throw XsltError("\(root.name): a stylesheet is xsl:stylesheet, or an element with xsl:version")
+    // The number of the mode the attribute names, or 0 where there is none.
+    fn mode(_ element: XmlElement, _ scope: [String: String]) -> Int {
+        guard let name = element.attribute("mode") else {
+            return 0
         }
 
-        sheet.modules[uri] = document
-        precedence += 1
-        let template = XsltTemplate()
-        template.precedence = precedence
-        template.importMin = precedence
-        template.position = templates.count
-        templates.append(template)
-        template.pattern = try pattern("/", root, "the stylesheet")
-        template.body = [try instruction(root, uri, false)]
-        try readBodies()
-        addRules(template)
+        let expanded = xsltExpand(name, scope) ?? name
+        if let known = sheet.modes[expanded] {
+            return known
+        }
+
+        let number = sheet.rules.count
+        sheet.modes[expanded] = number
+        sheet.rules.append([])
+        return number
     }
 
-    // Reads the module and what it imports and includes; its precedence.
-    fn readModule(_ document: XmlDocument, _ uri: String) throws(XsltError) -> Int {
+    // Reads the module and what it imports and includes.
+    fn readModule(_ document: XmlDocument, _ uri: String) throws(XsltError) {
         if reading.contains(uri) && !uri.isEmpty {
             throw XsltError("the stylesheet \(uri) imports or includes itself")
         }
@@ -277,7 +262,7 @@ final class XsltCompiler {
         reading.append(uri)
         sheet.modules[uri] = document
         guard let root = xsltRootElement(document) else {
-            throw XsltError("\(uri): a stylesheet with no element")
+            throw XsltError("\(xsltModule(uri))a stylesheet with no element")
         }
 
         var tops: (XmlElement, String)[] = []
@@ -287,15 +272,7 @@ final class XsltCompiler {
         for (element, base) in imports {
             let href = try attributeValue(element, "href")
             let target = xsltResolve(href, base)
-            let imported = try read(target, "xsl:import")
-
-            if let top = xsltRootElement(imported) {
-                if top.namespace != xsltNamespace {
-                    throw XsltError("xsl:import: \(target) is no xsl:stylesheet")
-                }
-            }
-
-            _ = try readModule(imported, target)
+            try readModule(try read(target, "xsl:import"), target)
         }
 
         precedence += 1
@@ -306,7 +283,6 @@ final class XsltCompiler {
         }
 
         reading.removeLast()
-        return own
     }
 
     // The module at the URI, which that instruction names.
@@ -325,8 +301,18 @@ final class XsltCompiler {
     // The top-level elements of the module, those of what it includes in
     // their place, and its imports, which come first (§2.6.2).
     fn gather(_ root: XmlElement, _ uri: String, _ tops: inout (XmlElement, String)[], _ imports: inout (XmlElement, String)[]) throws(XsltError) {
-        if root.namespace != xsltNamespace || root.localName != "stylesheet" && root.localName != "transform" {
-            throw XsltError("\(uri): \(root.name) is no xsl:stylesheet")
+        if root.namespace != xsltNamespace {
+            // A literal result element as the stylesheet (§2.3).
+            if root.attribute("version", namespace: xsltNamespace) == none {
+                throw XsltError("\(xsltModule(uri))\(root.name): a stylesheet is xsl:stylesheet, or an element with xsl:version")
+            }
+
+            tops.append((root, uri))
+            return
+        }
+
+        if root.localName != "stylesheet" && root.localName != "transform" {
+            throw XsltError("\(xsltModule(uri))\(root.name) is no xsl:stylesheet")
         }
 
         if root.attribute("version") == none {
@@ -364,13 +350,7 @@ final class XsltCompiler {
 
                 sheet.modules[target] = included
                 reading.append(target)
-                if top.namespace != xsltNamespace {
-                    // A literal result element as the stylesheet included.
-                    tops.append((top, target))
-                } else {
-                    try gather(top, target, &tops, &imports)
-                }
-
+                try gather(top, target, &tops, &imports)
                 reading.removeLast()
             } else {
                 tops.append((element, uri))
@@ -378,22 +358,31 @@ final class XsltCompiler {
         }
     }
 
+    // A new template of a module of that import precedence, and of the least of
+    // what it imports.
+    fn template(_ precedence: Int, _ least: Int) -> XsltTemplate {
+        let made = XsltTemplate()
+        made.precedence = precedence
+        made.importMin = least
+        made.position = templates.count
+        templates.append(made)
+        return made
+    }
+
     fn topLevel(_ element: XmlElement, _ base: String, _ precedence: Int, _ least: Int) throws(XsltError) {
+        if element.parent == none {
+            // A module that is a literal result element: a template for the
+            // root node (§2.3).
+            let template = template(precedence, least)
+            template.pattern = try pattern("/", element, "the stylesheet")
+            template.body = [try instruction(element, base, false)]
+            addRules(template)
+            return
+        }
+
         if element.namespace != xsltNamespace {
             if element.namespace.isEmpty {
                 throw XsltError("\(element.name): a top-level element is in a namespace")
-            }
-
-            if element.parent?.namespace != xsltNamespace {
-                // An included module that is a literal result element.
-                let template = XsltTemplate()
-                template.precedence = precedence
-                template.importMin = least
-                template.position = templates.count
-                templates.append(template)
-                template.pattern = try pattern("/", element, "the stylesheet")
-                template.body = [try instruction(element, base, false)]
-                addRules(template)
             }
 
             return
@@ -403,11 +392,7 @@ final class XsltCompiler {
         try xsltCheck(element)
         match element.localName {
             case "template" => {
-                let template = XsltTemplate()
-                template.precedence = precedence
-                template.importMin = least
-                template.position = templates.count
-                templates.append(template)
+                let template = template(precedence, least)
                 let scope = xsltScope(element)
                 if let name = element.attribute("name") {
                     guard let expanded = xsltExpand(name, scope) else {
@@ -428,9 +413,7 @@ final class XsltCompiler {
                     }
                 }
 
-                if let mode = element.attribute("mode") {
-                    template.mode = xsltExpand(mode, scope) ?? mode
-                }
+                template.mode = mode(element, scope)
 
                 if let priority = element.attribute("priority") {
                     let value = xpathNumber(priority)
@@ -445,7 +428,7 @@ final class XsltCompiler {
                     template.pattern = try pattern(matching, element, "xsl:template")
                 } else if template.name == none {
                     throw XsltError("xsl:template: a template has a match or a name")
-                } else if template.mode != none {
+                } else if template.mode != 0 {
                     throw XsltError("xsl:template: a template with a mode has a match")
                 }
 
@@ -454,7 +437,7 @@ final class XsltCompiler {
             }
             case "variable", "param" => {
                 let made = try instruction(element, base, false)
-                if let other = sheet.globals[made.text] {
+                if let other = sheet.globals[made.uri] {
                     if other.precedence == precedence {
                         throw XsltError("xsl:\(element.localName): two top-level variables are named \(made.text)")
                     }
@@ -463,10 +446,10 @@ final class XsltCompiler {
                         return
                     }
                 } else {
-                    sheet.globalOrder.append(made.text)
+                    sheet.globalOrder.append(made.uri)
                 }
 
-                sheet.globals[made.text] = XsltGlobal(instruction: made, precedence: precedence)
+                sheet.globals[made.uri] = XsltGlobal(instruction: made, precedence: precedence)
             }
             case "key" => {
                 let scope = xsltScope(element)
@@ -665,8 +648,8 @@ final class XsltCompiler {
             return
         }
 
-        for i in 0..<matching.alternatives.count {
-            sheet.rules.append(XsltRule(template: template, pattern: matching.alternatives[i], priority: template.priority ?? matching.priorities[i], index: matching.ids[i]))
+        for each in matching.alternatives {
+            sheet.rules[template.mode].append(XsltRule(template: template, pattern: each, priority: template.priority ?? each.priority))
         }
     }
 
@@ -768,9 +751,7 @@ final class XsltCompiler {
                     made.select = try expression(select, element, at)
                 }
 
-                if let mode = element.attribute("mode") {
-                    made.mode = xsltExpand(mode, scope) ?? mode
-                }
+                made.mode = mode(element, scope)
 
                 for child in element.elements {
                     if child.namespace == xsltNamespace && child.localName == "sort" {
@@ -922,7 +903,7 @@ final class XsltCompiler {
             }
             case "number" => {
                 made = XsltInstruction(.Number, at)
-                var numbering = XsltNumbering(level: element.attribute("level") ?? "single", count: none, from: none, value: none, format: try avt(element.attribute("format") ?? "1", element, at), groupingSeparator: none, groupingSize: none)
+                var numbering = XsltNumbering(level: element.attribute("level") ?? "single", count: none, from: none, value: none, format: try avt(element.attribute("format") ?? "1", element, at), lang: none, groupingSeparator: none, groupingSize: none)
                 if numbering.level != "single" && numbering.level != "multiple" && numbering.level != "any" {
                     throw XsltError("\(at): no level \(numbering.level)")
                 }
@@ -937,6 +918,15 @@ final class XsltCompiler {
 
                 if let value = element.attribute("value") {
                     numbering.value = try expression(value, element, at)
+                }
+
+                if let lang = element.attribute("lang") {
+                    let language = try avt(lang, element, at)
+                    if !forwards, let tag = language.literal {
+                        _ = try xsltLocale(tag, at)
+                    }
+
+                    numbering.lang = language
                 }
 
                 if let separator = element.attribute("grouping-separator") {
@@ -1007,21 +997,27 @@ final class XsltCompiler {
 
     fn sort(_ element: XmlElement) throws(XsltError) -> XsltSort {
         try xsltCheck(element)
-        var made = XsltSort(select: try expression(element.attribute("select") ?? ".", element, "xsl:sort"), lang: none, dataType: none, order: none, caseOrder: none)
-        if let lang = element.attribute("lang") {
-            made.lang = try avt(lang, element, "xsl:sort")
+        let forwards = xsltForwards(element)
+        return XsltSort(
+            select: try expression(element.attribute("select") ?? ".", element, "xsl:sort"),
+            lang: try sortValue("lang", element, forwards),
+            dataType: try sortValue("data-type", element, forwards),
+            order: try sortValue("order", element, forwards),
+            caseOrder: try sortValue("case-order", element, forwards),
+            forwards: forwards
+        )
+    }
+
+    // The xsl:sort's attribute; an error here if it is written out and there is
+    // no such value.
+    fn sortValue(_ name: String, _ element: XmlElement, _ forwards: Bool) throws(XsltError) -> XsltAvt? {
+        guard let text = element.attribute(name) else {
+            return none
         }
 
-        if let type = element.attribute("data-type") {
-            made.dataType = try avt(type, element, "xsl:sort")
-        }
-
-        if let order = element.attribute("order") {
-            made.order = try avt(order, element, "xsl:sort")
-        }
-
-        if let caseOrder = element.attribute("case-order") {
-            made.caseOrder = try avt(caseOrder, element, "xsl:sort")
+        let made = try avt(text, element, "xsl:sort")
+        if !forwards, let value = made.literal {
+            try xsltCheckSort(name, value)
         }
 
         return made
@@ -1173,7 +1169,7 @@ final class XsltCompiler {
         let parsed = try expression(text, element, at)
         var alternatives: XPathExpression[] = []
         xsltAlternatives(parsed, &alternatives)
-        var made = XsltPattern(alternatives: [], priorities: [], ids: [])
+        var made = XsltPattern(alternatives: [])
         for alternative in alternatives {
             match alternative {
                 case .Path(let start, let absolute, let steps, let offset) => {
@@ -1188,16 +1184,13 @@ final class XsltCompiler {
                             throw XsltError("\(at): \(text): a pattern begins with /, id() or key()")
                         }
 
-                        made.alternatives.append(alternative)
-                        made.priorities.append(0.5)
+                        made.alternatives.append(XsltAlternative(alternative, patterns, 0.5))
                     } else if absolute {
-                        made.alternatives.append(alternative)
-                        made.priorities.append(0.5)
+                        made.alternatives.append(XsltAlternative(alternative, patterns, 0.5, steps))
                     } else {
                         var all = [XPathStep(axis: xpathDescendantOrSelf, test: .Node, predicates: [])]
                         all.append(contentsOf: steps)
-                        made.alternatives.append(.Path(start: none, absolute: true, steps: all, offset: offset))
-                        made.priorities.append(xsltDefaultPriority(steps))
+                        made.alternatives.append(XsltAlternative(.Path(start: none, absolute: true, steps: all, offset: offset), patterns, xsltDefaultPriority(steps), all))
                     }
                 }
                 case .Function(_, _, _) => {
@@ -1205,15 +1198,13 @@ final class XsltCompiler {
                         throw XsltError("\(at): \(text): no pattern")
                     }
 
-                    made.alternatives.append(alternative)
-                    made.priorities.append(0.5)
+                    made.alternatives.append(XsltAlternative(alternative, patterns, 0.5))
                 }
                 default => {
                     throw XsltError("\(at): \(text): no pattern")
                 }
             }
 
-            made.ids.append(patterns)
             patterns += 1
         }
 
@@ -1252,9 +1243,9 @@ fn xsltIsIdOrKey(_ expression: XPathExpression) -> Bool {
 
             for argument in arguments {
                 match argument {
-                    case .Literal(_)     => { }
-                    case .Variable(_, _) => { }
-                    default              => return false
+                    case .Literal(_)        => { }
+                    case .Variable(_, _, _) => { }
+                    default                 => return false
                 }
             }
 
@@ -1281,6 +1272,12 @@ fn xsltDefaultPriority(_ steps: XPathStep[]) -> F64 {
         case .ProcessingInstruction(let target) => return target == none ? -0.5 : 0
         default                                 => return -0.5
     }
+}
+
+// What an error in the module at the URI begins with; nothing where the
+// stylesheet was given none.
+fn xsltModule(_ uri: String) -> String {
+    return uri.isEmpty ? "" : "\(uri): "
 }
 
 // The first element of the document.

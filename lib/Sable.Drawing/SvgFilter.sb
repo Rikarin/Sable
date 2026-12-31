@@ -98,28 +98,36 @@ struct FeFilter {
         return most
     }
 
-    /// How many times over the pixels of the layer, of `w` by `h`, are gone
-    /// through: once for the layer, for each primitive and for each input,
-    /// and for a primitive that reads many pixels to make one as many times
-    /// as take about as long.
-    fn passes(_ layer: Matrix3x2, _ w: Int, _ h: Int) -> Int {
-        let (sx, sy) = feScale(layer)
-        var passes = 1
+    /// How long the filter takes, for each pixel of the layer: as many times
+    /// as long as to fill an image, about 5 ns, which each primitive was
+    /// measured to take (those that have many inputs, octaves or numbers of
+    /// a matrix, for each).
+    fn passes(_ layer: Matrix3x2) -> Int {
+        // The layer, what is cut out of it and what is drawn of it.
+        var passes = 6
         for p in primitives {
-            passes += 1 + p.inputs.count
             match p.name {
-                case "feConvolveMatrix" => { passes += p.matrix.count }
-                case "feTurbulence"     => { passes += 4 * p.ints[0] }
-                case "feMorphology" => {
-                    passes += feInt(p.numbers[0] * sx).clamped(to: 0...w) / 4
-                    passes += feInt(p.numbers[1] * sy).clamped(to: 0...h) / 4
-                }
-                case _ => { }
+                case "feGaussianBlur"                          => { passes += feBlurPasses(p.numbers[0], p.numbers[1], layer) }
+                case "feDropShadow"                            => { passes += 4 + feBlurPasses(p.numbers[2], p.numbers[3], layer) }
+                case "feConvolveMatrix"                        => { passes += 4 + p.matrix.count }
+                case "feTurbulence"                            => { passes += 10 + 8 * p.ints[0] }
+                case "feMerge"                                 => { passes += 1 + 5 * p.inputs.count }
+                case "feMorphology", "feImage"                 => { passes += 4 }
+                case "feFlood", "feOffset"                     => { passes += 1 }
+                case "feTile"                                  => { passes += 2 }
+                case "feDiffuseLighting", "feSpecularLighting" => { passes += 10 }
+                case _                                         => { passes += 7 }
             }
         }
 
         return passes
     }
+}
+
+/// `FeFilter.passes` of a blur of the deviations: one where it is none.
+fn feBlurPasses(_ sx: F32, _ sy: F32, _ layer: Matrix3x2) -> Int {
+    guard let (_, _, box) = feDeviations(sx, sy, layer) else { return 1 }
+    return box ? 15 : 36
 }
 
 /// An item of a `filter` list: `url` and the id, or a filter function and
@@ -449,7 +457,8 @@ extension SvgRender {
     /// not valid, a region of no area). A `<symbol>` is given the viewport it
     /// is drawn in.
     mutating fn filtered<S: DrawingSink>(_ sink: inout S, _ index: Int, _ style: SvgStyle, _ value: String, _ bbox: RectF?, in rect: RectF? = none) -> Int {
-        if filterPixels > options.maxFilterPixels {
+        if filterPixels > kept.options.maxFilterPixels {
+            kept.reached |= .FilterPixels
             return 2
         }
 
@@ -458,7 +467,8 @@ extension SvgRender {
             return 0
         }
 
-        if references >= options.maxNesting {
+        if references >= kept.options.maxNesting {
+            kept.reached |= .Nesting
             return 2
         }
 
@@ -474,7 +484,7 @@ extension SvgRender {
         }
 
         // The layer's space: the sink's, its rotation and skew taken out.
-        var rs = options.rasterScale
+        var rs = kept.options.rasterScale
         var device = ctm * Matrix3x2(scale: Vector2(rs, rs))
         let (ax, ay) = feScale(device)
         if !(ax > 0) || !(ay > 0) {
@@ -488,8 +498,8 @@ extension SvgRender {
         // At most the largest image allowed: the layer drawn at a smaller
         // scale where it would be larger, by its sides here and by its bytes
         // below.
-        let maxW = F32(options.imageLimits.maximumWidth < 16384 ? options.imageLimits.maximumWidth : 16384)
-        let maxH = F32(options.imageLimits.maximumHeight < 16384 ? options.imageLimits.maximumHeight : 16384)
+        let maxW = F32(kept.options.imageLimits.maximumWidth < 16384 ? kept.options.imageLimits.maximumWidth : 16384)
+        let maxH = F32(kept.options.imageLimits.maximumHeight < 16384 ? kept.options.imageLimits.maximumHeight : 16384)
         // Where the area drawn into is not known (an element drawn alone),
         // the filters' region is all there is to go by.
         var limit = lb
@@ -522,26 +532,27 @@ extension SvgRender {
             // Smaller where the layer is more bytes than an image may be, or
             // the images it needs at one time more than two such.
             let bytes = fit.width * fit.height * 4
-            if tries == 4 || bytes <= options.imageLimits.maximumBytes && bytes / 2 * live <= options.imageLimits.maximumBytes {
+            if tries == 4 || bytes <= kept.options.imageLimits.maximumBytes && bytes / 2 * live <= kept.options.imageLimits.maximumBytes {
                 break
             }
 
-            k = (F32(options.imageLimits.maximumBytes) / (F32(bytes / 2) * F32(live.max(2)))).squareRoot() * 0.98
+            k = (F32(kept.options.imageLimits.maximumBytes) / (F32(bytes / 2) * F32(live.max(2)))).squareRoot() * 0.98
             tries += 1
         }
 
         let w = ibox.width
         let h = ibox.height
         let area = w * h * 4
-        if area > options.imageLimits.maximumBytes || live > 1 && area / 2 * live > options.imageLimits.maximumBytes || F32(w) > maxW + 1 || F32(h) > maxH + 1 {
+        if area > kept.options.imageLimits.maximumBytes || live > 1 && area / 2 * live > kept.options.imageLimits.maximumBytes || F32(w) > maxW + 1 || F32(h) > maxH + 1 {
             return 2
         }
 
         for f in filters {
-            filterPixels += w * h * f.passes(layer, w, h)
+            filterPixels += w * h * f.passes(layer)
         }
 
-        if filterPixels > options.maxFilterPixels {
+        if filterPixels > kept.options.maxFilterPixels {
+            kept.reached |= .FilterPixels
             return 2
         }
 
@@ -551,7 +562,8 @@ extension SvgRender {
         canvas.antialias = style.antialias
         let savedCtms = ctms
         let savedBox = deviceBox
-        ctms = [toLayer * Matrix3x2(scale: Vector2(1 / options.rasterScale, 1 / options.rasterScale))]
+        kept.layerPixels += sink.layerPixels()
+        ctms = [toLayer * Matrix3x2(scale: Vector2(1 / kept.options.rasterScale, 1 / kept.options.rasterScale))]
         deviceBox = RectF(x: 0, y: 0, width: F32(w), height: F32(h))
         references += 1
         if let viewport = rect {
@@ -560,12 +572,14 @@ extension SvgRender {
             content(&canvas, index, style)
         }
 
+        kept.layerPixels += canvas.layerPixels()
         var pixels = canvas.premultipliedImage
         bases.append(uses.count)
         for f in filters {
             applyFilter(f, toLayer, &pixels)
         }
 
+        kept.layerPixels -= sink.layerPixels()
         bases.removeLast()
         references -= 1
         ctms = savedCtms
@@ -1530,7 +1544,7 @@ extension SvgRender {
         canvas.transform = place
         let savedCtms = ctms
         let savedBox = deviceBox
-        ctms = [place * Matrix3x2(scale: Vector2(1 / options.rasterScale, 1 / options.rasterScale))]
+        ctms = [place * Matrix3x2(scale: Vector2(1 / kept.options.rasterScale, 1 / kept.options.rasterScale))]
         deviceBox = RectF(x: 0, y: 0, width: F32(w), height: F32(h))
         if let target = referenced(p.node) {
             if href.trimmed().hasPrefix("#") && !isCircular(p.node, "href") {
@@ -1546,6 +1560,7 @@ extension SvgRender {
             drawHref(&canvas, p.node, href, RectF(x: 0, y: 0, width: p.rect.width, height: p.rect.height), aspect, style)
         }
 
+        kept.layerPixels += canvas.layerPixels()
         ctms = savedCtms
         deviceBox = savedBox
         return canvas.premultipliedImage

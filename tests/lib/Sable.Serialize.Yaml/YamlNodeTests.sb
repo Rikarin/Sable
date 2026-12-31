@@ -306,7 +306,7 @@ fn anyTreeIsAFormatOfItsOwn() throws {
     let json = try Json.decode(YamlNode.self, from: "{\"a\":[1,2.5,\"no\",null,false,18446744073709551615]}")
     assertEqual(try Yaml.encode(json), "a:\n  - 1\n  - 2.5\n  - \"no\"\n  - null\n  - false\n  - 18446744073709551615\n")
     assertEqual(try Json.encode(try Yaml.parse("[18446744073709551616, 1234567890123456789.12]")), "[18446744073709551616,1234567890123456789.12]")
-    for text in ["[a]: 1", "!!binary '?'", "0x" + "F".repeated(33)] {
+    for text in ["[a]: 1", "!!binary '?'"] {
         require((try? Json.encode(try! Yaml.parse(text))) == none, text)
     }
 }
@@ -445,8 +445,156 @@ fn aFloatPastAnF64IsTheNumberItIs() throws {
     expect(failure("{1e400: a, 10e399: b}").contains("'10e399' is in the mapping twice"))
     assertEqual(try Json.encode(try Yaml.parse("[1e400, -1e400, !!float 0xFFFFFFFFFFFFFFFFFF]")), "[1e400,-1e400,4722366482869645213695]")
 
-    // Past the 128 bits a hexadecimal integer has.
+    // Past 128 bits, and past an F64.
     let long = "!!float 0x1" + "0".repeated(32)
     expect((try Yaml.parse(long)) != (try Yaml.parse("0.0")))
-    expectThrows(SerializeError.InvalidValue(path: "$", reason: "0x1" + "0".repeated(32) + " is out of range")) { _ = try Json.encode(try Yaml.parse(long)) }
+    assertEqual(try Json.encode(try Yaml.parse(long)), "340282366920938463463374607431768211456")
+    assertEqual(try Json.encode(try Yaml.parse("!!float 0x1" + "0".repeated(31) + "1")), "340282366920938463463374607431768211457")
+}
+
+/// An integer is the number it is, whatever its size and spelling (#5085).
+@test(arguments: [
+    ("36893488147419103232", "+36893488147419103232"), ("36893488147419103232", "0x20000000000000000"),
+    ("0o4000000000000000000000", "0x20000000000000000"), ("0036893488147419103232", "36893488147419103232"),
+    ("-18446744073709551616", "-0018446744073709551616"), ("0x000000000000000000F", "15"),
+    ("0x1" + "0".repeated(32), "340282366920938463463374607431768211456"),
+])
+fn integersPast64BitsAreComparedByTheirValue(a: String, b: String) throws {
+    expect((try Yaml.parse(a)) == (try Yaml.parse(b)))
+    expect(failure("{\(a): 1, \(b): 2}").contains("'\(b)' is in the mapping twice"))
+    assertEqual(try Json.encode(try Yaml.parse(a)), try Json.encode(try Yaml.parse(b)))
+}
+
+@test(arguments: [("36893488147419103232", "-36893488147419103232"), ("36893488147419103232", "36893488147419103233"), ("0x20000000000000000", "36893488147419103233"), ("36893488147419103232", "36893488147419103232.0")])
+fn otherNumbersPast64BitsAreOtherKeys(a: String, b: String) throws {
+    expect((try Yaml.parse(a)) != (try Yaml.parse(b)))
+    expect((try Yaml.parse("{\(a): 1, \(b): 2}")).count == 2)
+}
+
+/// A hexadecimal or octal integer of any length is its nearest float
+/// (#5291).
+@test
+fn aLongPrefixedIntegerIsItsNearestFloat() throws {
+    expect((try Yaml.parse("0x10000000000000000")).float == 18446744073709551616.0)
+    expect((try Yaml.parse("0o2000000000000000000000")).float == 18446744073709551616.0)
+    expect((try Yaml.parse("!!float 0xFFFFFFFFFFFFFFFFFF")).float == 4722366482869645213696.0)
+    expect((try Yaml.decode(F64.self, from: "0x10000000000000000")) == 18446744073709551616.0)
+    // The greatest there is, of 256 digits, and those past it.
+    let greatest = "0xFFFFFFFFFFFFF8" + "0".repeated(242)
+    expect((try Yaml.parse(greatest)).float == F64.greatestFiniteMagnitude)
+    expect((try Yaml.parse("0x1" + "0".repeated(256))).float == none)
+    expect((try Yaml.parse("0x" + "1".repeated(300))).float == none)
+    expect((try Yaml.parse("0x" + "0".repeated(299) + "7")).float == 7.0)
+    expectThrows(SerializeError.self) { _ = try Yaml.decode(F64.self, from: "0x" + "1".repeated(300)) }
+    // Rounded once: halfway between two F32s and a bit more.
+    expect((try Yaml.decode(F32.self, from: "0x1000001000000000000000001")) == F32(79228172021158137000000000000.0))
+}
+
+/// A key that is changed is the key it is now (#5250).
+@test
+fn aCollectionKeyThatIsChangedIsComparedAsItIsNow() throws {
+    let list = try Yaml.parse("? [1, 2]\n: x\n")
+    list.entries[0].key.items[0] = .int(9)
+    expect(list == (try Yaml.parse("? [9, 2]\n: x\n")) && list != (try Yaml.parse("? [1, 2]\n: x\n")))
+    let map = try Yaml.parse("? {a: {b: 1}}\n: x\n")
+    map.entries[0].key["a"]!["b"]!.value = "2"
+    expect((try Yaml.parse("? {a: {b: 2}}\n: x\n")) == map)
+    let deep = try Yaml.parse("? {[1]: a}\n: x\n")
+    deep.entries[0].key.entries[0].key.append(.int(2))
+    expect(deep == (try Yaml.parse("? {[1, 2]: a}\n: x\n")))
+
+    let stream = try YamlStream("# top\n? [1, 2]\n: x   # c\nb:   1 # d\n")
+    stream.documents[0].root.entries[0].key.items[0] = .int(9)
+    assertEqual(try stream.text(), "# top\n? [9, 2]\n: x   # c\nb:   1 # d\n")
+}
+
+/// A key that is a mapping with such a key, 400 deep, is read at once.
+@test(tags: ["slow"], timeout: .minutes(1))
+fn keysInKeysAreHashedOnce() throws {
+    let deep = "{".repeated(400) + "a: 1" + "}: 1".repeated(399) + "}"
+    assertEqual((try Yaml.parse(deep)).count, 1)
+    let all = "[" + (0..<200).map({ _ in deep }).joined(separator: ", ") + "]"
+    assertEqual((try Yaml.parse(all)).count, 200)
+}
+
+/// A collection's tag is part of what it is, as a scalar's (#5294).
+@test(arguments: [
+    ("!foo {a: 1}", "{a: 1}"), ("!foo [a]", "[a]"), ("!foo {a: 1}", "!bar {a: 1}"), ("!!set {a: }", "{a: }"), ("!!omap [a: 1]", "[a: 1]"),
+    ("x: !foo [a]", "x: [a]"), ("? !foo [a]\n: 1", "? [a]\n: 1"), ("!!seq {a: 1}", "{a: 1}"), ("!!binary AAEC", "!!binary AAED"),
+])
+fn whatHasAnotherTagIsOther(a: String, b: String) throws {
+    expect((try Yaml.parse(a)) != (try Yaml.parse(b)) && (try Yaml.parse(b)) != (try Yaml.parse(a)))
+}
+
+@test(arguments: [
+    ("!!map {a: 1}", "{a: 1}"), ("! {a: 1}", "{a: 1}"), ("!!seq [a]", "[a]"), ("! [a]", "[a]"), ("!foo {a: 1, b: 2}", "!foo {b: 2, a: 1}"),
+    ("!!binary 'AAEC AwQF'", "!!binary AAECAwQF"), ("!!binary |\n  AAEC\n  AwQF\n", "!!binary AAECAwQF"),
+    ("!!str a", "a"), ("! 1", "'1'"),
+])
+fn theSameDataIsEqualAndOneKey(a: String, b: String) throws {
+    expect((try Yaml.parse(a)) == (try Yaml.parse(b)) && (try Yaml.parse(b)) == (try Yaml.parse(a)))
+    expect(YamlNode.mapping([YamlEntry(try Yaml.parse(a), .int(1))]) == .mapping([YamlEntry(try Yaml.parse(b), .int(1))]))
+}
+
+@test
+fn aKeysTagTellsItFromAnother() throws {
+    assertEqual((try Yaml.parse("{!foo [a]: 1, [a]: 2, !foo {a: 1}: 3, {a: 1}: 4}")).count, 4)
+    expect(failure("{!!seq [a]: 1, [a]: 2}").contains("twice") && failure("{!foo {a: 1}: 1, !foo {a: 1}: 2}").contains("twice"))
+    expect(failure("? !!binary 'AA EC'\n: 1\n? !!binary AAEC\n: 2\n").contains("twice"))
+}
+
+fn numbered(_ n: Int) -> YamlNode {
+    return .sequence([.int(n)], style: .Flow)
+}
+
+/// Each node that aliases name has a name of its own (#5292).
+@test
+fn nodesThatAliasesNameHaveNamesOfTheirOwn() throws {
+    let x = YamlNode.mapping([YamlEntry(.string("k"), .int(1))])
+    let y = YamlNode.mapping([YamlEntry(.string("k"), .int(2))])
+    let both = YamlNode.sequence([x, y, .aliasOf(x), .aliasOf(y)])
+    let text = "- &a\n  k: 1\n- &b\n  k: 2\n- *a\n- *b\n"
+    assertEqual(try Yaml.print(both), text)
+    // Again, and in another document.
+    assertEqual(try Yaml.print(both), text)
+    assertEqual(try Yaml.print(.sequence([y, .aliasOf(y)])), "- &a\n  k: 2\n- *a\n")
+
+    // Names asked for and read are kept, wherever they are.
+    let read = try Yaml.parse("- &a 1\n- &c 2\n- *a\n")
+    let one = numbered(1)
+    let two = numbered(2)
+    let three = numbered(3)
+    for item in [one, two, three, .aliasOf(one), .aliasOf(two, anchor: "b"), .aliasOf(three), .aliasOf(read.items[1])] {
+        read.append(item)
+    }
+
+    assertEqual(try Yaml.print(read), "- &a 1\n- &c 2\n- *a\n- &d [1]\n- &b [2]\n- &e [3]\n- *d\n- *b\n- *e\n- *c\n")
+
+    // One that is nowhere but in its aliases is written at the first, and one
+    // that is written once needs no name.
+    let gone = numbered(4)
+    assertEqual(try Yaml.print(.sequence([.aliasOf(gone), .aliasOf(gone)])), "- &a [4]\n- *a\n")
+    assertEqual(try Yaml.print(.aliasOf(gone)), "[4]\n")
+    let inner = YamlNode.sequence([gone, .aliasOf(gone)], style: .Flow)
+    assertEqual(try Yaml.print(.sequence([.aliasOf(inner), .aliasOf(inner)])), "- &a [&b [4], *b]\n- *a\n")
+}
+
+@test
+fn anyManyNodesAreNamed() throws {
+    let all = YamlNode.sequence()
+    for i in 0..<800 {
+        all.append(numbered(i))
+    }
+
+    for i in 0..<800 {
+        all.append(.aliasOf(all.items[i]))
+    }
+
+    let read = try Yaml.parse(try Yaml.print(all))
+    expect(read == all)
+    for i in 0..<800 {
+        expect(read.items[800 + i].kind == .Alias && read.items[800 + i].target === read.items[i])
+    }
+
+    expect(read.items[25].anchor == "z" && read.items[26].anchor == "aa" && read.items[701].anchor == "zz" && read.items[702].anchor == "aaa")
 }

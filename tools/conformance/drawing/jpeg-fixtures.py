@@ -3,6 +3,7 @@
 libjpeg-turbo decodes them to.
 
     python3 -I tools/conformance/drawing/jpeg-fixtures.py
+    python3 -I tools/conformance/drawing/jpeg-fixtures.py --samples
 
 It needs libjpeg-turbo's cjpeg and djpeg on PATH (they were 3.2.1 when the
 files were made), and, for jpeg-cmyk.jpg alone, Pillow, as cjpeg reads no
@@ -12,7 +13,14 @@ cjpeg makes it with the options below, and its pixels as `djpeg -dct int
 -ppm` decodes them, beside it as .ppm: that is what CodecTests compares
 with, and the baseline ones are what JpegEncoderTests expects Jpeg.encode
 to write of the same picture, byte for byte. jpeg-exif6.jpg is jpeg-420.jpg with an APP1 of EXIF saying
-orientation 6, and jpeg-icc.jpg with an ICC profile of two APP2 chunks."""
+orientation 6, and jpeg-icc.jpg with an ICC profile of two APP2 chunks.
+
+The .pam files are the samples Jpeg.decodeSamples gives, as the libjpeg-turbo
+in Pillow decodes them (Pillow 12.3.0 with libjpeg-turbo 3.1.4.1 when they
+were made): with the color space of the file and of the output the same, so
+that nothing is converted (-raw), or with YCbCr made RGB and YCCK CMYK.
+jpeg-ycck.jpg is a CMYK JPEG of Pillow's, subsampled, whose Adobe marker says
+the transform 2. --samples makes these alone, which needs no cjpeg."""
 
 import pathlib
 import shutil
@@ -109,7 +117,43 @@ def icc(profile):
     return b"".join(segment(0xE2, b"ICC_PROFILE\x00" + bytes((i + 1, len(parts))) + p) for i, p in enumerate(parts))
 
 
+def samples(name, jpeg_space, output_space, out):
+    """The JPEG's samples as libjpeg gives them, told which color space the
+    file is in and which to give, as a PAM."""
+    from PIL import Image
+    with Image.open(IMAGES / f"{name}.jpg") as im:
+        depth = len(im.getbands())
+        # The raw mode is libjpeg's out_color_space, and its companion the
+        # jpeg_color_space it is told instead of guessing.
+        codec, extents, offset, _ = im.tile[0]
+        im.tile = [(codec, extents, offset, (output_space, jpeg_space))]
+        data = im.tobytes()
+        header = f"P7\nWIDTH {im.width}\nHEIGHT {im.height}\nDEPTH {depth}\nMAXVAL 255\nTUPLTYPE {output_space}\nENDHDR\n"
+        assert len(data) == im.width * im.height * depth
+        (IMAGES / f"{out}.pam").write_bytes(header.encode() + data)
+
+
+def make_samples(scratch):
+    from PIL import Image
+    source = scratch / "source.ppm"
+    source.write_bytes(picture())
+    made = scratch / "cmyk.jpg"
+    Image.open(source).convert("CMYK").save(made, quality=90, subsampling="4:2:0")
+    data = made.read_bytes()
+    at = data.index(b"\xff\xee\x00\x0eAdobe") + 15
+    (IMAGES / "jpeg-ycck.jpg").write_bytes(data[:at] + b"\x02" + data[at + 1:])
+    samples("jpeg-cmyk", "CMYK", "CMYK", "jpeg-cmyk-raw")
+    samples("jpeg-ycck", "CMYK", "CMYK", "jpeg-ycck-raw")
+    samples("jpeg-ycck", "YCbCrK", "CMYK", "jpeg-ycck")
+    samples("jpeg-420", "RGB", "RGB", "jpeg-420-raw")
+    samples("jpeg-rgb", "YCbCr", "RGB", "jpeg-rgb-converted")
+
+
 def main():
+    if "--samples" in sys.argv[1:]:
+        with tempfile.TemporaryDirectory() as scratch:
+            make_samples(pathlib.Path(scratch))
+        return
     for tool in ("cjpeg", "djpeg"):
         if shutil.which(tool) is None:
             sys.exit(f"{tool} is not on PATH")
@@ -135,11 +179,13 @@ def main():
             Image.open(source).convert("CMYK").save(IMAGES / "jpeg-cmyk.jpg", quality=90)
             made["cmyk"] = IMAGES / "jpeg-cmyk.jpg"
         except ImportError:
-            print("no Pillow: jpeg-cmyk.jpg is left as it is")
+            print("no Pillow: jpeg-cmyk.jpg and the .pam files are left as they are")
         for name, path in made.items():
             if name == "arithmetic":
                 continue
             subprocess.run(["djpeg", "-dct", "int", "-ppm", "-outfile", str(path.with_suffix(".ppm")), str(path)], check=True)
+        if "cmyk" in made:
+            make_samples(scratch)
 
 
 main()

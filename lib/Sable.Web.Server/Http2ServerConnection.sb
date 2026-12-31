@@ -98,6 +98,10 @@ struct Http2ServerState {
     var sendWindow: Int = 65535
     var receiveWindow: Int
 
+    /// Whether the client has acknowledged the server's SETTINGS, and so
+    /// holds its streams to their window; until then to HTTP/2's own, 65,535.
+    var isSettled: Bool = false
+
     /// Whether the client has not the window of one more frame of 16 KiB,
     /// for what the handlers have not read: what a body waits for is then
     /// not the client.
@@ -902,8 +906,10 @@ final class Http2ServerConnection: ServerConnection {
                 return .streamClosed
             }
 
+            // One that the client's acknowledgment left under 0 takes a frame
+            // of nothing still (§6.9.1).
             stream.receiveWindow -= length
-            if stream.receiveWindow < 0 {
+            if stream.receiveWindow < 0 && length > 0 {
                 return .flowControlError
             }
 
@@ -1140,13 +1146,14 @@ final class Http2ServerConnection: ServerConnection {
         }
 
         let abort = CancellationTokenSource()
-        let streamWindow = limits.http2StreamWindow
+        let ownWindow = limits.http2StreamWindow
         let responseRate = limits.minResponseDataRate
         if !end {
             timer.bodyBegins(id)
         }
 
         state.withLock { all in
+            let streamWindow = all.isSettled || ownWindow > 65535 ? ownWindow : 65535
             var stream = ServerStream(
                 events: events, abort: abort, sendWindow: all.peer.initialWindowSize, receiveWindow: streamWindow, responseRate: responseRate)
             stream.declared = declared
@@ -1793,6 +1800,19 @@ final class Http2ServerConnection: ServerConnection {
         if frame.has(Http2Frame.ack) {
             if !frame.payload.isEmpty {
                 throw .Protocol(.frameSizeError, "a SETTINGS acknowledgment with a payload")
+            }
+
+            // The client has made its streams' windows smaller by as much, to
+            // under 0 where it had sent more (§6.9.2).
+            let less = 65535 - limits.http2StreamWindow
+            state.withLock { all in
+                if !all.isSettled && less > 0 {
+                    for id in all.streams.keys.toArray() {
+                        all.streams.modify(id) { $0.receiveWindow -= less }
+                    }
+                }
+
+                all.isSettled = true
             }
 
             return

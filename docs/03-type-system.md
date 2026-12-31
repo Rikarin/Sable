@@ -545,6 +545,14 @@ note: '.Poly' was added to 'union Shape' in module Geometry
 help: add a case, or 'default => ...'
 ```
 
+The literals and ranges of an integer type and of `Char` count towards covering
+a match: `case 0..<10` and `case 10...` cover a `U8`, and `case ...'m'` and
+`case 'n'...` a `Char`, whose values are the code points without the surrogates.
+A case that lies wholly in what those before it cover is warned of (S6006). Of
+every other type, `F64` and `String` among them, literals and ranges cover no
+match, however many: it needs a `default`, and a literal or a range is warned of
+only where the same one is written before it.
+
 The alternatives of a case, `.A(let n) | .B(let n)` or `case .A(let n), .B(let n)`,
 are checked as an arm each would be: an alternative that the arms or the
 alternatives before it cover is warned of (S6006), and a `where` is asked of
@@ -822,6 +830,15 @@ nothing. A `T&` parameter takes the place an argument names, so `T` is what the
 place is of. An overload that fits without either is chosen over one that needs
 it.
 
+So it is with a union that has one type parameter in it: where nothing else
+says what the T of a `T | Int` is, it is what the argument's type leaves once
+the union's other types, and the classes derived from them, are taken out.
+`desc(u)` of an `Int | String` for `fn desc<T>(_ u: T | Int)` makes `T` a
+`String`, of an `Int | String | Bool` a `Bool | String`, and `desc("x")` a
+`String` too; `(T | Int)[]` is matched by its elements. `desc(3)` leaves
+nothing, so `T` is written, `desc<String>(3)`, or taken from the context
+(S3022 where neither says it), and so are both of a `T | U`.
+
 Inference goes both ways. A generic call, initializer or static member
 whose type parameters its arguments do not settle takes them from the type
 the context asks for: `let v: SIMD<F32, 4> = SIMD(repeating: 1)`,
@@ -1014,19 +1031,19 @@ The subtyping relation is deliberately small:
 ```
   T            <: T?                      (optional promotion, at any depth: Int? <: Int???)
   Derived      <: Base                    (class inheritance)
-  Derived?     <: Base?                   (an optional of a subclass: none stays none)
-  S            <: Base         when S: Base  (a type parameter bounded by a class, and S? <: Base?)
+  S            <: Base         when S: Base  (a type parameter bounded by a class)
   T            <: any P        when T: P  (existential erasure, boxes; not a @noncopy T)
   any P<A>     <: any P<B>     when P<out T> and A <: B, or P<in T> and B <: A
                                           (declared variance: §3.4)
-  T?           <: (any P)?     when T: P  (mapped: none stays none, a value is boxed;
-                                           a T?? boxes the T? it holds, and a T?
-                                           where an 'any P' is wanted is boxed whole)
+  T?           <: U?           when T <: U by labels, class, existential, union or
+                                          function, below (mapped, at any depth: none
+                                          stays none at its level. A T?? as an (any P)?
+                                          boxes the T? it holds, and a T? where an
+                                          'any P' is wanted is boxed whole)
   T.Type       <: Type                    (metatype erasure)
   T            <: A | B        when T ∈ {A, B}, or T derives from exactly one
                                           class of them   (union injection)
   A | B        <: A | B | C    each value under its own type, or the class it derives from
-  T?           <: (A | B)?     when T <: A | B            (none stays none)
   A | B        <: any P        when A: P and B: P   (what the union holds, boxed: §3.1;
                                           so to any Any and any Error; not a @noncopy one)
   Never        <: T                       (bottom)
@@ -1038,7 +1055,6 @@ The subtyping relation is deliberately small:
   () throws(E) -> T  <: () throws(F) -> T  when each E is an F: a class derived
                                           from it, E ∈ F of a union, an 'any P'
                                           that E conforms to
-  F?           <: G?           when F <: G, both function types   (none stays none)
   @noncopy T   </: anything               (no subtyping for move-only types)
 ```
 

@@ -257,3 +257,68 @@ fn aQueryAsDeepAsThereIsRoomForSelects() throws {
 
     assertEqual(selected("$[?" + "@[?".repeated(199) + "@ == 1" + "]".repeated(199) + "]", try JsonValue.parse(deep)), "[" + deep.dropFirst(1).toString().dropLast(1).toString() + "]")
 }
+
+/// What `match` and `search` find with the pattern, in the query and from
+/// the document.
+fn found(_ function: String, _ pattern: String, _ subjects: String[]) throws -> String[] {
+    let written = JsonValue.Text(value: pattern).text()
+    let document = JsonValue.Object(members: [
+        Member("s", .Array(items: subjects.map({ JsonValue.Text(value: $0) }))), Member("p", .Text(value: pattern)),
+    ])
+    let literal = try JsonPath("$.s[?\(function)(@, \(written))]").query(document).map({ $0.string! })
+    assertEqual(try JsonPath("$.s[?\(function)(@, $.p)]").query(document).map({ $0.string! }), literal)
+    return literal
+}
+
+/// A pattern that is not of RFC 9485's grammar matches nothing, though it is
+/// well formed with the group around it, or as another regular expression.
+@test(arguments: [
+    "a)|(b", ")(", "a)", "(a", "a(?i)B", "(?:a)", "a*?", "a++", "a**", "a{1}{1}", "a{1}?", "*a", "|*", "(+a)", "a{,2}", "a{", "a{x}", "a{1", "a{1,2", "a}", "a]",
+    "[", "[]", "[^]", "[a", "[a-", "[a-b-c]", "[[a]", "[a-[b]]", "[\\d]", "\\d", "\\w", "\\b", "\\A", "\\1", "\\", "\\a", "\\$", "\\/", "[a\\", "\\p", "\\p{", "\\p{L", "\\p{Lx}",
+    "\\p{X}", "\\p{}", "\\pL", "\\p{Greek}", "[a-\\p{L}]",
+])
+fn aPatternThatIsNoIRegexpMatchesNothing(_ pattern: String) throws {
+    let subjects = ["", "a", "ab", "aB", "aa", "b", "1", "xxb", "axxx", "-", "[", "]", pattern]
+    assertEqual(try found("match", pattern, subjects), [])
+    assertEqual(try found("search", pattern, subjects), [])
+}
+
+@test(arguments: [
+    ("", [""]), ("a|b", ["a", "b"]), ("|a", ["", "a"]), ("(a|b)+", ["a", "b", "ab", "aa"]), ("()", [""]), ("a{2}", ["aa"]), ("a{1,}", ["a", "aa"]),
+    ("a{0,1}", ["", "a"]), ("[^a]", ["b", "é", "-", "$", ",", "&"]), ("[-a]", ["a", "-"]), ("[a-]", ["a", "-"]), ("[^-a]", ["b", "é", "$", ",", "&"]), ("[--]", ["-"]),
+    ("[a&&b]", ["a", "b", "&"]), ("[a~~,]", ["a", ","]), ("[\\-\\]b]", ["b", "-"]), ("[à-ü]", ["é"]), ("\\p{Ll}", ["a", "b", "é"]), ("\\P{L}", ["-", "$", ",", "&"]), ("[\\p{Pd}\\p{Sc}]", ["-", "$"]),
+    ("^a$", ["a"]), ("\\-", ["-"]), ("[$-,]", ["$", ",", "&"]), ("[^\\p{L}-]", ["$", ",", "&"]),
+])
+fn anIRegexpMatches(_ pattern: String, _ wanted: String[]) throws {
+    assertEqual(try found("match", pattern, ["", "a", "b", "ab", "aa", "é", "-", "$", ",", "&"]), wanted)
+}
+
+/// Each category the RFC names is one of the library's.
+@test
+fn eachCategoryOfAnIRegexpIsKnown() throws {
+    let text = "aAǅʰª\u{301}\u{903}\u{20DD}1Ⅷ²_-()«»!  \u{2028}\u{2029}+$^©\u{1}\u{AD}\u{E000}\u{378}"
+    let all = text.map({ (c) in String.fromChar(c) }).toArray()
+    var seen = 0
+    for (major, minors) in [("L", "lmotu"), ("M", "cen"), ("N", "dlo"), ("P", "cdefios"), ("Z", "lps"), ("S", "ckmo"), ("C", "cfno")] {
+        let whole = try found("match", "\\p{\(major)}", all)
+        var parts = 0
+        for minor in minors {
+            let matched = try found("match", "\\p{\(major)\(minor)}", all)
+            expect(!matched.isEmpty, "\(major)\(minor)")
+            parts += matched.count
+        }
+
+        assertEqual(parts, whole.count, major)
+        seen += parts
+    }
+
+    assertEqual(seen, all.count)
+}
+
+/// Nested as deep as a document may have it, it is still only a pattern.
+@test
+fn aPatternOfManyGroupsEnds() throws {
+    let deep = "(".repeated(200_000)
+    assertEqual(try found("match", deep, ["a"]), [])
+    assertEqual(try found("match", deep + ")".repeated(200_001), ["a"]), [])
+}

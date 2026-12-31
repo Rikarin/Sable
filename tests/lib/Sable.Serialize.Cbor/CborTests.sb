@@ -1,6 +1,7 @@
 module CborTests
 
 import Sable.Collections
+import Sable.Math
 import Sable.Serialize
 import Sable.Serialize.Cbor
 import Sable.Serialize.Json
@@ -436,7 +437,7 @@ fn decodersSayWhereAndWhatIsWrong() throws {
     expect(root.kind == .Map && !root.isNull && !root.isMissing && root.tags.isEmpty)
     assertEqual(root.field("a").element(1).path, "$.a[1]")
     expect(root.field("a").element(2).isMissing && root.field("a").element(-1).isMissing && root.element(0).isMissing)
-    expect(root.hasField("a") && !root.hasField("c") && !root.hasField("5") && !root.field("a").hasField("a"))
+    expect(root.hasField("a") && !root.hasField("c") && root.hasField("5") && !root.field("a").hasField("a"))
     expect(!root.excluding(["a"]).hasField("a"))
     assertEqual(try root.excluding(["a"]).excluding(["5"]).decodeMap().count, 1)
     assertEqual(try CborDecoder.parse(bytes("9f010203ff")).count, 3)
@@ -816,4 +817,145 @@ fn aTaggedBignumIsItsIntegerInJson(_ tag: U64, _ text: String) throws {
 fn aKeyOfBytesHasNoTextInJson() {
     let map = CborValue.Map(entries: [CborEntry { key: .Bytes(value: [1]), value: .Null }])
     expect((try? Json.encode(map)) == none)
+}
+
+// Conformances written by hand that write nothing, or two values.
+struct Nothing: Serializable {
+    fn encode<E: Encoder>(to encoder: E) throws(SerializeError) { }
+    static fn decode<D: Decoder>(from decoder: D) throws(SerializeError) -> Nothing { return Nothing() }
+}
+
+struct Two: Serializable {
+    var a: Int
+    var b: Int
+
+    fn encode<E: Encoder>(to encoder: E) throws(SerializeError) {
+        try encoder.encodeInt(a)
+        try encoder.encodeInt(b)
+    }
+
+    static fn decode<D: Decoder>(from decoder: D) throws(SerializeError) -> Two { return Two { a: 0, b: 0 } }
+}
+
+@test
+fn aTypeWritesOneValue() throws {
+    expectThrows(saying: "$: the type's 'encode' wrote 0 values, not one") { _ = try Cbor.encode(Nothing()) }
+    expectThrows(saying: "$: the type's 'encode' wrote 2 values, not one") { _ = try Cbor.encode(Two { a: 1, b: 2 }) }
+
+    // One value after another is what an encoder alone may write.
+    let encoder = CborEncoder()
+    try Two { a: 1, b: 2 }.encode(to: encoder)
+    expect(try encoder.bytes() == [1, 2])
+    expect(try CborEncoder().bytes().isEmpty)
+}
+
+@test
+fn whatIsToBeFlattenedHasToFollow() throws {
+    let encoder = CborEncoder()
+    try encoder.flattenNext()
+    expectThrows(saying: "$: what was to be flattened was not written") { _ = try encoder.bytes() }
+    let inner = CborEncoder()
+    try inner.beginMap(count: none)
+    try inner.flattenNext()
+    try inner.endMap()
+    expectThrows(saying: "$: what was to be flattened was not written") { _ = try inner.bytes() }
+}
+
+// An error of an end leaves the array or the map open: no bytes are given
+// that no reader takes.
+@test
+fn anArrayOrAMapEndedWrongIsNoDocument() throws {
+    let sequence = CborEncoder()
+    try sequence.beginSequence(count: 2)
+    try sequence.encodeNull()
+    for _ in 0..<2 {
+        expectThrows(saying: "$: 2 elements were declared and 1 written") { try sequence.endSequence() }
+        expectThrows(saying: "$: an array or a map was begun and not ended") { _ = try sequence.bytes() }
+    }
+
+    // The element that was missing makes it one.
+    try sequence.encodeNull()
+    try sequence.endSequence()
+    expect(try sequence.bytes() == [0x82, 0xF6, 0xF6])
+
+    let map = CborEncoder()
+    try map.beginSequence(count: 1)
+    try map.beginMap(count: 1)
+    expectThrows(saying: "$[0]: 1 entries were declared and 0 written") { try map.endMap() }
+    expectThrows(SerializeError.self) { _ = try map.bytes() }
+    try map.encodeKey("a")
+    expectThrows(saying: "$[0]: a key was written without its value") { try map.endMap() }
+    expectThrows(SerializeError.self) { try map.endSequence() }
+    expectThrows(SerializeError.self) { _ = try map.bytes() }
+    expectThrows(saying: "$[0].a: CBOR has no array or map of -1") { try map.beginSequence(count: -1) }
+    try map.encodeNull()
+    try map.endMap()
+    try map.endSequence()
+    expect(Hex.encode(try map.bytes()) == "81a16161f6")
+}
+
+@test(arguments: [CborConformance.Strict, .Deterministic])
+fn aMapWithAKeyTwiceIsNoDocument(_ conformance: CborConformance) throws {
+    let encoder = CborEncoder(conformance: conformance)
+    try encoder.beginMap(count: 2)
+    for _ in 0..<2 {
+        try encoder.encodeInt(1)
+        try encoder.encodeInt(2)
+    }
+
+    expectThrows(saying: "$: a map has the same key twice") { try encoder.endMap() }
+    expectThrows(SerializeError.self) { _ = try encoder.bytes() }
+}
+
+// A fraction that rounds to a second is one.
+@test(arguments: [("c1fbbc00000000000000", 0, 0), ("c1fb8000000000000000", 0, 0), ("c1f98000", 0, 0), ("c1fbbfb0000000000000", -1, 937500000), ("c1fbbff0000000000001", -2, 999999999)])
+fn aMomentHasNoWholeSecondOfNanoseconds(_ hex: String, _ seconds: Int, _ nanoseconds: Int) throws {
+    let moment = try CborDecoder.parse(bytes(hex)).decodeTimestamp()
+    expect(moment == UtcDateTime { secondsSinceEpoch: seconds, nanosecond: nanoseconds }, "\(moment.secondsSinceEpoch) \(moment.nanosecond)")
+}
+
+@test
+fn anIntegerIsTheNearestFloat() throws {
+    for i in 0..<200 {
+        let n = -9007199254740892 - i
+        expect(try Cbor.decode(F64.self, from: try Cbor.encode(n)) == F64(n), "\(n)")
+        expect(try Cbor.decode(F64.self, from: try Cbor.encode(-n)) == F64(-n), "\(-n)")
+    }
+
+    expect(try Cbor.decode(F64.self, from: bytes("3bffffffffffffffff")) == -18446744073709551616.0)
+}
+
+// Around the halves between two floats, both signs and however many zeros
+// are before them.
+@test(arguments: [
+    "18446744073709553665", "18446744073709553664", "18446744073709553663", "18446744073709557760", "18446744073709557759", "18446744073709557761",
+    "340282366920938463463374607431768211455", "340282366920938425684442744474606501888", "340282366920938425684442744474606501889", "9007199254740993", "1", "0",
+])
+fn aBignumIsTheNearestFloat(_ digits: String) throws {
+    let value = try BigInt.parse(digits)
+    let magnitude = value.toBytes(.Big)
+    for zeros in [0, 1, 9] {
+        let encoder = CborEncoder()
+        try encoder.encodeTag(2)
+        try encoder.encodeBytes(Hex.decode("00".repeated(zeros) + Hex.encode(magnitude)))
+        expect(try CborDecoder.parse(try encoder.bytes()).decodeFloat() == digits.toF64()!, "\(digits)")
+    }
+
+    if value > BigInt(0) {
+        let encoder = CborEncoder()
+        try encoder.encodeTag(3)
+        try encoder.encodeBytes((value - BigInt(1)).toBytes(.Big))
+        expect(try CborDecoder.parse(try encoder.bytes()).decodeFloat() == -digits.toF64()!, "-\(digits)")
+    }
+}
+
+// The greatest F64's integer, 2^1024 - 2^971, and what is past it.
+@test
+fn aBignumPastAFloatIsOutOfRange() throws {
+    let greatest = "c25880fffffffffffff8" + "00".repeated(121)
+    expect(try CborDecoder.parse(bytes(greatest)).decodeFloat() == 1.7976931348623157e308)
+    let past = ["c25880fffffffffffffc" + "00".repeated(121), "c2588101" + "00".repeated(128), "c35880" + "ff".repeated(128)]
+    for hex in past {
+        expectThrows(saying: "$: the bignum is out of range") { _ = try CborDecoder.parse(bytes(hex)).decodeFloat() }
+    }
 }

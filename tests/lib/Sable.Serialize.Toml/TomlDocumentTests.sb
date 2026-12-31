@@ -3,6 +3,7 @@ module TomlDocumentTests
 import Sable.Serialize
 import Sable.Serialize.Toml
 import Sable.Testing
+import Sable.Time
 
 // The text after the edit, or the error it threw with the text unchanged.
 fn edited(_ text: String, _ edit: (inout TomlDocument) throws(SerializeError) -> Void) -> String {
@@ -99,7 +100,7 @@ fn valuesAreFoundByPath() throws {
     expect(document.get(["dependencies", "image", "features", "0"])! == .Text(value: "png"))
     expect(document.get(["bin", "1", "options", "fast"])! == .Bool(value: true))
     assertEqual(document.get([])!.table!.keys, ["package", "dependencies", "bin"])
-    for path in [["x"], ["bin", "2"], ["bin", "-1"], ["bin", "name"], ["package", "name", "x"]] as String[][] {
+    for path in [["x"], ["bin", "2"], ["bin", "-1"], ["bin", "+1"], ["bin", "01"], ["bin", "00"], ["bin", ""], ["bin", "name"], ["package", "name", "x"]] as String[][] {
         require(document.get(path) == none && document.position(path) == none)
     }
 
@@ -178,13 +179,13 @@ fn settingATableOfLinesTakesThemOutFirst() {
     assertEqual(setting("[a]\nx = 1\n[a.b]\ny = 2\n[c]\nz = 3\n", ["a"], one), "a = 1\n\n[c]\nz = 3\n")
     assertEqual(setting("a.b = 1\na.c = 2\nd = 3\n", ["a"], one), "d = 3\na = 1\n")
     assertEqual(setting("[[a]]\n[[a]]\n[b]\n", ["a"], .Array(items: [])), "a = []\n\n[b]\n")
-    expect(setting("[[a]]\n[[a]]\n", ["a", "0"], one).hasPrefix("error: $.a.0: is a table under its own header"))
+    expect(setting("[[a]]\n[[a]]\n", ["a", "0"], one).hasPrefix("error: $.a[0]: is a table under its own header"))
 }
 
 @test(arguments: [
     ("a = 1", ["a", "b"], "error: $.a: is an integer, not a table"),
     ("a = [1]", ["a", "1"], "error: $.a: is an array, not a table"),
-    ("a = [{b = [1]}]", ["a", "0", "b", "x", "y"], "error: $.a.0.b: is an array, not a table"),
+    ("a = [{b = [1]}]", ["a", "0", "b", "x", "y"], "error: $.a[0].b: is an array, not a table"),
     ("", [], "error: $: the document itself cannot be set"),
 ])
 fn settingRefusesWhatCannotBe(_ text: String, _ path: String[], _ after: String) {
@@ -420,4 +421,53 @@ fn aTableSetOverOneOfManyLinesIsWrittenIntoThem(_ text: String, _ path: String[]
 ])
 fn aNewTableIsASectionAtTheEnd(_ text: String, _ path: String[], _ values: String, _ after: String) {
     assertEqual(setting(text, path, table(values)), after)
+}
+
+@test(arguments: [
+    // A comment and no item: the item goes under it.
+    ("a = [\n  # none yet\n]\n", "a = [\n  # none yet\n    1\n]\n"),
+    ("a = [ # none yet\n]\n", "a = [ # none yet\n    1\n]\n"),
+    ("a = [\n]\n", "a = [\n    1\n]\n"),
+    ("a = [ ]", "a = [1]"),
+    // The last comma is after a comment, or there is none after it.
+    ("a = [\n  1 # one\n  , 2 # two\n  ,\n]\n", "a = [\n  1 # one\n  , 2 # two\n  ,\n  1,\n]\n"),
+    ("a = [\n  1 # one, two\n]\n", "a = [\n  1, # one, two\n  1\n]\n"),
+])
+fn appendingKeepsTheCommentsOfAnArray(_ text: String, _ after: String) {
+    assertEqual(appending(text, ["a"], one), after)
+}
+
+@test(arguments: [
+    "#\na = 1\n", "# x\n#\na = 1\n", "# x\n#\n# y\na = 1\n", "#\n#\na = 1\n", "#\n# x\na = 1\n", "a = 1\n", "# x\r\n#\r\na = 1\r\n",
+])
+fn aCommentSetAgainIsTheSame(_ text: String) throws {
+    assertEqual(above(text, ["a"], (try TomlDocument.parse(text)).comment(["a"])), text)
+}
+
+@test
+fn anEmptyCommentIsOneAndNoneIsNot() {
+    assertEqual(above("a = 1\n", ["a"], ""), "#\na = 1\n")
+    assertEqual(above("# x\na = 1\n", ["a"], none), "a = 1\n")
+    assertEqual(above("a = 1\n", ["a"], "x\r\ny"), "# x\n# y\na = 1\n")
+}
+
+@test
+fn aStepIntoAnArrayIsNamedByItsIndex() {
+    assertEqual(setting("a = [[1], 2]", ["a", "0", "b"], one), "error: $.a[0]: is an array, not a table")
+    assertEqual(setting("a = [5, 6]", ["a", "+1"], one), "error: $.a: is an array, not a table")
+    assertEqual(appending("a = [{ '0' = 1 }]", ["a", "0", "0"], one), "error: $.a[0]['0']: is an integer, not an array")
+}
+
+@test(arguments: [20, 86400, -86400, 93599])
+fn settingAnOffsetTomlHasNotIsRefused(_ seconds: Int) {
+    let local = LocalDateTime(date: Date.of(year: 2026, month: 1, day: 2)!, time: TimeOfDay.of(hour: 3, minute: 4)!)
+    let value = TomlValue.OffsetDateTime(value: local.withOffset(UtcOffset.of(seconds: seconds)!))
+    expect(setting("a = 1", ["a"], value).hasPrefix("error: $.a: TOML has no offset "))
+}
+
+// Each table's end is the next one's start, found without a walk over all.
+@test
+fn everySectionOfALongArrayIsTakenOut() {
+    let many = "# one\n[[a]]\nx = 1\n".repeated(3000)
+    assertEqual(removing("y = 1\n\n" + many + "\n# b\n[b]\n" + many.replacing("[[a]]", with: "[[c]]"), ["a"]), "y = 1\n\n# b\n[b]\n" + many.replacing("[[a]]", with: "[[c]]"))
 }

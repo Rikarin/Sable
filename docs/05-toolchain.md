@@ -2959,7 +2959,8 @@ end-to-end set, every file of `tests/compiler`, every module's tests and doc
 examples, and every platform's job; otherwise the files of `tests/compiler`
 `tools/affected-tests.py` maps the change to (among them each with a case
 that names a changed file, `{root}/<path>` or `//@ files:`, or a directory it
-is in: a change to `lib/` runs the cases that check and lint `lib/`), the modules the selection in
+is in: a change to `lib/` runs the cases that check and lint `lib/`; and for
+a Markdown file with a `sable` block the one that parses every such block), the modules the selection in
 `lib/` reaches, the compiler's unit tests when the selection in `compiler/`
 has one (or the change reaches a module the compiler imports), and each
 platform's job (WASI, iOS, Android, the cross-builds, ThreadSanitizer,

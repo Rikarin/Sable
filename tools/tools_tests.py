@@ -296,6 +296,13 @@ class WhatAChangeRuns(unittest.TestCase):
             self.assertEqual(affected_tests.main(), 0)
         return said.getvalue(), commands
 
+    def test_markdown_is_run_or_said(self):
+        said, _ = self.ran("--files", "docs/05-toolchain.md")
+        self.assertRegex(said, r"syntax/roundtrip-corpus\.sb +<- docs/05-toolchain\.md")
+        said, _ = self.ran("--files", "AGENTS.md")
+        self.assertIn("Nothing to run: no test here is mapped to the change.", said)
+        self.assertIn("  AGENTS.md: nothing here maps it to tests", said)
+
     def test_every_step_tests_the_checkouts_library(self):
         _, commands = self.ran("--files", "lib/Sable.Mediator/Mediator.sb", "--run")
         self.assertTrue(any("tests/lib/Sable.Mediator" in command for command, _ in commands))

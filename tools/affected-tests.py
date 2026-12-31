@@ -47,8 +47,11 @@ and new files. Each changed file is mapped to what tests it:
   '//@ files:', itself, by a directory it is in or by a pattern, to that
   case's file (#4196); but for the cases marked nightly and the one that
   reads every file of the repository to test the parser;
-- docs, the spec, examples, benchmarks and the syntax's sources to the test
-  files that check them.
+- a Markdown file with a ```sable block to the test file that parses each
+  such block of the repository, and docs/diagnostics/ to the one that runs its
+  examples;
+- examples, benchmarks, the debuggers' formatters, the tests' own programs and
+  the syntax's sources to the test files that check them (PATH_TESTS).
 
 `--benchmarks` prints instead the benchmarks (benchmarks/library/ and
 programs/) the change can reach, which tools/bench/compare.py --base times
@@ -63,8 +66,8 @@ else the release one's). They test this checkout's lib/ and runtime/, not
 the copies the `sable` was built with: SABLE_LIBRARY_SOURCE is set to the
 checkout, unless it is set already. The plan is a floor, not a ceiling: AGENTS.md still
 asks for every test whose expected text a change alters (grep tests/ for the
-old text), and CI runs the rest. A file nothing maps is listed, so it is
-seen rather than skipped. Runs under `nice`, one after another; exits 1 if
+old text), and CI runs the rest. A file nothing maps is listed, a Markdown file
+too, so it is seen rather than skipped. Runs under `nice`, one after another; exits 1 if
 anything fails.
 """
 
@@ -331,6 +334,16 @@ def library_selection(base: str | None) -> dict[str, set[str]] | None:
     return reached
 
 
+# Parses every ```sable block of the repository's Markdown.
+MARKDOWN_BLOCKS = "syntax/roundtrip-corpus.sb"
+
+
+def has_sable_block(file: str) -> bool:
+    """Whether the Markdown file, as it is now, has a ```sable block."""
+    path = ROOT / file
+    return path.is_file() and re.search(r"^\s*```sable", path.read_text(encoding="utf-8", errors="replace"), re.M) is not None
+
+
 class Plan:
     def __init__(self) -> None:
         self.unit_tests: dict[str, set[str]] = defaultdict(set)  # a test module of compiler/tests, or EVERY_UNIT_TEST
@@ -422,6 +435,9 @@ def plan_for(files: list[str], index: Index, selection: dict[str, set[str]] | No
         for test in index.naming(f):
             plan.add_test(test, f)
             mapped = True
+        if f.endswith(".md") and has_sable_block(f):
+            plan.add_test(MARKDOWN_BLOCKS, f)
+            mapped = True
         if f.startswith(SYNTAX_SOURCES):
             plan.generated = True
 
@@ -491,7 +507,7 @@ def plan_for(files: list[str], index: Index, selection: dict[str, set[str]] | No
 
         if f in ("tools/stdlib-coverage.sh", "tools/stdlib-coverage.thresholds"):
             mapped = True   # checked by the coverage runs the plan has, if any
-        if not mapped and not f.endswith(".md"):
+        if not mapped:
             plan.unmapped.append(f"{f}: nothing here maps it to tests")
     if end_to_end:
         why = end_to_end if isinstance(end_to_end, str) else "the compiler's code generator changed"
@@ -590,6 +606,8 @@ def show(plan: Plan, modes: list[str]) -> None:
         section("Generated:     sable run tools/syntax/generate.sb -- --check")
     if plan.fmt:
         section("Formatting:    sable fmt --check")
+    if not (plan.tests or plan.unit_tests or plan.modules or plan.importers or plan.docs or plan.coverage or plan.generated or plan.fmt):
+        section("Nothing to run: no test here is mapped to the change.")
     if plan.unmapped:
         section("Not mapped, or not checked here:")
         for line in plan.unmapped:

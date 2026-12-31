@@ -5936,7 +5936,8 @@ known only as `any Request`.
     distributed cache lost is not known to be that of the entries, so these
     are gone, and a tag is given a new stamp as an entry of it is next made
     or set. An entry with tags asks for their stamps before it is made or
-    set, and as it is read from there, one read a tag. In memory each entry
+    set, and as it is read from there, one read a tag, all under way at a
+    time. In memory each entry
     holds its tags, and compares stamps without a lock; a tag that no entry
     holds is forgotten.
   - What is read from the distributed cache stays in memory no longer than

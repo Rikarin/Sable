@@ -25,7 +25,7 @@ import Sable.Time
 /// What is being made while its key is removed or set, or one of its tags
 /// removed, was made of what was there before: those who asked for it
 /// before get it, and it is not kept, so that whoever asks after a removal
-/// returned gets what is made after it.
+/// returned gets what is made after it, once for all of them.
 ///
 /// Memory keeps what it read from the distributed cache no longer than that
 /// would by its `expiresAfter`, which is written with the entry as a moment:
@@ -139,7 +139,8 @@ public final class HybridCache {
     /// the options say; one that is read stays in memory no longer than they
     /// say either. Made or read once, however many ask at a time: what the
     /// closure throws, they all do. What the distributed cache holds that is
-    /// not a `T`, or not a value at all, is made again.
+    /// not a `T`, or not a value at all, is made again; so is what was being
+    /// made for the key and turns out to be no `T`, once for all who want one.
     ///
     /// It is made in a task of its own, with the task-locals of the first who
     /// asked: a caller that is canceled ends its own wait, with
@@ -192,27 +193,31 @@ public final class HybridCache {
         _ said: @escaping @Sendable (Made) -> (T, CacheEntryOptions?)
     ) throws -> T {
         // Who is canceled already starts nothing.
-        try Task.checkCancellation()
-        let (flight, reply, isOwn) = state.withLock { (held: inout HybridState) in
-            if let flight = held.flights[key], let reply = flight.join() {
-                return (flight, reply, false)
+        while true {
+            try Task.checkCancellation()
+            let (flight, reply, isOwn) = state.withLock { (held: inout HybridState) in
+                // One whose tag has been removed since is of what was there
+                // before: it goes on for those who wait for it.
+                if let flying = held.flights[key], flying.stamps.allSatisfy({ $0.isGood }), let reply = flying.flight.join() {
+                    return (flying.flight, reply, false)
+                }
+
+                let flight = SharedFlight<HybridEntry>()
+                held.flights[key] = HybridFlight { flight: flight, stamps: [] }
+                return (flight, flight.join()!, true)
             }
 
-            let flight = SharedFlight<HybridEntry>()
-            held.flights[key] = flight
-            return (flight, flight.join()!, true)
-        }
+            if isOwn {
+                flight.start { await self.fly(key, flight, tags, options, make, said) }
+                return (try await flight.value(reply)).value as! T
+            }
 
-        if isOwn {
-            flight.start { await self.fly(key, flight, tags, options, make, said) }
-            return (try await flight.value(reply)).value as! T
+            // Asked for before any removal that made it old. One of another
+            // type is as none: who wants this one makes it together.
+            if let found = (try await flight.value(reply)).value as? T {
+                return found
+            }
         }
-
-        if let found = fresh(try await flight.value(reply), T.self) {
-            return found
-        }
-
-        return said(try await make()).0
     }
 
     // The value read or made, and those who wait told: the flight's work.
@@ -248,7 +253,7 @@ public final class HybridCache {
         var shared = self.shared
         if let distributed = shared {
             do {
-                if let bytes = try await distributed.get(key), let (entry, expires) = try await decoded(bytes, T.self, distributed) {
+                if let bytes = try await distributed.get(key), let (entry, expires) = try await decoded(bytes, T.self, distributed), hold(key, flight, entry.stamps) {
                     keep(key, flight, entry, options, until: expires)
                     return entry
                 }
@@ -259,15 +264,18 @@ public final class HybridCache {
         }
 
         // The tags as they are before it is made: one removed meanwhile
-        // makes it old.
+        // makes it old. One removed before they were held is asked for again,
+        // as who asked since waits for this flight.
         var stamps: HybridStamp[] = []
-        do {
-            stamps = try await self.stamps(of: tags, shared)
-        } catch {
-            try goOn(without: error)
-            shared = none
-            stamps = try await self.stamps(of: tags, none)
-        }
+        repeat {
+            do {
+                stamps = try await self.stamps(of: tags, shared)
+            } catch {
+                try goOn(without: error)
+                shared = none
+                stamps = try await self.stamps(of: tags, none)
+            }
+        } while !hold(key, flight, stamps)
 
         let (value, lasts) = said(try await make())
         let entry = HybridEntry(value: value, stamps: stamps)
@@ -285,8 +293,10 @@ public final class HybridCache {
             try goOn(without: error)
         }
 
-        // Removed as it was being set, it may have been set after.
-        if !isCurrent(key, flight) {
+        // Removed as it was being set, it may have been set after. One whose
+        // tag was removed is old wherever it is, and what is there may be the
+        // one made since.
+        if !isCurrent(key, flight) && entry.isGood {
             local.remove(key)
             do {
                 try await shared?.remove(key)
@@ -353,7 +363,7 @@ public final class HybridCache {
         // the old one from the distributed cache.
         let flight = SharedFlight<HybridEntry>()
         flight.land(.Ok(entry))
-        state.withLock { (held: inout HybridState) in held.flights[key] = flight }
+        state.withLock { (held: inout HybridState) in held.flights[key] = HybridFlight { flight: flight, stamps: entry.stamps } }
         defer {
             landed(key, flight)
         }
@@ -433,28 +443,61 @@ public final class HybridCache {
     // for. Where the distributed cache has none for a tag, or an older one
     // than is known here, as it may have lost it, it is given a new one.
     async fn stamps(of tags: String[], _ distributed: (any DistributedCache)?) throws -> HybridStamp[] {
-        var all: HybridStamp[] = []
-        for name in tags {
-            let tag = self.tag(name)
-            if let distributed = distributed {
-                let before = tag.nonce()
-                let theirs = CacheStamp.of(try await distributed.get(tag.key))
-                let (nonce, made) = tag.hear(theirs, before, at: moment(), renews: true)
-                if let made = made {
-                    defer {
-                        tag.end()
-                    }
-
-                    try await distributed.set(tag.key, made.bytes, options: CacheEntryOptions())
-                }
-
-                all.append(HybridStamp(tag: tag, nonce: nonce))
-            } else {
-                all.append(HybridStamp(tag: tag, nonce: tag.known(at: moment())))
+        guard let distributed = distributed else {
+            return tags.map { name in
+                let tag = self.tag(name)
+                return HybridStamp(tag: tag, nonce: tag.known(at: moment()))
             }
         }
 
-        return all
+        return try await ask(tags) { tag in
+            let before = tag.nonce()
+            let theirs = CacheStamp.of(try await distributed.get(tag.key))
+            let (nonce, made) = tag.hear(theirs, before, at: self.moment(), renews: true)
+            if let made = made {
+                defer {
+                    tag.end()
+                }
+
+                try await distributed.set(tag.key, made.bytes, options: CacheEntryOptions())
+            }
+
+            return HybridStamp(tag: tag, nonce: nonce)
+        }
+    }
+
+    // What the closure asks the distributed cache for of each tag, in their
+    // order: of all at once, so that together they take one round trip; but
+    // of so many at most, as an entry read there may name any number.
+    async fn ask(_ names: String[], _ one: @escaping @Sendable async (CacheTag) throws -> HybridStamp) throws -> HybridStamp[] {
+        let tags = names.map { self.tag($0) }
+        if tags.count == 1 {
+            return [try await one(tags[0])]
+        }
+
+        if tags.isEmpty {
+            return []
+        }
+
+        return try await withThrowingTaskGroup(of: (Int, HybridStamp).self) { group in
+            var all = HybridStamp?[](repeating: none, count: tags.count)
+            var asked = 0
+            while asked < tags.count {
+                if asked >= mostAsked, let (i, stamp) = try await group.next() {
+                    all[i] = stamp
+                }
+
+                let (i, tag) = (asked, tags[asked])
+                group.spawn { (i, try await one(tag)) }
+                asked += 1
+            }
+
+            while let (i, stamp) = try await group.next() {
+                all[i] = stamp
+            }
+
+            return all.map { $0! }
+        }
     }
 
     // What is being made for the key is no longer what it is to have: who
@@ -467,12 +510,29 @@ public final class HybridCache {
 
     // Whether what the flight makes is still what the key is to have.
     fn isCurrent(_ key: String, _ flight: SharedFlight<HybridEntry>) -> Bool {
-        return state.withLock { (held: inout HybridState) in held.flights[key] === flight }
+        return state.withLock { (held: inout HybridState) in held.flights[key]?.flight === flight }
+    }
+
+    // The stamps that what the flight makes is good for, for those who ask
+    // from now on to see one that is no more; false, with nothing held, if
+    // one is not already.
+    fn hold(_ key: String, _ flight: SharedFlight<HybridEntry>, _ stamps: HybridStamp[]) -> Bool {
+        return state.withLock { (held: inout HybridState) in
+            if !stamps.allSatisfy({ $0.isGood }) {
+                return false
+            }
+
+            if !stamps.isEmpty && held.flights[key]?.flight === flight {
+                held.flights[key] = HybridFlight { flight: flight, stamps: stamps }
+            }
+
+            return true
+        }
     }
 
     fn landed(_ key: String, _ flight: SharedFlight<HybridEntry>) {
         state.withLock { (held: inout HybridState) in
-            if held.flights[key] === flight {
+            if held.flights[key]?.flight === flight {
                 held.flights.remove(key)
             }
         }
@@ -485,17 +545,15 @@ public final class HybridCache {
             return none
         }
 
-        var stamps: HybridStamp[] = []
-        for (i, name) in names.enumerated() {
-            let tag = self.tag(name)
+        let stamps = try await ask(names) { tag in
             let before = tag.nonce()
             let theirs = CacheStamp.of(try await distributed.get(tag.key))
-            let nonce = tag.hear(theirs, before, at: moment(), renews: false).0
-            if nonce == 0 || nonce != nonces[i] {
-                return none
-            }
+            return HybridStamp(tag: tag, nonce: tag.hear(theirs, before, at: self.moment(), renews: false).0)
+        }
 
-            stamps.append(HybridStamp(tag: tag, nonce: nonces[i]))
+        // 0 is that of a tag with no good stamp there.
+        for (stamp, nonce) in zip(stamps, nonces) where stamp.nonce == 0 || stamp.nonce != nonce {
+            return none
         }
 
         return (HybridEntry(value: value, stamps: stamps), expires)
@@ -593,8 +651,18 @@ public final class HybridCache {
 // The number of the entries' format: 0 began those before there was one.
 const format: U8 = 2
 
+// How many tags' stamps are asked for at a time.
+const mostAsked = 64
+
+// What is being made for a key, and the stamps of its tags that it is good
+// for, once they are known.
+struct HybridFlight {
+    let flight: SharedFlight<HybridEntry>
+    let stamps: HybridStamp[]
+}
+
 struct HybridState {
-    var flights: [String: SharedFlight<HybridEntry>] = [:]
+    var flights: [String: HybridFlight] = [:]
 
     // The tags in use, and those that were until these are so many.
     var tags: [String: HeldTag] = [:]

@@ -3177,7 +3177,9 @@ fingerprint)`, where the fingerprint is the unit's content and the interfaces
 of the units it depends on. An interface is a hash of each file's public
 surface —
 declarations, signatures and the bodies other units lower (generic
-functions, `const fn`s, defaults). Each unit's is written to a binary
+functions, `const fn`s, a subscript's `modify`, defaults); the body of an
+ordinary function, or of the `get` or `set` of a property or a subscript, is no
+part of it. Each unit's is written to a binary
 `.sbi` in `cache/interfaces/`, keyed by the unit's content (`SBI`, a
 version, the payload and its SHA-256; one of another version, cut short or
 corrupt is worked out again): each file's fingerprint, its extensions'

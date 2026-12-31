@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The terminal of a `build`, `check`, `test` or `bench` task shows letters outside ASCII whole.
 - A task's run replaces in Problems what that task listed, and no other: a `sable test` that ends well
   leaves the errors of the `sable build` before it.
 - Debugging a test leaves nothing in the temporary directory: its harness is removed when the last

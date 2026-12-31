@@ -1943,3 +1943,20 @@ test("a task's run replaces what that task listed, and leaves what another liste
   run("build");
   assert.equal(recorded.diagnostics.get("sable build").size, 0);
 });
+
+test("a task's terminal shows the letters outside ASCII whole, wherever a read ends", async () => {
+  // An odd byte first, so that a read of an even length ends inside a letter.
+  const root = tree({ "check": 'process.stdout.write("a" + "é".repeat(200000)); process.stderr.write("b" + "ü".repeat(200000));' });
+  const { modules } = load({ folders: [] });
+  modules.build.register(context(os.tmpdir()));
+  const terminal = await modules.build.execution(process.execPath, ["check"], root).callback();
+  let shown = "";
+  terminal.onDidWrite((text) => (shown += text));
+  await new Promise((resolve) => {
+    terminal.onDidClose(resolve);
+    terminal.open();
+  });
+  assert.equal(shown.split("\uFFFD").length - 1, 0);
+  assert.equal(shown.split("é").length - 1, 200000);
+  assert.equal(shown.split("ü").length - 1, 200000);
+});

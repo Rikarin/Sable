@@ -227,15 +227,15 @@ function terminal(binary, args, cwd) {
     onDidClose: closed.event,
     open() {
       let output = "";
-      const show = (/** @type {Buffer} */ chunk) => {
-        const text = chunk.toString("utf8");
+      const show = (/** @type {string} */ text) => {
         output += text;
         written.fire(text.replace(/\r?\n/g, "\r\n"));
       };
       written.fire(`> ${[binary, ...args].join(" ")}\r\n`);
       child = cp.spawn(binary, args, { cwd, env: process.env });
-      child.stdout?.on("data", show);
-      child.stderr?.on("data", show);
+      // Each stream is decoded as a whole: a read may end inside a character.
+      child.stdout?.setEncoding("utf8").on("data", show);
+      child.stderr?.setEncoding("utf8").on("data", show);
       child.on("error", (error) => {
         written.fire(`${sable.notFound(error, cwd).message}\r\n`);
         closed.fire(1);

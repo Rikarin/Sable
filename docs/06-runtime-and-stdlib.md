@@ -8597,6 +8597,18 @@ is lost, and what it had changed is changed.
   readiness for files; IOCP needs a handle opened overlapped, and io_uring
   is yet to be measured against the pool). On WASI, with no thread to give it to, the job is done at once.
   (See docs/04, "Async, as implemented".)
+- Timers on Windows are as fine as the system's tick: a wait of 1 ms takes
+  15.8 ms (the median), as in .NET. They are kept so. A high-resolution
+  waitable timer waits 1.6 ms for it, and costs an idle program nothing, as
+  it is set only while a deadline is waited for. But a completion port takes
+  one only through calls of `ntdll` that are not documented
+  (`NtAssociateWaitCompletionPacket`), or from a thread more that two
+  switches lead through; it is set and taken back by two system calls more at
+  each wait with a deadline, of which a server has one for each read with a
+  limit; and a program that looks for something every millisecond would wake
+  640 times a second in place of 64 (2.5% of a processor in place of 0.5%).
+  Nothing in the library needs it: what paces QUIC's packets sends all that
+  came due while its timer was late (`QuicCongestion.pace`).
 - Tasks are heap-allocated with a growable stack segment chain; `async`
   functions are compiled to state machines so a suspended task costs only its
   live state, not a full stack. (As built: frames on a bump-allocated slab of

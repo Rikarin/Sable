@@ -13,8 +13,8 @@ import Sable.Time
 // datagrams that come (from its socket, or from its listener), and lets
 // the engine's timers go off; the application's calls change the engine
 // under a lock and wake that task. A call that must wait — for a stream's
-// bytes, for room to write, for the peer to allow a stream — waits for the
-// task's next turn and looks again.
+// bytes, for room to write, for the peer to allow a stream — waits for a
+// turn of the task that may have given it what it waits for, and looks again.
 
 /// What comes to a connection's task.
 union QuicInbound: Sendable {
@@ -68,7 +68,7 @@ struct StreamAborted {
 /// it to change.
 struct QuicShared {
     var engine: QuicEngine
-    var waiters: Oneshot<Bool>[] = []
+    var waiters: QuicWaiters = QuicWaiters()
 
     /// Those of `close`, which wait till the datagram that says so is sent.
     var closers: Oneshot<Bool>[] = []
@@ -89,6 +89,7 @@ struct QuicShared {
 
     init(_ engine: QuicEngine) {
         self.engine = engine
+        self.engine.notesChanges = true
     }
 
     /// The calls of `close` that wait for no more than what the engine has
@@ -101,15 +102,6 @@ struct QuicShared {
         let done = closers
         closers = []
         return done
-    }
-
-    /// Wakes every waiting call.
-    mutating fn wake() {
-        for waiter in waiters {
-            waiter.send(true)
-        }
-
-        waiters = []
     }
 }
 
@@ -339,7 +331,7 @@ public final class QuicConnection {
         let connection = QuicConnection(engine, socket: socket!, ownsSocket: true, listener: none, options: options.connection, ecnMark: Mutex(QuicConnection.socketReady(socket!)))
         connection.start(receiving: true)
         do {
-            _ = try await connection.waitUntil { engine in engine.isEstablished || engine.canSendEarlyData ? true : none }
+            _ = try await connection.waitUntil(.Handshake(orEarlyData: true)) { engine in engine.isEstablished || engine.canSendEarlyData ? true : none }
         } catch {
             connection.abandon()
             throw error
@@ -364,7 +356,7 @@ public final class QuicConnection {
     /// }
     /// ```
     public fn waitForHandshake() async throws(QuicError) {
-        _ = try await waitUntil { engine in engine.isEstablished ? true : none }
+        _ = try await waitUntil(.Handshake(orEarlyData: false)) { engine in engine.isEstablished ? true : none }
     }
 
     /// Whether the handshake is over: false on a connection that `connect`
@@ -442,7 +434,7 @@ public final class QuicConnection {
     /// A new stream, both ends' or this end's to send on alone, once the
     /// peer allows another. QuicError if the connection ends first.
     public fn openStream(bidirectional: Bool) async throws(QuicError) -> QuicStream {
-        let id = try await waitUntil { engine in try engine.openStream(bidirectional: bidirectional) }
+        let id = try await waitUntil(.Open(bidirectional: bidirectional)) { engine in try engine.openStream(bidirectional: bidirectional) }
         return QuicStream(self, id)
     }
 
@@ -450,7 +442,7 @@ public final class QuicConnection {
     /// for and 'stopped' says that there is no use in it, which is asked
     /// again at `recheck`.
     package fn openStream(bidirectional: Bool, unless stopped: () -> Bool) async throws(QuicError) -> QuicStream? {
-        let id = try await waitUntil { engine throws(QuicError) in
+        let id = try await waitUntil(.Open(bidirectional: bidirectional)) { engine throws(QuicError) in
             if let opened = try engine.openStream(bidirectional: bidirectional) {
                 return opened
             }
@@ -461,15 +453,16 @@ public final class QuicConnection {
         return id < 0 ? none : QuicStream(self, id)
     }
 
-    /// Has the calls that wait look again at what they wait for.
+    /// Has the calls that wait to open a stream look again at whether there
+    /// is use in it.
     package fn recheck() {
-        kick()
+        shared.withLock { $0.waiters.wakeOpening() }
     }
 
     /// The next stream the peer opened, once it has. QuicError if the
     /// connection ends first.
     public fn acceptStream() async throws(QuicError) -> QuicStream {
-        let id = try await waitUntil { engine in engine.acceptStream() }
+        let id = try await waitUntil(.Accept) { engine in engine.acceptStream() }
         return QuicStream(self, id)
     }
 
@@ -483,7 +476,7 @@ public final class QuicConnection {
 
     /// The next datagram the peer sent, once one comes.
     public fn receiveDatagram() async throws(QuicError) -> U8[] {
-        return try await waitUntil { engine in engine.receiveDatagram() }
+        return try await waitUntil(.Datagram) { engine in engine.receiveDatagram() }
     }
 
     /// The client moved to a new UDP socket of its own, as when its network
@@ -523,7 +516,7 @@ public final class QuicConnection {
 
         // One at a time: the socket another call gives up, or goes back to,
         // is not one to come from.
-        _ = try await waitUntil { (engine: inout QuicEngine) -> Bool? in
+        _ = try await waitUntil(.Migration) { (engine: inout QuicEngine) -> Bool? in
             if engine.isMigrating {
                 return none
             }
@@ -566,7 +559,7 @@ public final class QuicConnection {
         kick()
         var validated = false
         do {
-            validated = try await waitUntil { engine in engine.isPathValidated }
+            validated = try await waitUntil(.Path) { engine in engine.isPathValidated }
         } catch {
             // Its answer may have come since: it has moved then.
             let hasMoved = shared.withLock { (state: inout QuicShared) in
@@ -619,7 +612,7 @@ public final class QuicConnection {
     /// }
     /// ```
     public fn updateKeys() async throws(QuicError) {
-        _ = try await waitUntil { engine in engine.updateKeys() ? true : none }
+        _ = try await waitUntil(.KeyUpdate) { engine in engine.updateKeys() ? true : none }
     }
 
     /// The socket sent from, its ECN mark set again.
@@ -725,10 +718,11 @@ public final class QuicConnection {
         inbox.trySend(.Wake)
     }
 
-    /// The value the check gives, once it gives one: it is asked again at
-    /// each turn of the connection's task, and throws to stop waiting. It
-    /// throws the connection's error once it is closing.
-    fn waitUntil<T>(_ check: (inout QuicEngine) throws(QuicError) -> T?) async throws(QuicError) -> T {
+    /// The value the check gives, once it gives one: it is asked again after
+    /// each turn of the connection's task that may have given what it waits
+    /// for, and throws to stop waiting. It throws the connection's error once
+    /// it is closing.
+    fn waitUntil<T>(_ wait: QuicWait, _ check: (inout QuicEngine) throws(QuicError) -> T?) async throws(QuicError) -> T {
         while true {
             // The waiter is made only when there is something to wait for.
             let (outcome, waiting) = shared.withLock { (state: inout QuicShared) -> (Outcome<T?, QuicError>, Oneshot<Bool>?) in
@@ -745,7 +739,7 @@ public final class QuicConnection {
                 }
 
                 let waiter = Oneshot<Bool>()
-                state.waiters.append(waiter)
+                state.waiters.add(wait, waiter)
                 return (.Ok(none), waiter)
             }
 
@@ -760,12 +754,22 @@ public final class QuicConnection {
                 default              => { }
             }
 
+            guard let waiter = waiting else {
+                continue
+            }
+
             if Task.isCanceled {
+                shared.withLock { $0.waiters.remove(wait, waiter) }
                 throw .Io(.Canceled)
             }
 
-            if let waiter = waiting {
-                _ = await waiter.receive()
+            var isListed = await waiter.receive() == none
+            if case .ReadOrWrite(_) = wait {
+                isListed = true
+            }
+
+            if isListed {
+                shared.withLock { $0.waiters.remove(wait, waiter) }
             }
         }
     }
@@ -916,7 +920,7 @@ public final class QuicConnection {
                         sizes.append(size)
                     }
 
-                    state.wake()
+                    state.waiters.wake(&state.engine)
                     if !state.closers.isEmpty {
                         told = state.closersDone()
                     }
@@ -1155,7 +1159,7 @@ public final class QuicConnection {
     /// if it is its own, and its listener forgets it.
     fn finish() {
         shared.withLock { (state: inout QuicShared) in
-            state.wake()
+            state.waiters.wakeAll()
             state.onStreamAborted = none
         }
 
@@ -1172,7 +1176,7 @@ public final class QuicConnection {
     // ---- What its streams ask ------------------------------------------------------
 
     fn read(_ id: Int, upTo count: Int) async throws(QuicError) -> U8[] {
-        return try await waitUntil { (engine: inout QuicEngine) throws(QuicError) in
+        return try await waitUntil(.Read(id)) { (engine: inout QuicEngine) throws(QuicError) in
             if !engine.isReadable(id) {
                 return none
             }
@@ -1202,14 +1206,14 @@ public final class QuicConnection {
                 return try read.get()
             }
 
-            _ = try await waitUntil { (engine: inout QuicEngine) throws(QuicError) in engine.isReadable(id) ? true : none }
+            _ = try await waitUntil(.Read(id)) { (engine: inout QuicEngine) throws(QuicError) in engine.isReadable(id) ? true : none }
         }
     }
 
     fn write(_ id: Int, _ bytes: U8[:]) async throws(QuicError) {
         var written = 0
         while written < bytes.count {
-            written = try await waitUntil { (engine: inout QuicEngine) throws(QuicError) in try QuicConnection.writePart(&engine, id, bytes, written) }
+            written = try await waitUntil(.Write(id)) { (engine: inout QuicEngine) throws(QuicError) in try QuicConnection.writePart(&engine, id, bytes, written) }
         }
     }
 
@@ -1218,7 +1222,7 @@ public final class QuicConnection {
     fn writeUnlessReadable(_ id: Int, _ bytes: U8[:]) async throws(QuicError) -> Int {
         var written = 0
         while written < bytes.count {
-            let (end, readable) = try await waitUntil { (engine: inout QuicEngine) throws(QuicError) in
+            let (end, readable) = try await waitUntil(.ReadOrWrite(id)) { (engine: inout QuicEngine) throws(QuicError) in
                 if let end = try QuicConnection.writePart(&engine, id, bytes, written) {
                     return (end, false)
                 }

@@ -326,26 +326,43 @@ uint64_t sable_metadata_hash(const SableTypeMetadata *type) {
     return hash;
 }
 
+// The text's first length bytes with a zero after them: in 'room', or where
+// they do not fit there, allocated ('part_done').
+enum { PART_ROOM = 256 };
+
+static char *part_text(char room[PART_ROOM], const char *text, size_t length) {
+    char *part = length < PART_ROOM ? room : malloc(length + 1);
+    if (part == NULL) {
+        sable_trap("out of memory");
+    }
+
+    memcpy(part, text, length);
+    part[length] = 0;
+    return part;
+}
+
+static void part_done(const char room[PART_ROOM], char *part) {
+    if (part != room) {
+        free(part);
+    }
+}
+
 // Whether the type, or a superclass, conforms to the protocol named by the
 // text's first length bytes.
 static bool conforms_by_name(const SableTypeMetadata *type, const char *name, size_t length) {
-    char buffer[256];
-    if (length >= sizeof buffer) {
-        return false;
-    }
-
-    memcpy(buffer, name, length);
-    buffer[length] = 0;
-
+    char room[PART_ROOM];
+    char *part = part_text(room, name, length);
     // What a type is made of says it, and no record.
-    if (((type->flags & SABLE_TYPE_SENDABLE) != 0 && strcmp(buffer, "Sable.Core.Sendable") == 0)
-        || ((type->flags & SABLE_TYPE_PLAIN) != 0 && strcmp(buffer, "Sable.Core.PlainData") == 0)) {
-        return true;
+    bool conforms = ((type->flags & SABLE_TYPE_SENDABLE) != 0 && strcmp(part, "Sable.Core.Sendable") == 0)
+                    || ((type->flags & SABLE_TYPE_PLAIN) != 0 && strcmp(part, "Sable.Core.PlainData") == 0);
+    if (!conforms) {
+        SableProtocol protocol;
+        sable_set_ref(&protocol.name, part);
+        conforms = type_conforms(type, &protocol);
     }
 
-    SableProtocol protocol;
-    sable_set_ref(&protocol.name, buffer);
-    return type_conforms(type, &protocol);
+    part_done(room, part);
+    return conforms;
 }
 
 // Whether a value of the first type is one of the second — 't.isInstance(x)'
@@ -1292,39 +1309,45 @@ static bool existential_made(void *box, const SableTypeMetadata *held, const Sab
         return false;
     }
 
-    const void *tables[16];
-    int count = 0;
-    if (strcmp(parts, "Any") != 0) {
-        for (;;) {
-            const char *end = strstr(parts, " & ");
-            size_t length = end == NULL ? strlen(parts) : (size_t)(end - parts);
-            char name[256];
-            if (length >= sizeof name || count == 16) {
-                return false;
-            }
-
-            memcpy(name, parts, length);
-            name[length] = 0;
-            SableProtocol protocol;
-            sable_set_ref(&protocol.name, name);
-            tables[count] = sable_witness_table(held, &protocol);
-            if (tables[count++] == NULL) {
-                return false;
-            }
-
-            if (end == NULL) {
-                break;
-            }
-
-            parts = end + 3;
-        }
+    // Nothing is written before each of the tables is found.
+    const void *few[16];
+    size_t count = 0;
+    for (const char *at = strcmp(parts, "Any") == 0 ? NULL : parts; at != NULL; count++) {
+        at = strstr(at, " & ");
+        at = at == NULL ? NULL : at + 3;
     }
 
-    sable_retain(box);
-    into[0] = box;
-    memcpy((char *)into + sizeof(void *), &held, sizeof held);
-    memcpy(into + 2, tables, (size_t)count * sizeof tables[0]);
-    return true;
+    const void **tables = count <= sizeof few / sizeof few[0] ? few : malloc(count * sizeof *tables);
+    if (tables == NULL) {
+        sable_trap("out of memory");
+    }
+
+    bool conforms = true;
+    for (size_t i = 0; i < count && conforms; i++) {
+        const char *end = strstr(parts, " & ");
+        size_t length = end == NULL ? strlen(parts) : (size_t)(end - parts);
+        char room[PART_ROOM];
+        char *part = part_text(room, parts, length);
+        SableProtocol protocol;
+        sable_set_ref(&protocol.name, part);
+        tables[i] = sable_witness_table(held, &protocol);
+        part_done(room, part);
+        conforms = tables[i] != NULL;
+        parts += length + 3;
+    }
+
+    if (conforms) {
+        sable_retain(box);
+        into[0] = box;
+        memcpy((char *)into + sizeof(void *), &held, sizeof held);
+        memcpy(into + 2, tables, count * sizeof *tables);
+    }
+
+    if (tables != few) {
+        free(tables);
+    }
+
+    return conforms;
 }
 
 static bool box_cast(void *box, const SableTypeMetadata *to, void *into);

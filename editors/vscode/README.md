@@ -55,7 +55,7 @@ through `sable` too.
 - **Tasks** for `build`, `check`, `run`, `test`, `bench`, `fmt` and `clean` in every package
   (Terminal → Run Task → sable). What `build`, `check`, `test` and `bench` report is listed in
   Problems once: an error the language server lists already is not listed again, and a build's own
-  (code generation, linking) is. `run`'s diagnostics are matched by `$sable`.
+  (code generation, linking) is, as are the lints while `sable.lints.enable` is off. `run`'s diagnostics are matched by `$sable`.
   A task of your own (`"type": "shell"`) can name the problem matchers: `$sable` for the compiler's
   diagnostics, `$sable-test` for the tests `sable test` says failed.
 - **The Sable Packages view** (in the Explorer, where the workspace has a package): each package

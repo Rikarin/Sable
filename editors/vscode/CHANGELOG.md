@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- With `sable.lints.enable` off, the lints a `check`, `build`, `test` or `bench` task reports are listed in
+  Problems.
 - The terminal of a `build`, `check`, `test` or `bench` task shows letters outside ASCII whole.
 - A task's run replaces in Problems what that task listed, and no other: a `sable test` that ends well
   leaves the errors of the `sable build` before it.

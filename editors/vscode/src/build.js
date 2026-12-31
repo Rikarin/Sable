@@ -6,8 +6,8 @@
 // matcher would, and lists in Problems (as "sable build") only what the
 // server does not: the codes only a build reports (code generation's and
 // linking's, which the server names through `sable/buildOnlyDiagnosticCodes`),
-// diagnostics without a code, and every diagnostic of a file the server
-// does not diagnose.
+// diagnostics without a code, every diagnostic of a file the server
+// does not diagnose, and, with `sable.lints.enable` off, the lints.
 "use strict";
 
 const vscode = require("vscode");
@@ -29,6 +29,10 @@ const listed = new Map();
 /** @type {Set<string> | undefined} */
 let buildOnly;
 
+/** The lints' codes, as `sable lint --list` names them, or undefined before it was asked or where it did not say. */
+/** @type {Set<string> | undefined} */
+let lints;
+
 /** @param {vscode.ExtensionContext} context */
 function register(context) {
   collection = vscode.languages.createDiagnosticCollection("sable build");
@@ -42,12 +46,48 @@ function register(context) {
  * @param {{ sendRequest(method: string, params?: unknown): Promise<any> }} client
  */
 async function learn(client) {
+  // Another sable may run now.
+  lints = undefined;
   try {
     const answer = await client.sendRequest("sable/buildOnlyDiagnosticCodes");
     buildOnly = Array.isArray(answer?.codes) ? new Set(answer.codes.map(String)) : undefined;
   } catch {
     buildOnly = undefined;
   }
+}
+
+/** Whether the server reports lints as one types (`sable.lints.enable`). */
+function serverLints() {
+  return vscode.workspace.getConfiguration("sable").get("lints.enable", true);
+}
+
+/**
+ * Asks the server's sable which codes are lints, once, and only where it
+ * matters: with the server's lints off.
+ */
+async function learnLints() {
+  if (lints || serverLints()) {
+    return;
+  }
+
+  try {
+    // Of each its name, its default level, its code and what it finds.
+    const { code, stdout } = await sable.run(["lint", "--list"]);
+    const codes = stdout.split(/\r?\n/).flatMap((line) => /^\S+\s+\S+\s+(S\d+)\s/.exec(line)?.[1] ?? []);
+    lints = code === 0 && codes.length > 0 ? new Set(codes) : undefined;
+  } catch {
+    lints = undefined;
+  }
+}
+
+/**
+ * Whether a code is a lint's. Without sable's list, the range the compiler
+ * gives them: S3300-S3399.
+ * @param {string} code
+ */
+function isLint(code) {
+  const n = Number(code.slice(1));
+  return lints ? lints.has(code) : n >= 3300 && n < 3400;
 }
 
 /** @param {string} code */
@@ -107,11 +147,16 @@ async function baseOf(args, cwd) {
 /**
  * Whether the language server lists a diagnostic already: it is running,
  * it diagnoses the file (an open one, or any with
- * `sable.diagnostics.workspace`), and the code is one it reports.
+ * `sable.diagnostics.workspace`), and the code is one it reports: not a
+ * build's own, nor a lint's while its lints are off.
  * @param {Found} found
  */
 function coveredByServer(found) {
   if (!require("./client").running() || !found.code || isBuildOnly(found.code)) {
+    return false;
+  }
+
+  if (!serverLints() && isLint(found.code)) {
     return false;
   }
 
@@ -241,6 +286,7 @@ function terminal(binary, args, cwd) {
         closed.fire(1);
       });
       child.on("close", async (code) => {
+        await learnLints();
         publish(`${cwd}\n${args[0]}`, parse(output, await baseOf(args, cwd)));
         closed.fire(code ?? 1);
       });
@@ -251,4 +297,4 @@ function terminal(binary, args, cwd) {
   };
 }
 
-module.exports = { register, learn, parse, publish, execution, isBuildOnly };
+module.exports = { register, learn, parse, publish, execution, isBuildOnly, isLint };

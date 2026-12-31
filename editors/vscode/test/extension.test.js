@@ -1960,3 +1960,35 @@ test("a task's terminal shows the letters outside ASCII whole, wherever a read e
   assert.equal(shown.split("é").length - 1, 200000);
   assert.equal(shown.split("ü").length - 1, 200000);
 });
+
+test("with the server's lints off, a task lists those it reports", async () => {
+  const root = tree({ "package.sb": PACKAGE, "src/main.sb": MAIN });
+  const calls = answering(root, {
+    check: 'console.log("warning[S3300]: constant \'x\' is never read\\n --> src/main.sb:2:9\\n\\nerror[S3004]: wrong\\n --> src/main.sb:3:1\\n\\nwarning[S3399]: no such lint\\n --> src/main.sb:1:1\\n");',
+    lint: 'console.log("unused_local         warn   S3300  a local binding that is never read\\nforce_unwrap         allow  S3331  a \'!\'");',
+  });
+  const listed = async (settings) => {
+    const { modules, recorded } = load({ folders: [root], settings: { "sable.path": process.execPath, ...settings } });
+    // 'lint' is asked of the server's sable, wherever it runs; the script is in the folder.
+    const { run } = modules.sable;
+    modules.sable.run = (args, options) => run(args, { cwd: root, ...options });
+    await modules.extension.activate(context(root));
+    await until(() => modules.client.running());
+    await modules.build.learn(modules.client.running());
+    const terminal = await modules.build.execution(process.execPath, ["check"], root).callback();
+    await new Promise((resolve) => {
+      terminal.onDidClose(resolve);
+      terminal.open();
+    });
+    return (recorded.diagnostics.get("sable build").get(path.join(root, "src", "main.sb")) ?? []).map((d) => d.code);
+  };
+
+  assert.deepEqual(await listed({}), [], "the server lists them all");
+  assert.ok(!calls().some(([command]) => command === "lint"), "the lints are not asked for");
+  assert.deepEqual(await listed({ "sable.lints.enable": false }), ["S3300"], "S3399 is no lint of the list");
+  assert.deepEqual(calls().filter(([command]) => command === "lint"), [["lint", "--list"]]);
+
+  // Without the list, S3300-S3399 are lints.
+  fs.rmSync(path.join(root, "lint"));
+  assert.deepEqual(await listed({ "sable.lints.enable": false }), ["S3300", "S3399"]);
+});

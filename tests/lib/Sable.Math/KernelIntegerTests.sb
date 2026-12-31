@@ -304,6 +304,101 @@ fn divRemDividesByDivisorsOfEitherSign() {
     divRemsOfEitherSign(U64.self)
 }
 
+// ---- With the greatest and the least number that fits ----
+
+/// The least and greatest values, all ones, and the smallest.
+fn extremes<T: SIMDScalar & FixedWidthInteger>(_ type: T.Type) -> T[] => [T.min, T.max, ~T.zero, T.min + T.one, T.zero, T.one, T.truncating(7)]
+
+/// What a kernel makes of 'count' elements for every count from 1 to 40, each
+/// 'expected'; nothing is done where that is none, as it does not fit.
+fn everyCount<T: SIMDScalar & FixedWidthInteger>(_ name: String, _ expected: I128?, _ kernel: (Int, inout T[]) -> Void) {
+    guard let wide = expected, let value = T.exactly(wide) else {
+        return
+    }
+
+    for count in 1...40 {
+        var made = T[](repeating: T.zero, count: count)
+        kernel(count, &made)
+        if made.contains(where: { $0 != value }) {
+            expect(false, "\(name) of \(count) \(T.self)s: \(made) for \(value)")
+        }
+    }
+}
+
+/// The product, or none where it is past an I128.
+fn product(_ a: I128, _ b: I128) -> I128? => (F64.converting(a) * F64.converting(b)).abs() < 1e38 ? a * b : none
+
+// #3315: the lanes past the last element held 1, and 1 - 5 overflows a U8.
+// What is expected is worked out in 128 bits.
+fn numbersThatJustFit<T: SIMDScalar & FixedWidthInteger>(_ type: T.Type) {
+    fn many(_ value: T, _ count: Int) -> T[] => T[](repeating: value, count: count)
+    for a in extremes(T.self) {
+        let x = I128.exactly(a)!
+        everyCount("\(a) + 1", x + 1) { (count, made: inout T[]) in TensorPrimitives.increment(many(a, count), into: &made) }
+        everyCount("\(a) - 1", x - 1) { (count, made: inout T[]) in TensorPrimitives.decrement(many(a, count), into: &made) }
+        for b in extremes(T.self) {
+            let y = I128.exactly(b)!
+            everyCount("\(a) + \(b)", x + y) { (count, made: inout T[]) in TensorPrimitives.add(many(a, count), b, into: &made) }
+            everyCount("\(a) - \(b)", x - y) { (count, made: inout T[]) in TensorPrimitives.subtract(many(a, count), b, into: &made) }
+            everyCount("\(a), a number, - \(b)", x - y) { (count, made: inout T[]) in TensorPrimitives.subtract(a, many(b, count), into: &made) }
+            everyCount("\(a) * \(b)", product(x, y)) { (count, made: inout T[]) in TensorPrimitives.multiply(many(a, count), b, into: &made) }
+            everyCount("the least of \(a) and \(b)", x < y ? x : y) { (count, made: inout T[]) in TensorPrimitives.min(many(a, count), b, into: &made) }
+            everyCount("the greatest of \(a) and \(b)", x > y ? x : y) { (count, made: inout T[]) in TensorPrimitives.max(many(a, count), b, into: &made) }
+            if b != T.zero {
+                everyCount("\(a) / \(b)", x / y) { (count, made: inout T[]) in TensorPrimitives.divide(many(a, count), b, into: &made) }
+                everyCount("\(a), a number, / \(b)", x / y) { (count, made: inout T[]) in TensorPrimitives.divide(a, many(b, count), into: &made) }
+            }
+
+            // a * b + c, and (a + b) * c, where what comes first fits too.
+            let ab = product(x, y).flatMap { T.exactly($0) != none ? $0 : none }
+            let sum = T.exactly(x + y) != none ? x + y : none
+            for c in extremes(T.self) {
+                let z = I128.exactly(c)!
+                everyCount("\(a) * \(b), a number, + \(c)", ab.map { $0 + z }) { (count, made: inout T[]) in TensorPrimitives.multiplyAdd(many(a, count), b, many(c, count), into: &made) }
+                everyCount("\(a) * \(b) + \(c), a number", ab.map { $0 + z }) { (count, made: inout T[]) in TensorPrimitives.multiplyAdd(many(a, count), many(b, count), c, into: &made) }
+                let scaled = sum.flatMap { product($0, z) }
+                everyCount("(\(a) + \(b), a number) * \(c)", scaled) { (count, made: inout T[]) in TensorPrimitives.addMultiply(many(a, count), b, many(c, count), into: &made) }
+                everyCount("(\(a) + \(b)) * \(c), a number", scaled) { (count, made: inout T[]) in TensorPrimitives.addMultiply(many(a, count), many(b, count), c, into: &made) }
+            }
+        }
+    }
+}
+
+@test
+fn aNumberWhoseResultJustFitsIsTaken() {
+    numbersThatJustFit(I8.self)
+    numbersThatJustFit(U8.self)
+    numbersThatJustFit(I16.self)
+    numbersThatJustFit(U16.self)
+    numbersThatJustFit(I32.self)
+    numbersThatJustFit(U32.self)
+    numbersThatJustFit(I64.self)
+    numbersThatJustFit(U64.self)
+}
+
+// An element that overflows does, the first and the last, of vectors that
+// are whole and not.
+@test
+fn anElementThatOverflowsTraps() {
+    for count in [1, 15, 16, 17] {
+        for at in [0, count - 1] {
+            var x = U8[](repeating: 200, count: count)
+            x[at] = 3
+            expectPanic {
+                var made = x
+                TensorPrimitives.subtract(x, 5, into: &made)
+            }
+
+            var y = I16[](repeating: 2, count: count)
+            y[at] = 3
+            expectPanic {
+                var made = y
+                TensorPrimitives.multiplyAdd(y, y, 32763, into: &made)
+            }
+        }
+    }
+}
+
 // ---- What traps ----
 
 @test(traps: "a shift of 8 bits of a 8-bit integer")

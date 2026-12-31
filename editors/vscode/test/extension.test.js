@@ -1033,7 +1033,7 @@ test("a file's package is the nearest manifest inside its folder", () => {
   assert.equal(sable.packageRoot(Uri.file(path.join(root, "ws", "loose.sb"))), undefined);
   assert.equal(sable.packageName(root), "demo");
   assert.equal(sable.packageName(path.join(root, "nested")), "nested");
-  assert.equal(sable.isPackage(path.join(root, "ws", "workspace.sb")), false);
+  assert.equal(sable.manifestIn(path.join(root, "ws")), undefined);
 });
 
 test("tasks are offered for every package of every folder", async () => {

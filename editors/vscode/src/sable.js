@@ -148,7 +148,7 @@ function folderOf(resource) {
 /**
  * Runs sable to completion.
  * @param {string[]} args
- * @param {{ cwd?: string, token?: vscode.CancellationToken, input?: string }} [options]
+ * @param {{ cwd?: string, token?: vscode.CancellationToken }} [options]
  * @returns {Promise<{ code: number | null, stdout: string, stderr: string }>}
  */
 function run(args, options = {}) {
@@ -162,11 +162,7 @@ function run(args, options = {}) {
     child.on("close", (code) => resolve({ code, stdout, stderr }));
     const stop = options.token?.onCancellationRequested(() => child.kill());
     child.on("close", () => stop?.dispose());
-    if (options.input !== undefined) {
-      child.stdin.end(options.input);
-    } else {
-      child.stdin.end();
-    }
+    child.stdin.end();
   });
 }
 
@@ -204,9 +200,6 @@ function notFound(error, cwd) {
     : new Error(`cannot run '${binary(cwd)}': install sable, or set 'sable.path' to it`);
 }
 
-/** The file a package's manifest is in (docs/05 §5.2). */
-const MANIFESTS = ["package.sb"];
-
 /** A glob for every package manifest in the workspace. */
 const MANIFEST_GLOB = "**/package.sb";
 
@@ -214,19 +207,13 @@ const MANIFEST_GLOB = "**/package.sb";
 const EXCLUDE_GLOB = "**/{target,vendor,node_modules,.git}/**";
 
 /**
- * The package manifest in a directory, if it has one.
+ * The package manifest in a directory (docs/05 §5.2), if it has one.
  * @param {string} directory
  * @returns {string | undefined}
  */
 function manifestIn(directory) {
-  for (const name of MANIFESTS) {
-    const manifest = path.join(directory, name);
-    if (fs.existsSync(manifest) && isPackage(manifest)) {
-      return manifest;
-    }
-  }
-
-  return undefined;
+  const manifest = path.join(directory, "package.sb");
+  return fs.existsSync(manifest) ? manifest : undefined;
 }
 
 /**
@@ -339,14 +326,6 @@ async function pathRoot(directory) {
   return root === undefined ? workspace : above.find((d) => samePath(d, root)) ?? root;
 }
 
-/**
- * Whether a manifest describes a package: every package.sb does; a
- * workspace.sb does not.
- * @param {string} manifest
- */
-function isPackage(manifest) {
-  return path.basename(manifest) === "package.sb";
-}
 
 /**
  * The package's name as its manifest declares it, an organization's
@@ -361,14 +340,8 @@ function declaredName(root) {
   }
 
   try {
-    const text = fs.readFileSync(manifest, "utf8");
-    if (path.basename(manifest) === "package.sb") {
-      // `name: "..."` in the Package { } record.
-      return text.match(/Package\s*\{[\s\S]*?\bname\s*:\s*"([^"]+)"/)?.[1];
-    }
-
-    const table = text.split(/^\s*\[/m).find((section) => section.startsWith("package]"));
-    return table?.match(/^\s*name\s*=\s*"([^"]+)"/m)?.[1];
+    // `name: "..."` in the Package { } record.
+    return fs.readFileSync(manifest, "utf8").match(/Package\s*\{[\s\S]*?\bname\s*:\s*"([^"]+)"/)?.[1];
   } catch {
     return undefined;
   }
@@ -383,4 +356,4 @@ function packageName(root) {
   return declaredName(root)?.split("/").pop();
 }
 
-module.exports = { binary, notFound, folderOf, channel, logged, run, stream, packageRoot, packageName, declaredName, isPackage, manifestIn, tree, samePath, binaryFor, pathRoot, MANIFEST_GLOB, EXCLUDE_GLOB };
+module.exports = { binary, notFound, folderOf, channel, logged, run, stream, packageRoot, packageName, declaredName, manifestIn, tree, samePath, binaryFor, pathRoot, MANIFEST_GLOB, EXCLUDE_GLOB };

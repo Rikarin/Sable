@@ -82,9 +82,6 @@ const provider = {
     const manifests = await vscode.workspace.findFiles(sable.MANIFEST_GLOB, sable.EXCLUDE_GLOB);
     const tasks = [];
     for (const manifest of manifests) {
-      if (!sable.isPackage(manifest.fsPath)) {
-        continue;
-      }
 
       const folder = vscode.workspace.getWorkspaceFolder(manifest);
       if (!folder) {

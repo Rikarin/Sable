@@ -198,7 +198,7 @@ function register(context) {
 
   async function discoverAll() {
     const manifests = await vscode.workspace.findFiles(sable.MANIFEST_GLOB, sable.EXCLUDE_GLOB);
-    const roots = manifests.map((m) => m.fsPath).filter(sable.isPackage).map((m) => path.dirname(m));
+    const roots = manifests.map((m) => path.dirname(m.fsPath));
     for (const [root, item] of packages) {
       if (!roots.includes(root)) {
         controller.items.delete(item.id);

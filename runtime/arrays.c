@@ -1801,14 +1801,18 @@ void sable_inline_store_slice(char *elements, int64_t count, const SableMetadata
 // back, after the call (the view it was, or what the callee put in its
 // place), taken: nothing to do when it is still the view of the elements,
 // which were changed where they are; else its elements stored over the
-// array's — as many, or a trap — and the slice let go of.
+// array's — as many, or a trap — and the slice let go of: an empty one may
+// have a buffer too. Compiled code sees to the view itself.
 void sable_inline_restore(char *elements, int64_t count, const SableMetadata *type, SableArray *buffer, int64_t start, int64_t scount) {
-    if (scount == count && (count == 0 || buffer->elements + start * type->element_size == elements)) {
-        return;
+    check_store(0, count, count, scount);
+    if (count > 0) {
+        if (buffer->elements + start * type->element_size == elements) {
+            return;
+        }
+
+        store_run(elements, type, buffer, start, scount);
     }
 
-    check_store(0, count, count, scount);
-    store_run(elements, type, buffer, start, scount);
     sable_release(buffer);
 }
 

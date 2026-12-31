@@ -800,9 +800,8 @@ file written. Where it stands, on Windows x86_64:
 
 `sable lint` and `sable fix` (`LintCommand.cs`, `FixCommand.cs`,
 `LintFixer.cs`: `LintCommand.sb`; the lints of Sable.Symbols in
-`compiler/src/Symbols/Lints.sb` and the files beside it, with .NET's
-`List.Sort` in `NetSort.sb` where the order of equal diagnostics follows
-it), `sable diag` (`DiagCommand.cs`,
+`compiler/src/Symbols/Lints.sb` and the files beside it),
+`sable diag` (`DiagCommand.cs`,
 `DiagnosticsClient.cs`: `DiagCommand.sb`), `sable dump interface`
 (`LibraryInterface.cs` and `SymbolInterface.cs`'s binary form:
 `InterfaceDump.sb`, `SymbolText.sb`), `sable dump diagnostics`, and the

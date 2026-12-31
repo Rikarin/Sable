@@ -42,6 +42,11 @@ struct Voice {
 /// mixer is panned, by equal power, and into any other copied to every
 /// channel. A mixer is used from one thread at a time.
 ///
+/// The mixer holds a sound while it plays. As freeing memory may wait too,
+/// `render` lets go of none: one that has ended is let go of by the next
+/// `play`, whichever voice that takes, or by `stopAll`, and one that is
+/// stopped by the `stop`.
+///
 /// ```sable
 /// let mixer = AudioMixer(channels: 2, sampleRate: 8000)
 /// let beep = AudioBuffer(samples: [0.5, 0.5, 0.5], channels: 1, sampleRate: 8000)
@@ -62,6 +67,9 @@ public final class AudioMixer {
     public var gain: F32 = 1
 
     var voices: Voice[]
+
+    // What a voice that plays nothing holds.
+    let silent: AudioBuffer
     var played: Int = 0
 
     /// A mixer of so many voices at most.
@@ -69,7 +77,7 @@ public final class AudioMixer {
         precondition(channels > 0 && sampleRate > 0 && voices > 0, "AudioMixer: \(channels) channels at \(sampleRate) with \(voices) voices")
         self.channels = channels
         self.sampleRate = sampleRate
-        let silent = AudioBuffer(silence: 0, channels: 1, sampleRate: sampleRate)
+        silent = AudioBuffer(silence: 0, channels: 1, sampleRate: sampleRate)
         var made: Voice[] = []
         for _ in 0..<voices {
             made.append(Voice(sound: silent, position: 0, left: 1, right: 1, gain: 1, looping: false, generation: 0, playing: false))
@@ -80,10 +88,15 @@ public final class AudioMixer {
 
     /// Starts a sound: at `gain`, `pan` from -1 (left) to 1 (right) where
     /// the sound is mono and the mixer stereo, and over again at its end if
-    /// `looping`. The voice, or none if every voice is playing.
+    /// `looping`. The voice, or none if every voice is playing. Lets go of
+    /// the sounds that have ended.
     public fn play(_ sound: AudioBuffer, gain: F32 = 1, pan: F32 = 0, looping: Bool = false) -> VoiceId? {
         precondition(sound.sampleRate == sampleRate, "AudioMixer.play: a sound at \(sound.sampleRate) for a mixer at \(sampleRate)")
         precondition(sound.channels == 1 || sound.channels == channels, "AudioMixer.play: a sound of \(sound.channels) channels for a mixer of \(channels)")
+        for slot in 0..<voices.count where !voices[slot].playing {
+            voices[slot].sound = silent
+        }
+
         for slot in 0..<voices.count {
             if !voices[slot].playing {
                 let angle = F64((pan.clamped(to: -1...1) + 1)) * F64.pi / 4
@@ -110,17 +123,20 @@ public final class AudioMixer {
         return voices[voice.slot].playing && voices[voice.slot].generation == voice.generation
     }
 
-    /// Stops the voice, if it is playing.
+    /// Stops the voice, if it is playing, and lets go of its sound.
     public fn stop(_ voice: VoiceId) {
         if isPlaying(voice) {
             voices[voice.slot].playing = false
+            voices[voice.slot].sound = silent
         }
     }
 
-    /// Stops every voice.
+    /// Stops every voice, and lets go of every sound, of those that had ended
+    /// too.
     public fn stopAll() {
         for slot in 0..<voices.count {
             voices[slot].playing = false
+            voices[slot].sound = silent
         }
     }
 
@@ -150,7 +166,8 @@ public final class AudioMixer {
 
     /// The voices mixed into the samples, which they replace: as many
     /// frames as there are whole frames in them. Voices that end are
-    /// stopped; nothing is allocated.
+    /// stopped; nothing is allocated, and nothing freed: the sound of one that
+    /// ends is let go of by the next `play` or `stopAll`.
     public fn render(into target: inout F32[:]) {
         let frames = target.count / channels
         for i in 0..<frames * channels {

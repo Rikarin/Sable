@@ -926,7 +926,7 @@ public struct SilVerifier {
         onEntry[function.entry] = -1
         var pending = Deque<SilBlock>()
         pending.append(function.entry)
-        // The loads and stores of slots, looked at once the slots are known.
+        // What is given an address in a slot, looked at once the slots are known.
         var uses: (instruction: SilInstruction, block: SilBlock, slot: AllocStackInst, top: Int)[] = []
         // A use found dead comes before what stops the walk after it.
         fn stop(_ block: SilBlock, _ message: String) {
@@ -953,7 +953,11 @@ public struct SilVerifier {
                     continue
                 }
 
-                if let slot = SilVerifier.slotUsed(instruction) {
+                for operand in instruction.operands {
+                    guard operand.type is AddressType, let slot = operand.stackSlot else {
+                        continue
+                    }
+
                     uses.append((instruction: instruction, block: block, slot: slot, top: top))
                 }
 
@@ -979,24 +983,6 @@ public struct SilVerifier {
         }
 
         _ = SilVerifier.reportDeadSlot(slots, uses, error)
-    }
-
-    /// The stack slot a load, store or destroy_addr reads or writes; none
-    /// for any other instruction or address.
-    static fn slotUsed(_ instruction: SilInstruction) -> AllocStackInst? {
-        if let load = instruction as? LoadInst {
-            return load.address as? AllocStackInst
-        }
-
-        if let store = instruction as? StoreInst {
-            return store.address as? AllocStackInst
-        }
-
-        if let destroy = instruction as? DestroyAddrInst {
-            return destroy.address as? AllocStackInst
-        }
-
-        return none
     }
 
     /// Reports the first use of a slot that is not live where it is, if
@@ -1383,12 +1369,14 @@ public struct SilVerifier {
 
                 // Nothing writes storage while a borrow of it is live: another
                 // field of a struct is other storage (#1692).
-                if !borrowsOf.isEmpty, let written = SilVerifier.written(instruction), let known = borrowsOf[written.slot] {
-                    let borrows = known.filter({ live.contains($0) && !SilVerifier.isApart($0, written.addresses) })
-                    if !borrows.isEmpty {
-                        let borrowed = SilVerifier.inDefinitionOrder(function, Set(borrows))[0]
-                        error(block, "'\(instruction.opcode)' writes storage that \(describe(borrowed)) borrows")
-                        return
+                if !borrowsOf.isEmpty {
+                    for written in SilVerifier.written(instruction) {
+                        let borrows = (borrowsOf[written.slot] ?? []).filter({ live.contains($0) && !SilVerifier.isApart($0, written.addresses) })
+                        if !borrows.isEmpty {
+                            let borrowed = SilVerifier.inDefinitionOrder(function, Set(borrows))[0]
+                            error(block, "'\(instruction.opcode)' writes storage that \(describe(borrowed)) borrows")
+                            return
+                        }
                     }
                 }
 
@@ -1510,10 +1498,10 @@ public struct SilVerifier {
         return ordered
     }
 
-    /// The addresses in a stack slot an instruction may write, if it writes
-    /// one: a call's in the first of its slots, each of which it may; one
-    /// of an array's element writes what the array holds.
-    static fn written(_ instruction: SilInstruction) -> (slot: AllocStackInst, addresses: SilValue[])? {
+    /// The stack slots an instruction may write, each with the addresses in
+    /// it: those a call is given, each of which it may; one of an array's
+    /// element writes what the array holds.
+    static fn written(_ instruction: SilInstruction) -> (slot: AllocStackInst, addresses: SilValue[])[] {
         var address: SilValue? = none
         if let store = instruction as? StoreInst {
             address = store.address
@@ -1529,33 +1517,35 @@ public struct SilVerifier {
 
         if let at = address {
             let holder = SilVerifier.holders(at)[0]
-            return holder.stackSlot.map({ (slot: $0, addresses: [holder]) })
+            return holder.stackSlot.map({ [(slot: $0, addresses: [holder])] }) ?? []
         }
 
         // An inline array lent from its slot is read there, not written:
         // another borrow of it may be live, as a range of a range's is.
         if let lend = instruction as? BuiltinInst, lend.name == "fixed_lend" || lend.name == "fixed_lend_slice" {
-            return none
+            return []
         }
 
         if !(instruction is BuiltinInst || instruction is ApplyInst || instruction is TryApplyInst) {
-            return none
+            return []
         }
 
-        var slot: AllocStackInst? = none
-        var addresses: SilValue[] = []
+        var written: (slot: AllocStackInst, addresses: SilValue[])[] = []
         for operand in instruction.operands where operand.type is AddressType {
             for holder in SilVerifier.holders(operand) {
-                guard let given = holder.stackSlot, slot == none || slot! === given else {
+                guard let given = holder.stackSlot else {
                     continue
                 }
 
-                slot = given
-                addresses.append(holder)
+                if let known = written.firstIndex(where: { $0.slot === given }) {
+                    written[known].addresses.append(holder)
+                } else {
+                    written.append((slot: given, addresses: [holder]))
+                }
             }
         }
 
-        return slot.map({ (slot: $0, addresses: addresses) })
+        return written
     }
 
     /// An address, or for one in an array's buffer or a box that of what holds it.

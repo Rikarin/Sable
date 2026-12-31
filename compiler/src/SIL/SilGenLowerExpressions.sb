@@ -1327,69 +1327,37 @@ extension FunctionLowering {
         }
 
         _ = hold(callee)
-        var arguments: SilValue[] = []
-        var borrows = [callee]
-        var handed: SilValue[] = []
-        var outs: Int[] = []
+        var taking = CallParameters(thick.signature, called: none)
+        taking.declared = callNode.function.parameters
+        taking.captures = true
+        var passed = PassedArguments(borrows: [callee])
         let gathers = gathersVariadic(callNode.arguments, callNode.function, callNode)
         for i in 0..<(gathers ? callNode.function.parameters.count - 1 : callNode.arguments.count) {
-            // An inout or out argument passes where it is, as to any function:
-            // but this one captures, so that it may reach any but a local no
-            // closure captured.
-            let modifier = i < callNode.function.parameters.count ? callNode.function.parameters[i].modifier : .None
-            if modifier == .InOut || modifier == .Out {
-                if modifier == .InOut {
-                    checkKeptSlice(callNode.arguments[i])
-                } else {
-                    outs.append(i)
-                }
-
-                guard let argumentAddress = inoutArgument(callNode.arguments[i], &borrows, rootAlone(callNode.arguments[i]) == none ? none : givenBeside(i, callNode.arguments, called: none)) else {
-                    return none
-                }
-
-                arguments.append(modifier == .Out ? assignedAfter(callNode.arguments[i], argumentAddress, &borrows) : argumentAddress)
-                continue
-            }
-
-            // A consuming one is handed a value of its own, held until the call.
-            if thick.signature.isOwned(i) {
-                guard let given = expression(callNode.arguments[i]) else {
-                    return none
-                }
-
-                arguments.append(hold(owned(given)))
-                handed.append(arguments[i])
-                continue
-            }
-
-            guard let value = lentArgument(callNode.arguments[i], thick.signature, &borrows) else {
+            if !pass(callNode.arguments, i, to: taking, &passed) {
                 return none
             }
-
-            arguments.append(value)
         }
 
         // What a variadic parameter takes, written one by one (#6581).
         if gathers {
-            let at = arguments.count
+            let at = passed.values.count
             guard let list = gather(thick.signature.parameters[at], callNode.arguments[at..<callNode.arguments.count].toArray()) else {
                 return missing(callNode, "the variadic arguments of this call")
             }
 
-            arguments.append(hold(list))
+            passed.values.append(hold(list))
             if thick.signature.isOwned(at) {
-                handed.append(list)
+                passed.handed.append(list)
             } else {
-                borrows.append(list)
+                passed.borrows.append(list)
             }
         }
 
-        for given in handed {
+        for given in passed.handed {
             _ = unhold(given)
         }
 
-        return invoke(callee, thick.signature, arguments, &borrows, callNode.syntax, throwing: callNode.function.thrownType.map({ callNode.substitution.apply($0) }), outs: outs)
+        return invoke(callee, thick.signature, passed.values, &passed.borrows, callNode.syntax, throwing: callNode.function.thrownType.map({ callNode.substitution.apply($0) }), reads: passed.reads, outs: passed.outs)
     }
 
     fn missing(_ node: BoundNode, _ what: String) -> SilValue? {

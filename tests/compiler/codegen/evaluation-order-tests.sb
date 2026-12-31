@@ -1165,3 +1165,166 @@ final class Box {
 fn main() {
     Box().go(21)
 }
+//=== every-kind-of-call-evaluates-its-parts-in-the-order-written
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+unsafe var log: String = ""
+fn s(_ t: String, _ v: Int) -> Int {
+    unsafe { log += t }
+    return v
+}
+fn str(_ t: String) -> String {
+    unsafe { log += t }
+    return t + "!"
+}
+fn end(_ kind: String) {
+    unsafe {
+        print("\(kind): \(log)")
+        log = ""
+    }
+}
+protocol P {
+    mutating fn bump(_ a: Int, _ b: inout Int, _ c: consuming String, _ d: Int...)
+    fn read(_ a: Int, _ b: inout Int, _ c: consuming String, _ d: Int...)
+}
+struct V: P {
+    var n: Int = 0
+    mutating fn bump(_ a: Int, _ b: inout Int, _ c: consuming String, _ d: Int...) { b += a; n += d.count }
+    fn read(_ a: Int, _ b: inout Int, _ c: consuming String, _ d: Int...) { b += a }
+}
+class O: P {
+    var n: Int = 0
+    fn bump(_ a: Int, _ b: inout Int, _ c: consuming String, _ d: Int...) { b += a; n += d.count }
+    fn read(_ a: Int, _ b: inout Int, _ c: consuming String, _ d: Int...) { b += a }
+}
+final class O2: O { }
+final class H<T> {
+    var xs: T[]
+    var ns: Int[] = [0, 0, 0]
+    init(_ xs: T[]) { self.xs = xs }
+}
+fn h<T>(_ t: String, _ v: H<T>) -> H<T> {
+    unsafe { log += t }
+    return v
+}
+fn generic<T: P>(_ v: H<T>) {
+    h("r", v).xs[s("i", 0)].bump(s("a", 1), &h("q", v).ns[s("j", 1)], str("c"), s("d", 1), s("e", 2))
+    end("generic mutating")
+    h("r", v).xs[s("i", 0)].read(s("a", 1), &h("q", v).ns[s("j", 1)], str("c"), s("d", 1), s("e", 2))
+    end("generic read")
+}
+struct C { var f: (Int, inout Int, consuming String, Int) -> Void }
+@main
+fn main() {
+    let v = H([V()])
+    let e: H<any P> = H([V()])
+    let o: H<O> = H([O2()])
+    let c = H([C(f: { a, b, c, d in b += a })])
+    h("r", v).xs[s("i", 0)].bump(s("a", 1), &h("q", v).ns[s("j", 1)], str("c"), s("d", 1), s("e", 2))
+    end("known mutating")
+    h("r", v).xs[s("i", 0)].read(s("a", 1), &h("q", v).ns[s("j", 1)], str("c"), s("d", 1), s("e", 2))
+    end("known read")
+    h("r", e).xs[s("i", 0)].bump(s("a", 1), &h("q", e).ns[s("j", 1)], str("c"), s("d", 1), s("e", 2))
+    end("existential mutating")
+    h("r", e).xs[s("i", 0)].read(s("a", 1), &h("q", e).ns[s("j", 1)], str("c"), s("d", 1), s("e", 2))
+    end("existential read")
+    h("r", o).xs[s("i", 0)].bump(s("a", 1), &h("q", o).ns[s("j", 1)], str("c"), s("d", 1), s("e", 2))
+    end("virtual")
+    h("r", c).xs[s("i", 0)].f(s("a", 1), &h("q", c).ns[s("j", 1)], str("c"), s("d", 1))
+    end("closure")
+    generic(v)
+    generic(o)
+    generic(e)
+}
+//=== every-kind-of-call-reads-a-value-before-the-arguments-after-it
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+fn put<T>(_ x: inout T, _ v: consuming T) -> Int {
+    x = v
+    return 1
+}
+protocol P {
+    fn name(_ n: Int) -> String
+    fn two(_ s: String, _ n: Int, _ x: Int) -> String
+    mutating fn add(_ s: String, _ n: Int, _ x: Int) -> String
+}
+struct V: P {
+    var t: String
+    fn name(_ n: Int) -> String => t
+    fn two(_ s: String, _ n: Int, _ x: Int) -> String => "\(t) \(s) \(n)"
+    mutating fn add(_ s: String, _ n: Int, _ x: Int) -> String {
+        t += "+"
+        return "\(t) \(s) \(n)"
+    }
+}
+class K: P {
+    var t: String
+    init(_ t: String) { self.t = t }
+    fn name(_ n: Int) -> String => t
+    fn two(_ s: String, _ n: Int, _ x: Int) -> String => "\(t) \(s) \(n)"
+    fn add(_ s: String, _ n: Int, _ x: Int) -> String {
+        t += "+"
+        return "\(t) \(s) \(n)"
+    }
+}
+final class L: K { }
+fn generic<T: P>(_ kind: String, _ first: T, _ second: T) {
+    var r = first
+    var s = "old"
+    var n = 1
+    print("\(kind): \(r.name(put(&r, second)))")
+    r = first
+    print("  \(r.two(s, n, put(&s, "new") + put(&n, 2)))")
+    s = "old"
+    n = 1
+    print("  \(r.add(s, n, put(&s, "new") + put(&n, 2)))")
+    s = "old"
+    n = 1
+    var h = [first]
+    print("  \(h[0].add(s, n, put(&h, [second])))")
+}
+@main
+fn main() {
+    generic("struct", V(t: "1"), V(t: "2"))
+    generic("class", K("1"), K("2"))
+    generic("sub", L("1"), L("2"))
+    generic("any", V(t: "1") as any P, V(t: "2") as any P)
+    var r = V(t: "1")
+    var s = "old"
+    var n = 1
+    print("known: \(r.name(put(&r, V(t: "2"))))")
+    r = V(t: "1")
+    print("  \(r.two(s, n, put(&s, "new") + put(&n, 2)))")
+    s = "old"
+    n = 1
+    print("  \(r.add(s, n, put(&s, "new") + put(&n, 2)))")
+    s = "old"
+    n = 1
+    var h = [V(t: "1")]
+    print("  \(h[0].add(s, n, put(&h, [V(t: "2")])))")
+    var e: any P = V(t: "1")
+    print("existential: \(e.name(put(&e, V(t: "2"))))")
+    e = V(t: "1")
+    print("  \(e.two(s, n, put(&s, "new") + put(&n, 2)))")
+    s = "old"
+    n = 1
+    print("  \(e.add(s, n, put(&s, "new") + put(&n, 2)))")
+    s = "old"
+    n = 1
+    var g: (any P)[] = [V(t: "1")]
+    print("  \(g[0].add(s, n, put(&g, [V(t: "2")])))")
+    var o = K("1")
+    print("virtual: \(o.name(put(&o, K("2"))))")
+    o = L("1")
+    print("  \(o.two(s, n, put(&s, "new") + put(&n, 2)))")
+    s = "old"
+    n = 1
+    print("  \(o.add(s, n, put(&s, "new") + put(&n, 2)))")
+    s = "old"
+    n = 1
+    var f: (String, Int, Int) -> String = { a, b, c in "1 \(a) \(b)" }
+    print("closure: \(f("s", 1, put(&f, { a, b, c in "2 \(a) \(b)" })))")
+    print("  \(f(s, n, put(&s, "new") + put(&n, 2)))")
+}

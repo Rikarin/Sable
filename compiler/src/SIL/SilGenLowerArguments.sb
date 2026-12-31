@@ -1,0 +1,277 @@
+module Compiler.SIL
+
+// How the arguments of a call are passed: one function for every kind of
+// call (docs/02 §2.6, "When a place is evaluated").
+
+import Compiler.Symbols
+
+/// What the arguments of a call are passed to: the type of the function
+/// called, and what is known of how its parameters were declared.
+struct CallParameters {
+    /// The function's, whose parameters the arguments follow in after what
+    /// was given before them, 'self' or nothing.
+    let type: FunctionType
+
+    /// What is called or called on, which may reach the place an 'inout'
+    /// argument is in (givenBeside).
+    let called: BoundExpression?
+
+    /// The parameters as they were declared, of a function; none of a closure,
+    /// or of a property's setter, which has none.
+    var declared: ParameterSymbol[] = []
+
+    /// A closure's type, as it is written.
+    var closure: FunctionTypeSymbol? = none
+
+    /// Whether the function called captures, so that it may reach any place
+    /// but a local no closure captured.
+    var captures: Bool = false
+
+    /// Whether the function is compiled once for every type (#297), or is
+    /// called through a table whose entries are: a value of its type
+    /// parameters' types is passed as its convention has it.
+    var isCompiledOnce: Bool = false
+
+    /// What the callee's type parameters stand for, of one whose arguments
+    /// are given by its own parameters' types; none where they are as the
+    /// arguments are.
+    var bound: TypeSubstitution? = none
+
+    /// Whether a value may be lent to code compiled once where it is.
+    var inPlace: Bool = false
+
+    init(_ type: FunctionType, called: BoundExpression?) {
+        self.type = type
+        self.called = called
+    }
+
+    /// How the argument is written: 'inout', 'out', or neither. Of a setter,
+    /// which declares nothing, its type says it.
+    fn modifier(_ i: Int, _ argument: SilType?, _ expected: SilType?) -> ParameterModifier {
+        if i < declared.count {
+            return declared[i].modifier
+        }
+
+        if let written = closure {
+            return written.isInOut(i) ? .InOut : .None
+        }
+
+        return expected is AddressType && !(argument is AddressType) ? .InOut : .None
+    }
+}
+
+/// What a call is given, as its arguments are lowered one after another.
+struct PassedArguments {
+    /// What is passed, in the order of the function's parameters.
+    var values: SilValue[] = []
+
+    /// What ends after the call: loads, accesses and temporaries.
+    var borrows: SilValue[] = []
+
+    /// Of 'values', those the callee takes, each held until the call.
+    var handed: SilValue[] = []
+
+    /// The indices in 'values' of what is lent by its address to be read, and
+    /// of the 'out' arguments.
+    var reads: Int[] = []
+    var outs: Int[] = []
+}
+
+extension FunctionLowering {
+    /// Lowers one argument of a call, the i-th written, and adds what is
+    /// passed for it. False where it could not be lowered, which is reported.
+    ///
+    /// The arguments are lowered in the order they are written, after the
+    /// receiver: a value is read then, and a place found once all of them are
+    /// evaluated (inoutArgument).
+    fn pass(_ arguments: BoundExpression[], _ i: Int, to callee: CallParameters, _ passed: inout PassedArguments) -> Bool {
+        let argument = arguments[i]
+        let at = passed.values.count
+        let expected = at < callee.type.parameters.count ? callee.type.parameters[at] : none
+        let isDeclared = i < callee.declared.count
+        let refers = isDeclared ? callee.declared[i].isByReference : argument.type is ReferenceTypeSymbol
+        let modifier = callee.modifier(i, isDeclared || callee.closure != none ? none : lowerType(argument.type), expected)
+        let changes = modifier == .InOut || modifier == .Out
+        let isOwned = callee.type.isOwned(at)
+
+        if callee.isCompiledOnce && !changes, let wanted = expected {
+            if let done = passCompiledOnce(argument, i, wanted, to: callee, refers: refers, isOwned: isOwned, &passed) {
+                return done
+            }
+        }
+
+        // A 'T&' argument of inline bytes is a view of them.
+        if refers && expected is InlinePointerType {
+            var viewed = argument
+            if let shared = viewed as? BoundConversion, shared.conversionKind == .Reference {
+                viewed = shared.operand
+            }
+
+            guard let view = view(viewed, &passed.borrows) else {
+                return false
+            }
+
+            passed.values.append(view)
+            return true
+        }
+
+        // A 'T&' argument passes where it is, or a temporary when it is
+        // nowhere: the binder made it a reference.
+        if refers && expected is AddressType {
+            guard let referred = referenceArgument(argument, callee.type, &passed.borrows) else {
+                return false
+            }
+
+            passed.reads.append(at)
+            passed.values.append(referred)
+            return true
+        }
+
+        // An inout or out argument passes where it is; the rest are borrowed.
+        if changes {
+            return passChanged(arguments, i, modifier, expected, to: callee, &passed)
+        }
+
+        // An owned parameter is handed a value of its own, held until the call.
+        if isOwned {
+            guard let value = expression(argument) else {
+                return false
+            }
+
+            let handed = hold(expected.map({ asInherited(owned(value), $0, isOwned: true) }) ?? owned(value))
+            passed.values.append(handed)
+            passed.handed.append(handed)
+            return true
+        }
+
+        guard let borrowed = borrow(argument) else {
+            return false
+        }
+
+        // A parameter of Self, met for an array by a slice's extension: the array viewed as one.
+        let value = keptForResult(argument, borrowed, callee.type.result)
+        passed.borrows.append(value)
+        passed.values.append(expected.map({ asInherited(asSliceReceiver(value, $0, &passed.borrows), $0, isOwned: false) }) ?? value)
+        return true
+    }
+
+    /// 'pass', of an 'inout' or 'out' argument: the address it is at.
+    fn passChanged(_ arguments: BoundExpression[], _ i: Int, _ modifier: ParameterModifier, _ expected: SilType?, to callee: CallParameters, _ passed: inout PassedArguments) -> Bool {
+        let argument = arguments[i]
+        if modifier == .InOut {
+            checkKeptSlice(argument)
+        }
+
+        let others = callee.captures && rootAlone(argument) == none ? none : givenBeside(i, arguments, called: callee.called)
+        guard var place = inoutArgument(argument, &passed.borrows, others) else {
+            return false
+        }
+
+        if modifier == .Out {
+            passed.outs.append(passed.values.count)
+            place = assignedAfter(argument, place, &passed.borrows)
+        }
+
+        // To code compiled once, a type parameter's: the same storage, seen
+        // as the callee's.
+        if callee.isCompiledOnce, let changed = expected, changed != place.type && SilType.mentionsOpaque(changed) {
+            guard let seen = genericInout(place, typeHere(argument, i, callee), changed, &passed.borrows) else {
+                return false
+            }
+
+            place = seen
+        }
+
+        passed.values.append(place)
+        return true
+    }
+
+    /// The type an argument has here, as its callee's parameter is declared.
+    fn typeHere(_ argument: BoundExpression, _ i: Int, _ callee: CallParameters) -> TypeSymbol =>
+        callee.bound.map({ SilGen.substitute($0, callee.declared[i].type) }) ?? sub(argument.type)
+
+    /// 'pass', to code compiled once for every type, of an argument its
+    /// convention has a form of its own for; none for any other.
+    fn passCompiledOnce(_ given: BoundExpression, _ i: Int, _ wanted: SilType, to callee: CallParameters, refers: Bool, isOwned: Bool, _ passed: inout PassedArguments) -> Bool? {
+        if !SilType.mentionsOpaque(wanted) && !SilType.isIndirect(wanted) {
+            return none
+        }
+
+        // A value of a type parameter's type: borrowed where it is. So is an
+        // optional or a tuple of them, laid out at run time.
+        if SilType.isIndirect(wanted) {
+            // A 'consuming' one is handed it, as a specialized callee is (#342).
+            if isOwned {
+                guard let handed = genericOwnedArgument(given, typeHere(given, i, callee), wanted) else {
+                    return false
+                }
+
+                passed.values.append(hold(handed))
+                passed.handed.append(handed)
+                return true
+            }
+
+            // Where it is, or, of a type the requirements in force make known
+            // here, in a slot of its own.
+            let argument = callee.bound == none ? SilGen.passedAsItIs(given) : given
+            guard let lent = genericArgument(argument, typeHere(argument, i, callee), wanted, &passed.borrows, inPlace: callee.inPlace) else {
+                return false
+            }
+
+            passed.reads.append(passed.values.count)
+            passed.values.append(lent)
+            return true
+        }
+
+        if refers || isOwned || wanted is AddressType {
+            return none
+        }
+
+        // A function of them, in the generic convention: the closure as it
+        // is, or a thunk over it that converts (#297, #863).
+        if let function = wanted as? ThickFunctionType {
+            guard let lent = genericFunctionArgument(given, function, &passed.borrows) else {
+                return false
+            }
+
+            passed.values.append(lent)
+            return true
+        }
+
+        // An optional function of them, likewise.
+        if FunctionLowering.isOptionalFunction(wanted) {
+            guard let value = expression(given) else {
+                return false
+            }
+
+            let converted = hold(asFunction(owned(value), wanted))
+            passed.values.append(converted)
+            passed.borrows.append(converted)
+            return true
+        }
+
+        // An array of them, or a generic struct holding them by reference: the
+        // same bits, seen as the callee's.
+        guard let value = borrow(given) else {
+            return false
+        }
+
+        passed.borrows.append(value)
+
+        // A generic struct with closures of them, which the callee holds in
+        // the generic convention (#867).
+        if FunctionLowering.reconvenes(value.type, wanted) {
+            guard let lent = reconvenedLent(value, value.type, wanted, &passed.borrows) else {
+                _ = missing(given, "a value of type '\(value.type.description)' where unspecialized code takes '\(wanted.description)'")
+                return false
+            }
+
+            passed.values.append(lent)
+            return true
+        }
+
+        let seen = asSliceReceiver(value, wanted, &passed.borrows)
+        passed.values.append(seen.type == wanted ? seen : emit(BuiltinInst("opaque_borrow_as", wanted, [seen])))
+        return true
+    }
+}

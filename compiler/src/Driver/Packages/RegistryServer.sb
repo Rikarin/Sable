@@ -21,6 +21,7 @@ import Sable.IO
 import Sable.Net
 import Sable.Net.Http
 import Sable.Text
+import Sable.Time
 import Sable.Web.Server
 
 /// Someone the registry server lets write: by name, and the namespaces
@@ -31,12 +32,21 @@ struct RegistryUser {
     let reserved: Bool
 }
 
+/// A token the registry server takes, without the token, which is not kept.
+struct IssuedToken {
+    let id: String
+    let user: RegistryUser
+
+    /// The day, in UTC: 'yyyy-MM-dd'; none where the file does not say.
+    let issued: String?
+}
+
 struct RegistryTokens {
     static fn pathIn(_ root: String) -> String => Path.join(root, "tokens.json")
 
-    /// Makes a token for 'user', records its hash, and returns it: the only
-    /// time it is seen.
-    static fn issue(_ root: String, _ user: RegistryUser) throws(PackageError) -> String {
+    /// Makes a token for 'user', records its hash and the day, and returns
+    /// it: the only time it is seen.
+    static fn issue(_ root: String, _ user: RegistryUser, on time: UtcDateTime = .now()) throws(PackageError) -> String {
         if !Manifest.isValidPackageName(user.name) || user.name.contains("/") {
             throw PackageError("'\(user.name)' is not a user name: lower-case letters, digits, '-' and '_'")
         }
@@ -54,7 +64,63 @@ struct RegistryTokens {
             ("user", RegistryJson.string(user.name)),
             ("orgs", RegistryJson.strings(user.organizations)),
             ("reserved", RegistryJson.bool(user.reserved)),
+            ("issued", RegistryJson.string("\(time.year:04)-\(time.month:02)-\(time.day:02)")),
         ]))
+        try RegistryTokens.save(root, all)
+        return token
+    }
+
+    /// The tokens issued, in that order. An id is as much of a token's hash
+    /// as no other begins with, 8 digits at least.
+    static fn list(_ root: String) throws(PackageError) -> IssuedToken[] {
+        let all = try RegistryTokens.load(root)
+        let hashes = all.map { ClangJson.string($0, "sha256") ?? "" }
+        var digits = 8
+        while digits < 64 && Set(hashes.map({ String($0.prefix(digits)) })).count < hashes.count {
+            digits += 1
+        }
+
+        return all.enumerated().map { (i, token) in
+            IssuedToken(id: String(hashes[i].prefix(digits)), user: RegistryTokens.userOf(token), issued: ClangJson.string(token, "issued"))
+        }
+    }
+
+    /// Takes back the token whose hash begins with 'id', or each of the
+    /// user's, and returns how many those were. The server reads the file at
+    /// each request: it answers 401 to one from then on.
+    static fn revoke(_ root: String, id: String? = none, user: String? = none) throws(PackageError) -> Int {
+        if let given = id, given.utf8Count < 8 {
+            throw PackageError("'\(given)' is no token's id: that is the first 8 digits of its hash or more, as 'sable registry token --list' prints it")
+        }
+
+        let held = try RegistryLock.take(root)
+        defer {
+            held.close()
+        }
+
+        let all = try RegistryTokens.load(root)
+        let kept = all.filter { token in
+            if let given = id {
+                return !(ClangJson.string(token, "sha256") ?? "").hasPrefix(given)
+            }
+
+            return ClangJson.string(token, "user") != user
+        }
+
+        let revoked = all.count - kept.count
+        if revoked == 0 {
+            throw PackageError(id.map { "no token here has the id '\($0)': 'sable registry token --list' prints those there are" } ?? "'\(user ?? "")' has no token here")
+        }
+
+        if id != none && revoked > 1 {
+            throw PackageError("\(revoked) tokens have an id that begins with '\(id!)': give more of its digits, as 'sable registry token --list' prints them")
+        }
+
+        try RegistryTokens.save(root, kept)
+        return revoked
+    }
+
+    static fn save(_ root: String, _ all: ClangNode[]) throws(PackageError) {
         let path = RegistryTokens.pathIn(root)
         do {
             // Whole, so that no one reads half of it and nothing is lost where
@@ -63,8 +129,6 @@ struct RegistryTokens {
         } catch {
             throw PackageError(ErrorText.of(error, at: path))
         }
-
-        return token
     }
 
     /// Whom a token stands for; none for one the server never issued.
@@ -75,11 +139,14 @@ struct RegistryTokens {
                 continue
             }
 
-            return RegistryUser(name: ClangJson.string(t, "user") ?? "", organizations: RegistryJson.stringsOf(ClangJson.get(t, "orgs")) ?? [], reserved: ClangJson.bool(t, "reserved") ?? false)
+            return RegistryTokens.userOf(t)
         }
 
         return none
     }
+
+    static fn userOf(_ token: ClangNode) -> RegistryUser =>
+        RegistryUser(name: ClangJson.string(token, "user") ?? "", organizations: RegistryJson.stringsOf(ClangJson.get(token, "orgs")) ?? [], reserved: ClangJson.bool(token, "reserved") ?? false)
 
     /// Whether two texts are the same, in a time that does not say where
     /// they differ.

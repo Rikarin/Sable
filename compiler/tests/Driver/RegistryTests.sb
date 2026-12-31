@@ -18,6 +18,7 @@ import Sable.Net
 import Sable.Net.Http
 import Sable.Testing
 import Sable.Text
+import Sable.Time
 import Sable.Web.Server
 
 /// What 'body' throws, as its message; "" when it throws nothing.
@@ -559,6 +560,48 @@ fn aDamagedFileOfTokensIsNotWrittenOver(_ text: String) throws {
         _ = try RegistryTokens.issue(root, RegistryUser(name: "bob", organizations: [], reserved: false))
         expect(require(try RegistryTokens.find(root, token)).name == "alice")
         expect(try RegistryTokens.find(root, "sbl_x") == none)
+    })
+}
+
+/// Of two tokens one is taken back, by how its hash begins, and that one alone
+/// is not known any more; then a user's, every one (#4414).
+@test
+fn aTokenIsListedAndTakenBack() throws {
+    try withTemporaryDirectory({ root in
+        let day = try UtcDateTime.parse("2026-03-09T23:59:00Z")
+        let alice = try RegistryTokens.issue(root, RegistryUser(name: "alice", organizations: ["acme"], reserved: false), on: day)
+        let bob = try RegistryTokens.issue(root, RegistryUser(name: "bob", organizations: [], reserved: true), on: day)
+        let listed = try RegistryTokens.list(root)
+        expect(listed.map({ $0.id }) == [alice, bob].map({ String(RegistryTokens.hash($0).prefix(8)) }))
+        expect(listed.map({ $0.user.name }) == ["alice", "bob"] && listed[0].user.organizations == ["acme"] && listed[1].user.reserved)
+        expect(listed.allSatisfy({ $0.issued == "2026-03-09" }))
+
+        expect(try RegistryTokens.revoke(root, id: listed[0].id) == 1)
+        expect(try RegistryTokens.find(root, alice) == none)
+        expect(require(try RegistryTokens.find(root, bob)).name == "bob")
+        _ = try RegistryTokens.issue(root, RegistryUser(name: "bob", organizations: [], reserved: false))
+        expect(try RegistryTokens.revoke(root, user: "bob") == 2)
+        expect(try RegistryTokens.list(root).isEmpty)
+        let refused = registryErrorOf({ () throws(PackageError) in _ = try RegistryTokens.revoke(root, user: "bob") })
+        expect(refused.contains("'bob' has no token here"), refused)
+    })
+}
+
+/// Two hashes that begin alike have ids as long as tells them apart, and
+/// what both begin with takes back neither.
+@test
+fn anIdNamesOneTokenAlone() throws {
+    try withTemporaryDirectory({ root in
+        try File.write(RegistryTokens.pathIn(root), "{\"tokens\": [{\"sha256\": \"0011223344\", \"user\": \"al\"}, {\"sha256\": \"0011223345\", \"user\": \"bo\"}]}")
+        expect(try RegistryTokens.list(root).map({ $0.id }) == ["0011223344", "0011223345"])
+        for id in ["00112233", "0011"] {
+            let refused = registryErrorOf({ () throws(PackageError) in _ = try RegistryTokens.revoke(root, id: id) })
+            expect(refused.contains(id), refused)
+        }
+
+        expect(try RegistryTokens.list(root).count == 2)
+        expect(try RegistryTokens.revoke(root, id: "0011223345") == 1)
+        expect(try RegistryTokens.list(root).map({ $0.user.name }) == ["al"])
     })
 }
 

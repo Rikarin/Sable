@@ -447,6 +447,7 @@ given another meaning is, and is said in the release's notes. The types:
 | `sharedLibrary` | `libraries` | `library` (its file's name), `package`, `key`, `version` and `path` (null where not known, and not found), `others` (those of the package there are, of one not found) |
 | `searchResult` | `search` | `name`, `version`, `description` (or null) |
 | `packageVersion` | `search --versions` | `name`, `version`, `yanked` |
+| `registryToken` | `registry token --list` | `id`, `user`, `organizations`, `reserved`, `issued` (`yyyy-MM-dd`, or null where the file does not say) |
 | `symbolGraph` | `doc --json` | `formatVersion`, `modules`, `symbols`, `relationships` |
 | `dependency` | `outdated` | §5.2.7 |
 | `dump` | `diag analyze` | first: `pid`, `time` (ISO 8601) of the program dumped (each null where the file does not say), `heap` (whether it kept its objects); then what the dump holds, as `counters`, `thread`, `task`, `heap` and `retainer` |
@@ -5832,7 +5833,13 @@ to keep packages, not to vouch for them, but for who the owners are the first
 time a package is used (below); the server checks besides that an
 archive's `package.sb`, evaluated, is the package and version its entry claims.
 `sable registry serve --root <dir>` is the reference server, and `sable
-registry token` issues its tokens (only their hashes are kept). It listens at
+registry token` issues its tokens (only their hashes are kept). With `--list` it
+prints those issued: each one's id, which is the first 8 digits of its hash (more
+where two begin alike), the day it was issued, its user and the organizations;
+with `--message-format json`, a `registryToken` object each (§5.1). `--revoke
+<id>` takes one back, and `--revoke --user <name>` every one of a user's: the
+server reads the tokens at each request, and answers 401 to it from the next one
+on. The server listens at
 the address of its `--listen` URL and no other, `http://127.0.0.1:8742/` where
 there is none: `http://[::1]:<port>/`, `localhost` for loopback, another
 address of the machine's, or every one it has for `[::]` alone, and every IPv4

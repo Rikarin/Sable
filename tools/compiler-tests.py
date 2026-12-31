@@ -409,6 +409,8 @@ def run_unit(unit, sable, keep):
                 # Nothing is kept to compare with: the two say the same, whole.
                 problems.append(f"'{d['agree']}' says other things:\n" + diff(result.stdout or "", other.stdout or ""))
             result.failure = "\n".join(problems) or None
+            # Each command's own, by its command line.
+            result.hidden = [(line, status, said) for line, each in ((d["run"], result), (d["agree"], other)) for _, status, said in each.hidden]
         return results
 
     directory = tempfile.mkdtemp(prefix="sable-test-")
@@ -584,13 +586,13 @@ def outside_quotes(text, needle):
     return found
 
 
-def note_hidden(case, step, status, said):
+def note_hidden(hidden, step, status, said):
     """Keeps what a command that failed said where its case leaves it out
-    (`| -`, `stderr: none`): shown with the case's failure, never compared,
-    so that a run that ends otherwise than expected (a signal, a link's
-    error) says why."""
+    (`| -`, `stderr: none`), in the list that is its Result's `hidden`: shown
+    with the case's failure, never compared, so that a run that ends
+    otherwise than expected (a signal, a link's error) says why."""
     if status != 0 and said.strip():
-        case.hidden = getattr(case, "hidden", []) + [(step, status, said)]
+        hidden.append((step, status, said))
 
 
 def stderr_kept(case, err):
@@ -609,6 +611,13 @@ def stderr_kept(case, err):
 def run_steps(case, sable, directory):
     """A case of `steps`: its script's commands run in turn in the case's
     directory, each command's output headed by its line."""
+    hidden = []
+    result = run_script(case, sable, directory, hidden)
+    result.hidden = hidden
+    return result
+
+
+def run_script(case, sable, directory, hidden):
     d = case.directives
     source = d["steps"].strip()
     files = case.files if source else case.files[1:]
@@ -782,12 +791,12 @@ def run_steps(case, sable, directory):
                 status = 134 if completed.returncode == -6 else completed.returncode
                 if view == "-":
                     if status != 0:
-                        note_hidden(case, text, status, stdout + stderr)
+                        note_hidden(hidden, text, status, stdout + stderr)
                         out.append(f"//--- exit {status}\n")
                 else:
                     kept = stderr_kept(case, stderr)
                     if kept != stderr:
-                        note_hidden(case, text, status, stderr)
+                        note_hidden(hidden, text, status, stderr)
                     out.append(shown(case, view, stdout, kept, status, (here, directory)))
             elif word == "start":
                 # A program in the background, named for the steps that drive it.
@@ -1505,7 +1514,7 @@ class Context:
 
 def evaluate(case, out, err, status, main, main_text, context):
     d = case.directives
-    failures = []
+    failures, hidden = [], []
     context.path = main
     for check in d.get("check", []):
         problem = CHECKS.get(check)
@@ -1527,10 +1536,10 @@ def evaluate(case, out, err, status, main, main_text, context):
     else:
         kept = stderr_kept(case, err)
         if kept != err:
-            note_hidden(case, "the run", status, err)
+            note_hidden(hidden, "the run", status, err)
         actual = shown(case, d.get("view", "stdout"), out, kept, status, context.place())
     # What the command said, whole: with 'view: none', what 'agree:' compares.
-    return Result(case, failure="\n".join(failures) or None, actual=actual, stdout=out + err + f"//--- exit {status}\n")
+    return Result(case, failure="\n".join(failures) or None, actual=actual, stdout=out + err + f"//--- exit {status}\n", hidden=hidden)
 
 
 def terminated(text):
@@ -1543,8 +1552,10 @@ def read_text(path):
 
 
 class Result:
-    def __init__(self, case, failure=None, actual=None, skipped=None, stdout=None):
+    def __init__(self, case, failure=None, actual=None, skipped=None, stdout=None, hidden=None):
         self.case, self.failure, self.actual, self.skipped, self.stdout = case, failure, actual, skipped, stdout
+        # What commands that failed said and the case leaves out: [(the step, its exit status, the text)].
+        self.hidden = hidden or []
 
 
 # ---------------------------------------------------------------------------
@@ -2847,7 +2858,7 @@ def main(argv):
                 print(f"FAIL {case.id}")
                 for problem in problems:
                     print("  " + problem.replace("\n", "\n  "))
-                for step, status, said in getattr(case, "hidden", []):
+                for step, status, said in result.hidden:
                     print(f"  '{step}' (exit {status}) said, which the case does not compare:\n    " + said.rstrip().replace("\n", "\n    "))
             else:
                 passed += 1

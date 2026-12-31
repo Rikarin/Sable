@@ -8402,7 +8402,9 @@ flattened is anything written as a struct or a map — a derived struct, an
 internally or adjacently tagged union, a dictionary, a type parameter's value,
 which is asked as it is encoded — and a field of another type, or one that
 would write a key twice, is an error where it is declared (S3071), as are two
-fields or two cases of one key. A key that
+fields or two cases of one key. A type parameter's value that is written as
+anything else, an externally tagged union's case among it, is `InvalidValue` as
+it is encoded, since nothing could read it back. A key that
 only the value tells — a dictionary's, or a type parameter's field — that the
 struct around it has too is `InvalidValue` as it is encoded, in every format:
 a map of keys from outside cannot replace the struct's own fields.

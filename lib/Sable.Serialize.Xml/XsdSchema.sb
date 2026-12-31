@@ -11,6 +11,33 @@ const xsdMaxNesting = 500
 
 // ---- What schemas declare ------------------------------------------------------
 
+// The ways a type is derived from another, and an element put for its group's
+// head, which `block` and `final` name: a bit each.
+const xsdExtension = 1
+const xsdRestriction = 2
+const xsdSubstitution = 4
+const xsdListed = 8
+const xsdJoinedIn = 16
+
+// The bits in words, for a message.
+fn xsdWays(_ bits: Int) -> String {
+    var names: String[] = []
+    for (bit, name) in [(xsdExtension, "extension"), (xsdRestriction, "restriction"), (xsdSubstitution, "substitution"), (xsdListed, "list"), (xsdJoinedIn, "union")] {
+        if (bits & bit) != 0 {
+            names.append(name)
+        }
+    }
+
+    return names.joined(separator: " and ")
+}
+
+// How a type leads to one it derives from: the ways of the steps, and what
+// the types between the two block.
+struct XsdSteps {
+    var ways: Int
+    var blocks: Int
+}
+
 // A complex type: what an element of it may hold, and its attributes.
 final class XsdComplex {
     let name: String
@@ -28,7 +55,17 @@ final class XsdComplex {
     // Whether its content and attributes are made: a type derived from it
     // may be asked for before, by an element in it.
     var isWhole: Bool = false
+
+    // The type it derives from, which is simple for the extension of one,
+    // and which way: any other is a restriction of anyType.
     var base: XsdComplex? = none
+    var simpleBase: XsdSimple? = none
+    var way: Int = xsdRestriction
+
+    // The ways another may not derive from it that is put for it, and may
+    // not derive from it at all.
+    var blocks: Int = 0
+    var finals: Int = 0
 
     // How many types it derives from, one from the other.
     var depth: Int = 0
@@ -39,19 +76,45 @@ final class XsdComplex {
         self.namespace = namespace
     }
 
-    // Whether it is the type or derives from it, however far.
-    fn derives(from other: XsdComplex) -> Bool {
-        var at: XsdComplex? = self
-        while let type = at {
-            if type === other {
-                return true
-            }
+    var isAny: Bool => name == "anyType" && namespace == xsdNamespace
+}
 
-            at = type.base
+// How the first type, simple or complex, derives from the second, however
+// far; none if it does not (Part 1, §3.4.6 and §3.14.6, "Type Derivation OK").
+fn xsdSteps(_ simple: XsdSimple?, _ complex: XsdComplex?, to otherSimple: XsdSimple?, _ otherComplex: XsdComplex?) -> XsdSteps? {
+    var steps = XsdSteps(ways: 0, blocks: 0)
+    var at = complex
+    var rest = simple
+    while let type = at {
+        if let other = otherComplex, type === other {
+            return steps
         }
 
-        return other.name == "anyType" && other.namespace == xsdNamespace
+        if type !== complex! {
+            steps.blocks |= type.blocks
+        }
+
+        steps.ways |= type.way
+        rest = type.simpleBase
+        at = type.base
     }
+
+    if let other = otherComplex {
+        if !other.isAny {
+            return none
+        }
+
+        // A simple type restricts anyType.
+        steps.ways |= rest == none ? 0 : xsdRestriction
+        return steps
+    }
+
+    guard let from = rest, let other = otherSimple, from.derives(from: other) else {
+        return none
+    }
+
+    steps.ways |= from === other ? 0 : xsdRestriction
+    return steps
 }
 
 final class XsdElement {
@@ -65,6 +128,12 @@ final class XsdElement {
     unowned(unsafe) var complex: XsdComplex? = none
     var nillable: Bool = false
     var isAbstract: Bool = false
+
+    // The ways a type may not derive from its own that is put for it, or
+    // that an element of its substitution group has, `substitution` for no
+    // such element at all; and those that no declaration may have.
+    var blocks: Int = 0
+    var finals: Int = 0
     var fixed: String? = none
     var defaultValue: String? = none
 
@@ -94,7 +163,7 @@ final class XsdElement {
         while i < left.count {
             let each = left[i]
             if each.name == local && each.namespace == namespace {
-                return each
+                return takes(each) ? each : none
             }
 
             if !each.substitutes.isEmpty {
@@ -105,6 +174,21 @@ final class XsdElement {
         }
 
         return none
+    }
+
+    // Whether an element of its substitution group may stand where it does,
+    // by what it, its type and the types on the way from it block (Part 1,
+    // §3.3.6, "Substitution Group OK (Transitive)").
+    fn takes(_ other: XsdElement) -> Bool {
+        if (blocks & xsdSubstitution) != 0 {
+            return false
+        }
+
+        guard let steps = xsdSteps(other.simple, other.complex, to: simple, complex) else {
+            return true
+        }
+
+        return (steps.ways & (blocks | steps.blocks | (complex?.blocks ?? 0))) == 0
     }
 }
 
@@ -390,14 +474,53 @@ final class XsdDocument {
     let qualifiedElements: Bool
     let qualifiedAttributes: Bool
 
-    init(_ root: XmlElement, _ namespace: String) {
+    // Its `blockDefault` and `finalDefault`.
+    let blocks: Int
+    let finals: Int
+
+    init(_ root: XmlElement, _ namespace: String) throws(XmlSchemaError) {
         self.root = root
+        self.blocks = try xsdWaysOf(root, "blockDefault", xsdExtension | xsdRestriction | xsdSubstitution)
+        self.finals = try xsdWaysOf(root, "finalDefault", xsdExtension | xsdRestriction | xsdListed | xsdJoinedIn)
         let own = root.attribute("targetNamespace") ?? ""
         self.target = own.isEmpty ? namespace : own
         self.isAdopted = own.isEmpty && !namespace.isEmpty
         self.qualifiedElements = root.attribute("elementFormDefault") == "qualified"
         self.qualifiedAttributes = root.attribute("attributeFormDefault") == "qualified"
     }
+}
+
+// The ways the attribute of that name lists, of those it may; `otherwise` if
+// there is none.
+fn xsdWaysOf(_ definition: XmlElement, _ name: String, _ allowed: Int, otherwise: Int = 0) throws(XmlSchemaError) -> Int {
+    guard let given = definition.attribute(name) else {
+        return otherwise & allowed
+    }
+
+    let text = xsdWhiteSpace(given, 2)
+    if text == "#all" {
+        return allowed
+    }
+
+    var ways = 0
+    for each in xsdItems(text) {
+        let way = match each {
+            case "extension"    => xsdExtension
+            case "restriction"  => xsdRestriction
+            case "substitution" => xsdSubstitution
+            case "list"         => xsdListed
+            case "union"        => xsdJoinedIn
+            default             => 0
+        }
+
+        if (way & allowed) == 0 {
+            throw XmlSchemaError("\(name) of '\(given)', which may be #all, \(xsdWays(allowed).replacing(" and ", with: ", "))")
+        }
+
+        ways |= way
+    }
+
+    return ways
 }
 
 // Where a global declaration is: its element in its document.
@@ -515,7 +638,7 @@ final class XsdLoader {
 
         // All of the document's are read before one is kept, so that one
         // that is not right leaves nothing.
-        let document = XsdDocument(root, namespace)
+        let document = try XsdDocument(root, namespace)
         if !namespace.isEmpty && document.target != namespace {
             throw fail("the schema is of the namespace \(document.target), not \(namespace)")
         }
@@ -652,6 +775,7 @@ final class XsdLoader {
 
         try checkHeads()
         try typeHeirs()
+        try checkSubstitutes()
         try findKeys()
         compiled = true
     }
@@ -699,6 +823,32 @@ final class XsdLoader {
                     throw fail("the element \(at) is in a substitution group that leads back to it")
                 }
             }
+        }
+    }
+
+    // An error if an element's type derives from that of its group's head in
+    // a way that the head is final for (Part 1, §3.3.6).
+    fn checkSubstitutes() throws(XmlSchemaError) {
+        for (key, source) in elementSources {
+            guard let named = source.definition.attribute("substitutionGroup") else {
+                continue
+            }
+
+            let head = try globalElement(try qname(named, source.definition, source.document))
+            if head.finals != 0 {
+                let element = try globalElement(key)
+                if let steps = xsdSteps(element.simple, element.complex, to: head.simple, head.complex), (steps.ways & head.finals) != 0 {
+                    throw fail("the element \(key) is in the group of {\(head.namespace)}\(head.name), which is final for \(xsdWays(steps.ways & head.finals))")
+                }
+            }
+        }
+    }
+
+    // An error if the type, a named one, is final for the way another is
+    // made of it.
+    fn checkFinal(_ finals: Int, _ way: Int, _ name: String, _ namespace: String) throws(XmlSchemaError) {
+        if (finals & way) != 0 {
+            throw fail("the type {\(namespace)}\(name) is final for \(xsdWays(way))")
         }
     }
 
@@ -869,6 +1019,7 @@ final class XsdLoader {
     fn simpleType(_ definition: XmlElement, _ document: XsdDocument, _ name: String) throws(XmlSchemaError) -> XsdSimple {
         try enter(definition)
         let made = XsdSimple(name, name.isEmpty ? "" : document.target)
+        made.finals = try xsdWaysOf(definition, "final", xsdRestriction | xsdListed | xsdJoinedIn, otherwise: document.finals)
         simpleTypes.append(made)
         if !name.isEmpty {
             simples["{\(document.target)}\(name)"] = made
@@ -888,6 +1039,7 @@ final class XsdLoader {
                 throw fail("a list with no item type")
             }
 
+            try checkFinal(made.item!.finals, xsdListed, made.item!.name, made.item!.namespace)
             made.depth = made.item!.depth
             if name.isEmpty {
                 made.described = "list of " + made.item!.described
@@ -912,6 +1064,7 @@ final class XsdLoader {
             }
 
             for member in made.members {
+                try checkFinal(member.finals, xsdJoinedIn, member.name, member.namespace)
                 made.depth = made.depth.max(other: member.depth + 1)
             }
 
@@ -937,6 +1090,7 @@ final class XsdLoader {
             throw fail("a restriction with no base")
         }
 
+        try checkFinal(made.base!.finals, xsdRestriction, made.base!.name, made.base!.namespace)
         try addFacets(made, restriction)
     }
 
@@ -1018,6 +1172,8 @@ final class XsdLoader {
         }
 
         made.isAbstract = try flag(definition, "abstract")
+        made.blocks = try xsdWaysOf(definition, "block", xsdExtension | xsdRestriction, otherwise: document.blocks)
+        made.finals = try xsdWaysOf(definition, "final", xsdExtension | xsdRestriction, otherwise: document.finals)
         unmade.append(XsdUnmade { made: made, definition: definition, document: document })
         return made
     }
@@ -1036,6 +1192,8 @@ final class XsdLoader {
                         return
                     }
 
+                    made.way = derived.localName == "extension" ? xsdExtension : xsdRestriction
+                    try checkFinal(base.finals, made.way, base.name, base.namespace)
                     made.depth = base.depth + 1
                     if made.depth > xsdMaxNesting {
                         throw fail("the type {\(made.namespace)}\(made.name) derives from more than \(xsdMaxNesting) others")
@@ -1063,6 +1221,8 @@ final class XsdLoader {
                     made.attributes = complex.attributes
                 } else {
                     made.simple = simple
+                    made.simpleBase = simple
+                    made.way = xsdExtension
                 }
 
                 made.anyAttribute = .union(try addAttributes(&made.attributes, extending, document), made.base?.anyAttribute)
@@ -1373,6 +1533,8 @@ final class XsdLoader {
     fn fill(_ made: XsdElement, _ definition: XmlElement, _ document: XsdDocument) throws(XmlSchemaError) {
         made.nillable = try flag(definition, "nillable")
         made.isAbstract = try flag(definition, "abstract")
+        made.blocks = try xsdWaysOf(definition, "block", xsdExtension | xsdRestriction | xsdSubstitution, otherwise: document.blocks)
+        made.finals = try xsdWaysOf(definition, "final", xsdExtension | xsdRestriction, otherwise: document.finals)
         made.fixed = definition.attribute("fixed")
         made.scope = definition
         made.defaultValue = definition.attribute("default")

@@ -1883,3 +1883,124 @@ fn aTypeIsFoundInUnionsInUnionsOnce() {
     assertEqual(verdict(set, "<v \(xsi) xsi:type='xs:duration'>P1D</v>"), "/v: the type xs:duration is not derived from the element's")
     assertEqual(verdict(set, "<v \(xsi) xsi:type='b0'>2020-01-01</v>"), "ok")
 }
+
+// ---- block and final -------------------------------------------------------------------
+
+// b, c that extends it, d that restricts c, and s that extends xs:int.
+fn derivedTypes(_ onB: String = "", _ onC: String = "") -> String {
+    return "<xs:complexType name='b' \(onB)/>"
+        + "<xs:complexType name='c' \(onC)><xs:complexContent><xs:extension base='b'><xs:attribute name='x'/></xs:extension></xs:complexContent></xs:complexType>"
+        + "<xs:complexType name='d'><xs:complexContent><xs:restriction base='c'><xs:attribute name='x' use='required'/></xs:restriction></xs:complexContent></xs:complexType>"
+        + "<xs:complexType name='s'><xs:simpleContent><xs:extension base='xs:int'><xs:attribute name='x'/></xs:extension></xs:simpleContent></xs:complexType>"
+}
+
+fn notDerived(_ type: String, by ways: String) -> String {
+    return "/a: the type \(type) is derived from the element's by \(ways), which is blocked"
+}
+
+// What an element, its type or `blockDefault` blocks is not put for it by
+// `xsi:type`; an attribute that is there, though empty, is before the default.
+@test(arguments: [
+    ("", "", "type='b'", "c", "ok"),
+    ("", "", "type='b' block='extension'", "c", notDerived("c", by: "extension")),
+    ("", "", "type='b' block='extension'", "b", "ok"),
+    ("", "", "type='b' block='restriction'", "c", "ok"),
+    ("", "", "type='b' block='restriction'", "d", notDerived("d", by: "restriction")),
+    ("", "", "type='b' block=' restriction  extension '", "d", notDerived("d", by: "extension and restriction")),
+    ("", "", "type='c' block='extension'", "d", "ok"),
+    ("", "", "type='b' block='#all'", "c", notDerived("c", by: "extension")),
+    ("", "", "type='b' block='substitution'", "c", "ok"),
+    ("", "block='extension'", "type='b'", "c", notDerived("c", by: "extension")),
+    ("", "block='#all'", "type='b' block=''", "d", notDerived("d", by: "extension and restriction")),
+    ("blockDefault='extension'", "", "type='b'", "c", notDerived("c", by: "extension")),
+    ("blockDefault='#all'", "", "type='b' block=''", "c", notDerived("c", by: "extension")),
+    ("blockDefault='#all'", "block=''", "type='b' block=''", "c", "ok"),
+    ("", "", "type='xs:int'", "s", "ok"),
+    ("", "", "type='xs:int' block='extension'", "s", notDerived("s", by: "extension")),
+    ("", "", "type='xs:integer' block='restriction'", "xs:int", notDerived("xs:int", by: "restriction")),
+    ("", "", "type='xs:integer' block='extension'", "xs:int", "ok"),
+    ("", "", "type='xs:short'", "s", "/a: the type s is not derived from the element's"),
+    ("", "", "", "xs:int", "ok"),
+    ("", "", "block='restriction'", "xs:int", notDerived("xs:int", by: "restriction")),
+])
+fn aBlockedTypeIsNotPutForAnother(_ root: String, _ onB: String, _ element: String, _ type: String, _ expected: String) {
+    let set = schemas(["<xs:schema \(xs) \(root)>\(derivedTypes(onB))<xs:element name='a' \(element)/></xs:schema>"])
+    let isValue = type == "s" || type == "xs:int"
+    assertEqual(verdict(set, "<a \(xsi) xsi:type='\(type)'\(type == "d" ? " x='1'" : "")>\(isValue ? "1" : "")</a>"), expected)
+}
+
+// An element of a group is not put for a head that blocks it: any, or one
+// whose type derives from the head's in a way that the head, its type or a
+// type between the two blocks.
+@test(arguments: [
+    ("", "", "", "", "ok"),
+    ("", "block='substitution'", "", "", "blocked"),
+    ("", "block='extension'", "", "", "blocked"),
+    ("", "block='restriction'", "", "", "blocked"),
+    ("", "block='#all'", "", "", "blocked"),
+    ("blockDefault='substitution'", "", "", "", "blocked"),
+    ("blockDefault='#all'", "block=''", "block=''", "block=''", "ok"),
+    ("", "", "block='extension'", "", "blocked"),
+    ("", "", "", "block='restriction'", "blocked"),
+    ("", "", "", "block='#all'", "blocked"),
+])
+fn aBlockedElementIsNotPutForItsHead(_ root: String, _ head: String, _ onB: String, _ onC: String, _ expected: String) {
+    // e's type restricts c, which extends the head's.
+    let elements = "<xs:element name='h' type='b' \(head)/><xs:element name='m' type='c' substitutionGroup='h'/><xs:element name='e' type='d' substitutionGroup='m'/>"
+    let content = "<xs:element name='a'><xs:complexType><xs:sequence><xs:element ref='h'/></xs:sequence></xs:complexType></xs:element>"
+    let set = schemas(["<xs:schema \(xs) \(root)>\(derivedTypes(onB, onC))\(elements)\(content)</xs:schema>"])
+    assertEqual(verdict(set, "<a><h/></a>"), "ok")
+    assertEqual(verdict(set, "<a><e x='1'/></a>"), expected == "ok" ? "ok" : "/a: <e> where <h> is expected")
+}
+
+@test
+fn aBlockedElementOfTheSameTypeOrOfAnAll() {
+    let elements = "<xs:element name='h' type='xs:int' block='?'/><xs:element name='s' type='xs:int' substitutionGroup='h'/><xs:element name='a'><xs:complexType><xs:all><xs:element ref='h'/></xs:all></xs:complexType></xs:element>"
+    assertEqual(verdict(schemaOf(elements.replacing("?", with: "extension restriction")), "<a><s>1</s></a>"), "ok")
+    assertEqual(verdict(schemaOf(elements.replacing("?", with: "substitution")), "<a><s>1</s></a>"), "/a: <s> is not expected here")
+}
+
+// What a type, an element or `finalDefault` is final for is an error of the
+// schema that does it.
+@test(arguments: [
+    ("", "<xs:complexType name='b' final='extension'/><xs:complexType name='c'><xs:complexContent><xs:extension base='b'/></xs:complexContent></xs:complexType>", "the type {}b is final for extension"),
+    ("", "<xs:complexType name='b' final='restriction'/><xs:complexType name='c'><xs:complexContent><xs:extension base='b'/></xs:complexContent></xs:complexType>", ""),
+    ("", "<xs:complexType name='b' final='#all'/><xs:complexType name='c'><xs:complexContent><xs:restriction base='b'/></xs:complexContent></xs:complexType>", "the type {}b is final for restriction"),
+    ("finalDefault='extension'", "<xs:complexType name='b'/><xs:complexType name='c'><xs:complexContent><xs:extension base='b'/></xs:complexContent></xs:complexType>", "the type {}b is final for extension"),
+    ("finalDefault='#all'", "<xs:complexType name='b' final=''/><xs:complexType name='c'><xs:complexContent><xs:extension base='b'/></xs:complexContent></xs:complexType>", ""),
+    ("", "<xs:complexType name='b' final='extension'><xs:simpleContent><xs:extension base='xs:int'/></xs:simpleContent></xs:complexType><xs:complexType name='c'><xs:simpleContent><xs:extension base='b'/></xs:simpleContent></xs:complexType>", "the type {}b is final for extension"),
+    ("", "<xs:simpleType name='t' final='restriction'><xs:restriction base='xs:int'/></xs:simpleType><xs:simpleType name='u'><xs:restriction base='t'/></xs:simpleType>", "the type {}t is final for restriction"),
+    ("", "<xs:simpleType name='t' final='list'><xs:restriction base='xs:int'/></xs:simpleType><xs:simpleType name='u'><xs:list itemType='t'/></xs:simpleType>", "the type {}t is final for list"),
+    ("", "<xs:simpleType name='t' final='union'><xs:restriction base='xs:int'/></xs:simpleType><xs:simpleType name='u'><xs:union memberTypes='xs:date t'/></xs:simpleType>", "the type {}t is final for union"),
+    ("", "<xs:simpleType name='t' final='list union'><xs:restriction base='xs:int'/></xs:simpleType><xs:simpleType name='u'><xs:restriction base='t'/></xs:simpleType>", ""),
+    ("finalDefault='list'", "<xs:simpleType name='t'><xs:restriction base='xs:int'/></xs:simpleType><xs:simpleType name='u'><xs:list itemType='t'/></xs:simpleType>", "the type {}t is final for list"),
+    ("finalDefault='extension'", "<xs:simpleType name='t'><xs:restriction base='xs:int'/></xs:simpleType><xs:complexType name='u'><xs:simpleContent><xs:extension base='t'/></xs:simpleContent></xs:complexType>", ""),
+    ("", "<xs:element name='h' type='xs:integer' final='restriction'/><xs:element name='s' type='xs:int' substitutionGroup='h'/>", "the element {}s is in the group of {}h, which is final for restriction"),
+    ("", "<xs:element name='h' type='xs:integer' final='extension'/><xs:element name='s' type='xs:int' substitutionGroup='h'/>", ""),
+    ("", "<xs:element name='h' type='xs:integer' final='#all'/><xs:element name='s' substitutionGroup='h'/>", ""),
+    ("finalDefault='#all'", "<xs:element name='h' type='xs:integer'/><xs:element name='s' type='xs:int' substitutionGroup='h'/>", "the element {}s is in the group of {}h, which is final for restriction"),
+])
+fn whatIsFinalIsNotDerivedFrom(_ root: String, _ body: String, _ why: String) {
+    let set = schemas(["<xs:schema \(xs) \(root)>\(body)<xs:element name='a'/></xs:schema>"])
+    assertEqual(verdict(set, "<a/>"), why.isEmpty ? "ok" : "error " + why)
+}
+
+@test(arguments: [
+    ("<xs:element name='a' block='frob'/>", "block of 'frob', which may be #all, extension, restriction, substitution"),
+    ("<xs:element name='a' final='substitution'/>", "final of 'substitution', which may be #all, extension, restriction"),
+    ("<xs:complexType name='a' block='extension list'/>", "block of 'extension list', which may be #all, extension, restriction"),
+    ("<xs:simpleType name='a' final='extension'><xs:restriction base='xs:int'/></xs:simpleType>", "final of 'extension', which may be #all, restriction, list, union"),
+])
+fn aWayThatIsNoneIsAnError(_ body: String, _ why: String) {
+    assertEqual(verdict(schemaOf(body), "<a/>"), "error " + why)
+}
+
+// The defaults are read as the schema is added, which leaves nothing of one
+// that is wrong.
+@test
+fn aDefaultWayThatIsNoneIsAnErrorOfAdd() {
+    let set = XmlSchemaSet()
+    expectThrows(saying: "blockDefault of 'list', which may be #all, extension, restriction, substitution") { try set.add("<xs:schema \(xs) blockDefault='list'><xs:element name='a'/></xs:schema>") }
+    expectThrows(saying: "finalDefault of 'x', which may be #all, extension, restriction, list, union") { try set.add("<xs:schema \(xs) finalDefault='x'><xs:element name='a'/></xs:schema>") }
+    assertEqual(verdict(set, "<a/>"), "/a: no element <a> is declared")
+}

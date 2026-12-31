@@ -822,3 +822,100 @@ fn aSourceIsAskedForAByteAtLeast(_ count: Int) async throws {
 
     assertEqual(again, kinds)
 }
+
+// ---- Values to a stream and back ---------------------------------------------------
+
+@derive(Serializable, Equatable, Debug)
+struct Streamed {
+    @serialize(rename: "@name")
+    var name: String
+
+    var ports: Int[]
+}
+
+let streamed = Streamed(name: "é", ports: [80, 443])
+let streamedText = "<Streamed name=\"é\"><ports><item>80</item><item>443</item></ports></Streamed>"
+
+// A sink of a task's, which fails when it is told to.
+final class AsyncSink: AsyncWriter {
+    var bytes: U8[] = []
+    let fails: Bool
+
+    init(fails: Bool = false) {
+        self.fails = fails
+    }
+
+    fn write(_ bytes: U8[:]) async throws(IoError) {
+        if fails {
+            throw .Interrupted
+        }
+
+        self.bytes.append(contentsOf: bytes)
+    }
+}
+
+@test
+fn aValueIsWrittenToASinkAndReadFromASource() async throws {
+    assertEqual(try Xml.encodeBytes(streamed), utf8(streamedText))
+    assertEqual(try Xml.decode(Streamed.self, fromBytes: utf8(streamedText)), streamed)
+
+    var memory = MemoryStream([])
+    try Xml.write(streamed, to: &memory)
+    assertEqual(memory.bytes, utf8(streamedText))
+    var source = MemoryStream(memory.bytes)
+    assertEqual(try Xml.read(Streamed.self, from: &source), streamed)
+
+    let sink = AsyncSink()
+    try await Xml.write(streamed, to: sink, root: "s", XmlPrintOptions(declaration: true))
+    assertEqual(sink.bytes, utf8("<?xml version=\"1.0\" encoding=\"UTF-8\"?>" + streamedText.replacing("Streamed", with: "s")))
+    let half = sink.bytes.count / 2
+    let pieces = AsyncTrickle([U8[](sink.bytes[0..<half]), U8[](sink.bytes[half..<sink.bytes.count])])
+    assertEqual(try await Xml.read(Streamed.self, from: pieces), streamed)
+}
+
+// The bytes' encoding is what a reader finds it to be, the mark left out, in
+// a document with a DOCTYPE too, which is read twice.
+@test
+fn aValueIsDecodedFromBytesOfAnyEncoding() throws {
+    var utf16: U8[] = [0xFF, 0xFE]
+    for unit in "<!DOCTYPE a [<!ENTITY e 'é'>]><a>&e;</a>".utf16 {
+        utf16.append(U8(unit & 0xFF))
+        utf16.append(U8(unit >> 8))
+    }
+
+    assertEqual(try Xml.decode(String.self, fromBytes: utf16), "é")
+    var latin = utf8("<?xml version='1.0' encoding='ISO-8859-1'?><a>")
+    latin.append(0xE9)
+    latin.append(contentsOf: utf8("</a>"))
+    assertEqual(try Xml.decode(String.self, fromBytes: latin), "é")
+    assertEqual(try Xml.decode(String.self, fromBytes: utf8("\u{FEFF}<a>é</a>")), "é")
+    assertEqual(try Xml.decode(String.self, fromBytes: utf8("\u{FEFF}<!DOCTYPE a><a>é</a>")), "é")
+}
+
+@test
+fn whatFailsOfAValuesStreamIsSaid() async {
+    var source = MemoryStream(utf8("<s name=''><ports><item>x</item></ports></s>"))
+    do {
+        _ = try Xml.read(Streamed.self, from: &source)
+        expect(false)
+    } catch {
+        guard case .Value(let why) = error else {
+            expect(false, "\(error)")
+            return
+        }
+
+        assertEqual(error.description(), why.description())
+        assertEqual(why.description(), "$.ports[0]: 'x' is not an Int")
+    }
+
+    source = MemoryStream(utf8("<a><b></a>"))
+    expectThrows(saying: "line 1, column 7: </a> where </b> is wanted") { _ = try Xml.read(Int.self, from: &source) }
+    expectThrows(saying: "not XML: line 1, column 7: </a> where </b> is wanted") { _ = try Xml.decode(Int.self, fromBytes: utf8("<a><b></a>")) }
+    await expectThrows(saying: IoError.Interrupted.description()) { _ = try await Xml.read(Int.self, from: AsyncTrickle([utf8("<a>"), []])) }
+    await expectThrows(saying: IoError.Interrupted.description()) { try await Xml.write(1, to: AsyncSink(fails: true)) }
+
+    // Nothing is written of a value that cannot be.
+    var sink = MemoryStream([])
+    expectThrows(saying: "$: a noncharacter, which XML does not have") { try Xml.write("x\u{FFFF}", to: &sink) }
+    expect(sink.bytes.isEmpty)
+}

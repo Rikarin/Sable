@@ -2159,7 +2159,9 @@ Sable.Serialize.Xml XML 1.0 and Namespaces 1.0: XmlReader (a node at a
                     XPath 1.0 (XPath, XPathNode, XPathValue: every axis
                     and core function), XmlEncoder and XmlDecoder
                     (fields as elements, `@name` attributes, `#text`),
-                    Xml.encode/decode; XmlReader.streaming, which reads a
+                    Xml.encode/decode, as text or bytes, to a Writer and
+                    from a Reader (`write(_:to:)`, `read(_:from:)`), sync
+                    and async; XmlReader.streaming, which reads a
                     document from a Reader or an AsyncReader as its bytes
                     come; XML Schema 1.0 (XmlSchemaSet: documents checked
                     against schemas added to it, none fetched; no

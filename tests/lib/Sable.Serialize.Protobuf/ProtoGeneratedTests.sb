@@ -1120,3 +1120,59 @@ fn aMapReadFromJsonIsMergedIntoTheOneThereIs() throws {
     try message.mergeJson(from: &input)
     expect(message.numbers == [1: 1, 2: 20, 3: 30])
 }
+
+// ---- A JSON name that is another field's name (#5359) ----------------------------------
+
+@protobuf(source: """
+    syntax = "proto2";
+    package named;
+    message Swapped {
+      optional int32 a = 1 [json_name = "b"];
+      optional int32 b = 2 [json_name = "a"];
+      optional int32 c = 3 [json_name = "d"];
+      optional int32 d_d = 4 [json_name = "c"];
+    }
+    message Shared {
+      option deprecated_legacy_json_field_conflicts = true;
+      optional int32 a_b = 1;
+      optional int32 aB = 2;
+    }
+    """)
+enum Named { }
+
+@test
+fn aFieldsOwnNameIsBeforeAnothersJsonName() throws {
+    let message = ProtoMessage(Named.Swapped.protoDescriptor)
+    message.set("a", .Signed(value: 1))
+    message.set("b", .Signed(value: 2))
+    message.set("c", .Signed(value: 3))
+    message.set("d", .Signed(value: 30))
+    expect(message.value("a").int == 1 && message.value("b").int == 2 && message.value("c").int == 30)
+    expect(message.serialize() == [0x08, 1, 0x10, 2, 0x18, 30])
+    message.clear("b")
+    expect(message.has("a") && !message.has("b") && message.get("b") == none)
+    expect(message.descriptor.field(named: "b")!.number == 2 && message.descriptor.field(named: "d")!.number == 3)
+}
+
+@test(arguments: [
+    ("{\"b\":1,\"a\":2,\"d\":3,\"c\":4}", "{\"b\":1,\"a\":2,\"d\":3,\"c\":4}"),
+    ("{\"a\":2}", "{\"a\":2}"),
+    ("{\"c\":4,\"d_d\":4}", "$.d_d: the field is given twice"),
+    ("{\"a\":2,\"a\":2}", "$.a: the field is given twice"),
+])
+fn jsonPrefersTheJsonName(_ json: String, _ read: String) {
+    expect(bothRead(json, as: Named.Swapped.self) == read)
+}
+
+@test
+fn aSwappedNameIsReadAsTheFieldItIsOf() throws {
+    let read = try Named.Swapped.parse(json: "{\"a\":2,\"c\":4}")
+    expect(read.a == none && read.b == 2 && read.c == none && read.dD == 4)
+    // Of two fields of one JSON name, which proto2 may have, the first.
+    let shared = try Named.Shared.parse(json: "{\"aB\":5}")
+    expect(shared.serializedBytes() == [0x08, 5])
+    expect(try ProtoJson.read("{\"aB\":5}", as: Named.Shared.protoDescriptor).serialize() == [0x08, 5])
+    let message = ProtoMessage(Named.Shared.protoDescriptor)
+    message.set("aB", .Signed(value: 6))
+    expect(message.serialize() == [0x10, 6])
+}

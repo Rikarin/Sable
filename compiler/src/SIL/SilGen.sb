@@ -117,7 +117,7 @@ public final class SilGen {
     var names = Layered<FunctionSymbol, String>()
     var types: LoweredTypes = LoweredTypes()
 
-    // Whether the source's decisions are marked, for branch coverage.
+    /// Whether the source's decisions are marked (LoweringOptions.markDecisions).
     var markDecisions: Bool = false
 
     /// The file each diagnostic is in, where lowering knows it, by the
@@ -183,20 +183,21 @@ public final class SilGen {
     /// shared with the generator that computes the constants.
     var walked = DeclarationWalks()
 
-    var library: Bool = false
+    /// A library C links is lowered (LoweringOptions.library).
+    var library: Bool => silModule.isLibrary
 
     /// A hot-reload patch's unit (#324): the program's globals are live, so
     /// it neither sets them up nor destroys them, and lowers no initializer
     /// of theirs.
     var patch: Bool = false
 
-    var denyReflection: Bool = false
+    var denyReflection: Bool => silModule.denyReflection
 
     var unit: SilUnit? = none
     var program: SilProgram? = none
 
     /// The files whose functions are lowered only where reached
-    /// ('lowerByFile'); none for none.
+    /// (LoweringOptions.onDemand); none for none.
     var onDemand: ((SourceFile) -> Bool)? = none
 
     /// Told of the file of each function reached before it is lowered: a
@@ -431,7 +432,7 @@ public final class SilGen {
     /// The classes taken to be inherited from by none that one of a body
     /// bound once it was reached inherits from: 'unboundBases' had them by
     /// another name, an alias's. The calls lowered already would miss its
-    /// overrides, so the program is lowered again ('lowerWhole').
+    /// overrides, so the program is lowered again ('lower').
     var foundInherited: NamedTypeSymbol[] = []
 
     /// The language class each SIL class was lowered from, for building its
@@ -1021,7 +1022,7 @@ public final class SilGen {
     /// The generic types 'isPlainGeneric' is asking about.
     static let plainWalk: ThreadLocal<PlainWalk> = ThreadLocal { PlainWalk() }
 
-    init(_ compilation: Compilation) {
+    init(_ compilation: Compilation, _ options: LoweringOptions = LoweringOptions()) {
         self.compilation = compilation
         // Lowering, and the passes after it on this thread, ask for layouts long before the emitter does.
         if let first = compilation.syntaxTrees.first {
@@ -1095,6 +1096,25 @@ public final class SilGen {
             if said {
                 addStructural(.Optional, conditional.protocolName, requirements)
             }
+        }
+
+        markDecisions = options.markDecisions
+        entryOverride = options.entryPoint
+        jobs = options.jobs
+        patch = options.patch
+        unit = options.unit
+        program = options.program
+        onDemand = options.onDemand
+        reaches = options.reaches
+        silModule.isLibrary = options.library
+        silModule.denyReflection = options.denyReflection
+        silModule.loadsImages = options.loadsImages
+        silModule.debugged = options.debugged
+        if let lowered = options.unit {
+            silModule.unit = SilUnitInfo()
+            silModule.debugged = lowered.debugged
+            silModule.opensErrors = lowered.keptOpensErrors
+            silModule.holdsErrors = lowered.keptHoldsErrors
         }
     }
 
@@ -1347,51 +1367,21 @@ public final class SilGen {
         diagnosticBag.restore(previous)
     }
 
-    /// Lowers every function the compilation declares, or reports why it
-    /// cannot.
-    public static fn lower(_ compilation: Compilation) -> (silModule: SilModule, diagnostics: SableDiagnostic[]) {
-        let generator = SilGen(compilation)
-        generator.lowerAll()
-        return (silModule: generator.silModule, diagnostics: generator.diagnostics)
-    }
-
-    /// 'lower(_:)', with the file each diagnostic is in — none for one
-    /// lowering cannot place — so that a program of many files can say
-    /// where.
+    /// Lowers what the compilation declares, as 'options' ask, or reports why
+    /// it cannot: each diagnostic with the file it is in, none for one
+    /// lowering cannot place, so that a program of many files can say where.
     ///
-    /// 'denyReflection': built with '--deny-reflection': 'Mirror' and
-    /// 'TypeInfo' are refused (S3450).
-    ///
-    /// 'onDemand': the files whose functions are lowered only once
-    /// something lowered calls them — the standard library's, once it is
-    /// known to check cleanly with the program (Compilation.reachesIntoLibrary):
-    /// a small program then binds and lowers a few of its files, not all of
-    /// them. Everything else is lowered, reached or not, so that what
-    /// lowering says of the program's own code is said. None for none.
-    public static fn lowerByFile(_ compilation: Compilation, denyReflection: Bool = false, onDemand: ((SourceFile) -> Bool)? = none, debugged: Bool = false, loadsImages: Bool = false)
-        -> (silModule: SilModule, diagnostics: (diagnostic: SableDiagnostic, tree: SourceFile?)[]) {
-        return SilGen.lowerWhole {
-            let generator = SilGen(compilation)
-            generator.denyReflection = denyReflection
-            generator.silModule.debugged = debugged
-            generator.onDemand = onDemand
-            generator.silModule.loadsImages = loadsImages
-            generator.silModule.denyReflection = denyReflection
-            return generator
-        }
-    }
-
-    /// Lowers a whole program with the generator made for it, and again with
-    /// another where a body bound on the way has a class that inherits from
-    /// one taken to be inherited from by none ('foundInherited'). The next
-    /// one is told of it, so each finds others, and there is an end.
-    static fn lowerWhole(_ made: () -> SilGen) -> (silModule: SilModule, diagnostics: (diagnostic: SableDiagnostic, tree: SourceFile?)[]) {
-        var generator = made()
+    /// A whole program is lowered again where a body bound on the way has a
+    /// class that inherits from one taken to be inherited from by none
+    /// ('foundInherited'). The next lowering is told of it, so each finds
+    /// others, and there is an end.
+    public static fn lower(_ compilation: Compilation, _ options: LoweringOptions = LoweringOptions()) -> (silModule: SilModule, diagnostics: (diagnostic: SableDiagnostic, tree: SourceFile?)[]) {
+        var generator = SilGen(compilation, options)
         generator.lowerAll()
         var known: NamedTypeSymbol[] = []
         while !generator.foundInherited.isEmpty {
             known.append(contentsOf: generator.foundInherited)
-            generator = made()
+            generator = SilGen(compilation, options)
             for type in known {
                 generator.inherited.insert(type)
             }
@@ -1450,16 +1440,11 @@ public final class SilGen {
             compilation.phaseEnd("sil: modules", started, apart: true)
         }
 
-        let generator = SilGen(compilation)
+        let generator = SilGen(compilation, LoweringOptions(unit: unit, program: program, onDemand: onDemand, jobs: jobs))
         // A module checked is lowered as the whole is, of its own files: it
         // keeps no record for other units and makes nothing only another
-        // unit would ask it for (no SilUnitInfo), which is a build's.
-        if let checked = unit {
-            generator.unit = checked
-            generator.program = program
-        }
-
-        generator.onDemand = onDemand
+        // unit would ask it for, which is a build's.
+        generator.silModule.unit = none
         generator.checkedBefore = before
         generator.turn = turn
         generator.libraryFunctions = library
@@ -1467,7 +1452,6 @@ public final class SilGen {
         generator.dispatchesOpen = dispatchesOpen
         generator.noting = noting
         generator.checking = true
-        generator.jobs = jobs
         generator.lowerAll()
         var kept: (diagnostic: SableDiagnostic, tree: SourceFile?)[] = []
         for placed in generator.saidDiagnostics {
@@ -1494,50 +1478,6 @@ public final class SilGen {
         return (found: kept, functions: CheckedFunctions(generator.silModule, summaries, generator.checkedBefore, homes: turn?.turns.homes.withLock({ $0 }) ?? generator.homes, library: library))
     }
 
-    /// Lowers every function, starting the program at the one given rather
-    /// than at '@main': what a test or bench build does, whose harness is
-    /// the entry point of a program that may have its own. Each diagnostic
-    /// with its file, where lowering knows it.
-    ///
-    /// 'markDecisions': marks the source's decisions and their outcomes,
-    /// for branch coverage (SilDecision).
-    ///
-    /// 'reaches': asked of the file of each function 'onDemand' left for
-    /// later, once it is reached, whether it checks cleanly (#5896).
-    public static fn lowerByFile(_ compilation: Compilation, entryPoint: FunctionSymbol, markDecisions: Bool = false, onDemand: ((SourceFile) -> Bool)? = none, reaches: ((SourceFile) -> Bool)? = none, debugged: Bool = false)
-        -> (silModule: SilModule, diagnostics: (diagnostic: SableDiagnostic, tree: SourceFile?)[]) {
-        return SilGen.lowerWhole {
-            let generator = SilGen(compilation)
-            generator.entryOverride = entryPoint
-            generator.markDecisions = markDecisions
-            generator.onDemand = onDemand
-            generator.reaches = reaches
-            generator.silModule.debugged = debugged
-            return generator
-        }
-    }
-
-    /// Lowers a library (docs/05 §5.2): a program with no entry point,
-    /// which C calls into through its '@export' functions. Its globals are
-    /// still given their initial values before anything runs — by the
-    /// initializer the module then has, which the code generator makes a
-    /// constructor of the library (SilModule.isLibrary).
-    ///
-    /// 'onDemand': as 'lowerByFile''s.
-    public static fn lowerLibraryByFile(_ compilation: Compilation, denyReflection: Bool = false, onDemand: ((SourceFile) -> Bool)? = none, debugged: Bool = false)
-        -> (silModule: SilModule, diagnostics: (diagnostic: SableDiagnostic, tree: SourceFile?)[]) {
-        return SilGen.lowerWhole {
-            let generator = SilGen(compilation)
-            generator.library = true
-            generator.onDemand = onDemand
-            generator.silModule.debugged = debugged
-            generator.denyReflection = denyReflection
-            generator.silModule.isLibrary = true
-            generator.silModule.denyReflection = denyReflection
-            return generator
-        }
-    }
-
     /// Whether the program outlives its entry point: a browser's module,
     /// which the page calls back into after 'main' has returned
     /// (docs/05 §5.2.16), so its globals are set up and never destroyed.
@@ -1561,68 +1501,6 @@ public final class SilGen {
     /// Whether a function sets up globals — all of them, or one
     /// — rather than being the entry point it is lowered as.
     static fn isGlobalInit(_ function: String) -> Bool => function == SilGen.globalsInit || function.hasPrefix(SilGen.globalInitPrefix)
-
-    /// Lowers one unit of a program compiled separately: the functions of
-    /// the files it owns, and whatever instances of generic functions they
-    /// use; the program's other functions are only declared. The module's
-    /// 'unit' says which is which.
-    ///
-    /// 'program': the program's declarations, gathered once for all its
-    /// units; gathered here when not given.
-    ///
-    /// 'library': the unit leads a library C links ('lowerLibraryByFile'):
-    /// it has no entry point, and in its place sets up every global of the
-    /// program and makes the library's constructor, as the unit the program
-    /// starts in otherwise does.
-    public static fn lowerUnit(
-        _ compilation: Compilation,
-        _ unit: SilUnit,
-        program: SilProgram? = none,
-        entryPoint: FunctionSymbol? = none,
-        denyReflection: Bool = false,
-        library: Bool = false,
-        patch: Bool = false
-    ) -> (silModule: SilModule, diagnostics: SableDiagnostic[]) {
-        let generator = SilGen(compilation)
-        generator.entryOverride = entryPoint
-        generator.unit = unit
-        generator.program = program
-        generator.denyReflection = denyReflection
-        generator.library = library
-        generator.patch = patch
-        generator.silModule.unit = SilUnitInfo()
-        generator.silModule.isLibrary = library
-        generator.silModule.denyReflection = denyReflection
-        generator.lowerAll()
-        return (silModule: generator.silModule, diagnostics: generator.diagnostics)
-    }
-
-    /// 'lowerUnit', with the file each diagnostic is in where lowering knows
-    /// it, as 'lowerByFile' gives them: what a program compiled against its
-    /// libraries' interfaces reports.
-    public static fn lowerUnitByFile(
-        _ compilation: Compilation,
-        _ unit: SilUnit,
-        program: SilProgram? = none,
-        denyReflection: Bool = false,
-        library: Bool = false,
-        patch: Bool = false
-    ) -> (silModule: SilModule, diagnostics: (diagnostic: SableDiagnostic, tree: SourceFile?)[]) {
-        let generator = SilGen(compilation)
-        generator.unit = unit
-        generator.program = program
-        generator.denyReflection = denyReflection
-        generator.library = library
-        generator.patch = patch
-        generator.silModule.unit = SilUnitInfo()
-        generator.silModule.isLibrary = library
-        generator.silModule.denyReflection = denyReflection
-        generator.silModule.debugged = unit.debugged
-        generator.silModule.opensErrors = unit.keptOpensErrors
-        generator.silModule.holdsErrors = unit.keptHoldsErrors
-        generator.lowerAll()
-        return (silModule: generator.silModule, diagnostics: generator.saidDiagnostics)
-    }
 
     /// Whether a file is this lowering's unit's, or there is no unit.
     fn ownsOrWhole(_ tree: SourceFile) -> Bool {

@@ -5328,8 +5328,9 @@ the counts.
 `sable run --hot file.sb` runs the program built for hot reload and, each
 time the file is saved, builds a patch of it, which the program applies
 where it calls `HotReload.applyPending()` (`Sable.Interop`): a game between
-frames, a server between requests. A function's new body runs from the next
-call on; one running finishes in its old body.
+frames, a server between requests. A file saved while the program is still
+being built is a patch as soon as it runs. A function's new body runs from
+the next call on; one running finishes in its old body.
 
 - *Through slots, not patched code.* A program built with `--hot` calls each
   function its files declare through a stub of its name, which jumps to what

@@ -1492,3 +1492,133 @@ fn main() throws {
     try round("again", { try ask($0) })
     print("ends")
 }
+
+//=== a-plugin-finds-the-librarys-protocols-that-a-shared-module-names
+//@ steps
+//@ view: stdout
+//@ timeout: 600
+// (#6746) Casts of a program's values to protocols of the library's, in a
+// plugin: the program has its tables for those the shared module names,
+// though its own code asks for none, optimized or not. What the plugin calls
+// by those tables, and by those of the program's own protocols, is in the
+// program though nothing else there calls it.
+sable build plugin.sb --emit plugin --shared api.sb -o made.plugin | -
+sable build host.sb --shared api.sb --plugin-host -o plain | -
+$ ./plain
+sable build host.sb -O2 --shared api.sb --plugin-host -o optimized | -
+$ ./optimized
+//--- api.sb
+module Api
+
+public protocol Filter {
+    fn asked(_ value: any Any) -> String
+}
+
+@derive(Debug, Hashable)
+public struct Marked {
+    public let x: Int
+
+    public init(_ x: Int) { self.x = x }
+}
+
+public alias Shown = any Formattable
+
+public protocol Named {
+    fn name() -> String
+}
+//--- plugin.sb
+module Made
+
+import Api
+
+@reflectable(callable)
+public struct Upper: Filter {
+    public init() { }
+
+    public fn asked(_ value: any Any) -> String {
+        let formattable = value as? any Formattable
+        let shown = formattable?.format(FormatSpec()) ?? "nothing"
+        let name = (value as? any Named)?.name() ?? "no name"
+        return "\(shown), \(name), debug \(value is any Debug), \(hashed(value))"
+    }
+
+    fn hashed(_ value: any Any) -> String {
+        guard let key = value as? any Hashable else {
+            return "no hash"
+        }
+
+        var once = Hasher()
+        var again = Hasher()
+        key.hash(into: &once)
+        key.hash(into: &again)
+        return "hashed \(once.finalize() == again.finalize())"
+    }
+}
+//--- host.sb
+module Host
+
+import Api
+import Sable.Collections
+import Sable.Interop
+
+@derive(Debug, Hashable)
+struct Own: Formattable, Named {
+    let x: Int
+
+    fn format(_ spec: FormatSpec) -> String => "own \(x)"
+
+    fn name() -> String => "named \(x)"
+}
+
+struct Bare {
+    let x: Int
+}
+
+@main
+fn main() throws {
+    let plugin = try PluginContext.load("./made.plugin")
+    let filter = try plugin.subtypes(of: (any Filter).self)[0].callable("init")!.call() as! any Filter
+    print(filter.asked(Own(x: 3)))
+    print(filter.asked(5))
+    print(filter.asked([Own(x: 3)]))
+    print(filter.asked(Set([Own(x: 3)])))
+    print(filter.asked(Set([Marked(3)])))
+    print(filter.asked(Bare(x: 3)))
+}
+
+//=== a-cast-of-a-plugins-to-a-protocol-no-shared-module-names-is-a-warning
+//@ steps
+//@ timeout: 600
+// (#6746) The program need not have tables for the others: the plugin's build
+// says so of each cast of what may be the program's, and of no other.
+sable build plugin.sb --emit plugin --shared api.sb -o made.plugin
+//--- api.sb
+module Api
+
+public protocol Filter {
+    fn asked(_ value: any Any) -> String
+}
+
+public protocol Named {}
+
+public alias Shown = any Formattable
+//--- plugin.sb
+module Made
+
+import Api
+
+@reflectable(callable)
+public struct Upper: Filter {
+    public init() { }
+
+    public fn asked(_ value: any Any) -> String {
+        if value is any Hashable {
+            return "hashable"
+        }
+
+        match value {
+            case is any Debug => return "debug"
+            default           => return "\(value is any Formattable) \(value is any Named) \(value is any Sendable)"
+        }
+    }
+}

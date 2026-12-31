@@ -1522,7 +1522,13 @@ try plugin.unload()     // PluginError.InUse while any of its objects is alive
 - *The program has its own tables.* Built with `--plugin-host` it has the
   witness tables of its types for each protocol of its own modules, cast to in
   its code or not, as a plugin may cast its values to any: what the plugin's
-  code would look up in its own tables would go with it.
+  code would look up in its own tables would go with it. Of the standard
+  library's protocols it has those tables for the ones a `--shared` module's
+  interface names, in a declaration's type, among what a type conforms to or
+  in an alias (`public alias Shown = any Formattable`), since tables for all
+  of them would make every program larger. A cast of the plugin's to another
+  of them may miss the program's value, and is a warning as the plugin is
+  built (S3692).
 - *While other threads run.* The registries (runtime/objects.c) are read
   with no lock: a block of records is only added to past its count, and
   replaced whole where it grows or loses an image's, the old one freed once

@@ -622,6 +622,7 @@ extension Binder {
     /// on another target, as 'CLong' is, whose answer is only this target's.
     fn checkCastOutcome(_ syntax: SyntaxNode, _ operand: BoundExpression, _ asked: TypeSyntax, _ target: TypeSymbol, _ written: String) {
         let source = operand.type
+        checkHostHasTable(syntax, source, target)
         let succeeds = !(source is OptionalTypeSymbol) && !(target is OptionalTypeSymbol) && Binder.isAlwaysA(conversions.classify(source, target, false)) && !asksOfNone(source, target)
         if (succeeds || !canBeOneAnother(source, target)) && dependsOnTarget(syntax, operand, asked) {
             return
@@ -690,6 +691,7 @@ extension Binder {
             return
         }
 
+        checkHostHasTable(syntax, input, target)
         if canBeOneAnother(input, target) {
             let condition = unmetCondition(input, target)
             if !condition.isEmpty {
@@ -716,6 +718,49 @@ extension Binder {
             error(.ERR_InvalidCast, syntax.span, "a pattern's 'as' tests what a value is, and '\(source.toDisplayString())' is never a case of '\(target.toDisplayString())': match what 'as? \(target.toDisplayString())' makes of it")
         } else {
             error(.ERR_InvalidCast, syntax.span, "'\(source.toDisplayString())' cannot be cast to '\(target.toDisplayString())', so this pattern never matches")
+        }
+    }
+
+    /// S3692: in a plugin, a value that may be the program's asked for a
+    /// protocol the program has no table of its types for: one of the
+    /// library's that no module they share names, or a generic one. The cast
+    /// then finds nothing, whatever the value's type conforms to, but where
+    /// the program's own code happened to need the table (docs/06 §6.3, "Plugins").
+    fn checkHostHasTable(_ syntax: SyntaxNode, _ source: TypeSymbol, _ target: TypeSymbol) {
+        guard let plugin = compilation.plugin, let asked = Binder.unwrapped(target) as? ExistentialTypeSymbol, asked.metatypeOf == none else {
+            return
+        }
+
+        let held = Binder.unwrapped(source)
+        let maybeHosts = Binder.isDynamicallyTyped(held) || held.typeKind == .Class || held.typeKind == .Actor
+        if !maybeHosts || conversions.classify(held, asked, false) != none || compilation.treeOf(syntax)?.path != plugin.file {
+            return
+        }
+
+        for part in CompositionTypeSymbol.partsOf(asked.constraint) {
+            guard let wanted = part as? NamedTypeSymbol, wanted.typeKind == .Protocol, let declaring = wanted.originalDefinition.containingModule, CoreLibrary.isStandardLibrary(declaring.name) else {
+                continue
+            }
+
+            // What a type is made of meets these, and not a table.
+            if declaring.name == "Sable.Core" && ["Sendable", "PlainData", "AnyObject"].contains(wanted.name) {
+                continue
+            }
+
+            let name = wanted.toDisplayString()
+            if wanted.isConstructed {
+                diagnosticBag.add(.warning(
+                    .WRN_NoTableInHost,
+                    syntax.span,
+                    "a value of the program's may not be found to be an 'any \(name)' here: a program has no tables of a generic protocol of the library's for its plugins"
+                ))
+            } else if !plugin.sharedNames.contains(wanted.name) {
+                diagnosticBag.add(.warning(
+                    .WRN_NoTableInHost,
+                    syntax.span,
+                    "a value of the program's may not be found to be an 'any \(name)' here: a program has the tables of a protocol of the library's for its plugins where a module they share names it, and none names '\(wanted.name)'"
+                ))
+            }
         }
     }
 

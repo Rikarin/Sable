@@ -445,8 +445,10 @@ String> = Call.zero`; `let f = Call.zero`, where nothing says it, is S3022. So i
 any other static member of a generic type named bare whose body reads a parameter
 that its place and arguments do not say: of a `static var name: String =>
 "\(Q.self)"`, `Need.name` is written `Need<Int>.name`. One that reads none, as
-`Task.yield()`, needs none said. Inside the type the name alone is of the type's
-own arguments.
+`Task.yield()`, needs none said. A type nested in a generic one is another type
+for each of its arguments, whether or not it mentions them, so it needs them said:
+`Need.In(a: 3)` is S3022, and `Need<Int>.In(a: 3)` is not. Inside the type the
+name alone is of the type's own arguments.
 
 ### Structural unions
 

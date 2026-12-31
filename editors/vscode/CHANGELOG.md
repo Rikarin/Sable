@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `build`, `check`, `test` and `bench` tasks take variables (`${input:filter}`) in their `args` and
+  `cwd`, and a relative `cwd` is from the workspace folder. Where `sable` cannot be started, a task
+  says why as the commands do.
 - The Test Explorer lists the tests of two packages at a time, not of every package at once.
 - A selection of tests whose names are too long for one command line (32,767 characters on Windows) is
   run in several, instead of failing with "spawn ENAMETOOLONG".

@@ -417,6 +417,52 @@ test("a listed task runs sable in a terminal of its own, shows what it prints, a
   assert.deepEqual(listed.get(path.join(root, "src", "main.sb")).map((d) => d.code), ["S3004", "S7003"]);
 });
 
+test("a listed task runs with the variables VS Code replaced, in a directory of its folder", async () => {
+  const root = tree({
+    "sub/test": 'process.stdout.write(JSON.stringify({ cwd: process.cwd(), args: process.argv.slice(2) }));',
+  });
+  const { modules, recorded, vscode } = load({ folders: [root], settings: { "sable.path": process.execPath } });
+  modules.tasks.register(context(os.tmpdir()));
+  const scope = vscode.workspace.workspaceFolders[0];
+  const provider = recorded.taskProviders.get("sable");
+  // What the terminal of a task shows, and the status it ends with.
+  const run = async (definition, given) => {
+    const terminal = await provider.resolveTask({ definition, scope }).execution.callback({ ...definition, ...given });
+    let shown = "";
+    terminal.onDidWrite((text) => (shown += text));
+    const code = await new Promise((resolve) => {
+      terminal.onDidClose(resolve);
+      terminal.open();
+    });
+    return { shown, code };
+  };
+
+  const definition = { type: "sable", command: "test", args: ["--filter", "${input:filter}"], cwd: "${input:where}" };
+  const filtered = await run(definition, { args: ["--filter", "tag:fast"], cwd: "sub" });
+  assert.equal(filtered.code, 0, filtered.shown);
+  assert.deepEqual(JSON.parse(filtered.shown.split("\r\n")[1]), { cwd: path.join(root, "sub"), args: ["--filter", "tag:fast"] });
+
+  // A program that is not there, and a directory that is not.
+  const gone = await run({ type: "sable", command: "check", cwd: "gone" }, {});
+  assert.match(gone.shown, /cannot run sable in '.*gone': there is no such directory/);
+  assert.equal(gone.code, 1);
+  const missing = load({ folders: [root], settings: { "sable.path": path.join(root, "no-sable") } });
+  missing.modules.tasks.register(context(os.tmpdir()));
+  const terminal = await missing.recorded.taskProviders.get("sable").resolveTask({ definition: { type: "sable", command: "check" }, scope: missing.vscode.workspace.workspaceFolders[0] }).execution.callback({ type: "sable", command: "check" });
+  let shown = "";
+  terminal.onDidWrite((text) => (shown += text));
+  await new Promise((resolve) => {
+    terminal.onDidClose(resolve);
+    terminal.open();
+  });
+  assert.match(shown, /cannot run '.*no-sable': install sable, or set 'sable\.path' to it/);
+
+  // 'run' is started by VS Code, which takes a directory that is whole, or begins with a variable.
+  const started = (cwd) => provider.resolveTask({ definition: { type: "sable", command: "run", cwd }, scope }).execution.options.cwd;
+  assert.equal(started("sub"), path.join(root, "sub"));
+  assert.equal(started("${env:HOME}/x"), "${env:HOME}/x");
+});
+
 test("the language status item shows the file's package and the server's state; the status bar only an error", async () => {
   const root = tree({ "package.sb": PACKAGE, "src/main.sb": MAIN });
   const { modules, recorded, vscode } = load({ folders: [root], editor: editor(path.join(root, "src", "main.sb"), MAIN) });
@@ -868,7 +914,7 @@ test("tasks are offered for every package of every folder", async () => {
 
   // A tasks.json entry is resolved against its own folder.
   const resolved = provider.resolveTask({ definition: { type: "sable", command: "test", args: ["--exact", "x"], cwd: "${workspaceFolder}/tools/gen" }, scope: vscode.workspace.workspaceFolders[1] });
-  assert.equal(resolved.execution.options.cwd, `${second}/tools/gen`);
+  assert.equal(resolved.execution.options.cwd, path.join(second, "tools", "gen"));
   assert.deepEqual(resolved.execution.args, ["test", "--exact", "x"]);
   assert.equal(resolved.name, "test --exact x");
 });

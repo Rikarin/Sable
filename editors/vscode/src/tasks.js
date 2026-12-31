@@ -26,24 +26,44 @@ const COMMANDS = [
 ];
 
 /**
+ * The directory a task's `cwd` names, from its workspace folder. One that
+ * begins with another variable is left for VS Code to replace.
+ * @param {unknown} cwd
+ * @param {string} folder
+ */
+function directory(cwd, folder) {
+  if (typeof cwd !== "string") {
+    return folder;
+  }
+
+  const written = cwd.replace(/\$\{workspaceFolder\}/g, () => folder);
+  return written.startsWith("${") ? written : path.resolve(folder, written);
+}
+
+/**
  * @param {string} command
  * @param {string[]} args
  * @param {string} cwd
  * @param {vscode.WorkspaceFolder | vscode.TaskScope} scope
  * @param {Record<string, unknown>} [definition]
+ * @param {string} [folder] what the definition's `cwd` is from
  */
-function task(command, args, cwd, scope, definition) {
+function task(command, args, cwd, scope, definition, folder = typeof scope === "object" ? scope.uri.fsPath : cwd) {
   const known = COMMANDS.find((c) => c.command === command);
   const name = args.length > 0 ? `${command} ${args.join(" ")}` : command;
   // A command the extension does not know is matched by `$sable`, as run is.
   const diagnostics = known?.diagnostics ?? "matcher";
   const binary = sable.binary(cwd);
+  const resolve = (/** @type {vscode.TaskDefinition} */ given) => ({
+    args: [command, ...(Array.isArray(given.args) ? given.args.map(String) : args)],
+    cwd: given.cwd === undefined ? cwd : directory(given.cwd, folder),
+  });
   const created = new vscode.Task(
     /** @type {vscode.TaskDefinition} */ (definition ?? { type: TYPE, command, args, cwd }),
     scope,
     name,
     "sable",
-    diagnostics === "listed" ? build.execution(binary, [command, ...args], cwd) : new vscode.ProcessExecution(binary, [command, ...args], { cwd }),
+    diagnostics === "listed" ? build.execution(binary, [command, ...args], cwd, resolve) : new vscode.ProcessExecution(binary, [command, ...args], { cwd }),
     diagnostics === "matcher" ? ["$sable"] : [],
   );
   if (known) {
@@ -94,9 +114,9 @@ const provider = {
 
     const scope = resolved.scope ?? vscode.TaskScope.Workspace;
     const folder = typeof scope === "object" ? scope.uri.fsPath : sable.folderOf()?.uri.fsPath ?? process.cwd();
-    const cwd = typeof definition.cwd === "string" ? definition.cwd.replace(/\$\{workspaceFolder\}/g, folder) : folder;
+    const cwd = directory(definition.cwd, folder);
     const args = Array.isArray(definition.args) ? definition.args.map(String) : [];
-    return task(definition.command, args, cwd, scope, definition);
+    return task(definition.command, args, cwd, scope, definition, folder);
   },
 };
 

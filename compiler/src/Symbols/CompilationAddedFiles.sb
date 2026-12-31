@@ -49,44 +49,69 @@ extension Compilation {
     /// may be one through a type the others derive from theirs, or hide one
     /// the files have alone, said of the others' class. With none said, there
     /// is none without those.
-    public fn standAlone(_ files: SourceFile[], library: SourceFile[], cycles: Bool) -> Bool {
+    ///
+    /// 'noting' is told why, where they do not, for '--timings' to say: so of
+    /// 'namesBeside' and 'leavesUnnamed'.
+    public fn standAlone(_ files: SourceFile[], library: SourceFile[], cycles: Bool, noting: (String) -> () = { _ in }) -> Bool {
         // Modules after theirs, which they do not import, they name nothing of.
         let after = AddedFiles(self, files, library)
         if after.areOnlyAfter() && after.gatherInherited() {
-            return !(cycles && after.derives)
+            if cycles && after.derives {
+                noting(AddedFiles.cycleAcross)
+                return false
+            }
+
+            return true
         }
 
-        let added = AddedFiles(self, files, library)
-        return added.changeNothing() && !(cycles && added.derives) && added.areUnnamed()
+        let added = AddedFiles(self, files, library, namesAreAsked: true)
+        guard added.changeNothing(cycles: cycles) else {
+            noting(added.why)
+            return false
+        }
+
+        return leavesUnnamed(files, added.givenNames, known: { added.known.contains($0) }, noting: noting)
     }
 
     /// 'standAlone' of a program whose modules are checked by themselves,
     /// of the declarations alone: the names the other files give something
     /// that no file of 'files' is to mean by them ('leavesUnnamed', asked
     /// where their bodies are bound); none where 'files' do not stand alone.
-    public fn namesBeside(_ files: SourceFile[], library: SourceFile[], cycles: Bool) -> Set<String>? {
+    public fn namesBeside(_ files: SourceFile[], library: SourceFile[], cycles: Bool, noting: (String) -> () = { _ in }) -> Set<String>? {
         let after = AddedFiles(self, files, library)
         if after.areOnlyAfter() && after.gatherInherited() {
-            return cycles && after.derives ? none : Set()
+            if cycles && after.derives {
+                noting(AddedFiles.cycleAcross)
+                return none
+            }
+
+            return Set()
         }
 
-        let added = AddedFiles(self, files, library)
-        return added.changeNothing() && !(cycles && added.derives) ? added.givenNames : none
+        let added = AddedFiles(self, files, library, namesAreAsked: true)
+        guard added.changeNothing(cycles: cycles) else {
+            noting(added.why)
+            return none
+        }
+
+        return added.givenNames
     }
 
     /// Whether 'files' name nothing by one of 'names' that a file 'known'
     /// does not pick declares.
-    public fn leavesUnnamed(_ files: SourceFile[], _ names: Set<String>, known: (SourceFile) -> Bool) -> Bool {
+    public fn leavesUnnamed(_ files: SourceFile[], _ names: Set<String>, known: (SourceFile) -> Bool, noting: (String) -> () = { _ in }) -> Bool {
         for (tree, token) in AddedFiles.tokens(names, files) {
             guard let named = getSemanticModel(tree).getSymbolOfToken(token) else {
                 if AddedFiles.isLabelOrMember(token, self) {
                     continue
                 }
 
+                noting("\(tree.path) writes '\(token.name)', which may be another file's")
                 return false
             }
 
             if let declaring = fileOf(named), !known(declaring) {
+                noting("\(tree.path) names '\(token.name)' of \(declaring.path)")
                 return false
             }
         }
@@ -143,6 +168,13 @@ final class AddedFiles {
     /// written in the known files at all.
     var unseen: Set<String> = Set()
 
+    /// Whether the names the known files write are asked for after, each what
+    /// it means ('leavesUnnamed'): then a value need have no name that may mean
+    /// something else in them, as a function of the library's, a type
+    /// parameter or, of a member, a local. One that comes before those is what the name means here, and
+    /// one of several overloads that is chosen here is without the others.
+    let namesAreAsked: Bool
+
     /// The modules of the standard library's files among the known ones.
     var libraryModules: Set<String> = Set()
 
@@ -154,11 +186,17 @@ final class AddedFiles {
     /// The classes of the known files that others derive from.
     var inherited: NamedTypeSymbol[] = []
 
-    /// What 'areOnlyAfter' found that kept it from being so.
+    /// What 'areOnlyAfter' or 'changeNothing' found that kept it from being so.
     var why: String = ""
+
+    /// The same where a reference cycle was said of the program.
+    static var cycleAcross: String => "a reference cycle may go through a type another file derives from one of its"
 
     /// The members extensions give known types.
     var given: (type: NamedTypeSymbol, name: String)[] = []
+
+    /// The names of those that are types.
+    var givenTypes: Set<String> = Set()
 
     /// The extensions each file declares.
     var extensionsIn: Dictionary<SourceFile, ExtensionSymbol[]> = [:]
@@ -166,9 +204,10 @@ final class AddedFiles {
     /// 'mayConformTo', of each type asked about.
     var conformedTo: Dictionary<NamedTypeSymbol, NamedTypeSymbol[]> = [:]
 
-    init(_ compilation: Compilation, _ files: SourceFile[], _ library: SourceFile[]) {
+    init(_ compilation: Compilation, _ files: SourceFile[], _ library: SourceFile[], namesAreAsked: Bool = false) {
         self.compilation = compilation
         self.files = files
+        self.namesAreAsked = namesAreAsked
         for tree in files {
             own.insert(tree)
             known.insert(tree)
@@ -185,10 +224,13 @@ final class AddedFiles {
         }
     }
 
-    fn changeNothing() -> Bool {
+    /// Whether the others change nothing of the known files; 'cycles' as
+    /// 'standAlone' takes it.
+    fn changeNothing(cycles: Bool = false) -> Bool {
         for tree in compilation.syntaxTrees {
             if known.contains(tree) {
                 guard let name = tree.moduleName else {
+                    why = "\(tree.path) is of no module"
                     return false
                 }
 
@@ -202,15 +244,22 @@ final class AddedFiles {
         // A module of the others that they import would be seen by them, and
         // they not a program alone.
         for tree in known {
-            if tree.header.imports.contains(where: { !self.knownModules.contains($0) }) {
+            if let missing = tree.header.imports.first(where: { !self.knownModules.contains($0) }) {
+                why = "\(tree.path) imports \(missing)"
                 return false
             }
         }
 
         for tree in compilation.syntaxTrees {
             if !known.contains(tree) && !gather(tree) {
+                why = "what \(tree.path) adds may be used without its name written"
                 return false
             }
+        }
+
+        if cycles && derives {
+            why = AddedFiles.cycleAcross
+            return false
         }
 
         return valuesAreNew() && namesAreUnwritten()
@@ -641,6 +690,7 @@ final class AddedFiles {
             if let function = FunctionDeclarationSyntax.cast(member) {
                 give(type, function.identifier.name)
             } else if let name = AddedFiles.typeName(member) {
+                givenTypes.insert(name)
                 give(type, name)
             } else if let constant = ConstDeclarationSyntax.cast(member) {
                 give(type, constant.identifier.name)
@@ -680,6 +730,7 @@ final class AddedFiles {
                 }
 
                 for associated in definition.associatedTypes {
+                    givenTypes.insert(associated.name)
                     give(type, associated.name)
                 }
             }
@@ -708,16 +759,21 @@ final class AddedFiles {
                     }
 
                     if own.contains(tree) {
+                        why = "'\(name)' is declared in \(tree.path) and in another file"
                         return false
                     }
 
                     // The standard library's, seen where it is public and
                     // the name is written.
-                    if known.contains(tree) && member.declaredAccessibility == .Public {
+                    if !namesAreAsked && known.contains(tree) && member.declaredAccessibility == .Public {
                         unseen.insert(name)
                     }
                 }
             }
+        }
+
+        if namesAreAsked {
+            return true
         }
 
         for name in laterNames() {
@@ -792,25 +848,29 @@ final class AddedFiles {
     /// type's; and whether no such member is called as one of theirs, which
     /// may be used without its name being written ('for', '\(x)').
     fn namesAreUnwritten() -> Bool {
-        if given.contains(where: { self.hasMember($0.type, $0.name) }) {
+        if let (type, name) = given.first(where: { self.hasMember($0.type, $0.name) }) {
+            why = "another file gives \(type.name) a second '\(name)'"
             return false
         }
 
-        if !unseen.isEmpty && !AddedFiles.tokens(unseen, files, first: true).isEmpty {
+        if !unseen.isEmpty, let (tree, token) = AddedFiles.tokens(unseen, files, first: true).first {
+            why = "\(tree.path) writes '\(token.name)', which another file declares"
             return false
         }
 
         // Only the files that declare or extend a type are read for the
         // names of what it is given: most of a library's need not be parsed
-        // for a name as common as 'name'.
+        // for a name as common as 'name'. What each means is asked after of
+        // any but a type's, which may be what an alias of it stands for.
         var names: Dictionary<NamedTypeSymbol, Set<String>> = [:]
-        for (type, name) in given {
+        for (type, name) in given where !namesAreAsked || givenTypes.contains(name) {
             names[type.originalDefinition, default: Set<String>()].insert(name)
         }
 
         for (type, wanted) in names {
             let extending = files.filter { self.extends($0, type) }
-            if !AddedFiles.tokens(wanted, extending, first: true).isEmpty {
+            if let (tree, token) = AddedFiles.tokens(wanted, extending, first: true).first {
+                why = "\(tree.path) writes '\(token.name)', which another file gives \(type.name)"
                 return false
             }
         }
@@ -884,12 +944,9 @@ final class AddedFiles {
         return found
     }
 
-    /// Whether the known files name nothing the others declare: no member
-    /// they give a type, none of their values. Their types' names are not
-    /// written there ('changeNothing').
-    fn areUnnamed() -> Bool => compilation.leavesUnnamed(files, givenNames, known: { self.known.contains($0) })
-
-    /// The values the others declare, and the members they give.
+    /// The values the others declare, and the members they give: what the
+    /// known files are asked not to name ('leavesUnnamed'). The names of the
+    /// others' types are not written there ('changeNothing').
     var givenNames: Set<String> {
         get {
             var wanted = values

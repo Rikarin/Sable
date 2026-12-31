@@ -5726,6 +5726,15 @@ before`. A program of less than 200 KB keeps none, as a check of it costs no
 more than reading them; `SABLE_CHECK_BODIES=1` keeps them of any, and
 `SABLE_CHECK_BODIES=0` of none.
 
+A package's binary is a program without the tests, and is answered by the check
+of all its files where none of them names what only the tests declare
+(`Compilation.standAlone`): a word written in one that is the name of such a
+function, variable or member is bound, so a helper of the tests may be called as
+a function of the library, a type parameter or a local of the binary is. The
+name of a type that only the tests declare is not looked into so. Where the
+binary does not stand alone it is checked by itself as well, and `--timings`
+says which file names what, `checked by itself too`.
+
 **What an edited declaration reaches** (#4300). `target/check/<package>.names`
 has what each file declares, a checksum of each declaration with the names it is
 written with, and what each uses: every name written in it, and those of the

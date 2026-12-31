@@ -885,9 +885,12 @@ written with is Sable.Testing's (docs/06 §6.4).
 `sable test --coverage` counts what of the package's own code (not
 `tests/`, `benches/`, dependencies or the library) the tests run: each line, and each
 outcome of every decision — both ways of an `if`, `guard`, `while` (but a
-literal `while true`, which decides nothing) and `?:`; each arm of a `match` and case of a `switch` (and none, without a
-`default`); the right side of `&&` and `||` run or skipped; an `if let`
-holding a value or not; `??` and `try?` giving the value or the fallback.
+literal `while true`, which decides nothing), the `where` of a `for` and `?:`; each arm of a `match` and case of a `switch` (and none, without a
+`default`); which `catch` of a `do` took an error (or none, where one may leave
+it; a single `catch` that takes every error decides nothing); the right side of `&&` and `||` run or skipped; an `if let`
+holding a value or not; `??` and `try?` giving the value or the fallback. How
+often a `for` turns, if ever, is no decision: a body that never ran is lines
+not run.
 It prints the share of lines and of branches run per file, the lines never
 run, and each decision some of whose outcomes never happened
 (`12:5 'if' never: true`), and writes `target/coverage/lcov.info` — `DA`

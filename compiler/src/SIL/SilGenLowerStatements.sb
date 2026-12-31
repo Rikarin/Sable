@@ -519,6 +519,8 @@ extension FunctionLowering {
         } else if let written = GuardStatementSyntax.cast(ifStatement.syntax) {
             isGuard = true
             decision = decide(written.node, written.guardKeyword.span.start, "guard", ["true", "false"])
+        } else {
+            decision = decideFilter(ifStatement.syntax)
         }
 
         // 'guard c else { body }': the body runs when c is false.
@@ -687,12 +689,7 @@ extension FunctionLowering {
         }
 
         bindLocal(loop.element!, value, loop.syntax)
-        if let filter = loop.filter {
-            let filtered = function.addBlock()
-            condition(filter, filtered, step)
-            current = filtered
-        }
-
+        filtered(loop, step)
         inLoop(loop, after, step, { self.statement(loop.body) })
         if current != none {
             branch(step)
@@ -849,12 +846,7 @@ extension FunctionLowering {
 
         current = loopBody
         bindLocal(element, emit(LoadInst(counter)), loop.syntax)
-        if let filter = loop.filter {
-            let filtered = function.addBlock()
-            condition(filter, filtered, step)
-            current = filtered
-        }
-
+        filtered(loop, step)
         inLoop(loop, after, step, { self.statement(loop.body) })
         if current != none {
             branch(step)
@@ -1059,12 +1051,7 @@ extension FunctionLowering {
             bindLocal(counted, emit(LoadInst(counter)), loop.syntax)
         }
 
-        if let filter = loop.filter {
-            let filtered = function.addBlock()
-            condition(filter, filtered, step)
-            current = filtered
-        }
-
+        filtered(loop, step)
         inLoop(loop, after, step, { self.statement(loop.body) })
         if current != none {
             branch(step)
@@ -1132,12 +1119,7 @@ extension FunctionLowering {
 
         current = loopBody
         _ = emit(StoreInst(emit(BuiltinInst("array_get_borrowed", elementType, [lentArray, emit(LoadInst(counter))])), elementSlot, .Assign))
-        if let filter = loop.filter {
-            let filtered = function.addBlock()
-            condition(filter, filtered, step)
-            current = filtered
-        }
-
+        filtered(loop, step)
         inLoop(loop, after, step, { self.statement(loop.body) })
         if current != none {
             branch(step)
@@ -1459,14 +1441,33 @@ extension FunctionLowering {
             branch(after)
         }
 
+        // Nothing leaves the 'do' where the last catch takes everything.
+        // Where nothing outside could take it, the binder has checked that
+        // the catches cover every error. 'catch let error' and 'catch _'
+        // take everything, as a bare 'catch' does; so do catches the binder
+        // found to cover every error the body throws, as 'catch let error
+        // as Inner' does where the body throws only Inner (#1117).
+        let last = doStatement.catches[doStatement.catches.count - 1]
+        var takesEverything = true
+        if let caught = last.pattern {
+            takesEverything = caught is BoundBindingPattern || caught is BoundWildcardPattern
+        }
+
+        let isCaught = doStatement.catchesEverything || (takesEverything && last.guardExpression == none) || (handlers.isEmpty && function.type.thrown == none)
+        let decision = decideCatch(doStatement, isCaught: isCaught)
+
         // Each catch in turn; one that does not match, or whose guard
         // fails, passes the error to the next, and the last to whatever
         // handles errors outside. The error lives until a catch is chosen,
         // and is the one's that names it where it cannot be copied (#1010).
         // What a catch binds ends with it.
         current = dispatch
-        for clause in doStatement.catches {
+        for (index, clause) in doStatement.catches.enumerated() {
             let handlerBlock = function.addBlock()
+            if clause.guardExpression == none {
+                _ = mark(handlerBlock, decision, index)
+            }
+
             let next = function.addBlock()
             var patterns: BoundPattern[] = []
             if let caught = clause.pattern {
@@ -1478,7 +1479,7 @@ extension FunctionLowering {
             let arm = BoundMatchArm(clause.syntax, patterns, clause.guardExpression, clause.body)
             scopes.append([])
             locateArm(arm)
-            let returned = enterArm(arm, moved: false, error, handlerBlock, next, none, 0)
+            let returned = enterArm(arm, moved: false, error, handlerBlock, next, decision, index)
             self.statement(clause.body)
             if current != none {
                 runDefers(scopes.count - 1)
@@ -1491,20 +1492,12 @@ extension FunctionLowering {
             error = passOver(arm, returned, bound) ?? error
         }
 
-        // Nothing caught it: on to whatever handles errors outside — unless
-        // the last catch takes everything, when nothing gets this far.
-        // Where nothing outside could take it, the binder has checked that
-        // the catches cover every error. 'catch let error' and 'catch _'
-        // take everything, as a bare 'catch' does; so do catches the binder
-        // found to cover every error the body throws, as 'catch let error
-        // as Inner' does where the body throws only Inner (#1117).
-        let last = doStatement.catches[doStatement.catches.count - 1]
-        var takesEverything = true
-        if let caught = last.pattern {
-            takesEverything = caught is BoundBindingPattern || caught is BoundWildcardPattern
+        // Nothing caught it: on to whatever handles errors outside.
+        if !isCaught {
+            enter(decision, doStatement.catches.count)
         }
 
-        if doStatement.catchesEverything || (takesEverything && last.guardExpression == none) || (handlers.isEmpty && function.type.thrown == none) {
+        if isCaught {
             jump(UnreachableInst())
         } else if let left = doStatement.leaving, !left.equals(thrownHere), let leftType = lowerType(left), let block = current {
             // Of 'EA | EB' whose EAs are all caught, an EB (#2510).

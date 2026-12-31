@@ -200,7 +200,7 @@ typedef struct SableTask {
     void *held;                      // the actor's executor it holds, or NULL
     void *pending_on;                // what it waits for
     int32_t pending;                 // PENDING_*
-    int32_t suspended;               // what it is suspended for, PENDING_* (PENDING_NONE while it runs or is queued): for 'sable diag tasks'
+    int32_t suspended;               // what it is suspended for, PENDING_* (PENDING_NONE once it has run on, not as it is queued to): for 'sable diag tasks'
     int32_t io_direction;            // PENDING_IO: 0 to read, 1 to write
     bool io_background;              // and what it waits for is a background event
     void *io_source;                 // the socket it waits on, or NULL; under the source's lock
@@ -866,6 +866,8 @@ static struct {
     int64_t background_waiting;
     // How many times a task has begun, or ended, such a wait.
     int64_t background_changes;
+    // Those of them that wait for an event.
+    int64_t background_io;
     _Alignas(128) char after[1];
 } waits;
 
@@ -2008,15 +2010,22 @@ static int64_t io_source_open(PlatformSocket socket, uint8_t kind, uint8_t ready
     return handle;
 }
 
+// One task more, or less, that waits on a source, of the task's kind.
+static void io_count(const SableTask *task, int64_t change) {
+    if (task->io_background) {
+        __atomic_fetch_add(&waits.background_changes, 1, __ATOMIC_SEQ_CST);
+        __atomic_fetch_add(&waits.background_io, change, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&waits.background_waiting, change, __ATOMIC_SEQ_CST);
+    } else {
+        __atomic_fetch_add(&waits.io_waiting, change, __ATOMIC_SEQ_CST);
+    }
+}
+
 // A task taken from a source's waiters, queued: active before it stops
 // waiting, so the program never looks finished between.
 static void io_resume(SableTask *task) {
     hold_active();
-    if (task->io_background) {
-        __atomic_fetch_add(&waits.background_changes, 1, __ATOMIC_SEQ_CST);
-    }
-
-    __atomic_fetch_sub(task->io_background ? &waits.background_waiting : &waits.io_waiting, 1, __ATOMIC_SEQ_CST);
+    io_count(task, -1);
     schedule_held(task);
 }
 
@@ -2341,11 +2350,7 @@ static void io_wait_after_suspend(SableTask *task, IoSource *source) {
     int direction = task->io_direction;
     spin_lock(&source->lock);
     task->io_background = source->kind == SOURCE_BACKGROUND || source->kind == SOURCE_WATCH;
-    if (task->io_background) {
-        __atomic_fetch_add(&waits.background_changes, 1, __ATOMIC_SEQ_CST);
-    }
-
-    __atomic_fetch_add(task->io_background ? &waits.background_waiting : &waits.io_waiting, 1, __ATOMIC_SEQ_CST);
+    io_count(task, 1);
     bool go_on = (source->ready & (direction == 0 ? REACTOR_READABLE : REACTOR_WRITABLE)) != 0 || source->socket == -1
                  || source_handle(source) != task->io_handle;
     if (!go_on) {
@@ -2380,7 +2385,7 @@ static void io_cancel(SableTask *task, bool resume) {
     if (taken && resume) {
         io_resume(task);
     } else if (taken) {
-        __atomic_fetch_sub(task->io_background ? &waits.background_waiting : &waits.io_waiting, 1, __ATOMIC_SEQ_CST);
+        io_count(task, -1);
     }
 }
 
@@ -5454,19 +5459,8 @@ int64_t sable_task_statistic(int64_t which) {
             spin_unlock(&sources_lock);
             return open;
         }
-        case 8: {
-            int64_t waiting = 0;
-            for (int i = 0; i < ALIVE_LISTS; i++) {
-                spin_lock(&alive_lists[i].lock);
-                for (SableTask *task = alive_lists[i].head; task != NULL; task = task->next_alive) {
-                    waiting += __atomic_load_n(&task->suspended, __ATOMIC_ACQUIRE) == PENDING_IO;
-                }
-
-                spin_unlock(&alive_lists[i].lock);
-            }
-
-            return waiting;
-        }
+        case 8:
+            return __atomic_load_n(&waits.io_waiting, __ATOMIC_ACQUIRE) + __atomic_load_n(&waits.background_io, __ATOMIC_RELAXED);
         case 9:
             return __atomic_load_n(&timers.count, __ATOMIC_ACQUIRE);
         default:

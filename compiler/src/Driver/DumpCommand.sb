@@ -1,0 +1,621 @@
+module Main
+
+// 'sable dump', which writes a layer's output as text, for the compiler's own
+// tests (tests/compiler/README.md) and for whoever works on it. 'layers' is
+// what there is; 'sable dump --help' (Commands.sb) says what each writes.
+
+import Compiler.CodeGen
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.CommandLine
+import Sable.IO
+import Sable.Syntax
+import Sable.Text
+
+/// What is written of one input, and whether it is as it should be: the exit
+/// status is 1 where that of one is not.
+struct DumpedText {
+    let text: String
+    var isRight = true
+}
+
+/// How a layer is written: of each file given, by its path and its text, of
+/// each module of the standard library named (none where there is no such
+/// module), or of a program, compiled whole from one file or a package, which
+/// gives the exit status.
+union DumpWriter {
+    OfFile((String, String, ParseOptions) -> DumpedText)
+    OfModule((String, ParseOptions) -> DumpedText?)
+    OfProgram((DumpedProgram) -> Int)
+}
+
+struct DumpLayer {
+    let name: String
+
+    /// The options it takes of those that are for some layers alone.
+    var options: String[] = []
+
+    /// Whether each input's is headed, where there are several.
+    var isHeaded = true
+    let writer: DumpWriter
+}
+
+/// A program a layer is dumped of, and the options that say how.
+struct DumpedProgram {
+    var source = SourceProgram()
+    var target: NativeTarget = .host
+
+    /// Whether the target was asked for with '--target'.
+    var isTargetGiven = false
+    var level: String? = none
+
+    /// The functions dumped; none for all of them.
+    var functions: String[] = []
+    var eachPass = false
+    var afterLlvm = false
+
+    /// How LLVM compiles it: at its level, for the target asked for.
+    var native: NativeOptions {
+        get {
+            var native = NativeOptions()
+            native.optLevel = level ?? "0"
+            native.target = isTargetGiven ? target : none
+            return native
+        }
+    }
+}
+
+struct DumpCommand {
+    static var layers: DumpLayer[] => [
+        DumpLayer(name: "tokens", writer: .OfFile({ _, text, options in
+            let (tokens, diagnostics) = Lexer.tokenize(text, options)
+            return DumpedText(text: SyntaxDump.tokens(tokens, diagnostics))
+        })),
+        DumpLayer(name: "tree", writer: .OfFile({ _, text, options in
+            let file = ParsedFile.parse(text, options)
+            return DumpedText(text: SyntaxDump.tree(file.root, file.diagnostics))
+        })),
+        DumpLayer(name: "symbols", writer: .OfFile({ path, text, options in DumpCommand.symbols(path, text, options) })),
+        DumpLayer(name: "bound", writer: .OfFile({ path, text, options in DumpCommand.bound(path, text, options) })),
+        DumpLayer(name: "diagnostics", writer: .OfFile({ path, text, options in
+            let (errors, warnings) = Pipeline.diagnose([DumpCommand.parsed(path, text, options)])
+            return DumpedText(text: DumpCommand.paragraphs(errors) + DumpCommand.paragraphs(warnings))
+        })),
+        DumpLayer(name: "roundtrip", writer: .OfFile({ _, text, options in
+            let problem = DumpCommand.roundTrip(text, options)
+            return DumpedText(text: problem.map { $0 + "\n" } ?? "", isRight: problem == none)
+        })),
+        // A line for each file, which names it.
+        DumpLayer(name: "reparse", isHeaded: false, writer: .OfFile({ path, text, options in
+            let (edits, differing) = DumpCommand.reparse(text, options)
+            let line = "\(DumpCommand.shown(path)): \(edits) edits"
+            return DumpedText(text: line + (differing.map { ", differs after \($0)" } ?? "") + "\n", isRight: differing == none)
+        })),
+        DumpLayer(name: "interface", writer: .OfModule({ name, options in
+            InterfaceDump.of(name, options).map { DumpedText(text: $0.text, isRight: $0.compiles) }
+        })),
+        DumpLayer(name: "sil", options: ["each-pass", "function"], writer: .OfProgram({ DumpCommand.sil($0) })),
+        DumpLayer(name: "ir", options: ["after-llvm", "function"], writer: .OfProgram({ DumpCommand.ir($0) })),
+        DumpLayer(name: "asm", options: ["function"], writer: .OfProgram({ DumpCommand.assembly($0) })),
+    ]
+
+    static fn run(_ parsed: ParsedArguments) -> Int {
+        let name = parsed.value("layer") ?? ""
+        guard let layer = DumpCommand.layers.first(where: { $0.name == name }) else {
+            return ToolCommands.badUsage("dump", "there is no layer '\(name)'; there are \(DumpCommand.layers.map { $0.name }.joined(separator: ", "))")
+        }
+
+        if let option = PackageCommand.firstGiven(parsed, ["each-pass", "after-llvm", "function"].filter({ !layer.options.contains($0) })) {
+            return ToolCommands.badUsage("dump", "'\(option)' does not go with the layer '\(name)'")
+        }
+
+        // A package's functions, by name, or what is given.
+        let inputs = parsed.values("inputs")
+        if inputs.isEmpty && !parsed.contains("function") {
+            return ToolCommands.badUsage("dump", "there is no file to dump, and no --function of the package here")
+        }
+
+        if !inputs.isEmpty, let option = PackageCommand.firstGiven(parsed, ["package", "bin", "locked"]) {
+            return ToolCommands.badUsage("dump", "'\(option)' is for a package, and '\(inputs[0])' is dumped by itself")
+        }
+
+        var target = NativeTarget.host
+        if let given = parsed.value("target") {
+            let (named, error) = NativeTarget.parse(given)
+            guard let found = named else {
+                Lines.fail(error ?? "")
+                return 2
+            }
+
+            target = found
+        }
+
+        let level = parsed.value("opt-level")
+        let isOptimized = level != none && level != "0"
+        let options = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set([isOptimized ? "RELEASE" : "DEBUG"]), minimumOs: target.minimumOs)
+        match layer.writer {
+            case .OfFile(let write) => {
+                guard let files = DumpCommand.files(inputs) else {
+                    return 1
+                }
+
+                return DumpCommand.each(layer, files.map { $0.path }, { i in write(files[i].path, files[i].text, options) })
+            }
+            case .OfModule(let write) => {
+                return DumpCommand.each(layer, inputs, { i in
+                    if let written = write(inputs[i], options) {
+                        return written
+                    }
+
+                    Lines.fail("'\(inputs[i])' is not a module of the standard library")
+                    return DumpedText(text: "", isRight: false)
+                })
+            }
+            case .OfProgram(let write) => {
+                // A program is lowered from one file, or from a package's.
+                if inputs.count > 1 || !inputs.isEmpty && Directory.exists(inputs[0]) {
+                    return ToolCommands.badUsage("dump", "'sable dump \(name)' takes one file, and was given \(inputs.count > 1 ? "'\(inputs[0])' and '\(inputs[1])'" : "the directory '\(inputs[0])'")")
+                }
+
+                var program = DumpedProgram(target: target, isTargetGiven: parsed.contains("target"), level: level, functions: parsed.values("function"), eachPass: parsed.flag("each-pass"), afterLlvm: parsed.flag("after-llvm"))
+                if inputs.isEmpty {
+                    guard let own = PackageCommand.sourceProgram(parsed, optimize: isOptimized, target: program.isTargetGiven ? target : none) else {
+                        return 1
+                    }
+
+                    program.source = own
+                    program.target = own.target ?? target
+                } else {
+                    guard let files = DumpCommand.files(inputs) else {
+                        return 1
+                    }
+
+                    program.source.trees = [DumpCommand.parsed(files[0].path, files[0].text, options)]
+                }
+
+                // What lowering has read is let go of: nothing asks for it again.
+                Library.releasesAfterLowering = true
+                return write(program)
+            }
+        }
+    }
+
+    // Inputs
+    // -----------------------------------------------------------------------
+
+    /// The files given, and each under a directory given, in ordinal order,
+    /// with their texts; none, having said why, where one cannot be read.
+    static fn files(_ given: String[]) -> (path: String, text: String)[]? {
+        var paths: String[] = []
+        for argument in given {
+            if !Directory.exists(argument) {
+                paths.append(argument)
+                continue
+            }
+
+            var unread: String[] = []
+            var found = SourceFolders.program(under: argument, whole: true, &unread)
+            if SourceFolders.saysUnread(unread) {
+                return none
+            }
+
+            if found.isEmpty {
+                Lines.fail("no .sb files under '\(argument)'")
+                return none
+            }
+
+            found.sort()
+            paths.append(contentsOf: found)
+        }
+
+        if let missing = paths.first(where: { !File.exists($0) }) {
+            Lines.fail("no such file '\(missing)'")
+            return none
+        }
+
+        var files: (path: String, text: String)[] = []
+        for path in paths {
+            guard let text = Library.sourceSaid(path) else {
+                return none
+            }
+
+            files.append((path: path, text: text))
+        }
+
+        return files
+    }
+
+    /// Writes what 'write' makes of each input as it is made, headed where
+    /// there are several; the exit status.
+    static fn each(_ layer: DumpLayer, _ inputs: String[], _ write: (Int) -> DumpedText) -> Int {
+        var status = 0
+        for (i, input) in inputs.enumerated() {
+            let written = write(i)
+            DumpCommand.out((layer.isHeaded && inputs.count > 1 ? "=== \(DumpCommand.shown(input))\n" : "") + written.text)
+            status = written.isRight ? status : 1
+        }
+
+        return status
+    }
+
+    static fn out(_ text: String) {
+        var stdout = StandardOutput()
+        stdout.write(text)
+    }
+
+    static fn shown(_ path: String) -> String => path.replacing("\\", with: "/")
+
+    static fn parsed(_ path: String, _ text: String, _ options: ParseOptions) -> SourceFile {
+        return SourceFile(DumpCommand.shown(path), .parse(text, options), directory: BuildCommand.directoryOf(path))
+    }
+
+    static fn paragraphs(_ diagnostics: String[]) -> String => diagnostics.map { $0 + "\n\n" }.joined(separator: "")
+
+    // Syntax
+    // -----------------------------------------------------------------------
+
+    /// Whether the file's tree gives back its text, and each node's slots and
+    /// each token's trivia and text take its width from end to end (docs/04
+    /// §0.5): none, or the first place where not.
+    static fn roundTrip(_ text: String, _ options: ParseOptions) -> String? {
+        let file = ParsedFile.parse(text, options)
+        let full = file.root.fullText
+        if full != text {
+            let a = full.utf8Bytes()
+            let b = text.utf8Bytes()
+            var at = 0
+            while at < a.count && at < b.count && a[at] == b[at] {
+                at += 1
+            }
+
+            return "the tree's text differs from the file's at byte \(at)"
+        }
+
+        var nodes = [file.root]
+        var positions = [0]
+        while !nodes.isEmpty {
+            let node = nodes.removeLast()
+            let position = positions.removeLast()
+            if node.isToken {
+                var width = node.text.utf8Count
+                for piece in node.leadingTrivia {
+                    width += piece.width
+                }
+
+                for piece in node.trailingTrivia {
+                    width += piece.width
+                }
+
+                if width != node.width {
+                    return "\(SyntaxDump.kindName(node.kind)) at \(position): its trivia and text take \(width) of its \(node.width)"
+                }
+
+                continue
+            }
+
+            var at = position
+            for i in 0..<node.slotCount {
+                if let slot = node.slot(i) {
+                    nodes.append(slot)
+                    positions.append(at)
+                    at += slot.width
+                }
+            }
+
+            if at != position + node.width {
+                return "\(SyntaxDump.kindName(node.kind)) \(position)..\(position + node.width): its children end at \(at)"
+            }
+        }
+
+        return none
+    }
+
+    /// Edits all over the text, each reparsed incrementally from the tree
+    /// before it and from the text alone; how many, and the first whose two
+    /// parses differ. Each edit is undone again, incrementally too.
+    static fn reparse(_ text: String, _ options: ParseOptions) -> (Int, String?) {
+        let bytes = text.utf8Bytes()
+        let original = ParsedFile.parse(text, options)
+        let insertions: String[:] = [" ", "\n", "{", "}", "(", "#", "\"", "/", "x", "let "]
+        var edits = 0
+        var at = 0
+        var round = 0
+        while at <= bytes.count {
+            // Only at a scalar's start.
+            if at < bytes.count && (bytes[at] & 0xC0) == 0x80 {
+                at += 1
+                continue
+            }
+
+            var end = at + 1
+            while end < bytes.count && (bytes[end] & 0xC0) == 0x80 {
+                end += 1
+            }
+
+            var changes = [TextChange(TextSpan(start: at, length: 0), insertions[round % insertions.count])]
+            if at < bytes.count {
+                changes.append(TextChange(TextSpan(from: at, to: end), ""))
+            }
+
+            for change in changes {
+                let edited = original.withChange(change)
+                let full = ParsedFile.parse(edited.text, options)
+                edits += 1
+                if SyntaxDump.tree(edited.root, edited.diagnostics) != SyntaxDump.tree(full.root, full.diagnostics) {
+                    return (edits, "replacing \(change.span.start)..\(change.span.start + change.span.length) with \"\(change.newText)\"")
+                }
+
+                // And back, from the edited tree.
+                let removed = Lexer.slice(text, change.span.start, change.span.start + change.span.length)
+                let undone = edited.withChange(TextChange(TextSpan(start: change.span.start, length: change.newText.utf8Count), removed))
+                edits += 1
+                if SyntaxDump.tree(undone.root, undone.diagnostics) != SyntaxDump.tree(original.root, original.diagnostics) {
+                    return (edits, "undoing the replacement of \(change.span.start)..\(change.span.start + change.span.length) with \"\(change.newText)\"")
+                }
+            }
+
+            round += 1
+            at += 41
+        }
+
+        return (edits, none)
+    }
+
+    // Declarations and bodies
+    // -----------------------------------------------------------------------
+
+    /// What declaring makes of a file, with what it imports of the library and
+    /// what the library's generators write for it: the symbols of its module,
+    /// then every diagnostic of the compilation, those of other files by their
+    /// message alone.
+    static fn symbols(_ path: String, _ text: String, _ options: ParseOptions) -> DumpedText {
+        return DumpCommand.compiled(path, text, options, { compilation, tree in
+            (text: SymbolWriter.write([compilation.getFileScope(tree).moduleSymbol], of: compilation), diagnostics: compilation.getDiagnostics())
+        })
+    }
+
+    /// What binding makes of each body and initializer of the file, with the
+    /// library it imports and the library's generators run first, a node a
+    /// line, then the diagnostics of declaring and binding.
+    static fn bound(_ path: String, _ text: String, _ options: ParseOptions) -> DumpedText {
+        return DumpCommand.compiled(path, text, options, { compilation, tree in
+            let model = SemanticModel(compilation, tree)
+            let written = BoundDump.of(model)
+            var diagnostics = compilation.getDiagnostics()
+            diagnostics.append(contentsOf: model.getDiagnostics())
+            return (text: written, diagnostics: diagnostics)
+        })
+    }
+
+    /// A file compiled with the library, after its generators, as 'write'
+    /// dumps it, then the diagnostics; what the generators reported alone
+    /// where they fail.
+    static fn compiled(_ path: String, _ text: String, _ options: ParseOptions, _ write: (Compilation, SourceFile) -> (text: String, diagnostics: SableDiagnostic[])) -> DumpedText {
+        let tree = DumpCommand.parsed(path, text, options)
+        let (program, reported, _) = LibraryGenerators.expand([tree])
+        if !reported.isEmpty {
+            return DumpedText(text: DumpCommand.paragraphs(reported))
+        }
+
+        var files = program
+        files.append(contentsOf: Library.forProgram(program, options))
+        let written = write(Compilation(files, options), tree)
+        let output = TextBuilder()
+        output.append(written.text)
+        DumpCommand.writeDiagnostics(output, written.diagnostics, text)
+        return DumpedText(text: output.build())
+    }
+
+    /// The diagnostics in the order 'sable dump' writes them: by place, then
+    /// by id and message.
+    static fn writeDiagnostics(_ output: TextBuilder, _ found: SableDiagnostic[], _ text: String) {
+        var diagnostics = found
+        diagnostics.sort(by: { a, b in
+            if a.span.start != b.span.start {
+                return a.span.start < b.span.start
+            }
+
+            if a.span.length != b.span.length {
+                return a.span.length < b.span.length
+            }
+
+            if a.id != b.id {
+                return a.id < b.id
+            }
+
+            return a.message < b.message
+        })
+
+        for diagnostic in diagnostics {
+            if diagnostic.span.start + diagnostic.span.length <= text.utf8Count {
+                output.append(SyntaxDump.diagnostic(diagnostic))
+            } else {
+                let severity = diagnostic.severity == .Error ? "error" : diagnostic.severity == .Warning ? "warning" : "info"
+                output.append("\(severity) \(diagnostic.id) elsewhere \(diagnostic.message)")
+            }
+
+            output.append("\n")
+        }
+    }
+
+    // A program, lowered
+    // -----------------------------------------------------------------------
+
+    /// Of a package's library, what is asked for is kept, whatever calls it.
+    static fn keeping(_ program: DumpedProgram) -> ((String) -> Bool)? {
+        let functions = program.functions
+        return program.source.isLibrary ? { name in
+            functions.contains(where: { EmittedFunctions.takes($0, name) })
+        } : none
+    }
+
+    static fn sil(_ program: DumpedProgram) -> Int {
+        // With --each-pass, each pass's module is written as it is printed
+        // (#676): all of them, for a large program, are more than one
+        // string holds.
+        let functions = program.functions
+        let found = FoundFunctions()
+        let streamed = { (piece: String) in
+            let chosen = TextBuilder()
+            DumpCommand.keepFunctions(chosen, piece, false, functions, found)
+            DumpCommand.out(chosen.build())
+        }
+
+        let (text, _, failed) = Pipeline.compile(program.source.trees, program.eachPass, optLevel: program.level ?? "0", library: program.source.isLibrary, eachPassTo: program.eachPass ? streamed : none, keeping: DumpCommand.keeping(program))
+        if failed {
+            DumpCommand.out(text)
+            return 1
+        }
+
+        streamed(text)
+        return DumpCommand.missingFunctions(found, "SIL", functions)
+    }
+
+    /// The program's LLVM module, as 'sable build --emit llvm-ir' has it: no
+    /// debug information. None where it does not compile, which is said.
+    static fn emitted(_ program: DumpedProgram) -> EmittedIr? {
+        let (_, compiled, failed) = Pipeline.compile(program.source.trees, false, optLevel: program.level ?? "0", printing: false, library: program.source.isLibrary, keeping: DumpCommand.keeping(program))
+        guard !failed, let silModule = compiled else {
+            return none
+        }
+
+        return LlvmEmitter.emitUnit(silModule, debugDirectory: none, target: program.target, optimized: false, sources: none)
+    }
+
+    static fn ir(_ program: DumpedProgram) -> Int {
+        guard let emitted = DumpCommand.emitted(program) else {
+            return 1
+        }
+
+        var ir = ""
+        if program.afterLlvm {
+            // What LLVM's passes made of it, as a build runs them.
+            let optimized = NativeBuild.optimizeIr(emitted, program.native)
+            if !optimized.succeeded {
+                Lines.fail(optimized.report)
+                return 1
+            }
+
+            ir = optimized.output
+        } else {
+            ir = emitted.text
+        }
+
+        let output = TextBuilder()
+        let found = FoundFunctions()
+        DumpCommand.keepFunctions(output, ir, true, program.functions, found)
+        DumpCommand.out(output.build())
+        return DumpCommand.missingFunctions(found, "IR", program.functions)
+    }
+
+    /// The program's module compiled to the target's assembly in this
+    /// process, at its opt-level, as an object of it is: what the tests of a
+    /// frame read, with no clang of another LLVM to read the IR.
+    static fn assembly(_ program: DumpedProgram) -> Int {
+        guard let emitted = DumpCommand.emitted(program) else {
+            return 1
+        }
+
+        var native = program.native
+        native.lto = .Off
+        let assembly = NativeBuild.compileToAssembly(emitted, native)
+        if !assembly.succeeded {
+            Lines.fail(assembly.report)
+            return 1
+        }
+
+        if program.functions.isEmpty {
+            DumpCommand.out(assembly.output)
+            return 0
+        }
+
+        let output = TextBuilder()
+        let found = FoundFunctions()
+        for (symbol, text) in NativeBuild.functionsOf(assembly.output) {
+            let name = symbol.hasPrefix("sable.") ? String(symbol.dropFirst(6)) : symbol
+            if let given = program.functions.first(where: { EmittedFunctions.takes($0, name) || EmittedFunctions.takes($0, symbol) }) {
+                found.names.insert(given)
+                output.append(text)
+                output.append("\n")
+            }
+        }
+
+        DumpCommand.out(output.build())
+        return DumpCommand.missingFunctions(found, "assembly", program.functions)
+    }
+
+    /// The names of the functions 'keepFunctions' kept, over every piece of a
+    /// dump it was given.
+    final class FoundFunctions {
+        var names = Set<String>()
+    }
+
+    /// Of a piece of a SIL or IR dump, whole lines, the functions of the names
+    /// given, each from its first line ('sil @name', 'define ... @name(') to
+    /// its closing brace and a blank line, with each '// after' line of
+    /// '--each-pass'; or all of it when no name is given. 'M.f*' is each whose
+    /// name starts with 'M.f'. An IR function is named as in SIL or by its
+    /// symbol, with 'sable.' or without. The names kept are added to 'found'.
+    static fn keepFunctions(_ output: TextBuilder, _ text: String, _ ir: Bool, _ names: String[], _ found: FoundFunctions) {
+        if names.isEmpty {
+            output.append(text)
+            return
+        }
+
+        let lines = text.split("\n")
+        var i = 0
+        while i < lines.count {
+            let line = lines[i]
+            if line.hasPrefix("// after ") {
+                output.append(line)
+                output.append("\n")
+                i += 1
+                continue
+            }
+
+            var wanted: String? = none
+            if let name = functionName(line, ir) {
+                for given in names {
+                    if wanted == none && (ir ? EmittedFunctions.takesInIr(given, name) : EmittedFunctions.takes(given, name)) {
+                        wanted = given
+                    }
+                }
+            }
+
+            guard let chosen = wanted else {
+                i += 1
+                continue
+            }
+
+            found.names.insert(chosen)
+            while i < lines.count {
+                output.append(lines[i])
+                output.append("\n")
+                if lines[i] == "}" {
+                    break
+                }
+
+                i += 1
+            }
+
+            output.append("\n")
+            i += 1
+        }
+    }
+
+    /// The exit status of a dump limited to functions: 1, each named, when a
+    /// name given is of no function kept.
+    static fn missingFunctions(_ found: FoundFunctions, _ dumped: String, _ names: String[]) -> Int {
+        var status = 0
+        for name in names {
+            if !found.names.contains(name) {
+                Lines.fail("no function '\(name)' in the \(dumped)")
+                status = 1
+            }
+        }
+
+        return status
+    }
+}

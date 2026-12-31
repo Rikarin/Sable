@@ -11,6 +11,30 @@ import Sable.Serialize.Protobuf
 struct GrpcHealthState {
     var statuses: Dictionary<String, GrpcServingStatus> = Dictionary()
     var watchers: (String, StreamContinuation<Bool, Never>)[] = []
+
+    /// Whether the services are not serving, whatever is set.
+    var isShutDown: Bool = false
+
+    /// What a client is told of the service, if it has a status.
+    fn told(_ service: String) -> GrpcServingStatus? {
+        guard let own = statuses[service] else {
+            return none
+        }
+
+        return isShutDown ? .NotServing : own
+    }
+
+    /// Those who watch the service, or any.
+    fn watchers(of service: String?) -> StreamContinuation<Bool, Never>[] {
+        var found: StreamContinuation<Bool, Never>[] = []
+        for (name, watcher) in watchers {
+            if service == none || service == name {
+                found.append(watcher)
+            }
+        }
+
+        return found
+    }
 }
 
 /// gRPC's health service (grpc.health.v1.Health): `Check` answers a
@@ -33,28 +57,85 @@ public final class GrpcHealthService: GrpcService {
         setStatus("", .Serving)
     }
 
-    /// The service's status set, and told to those who watch it.
+    /// The service's status set, and told to those who watch it: from
+    /// `shutDown()` on, once `resume()` is called.
     public fn setStatus(_ service: String, _ status: GrpcServingStatus) {
-        let watchers = state.withLock { (all: inout GrpcHealthState) in
-            all.statuses[service] = status
-            var told: StreamContinuation<Bool, Never>[] = []
-            for (name, watcher) in all.watchers {
-                if name == service {
-                    told.append(watcher)
-                }
-            }
+        change(service) { all in all.statuses[service] = status }
+    }
 
-            return told
+    /// Forgets the service: `Check` says that it is not found, and those who
+    /// watch it are told `ServiceUnknown`.
+    ///
+    /// ```sable
+    /// let health = GrpcHealthService()
+    /// health.setStatus("helloworld.Greeter", .Serving)
+    /// health.removeStatus("helloworld.Greeter")
+    /// assert(health.status("helloworld.Greeter") == none)
+    /// ```
+    public fn removeStatus(_ service: String) {
+        change(service) { all in _ = all.statuses.remove(service) }
+    }
+
+    /// Every service is not serving from here on, whatever `setStatus` says,
+    /// until `resume()`: for a server that is to stop, whose clients go
+    /// elsewhere before it does.
+    ///
+    /// ```sable
+    /// let health = GrpcHealthService()
+    /// health.shutDown()
+    /// health.setStatus("helloworld.Greeter", .Serving)
+    /// assert(health.status("") == .NotServing && health.status("helloworld.Greeter") == .NotServing)
+    /// ```
+    public fn shutDown() {
+        change(none) { all in all.isShutDown = true }
+    }
+
+    /// Ends what `shutDown()` began: each service has the status it was last
+    /// set, meanwhile too.
+    ///
+    /// ```sable
+    /// let health = GrpcHealthService()
+    /// health.shutDown()
+    /// health.setStatus("helloworld.Greeter", .ServiceUnknown)
+    /// health.resume()
+    /// assert(health.status("") == .Serving && health.status("helloworld.Greeter") == .ServiceUnknown)
+    /// ```
+    public fn resume() {
+        change(none) { all in all.isShutDown = false }
+    }
+
+    /// The service's status, as `Check` answers it, if it has one.
+    public fn status(_ service: String) -> GrpcServingStatus? {
+        return state.withLock { $0.told(service) }
+    }
+
+    /// Every service's status, as `Check` answers it, the server's own ("")
+    /// too.
+    ///
+    /// ```sable
+    /// let health = GrpcHealthService()
+    /// health.setStatus("helloworld.Greeter", .NotServing)
+    /// assert(health.statuses == ["": .Serving, "helloworld.Greeter": .NotServing])
+    /// ```
+    public var statuses: [String: GrpcServingStatus] => state.withLock { all in
+        var told = all.statuses
+        for service in all.statuses.keys {
+            told[service] = all.told(service)
+        }
+
+        return told
+    }
+
+    /// What is known changed, and those who watch the service, or any, woken.
+    fn change(_ service: String?, _ body: (inout GrpcHealthState) -> Void) {
+        let watchers = state.withLock { (all: inout GrpcHealthState) in
+            body(&all)
+            return all.watchers(of: service)
         }
 
         for watcher in watchers {
             watcher.yield(true)
         }
-    }
-
-    /// The service's status, if it has one.
-    public fn status(_ service: String) -> GrpcServingStatus? {
-        return state.withLock { $0.statuses[service] }
     }
 
     public fn grpcFiles() -> ProtoFileDescriptor[] {

@@ -1831,3 +1831,46 @@ fn theTimeRemainingIsHandedOn() async throws {
     _ = await app.handle(asked())
     expect(left.withLock { $0 } == [none, none])
 }
+
+/// A call of the health service at the path, of the service "x".
+fn asked(_ health: GrpcHealthService, _ path: String) async -> HttpResponse {
+    let app = WebApplication()
+    app.mapGrpcService(health)
+    let headers = HttpHeaders([HttpField("content-type", "application/grpc")])
+    let body = HttpBody(bytes: GrpcFrame.encode(message: GrpcHealthCheckRequest(service: "x")), contentType: "application/grpc")
+    return await app.handle(HttpServerRequest(.post, path, headers: headers, body: body))
+}
+
+/// One who watches "x" is told that it was forgotten, that every service is
+/// shut down, whatever is set, and what was set last once they are resumed.
+@test(timeout: .seconds(60))
+fn theHealthServiceForgetsAndShutsDownAndResumes() async throws {
+    let health = GrpcHealthService()
+    health.setStatus("x", .Serving)
+    let response = await asked(health, "/grpc.health.v1.Health/Watch")
+    var frames = GrpcFrameReader(response.body, maxMessageSize: 100, encoding: none)
+    expect(try GrpcHealthCheckResponse.parse(try await frames.next()!).status == .Serving)
+    health.removeStatus("x")
+    expect(try GrpcHealthCheckResponse.parse(try await frames.next()!).status == .ServiceUnknown)
+    expect(await asked(health, "/grpc.health.v1.Health/Check").headers["grpc-status"] == "5")
+    expect(health.statuses == ["": .Serving])
+    health.setStatus("x", .Serving)
+    expect(try GrpcHealthCheckResponse.parse(try await frames.next()!).status == .Serving)
+    health.shutDown()
+    expect(try GrpcHealthCheckResponse.parse(try await frames.next()!).status == .NotServing)
+    // What is set now is held back, of a service not known before too.
+    health.setStatus("x", .Serving)
+    health.setStatus("y", .Serving)
+    expect(health.statuses == ["": .NotServing, "x": .NotServing, "y": .NotServing])
+    let check = await asked(health, "/grpc.health.v1.Health/Check")
+    var answer = GrpcFrameReader(check.body, maxMessageSize: 100, encoding: none)
+    expect(try GrpcHealthCheckResponse.parse(try await answer.next()!).status == .NotServing)
+    // Still unknown, not shut down, once forgotten.
+    health.removeStatus("x")
+    expect(try GrpcHealthCheckResponse.parse(try await frames.next()!).status == .ServiceUnknown)
+    health.setStatus("x", .Serving)
+    expect(try GrpcHealthCheckResponse.parse(try await frames.next()!).status == .NotServing)
+    health.resume()
+    expect(try GrpcHealthCheckResponse.parse(try await frames.next()!).status == .Serving)
+    expect(health.statuses == ["": .Serving, "x": .Serving, "y": .Serving])
+}

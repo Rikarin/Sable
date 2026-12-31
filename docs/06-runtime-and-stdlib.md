@@ -7154,6 +7154,17 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   describes the services it is given, and itself, to grpcurl and its
   like: '@protobuf' gives each generated service the descriptors of its
   `.proto` files (named from `root:`, as protoc's `--proto_path`).
+  `GrpcHealthService` tells load balancers which services are up:
+  `setStatus` and `removeStatus` change one, `statuses` lists them, and
+  `shutDown()` has every one of them not serving, whatever is set after,
+  until `resume()`. A host calls it as it is asked to stop, so that clients
+  that watch go elsewhere while the server still answers:
+
+  ```sable
+  let health = GrpcHealthService()
+  app.mapGrpcService(health)
+  _ = host.lifetime.stopping.register { health.shutDown() }
+  ```
 
 ### Middleware
 

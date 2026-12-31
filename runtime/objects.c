@@ -1490,6 +1490,8 @@ static int64_t slabs_held, slabs_most, slabs_returned;
 
 // Writes the counts of a coverage build (coverage.c, after this file).
 static void coverage_write(void);
+// And a profiled one's (profile.c).
+static void profile_write(void);
 
 // Says that standard output lost what was written to it, and ends the
 // program so (io.c, after this file); returns where it did not.
@@ -1510,6 +1512,7 @@ SABLE_AT_EXIT(sable_report) {
 
     // After the globals' deinits, which run measured code too (#776).
     coverage_write();
+    profile_write();
 
     trap_hook_forget();
     forget_immortal_reach();

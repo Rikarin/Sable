@@ -1020,7 +1020,7 @@ where only what its entry point reaches is (#1221).
 *Profile-guided builds.* `sable build --profile-generate <file.sb>` builds a program that
 counts, before each call through a vtable, a witness table or a closure, the
 function the call is about to reach: at each such site, the first four and
-how often each, and how often anything else. As it ends it writes them to
+how often each, and how often anything else. As it ends, by a panic too, it writes them to
 `<output>.sableprof` (`--profile-generate=<path>` names another file; the
 variable `SABLE_PROFILE_FILE`, where set, wins), anew each run. `sable build
 --profile-use <path> <file.sb>` then has each site of at least 64 calls whose

@@ -87,6 +87,7 @@ void sable_trap_expected(void) {
 // error written out first.
 _Noreturn static void stop_with(int status) {
     coverage_write();
+    profile_write();
     if (status == 0) {
         stop_trapped();
     }

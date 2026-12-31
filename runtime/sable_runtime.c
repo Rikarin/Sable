@@ -86,6 +86,7 @@ static bool frame_function(const void *at, const void *image, const char **name,
 #include "profile.c"
 #else
 static void coverage_write(void) {}
+static void profile_write(void) {}
 #endif
 #include "traps.c"
 #include "processor.c"

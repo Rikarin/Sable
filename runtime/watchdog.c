@@ -194,6 +194,7 @@ static void watchdog_main(void *argument) {
             // Not the streams' own flush, which would wait for a thread that
             // is writing, this one's own among them.
             coverage_write();
+            profile_write();
             terminal_restore();
             // Nor a loaded library's code, which may wait as well (#6321).
             stop_at_once(WATCHDOG_STATUS);

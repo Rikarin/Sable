@@ -1014,19 +1014,19 @@ The subtyping relation is deliberately small:
 ```
   T            <: T?                      (optional promotion, at any depth: Int? <: Int???)
   Derived      <: Base                    (class inheritance)
-  Derived?     <: Base?                   (an optional of a subclass: none stays none)
-  S            <: Base         when S: Base  (a type parameter bounded by a class, and S? <: Base?)
+  S            <: Base         when S: Base  (a type parameter bounded by a class)
   T            <: any P        when T: P  (existential erasure, boxes; not a @noncopy T)
   any P<A>     <: any P<B>     when P<out T> and A <: B, or P<in T> and B <: A
                                           (declared variance: §3.4)
-  T?           <: (any P)?     when T: P  (mapped: none stays none, a value is boxed;
-                                           a T?? boxes the T? it holds, and a T?
-                                           where an 'any P' is wanted is boxed whole)
+  T?           <: U?           when T <: U by labels, class, existential, union or
+                                          function, below (mapped, at any depth: none
+                                          stays none at its level. A T?? as an (any P)?
+                                          boxes the T? it holds, and a T? where an
+                                          'any P' is wanted is boxed whole)
   T.Type       <: Type                    (metatype erasure)
   T            <: A | B        when T ∈ {A, B}, or T derives from exactly one
                                           class of them   (union injection)
   A | B        <: A | B | C    each value under its own type, or the class it derives from
-  T?           <: (A | B)?     when T <: A | B            (none stays none)
   A | B        <: any P        when A: P and B: P   (what the union holds, boxed: §3.1;
                                           so to any Any and any Error; not a @noncopy one)
   Never        <: T                       (bottom)
@@ -1038,7 +1038,6 @@ The subtyping relation is deliberately small:
   () throws(E) -> T  <: () throws(F) -> T  when each E is an F: a class derived
                                           from it, E ∈ F of a union, an 'any P'
                                           that E conforms to
-  F?           <: G?           when F <: G, both function types   (none stays none)
   @noncopy T   </: anything               (no subtyping for move-only types)
 ```
 

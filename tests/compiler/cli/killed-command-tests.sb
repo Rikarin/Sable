@@ -521,3 +521,61 @@ try File.write("stopping", "")
 while true {
     Thread.sleep(.seconds(1))
 }
+//=== what-minimizes-an-input-ends-with-a-sable-fuzz-that-is-killed
+//@ steps
+//@ requires: libfuzzer
+//@ timeout: 600
+// #4542: libFuzzer, which starts itself again to run each input, and that.
+write in "HANG"
+start killed sable fuzz hangs.sb --minimize in -- -timeout=1000 | -
+wait killed file started
+$ {python} -I -c "import os; os.kill({killed.pid}, 9)"
+until ^\[\]$ -- $ {python} -I left.py {killed.pid}
+kill killed
+//--- hangs.sb
+module Hangs
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Process
+
+@fuzz
+fn hangs(_ data: U8[:]) {
+    // This process, and those it was started by.
+    var each: Int? = Process.id()
+    var above: String[] = []
+    while let id = each, above.count < 10 {
+        above.append("\(id)")
+        each = (try? Process.find(id: id))?.parentId
+    }
+
+    try! File.write("starting", above.joined(separator: " "))
+    try! File.move(from: "starting", to: "started")
+    for _ in 0..<200 {
+        Thread.sleep(.seconds(1))
+    }
+}
+//--- left.py
+import os, subprocess, sys
+
+def runs(process):
+    """Whether it runs: one that has ended and that no one has asked after does not."""
+    if os.name == "nt":
+        import ctypes
+        kernel = ctypes.WinDLL("kernel32")
+        kernel.OpenProcess.restype = ctypes.c_void_p
+        handle = ctypes.c_void_p(kernel.OpenProcess(0x100000, False, process))
+        return handle.value is not None and kernel.WaitForSingleObject(handle, 0) != 0
+    if os.path.isdir("/proc/self"):
+        try:
+            with open(f"/proc/{process}/stat", encoding="utf-8", errors="replace") as stat:
+                return stat.read().rpartition(")")[2].split()[0] != "Z"
+        except OSError:
+            return False
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(process)], capture_output=True, text=True).stdout.strip()
+    return state != "" and state[0] != "Z"
+
+with open("started") as file:
+    started = [int(each) for each in file.read().split()]
+below = started[:started.index(int(sys.argv[1]))]
+print([each for each in below if runs(each)] if len(below) > 1 else "libFuzzer started nothing")

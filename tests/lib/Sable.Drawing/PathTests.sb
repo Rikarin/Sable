@@ -810,3 +810,320 @@ fn anArcOfARadiusPastAnyNumberIsALine() {
     let tall = Path2D.parse("M0 0A1e-6 1 0 0 1 10 0")!
     expect(tall.elements.count > 2 && (tall.currentPoint!.x - 10).abs() < 0.001 && tall.currentPoint!.y.abs() < 0.001)
 }
+
+/// A path of lines and curves of each kind, in contours closed and open.
+fn tangled(_ seed: Int, _ contours: Int = 4) -> Path2D {
+    var state = U32(seed) &* 2654435761 &+ 1
+    fn number() -> F32 {
+        state = state &* 1103515245 &+ 12345
+        return F32((state >> 8) % 4000) / 40
+    }
+
+    fn point() -> PointF => PointF(x: number(), y: number())
+
+    var path = Path2D()
+    for k in 0..<contours {
+        path.moveTo(point())
+        for i in 0..<5 {
+            match (i + k) % 3 {
+                case 0 => path.lineTo(point())
+                case 1 => path.quadTo(point(), point())
+                case _ => path.cubicTo(point(), point(), point())
+            }
+        }
+
+        if k % 2 == 0 {
+            path.close()
+        }
+    }
+
+    return path
+}
+
+/// How many times the path goes round the point, by the angles its lines are
+/// seen at from there.
+fn turns(_ path: Path2D, _ point: PointF) -> Int {
+    var sum = 0.0
+    var start = Vector2.zero
+    var last = Vector2.zero
+    fn go(_ to: Vector2) {
+        sum += F64(F32.atan2(last.x * to.y - last.y * to.x, last.x * to.x + last.y * to.y))
+        last = to
+    }
+
+    for step in path.steps {
+        match step {
+            case .MoveTo(let p) => {
+                go(start)
+                start = p.vector - point.vector
+                last = start
+            }
+            case .LineTo(let p) => go(p.vector - point.vector)
+            case _              => { }
+        }
+    }
+
+    go(start)
+    return Int((sum / (2 * F64.pi)).rounded())
+}
+
+@test(arguments: (1..<9).toArray())
+fn aPointIsInWhereThePathGoesRoundIt(_ seed: Int) {
+    let path = tangled(seed)
+    let flat = path.flattened(tolerance: 0.001)
+    let outline = path.stroked(Stroke(width: 0.05))
+    for y in 0..<25 {
+        for x in 0..<25 {
+            let p = PointF(x: F32(x) * 4 + 1.3, y: F32(y) * 4 + 1.7)
+            if !outline.contains(p) {
+                let winding = turns(flat, p)
+                require(path.contains(p) == (winding != 0) && path.contains(p, rule: .EvenOdd) == (winding % 2 != 0), "\(p): \(winding) times")
+            }
+        }
+    }
+}
+
+@test
+fn aHoleIsInByOneRuleOnly() {
+    // One way round both, so that the winding number in the middle is 2.
+    var rings = Path2D.rect(RectF(x: 0, y: 0, width: 10, height: 10))
+    rings.append(.rect(RectF(x: 3, y: 3, width: 4, height: 4)))
+    let middle = PointF(x: 5, y: 5)
+    expect(rings.contains(middle) && !rings.contains(middle, rule: .EvenOdd))
+    expect(rings.contains(PointF(x: 1, y: 5)) && rings.contains(PointF(x: 1, y: 5), rule: .EvenOdd))
+    // The other way round it is a hole by both.
+    var hole = Path2D.rect(RectF(x: 0, y: 0, width: 10, height: 10))
+    hole.append(Path2D.rect(RectF(x: 3, y: 3, width: 4, height: 4)).reversed())
+    expect(!hole.contains(middle) && !hole.contains(middle, rule: .EvenOdd))
+    // An open contour is closed; an empty path and a point have nothing in.
+    let corner = Path2D.parse("M0 0L10 0L10 10")!
+    expect(corner.contains(PointF(x: 9, y: 1)) && !corner.contains(PointF(x: 1, y: 9)))
+    expect(!Path2D().contains(.zero) && !Path2D.parse("M0 0Z")!.contains(.zero) && !Path2D.parse("M0 0")!.contains(.zero))
+    expect(!corner.contains(PointF(x: .nan, y: 1)) && !corner.contains(PointF(x: 1, y: .infinity)))
+}
+
+@test
+fn ofShapesSideBySideOneHasThePointBetween() {
+    // Squares, and disks through whose ends rays go.
+    for y in 0..<4 {
+        for x in 0..<4 {
+            let p = PointF(x: F32(x), y: F32(y))
+            var holders = 0
+            for v in -1..<5 {
+                for u in -1..<5 {
+                    holders += Path2D.rect(RectF(x: F32(u), y: F32(v), width: 1, height: 1)).contains(p) ? 1 : 0
+                }
+            }
+
+            expect(holders == 1, "\(p)")
+        }
+    }
+
+    let disk = Path2D.circle(center: PointF(x: 0, y: 0), radius: 2)
+    expect(!disk.contains(PointF(x: -5, y: 0)) && !disk.contains(PointF(x: -5, y: 2)) && !disk.contains(PointF(x: -5, y: -2)))
+    expect(disk.contains(PointF(x: -2, y: 0)) && !disk.contains(PointF(x: 2, y: 0)) && disk.contains(.zero))
+}
+
+@test(arguments: [1e-6, 1, 1e6] as F32[])
+fn aLengthIsOfTheCurveWhateverItsUnits(_ size: F32) {
+    // The cubics of a circle are off it by up to 0.027%, and by a third of
+    // that on average.
+    let circle = Path2D.circle(center: PointF(x: 0, y: 0), radius: size)
+    expect((circle.length() / (2 * F32.pi * size) - 1).abs() < 0.0002)
+    // A parabola, y = x² from 0 to 1: √5/2 + asinh(2)/4.
+    var parabola = Path2D()
+    parabola.moveTo(PointF(x: 0, y: 0))
+    parabola.quadTo(PointF(x: 0.5 * size, y: 0), PointF(x: size, y: size))
+    expect((parabola.length() / size - 1.4789428575445975).abs() < 1e-6)
+    // A cusp, and there and back on a line.
+    var cusp = Path2D()
+    cusp.moveTo(PointF(x: 0, y: 0))
+    cusp.cubicTo(PointF(x: size, y: size), PointF(x: 0, y: size), PointF(x: size, y: 0))
+    let flat = cusp.flattened(tolerance: 1e-7 * size)
+    expect((cusp.length() / flat.length() - 1).abs() < 1e-5)
+    var back = Path2D()
+    back.moveTo(PointF(x: 0, y: 0))
+    back.quadTo(PointF(x: size, y: 0), PointF(x: 0, y: 0))
+    expect((back.length() / size - 1).abs() < 1e-5)
+}
+
+@test
+fn whatHasNoLengthIsMeasuredAsNothing() {
+    expect(Path2D().length() == 0 && Path2D().point(atLength: 1) == none)
+    let place = Path2D.parse("M3 4")!
+    expect(place.length() == 0 && place.point(atLength: 0) == none && place.trimmed(from: 0, to: 0.5).isEmpty)
+    let dot = Path2D.parse("M3 4L3 4Z")!
+    let there = dot.point(atLength: 1)!
+    expect(dot.length() == 0 && there.point == PointF(x: 3, y: 4) && there.direction == .zero)
+    expect(dot.trimmed(from: 0, to: 1) == dot)
+}
+
+@test
+fn aPointAlongThePathIsAtItsLength() {
+    let path = Path2D.parse("M0 0L10 0M20 0C20 10 30 10 30 0Z")!
+    let (point, direction) = path.point(atLength: 4)!
+    expect(point == PointF(x: 4, y: 0) && direction == Vector2(1, 0))
+    // The middle of the curve, halfway of its length, goes to the right.
+    let curve = path.length() - 20
+    let top = path.point(atLength: 10 + curve / 2)!
+    expect((top.point.x - 25).abs() < 1e-3 && (top.point.y - 7.5).abs() < 1e-3 && (top.direction.x - 1).abs() < 1e-3)
+    // Back along the line that closes it, and past both ends.
+    let home = path.point(atLength: 10 + curve + 4)!
+    expect((home.point.x - 26).abs() < 1e-3 && home.point.y == 0 && home.direction == Vector2(-1, 0))
+    expect(path.point(atLength: -3)! == (point: PointF(x: 0, y: 0), direction: Vector2(1, 0)))
+    expect(path.point(atLength: 1000)! == (point: PointF(x: 20, y: 0), direction: Vector2(-1, 0)))
+    // A curve whose control points are at its ends stands still there.
+    let still = Path2D.parse("M0 0C0 0 0 10 0 10")!
+    expect(still.point(atLength: 0)!.direction == Vector2(0, 1) && still.point(atLength: 10)!.direction == Vector2(0, 1))
+}
+
+@test(arguments: (1..<7).toArray())
+fn aPartOfAPathIsAsLongAsItsShare(_ seed: Int) {
+    let path = tangled(seed)
+    let total = path.length()
+    for (from, to) in [(0, 0.3), (0.3, 1), (0.21, 0.22), (0.05, 0.95), (0.5, 0.75)] as (F32, F32)[] {
+        let part = path.trimmed(from: from, to: to)
+        expect((part.length() - (to - from) * total).abs() < total * 1e-5, "\(from) to \(to)")
+        for k in 0...8 {
+            let along = F32(k) / 8 * part.length()
+            let here = part.point(atLength: along)!.point
+            let there = path.point(atLength: from * total + along)!.point
+            // Where a contour ends, the one after it may be the nearer.
+            let past = path.point(atLength: from * total + along + total * 1e-5)!.point
+            let before = path.point(atLength: from * total + along - total * 1e-5)!.point
+            expect([there, past, before].contains { ($0.vector - here.vector).length < 0.05 }, "\(from) to \(to), \(k)")
+        }
+    }
+
+    expect(path.trimmed(from: 0, to: 1) == path && path.trimmed(from: -2, to: 7) == path)
+    expect(path.trimmed(from: 0.5, to: 0.5).isEmpty && path.trimmed(from: 0.6, to: 0.4).isEmpty && path.trimmed(from: .nan, to: 1).length() <= total)
+}
+
+@test
+fn aContourWithinAPartStaysClosed() {
+    var path = Path2D.rect(RectF(x: 0, y: 0, width: 10, height: 10))
+    path.append(.circle(center: PointF(x: 50, y: 50), radius: 10))
+    path.append(.rect(RectF(x: 90, y: 0, width: 10, height: 10)))
+    let total = path.length()
+    // From within the first to within the last.
+    let part = path.trimmed(from: 25 / total, to: 1 - 25 / total)
+    expect(part.elements.filter { $0 == .Close }.count == 1)
+    expect(part.svgData().contains("L0 10L0 0M60 50") && part.svgData().contains("ZM90 0L100 0L100 "), part.svgData())
+}
+
+@test(arguments: (1..<7).toArray())
+fn aPathReversedIsTheSameTheOtherWay(_ seed: Int) {
+    let path = tangled(seed)
+    let back = path.reversed()
+    let total = path.length()
+    expect((back.length() - total).abs() < total * 1e-6)
+    expect(nearRect(back.bounds, path.bounds, 0.0001))
+    for k in 1..<20 {
+        let along = (F32(k) + 0.37) / 20.5 * total
+        let (p, there) = path.point(atLength: along)!
+        let (q, returning) = back.point(atLength: total - along)!
+        expect((p.vector - q.vector).length < 0.01 && (there + returning).length < 0.01, "\(k)")
+    }
+
+    // Lines and curves that do not close with a line of their own come back.
+    let shapes = [Path2D.rect(RectF(x: 1, y: 2, width: 3, height: 4)), .circle(center: PointF(x: 5, y: 5), radius: 3), Path2D.parse("M1 2L3 4Q5 6 7 8C1 2 3 4 5 6")!, Path2D.parse("M1 2Z")!, Path2D()]
+    for shape in shapes {
+        expect(shape.reversed().reversed() == shape)
+    }
+
+    expect(Path2D.rect(RectF(x: 0, y: 0, width: 3, height: 4)).reversed().svgData() == "M0 0L0 4L3 4L3 0Z")
+}
+
+@test(arguments: (1..<9).toArray())
+fn pathDataIsReadBackEqual(_ seed: Int) {
+    let path = tangled(seed)
+    expect(Path2D.parse(path.svgData()) == path)
+    // Any F32 at all.
+    var state = U32(seed) &* 2654435761 &+ 1
+    var points: PointF[] = []
+    while points.count < 300 {
+        state = state &* 1103515245 &+ 12345
+        let x = F32.fromBits(state ^ (state >> 13))
+        state = state &* 1103515245 &+ 12345
+        let y = F32.fromBits(state ^ (state >> 13))
+        if x.isFinite && y.isFinite {
+            points.append(PointF(x: x, y: y))
+        }
+    }
+
+    var wild = Path2D()
+    wild.moveTo(PointF(x: .greatestFiniteMagnitude, y: .leastNonzeroMagnitude))
+    for p in points {
+        wild.lineTo(p)
+    }
+
+    expect(Path2D.parse(wild.svgData()) == wild)
+}
+
+@test
+fn pathDataSaysEveryStep() {
+    expect(Path2D().svgData() == "" && Path2D.parse("") == Path2D())
+    // A step after a close starts from where it closed.
+    var path = Path2D.rect(RectF(x: 1, y: 1, width: 2, height: 2))
+    path.lineTo(PointF(x: 1e20, y: 1.5e-20))
+    expect(path.svgData() == "M1 1L3 1L3 3L1 3ZM1 1L1e+20 1.5e-20", path.svgData())
+    expect(Path2D.parse(path.svgData()) == path)
+    // A start with nothing drawn from it is left out, as `moveTo` leaves it.
+    var moved = Path2D()
+    moved.moveTo(PointF(x: 7, y: 7))
+    moved.append(.rect(RectF(x: 1, y: 1, width: 2, height: 2)))
+    expect(moved == Path2D.rect(RectF(x: 1, y: 1, width: 2, height: 2)))
+    // What SVG has no number for.
+    var lost = Path2D()
+    lost.moveTo(PointF(x: .nan, y: -F32.infinity))
+    expect(Path2D.parse(lost.svgData())?.currentPoint == PointF(x: 0, y: -F32.greatestFiniteMagnitude))
+}
+
+/// The points a path's steps go to.
+fn ends(_ path: Path2D) -> PointF[] {
+    var points: PointF[] = []
+    for step in path.steps {
+        match step {
+            case .MoveTo(let p), .LineTo(let p) => points.append(p)
+            case .QuadTo(_, let p)              => points.append(p)
+            case .CubicTo(_, _, let p)          => points.append(p)
+            case .Close                         => { }
+        }
+    }
+
+    return points
+}
+
+@test
+fn anArcOfAnEllipseIsTurnedAboutItsCenter() {
+    let center = PointF(x: 10, y: 20)
+    var turned = Path2D()
+    turned.arc(center: center, radiusX: 8, radiusY: 3, rotation: 0.5, from: 0.3, to: 4)
+    var plain = Path2D()
+    plain.arc(center: .zero, radiusX: 8, radiusY: 3, rotation: 0, from: 0.3, to: 4)
+    let moved = plain.transformed(by: Matrix3x2(rotation: 0.5) * Matrix3x2(translation: center.vector))
+    require(ends(turned).count == ends(moved).count)
+    for (i, p) in ends(turned).enumerated() {
+        expect((p.vector - ends(moved)[i].vector).length < 1e-4)
+    }
+
+    for p in ends(plain.flattened(tolerance: 0.001)) {
+        expect((p.x * p.x / 64 + p.y * p.y / 9 - 1).abs() < 0.002)
+    }
+
+    // The other way round it is the rest of the ellipse.
+    var rest = Path2D()
+    rest.arc(center: .zero, radiusX: 8, radiusY: 3, rotation: 0, from: 0.3, to: 4, counterclockwise: true)
+    let whole = Path2D.ellipse(in: RectF(x: -8, y: -3, width: 16, height: 6)).length()
+    expect((plain.length() + rest.length() - whole).abs() < 0.01)
+}
+
+@test
+fn askingAPathAllocatesNothing() {
+    let path = tangled(3)
+    var sum: F32 = 0
+    let made = allocations {
+        sum += path.length() + path.point(atLength: 100)!.point.x + (path.contains(PointF(x: 50, y: 50)) ? 1 : 0)
+    }
+    expect(made == 0 && sum > 0)
+}

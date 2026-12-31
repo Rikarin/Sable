@@ -991,3 +991,76 @@ fn theLongestAndTheShortestRangesArePacked() throws {
         }
     }
 }
+
+// ---- Every bit of a NaN --------------------------------------------------------
+
+let signalingNaN: F32 = .fromBits(0x7F80_0001)
+
+// The bits of the F32s a value's bits are.
+fn words(_ count: Int, _ body: (inout BitWriter) -> Void) throws -> U64[] {
+    var writer = BitWriter()
+    body(&writer)
+    expect(writer.bitCount == count * 32)
+    var reader = BitReader(writer.takeBytes())
+    var all: U64[] = []
+    for _ in 0..<count {
+        all.append(try reader.read(bits: 32))
+    }
+
+    return all
+}
+
+@test
+fn everyBitOfASignalingNaNIsKept() throws {
+    let s = signalingNaN
+    let nan: U64 = 0x7F80_0001
+    let one: U64 = 0x3F80_0000
+    expect(try words(1, { s.pack(into: &$0) }) == [nan])
+    expect(try words(1, { s.pack(.Full, into: &$0) }) == [nan])
+    expect(try words(2, { Vector2(s, 1).pack(into: &$0) }) == [nan, one])
+    // The components past y are set where the value is: on x86-64 a struct a
+    // function returns has its third and fourth float quieted on the way.
+    var three = Vector3(1, s, 1)
+    three.z = s
+    expect(try words(3, { three.pack(.Full, into: &$0) }) == [one, nan, nan])
+    var four = Vector4(1, 1, 1, 1)
+    four.z = s
+    four.w = s
+    expect(try words(4, { four.pack(into: &$0) }) == [one, one, nan, nan])
+    var turned = Quaternion(s, 1, 1, 1)
+    turned.w = s
+    expect(try words(4, { turned.pack(into: &$0) }) == [nan, one, one, nan])
+
+    var bytes: U8[] = []
+    for _ in 0..<4 {
+        bytes.append(contentsOf: [0x01, 0x00, 0x80, 0x7F])
+    }
+
+    var reader = BitReader(bytes)
+    expect(try F32.unpack(.Full, from: &reader).bits == 0x7F80_0001)
+    expect(try Vector3.unpack(from: &reader).y.bits == 0x7F80_0001)
+    reader = BitReader(bytes)
+    expect(try Vector4.unpack(from: &reader).x.bits == 0x7F80_0001)
+    reader = BitReader(bytes)
+    expect(try Quaternion.unpack(from: &reader).y.bits == 0x7F80_0001)
+    reader = BitReader(bytes)
+    expect(try Vector2.unpack(from: &reader).y.bits == 0x7F80_0001)
+}
+
+@test
+fn aNaNThatBecomesAnotherIsAChange() throws {
+    let s = signalingNaN
+    let quiet = F32.fromBits(0x7FC0_0001)
+    let (float, floatBits) = try roundTrip(s, against: quiet)
+    expect(float.bits == s.bits && floatBits == 33)
+    let (two, twoBits) = try roundTrip(Vector2(1, s), against: Vector2(1, quiet))
+    expect(two.y.bits == s.bits && twoBits == 65)
+    let (three, threeBits) = try roundTrip(Vector3(s, 1, 1), against: Vector3(quiet, 1, 1))
+    expect(three.x.bits == s.bits && threeBits == 97)
+    let (four, fourBits) = try roundTrip(Vector4(s, 1, 1, 1), against: Vector4(quiet, 1, 1, 1))
+    expect(four.x.bits == s.bits && fourBits == 129)
+    let (turned, turnedBits) = try roundTrip(Quaternion(s, 0, 0, 1), against: Quaternion(quiet, 0, 0, 1))
+    expect(turned.x.bits == s.bits && turnedBits == 129)
+    let (same, sameBits) = try roundTrip(s, against: s)
+    expect(same.bits == s.bits && sameBits == 1)
+}

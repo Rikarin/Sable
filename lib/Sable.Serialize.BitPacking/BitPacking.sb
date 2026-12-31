@@ -230,58 +230,64 @@ fn dequantize(_ code: U64, _ range: ClosedRange<F64>, step: F64, steps: U64) -> 
     return range.lowerBound + F64(code) * step
 }
 
-/// The bits a float is written in, as the precision says, of an F32
-/// (`wide` false) or an F64; and how many.
-fn floatCode(_ value: F64, wide: Bool, _ precision: FloatPrecision) -> (U64, Int) {
+/// The bits a float is written in, as the precision says, and how many. An
+/// F32's own bits are not made here: made an F64, a NaN may lose its own.
+fn floatCode(_ value: F64, _ precision: FloatPrecision) -> (U64, Int) {
     if case .Quantized(let range, let bits) = precision {
         checkQuantized(range, bits)
         return (quantize(value, range, steps: stepsOf(bits: bits)), bits)
     }
 
-    return precision == .Half ? (U64(F16(value).bits), 16) : wide ? (value.bits, 64) : (U64(F32(value).bits), 32)
+    return precision == .Half ? (U64(F16(value).bits), 16) : (value.bits, 64)
 }
 
-fn floatValue(_ code: U64, wide: Bool, _ precision: FloatPrecision) -> F64 {
+fn floatValue(_ code: U64, _ precision: FloatPrecision) -> F64 {
     return match precision {
-        case .Full                           => wide ? .fromBits(code) : F64(F32.fromBits(code unchecked as U32))
+        case .Full                           => .fromBits(code)
         case .Half                           => F64(F16.fromBits(code unchecked as U16))
         case .Quantized(let range, let bits) => dequantize(code, range, steps: stepsOf(bits: bits))
     }
 }
 
-fn floatWidth(wide: Bool, _ precision: FloatPrecision) -> Int {
+fn floatWidth(_ precision: FloatPrecision) -> Int {
     if case .Quantized(let range, let bits) = precision {
         checkQuantized(range, bits)
         return bits
     }
 
-    return precision == .Half ? 16 : wide ? 64 : 32
+    return precision == .Half ? 16 : 64
 }
 
-fn packFloat(_ value: F64, wide: Bool, _ precision: FloatPrecision, into writer: inout BitWriter) {
-    let (code, width) = floatCode(value, wide: wide, precision)
+fn packFloat(_ value: F64, _ precision: FloatPrecision, into writer: inout BitWriter) {
+    let (code, width) = floatCode(value, precision)
     writer.write(bits: code, count: width)
 }
 
-fn unpackFloat(wide: Bool, _ precision: FloatPrecision, from reader: inout BitReader) throws(BitReadError) -> F64 {
-    return floatValue(try reader.read(bits: floatWidth(wide: wide, precision)), wide: wide, precision)
+fn unpackFloat(_ precision: FloatPrecision, from reader: inout BitReader) throws(BitReadError) -> F64 {
+    return floatValue(try reader.read(bits: floatWidth(precision)), precision)
 }
 
 /// A float against its baseline: one bit when it is written in the same
 /// bits, so what changes below the precision is not sent.
-fn packFloat(_ value: F64, against baseline: F64, wide: Bool, _ precision: FloatPrecision, into writer: inout BitWriter) {
-    let (code, width) = floatCode(value, wide: wide, precision)
-    let (before, _) = floatCode(baseline, wide: wide, precision)
-    writer.write(code != before)
-    if code != before {
-        writer.write(bits: code, count: width)
-    }
+fn packFloat(_ value: F64, against baseline: F64, _ precision: FloatPrecision, into writer: inout BitWriter) {
+    let (code, width) = floatCode(value, precision)
+    let (before, _) = floatCode(baseline, precision)
+    packChange(code, from: before, count: width, into: &writer)
 }
 
-fn unpackFloat(against baseline: F64, wide: Bool, _ precision: FloatPrecision, from reader: inout BitReader) throws(BitReadError) -> F64? {
+/// None where the baseline is the value.
+fn unpackChangedFloat(_ precision: FloatPrecision, from reader: inout BitReader) throws(BitReadError) -> F64? {
     if !(try reader.readBool()) {
         return none
     }
 
-    return try unpackFloat(wide: wide, precision, from: &reader)
+    return try unpackFloat(precision, from: &reader)
+}
+
+/// A bit for whether the code is another than the baseline's, and then it.
+fn packChange(_ code: U64, from before: U64, count: Int, into writer: inout BitWriter) {
+    writer.write(code != before)
+    if code != before {
+        writer.write(bits: code, count: count)
+    }
 }

@@ -3,8 +3,8 @@ module Sable.Serialize.BitPacking
 import Sable.Math.Geometry
 
 // Sable.Math.Geometry's vectors and rotations, packed: each component as an
-// F32 would be, or as a VectorPrecision or RotationPrecision says. Every
-// value is computed in F64 from the F32 components, with nothing but
+// F32 would be, or as a VectorPrecision or RotationPrecision says. A value
+// that is not a component's own bits is computed in F64, with nothing but
 // arithmetic and square roots, which IEEE 754 rounds alike everywhere: the
 // bits are the same on every platform.
 
@@ -69,6 +69,12 @@ struct VectorCodes {
         }
     }
 }
+
+/// The components in F64, which all but a component's own bits are made of:
+/// made an F64, a NaN may lose its own.
+fn widened(_ v: F32[4]) -> F64[4] => [F64(v[0]), F64(v[1]), F64(v[2]), F64(v[3])]
+
+fn narrowed(_ v: F64[4]) -> F32[4] => [F32(v[0]), F32(v[1]), F32(v[2]), F32(v[3])]
 
 /// The vector made of length 1, in F64; the last axis if it has no length.
 fn unitOf(_ v: F64[4], _ count: Int) -> F64[4] {
@@ -180,35 +186,35 @@ fn smallestThreeValue(_ made: VectorCodes, bits: Int, signed: Bool) -> F64[4] {
 }
 
 /// The codes of a vector of `count` components, as the precision says.
-fn vectorCodes(_ v: F64[4], _ count: Int, _ precision: VectorPrecision) -> VectorCodes {
+fn vectorCodes(_ v: F32[4], _ count: Int, _ precision: VectorPrecision) -> VectorCodes {
     var made = VectorCodes()
     match precision {
         case .Full => {
             for i in 0..<count {
-                made.codes[i] = U64(F32(v[i]).bits)
+                made.codes[i] = U64(v[i].bits)
                 made.widths[i] = 32
             }
         }
         case .Half => {
             for i in 0..<count {
-                made.codes[i] = U64(F16(v[i]).bits)
+                made.codes[i] = U64(F16(F64(v[i])).bits)
                 made.widths[i] = 16
             }
         }
         case .Quantized(let range, let bits) => {
             checkQuantized(range, bits)
             for i in 0..<count {
-                made.codes[i] = quantize(v[i], range, steps: stepsOf(bits: bits))
+                made.codes[i] = quantize(F64(v[i]), range, steps: stepsOf(bits: bits))
                 made.widths[i] = bits
             }
         }
         case .Unit(let bits) => {
             checkUnit(bits)
             if count == 4 {
-                return smallestThreeCodes(v, bits: bits, signed: true)
+                return smallestThreeCodes(widened(v), bits: bits, signed: true)
             }
 
-            let unit = unitOf(v, count)
+            let unit = unitOf(widened(v), count)
             if count == 2 {
                 // The diamond: x over |x| + |y|, and the sign of y.
                 made.codes[0] = unit[1] < 0 ? 1 : 0
@@ -268,34 +274,32 @@ fn vectorWidths(_ count: Int, _ precision: VectorPrecision) -> VectorCodes {
     return made
 }
 
-fn vectorValue(_ made: VectorCodes, _ count: Int, _ precision: VectorPrecision) -> F64[4] {
-    var v: F64[4] = [0, 0, 0, 0]
+fn vectorValue(_ made: VectorCodes, _ count: Int, _ precision: VectorPrecision) -> F32[4] {
+    var v: F32[4] = [0, 0, 0, 0]
     match precision {
         case .Full => {
             for i in 0..<count {
-                v[i] = F64(F32.fromBits(made.codes[i] unchecked as U32))
+                v[i] = .fromBits(made.codes[i] unchecked as U32)
             }
         }
         case .Half => {
             for i in 0..<count {
-                v[i] = F64(F16.fromBits(made.codes[i] unchecked as U16))
+                v[i] = F32(F64(F16.fromBits(made.codes[i] unchecked as U16)))
             }
         }
         case .Quantized(let range, let bits) => {
             for i in 0..<count {
-                v[i] = dequantize(made.codes[i], range, steps: stepsOf(bits: bits))
+                v[i] = F32(dequantize(made.codes[i], range, steps: stepsOf(bits: bits)))
             }
         }
         case .Unit(let bits) => {
             if count == 4 {
-                return smallestThreeValue(made, bits: bits, signed: true)
+                return narrowed(smallestThreeValue(made, bits: bits, signed: true))
             }
 
             if count == 2 {
                 let x = dequantize(made.codes[1], unitRange, steps: centeredSteps(bits))
-                v[0] = x
-                v[1] = (1 - x.abs()) * (made.codes[0] == 1 ? -1 : 1)
-                return unitOf(v, 2)
+                return narrowed(unitOf([x, (1 - x.abs()) * (made.codes[0] == 1 ? -1 : 1), 0, 0], 2))
             }
 
             var x = dequantize(made.codes[0], unitRange, steps: centeredSteps(bits))
@@ -307,21 +311,18 @@ fn vectorValue(_ made: VectorCodes, _ count: Int, _ precision: VectorPrecision) 
                 x = folded
             }
 
-            v[0] = x
-            v[1] = y
-            v[2] = z
-            return unitOf(v, 3)
+            return narrowed(unitOf([x, y, z, 0], 3))
         }
     }
 
     return v
 }
 
-fn packVector(_ v: F64[4], _ count: Int, _ precision: VectorPrecision, into writer: inout BitWriter) {
+fn packVector(_ v: F32[4], _ count: Int, _ precision: VectorPrecision, into writer: inout BitWriter) {
     vectorCodes(v, count, precision).write(into: &writer)
 }
 
-fn unpackVector(_ count: Int, _ precision: VectorPrecision, from reader: inout BitReader) throws(BitReadError) -> F64[4] {
+fn unpackVector(_ count: Int, _ precision: VectorPrecision, from reader: inout BitReader) throws(BitReadError) -> F32[4] {
     let start = reader.position
     var made = vectorWidths(count, precision)
     try made.read(from: &reader)
@@ -335,7 +336,7 @@ fn unpackVector(_ count: Int, _ precision: VectorPrecision, from reader: inout B
 
 /// A bit for whether the precision writes the vector in other bits than the
 /// baseline, and then those bits.
-fn packVector(_ v: F64[4], against baseline: F64[4], _ count: Int, _ precision: VectorPrecision, into writer: inout BitWriter) {
+fn packVector(_ v: F32[4], against baseline: F32[4], _ count: Int, _ precision: VectorPrecision, into writer: inout BitWriter) {
     let made = vectorCodes(v, count, precision)
     let changed = made != vectorCodes(baseline, count, precision)
     writer.write(changed)
@@ -344,7 +345,7 @@ fn packVector(_ v: F64[4], against baseline: F64[4], _ count: Int, _ precision: 
     }
 }
 
-fn unpackVector(against count: Int, _ precision: VectorPrecision, from reader: inout BitReader) throws(BitReadError) -> F64[4]? {
+fn unpackVector(against count: Int, _ precision: VectorPrecision, from reader: inout BitReader) throws(BitReadError) -> F32[4]? {
     if !(try reader.readBool()) {
         return none
     }
@@ -353,11 +354,11 @@ fn unpackVector(against count: Int, _ precision: VectorPrecision, from reader: i
 }
 
 fn rotationCodes(_ q: Quaternion, _ precision: RotationPrecision) -> VectorCodes {
-    let v: F64[4] = [F64(q.x), F64(q.y), F64(q.z), F64(q.w)]
+    let v: F32[4] = [q.x, q.y, q.z, q.w]
     return match precision {
         case .Full                    => vectorCodes(v, 4, .Full)
         case .Half                    => vectorCodes(v, 4, .Half)
-        case .SmallestThree(let bits) => smallestThreeCodes(v, bits: bits, signed: false)
+        case .SmallestThree(let bits) => smallestThreeCodes(widened(v), bits: bits, signed: false)
     }
 }
 
@@ -365,10 +366,10 @@ fn rotationValue(_ made: VectorCodes, _ precision: RotationPrecision) -> Quatern
     let v = match precision {
         case .Full                    => vectorValue(made, 4, .Full)
         case .Half                    => vectorValue(made, 4, .Half)
-        case .SmallestThree(let bits) => smallestThreeValue(made, bits: bits, signed: false)
+        case .SmallestThree(let bits) => narrowed(smallestThreeValue(made, bits: bits, signed: false))
     }
 
-    return Quaternion(F32(v[0]), F32(v[1]), F32(v[2]), F32(v[3]))
+    return Quaternion(v[0], v[1], v[2], v[3])
 }
 
 fn rotationWidths(_ precision: RotationPrecision) -> VectorCodes {
@@ -386,11 +387,11 @@ fn rotationWidths(_ precision: RotationPrecision) -> VectorCodes {
     return made
 }
 
-fn vectorOf(_ v: Vector2) -> F64[4] => [F64(v.x), F64(v.y), 0, 0]
+fn vectorOf(_ v: Vector2) -> F32[4] => [v.x, v.y, 0, 0]
 
-fn vectorOf(_ v: Vector3) -> F64[4] => [F64(v.x), F64(v.y), F64(v.z), 0]
+fn vectorOf(_ v: Vector3) -> F32[4] => [v.x, v.y, v.z, 0]
 
-fn vectorOf(_ v: Vector4) -> F64[4] => [F64(v.x), F64(v.y), F64(v.z), F64(v.w)]
+fn vectorOf(_ v: Vector4) -> F32[4] => [v.x, v.y, v.z, v.w]
 
 extension Vector2: BitPackable {
     /// Each component's 32 bits.
@@ -418,7 +419,7 @@ extension Vector2: BitPackable {
 
     public static fn unpack(_ precision: VectorPrecision, from reader: inout BitReader) throws(BitReadError) -> Vector2 {
         let v = try unpackVector(2, precision, from: &reader)
-        return Vector2(F32(v[0]), F32(v[1]))
+        return Vector2(v[0], v[1])
     }
 
     /// A bit for whether the precision writes it in other bits than the
@@ -429,7 +430,7 @@ extension Vector2: BitPackable {
 
     public static fn unpack(_ precision: VectorPrecision, from reader: inout BitReader, against baseline: Vector2) throws(BitReadError) -> Vector2 {
         if let v = try unpackVector(against: 2, precision, from: &reader) {
-            return Vector2(F32(v[0]), F32(v[1]))
+            return Vector2(v[0], v[1])
         }
 
         return baseline
@@ -468,7 +469,7 @@ extension Vector3: BitPackable {
 
     public static fn unpack(_ precision: VectorPrecision, from reader: inout BitReader) throws(BitReadError) -> Vector3 {
         let v = try unpackVector(3, precision, from: &reader)
-        return Vector3(F32(v[0]), F32(v[1]), F32(v[2]))
+        return Vector3(v[0], v[1], v[2])
     }
 
     /// A bit for whether the precision writes it in other bits than the
@@ -479,7 +480,7 @@ extension Vector3: BitPackable {
 
     public static fn unpack(_ precision: VectorPrecision, from reader: inout BitReader, against baseline: Vector3) throws(BitReadError) -> Vector3 {
         if let v = try unpackVector(against: 3, precision, from: &reader) {
-            return Vector3(F32(v[0]), F32(v[1]), F32(v[2]))
+            return Vector3(v[0], v[1], v[2])
         }
 
         return baseline
@@ -512,7 +513,7 @@ extension Vector4: BitPackable {
 
     public static fn unpack(_ precision: VectorPrecision, from reader: inout BitReader) throws(BitReadError) -> Vector4 {
         let v = try unpackVector(4, precision, from: &reader)
-        return Vector4(F32(v[0]), F32(v[1]), F32(v[2]), F32(v[3]))
+        return Vector4(v[0], v[1], v[2], v[3])
     }
 
     /// A bit for whether the precision writes it in other bits than the
@@ -523,7 +524,7 @@ extension Vector4: BitPackable {
 
     public static fn unpack(_ precision: VectorPrecision, from reader: inout BitReader, against baseline: Vector4) throws(BitReadError) -> Vector4 {
         if let v = try unpackVector(against: 4, precision, from: &reader) {
-            return Vector4(F32(v[0]), F32(v[1]), F32(v[2]), F32(v[3]))
+            return Vector4(v[0], v[1], v[2], v[3])
         }
 
         return baseline

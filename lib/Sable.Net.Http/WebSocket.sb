@@ -1715,11 +1715,12 @@ public final class WebSocket {
             if arriving.part.compressed && arriving.hasPacked {
                 bytes = try await inflatePart(&arriving)
             } else if arriving.part.isLast {
-                if arriving.part.compressed && !arriving.isFlushed {
-                    // The flush's end, but for a stream that ended just there.
-                    arriving.isFlushed = true
-                    arriving.packed = arriving.isAtEnd ? [] : [0, 0, 0xFF, 0xFF]
-                    continue
+                if arriving.part.compressed && !arriving.isAtEnd {
+                    if !messageInflater().endFlush() {
+                        throw await endingWithinABlock()
+                    }
+
+                    arriving.isAtEnd = true
                 }
 
                 if !arriving.tail.isEmpty {
@@ -2113,21 +2114,19 @@ public final class WebSocket {
         }
     }
 
-    /// A compressed message's bytes decompressed: its deflate stream, the
-    /// flush's 00 00 FF FF put back. A block marked as the last ends neither
+    /// A compressed message's bytes decompressed: its deflate stream, without
+    /// the flush's 00 00 FF FF. A block marked as the last ends neither
     /// the message nor the window (RFC 7692 §7.2.3.4): what follows it goes
     /// on, in this message or the next.
     fn inflated(_ bytes: U8[:]) async throws(HttpError) -> U8[] {
         let inflater = messageInflater()
-        var input = bytes.toArray()
-        input.append(contentsOf: [0, 0, 0xFF, 0xFF])
         var output = ByteBuffer()
         var at = 0
         let most = maxMessageSize == .max ? maxMessageSize : maxMessageSize + 1
-        while at < input.count {
+        while true {
             var step: CompressionProgress? = none
             do {
-                step = try inflater.decompress(input[at...], into: &output, limit: most - output.count)
+                step = try inflater.decompress(bytes[at...], into: &output, limit: most - output.count)
             } catch {
                 throw await failing(.invalidPayload, "a compressed message does not decompress: \(error.description())")
             }
@@ -2140,17 +2139,30 @@ public final class WebSocket {
             if inflater.isFinished {
                 inflater.goOn()
                 // Of a sender that left out the empty block it is to write
-                // after it, nothing is left but what was put back.
+                // after it, nothing is left.
                 if at >= bytes.count {
                     break
                 }
+            } else if at >= bytes.count && step!.status == .NeedsInput {
+                if !inflater.endFlush() {
+                    throw await endingWithinABlock()
+                }
+
+                break
             } else if step!.consumed == 0 && step!.produced == 0 {
-                throw await failing(.invalidPayload, "a compressed message has \(input.count - at) bytes past its end")
+                throw await failing(.invalidPayload, "a compressed message has \(bytes.count - at) bytes past its end")
             }
         }
 
         endInflating()
         return output.takeBytes()
+    }
+
+    /// The error of a compressed message whose deflate stream was cut short,
+    /// inside a block, as the flush's end that it leaves out would be taken
+    /// for that one's data.
+    fn endingWithinABlock() async -> HttpError {
+        return await failing(.invalidPayload, "a compressed message does not decompress: it ends within a block")
     }
 
     /// What the message being read is decompressed by: the one of those
@@ -2484,10 +2496,9 @@ struct ArrivingMessage {
     /// Whether the decompressor holds bytes it had no room for.
     var isHeld: Bool = false
 
-    /// Whether its last bytes ended a deflate stream, and the flush's end
-    /// that the message leaves out was put after them.
+    /// Whether its last bytes ended a deflate stream, or were seen to end a
+    /// block.
     var isAtEnd: Bool = false
-    var isFlushed: Bool = false
 
     /// The first bytes of a character of text.
     var tail: U8[] = []

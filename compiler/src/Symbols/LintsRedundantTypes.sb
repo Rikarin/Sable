@@ -171,7 +171,8 @@ final class RedundantTypesLint: Lint {
     }
 
     /// The member a node is bound in, the outermost bindable declaration
-    /// around it; none where binding it alone again would not test the
+    /// around it, or the file where it is in a statement at its top level,
+    /// which are one body; none where binding it alone again would not test the
     /// edit: a property or constant whose type its initial value gives, a
     /// function whose result its expression body gives.
     static fn memberOf(_ node: SyntaxNode) -> SyntaxNode? {
@@ -180,6 +181,8 @@ final class RedundantTypesLint: Lint {
         while let current = at {
             if SemanticModel.isBindableMember(current) {
                 member = current
+            } else if TopLevelStatementSyntax.cast(current) != none {
+                return Compilation.syntaxParent(current)
             }
 
             at = current.parent
@@ -991,10 +994,21 @@ final class RedundantTypesLint: Lint {
         return trials.map({ RedundantTypesLint.bindsTheSame(context, $0.member, file.root, map, before) })
     }
 
+    /// The parts of a member that are bound with it: of a file, whose
+    /// top-level statements are one body, those statements.
+    static fn boundParts(_ member: SyntaxNode) -> SyntaxNode[] {
+        guard let unit = CompilationUnitSyntax.cast(member) else {
+            return [member]
+        }
+
+        return unit.members.map({ $0.node }).filter({ TopLevelStatementSyntax.cast($0) != none })
+    }
+
     static fn bindsTheSame(_ context: LintContext, _ member: SyntaxNode, _ root: SyntaxNode, _ map: RedundantTypeMap, _ dumps: RedundantTypeDumps) -> RedundantTypeOutcome {
         let start = map.start(member.span.start)
         let end = map.end(member.span.end)
-        guard let replacement = RedundantTypesLint.nodeAt(root, member.kind, start, end), !replacement.containsDiagnostics else {
+        let whole = CompilationUnitSyntax.cast(member) == none ? none : root
+        guard let replacement = whole ?? RedundantTypesLint.nodeAt(root, member.kind, start, end), !replacement.containsDiagnostics else {
             return RedundantTypeOutcome(isSame: false, changed: none)
         }
 
@@ -1003,7 +1017,11 @@ final class RedundantTypesLint: Lint {
         // Where it says something the member as written does not: an error,
         // and one more call that only the parameter it is given to settles.
         var said = speculative.getDiagnostics().filter({ $0.severity == .Error }).map({ $0.span.start })
-        let open = context.model.openCalls.filter({ member.span.contains($0.span.start) }).map({ map.start($0.span.start) })
+        let parts = RedundantTypesLint.boundParts(member).map({ $0.span })
+        let open = context.model.openCalls.filter({ call in
+            parts.contains(where: { $0.contains(call.span.start) })
+        }).map({ map.start($0.span.start) })
+
         if speculative.openCalls.count > open.count {
             var unmatched = open
             for call in speculative.openCalls {
@@ -1016,7 +1034,7 @@ final class RedundantTypesLint: Lint {
         }
 
         let written = dumps.of(context, member)
-        let after = RedundantTypesLint.dump(speculative, replacement, member.span, RedundantTypeMap([]))
+        let after = RedundantTypesLint.dump(speculative, replacement, parts, RedundantTypeMap([]))
         if said.isEmpty && map.moved(written.text) == after.text {
             return RedundantTypeOutcome(isSame: true, changed: none)
         }
@@ -1071,11 +1089,16 @@ final class RedundantTypesLint: Lint {
     /// is written; a local's place mapped through 'map' and marked
     /// (RedundantTypeMap.places). A conversion that
     /// changes nothing ('x as Int' of an Int) is left out.
-    static fn dump(_ model: SemanticModel, _ member: SyntaxNode, _ declared: TextSpan, _ map: RedundantTypeMap) -> RedundantTypeText {
+    static fn dump(_ model: SemanticModel, _ member: SyntaxNode, _ declared: TextSpan[], _ map: RedundantTypeMap) -> RedundantTypeText {
         model.ensureBound()
         let writer = RedundantTypeWriter(member)
         let builder = writer.builder
-        for node in member.descendantNodesAndSelf() {
+        if CompilationUnitSyntax.cast(member) != none, let body = model.bound[member] {
+            builder.append("body\n")
+            RedundantTypesLint.write(writer, body, 1, map)
+        }
+
+        for node in RedundantTypesLint.boundParts(member).flatMap({ $0.descendantNodesAndSelf().toArray() }) {
             if DeclarationSyntax.cast(node) == none && AccessorSyntax.cast(node) == none {
                 continue
             }
@@ -1091,7 +1114,7 @@ final class RedundantTypesLint: Lint {
         }
 
         for field in model.initializerFields {
-            if let owner = field.declarations.first, declared.contains(owner.span.start), let value = model.initializers[field] {
+            if let owner = field.declarations.first, declared.contains(where: { $0.contains(owner.span.start) }), let value = model.initializers[field] {
                 builder.append("initializer \(field.name)\n")
                 RedundantTypesLint.write(writer, value, 1, map)
             }
@@ -1447,6 +1470,10 @@ final class KeptMembers {
     }
 
     fn key(_ search: RedundantTypeSearch) -> String? {
+        if CompilationUnitSyntax.cast(search.member) != none {
+            return "file \(HashAlgorithm.Sha256.digest(of: search.member.text.utf8Bytes()))"
+        }
+
         return places[search.member.span.start].map { "\($0) \(HashAlgorithm.Sha256.digest(of: search.member.text.utf8Bytes()))" }
     }
 
@@ -1738,7 +1765,7 @@ final class RedundantTypeDumps {
             return written
         }
 
-        let written = RedundantTypesLint.dump(context.model, member, member.span, RedundantTypeMap([]))
+        let written = RedundantTypesLint.dump(context.model, member, RedundantTypesLint.boundParts(member).map({ $0.span }), RedundantTypeMap([]))
         byMember[member] = written
         return written
     }

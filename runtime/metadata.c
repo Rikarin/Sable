@@ -1445,6 +1445,96 @@ static bool box_cast(void *box, const SableTypeMetadata *to, void *into) {
     return true;
 }
 
+// The boxes that an existential has beside a witness table of a plugin's
+// though their class is not the plugin's (sable_box_tabled). Each is held
+// unowned: its memory stays until it is looked at again, to be seen gone.
+typedef struct SableTabledBox {
+    struct SableTabledBox *next;
+    SableObject *box;
+    int64_t image;
+} SableTabledBox;
+
+static SableTabledBox *tabled_boxes;
+static int64_t tabled_count, tabled_many = 64; // looked through once there are so many
+static SpinLock tabled_lock;
+
+// Lets go of those that are gone, and of every one of the image's 'leaked'.
+static void tabled_boxes_collect(int64_t leaked) {
+    SableTabledBox *gone = NULL;
+    spin_lock(&tabled_lock);
+    for (SableTabledBox **link = &tabled_boxes; *link != NULL;) {
+        SableTabledBox *each = *link;
+        if ((object_flags(each->box) & SABLE_DEINITED) || (leaked != 0 && each->image == leaked)) {
+            *link = each->next;
+            each->next = gone;
+            gone = each;
+            tabled_count--;
+        } else {
+            link = &each->next;
+        }
+    }
+
+    tabled_many = tabled_count < 32 ? 64 : tabled_count * 2;
+    spin_unlock(&tabled_lock);
+    while (gone != NULL) {
+        SableTabledBox *next = gone->next;
+        sable_unowned_release(gone->box);
+        free(gone);
+        gone = next;
+    }
+}
+
+// Shared, as an unload on another thread looks at it.
+static void box_table_noted(SableObject *box, int64_t image) {
+    SableTabledBox *made = malloc(sizeof *made);
+    if (made == NULL) {
+        no_memory();
+    }
+
+    sable_share(box);
+    sable_unowned_retain(box);
+    spin_lock(&tabled_lock);
+    *made = (SableTabledBox){ tabled_boxes, box, image };
+    __atomic_store_n(&tabled_boxes, made, __ATOMIC_RELEASE);
+    bool many = ++tabled_count > tabled_many;
+    spin_unlock(&tabled_lock);
+    if (many) {
+        tabled_boxes_collect(0);
+    }
+}
+
+static bool box_has_table_of(const SableObject *box, int64_t image) {
+    bool found = false;
+    spin_lock(&tabled_lock);
+    for (const SableTabledBox *each = tabled_boxes; each != NULL && !found; each = each->next) {
+        found = each->box == box && each->image == image;
+    }
+
+    spin_unlock(&tabled_lock);
+    return found;
+}
+
+// 'fresh' takes the place of a box in an existential that keeps its tables.
+static void box_tables_copied(const SableObject *box, SableObject *fresh) {
+    if (__builtin_expect(__atomic_load_n(&tabled_boxes, __ATOMIC_ACQUIRE) == NULL, 1)) {
+        return;
+    }
+
+    int64_t images[PLUGIN_IMAGES];
+    int count = 0;
+    spin_lock(&tabled_lock);
+    for (const SableTabledBox *each = tabled_boxes; each != NULL && count < PLUGIN_IMAGES; each = each->next) {
+        if (each->box == box) {
+            images[count++] = each->image;
+        }
+    }
+
+    spin_unlock(&tabled_lock);
+    for (int i = 0; i < count; i++) {
+        box_table_noted(fresh, images[i]);
+    }
+}
+
 // The box at *slot made an existential's own before a witness changes the
 // value it holds (#299: a mutating requirement, a setter): when another
 // existential shares it, a new box of the same class, holding a copy of the
@@ -1460,9 +1550,38 @@ void *sable_box_unique(void **slot, const SableTypeMetadata *type) {
 
     SableObject *fresh = sable_alloc(box->type, box->type->size);
     SABLE_WITNESS(type, initialize_with_copy)((char *)fresh + offset, (char *)box + offset, type);
+    box_tables_copied(box, fresh);
     *slot = fresh;
     sable_release(box);
     return (char *)fresh + offset;
+}
+
+// The box of an existential a plugin makes with a witness table it asked the
+// registry for, 'any' taken and given owned: that one, unless the table is a
+// plugin's, and the box of a class that is not. An unload that counted the
+// plugin's objects would not see that the existential needs it, so its box is
+// a copy, which nothing but the existential and its copies has, and is noted.
+void *sable_box_tabled(void *any, const SableWitnessTable *table) {
+    SableObject *box = any;
+    int64_t image = plugin_holding(table);
+    if (image == 0 || image == plugin_holding(box->type) || box_has_table_of(box, image)) {
+        return box;
+    }
+
+    const SableTypeMetadata *box_type = object_type(box);
+    const SableTypeMetadata *held = box_type->argument_count == 1 ? type_argument(box_type, 0) : NULL;
+    if (held == NULL || SABLE_WITNESS(held, initialize_with_copy) == NULL) {
+        box_table_noted(box, image);
+        return box;
+    }
+
+    int64_t offset = type_fields(box_type)[0].offset;
+    SableObject *fresh = sable_alloc(box->type, box->type->size);
+    SABLE_WITNESS(held, initialize_with_copy)((char *)fresh + offset, (char *)box + offset, held);
+    box_tables_copied(box, fresh);
+    box_table_noted(fresh, image);
+    sable_release(box);
+    return fresh;
 }
 
 // A call's cache of the registry's answer for the type it was first asked

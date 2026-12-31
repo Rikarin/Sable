@@ -391,8 +391,34 @@ static void immortals_leave(int64_t image) {
     set_clear(&leaving);
 }
 
-// How many objects that need the image are alive, its own and those of a type
-// made of its types, each type's named in 'list'.
+// The name of an object's type added to a list, unless it is there: how long
+// the list is then. A value an existential holds is named by its own type
+// rather than its box's: 'any$box$of$T' as compiled, 'any$box$of<T>' as made
+// here (box_made).
+static size_t object_named(const SableObject *object, char *list, size_t size, size_t used) {
+    const char *name = SABLE_AT(object->type->name) != NULL ? SABLE_AT(object->type->name) : "?";
+    char held[256];
+    size_t length = strlen(name);
+    if (strncmp(name, "any$box$of", 10) == 0 && length > 12) {
+        bool made = name[10] == '<';
+        name += 11;
+        if (made && length - 12 < sizeof held) {
+            memcpy(held, name, length - 12);
+            held[length - 12] = 0;
+            name = held;
+        }
+    }
+
+    if (used + strlen(name) + 3 < size && !lists(list, name)) {
+        used += (size_t)snprintf(list + used, size - used, "%s%s", used == 0 ? "" : ", ", name);
+    }
+
+    return used;
+}
+
+// How many objects that need the image are alive, its own, those of a type
+// made of its types, and the boxes held with a table of its (sable_box_tabled),
+// each type's named in 'list'.
 static int64_t image_objects(int64_t image, char *list, size_t size) {
     ObjectSet leaving = types_leaving(image);
     int64_t count = 0;
@@ -405,28 +431,21 @@ static int64_t image_objects(int64_t image, char *list, size_t size) {
             continue;
         }
 
+        used = object_named(object, list, size, used);
         count++;
-        const char *name = SABLE_AT(object->type->name) != NULL ? SABLE_AT(object->type->name) : "?";
-        // A value an existential holds, by its own type rather than its box's:
-        // 'any$box$of$T' as compiled, 'any$box$of<T>' as made here (box_made).
-        char held[256];
-        size_t length = strlen(name);
-        if (strncmp(name, "any$box$of", 10) == 0 && length > 12) {
-            bool made = name[10] == '<';
-            name += 11;
-            if (made && length - 12 < sizeof held) {
-                memcpy(held, name, length - 12);
-                held[length - 12] = 0;
-                name = held;
-            }
-        }
-
-        if (used + strlen(name) + 3 < size && !lists(list, name)) {
-            used += (size_t)snprintf(list + used, size - used, "%s%s", used == 0 ? "" : ", ", name);
-        }
     }
 
     spin_unlock(&tracked_lock);
+    tabled_boxes_collect(0);
+    spin_lock(&tabled_lock);
+    for (const SableTabledBox *each = tabled_boxes; each != NULL; each = each->next) {
+        if (each->image == image) {
+            used = object_named(each->box, list, size, used);
+            count++;
+        }
+    }
+
+    spin_unlock(&tabled_lock);
     set_clear(&leaving);
     return count;
 }
@@ -494,6 +513,7 @@ static int64_t plugin_unload(int64_t image) {
 
 // The image's objects that are alive, taken for leaked: no set has them.
 static void image_objects_leaked(int64_t image) {
+    tabled_boxes_collect(image);
     ObjectSet leaving = types_leaving(image);
     spin_lock(&tracked_lock);
     SableObject **found = calloc(leak_set.count + 1, sizeof *found);

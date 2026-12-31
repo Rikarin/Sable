@@ -1622,3 +1622,180 @@ public struct Upper: Filter {
         }
     }
 }
+//=== a-value-cast-to-a-protocol-of-the-library-in-a-plugin-outlives-it
+//@ steps
+//@ view: stdout
+//@ timeout: 900
+// (#2492) The program has the tables of its types for the library's protocols
+// that the shared module names, whatever it casts to itself, so what a plugin
+// finds needs nothing of the plugin's.
+sable build plugin.sb --emit plugin --shared api.sb -o made.plugin | -
+sable build host.sb -O0 --shared api.sb --plugin-host -o host | -
+$ ./host
+sable build plugin.sb -O2 --emit plugin --shared api.sb -o made.plugin | -
+sable build host.sb -O2 --shared api.sb --plugin-host -o host | -
+$ ./host
+//--- api.sb
+module Api
+
+public protocol Filter {
+    fn reset(_ value: any Any) -> (any Resettable)?
+    fn debug(_ value: any Any) -> (any Debug)?
+}
+
+public struct Own: Resettable {
+    var count = 1
+
+    public init() { }
+
+    public mutating fn reset() {
+        count += 1
+        print("reset \(count)")
+    }
+}
+
+public struct Pair<T>: Resettable {
+    let x: T
+
+    public init(_ x: T) { self.x = x }
+
+    public mutating fn reset() { print("reset a pair") }
+}
+//--- plugin.sb
+module Made
+
+import Api
+
+@reflectable(callable)
+public struct Upper: Filter {
+    public init() { }
+
+    public fn reset(_ value: any Any) -> (any Resettable)? => value as? any Resettable
+
+    public fn debug(_ value: any Any) -> (any Debug)? {
+        let own: any Any = [7]
+        return (own as? any Debug) == none ? none : value as? any Debug
+    }
+}
+//--- host.sb
+module Host
+
+import Api
+import Sable.Interop
+
+fn unload(_ plugin: PluginContext) {
+    do {
+        try plugin.unload()
+        print("unloaded")
+    } catch .InUse(_, _) {
+        print("in use")
+    } catch {
+        print("other")
+    }
+}
+
+fn filter(_ plugin: PluginContext) throws -> any Filter =>
+    try plugin.subtypes(of: (any Filter).self)[0].callable("init")!.call() as! any Filter
+
+fn round(_ value: any Any) throws {
+    let plugin = try PluginContext.load("./made.plugin")
+    var found = try filter(plugin).reset(value)
+    print(found != none)
+    unload(plugin)
+    let again = found
+    found?.reset()
+    found?.reset()
+    if var other = again {
+        other.reset()
+    }
+}
+
+fn numbers(_ value: any Any) throws {
+    let plugin = try PluginContext.load("./made.plugin")
+    do {
+        let found = try filter(plugin).debug(value)
+        unload(plugin)
+        print(found?.debugDescription() ?? "none")
+    }
+
+    unload(plugin)
+}
+
+@main
+fn main() throws {
+    try round(Own())
+    try round(Pair(2))
+    try round(4)
+    let kept: any Any = [1, 2]
+    try numbers(kept)
+    try numbers(kept)
+}
+
+//=== a-plugin-stays-while-a-value-of-the-programs-has-its-table
+//@ steps
+//@ view: stdout
+//@ timeout: 900
+// (#2492) The shared module names no 'Debug', so the program has no table of an
+// array of numbers for it, and the one found is the plugin's (S3692 warns of
+// it). It stays for as long as the existential.
+sable build plugin.sb --emit plugin --shared api.sb -o made.plugin | -
+sable build host.sb -O0 --shared api.sb --plugin-host -o host | -
+$ ./host
+sable build plugin.sb -O2 --emit plugin --shared api.sb -o made.plugin | -
+sable build host.sb -O2 --shared api.sb --plugin-host -o host | -
+$ ./host
+//--- api.sb
+module Api
+
+public protocol Finder {
+    fn find<T>(_ value: any Any, _ type: T.Type) -> T?
+}
+//--- plugin.sb
+module Made
+
+import Api
+
+@reflectable(callable)
+public struct Upper: Finder {
+    public init() { }
+
+    public fn find<T>(_ value: any Any, _ type: T.Type) -> T? {
+        let own: any Any = [7]
+        return (own as? any Debug) == none ? none : value as? T
+    }
+}
+//--- host.sb
+module Host
+
+import Api
+import Sable.Interop
+
+fn unload(_ plugin: PluginContext) {
+    do {
+        try plugin.unload()
+        print("unloaded")
+    } catch .InUse(_, _) {
+        print("in use")
+    } catch {
+        print("other")
+    }
+}
+
+fn numbers(_ value: any Any) throws {
+    let plugin = try PluginContext.load("./made.plugin")
+    do {
+        let finder = try plugin.subtypes(of: (any Finder).self)[0].callable("init")!.call() as! any Finder
+        let found = finder.find(value, (any Debug).self)
+        unload(plugin)
+        print(found?.debugDescription() ?? "none")
+    }
+
+    unload(plugin)
+}
+
+@main
+fn main() throws {
+    let kept: any Any = [1, 2]
+    try numbers(kept)
+    try numbers(kept)
+}

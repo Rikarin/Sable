@@ -1528,7 +1528,11 @@ try plugin.unload()     // PluginError.InUse while any of its objects is alive
   in an alias (`public alias Shown = any Formattable`), since tables for all
   of them would make every program larger. A cast of the plugin's to another
   of them may miss the program's value, and is a warning as the plugin is
-  built (S3692).
+  built (S3692). Where a cast in a plugin finds a table that is the plugin's
+  own for a value of the program's, as of an `Int[]` that the program casts to
+  nothing, the existential has a copy of the value's box, which counts among
+  the plugin's objects: an unload throws `InUse`, naming the value's type,
+  until the existential has gone.
 - *While other threads run.* The registries (runtime/objects.c) are read
   with no lock: a block of records is only added to past its count, and
   replaced whole where it grows or loses an image's, the old one freed once

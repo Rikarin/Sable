@@ -2813,7 +2813,9 @@ so it costs nothing: at run time it is the type's metadata, a constant.
 metatypes compare with `==` and `!=`: equal when they are the type of the
 same type, which in generic code is decided for each instance. A `T.Type`
 parameter infers `T`, and a metatype value reaches the type's static
-members:
+members. An initializer or a static method is called on any expression that
+gives one, `pick().init(1)` of a `fn pick() -> Point.Type`, which is evaluated
+first:
 
 ```sable whole
 protocol Zero { static fn zero() -> Self }

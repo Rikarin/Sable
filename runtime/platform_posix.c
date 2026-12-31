@@ -2773,6 +2773,8 @@ static PlatformSocket socket_listen(const PlatformAddress *address, int backlog,
     return fd;
 }
 
+enum { SOCKET_ACCEPT_TRIES = 128 };
+
 static PlatformSocket socket_accept(PlatformSocket listener, PlatformAddress *peer) {
 #if !defined(__linux__)
     // macOS takes the connection off the queue before it looks for a
@@ -2786,6 +2788,10 @@ static PlatformSocket socket_accept(PlatformSocket listener, PlatformAddress *pe
     close(spare);
 #endif
 
+    // How many errors that pass there were in a row: each takes a connection off
+    // the queue where it is one's, so that it ends, and one that lasts, as a
+    // network that is down, is the caller's to wait for.
+    int passing = 0;
     for (;;) {
         struct sockaddr_storage from;
         socklen_t length = sizeof from;
@@ -2811,14 +2817,20 @@ static PlatformSocket socket_accept(PlatformSocket listener, PlatformAddress *pe
             return fd;
         }
 
+        if (errno == EINTR) {
+            continue;
+        }
+
         switch (errno) {
             // A connection that went before it was accepted is the next
             // one's turn; Linux gives its pending errors here too.
-            case EINTR: case ECONNABORTED: case EPROTO:
+            case ECONNABORTED: case EPROTO:
 #if defined(__linux__)
             case ENETDOWN: case ENOPROTOOPT: case EHOSTDOWN: case ENONET: case EHOSTUNREACH: case EOPNOTSUPP: case ENETUNREACH:
 #endif
-                continue;
+                if (++passing < SOCKET_ACCEPT_TRIES) {
+                    continue;
+                }
         }
 
         return socket_blocks() ? IO_WOULD_BLOCK : socket_fail();

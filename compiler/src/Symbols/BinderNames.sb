@@ -473,7 +473,15 @@ extension Binder {
 
         // A type nested in one of those around the enclosing type, itself
         // among them: 'Way.On' in the body of 'S.Way' (#1665).
-        if let type = nestedAround(name, syntax), isAccessible(type) {
+        let nested = nestedAround(name, syntax).flatMap { isAccessible($0) ? $0 : none }
+
+        // Or a static member of one of those, 'base' for 'Outer.base', where
+        // no type is nearer (#2571).
+        if let (outer, found) = staticAround(name, nearerThan: nested) {
+            return bindMemberGroup(syntax, BoundTypeExpression(syntax, outer), found.members, found.owner, found.substitution)
+        }
+
+        if let type = nested {
             return bindMemberGroup(syntax, none, [type], none, TypeBinder.inheritedSubstitution(type, containingSymbol))
         }
 
@@ -610,6 +618,38 @@ extension Binder {
         }
 
         return found
+    }
+
+    /// The static properties and functions of the name that the nearest type
+    /// around the enclosing one has, and that type, up to the one that
+    /// declares 'nested'. A case is no member named so, but by its type or
+    /// after a dot: a union's 'String(…)' would hide the type of its name in
+    /// every type nested in it.
+    fn staticAround(_ name: String, nearerThan nested: Symbol?) -> (type: TypeSymbol, found: MemberLookup)? {
+        guard let enclosing = enclosingType() else {
+            return none
+        }
+
+        let unmet = unmetRequirement
+        defer {
+            unmetRequirement = unmet
+        }
+
+        let last = nested.flatMap { TypeBinder.declaringType($0) }
+        var at = TypeBinder.declaringType(enclosing.originalDefinition)
+        while let outer = at, outer !== last {
+            let type = Binder.selfTypeOf(outer)
+            if let found = lookupMember(type, name) {
+                let members = found.members.filter { ($0 is FieldSymbol || $0 is FunctionSymbol) && Binder.isStaticMember($0) && isAccessible($0) }
+                if !members.isEmpty {
+                    return (type: type, found: MemberLookup(members, found.owner, found.substitution))
+                }
+            }
+
+            at = TypeBinder.declaringType(outer)
+        }
+
+        return none
     }
 
     /// The property whose accessor is being bound, if any.

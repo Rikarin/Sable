@@ -800,6 +800,12 @@ the type parameter of a function or of a nested type hides one of its name that
 is declared around it: in `struct Outer<T> { struct In<T> { let v: T } }`, the
 `v` of an `Outer<Int>.In<String>` is a `String`.
 
+The body of a nested type sees the static properties and functions of the types
+around it by their names alone, as its nested types and constants are: its own
+members first, then those of the nearest type outward, then what the module
+declares. An instance member of a type around is no name there, as there is no
+instance of it.
+
 A type declared in a body may use the type parameters of the functions around
 it and of the type or the extension they are members of, as a type nested in a
 generic one does: `struct Pair { var a: T, var b: T }` in a `fn f<T>` is a

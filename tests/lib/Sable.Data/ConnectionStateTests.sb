@@ -362,3 +362,42 @@ fn aConnectionIsClosedToTheEndInACanceledTask() async throws {
     await task.value
     expect(driver.closings.withLock { $0 } == [false])
 }
+
+@test
+fn aTransactionIsNotActiveOnceItsConnectionIsClosedOrBroken() async throws {
+    let driver = TestDriver()
+    let closed = try await connect(driver)
+    let first = try await closed.begin()
+    expect(first.isActive)
+    await closed.close()
+    expect(!first.isActive && !closed.inTransaction)
+    expect(await expectThrows(DataError.self) { try await first.rollback() }?.kind == .Closed)
+
+    let broken = try await connect(driver)
+    let second = try await broken.begin()
+    driver.breakConnections()
+    expect(await expectThrows(DataError.self) { try await broken.execute("SELECT 1") }?.kind == .Connection)
+    expect(!second.isActive && !broken.inTransaction && broken.isBroken)
+    expect(await expectThrows(DataError.self) { try await second.rollback() }?.kind == .Connection)
+    expect(!second.isActive)
+}
+
+// What was lost with its connection was not committed, though the closure
+// went on without the error.
+@test(arguments: [true, false])
+fn aTransactionLostInItsClosureIsNotTakenForCommitted(closes: Bool) async throws {
+    let driver = TestDriver()
+    let connection = try await connect(driver)
+    let error = await expectThrows(DataError.self) {
+        try await connection.transaction { _ in
+            if closes {
+                await connection.close()
+            } else {
+                driver.breakConnections()
+                _ = try? await connection.execute("INSERT")
+            }
+        }
+    }
+
+    expect(error?.kind == (closes ? .Closed : .Connection))
+}

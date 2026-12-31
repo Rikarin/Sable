@@ -254,7 +254,7 @@ public struct SilPassManager {
             return none
         }
 
-        return SilPassManager.reachable(silModule, from: [])
+        return SilPassManager.reached(silModule, from: []).names
     }
 
     /// Whether a unit's code may write out a value whose type it knows only
@@ -297,7 +297,7 @@ public struct SilPassManager {
             }
         }
 
-        let reached = SilPassManager.reachable(silModule, from: roots)
+        let reached = SilPassManager.reached(silModule, from: roots).names
         return silModule.functions.contains(where: { function in
             reached.contains(function.name) && function.blocks.contains(where: { block in
                 block.instructions.contains(where: { instruction in
@@ -311,9 +311,11 @@ public struct SilPassManager {
         })
     }
 
-    /// The functions the entry point, the exports and 'roots' can reach.
-    static fn reachable(_ silModule: SilModule, from roots: String[]) -> Set<String> {
+    /// The functions the entry point, the exports and 'roots' can reach, and
+    /// how many names were looked at for them.
+    static fn reached(_ silModule: SilModule, from roots: String[]) -> (names: Set<String>, looked: Int) {
         var reached = Set<String>()
+        var looked = 0
         // What C calls is reached from outside.
         var pending: String[] = []
         for root in roots {
@@ -512,6 +514,7 @@ public struct SilPassManager {
         }
 
         var made = Set<ClassType>()
+        var families = Set<String>()
         var describing = false
         var debugDescribing = false
         var erasing = false
@@ -520,6 +523,7 @@ public struct SilPassManager {
         var casting = false
         var calling = false
         while let name = pending.popLast() {
+            looked += 1
             if !reached.insert(name) {
                 continue
             }
@@ -544,7 +548,7 @@ public struct SilPassManager {
                         // Reaching a global set up on first use runs its initializer.
                         pending.append(SilGen.globalInitPrefix + global.global)
                     } else if let alloc = instruction as? AllocRefInst {
-                        // A class made, or called through: every method its vtable, or a subclass's, may dispatch to.
+                        // A class made: every method its vtable, or a superclass's, may dispatch to.
                         var type: ClassType? = alloc.classType
                         while let each = type {
                             if made.insert(each) {
@@ -560,10 +564,6 @@ public struct SilPassManager {
                             type = each.superclass
                         }
 
-                        for entry in alloc.classType.vTable {
-                            pending.append(entry.function)
-                        }
-
                         witnesses(alloc.classType)
                         if alloc.classType.hasGenericDeinit, let display = alloc.classType.displayName, let angle = display.indexOf(character: '<'), angle > 0,
                             let genericDeinit = silModule.genericDeinits[display.slice(from: 0, to: angle)] {
@@ -573,7 +573,7 @@ public struct SilPassManager {
                             // of whichever instance its metadata says: each
                             // instance's deinit may be the one run.
                             let family = display.slice(from: 0, to: angle + 1)
-                            for instance in silModule.types {
+                            for instance in families.insert(family) ? silModule.types : [] {
                                 if let instanceClass = instance as? ClassType, let instanceDeinit = instanceClass.deinitFunction, let instanceName = instanceClass.displayName, instanceName.hasPrefix(family) {
                                     pending.append(instanceDeinit)
                                 }
@@ -645,29 +645,18 @@ public struct SilPassManager {
                                 }
                             }
                         }
-                    } else if let dispatch = instruction as? ClassMethodInst {
-                        for type in silModule.types {
-                            guard let classType = type as? ClassType else {
-                                continue
-                            }
-
-                            // An error's box is made where the error is boxed and nowhere else, which
-                            // reaches its vtable: one nothing reached boxes — a library's, of an error
-                            // the program never meets — is no 'any Error' here.
-                            if let base = classType.superclass, base.name == "any$Error", !made.contains(classType) {
-                                continue
-                            }
-
-                            if let target = classType.vTable.first(where: { $0.method == dispatch.method }) {
-                                pending.append(target.function)
-                            }
-                        }
                     }
+
+                    // A call through a vtable reaches nothing more: a class's
+                    // is reached from the start, and an error's box is made
+                    // where the error is boxed and nowhere else, which reaches
+                    // its own. One nothing reached boxes — a library's, of an
+                    // error the program never meets — is no 'any Error' here.
                 }
             }
         }
 
-        return reached
+        return (names: reached, looked: looked)
     }
 
     /// What 'SABLE_VERIFY_PASSES' asks for, whatever is built: '1', every

@@ -541,3 +541,57 @@ fn theDocumentsInImagesShareWhatTheOuterOneMayKeep() {
 fn theRootIsAlwaysKept() {
     expect(readWith("<rect/>", SvgOptions(maxElements: 0)).elementCount == 1)
 }
+
+/// An `<image>` of a document whose entities stand for so many bytes, which
+/// it has nothing of, and a lime rectangle; `mark` makes its URL its own.
+fn expanding(_ bytes: Int, _ mark: String, _ end: String = "</svg>") -> String {
+    let text = "<!DOCTYPE svg [<!ENTITY a '\("x".repeated(100))'><!ENTITY b '\("&a;".repeated(100))'>]><svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><desc>\(mark)\("&b;".repeated(bytes / 10300))</desc><rect width='20' height='20' fill='lime'/>\(end)"
+    return "<image width='1' height='1' href='data:image/svg+xml;base64,\(Base64.encode(text.utf8Bytes()))'/>"
+}
+
+@test
+fn theEntitiesOfTheDocumentsInImagesHaveOneBound() {
+    // Each stands for 103,000 bytes, of a file of some 700: ten are in the
+    // bound of 2^20, and the others are not read, nor any after them, though
+    // each alone is well within it.
+    let document = svg((0..<200).map { "<g transform='translate(\($0 % 20) \($0 / 20))'>\(expanding(103000, "\($0)"))</g>" }.joined())
+    let (canvas, reached) = drawnWithin(SvgRenderOptions(), document)
+    expect(reached == .Reading && canvas.image[9, 0].g == 255 && canvas.image[10, 0].a == 0 && canvas.image[19, 9].a == 0)
+    // What the outer one's own stand for counts, and one of no entities needs
+    // nothing of the bound.
+    fn outer(_ bound: Int) -> (Canvas, SvgRenderLimits) {
+        let text = "<!DOCTYPE svg [<!ENTITY a '\("x".repeated(500))'>]><svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><desc>&a;&a;</desc>\(expanding(10300, "a"))<g transform='translate(1)'>\(expanding(0, "b"))</g></svg>"
+        return drawnWithin(SvgRenderOptions(), try! SvgDocument.parse(text, SvgOptions(xml: .init(maxEntityExpansion: bound))))
+    }
+
+    let (whole, quiet) = outer(11300)
+    expect(quiet == .None && whole.image[0, 0].g == 255 && whole.image[1, 0].g == 255)
+    let (cut, told) = outer(11299)
+    expect(told == .Reading && cut.image[0, 0].a == 0 && cut.image[1, 0].g == 255)
+}
+
+@test
+fn whatIsNoDocumentCountsAgainstWhatDocumentsMayTake() {
+    // In error after its entities, and compressed.
+    let broken = (0..<12).map { expanding(103000, "\($0)", "") }.joined()
+    expect(drawnWithin(SvgRenderOptions(), svg(broken)).1 == .Reading)
+    let limits = SvgOptions(maxDecompressedLength: 100000)
+    let zeros = Gzip.compress(U8[](repeating: 0x20, count: 60000))
+    fn image(_ bytes: U8[]) -> String => "<image width='20' height='20' href='data:image/svg+xml;base64,\(Base64.encode(bytes))'/>"
+    expect(drawnWithin(SvgRenderOptions(), readWith(image(zeros) + redThenLime(1), limits)).1 == .None)
+    expect(drawnWithin(SvgRenderOptions(), readWith(image(zeros) + image([zeros, Gzip.compress([0x20])].joined()) + redThenLime(1), limits)).1 == .Reading)
+    // One whose end is missing may have been decompressed to anything.
+    let short = zeros[0..<zeros.count - 4].toArray()
+    let (canvas, reached) = drawnWithin(SvgRenderOptions(), readWith((0..<2).map { image([short, U8[](repeating: 0, count: $0)].joined()) }.joined() + redThenLime(1), limits))
+    expect(reached == .Reading && canvas.image[10, 10].a == 0)
+}
+
+@test
+fn whatIsReadAgainCountsByWhatItsEntitiesStandFor() {
+    // There is no room to keep it: 25 more elements each time.
+    var options = limited(400)
+    options.imageLimits.maximumBytes = 100
+    let body = "<g id='a'>\(expanding(103000, "a"))</g>" + "<use href='#a'/>".repeated(50)
+    expect(drawnWithin(options, svg(body)).1 == .Elements)
+    expect(drawnWithin(limited(400), svg(body)).1 == .None)
+}

@@ -141,14 +141,8 @@ public struct SvgDocument {
     /// The document of the text, which must be XML whose root element is
     /// `<svg>` (in SVG's namespace, or in none).
     public static fn parse(_ text: String, _ options: SvgOptions = SvgOptions()) throws(SvgError) -> SvgDocument {
-        var xml: XmlDocument
-        do {
-            xml = try Xml.parse(text, options.xml)
-        } catch {
-            throw .NotXml(error.description())
-        }
-
-        return try SvgDocument(xml, options, decompressed: 0)
+        var left = SvgReadingLeft(options)
+        return try read(XmlReader(text, options.xml), options, &left)
     }
 
     /// The document of the bytes, UTF-8 (or as the XML declaration says),
@@ -160,33 +154,58 @@ public struct SvgDocument {
     /// assert(svg.size.width == SvgLength(100, .Percent) && svg.size.pixels == SizeF(width: 8, height: 4))
     /// ```
     public static fn parse(bytes: U8[], _ options: SvgOptions = SvgOptions()) throws(SvgError) -> SvgDocument {
+        var left = SvgReadingLeft(options)
+        return try read(bytes, options, &left)
+    }
+
+    /// The document of the bytes, the options no more than what is left, and
+    /// what it takes of that taken from it, of one in error too.
+    static fn read(_ bytes: U8[], _ options: SvgOptions, _ left: inout SvgReadingLeft) throws(SvgError) -> SvgDocument {
         var text = bytes
-        var decompressed = 0
         if isGzip(bytes) {
             do {
                 text = try Gzip.decompress(bytes, limits: DecompressionLimits(maximumLength: options.maxDecompressedLength))
-                decompressed = text.count
+                left.decompressed -= text.count
             } catch {
+                // How far it came is not told: no byte stands for more than
+                // 1032 (RFC 1951's longest match, in two bits).
+                left.decompressed = error == .LimitExceeded ? -1 : (left.decompressed - bytes.count * 1032).max(0)
                 throw .NotXml("gzip: \(error.description())")
             }
         }
 
-        return try parse(text, options, decompressed: decompressed)
-    }
-
-    /// The document of the bytes, so many of them as decompressed.
-    static fn parse(_ text: U8[], _ options: SvgOptions, decompressed: Int) throws(SvgError) -> SvgDocument {
-        var xml: XmlDocument
+        var reader: XmlReader? = none
         do {
-            xml = try Xml.parse(bytes: text, options.xml)
+            reader = try XmlReader(bytes: text, options.xml)
         } catch {
             throw .NotXml(error.description())
         }
 
-        return try SvgDocument(xml, options, decompressed: decompressed)
+        return try read(reader!, options, &left)
     }
 
-    init(_ xml: XmlDocument, _ options: SvgOptions, decompressed: Int) throws(SvgError) {
+    static fn read(_ reader: XmlReader, _ options: SvgOptions, _ left: inout SvgReadingLeft) throws(SvgError) -> SvgDocument {
+        defer {
+            left.expansion -= reader.entityExpansion
+        }
+
+        var xml: XmlDocument
+        do {
+            xml = try .read(from: reader)
+        } catch {
+            throw .NotXml(error.description())
+        }
+
+        var after = left
+        after.expansion -= reader.entityExpansion
+        let document = try SvgDocument(xml, options, &after)
+        left.elements = after.elements
+        return document
+    }
+
+    /// The document of the XML; `left` what reading it left of the limits,
+    /// from which its elements are taken.
+    init(_ xml: XmlDocument, _ options: SvgOptions, _ left: inout SvgReadingLeft) throws(SvgError) {
         let root = xml.root
         if root.localName != "svg" || !(root.namespace == svgNamespace || root.namespace == "") {
             throw .NotSvg("the root element is <\(root.name)>, not <svg>")
@@ -204,7 +223,7 @@ public struct SvgDocument {
         let width = parseRootLength(top.props["width"])
         let height = parseRootLength(top.props["height"])
         let aspect = parseAspect(top.props["preserveAspectRatio"])
-        let left = SvgReadingLeft(elements: options.maxElements - builder.elements, decompressed: options.maxDecompressedLength - decompressed)
+        left.elements -= builder.elements
         let reading = SvgReading(options, left, isCut: builder.isCut)
         self.init(nodes: builder.nodes, ids: builder.ids, size: SvgSize(width: width, height: height, viewBox: viewBox, preserveAspectRatio: aspect), reading: reading)
     }

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The Sable Packages view shows a workspace whose root is a package too once, with all its members.
 - Restarting the language server while it starts leaves no second one running.
 - The extension's commands work while the language server starts, and where it did not start before
   the message about it is closed.

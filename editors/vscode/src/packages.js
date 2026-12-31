@@ -133,7 +133,13 @@ function refresh() {
       }
 
       const node = await read(directory);
-      found.push(node);
+      const at = found.findIndex((other) => "tree" in other && "tree" in node && same(other.tree.root, node.tree.root));
+      if (at < 0) {
+        found.push(node);
+      } else {
+        found[at] = joined(found[at], node);
+      }
+
       covered.add(directory);
       if (node.type === "workspace" || node.type === "package") {
         covered.add(node.tree.root);
@@ -181,6 +187,25 @@ async function read(directory) {
   // A lone package is shown as itself; a workspace as its members.
   const alone = tree.members.length === 1 && same(tree.members[0].directory, tree.root);
   return alone ? { type: "package", tree, member: tree.members[0] } : { type: "workspace", tree };
+}
+
+/**
+ * Two nodes of one workspace as one. Where a workspace's root is itself a
+ * package, `sable tree` lists that package alone there, and of each other
+ * member itself.
+ * @param {Node} first
+ * @param {Node} second
+ * @returns {Node}
+ */
+function joined(first, second) {
+  if (!("tree" in first) || !("tree" in second)) {
+    return first;
+  }
+
+  const [a, b] = [first.tree, second.tree];
+  const members = b.members.filter((m) => !a.members.some((known) => same(known.directory, m.directory)));
+  const packages = b.packages.filter((p) => !a.packages.some((known) => known.name === p.name));
+  return { type: "workspace", tree: { ...a, members: [...a.members, ...members], packages: [...a.packages, ...packages] } };
 }
 
 /**

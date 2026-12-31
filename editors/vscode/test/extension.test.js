@@ -754,6 +754,33 @@ test("the Sable Packages view lists each member's targets, modules and dependenc
   assert.deepEqual(recorded.shown.map((u) => u.fsPath), [path.join(w.home, "numbers", "src", "lib.sb"), path.join(w.home, "digits", "package.sb"), w.at("app", "package.sb")]);
 });
 
+test("a workspace whose root is a package too is one node, with every member", async () => {
+  // As 'sable tree --json' does there: each directory lists its own package.
+  const root = tree({ "workspace.sb": "", "package.sb": PACKAGE, "crates/app/package.sb": PACKAGE, "crates/lib/package.sb": PACKAGE, "apart/package.sb": PACKAGE });
+  const at = (...parts) => path.join(root, ...parts);
+  const listing = (name, directory, top = root) => {
+    const dependencies = name === "app" ? [{ name: "lib", kind: "normal", requirement: null, version: "0.1.0", source: "member", directory: at("crates", "lib") }] : [];
+    const resolved = (each, where) => ({ name: each, version: "0.1.0", source: "member", directory: where, manifest: path.join(where, "package.sb"), features: [], dependencies: [] });
+    const member = { name, version: "0.1.0", directory, manifest: path.join(directory, "package.sb"), targets: [], modules: [], dependencies };
+    const packages = [resolved(name, directory), ...dependencies.map((d) => resolved(d.name, d.directory))];
+    fs.writeFileSync(path.join(directory, "tree"), `process.stdout.write(${JSON.stringify(JSON.stringify({ root: top, lock: path.join(top, "sable.lock"), members: [member], packages }))});`);
+  };
+  listing("wk", root);
+  listing("app", at("crates", "app"));
+  listing("lib", at("crates", "lib"));
+  listing("apart", at("apart"), at("apart"));
+
+  const { modules, recorded } = load({ folders: [root], settings: { "sable.path": process.execPath } });
+  await modules.extension.activate(context(os.tmpdir()));
+  await modules.packages.refresh();
+  const view = recorded.treeProviders.get("sable.packages");
+  assert.deepEqual(shownBelow(view, undefined), [[path.basename(root), "workspace"], ["apart", "0.1.0"]]);
+  const [workspace] = view.getChildren(undefined);
+  assert.deepEqual(shownBelow(view, workspace), [["wk", "0.1.0"], ["app", "0.1.0"], ["lib", "0.1.0"]]);
+  const [dependencies] = view.getChildren(view.getChildren(workspace)[1]);
+  assert.deepEqual(shownBelow(view, dependencies), [["lib", "0.1.0 · member"]]);
+});
+
 test("a member with an error is shown with it, in its place among the others", async () => {
   const w = packagesWorkspace();
   const printed = JSON.parse(fs.readFileSync(w.at("tree.json"), "utf8"));

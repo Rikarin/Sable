@@ -273,7 +273,7 @@ struct Edits {
     fn pick(_ node: YamlNode) -> YamlNode {
         var at = node
         while true {
-            if at.kind == .Scalar || at.count == 0 || below(3) == 0 {
+            if at.kind == .Scalar || at.kind == .Alias || at.count == 0 || below(3) == 0 {
                 return at
             }
 
@@ -285,6 +285,10 @@ struct Edits {
     fn change(_ root: YamlNode) {
         let node = pick(root)
         let choice = below(5)
+        if node.kind == .Alias {
+            return
+        }
+
         if node.kind == .Scalar {
             node.value = scalar().value
             if node.style == .Plain {
@@ -750,4 +754,305 @@ fn aRootsCommentIsWrittenWithWhatElseIsChanged() throws {
 @test(arguments: [("~\n", "- 1\n"), ("# c\n~ # t\n", "# c\n# t\n- 1\n"), ("---\nnull\n", "---\n- 1\n")])
 fn aNullRootBecomesWhatIsPutIntoIt(text: String, expected: String) throws {
     assertEqual(try edited(text) { $0.append(.int(1)) }, expected)
+}
+
+let lined = "a: [\n  1, # one\n  2, # two\n  3 # three\n  ]\n"
+
+/// An entry of a flow collection that is alone on its line is taken out with
+/// it, and the others keep their comments (#5251).
+@test(arguments: [
+    (lined, [0], "a: [\n  2, # two\n  3 # three\n  ]\n"),
+    (lined, [1], "a: [\n  1, # one\n  3 # three\n  ]\n"),
+    (lined, [2], "a: [\n  1, # one\n  2 # two\n  ]\n"),
+    (lined, [0, 1], "a: [\n  3 # three\n  ]\n"),
+    (lined, [1, 2], "a: [\n  1 # one\n  ]\n"),
+    (lined, [0, 2], "a: [\n  2 # two\n  ]\n"),
+    ("a: [\n  1, # one\n  # of two\n  2, # two\n\n  3, # three\n]\n", [1], "a: [\n  1, # one\n\n  3, # three\n]\n"),
+    ("a: [\n  1, # one\n  2, # two\n]\n", [1], "a: [\n  1, # one\n]\n"),
+    ("a: [ 1, # one\n  2, # two\n  3 ] # all\n", [0], "a: [\n  2, # two\n  3 ] # all\n"),
+    ("a: [ 1, # one\n  2, # two\n  3 ] # all\n", [2], "a: [ 1, # one\n  2 # two\n  ] # all\n"),
+    ("a: [\n  1, 2, # row\n  3, 4 # last\n]\n", [1], "a: [\n  1, # row\n  3, 4 # last\n]\n"),
+    ("a: [\n  1, 2, # row\n  3, 4 # last\n]\n", [0], "a: [\n  2, # row\n  3, 4 # last\n]\n"),
+    ("a: [\n  1, 2, # row\n  3, 4 # last\n]\n", [0, 1], "a: [\n  3, 4 # last\n]\n"),
+    ("a: [\n  1, 2, # row\n  3, 4 # last\n]\n", [3], "a: [\n  1, 2, # row\n  3 # last\n]\n"),
+    ("a: [\n  1, 2, # row\n  3, 4 # last\n]\n", [2, 3], "a: [\n  1, 2 # row\n]\n"),
+    ("a: [ 1 # one\n  , 2 # two\n  , 3 # three\n  ]\n", [1], "a: [ 1 # one\n  , 3 # three\n  ]\n"),
+    ("a: [1, 2,  3, 4]\n", [1, 2], "a: [1, 4]\n"),
+    ("a: [1, 2,  3, 4 ]\n", [2, 3], "a: [1, 2 ]\n"),
+    ("a: [1, 2, ]\n", [1], "a: [1, ]\n"),
+    ("a: [\n  1,\n  [x, # in\n   y], # two\n  3\n]\n", [1], "a: [\n  1,\n  3\n]\n"),
+])
+fn aFlowEntryIsTakenOutWithWhatIsSaidOfIt(text: String, places: Int[], expected: String) throws {
+    assertEqual(try edited(text) { root in
+        for place in places.reversed() {
+            root["a"]!.remove(at: place)
+        }
+    }, expected)
+}
+
+@test
+fn aMappingsFlowEntriesAreTakenOutAndAdded() throws {
+    let text = "{\n  a: 1, # one\n  b: 2, # two\n  c: 3 # three\n}\n"
+    assertEqual(try edited(text) { $0["b"] = none }, "{\n  a: 1, # one\n  c: 3 # three\n}\n")
+    assertEqual(try edited(text) { root in
+        root["c"] = none
+        root["d"] = .int(4)
+        root["e"] = .int(5)
+    }, "{\n  a: 1, # one\n  b: 2, # two\n  d: 4,\n  e: 5\n}\n")
+
+    assertEqual(try edited("{a: 1, b: 2}\n") { root in
+        root["b"] = none
+        root["c"] = .int(3)
+    }, "{a: 1, c: 3}\n")
+}
+
+/// Beside entries on lines of their own a new one has its own too, and no
+/// other's comment.
+@test
+fn aFlowEntryIsAddedOnALineOfItsOwn() throws {
+    assertEqual(try edited(lined) { root in
+        root["a"]!.append(.int(4))
+        root["a"]!.insert(.string("x, y"), at: 1)
+        root["a"]!.insert(.int(0), at: 0)
+    }, "a: [\n  0,\n  1, # one\n  \"x, y\",\n  2, # two\n  3, # three\n  4\n  ]\n")
+
+    assertEqual(try edited("a: [\n  # of one\n  1,\n]\n") { root in
+        root["a"]!.insert(.int(0), at: 0)
+        root["a"]!.append(.int(2))
+        root["a"]!.append(.sequence([.int(3)]))
+    }, "a: [\n  0,\n  # of one\n  1,\n  2,\n  [3],\n]\n")
+
+    assertEqual(try edited("a: [ 1, # one\n  2 ] # all\n") { $0["a"]!.append(.int(3)) }, "a: [ 1, # one\n  2, 3 ] # all\n")
+    assertEqual(try edited("a: [\r\n  1 # one\r\n]\r\n") { $0["a"]!.append(.int(2)) }, "a: [\r\n  1, # one\r\n  2\r\n]\r\n")
+}
+
+// Texts of every layout that a stream may have, and changes of them.
+struct Layouts {
+    let edits: Edits
+
+    fn below(_ n: Int) -> Int {
+        return edits.below(n)
+    }
+
+    fn comment(_ lead: String) -> String {
+        return below(3) == 0 ? lead + ["# c", "#c", "## c", "#"][below(4)] : ""
+    }
+
+    fn tag() -> String {
+        return ["", "", "", "!l ", "!e!g ", "!!str ", "! "][below(7)]
+    }
+
+    fn scalar() -> String {
+        return ["a", "'b'", "\"c\\n\"", "1", "~", "no", "0755", "1.5e3", "x y", "é", "''", "true"][below(12)]
+    }
+
+    // A flow collection on one line or many.
+    fn flow(_ depth: Int, _ indent: String) -> String {
+        let isMap = below(2) == 0
+        let inner = indent + "  "
+        let lines = below(2) == 0
+        var text = isMap ? "{" : "["
+        let count = below(4)
+        for i in 0..<count {
+            text += lines && below(4) > 0 ? comment(" ") + "\n" + (below(5) == 0 ? inner + "# above\n" : "") + inner : " "
+            text += isMap ? "k\(i): " : ""
+            text += depth < 2 && below(4) == 0 ? flow(depth + 1, inner) : tag() + scalar()
+            text += i + 1 < count || below(3) == 0 ? "," : ""
+        }
+
+        return text + (lines ? comment(" ") + "\n" + inner : below(2) == 0 ? " " : "") + (isMap ? "}" : "]")
+    }
+
+    fn block(_ depth: Int, _ indent: String) -> String {
+        let isMap = below(2) == 0
+        var text = ""
+        for i in 0...below(4) {
+            text += below(6) == 0 ? "\n" : ""
+            text += below(4) == 0 ? indent + ["# above\n", "#above\n"][below(2)] : ""
+            text += indent + (isMap ? "k\(i):" : "-")
+            let choice = below(8)
+            if choice == 0 && depth < 3 {
+                text += comment(" ") + "\n" + block(depth + 1, indent + "  ")
+            } else if choice == 1 {
+                text += " " + flow(0, indent + "  ") + comment(" ") + "\n"
+            } else if choice == 2 {
+                text += " " + ["|", ">-", "|+"][below(3)] + comment("  ") + "\n" + indent + "    x\n" + indent + "    y\n" + ["", "\n"][below(2)]
+            } else {
+                text += " ".repeated(1 + below(3)) + tag() + scalar() + comment("   ") + "\n"
+            }
+        }
+
+        return text
+    }
+
+    fn text() -> String {
+        let directives = ["", "%TAG ! !x\n", "%TAG !! tag:e.com,1:\n"][below(3)]
+        let root = below(5) == 0 ? flow(0, "") + comment(" ") + "\n" : below(8) == 0 ? scalar() + comment(" ") + "\n" : block(0, "")
+        return "# top\n%TAG !e! tag:e.com,2000:\n" + directives + "---" + comment(" ") + "\n" + (below(2) == 0 ? "# head\n" : "") + root + "# bottom\n"
+    }
+
+    fn change(_ root: YamlNode) {
+        let node = edits.pick(root)
+        let choice = below(12)
+        // An alias has no parts of its own.
+        let count = node.kind == .Alias ? 0 : node.count
+        if choice == 0 {
+            node.trailingComment = ["new", "#new", none][below(3)]
+        } else if choice == 1 && count > 0 {
+            let i = below(count)
+            (node.kind == .Sequence ? node.items[i] : node.entries[i].key).comment = ["new", "#new\nof two", none][below(3)]
+        } else if choice == 2 {
+            root.comment = ["new", none][below(2)]
+        } else if choice == 3 {
+            node.tag = ["!l", "!xl", "tag:e.com,1:t", "tag:e.com,2000:é", none][below(5)]
+        } else if choice == 4 {
+            // Of what is before it, or after it.
+            let target = edits.pick(root)
+            let other = edits.pick(root)
+            if other.kind == .Sequence && !(target === root) && !holds(target, other) {
+                other.append(.aliasOf(target))
+            }
+        } else if choice == 5 && count > 0 {
+            node.collectionStyle = node.collectionStyle == .Block ? .Flow : .Block
+        } else if choice == 6 && count > 1 && node.kind == .Mapping {
+            let entries = node.entries
+            node.entries = [entries[1], entries[0]]
+            for entry in entries[2...] {
+                node.entries.append(entry)
+            }
+        } else if choice == 7 && count > 0 {
+            node.remove(at: below(count))
+        } else {
+            edits.change(root)
+        }
+    }
+
+    // Whether the node, or what it names, has the other in it.
+    fn holds(_ node: YamlNode, _ other: YamlNode) -> Bool {
+        return node.resolved === other.resolved || node.resolved.items.contains(where: { holds($0, other) }) || node.resolved.entries.contains(where: { holds($0.value, other) })
+    }
+}
+
+/// Whatever is changed in whatever text, what is written is the nodes, and is
+/// their text with pieces changed and not one written from nothing.
+@test
+fn anyEditsOfAnyLayoutReadBack() {
+    let texts = Gen({ choices in
+        let layouts = Layouts { edits: Edits { choices: choices } }
+        var script: U64[] = []
+        for _ in 0...layouts.below(4) {
+            script.append(choices.draw(upTo: .max))
+        }
+
+        return (layouts.text(), layouts.below(4), script)
+    })
+
+    forAll(texts, cases: 1500) { made in
+        let text = (made.1 == 0 ? "\u{FEFF}" : "") + (made.1 == 1 ? made.0.replacing("\n", with: "\r\n") : made.0)
+        for schema in [YamlSchema.Core, .Yaml11] {
+            let options = YamlOptions(schema: schema)
+            let stream = try YamlStream(text, options)
+            assertEqual(try stream.text(), text)
+            let root = stream.documents[0].root
+            for seed in made.2 {
+                Layouts { edits: Edits { choices: Choices(seed: seed) } }.change(root)
+            }
+
+            let after = try stream.text()
+            let read = try YamlStream(after, options)
+            expect(read.documents[0].root == root, text + "\nbecame\n" + after)
+            expect(after.hasPrefix(made.1 == 0 ? "\u{FEFF}# top" : "# top") && after.contains("%TAG !e! ") && after.contains("# bottom"), text + "\nbecame\n" + after)
+            assertEqual(try read.text(), after)
+        }
+    }
+}
+
+/// The comment at the end of a line stays with what stays of its line, the
+/// comment above an entry with the entry, and none stays of what is gone.
+@test
+fn anyFlowEntryThatStaysKeepsItsComments() {
+    struct Entry {
+        var isFirst: Bool
+        var hasAbove: Bool
+        var hasOn: Bool
+        var isGone: Bool
+    }
+
+    let cases = Gen({ choices in
+        var all: Entry[] = []
+        for i in 0...choices.below(6) {
+            let first = i == 0 || choices.below(3) > 0
+            all.append(Entry { isFirst: first, hasAbove: first && choices.below(3) == 0, hasOn: choices.below(2) == 0, isGone: choices.below(2) == 0 })
+        }
+
+        return (all, choices.below(2) == 0, choices.below(3))
+    })
+
+    forAll(cases, cases: 3000) { made in
+        let all = made.0
+        var text = "{"
+        // The number of the line's comment, for each entry.
+        var lines: Int[] = []
+        for i in 0..<all.count {
+            text += all[i].isFirst ? "\n" + (all[i].hasAbove ? "  # up\(i).\n" : "") + "  " : " "
+            text += "v\(i): x" + (i + 1 == all.count && made.1 ? "" : ",")
+            let ends = i + 1 == all.count || all[i + 1].isFirst
+            text += ends && all[i].hasOn ? " # on\(i)." : ""
+            var last = i
+            while last + 1 < all.count && !all[last + 1].isFirst {
+                last += 1
+            }
+
+            lines.append(all[last].hasOn ? last : -1)
+        }
+
+        let stream = try YamlStream(text + "\n}\n")
+        let root = stream.documents[0].root
+        for i in (0..<all.count).reversed() where all[i].isGone {
+            root.remove(at: i)
+        }
+
+        if root.count == 0 {
+            return
+        }
+
+        for _ in 0..<made.2 {
+            root["new\(root.count)"] = .int(1)
+        }
+
+        let after = try stream.text()
+        let shown = text + "\n}\nbecame\n" + after
+        let now = after.split('\n')
+        for i in 0..<all.count {
+            let found = now.firstIndex(where: { $0.contains("v\(i):") })
+            expect((found == none) == all[i].isGone, shown)
+            guard let line = found else {
+                continue
+            }
+
+            if lines[i] >= 0 {
+                expect(now[line].contains("# on\(lines[i])."), shown)
+            }
+
+            if all[i].hasAbove {
+                expect(now[line - 1] == "  # up\(i).", shown)
+            }
+        }
+
+        // A line's comment goes with the last entry of it.
+        for i in 0..<all.count where all[i].hasOn && lines[i] == i {
+            let stays = (0..<all.count).contains(where: { lines[$0] == i && !all[$0].isGone })
+            expect(after.contains("# on\(i).") == stays, shown)
+            if !stays {
+                let first = (0...i).last(where: { all[$0].isFirst })!
+                expect(!after.contains("up\(first)."), shown)
+            }
+        }
+
+        // A new one is on no line of one that has its own.
+        let last = (0..<all.count).last(where: { !all[$0].isGone })!
+        if all[last].isFirst && (last + 1 == all.count || all[last + 1].isFirst) {
+            expect(!now.contains(where: { $0.contains("new") && $0.contains("v\(last):") }), shown)
+        }
+    }
 }

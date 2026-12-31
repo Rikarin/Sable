@@ -502,6 +502,9 @@ final class YamlEditor: YamlLayout {
             if !ends {
                 body = text + "\n"
             }
+        } else if text.hasSuffix("\n\n") && end < parser.count {
+            splice(from, afterBlank(parser.afterBreak(end), text), text)
+            return
         } else if ends && end < parser.count {
             body = text.slice(0, text.count - 1)
         }
@@ -607,23 +610,27 @@ final class YamlEditor: YamlLayout {
         }
 
         if next > 0 {
-            splice(all[0], all[0], (try flowEntries(node, 0, next)) + ", ")
+            if let line = ownLine(kept, all, 0, 0) {
+                splice(line.start, line.start, try flowLines(node, 0, next, column(all[0]), isClosed: false))
+            } else {
+                splice(all[0], all[0], (try flowEntries(node, 0, next)) + ", ")
+            }
         }
 
-        // Where the last kept entry ended.
-        var end = -1
+        let lastKept = isKept.lastIndex(of: true) ?? -1
+        // The entry kept last so far.
+        var before = -1
         var i = 0
         while i < all.count {
-            let value = origin(valueOf(kept, i))
             if !isKept[i] {
-                if end >= 0 {
-                    splice(end, value.end, "")
-                    end = value.end
-                } else {
-                    splice(all[i], all[i + 1], "")
+                // Those beside one another on a line go together.
+                var last = i
+                while last + 1 < all.count && !isKept[last + 1] && isSameLine(flowEnd(kept, last), all[last + 1]) {
+                    last += 1
                 }
 
-                i += 1
+                cutFlow(kept, all, i, last, before: before, isLast: i > lastKept, hasNew: next > 0 && was[next - 1] < 0)
+                i = last + 1
                 continue
             }
 
@@ -638,6 +645,7 @@ final class YamlEditor: YamlLayout {
                 }
             } else {
                 let entry = kept.entries[i]
+                let value = origin(entry.value)
                 if isChanged(entry.key) {
                     return false
                 }
@@ -655,15 +663,131 @@ final class YamlEditor: YamlLayout {
             }
 
             if next > placed {
-                splice(value.end, value.end, ", " + (try flowEntries(node, placed + 1, next + 1)))
+                let end = flowEnd(kept, i)
+                if let line = ownLine(kept, all, i, i) {
+                    // On lines of their own too, a comma after each but the
+                    // last where the last had none.
+                    if comma(end) < 0 {
+                        splice(end, end, ",")
+                    }
+
+                    let isLast = i == lastKept && comma(flowEnd(kept, all.count - 1)) < 0
+                    splice(line.end, line.end, try flowLines(node, placed + 1, next + 1, column(all[i]), isClosed: isLast))
+                } else {
+                    splice(end, end, ", " + (try flowEntries(node, placed + 1, next + 1)))
+                }
             }
 
-            end = value.end
+            before = i
             next += 1
             i += 1
         }
 
         return true
+    }
+
+    fn flowEnd(_ kept: YamlOrigin, _ i: Int) -> Int {
+        return origin(valueOf(kept, i)).end
+    }
+
+    // The comma after an entry that ends there; -1 where there is none.
+    fn comma(_ end: Int) -> Int {
+        let at = skip(end, commas: false)
+        return parser.byte(at) == 0x2C ? at : -1
+    }
+
+    fn isSameLine(_ a: Int, _ b: Int) -> Bool {
+        return lineEnd(a) >= b
+    }
+
+    fn afterWhite(_ at: Int) -> Int {
+        var i = at
+        while parser.isWhite(i) {
+            i += 1
+        }
+
+        return i
+    }
+
+    // Whether nothing but a comment is from there to the line's end.
+    fn endsHere(_ at: Int) -> Bool {
+        let i = afterWhite(at)
+        return i >= parser.count || parser.isBreak(i) || parser.byte(i) == 0x23 && i > at
+    }
+
+    // The lines of a flow collection's entries, with the comment above and the
+    // comma and the comment after them, where nothing else is on them; none
+    // where something is.
+    fn ownLine(_ kept: YamlOrigin, _ all: Int[], _ first: Int, _ last: Int) -> (start: Int, end: Int)? {
+        let end = flowEnd(kept, last)
+        let comma = self.comma(end)
+        let after = comma >= 0 && isSameLine(end, comma) ? comma + 1 : end
+        if !isFirst(all[first]) || !endsHere(after) || comma >= 0 && after == end || lineEnd(after) >= parser.count {
+            return none
+        }
+
+        return (start: commentStart(lineStart(all[first]), kept.content), end: parser.afterBreak(lineEnd(after)))
+    }
+
+    // The entries from the first to the last, which are beside one another,
+    // taken out with their comma and what is said of them alone. 'before': the
+    // entry kept before them; isLast: none is kept after; hasNew: new ones are
+    // written between.
+    fn cutFlow(_ kept: YamlOrigin, _ all: Int[], _ first: Int, _ last: Int, before: Int, isLast: Bool, hasNew: Bool) {
+        let end = flowEnd(kept, last)
+        let comma = self.comma(end)
+        var from = all[first]
+        let line = ownLine(kept, all, first, last)
+        if before >= 0 && first == before + 1 && isLast && self.comma(flowEnd(kept, all.count - 1)) < 0 {
+            // The last had no comma after it, and what is the last now has
+            // none: but one that new entries on lines of their own are after.
+            let own = self.comma(flowEnd(kept, before))
+            if !hasNew || ownLine(kept, all, before, before) == none {
+                if line == none && isSameLine(own, from) {
+                    from = own
+                } else {
+                    splice(own, own + 1, "")
+                }
+            }
+        }
+
+        if let line = line {
+            splice(line.start, line.end, "")
+            return
+        }
+
+        if comma >= 0 && !isSameLine(end, comma) {
+            // Its comma starts a line, with what is after it.
+            splice(from, last + 1 < all.count ? all[last + 1] : comma + 1, "")
+            return
+        }
+
+        let after = comma >= 0 ? comma + 1 : end
+        if !endsHere(after) {
+            // Something is beside it: the next, or the closing bracket.
+            splice(from, from < all[first] ? after : afterWhite(after), "")
+            return
+        }
+
+        while from > 0 && parser.isWhite(from - 1) {
+            from -= 1
+        }
+
+        // The comment at the line's end is of what stays on the line, if
+        // anything does.
+        let stays = before >= 0 && isSameLine(flowEnd(kept, before), from)
+        splice(from, stays ? after : lineEnd(after), "")
+    }
+
+    // New entries, each on a line indented so far; isClosed: with no comma
+    // after the last.
+    fn flowLines(_ node: YamlNode, _ from: Int, _ to: Int, _ at: Int, isClosed: Bool) throws(YamlError) -> String {
+        var parts: String[] = []
+        for i in from..<to {
+            parts.append(" ".repeated(at) + (try flowEntries(node, i, i + 1)) + (isClosed && i == to - 1 ? "\n" : ",\n"))
+        }
+
+        return parts.joined()
     }
 
     fn flowEntries(_ node: YamlNode, _ from: Int, _ to: Int) throws(YamlError) -> String {

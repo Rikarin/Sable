@@ -112,8 +112,8 @@ LIBRARY_INTERFACE = ["symbols/core-library.sb", "symbols/library-source.sb",
 RUNTIME_SMOKE = ["codegen/native-tests.sb", "codegen/panic-tests.sb",
                  "codegen/runtime-profile-tests.sb", "codegen/library-tests.sb"]
 
-# The library modules a runtime file serves (by its name, after 'platform_'
-# and the OS are taken off). Files not here serve Sable.Core.
+# The library modules a runtime file serves, by the first word of its name
+# (runtime_word). Those of CORE_RUNTIME serve Sable.Core.
 RUNTIME_MODULES = {
     "net": ["Sable.Net"],
     "ipc": ["Sable.IO.Ipc", "Sable.IO.Ports"],
@@ -126,13 +126,38 @@ RUNTIME_MODULES = {
     "parallel": ["Sable.Concurrency"], "watchdog": ["Sable.Concurrency"],
     "foreign": ["Sable.Concurrency", "Sable.Interop"],
     "topology": ["Sable.Concurrency"],
-    "crypto": ["Sable.Crypto"], "ciphers": ["Sable.Crypto"], "cipher": ["Sable.Crypto"],
-    "trust": ["Sable.Crypto.X509"],
+    "crypto": ["Sable.Crypto"], "ciphers": ["Sable.Crypto"],
+    "trust": ["Sable.Crypto.X509"], "keystore": ["Sable.Crypto", "Sable.Crypto.X509"],
     "processor": ["Sable.Core", "Sable.IO.Hashing", "Sable.Crypto"],
-    "codecs": ["Sable.IO.Compression"],
     "dlpack": ["Sable.Math.Tensors"],
-    "validation": ["Sable.Text", "Sable.Core"],
+    "audio": ["Sable.Audio"],
+    "plugins": ["Sable.Interop"],
+    "diagnostics": ["Sable.Diagnostics"],
 }
+# The runtime files that serve Sable.Core, by the same word: what every program
+# has, and what the compiler calls for it.
+CORE_RUNTIME = {"arrays", "console", "coverage", "exclusivity", "executors", "hashing", "inline", "internal", "leaks", "lines",
+                "memory", "metadata", "objects", "page", "parent", "platform", "posix", "profile", "random", "references",
+                "runtime", "session", "streams", "strings", "symbols", "traps", "wasi", "wide", "win32"}
+
+
+def runtime_word(stem: str) -> str:
+    """The word a runtime file is known by: its name's first, after
+    'platform_' or 'sable_' ('platform_ipc_posix' -> 'ipc'; 'platform_posix' ->
+    'posix')."""
+    return re.sub(r"^(platform|sable)_", "", stem).split("_")[0]
+
+
+def built_elsewhere(stem: str) -> bool:
+    """Whether only another system than this one builds the runtime file."""
+    windows = sys.platform == "win32"
+    return stem.endswith("_wasi") or stem.endswith("_win32") and not windows or stem.endswith("_posix") and windows
+
+
+def modules_served(stem: str) -> list[str]:
+    """The library modules a runtime file serves; Sable.Core for one that is
+    in neither list, which plan_for says."""
+    return RUNTIME_MODULES.get(runtime_word(stem), ["Sable.Core"])
 
 # Other paths, by prefix, to test files of tests/compiler.
 PATH_TESTS = [
@@ -414,10 +439,11 @@ def plan_for(files: list[str], index: Index, selection: dict[str, set[str]] | No
                 plan.add_test(test, f"{f} (a runtime change)")
             for test in index.by_words(name, ["codegen"]):
                 plan.add_test(test, f)
-            key = name.split("_")[0]
-            for module in RUNTIME_MODULES.get(key, ["Sable.Core"]):
+            for module in modules_served(m.group(1)):
                 plan.add_module(module, f)
-            if m.group(1).endswith("win32") or m.group(1).endswith("wasi") or "_posix" in m.group(1):
+            if runtime_word(m.group(1)) not in CORE_RUNTIME | set(RUNTIME_MODULES):
+                plan.unmapped.append(f"{f}: neither RUNTIME_MODULES nor CORE_RUNTIME says which library modules use it; Sable.Core's tests are run")
+            if built_elsewhere(m.group(1)):
                 plan.unmapped.append(f"{f}: only another OS builds this; CI is the check")
             mapped = True
 
@@ -503,9 +529,7 @@ def benchmarks_for(files: list[str], index: Index) -> Reach:
             reach.everything = reach.everything or f"{f} (a compiler change)"
         m = re.match(r"runtime/(.+)\.[ch]$", f)
         if m:
-            name = re.sub(r"^platform_|_(posix|win32|wasi)$", "", m.group(1))
-            name = re.sub(r"_(posix|win32|wasi)$", "", name)
-            for module in RUNTIME_MODULES.get(name.split("_")[0], ["Sable.Core"]):
+            for module in modules_served(m.group(1)):
                 module_changed(module, f)
         m = re.match(r"lib/(Sable\.[A-Za-z0-9.]+?)/", f)
         if m and m.group(1) in index.modules:

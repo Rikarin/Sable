@@ -339,6 +339,36 @@ class WhatAChangeRuns(unittest.TestCase):
         self.assertNotIn(self.UNIT_TESTS, [command[-4:] for command, _ in commands])
 
 
+class WhatARuntimeFileServes(unittest.TestCase):
+    index = affected_tests.Index()
+
+    def planned(self, *files, system=sys.platform):
+        with mock.patch.object(affected_tests.sys, "platform", system):
+            return affected_tests.plan_for(list(files), self.index, end_to_end=False, unit_tests={})
+
+    def test_the_modules_that_use_it_are_run(self):
+        for file, modules in (("audio", {"Sable.Audio"}), ("keystore", {"Sable.Crypto", "Sable.Crypto.X509"}), ("plugins", {"Sable.Interop"}),
+                              ("diagnostics", {"Sable.Diagnostics"}), ("platform_ipc_posix", {"Sable.IO.Ipc", "Sable.IO.Ports"}),
+                              ("platform_posix", {"Sable.Core"}), ("sable_runtime", {"Sable.Core"})):
+            self.assertEqual(set(self.planned(f"runtime/{file}.c").modules), modules, file)
+        reach = affected_tests.benchmarks_for(["runtime/audio.c"], self.index)
+        self.assertIsNone(reach.everything)
+
+    def test_every_file_is_in_one_list_and_a_new_one_is_said(self):
+        stems = {path.stem for pattern in ("*.c", "*.h") for path in (affected_tests.ROOT / "runtime").glob(pattern)}
+        words = {affected_tests.runtime_word(stem) for stem in stems}
+        self.assertEqual(words, set(affected_tests.RUNTIME_MODULES) | affected_tests.CORE_RUNTIME)
+        self.assertEqual(set(affected_tests.RUNTIME_MODULES) & affected_tests.CORE_RUNTIME, set())
+        self.assertRegex(self.planned("runtime/novel.c").unmapped[0], "^runtime/novel.c: neither RUNTIME_MODULES nor CORE_RUNTIME")
+
+    def test_only_what_another_system_builds_is_left_to_ci(self):
+        for system, elsewhere in (("win32", {"platform_posix", "platform_ipc_posix", "platform_wasi"}), ("linux", {"platform_win32", "platform_fs_win32", "platform_wasi"}),
+                                  ("darwin", {"platform_win32", "platform_fs_win32", "platform_wasi"})):
+            files = [f"runtime/{stem}.c" for stem in ("platform_posix", "platform_ipc_posix", "platform_win32", "platform_fs_win32", "platform_wasi", "net")]
+            self.assertEqual(self.planned(*files, system=system).unmapped,
+                             [f"{file}: only another OS builds this; CI is the check" for file in files if pathlib.Path(file).stem in elsewhere], system)
+
+
 class WhatACaseReadsRunsIt(unittest.TestCase):
     index = affected_tests.Index()
 

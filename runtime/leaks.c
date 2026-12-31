@@ -921,6 +921,12 @@ static const SableField *field_holding(const SableObject *object, const SableObj
     return NULL;
 }
 
+// Whether an object is the box an existential holds a value in, which the
+// program did not make and names nowhere.
+static bool is_existential_box(const SableObject *object) {
+    return strncmp(type_name(object), "any$box$of", 10) == 0;
+}
+
 // Its name, when its metadata has it.
 static const char *step_field(const SableObject *object, const SableObject *next) {
     const SableField *field = field_holding(object, next);
@@ -971,16 +977,29 @@ static bool of_a_named_class(const SableObject *object) {
     return made == NULL || (module != NULL && module < made && strncmp(made, "$of$", 4) == 0);
 }
 
+// An object on a cycle, the field of it that holds the next object, null for
+// an array's element, and that next object.
+typedef struct CyclePart {
+    const SableObject *object;
+    const SableField *field;
+    const SableObject *next;
+} CyclePart;
+
+// The field's name, when its metadata has it.
+static const char *part_field(const CyclePart *part) {
+    return part->field != NULL ? field_name(part->field) : NULL;
+}
+
 // Whether the reference by which an object holds the next can be made weak
 // where the program names it: a field of a class that holds an object of
 // one, not an array, a closure or a box; or anything a closure captured but
 // an array.
-static bool step_can_be_weak(const SableObject *object, const SableObject *next) {
-    if (step_field(object, next) == NULL || SABLE_AT(next->type->destroy) == sable_array_destroy) {
+static bool step_can_be_weak(const CyclePart *part) {
+    if (part_field(part) == NULL || SABLE_AT(part->next->type->destroy) == sable_array_destroy) {
         return false;
     }
 
-    return is_closure_context(object) || (of_a_named_class(object) && of_a_named_class(next) && !is_closure_context(next));
+    return is_closure_context(part->object) || (of_a_named_class(part->object) && of_a_named_class(part->next) && !is_closure_context(part->next));
 }
 
 static void buffer_number(Buffer *out, int64_t number) {
@@ -1036,13 +1055,39 @@ static void write_birth(Buffer *out, const SableObject *object, const char *pref
 // field that holds the next object where the metadata's field descriptors
 // say which (Test.Pet.toy -> Test.Toy.pet -> Test.Pet), then the reference
 // that could be weak, or captured so; for Sable.Diagnostics, "cycle", the step suggested
-// (-1 for none), and each step's type and field, tab-separated.
+// (-1 for none), and each step's type and field, tab-separated, then "within"
+// and a step for each whose field is no reference but a value that has it.
+// An existential's box is no step: the field that is the existential holds
+// what is in it.
 static void write_cycle(Buffer *out, const int64_t *path, int64_t length, bool human) {
+    CyclePart *parts = malloc((size_t)length * sizeof *parts);
+    if (parts == NULL) {
+        return;
+    }
+
+    int64_t count = 0;
+    for (int64_t i = 0; i < length; i++) {
+        const SableObject *object = leaked[path[i]];
+        if (!is_existential_box(object)) {
+            parts[count++] = (CyclePart){ object, field_holding(object, leaked[path[(i + 1) % length]]), NULL };
+        }
+    }
+
+    // Boxes alone make none: a value is in itself through an object only.
+    if (count == 0) {
+        free(parts);
+        return;
+    }
+
+    for (int64_t i = 0; i < count; i++) {
+        parts[i].next = parts[(i + 1) % count].object;
+    }
+
     // The reference back to the first object made is most likely the one
     // from a child to its parent: of the named, the last.
     int64_t suggested = -1;
-    for (int64_t i = length - 1; i >= 0 && suggested < 0; i--) {
-        if (step_can_be_weak(leaked[path[i]], leaked[path[(i + 1) % length]])) {
+    for (int64_t i = count - 1; i >= 0 && suggested < 0; i--) {
+        if (step_can_be_weak(&parts[i])) {
             suggested = i;
         }
     }
@@ -1050,73 +1095,82 @@ static void write_cycle(Buffer *out, const int64_t *path, int64_t length, bool h
     if (!human) {
         buffer_text(out, "cycle\t");
         buffer_number(out, suggested);
-        for (int64_t i = 0; i < length; i++) {
-            const char *field = step_field(leaked[path[i]], leaked[path[(i + 1) % length]]);
+        for (int64_t i = 0; i < count; i++) {
+            const char *field = part_field(&parts[i]);
             buffer_text(out, "\t");
-            buffer_type(out, leaked[path[i]]);
+            buffer_type(out, parts[i].object);
             buffer_text(out, "\t");
             buffer_text(out, field != NULL ? field : "");
         }
 
         buffer_text(out, "\n");
-        for (int64_t i = 0; i < length; i++) {
-            char prefix[48];
-            snprintf(prefix, sizeof prefix, "made\t%lld\t", (long long)i);
-            write_birth(out, leaked[path[i]], prefix, "\n", 16);
+        for (int64_t i = 0; i < count; i++) {
+            if (parts[i].field != NULL && parts[i].field->kind != SABLE_FIELD_STRONG && !is_closure_context(parts[i].object)) {
+                buffer_text(out, "within\t");
+                buffer_number(out, i);
+                buffer_text(out, "\n");
+            }
         }
 
+        for (int64_t i = 0; i < count; i++) {
+            char prefix[48];
+            snprintf(prefix, sizeof prefix, "made\t%lld\t", (long long)i);
+            write_birth(out, parts[i].object, prefix, "\n", 16);
+        }
+
+        free(parts);
         return;
     }
 
     buffer_text(out, "  a reference cycle: ");
-    for (int64_t i = 0; i < length; i++) {
+    for (int64_t i = 0; i < count; i++) {
         if (i > 0) {
             buffer_text(out, " -> ");
         }
 
         if (i == CYCLE_LENGTH_SHOWN) {
             char more[64];
-            snprintf(more, sizeof more, "… (%lld more)", (long long)(length - i));
+            snprintf(more, sizeof more, "… (%lld more)", (long long)(count - i));
             buffer_text(out, more);
             break;
         }
 
-        const char *field = step_field(leaked[path[i]], leaked[path[(i + 1) % length]]);
-        buffer_step(out, leaked[path[i]], field);
+        buffer_step(out, parts[i].object, part_field(&parts[i]));
     }
 
     buffer_text(out, " -> ");
-    buffer_type(out, leaked[path[0]]);
+    buffer_type(out, parts[0].object);
     buffer_text(out, "\n");
     if (suggested >= 0) {
-        const SableObject *holder = leaked[path[suggested]];
-        const char *field = step_field(holder, leaked[path[(suggested + 1) % length]]);
-        if (is_closure_context(holder)) {
+        const CyclePart *held = &parts[suggested];
+        const char *field = part_field(held);
+        if (is_closure_context(held->object)) {
             buffer_text(out, "    to break it, capture ");
             buffer_text(out, field);
             buffer_text(out, " weakly in the closure's capture list: [weak ");
             buffer_text(out, field);
             buffer_text(out, "]\n");
         } else {
-            const SableField *held = field_holding(holder, leaked[path[(suggested + 1) % length]]);
-            buffer_text(out, held->kind == SABLE_FIELD_STRONG ? "    to break it, make " : "    to break it, make the reference in ");
-            buffer_step(out, holder, field);
+            buffer_text(out, held->field->kind == SABLE_FIELD_STRONG ? "    to break it, make " : "    to break it, make the reference in ");
+            buffer_step(out, held->object, field);
             buffer_text(out, " weak or unowned\n");
         }
     }
 
-    for (int64_t i = 0; i < length && i < CYCLE_LENGTH_SHOWN; i++) {
+    for (int64_t i = 0; i < count && i < CYCLE_LENGTH_SHOWN; i++) {
         Buffer made = { 0 };
-        write_birth(&made, leaked[path[i]], "        ", "\n", 4);
+        write_birth(&made, parts[i].object, "        ", "\n", 4);
         if (made.length > 0) {
-            buffer_text(out, is_closure_context(leaked[path[i]]) ? "    " : "    a ");
-            buffer_type(out, leaked[path[i]]);
+            buffer_text(out, is_closure_context(parts[i].object) ? "    " : "    a ");
+            buffer_type(out, parts[i].object);
             buffer_text(out, " made at\n");
             buffer_add(out, made.bytes, made.length);
         }
 
         free(made.bytes);
     }
+
+    free(parts);
 }
 
 // Each type written, "type<TAB>count<TAB>name" to a line, or as a person reads it.

@@ -38,6 +38,7 @@ typedef struct SableThread {
     int64_t allocations, gone_objects;
     int64_t frames_made, frame_chunks; // async frames (frames.c)
     int64_t tasks_spawned;
+    int64_t threads_spawned;
     struct SableThread *next; // every thread's, the latest first
     int32_t index;            // how many were made before it
     int32_t local_count;      // the places of its table of thread-locals, and

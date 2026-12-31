@@ -460,12 +460,6 @@ SableArray *sable_panic_catch(void (*code)(void *), void *context) {
     region_loans_close(&point.regions, point.regions_outer, true);
     describing_as_it_was(point.describing, point.described_once);
 
-    // Out of a plugin's start, or its globals' deinit.
-    if (images_held() > point.images) {
-        registering_image = point.registering_image;
-        images_restore(point.images);
-    }
-
     sable_trap_site = point.trap_site;
     SableArray *caught = NULL;
     *(SableString **)sable_array_append_slot(&caught, &string_array_metadata) = make_string(point.message, point.message_length);
@@ -474,6 +468,14 @@ SableArray *sable_panic_catch(void (*code)(void *), void *context) {
         char text[600];
         name_frame(point.frames[i], text, sizeof text);
         *(SableString **)sable_array_append_slot(&caught, &string_array_metadata) = make_ctext(text);
+    }
+
+    // Out of a plugin's start, or its globals' deinit: once its functions
+    // are named, as it may go.
+    if (images_held() > point.images) {
+        registering_image = point.registering_image;
+        plugins_abandon(point.images);
+        images_restore(point.images);
     }
 
     free(point.message);
@@ -554,6 +556,20 @@ __attribute__((noinline)) static bool run_trap_hook(const char *message, int mes
     code(text, place, lines, context);
     fflush(stdout);
     return true;
+}
+
+// A hook of an image's own, let go of as the image goes: none is set then.
+static void trap_hook_leave(int64_t image) {
+    spin_lock(&trap_hook_lock);
+    bool owned = image_owns(image, (const void *)(uintptr_t)trap_hook_code);
+    void *context = owned ? trap_hook_context : NULL;
+    if (owned) {
+        trap_hook_code = NULL;
+        trap_hook_context = NULL;
+    }
+
+    spin_unlock(&trap_hook_lock);
+    sable_release(context);
 }
 
 // The hook let go of as the program ends, before what is left is counted.

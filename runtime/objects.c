@@ -169,6 +169,10 @@ static int32_t images_held(void) {
     return __atomic_load_n(&images_thread, __ATOMIC_RELAXED) == current_thread() ? images_depth : 0;
 }
 
+// The plugins whose start a trap that was caught left (plugins.c): those
+// loaded in more images than so many, stopped, and let go where they can be.
+static void plugins_abandon(int32_t held);
+
 static void images_take(void) {
     if (images_held() == 0) {
         spin_lock(&images_lock);

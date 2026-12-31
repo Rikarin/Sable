@@ -87,6 +87,8 @@ typedef struct {
     int64_t image; // 0: the slot is free
     void *library;
     bool stopped;
+    int32_t starting; // in how many images its load is, while its start runs; else 0
+    int64_t work;     // what this thread had started before it (work_started)
 } SablePlugin;
 
 static SablePlugin plugins[PLUGIN_IMAGES];
@@ -260,6 +262,12 @@ static void *plugin_open(const char *path, char **message) {
     return library_open(path, 0, message);
 }
 
+// The tasks and threads this thread has started.
+static int64_t work_started(void) {
+    const SableThread *thread = current_thread();
+    return thread->tasks_spawned + thread->threads_spawned;
+}
+
 static int64_t plugin_load(const char *path) {
     int slot = -1;
     for (int i = 0; i < PLUGIN_IMAGES && slot < 0; i++) {
@@ -325,7 +333,10 @@ static int64_t plugin_load(const char *path) {
 
     int64_t outer = registering_image;
     registering_image = image;
+    plugins[slot].work = work_started();
+    plugins[slot].starting = images_held();
     ((void (*)(void *(*)(const char *)))start)(sable_plugin_lookup);
+    plugins[slot].starting = 0;
     registering_image = outer;
     share_image_globals(image);
     return image;
@@ -362,6 +373,22 @@ static bool lists(const char *list, const char *name) {
     }
 
     return false;
+}
+
+// Its immortal objects, which nothing holds once it goes, asked for no more.
+static void immortals_leave(int64_t image) {
+    ObjectSet leaving = types_leaving(image);
+    spin_lock(&tracked_lock);
+    int64_t kept = 0;
+    for (int64_t i = 0; i < immortal_count; i++) {
+        if (!object_needs_image(image, &leaving, immortals[i]->type)) {
+            immortals[kept++] = immortals[i];
+        }
+    }
+
+    immortal_count = kept;
+    spin_unlock(&tracked_lock);
+    set_clear(&leaving);
 }
 
 // How many objects that need the image are alive, its own and those of a type
@@ -432,6 +459,8 @@ static int64_t plugin_unload(int64_t image) {
         return alive;
     }
 
+    immortals_leave(image);
+
     // And one may be reading what is forgotten, before the memory goes.
     forget_image_metadata(image);
     forget_image_tables(image);
@@ -453,6 +482,62 @@ static int64_t plugin_unload(int64_t image) {
     }
 
     return 0;
+}
+
+// The image's objects that are alive, taken for leaked: no set has them.
+static void image_objects_leaked(int64_t image) {
+    ObjectSet leaving = types_leaving(image);
+    spin_lock(&tracked_lock);
+    SableObject **found = calloc(leak_set.count + 1, sizeof *found);
+    if (found == NULL) {
+        spin_unlock(&tracked_lock);
+        sable_trap("out of memory");
+    }
+
+    size_t count = 0;
+    for (size_t i = 0; i < leak_set.capacity; i++) {
+        SableObject *object = leak_set.slots[i];
+        if (object != NULL && object != TRACKED_GONE && object_needs_image(image, &leaving, object->type)) {
+            found[count++] = object;
+        }
+    }
+
+    for (size_t i = 0; i < count; i++) {
+        set_remove(&leak_set, found[i]);
+        set_remove(&watch_set, found[i]);
+        free((void *)(uintptr_t)set_remove(&birth_set, found[i]));
+    }
+
+    spin_unlock(&tracked_lock);
+    free(found);
+    set_clear(&leaving);
+}
+
+// One whose start trapped is no one's: what it set up is taken down, and it
+// can be loaded again. Its globals and the frames the trap dropped are all
+// that has its objects, which are leaked as those frames are; but where it
+// had started a task or a thread, which may run its code yet, it stays,
+// stopped.
+static void plugins_abandon(int32_t held) {
+    bool any = false;
+    for (int i = PLUGIN_IMAGES - 1; i >= 0; i--) {
+        if (plugins[i].image != 0 && plugins[i].starting > held) {
+            plugins[i].starting = 0;
+            trap_hook_leave(plugins[i].image);
+            int64_t image = plugins[i].image;
+            bool working = work_started() != plugins[i].work;
+            if (plugin_unload(image) > 0 && !working) {
+                image_objects_leaked(image);
+                plugin_unload(image);
+            }
+
+            any = true;
+        }
+    }
+
+    if (any) {
+        registries_collect();
+    }
 }
 
 // Stops the plugin and, once none of its objects is alive, unloads it: 0

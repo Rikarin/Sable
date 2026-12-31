@@ -1507,6 +1507,16 @@ try plugin.unload()     // PluginError.InUse while any of its objects is alive
   registered, which its objects may need to be copied or destroyed, until an
   unload finds none. A rebuilt plugin is loaded again by its path,
   and its types are new ones.
+- *A start that panics* leaves no plugin, where the panic is caught
+  (`Task.catchingPanic`): the globals it had set are destroyed, what it
+  registered is forgotten and its code goes. An object of its own that is
+  alive then is one a frame the panic left held, and is leaked as that frame
+  is. Only where the start had begun a task or a thread, whose code it may
+  be, does it stay loaded, stopped.
+- *The program has its own tables.* Built with `--plugin-host` it has the
+  witness tables of its types for each protocol of its own modules, cast to in
+  its code or not, as a plugin may cast its values to any: what the plugin's
+  code would look up in its own tables would go with it.
 - *While other threads run.* The registries (runtime/objects.c) are read
   with no lock: a block of records is only added to past its count, and
   replaced whole where it grows or loses an image's, the old one freed once

@@ -307,6 +307,7 @@ static void os_thread_main(void *argument) {
 // The thread started: it runs 'run(holder)', and then is done with the
 // holder. Until it ends the program has something to wait for.
 void sable_thread_start(void (*run)(void *), void *holder, int64_t handle) {
+    thread_count(&current_thread()->threads_spawned, 1);
     OsThread *thread = (OsThread *)(intptr_t)handle;
     if (!PLATFORM_THREADS) {
         sable_trap("this system has one thread: no other can be started");

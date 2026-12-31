@@ -3300,8 +3300,11 @@ operand of `-`, `+` or `~` the operator's. With no context they are `Int` and
 takes nothing from the count: `1 << n` is of the type the context asks for, or
 else an `Int`, whatever integer `n` is. An array literal's literals take the element type its context asks for,
 or else the type of its other elements: `[0x54, 0x5A, version]` with
-`version: U8` is a `U8` array. A dictionary literal's keys do so among
-themselves, and its values among theirs. Where every element is numbers written
+`version: U8` is a `U8` array. An empty literal among them, which has no type
+of its own, does so too, wherever it is written: `[[], [1]]` is an `Int[][]`.
+A dictionary literal's keys do so among
+themselves, and its values among theirs: `["a": [], "b": [1]]` is a
+`[String: Int[]]`. Where every element is numbers written
 out, they are `F64` if any is a float, in whatever order: `[1, 2.5]` is an
 `F64[]`, `["a": 1, "b": 2.5]` a `[String: F64]` and `[1: "a", 2.5: "b"]` an
 `[F64: String]`. It is so, too, of numbers inside an element that is itself a

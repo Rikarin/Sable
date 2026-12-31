@@ -77,8 +77,10 @@ extension Binder {
         }
 
         // The first that has a type of its own says what the others are of,
-        // as '.High' after a 'Level.Low'.
-        let first = written.firstIndex(where: { !Binder.takesOthersType($0) && !Binder.isNoneSyntax($0) }) ?? 0
+        // as '.High' after a 'Level.Low', and an empty literal before a '[1]'.
+        let first = written.firstIndex(where: { !Binder.takesOthersType($0) && !Binder.isNoneSyntax($0) && !Binder.isUntoldLiteral($0) })
+            ?? written.firstIndex(where: { !Binder.isNoneSyntax($0) && !Binder.isUntoldLiteral($0) })
+            ?? 0
         let leading = bindElement(written[first], none)
         let others = leading.type.isError || Binder.isUntypedNone(leading) ? none : leading.type
         var parts: BoundExpression[] = []
@@ -122,7 +124,11 @@ extension Binder {
         }
 
         var agreed: TypeSymbol? = none
-        let bends = elements.map { !Binder.isUntypedNone($0) && Binder.isOfNumbers(ExpressionSyntax.cast($0.syntax)) }
+        let bends = elements.map { each in
+            let written = ExpressionSyntax.cast(each.syntax)
+            return !Binder.isUntypedNone(each) && (Binder.isOfNumbers(written) || (written.map { Binder.isUntoldLiteral($0) } ?? false))
+        }
+
         for i in 0..<elements.count {
             if !bends[i] && !Binder.isUntypedNone(elements[i]) {
                 agreed = elements[i].type
@@ -154,6 +160,27 @@ extension Binder {
         }
     }
 
+    /// Whether an element is a literal with nothing in it that says what it
+    /// holds: '[]', '[:]', '[[], []]', '["a": []]' and '(1, [])'. One of
+    /// '[none]' is an optional's, as a 'none' is.
+    static fn isUntoldLiteral(_ written: ExpressionSyntax) -> Bool {
+        let node = Binder.unparenthesized(written).node
+        if let array = ArrayExpressionSyntax.cast(node) {
+            return array.elements.allSatisfy({ Binder.isUntoldLiteral($0) })
+        }
+
+        if let dictionary = DictionaryExpressionSyntax.cast(node) {
+            let entries = dictionary.entries
+            return entries.allSatisfy({ Binder.isUntoldLiteral($0.key) }) || entries.allSatisfy({ Binder.isUntoldLiteral($0.value) })
+        }
+
+        if let tuple = TupleExpressionSyntax.cast(node) {
+            return tuple.elements.contains(where: { Binder.isUntoldLiteral($0.expression) })
+        }
+
+        return false
+    }
+
     /// Whether what an element holds is numbers written out, at the places
     /// that say its type: '1', '-2 * 3', '[1, 2]', '("a", 1)', 'c ? 1 : 2'.
     static fn isOfNumbers(_ written: ExpressionSyntax?) -> Bool {
@@ -163,7 +190,7 @@ extension Binder {
 
         let node = Binder.unparenthesized(expression).node
         if let array = ArrayExpressionSyntax.cast(node) {
-            return !array.elements.isEmpty && array.elements.allSatisfy({ Binder.isOfNumbers($0) })
+            return array.elements.contains(where: { Binder.isOfNumbers($0) }) && array.elements.allSatisfy({ Binder.isOfNumbers($0) || Binder.isUntoldLiteral($0) })
         }
 
         if let dictionary = DictionaryExpressionSyntax.cast(node) {

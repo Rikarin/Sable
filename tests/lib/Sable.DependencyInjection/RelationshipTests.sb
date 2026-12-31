@@ -90,9 +90,11 @@ fn whatAFactoryThrowsIsItsCallers() {
         return text.count
     }
 
-    let make = try! (try! services.build()).resolve(Factory<String, Int>.self)
-    assertEqual(try! make.make("12"), 2)
-    expectThrows(saying: "nothing to count") { _ = try make.make("") }
+    (try! services.build()).withScope { scope in
+        let make = try! scope.resolve(Factory<String, Int>.self)
+        assertEqual(try! make.make("12"), 2)
+        expectThrows(saying: "nothing to count") { _ = try make.make("") }
+    }
 }
 
 @test
@@ -281,4 +283,81 @@ fn anOwnedServiceThatMustBeWaitedForMayBeLetGo() async {
 
     _ = await ended.receive()
     assertEqual(record.all, "uploaded")
+}
+
+struct Maker: Sendable {
+    let n: Int
+}
+
+// A generic singleton that has what asks its provider later: a Factory or a
+// KeyedServices, neither of which is Sendable, so only an open one has it.
+final class Asking<T>: Disposable, Injectable {
+    let ended: Atomic<Int>
+    let factory: Factory<Int, Maker>
+    let keyed: KeyedServices<String, Int>
+
+    init(_ ended: Atomic<Int>, _ factory: Factory<Int, Maker>, _ keyed: KeyedServices<String, Int>) {
+        self.ended = ended
+        self.factory = factory
+        self.keyed = keyed
+    }
+
+    fn dispose() { ended.add(1) }
+
+    static fn make(_ scope: ServiceScope) throws -> Asking<T> {
+        return Asking(try scope.resolve(Atomic<Int>.self), try scope.factory(Maker.self, taking: Int.self), scope.keyed(Int.self, by: String.self))
+    }
+}
+
+@test
+fn aSingletonsFactoryAndKeyedServicesDoNotKeepTheirProvider() throws {
+    let ended = Atomic(0)
+    var kept: Asking<Bool>? = none
+    do {
+        var services = ServiceCollection()
+        services.addSingleton(Atomic<Int>.self, value: ended)
+        services.addSingleton(Int.self, key: "one", value: 1)
+        services.addFactory(Maker.self, taking: Int.self) { scope, n in Maker { n: n + (try scope.resolve(Int.self, key: "one")) } }
+        unsafe {
+            services.addSingleton(open: Asking.self, Asking.self)
+        }
+
+        let provider = try services.build()
+        let asking = try provider.resolve(Asking<Bool>.self)
+        expect(try asking.factory.make(3).n == 4)
+        expect(try asking.keyed.resolve("one") == 1 && asking.keyed.find("two") == none && asking.keyed.keys == ["one"])
+        kept = asking
+        expect(ended.load() == 0)
+    }
+
+    // The provider let go of: the singleton is disposed.
+    expect(ended.load() == 1 && kept!.keyed.keys == [])
+    let made = expectThrows(ServiceError.self) { _ = try kept!.factory.make(3) }
+    expect(made?.description().hasSuffix("was asked for after its scope, or its provider, was disposed") ?? false)
+    let found = expectThrows(ServiceError.self) { _ = try kept!.keyed.resolve("one") }
+    expect(found?.description().hasSuffix("was asked for after its scope, or its provider, was disposed") ?? false)
+}
+
+class Round {
+    init() { }
+}
+
+// A factory called as what holds it is made leads back to it: a round, of
+// the provider as of a scope.
+@test
+fn aFactorysRoundIsSaidOfTheProviderToo() throws {
+    var services = ServiceCollection()
+    services.addFactory(Maker.self, taking: Int.self) { scope, n in
+        _ = try scope.resolve(Round.self)
+        return Maker { n: n }
+    }
+
+    services.addTransient(Round.self) { scope in
+        _ = try scope.factory(Maker.self, taking: Int.self).make(1)
+        return Round()
+    }
+
+    let provider = try services.build()
+    let error = expectThrows(ServiceError.self) { _ = try provider.resolve(Round.self) }
+    expect(error?.description().contains("a service needs itself") ?? false)
 }

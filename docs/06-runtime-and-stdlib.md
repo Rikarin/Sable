@@ -5739,8 +5739,9 @@ provider.withScope { scope in
   made for it. The owner disposes it (`Disposable`, `AsyncDisposable`) as it
   ends, the last made first, and then lets go of what it held. A scope ends as
   its closure does; a provider, and an `Owned`, whatever its service holds, as
-  it is disposed or let go. A singleton's `Lazy` and factories do not keep
-  their provider. What follows from it:
+  it is disposed or let go. A singleton's `Lazy` and factories, a `Factory`
+  and a `KeyedServices` among them, do not keep their provider. What follows
+  from it:
   - An object is disposed once, in its first place, however many
     registrations or decorators gave it, where .NET disposes it for each. A
     struct has no identity, so two copies are two.

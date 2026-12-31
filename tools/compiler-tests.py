@@ -39,7 +39,8 @@ Options:
                       records of runs (--record): each file's most seconds
 
 The paths are test files or directories (every .sb file under one); the
-default is tests/compiler. Run from the repository root. Exits 0 when every
+default is tests/compiler. Run from the repository root. The last lines say
+why cases were skipped, how many for each reason, and the counts. Exits 0 when every
 case passed, 1 when one failed, 2 on bad usage: a path or a --filter that
 gives no case is one (with --shard or --nightly, which may leave none, it is
 not).
@@ -204,6 +205,10 @@ def read_test(test):
             case.files = [(f"{case.name}.sb", other.files[0][1])] + other.files[1:]
     for case in cases:
         d = case.directives
+        for need in d.get("requires", []):
+            problem = bad_need(need)
+            if problem:
+                raise BadTest(f"{case.name}: 'requires: {need}': {problem}")
         if "steps" in d:
             if "run" in d or "agree" in d or "check" in d or "batch" in d or "stdin" in d or "files" in d:
                 raise BadTest(f"{case.name}: a case of 'steps' has no 'run:', 'agree:', 'check:', 'batch:', 'stdin' or 'files:'")
@@ -1187,6 +1192,27 @@ def shown(case, view, out, err, status, place=None):
     if status != 0:
         return terminated(actual) + f"//--- exit {status}\n"
     return terminated(actual)
+
+
+SYSTEMS = ("linux", "macos", "windows")
+ARCHITECTURES = ("x64", "arm64")
+# The needs that are written '<kind>:<value>'; 'lldb' is one alone too.
+NEEDS = ("os", "arch", "env", "target", "links", "llvm", "lldb")
+
+
+def bad_need(need):
+    """What is wrong with a `requires:` that no machine meets, whatever it
+    has, or None. A word with no ':' that is none of `missing`'s own is a
+    program's name, which may be any."""
+    kind, colon, value = need.partition(":")
+    if not colon:
+        return f"'{kind}:' needs a value" if kind in NEEDS and kind != "lldb" else None
+    if kind not in NEEDS:
+        return f"no such kind of need: it is one of {', '.join(f'{name}:' for name in NEEDS)}"
+    known = {"os": SYSTEMS, "arch": ARCHITECTURES, "lldb": ("python",)}.get(kind)
+    if known and any(each not in known for each in value.split("|")):
+        return f"'{kind}:' takes {', '.join(known)}"
+    return None if value else f"'{kind}:' needs a value"
 
 
 def missing(requirements):
@@ -2784,6 +2810,7 @@ def main(argv):
             raise
 
     passed = failed = skipped = blessed = 0
+    reasons = {}  # why cases were skipped, and how many for each
     for test in tests:
         several = len(cases[test]) > 1 or any(c.name != os.path.splitext(os.path.basename(test))[0] for c in cases[test])
         expected = read_expected(test, several) or {}
@@ -2795,6 +2822,7 @@ def main(argv):
             key = case.name if several else None
             if result.skipped:
                 skipped += 1
+                reasons[result.skipped] = reasons.get(result.skipped, 0) + 1
                 if verbose:
                     print(f"skip {case.id}: {result.skipped}")
                 continue
@@ -2837,6 +2865,8 @@ def main(argv):
         with open(record, "w", encoding="utf-8", newline="\n") as f:
             f.writelines(f"{spent:.1f} {test}\n" for test, spent in sorted(seconds.items(), key=lambda t: -t[1]))
 
+    for reason, count in sorted(reasons.items(), key=lambda r: (-r[1], r[0])):
+        print(f"{count} skipped: {reason}")
     summary = f"{passed} passed, {failed} failed, {skipped} skipped"
     if bless:
         summary += f", {blessed} expected outputs written"

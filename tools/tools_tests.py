@@ -10,7 +10,8 @@ on; how tools/compiler-tests.py sends a console event; how tools/spelling/ respe
 a branch's commits; what tools/conformance/grpc/run.py makes of a client that ends early; what
 tools/conformance/otel/run.py reads of a collector's log; what
 tools/conformance/http/run.py makes of a report with nothing in it; which events
-tools/conformance/clef/run.py takes for its own;
+tools/conformance/clef/run.py takes for its own; which generators
+tools/conformance/random/run.py passes;
 what tools/conformance/compression/run.py makes of a compressor that fails, and
 of a file whose bytes no command says, and
 the conformance scripts of data that is not there;
@@ -38,6 +39,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -843,6 +845,69 @@ class EventsSeqHasAlready(unittest.TestCase):
     def test_as_many_must_come_back_as_were_sent(self):
         self.assertEqual(self.run_once(lambda events: events[:2])[0], 1)
         self.assertEqual(self.run_once(lambda events: [*events, events[0]])[0], 1)
+
+
+class AGeneratorThatWasNotTested(unittest.TestCase):
+    """#6102: conformance/random/run.py with stand-ins: a program that streams
+    without end, or not at all, and a PractRand that reads some of it."""
+
+    PROGRAM = """
+import sys
+if sys.argv[1] == "floats":
+    sys.exit("no floats")
+while True:
+    sys.stdout.buffer.write(bytes(65536))
+"""
+    # It reads 1 MB, or what there is, and says a report of the size given.
+    PRACTRAND = """
+import sys
+read = len(sys.stdin.buffer.read(1 << 20))
+print("rng=RNG_stdin64, seed=unknown\\nlength= 512 megabytes (2^29 bytes), time= 1 seconds\\n  no anomalies")
+print("length= SAID, time= 2 seconds\\n  no anomalies" if read else "length= 0 bytes")
+"""
+
+    def run_script(self, *arguments, said="1 gigabyte (2^30 bytes)"):
+        random, output = load("conformance/random/run.py"), io.StringIO()
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(random, "build", lambda _: "program"),
+            mock.patch.object(sys, "argv", ["run.py", "RNG_test", *arguments]),
+            contextlib.redirect_stdout(output), contextlib.redirect_stderr(output),
+            self.assertRaises(SystemExit) as end,
+        ):
+            sources = {"program": self.PROGRAM, "RNG_test": self.PRACTRAND.replace("SAID", said)}
+            for name, source in sources.items():
+                pathlib.Path(directory, name + ".py").write_text(source, encoding="utf-8")
+
+            def standing_in(real):
+                return lambda command, **options: real([sys.executable, "-I", os.path.join(directory, pathlib.Path(command[0]).name + ".py"), *command[1:]], **options)
+
+            # Of the script alone: `run` starts what it runs by the real `Popen`.
+            its_own = types.SimpleNamespace(**{**vars(subprocess), "Popen": standing_in(subprocess.Popen), "run": standing_in(subprocess.run)})
+            with mock.patch.object(random, "subprocess", its_own):
+                random.main()
+        return end.exception.code, output.getvalue()
+
+    def test_one_tested_to_the_size_asked_for_passes(self):
+        code, said = self.run_script("--size", "1GB", "pcg64")
+        self.assertEqual(code, 0, said)
+        self.assertRegex(said, r"pcg64 +1 passed +0 failed")
+
+    def test_a_program_that_ended_first_fails_with_what_it_said(self):
+        code, said = self.run_script("--size", "1GB", "floats")
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL floats: the program ended with 1 before PractRand did, saying: no floats", said)
+
+    def test_a_report_of_another_size_fails(self):
+        code, said = self.run_script("--size", "8GB", "pcg64")
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL pcg64: the last result is of 1073741824 bytes, not 8589934592", said)
+
+    def test_a_name_there_is_not_is_refused(self):
+        for arguments, why in ((["pcg64", "pgc64"], "no generator 'pgc64'"), (["--size", "much", "pcg64"], "'much' is no size")):
+            code, said = self.run_script(*arguments)
+            self.assertEqual(code, 2)
+            self.assertIn(why, said)
 
 
 class AnHttpReportWithNothingInIt(unittest.TestCase):

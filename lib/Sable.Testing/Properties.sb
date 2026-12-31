@@ -118,15 +118,22 @@ public async fn forAll<T: Arbitrary>(cases: Int = 100, maxHeapGrowth: Int? = non
 /// generator makes. (Several values are a 'zip' of their generators.)
 public async fn forAll<T>(_ generator: Gen<T>, cases: Int = 100, maxHeapGrowth: Int? = none, file: String = #file, line: Int = #line, _ body: @escaping async (T) throws -> Void) {
     let property = PropertyRun(cases, maxHeapGrowth, file, line)
-    property.begin()
-    while let choices = property.nextCase() {
+    let trial: async (Choices) -> Void = { choices in
         let value = generator.make(choices)
         property.arguments = { described(value) }
         if !choices.isRejected {
             await property.checkLater { try await body(value) }
         }
+    }
 
+    property.begin()
+    while let choices = property.nextCase() {
+        await trial(choices)
         property.endCase(choices, retry: none)
+    }
+
+    if let failing = property.unexplained {
+        await property.explain(failing, trial)
     }
 
     property.end()
@@ -169,6 +176,10 @@ final class PropertyRun {
     var failedBefore: Int
     var isDone: Bool
 
+    // The case that failed, where what fails of it is still to be said: an
+    // async body's, which could be tried in no other process.
+    var unexplained: Drawn?
+
     // Whether a case ended as the test's own task was canceled.
     var isCanceled: Bool
 
@@ -199,6 +210,7 @@ final class PropertyRun {
         steps = 0
         failedBefore = 0
         isDone = false
+        unexplained = none
         isCanceled = false
         isReplay = TestState.role.hasPrefix("property:\(number):")
         hookBefore = none
@@ -370,6 +382,7 @@ final class PropertyRun {
             // An async body is run again where it can be waited for.
             if !shrinkInProcesses(drawn(choices)) {
                 report(firstSeen, 0)
+                unexplained = drawn(choices)
             }
 
             return
@@ -410,7 +423,23 @@ final class PropertyRun {
         if failedAgain {
             TestFailures.show { _ = retry(shrinker.best) }
         } else {
-            Runtime.writeError("    it held when it was run again: it depends on something besides its arguments\n")
+            sayHeld()
+        }
+    }
+
+    fn sayHeld() {
+        Runtime.writeError("    it held when it was run again: it depends on something besides its arguments\n")
+    }
+
+    // Runs the case that failed, as an async body's, once more to say what
+    // fails of it.
+    async fn explain(_ failing: Drawn, _ trial: async (Choices) -> Void) {
+        let again = Choices(replaying: failing.choices, size: size)
+        current = again
+        let before = TestState.failed.load()
+        await TestFailures.show { await trial(again) }
+        if TestState.failed.load() == before && !isCanceled {
+            sayHeld()
         }
     }
 

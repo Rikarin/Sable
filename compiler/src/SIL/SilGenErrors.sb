@@ -643,9 +643,11 @@ extension SilGen {
     /// two. 'given' and 'wanted' are the two types as their metadata has them
     /// (metadataType), which tell one '@flags' enum from another (#2119).
     ///
-    /// 'caught': a case of the error's union that 'wanted' has not was taken
-    /// by a 'catch' before this, and is never here.
-    public fn convertError(_ function: SilFunction, _ block: inout SilBlock, _ error: SilValue, from given: SilType, _ wanted: SilType, caught: Bool = false) -> SilValue? {
+    /// 'narrowing': the error is known to be a 'wanted', though its type says
+    /// that it may be more: what a 'catch' before this took, or what the
+    /// signature of a 'rethrows' function allows and its arguments throw not.
+    /// A case that can be no 'wanted' is never here.
+    public fn convertError(_ function: SilFunction, _ block: inout SilBlock, _ error: SilValue, from given: SilType, _ wanted: SilType, narrowing: Bool = false) -> SilValue? {
         let from = error.type
         let to = FlagsType.stored(wanted)
         if given == wanted || from == to && isUnion(from) {
@@ -664,7 +666,7 @@ extension SilGen {
                 let payloadType = unionType.cases[i].payload!
                 let payload = target.addArgument(payloadType, guaranteed: !payloadType.isTrivial)
                 targets.append((caseIndex: i, target: target))
-                if caught && !left.contains(where: { $0 == held[i] }) {
+                if narrowing && !left.contains(where: { self.mayBeError(held[i], $0) }) {
                     _ = target.append(UnreachableInst())
                     continue
                 }
@@ -684,7 +686,7 @@ extension SilGen {
                 }
 
                 var current = target
-                guard let converted = convertError(function, &current, owned, from: held[i], wanted) else {
+                guard let converted = convertError(function, &current, owned, from: held[i], wanted, narrowing: narrowing) else {
                     return none
                 }
 
@@ -694,6 +696,19 @@ extension SilGen {
             _ = block.append(SwitchEnumInst(error, targets, none))
             block = joined
             return result
+        }
+
+        // One of a type that says less than 'wanted' does is asked which of
+        // those it is, as one out of 'any Error' is.
+        if narrowing, given != anyErrorType(), wanted != anyErrorType() {
+            let left = isUnion(to) ? SilGen.errorCases(wanted) : [wanted]
+            if !left.contains(where: { self.isErrorOf(given, $0) }), left.contains(where: { self.mayBeError(given, $0) }) {
+                guard let boxed = convertError(function, &block, error, from: given, anyErrorType()) else {
+                    return none
+                }
+
+                return convertError(function, &block, boxed, from: anyErrorType(), wanted)
+            }
         }
 
         // Into a union with a case for it.
@@ -790,9 +805,16 @@ extension SilGen {
         // or as the one type it must be.
         if from == anyError {
             var cases: SilType[] = []
+            var protocols: SilType[] = []
             if isUnion(to) {
-                // A class before one it derives from, which its objects are too.
+                // A class before one it derives from, which its objects are too,
+                // and an 'any P' after every type of its own.
                 for payload in SilGen.errorCases(wanted) {
+                    if isExistentialLayout(payload) {
+                        protocols.append(payload)
+                        continue
+                    }
+
                     let above = cases.firstIndex(where: { c in
                         if let derived = payload as? ClassType, let base = c as? ClassType {
                             return derived.isSubclassOf(base)
@@ -826,6 +848,29 @@ extension SilGen {
                 block = no
             }
 
+            for each in protocols {
+                guard let target = types.firstType(loweredTo: each), let cast = errorExistentialCast(target, errorPlace), let optional = cast.type.result as? EnumType else {
+                    return none
+                }
+
+                let asked = block.append(ApplyInst(block.append(FunctionRefInst(cast.name, cast.type)), optional, [errorAsBox(block, error)]))
+                let present = function.addBlock()
+                let unlike = function.addBlock()
+                let payload = present.addArgument(each, guaranteed: true)
+                _ = block.append(SwitchEnumInst(asked, [(caseIndex: optional.caseIndex("Some"), target: present)], unlike))
+                let own = present.append(CopyValueInst(payload))
+                _ = present.append(DestroyValueInst(asked))
+                _ = present.append(DestroyValueInst(error))
+                var current = present
+                guard let converted = convertError(function, &current, own, from: each, wanted) else {
+                    return none
+                }
+
+                _ = current.append(BranchInst(joined, [converted]))
+                _ = unlike.append(DestroyValueInst(asked))
+                block = unlike
+            }
+
             _ = block.append(CondFailInst(block.append(IntegerLiteralInst(.bool, 1)), "an error that is not \(to.description)"))
             _ = block.append(UnreachableInst())
             block = joined
@@ -834,6 +879,24 @@ extension SilGen {
 
         return none
     }
+
+    /// Whether an error of the type is surely one of 'wanted', a type that is
+    /// no union: the same, or a class that derives from it.
+    fn isErrorOf(_ given: SilType, _ wanted: SilType) -> Bool {
+        if given == wanted {
+            return true
+        }
+
+        guard let object = given as? ClassType, let base = wanted as? ClassType else {
+            return false
+        }
+
+        return object.isSubclassOf(base)
+    }
+
+    /// Whether an error of the type may be one of 'wanted', a type that is no
+    /// union: one of it, of a class above it, or any that conforms.
+    fn mayBeError(_ given: SilType, _ wanted: SilType) -> Bool => isErrorOf(given, wanted) || isErrorOf(wanted, given) || given == anyErrorType() || isExistentialLayout(given)
 
     /// An owned error, 'described' as its metadata has it, as the existential
     /// of a protocol it conforms to: the box, the type's metadata and its

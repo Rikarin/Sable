@@ -3762,7 +3762,12 @@ leave as `throw` does: `case .Some(let r) => return r` is `=> { return r }`.
   `try each(xs) { try body($0) }`, and `throw` on the error a `catch` was given
   by a `do` where nothing else that threw is left for it. An error of the
   function's own it catches itself: one that a `catch` of the `do` takes for
-  certain, by its type, does not leave. `rethrows(E)`
+  certain, by its type, does not leave. What a call of it throws is what the
+  closures it is given throw, and nothing of what the parameters could: over
+  parameters that throw `any Fault` and `B`, one given a closure that throws `B`
+  and one that throws nothing throws `B`. An error type beside a protocol it
+  conforms to stays in the union, `B | any Fault`: a `B` is thrown as the `B`,
+  and any other `Fault` as the `any Fault`. `rethrows(E)`
   throws E as well: a Sequence algorithm is `rethrows(Failure)`, throwing what
   its closures throw and what going through the sequence throws, so over an
   array with closures that cannot throw it needs no `try`.

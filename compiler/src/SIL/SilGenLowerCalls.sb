@@ -812,7 +812,7 @@ extension FunctionLowering {
             _ = emit(StoreInst(emit(IntegerLiteralInst(.bool, 1)), made, .Assign))
         }
 
-        let invoked = invoke(code, type, arguments, &borrows, call.syntax, throwing: callee.thrownType.map({ call.substitution.apply($0) }), cannotThrow: cannotThrow, hopBack: back, errorSlot: errorSlot, lent: lentArguments, reads: readArguments, outs: outArguments)
+        let invoked = invoke(code, type, arguments, &borrows, call.syntax, throwing: callee.thrownType.map({ call.substitution.apply($0) }), cannotThrow: cannotThrow, rethrowing: call, hopBack: back, errorSlot: errorSlot, lent: lentArguments, reads: readArguments, outs: outArguments)
         if let written = genericOutPlace {
             return shareWritten(takeOut(invoked, written.slot), back)
         }
@@ -1099,7 +1099,7 @@ extension FunctionLowering {
     /// 'throwing': the type of the error it throws.
     fn invoke(
         _ reference: SilValue, _ type: FunctionType, _ arguments: SilValue[], _ borrows: inout SilValue[], _ at: SyntaxNode, throwing: TypeSymbol? = none, cannotThrow: Bool = false,
-        hopBack back: SilValue? = none, errorSlot: AllocStackInst? = none, lent lentGiven: Int[] = [],
+        rethrowing call: BoundCall? = none, hopBack back: SilValue? = none, errorSlot: AllocStackInst? = none, lent lentGiven: Int[] = [],
         reads readOnly: Int[] = [], outs: Int[] = []
     ) -> SilValue? {
         beginAccesses(borrows, of: at)
@@ -1182,6 +1182,8 @@ extension FunctionLowering {
         } else if let slot = errorSlot {
             // An error written where it was told, of a type known here: taken from there.
             routeError(shareWritten(emit(LoadInst(slot, slot.elementType.isTrivial ? .Trivial : .Take)), back)!, throwing, at)
+        } else if let rethrowing = call, let (narrowed, only) = rethrown(rethrowing, error, throwing) {
+            routeError(narrowed, only, at)
         } else {
             routeError(error, throwing, at)
         }
@@ -1713,7 +1715,7 @@ extension FunctionLowering {
             _ = unhold(each)
         }
 
-        return invoke(code, type, passed, &borrows, at.syntax, throwing: requirement?.thrownType, cannotThrow: rethrowsNothing(at, requirement), hopBack: back, lent: lentIndices, outs: outIndices)
+        return invoke(code, type, passed, &borrows, at.syntax, throwing: requirement?.thrownType, cannotThrow: rethrowsNothing(at, requirement), rethrowing: at as? BoundCall, hopBack: back, lent: lentIndices, outs: outIndices)
     }
 
     /// Whether a requirement's last parameter is variadic and the call
@@ -1749,6 +1751,34 @@ extension FunctionLowering {
         let list = hold(made)
         borrows.append(list)
         return list
+    }
+
+    /// The error of a call of a 'rethrows' function as what its arguments
+    /// throw, where the function's signature allows more and a handler here
+    /// takes another type: the binder checked that what the arguments throw
+    /// goes there. None where nothing is to change.
+    fn rethrown(_ call: BoundCall, _ error: SilValue, _ throwing: TypeSymbol?) -> (error: SilValue, type: TypeSymbol)? {
+        guard call.function.isRethrows, let allowed = throwing, let handled = handlers.isEmpty ? function.type.thrown : handlers[handlers.count - 1].type, handled != error.type else {
+            return none
+        }
+
+        var thrown: TypeSymbol? = none
+        for each in [FunctionLowering.rethrownBy(call), call.function.rethrownAlso] {
+            if let one = each {
+                let known = sub(call.substitution.apply(one))
+                if !throwsNothing(known) {
+                    thrown = TypeBinder.errorUnion(thrown, known)
+                }
+            }
+        }
+
+        guard let only = thrown, !only.equals(sub(allowed)), let wanted = lowerType(only), wanted != error.type, !SilType.mentionsOpaque(wanted), !SilGen.isMoveOnly(error.type), var block = current,
+            let narrowed = generator.convertError(function, &block, owned(error), from: errorKind(allowed, error.type), errorKind(only, wanted), narrowing: true) else {
+            return none
+        }
+
+        current = block
+        return (error: narrowed, type: only)
     }
 
     /// Whether a call of a 'rethrows' requirement throws nothing, as it is

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Restarting the language server while it starts leaves no second one running.
 - The extension's commands work while the language server starts, and where it did not start before
   the message about it is closed.
 - `build`, `check`, `test` and `bench` tasks take variables (`${input:filter}`) in their `args` and

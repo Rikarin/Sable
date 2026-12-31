@@ -182,6 +182,71 @@ test("activation is done though the server does not start, and its message is no
   assert.ok(slow.recorded.commands.has("sable.restartServer"));
 });
 
+test("restarts, during a start and at once, end with one server and the same watchers", async () => {
+  const { modules, recorded, languageclient } = load({ folders: [tree({})] });
+  // Each start is held until the test lets it go.
+  const held = [];
+  const { start, stop } = languageclient.LanguageClient.prototype;
+  languageclient.LanguageClient.prototype.start = function () {
+    return new Promise((resolve, reject) => held.push({ go: () => resolve(start.call(this)), fail: reject }));
+  };
+  // As the real client: one that does not run cannot be stopped.
+  languageclient.LanguageClient.prototype.stop = async function () {
+    assert.ok(this.isRunning(), "stopped while it does not run");
+    await stop.call(this);
+  };
+  const running = () => recorded.clients.filter((c) => c.isRunning());
+  const watchers = () => recorded.watchers.filter((w) => w.glob !== "**/{package.sb,workspace.sb,sable.lock}").length;
+  const ctx = context(os.tmpdir());
+  await modules.extension.activate(ctx);
+  await until(() => held.length === 1);
+  const before = watchers();
+
+  // Restarted while it starts: it is stopped once it runs, and another started.
+  const restarted = modules.client.restart(ctx);
+  assert.equal(recorded.clients.length, 1);
+  held[0].go();
+  await until(() => held.length === 2);
+  assert.equal(running().length, 0);
+  held[1].go();
+  await restarted;
+  assert.deepEqual(running(), [recorded.clients[1]]);
+  assert.equal(modules.client.running(), recorded.clients[1]);
+  assert.equal(modules.status.shown().state, "running");
+
+  // Three at once: one server more.
+  const all = Promise.all([modules.client.restart(ctx), modules.client.restart(ctx), modules.client.restart(ctx)]);
+  await until(() => held.length === 3);
+  held[2].go();
+  await all;
+  assert.equal(recorded.clients.length, 3);
+  assert.deepEqual(running(), [recorded.clients[2]]);
+
+  // One that crashed is started again by the client itself: that start is waited for too.
+  const crashed = recorded.clients[2];
+  Object.assign(crashed, { running: false, state: 3 });
+  const over = modules.client.restart(ctx);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(recorded.clients.length, 3);
+  crashed.state = 2;
+  crashed.stateListeners.forEach((l) => l({ oldState: 3, newState: 2 }));
+  crashed.running = true;
+  await until(() => held.length === 4);
+  held[3].go();
+  await over;
+  assert.deepEqual(running(), [recorded.clients[3]]);
+
+  // A start that fails after it was told to stop says nothing.
+  const again = modules.client.restart(ctx);
+  await until(() => held.length === 5);
+  const ending = modules.extension.deactivate();
+  held[4].fail(new Error("gone"));
+  await Promise.all([again, ending]);
+  assert.deepEqual(running(), []);
+  assert.deepEqual(recorded.messages, []);
+  assert.equal(watchers(), before);
+});
+
 test("inlay hints and lints can be turned off, and the server turned off", async () => {
   const off = load({
     folders: [tree({})],

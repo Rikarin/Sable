@@ -13,6 +13,42 @@ const status = require("./status");
 /** @type {LanguageClient | undefined} */
 let client;
 
+/** The start of `client`, ended or not, however it ends. */
+let started = Promise.resolve();
+
+/** The end of every client stopped so far. */
+let ended = Promise.resolve();
+
+/** How often the client was told to stop. */
+let stops = 0;
+
+/**
+ * The watchers of the files, made once: a client listens to them and does
+ * not dispose them.
+ * @type {vscode.FileSystemWatcher[] | undefined}
+ */
+let watchers;
+
+/**
+ * Sources, and what decides how they are compiled: a manifest (package.sb,
+ * workspace.sb) or the lock file changing makes the server read the
+ * packages again. Of a folder that is deleted or renamed, VS Code says that
+ * alone, so whatever is made or goes is told, and of the rest only what
+ * changes.
+ * @param {vscode.ExtensionContext} context
+ */
+function fileEvents(context) {
+  if (!watchers) {
+    watchers = [
+      vscode.workspace.createFileSystemWatcher("**/{*.sb,sable.lock}", true, false, true),
+      vscode.workspace.createFileSystemWatcher("**/*", false, true, false),
+    ];
+    context.subscriptions.push(...watchers);
+  }
+
+  return watchers;
+}
+
 /** @param {vscode.ExtensionContext} context */
 async function start(context) {
   status.register(context);
@@ -23,7 +59,7 @@ async function start(context) {
 
   const command = sable.binary();
   const server = { command, args: ["lsp"], transport: TransportKind.stdio };
-  client = new LanguageClient(
+  const made = new LanguageClient(
     "sable",
     "Sable Language Server",
     { run: server, debug: server },
@@ -36,15 +72,7 @@ async function start(context) {
       // section of workspace/didChangeConfiguration, which it reads the same.
       initializationOptions: serverSettings(context),
       synchronize: {
-        // Sources, and what decides how they are compiled: a manifest
-        // (package.sb, workspace.sb) or the lock file changing makes the
-        // server read the packages again. Of a folder that is deleted or
-        // renamed, VS Code says that alone, so whatever is made or goes is
-        // told, and of the rest only what changes.
-        fileEvents: [
-          vscode.workspace.createFileSystemWatcher("**/{*.sb,sable.lock}", true, false, true),
-          vscode.workspace.createFileSystemWatcher("**/*", false, true, false),
-        ],
+        fileEvents: fileEvents(context),
         // The server's settings ('sable.diagnostics.*', hints and lints),
         // sent again whenever they change.
         configurationSection: "sable",
@@ -54,7 +82,14 @@ async function start(context) {
     },
   );
 
-  client.onDidChangeState(({ newState }) => {
+  client = made;
+  made.onDidChangeState(({ newState }) => {
+    // One told to stop says no more than that it has, and that only while
+    // no other is in its place.
+    if (client !== made && (client || newState !== State.Stopped)) {
+      return;
+    }
+
     switch (newState) {
       case State.Starting:
         status.set("starting", "The language server is starting");
@@ -64,8 +99,8 @@ async function start(context) {
         // The client is not running yet as the state changes.
         setImmediate(() => {
           targets.show();
-          if (client) {
-            build.learn(client);
+          if (client === made) {
+            build.learn(made);
           }
         });
         break;
@@ -75,9 +110,15 @@ async function start(context) {
     }
   });
 
+  const starting = made.start();
+  started = starting.catch(() => {});
   try {
-    await client.start();
+    await starting;
   } catch (error) {
+    if (client !== made) {
+      return;
+    }
+
     const message = error instanceof Error ? error.message : String(error);
     status.set("failed", `The language server did not start: ${message}`);
     void offerHelp(command);
@@ -127,18 +168,43 @@ function serverSettings(context) {
   };
 }
 
-async function stop() {
+/**
+ * Stops the server. One that is still starting cannot be stopped before it
+ * runs, so its start is waited for.
+ */
+function stop() {
+  stops += 1;
   const stopping = client;
+  const start = started;
   client = undefined;
-  if (stopping?.isRunning()) {
-    await stopping.stop();
+  if (stopping) {
+    ended = ended.then(async () => {
+      await start;
+      if (stopping.state === State.Starting) {
+        // The client starts one that crashed again by itself.
+        await new Promise((resolve) => stopping.onDidChangeState(({ newState }) => newState !== State.Starting && setImmediate(() => resolve(undefined))));
+      }
+
+      if (stopping.isRunning()) {
+        await stopping.stop();
+      }
+    }).catch((error) => sable.channel().appendLine(`stopping the language server failed: ${error instanceof Error ? error.message : String(error)}`));
   }
+
+  return ended;
 }
 
-/** @param {vscode.ExtensionContext} context */
+/**
+ * Of several restarts at once the last one starts the server.
+ * @param {vscode.ExtensionContext} context
+ */
 async function restart(context) {
-  await stop();
-  await start(context);
+  const stopped = stop();
+  const mine = stops;
+  await stopped;
+  if (mine === stops) {
+    await start(context);
+  }
 }
 
 /** The language client while the server runs. */

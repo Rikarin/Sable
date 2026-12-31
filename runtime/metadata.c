@@ -2330,9 +2330,11 @@ typedef struct SableFunctionInstance {
     int64_t count;                   // -1: of an image let go, never found again
     const SableTypeMetadata **parts; // the parameters, the result, then the error, if it throws
     int64_t thrown;
-    int64_t inouts;   // bit i: parameter i is inout
+    int64_t inouts;   // bit i: parameter i is inout; FUNCTION_ASYNC: it is async
     int64_t consumed; // bit i: parameter i is consuming
 } SableFunctionInstance;
+
+#define FUNCTION_ASYNC INT64_MIN // bit 63, which is no parameter's (FunctionEmitter's partMetadata)
 
 static SableFunctionInstance *function_instances;
 
@@ -2351,11 +2353,11 @@ static bool function_matches(const SableFunctionInstance *at, const SableTypeMet
     return true;
 }
 
-// '(A, inout B) throws(E) -> R', as TypeMetadata.functionName writes one.
+// 'async (A, inout B) throws(E) -> R', as TypeMetadata.functionName writes one.
 static char *function_name(int64_t count, const SableTypeMetadata *const *parts, int64_t thrown, int64_t inouts, int64_t consumed) {
     const char *result = name_of(parts[count]);
     const char *error = thrown != 0 ? name_of(parts[count + 1]) : "";
-    size_t length = strlen(result) + strlen(error) + 24;
+    size_t length = strlen(result) + strlen(error) + 32;
     for (int64_t i = 0; i < count; i++) {
         length += name_length(parts[i]) + 12;
     }
@@ -2365,15 +2367,15 @@ static char *function_name(int64_t count, const SableTypeMetadata *const *parts,
         sable_trap("out of memory");
     }
 
-    strcpy(name, "(");
+    strcpy(name, (inouts & FUNCTION_ASYNC) != 0 ? "async (" : "(");
     for (int64_t i = 0; i < count; i++) {
         if (i > 0) {
             strcat(name, ", ");
         }
 
-        if (i < 64 && (inouts & ((int64_t)1 << i)) != 0) {
+        if (i < 63 && (inouts & ((int64_t)1 << i)) != 0) {
             strcat(name, "inout ");
-        } else if (i < 64 && (consumed & ((int64_t)1 << i)) != 0) {
+        } else if (i < 63 && (consumed & ((int64_t)1 << i)) != 0) {
             strcat(name, "consuming ");
         }
 

@@ -812,3 +812,98 @@ fn main() {
 //@ source: a-structs-parts-of-bits-are-read-of-it-after-a-call-that-may-write-its-array
 //@ run: dump sil -O --function Test.helped --function Test.lent --function Test.nested --function Test.whole --function Test.chosen --function Test.named
 //@ view: grep ^sil @Test\.(helped|lent|nested|whole|chosen|named) |"array_get|destroy_addr|copy_value|load \[copy\]
+//=== an-elements-inline-arrays-are-read-of-its-bits-after-a-call-that-may-write-its-array
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #6562: an element with references and inline arrays of bits in it, of which
+// a borrow reads an entry and is lent whole as well ('both'), or which is no
+// binding but an argument, lent whole after a call that may write its array
+// ('passed'), held in registers too ('small'): its bits are copied as it is
+// read, and none of its references. 'kept' keeps the element, and 'named'
+// lends it to a function that reads a reference of it: each is a copy.
+module Test
+
+struct Style {
+    var grow: F32 = 1
+    var edges: F32[9] = F32[9](repeating: 0)
+    var written: U16 = 0
+    var rows: Int[] = []
+    var areas: String[] = []
+    var name: String = ""
+}
+
+struct Small {
+    var grow: F32 = 1
+    var written: U16 = 0
+    var rows: Int[] = []
+    var name: String = ""
+}
+
+final class Tree {
+    var styles: Style[] = []
+    var smalls: Small[] = []
+    var last: Style = Style()
+}
+
+@inline(never)
+fn padding(_ style: Style, _ index: Int, _ of: F32) -> F32 {
+    return style.written == 0 ? 0 : style.edges[index] * of + style.edges[index + 1]
+}
+
+@inline(never)
+fn weight(_ small: Small, _ of: F32) -> F32 => small.written == 0 ? 0 : small.grow * of
+
+@inline(never)
+fn label(_ style: Style, _ of: F32) -> String => "\(style.name) \(style.grow * of)"
+
+@inline(never)
+fn restyled(_ tree: Tree, _ index: Int) -> F32 {
+    tree.styles[index] = Style(grow: 50, edges: F32[9](repeating: 9), written: 0, rows: [index], name: "another \(index)")
+    tree.smalls[index] = Small(grow: 60, rows: [index], name: "another \(index)")
+    return 10
+}
+
+fn inset(_ style: Style, _ index: Int, _ of: F32) -> F32 {
+    return style.grow > 100 ? style.edges[index] : padding(style, index, of)
+}
+
+@inline(never)
+fn both(_ tree: Tree, _ index: Int) -> F32 {
+    let style = tree.styles[index]
+    let of = restyled(tree, index)
+    return inset(style, 1, of) + style.edges[2]
+}
+
+@inline(never)
+fn passed(_ tree: Tree, _ index: Int) -> F32 => padding(tree.styles[index], 3, restyled(tree, index))
+
+@inline(never)
+fn small(_ tree: Tree, _ index: Int) -> F32 => weight(tree.smalls[index], restyled(tree, index))
+
+@inline(never)
+fn kept(_ tree: Tree, _ index: Int) -> F32 {
+    let style = tree.styles[index]
+    let of = restyled(tree, index)
+    tree.last = style
+    return padding(style, 1, of)
+}
+
+@inline(never)
+fn named(_ tree: Tree, _ index: Int) -> String => label(tree.styles[index], restyled(tree, index))
+
+fn main() {
+    let tree = Tree()
+    for i in 0..<5 {
+        tree.styles.append(Style(grow: 3, edges: [0, 1, 2, 3, 4, 5, 6, 7, 8], written: 1, rows: [i], areas: ["area \(i)"], name: "style \(i)"))
+        tree.smalls.append(Small(grow: 4, written: 1, rows: [i], name: "small \(i)"))
+    }
+
+    for _ in 0..<2 {
+        print("\(both(tree, 0)) \(passed(tree, 1)) \(small(tree, 2)) \(kept(tree, 3)) \(tree.last.name) \(tree.last.areas) \(named(tree, 4))")
+    }
+}
+//=== an-elements-inline-arrays-are-read-of-its-bits-after-a-call-that-may-write-its-array-sil
+//@ source: an-elements-inline-arrays-are-read-of-its-bits-after-a-call-that-may-write-its-array
+//@ run: dump sil -O --function Test.both --function Test.passed --function Test.small --function Test.kept --function Test.named
+//@ view: grep ^sil @Test\.(both|passed|small|kept|named) |"array_get[a-z_]*".*\$Test|destroy_addr|destroy_value|copy_value|load \[copy\]

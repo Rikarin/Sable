@@ -191,6 +191,9 @@ A generator is given the declarations that carry its attribute:
 - functions at the top level of a file, and methods in a type or an
   extension.
 
+Those of its library's files are the package's own under `src/` and what its
+build script wrote (docs/05 §5.6), which the compiler compiles with them.
+
 A doc example's code is the body of a test function (`sable test --doc`), so
 what it declares is local, and a local declaration is given to no generator
 (S3093). A declaration with a generator's attribute that has its lines to

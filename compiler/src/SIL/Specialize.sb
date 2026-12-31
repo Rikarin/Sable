@@ -10,8 +10,7 @@ module Compiler.SIL
 // The copies made are 'copies' and the keys refused 'refused'. 'copyOf'
 // returns a tuple. SpecializedCopy's 'outSlot' is so named as 'out' is a
 // keyword. Clone takes closures that cannot throw: the operands and targets of
-// an instruction cloned are mapped first ('copyInstruction'), which throws. An
-// opaque type in a name is scanned for by hand ('replaceOpaqueInName').
+// an instruction cloned are mapped first ('copyInstruction'), which throws.
 
 import Compiler.Symbols
 import Sable.Collections
@@ -1285,7 +1284,7 @@ final class Specializer {
         if let tryApply = call as? TryApplyInst, tryApply.error.arguments.count == 1, let copyThrown = copy.type.thrown {
             let thrownArgument = tryApply.error.arguments[0]
             if thrownArgument.type != copyThrown
-                && !(thrownArgument.type is AddressType && copyThrown is AddressType && SilType.sameErasingOpaque(thrownArgument.type, copyThrown, opaqueOnly: true)) {
+                && !(thrownArgument.type is AddressType && copyThrown is AddressType && SilType.sameLayoutWhereOpaque(thrownArgument.type, copyThrown)) {
                 return false
             }
         }
@@ -1295,7 +1294,7 @@ final class Specializer {
                 return false
             }
 
-            if !SilType.sameErasingOpaque(copy.type.result, resultType, opaqueOnly: true) {
+            if !SilType.sameLayoutWhereOpaque(copy.type.result, resultType) {
                 return false
             }
         }
@@ -1490,7 +1489,7 @@ final class Specializer {
                 return SpecializerConversion({ _, _ in original })
             }
 
-            if argument.type is AddressType && SilType.sameErasingOpaque(argument.type, target, opaqueOnly: true) {
+            if argument.type is AddressType && SilType.sameLayoutWhereOpaque(argument.type, target) {
                 return SpecializerConversion({ _, _ in Specializer.insert(call.block!, call, Specializer.located(BuiltinInst("opaque_cast", target, [argument]), call.location)) })
             }
 
@@ -1586,7 +1585,7 @@ final class Specializer {
         }
 
         // A value seen as one naming a type parameter — an array of them — is the same bits seen as the type it is.
-        if SilType.mentionsOpaque(argument.type) && SilType.sameErasingOpaque(argument.type, target, opaqueOnly: true) {
+        if SilType.mentionsOpaque(argument.type) && SilType.sameLayoutWhereOpaque(argument.type, target) {
             return SpecializerConversion({ _, _ in Specializer.insert(call.block!, call, Specializer.located(BuiltinInst(owned ? "opaque_take_as" : "opaque_borrow_as", target, [argument]), call.location)) })
         }
 
@@ -2383,7 +2382,7 @@ final class SpecializedCopy {
         if let address = outAddress {
             _ = try emit(StoreInst(apply, address, .Init), call)
         } else {
-            let changes = SilType.mentionsOpaque(call.type) ? !SilType.sameErasingOpaque(call.type, copy.type.result, opaqueOnly: true) : call.type != copy.type.result
+            let changes = SilType.mentionsOpaque(call.type) ? !SilType.sameLayoutWhereOpaque(call.type, copy.type.result) : call.type != copy.type.result
             if changes {
                 throw SpecializeRefused("a call whose result changes type")
             }
@@ -2952,62 +2951,16 @@ final class SpecializedCopy {
         return none
     }
 
-    /// A character of the name an opaque type is written by in a type's name:
-    /// a letter, a digit, '_' or '.'.
-    static fn isOpaqueNameCharacter(_ c: Char) -> Bool {
-        let code = c.codePoint
-        return code >= 0x41 && code <= 0x5A || code >= 0x61 && code <= 0x7A || code >= 0x30 && code <= 0x39 || c == '_' || c == '.'
-    }
-
-    /// The name with each opaque type it names, as 'SilGen.sanitize' writes
-    /// '@opaque(T.Element)': '$opaque$T.Element$', replaced by the type it is,
-    /// sanitized.
+    /// The name with each opaque type it names, '$opaque$T.Element$',
+    /// replaced by the type it is, sanitized.
     fn replaceOpaqueInName(_ name: String, _ nominal: NominalType) throws(SpecializeRefused) -> String {
-        var chars: Char[] = []
-        for c in name {
-            chars.append(c)
-        }
-
-        let marker = ['$', 'o', 'p', 'a', 'q', 'u', 'e', '$']
-        var replaced = ""
-        var i = 0
-        while i < chars.count {
-            var matches = i + marker.count <= chars.count
-            if matches {
-                for k in 0..<marker.count {
-                    if chars[i + k] != marker[k] {
-                        matches = false
-                    }
-                }
+        return try SilType.replacingOpaque(name, SilType.opaqueMarker, "$") { opaque throws(SpecializeRefused) in
+            guard let type = associated(opaque) else {
+                throw SpecializeRefused("no type for $opaque$\(opaque)$ in \(nominal.description)")
             }
 
-            if matches {
-                var j = i + marker.count
-                while j < chars.count && SpecializedCopy.isOpaqueNameCharacter(chars[j]) {
-                    j += 1
-                }
-
-                if j > i + marker.count && j < chars.count && chars[j] == '$' {
-                    var group = ""
-                    for k in (i + marker.count)..<j {
-                        group += "\(chars[k])"
-                    }
-
-                    guard let type = associated(group) else {
-                        throw SpecializeRefused("no type for $opaque$\(group)$ in \(nominal.description)")
-                    }
-
-                    replaced += SilGen.sanitize(FlagsType.stored(type).description)
-                    i = j + 1
-                    continue
-                }
-            }
-
-            replaced += "\(chars[i])"
-            i += 1
+            return SilGen.sanitize(FlagsType.stored(type).description)
         }
-
-        return replaced
     }
 
     /// The name of the kind of a nominal type.

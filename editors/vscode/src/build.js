@@ -21,8 +21,8 @@ const sable = require("./sable");
 /** @type {vscode.DiagnosticCollection | undefined} */
 let collection;
 
-/** What each task's run listed, by its directory and command, so that the next run replaces it. */
-/** @type {Map<string, vscode.Uri[]>} */
+/** What each task's last run listed, by its directory and command, then by file: the next run replaces it, and no other task's. */
+/** @type {Map<string, Map<string, vscode.Diagnostic[]>>} */
 const listed = new Map();
 
 /** The codes only a build reports, as the server last said, or undefined before it has. */
@@ -127,15 +127,12 @@ function coveredByServer(found) {
 
 /**
  * Lists what a task's run found and the server does not, in place of what
- * the task's previous run listed.
+ * the task's previous run listed. A file that several tasks have something
+ * on shows what each has.
  * @param {string} key
  * @param {Found[]} found
  */
 function publish(key, found) {
-  for (const uri of listed.get(key) ?? []) {
-    collection?.delete(uri);
-  }
-
   /** @type {Map<string, vscode.Diagnostic[]>} */
   const byFile = new Map();
   for (const each of found) {
@@ -153,14 +150,34 @@ function publish(key, found) {
     byFile.set(each.file, [...(byFile.get(each.file) ?? []), diagnostic]);
   }
 
-  const uris = [];
-  for (const [file, diagnostics] of byFile) {
-    const uri = vscode.Uri.file(file);
-    collection?.set(uri, diagnostics);
-    uris.push(uri);
+  const files = new Set([...(listed.get(key)?.keys() ?? []), ...byFile.keys()]);
+  listed.set(key, byFile);
+  for (const file of files) {
+    const diagnostics = together(file);
+    if (diagnostics.length > 0) {
+      collection?.set(vscode.Uri.file(file), diagnostics);
+    } else {
+      collection?.delete(vscode.Uri.file(file));
+    }
+  }
+}
+
+/**
+ * What every task has on a file, each problem once: a build and a test run
+ * both compile the package.
+ * @param {string} file
+ */
+function together(file) {
+  /** @type {Map<string, vscode.Diagnostic>} */
+  const once = new Map();
+  for (const byFile of listed.values()) {
+    for (const diagnostic of byFile.get(file) ?? []) {
+      const { start } = diagnostic.range;
+      once.set(JSON.stringify([start.line, start.character, diagnostic.severity, diagnostic.code, diagnostic.message]), diagnostic);
+    }
   }
 
-  listed.set(key, uris);
+  return [...once.values()];
 }
 
 /** @param {string} severity */

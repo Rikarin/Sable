@@ -1926,3 +1926,20 @@ failed:
     ["warning", "S3300", "../elsewhere/lib.sb", "2", "9"],
   ]);
 });
+
+test("a task's run replaces what that task listed, and leaves what another listed in the same file", () => {
+  const { modules, recorded } = load({ folders: [] });
+  modules.build.register(context(os.tmpdir()));
+  const codes = () => [...(recorded.diagnostics.get("sable build").get(path.resolve("/w/lib.sb")) ?? [])].map((d) => d.code).sort();
+  const run = (key, ...found) => modules.build.publish(key, modules.build.parse(found.map((code) => `error[${code}]: wrong\n --> lib.sb:1:1\n`).join("\n"), "/w"));
+
+  run("build", "S7001", "S7002");
+  run("test", "S8001", "S7001");
+  assert.deepEqual(codes(), ["S7001", "S7002", "S8001"], "what both found is there once");
+  run("test");
+  assert.deepEqual(codes(), ["S7001", "S7002"]);
+  run("build", "S7003");
+  assert.deepEqual(codes(), ["S7003"]);
+  run("build");
+  assert.equal(recorded.diagnostics.get("sable build").size, 0);
+});

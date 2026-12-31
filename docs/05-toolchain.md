@@ -960,8 +960,10 @@ then twenty times as long as the least step that time moves in, where that is
 more than `--sample`: Windows's own moves in ticks of 15.6 ms, and is
 worked out from the processor's cycles on x64, a few microseconds fine (#4179).
 
-`--save-baseline <name>` keeps the samples, and `--baseline` compares with
-them. `--compare <git ref>` builds the benchmarks as they were at a commit
+`--save-baseline <name>` keeps the samples, in `target/bench/<name>.txt`
+(`--baseline-dir` for another directory; `feature/x` is in one of its own
+there), and `--baseline` compares with them. What ends in `.txt`, or is a path
+from a root, a drive, `./` or `../`, is a file itself, to both (#5983). `--compare <git ref>` builds the benchmarks as they were at a commit
 (`git archive`, so nothing of the working tree is touched) with this compiler,
 and `--job <name>=<words>` builds or runs them another way: a level,
 `--exclusivity=...`, `--profile-use=<file>` (the guesses a profile makes,

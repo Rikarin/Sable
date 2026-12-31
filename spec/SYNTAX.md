@@ -4726,7 +4726,10 @@ name of Sable's runtime or, in a program rather than a library, `main`
 same way — an integer type (`I128` and `U128` are clang's `__int128`), `F32`,
 `F64`, `Bool`, a `RawPtr`, a `@flags`
 enum (the integer it is), or a struct of those, which is passed as the
-platform's C passes the struct of the same fields (S3224). An inline array
+platform's C passes the struct of the same fields (S3224). An `@extern` function
+that does not return, as C's `exit` and `abort`, gives `Never`: nothing after a
+call of it runs, and should C return all the same, the program traps there. An
+inline array
 in a struct (C's `float color[4]`, `CFloat[4]`) is C's array there, and is
 passed as its elements: four floats are a homogeneous aggregate on arm64, two
 SSE eightbytes on x86-64. A union is bound as a struct of storage as large and

@@ -1038,6 +1038,7 @@ fn streamsResetForTheClientsFaultsEndTheConnection(_ fault: String) async {
     let handlers = Handlers()
     let running = await start(options) { _ in await handlers.handle() }
     let raw = await RawHttp2.connect(running.port)
+    await raw.send(Http2Frame(.settings, flags: Http2Frame.ack))
     var id = 1
     while id <= 21 {
         await raw.send(bytes: faulty(raw, id, fault))
@@ -1688,6 +1689,110 @@ async fn aStatusThatIsNotAFinalOneIsAnswered500(_ code: Int) {
     expect((await raw.response(1))?.0[":status"] == "500")
     await raw.send(raw.get(3))
     expect((await raw.response(3))?.1 == "ok")
+    raw.close()
+    await running.stop()
+}
+
+@test(arguments: [(0x7FFFFFFF, 0x7FFFFFFF, none), (0x80000000, 0x7FFFFFFF, "http2StreamWindow"), (0x7FFFFFFF, 0x80000000, "http2ConnectionWindow"),
+    (1, 65535, none), (0, 65535, "http2StreamWindow"), (1, 65534, "http2ConnectionWindow"), (-1, 65535, "http2StreamWindow")])
+async fn aWindowThatHttp2HasNotStopsTheServerFromStarting(_ stream: Int, _ connection: Int, _ refused: String?) throws {
+    var options = HttpServerOptions(endpoints: [.loopback(port: 0)])
+    options.limits.http2StreamWindow = stream
+    options.limits.http2ConnectionWindow = connection
+    if let name = refused {
+        let server = HttpServer(options: options) { _ in text("ok") }
+        do {
+            try await server.start(cancellation: .never)
+            expect(false)
+        } catch {
+            guard let known = error as? IoError, case .InvalidInput(let what) = known else {
+                throw error
+            }
+
+            expect(what.hasPrefix(name))
+        }
+
+        expect(server.addresses.isEmpty)
+        return
+    }
+
+    // What it says of them to a client.
+    let running = await start(options) { _ in text("ok") }
+    let raw = await RawHttp2.connect(running.port)
+    var settings = Http2Settings()
+    try settings.apply((await raw.next(.settings))!.payload)
+    expect(settings.initialWindowSize == stream)
+    if connection > 65535 {
+        let opened = (await raw.next(.windowUpdate))!
+        expect(opened.streamId == 0 && opened.payload == [0x7F, 0xFF, 0, 0])
+    }
+
+    raw.close()
+    await running.stop()
+}
+
+// RFC 9113 §6.5.3: a client that has not seen the server's SETTINGS holds to
+// HTTP/2's own window, and one that has to the server's, less what it sent.
+@test(timeout: .seconds(60))
+async fn aSmallWindowHoldsOnceTheClientHasAcknowledgedIt() {
+    var options = HttpServerOptions()
+    options.limits.http2StreamWindow = 1000
+    options.limits.http2ConnectionWindow = 65535
+    let gate = Gate()
+    let running = await start(options) { request in
+        if request.path != "/held" {
+            await gate.pass()
+        }
+
+        return text("\((try await request.body.bytes()).count)")
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    let post = { (path: String) in [":method", "POST", ":scheme", "http", ":path", path, ":authority", "a"] }
+    await raw.send(raw.headers(1, post("/"), end: false))
+    await sendData(raw, 1, 48_000, end: false)
+    await raw.send(Http2Frame(.settings, flags: Http2Frame.ack))
+    // The stream's window is under 0 now, and its end is of no bytes.
+    await raw.send(Http2Frame(.data, flags: Http2Frame.endStream, streamId: 1))
+    // One opened since has the server's window, and no more.
+    await raw.send(raw.headers(3, post("/"), end: false))
+    await sendData(raw, 3, 1000, end: true)
+    await raw.send(raw.headers(5, post("/held"), end: false))
+    await sendData(raw, 5, 1001, end: false)
+    let (stream, code) = require(await raw.reset())
+    expect(stream == 5 && code == .flowControlError)
+    gate.open()
+    // Either may be answered first.
+    var bodies: [Int: String] = [:]
+    while bodies.count < 2, let frame = await raw.next(.data) {
+        bodies[frame.streamId] = .fromUtf8Lossy(frame.payload)
+    }
+
+    expect(bodies[1] == "48000" && bodies[3] == "1000")
+    raw.close()
+    await running.stop()
+}
+
+// A stream the client opened first is held to the server's window too, once
+// it has acknowledged it, for what it sends from then on.
+@test(timeout: .seconds(60))
+async fn anAcknowledgedWindowHoldsForTheStreamsThereAre() {
+    var options = HttpServerOptions()
+    options.limits.http2StreamWindow = 1000
+    let gate = Gate()
+    let running = await start(options) { _ in
+        await gate.pass()
+        return text("ok")
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(raw.headers(1, [":method", "POST", ":scheme", "http", ":path", "/", ":authority", "a"], end: false))
+    await sendData(raw, 1, 600, end: false)
+    await raw.send(Http2Frame(.settings, flags: Http2Frame.ack))
+    await sendData(raw, 1, 401, end: false)
+    let (stream, code) = require(await raw.reset())
+    expect(stream == 1 && code == .flowControlError)
+    gate.open()
     raw.close()
     await running.stop()
 }

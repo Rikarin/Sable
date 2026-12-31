@@ -98,9 +98,13 @@ extension AsnReader {
     public mutating fn readString(_ kind: AsnStringKind = .Utf8, tag: AsnTag? = none) throws(AsnError) -> String {
         var value = try expectString(tag ?? kind.tag, kind.number)
         let octets = try text(&value, kind)
-        let string = try decodeText(octets, kind, value.contents)
-        at = value.end
-        return string
+        do {
+            let string = try decodeText(octets, kind, value.contents)
+            at = value.end
+            return string
+        } catch {
+            throw placed(error, value)
+        }
     }
 
     /// The bytes of text, as they are, whatever characters they may be.
@@ -126,6 +130,55 @@ extension AsnReader {
         }
 
         return try octets(&value)
+    }
+
+    // An error of a string's text, which has it `value.contents` before its
+    // place in the text: at the byte read, also of a string in pieces.
+    fn placed(_ error: AsnError, _ value: AsnElement) -> AsnError {
+        if !value.tag.isConstructed {
+            return error
+        }
+
+        return match error {
+            case .Malformed(let at, let reason)    => .Malformed(at: place(at - value.contents, in: value), reason: reason)
+            case .NotCanonical(let at, let reason) => .NotCanonical(at: place(at - value.contents, in: value), reason: reason)
+            case .OutOfRange(let at, let reason)   => .OutOfRange(at: place(at - value.contents, in: value), reason: reason)
+            case _                                 => error
+        }
+    }
+
+    // Where the byte with that place in a string is, of one whose pieces were
+    // put together; the end of the last piece, for its end. The pieces in
+    // pieces need no more than a look at each header in turn.
+    fn place(_ index: Int, in value: AsnElement) -> Int {
+        var walk = AsnReader(bytes, value.contents, value.contentsEnd, depth, [], rules, options)
+        var before = 0
+        var last = value.contents
+        while walk.at < walk.end {
+            if bytes[walk.at] == 0 {
+                // The two zero bytes that end a piece of an indefinite length.
+                walk.at += 2
+                continue
+            }
+
+            guard let piece = try? walk.head() else {
+                break
+            }
+
+            walk.at = piece.contents
+            if !piece.tag.isConstructed {
+                let size = piece.contentsEnd - piece.contents
+                if index < before + size {
+                    return piece.contents + index - before
+                }
+
+                before += size
+                last = size > 0 ? piece.contentsEnd : last
+                walk.at = piece.contentsEnd
+            }
+        }
+
+        return last
     }
 
     // A reader of the bytes of a string, the bytes read themselves when they

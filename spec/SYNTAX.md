@@ -2544,6 +2544,7 @@ case (0, _)                    // tuple with wildcard
 case .Circle(let r)            // union case with payload
 case .Rect(width: let w, _)    // union case, by label
 case Box<Int>.Full(let n)      // ... of a type named, a generic one too
+case Color.Red                 // ... of the value an optional or a union holds
 case Point { x: 0, y: let y }  // record pattern
 case let s as String           // type test with binding
 case is Drawable               // type test
@@ -2555,6 +2556,11 @@ case "a" | "b" | "c"           // string alternatives
 case crc32Kind                 // a value in scope, compared with '=='
 case (crc32Kind, let rest)     // ... anywhere a pattern goes
 ```
+
+A case with its type before it matches what a value of an optional or of a
+structural union holds, as `let c as Color` does: `case Color.Red` takes a
+`Color?` and a `Color | Int` that hold a `Red`, and counts as that value where a
+match is checked for what it leaves out.
 
 A label in a union case's pattern is the one its payload has at that place, or
 is left out: `case .Rect(height: let h, width: let w)` is an error (S2002), as

@@ -3318,8 +3318,10 @@ bound.
 - **Mixing.** `AudioMixer` adds voices — a sound at a gain, panned by equal
   power from mono into stereo, looped or not — into a block of frames. Its
   voices are made up front and `render` allocates nothing, so an audio
-  callback may call it; a voice's id is its slot and generation, so a
-  stopped voice's id never names the next. Same-channel voices are added
+  callback may call it, nor does it free: `play` and `stopAll` let go of
+  the sounds that ended. A voice's id is its slot and a number counted over
+  all mixers, so a stopped voice's id never names the next, nor one of
+  another mixer. Same-channel voices are added
   eight samples a step, `benchmarks/library/audio-mix` in under half .NET's
   time for the same loop.
 - **Output.** `AudioOutput` opens the default device for float frames and

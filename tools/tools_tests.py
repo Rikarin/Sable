@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests of the scripts that run the tests, with no `sable`: what
-tools/library-tests.py leaves out, and how it stops what hangs; and what
+tools/library-tests.py leaves out, how it stops what hangs, and what it makes
+of a unit with no tests; and what
 tools/conformance/drawing/run.py makes of a TIFF too large for its reader;
 what tools/affected-tests.py plans and runs; what
 tools/selfhost/baseline.py --hold compares, and what it takes no times of; which answers of a language server
@@ -125,6 +126,39 @@ class AUnitThatHangs(unittest.TestCase):
                 break
             time.sleep(0.1)
         self.assertFalse(runs(child))
+
+
+class AUnitWithNoTests(unittest.TestCase):
+    """#6021: `sable test` calls a run of no test ok, and so did the script."""
+
+    def ran(self, counts):
+        said = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+        with tempfile.TemporaryDirectory() as scratch:
+            sable = os.path.join(scratch, "sable.py")
+            with open(sable, "w", encoding="utf-8") as f:
+                f.write(f"print('running tests')\nprint('test result: ok. {counts}; finished in 119.10 µs')\n")
+            runner = " ".join(f"'{part}'" for part in (sys.executable, "-I", "-X", "utf8", sable))
+            with contextlib.redirect_stdout(said):
+                status = library_tests.main(["--sable", runner, "--modes", "doc", "Sable.Core"])
+        said.seek(0)
+        return status, said.read()
+
+    def test_it_fails_and_says_so(self):
+        for counts in ("0 passed; 0 failed; 0 filtered out", "0 passed; 0 failed; 12 filtered out"):
+            status, said = self.ran(counts)
+            self.assertEqual(status, 1)
+            self.assertIn("FAIL Sable.Core:doc", said)
+            self.assertIn("Sable.Core:doc has no tests", said)
+
+    def test_one_that_passed_or_skipped_a_test_does_not(self):
+        for counts in ("10 passed; 0 failed; 0 filtered out", "0 passed; 0 failed; 10 skipped; 0 filtered out"):
+            status, said = self.ran(counts)
+            self.assertEqual(status, 0, said)
+            self.assertIn("1 passed, 0 failed, 0 skipped of 1 units", said)
+
+    def test_nor_does_one_whose_tests_are_named_as_left_out(self):
+        with mock.patch.object(library_tests, "SKIPS", [("Sable.Core:doc", None, "a reason", ["aTest"])]):
+            self.assertEqual(self.ran("0 passed; 0 failed; 1 filtered out")[0], 0)
 
 
 class ATiffTooLargeForTheReader(unittest.TestCase):

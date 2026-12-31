@@ -17,7 +17,8 @@ Each unit is one `sable test` run (its tests side by side on the processors),
 one unit after another; one that takes over LIMIT seconds is stopped, with
 all it started, and has failed. `sable test` runs every test with the shared check
 on (SABLE_CHECK_SHARED=1, docs/02 §2.7), so no mode sets it. A unit that cannot run is skipped and named with its
-reason (SKIPS below), never passed in silence.
+reason (SKIPS below), never passed in silence: a unit whose run had no test
+at all, none passed and none skipped, has failed.
 
 Options:
     --sable <binary>  the `sable` that runs them (default: $SABLE, else
@@ -128,6 +129,14 @@ def command(sable, unit, timeout):
 def passed(status, out):
     # 'sable test' exits 0 only when no test failed; its last line says so.
     return status == 0 and re.search(r"^test result: ok\.", out, re.M) is not None
+
+
+def has_run(unit, out):
+    """Whether the unit's run had a test: one that passed, or that skipped
+    itself (skip(if:)), saying why. A unit whose tests SKIPS leaves out may
+    have none left. `sable test` calls a run of no test ok."""
+    said = "".join(re.findall(r"^test result: .*$", out, re.M))
+    return bool(skips(unit)) or any(int(count) for count in re.findall(r"(\d+) (?:passed|skipped)\b", said))
 
 
 def stop(process):
@@ -251,6 +260,9 @@ def main(argv):
         status, out = run_unit(command(runner, unit, timeout), env, LIMIT)
         spent = seconds[unit] = time.monotonic() - started
         ok = passed(status, out)
+        if ok and not has_run(unit, out):
+            ok = False
+            out = out.rstrip("\n") + f"\nlibrary-tests: {unit} has no tests: none passed and none was skipped (what is not run is named in SKIPS)\n"
         if not ok:
             failures.append(unit)
         # A failure's output in full; a pass's in a fold on CI, and what its

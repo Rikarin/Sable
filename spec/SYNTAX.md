@@ -2694,6 +2694,9 @@ literal or a range of literals of an integer type or of `Char` covers; one of
 another type, or with a named bound, covers nothing it can count,
 so a `match` on them needs a `default` or a `case let`.
 
+A string literal in a case also matches a `Substring` of that text, by its `==`
+with a `String`, which copies neither.
+
 ### `match` on multiple values
 
 ```sable

@@ -66,8 +66,10 @@ Use `:json-false' for off."
 (defconst sable--constants '("true" "false" "none" "self" "Self" "super")
   "Words that name a value.")
 
-(defconst sable--reserved '("macro" "trait" "impl" "become" "effect" "handler")
-  "Words reserved for later, which are errors today.")
+(defconst sable--reserved
+  '("typealias" "ref" "borrowing"
+    "trait" "impl" "become" "effect" "handler" "where_clause" "do_notation")
+  "Words reserved so that they are refused, or for later (spec/lexical.md §5).")
 
 (defconst sable--builtin-types
   '("Int" "UInt" "I8" "I16" "I32" "I64" "I128" "U8" "U16" "U32" "U64" "U128"
@@ -75,26 +77,74 @@ Use `:json-false' for off."
     "Bool" "Char" "String" "Never" "Void")
   "The built-in types.")
 
+(defun sable--name-p (word begin end)
+  "Whether WORD, from BEGIN to END, is a name there though a keyword elsewhere.
+It is one in backticks, after a `.' and as a label (spec/lexical.md §5), by the
+rules of `names' in the VS Code grammar."
+  (save-excursion
+    (goto-char begin)
+    (cond
+     ((eq (char-before) ?`) (eq (char-after end) ?`))
+     ((equal word "Self") nil)
+     ((eq (char-before) ?.)
+      (not (or (eq (char-before (1- begin)) ?.)
+               (member word '("init" "self" "none")))))
+     (t
+      (skip-chars-backward " \t")
+      (let ((starts (bolp))
+            (listed (memq (char-before) '(?\( ?,))))
+        (goto-char end)
+        (skip-chars-forward " \t")
+        (cond
+         ((eq (char-after) ?:)
+          (if starts
+              (not (equal word "default"))
+            (and listed (not (member word '("true" "false"))))))
+         ;; A parameter's label before its name: `in place: Int'.
+         ((and listed (> (point) end) (not (member word '("let" "var" "case"))))
+          (skip-chars-forward "A-Za-z0-9_")
+          (skip-chars-forward " \t")
+          (eq (char-after) ?:))))))))
+
+(defun sable--word-matcher (regexp)
+  "A font-lock matcher of REGEXP, whose first group is a word that is no name."
+  (lambda (limit)
+    (let ((found nil))
+      (while (and (not found) (re-search-forward regexp limit t))
+        (setq found (not (sable--name-p (match-string-no-properties 1) (match-beginning 1) (match-end 1)))))
+      found)))
+
 (defconst sable--font-lock-keywords
-  `((,(rx bol (* space) "#" (or "if" "elseif" "else" "endif" "error") word-end) . font-lock-preprocessor-face)
+  `((,(rx bol (* space) "#" (or "if" "elseif" "else" "endif" "error" "warning") word-end) . font-lock-preprocessor-face)
     (,(rx "@" (any alpha "_") (* (any alnum "_"))) . font-lock-preprocessor-face)
-    (,(regexp-opt sable--reserved 'symbols) . font-lock-warning-face)
-    (,(regexp-opt sable--keywords 'symbols) . font-lock-keyword-face)
-    (,(regexp-opt sable--constants 'symbols) . font-lock-constant-face)
+    (,(rx "///" (* space) "-" (* space)
+          (group (or (seq (any "Pp") "arameter" (? "s"))
+                     (seq (any "Rr") "eturns") (seq (any "Tt") "hrows") (seq (any "Nn") "ote")
+                     (seq (any "Ww") "arning") (seq (any "Pp") "recondition") (seq (any "Cc") "omplexity")))
+          symbol-end)
+     1 'font-lock-doc-markup-face prepend)
+    ;; Before the keywords: `fn default()' declares a name.
+    (,(rx symbol-start "fn" (+ space) (group (? "`") (any alpha "_") (* (any alnum "_")) (? "`")))
+     1 font-lock-function-name-face)
+    (,(sable--word-matcher (regexp-opt sable--reserved 'symbols)) . font-lock-warning-face)
+    (,(sable--word-matcher (regexp-opt sable--keywords 'symbols)) . font-lock-keyword-face)
+    (,(sable--word-matcher (regexp-opt sable--constants 'symbols)) . font-lock-constant-face)
     (,(regexp-opt sable--builtin-types 'symbols) . font-lock-type-face)
-    ;; An accessor's name, where an accessor begins: `get {', `set(v)', `get =>'.
-    (,(rx symbol-start (group (or "get" "set" "willSet" "didSet")) symbol-end (* space) (or "{" "(" "=>"))
+    ;; An accessor's name, where an accessor begins: `get {', `set(v) {', `get =>'.
+    (,(sable--word-matcher
+       (rx symbol-start (group (or "get" "set" "willSet" "didSet")) symbol-end (* space)
+           (? "(" (* space) (+ (any alnum "_")) (* space) ")" (* space)) (or "{" "=>")))
      1 font-lock-keyword-face)
     ;; A closure's parameters by position: `$0', `$1'.
     (,(rx "$" (+ digit)) . font-lock-variable-name-face)
-    (,(rx symbol-start "fn" (+ space) (group (? "`") (any alpha "_") (* (any alnum "_")) (? "`")))
-     1 font-lock-function-name-face)
     (,(rx symbol-start (or "struct" "class" "actor" "union" "enum" "protocol" "alias" "associatedtype" "extension")
           (+ space) (group (any alpha "_") (* (any alnum "_" "."))))
      1 font-lock-type-face)
     (,(rx symbol-start (or "let" "var" "const") (+ space) (group (any lower "_") (* (any alnum "_"))))
      1 font-lock-variable-name-face)
-    (,(rx symbol-start (or (seq "0x" (any hex) (* (any hex "_")))
+    (,(rx symbol-start (or (seq "0x" (any hex) (* (any hex "_"))
+                                (? (? "." (any hex) (* (any hex "_")))
+                                   (any "pP") (? (any "+-")) digit (* (any digit "_"))))
                            (seq "0b" (any "01") (* (any "01_")))
                            (seq "0o" (any "0-7") (* (any "0-7_")))
                            (seq digit (* (any digit "_"))
@@ -121,6 +171,66 @@ Use `:json-false' for off."
     (modify-syntax-entry ?# "'" table)
     table)
   "Syntax table for `sable-mode'.")
+
+;; ---- Strings --------------------------------------------------------------
+;;
+;; A syntax table has `"' alone.  Of a `"""' string and a raw one, `#"…"#' and
+;; `#"""…"""#', the first and the last character are string fences: a `"'
+;; between two fences is text.
+
+(defconst sable--string-start (rx (group (* "#")) (or (group "\"\"\"") "\""))
+  "What begins a string: its hashes, group 1, and three quotes, group 2.")
+
+(defun sable--propertize-string (begin from limit)
+  "Give the string that begins at BEGIN its syntax, from FROM to LIMIT at most.
+Point is left after its end, or at LIMIT where that is in it."
+  (goto-char begin)
+  (looking-at sable--string-start)
+  (let* ((hashes (match-string-no-properties 1))
+         (raw (not (string-empty-p hashes)))
+         ;; `#"""#' is the raw string of one `"'.
+         (long (and (match-beginning 2)
+                    (not (and raw (eq (char-after (match-end 0)) ?#)
+                              (save-excursion
+                                (goto-char (match-end 0))
+                                (looking-at-p hashes))))))
+         (from (max from (+ (match-end 1) (if long 3 1))))
+         (stop (if long limit (min limit (line-end-position))))
+         (end nil))
+    (goto-char from)
+    (if (not raw)
+        ;; A backslash and what it escapes are passed over together.
+        (while (and (not end) (re-search-forward "\\\\\\(?:.\\|\n\\)\\|\"\"\"" limit t))
+          (unless (eq (char-after (match-beginning 0)) ?\\)
+            (setq end (point))))
+      (setq end (search-forward (concat (if long "\"\"\"" "\"") hashes) stop t))
+      ;; One without an end ends with its line.
+      (when (and (not end) (not long) (< stop limit))
+        (setq end (1+ stop)))
+      ;; A backslash escapes nothing.
+      (goto-char from)
+      (while (search-forward "\\" (or end limit) t)
+        (put-text-property (1- (point)) (point) 'syntax-table (string-to-syntax "."))))
+    (when end
+      (put-text-property (1- end) end 'syntax-table (string-to-syntax "|")))
+    (goto-char (or end limit))))
+
+(defun sable--syntax-propertize (start end)
+  "Give the raw and the multi-line strings from START to END their syntax."
+  (let ((state (syntax-ppss start)))
+    (goto-char start)
+    ;; START is the beginning of a line, perhaps in such a string.
+    (when (eq (nth 3 state) t)
+      (sable--propertize-string (nth 8 state) start end))
+    (while (re-search-forward sable--string-start end t)
+      (let* ((begin (match-beginning 0))
+             (fenced (or (match-beginning 2) (> (match-end 1) begin)))
+             (state (save-excursion (syntax-ppss begin))))
+        (cond
+         ((or (nth 3 state) (nth 4 state)) (goto-char (1+ begin)))
+         (fenced
+          (put-text-property begin (1+ begin) 'syntax-table (string-to-syntax "|"))
+          (sable--propertize-string begin begin end)))))))
 
 (defun sable--doc-comment-face (state)
   "The face of a comment or string at STATE: `///' is documentation."
@@ -443,6 +553,7 @@ It is nil in a string or a comment, whose lines stay as they are."
   (setq-local indent-line-function #'sable-indent-line)
   (setq-local indent-region-function #'sable-indent-region)
   (setq-local electric-indent-chars (append "{}()[]" electric-indent-chars))
+  (setq-local syntax-propertize-function #'sable--syntax-propertize)
   (setq-local font-lock-defaults
               (list sable--font-lock-keywords nil nil nil nil
                     (cons 'font-lock-syntactic-face-function #'sable--doc-comment-face))))

@@ -145,6 +145,12 @@ const EXPECTATIONS = [
   ["    set(value) { x = value }", "set", "storage.type.accessor.sable"],
   ["    set { x = newValue }", "set", "storage.type.accessor.sable"],
   ["    let s = \"\\(x:08x)\"", "x", "meta.embedded.interpolation.sable"],
+  ["/// - parameter a: the first", " - parameter", "keyword.other.documentation.sable"],
+  ["/// - Returns: the sum", " - Returns", "keyword.other.documentation.sable"],
+  ["#warning(\"late\")", "#warning", "keyword.control.directive.diagnostic.sable"],
+  ["#warning(\"late\")", "late", "string.quoted.double.sable"],
+  ["let n = macro", "macro", undefined],
+  ["typealias Pair = (Int, Int)", "typealias", "invalid.illegal.reserved.sable"],
 ];
 
 async function main() {

@@ -19,8 +19,9 @@ syn case match
 syn keyword sableConditional if else guard match switch case default fallthrough
 syn keyword sableRepeat      while repeat for in break continue
 syn keyword sableFlow        return throw yield try catch await defer do where
-syn keyword sableStorage     fn let var const struct class actor union enum protocol extension alias associatedtype
-syn keyword sableStorage     init deinit subscript operator region
+syn keyword sableStorage     let var const init deinit subscript operator region
+syn keyword sableStorage     fn nextgroup=sableFunction skipwhite
+syn keyword sableStorage     struct class actor union enum protocol extension alias associatedtype nextgroup=sableTypeDecl skipwhite
 syn keyword sableInclude     module import
 syn keyword sableModifier    public private internal package static mutating nonmutating override open final abstract
 syn keyword sableModifier    required convenience lazy weak unowned async throws rethrows inout out consuming
@@ -29,7 +30,8 @@ syn keyword sableBoolean     true false
 syn keyword sableNone        none
 syn keyword sableSelf        self Self super
 syn keyword sableOperatorWord is as
-syn keyword sableReserved    macro trait impl become effect handler
+syn keyword sableReserved    typealias ref borrowing
+syn keyword sableReserved    trait impl become effect handler where_clause do_notation
 syn keyword sableBuiltinType Int UInt I8 I16 I32 I64 I128 U8 U16 U32 U64 U128 F16 F32 F64 Bool Char String Never Void
 
 " Where a keyword is a name (spec/lexical.md §5): after a '.', in backticks and
@@ -41,20 +43,22 @@ syn match sableLabelName contained "\<[a-z_]\w*"
 syn match sableLabel     "[(,]\s*\%(\%(true\|false\)\>\)\@![a-z_]\w*\ze\s*:" contains=sableLabelName
 syn match sableLabel     "[(,]\s*\%(\%(let\|var\|case\|_\)\>\)\@![a-z_]\w*\ze\s\+[a-z_]\w*\s*:" contains=sableLabelName
 
-" Declared names.
-syn match sableFunction "\<fn\s\+\zs`\?\h\w*`\?"
-syn match sableTypeDecl "\<\(struct\|class\|actor\|union\|enum\|protocol\|alias\|associatedtype\|extension\)\s\+\zs\h[A-Za-z0-9_.]*"
+" Declared names, each looked for after its keyword alone.
+syn match sableFunction contained "`\h\w*`\|\h\w*"
+syn match sableTypeDecl contained "\h[A-Za-z0-9_.]*"
 syn match sableType     "\<\u\w*\>"
 syn match sableAccessor "\<\(get\|set\|willSet\|didSet\)\>\ze\s*\((\s*\w\+\s*)\s*\)\=\({\|=>\)"
 syn match sableShorthand "\$\d\+"
 
 " Attributes and directives.
 syn match sableAttribute "@\h\w*"
-syn match sableDirective "^\s*#\(if\|elseif\|else\|endif\|error\)\>"
+syn match sableDirective "^\s*#\(if\|elseif\|else\|endif\|error\|warning\)\>"
 syn match sableShebang   "\%^#!.*$"
 
-" Numbers: hex, binary, octal, decimal and floats, '_' between digits.
+" Numbers: hex, binary, octal, decimal and floats, '_' between digits. A hex
+" float has its exponent: '0x1.8p3'.
 syn match sableNumber "\<0x\x[0-9A-Fa-f_]*\>"
+syn match sableNumber "\<0x\x[0-9A-Fa-f_]*\(\.\x[0-9A-Fa-f_]*\)\=[pP][+-]\=\d[0-9_]*\>"
 syn match sableNumber "\<0b[01][01_]*\>"
 syn match sableNumber "\<0o\o[0-7_]*\>"
 syn match sableNumber "\<\d[0-9_]*\(\.\d[0-9_]*\)\=\([eE][+-]\=\d[0-9_]*\)\=\>"
@@ -74,7 +78,7 @@ syn match  sableChar          "'\([^'\\]\|\\.\|\\u{\x\+}\)'"
 " Comments: '///' is documentation; block comments nest, and a '//' in one is
 " nothing, so they are a group of their own.
 syn keyword sableTodo contained TODO FIXME XXX NOTE
-syn match   sableDocKeyword contained "\(///\s*-\s*\)\@<=\(Parameters\=\|Returns\|Throws\|Note\|Warning\|Precondition\|Complexity\)\>"
+syn match   sableDocKeyword contained "\(///\s*-\s*\)\@<=\([Pp]arameters\=\|[Rr]eturns\|[Tt]hrows\|[Nn]ote\|[Ww]arning\|[Pp]recondition\|[Cc]omplexity\)\>"
 syn match   sableDocCode    contained "`[^`]*`"
 syn match   sableDocComment "///.*$" contains=sableTodo,sableDocKeyword,sableDocCode,@Spell
 syn match   sableComment    "//\(/\)\@!.*$" contains=sableTodo,@Spell

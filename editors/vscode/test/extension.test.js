@@ -2043,3 +2043,35 @@ test("the target's status item says that no server runs, and shows only the acti
   await recorded.clients[0].stop();
   await until(() => shown(recorded).text === "no target");
 });
+
+test("Explain shows a code's page as a document that is only read, the same one each time", async () => {
+  const root = tree({});
+  const calls = answering(root, {
+    explain: 'if (args[0] === "S3004") { console.log("# S3004\\n\\nNo conversion."); } else { console.error("error: no page"); process.exitCode = 1; }',
+  });
+  const { modules, recorded } = load({ folders: [root], settings: { "sable.path": process.execPath } });
+  const { run } = modules.sable;
+  modules.sable.run = (args, options) => run(args, { cwd: root, ...options });
+  await modules.extension.activate(context(root));
+
+  const explain = recorded.commands.get("sable.explain");
+  await explain("S3004");
+  await explain(" 3004 ");
+  const opened = recorded.executed.filter((e) => e.id === "markdown.showPreview").map((e) => e.args[0]);
+  assert.deepEqual(opened.map((uri) => [uri.scheme, uri.path]), [["sable-explain", "S3004.md"], ["sable-explain", "S3004.md"]]);
+  assert.deepEqual(recorded.untitled, [], "nothing to save");
+  const provider = recorded.contentProviders.get("sable-explain");
+  assert.equal(await provider.provideTextDocumentContent(opened[0]), "# S3004\n\nNo conversion.\n");
+  assert.equal(calls().length, 2);
+
+  await explain("S9999");
+  assert.match(recorded.messages.pop().text, /no page/);
+  assert.equal(recorded.executed.filter((e) => e.id === "markdown.showPreview").length, 2);
+
+  // One VS Code opens again in its next session is read from sable then.
+  const next = load({ folders: [root], settings: { "sable.path": process.execPath } });
+  const again = next.modules.sable.run;
+  next.modules.sable.run = (args, options) => again(args, { cwd: root, ...options });
+  await next.modules.extension.activate(context(root));
+  assert.match(await next.recorded.contentProviders.get("sable-explain").provideTextDocumentContent(opened[0]), /No conversion/);
+});

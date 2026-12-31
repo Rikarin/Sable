@@ -10,6 +10,12 @@ const client = require("./client");
 const tasks = require("./tasks");
 const { entryPoint } = require("./entryPoint");
 
+/** The scheme of the pages Explain opens: `sable-explain:S3004.md`. */
+const PAGES = "sable-explain";
+
+/** The pages read from sable, by code. @type {Map<string, string>} */
+const pages = new Map();
+
 /** @param {vscode.ExtensionContext} context */
 function register(context) {
   const command = (/** @type {string} */ id, /** @type {(...args: any[]) => any} */ handler) =>
@@ -29,6 +35,13 @@ function register(context) {
     showReferences(uri, position, locations));
 
   context.subscriptions.push(
+    vscode.workspace.registerTextDocumentContentProvider(PAGES, {
+      // A preview that VS Code opens again in a new session is read again.
+      provideTextDocumentContent: async (uri) => {
+        const code = path.basename(uri.path, ".md");
+        return pages.get(code) ?? (await page(code)).text;
+      },
+    }),
     vscode.languages.registerCodeLensProvider({ language: "sable" }, new MainLens()),
     vscode.languages.registerCodeActionsProvider({ language: "sable" }, new ExplainAction(), {
       providedCodeActionKinds: [vscode.CodeActionKind.QuickFix],
@@ -130,7 +143,22 @@ async function debug(uri) {
 }
 
 /**
- * Shows `sable explain <code>`'s page as rendered Markdown.
+ * What `sable explain <code>` prints: the code's page, or why there is none.
+ * @param {string} code
+ */
+async function page(code) {
+  const { code: exit, stdout, stderr } = await sable.run(["explain", code]);
+  if (exit !== 0) {
+    return { found: false, text: (stderr || stdout).trim() || `no page for ${code}` };
+  }
+
+  pages.set(code, stdout);
+  return { found: true, text: stdout };
+}
+
+/**
+ * Shows `sable explain <code>`'s page as rendered Markdown, a document that
+ * is only read: there is nothing to save, and one page for each code.
  * @param {string | undefined} code
  */
 async function explain(code) {
@@ -144,14 +172,14 @@ async function explain(code) {
   }
 
   try {
-    const { code: exit, stdout, stderr } = await sable.run(["explain", code.trim()]);
-    if (exit !== 0) {
-      vscode.window.showWarningMessage(`Sable: ${(stderr || stdout).trim() || `no page for ${code}`}`);
+    const known = `S${code.trim().replace(/^[sS]/, "")}`;
+    const { found, text } = await page(known);
+    if (!found) {
+      vscode.window.showWarningMessage(`Sable: ${text}`);
       return;
     }
 
-    const document = await vscode.workspace.openTextDocument({ language: "markdown", content: stdout });
-    await vscode.commands.executeCommand("markdown.showPreview", document.uri);
+    await vscode.commands.executeCommand("markdown.showPreview", vscode.Uri.parse(`${PAGES}:${known}.md`));
   } catch (error) {
     vscode.window.showErrorMessage(`Sable: ${error instanceof Error ? error.message : String(error)}`);
   }

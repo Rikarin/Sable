@@ -295,6 +295,9 @@ function create(world = {}) {
     // Tree views' data providers, by view id; quick picks, as each was shown.
     treeProviders: new Map(),
     quickPicks: [],
+    // Documents made without a file, and what gives those of a scheme of the extension's own.
+    untitled: [],
+    contentProviders: new Map(),
     // What was shown in an editor: each Uri.
     shown: [],
     // File system watchers: each has `fire(kind, uri)`, kind "change", "create" or "delete".
@@ -375,7 +378,12 @@ function create(world = {}) {
       return watcher;
     },
     saveAll: async () => true,
-    openTextDocument: async (options) => ({ uri: new Uri("untitled", "/explain"), ...options }),
+    openTextDocument: async (options) => {
+      const document = { uri: new Uri("untitled", "/Untitled-1"), ...options };
+      recorded.untitled.push(document);
+      return document;
+    },
+    registerTextDocumentContentProvider: (scheme, provider) => (recorded.contentProviders.set(scheme, provider), new Disposable(() => recorded.contentProviders.delete(scheme))),
   };
 
   // The user's answer to a message: `world.answer`'s, or none, as when it is dismissed.

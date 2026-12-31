@@ -3196,7 +3196,8 @@ B>() where R == (Int, A, B)` the second is called, of String and Bool.
 Written as an operator's operand, a leading dot names a member of the type the
 operator takes there beside the other operand: `deadline + .seconds(2)` and
 `deadline += .seconds(2)` add a Duration to an Instant, and `color == .Red`
-compares two of one type. Where the operator takes several types there, it is
+compares two of one type. So it does behind a prefix `-`, `+` or `~`, which
+gives what it takes: `deadline + -.seconds(2)`. Where the operator takes several types there, it is
 the one with such a member; where none has it, the error names them (S2002),
 and where more than one has it, the type has to be written (S3008).
 

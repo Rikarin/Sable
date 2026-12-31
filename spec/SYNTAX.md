@@ -2996,7 +2996,8 @@ A type known to conform is an `any P.Type`, for a protocol `P` that is not
 generic: what a `T.Type` of a conforming `T` converts to, and what a `Type` is
 cast to (`as?`, `as!`, `is`), the registry asked. It converts to `Type`, and to
 an `any Q.Type` of a protocol `P` refines, and is opened as a `Type` is, when
-the conformance is there to be found.
+the conformance is there to be found. `==` compares it as the `Type` it is with
+a metatype, a `Type` or another protocol's.
 
 ```sable
 if let zero = t as? any Zero.Type {

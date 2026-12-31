@@ -253,6 +253,13 @@ static int64_t hardware_counter(bool cycles);
 // counting while the machine sleeps; since 1970; and a wait of at least so
 // many.
 int64_t sable_time_monotonic(void);
+
+// So many nanoseconds from now, on that clock: the end of time where there is
+// no such moment.
+static inline int64_t time_after(int64_t nanoseconds) {
+    int64_t now = sable_time_monotonic();
+    return nanoseconds > INT64_MAX - now ? INT64_MAX : now + nanoseconds;
+}
 int64_t sable_time_suspending(void);
 int64_t sable_time_wall_clock(void);
 void sable_time_sleep(int64_t nanoseconds);

@@ -5058,21 +5058,18 @@ static void name_async_call(const AsyncCall *call, char *text, size_t size) {
     }
 }
 
-// The calls of a task, the innermost first, numbered from 'index': the next
-// number. A running task's innermost is where it is; the others are at the
-// await they were last suspended at.
-static int print_async_calls(const AsyncCall *calls, int count, int index, bool running) {
-    for (int i = 0; i < count; i++) {
-        char text[600];
-        name_async_call(&calls[i], text, sizeof text);
-        if ((running && i == 0) || calls[i].state <= 0) {
-            fprintf(stderr, "  %2d  %s\n", index++, text);
-        } else {
-            fprintf(stderr, "  %2d  %s, at await %lld\n", index++, text, (long long)calls[i].state);
-        }
-    }
+// A line for a call of a task, of that number. One that runs is where it is;
+// another is at the await it was last suspended at.
+enum { ASYNC_CALL_LINE = 660 };
 
-    return index;
+static void async_call_line(char line[ASYNC_CALL_LINE], const AsyncCall *call, int index, bool running) {
+    char text[600];
+    name_async_call(call, text, sizeof text);
+    if (running || call->state <= 0) {
+        snprintf(line, ASYNC_CALL_LINE, "  %2d  %s\n", index, text);
+    } else {
+        snprintf(line, ASYNC_CALL_LINE, "  %2d  %s, at await %lld\n", index, text, (long long)call->state);
+    }
 }
 
 // Where the program's tasks are, and how each is laid out: what a debugger's
@@ -5125,7 +5122,12 @@ static void print_task_backtrace(void) {
             fprintf(stderr, "  in the task that spawned it, waiting:\n");
         }
 
-        index = print_async_calls(calls, count, index, depth == 0);
+        for (int i = 0; i < count; i++) {
+            char line[ASYNC_CALL_LINE];
+            async_call_line(line, &calls[i], index++, depth == 0 && i == 0);
+            fputs(line, stderr);
+        }
+
         task = task->parent;
     }
 }

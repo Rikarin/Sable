@@ -174,7 +174,7 @@ typedef struct SableTask {
     struct LocalTask *local;         // a LocalExecutor's: its place there (executors.c); else NULL
     struct SableTask *next_injected, *previous_injected; // in an injection queue
     struct SableTask *next_mail;     // in an actor's inbox or queue
-    struct SableTask *waiters;       // tasks waiting for this one, through 'next_waiter'; WAITERS_DONE once it has finished
+    struct SableTask *waiters;       // tasks waiting for this one, the last to come first, through 'next_waiter'; WAITERS_DONE once it has finished
     struct SableWaitList *finish_list; // tasks waiting for this one until they are canceled; made for the first
     struct SableTask *next_waiter;   // there, or in a wait list, by when it parked
     union {
@@ -3055,8 +3055,14 @@ static void complete(SableTask *task) {
         if (waiters != NULL || task->held_actor) {
             // Whoever looks at it, having come from a waiter or an actor, is done.
             spin_lock(&hot.tree_lock);
-            for (SableTask *waiter = waiters; waiter != NULL; waiter = waiter->next_waiter) {
-                waiter->waiting_on = NULL;
+            // The first to wait goes on first: the list turned round.
+            SableTask *first = NULL;
+            while (waiters != NULL) {
+                SableTask *before = waiters->next_waiter;
+                waiters->waiting_on = NULL;
+                waiters->next_waiter = first;
+                first = waiters;
+                waiters = before;
             }
 
             spin_unlock(&hot.tree_lock);

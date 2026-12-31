@@ -13,10 +13,6 @@ const vscode = require("vscode");
 /** The workspace state's key. */
 const key = "sable.targets";
 
-/** The systems and architectures `#if os(...)` and `arch(...)` know. */
-const systems = ["macos", "linux", "windows", "wasi"];
-const architectures = ["arm64", "x86_64", "wasm32"];
-
 /** @type {vscode.ExtensionContext | undefined} */
 let saved;
 
@@ -26,7 +22,7 @@ let item;
 /**
  * @typedef {{ os?: string, arch?: string, symbols?: string[], features?: string[] }} Target
  * @typedef {{ package: string, name: string | null, os: string, arch: string, symbols: string[], features: string[],
- *   conditions: { symbols: string[], features: string[] } }} Analyzed
+ *   conditions: { symbols: string[], features: string[] }, systems?: { os: string, architectures: string[] }[] }} Analyzed
  */
 
 /**
@@ -88,7 +84,11 @@ function describe(found) {
   return `${found.os} ${found.arch}${conditions.length > 0 ? ` · ${conditions.join(", ")}` : ""}`;
 }
 
-/** Asks which target the active file's package is analyzed for, and keeps it. */
+/**
+ * Asks which target the active file's package is analyzed for, and keeps it.
+ * The systems and their architectures are those the server names; one that
+ * names none has this machine's to offer alone.
+ */
 async function choose() {
   const found = await analyzed();
   if (!found) {
@@ -96,18 +96,31 @@ async function choose() {
     return;
   }
 
-  const os = await vscode.window.showQuickPick(
-    systems.map((label) => ({ label, picked: label === found.os, description: label === found.os ? "current" : undefined })),
-    { title: `Analyze ${found.name ?? "the files in no package"} for which system?` },
-  );
+  const isChosen = stored(saved)[found.package] !== undefined;
+  const systems = found.systems ?? [{ os: found.os, architectures: [found.arch] }];
+  /** @type {{ label: string, description?: string, architectures?: string[] }[]} */
+  const offeredSystems = [
+    { label: "This machine (the default)", description: isChosen ? undefined : "current" },
+    ...systems.map((s) => ({ label: s.os, description: isChosen && s.os === found.os ? "current" : undefined, architectures: s.architectures })),
+  ];
+  const os = await vscode.window.showQuickPick(offeredSystems, { title: `Analyze ${found.name ?? "the files in no package"} for which system?` });
   if (!os) {
     return;
   }
 
-  const arch = await vscode.window.showQuickPick(
-    architectures.map((label) => ({ label, description: label === found.arch ? "current" : undefined })),
-    { title: "For which architecture?" },
-  );
+  if (!os.architectures) {
+    await set(found.package, undefined);
+    await show();
+    return;
+  }
+
+  // One that has a single architecture is not asked about.
+  const arch = os.architectures.length === 1
+    ? { label: os.architectures[0] }
+    : await vscode.window.showQuickPick(
+        os.architectures.map((label) => ({ label, description: label === found.arch ? "current" : undefined })),
+        { title: "For which architecture?" },
+      );
   if (!arch) {
     return;
   }
@@ -133,12 +146,17 @@ async function choose() {
 }
 
 /**
- * Keeps a package's target, and tells the server.
+ * Keeps a package's target, or forgets it, and tells the server.
  * @param {string} directory the package's directory's URI, `""` for the files in no package
- * @param {Target} target
+ * @param {Target | undefined} target undefined for the default
  */
 async function set(directory, target) {
-  const targets = { ...stored(saved), [directory]: target };
+  const targets = { ...stored(saved) };
+  delete targets[directory];
+  if (target) {
+    targets[directory] = target;
+  }
+
   await saved?.workspaceState.update(key, targets);
   const client = require("./client").running();
   await client?.sendNotification("workspace/didChangeConfiguration", { settings: { sable: { targets } } });

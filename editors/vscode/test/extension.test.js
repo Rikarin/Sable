@@ -394,20 +394,28 @@ test("the target a package is analyzed for is chosen, kept in the workspace's st
     symbols: [],
     features: ["default"],
     conditions: { symbols: ["TRACING"], features: ["quiet"] },
+    systems: [
+      { os: "macos", architectures: ["arm64", "x86_64"] },
+      { os: "windows", architectures: ["arm64", "x86_64"] },
+      { os: "browser", architectures: ["wasm32"] },
+    ],
   };
   const state = {};
   const picks = [];
+  const offers = [];
+  let wanted = ["windows", "x86_64"];
   const { modules, recorded } = load({
     folders: [tree({})],
     editor: editor(path.join(os.tmpdir(), "main.sb"), MAIN),
     answers: { "sable/target": () => analyzed },
     pick: (items, options) => {
       picks.push(options.title);
+      offers.push(items.map((i) => i.label));
       if (options.canPickMany) {
         return items.filter((i) => i.label === "TRACING");
       }
 
-      return items.find((i) => i.label === (picks.length === 1 ? "windows" : "x86_64"));
+      return items.find((i) => wanted.includes(i.label));
     },
   });
   await modules.extension.activate(context(os.tmpdir(), state));
@@ -423,10 +431,27 @@ test("the target a package is analyzed for is chosen, kept in the workspace's st
   assert.equal(target.text, "macos arm64 · feature(default)");
   assert.equal(target.detail, "package app");
 
+  // The systems are the server's, each with its own architectures; one that has one is not asked about.
+  assert.deepEqual(offers.slice(0, 2), [["This machine (the default)", "macos", "windows", "browser"], ["arm64", "x86_64"]]);
+  wanted = ["browser"];
+  picks.length = 0;
+  await recorded.commands.get("sable.chooseTarget")();
+  assert.equal(picks.length, 2);
+  assert.deepEqual(state["sable.targets"]["file:///w/app"], { os: "browser", arch: "wasm32", symbols: ["TRACING"], features: [] });
+
+  // The default forgets the package's entry, and no other's.
+  state["sable.targets"]["file:///w/other"] = { os: "linux" };
+  wanted = ["This machine (the default)"];
+  picks.length = 0;
+  await recorded.commands.get("sable.chooseTarget")();
+  assert.equal(picks.length, 1);
+  assert.deepEqual(state["sable.targets"], { "file:///w/other": { os: "linux" } });
+  assert.deepEqual(recorded.sent.findLast((s) => s.method === "workspace/didChangeConfiguration").params, { settings: { sable: { targets: state["sable.targets"] } } });
+
   // The next session's server starts with it.
   const next = load({ folders: [tree({})] });
   await next.modules.extension.activate(context(os.tmpdir(), state));
-  assert.deepEqual(next.recorded.clients[0].clientOptions.initializationOptions.targets, chosen);
+  assert.deepEqual(next.recorded.clients[0].clientOptions.initializationOptions.targets, state["sable.targets"]);
 });
 
 test("the excluded-code token type is declared, dimmed as a comment", () => {

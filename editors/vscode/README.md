@@ -40,7 +40,7 @@ through `sable` too.
   system, architecture and conditions the file's package is analyzed for; click it (or run
   **Sable: Choose What the Package Is Analyzed For…**) to pick others, such as Windows from a Mac,
   and the dimmed and live branches swap, with the other branch's diagnostics. Each package keeps
-  its own choice in the workspace's state.
+  its own choice in the workspace's state, until **This machine (the default)** is picked.
 - **Formatting** (`Format Document`, or format on save): `sable fmt`'s one style. A file with a
   syntax error is left alone.
 - **Run and Debug** above a program's `main`, and in the editor title; `Cmd/Ctrl+F5` runs.

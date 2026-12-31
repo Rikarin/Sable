@@ -143,7 +143,7 @@ final class Differences {
             return
         }
 
-        if excluded.isEmpty && !ignoresOrder && left.text == right.text {
+        if excluded.isEmpty && left.text == right.text {
             return
         }
 
@@ -213,61 +213,110 @@ final class Differences {
         }
     }
 
-    // Whether the two are the same, with what is found left as it was.
-    fn same(_ path: String, _ left: DescribedValue, _ right: DescribedValue) -> Bool {
-        let before = found
-        found = []
-        compare(path, left, right)
-        let isSame = found.isEmpty
-        found = before
-        return isSame
+    // What an element that is one of several in no order is told by: the same
+    // text for two that nothing differs in, but for what is left out of each
+    // by its own path. So each finds its like without a look at every other.
+    fn key(_ path: String, _ value: DescribedValue) -> String {
+        if value.kind == .Whole {
+            return value.text
+        }
+
+        if value.isUnordered {
+            return "\u{1}Set\(key(path, value.values[0], isUnordered: true))"
+        }
+
+        return key(path, value, isUnordered: value.kind == .Entries || ignoresOrder && value.kind == .Elements)
     }
 
-    // To be the same is transitive, so that any of the right's elements that
-    // is the same as the left's will do.
+    fn key(_ path: String, _ value: DescribedValue, isUnordered: Bool) -> String {
+        var parts: String[] = []
+        parts.reserveCapacity(value.values.count)
+        for (i, part) in value.values.enumerated() {
+            let label = value.kind != .Elements ? value.labels[i] : isUnordered ? "" : "\(i)"
+            let partPath = value.kind == .Parts ? partPath(path, value, i) : "\(path)[\(value.kind == .Entries ? label : "\(i)")]"
+            if excluded.isEmpty || !isExcluded(partPath) {
+                let text = key(partPath, part)
+                parts.append("\(label):\(text.count):\(text)")
+            } else if value.kind == .Parts {
+                parts.append(label)
+            }
+        }
+
+        let kind = value.kind == .Parts ? "(" : value.kind == .Entries ? "{" : "["
+        return "\u{1}\(value.name)\(kind)\((isUnordered ? parts.sorted() : parts).joined(separator: ","))"
+    }
+
+    // The elements' numbers and keys, but for those left out.
+    fn keys(_ path: String, _ value: DescribedValue) -> (Int, String)[] {
+        var keys: (Int, String)[] = []
+        keys.reserveCapacity(value.values.count)
+        for (i, element) in value.values.enumerated() {
+            if excluded.isEmpty && element.kind == .Whole {
+                keys.append((i, element.text))
+                continue
+            }
+
+            let elementPath = "\(path)[\(i)]"
+            if excluded.isEmpty || !isExcluded(elementPath) {
+                keys.append((i, key(elementPath, element)))
+            }
+        }
+
+        return keys
+    }
+
     fn compareUnordered(_ path: String, _ left: DescribedValue, _ right: DescribedValue) {
-        // One left out is no other's match.
-        var taken = right.values.indices.map { isExcluded("\(path)[\($0)]") }.toArray()
-        var alone: Int[] = []
-        for i in 0..<left.values.count {
-            var isFound = isExcluded("\(path)[\(i)]")
-            var j = 0
-            while j < right.values.count && !isFound {
-                if !taken[j] && same("\(path)[\(i)]", left.values[i], right.values[j]) {
-                    taken[j] = true
-                    isFound = true
-                }
+        // How many of the right's with the key have no like yet.
+        var alone: Dictionary<String, Int> = [:]
+        let others = keys(path, right)
+        alone.reserveCapacity(others.count)
+        for (_, key) in others {
+            alone[key] = (alone[key] ?? 0) + 1
+        }
 
-                j += 1
-            }
-
-            if !isFound {
-                alone.append(i)
+        for (i, key) in keys(path, left) {
+            if let count = alone[key], count > 0 {
+                alone[key] = count - 1
+            } else {
+                only("\(path)[\(i)]", leftName, left.values[i])
             }
         }
 
-        for i in alone {
-            only("\(path)[\(i)]", leftName, left.values[i])
+        // Of several with one key, the last are those with no like.
+        var unmatched: Int[] = []
+        for (j, key) in others.reversed() {
+            if let count = alone[key], count > 0 {
+                alone[key] = count - 1
+                unmatched.append(j)
+            }
         }
 
-        for j in 0..<right.values.count {
-            if !taken[j] {
-                only("\(path)[\(j)]", rightName, right.values[j])
-            }
+        for j in unmatched.reversed() {
+            only("\(path)[\(j)]", rightName, right.values[j])
         }
     }
 
     fn compareEntries(_ path: String, _ left: DescribedValue, _ right: DescribedValue) {
+        var places: Dictionary<String, Int> = [:]
+        for (i, key) in right.labels.enumerated() {
+            if places[key] == none {
+                places[key] = i
+            }
+        }
+
+        var isTaken = Bool[](repeating: false, count: right.labels.count)
         for (i, key) in left.labels.enumerated() {
-            if let at = right.labels.firstIndex(of: key) {
-                compare("\(path)[\(key)]", left.values[i], right.values[at])
-            } else if !isExcluded("\(path)[\(key)]") {
-                only("\(path)[\(key)]", leftName, left.values[i])
+            let entryPath = "\(path)[\(key)]"
+            if let at = places[key] {
+                isTaken[at] = true
+                compare(entryPath, left.values[i], right.values[at])
+            } else if !isExcluded(entryPath) {
+                only(entryPath, leftName, left.values[i])
             }
         }
 
         for (i, key) in right.labels.enumerated() {
-            if !left.labels.contains(key) && !isExcluded("\(path)[\(key)]") {
+            if !isTaken[places[key] ?? i] && !isExcluded("\(path)[\(key)]") {
                 only("\(path)[\(key)]", rightName, right.values[i])
             }
         }

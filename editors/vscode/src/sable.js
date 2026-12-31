@@ -10,15 +10,18 @@ const path = require("path");
 /** @type {vscode.OutputChannel | undefined} */
 let output;
 
-/** What the channel has shown, its latest part, for Collect Logs (logs.js). */
+/** What the channel has shown, its latest part and at times more, for Collect Logs (logs.js). */
 let kept = "";
 const KEPT = 4 * 1024 * 1024;
 
-/** @param {string} text */
+/**
+ * Cutting copies the text, so it is done once for every 4 MB, not for every line.
+ * @param {string} text
+ */
 function keep(text) {
   kept += text;
-  if (kept.length > KEPT) {
-    kept = kept.slice(kept.length - KEPT);
+  if (kept.length > 2 * KEPT) {
+    kept = kept.slice(-KEPT);
   }
 }
 
@@ -67,7 +70,7 @@ function channel() {
 
 /** What the channel has shown since the extension started (its latest 4 MB). */
 function logged() {
-  return kept;
+  return kept.slice(-KEPT);
 }
 
 /**

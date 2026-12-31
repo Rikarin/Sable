@@ -395,7 +395,7 @@ function create(world = {}) {
   const window = {
     activeTextEditor: world.editor,
     onDidChangeActiveTextEditor: recorded.editorListeners.event,
-    createOutputChannel: (name) => ({ name, text: "", append(t) { this.text += t; }, appendLine(t) { this.text += `${t}\n`; }, show() {}, dispose() {} }),
+    createOutputChannel: (name) => ({ name, text: "", append(t) { this.text += t; }, appendLine(t) { this.text += `${t}\n`; }, clear() { this.text = ""; }, show() {}, dispose() {} }),
     createStatusBarItem: (id) => {
       const item = { id, visible: false, show() { this.visible = true; }, hide() { this.visible = false; }, dispose() {} };
       recorded.statusBarItems.push(item);

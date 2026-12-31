@@ -2087,3 +2087,20 @@ test("a file is built for the debugger with the configuration's buildArgs", asyn
   });
   assert.deepEqual(calls(), [["build", file, "-g", "--exclusivity=unchecked", "-o", resolved.program]]);
 });
+
+test("what the Sable output showed is kept, its latest 4 MB", () => {
+  const { modules } = load();
+  const output = modules.sable.channel();
+  const lines = 200000;
+  // Some 40 MB. Were it cut at each line, this would take minutes.
+  for (let i = 0; i < lines; i++) {
+    output.appendLine(String(i).padStart(200, "."));
+  }
+
+  const kept = modules.sable.logged();
+  assert.equal(kept.length, 4 * 1024 * 1024);
+  const whole = kept.trimEnd().split("\n").slice(1).map((line) => Number(line.replace(/^\.+/, "")));
+  assert.deepEqual([whole[0], whole.at(-1), whole.length], [lines - whole.length, lines - 1, whole.length]);
+  output.clear();
+  assert.equal(modules.sable.logged(), "");
+});

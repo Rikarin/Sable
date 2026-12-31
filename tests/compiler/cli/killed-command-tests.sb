@@ -579,3 +579,107 @@ with open("started") as file:
     started = [int(each) for each in file.read().split()]
 below = started[:started.index(int(sys.argv[1]))]
 print([each for each in below if runs(each)] if len(below) > 1 else "libFuzzer started nothing")
+//=== a-modules-engine-ends-with-the-command-that-is-killed
+//@ steps
+//@ requires: node env:SABLE_WASI_TESTS
+//@ timeout: 600
+// #1795: Node and wasmtime read no SABLE_ENDS_WITH, and a module that loops
+// used a core until someone found it. Node, in the page's place, by a module
+// of a page's that says its process.
+start killed sable run --target wasm32-browser --imports page.mjs loops.sb
+wait killed file engine
+$ {python} -I -c "import os; os.kill({killed.pid}, 9)"
+until ^\['gone'\]$ -- $ {python} -I ended.py engine
+kill killed
+// The exit code is the module's still.
+sable run -q --target wasm32-browser ends.sb
+//--- page.mjs
+import { renameSync, writeFileSync } from "node:fs";
+
+export default {
+    page: {
+        begin: () => {
+            writeFileSync("starting", String(process.pid));
+            renameSync("starting", "engine");
+        },
+    },
+};
+//--- loops.sb
+@extern("js", "page.begin")
+fn begin()
+
+unsafe {
+    begin()
+}
+
+var n = 0
+while true {
+    n &+= 1
+}
+//--- ends.sb
+fn main() -> Int {
+    print("ends")
+    return 3
+}
+//--- ended.py
+import os, subprocess, sys
+
+def runs(process):
+    """Whether it runs: one that has ended and that no one has asked after does not."""
+    if os.name == "nt":
+        import ctypes
+        kernel = ctypes.WinDLL("kernel32")
+        kernel.OpenProcess.restype = ctypes.c_void_p
+        handle = ctypes.c_void_p(kernel.OpenProcess(0x100000, False, process))
+        return handle.value is not None and kernel.WaitForSingleObject(handle, 0) != 0
+    if os.path.isdir("/proc/self"):
+        try:
+            with open(f"/proc/{process}/stat", encoding="utf-8", errors="replace") as stat:
+                return stat.read().rpartition(")")[2].split()[0] != "Z"
+        except OSError:
+            return False
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(process)], capture_output=True, text=True).stdout.strip()
+    return state != "" and state[0] != "Z"
+
+print(["runs" if runs(int(open(name).read())) else "gone" for name in sys.argv[1:]])
+//=== what-runs-an-engine-for-a-command-ends-with-it
+//@ steps
+//@ timeout: 600
+//@ env: PYTHON={python} SABLE={sable}
+// The same where no module can be built: the 'sable' that runs the engine
+// for the one a user runs, whose place a program of Python's takes.
+start killed $ {python} -I command.py
+wait killed file started
+$ {python} -I -c "import os; os.kill({killed.pid}, 9)"
+until ^\['gone', 'gone'\]$ -- $ {python} -I ended.py runner started
+kill killed
+sable __run-for-another {python} -I -c "print('ends'); raise SystemExit(3)"
+sable __run-for-another ./missing
+//--- command.py
+import os, subprocess
+
+engine = "import os, time; open('starting', 'w').write(str(os.getpid())); os.rename('starting', 'started'); time.sleep(3600)"
+runner = subprocess.Popen([os.environ["SABLE"], "__run-for-another", os.environ["PYTHON"], "-I", "-c", engine], env={**os.environ, "SABLE_ENDS_WITH": f"{os.getpid()}+"})
+open("runner", "w").write(str(runner.pid))
+runner.wait()
+//--- ended.py
+import os, subprocess, sys
+
+def runs(process):
+    """Whether it runs: one that has ended and that no one has asked after does not."""
+    if os.name == "nt":
+        import ctypes
+        kernel = ctypes.WinDLL("kernel32")
+        kernel.OpenProcess.restype = ctypes.c_void_p
+        handle = ctypes.c_void_p(kernel.OpenProcess(0x100000, False, process))
+        return handle.value is not None and kernel.WaitForSingleObject(handle, 0) != 0
+    if os.path.isdir("/proc/self"):
+        try:
+            with open(f"/proc/{process}/stat", encoding="utf-8", errors="replace") as stat:
+                return stat.read().rpartition(")")[2].split()[0] != "Z"
+        except OSError:
+            return False
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(process)], capture_output=True, text=True).stdout.strip()
+    return state != "" and state[0] != "Z"
+
+print(["runs" if runs(int(open(name).read())) else "gone" for name in sys.argv[1:]])

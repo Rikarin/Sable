@@ -568,7 +568,9 @@ once on Windows), it is killed too. So is all a harness has started, on
 Windows by a job object, on Linux and macOS as its children and theirs; one
 whose own parent had ended before is not found there. What the program of
 `sable run` started runs on, as where it is run, and killed, without
-`sable`. On Windows a process is made suspended, but in its job from the
+`sable`. wasmtime and Node, which run a WebAssembly module, look for no such
+variable: a second `sable`, which does, runs them for the command and takes
+them with it. On Windows a process is made suspended, but in its job from the
 first, so that a program killed meanwhile leaves none that never runs. A
 command that is killed leaves its directory to a later one, which removes it
 when it makes its own: the process that made a directory holds a lock on the

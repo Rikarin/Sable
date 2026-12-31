@@ -126,8 +126,30 @@ extension ArgumentParser {
 
     static fn bashScript(_ name: String, _ function: String, _ levels: CompletionLevel[]) -> String {
         var script = "# Completions of \(name) for bash: read with 'source', or put in bash-completion's directory.\n"
+        // What is typed may be quoted. A reply is a line, as a name has
+        // spaces in it; bash 3.2, macOS's, has no 'mapfile' and no 'compopt'.
+        script += "_\(function)_files() {\n"
+        script += "    local typed=\"${1//\\\\/}\" reply\n"
+        script += "    if [[ $1 == [\\\"\\']* ]]; then typed=\"${1:1}\"; fi\n"
+        script += "    compopt -o filenames 2> /dev/null\n"
+        script += "    while IFS= read -r reply; do COMPREPLY+=(\"$reply\"); done < <(compgen -f -- \"$typed\")\n"
+        script += "}\n"
+        if levels.contains(where: { $0.switches.contains(where: { $0.takesValue && !$0.choices.isEmpty }) }) {
+            script += "_\(function)_choices() {\n"
+            script += "    local given=\"$1\" typed=\"${1//\\\\/}\" word\n"
+            script += "    if [[ $1 == [\\\"\\']* ]]; then typed=\"${1:1}\"; fi\n"
+            script += "    shift\n"
+            script += "    for word in \"$@\"; do\n"
+            script += "        [[ $word == \"$typed\"* ]] || continue\n"
+            script += "        [[ $given == [\\\"\\']* ]] || printf -v word %q \"$word\"\n"
+            script += "        COMPREPLY+=(\"$word\")\n"
+            script += "    done\n"
+            script += "}\n"
+        }
+
         script += "_\(function)() {\n"
         script += "    local cur=\"${COMP_WORDS[COMP_CWORD]}\" prev=\"\" command=\(quoted(name)) skip=0 i word\n"
+        script += "    COMPREPLY=()\n"
         script += "    (( COMP_CWORD > 0 )) && prev=\"${COMP_WORDS[COMP_CWORD-1]}\"\n"
         script += "    for ((i = 1; i < COMP_CWORD; i++)); do\n"
         script += "        word=\"${COMP_WORDS[i]}\"\n"
@@ -152,8 +174,8 @@ extension ArgumentParser {
         for level in levels {
             for option in level.switches {
                 if option.takesValue {
-                    let reply = option.choices.isEmpty ? "compgen -f -- \"$cur\"" : "compgen -W \(quoted(option.choices.joined(separator: " "))) -- \"$cur\""
-                    script += "        " + option.written.map({ quoted(level.path + ":" + $0) }).joined(separator: "|") + ") COMPREPLY=($(\(reply))); return ;;\n"
+                    let reply = option.choices.isEmpty ? "_\(function)_files \"$cur\"" : "_\(function)_choices \"$cur\" \(option.choices.map({ quoted($0) }).joined(separator: " "))"
+                    script += "        " + option.written.map({ quoted(level.path + ":" + $0) }).joined(separator: "|") + ") \(reply); return ;;\n"
                 }
             }
         }
@@ -170,12 +192,13 @@ extension ArgumentParser {
         let files = levels.filter({ $0.takesArguments }).map({ quoted($0.path) })
         if !files.isEmpty {
             script += "    case \"$command\" in\n"
-            script += "        " + files.joined(separator: "|") + ") [[ $cur == -* ]] || COMPREPLY+=($(compgen -f -- \"$cur\")) ;;\n"
+            script += "        " + files.joined(separator: "|") + ") [[ $cur == -* ]] || _\(function)_files \"$cur\" ;;\n"
             script += "    esac\n"
         }
 
         script += "}\n"
         script += "complete -F _\(function) \(name)\n"
+        script += "(( BASH_VERSINFO[0] >= 4 )) || complete -o filenames -F _\(function) \(name)\n"
         return script
     }
 

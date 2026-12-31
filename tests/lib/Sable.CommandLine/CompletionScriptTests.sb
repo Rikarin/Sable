@@ -146,8 +146,25 @@ fn powerShellCompletesWithTheScript() throws {
 fn theBashScript() {
     assertEqual(app().completionScript(for: .Bash), """
         # Completions of app for bash: read with 'source', or put in bash-completion's directory.
+        _app_files() {
+            local typed="${1//\\\\/}" reply
+            if [[ $1 == [\\"\\']* ]]; then typed="${1:1}"; fi
+            compopt -o filenames 2> /dev/null
+            while IFS= read -r reply; do COMPREPLY+=("$reply"); done < <(compgen -f -- "$typed")
+        }
+        _app_choices() {
+            local given="$1" typed="${1//\\\\/}" word
+            if [[ $1 == [\\"\\']* ]]; then typed="${1:1}"; fi
+            shift
+            for word in "$@"; do
+                [[ $word == "$typed"* ]] || continue
+                [[ $given == [\\"\\']* ]] || printf -v word %q "$word"
+                COMPREPLY+=("$word")
+            done
+        }
         _app() {
             local cur="${COMP_WORDS[COMP_CWORD]}" prev="" command='app' skip=0 i word
+            COMPREPLY=()
             (( COMP_CWORD > 0 )) && prev="${COMP_WORDS[COMP_CWORD-1]}"
             for ((i = 1; i < COMP_CWORD; i++)); do
                 word="${COMP_WORDS[i]}"
@@ -160,7 +177,7 @@ fn theBashScript() {
             done
             if [[ $cur == "=" ]]; then cur=""; elif [[ $prev == "=" ]] && (( COMP_CWORD > 1 )); then prev="${COMP_WORDS[COMP_CWORD-2]}"; fi
             case "$command:$prev" in
-                'app run:--mode') COMPREPLY=($(compgen -W 'a b' -- "$cur")); return ;;
+                'app run:--mode') _app_choices "$cur" 'a' 'b'; return ;;
             esac
             local words=""
             case "$command" in
@@ -169,10 +186,11 @@ fn theBashScript() {
             esac
             COMPREPLY=($(compgen -W "$words" -- "$cur"))
             case "$command" in
-                'app run') [[ $cur == -* ]] || COMPREPLY+=($(compgen -f -- "$cur")) ;;
+                'app run') [[ $cur == -* ]] || _app_files "$cur" ;;
             esac
         }
         complete -F _app app
+        (( BASH_VERSINFO[0] >= 4 )) || complete -o filenames -F _app app
 
         """)
 }
@@ -295,4 +313,28 @@ fn thePowerShellScript() {
         }
 
         """)
+}
+
+// Names with spaces, and with what a shell reads as more, are a reply each
+// (#4353), as is a choice; typed in part, escaped or quoted, too.
+@test(skip(if: Platform.operatingSystem == .Windows || Platform.operatingSystem == .Wasi, "bash on Windows may be WSL's, which reads no Windows path; WASI runs no program"))
+fn bashCompletesNamesWithSpaces() throws {
+    let found = try? Process.run("bash", ["-c", "exit 0"])
+    try skip(if: found?.succeeded != true, "there is no bash")
+    let temp = try Temp.directory()
+    try Directory.create(temp.path.appending("my dir"))
+    try Directory.create(temp.path.appending("src"))
+    for name in ["my file.sb", "star *.txt"] {
+        try File.write(temp.path.appending(name), "")
+    }
+
+    let app = ArgumentParser("app").subcommand(ArgumentParser("run").option("mode", choices: ["two words", "one"]).option("out").argument("file"))
+    var program = app.completionScript(for: .Bash) + "cd '\(temp.path)'\n"
+    for words in ["app run my", "app run 'my\\ f'", "app run '\"my d'", "app run sr", "app run star", "app run --out my", "app run --mode t", "app run --mode 'two\\ w'", "app run --mode '\"t'"] {
+        program += "COMP_WORDS=(\(words)); COMP_CWORD=$(( ${#COMP_WORDS[@]} - 1 )); _app; printf '[%s]' \"${COMPREPLY[@]}\"; echo\n"
+    }
+
+    let done = try Process.run("bash", ["-c", program])
+    let lines = done.output.split(separator: '\n').map { $0.split("][").sorted().joined(separator: "|").replacing("[", with: "").replacing("]", with: "") }
+    assertEqual(lines, ["my dir|my file.sb", "my file.sb", "my dir", "src", "star *.txt", "my dir|my file.sb", "two\\ words", "two\\ words", "two words"])
 }

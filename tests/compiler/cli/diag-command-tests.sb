@@ -750,7 +750,7 @@ fn main() async throws {
         }
 
         print("asked: \(String.fromUtf8Lossy(asked).trimmed())")
-        try await stream.write("task\t-1\t-2\trunning\t-2\t0\n".utf8Bytes())
+        try await stream.write("task\t-1\t-2\trunning\t-2\t0\nend\n".utf8Bytes())
         return
     }
 }
@@ -955,3 +955,55 @@ fn main() async throws {
     print(try await ask("trace-stop").lines().filter { $0.count > 100_000 && $0.hasSuffix("}") }.count)
     deaf.close()
 }
+//=== an-answer-that-is-not-whole-is-an-error
+//@ steps
+//@ timeout: 600
+// #1898: a program that ended before it answered was shown as one with an
+// empty heap. The endpoint is this script's: it hangs up with nothing said,
+// or after a part of an answer, whatever it is asked.
+sable build ends.sb -o ends | -
+start program $ ./ends
+wait program ^listening$
+$ {python} -I asked.py {sable} {program.pid}
+kill program
+//--- ends.sb
+module Ends
+
+import Sable.IO
+import Sable.IO.Ipc
+import Sable.Net
+import Sable.Process
+import Sable.Text
+
+@main
+fn main() async throws {
+    #if os(windows)
+    let listener = try LocalListener.bind(name: "sable-diagnostics-\(Process.id())")
+    #else
+    let path = Path.join(Environment.variable("TMPDIR") ?? "/tmp", "sable-diagnostics-\(Process.id()).sock")
+    let listener = try UnixListener.bind(path)
+    #endif
+    print("listening")
+    try Console.flush()
+    while true {
+        let stream = try await listener.accept()
+        let asked = String.fromUtf8Lossy((try? await stream.read(upTo: 100)) ?? [])
+        // The heap's answer is cut off within a line, a dump's within its
+        // second part.
+        if asked.hasPrefix("heap-retained") {
+            _ = try? await stream.write("type\t1\tMain.No".utf8Bytes())
+        } else if asked.hasPrefix("counters") && !asked.contains("uncounted") {
+            _ = try? await stream.write("clock.microseconds 1\nend\n".utf8Bytes())
+        }
+    }
+}
+//--- asked.py
+import os, subprocess, sys
+
+sable, pid = sys.argv[1:]
+for arguments in (["heap"], ["heap", "--retained"], ["tasks"], ["counters"], ["counters", "--uncounted"], ["dump", "-o", "state.sabledump"], ["trace", "--duration", "0", "-o", "t.json", "--samples", "s.json"]):
+    for form in ([], ["--message-format", "json"]):
+        done = subprocess.run([sable, *form, "diag", arguments[0], pid, *arguments[1:]], capture_output=True, encoding="utf-8")
+        print(" ".join(form[1:] + arguments[:2]), done.returncode, (done.stdout + done.stderr).strip().replace(pid, "<pid>"))
+
+print("written:", [name for name in ("state.sabledump", "t.json", "s.json") if os.path.exists(name)])

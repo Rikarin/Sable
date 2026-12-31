@@ -541,7 +541,8 @@ static void counters_write(Buffer *out, bool counted) {
 // With SABLE_DIAGNOSTICS set (to anything but "" or "0"), the program
 // listens, from its start to its end, on a local endpoint named for its pid
 // (diagnostics_listen) — like .NET's diagnostics IPC — and a thread of its
-// own answers one command a connection, a line each, then hangs up:
+// own answers one command a connection, a line each, then "end" in a line of
+// its own, by which a tool knows that the answer is whole, and hangs up:
 //
 //     counters      the counters, a "name value" line each. Retains, releases,
 //                   bytes and what the executor does are counted from the
@@ -631,10 +632,12 @@ static void diagnostics_answer(intptr_t connection) {
         buffer_text(&out, "unknown command\n");
     }
 
-    if (out.length > 0) {
-        diagnostics_write(connection, out.bytes, out.length, DIAGNOSTICS_PATIENCE);
+    if (out.length > 0 && out.bytes[out.length - 1] != '\n') {
+        buffer_text(&out, "\n");
     }
 
+    buffer_text(&out, "end\n");
+    diagnostics_write(connection, out.bytes, out.length, DIAGNOSTICS_PATIENCE);
     free(out.bytes);
     diagnostics_hang_up(connection);
 }

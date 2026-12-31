@@ -5552,9 +5552,12 @@ the query layer, `sable-db`, which no driver is part of.
   each that may be a connection string or URL with a secret in it, by the
   rule here (`ConnectionString.mayHoldSecret`).
 - **A test driver is in the module.** `TestDriver` is scripted, in memory:
-  rows and counts for SQL, failures (at once or after so many rows, of
-  connecting, of a prepare, of a reset), statements held until released or canceled,
-  connections lost; it logs what its connections did. Code written against
+  rows and counts for SQL, the same each time or made of the parameters,
+  failures (at once or after so many rows, each time or so many times),
+  statements held until released or canceled, connections lost. Each other
+  thing asked of a driver (`"CONNECT"`, `"COMMIT"`, `"SAVEPOINT a"`,
+  `"RESET"`…) fails and is held by its name as a statement is by its SQL. It
+  logs what its connections did, and what they were opened with. Code written against
   `Sable.Data` is tested with it, with no database.
 - **The tier is core.** Every driver, first-party or not, implements one
   interface, from whichever tier it is. Of the library, only

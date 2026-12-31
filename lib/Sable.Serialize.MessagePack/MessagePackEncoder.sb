@@ -232,7 +232,7 @@ public final class MessagePackEncoder: Encoder {
     fn header(_ isMap: Bool, _ count: Int) throws(SerializeError) -> U8[] {
         var bytes: U8[] = []
         if count < 0 || count > 0xFFFFFFFF {
-            throw counted("MessagePack has no array or map of \(count)")
+            throw invalid("MessagePack has no array or map of \(count)")
         }
 
         if count < 16 {
@@ -249,9 +249,15 @@ public final class MessagePackEncoder: Encoder {
     }
 
     fn begin(_ isMap: Bool, _ count: Int?) throws(SerializeError) {
+        // Refused before it counts as a value of what is open.
+        var head: U8[] = []
+        if let count = count {
+            head = try header(isMap, count)
+        }
+
         try beginItem()
         if let count = count {
-            written.append(contentsOf: try header(isMap, count))
+            written.append(contentsOf: head)
             frames.append(BinaryFrame(start: written.count, isMap: isMap, count: isMap ? count * 2 : count))
         } else {
             frames.append(BinaryFrame(start: written.count, isMap: isMap, count: none))
@@ -263,9 +269,12 @@ public final class MessagePackEncoder: Encoder {
             throw invalid("ended what was not begun")
         }
 
+        // What is wrong leaves it open, so that it is no document.
         let frame = frames.removeLast()
         if let reason = frameFault(frame) {
-            throw counted(reason)
+            let error = counted(reason)
+            frames.append(frame)
+            throw error
         }
 
         if frame.count == none {
@@ -300,11 +309,13 @@ public final class MessagePackEncoder: Encoder {
             throw invalid("ended what was not begun")
         }
 
-        let isPart = flattened.removeLast()
-        names.close(flattened: isPart)
+        let isPart = flattened[flattened.count - 1]
         if !isPart {
             try close(true)
         }
+
+        flattened.removeLast()
+        names.close(flattened: isPart)
     }
 
     // Whether a map is open whose next item is a key.
@@ -403,8 +414,14 @@ public final class MessagePackEncoder: Encoder {
 
     public fn endStruct() throws(SerializeError) {
         if isInArrayStruct {
+            // One that ends wrong is open still, and a struct.
             frames[frames.count - 1].isStruct = false
-            try close(false)
+            do {
+                try close(false)
+            } catch {
+                frames[frames.count - 1].isStruct = true
+                throw error
+            }
         } else {
             try closeMap()
         }

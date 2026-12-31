@@ -145,7 +145,9 @@ One before `extension` is what each member that has none of its own is (§11).
 With `(set)` after it, a level is the one a property or a subscript is set at,
 beside the level it is read at: `public private(set) var count = 0` is read
 everywhere and set where a `private` one is seen. Each of the four may be
-written so: `public package(set)`, `public internal(set)`.
+written so: `public package(set)`, `public internal(set)`. One wider than the
+level it is read at is an error (S1016): who may not read a property cannot
+set it. The same level again says nothing more, and may be written.
 
 At the top level the enclosing declaration is the file: a `private` one is seen
 only there. Its name is still the module's, which its symbols, its interface

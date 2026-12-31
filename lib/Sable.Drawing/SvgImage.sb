@@ -78,6 +78,10 @@ struct SvgImage {
     var image: Image<Rgba8>? = none
     var document: SvgDocument? = none
 
+    /// Its own size, that of a document in pixels.
+    var width: F32 = 0
+    var height: F32 = 0
+
     /// What the renders of the document kept, where it is kept itself.
     var kept: SvgKept = SvgKept()
 
@@ -119,24 +123,33 @@ extension SvgRender {
         }
 
         guard let href = prop(index, "href") else { return }
-        let fs = style.fontSize
-        let x = lengthX(index, "x", 0, fs)
-        let y = lengthY(index, "y", 0, fs)
-        var w = optionalLength(index, "width", viewport.width, fs)
-        var h = optionalLength(index, "height", viewport.height, fs)
-        if let v = w {
-            if v.isNaN || v < 0 {
-                w = none
+        let (w, h) = imageSize(index, style)
+        drawHref(&sink, index, href, lengthX(index, "x", 0, style.fontSize), lengthY(index, "y", 0, style.fontSize), w, h, parseAspect(prop(index, "preserveAspectRatio")), style)
+    }
+
+    /// The width and the height an `<image>` gives, of which one below 0 is as
+    /// if it were not there.
+    fn imageSize(_ index: Int, _ style: SvgStyle) -> (F32?, F32?) {
+        let w = optionalLength(index, "width", viewport.width, style.fontSize)
+        let h = optionalLength(index, "height", viewport.height, style.fontSize)
+        return (w.flatMap { $0 >= 0 ? $0 : none }, h.flatMap { $0 >= 0 ? $0 : none })
+    }
+
+    /// The rectangle an `<image>` is drawn in; none where there is no image to
+    /// take a size it does not give from.
+    mutating fn imageBox(_ index: Int, _ style: SvgStyle) -> RectF? {
+        let (w, h) = imageSize(index, style)
+        var own: (F32, F32) = (0, 0)
+        if w == none || h == none {
+            guard let href = prop(index, "href") else { return none }
+            guard let k = imageIndex(index, href) else { return none }
+            own = (kept.images[k].width, kept.images[k].height)
+            if !(own.0 > 0) || !(own.1 > 0) {
+                return none
             }
         }
 
-        if let v = h {
-            if v.isNaN || v < 0 {
-                h = none
-            }
-        }
-
-        drawHref(&sink, index, href, x, y, w, h, parseAspect(prop(index, "preserveAspectRatio")), style)
+        return fitted(lengthX(index, "x", 0, style.fontSize), lengthY(index, "y", 0, style.fontSize), w, h, own.0, own.1)
     }
 
     /// The image of the element's `href` fitted to the rectangle (a side
@@ -153,14 +166,13 @@ extension SvgRender {
                 return
             }
 
-            let own = inner.size.pixels
-            let rect = fitted(x, y, w, h, own.width, own.height)
-            if !(rect.width > 0) || !(rect.height > 0) || !(own.width > 0) || !(own.height > 0) {
+            let rect = fitted(x, y, w, h, found.width, found.height)
+            if !(rect.width > 0) || !(rect.height > 0) || !(found.width > 0) || !(found.height > 0) {
                 return
             }
 
             sink.pushClip(.rect(rect), rule: .NonZero)
-            let box = RectF(x: 0, y: 0, width: own.width, height: own.height)
+            let box = RectF(x: 0, y: 0, width: found.width, height: found.height)
             let place = aspect.transform(from: box, to: rect)
             pushTransform(&sink, place)
             // What a nested document refers to outside itself is not
@@ -194,10 +206,10 @@ extension SvgRender {
         }
 
         guard let decoded = found.image else { return }
-        let iw = F32(decoded.width)
-        let ih = F32(decoded.height)
+        let iw = found.width
+        let ih = found.height
         let rect = fitted(x, y, w, h, iw, ih)
-        if !(rect.width > 0) || !(rect.height > 0) || decoded.width == 0 || decoded.height == 0 {
+        if !(rect.width > 0) || !(rect.height > 0) || !(iw > 0) || !(ih > 0) {
             return
         }
 
@@ -288,10 +300,14 @@ extension SvgRender {
         if isSvg || looksLikeXml(bytes) || isGzip(bytes) {
             guard let document = try? SvgDocument.parse(bytes: bytes) else { return found }
             found.size = document.keptSize
+            found.width = document.size.pixels.width
+            found.height = document.size.pixels.height
             found.document = document
         } else {
             guard let image = try? Image<Rgba8>.decode(bytes, limits: options.imageLimits) else { return found }
             found.size = image.width * image.height * 4
+            found.width = F32(image.width)
+            found.height = F32(image.height)
             found.image = makesPixels ? image.premultiplied() : image
         }
 

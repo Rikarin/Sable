@@ -6190,7 +6190,7 @@ builder must not let them happen:
 ### The builder
 
 `compiler/src/CodeGen/LlvmBuilder.sb`. The emitter says in calls what it
-wants, and `LlvmBuilderApi.sb` does it:
+wants:
 
 ```
 let sum = builder.binary(.Add, left, right, wraps: .NoSigned)

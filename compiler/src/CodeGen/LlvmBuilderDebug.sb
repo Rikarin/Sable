@@ -5,6 +5,7 @@ module Compiler.CodeGen
 // makes it (LlvmBuilderTests.sb checks that sable-llvm exports them), as
 // LlvmBuilder.sb's do; DebugInfo (LlvmEmitterDebug.sb) knows nothing of how.
 
+import Sable.Crypto
 import Sable.Interop
 
 /// How a basic type's bits are read (LLVMDWARFTypeEncoding).
@@ -52,7 +53,30 @@ public final class LlvmDebugBuilder {
     /// LLVMDIBuilderCreateFileWithChecksum and the text's MD5).
     public fn file(_ name: String, directory: String, source: String? = none) -> LlvmMetadata {
         let n = native!
-        return nativeFile(n, name, directory, source)
+        guard let text = source else {
+            let made = name.withCString { file in
+                directory.withCString { folder in n.c.diBuilderCreateFile(n.debugging(), file.pointer, U64(name.utf8Count), folder.pointer, U64(directory.utf8Count)) }
+            }
+
+            return n.handle(made)
+        }
+
+        // The C API takes a source only with a checksum, which it always
+        // writes: the text's MD5 (LLVMChecksumKind's CSK_MD5, 0), as clang
+        // gives a C file's. An empty checksum makes a node LLVM's printer
+        // cannot print.
+        let checksum = "\(Insecure.Md5.hash(utf8: text))"
+        let made = name.withCString { file in
+            directory.withCString { folder in
+                checksum.withCString { sum in
+                    text.withCString { said in
+                        n.c.diBuilderCreateFileWithChecksum(n.debugging(), file.pointer, UInt(name.utf8Count), folder.pointer, UInt(directory.utf8Count), 0, sum.pointer, UInt(checksum.utf8Count), said.pointer, UInt(text.utf8Count))
+                    }
+                }
+            }
+        }
+
+        return n.handle(made)
     }
 
     /// The compile unit, of the file, which every function and variable
@@ -60,7 +84,11 @@ public final class LlvmDebugBuilder {
     /// described, made complete by 'finalize' (LLVMDIBuilderCreateCompileUnit).
     public fn compileUnit(_ file: LlvmMetadata, producer: String, optimized: Bool) -> LlvmMetadata {
         let n = native!
-        let made = nativeCompileUnit(n, file, producer, optimized)
+        let node = producer.withCString { said in
+            n.c.diBuilderCreateCompileUnit(n.debugging(), 1, n.nodes[file.handle], said.pointer, U64(producer.utf8Count), optimized ? 1 : 0, n.unnamed, 0, 0, n.unnamed, 0, 1, 0, 1, 0, n.unnamed, 0, n.unnamed, 0)
+        }
+
+        let made = n.handle(node)
         unit = made
         return made
     }
@@ -73,7 +101,20 @@ public final class LlvmDebugBuilder {
     /// SableLlvmDIBuilderCreateTrampoline takes.
     public fn function(_ name: String, linkageName: String? = none, file: LlvmMetadata, line: Int, type: LlvmMetadata, scopeLine: Int, artificial: Bool, target: String? = none) -> LlvmMetadata {
         let n = native!
-        return nativeFunction(n, name, linkageName, file, line, type, scopeLine, artificial, target)
+        let linked = linkageName ?? ""
+        let made = name.withCString { named in
+            linked.withCString { link in
+                if let forwarded = target {
+                    return forwarded.withCString { to in
+                        n.c.sableDIBuilderCreateTrampoline(n.debugging(), n.nodes[file.handle], named.pointer, U64(name.utf8Count), link.pointer, U64(linked.utf8Count), n.nodes[file.handle], CUnsignedInt(line), n.nodes[type.handle], 0, 1, CUnsignedInt(scopeLine), artificial ? 64 : 0, 0, to.pointer, U64(forwarded.utf8Count))
+                    }
+                }
+
+                return n.c.diBuilderCreateFunction(n.debugging(), n.nodes[file.handle], named.pointer, U64(name.utf8Count), link.pointer, U64(linked.utf8Count), n.nodes[file.handle], CUnsignedInt(line), n.nodes[type.handle], 0, 1, CUnsignedInt(scopeLine), artificial ? 64 : 0, 0)
+            }
+        }
+
+        return n.handle(made)
     }
 
     /// A lexical block, in its scope (LLVMDIBuilderCreateLexicalBlock).
@@ -95,7 +136,16 @@ public final class LlvmDebugBuilder {
     /// tells it from others of its name.
     public fn globalVariable(_ name: String, linkageName: String? = none, _ scope: LlvmMetadata, file: LlvmMetadata, line: Int, type: LlvmMetadata, local: Bool) -> LlvmMetadata {
         let n = native!
-        return nativeGlobalVariable(n, name, linkageName ?? "", scope, file, line, type, local)
+        let link = linkageName ?? ""
+        let builder = n.debugging()
+        let expression = n.c.diBuilderCreateExpression(builder, n.words, 0)
+        let made = name.withCString { named in
+            link.withCString { linked in
+                n.c.diBuilderCreateGlobalVariableExpression(builder, n.nodes[scope.handle], named.pointer, U64(name.utf8Count), linked.pointer, U64(link.utf8Count), n.nodes[file.handle], CUnsignedInt(line), n.nodes[type.handle], local ? 1 : 0, expression, .null, 0)
+            }
+        }
+
+        return n.handle(made)
     }
 
     /// A local variable, or the function's parameter of that number from 1
@@ -104,7 +154,17 @@ public final class LlvmDebugBuilder {
     /// which a debugger leaves out of what it shows.
     public fn variable(_ name: String, argument: Int = 0, _ scope: LlvmMetadata, file: LlvmMetadata, line: Int, type: LlvmMetadata, artificial: Bool = false) -> LlvmMetadata {
         let n = native!
-        return nativeVariable(n, name, argument, scope, file, line, type, artificial)
+        let builder = n.debugging()
+        let flags: CInt = artificial ? 64 : 0
+        let made = name.withCString { named in
+            if argument > 0 {
+                return n.c.diBuilderCreateParameterVariable(builder, n.nodes[scope.handle], named.pointer, U64(name.utf8Count), CUnsignedInt(argument), n.nodes[file.handle], CUnsignedInt(line), n.nodes[type.handle], 0, flags)
+            }
+
+            return n.c.diBuilderCreateAutoVariable(builder, n.nodes[scope.handle], named.pointer, U64(name.utf8Count), n.nodes[file.handle], CUnsignedInt(line), n.nodes[type.handle], 0, flags, 0)
+        }
+
+        return n.handle(made)
     }
 
     // ---- Types ------------------------------------------------------------
@@ -214,10 +274,12 @@ public final class LlvmDebugBuilder {
 
     // ---- The module -------------------------------------------------------
 
-    /// A flag of the module's, of a number (LLVMAddModuleFlag).
+    /// A flag of the module's, of a number: LLVMAddModuleFlag has no 'Max', so
+    /// the node is made as IR spells it (LLVMAddNamedMetadataOperand).
     public fn flag(_ behavior: LlvmFlagBehavior, _ key: String, _ value: Int) {
         let n = native!
-        nativeFlag(n, behavior, key, value)
+        let flag = n.node([n.constant(n.i32, behavior == .Warning ? 2 : 7), n.text(key), n.constant(n.i32, value)])
+        "llvm.module.flags".withCString { n.c.addNamedMetadataOperand(n.llvmModule, $0.pointer, n.c.metadataAsValue(n.context, flag)) }
     }
 
     /// Makes what is said of the module complete: the compile unit, with the
@@ -232,4 +294,33 @@ public final class LlvmDebugBuilder {
             n.c.replaceMdNodeOperandWith(n.c.metadataAsValue(n.context, n.nodes[made.handle]), 4, .null)
         }
     }
+
+    // ---- What these share ----------------------------------------------------
+
+    /// DW_ATE's numbers.
+    static fn encoding(_ encoding: LlvmDwarfEncoding) -> CUnsignedInt => match encoding {
+        case .Boolean      => 0x02
+        case .Float        => 0x04
+        case .Signed       => 0x05
+        case .SignedChar   => 0x06
+        case .Unsigned     => 0x07
+        case .UnsignedChar => 0x08
+        case .Utf          => 0x10
+    }
+
+    fn nativeNamed(_ n: LlvmNative, _ name: String, _ make: (RawPtr<CChar>, U64) -> LlvmRef) -> LlvmMetadata => n.handle(name.withCString { make($0.pointer, U64(name.utf8Count)) })
+
+    /// The node made as the reserved one, if there is one: what referred to
+    /// that refers to it (LLVMMetadataReplaceAllUsesWith).
+    fn nativeMade(_ n: LlvmNative, _ made: LlvmMetadata, _ reserved: LlvmMetadata?) -> LlvmMetadata {
+        guard let into = reserved else {
+            return made
+        }
+
+        n.c.metadataReplaceAllUsesWith(n.nodes[into.handle], n.nodes[made.handle])
+        n.nodes[into.handle] = n.nodes[made.handle]
+        return into
+    }
+
+    fn nativeList(_ n: LlvmNative, _ nodes: LlvmMetadata[]) -> LlvmRef[] => nodes.map { n.nodes[$0.handle] }
 }

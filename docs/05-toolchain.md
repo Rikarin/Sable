@@ -3711,7 +3711,9 @@ has its first global, or has lost its last (the entry point calls what sets
 them up); a body kept
 has no saved SIL; a part, kept or written, names a function the unit had
 and has in no part now (`KeptParts.lacking`: each part records the
-functions its IR names that others define); lowering reports an error. The
+functions its IR names that others define); lowering reports an error; a
+function has two bodies, one kept and one lowered now, say
+(`SilVerifier.definedTwice`). The
 bodies kept are bound then (`SemanticModel.bindReleased`), for the unit's
 lowering to find them as it finds the rest (#1424). The front record (above),
 made with the bodies kept as they were, may find a body kept reached

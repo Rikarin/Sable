@@ -1191,14 +1191,21 @@ static int64_t proc_status_number(const char *status, const char *key) {
     return -1;
 }
 
-// What /proc says of the process: false for one that is no more, or a
-// zombie. 'boot' is when the system started, in seconds since 1970: the
+// Whether a file of /proc could not be read for what this program lacks, no
+// descriptor left or no memory, which says nothing of the process.
+static bool proc_wanting(int code) {
+    return code == EMFILE || code == ENFILE || code == ENOMEM;
+}
+
+// What /proc says of the process: 1 where it was told, 0 for one that is no
+// more, or a zombie, and -1, with errno, where this program could not ask
+// (proc_wanting). 'boot' is when the system started, in seconds since 1970: the
 // clock now less the time since, so another after the clock is set.
-static bool process_record_linux(int64_t id, ProcessFound *found, void *context, int64_t boot) {
+static int process_record_linux(int64_t id, ProcessFound *found, void *context, int64_t boot) {
     size_t length;
     char *fields = proc_file(id, "stat", &length);
     if (fields == NULL) {
-        return false;
+        return proc_wanting(errno) ? -1 : 0;
     }
 
     // "id (name) state parent ...", and the name may hold anything. Its
@@ -1213,7 +1220,7 @@ static bool process_record_linux(int64_t id, ProcessFound *found, void *context,
             &state, &parent, &user_ticks, &system_ticks, &nice, &threads, &start_ticks, &resident);
     if (parsed < 2 || state == 'Z' || state == 'X' || state == 'x') {
         free(fields);
-        return false;
+        return 0;
     }
 
     *closing = '\0';
@@ -1236,14 +1243,22 @@ static bool process_record_linux(int64_t id, ProcessFound *found, void *context,
         }
     }
 
+    // Without it a thread's identifier would be taken for a process's.
     char *status = proc_file(id, "status", &length);
+    if (status == NULL && proc_wanting(errno)) {
+        int code = errno;
+        free(fields);
+        errno = code;
+        return -1;
+    }
+
     char who[256];
     int64_t group = status == NULL ? -1 : proc_status_number(status, "Tgid:");
     if (group >= 0 && group != id) {
         // A thread's, which /proc has too, though it lists only processes.
         free(status);
         free(fields);
-        return false;
+        return 0;
     }
 
     if (status != NULL) {
@@ -1297,7 +1312,7 @@ static bool process_record_linux(int64_t id, ProcessFound *found, void *context,
     free(arguments);
     free(status);
     free(fields);
-    return true;
+    return 1;
 }
 
 static int64_t processes_list(int64_t id, ProcessFound *found, void *context) {
@@ -1312,21 +1327,23 @@ static int64_t processes_list(int64_t id, ProcessFound *found, void *context) {
 
     free(stat);
     if (id >= 0) {
-        return process_record_linux(id, found, context, boot) ? 1 : 0;
+        int told = process_record_linux(id, found, context, boot);
+        return told < 0 ? -1 - (int64_t)errno : told;
     }
 
     DIR *processes = opendir("/proc");
     if (processes == NULL) {
-        return -1;
+        return proc_wanting(errno) ? -1 - (int64_t)errno : -1;
     }
 
     int64_t told = 0;
     struct dirent *entry;
-    while ((entry = readdir(processes)) != NULL) {
+    while (told >= 0 && (entry = readdir(processes)) != NULL) {
         char *end;
         long long each = strtoll(entry->d_name, &end, 10);
         if (each > 0 && *end == '\0') {
-            told += process_record_linux(each, found, context, boot) ? 1 : 0;
+            int one = process_record_linux(each, found, context, boot);
+            told = one < 0 ? -1 - (int64_t)errno : told + one;
         }
     }
 
@@ -1520,7 +1537,7 @@ static int tree_look(pid_t id, TreeProcess *seen) {
     *seen = (TreeProcess){ .id = id, .mark = -1, .member = -1 };
     char *fields = proc_file(id, "stat", &length);
     if (fields == NULL) {
-        return errno == EMFILE || errno == ENFILE || errno == ENOMEM ? TREE_UNKNOWN : TREE_GONE;
+        return proc_wanting(errno) ? TREE_UNKNOWN : TREE_GONE;
     }
 
     // "id (name) state parent ...", and a name may hold anything.

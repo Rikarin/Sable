@@ -1364,7 +1364,7 @@ static bool process_record_win32(const PROCESSENTRY32W *entry, ProcessFound *fou
 static int64_t processes_list(int64_t id, ProcessFound *found, void *context) {
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snapshot == INVALID_HANDLE_VALUE) {
-        return -1;
+        return -1 - (int64_t)GetLastError();
     }
 
     int64_t told = 0;

@@ -1216,8 +1216,9 @@ typedef struct ProcessRecord {
 typedef void ProcessFound(void *context, const ProcessRecord *record);
 
 // Each process the system lists, or (id >= 0) that one alone, told to
-// 'found': how many, or -1 where the system lists none (WASI, iOS). One
-// that has ended, though it is not yet reaped, is not among them.
+// 'found': how many, or -1 where the system lists none (WASI, iOS), or below
+// that -1 less the system's error where it could not be asked now, as with
+// no descriptor left; what was told by then is not all. One that has ended, though it is not yet reaped, is not among them.
 static int64_t processes_list(int64_t id, ProcessFound *found, void *context);
 // Whether a process is there, read of it alone: the mark of the one of the
 // identifier, -1 where the system does not say it, -2 where there is none or

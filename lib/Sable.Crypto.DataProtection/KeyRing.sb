@@ -31,6 +31,12 @@ import Sable.Time
 /// does so for `maximumStaleness` (3 days) after it last read them, and then
 /// throws `.KeyStorage`, as it does where it has no key to go on with.
 ///
+/// A key's secret is written to its document and read from it with no
+/// `String` of it made, and the ring zeroes its own copies, the documents'
+/// bytes among them, once it is done with them. What a `KeyRepository` keeps
+/// of a document it stores or gives, and what a file system does, is theirs:
+/// a `KeyRingOptions.keyEncryptor` keeps the secret out of the document.
+///
 /// Its time is its clock's: a `TestClock(at: UtcDateTime…)` in a test.
 /// Without a repository it keeps its keys in memory, and they are gone with
 /// it.
@@ -337,14 +343,10 @@ public final class KeyRing: Sendable {
             }
 
             document["encryptor"] = encryptor.name
-        } else {
-            var bytes = secret.bytes()
-            document["secret"] = Base64.encode(bytes)
-            secureZero(&bytes)
         }
 
         let name = "key-\(id)"
-        let digest = try store(document, name: name)
+        let digest = try store(document, secret: options.keyEncryptor == none ? secret : none, name: name)
         var key = DataProtectionKey(id: id, creation: now, activation: activation, expiration: expiration, secret: secret)
         let source = KeySource(name: name, digest: digest, madeAfter: knows)
         key.isRevoked = state.isRevoked(key, source)
@@ -353,16 +355,11 @@ public final class KeyRing: Sendable {
         return key
     }
 
-    /// The document stored, and the digest of its bytes.
+    /// The document stored, with the secret of a key that is not encrypted,
+    /// and the digest of its bytes.
     @discardable
-    fn store(_ document: Dictionary<String, String>, name: String) throws(DataProtectionError) -> Digest {
-        var bytes: U8[] = []
-        do {
-            bytes = try Json.encodeBytes(document)
-        } catch {
-            throw .KeyStorage(reason: "a document of the key ring could not be written: \(error.description())")
-        }
-
+    fn store(_ document: Dictionary<String, String>, secret: SymmetricKey? = none, name: String) throws(DataProtectionError) -> Digest {
+        var bytes = KeyRing.written(document, secret: secret)
         defer {
             secureZero(&bytes)
         }
@@ -374,6 +371,88 @@ public final class KeyRing: Sendable {
         }
 
         return Sha256.hash(bytes)
+    }
+
+    /// The document's JSON, for the caller to zero.
+    static fn written(_ document: Dictionary<String, String>, secret: SymmetricKey?) -> U8[] {
+        var digits: U8[] = []
+        if let secret {
+            var plain = secret.bytes()
+            Base64.append(encoding: plain, to: &digits)
+            secureZero(&plain)
+        }
+
+        defer {
+            secureZero(&digits)
+        }
+
+        // Room for all of it from the start, an escape being six bytes at the
+        // most: an array that grows leaves what it held behind.
+        var room = digits.count + 64
+        for (key, value) in document {
+            room += 6 * (key.utf8Count + value.utf8Count) + 8
+        }
+
+        var writer = JsonWriter(reusing: U8[](repeating: 0, count: room))
+        writer.writeBeginObject()
+        for (key, value) in document {
+            writer.writeKey(key)
+            writer.writeString(value)
+        }
+
+        if secret != none {
+            writer.writeKey("secret")
+            writer.writeString(utf8: digits)
+        }
+
+        writer.writeEndObject()
+        return writer.takeBytes()
+    }
+
+    /// A document's members, all of them text, and apart from them a key's
+    /// secret; none where it is no such JSON object.
+    static fn read(_ bytes: U8[:]) -> (members: Dictionary<String, String>, secret: StoredSecret)? {
+        var members = Dictionary<String, String>()
+        var secret = StoredSecret.Absent
+        var reader = JsonReader(bytes)
+        do {
+            if try reader.next() != .BeginObject {
+                return none
+            }
+
+            while try reader.next() == .Key {
+                let name = try reader.string()
+                if try reader.next() != .String {
+                    return none
+                }
+
+                if name != "secret" {
+                    members[name] = try reader.string()
+                    continue
+                }
+
+                // The digits are no more than the document's bytes, nor what
+                // they are of: neither array grows.
+                var digits: U8[] = []
+                var plain: U8[] = []
+                digits.reserveCapacity(bytes.count)
+                plain.reserveCapacity(bytes.count)
+                defer {
+                    secureZero(&digits)
+                    secureZero(&plain)
+                }
+
+                try reader.appendString(to: &digits)
+                secret = .Damaged
+                if (try? Base64.append(decoding: digits, to: &plain)) != none {
+                    secret = .Plain(SymmetricKey(plain))
+                }
+            }
+
+            return try reader.next() == none ? (members: members, secret: secret) : none
+        } catch {
+            return none
+        }
     }
 
     /// The repository read again where it is time to: whether it was. Where
@@ -414,6 +493,14 @@ public final class KeyRing: Sendable {
             throw failure
         }
 
+        // The ring's own copies: the bytes of a repository that keeps the
+        // array it gave are left as they are.
+        defer {
+            for i in 0..<documents.count {
+                secureZero(&documents[i].bytes)
+            }
+        }
+
         var keys: DataProtectionKey[] = []
         var sources: KeySource[] = []
         var revocations: KeyRevocation[] = []
@@ -426,10 +513,10 @@ public final class KeyRing: Sendable {
                 continue
             }
 
-            let document = (try? Json.decode(Dictionary<String, String>.self, fromBytes: stored.bytes)) ?? [:]
+            let (document, secret) = KeyRing.read(stored.bytes) ?? (members: [:], secret: .Absent)
             if document["kind"] == "revocation", let revocation = KeyRevocation.read(name: stored.name, document) {
                 revocations.append(revocation)
-            } else if document["kind"] == "key", let (key, sealed) = readKey(document) {
+            } else if document["kind"] == "key", let (key, sealed) = readKey(document, secret) {
                 keys.append(key)
                 sources.append(KeySource(name: stored.name, digest: digest, sealed: sealed, madeAfter: (document["madeAfter"] ?? "").split(" ").map { $0.toString() }))
             } else if stored.name.hasPrefix("revocation-") {
@@ -507,9 +594,9 @@ public final class KeyRing: Sendable {
         state.sources[i].waiting = KeyRingWait(from: now, for: failure == none ? options.refreshInterval : options.retryInterval)
     }
 
-    /// The key of a document, and its secret where that is encrypted; none
-    /// where the document is not one of a key.
-    fn readKey(_ document: Dictionary<String, String>) -> (DataProtectionKey, SealedSecret?)? {
+    /// The key of a document's members and its secret, and that where it is
+    /// encrypted; none where the document is not one of a key.
+    fn readKey(_ document: Dictionary<String, String>, _ secret: StoredSecret) -> (DataProtectionKey, SealedSecret?)? {
         guard let id = try? UUID.parse(document["id"] ?? "") else {
             return none
         }
@@ -520,14 +607,10 @@ public final class KeyRing: Sendable {
             return none
         }
 
-        if let plain = document["secret"] {
-            guard var bytes = try? Base64.decode(plain) else {
-                return none
-            }
-
-            let secret = SymmetricKey(bytes)
-            secureZero(&bytes)
-            return (DataProtectionKey(id: id, creation: creation, activation: activation, expiration: expiration, secret: secret), none)
+        match secret {
+            case .Plain(let key) => return (DataProtectionKey(id: id, creation: creation, activation: activation, expiration: expiration, secret: key), none)
+            case .Damaged        => return none
+            case .Absent         => { }
         }
 
         guard let name = document["encryptor"], let text = document["encryptedSecret"], let encrypted = try? Base64.decode(text) else {
@@ -560,6 +643,14 @@ struct KeyRingWait {
     }
 
     fn isOver(at now: UtcDateTime) -> Bool => now >= until || now < from
+}
+
+/// What a document has of a secret that is not encrypted: that of a key, or
+/// text that is none.
+union StoredSecret {
+    Absent
+    Damaged
+    Plain(SymmetricKey)
 }
 
 /// A key's secret as it is stored, and the name of what encrypted it.

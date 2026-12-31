@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Collect Logs** writes every `sable.*` setting there is.
 - A long trace in the **Sable** output no longer holds up the other extensions: what Collect Logs keeps is cut
   once every 4 MB, not at each line.
 - `buildArgs` of a debug configuration goes to the build of a `.sb` file too.

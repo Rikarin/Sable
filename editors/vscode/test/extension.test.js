@@ -624,7 +624,10 @@ test("Collect Logs traces the server while asked, then writes one file and opens
 
   assert.match(text, /VS Code: 1\.99\.0-mock/);
   assert.match(text, /\[Trace\] Sending request 'textDocument\/hover'/);
-  assert.match(text, /"sable\.lints\.enable": false/);
+  const settings = JSON.parse(/## Settings\n\n(\{[^]*?\n\})\n/.exec(text)[1]);
+  assert.equal(settings["sable.lints.enable"], false);
+  assert.deepEqual(Object.keys(settings), Object.keys(manifest.contributes.configuration.properties), "every setting of the manifest");
+  assert.ok(text.includes(`extension: ${manifest.version}`));
   const revealed = recorded.executed.find((e) => e.id === "revealFileInOS");
   assert.equal(revealed.args[0].fsPath, file);
 

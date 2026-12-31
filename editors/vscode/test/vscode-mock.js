@@ -656,6 +656,7 @@ function context(storage, state = {}) {
     storageUri: Uri.file(path.join(storage, "workspace")),
     logUri: Uri.file(path.join(storage, "logs")),
     extensionUri: Uri.file(path.join(__dirname, "..")),
+    extension: { packageJSON: JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8")) },
   };
 }
 

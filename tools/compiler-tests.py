@@ -15,7 +15,7 @@ Options:
     --sable <binary>  the `sable` that runs the tests (default: $SABLE, else
                       compiler/target/dev/sable, else the release one's:
                       tools/sable_executable.py)
-    --jobs <n>        cases run at once (default: the processor count)
+    --jobs <n>        cases run at once, 1 or more (default: the processor count)
     --filter <text>   only the cases whose name ('<file>::<case>') contains
                       the text; repeatable, any of them. One that selects no
                       case is an error, but with --shard or --nightly
@@ -2686,7 +2686,14 @@ WEIGHTS_HEADER = (
 
 def weigh(records, out=WEIGHTS, header=WEIGHTS_HEADER):
     """The weights (tools/ci/compiler-test-weights.txt) from the records of
-    runs: each name's most seconds."""
+    runs: each name's most seconds. With a record that cannot be read nothing
+    is written: the weights would be those of some machines alone."""
+    for record in records:
+        try:
+            read_text(record)
+        except (OSError, UnicodeDecodeError) as e:
+            print(f"compiler-tests: the record {record} cannot be read: {e}", file=sys.stderr)
+            return 2
     weights = read_weights(records)
     if not weights:
         print("compiler-tests: the records name no test file", file=sys.stderr)
@@ -2732,6 +2739,8 @@ def main(argv):
                 sable, i = argv[i + 1], i + 1
             elif a == "--jobs":
                 jobs, i = int(argv[i + 1]), i + 1
+                if jobs < 1:
+                    raise ValueError
             elif a == "--filter":
                 filters.append(argv[i + 1])
                 i += 1
@@ -2783,14 +2792,18 @@ def main(argv):
         if shard is not None:
             plan, _ = shard_plan(tests, shard[1])
             tests = [test for test in tests if plan[test] == shard[0]]
-        cases = {}
-        for test in tests:
-            try:
-                cases[test] = read_test(test)
-            except BadTest as e:
-                raise BadTest(f"{test}: {e}") from e
     except BadTest as e:
         print(f"compiler-tests: {e}", file=sys.stderr)
+        return 2
+    cases, bad = {}, []
+    for test in tests:
+        try:
+            cases[test] = read_test(test)
+        except (BadTest, OSError, UnicodeDecodeError) as e:
+            bad.append(f"compiler-tests: {test}: {e}")
+    if bad:
+        # All of them at once, and none is run.
+        print("\n".join(bad), file=sys.stderr)
         return 2
 
     selected = [c for test in tests for c in cases[test] if not filters or any(f in c.id for f in filters)]

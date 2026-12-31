@@ -563,6 +563,23 @@ if "leaves" not in sys.argv:
 """
 
 
+class TheShardsWeights(unittest.TestCase):
+    def test_a_record_that_cannot_be_read_writes_nothing(self):
+        """#6012: it was passed over, and the weights written without it."""
+        with tempfile.TemporaryDirectory() as directory:
+            record, out = os.path.join(directory, "r1.txt"), os.path.join(directory, "weights.txt")
+            with open(record, "w", encoding="utf-8") as f:
+                f.write("2.4 tests/compiler/a.sb\n")
+            said = io.StringIO()
+            with contextlib.redirect_stderr(said), contextlib.redirect_stdout(said):
+                self.assertEqual(compiler_tests.weigh([record, record + ".gone"], out, ""), 2)
+                self.assertFalse(os.path.exists(out))
+                self.assertIn("r1.txt.gone cannot be read", said.getvalue())
+                self.assertEqual(compiler_tests.weigh([record], out, ""), 0)
+            with open(out, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "2 tests/compiler/a.sb\n")
+
+
 class AProgramAndWhatItStarted(unittest.TestCase):
     """#6007: tools/process_tree.py, which runs the cases' programs."""
 

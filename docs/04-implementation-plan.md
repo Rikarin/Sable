@@ -3421,7 +3421,8 @@ member at a time.
   only when the requested range has a function returning a reference or a `&`.
   An editor that takes `workspace/inlayHint/refresh` is sent one when their
   settings change, and when a change in one file led to a new analysis of
-  others that are open (#4450).
+  others that are open (#4450); one that takes `workspace/codeLens/refresh` is
+  sent that for the same change, and both when the targets change.
 
 The semantic model grew what an editor needs (`SemanticModel.Tooling.cs`,
 `tests/compiler/symbols/tooling.sb`): member models, which bind one

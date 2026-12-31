@@ -10,6 +10,9 @@ module Compiler.Symbols
 // struct. One with it is bound where the attribute is written, against the
 // field type's own 'pack' or 'unpack' that takes its arguments before the
 // stream (and the baseline), so what is wrong with them is reported there.
+//
+// Where a field cannot be read, the reader is set back to where the struct
+// began, as every 'unpack' leaves it.
 
 import Compiler.Syntax
 import Sable.Syntax
@@ -57,11 +60,36 @@ extension Binder {
 
         tryDepth -= 1
         if reads {
-            statements.append(BoundReturn(at, BoundRecordExpression(at, selfType, values)))
+            let made = BoundReturn(at, BoundRecordExpression(at, selfType, values))
+            // One field's own 'unpack' leaves the reader where it was.
+            statements.append(values.count < 2 ? made : settingBack(made, stream, function, at))
         }
 
         popScope()
         return BoundBlock(at, [], statements)
+    }
+
+    /// The statement, the reader set back to where it is now by an error
+    /// thrown in it, which is thrown on.
+    fn settingBack(_ body: BoundStatement, _ reader: ParameterSymbol, _ function: FunctionSymbol, _ at: SyntaxNode) -> BoundStatement {
+        var found: FieldSymbol? = none
+        for member in (reader.type as! NamedTypeSymbol).members(named: "position") {
+            found = found ?? member as? FieldSymbol
+        }
+
+        let position = BoundFieldAccess(at, BoundParameterAccess(at, reader), found!, type: core.int)
+        let start = LocalSymbol("$start", function, none, false)
+        let int = core.int
+        start.typeResolver = { int }
+        let caught = LocalSymbol("$error", function, none, false)
+        let error = compilation.bitPackingType("BitReadError")!
+        caught.typeResolver = { error }
+        let attempt = BoundDo(at, BoundBlock(at, [], [body]), [BoundCatch(at, none, none, BoundBlock(at, [], [
+            BoundExpressionStatement(at, BoundAssignment(at, position, BoundLocalAccess(at, start))),
+            BoundThrow(at, BoundLocalAccess(at, caught)),
+        ]), caught)])
+        attempt.catchesEverything = true
+        return BoundBlock(at, [start], [BoundLocalDeclaration(at, start, position), attempt])
     }
 
     /// 'value.pack(into: &writer)' or 'T.unpack(from: &reader)', through the

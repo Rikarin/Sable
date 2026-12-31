@@ -117,7 +117,66 @@ fn theEncodersAndDecodersTakeAFieldKey() throws {
     let written = try encoder.bytes()
     expect(Hex.encode(written) == "a22003616104")
     let root = try CborDecoder.parse(written)
-    expect(root.hasField(FieldKey(-1)) && !root.hasField(FieldKey(0)) && !root.hasField("-1") && root.hasField(FieldKey("a")))
+    expect(root.hasField(FieldKey(-1)) && !root.hasField(FieldKey(0)) && root.hasField("-1") && root.hasField(FieldKey("a")))
     expect(try root.field(FieldKey(-1)).decodeInt() == 3)
     expect(root.element(0).field(FieldKey(1)).isMissing && !root.field("a").hasField(FieldKey(1)))
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Five {
+    @serialize(rename: "5")
+    var five: Int?
+
+    @serialize(flatten)
+    var rest: [String: Int]
+}
+
+// An integer key goes by its digits, where keys are names, so nothing a
+// flattened map leaves out is lost.
+@test
+fn anIntegerKeyIsFoundByItsDigits() throws {
+    // {5: 7, 6: 8}
+    let five = Five { five: 7, rest: ["6": 8] }
+    expect(try Cbor.decode(Five.self, from: Hex.decode("a205070608"), rejectUnknownMembers: true) == five)
+    expect(try MessagePack.decode(Five.self, from: Hex.decode("8205070608"), rejectUnknownMembers: true) == five)
+
+    // {-1: 1, 2^64 - 1: 2, 1: 3, 1: 4}, of which the last counts.
+    let cbor = try CborDecoder.parse(Hex.decode("a420011bffffffffffffffff0201030104"))
+    let pack = try MessagePackDecoder.parse(Hex.decode("84ff01cfffffffffffffffff020103cc0104"))
+    for (key, value) in [("-1", 1), ("18446744073709551615", 2), ("1", 4)] {
+        assertEqual(try cbor.field(key).decodeInt(), value)
+        assertEqual(try pack.field(key).decodeInt(), value)
+    }
+
+    for key in ["", "01", "+1", "-", "a", "2"] {
+        expect(!cbor.hasField(key) && !pack.hasField(key), key)
+    }
+
+    // A field with a number is the integer alone.
+    expect(try !CborDecoder.parse(Hex.decode("a1613101")).hasField(FieldKey(1)))
+}
+
+// {1: 10, "1": 20}: two keys, and one name.
+@test
+fn anIntegerAndTheTextOfItsDigitsAreNotMadeOne() throws {
+    let cbor = try Hex.decode("a2010a613114")
+    let pack = try Hex.decode("82010aa13114")
+    let message = "$: the key '1' is there as an integer and as text"
+    for conformance in [CborConformance.Lax, .Strict, .Deterministic] {
+        expectThrows(saying: message) { _ = try Cbor.decode([String: Int].self, from: cbor, conformance: conformance) }
+    }
+
+    expectThrows(saying: message) { _ = try Cbor.decode([Int: Int].self, from: cbor) }
+    expectThrows(saying: message) { _ = try MessagePack.decode([String: Int].self, from: pack) }
+    expectThrows(saying: message) { _ = try CborDecoder.parse(cbor).excluding(["1"]).decodeMap() }
+    expectThrows(saying: message) { _ = try CborDecoder.parse(cbor).excluding(["1"]).decodeValue() }
+    expectThrows(saying: message) { _ = try MessagePackValue.decode(from: MessagePackDecoder.parse(pack).excluding(["1"])) }
+
+    // Each is there by itself.
+    assertEqual((try CborValue.parse(cbor)).diagnostic(), "{1: 10, \"1\": 20}")
+    let root = try CborDecoder.parse(cbor)
+    expect(try root.field("1").decodeInt() == 20 && root.field(FieldKey(1)).decodeInt() == 10)
+    let other = try MessagePackDecoder.parse(pack)
+    expect(try other.field("1").decodeInt() == 20 && other.field(FieldKey(1)).decodeInt() == 10)
+    assertEqual(try Cbor.decode([String: Int].self, from: Hex.decode("a2010a613214")), ["1": 10, "2": 20])
 }

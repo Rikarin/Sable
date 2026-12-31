@@ -8366,6 +8366,13 @@ map, worked out as the map is written, while a field's key is part of the type,
 known as it is compiled. What they write is the same, though, so a `[Int: V]`
 reads a struct of numbered fields, and the struct what a `[Int: V]` wrote.
 
+Where a key is a name, an integer key of CBOR or MessagePack goes by its digits: a
+`[String: V]` has the key 5 as `"5"`, and a field `@serialize(rename: "5")` reads it,
+though what it writes is the text. The integer 5 and the text `"5"` are still two
+keys, which a map may both have: the field is the text then, and a dictionary, or
+whatever else reads the map whole, throws `InvalidValue` rather than keep one of the
+two values. A `CborValue` or a `MessagePackValue` keeps them apart.
+
 MessagePack has a second form of a struct, an array of its fields' values with no
 keys, which rmp-serde and MessagePack-CSharp write unless told otherwise:
 `MessagePack.encode(value, structs: .Arrays)`, read by `MessagePack.decode` as it

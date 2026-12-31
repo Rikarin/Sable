@@ -1568,13 +1568,23 @@ static bool diagnostics_write(intptr_t connection, const char *bytes, size_t siz
 #ifdef MSG_NOSIGNAL
     flags |= MSG_NOSIGNAL;
 #endif
+    int64_t until = sable_time_monotonic() + (int64_t)milliseconds * 1000000;
     while (size > 0) {
-        if (!diagnostics_ready(connection, POLLOUT, milliseconds)) {
+        // Counted from the last byte taken, not from each look: where 'poll'
+        // says that there is room and 'send' that there is none, as two buffers
+        // are asked, the looks alone would never end.
+        int64_t left = until - sable_time_monotonic();
+        if (left <= 0 || !diagnostics_ready(connection, POLLOUT, (int)((left + 999999) / 1000000))) {
             return false;
         }
 
         ssize_t sent = send((int)connection, bytes, size, flags);
-        if (sent < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+        if (sent < 0 && errno == EINTR) {
+            continue;
+        }
+
+        if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            poll(NULL, 0, 1);
             continue;
         }
 
@@ -1584,6 +1594,7 @@ static bool diagnostics_write(intptr_t connection, const char *bytes, size_t siz
 
         bytes += sent;
         size -= (size_t)sent;
+        until = sable_time_monotonic() + (int64_t)milliseconds * 1000000;
     }
 
     return true;

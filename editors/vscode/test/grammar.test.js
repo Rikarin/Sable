@@ -169,6 +169,13 @@ const TEXTS = [
   ['let s = "\\(d:dd//MM) x"\nlet next = 1', [[0, "//", "invalid.illegal.comment.sable"], [0, " x", "string.quoted.double.sable", "meta.embedded.interpolation.sable"], [1, "let", "storage.type.sable"]]],
   // A multi-line string in a hole has more lines.
   ['let s = "\\(f("""\n    let\n    """)) x"\nlet next = 1', [[1, "    let", "string.quoted.triple.sable"], [2, " x", "string.quoted.double.sable", "meta.embedded.interpolation.sable"], [3, "let", "storage.type.sable", "string.quoted.double.sable"]]],
+  // A multi-line string ends at a delimiter that is the first text on its line.
+  ['let t = """\n    say """ twice\n    """\nlet next = 1', [[1, '    say """ twice', "string.quoted.triple.sable"], [2, '"""', "punctuation.definition.string.end.sable"], [3, "let", "storage.type.sable"]]],
+  ['let t = #"""\n    say """# twice\n    """#\nlet next = 1', [[1, '    say """# twice', "string.quoted.triple.raw.sable"], [2, '"""#', "punctuation.definition.string.end.sable"], [3, "let", "storage.type.sable"]]],
+  ['let t = """\n    \\(a) """\n"""\nlet next = 1', [[1, ' """', "string.quoted.triple.sable"], [3, "let", "storage.type.sable"]]],
+  ['let t = #"""text"""# + a\nlet next = 1', [[0, "+", "keyword.operator.arithmetic.sable"], [1, "let", "storage.type.sable"]]],
+  ['let t = "\\(f("""text"""))"\nlet next = 1', [[0, "text", "string.quoted.triple.sable"], [1, "let", "storage.type.sable"]]],
+  ['let q = #"""# + ##"a"#"##\nlet next = 1', [[0, "+", "keyword.operator.arithmetic.sable"], [0, 'a"#', "string.quoted.double.raw.sable"], [1, "let", "storage.type.sable"]]],
 ];
 
 async function main() {

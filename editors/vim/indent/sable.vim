@@ -107,6 +107,9 @@ function! s:Read(scan, lnum, text) abort
         if text[at + 1] ==# '('
           call add(stack, s:Bracket('(', a:lnum))
         endif
+      elseif !top.oneLine && strpart(text, 0, at) !~# '^\s*$'
+        " One of several lines ends at the first text of a line.
+        let i = at + 1
       else
         let i = at + strlen(top.close)
         let code .= '"'
@@ -151,6 +154,11 @@ function! s:Read(scan, lnum, text) abort
       endif
       let hashes = matchstr(quote, '^#*')
       let quotes = strpart(quote, strlen(hashes))
+      if hashes !=# '' && strpart(text, at + strlen(quote), strlen(hashes)) ==# hashes
+        " '#"""#' is the raw string of one quote.
+        let quotes = '"'
+        let quote = hashes . quotes
+      endif
       let close = quotes . hashes
       call add(stack, {'open': '"', 'close': close, 'oneLine': quotes ==# '"', 'stops': hashes ==# '' ? '\\\|' . close : close})
       let code .= '"'

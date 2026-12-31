@@ -72,8 +72,12 @@ syn region sableInterpolationParens contained transparent start="(.\@=" end=")" 
 syn region sableString        start=+"+ skip=+\\\\\|\\"+ end=+"+ end=+$+ oneline contains=sableEscape,sableInterpolation,@Spell
 syn region sableRawString     start=+\z(#\+\)"+ end=+"\z1+ end=+$+ oneline
 " After the one-line forms: of two regions that start at a place, the last wins.
-syn region sableString        start=+"""+ end=+"""+ contains=sableEscape,sableInterpolation,@Spell
-syn region sableRawString     start=+\z(#\+\)"""+ end=+"""\z1+
+" A string of several lines ends at a '"""' that is the first text on its line;
+" a raw one with text on its opening line, an error, at any. '#"""#' is the raw
+" string of one quote.
+syn region sableString        start=+"""+ end=+^\s*"""+ contains=sableEscape,sableInterpolation,@Spell
+syn region sableRawString     start=+\z(#\+\)"""#\@!+ end=+^\s*"""\z1+
+syn region sableRawString     start=+\z(#\+\)"""\(\s*[^#[:space:]]\)\@=+ end=+"""\z1+
 syn match  sableChar          "'\([^'\\]\|\\.\|\\u{\x\+}\)'"
 
 " Comments: '///' is documentation; block comments nest, and a '//' in one is

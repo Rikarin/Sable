@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A `"""` in the middle of a line of a multi-line string is text, and `#"""#` a raw string of one quote.
 - An unfinished `"\(` or `#"` no longer colors what is below it: a hole, a parenthesis in one and a one-line
   raw string end at the end of their line, as in the compiler.
 - **Move the declaration** offers the workspace's sources alone: no manifest, and nothing under `vendor/` or

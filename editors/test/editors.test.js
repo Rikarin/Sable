@@ -730,3 +730,20 @@ test("Vim ends an interpolation at the end of its line", { skip: !has("vim") && 
   assert.deepEqual(vimGroups('let t = """\n    \\(foo(\n    let\n    """\nlet a = 1\n', "let"), [storage, "-", "sableString", "-", storage]);
   assert.deepEqual(vimGroups('let t = "\\(f("""\n    let\n    """)) let"\nlet a = 1\n', "let"), [storage, "sableString", "sableString", storage]);
 });
+
+test("Vim ends a multi-line string at a delimiter that is the first text on its line", { skip: !has("vim") && "vim is not installed" }, () => {
+  const storage = "sableStorage";
+  assert.deepEqual(vimGroups('let t = """\n    say """ let\n    """\nlet a = 1\n', "let"), [storage, "sableString", "-", storage]);
+  assert.deepEqual(vimGroups('let t = #"""\n    say """# let\n    """#\nlet a = 1\n', "let"), [storage, "sableRawString", "-", storage]);
+  assert.deepEqual(vimGroups('q = #"""# + let\nq = #"""text"""# + let\n', "let"), [storage, storage]);
+});
+
+test("Vim indents what follows a multi-line string with quotes in the middle of a line, and a raw string of a quote", { skip: !has("vim") && "vim is not installed" }, () => {
+  const text = 'fn f() {\n    let t = """\n        say """ { twice\n        """\n    let q = #"""#\n    let b = #"""\n        say """# {\n        """#\n    g()\n}\n';
+  const lines = vim(`
+execute 'edit' ${vimPath(sableFile(text.replace("    let b", "let b").replace("    g()", "g()")))}
+normal! gg=G
+let s:r = getline(1, '$')
+`);
+  assert.equal(lines.join("\n") + "\n", text);
+});

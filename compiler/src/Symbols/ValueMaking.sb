@@ -29,7 +29,7 @@ public protocol RunBodies {
 /// A walk of an initial value and of all the code it runs, the program's
 /// functions it calls among it, that stops at the first thing another part
 /// of the program, or whoever runs it, could tell: input or output, 'unsafe'
-/// code, C, a wait, a global that changes, an object others have too. When a
+/// code (but for what asks Objective-C's runtime for a selector), C, a wait, a global that changes, an object others have too. When a
 /// value made without any of them is made cannot be told, nor that it never
 /// is; but for a trap, which then waits as the value does.
 ///
@@ -77,7 +77,7 @@ public final class ValueMaking {
             return true
         }
 
-        if let scoped = node as? BoundScopedBlock, scoped.scopeKind != .Comptime {
+        if let scoped = node as? BoundScopedBlock, scoped.scopeKind != .Comptime, scoped.scopeKind != .Unsafe || !ValueMaking.asksObjectiveC(scoped.body) {
             return false
         }
 
@@ -166,6 +166,10 @@ public final class ValueMaking {
 
         if CompileTimeRules.inCore(function) {
             return CompileTimeRules.effectOf(function) == none
+        }
+
+        if ValueMaking.isObjectiveCs(function) {
+            return true
         }
 
         // Held to what code run in the compiler may do where it is declared.
@@ -345,6 +349,42 @@ public final class ValueMaking {
         return type.componentTypes.allSatisfy({ isOfCore($0) })
     }
 
+    /// What asks Objective-C's runtime for the same each time: the runtime
+    /// itself, a selector, and what sends a message. Each binding made by
+    /// 'sable bind' has globals of them for all its messages, and whether one
+    /// was asked for, or when, nothing can tell (#6543). A class is not among
+    /// them: which there are changes as the program loads a framework.
+    static let objectiveCs: Set<String> = Set(["load", "selector", "messageSender", "structureMessageSender"])
+
+    static fn isObjectiveCs(_ function: FunctionSymbol) -> Bool =>
+        ValueMaking.objectiveCs.contains(function.name) && ValueMaking.isObjectiveCRuntime(function.containingSymbol)
+
+    static fn isObjectiveCRuntime(_ symbol: Symbol?) -> Bool {
+        guard let type = symbol as? NamedTypeSymbol, type.name == "ObjCRuntime", let declaring = type.containingSymbol as? ModuleSymbol else {
+            return false
+        }
+
+        return declaring.name == "Sable.Interop"
+    }
+
+    /// Whether 'unsafe' code does no more than call those, and give what they
+    /// give: no pointer is read or written in it.
+    static fn asksObjectiveC(_ node: BoundNode) -> Bool {
+        if let call = node as? BoundCall {
+            if !ValueMaking.isObjectiveCs(call.function) {
+                return false
+            }
+        } else if let access = node as? BoundFieldAccess {
+            if access.receiver != none || !ValueMaking.isObjectiveCRuntime(((access.type as? OptionalTypeSymbol)?.underlyingType ?? access.type) as? NamedTypeSymbol) {
+                return false
+            }
+        } else if !(node is BoundBlock || node is BoundReturn || node is BoundTry || node is BoundConversion) {
+            return false
+        }
+
+        return node.children.allSatisfy({ ValueMaking.asksObjectiveC($0) })
+    }
+
     /// Whether nothing a value of the type holds can change while something
     /// else has it too: no object with a 'var', no closure, and nothing
     /// whose type does not say what it is.
@@ -359,7 +399,7 @@ public final class ValueMaking {
         }
 
         let definition = named.originalDefinition
-        if !seen.insert(definition) {
+        if !seen.insert(definition) || ValueMaking.isObjectiveCRuntime(definition) {
             return true
         }
 

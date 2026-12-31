@@ -1302,7 +1302,7 @@ on x86-64 for a struct returned in memory), as Sable.Interop's `ObjCRuntime`
 finds it in libobjc opened as the program runs: nothing is linked with it, so
 a program that sends nothing builds and runs where there is none. The
 runtime is loaded, each selector registered and each message's typed
-`objc_msgSend` made once, as the program starts, so a message is a call
+`objc_msgSend` made once, as it is first reached, so a message is a call
 through it, as through a sender kept by hand. With
 `--objc`, `--bind <name,...>` binds only the classes and protocols named, of
 any header read (an umbrella's), or only some messages of a class:
@@ -3218,7 +3218,11 @@ it is made, by literals, an `#embed`, functions and initializers of the
 program's, which are followed into their bodies, and loops in them, with
 nothing among it that the rest of the program or whoever runs it could tell:
 no input or output, no `unsafe`, no call of C or of a protocol's requirement,
-no wait, no global that may change, and no deinit that does any of these. When
+no wait, no global that may change, and no deinit that does any of these. What
+a binding of Objective-C's asks its runtime for is taken for such a value
+(`ValueMaking.objectiveCs`): the runtime itself, a selector and the C function
+that sends a message, of which `sable bind` makes a global for each message,
+but not a class, as a framework loaded later may bring one (#6543). When
 it is made cannot be told, but for a trap in it, which waits with it; and one
 the program never reaches is not in it, nor what its initializer alone reads,
 such as the text of an embedded file (#1429, #1764): the linker drops an

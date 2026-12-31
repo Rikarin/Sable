@@ -542,14 +542,14 @@ final class UnusedParameterLint: Lint {
 }
 
 /// 'unused_import': an import nothing in the file, or in its doc examples,
-/// names anything from.
+/// names anything from, and one of what another import of the file gives it.
 final class UnusedImportLint: Lint {
     init() { }
 
     public override var name: String => "unused_import"
     public override var code: ErrorCode => .LNT_UnusedImport
     public override var defaultLevel: LintLevel => .Warn
-    public override var description: String => "an import from which the file uses nothing"
+    public override var description: String => "an import from which the file uses nothing, or that is there twice"
     public override var readsOtherFiles: Bool => true
 
     /// It reads the file, the files a generator wrote beside it, and what
@@ -589,7 +589,13 @@ final class UnusedImportLint: Lint {
         }
 
         let attributes = UnusedImportLint.attributesOf(unit)
+        let repeated = UnusedImportLint.repeated(unit)
         for declaration in unit.imports {
+            if repeated.contains(declaration.node) {
+                UnusedImportLint.report(context, declaration, "'\(declaration.name.node.text.trimmed())' is imported twice here")
+                continue
+            }
+
             // Handed on: for those that import this module to use.
             if declaration.publicKeyword != none {
                 continue
@@ -641,20 +647,79 @@ final class UnusedImportLint: Lint {
                 continue
             }
 
-            let message = "nothing from '\(imported.name)' is used here"
-            if var lines = context.wholeLinesOf(declaration.node) {
-                // The last import between blank lines takes one of them with
-                // it.
-                let text = context.tree.text.utf8
-                if lines.end < text.count && text[lines.end] == 0x0A && lines.start >= 2 && text[lines.start - 1] == 0x0A && text[lines.start - 2] == 0x0A {
-                    lines = TextSpan(from: lines.start, to: lines.end + 1)
+            UnusedImportLint.report(context, declaration, "nothing from '\(imported.name)' is used here")
+        }
+    }
+
+    /// Reports an import, with the fix that removes its line.
+    static fn report(_ context: LintContext, _ declaration: ImportDeclarationSyntax, _ message: String) {
+        guard var lines = context.wholeLinesOf(declaration.node) else {
+            context.report(declaration.node, message)
+            return
+        }
+
+        // The last import between blank lines takes one of them with it.
+        let text = context.tree.text.utf8
+        if lines.end < text.count && text[lines.end] == 0x0A && lines.start >= 2 && text[lines.start - 1] == 0x0A && text[lines.start - 2] == 0x0A {
+            lines = TextSpan(from: lines.start, to: lines.end + 1)
+        }
+
+        context.report(declaration.node, message, LintContext.fix("Remove the import", [TextChange(lines, "")]))
+    }
+
+    /// The imports that another of the file, written the same, makes
+    /// needless (#2215): the later of two, but the one that is not 'public'
+    /// where the other is. Not one of two in branches of '#if' that are not
+    /// compiled together.
+    static fn repeated(_ unit: CompilationUnitSyntax) -> Set<SyntaxNode> {
+        var found = Set<SyntaxNode>()
+        var kept: Dictionary<String, ImportDeclarationSyntax[]> = [:]
+        var directives: ConditionalDirective[]? = none
+        for declaration in unit.imports {
+            let written = declaration.node.descendantTokens().filter { $0.kind != SableKind.PublicKeyword.raw }.map { $0.text }.joined(separator: " ")
+            var alike = kept[written] ?? []
+            if !alike.isEmpty {
+                let known = directives ?? ConditionalDirective.of(unit.node)
+                directives = known
+                let isPublic = declaration.publicKeyword != none
+                if alike.contains(where: { (!isPublic || $0.publicKeyword != none) && UnusedImportLint.isCompiled($0.node, with: declaration.node, known) }) {
+                    found.insert(declaration.node)
+                    continue
                 }
 
-                context.report(declaration.node, message, LintContext.fix("Remove the import", [TextChange(lines, "")]))
-            } else {
-                context.report(declaration.node, message)
+                for other in alike where isPublic && other.publicKeyword == none && UnusedImportLint.isCompiled(declaration.node, with: other.node, known) {
+                    found.insert(other.node)
+                }
+            }
+
+            alike.append(declaration)
+            kept[written] = alike
+        }
+
+        return found
+    }
+
+    /// Whether a node is compiled wherever the other is: each branch of an
+    /// '#if' it is in has the other in it too.
+    static fn isCompiled(_ node: SyntaxNode, with other: SyntaxNode, _ directives: ConditionalDirective[]) -> Bool {
+        let around = UnusedImportLint.branches(around: other, directives)
+        return UnusedImportLint.branches(around: node, directives).allSatisfy { around.contains($0) }
+    }
+
+    /// Where each branch of an '#if' a node is in begins.
+    static fn branches(around node: SyntaxNode, _ directives: ConditionalDirective[]) -> Int[] {
+        var open: Int[] = []
+        for directive in directives where directive.position < node.span.start {
+            if directive.name != "if" && !open.isEmpty {
+                open.removeLast()
+            }
+
+            if directive.name != "endif" {
+                open.append(directive.position)
             }
         }
+
+        return open
     }
 
     /// The names a file writes outside its module and import lines. Those

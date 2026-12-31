@@ -166,7 +166,8 @@ struct ConfiguredHttpClient: Sendable {
     var secretHeaders: String[] = []
 
     /// What the section says; `ConfigurationError.Malformed` where a value
-    /// is not one.
+    /// is not one, or is one no client can have: a negative duration or size,
+    /// and a header whose name or value HTTP does not allow.
     init(_ section: ConfigurationSection, _ name: String) throws(ConfigurationError) {
         if let text = section.value("BaseAddress") {
             do {
@@ -184,18 +185,37 @@ struct ConfiguredHttpClient: Sendable {
             } catch {
                 throw .Malformed(source: "HttpClients:\(name):MaxResponseContentBufferSize", reason: "not a count: \(text)")
             }
+
+            if maxResponseContentBufferSize! < 0 {
+                throw .Malformed(source: "HttpClients:\(name):MaxResponseContentBufferSize", reason: "a negative count: \(text)")
+            }
         }
 
         for child in section.section("DefaultHeaders").children {
             if let value = child.value {
-                defaultHeaders.append(HttpField(child.key, value))
+                let field = HttpField(child.key, value)
+                // The reason has no value in it, which may be a secret.
+                try ConfiguredHttpClient.check(field, "HttpClients:\(name):DefaultHeaders:\(child.key)")
+                defaultHeaders.append(field)
             }
         }
 
         for child in section.section("SecretHeaders").children {
             if let value = child.value {
+                try ConfiguredHttpClient.check(HttpField(value, ""), "HttpClients:\(name):SecretHeaders:\(child.key)")
                 secretHeaders.append(value)
             }
+        }
+    }
+
+    // Throws where HTTP does not allow the field, which the setting gave.
+    static fn check(_ field: HttpField, _ setting: String) throws(ConfigurationError) {
+        do {
+            try HttpHeaders([field]).validate()
+        } catch .InvalidField(let why) {
+            throw .Malformed(source: setting, reason: why)
+        } catch {
+            throw .Malformed(source: setting, reason: error.description())
         }
     }
 
@@ -209,11 +229,18 @@ struct ConfiguredHttpClient: Sendable {
             return .Unlimited
         }
 
+        var span = Duration.zero
         do {
-            return .Limit(try Duration.parse(text))
+            span = try Duration.parse(text)
         } catch {
             throw .Malformed(source: "HttpClients:\(name):\(key)", reason: "not a duration: \(text)")
         }
+
+        if span < .zero {
+            throw .Malformed(source: "HttpClients:\(name):\(key)", reason: "a negative duration: \(text)")
+        }
+
+        return .Limit(span)
     }
 
     /// The options changed as the section says.

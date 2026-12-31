@@ -302,7 +302,7 @@ class WhatAChangeRuns(unittest.TestCase):
         self.assertEqual({library for _, library in commands}, {str(affected_tests.ROOT)})
 
     def test_the_selections_are_made_with_it_too(self):
-        _, commands = self.ran("--base", "HEAD", answers={(affected_tests.ROOT.name, "diff"): "lib/Sable.Mediator/Mediator.sb\n",
+        _, commands = self.ran("--base", "HEAD", answers={(affected_tests.ROOT.name, "diff"): "lib/Sable.Mediator/Mediator.sb\0",
                                                           ("lib", "test"): '{"everything": "a test", "tests": []}'})
         selections = [library for command, library in commands if "--affected" in command]
         self.assertEqual(selections, [str(affected_tests.ROOT)] * 2)
@@ -323,7 +323,7 @@ class WhatAChangeRuns(unittest.TestCase):
     def selected(self, tests):
         name = affected_tests.ROOT.name
         return self.ran("--base", "HEAD", "--run", answers={
-            (name, "diff"): "compiler/src/Driver/Build/AffectedScopes.sb\n",
+            (name, "diff"): "compiler/src/Driver/Build/AffectedScopes.sb\0",
             ("lib", "test"): '{"everything": null, "tests": []}',
             ("compiler", "test"): json.dumps({"everything": None, "reached": [], "tests": tests})})
 
@@ -337,6 +337,53 @@ class WhatAChangeRuns(unittest.TestCase):
         said, commands = self.selected([])
         self.assertNotIn("unit tests", said)
         self.assertNotIn(self.UNIT_TESTS, [command[-4:] for command, _ in commands])
+
+
+class WhichFilesChanged(unittest.TestCase):
+    """The files tools/affected-tests.py plans for, from git and as given."""
+
+    def test_a_file_that_was_moved_is_changed_under_both_its_names(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory).resolve()
+            git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@localhost", "-c", "core.autocrlf=false", "-c", "commit.gpgsign=false"]
+            subprocess.run([*git, "init", "-q"], check=True)
+            for name in ("lib/Sable.IO/X.sb", "lib/Sable.IO/Y.sb"):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(f"module {name}\n" * 9, encoding="utf-8")
+            subprocess.run([*git, "add", "."], check=True)
+            subprocess.run([*git, "commit", "-q", "-m", "one"], check=True)
+            (root / "lib/Sable.Text").mkdir()
+            os.replace(root / "lib/Sable.IO/X.sb", root / "lib/Sable.Text/X.sb")
+            subprocess.run([*git, "add", "."], check=True)
+            subprocess.run([*git, "commit", "-q", "-m", "two"], check=True)
+            os.replace(root / "lib/Sable.IO/Y.sb", root / "lib/Sable.Text/Y.sb")
+            subprocess.run([*git, "add", "."], check=True)
+            (root / "a file.txt").write_text("", encoding="utf-8")
+            (root / "é.txt").write_text("", encoding="utf-8")
+            with mock.patch.object(affected_tests, "ROOT", root):
+                self.assertEqual(affected_tests.changed_files("HEAD~1"),
+                                 ["a file.txt", "lib/Sable.IO/X.sb", "lib/Sable.IO/Y.sb", "lib/Sable.Text/X.sb", "lib/Sable.Text/Y.sb", "é.txt"])
+
+    def test_a_name_is_taken_as_a_shell_gives_it(self):
+        root = affected_tests.ROOT
+        spelled = [("lib/Sable.Audio/WavFile.sb", root), ("./lib/Sable.Audio/WavFile.sb", root), (str(root / "lib/Sable.Audio/WavFile.sb"), root),
+                   ("../lib/Sable.Audio/WavFile.sb", root / "tests"), ("WavFile.sb", root / "lib/Sable.Audio")]
+        if os.name == "nt":
+            spelled.append((".\\lib\\Sable.Audio\\WavFile.sb", root))
+        for name, directory in spelled:
+            with self.subTest(name), contextlib.chdir(directory):
+                self.assertEqual(affected_tests.repository_path(name), "lib/Sable.Audio/WavFile.sb")
+        for name in ("../elsewhere.sb", "."):
+            with self.assertRaisesRegex(ValueError, "is no file of the repository"), contextlib.chdir(root):
+                affected_tests.repository_path(name)
+
+    def test_one_outside_the_repository_is_an_error(self):
+        said = io.StringIO()
+        with mock.patch.object(sys, "argv", ["affected-tests.py", "--files", str(affected_tests.ROOT.parent / "x.sb")]), \
+                contextlib.redirect_stderr(said), self.assertRaises(SystemExit) as end:
+            affected_tests.main()
+        self.assertEqual(end.exception.code, 2)
+        self.assertIn("is no file of the repository", said.getvalue())
 
 
 class WhatARuntimeFileServes(unittest.TestCase):

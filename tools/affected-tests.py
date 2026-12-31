@@ -5,7 +5,8 @@
     tools/affected-tests.py --run            ...and runs it
     tools/affected-tests.py --base REF       changed since REF (default: the
                                              merge base with origin/master)
-    tools/affected-tests.py --files A B ...  for these files instead
+    tools/affected-tests.py --files A B ...  for these files instead (their
+                                             paths from where it is run)
     tools/affected-tests.py --modes default  library modes to run (default:
                                              default)
     tools/affected-tests.py --benchmarks     the benchmarks it can reach
@@ -240,13 +241,30 @@ def default_base() -> str | None:
     return None
 
 
+def names(listed: str) -> set[str]:
+    """The paths git lists with -z: each ended by a NUL and as it is, neither
+    quoted nor escaped, whatever is in it."""
+    return {path for path in listed.split("\0") if path}
+
+
 def changed_files(base: str | None) -> list[str]:
+    """The files that differ from the base; one that was moved under both its
+    names, as the module it left has lost it."""
     if base is None:
         base = default_base()
-    files = set(git("diff", "--name-only", f"{base}...HEAD").split()) if base else set()
-    files |= set(git("diff", "--name-only", "HEAD").split())
-    files |= set(git("ls-files", "--others", "--exclude-standard").split())
+    files = names(git("diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD")) if base else set()
+    files |= names(git("diff", "--name-only", "--no-renames", "-z", "HEAD"))
+    files |= names(git("ls-files", "--others", "--exclude-standard", "-z"))
     return sorted(files)
+
+
+def repository_path(name: str) -> str:
+    """A path as a shell gives it (from the current directory, whole, with
+    '\\' on Windows) as git writes it: from the repository's root, with '/'."""
+    path = Path(name).resolve()
+    if not path.is_relative_to(ROOT) or path == ROOT:
+        raise ValueError(f"--files: {name} is no file of the repository ({ROOT})")
+    return path.relative_to(ROOT).as_posix()
 
 
 class Index:
@@ -637,7 +655,13 @@ def main() -> int:
         parser.error(f"unknown mode {unknown[0]!r}: the modes are {', '.join(MODES)}")
     # What `sable` embeds is the library it was built with, not the changed one.
     os.environ.setdefault("SABLE_LIBRARY_SOURCE", str(ROOT))
-    files = args.files if args.files else changed_files(args.base)
+    try:
+        files = [repository_path(name) for name in args.files] if args.files else changed_files(args.base)
+    except ValueError as e:
+        parser.error(str(e))
+    for name in files if args.files else []:
+        if not (ROOT / name).exists():
+            print(f"({name} is not there: planned as a file that was removed)")
     if not files:
         print("Nothing has changed.")
         return 0

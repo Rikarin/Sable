@@ -670,7 +670,11 @@ so it is held indirectly, and nothing is allocated on the heap for it.
 - The SIL inliner leaves unspecialized code alone: its opaque values are
   sized by its own metadata parameters. But an optimized build (`-O2`,
   `-O3`, `-Os`) first specializes it where the types are known (#297
-  stage 5, `Specialize` in compiler/src/SIL/Specialize.sb): a call passing
+  stage 5, `Specialize` in compiler/src/SIL/Specialize.sb). Two kinds of
+  call from code that knows the types reach it, since the lowering makes the
+  instance of any other: of a requirement with type parameters of its own
+  through an existential whose value is known or tested for (`GuessWitnesses`),
+  and recursion with a growing type that a test of the type ends. A call passing
   constant metadata and tables calls a copy of the function made for those
   types (`M.pick$specialized$Int`), with each opaque type the type it is,
   its views of a value the value, its metadata constants, a requirement

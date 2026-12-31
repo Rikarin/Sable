@@ -497,8 +497,9 @@ public struct HeldStorage {
 
     /// What is in the place at 'hold' moved into a slot, which what uses the
     /// place until 'ends' is given instead, and back at each of those; an
-    /// address in it that is kept is moved with it (LentAddresses).
-    static fn lend(_ silModule: SilModule, _ hold: BuiltinInst, _ ends: BuiltinInst[]) {
+    /// address in it that is kept is moved with it (LentAddresses). With
+    /// 'into', that slot is one there is already, live all the while.
+    static fn lend(_ silModule: SilModule, _ hold: BuiltinInst, _ ends: BuiltinInst[], into given: AllocStackInst? = none) {
         let place = hold.operands[0]
         guard let pointer = place.type as? AddressType else {
             return
@@ -508,7 +509,7 @@ public struct HeldStorage {
         let kept = addresses.plan(HeldStorage.between(hold, HeldStorage.putBackWhole), place)
 
         let noted = !HeldStorage.waits(hold, HeldStorage.putBackWhole)
-        let slot = AllocStackInst(pointer.pointee)
+        let slot = given ?? AllocStackInst(pointer.pointee)
         let held = LoadInst(place, .Take)
         held.isHeld = true
         for instruction in HeldStorage.between(hold, HeldStorage.putBackWhole) {
@@ -519,7 +520,11 @@ public struct HeldStorage {
             }
         }
 
-        HeldStorage.insert([slot, held, StoreInst(held, slot, .Init)], before: hold)
+        if given == none {
+            HeldStorage.insert([slot], before: hold)
+        }
+
+        HeldStorage.insert([held, StoreInst(held, slot, .Init)], before: hold)
         HeldStorage.insert(HeldStorage.emptying(place), before: hold)
         for each in kept {
             addresses.move(each, from: slot, to: place)
@@ -545,7 +550,10 @@ public struct HeldStorage {
             }
 
             let back = LoadInst(slot, .Take)
-            HeldStorage.insert([back, StoreInst(back, place, .Assign), DeallocStackInst(slot)], before: end)
+            HeldStorage.insert([back, StoreInst(back, place, .Assign)], before: end)
+            if given == none {
+                HeldStorage.insert([DeallocStackInst(slot)], before: end)
+            }
         }
     }
 
@@ -590,7 +598,8 @@ public struct HeldStorage {
     }
 
     /// The slots 'lend' moved a place's value into: that place, and the
-    /// instructions during which the value is in the slot.
+    /// instructions during which the value is in the slot, each time it is
+    /// (SinkLends).
     static fn lentSlots(_ function: SilFunction) -> Dictionary<SilValue, (place: SilValue, within: Set<SilInstruction>)> {
         var found: Dictionary<SilValue, (place: SilValue, within: Set<SilInstruction>)> = [:]
         for lending in function.blocks {
@@ -599,7 +608,7 @@ public struct HeldStorage {
                     continue
                 }
 
-                var within = Set<SilInstruction>()
+                var within = found[store.address]?.within ?? Set<SilInstruction>()
                 _ = HeldStorage.walk(from: store, until: { HeldStorage.takes($0, store.address) }, { within.insert($0) })
                 found[store.address] = (place: held.address, within: within)
             }

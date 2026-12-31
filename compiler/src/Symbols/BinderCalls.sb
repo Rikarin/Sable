@@ -538,10 +538,20 @@ extension Binder {
     }
 
     /// True when the function a call names may be one with an
-    /// '@autoclosure' parameter, by the name it is called by.
+    /// '@autoclosure' parameter: by the name it is called by, or by the
+    /// type or the value that name is of.
     fn mayTakeAutoclosure(_ callee: ExpressionSyntax) -> Bool {
         if let name = Binder.calleeName(callee), compilation.mayTakeAutoclosure(name) {
             return true
+        }
+
+        // A type by another name than its initializer is declared under: an
+        // alias, a subclass that inherits it, 'Self' or a type parameter.
+        if compilation.mayTakeAutoclosure("init") && Binder.writesNames(callee), let type = typeNamedBy(callee) {
+            let made = (type as? NamedTypeSymbol)?.members(named: "init") ?? lookupMember(type, "init")?.members ?? []
+            if Binder.takesAutoclosure(made.compactMap({ $0 as? FunctionSymbol })) {
+                return true
+            }
         }
 
         // 't(x)' of a value whose type has an 'operator ()' that does.
@@ -1432,9 +1442,9 @@ extension Binder {
 
                 let parameter = Binder.parameterFor(resolved, slots, i)
                 if let deferred = parameter, deferred.isAutoclosure, let lazyType = substitution.apply(deferred.type) as? FunctionTypeSymbol, lazyType.parameterTypes.isEmpty {
-                    if !deferred.isSendable && servesAsBound(arguments[i], syntaxes[i], lazyType.returnType) {
-                        arguments[i] = wrapAutoclosure(arguments[i], lazyType)
-                    } else {
+                    // Within a question the value serves as it is: no
+                    // closure is made of it, as nothing is.
+                    if deferred.isSendable || !servesAsBound(arguments[i], syntaxes[i], lazyType.returnType) {
                         arguments[i] = asTaskBody(syntaxes[i].node, deferred.isSendable, { self.bindAutoclosure(syntaxes[i], lazyType) })
                     }
 
@@ -1524,7 +1534,14 @@ extension Binder {
 
             let madeAlready = (arguments[i] as? BoundClosure).map { $0.isAutoclosure } ?? false
             if taking.isAutoclosure && !madeAlready, let lazyWanted = wanted as? FunctionTypeSymbol, lazyWanted.parameterTypes.isEmpty {
-                converted.append(wrapAutoclosure(arguments[i], lazyWanted))
+                // What a question asked, or has an error, stays as it is.
+                // One a callee's name did not say is lazy, as a metatype's
+                // is in 'type(x)', is bound anew as the closure's body.
+                if diagnosticBag.isSuppressed || arguments[i].hasError || i >= syntaxes.count {
+                    converted.append(arguments[i])
+                } else {
+                    converted.append(asTaskBody(syntaxes[i].node, taking.isSendable, { self.bindAutoclosure(syntaxes[i], lazyWanted) }))
+                }
             } else if taking.isByReference && !taking.isVariadic, let shared = wanted as? ReferenceTypeSymbol {
                 converted.append(sharedArgument(arguments[i], shared))
             } else {

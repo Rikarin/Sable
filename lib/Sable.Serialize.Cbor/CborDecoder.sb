@@ -321,12 +321,11 @@ public final class CborDecoder: Decoder {
         }
 
         if isBignum {
-            var value = 0.0
-            for byte in document.data(node) {
-                value = value * 256.0 + F64(byte)
+            guard let value = nearestFloat(document.data(node), negative: tag == 3) else {
+                throw invalid("the bignum is out of range")
             }
 
-            return tag == 3 ? -1.0 - value : value
+            return value
         }
 
         if holds(.Unsigned) {
@@ -334,7 +333,7 @@ public final class CborDecoder: Decoder {
         }
 
         if holds(.Negative) {
-            return -1.0 - F64(document.head(node).argument)
+            return negativeFloat(document.head(node).argument)
         }
 
         try expect(.Float, "a number")
@@ -567,4 +566,46 @@ public final class CborDecoder: Decoder {
 
         return CborDecoder(document, -1, parent: self, key: none, index: -1)
     }
+}
+
+// The F64 nearest to -1 - n, of which one more than the largest n is 2^64.
+fn negativeFloat(_ n: U64) -> F64 {
+    return n == .max ? -18446744073709551616.0 : -F64(n + 1)
+}
+
+// The F64 nearest to the integer of those bytes, the greatest first, or for a
+// negative one to -1 less it; none past an F64's range. Rounded once: of more
+// than 64 bits, the first 57 at least say which it is, with whether any after
+// them is set.
+fn nearestFloat(_ bytes: U8[], negative: Bool) -> F64? {
+    var magnitude = bytes
+    if negative {
+        var i = magnitude.count - 1
+        while i >= 0 && magnitude[i] == 0xFF {
+            magnitude[i] = 0
+            i -= 1
+        }
+
+        if i >= 0 {
+            magnitude[i] += 1
+        } else {
+            magnitude.insert(1, at: 0)
+        }
+    }
+
+    let start = magnitude.firstIndex(where: { $0 != 0 }) ?? magnitude.count
+    let width = (magnitude.count - start).min(8)
+    var first = readBigEndian(magnitude, start, width)
+    let after = magnitude[(start + width)...]
+    if after.contains(where: { $0 != 0 }) {
+        first |= 1
+    }
+
+    // Past 2^1024, as the first of them is 2^56 at least.
+    if after.count > 120 {
+        return none
+    }
+
+    let value = F64(first) * F64.fromBits(U64(1023 + after.count * 8) << 52)
+    return value.isInfinite ? none : negative ? -value : value
 }

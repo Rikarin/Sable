@@ -1037,3 +1037,86 @@ fn aMessageAtTheLimitIsReadHoweverItsNumbersArePacked(_ innermost: U8[]) throws 
         _ = try ProtoMessage.parse(bytes, as: Deep.N.protoDescriptor, registry: Deep.protoRegistry(), maximumDepth: 99)
     }
 }
+
+// ---- A map's keys are compared as what they are (#5358) -------------------------------
+
+@protobuf(source: """
+    syntax = "proto3";
+    package keyed;
+    enum Kind { NONE = 0; ONE = 1; }
+    message Item { int32 a = 1; }
+    message M {
+      map<int32, int32> numbers = 1;
+      map<uint64, string> wide = 2;
+      map<bool, int32> flags = 3;
+      map<string, Kind> kinds = 4;
+      map<string, int32> texts = 5;
+      map<sint64, Item> items = 6;
+    }
+    """)
+enum Keyed { }
+
+// What the JSON is read as and written again, or the error, by the
+// generated code and by the descriptor, which must agree.
+fn bothRead<M: ProtoCodable>(_ json: String, as type: M.Type, _ options: ProtoJsonOptions = ProtoJsonOptions()) -> String {
+    var generated = ""
+    do {
+        generated = try M.parse(json: json, options: options).jsonString(options: options)
+    } catch {
+        generated = error.description()
+    }
+
+    var dynamic = ""
+    do {
+        let read = try ProtoJson.read(json, as: M.protoDescriptor, registry: M.protoRegistry, options: options)
+        dynamic = try ProtoJson.write(read, options: options)
+    } catch {
+        dynamic = error.description()
+    }
+
+    expect(generated == dynamic)
+    return generated
+}
+
+@test(arguments: [
+    ("{\"numbers\":{\"1\":1,\"1\":2}}", "$.numbers.1: the key is given twice"),
+    ("{\"numbers\":{\"1\":1,\"01\":2}}", "$.numbers.01: the key is given twice"),
+    ("{\"numbers\":{\"1\":1,\"1.0\":2}}", "$.numbers.1.0: the key is given twice"),
+    ("{\"numbers\":{\"10\":1,\"1e1\":2}}", "$.numbers.1e1: the key is given twice"),
+    ("{\"numbers\":{\"1\":1,\"+1\":2}}", "$.numbers.+1: the key is given twice"),
+    ("{\"numbers\":{\"1\":1,\"-1\":2}}", "{\"numbers\":{\"1\":1,\"-1\":2}}"),
+    ("{\"wide\":{\"18446744073709551615\":\"a\",\"018446744073709551615\":\"b\"}}", "$.wide.018446744073709551615: the key is given twice"),
+    ("{\"flags\":{\"true\":1,\"false\":2}}", "{\"flags\":{\"true\":1,\"false\":2}}"),
+    ("{\"flags\":{\"true\":1,\"true\":2}}", "$.flags.true: the key is given twice"),
+    ("{\"kinds\":{\"a\":\"ONE\",\"a\":\"NONE\"}}", "$.kinds.a: the key is given twice"),
+    ("{\"texts\":{\"1\":1,\"01\":2}}", "{\"texts\":{\"1\":1,\"01\":2}}"),
+    ("{\"texts\":{\"a\":1,\"\\u0061\":2}}", "$.texts.a: the key is given twice"),
+    ("{\"items\":{\"5\":{\"a\":1},\"05\":{\"a\":2}}}", "$.items.05: the key is given twice"),
+    // What else is wrong of such an entry is said first.
+    ("{\"items\":{\"5\":{\"a\":1},\"05\":null}}", "$.items.05: a map's value cannot be null"),
+    ("{\"items\":{\"5\":{\"a\":1},\"05\":{\"a\":\"x\"}}}", "$.items.05.a: expected an integer, not x"),
+])
+fn aMapsKeyGivenTwiceIsRefusedHoweverItIsWritten(_ json: String, _ read: String) {
+    expect(bothRead(json, as: Keyed.M.self) == read)
+}
+
+@test(arguments: [
+    ("{\"kinds\":{\"a\":\"ONE\",\"b\":\"TWO\",\"c\":\"NONE\"}}", "{\"kinds\":{\"a\":\"ONE\",\"c\":\"NONE\"}}"),
+    ("{\"kinds\":{\"a\":\"TWO\",\"a\":\"ONE\"}}", "$.kinds.a: the key is given twice"),
+    ("{\"kinds\":{\"a\":\"ONE\",\"a\":\"TWO\"}}", "$.kinds.a: the key is given twice"),
+    ("{\"kinds\":{\"a\":\"TWO\",\"a\":\"THREE\"}}", "$.kinds.a: the key is given twice"),
+])
+fn aKeyWhoseValueIsIgnoredIsGivenToo(_ json: String, _ read: String) {
+    var options = ProtoJsonOptions()
+    options.ignoreUnknownFields = true
+    expect(bothRead(json, as: Keyed.M.self, options) == read)
+}
+
+@test
+fn aMapReadFromJsonIsMergedIntoTheOneThereIs() throws {
+    var message = Keyed.M()
+    message.numbers = [1: 1, 2: 2]
+    var input = ProtoJsonIn("{\"numbers\":{\"2\":20,\"3\":30}}")
+    try message.mergeJson(from: &input)
+    expect(message.numbers == [1: 1, 2: 20, 3: 30])
+}

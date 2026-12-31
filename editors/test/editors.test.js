@@ -65,6 +65,11 @@ test("the VS Code grammar has the compiler's keywords, reserved words and direct
   const highlighted = JSON.stringify(grammar.repository.directives).matchAll(/#\(?(?:\?:)?([\w|]+)\)/g);
   assert.deepEqual([...highlighted].flatMap((m) => m[1].split("|")).sort(), directives.sort());
 
+  const builtins = quoted(/let builtinNames: String\[\] = \[(.*)\]/.exec(facts)[1]);
+  assert.deepEqual(/#\(([\w|]+)\)/.exec(grammar.repository.builtins.match)[1].split("|"), builtins);
+  const vimBuiltins = fs.readFileSync(path.join(editors, "vim", "syntax", "sable.vim"), "utf8").match(/^syn match sableBuiltin .*#\\\((.*)\\\)/m);
+  assert.deepEqual(vimBuiltins?.[1].split("\\|"), builtins);
+
   for (const file of ["vim/syntax/sable.vim", "emacs/sable-mode.el"]) {
     const line = fs.readFileSync(path.join(editors, file), "utf8").split("\n").find((l) => /endif.*error/.test(l));
     assert.deepEqual(directives.filter((d) => !new RegExp(`\\b${d}\\b`).test(line.replaceAll("\\|", " "))), [], file);
@@ -764,4 +769,9 @@ if x { }
   assert.deepEqual(vimGroups(text, "e\\>\\|er\\>").slice(0, 7), groups, "their last letters");
   assert.deepEqual(vimGroups(text, "[Gg]rö").slice(0, 7), groups);
   assert.deepEqual(vimGroups(text, "if").slice(7), ["", "sableConditional"]);
+});
+
+test("Vim highlights what begins with a '#' in an expression", { skip: !has("vim") && "vim is not installed" }, () => {
+  assert.deepEqual(vimGroups('let f = #file\nif #available(macos: "14", *) { }\n#if DEBUG\n', "file\\|available\\|if"), ["sableBuiltin", "sableConditional", "sableDirective"]);
+  assert.equal(vimGroups("if #available(a) { }\n", "available")[0], "sableBuiltin");
 });

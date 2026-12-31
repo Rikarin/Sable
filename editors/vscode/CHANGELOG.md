@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `#file`, `#line`, `#column`, `#function`, `#module`, `#expression`, `#available` and `#embed` are colored, and
+  so is a comment after `#if` and `#elseif`.
 - Names with letters outside ASCII, `let größe`, are colored whole.
 - The `\` that joins two lines of a multi-line string is an escape, no longer marked as an error.
 - A `"""` in the middle of a line of a multi-line string is text, and `#"""#` a raw string of one quote.

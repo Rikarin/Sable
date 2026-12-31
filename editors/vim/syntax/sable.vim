@@ -57,6 +57,7 @@ syn match sableShorthand "\$\d\+"
 " Attributes and directives.
 syn match sableAttribute "@\d\@!\k\+"
 syn match sableDirective "^\s*#\(if\|elseif\|else\|endif\|error\|warning\)\>"
+syn match sableBuiltin   "#\(file\|line\|column\|function\|module\|expression\|available\|embed\)\>"
 syn match sableShebang   "\%^#!.*$"
 
 " Numbers: hex, binary, octal, decimal and floats, '_' between digits. A hex
@@ -115,6 +116,7 @@ hi def link sableAccessor              StorageClass
 hi def link sableLabelName             Identifier
 hi def link sableAttribute             PreProc
 hi def link sableDirective             PreCondit
+hi def link sableBuiltin               Macro
 hi def link sableShebang               Comment
 hi def link sableNumber                Number
 hi def link sableString                String

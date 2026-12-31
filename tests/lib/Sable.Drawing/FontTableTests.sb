@@ -372,3 +372,83 @@ fn aKernSubtableWhoseLengthOverflowedIsRead() {
     let empty = try! Font(withTable(bytesOf("SableTestSans.ttf"), "kern", kernTable(1, [(14, 0)])))
     expect(!empty.hasKerning && empty.kerning(GlyphID(34), GlyphID(0)) == 0)
 }
+
+@test
+fn aFontOfNoGlyphsIsNone() {
+    // Without `hhea`, whose count of metrics is not looked at then.
+    var bytes = renamed(bytesOf("SableTestSans.ttf"), "hhea", "xhea")
+    bytes.writeU16(0, at: Int(bytes.readU32(at: recordOf(bytes, "maxp") + 8, endian: .Big)) + 4, endian: .Big)
+    expectThrows(FontError.Corrupt("a font of no glyphs, without .notdef")) { _ = try Font(bytes) }
+}
+
+// Each of the records names all of the one text there is, and as its
+// language the same bytes.
+@test(arguments: [false, true])
+fn namesThatShareALongTextAreBounded(_ tagged: Bool) {
+    let count = 1000
+    let length = 40_000
+    var table: U8[] = []
+    put16(&table, [tagged ? 1 : 0, count, 6 + 12 * count + (tagged ? 6 : 0)])
+    for k in 0..<count {
+        put16(&table, [3, 1, tagged ? 0x8000 : 0x409, 256 + k, tagged ? 2 : length, 0])
+    }
+
+    if tagged {
+        put16(&table, [1, length, 0])
+    }
+
+    for _ in 0..<(length / 2) {
+        put16(&table, [0x61])
+    }
+
+    let font = try! Font(withTable(bytesOf("SableTestSans.ttf"), "name", table))
+    let names = font.names
+    let read = names.reduce(0) { $0 + 2 * ($1.text.utf8Count + $1.language.utf8Count) }
+    expect(read <= 65536 + 4 * table.count && read > 4 * table.count, "\(names.count) names, \(read) bytes")
+    expect(names[0].id == 256 && names[0].text.utf8Count == (tagged ? 1 : length / 2))
+}
+
+@test
+fn aCollectionWhoseTablesAreAllOfItIsRefused() {
+    // The face's directory after the font, with entries more, each the whole
+    // file.
+    let sans = bytesOf("SableTestSans.ttf")
+    let made = { (more: Int) in
+        let count = Int(sans.readU16(at: 4, endian: .Big))
+        let shift = 16
+        var bytes: U8[] = [0x74, 0x74, 0x63, 0x66, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]
+        bytes.append(contentsOf: sans)
+        while bytes.count % 4 != 0 {
+            bytes.append(0)
+        }
+
+        bytes.writeU32(U32(bytes.count), at: 12, endian: .Big)
+        let total = bytes.count + 12 + 16 * (count + more)
+        bytes.append(contentsOf: sans[0..<4])
+        put16(&bytes, [count + more, 0, 0, 0])
+        for k in 0..<count {
+            let at = bytes.count
+            bytes.append(contentsOf: sans[(12 + 16 * k)..<(28 + 16 * k)])
+            bytes.writeU32(bytes.readU32(at: at + 8, endian: .Big) + U32(shift), at: at + 8, endian: .Big)
+        }
+
+        for k in 0..<more {
+            put32(&bytes, 0x7A000000 + k)
+            put32(&bytes, 0)
+            put32(&bytes, 0)
+            put32(&bytes, total)
+        }
+
+        return bytes
+    }
+
+    // One such is no more than some real faces share.
+    for more in [0, 1] {
+        let bytes = made(more)
+        let face = try! Font(bytes)
+        expect(face.tableTags.count == Int(sans[5]) + more && face.sfntData.count < 3 * bytes.count)
+        expect(try! Font(face.sfntData).family == "Sable Test Sans")
+    }
+
+    expectThrows(FontError.Corrupt("tables of more than twice the font's bytes")) { _ = try Font(made(4000)) }
+}

@@ -63,7 +63,7 @@ public struct Viewport: Hashable, Sendable {
 
     /// The point of the world at the pixel and depth, through the view and
     /// projection: none where the matrix has no inverse, or the depth is of
-    /// a point at infinity.
+    /// a point at infinity, or of one further than an F32 can say.
     public fn unproject(_ pixel: Vector3, by viewProjection: Matrix4x4) -> Vector3? {
         guard let inverse = viewProjection.inverted() else {
             return none
@@ -75,6 +75,11 @@ public struct Viewport: Hashable, Sendable {
     /// The ray from the camera's near plane through the pixel, for picking:
     /// none where the matrix has no inverse. The depths of the projection
     /// say which end of 0...1 is near.
+    ///
+    /// Its direction is as exact as the matrix wherever the camera is and
+    /// however close its near plane: it is the line where the two planes meet
+    /// that are drawn as the pixel's column and row, and no difference of two
+    /// points.
     ///
     /// ```sable
     /// let screen = Viewport(width: 100, height: 100)
@@ -88,24 +93,47 @@ public struct Viewport: Hashable, Sendable {
             return none
         }
 
-        // Halfway is finite even where the far plane is at infinity.
         let nearDepth: F32 = depth == .Reversed ? 1 : 0
-        guard let near = unprojected(Vector3(pixel, minDepth + nearDepth * (maxDepth - minDepth)), inverse), let further = unprojected(Vector3(pixel, minDepth + 0.5 * (maxDepth - minDepth)), inverse) else {
+        guard let near = unprojected(Vector3(pixel, minDepth + nearDepth * (maxDepth - minDepth)), inverse) else {
             return none
         }
 
-        return Ray(near, further - near)
+        // A point p is drawn in the column X where its clip x is X times its
+        // clip w: on the plane p·(column 1 - X column 4) = 0. So is it in the
+        // row. What the camera's place is multiplied by is in neither normal.
+        let m = viewProjection
+        let column = squareX(pixel.x)
+        let row = squareY(pixel.y)
+        let w = Vector3D(F64(m.m14), F64(m.m24), F64(m.m34))
+        let acrossColumn = Vector3D(F64(m.m11), F64(m.m21), F64(m.m31)) - w * column
+        let acrossRow = Vector3D(F64(m.m12), F64(m.m22), F64(m.m32)) - w * row
+        let along = acrossColumn.cross(acrossRow)
+        // The way the depth goes from the near plane's to the other's: the
+        // depth is a clip z over the w, whose sign counts.
+        let deeper = Vector3D(F64(m.m13), F64(m.m23), F64(m.m33)).dot(along) - F64(nearDepth) * w.dot(along)
+        let nearW = Vector3D(near).dot(w) + F64(m.m44)
+        let isRising = (deeper > 0) == (nearW > 0)
+        let isAway = isRising != (depth == .Reversed)
+        let direction = along.normalized().toF32
+        return Ray(near, isAway ? direction : -direction)
     }
+
+    // Where a pixel is across the projected square, -1 at the left and at the
+    // bottom, 1 at the right and at the top; 0 in a rectangle of no size.
+    fn squareX(_ pixel: F32) -> F64 => width == 0 ? 0 : (F64(pixel) - F64(x)) / F64(width) * 2 - 1
+
+    fn squareY(_ pixel: F32) -> F64 => height == 0 ? 0 : 1 - (F64(pixel) - F64(y)) / F64(height) * 2
 
     fn unprojected(_ pixel: Vector3, _ inverse: Matrix4x4) -> Vector3? {
         let range = maxDepth - minDepth
-        let ndc = Vector3(width == 0 ? 0 : (pixel.x - x) / width * 2 - 1, height == 0 ? 0 : 1 - (pixel.y - y) / height * 2, range == 0 ? 0 : (pixel.z - minDepth) / range)
+        let ndc = Vector3(F32(squareX(pixel.x)), F32(squareY(pixel.y)), range == 0 ? 0 : (pixel.z - minDepth) / range)
         let world = Vector4(ndc, 1) * inverse
-        if isNearZero(world.w) {
+        if world.w == 0 {
             return none
         }
 
-        return world.xyz / world.w
+        let point = world.xyz / world.w
+        return point.isFinite ? point : none
     }
 
     /// Whether the six are near the other's.

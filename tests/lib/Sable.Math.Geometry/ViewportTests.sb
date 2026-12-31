@@ -96,3 +96,68 @@ fn itComparesHashesAndPrints() {
     expect(seen.contains(screen))
     expect(screen.debugDescription() == "Viewport(x: 10.0, y: 20.0, width: 800.0, height: 600.0, minDepth: 0.0, maxDepth: 1.0)")
 }
+
+// #4065: w is one over the distance, and any number times a matrix is the
+// same projection.
+@test
+fn aPointFarAwayIsUnprojectedWhereItIs() {
+    let far = Matrix4x4.perspectiveFieldOfView(1, aspectRatio: 1, near: 1, far: 10000000)
+    let inverse = far.inverted()!
+    let square = Viewport(width: 100, height: 100)
+    for distance in [2, 1000, 5000000, 9000000] as F32[] {
+        let at = Vector3(distance * 0.25, distance * -0.125, -distance)
+        let pixel = square.project(at, by: far)
+        expect(square.unproject(pixel, by: far)!.distance(to: at) <= distance * 0.00001)
+        let ndc = far.transformPosition(at)
+        expect(inverse.transformPosition(ndc).distance(to: at) <= distance * 0.00001)
+    }
+
+    let point = Vector3(3, -2, -40)
+    let plain = camera(.Reversed)
+    let expected = plain.transformPosition(point)
+    for scale in [0.0000001, 0.00000000001, 1000000, -1] as F32[] {
+        let scaled = plain * scale
+        expect(scaled.transformPosition(point).nearEqual(expected), "times \(scale)")
+        expect(screen.unproject(Vector3(200, 300, 0.25), by: scaled)!.nearEqual(screen.unproject(Vector3(200, 300, 0.25), by: plain)!, tolerance: 0.0001), "times \(scale)")
+    }
+
+    // A w of 0 is a direction, and is left as it is.
+    let flat = Matrix4x4(scale: .one) * 0
+    expect(flat.transformPosition(point) == .zero)
+}
+
+// #4082: what is drawn at a pixel is on the ray through it, wherever the
+// camera is: the points are the reference, made before any matrix.
+@test(arguments: [DepthMapping.Reversed, DepthMapping.Forward])
+fn aRayIsAsExactAsTheCameraWhereverThatIs(_ depth: DepthMapping) {
+    let wide = Viewport(width: 1000, height: 1000)
+    for from in [0, 100, 1000, 5000] as F32[] {
+        let eye = Vector3(from, 10, from)
+        let view = Matrix4x4.lookAt(eye: eye, target: eye + .forward, up: .up)
+        for (near, far) in [(0.1, 1000), (0.01, 1000), (0.001, 1000), (0.01, F32.infinity)] as (F32, F32)[] {
+            let m = view * Matrix4x4.perspectiveFieldOfView(1, aspectRatio: 1, near: near, far: far, depth: depth)
+            for (x, y) in [(0, 0), (20, 20), (-45, 30), (50, -50)] as (F32, F32)[] {
+                let thing = eye + Vector3(x, y, -100)
+                let ray = wide.ray(through: wide.project(thing, by: m).xy, by: m, depth: depth)!
+                // The direction from the eye, by hand, and away from it.
+                let away = Vector3D(F64(x), F64(y), -100).normalized()
+                expect(Vector3D(ray.direction).distance(to: away) < 0.00005, "\(from) \(near) \(far) \(x) \(y): \(ray.direction)")
+                let along = (thing - ray.origin).dot(ray.direction)
+                expect(along > 0 && ray.point(at: along).distance(to: thing) < 0.01, "\(from) \(near) \(far) \(x) \(y)")
+            }
+        }
+    }
+}
+
+@test(arguments: [DepthMapping.Reversed, DepthMapping.Forward])
+fn aRayOfAnOrthographicCameraIsTheWayItLooks(_ depth: DepthMapping) {
+    let eye = Vector3(1000, 10, 1000)
+    let m = Matrix4x4.lookAt(eye: eye, target: eye + Vector3(3, 0, -4), up: .up) * Matrix4x4.orthographic(width: 80, height: 60, near: 0.01, far: 500, depth: depth)
+    // A matrix times any number, a negative one too, draws the same.
+    for scale in [1, 0.0001, -1] as F32[] {
+        for pixel in [Vector2(410, 320), Vector2(15, 25), Vector2(700, 100)] {
+            let ray = screen.ray(through: pixel, by: m * scale, depth: depth)!
+            expect(ray.direction.nearEqual(Vector3(0.6, 0, -0.8)), "times \(scale): \(ray.direction)")
+        }
+    }
+}

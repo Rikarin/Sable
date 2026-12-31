@@ -1,6 +1,7 @@
 module Sable.Serialize.Xml
 
 import Sable.Collections
+import Sable.Globalization
 
 // Running a compiled stylesheet (XsltStylesheet.sb) over a document: the
 // templates chosen for each node (§5), the instructions they hold (§7 and
@@ -13,6 +14,9 @@ struct XsltSortKeys {
     var numbers: F64[]? = none
     var isDescending: Bool = false
     var isUpperFirst: Bool = true
+
+    // The order of the language the xsl:sort names.
+    var collator: Collator? = none
 }
 
 // The nodes ordered by the first of the keys, those it has no order for by
@@ -29,6 +33,12 @@ fn xsltOrdered(_ nodes: XPathNode[], _ keys: XsltSortKeys[]) -> XPathNode[] {
                     c = x.isNaN && y.isNaN ? 0 : x.isNaN ? -1 : 1
                 } else {
                     c = x < y ? -1 : x > y ? 1 : 0
+                }
+            } else if let collator = key.collator {
+                c = match collator.compare(key.texts[a], key.texts[b]) {
+                    case .Less    => -1
+                    case .Equal   => 0
+                    case .Greater => 1
                 }
             } else {
                 c = xsltCompareText(key.texts[a], key.texts[b], key.isUpperFirst)
@@ -95,6 +105,10 @@ final class XsltContext {
     // asked for then is defined by itself.
     var indexing: String[] = []
     var documents: [String: XPathNode] = [:]
+
+    // The orders of the languages the xsl:sorts name, by those and their
+    // case-order.
+    var collators: [String: Collator] = [:]
 
     // What the xsl:numbers have counted (XsltCounts.sb).
     var siblings: [XsltSiblingsKey: XsltSiblings] = [:]
@@ -1091,7 +1105,24 @@ final class XsltContext {
             made.numbers = made.texts.map({ xpathNumber($0) })
         }
 
-        made.isUpperFirst = try sortValue("case-order", sort.caseOrder, sort, savedCurrent, at) != "lower-first"
+        let caseOrder = try sortValue("case-order", sort.caseOrder, sort, savedCurrent, at)
+        made.isUpperFirst = caseOrder != "lower-first"
+        if made.numbers == none, let lang = try sortValue("lang", sort.lang, sort, savedCurrent, at) {
+            let key = "\(lang) \(caseOrder ?? "")"
+            made.collator = collators[key]
+            if made.collator == none, let locale = Locale.of(lang) {
+                let caseFirst: CollationCaseFirst? = match caseOrder ?? "" {
+                    case "upper-first" => .Upper
+                    case "lower-first" => .Lower
+                    default            => none
+                }
+
+                let collator = Collator(locale, caseFirst: caseFirst)
+                collators[key] = collator
+                made.collator = collator
+            }
+        }
+
         return made
     }
 
@@ -1580,6 +1611,13 @@ final class XsltContext {
         }
 
         let format = try string(numbering.format, place, at)
+        if let lang = numbering.lang, xsltHasLetters(format) {
+            let tag = try string(lang, place, at)
+            if (try xsltLocale(tag, at.at)).likelyScript != "Latn" {
+                throw XsltError("\(at.at): there are no letters of '\(tag)' to number by, but the Latin a to z")
+            }
+        }
+
         var separator = ""
         var groupSize = 0
         if let given = numbering.groupingSeparator {

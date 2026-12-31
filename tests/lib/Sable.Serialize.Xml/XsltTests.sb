@@ -1045,3 +1045,58 @@ fn aSortsValuesAreRead() throws {
         assertEqual(try run(sheet(body), "<d><i>b</i><i>A</i><i>10</i><i>9</i><i>a</i><i>B</i></d>"), wanted)
     }
 }
+
+// xsl:sort's lang orders as that language does (§10); the case-order is the
+// stylesheet's where it has one.
+@test(arguments: [
+    ("lang='sv'", "ö z o Z", "o,z,Z,ö,"), ("lang='de'", "ö z o Z", "o,ö,z,Z,"), ("lang='{/d/@l}'", "ö z o Z", "o,z,Z,ö,"),
+    ("lang='de' case-order='upper-first'", "a A b", "A,a,b,"), ("lang='de' case-order='lower-first'", "A a b", "a,A,b,"),
+    ("lang='de' order='descending'", "a b", "b,a,"), ("lang='sv' data-type='number'", "10 9", "9,10,"),
+    ("", "ö z o", "o,z,ö,"),
+])
+fn aSortIsInTheOrderOfItsLanguage(_ attributes: String, _ items: String, _ wanted: String) throws {
+    let body = "<xsl:template match='/'><xsl:for-each select='//i'><xsl:sort select='.' \(attributes)/><xsl:value-of select='.'/>,</xsl:for-each></xsl:template>"
+    let source = "<d l='sv'>" + items.split(separator: ' ').map({ "<i>\($0)</i>" }).joined(separator: "") + "</d>"
+    assertEqual(try run(sheet(body), source), wanted)
+}
+
+// The letters there are to number by are the Latin ones (§7.7.1).
+@test
+fn aNumbersLanguageHasItsLetters() throws {
+    let body = { (attributes: String) in sheet("<xsl:template match='/'><xsl:number value='28' \(attributes)/></xsl:template>") }
+    assertEqual(try run(body("format='a' lang='de'"), "<d/>"), "ab")
+    assertEqual(try run(body("format='A.' lang='{/d/@l}'"), "<d l='sv'/>"), "AB.")
+    assertEqual(try run(body("format='1' lang='el'"), "<d/>"), "28")
+    assertEqual(try run(body("format='i' lang='ru'"), "<d/>"), "xxviii")
+    expectThrows(XsltError("xsl:number: there are no letters of 'el' to number by, but the Latin a to z")) { _ = try run(body("format='1.a' lang='el'"), "<d/>") }
+}
+
+@test
+fn aLangIsALanguagesTag() throws {
+    let sort = { (lang: String) in sheet("<xsl:template match='/'><xsl:for-each select='//i'><xsl:sort select='.' lang='\(lang)'/><xsl:value-of select='.'/></xsl:for-each></xsl:template>") }
+    let number = { (lang: String) in sheet("<xsl:template match='/'><xsl:number value='1' format='a' lang='\(lang)'/></xsl:template>") }
+    let source = "<d l='not a tag'><i>1</i><i>2</i></d>"
+    for (text, name) in [(sort("not a tag"), "xsl:sort"), (number("not a tag"), "xsl:number")] {
+        expectThrows(XsltError("\(name): the lang 'not a tag' is not a language's tag")) { _ = try XslTransform(try! Xml.parse(text)) }
+    }
+
+    for (text, name) in [(sort("{/d/@l}"), "xsl:sort"), (number("{/d/@l}"), "xsl:number")] {
+        expectThrows(XsltError("\(name): the lang 'not a tag' is not a language's tag")) { _ = try run(text, source) }
+    }
+}
+
+// A tree of any depth is written and read for its text, elements and nodes:
+// none of it takes the stack's depth from the tree's.
+@test
+fn aDeepTreeIsWritten() throws {
+    let depth = 100000
+    let text = "<a>".repeated(depth) + "x" + "</a>".repeated(depth)
+    let source = try Xml.parse(text, XmlOptions(maxDepth: depth + 1))
+    assertEqual(try Xml.print(source).utf8Count, text.utf8Count)
+    assertEqual(source.root.text, "x")
+    assertEqual(source.root.descendants("a").count, depth - 1)
+    assertEqual(try source.evaluate("count(/descendant::text())").number, 1)
+    // A transformation's result has a limit, as reading it again does.
+    let transform = try XslTransform(try! Xml.parse(sheet("<xsl:template match='/'><xsl:copy-of select='.'/></xsl:template>")))
+    expectThrows(XsltError("xsl:copy-of: the elements of the result nested deeper than 2048")) { _ = try transform.transform(source) }
+}

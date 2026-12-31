@@ -20,7 +20,8 @@ module Main
 // lowered again for what asks for it, kept (SilUnit.wanted). What its lowering then finds that the
 // parts kept do not have — a function a kept part lacks, a shared function
 // not as it was, a vectorized function, a kept instance no longer asked
-// for — lowers the unit whole, in parts, as before; a body kept that the
+// for — lowers the unit whole, in parts, as before, but an instance asked for
+// the first time, whose part is written too (KeptPlan.reachMissing); a body kept that the
 // front record finds reached after lowering (#996) is lowered too, and the
 // unit lowered again.
 //
@@ -459,6 +460,14 @@ final class KeptPlan {
     /// The trees of the files reached, walked for their bodies.
     var walked = Set<String>()
 
+    /// The unit's own files, by path.
+    var trees: Dictionary<String, SourceFile> = [:]
+
+    /// The parts kept that lack an instance of a generic function lowered now,
+    /// each with one (KeptParts.missed), and how often such were written too.
+    var missing: Dictionary<String, String> = [:]
+    var widened = 0
+
     init(_ record: KeptUnit) {
         self.record = record
     }
@@ -596,6 +605,134 @@ final class KeptPlan {
         if !asWritten.contains(tree.path) {
             shifts[tree.path] = shifted
         }
+    }
+
+    /// Finds what else what was reached reaches, and then what is kept: why
+    /// the unit is lowered whole, or none.
+    fn close() -> String? {
+        let home = record.home
+
+        // To a fixed point: a part that copies in a function always inlined
+        // of a part written is written; and a body kept that asks for an
+        // instance to be lowered again, of a generic function in a body, asks
+        // for it again, with its part. Any other is asked for without it
+        // (wanted).
+        var asked: Set<String> = Set()
+        var more = true
+        while more {
+            more = false
+            for file in record.order {
+                if file.isEmpty || reached.contains(file) {
+                    continue
+                }
+
+                for copy in record.copies[file] ?? [] {
+                    if let from = home[copy], reached.contains(from), let tree = trees[file] {
+                        reach(tree, why: "copies \(copy)")
+                        more = true
+                        break
+                    }
+                }
+            }
+
+            for (asker, instances) in record.requests {
+                if asked.contains(asker) {
+                    continue
+                }
+
+                guard let instance = instances.first(where: { name in
+                    guard let file = home[name], !file.isEmpty && reached.contains(file) && lowersAgain(name) else {
+                        return false
+                    }
+
+                    return record.instances[name]?.origin.isEmpty != false
+                }) else {
+                    continue
+                }
+
+                asked.insert(asker)
+                guard let at = record.askedAt[asker], let tree = trees[at.file] else {
+                    continue
+                }
+
+                reach(tree, why: "asks for \(instance)")
+                for body in record.bodies[at.file] ?? [] {
+                    if body.holds(at.line) && keptKeys.contains(body.key) {
+                        unkeep(body.key, tree, why: "asks for \(instance)")
+                    }
+                }
+
+                more = true
+            }
+        }
+
+        // Most of it reached: lowered whole, which costs less.
+        var bodies = 0
+        for (_, each) in record.bodies {
+            bodies += each.count
+        }
+
+        var reachedCount = 0
+        for (file, each) in record.bodies {
+            if reached.contains(file) {
+                reachedCount += each.count
+            }
+        }
+
+        reachedCount -= keptKeys.count
+        if reachedCount * 2 > bodies {
+            return "\(reachedCount) of its \(bodies) bodies reached"
+        }
+
+        for (path, tree) in trees {
+            if !reached.contains(path) {
+                keptRoots.insert(tree.root)
+            }
+        }
+
+        // The instances the parts kept have, declared where asked for.
+        instances = Set()
+        for (_, requested) in record.requests {
+            for instance in requested {
+                if let file = home[instance], !file.isEmpty, !reached.contains(file) {
+                    instances.insert(instance)
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// The parts kept that lack an instance lowered now ('missing') written
+    /// too, with it: whether there are any, for the unit to be lowered again.
+    /// Each time there are more parts written, so that this ends; after a few
+    /// times it is as quick to lower the unit whole.
+    fn reachMissing(_ compilation: Compilation) -> Bool {
+        let lacking = missing
+        missing = [:]
+        widened += 1
+        if lacking.isEmpty || widened > 3 {
+            return false
+        }
+
+        for (part, instance) in lacking {
+            let why = "lacks \(instance)"
+            if let tree = trees[part] {
+                reach(tree, why: why)
+            } else if reached.insert(part) {
+                self.why[part] = why
+            }
+        }
+
+        if close() != none {
+            return false
+        }
+
+        for (path, tree) in trees where reached.contains(path) {
+            compilation.getSemanticModel(tree).bindReleased()
+        }
+
+        return true
     }
 
     /// Says what was kept and what reached, once the unit is lowered so.
@@ -789,14 +926,13 @@ struct KeptParts {
         }
 
         let plan = KeptPlan(kept)
-        var trees: Dictionary<String, SourceFile> = [:]
         var changed: SourceFile[] = []
         for file in files {
             guard let text = kept.texts[file.tree.path] else {
                 return (plan: none, why: "its files changed")
             }
 
-            trees[file.tree.path] = file.tree
+            plan.trees[file.tree.path] = file.tree
             if text != file.text {
                 changed.append(file.tree)
             } else {
@@ -834,7 +970,7 @@ struct KeptParts {
         }
 
         for (reachedKey, why) in plan.reachedBodies {
-            if let file = byKey[reachedKey], let tree = trees[file] {
+            if let file = byKey[reachedKey], let tree = plan.trees[file] {
                 plan.reach(tree, why: "\(reachedKey) \(why)")
             }
         }
@@ -849,7 +985,7 @@ struct KeptParts {
             plan.reached.insert("")
             plan.why[""] = "what it sees changed"
             for file in kept.order {
-                if !file.isEmpty && trees[file] == none {
+                if !file.isEmpty && plan.trees[file] == none {
                     plan.reached.insert(file)
                     plan.why[file] = "another unit's"
                 }
@@ -881,7 +1017,7 @@ struct KeptParts {
                     plan.stale.insert(function)
                 }
 
-                if let tree = trees[file] {
+                if let tree = plan.trees[file] {
                     plan.reach(tree, why: why)
                 } else if plan.reached.insert(file) {
                     plan.why[file] = why
@@ -889,91 +1025,8 @@ struct KeptParts {
             }
         }
 
-        // To a fixed point: a part that copies in a function always inlined
-        // of a part written is written; and a body kept that asks for an
-        // instance to be lowered again, of a generic function in a body, asks
-        // for it again, with its part. Any other is asked for without it
-        // (plan.wanted).
-        var asked: Set<String> = Set()
-        var more = true
-        while more {
-            more = false
-            for file in kept.order {
-                if file.isEmpty || plan.reached.contains(file) {
-                    continue
-                }
-
-                for copy in kept.copies[file] ?? [] {
-                    if let from = home[copy], plan.reached.contains(from), let tree = trees[file] {
-                        plan.reach(tree, why: "copies \(copy)")
-                        more = true
-                        break
-                    }
-                }
-            }
-
-            for (asker, instances) in kept.requests {
-                if asked.contains(asker) {
-                    continue
-                }
-
-                guard let instance = instances.first(where: { name in
-                    guard let file = home[name], !file.isEmpty && plan.reached.contains(file) && plan.lowersAgain(name) else {
-                        return false
-                    }
-
-                    return kept.instances[name]?.origin.isEmpty != false
-                }) else {
-                    continue
-                }
-
-                asked.insert(asker)
-                guard let at = kept.askedAt[asker], let tree = trees[at.file] else {
-                    continue
-                }
-
-                plan.reach(tree, why: "asks for \(instance)")
-                for body in kept.bodies[at.file] ?? [] {
-                    if body.holds(at.line) && plan.keptKeys.contains(body.key) {
-                        plan.unkeep(body.key, tree, why: "asks for \(instance)")
-                    }
-                }
-
-                more = true
-            }
-        }
-
-        // Most of it reached: lowered whole, which costs less.
-        var bodies = 0
-        for (_, each) in kept.bodies {
-            bodies += each.count
-        }
-
-        var reachedCount = 0
-        for (file, each) in kept.bodies {
-            if plan.reached.contains(file) {
-                reachedCount += each.count
-            }
-        }
-
-        reachedCount -= plan.keptKeys.count
-        if reachedCount * 2 > bodies {
-            return (plan: none, why: "\(reachedCount) of its \(bodies) bodies reached")
-        }
-
-        for file in files {
-            if !plan.reached.contains(file.tree.path) {
-                plan.keptRoots.insert(file.tree.root)
-            }
-        }
-
-        // The instances the parts kept have, declared where asked for.
-        for (_, instances) in kept.requests {
-            for instance in instances {
-                if let file = home[instance], !file.isEmpty, !plan.reached.contains(file) {
-                    plan.instances.insert(instance)
-                }
-            }
+        if let why = plan.close() {
+            return (plan: none, why: why)
         }
 
         return (plan: plan, why: "")
@@ -1339,6 +1392,7 @@ struct KeptParts {
 
         let home = kept.home
 
+        var missing: Dictionary<String, String> = [:]
         var lowered = Set<String>()
         for function in silModule.functions {
             if function.blocks.isEmpty {
@@ -1377,9 +1431,14 @@ struct KeptParts {
                 continue
             }
 
-            if !plan.reached.contains(part) && home[function.name] != part {
-                return "the part of '\(part)' lacks \(function.name)"
+            if !plan.reached.contains(part) && home[function.name] != part && missing[part] == none {
+                missing[part] = function.name
             }
+        }
+
+        if let (part, name) = missing.min(by: { $0.0 < $1.0 }) {
+            plan.missing = missing
+            return "the part of '\(part)' lacks \(name)"
         }
 
         // What sets up a global is lowered whichever bodies are.

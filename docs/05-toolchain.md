@@ -3670,9 +3670,13 @@ apart from those) and so written once (#3067); the others' objects are linked
 as they were. In a dev build the functions of a part are emitted by
 name, so that a part's IR is the same whichever of its bodies were kept.
 
+An instance asked for anew belongs in the part of the file its generic function
+is in, which a part kept does not have, or which there was none of: that part is
+reached too, with what it reaches in its turn, and what is reached is lowered
+again (`KeptPlan.reachMissing`, #6725), three times at most.
+
 What lowering made is then compared with what was kept, and the unit is
-lowered whole, in parts, as before, if: a function lowered belongs in a
-part kept that does not have it (an instance asked for anew); a function
+lowered whole, in parts, as before, if: a function
 of the shared part kept is not the one kept; the shared part does not
 register with the runtime what the unit's code has it register (a witness
 table, a boxer, a describer: lowering a body makes them, and its SIL kept

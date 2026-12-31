@@ -1437,7 +1437,10 @@ fn feed<S: Sink<Int> & Sink<String>>(_ s: S) {
 One that fits every instance alike, as `flush` does, is ambiguous (S3008):
 the value converted to one of them, `s as any Sink<Int>`, says which. A static
 member or an initializer that does is reached through a type parameter held to
-one of them, `T: Sink<Int>`.
+one of them, `T: Sink<Int>`. A property whose type is not the same in each is
+that of the one whose type the context asks for: with a `var last: T { get }` in
+`Sink<T>`, `let n: Int = s.last` reads the `Sink<Int>`'s, and `let n = s.last`
+is ambiguous.
 
 So is a method or a property that the extensions of two protocols both give,
 neither of which refines the other: the order a type or a constraint lists them

@@ -287,26 +287,42 @@ extension Binder {
         return none
     }
 
-    /// Whether a property is read through several instances of a protocol
-    /// that need not give the same: reported, and true. A requirement whose
+    /// A property read through several instances of a protocol that need not
+    /// give the same: that of the one whose property is of the type the
+    /// context asks for, read as '(value as any H<Int>).last', or else an
+    /// error, reported. None for any other property. A requirement whose
     /// type speaks of none of the protocol's parameters is met by one
     /// property for all.
-    fn isOfSeveralInstances(_ field: FieldSymbol, _ substitution: TypeSubstitution, _ at: SyntaxNode) -> Bool {
+    fn readThroughInstance(_ field: FieldSymbol, _ receiver: BoundExpression?, _ substitution: TypeSubstitution, _ at: SyntaxNode) -> BoundExpression? {
         if substitution.instances.isEmpty {
-            return false
+            return none
         }
 
         let each = Binder.eachInstance(substitution)
         guard let instance = Binder.protocolInstance(field, each[0]), each.contains(where: { !(Binder.protocolInstance(field, $0)?.equals(instance) ?? true) }) else {
-            return false
+            return none
         }
 
         if !(field.containingSymbol is ExtensionSymbol) && each.allSatisfy({ $0.apply(field.type).equals(each[0].apply(field.type)) }) {
-            return false
+            return none
+        }
+
+        if let (node, wanted) = memberWanted, node == at, !wanted.isError, let held = receiver, !field.isStatic, !Copyability.isNoncopyable(held.type, in: conversions.equivalence) {
+            var giving: (instance: NamedTypeSymbol, type: TypeSymbol)[] = []
+            for through in each {
+                let type = through.apply(field.type)
+                if let one = Binder.protocolInstance(field, through) as? NamedTypeSymbol, conversions.hasImplicitConversion(type, wanted, sourceIsLiteral: false), !giving.contains(where: { $0.instance.equals(one) }) {
+                    giving.append((instance: one, type: type))
+                }
+            }
+
+            if giving.count == 1 {
+                return BoundFieldAccess(at, convert(held, ExistentialTypeSymbol(giving[0].instance), held.syntax), field, type: giving[0].type)
+            }
         }
 
         reportInstances(field, each, at)
-        return true
+        return BoundError(at)
     }
 
     /// Reports a member that is of several instances of its protocol, with

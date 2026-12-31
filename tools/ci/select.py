@@ -83,7 +83,7 @@ CI_INPUTS = (".github/", "tools/ci/select.py", "tools/compiler-tests.py", "tools
 WASI_MODULES = {"Sable.Core", "Sable.Text", "Sable.IO.Hashing", "Sable.Math", "Sable.Concurrency",
                 "Sable.Net", "Sable.Math.Geometry"}
 MOBILE_MODULES = {"Sable.Core", "Sable.Math.Geometry"}
-TSAN_MODULES = {"Sable.Collections", "Sable.Concurrency"}
+TSAN_MODULES = {"Sable.Collections", "Sable.Concurrency", "Sable.Net.Grpc", "Sable.Net.Http"}
 VECTOR_MODULES = {"Sable.Core", "Sable.Collections", "Sable.IO.Hashing", "Sable.Math", "Sable.Text",
                   "Sable.Serialize.Csv", "Sable.Serialize.Json"}
 CROSS_EXAMPLES = ("examples/01-hello.sb", "examples/02-shapes.sb")

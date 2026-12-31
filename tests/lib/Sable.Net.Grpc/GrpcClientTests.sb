@@ -1517,3 +1517,70 @@ fn aUnaryCallOfNotOneResponseIsAnError(_ count: Int) async throws {
     expect(failure?.code == .internalError)
     expect(call.status?.code == (count == 0 ? .ok : .internalError))
 }
+
+/// A response's body whose first read waits until it is told to go on, and
+/// finds the end then.
+@immutable
+final class Held: AsyncReader {
+    let reads: Atomic<Int> = Atomic(0)
+    let begun: Oneshot<Bool> = Oneshot()
+    let goOn: Oneshot<Bool> = Oneshot()
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        if reads.add(1) == 0 {
+            begun.send(true)
+            _ = await goOn.receive()
+            return []
+        }
+
+        return [7]
+    }
+
+    fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        bytes[0] = try await read(upTo: 1)[0]
+        return 1
+    }
+}
+
+/// Answers with the one body.
+@immutable
+final class Answering: HttpHandler {
+    let body: Mutex<HttpBody>
+
+    init(_ body: HttpBody) {
+        self.body = unsafe { Mutex(body) }
+    }
+
+    fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
+        return HttpResponse(.ok, headers: grpcFields(), body: unsafe {
+            body.withLock { $0 }
+        })
+    }
+}
+
+@test
+fn theBodyThatATaskReadsIsClosedByThatTaskAlone() async throws {
+    let held = Held()
+    let body = HttpBody(stream: held)
+    let channel = try GrpcChannel("http://127.0.0.1:1", over: Answering(body))
+    let call = try await Health.serverStreaming(channel, method, GrpcHealthCheckRequest())
+    let reading = Task.spawn {
+        do {
+            _ = try await call.receive()
+            return GrpcStatus(.ok)
+        } catch {
+            return error
+        }
+    }
+
+    expect(await held.begun.receive() == true)
+    // Canceled as another task is in a read of the body: that is still open,
+    // not let go of under the read.
+    call.cancel()
+    expect(call.status!.code == .canceled)
+    expect(try await body.read(upTo: 1) == [7])
+    held.goOn.send(true)
+    expect(await reading.value.code == .canceled)
+    expect(try await body.read(upTo: 1) == [])
+    expect(held.reads.load() == 2)
+}

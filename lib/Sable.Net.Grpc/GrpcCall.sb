@@ -40,6 +40,13 @@ struct GrpcCallState {
     /// The response's head, once it has come.
     var response: HttpResponse? = none
 
+    /// Whether a task reads the response's body, which nobody else touches
+    /// then; what ends its read; and whether the call was ended meanwhile
+    /// so that the body is to be closed, by that task.
+    var isReading: Bool = false
+    var stopper: HttpBodyStopper? = none
+    var isGivenUp: Bool = false
+
     /// What sends the request and waits for the response's head: canceled
     /// where the call ends before the head has come, so that the server is
     /// told (over HTTP/2, the stream is reset with CANCEL).
@@ -74,9 +81,18 @@ struct GrpcCallState {
                 return sent
             }
 
-            let trailers = response.body.trailers
+            let trailers = isReading ? HttpHeaders() : response.body.trailers
             return trailers.isEmpty && response.headers.contains("grpc-status") ? response.headers : trailers
         }
+    }
+
+    /// The body is read no more by the task that did: whether it is to close
+    /// it.
+    mutating fn doneReading() -> Bool {
+        let isGivenUp = self.isGivenUp
+        isReading = false
+        self.isGivenUp = false
+        return isGivenUp
     }
 
     /// Who is to be told of the call's end, if anyone is, with what.
@@ -127,13 +143,18 @@ final class GrpcCallCore {
     }
 
     fn arrived(_ response: HttpResponse) {
+        let stopper = response.body.stopper()
         let kept = state.withLock { (all: inout GrpcCallState) in
             if all.status != none {
                 return false
             }
 
             // The call's from here on: what sent for it is done with it.
-            all.response = unsafe { response }
+            unsafe {
+                all.response = response
+                all.stopper = stopper
+            }
+
             all.sending = none
             return true
         }
@@ -148,8 +169,13 @@ final class GrpcCallCore {
     /// The call ended with the status, if it had not ended: its stream
     /// let go, its deadline with it. With `isOver` the server has said the
     /// status in the response, which is read to its end after (`readOut`)
-    /// rather than closed.
-    fn end(_ given: GrpcStatus, isOver: Bool = false) {
+    /// rather than closed. False if it had ended.
+    ///
+    /// The response's body is one task's at a time: the one that reads it
+    /// says so (`isReader`) and is done with it; any other ends that one's
+    /// read, and leaves the body for it to close.
+    @discardable
+    fn end(_ given: GrpcStatus, isOver: Bool = false, isReader: Bool = false) -> Bool {
         // What fails once the deadline has passed (the server's reset of
         // the stream at its own) fails for the deadline.
         var status = given
@@ -159,9 +185,10 @@ final class GrpcCallCore {
             }
         }
 
-        let (response, sending, timer, record, ended) = state.withLock { (all: inout GrpcCallState) -> (HttpResponse?, Task<()>?, Task<()>?, GrpcClientRecord?, Bool) in
+        let (response, stopper, sending, timer, record, ended) = state.withLock { (all: inout GrpcCallState) -> (HttpResponse?, HttpBodyStopper?, Task<()>?, Task<()>?, GrpcClientRecord?, Bool) in
+            let isLeft = isReader && all.doneReading()
             if all.status != none {
-                return (none, none, none, none, false)
+                return unsafe { (isLeft ? all.response : none, none, none, none, none, false) }
             }
 
             all.status = status
@@ -171,12 +198,13 @@ final class GrpcCallCore {
             all.sending = none
             let record = all.record
             all.record = none
-            // To be closed, which any task may do.
-            return unsafe { (all.response, sending, timer, record, true) }
+            all.isGivenUp = all.isReading && status.code != .ok
+            return unsafe { (all.response, all.isReading ? all.stopper : none, sending, timer, record, true) }
         }
 
         if !ended {
-            return
+            response?.body.close()
+            return false
         }
 
         record?.end(status)
@@ -208,11 +236,17 @@ final class GrpcCallCore {
 
         if let head = response {
             if status.code != .ok && !isOver {
-                head.body.close()
+                if let reading = stopper {
+                    reading.stop()
+                } else {
+                    head.body.close()
+                }
             }
         } else {
             sending?.cancel()
         }
+
+        return true
     }
 }
 
@@ -690,11 +724,15 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
     /// the frame of trailers: that is read then.
     fn endAsSaid(_ status: GrpcStatus, _ response: HttpResponse) async {
         if web == none {
-            core.end(status)
+            core.end(status, isReader: true)
             return
         }
 
-        core.end(status, isOver: true)
+        // Ended by another task before, it is closed.
+        if !core.end(status, isOver: true, isReader: true) {
+            return
+        }
+
         // Read by this task alone, which waits for it.
         let body = unsafe { response.body }
         unsafe {
@@ -866,9 +904,13 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
 
     fn next() async throws(GrpcStatus) -> Response? {
         try await awaitHead()
-        // One task at a time reads the response: the one that has 'reading'.
+        // One task at a time reads the response: the one that has 'reading',
+        // and the body is its alone until it says that it is done with it.
         let (got, read, status) = unsafe {
-            state.withLock { ($0.response, $0.frames, $0.status) }
+            state.withLock { (all: inout GrpcCallState) in
+                all.isReading = all.status == none && all.response != none
+                return (all.response, all.frames, all.status)
+            }
         }
 
         if let status = status {
@@ -883,7 +925,7 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
         if frames == none {
             if response.status.code != 200 {
                 let failed = GrpcStatus(GrpcStatusCode(httpStatus: response.status.code), "the response was \(response.status)")
-                core.end(failed)
+                core.end(failed, isReader: true)
                 throw failed
             }
 
@@ -896,7 +938,7 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
             let type = response.headers["content-type"] ?? ""
             if !type.hasPrefix("application/grpc") {
                 let failed = GrpcStatus(.unknown, "the response is '\(type)', not gRPC")
-                core.end(failed)
+                core.end(failed, isReader: true)
                 throw failed
             }
 
@@ -916,9 +958,13 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
             // A wait cut short, not the stream: what has been read of the
             // message is kept for who reads it next.
             if error.code == .canceled && Task.isCanceled {
-                let ended = state.withLock { (all: inout GrpcCallState) in
+                let (ended, isLeft) = state.withLock { (all: inout GrpcCallState) in
                     all.frames = unsafe { reader }
-                    return all.status
+                    return (all.status, all.doneReading())
+                }
+
+                if isLeft {
+                    response.body.close()
                 }
 
                 throw ended ?? GrpcCallState.waitCanceled
@@ -930,12 +976,20 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
                 failed = .of(cause)
             }
 
-            core.end(failed)
+            core.end(failed, isReader: true)
             throw state.withLock { $0.status } ?? failed
         }
 
-        state.withLock { $0.frames = unsafe { reader } }
         if let message = bytes {
+            let isLeft = state.withLock { (all: inout GrpcCallState) in
+                all.frames = unsafe { reader }
+                return all.doneReading()
+            }
+
+            if isLeft {
+                response.body.close()
+            }
+
             do {
                 return try Response.parse(message)
             } catch {
@@ -945,11 +999,8 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
             }
         }
 
-        if let already = state.withLock({ $0.status }) {
-            return try ended(already)
-        }
-
         let given = GrpcStatus.of(fields: reader.trailers ?? response.body.trailers) ?? GrpcStatus(.internalError, "the response ended with no status")
+        state.withLock { $0.frames = unsafe { reader } }
         await endAsSaid(given, response)
         return try ended(state.withLock { $0.status } ?? given)
     }

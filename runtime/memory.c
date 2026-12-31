@@ -972,14 +972,27 @@ void sable_release(void *pointer) {
     sable_release_last(object);
 }
 
+// What is wrong with the count of an object whose deinit has run, and of which
+// type it is: more than there were, something kept a reference to it; fewer,
+// something let go of one more than it had, as two tasks do that let go of one
+// reference at the same time.
+SABLE_SLOW _Noreturn static void trap_outlived(const SableObject *object, uint32_t strong) {
+    static _Thread_local char message[256];
+    const char *name = SABLE_AT(object->type->name);
+    snprintf(message, sizeof message, "an object %s: '%s'",
+        strong > SABLE_DYING_COUNT ? "outlived its deinit" : "was released once more as its deinit ran", name != NULL ? name : "?");
+    sable_trap(message);
+}
+
 // The deinit, and the destruction of the fields, which may retain and release
 // the object but not keep it. No weak or unowned reference reads it from here
 // on (SABLE_DYING_COUNT): some of its fields may be gone already (#1981).
 static inline void destroy_contents(SableObject *object) {
     __atomic_store_n(&object->strong, SABLE_DYING_COUNT, __ATOMIC_RELAXED);
     SABLE_AT(object->type->destroy)(object);
-    if (__builtin_expect(__atomic_load_n(&object->strong, __ATOMIC_RELAXED) != SABLE_DYING_COUNT, 0)) {
-        sable_trap("an object outlived its deinit");
+    uint32_t strong = __atomic_load_n(&object->strong, __ATOMIC_RELAXED);
+    if (__builtin_expect(strong != SABLE_DYING_COUNT, 0)) {
+        trap_outlived(object, strong);
     }
 }
 

@@ -3,6 +3,7 @@ module Sable.Net.Http
 import Sable.Concurrency
 import Sable.IO
 import Sable.Net
+import Sable.Net.Quic
 import Sable.Serialize
 import Sable.Serialize.Json
 import Sable.Text
@@ -72,6 +73,15 @@ public final class HttpBody: AsyncReader {
 
     /// Whether what `onEnd` calls is called when a read fails too.
     var endsOnFailure: Bool = false
+
+    /// Whether it can be sent again from its start: a body of bytes or of a
+    /// file can, read or closed as it may be, and a multipart one whose
+    /// parts all can.
+    ///
+    /// Said once, as the body is made, and what is sent again is never let
+    /// go of: whoever has the request may ask, and send it again, while a
+    /// task of its own still reads this one.
+    public let isReplayable: Bool
 
     /// What a task that sends it beside the request's response says of it,
     /// where one does.
@@ -149,7 +159,13 @@ public final class HttpBody: AsyncReader {
     /// What is called once, as the body is read to its end or is closed.
     var onEnd: (() -> ())? = none
 
-    init(source: BodySource, length: Int?, contentType: String?, trailerBox: TrailerBox? = none) {
+    init(source: BodySource, length: Int?, contentType: String?, trailerBox: TrailerBox? = none, partsReplay: Bool = false) {
+        isReplayable = match source {
+            case .Bytes(_), .File(_, _) => true
+            case .Stream(_)             => partsReplay
+            case .Gone                  => false
+        }
+
         self.source = source
         self.length = length
         self.contentType = contentType
@@ -245,16 +261,6 @@ public final class HttpBody: AsyncReader {
         return HttpBody(text: QueryItem.serialize(items), contentType: "application/x-www-form-urlencoded")
     }
 
-    /// Whether it can be sent again from its start: a body of bytes or of a
-    /// file can, read or closed as it may be, and a multipart one whose
-    /// parts all can.
-    public var isReplayable: Bool => match source {
-        case .Bytes(_)           => true
-        case .File(_, _)         => true
-        case .Stream(let reader) => (reader as? MultipartStream)?.isReplayable ?? false
-        case .Gone               => false
-    }
-
     /// A body of the same bytes from their start, to send again, or of the
     /// same part of the file, as it is when that is read, or of the parts so;
     /// none for a body of a stream.
@@ -267,6 +273,11 @@ public final class HttpBody: AsyncReader {
     /// assert(try! await body.replayed()!.text() == sent)
     /// ```
     public fn replayed() -> HttpBody? {
+        // What cannot be sent again may be let go of now, by what sends it.
+        if !isReplayable {
+            return none
+        }
+
         match source {
             case .Bytes(let bytes)           => return HttpBody(source: .Bytes(bytes), length: length, contentType: contentType)
             case .File(let file, let offset) => return HttpBody(source: .File(file, offset), length: length, contentType: contentType)
@@ -275,7 +286,7 @@ public final class HttpBody: AsyncReader {
                     return none
                 }
 
-                return HttpBody(source: .Stream(parts), length: length, contentType: contentType)
+                return HttpBody(source: .Stream(parts), length: length, contentType: contentType, partsReplay: true)
             }
             case .Gone => return none
         }
@@ -430,6 +441,53 @@ public final class HttpBody: AsyncReader {
         return aside
     }
 
+    /// What ends a read of this response's body that another task waits in:
+    /// asked for by the task that has the body, before it is read. The body
+    /// itself is one task's at a time, and only that one closes it.
+    package fn stopper() -> HttpBodyStopper {
+        guard case .Stream(let reader) = source else {
+            return HttpBodyStopper(.Nothing)
+        }
+
+        if let stream = reader as? Http2BodyStream {
+            return HttpBodyStopper(.Http2(stream.connection, stream.streamId, stream.events))
+        }
+
+        if let stream = reader as? Http3BodyStream {
+            return HttpBodyStopper(.Http3(stream.stream))
+        }
+
+        if let pipe = reader as? PipeReader {
+            return HttpBodyStopper(.Pipe(pipe))
+        }
+
+        if let decoded = reader as? DecodedStream {
+            return decoded.original.body.stopper()
+        }
+
+        if let inner = reader as? HttpBody {
+            return inner.stopper()
+        }
+
+        guard let stream = reader as? Http1BodyStream, let transport = stream.reader.source as? Transport else {
+            return HttpBodyStopper(.Nothing)
+        }
+
+        // The connection may be another request's once the body has ended.
+        let reading = Mutex<Transport?>(none)
+        unsafe {
+            reading.withLock { $0 = transport }
+        }
+
+        let before = onEnd
+        onEnd = {
+            reading.withLock { $0 = none }
+            before?()
+        }
+
+        return HttpBodyStopper(.Http1(reading))
+    }
+
     /// What it reads from let go, by the task that has it.
     fn letGo() {
         match source {
@@ -440,7 +498,7 @@ public final class HttpBody: AsyncReader {
                     }
                 } else if let parts = reader as? MultipartStream {
                     parts.close()
-                    if parts.isReplayable {
+                    if isReplayable {
                         // Kept as bytes and files are, giving nothing more.
                         cut = cut || !isFinished && (length == none || position < length!)
                         ended()
@@ -693,6 +751,47 @@ public final class HttpBody: AsyncReader {
                 BufferPool.shared.giveBack(move room)
                 return
             }
+        }
+    }
+}
+
+/// What a read of a response's body waits for.
+union HttpBodyWait {
+    Http1(Mutex<Transport?>)
+    Http2(Http2ClientConnection, Int, StreamEvents)
+    Http3(QuicStream)
+    Pipe(PipeReader)
+    Nothing
+}
+
+/// Ends the read of a response's body that a task waits in, by whatever
+/// task: the read fails, and the task that has the body closes it.
+package struct HttpBodyStopper {
+    let wait: HttpBodyWait
+
+    init(_ wait: HttpBodyWait) {
+        self.wait = wait
+    }
+
+    package fn stop() {
+        match wait {
+            case .Http1(let reading) => {
+                unsafe {
+                    reading.withLock { $0?.close() }
+                }
+            }
+            case .Http2(let connection, let streamId, let events) => {
+                connection.giveUp(streamId, events)
+            }
+            case .Http3(let stream) => {
+                stream.abortRead(errorCode: Http3ErrorCode.requestCanceled.code)
+            }
+            case .Pipe(let pipe) => {
+                unsafe {
+                    _ = Task.detached { await pipe.cancelPendingRead() }
+                }
+            }
+            case .Nothing => { }
         }
     }
 }

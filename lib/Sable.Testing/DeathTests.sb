@@ -23,19 +23,10 @@ public struct ProcessEnd {
     /// What it wrote to standard error in the body.
     public let errors: String
 
-    /// What it stopped with, 'fatal error: ' left off; empty when it was
-    /// not a trap that ended it.
-    public var message: String {
-        get {
-            for line in errors.lines() {
-                if line.hasPrefix("fatal error: ") {
-                    return line.slice(from: "fatal error: ".count, to: line.count)
-                }
-            }
-
-            return ""
-        }
-    }
+    /// What it stopped with, all of its lines, 'fatal error: ' left off;
+    /// empty when it was not a trap that ended it, or a hook of the body's
+    /// own said the trap.
+    public var message: String => trapMessage(in: errors) ?? ""
 }
 
 // What the process writes as it comes to the body, and as it leaves it.
@@ -45,6 +36,10 @@ let deathTestReturned = "\u{1}death test returned\n"
 /// Fails the test unless the body traps — an index out of range, an
 /// overflow, 'fatalError' — with the text in its message; gives how it
 /// ended. The test goes on.
+///
+/// The text is looked for in the trap's message alone, not in what else the
+/// body wrote, nor in the place the trap was at. Where the body has a panic
+/// hook of its own say the trap, it is looked for in all that was written.
 ///
 /// The body is run in a process of its own, which runs the test again up to
 /// there; what it changes is not seen here. Where no process can be started
@@ -194,7 +189,7 @@ fn panicked(_ ended: ProcessEnd?, _ containing: String, _ file: String, _ line: 
         return none
     }
 
-    if !ended.errors.contains(containing) {
+    if !trapSaid(ended.errors).contains(containing) {
         recordFailure("the body trapped, but not with '\(containing)'\(wrote(ended))", file: file, line: line)
         return none
     }
@@ -224,6 +219,55 @@ fn exited(_ ended: ProcessEnd?, _ status: Int, _ file: String, _ line: Int) -> P
     }
 
     return ended
+}
+
+// What the trap that ended the process said, the last there is in the errors:
+// up to the line that says where it was, and the first line alone of one that
+// has no place, after which others may have written. None where there is none.
+fn trapMessage(in errors: String) -> String? {
+    var message: String? = none
+    var rest = ""
+    var isOpen = false
+    for line in errors.lines() {
+        if line.hasPrefix("fatal error: ") {
+            message = line.slice(from: "fatal error: ".count, to: line.count)
+            rest = ""
+            isOpen = true
+        } else if isOpen && line.hasPrefix("  at ") {
+            message = (message ?? "") + rest
+            isOpen = false
+        } else if isOpen {
+            rest += "\n" + line
+        }
+    }
+
+    return message
+}
+
+// Where the text wanted of a trap is looked for: its message; the report of
+// the assertion that failed, where that is the trap; and all that was written
+// where a hook of the body's own said the trap.
+fn trapSaid(_ errors: String) -> String {
+    guard let message = trapMessage(in: errors) else {
+        return errors
+    }
+
+    if message != assertionTrapMessage {
+        return message
+    }
+
+    var report = ""
+    for line in errors.lines() {
+        if isFailure(line) {
+            report = line
+        } else if line == assertionTrap {
+            return report
+        } else {
+            report += "\n" + line
+        }
+    }
+
+    return report
 }
 
 // The reports of the expectations and assertions that failed in the body,

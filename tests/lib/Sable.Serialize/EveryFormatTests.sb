@@ -1437,3 +1437,58 @@ fn aFlattenedValueRepeatsNoKeyOfItsOwn() {
     let pack = [MessagePackEntry(key: .Integer(value: -7), value: .Null), MessagePackEntry(key: .Integer(value: -7), value: .Null)]
     expectThrows(saying: "$: the key '-7' was written twice") { _ = try MessagePack.encode(Keeping<MessagePackValue> { name: "n", rest: .Map(entries: pack) }) }
 }
+
+// ---- Members of a value passed over (#5195) ----------------------------------------
+
+@derive(Serializable, Equatable, Debug)
+struct Inner {
+    var x: Int
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Holder {
+    var p: Inner
+}
+
+/// Only the last value of a key is read, and only its members have to be.
+@test(arguments: [
+    ("[[\"x\",1]]", "[[\"x\",2]]", ""), ("[[\"y\",1]]", "[[\"x\",2]]", ""), ("[[\"x\",1]]", "[[\"x\",2],[\"y\",1]]", "$.p: 'y' is not a member of the type"),
+    ("[[\"y\",{\"z\":1}]]", "[[\"x\",2]]", ""),
+])
+fn aMemberOfAValuePassedOverIsNotUnknown(_ first: String, _ last: String, _ said: String) throws {
+    let entries = try [first, last].map({ text in try Json.decode(JsonValue[][].self, from: text) })
+    let json = JsonValue.Object(members: entries.map({ all in
+        Member("p", .Object(members: all.map({ Member($0[0].string!, $0[1]) })))
+    }))
+
+    let options = ParseOptions(rejectUnknownMembers: true)
+    let cbor = try Cbor.encode(json)
+    let pack = try MessagePack.encode(json)
+    if said.isEmpty {
+        let wanted = Holder { p: Inner { x: 2 } }
+        assertEqual(try Json.decode(Holder.self, from: json.text(), options: options), wanted)
+        assertEqual(try Cbor.decode(Holder.self, from: cbor, rejectUnknownMembers: true), wanted)
+        assertEqual(try MessagePack.decode(Holder.self, from: pack, rejectUnknownMembers: true), wanted)
+    } else {
+        expectThrows(saying: said) { _ = try Json.decode(Holder.self, from: json.text(), options: options) }
+        expectThrows(saying: said) { _ = try Cbor.decode(Holder.self, from: cbor, rejectUnknownMembers: true) }
+        expectThrows(saying: said) { _ = try MessagePack.decode(Holder.self, from: pack, rejectUnknownMembers: true) }
+    }
+}
+
+/// Many keys, each given twice: a look at the rest of the map for each would
+/// not end.
+@test
+fn manyValuesPassedOverAreLookedAtOnce() throws {
+    var members: Member[] = []
+    for value in [JsonValue.Object(members: [Member("x", .integer(1)), Member("y", .Null)]), .Object(members: [Member("x", .integer(2))])] {
+        for i in 0..<50_000 {
+            members.append(Member("k\(i)", value))
+        }
+    }
+
+    let json = JsonValue.Object(members: members)
+    let options = ParseOptions(rejectUnknownMembers: true)
+    assertEqual(try Json.decode([String: Inner].self, from: json.text(), options: options).count, 50_000)
+    assertEqual(try Cbor.decode([String: Inner].self, from: try Cbor.encode(json), rejectUnknownMembers: true).count, 50_000)
+}

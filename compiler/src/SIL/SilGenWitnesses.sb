@@ -84,196 +84,7 @@ extension SilGen {
             return false
         }
 
-        let protocolType = extensionSymbol.extendedType
-
-        fn meets(_ requirement: Symbol) -> Bool {
-            if !(requirement.containingSymbol is NamedTypeSymbol) || requirement.name != member.name {
-                return false
-            }
-
-            if let r = requirement as? FunctionSymbol, let m = member as? FunctionSymbol {
-                return (r.isStatic == m.isStatic || r.functionKind == .Operator) && r.parameters.count == m.parameters.count
-                    // 'append(contentsOf:)' is not 'append(element:)'.
-                    && (r.functionKind == .Operator || SilGen.sameLabels(r, m))
-                    // Nor is 'make(_: String)' the 'make(_: FilePath)' it overloads.
-                    && SilGen.parametersFit(m, r)
-            }
-
-            if let r = requirement as? FieldSymbol, let m = member as? FieldSymbol {
-                return r.isStatic == m.isStatic
-            }
-
-            return false
-        }
-
-        var visited = Set<NamedTypeSymbol>()
-        fn requires(_ current: NamedTypeSymbol) -> Bool {
-            if !visited.insert(current.originalDefinition) {
-                return false
-            }
-
-            if current.originalDefinition.members.contains(where: { meets($0) }) {
-                return true
-            }
-
-            for base in current.originalDefinition.baseTypes {
-                if let refined = base as? NamedTypeSymbol, refined.typeKind == .Protocol, requires(refined) {
-                    return true
-                }
-            }
-
-            return false
-        }
-
-        return !requires(protocolType)
-    }
-
-    /// Whether the candidate takes the type itself wherever the requirement
-    /// takes 'Self': of overloads with one name and the same labels —
-    /// BigInt's '>>' by a BigInt, which BinaryInteger requires, and by an
-    /// Int — the one that meets the requirement.
-    static fn selfParametersMatch(_ candidate: FunctionSymbol, _ requirement: FunctionSymbol, _ conformer: NamedTypeSymbol) -> Bool {
-        guard let protocolType = SilGen.owner(requirement), protocolType.typeKind == .Protocol else {
-            return true
-        }
-
-        for i in 0..<requirement.parameters.count {
-            let wanted = requirement.parameters[i].type
-            var isSelf = wanted.equals(protocolType)
-            if let selfParameter = protocolType.originalDefinition.selfTypeParameter, wanted === selfParameter {
-                isSelf = true
-            }
-
-            if !isSelf {
-                continue
-            }
-
-            guard let given = candidate.parameters[i].type as? NamedTypeSymbol, given.originalDefinition === conformer.originalDefinition else {
-                return false
-            }
-        }
-
-        return true
-    }
-
-    /// Whether the candidate's parameters could be the requirement's, as far
-    /// as the types both name go: of overloads with one name and the same
-    /// labels — 'random(in: Range<Self>)' and 'random(in: ClosedRange<Self>)'
-    /// — the one that meets the requirement. A type parameter, or Self, may
-    /// be any type.
-    static fn parametersFit(_ candidate: FunctionSymbol, _ requirement: FunctionSymbol) -> Bool {
-        if candidate.parameters.count != requirement.parameters.count {
-            return false
-        }
-
-        for i in 0..<candidate.parameters.count {
-            if !SilGen.parameterFits(candidate.parameters[i].type, requirement.parameters[i].type) {
-                return false
-            }
-        }
-
-        return true
-    }
-
-    /// One parameter's type of 'parametersFit'.
-    ///
-    /// An array is not a type with a name: 'init(_ bytes: U8[:])' is not the
-    /// 'init(_ key: PublicKey)' it is declared beside. Nor is an array of one
-    /// type an array of another: 'export(_ spans: [SpanRecord])' is not the
-    /// 'export(_ metrics: [MetricData])' of another protocol beside it.
-    static fn parameterFits(_ given: TypeSymbol, _ wanted: TypeSymbol) -> Bool {
-        if let a = given as? ArrayTypeSymbol, let b = wanted as? ArrayTypeSymbol {
-            return SilGen.parameterFits(a.elementType, b.elementType)
-        }
-
-        // Nor is 'Int?[]' 'Int[]?', or 'Int&[]' 'Int[]&'.
-        if let a = given as? OptionalTypeSymbol, let b = wanted as? OptionalTypeSymbol {
-            return SilGen.parameterFits(a.underlyingType, b.underlyingType)
-        }
-
-        if let a = given as? ReferenceTypeSymbol, let b = wanted as? ReferenceTypeSymbol {
-            return SilGen.parameterFits(a.referencedType, b.referencedType)
-        }
-
-        if let a = SilGen.parameterKind(given), let b = SilGen.parameterKind(wanted), a != b {
-            return false
-        }
-
-        return SilGen.parameterFitsNamed(given, wanted)
-    }
-
-    /// Whether a type is an array (0), an optional (1), a reference (2) or
-    /// one with a name (3), each never another; none for what may be any of
-    /// them, a type parameter or a protocol.
-    static fn parameterKind(_ type: TypeSymbol) -> Int? {
-        if type is ArrayTypeSymbol {
-            return 0
-        }
-
-        if type is OptionalTypeSymbol {
-            return 1
-        }
-
-        if type is ReferenceTypeSymbol {
-            return 2
-        }
-
-        if let named = type as? NamedTypeSymbol, named.typeKind != .Protocol {
-            return 3
-        }
-
-        return none
-    }
-
-    /// What 'parametersFit' asks of parameters given by name.
-    static fn parameterFitsNamed(_ given: TypeSymbol, _ wanted: TypeSymbol) -> Bool {
-        guard let g = given as? NamedTypeSymbol, g.typeKind != .Protocol, let w = wanted as? NamedTypeSymbol, w.typeKind != .Protocol else {
-            return true
-        }
-
-        if g.originalDefinition !== w.originalDefinition || g.typeArguments.count != w.typeArguments.count {
-            return false
-        }
-
-        for i in 0..<g.typeArguments.count {
-            if !SilGen.parameterFits(g.typeArguments[i], w.typeArguments[i]) {
-                return false
-            }
-        }
-
-        return true
-    }
-
-    /// True when two functions' parameters have the same argument labels.
-    static fn sameLabels(_ a: FunctionSymbol, _ b: FunctionSymbol) -> Bool {
-        // An operator's operands have no labels, whatever they are called
-        // (#2262).
-        if a.functionKind == .Operator && b.functionKind == .Operator {
-            return a.parameters.count == b.parameters.count && a.fixity == b.fixity
-        }
-
-        return a.acceptsLabels(of: b)
-    }
-
-    /// The first of the candidates whose keys rank lowest, false before true,
-    /// the first key the most significant. Among equals, the one whose
-    /// extension asks more of the type (#2596), or else the first.
-    static fn firstBest(_ candidates: FunctionSymbol[], _ keys: (FunctionSymbol) -> Bool[]) -> FunctionSymbol? {
-        var best: FunctionSymbol? = none
-        var bestRank = 0
-        for candidate in candidates {
-            var rank = 0
-            for key in keys(candidate) {
-                rank = rank * 2 + (key ? 1 : 0)
-            }
-
-            if best == none || rank < bestRank || rank == bestRank && Binder.moreAsked(candidate, best!) === candidate {
-                best = candidate
-                bestRank = rank
-            }
-        }
-
-        return best
+        return WitnessRule.requirementOf(member) == none
     }
 
     /// The member of an array that implements a protocol's method: one an
@@ -285,32 +96,30 @@ extension SilGen {
             return requirement
         }
 
-        // An operator is static wherever it is written; a requirement's says nothing.
         let rule = compilation.arrayRule(array, requirement, SilGen.owner(requirement))
         var own: FunctionSymbol[] = []
         for member in compilation.arrayMembersMeeting(array, requirement, SilGen.owner(requirement)) {
-            if let f = member as? FunctionSymbol, f.isStatic == requirement.isStatic || requirement.functionKind == .Operator, SilGen.sameLabels(f, requirement), rule?.allows(f) ?? true {
+            if let f = member as? FunctionSymbol, rule.allows(f) {
                 own.append(f)
             }
         }
 
-        if let found = SilGen.firstBest(own, { f in [!SilGen.parametersFit(f, requirement)] }) {
+        if let found = WitnessRule.best(own) {
             return found
         }
 
         if let protocolType = SilGen.owner(requirement), protocolType.typeKind == .Protocol {
             var defaults: FunctionSymbol[] = []
             for member in protocolType.originalDefinition.members {
-                if let f = member as? FunctionSymbol, f.containingSymbol is ExtensionSymbol, f.name == requirement.name, f.isStatic == requirement.isStatic,
-                    f.parameters.count == requirement.parameters.count, compilation.arraySees(array, f, protocolType), rule?.allows(f) ?? true {
+                if let f = member as? FunctionSymbol, f.containingSymbol is ExtensionSymbol, f.name == requirement.name, compilation.arraySees(array, f, protocolType), rule.allows(f) {
                     defaults.append(f)
                 }
             }
 
             let wanted = protocolType.originalDefinition
             let supertypes = compilation.arraySupertypes(array, conformingTo: wanted)
-            let sees = { (f: Symbol) in self.compilation.arraySees(array, f, wanted) && (rule?.allows(f) ?? true) }
-            return SilGen.refinedDefault(of: array, supertypes, wanted, requirement, relatedOnly: true, sees) ?? SilGen.firstBest(defaults, { f in [!SilGen.parametersFit(f, requirement)] })
+            let sees = { (f: Symbol) in self.compilation.arraySees(array, f, wanted) && rule.allows(f) }
+            return SilGen.refinedDefault(of: array, supertypes, wanted, requirement, relatedOnly: true, sees) ?? WitnessRule.best(defaults)
                 ?? SilGen.refinedDefault(of: array, supertypes, wanted, requirement, relatedOnly: false, sees)
         }
 
@@ -356,10 +165,10 @@ extension SilGen {
     /// a protocol gives, where the array's own indexing of its elements does
     /// not meet it; none where that does.
     public fn arraySubscript(_ array: ArrayTypeSymbol, _ requirement: FunctionSymbol) -> FunctionSymbol? {
+        let rule = compilation.arrayRule(array, requirement, SilGen.owner(requirement))
         var best: FunctionSymbol? = none
         for member in compilation.arrayMembersMeeting(array, requirement, SilGen.owner(requirement)) {
-            if let f = member as? FunctionSymbol, f.functionKind == .Subscript, !f.isStatic, SilGen.sameLabels(f, requirement), SilGen.parametersFit(f, requirement),
-                SilGen.parameterFits(f.returnType, requirement.returnType) {
+            if let f = member as? FunctionSymbol, f.functionKind == .Subscript, rule.allows(f) {
                 best = SilGen.moreAsked(f, than: best)
             }
         }
@@ -368,8 +177,7 @@ extension SilGen {
             return best
         }
 
-        guard let fallback = arrayImplementation(array, requirement), fallback.functionKind == .Subscript, fallback.containingSymbol is ExtensionSymbol,
-            SilGen.parameterFits(fallback.returnType, requirement.returnType), !compilation.arrayIndexingMeets(array, requirement) else {
+        guard let fallback = arrayImplementation(array, requirement), fallback.functionKind == .Subscript, fallback.containingSymbol is ExtensionSymbol, !compilation.arrayIndexingMeets(array, requirement) else {
             return none
         }
 
@@ -386,7 +194,7 @@ extension SilGen {
 
         let rule = compilation.arrayRule(array, requirement, proto)
         return SilGen.defaultProperty(
-            of: array, compilation.arraySupertypes(array, conformingTo: proto), proto, requirement, { f in self.compilation.arraySees(array, f, proto) && (rule?.allows(f) ?? true) }
+            of: array, compilation.arraySupertypes(array, conformingTo: proto), proto, requirement, { f in self.compilation.arraySees(array, f, proto) && rule.allows(f) }
         )
     }
 
@@ -399,7 +207,7 @@ extension SilGen {
         let rule = compilation.arrayRule(array, requirement, proto)
         var best: FieldSymbol? = none
         for member in compilation.arrayMembersMeeting(array, requirement, proto) {
-            if let f = member as? FieldSymbol, f.isStatic == isStatic, rule?.allows(f) ?? true {
+            if let f = member as? FieldSymbol, f.isStatic == isStatic, rule.allows(f) {
                 best = SilGen.moreAsked(f, than: best)
             }
         }
@@ -410,59 +218,6 @@ extension SilGen {
     /// The static property an array extension gives arrays of this kind that
     /// meets a protocol's.
     public fn arrayStaticProperty(_ array: ArrayTypeSymbol, _ requirement: FieldSymbol) -> FieldSymbol? => arrayProperty(array, requirement, isStatic: true)
-
-    /// Whether the method is another requirement's, told apart from this
-    /// one by its labels or, where the labels are alike, by its parameters'
-    /// types: a type's 'sleep(until:)' does not implement 'sleep(for:)', nor
-    /// its 'visit(_ b: B)' 'visit(_ a: A)', for which it takes the
-    /// protocol's default.
-    static fn implementsOverload(_ method: FunctionSymbol, _ requirement: FunctionSymbol, _ protocolType: NamedTypeSymbol?) -> Bool {
-        guard let declared = protocolType, declared.typeKind == .Protocol else {
-            return false
-        }
-
-        fn another(_ other: FunctionSymbol) -> Bool {
-            return other !== requirement && other.containingSymbol is NamedTypeSymbol && other.name == requirement.name && other.isStatic == requirement.isStatic
-                && SilGen.sameLabels(other, method)
-        }
-
-        if !SilGen.sameLabels(method, requirement) {
-            return declared.members.contains(where: { m in
-                if let other = m as? FunctionSymbol {
-                    return another(other)
-                }
-
-                return false
-            })
-        }
-
-        // Or by its parameters' types, the labels alike: a visitor's
-        // 'visit(_ b: B)' does not implement 'visit(_ a: A)', for which it
-        // takes the protocol's default.
-        return !SilGen.parametersFit(method, requirement) && declared.members.contains(where: { m in
-            if let other = m as? FunctionSymbol {
-                return another(other) && SilGen.parametersFit(method, other)
-            }
-
-            return false
-        })
-    }
-
-    /// Whether an extension of the protocol has a default for the
-    /// requirement with its labels.
-    static fn hasLabeledDefault(_ protocolType: NamedTypeSymbol?, _ requirement: FunctionSymbol, _ sight: inout ConformanceSight) -> Bool {
-        guard let declared = protocolType, declared.typeKind == .Protocol else {
-            return false
-        }
-
-        for member in declared.members {
-            if let f = member as? FunctionSymbol, f.containingSymbol is ExtensionSymbol, f.name == requirement.name, f.isStatic == requirement.isStatic, SilGen.sameLabels(f, requirement), sight.counts(f) {
-                return true
-            }
-        }
-
-        return false
-    }
 
     /// The initializer of a class that a superclass's, 'required', stands
     /// for: the one with its labels and types, declared or inherited.
@@ -479,8 +234,7 @@ extension SilGen {
         let seen = TypeSubstitution.forType(through)
         let own = TypeSubstitution.forType(made)
         for member in made.originalDefinition.members {
-            guard let initializer = member as? FunctionSymbol, initializer.functionKind == .Initializer, initializer.parameters.count == asked.parameters.count,
-                SilGen.sameLabels(initializer, asked) else {
+            guard let initializer = member as? FunctionSymbol, initializer.functionKind == .Initializer, initializer.acceptsLabels(of: asked) else {
                 continue
             }
 
@@ -516,21 +270,21 @@ extension SilGen {
         return found
     }
 
-    /// 'implementation', looked for, of a requirement.
+    /// 'implementation', looked for, of a requirement. A property's or a
+    /// subscript's accessor is none: what meets it is found by the property.
     static fn lookUpImplementation(_ concrete: NamedTypeSymbol, _ requirement: FunctionSymbol) -> FunctionSymbol? {
+        if requirement.functionKind == .Accessor {
+            return none
+        }
+
         let requiredProtocol = SilGen.owner(requirement)?.originalDefinition
         var sight = ConformanceSight(concrete, requiredProtocol, asking: requirement)
         let rule = WitnessRule(concrete, requirement)
         var type: NamedTypeSymbol? = concrete.originalDefinition
         while let at = type {
-            // An operator is static wherever it is written; a requirement's
-            // says nothing. 'fn Printable.render()' implements Printable's
-            // requirement and no other's, and is the one for it even beside
-            // an ordinary 'render'. Overloads told apart by their labels are
-            // told apart here the same way.
             var candidates: FunctionSymbol[] = []
             for member in at.members {
-                guard let f = member as? FunctionSymbol, f.name == requirement.name, f.isStatic == requirement.isStatic || requirement.functionKind == .Operator else {
+                guard let f = member as? FunctionSymbol, f.name == requirement.name else {
                     continue
                 }
 
@@ -541,10 +295,12 @@ extension SilGen {
                     continue
                 }
 
-                guard f.parameters.count == requirement.parameters.count, let owner = SilGen.owner(f), owner.typeKind != .Protocol else {
+                guard let owner = SilGen.owner(f), owner.typeKind != .Protocol else {
                     continue
                 }
 
+                // 'fn Printable.render()' implements Printable's requirement
+                // and no other's.
                 if let explicit = f.explicitProtocol {
                     let explicitDefinition = (explicit as? NamedTypeSymbol)?.originalDefinition
                     if !SilGen.sameDefinition(explicitDefinition, requiredProtocol) {
@@ -552,22 +308,13 @@ extension SilGen {
                     }
                 }
 
-                if SilGen.implementsOverload(f, requirement, requiredProtocol) || !sight.counts(f) || !rule.allows(f) {
-                    continue
+                if sight.counts(f) && rule.allows(f) {
+                    candidates.append(f)
                 }
-
-                candidates.append(f)
             }
 
-            let found = SilGen.firstBest(candidates, { f in
-                [f.explicitProtocol == none, !SilGen.sameLabels(f, requirement), !SilGen.selfParametersMatch(f, requirement, at), !SilGen.parametersFit(f, requirement)]
-            })
-
-            // One of other labels is another method where the protocol has a
-            // default of the requirement's own: F64's 'scaled(places:)' is not
-            // FloatingPoint's 'scaled(byPowerOfTwo:)'. (An operator's operands have no labels.)
-            if let chosen = found, chosen.functionKind == .Operator || SilGen.sameLabels(chosen, requirement) || !SilGen.hasLabeledDefault(requiredProtocol, requirement, &sight) {
-                return chosen
+            if let found = WitnessRule.best(candidates) {
+                return found
             }
 
             type = at.superclassDefinition
@@ -576,9 +323,7 @@ extension SilGen {
         // None of its own: the default of a protocol refining the
         // requirement's that the type conforms to, the most specific, as a
         // call on the type itself finds; else the default an extension of the
-        // protocol gives — the one with the requirement's labels and type
-        // parameters, where the extension overloads the name
-        // ('clamping(wideValue:)' beside the generic 'clamping(_:)').
+        // protocol gives.
         if let protocolType = SilGen.owner(requirement), protocolType.typeKind == .Protocol {
             if let refined = SilGen.refinedDefault(concrete, protocolType.originalDefinition, requirement, relatedOnly: true) {
                 return refined
@@ -586,17 +331,12 @@ extension SilGen {
 
             var defaults: FunctionSymbol[] = []
             for member in protocolType.originalDefinition.members {
-                if let f = member as? FunctionSymbol, f.containingSymbol is ExtensionSymbol, f.name == requirement.name, f.isStatic == requirement.isStatic,
-                    f.parameters.count == requirement.parameters.count, sight.counts(f), rule.allows(f) {
+                if let f = member as? FunctionSymbol, f.containingSymbol is ExtensionSymbol, f.name == requirement.name, sight.counts(f), rule.allows(f) {
                     defaults.append(f)
                 }
             }
 
-            let found = SilGen.firstBest(defaults, { f in
-                [!SilGen.sameLabels(f, requirement), f.paired(with: requirement) == none, !SilGen.parametersFit(f, requirement)]
-            })
-
-            return found ?? SilGen.refinedDefault(concrete, protocolType.originalDefinition, requirement)
+            return WitnessRule.best(defaults) ?? SilGen.refinedDefault(concrete, protocolType.originalDefinition, requirement)
         }
 
         return none
@@ -705,14 +445,12 @@ extension SilGen {
 
             var defaults: FunctionSymbol[] = []
             for member in protocolType.originalDefinition.members {
-                if let f = member as? FunctionSymbol, f.containingSymbol is ExtensionSymbol, f.name == requirement.name,
-                    f.isStatic == requirement.isStatic || requirement.functionKind == .Operator, f.parameters.count == requirement.parameters.count,
-                    SilGen.sameLabels(f, requirement), counts(f) {
+                if let f = member as? FunctionSymbol, f.containingSymbol is ExtensionSymbol, f.name == requirement.name, counts(f) {
                     defaults.append(f)
                 }
             }
 
-            if let found = SilGen.firstBest(defaults, { f in [!SilGen.parametersFit(f, requirement)] }) {
+            if let found = WitnessRule.best(defaults) {
                 if Conversions.satisfies(protocolType, requiredProtocol, of: conformer) {
                     return found
                 }

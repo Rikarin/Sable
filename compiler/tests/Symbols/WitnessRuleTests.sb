@@ -1,0 +1,136 @@
+module Main
+
+// Which members may meet a requirement where no conformance says it
+// (WitnessRule in ConformanceRoute.sb): each such case by its name, with
+// what is told apart there as it is written. In module Main, where the
+// library is (SilProgramTests.sb's helpers). Run from the repository's root
+// with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.Symbols
+import Sable.Testing
+
+/// The methods of a name a type declares, or its extensions do.
+fn methodsNamed(_ type: NamedTypeSymbol, _ name: String) -> FunctionSymbol[] => type.members(named: name).compactMap({ $0 as? FunctionSymbol })
+
+/// The parameters' types of the methods a rule allows, as they are written.
+fn allowed(_ rule: WitnessRule, _ methods: FunctionSymbol[]) -> String[] =>
+    methods.filter({ rule.allows($0) }).map({ $0.parameters.map({ "\($0.name): \($0.type.toDisplayString())" }).joined(separator: ", ") })
+
+@test
+fn aTypeThatIsNotSaidToConformIsHeldToWhatIsWritten() {
+    let (compilation, _) = compiledFiles([(path: "m.sb", text: """
+        module M
+
+        protocol Shifts {
+            fn shift(by other: Self) -> Int
+            fn send(_ bytes: U8[]) -> Int
+            fn note(_ names: String?[]) -> Int
+        }
+
+        struct Big {
+            fn shift(by other: Int) -> Int => 1
+            fn shift(by other: Big) -> Int => 2
+            fn shift(of other: Big) -> Int => 3
+            static fn shift(by other: Big) -> Int => 4
+            fn send(_ text: String) -> Int => 5
+            fn send(_ words: Int[]) -> Int => 6
+            fn send(_ bytes: U8[]) -> Int => 7
+            fn note(_ names: String[]?) -> Int => 8
+            fn note(_ names: String?[]) -> Int => 9
+        }
+
+        """)])
+    let unit = require(compilation.getModule("M"))
+    let shifts = require(unit.members(named: "Shifts").first as? NamedTypeSymbol)
+    let big = require(unit.members(named: "Big").first as? NamedTypeSymbol)
+    let shift = methodsNamed(big, "shift").filter({ WitnessRule(big, methodsNamed(shifts, "shift")[0]).allows($0) })
+    expect(shift.count == 1 && !shift[0].isStatic && shift[0].parameters[0].type === big, "\(shift.count)")
+    expect(allowed(WitnessRule(big, methodsNamed(shifts, "send")[0]), methodsNamed(big, "send")) == ["bytes: U8[]"])
+    expect(allowed(WitnessRule(big, methodsNamed(shifts, "note")[0]), methodsNamed(big, "note")) == ["names: String?[]"])
+}
+
+@test
+fn anExistentialsDefaultsAreHeldToWhatIsWritten() {
+    let (compilation, _) = compiledFiles([(path: "m.sb", text: """
+        module M
+
+        protocol Reads {
+            fn read(_ count: Int) -> Int
+        }
+
+        extension Reads {
+            fn read(_ name: String) -> Int => 1
+            fn read(_ count: Int) -> Int => 2
+            fn read(all count: Int) -> Int => 3
+        }
+
+        """)])
+    let reads = require(require(compilation.getModule("M")).members(named: "Reads").first as? NamedTypeSymbol)
+    let every = methodsNamed(reads, "read")
+    let asked = require(every.first(where: { $0.containingSymbol is NamedTypeSymbol }))
+    let defaults = every.filter({ !($0.containingSymbol is NamedTypeSymbol) })
+    expect(defaults.count == 3)
+    let rule = WitnessRule(reads, asked)
+    expect(allowed(rule, defaults) == ["count: Int"])
+    expect(defaults.filter({ WitnessRule.requirementOf($0) != none }).count == 1, "the others are the extension's only")
+}
+
+@test
+fn anArrayThatConformsByASlicesExtensionIsHeldToWhatIsWritten() {
+    let (compilation, _) = compiledFiles([(path: "m.sb", text: """
+        module M
+
+        extension<T> T[] {
+            fn hash(into text: inout String) { }
+            fn hash(into hasher: inout Hasher) { }
+        }
+
+        """)])
+    let core = compilation.core
+    let hashable = require(require(compilation.getModule(CoreLibrary.moduleName)).members(named: "Hashable").first as? NamedTypeSymbol)
+    let array = ArrayTypeSymbol(core.int, .Grow)
+    let asked = require(methodsNamed(hashable, "hash").first(where: { $0.containingSymbol is NamedTypeSymbol }))
+    let rule = compilation.arrayRule(array, asked, hashable)
+    let named = compilation.arrayMembersMeeting(array, asked, none).compactMap({ $0 as? FunctionSymbol })
+    expect(named.count == 2, "\(named.count)")
+    expect(allowed(rule, named) == ["hasher: Hasher"])
+}
+
+/// A subscript's index may be called by its name, which one that meets a
+/// requirement need not share: two are told apart by it only where both would do.
+@test
+fn aSubscriptOfAnotherNameMeetsARequirementNoneOfItsNameDoes() {
+    let (compilation, _) = compiledFiles([(path: "m.sb", text: """
+        module M
+
+        protocol Table {
+            subscript(row: Int) -> Int { get }
+            subscript(column: Int) -> Int { get }
+        }
+
+        struct Both: Table {
+            subscript(row: Int) -> Int => row
+            subscript(column: Int) -> Int => column
+        }
+
+        struct One: Table {
+            subscript(at: Int) -> Int => at
+        }
+
+        """)])
+    let unit = require(compilation.getModule("M"))
+    let table = require(unit.members(named: "Table").first as? NamedTypeSymbol)
+    let requirements = table.members.compactMap({ $0 as? FunctionSymbol }).filter({ $0.functionKind == .Subscript })
+    expect(requirements.count == 2)
+    for requirement in requirements {
+        let own = requirement.parameters[0].name
+        for (name, met) in [("Both", own), ("One", "at")] {
+            let type = require(unit.members(named: name).first as? NamedTypeSymbol)
+            let rule = WitnessRule(type, requirement)
+            let found = type.members.compactMap({ $0 as? FunctionSymbol }).filter({ $0.functionKind == .Subscript && rule.allows($0) })
+            expect(found.map({ $0.parameters[0].name }) == [met], "\(name), \(own)")
+        }
+    }
+}

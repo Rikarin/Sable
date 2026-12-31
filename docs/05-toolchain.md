@@ -1850,10 +1850,10 @@ read while looking for a workspace above the package, and is taken not to
 list it, unless the `members` it writes as string literals do: then its
 errors fail the build, as an error in a workspace that lists the package
 (in its `workspace.sb` or the `package.sb` beside it) does,
-each followed by a note of why that file was read. `sable build`, `check`,
-`run`, `test`, `fmt`, `lint`, `bench` and the rest, the language server's
-packages and `sable new`'s search for a workspace to join all look this
-one way.
+each followed by a note of why that file was read; one of the package's own
+`package.sb` has no such note. `sable build`, `check`, `run`, `test`, `fmt`,
+`lint`, `bench` and the rest, the language server's packages and `sable new`'s
+search for a workspace to join all look this one way.
 
 Where the file system takes one letter case of a name for another, as on
 Windows and by default on macOS, `members`, `exclude` and the paths of

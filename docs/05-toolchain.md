@@ -980,8 +980,12 @@ time by a few percent, and samples of one process share that, so a small
 difference may be certain and mean nothing. Of fewer than seven samples each no
 difference has so small a p, so what is said of them, `--quick`'s or
 `--samples 3`'s, is *too few samples*, never *within noise* (#4174). Only
-`--fail-on-regression` makes the command exit 1 for a regression, or where
-there were too few samples to tell of one. What a benchmark computed (`Bencher.check`) must be
+`--fail-on-regression` makes the command exit 1 for a regression, and where
+there were too few samples to tell of one or nothing was compared: no baseline
+is kept, or none of the benchmarks run is in it. A file that is no baseline of
+this format, or has no benchmark in it, is an error (exit 1) that names it, and
+a baseline beside several jobs, which are compared with the first of them, is
+refused (exit 2). What a benchmark computed (`Bencher.check`) must be
 the same in every process and job; if not, the run fails.
 
 `--apart` builds each benchmark chosen as a program that has no other

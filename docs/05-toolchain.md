@@ -1080,8 +1080,9 @@ and where, and neither `--replay` of the saved inputs nor `sable test`
 runs them. Several targets are fuzzed one after another, each for the
 whole duration; `--runs n` tries so many inputs in one process that stops at the first failure.
 `--replay [input...]` runs the saved inputs (or those given, a directory for
-the files in it) once each, and
-`--minimize <input>` shrinks one; `--list` lists the targets. A word that is
+the files in it) once each, stops one that runs longer than `-timeout` (20 s) and
+goes on with the next, and
+`--minimize <input>` shrinks one that fails into `<input>.min`; `--list` lists the targets. A word that is
 a target's whole name chooses it alone, for each form of the command, and
 any other those whose names contain it (#2919). What follows
 `--` goes to libFuzzer, and what of it holds for running one input

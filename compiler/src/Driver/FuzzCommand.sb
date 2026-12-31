@@ -450,14 +450,38 @@ struct FuzzCommand {
         return arguments
     }
 
-    /// What libFuzzer is run with to minimize a failing input into
-    /// '<input>.min': the user's options that hold for running an input,
-    /// after its own, so that theirs count. FuzzCommand.minimizeArguments.
+    /// What libFuzzer is run with to minimize a failing input into a file
+    /// of the run's own ('minimizing'): the user's options that hold for
+    /// running an input, after its own, so that theirs count.
+    /// FuzzCommand.minimizeArguments.
     static fn minimizeArguments(_ input: String, _ seconds: Int, _ extra: String[] = []) -> String[] {
         var arguments = ["-minimize_crash=1", "-max_total_time=\(seconds)", "-timeout=\(FuzzCommand.inputSeconds)", FuzzCommand.noLeaks]
         arguments.append(contentsOf: FuzzCommand.replayOptions(extra))
-        arguments.append(contentsOf: ["-exact_artifact_path=\(input).min", input])
+        arguments.append(contentsOf: ["-exact_artifact_path=\(FuzzCommand.minimizing(input))", input])
         return arguments
+    }
+
+    /// Where an input is minimized to, before it is '<input>.min': an older
+    /// one stays until there is another, and is not taken for this run's.
+    static fn minimizing(_ input: String) -> String => input + ".new.min"
+
+    /// Minimizes a failing input into '<input>.min', and gives whether this
+    /// run did: libFuzzer may find none that is smaller, and says so.
+    static fn minimize(_ program: String, _ target: Int, _ input: String, _ seconds: Int, _ extra: String[], quiet: Bool = false) -> Bool {
+        let made = FuzzCommand.minimizing(input)
+        _ = try? File.remove(made)
+        _ = FuzzCommand.runEngine(program, FuzzCommand.minimizeArguments(input, seconds, extra), FuzzCommand.environment(target, fuzzing: true), quiet: quiet)
+        if !File.exists(made) {
+            return false
+        }
+
+        do {
+            try File.move(from: made, to: input + ".min")
+            return true
+        } catch {
+            Lines.fail(ErrorText.of(error))
+            return false
+        }
     }
 
     /// Those of libFuzzer's options given after '--' that hold for running
@@ -633,8 +657,7 @@ struct FuzzCommand {
                     inputs.append(contentsOf: corpus)
                 }
 
-                // The replay build reads every argument as an input.
-                let outcomes = FuzzCommand.replay(binary, index, inputs, engine == .LibFuzzer ? FuzzCommand.replayOptions(options.engineArguments) : [])
+                let outcomes = FuzzCommand.replay(binary, engine, index, inputs, options.engineArguments, clock: MonotonicClock())
                 var failures: (input: String, report: String?)[] = []
                 for outcome in outcomes {
                     if outcome.report != none {
@@ -644,7 +667,8 @@ struct FuzzCommand {
 
                 Lines.out("\(target.name): \(inputs.count) input\(inputs.count == 1 ? "" : "s") run, \(failures.count) fail\(failures.count == 1 ? "s" : "")")
                 for (input, report) in failures {
-                    Lines.out("  \(input): \(FuzzCommand.signature(report!))")
+                    let hangs = report!.contains("ERROR: libFuzzer: timeout after ")
+                    Lines.out("  \(input): \(hangs ? FuzzCommand.hangs(FuzzCommand.timeoutSeconds(options.engineArguments)) : FuzzCommand.signature(report!))")
                 }
 
                 failed = failed || !failures.isEmpty
@@ -654,14 +678,14 @@ struct FuzzCommand {
         }
 
         if let minimized = options.minimize {
-            let code = FuzzCommand.runEngine(binary, FuzzCommand.minimizeArguments(minimized, FuzzCommand.minimizeSeconds, options.engineArguments), FuzzCommand.environment(chosen[0].index, fuzzing: true))
-            if File.exists(minimized + ".min") {
-                Lines.out("\(minimized): minimized to \(FuzzCommand.size(minimized + ".min")) bytes, in \(minimized).min")
-            } else {
-                Lines.out("\(minimized): not minimized")
+            if FuzzCommand.replay(binary, engine, chosen[0].index, [minimized], options.engineArguments, clock: MonotonicClock())[0].report == none {
+                Lines.out("\(minimized): not minimized, as it does not fail")
+                return 1
             }
 
-            return code == 0 ? 0 : 1
+            let isMade = FuzzCommand.minimize(binary, chosen[0].index, minimized, FuzzCommand.minimizeSeconds, options.engineArguments)
+            Lines.out(isMade ? "\(minimized): minimized to \(FuzzCommand.size(minimized + ".min")) bytes, in \(minimized).min" : "\(minimized): not minimized, as no smaller input that fails was found")
+            return isMade ? 0 : 1
         }
 
         // Ctrl-C, or another signal to end, ends libFuzzer, which prints its
@@ -952,7 +976,7 @@ struct FuzzCommand {
             }
         }
 
-        var outcomes = FuzzCommand.replay(fuzzer, target, others, replayOptions)
+        var outcomes = FuzzCommand.replay(fuzzer, .LibFuzzer, target, others, extra, clock: MonotonicClock())
         var took: (input: String, milliseconds: Int?)[] = []
         for input in timeouts {
             let alone = FuzzCommand.replayAlone(fuzzer, target, input, inputSeconds, replayOptions)
@@ -1005,7 +1029,7 @@ struct FuzzCommand {
             for (input, _) in group.inputs {
                 let name = Path.fileName(input)
                 if input == minimize {
-                    _ = FuzzCommand.runEngine(fuzzer, FuzzCommand.minimizeArguments(input, minimizeSeconds, extra), FuzzCommand.environment(target, fuzzing: true), quiet: true)
+                    _ = FuzzCommand.minimize(fuzzer, target, input, minimizeSeconds, extra, quiet: true)
                 }
 
                 let minimized = File.exists(input + ".min") ? ", minimized to \(FuzzCommand.size(input + ".min")) bytes in \(name).min" : ""
@@ -1048,10 +1072,14 @@ struct FuzzCommand {
 
     /// Runs each input once, in as few processes as it can: a process
     /// stops at the first that fails, which is the last it said it was
-    /// running, and the next starts after it. 'options' are libFuzzer's,
-    /// given before the inputs. Each input with what failing it said, or
-    /// none. FuzzCommand.Replay.
-    static fn replay(_ program: String, _ target: Int, _ inputs: String[], _ options: String[] = []) -> (input: String, report: String?)[] {
+    /// running, and the next starts after it. An input runs no longer than
+    /// the '-timeout' of 'extra', the options after '--', or
+    /// 'inputSeconds': one that does hangs, and fails. Each input with what
+    /// failing it said, or none. FuzzCommand.Replay.
+    static fn replay<C: Clock>(_ program: String, _ engine: FuzzEngine, _ target: Int, _ inputs: String[], _ extra: String[], clock: C) -> (input: String, report: String?)[] {
+        let seconds = FuzzCommand.timeoutSeconds(extra)
+        var options = ["-timeout=\(seconds)"]
+        options.append(contentsOf: FuzzCommand.replayOptions(extra))
         var outcomes: (input: String, report: String?)[] = []
         var at = 0
         while at < inputs.count {
@@ -1064,16 +1092,21 @@ struct FuzzCommand {
 
             var output = ""
             var code = 0
+            var hangs = false
             do {
-                var given = options
-                given.append(contentsOf: batch)
-                let arguments = given
-                let done = try Thread.blockOn {
-                    return try await FuzzCommand.engine(program, arguments, FuzzCommand.environment(target)).output()
-                }
+                if engine == .LibFuzzer {
+                    var given = options
+                    given.append(contentsOf: batch)
+                    let arguments = given
+                    let done = try Thread.blockOn {
+                        return try await FuzzCommand.engine(program, arguments, FuzzCommand.environment(target)).output()
+                    }
 
-                output = done.output + done.errors
-                code = done.status.shellStatus
+                    output = done.output + done.errors
+                    code = done.status.shellStatus
+                } else {
+                    (output, code, hangs) = try FuzzCommand.runReplay(program, target, batch, .seconds(seconds), clock: clock)
+                }
             } catch {
                 output = ErrorText.of(error, "could not start", program)
                 code = 1
@@ -1130,11 +1163,58 @@ struct FuzzCommand {
                 after.append(lines[l])
             }
 
-            outcomes.append((input: batch[failed], report: after.joined(separator: "\n").trimmed()))
+            outcomes.append((input: batch[failed], report: hangs ? FuzzCommand.hangs(seconds) : after.joined(separator: "\n").trimmed()))
             at += failed + 1
         }
 
         return outcomes
+    }
+
+    /// What is said of an input that ran longer than it may.
+    static fn hangs(_ seconds: Int) -> String => "hangs: stopped after \(seconds) s"
+
+    /// Runs the replay build over the inputs, and gives what it wrote to
+    /// standard error, its exit code, and whether it was stopped: its 'main'
+    /// has no limit for an input, so it is held to one here, by 'clock', from
+    /// the line it writes before each.
+    static fn runReplay<C: Clock>(_ program: String, _ target: Int, _ inputs: String[], _ limit: Duration, clock: C) throws -> (output: String, code: Int, hangs: Bool) {
+        let command = Interrupts.endingWithThis(Command(program).arguments(inputs).environment(FuzzCommand.environment(target)), tree: true).stdout(.Null).stderr(.Piped)
+        let running = Mutex((begun: 0, at: clock.now()))
+        return try Thread.blockOn {
+            let child = try command.spawn()
+            let watching = Task.detached {
+                while true {
+                    let seen = running.withLock { $0 }
+                    do {
+                        try await clock.sleep(until: seen.at.adding(limit))
+                    } catch {
+                        return false
+                    }
+
+                    if running.withLock({ $0.begun }) == seen.begun {
+                        return child.kill()
+                    }
+                }
+            }
+
+            defer {
+                watching.cancel()
+            }
+
+            var output = ""
+            for try await line in child.stderr!.lines() {
+                output += line + "\n"
+                if line.hasPrefix(FuzzBuild.runningPrefix) {
+                    running.withLock { (state: inout (begun: Int, at: C.Instant)) in
+                        state = (begun: state.begun + 1, at: clock.now())
+                    }
+                }
+            }
+
+            let status = try await child.wait()
+            watching.cancel()
+            return (output: output, code: status.shellStatus, hangs: await watching.value && status.shellStatus != 0)
+        }
     }
 
     /// Runs one input by itself, with libFuzzer's time limit for an input:

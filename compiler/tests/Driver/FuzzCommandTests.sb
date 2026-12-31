@@ -169,12 +169,12 @@ fn whatLibFuzzerIsAskedFor() {
     expect(FuzzCommand.timeoutSeconds(["-timeout=5", "-timeout=7"]) == 7)
     expect(FuzzCommand.timeoutSeconds(["-timeout=soon"]) == 20)
 
-    let minimize = ["-minimize_crash=1", "-max_total_time=60", "-timeout=20", "-detect_leaks=0", "-exact_artifact_path=c.min", "c"]
+    let minimize = ["-minimize_crash=1", "-max_total_time=60", "-timeout=20", "-detect_leaks=0", "-exact_artifact_path=c.new.min", "c"]
     expect(FuzzCommand.minimizeArguments("c", 60) == minimize, "\(FuzzCommand.minimizeArguments("c", 60))")
 
     // The user's limits for an input reach minimizing, after its own.
     let limited = FuzzCommand.minimizeArguments("c", 60, ["-fork=4", "-rss_limit_mb=8192", "-timeout=5"])
-    let wanted = ["-minimize_crash=1", "-max_total_time=60", "-timeout=20", "-detect_leaks=0", "-rss_limit_mb=8192", "-timeout=5", "-exact_artifact_path=c.min", "c"]
+    let wanted = ["-minimize_crash=1", "-max_total_time=60", "-timeout=20", "-detect_leaks=0", "-rss_limit_mb=8192", "-timeout=5", "-exact_artifact_path=c.new.min", "c"]
     expect(limited == wanted, "\(limited)")
 }
 
@@ -531,47 +531,72 @@ fn howLongAgoAndForHowLong() throws {
     expect([0, 999, 1000, 1204567].map({ "\($0:,)" }) == ["0", "999", "1,000", "1,204,567"])
 }
 
-/// The clock of a run whose input hangs: its time is up once the program has
-/// said, by making the file, that it hangs, however long that took to come.
+/// The clock of a run whose input hangs: its time is up while the program
+/// whose process is in the file, which says so that it hangs, runs, however
+/// long that took to come; not that of one run after it.
 struct UntilHanging: Clock {
     let file: String
 
     public fn now() -> Instant => MonotonicClock().now()
 
     public fn sleep(until deadline: Instant) async throws(CancellationError) {
-        while !File.exists(file) {
+        while true {
+            if let written = try? File.read(file), let process = try? Int.parse(written), (try? Process.find(id: process)) != none {
+                return
+            }
+
             try await Task.sleep(for: .milliseconds(5))
         }
     }
 }
 
-/// '--clean --fixed' (#1003) with the replay build's own 'main', around a
-/// target in C, so that it is tried where no fuzz build is made: what fails
+/// The replay build's own 'main' around a target in C, in a directory: it
+/// is tried where no fuzz build is made. 'F' fails, 'H' hangs once its
+/// process is in the file 'hanging', and anything else passes.
+fn replayProgram(_ root: String, _ hanging: String) throws -> String {
+    let source = Path.join(root, "replay.c")
+    let program = Path.join(root, "replay" + NativeTarget.host.executableSuffix)
+    let path = hanging.replacing("\\", with: "/")
+    try File.write(source, FuzzBuild.shim + """
+        #include <stdio.h>
+        #include <stdlib.h>
+        #ifdef _WIN32
+        #include <process.h>
+        #define getpid _getpid
+        #else
+        #include <unistd.h>
+        #endif
+        static char given[16];
+        static int count;
+        void sable_harness_fuzz_begin(void) { count = 0; }
+        void sable_harness_fuzz_push(uint8_t byte) { if (count < 15) { given[count++] = (char)byte; } }
+        void sable_harness_fuzz_run(int64_t target) {
+            given[count] = 0;
+            if (given[0] == 'F' && target == 3) { fprintf(stderr, "fatal error: found it\\n"); exit(134); }
+            if (given[0] == 'H') {
+                FILE *file = fopen("\(path).part", "wb");
+                fprintf(file, "%d", (int)getpid());
+                fclose(file);
+                rename("\(path).part", "\(path)");
+            }
+            while (given[0] == 'H') { }
+        }
+
+        """)
+    let built = try Process.run(NativeBuild.compilerPath, ["-Wno-everything", "-DSABLE_FUZZ_REPLAY", source, "-o", program])
+    require(built.succeeded, built.errors)
+    return program
+}
+
+/// '--clean --fixed' (#1003) with the replay build's own 'main': what fails
 /// or hangs stays, with one whose minimized copy fails; of the two of one
 /// failure that pass, the smallest joins the corpus, which loses nothing.
 @test
 fn onlyWhatPassesNowIsCleared() throws {
     try skip(if: !NativeBuild.isAvailable(), "no clang to build the target with")
     try withTemporaryDirectory({ root in
-        let source = Path.join(root, "replay.c")
         let hanging = Path.join(root, "hanging")
-        let program = Path.join(root, "replay" + NativeTarget.host.executableSuffix)
-        try File.write(source, FuzzBuild.shim + """
-            static char given[16];
-            static int count;
-            void sable_harness_fuzz_begin(void) { count = 0; }
-            void sable_harness_fuzz_push(uint8_t byte) { if (count < 15) { given[count++] = (char)byte; } }
-            void sable_harness_fuzz_run(int64_t target) {
-                given[count] = 0;
-                if (given[0] == 'F' && target == 3) { fprintf(stderr, "fatal error: found it\\n"); exit(134); }
-                if (given[0] == 'H') { fclose(fopen("\(hanging.replacing("\\", with: "/"))", "wb")); }
-                while (given[0] == 'H') { }
-            }
-
-            """)
-        let built = try Process.run(NativeBuild.compilerPath, ["-Wno-everything", "-DSABLE_FUZZ_REPLAY", source, "-o", program])
-        require(built.succeeded, built.errors)
-
+        let program = try replayProgram(root, hanging)
         let layout = FuzzLayout.of(root, "M.f")
         try Directory.create(layout.crashes, recursive: true)
         try Directory.create(layout.corpus, recursive: true)
@@ -649,4 +674,24 @@ fn theNightlyRunHasEveryTarget() throws {
     }
 
     expect(count > 50, "\(count) targets")
+}
+
+/// '--replay' with a clang that has no libFuzzer: an input that hangs is
+/// stopped, and those after it are run, each answered for (#2923).
+@test
+fn aReplayGoesOnAfterAnInputThatHangs() throws {
+    try skip(if: !NativeBuild.isAvailable(), "no clang to build the target with")
+    try withTemporaryDirectory({ root in
+        let hanging = Path.join(root, "hanging")
+        let program = try replayProgram(root, hanging)
+        var inputs: String[] = []
+        for (name, text) in [("a", "abc"), ("b", "HANG"), ("c", "more"), ("d", "FUZZ"), ("e", "")] {
+            inputs.append(Path.join(root, name))
+            try File.write(inputs[inputs.count - 1], text)
+        }
+
+        let outcomes = FuzzCommand.replay(program, .Replay, 3, inputs, ["-timeout=2"], clock: UntilHanging(file: hanging))
+        expect(outcomes.map({ $0.input }) == inputs)
+        expect(outcomes.map({ $0.report ?? "passes" }) == ["passes", "hangs: stopped after 2 s", "passes", "fatal error: found it", "passes"], "\(outcomes)")
+    })
 }

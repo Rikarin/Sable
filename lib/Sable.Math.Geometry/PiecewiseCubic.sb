@@ -125,15 +125,13 @@ extension PiecewiseCubic {
     /// ```
     public var length: F32 {
         get {
-            var total: F32 = 0
+            // In F64, so that a path of many segments does not drift.
+            var total = 0.0
             for i in 0..<segmentCount {
-                let piece = segment(i)
-                for quarter in 0..<4 {
-                    total += arcLength(piece, from: F32(quarter) * 0.25, to: F32(quarter + 1) * 0.25)
-                }
+                total += arcLength(segment(i))
             }
 
-            return total
+            return F32(total)
         }
     }
 
@@ -244,8 +242,74 @@ fn motion<Point: EuclideanVector>(_ piece: CubicBezier<Point>, _ i: Int, _ t: F6
 fn arcLength<Point: EuclideanVector>(_ piece: CubicBezier<Point>, from a: F32, to b: F32) -> F32 {
     let half = (b - a) * 0.5
     let middle = a + half
-    let speed0 = piece.derivative(at: middle).lengthSquared.squareRoot()
-    let speed1 = piece.derivative(at: middle - half * gaussNode1).lengthSquared.squareRoot() + piece.derivative(at: middle + half * gaussNode1).lengthSquared.squareRoot()
-    let speed2 = piece.derivative(at: middle - half * gaussNode2).lengthSquared.squareRoot() + piece.derivative(at: middle + half * gaussNode2).lengthSquared.squareRoot()
-    return half * (gaussWeight0 * speed0 + gaussWeight1 * speed1 + gaussWeight2 * speed2)
+    let (one, two) = (half * gaussNode1, half * gaussNode2)
+    var at = SIMD<F32, 4>(repeating: middle)
+    at += SIMD([-two, -one, one, two])
+    let around = speeds(piece, at) * SIMD([gaussWeight2, gaussWeight1, gaussWeight1, gaussWeight2])
+    let sum = gaussWeight0 * piece.derivative(at: middle).lengthSquared.squareRoot() + around.reduceAdd()
+    return unlikely(isOut(sum, leastSpeedSum, .infinity)) ? wideArcLength(piece, middle, half) : half * sum
+}
+
+// The length of the whole segment: of its four quarters at once.
+fn arcLength<Point: EuclideanVector>(_ piece: CubicBezier<Point>) -> F64 {
+    let middles = SIMD<F32, 4>([0.125, 0.375, 0.625, 0.875])
+    let (one, two) = (0.125 * gaussNode1, 0.125 * gaussNode2)
+    let speeds0 = speeds(piece, middles) * gaussWeight0
+    let speeds1 = (speeds(piece, middles - one) + speeds(piece, middles + one)) * gaussWeight1
+    let speeds2 = (speeds(piece, middles - two) + speeds(piece, middles + two)) * gaussWeight2
+    let sum = (speeds0 + speeds1 + speeds2).reduceAdd()
+    if !isOut(sum, leastSpeedSum, .infinity) {
+        return F64(sum) * 0.125
+    }
+
+    var total = 0.0
+    for quarter in 0..<4 {
+        total += F64(wideArcLength(piece, F32(quarter) * 0.25 + 0.125, 0.125))
+    }
+
+    return total
+}
+
+// The segment's speeds at four parameters: the roots of their squares, which
+// F32 may have lost bits of, or be too narrow for.
+@inline(always)
+fn speeds<Point: EuclideanVector>(_ piece: CubicBezier<Point>, _ t: SIMD<F32, 4>) -> SIMD<F32, 4> {
+    let s = 1 - t
+    let (first, second, third) = (s * s * 3, s * t * 6, t * t * 3)
+    let (from, along, to) = (piece.control1 - piece.start, piece.control2 - piece.control1, piece.end - piece.control2)
+    var squares = SIMD<F32, 4>.zero
+    for i in 0..<Point.componentCount {
+        let velocity = first * from[i] + second * along[i] + third * to[i]
+        squares += velocity * velocity
+    }
+
+    return squares.squareRoot()
+}
+
+// What a sum of speeds must be at the least to be right: a speed whose square
+// F32 has lost bits of, one under 1e-19, is nothing beside it.
+const leastSpeedSum: F32 = 1e-12
+
+// The same in F64, for a curve so small or so large that the speeds' squares
+// are not in F32's range; and for one that stands still.
+@inline(never)
+fn wideArcLength<Point: EuclideanVector>(_ piece: CubicBezier<Point>, _ middle: F32, _ half: F32) -> F32 {
+    let (at, reach) = (F64(middle), F64(half))
+    let far1 = reach * F64(gaussNode1)
+    let far2 = reach * F64(gaussNode2)
+    var sum = F64(gaussWeight0) * speed(piece, at)
+    sum += F64(gaussWeight1) * (speed(piece, at - far1) + speed(piece, at + far1))
+    sum += F64(gaussWeight2) * (speed(piece, at - far2) + speed(piece, at + far2))
+    return F32(reach * sum)
+}
+
+// The segment's speed, in F64.
+fn speed<Point: EuclideanVector>(_ piece: CubicBezier<Point>, _ t: F64) -> F64 {
+    var squared = 0.0
+    for i in 0..<Point.componentCount {
+        let velocity = motion(piece, i, t).velocity
+        squared += velocity * velocity
+    }
+
+    return squared.squareRoot()
 }

@@ -554,3 +554,66 @@ fn aMovedSphereHoldsWhatItHeld() {
     expect(nearEqual(BoundingSphere(.zero, 1).transformed(by: Matrix4x4(scale: Vector3(repeating: 1e-25))).radius / 1e-25, 1))
     expect(nearEqual(BoundingSphere(.zero, 1).transformed(by: Matrix4x4(scale: Vector3(repeating: 1e25))).radius / 1e25, 1))
 }
+
+// ---- Of the ends of F32's range -----------------------------------------------
+
+/// Whether the ray meets the sphere, and how far along, in F64.
+fn wideMeeting(_ ray: Ray, _ sphere: BoundingSphere) -> F64? {
+    let way = Vector3D(ray.direction).normalized()
+    let toCenter = Vector3D(sphere.center) - Vector3D(ray.origin)
+    let radius = F64(sphere.radius)
+    if toCenter.length <= radius {
+        return 0
+    }
+
+    let along = toCenter.dot(way)
+    let across = (toCenter - way * along).length
+    return along < 0 || across > radius ? none : along - ((radius - across) * (radius + across)).squareRoot()
+}
+
+// #5787: the squares were 0 or infinite, and the ray said to begin inside.
+@test
+fn aSphereOfAnySizeIsMetWhereItIs() {
+    let along = Ray(.zero, .unitX)
+    let back = Ray(.zero, -Vector3.unitX)
+    for k in [1e-37, 1e-30, 1e-24, 1e-20, 1e-15, 1e-10, 1, 1e10, 1e18, 1e20, 1e30, 1e37] as F32[] {
+        let sphere = BoundingSphere(Vector3(10 * k, 0, 0), k)
+        expect(nearEqual((along.intersection(with: sphere) ?? -1) / k, 9), "\(k): \(along.intersection(with: sphere):?)")
+        assertEqual(back.intersection(with: sphere), none)
+        assertEqual(along.intersection(with: BoundingSphere(Vector3(10 * k, 1.001 * k, 0), k)), none)
+        assertEqual(along.intersection(with: BoundingSphere(Vector3(0.5 * k, 0, 0), k)), 0)
+    }
+
+    // A small one far off, a point, and one as large as there is.
+    expect(along.intersection(with: BoundingSphere(Vector3(1, 1e-23, 0), 1e-24)) == none)
+    assertEqual(along.intersection(with: BoundingSphere(Vector3(1, 0, 0), 1e-24)), 1)
+    assertEqual(along.intersection(with: BoundingSphere(.unitX, 0)), 1)
+    assertEqual(along.intersection(with: BoundingSphere(.zero, 0)), 0)
+    assertEqual(along.intersection(with: BoundingSphere(.unitX, .infinity)), 0)
+    assertEqual(Ray(.zero, .zero).intersection(with: BoundingSphere(Vector3(1e30, 0, 0), 1)), none)
+    // From one end of F32's range to the other.
+    let end: F32 = 3e38
+    expect(nearEqual(Ray(Vector3(-end, 0, 0), .unitX).intersection(with: BoundingSphere(Vector3(0.1 * end, 0, 0), 0.5 * end))! / end, 0.6))
+    assertEqual(Ray(Vector3(-end, 0, 0), .unitX).intersection(with: BoundingSphere(Vector3(end, 100, 0), 1)), none)
+    assertEqual(Ray(Vector3(-end, 0, 0), .unitY).intersection(with: BoundingSphere(Vector3(end, 100, 0), 1)), none)
+    // No number is met by none.
+    assertEqual(along.intersection(with: BoundingSphere(Vector3(.nan, 0, 0), 1)), none)
+    assertEqual(along.intersection(with: BoundingSphere(.unitX, .nan)), none)
+
+    let sizes = Gen.float(in: -36.0...36.0).map { F32(F64.pow(10, $0)) }
+    forAll(unitVectors, unitVectors, sizes, cases: 3000) { (way, across, size) in
+        let ray = Ray(way * size, across - way)
+        let sphere = BoundingSphere(across * size + Vector3(0.3 * size, 0, 0), 0.4 * size)
+        let right = wideMeeting(ray, sphere)
+        let hit = ray.intersection(with: sphere)
+        // Where it all but grazes, F32 may tell either.
+        let grazes = (wideMeeting(ray, BoundingSphere(sphere.center, sphere.radius * 1.00001)) != none) != (wideMeeting(ray, BoundingSphere(sphere.center, sphere.radius * 0.99999)) != none)
+        if !grazes {
+            expect((hit != none) == (right != none), "\(ray) \(sphere)")
+        }
+
+        if let h = hit, let r = right {
+            expect((F64(h) - r).abs() <= 0.001 * F64(size), "\(h) \(r)")
+        }
+    }
+}

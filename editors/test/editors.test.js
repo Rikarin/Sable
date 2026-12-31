@@ -125,6 +125,7 @@ function vim(commands) {
   const out = path.join(work, "out.txt");
   fs.writeFileSync(script, `
 set nocompatible
+set encoding=utf-8
 let &runtimepath = ${vimPath(path.join(editors, "vim"))} . ',' . &runtimepath
 filetype plugin indent on
 syntax on
@@ -746,4 +747,21 @@ normal! gg=G
 let s:r = getline(1, '$')
 `);
   assert.equal(lines.join("\n") + "\n", text);
+});
+
+test("Vim highlights a name with letters outside ASCII whole", { skip: !has("vim") && "vim is not installed" }, () => {
+  const text = `fn größer() { }
+struct Größe { }
+extension Demo.Größe { }
+let x: Größe = 1
+f(größe: 1)
+x.größe
+@größe
+let ifü = 1
+if x { }
+`;
+  const groups = ["sableFunction", "sableTypeDecl", "sableTypeDecl", "sableType", "sableLabelName", "sableMember", "sableAttribute"];
+  assert.deepEqual(vimGroups(text, "e\\>\\|er\\>").slice(0, 7), groups, "their last letters");
+  assert.deepEqual(vimGroups(text, "[Gg]rö").slice(0, 7), groups);
+  assert.deepEqual(vimGroups(text, "if").slice(7), ["", "sableConditional"]);
 });

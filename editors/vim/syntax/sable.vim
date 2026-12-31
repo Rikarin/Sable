@@ -15,6 +15,10 @@ set cpo&vim
 
 syn case match
 
+" A name has the letters of any script (spec/lexical.md §3): '\k', not the ASCII
+" '\w'.
+syn iskeyword @,48-57,_,192-255
+
 " Keywords, as the VS Code grammar groups them.
 syn keyword sableConditional if else guard match switch case default fallthrough
 syn keyword sableRepeat      while repeat for in break continue
@@ -37,21 +41,21 @@ syn keyword sableBuiltinType Int UInt I8 I16 I32 I64 I128 U8 U16 U32 U64 U128 F1
 " Where a keyword is a name (spec/lexical.md §5): after a '.', in backticks and
 " as a label. A keyword wins over a match that begins where it does, so each
 " begins before the name: at the '.', the backtick, or the '(' or ',' of a label.
-syn match sableMember    "\.\@1<!\.\%(\%(init\|self\|none\)\>\)\@![a-z_]\w*"
+syn match sableMember    "\.\@1<!\.\%(\%(init\|self\|none\)\>\)\@![[:upper:][:digit:]]\@!\k\+"
 syn match sableQuoted    "`[^`]\+`"
-syn match sableLabelName contained "\<[a-z_]\w*"
-syn match sableLabel     "[(,]\s*\%(\%(true\|false\)\>\)\@![a-z_]\w*\ze\s*:" contains=sableLabelName
-syn match sableLabel     "[(,]\s*\%(\%(let\|var\|case\|_\)\>\)\@![a-z_]\w*\ze\s\+[a-z_]\w*\s*:" contains=sableLabelName
+syn match sableLabelName contained "\<[[:upper:][:digit:]]\@!\k\+"
+syn match sableLabel     "[(,]\s*\%(\%(true\|false\)\>\)\@![[:upper:][:digit:]]\@!\k\+\ze\s*:" contains=sableLabelName
+syn match sableLabel     "[(,]\s*\%(\%(let\|var\|case\|_\)\>\)\@![[:upper:][:digit:]]\@!\k\+\ze\s\+[[:upper:][:digit:]]\@!\k\+\s*:" contains=sableLabelName
 
 " Declared names, each looked for after its keyword alone.
-syn match sableFunction contained "`\h\w*`\|\h\w*"
-syn match sableTypeDecl contained "\h[A-Za-z0-9_.]*"
-syn match sableType     "\<\u\w*\>"
+syn match sableFunction contained "`\d\@!\k\+`\|\d\@!\k\+"
+syn match sableTypeDecl contained "\d\@!\k\%(\k\|\.\)*"
+syn match sableType     "\<[[:upper:]]\k*\>"
 syn match sableAccessor "\<\(get\|set\|willSet\|didSet\)\>\ze\s*\((\s*\w\+\s*)\s*\)\=\({\|=>\)"
 syn match sableShorthand "\$\d\+"
 
 " Attributes and directives.
-syn match sableAttribute "@\h\w*"
+syn match sableAttribute "@\d\@!\k\+"
 syn match sableDirective "^\s*#\(if\|elseif\|else\|endif\|error\|warning\)\>"
 syn match sableShebang   "\%^#!.*$"
 

@@ -151,6 +151,21 @@ const EXPECTATIONS = [
   ["#warning(\"late\")", "late", "string.quoted.double.sable"],
   ["let n = macro", "macro", undefined],
   ["typealias Pair = (Int, Int)", "typealias", "invalid.illegal.reserved.sable"],
+  // A name has the letters of any script, and combining marks.
+  ["let größe = 1", "größe", "variable.other.declaration.sable"],
+  ["fn größer(_ für: Int, von über: Int) -> Größe { }", "größer", "entity.name.function.sable"],
+  ["fn größer(_ für: Int, von über: Int) -> Größe { }", "Größe", "entity.name.type.sable"],
+  ["struct Größe { }", "Größe", "entity.name.type.sable"],
+  ["extension Demo.Größe { }", "Demo.Größe", "entity.name.type.sable"],
+  ["let x = übel(übrig: 1, größer: 2)", "übel", "entity.name.function.call.sable"],
+  ["let x = übel(übrig: 1, größer: 2)", "übrig", LABEL],
+  ["let x = Ärger.ändern()", "Ärger", "entity.name.type.sable"],
+  ["let x = Ärger.ändern()", "ändern", "entity.name.function.call.sable"],
+  ["import Demo.Übung", "Demo.Übung", "entity.name.namespace.sable"],
+  ["@prüfen", "prüfen", "entity.other.attribute-name.sable"],
+  ["let 名前 = 1", "名前", "variable.other.declaration.sable"],
+  ["let cafe\u0301 = 1", "cafe\u0301", "variable.other.declaration.sable"],
+  ["let x = ifü + üif", "ifü", undefined],
 ];
 
 /**

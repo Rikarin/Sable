@@ -441,3 +441,58 @@ fn aFilterMakesNoColorBeyondTheBrightest() {
     let mixed = two.resized(to: one, filter: .Bilinear)[0, 0].r
     expect((mixed - (1.055 * F32.pow(light, 1 / 2.4) - 0.055)).abs() < 0.0001, "\(mixed)")
 }
+
+/// The largest difference of a channel of two images of one size.
+fn furthest(_ a: Image<RgbaF32>, _ b: Image<RgbaF32>) -> F32 {
+    require(a.size == b.size)
+    var most: F32 = 0
+    for i in 0..<a.pixels.count {
+        let (p, q) = (a.pixels[i], b.pixels[i])
+        most = most.maximum((p.r - q.r).abs()).maximum((p.g - q.g).abs()).maximum((p.b - q.b).abs()).maximum((p.a - q.a).abs())
+    }
+
+    return most
+}
+
+@test(arguments: [(9, 7), (9, 80), (70, 7), (70, 80), (1, 1), (41, 7), (9, 29)])
+fn bothWaysAtOnceIsOneAfterTheOther(_ width: Int, _ height: Int) {
+    // Away from 0 and 1, so that nothing is held to them between the two.
+    let img = Image(width: 41, height: 29) { x, y in RgbaF32(r: 0.4 + 0.1 * F32((x * 7 + y * 5) % 3), g: 0.4 + 0.004 * F32(x), b: 0.4 + 0.005 * F32(y), a: 1) }
+    for filter in [.Bilinear, .CatmullRom, .Mitchell, .Lanczos3] as ResizeFilter[] {
+        let once = img.resized(to: Size(width: width, height: height), filter: filter, space: .Srgb)
+        let across = img.resized(to: Size(width: width, height: 29), filter: filter, space: .Srgb)
+        expect(furthest(once, across.resized(to: Size(width: width, height: height), filter: filter, space: .Srgb)) < 1e-5, "\(filter)")
+    }
+}
+
+@test
+fn sharpeningIsMovingAwayFromTheBlur() {
+    let img = Image(width: 31, height: 23) { x, y in RgbaF32(r: 0.4 + 0.1 * F32((x * 7 + y * 5) % 3), g: 0.4 + 0.004 * F32(x), b: 0.4 + 0.005 * F32(y), a: 1) }
+    for sigma in [0.5, 2, 20] as F32[] {
+        let blurred = img.gaussianBlurred(sigma: sigma, space: .Srgb)
+        let expected = Image(width: 31, height: 23) { x, y in
+            let (p, q) = (img[x, y], blurred[x, y])
+            return RgbaF32(r: p.r + 0.5 * (p.r - q.r), g: p.g + 0.5 * (p.g - q.g), b: p.b + 0.5 * (p.b - q.b), a: 1)
+        }
+
+        expect(furthest(img.sharpened(amount: 0.5, sigma: sigma, space: .Srgb), expected) < 1e-5, "sigma \(sigma)")
+    }
+}
+
+@test
+fn aFilterHoldsFewRowsOfTheImage() {
+    // 480 KB of pixels, which are 1.9 MB as F32.
+    let img = noise(400, 300, 3)
+    let small = Size(width: 100, height: 75)
+    var made = Int[](repeating: .max, count: 4)
+    // The least of three, as other tests may allocate meanwhile.
+    for _ in 0..<3 {
+        made[0] = made[0].min(bytesMade { _ = img.resized(to: small) })
+        made[1] = made[1].min(bytesMade { _ = img.resized(to: Size(width: 400, height: 75)) })
+        made[2] = made[2].min(bytesMade { _ = img.gaussianBlurred(sigma: 1) })
+        made[3] = made[3].min(bytesMade { _ = img.sharpened() })
+    }
+
+    // The result, 30 KB, 120 KB and 480 KB, and rows of 1.6 KB or 6.4.
+    expect(made[0] < 150_000 && made[1] < 400_000 && made[2] < 700_000 && made[3] < 750_000, "\(made)")
+}

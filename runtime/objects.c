@@ -1246,24 +1246,6 @@ bool sable_conforms(const void *object, const SableProtocol *protocol) {
     return metadata != NULL && type_conforms(SABLE_AT(metadata->type), protocol);
 }
 
-// The field of the object's type that holds 'target' at 'object', or null:
-// what names the edges of a reported reference cycle. Its superclasses'
-// fields are the class's own, at the same offsets.
-static const SableField *field_holding(const SableMetadata *type, const void *object, const void *target) {
-    if (type == NULL || SABLE_AT(type->type) == NULL) {
-        return NULL;
-    }
-
-    for (int64_t i = 0; i < SABLE_AT(type->type)->field_count; i++) {
-        const SableField *field = &type_fields(SABLE_AT(type->type))[i];
-        if (field->kind == SABLE_FIELD_STRONG && *(const void *const *)((const char *)object + field->offset) == target) {
-            return field;
-        }
-    }
-
-    return NULL;
-}
-
 // The header of docs/06 §6.2: metadata (null in a string literal, which never
 // goes: nothing asks), the strong count, and a word of
 // flags in its low byte with the unowned count above them.

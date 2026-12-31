@@ -831,9 +831,92 @@ static int64_t find_cycle(int64_t start, const int64_t *first_edge, const int64_
     return length;
 }
 
-// The field by which an object holds the next, when its metadata names it.
+// How often a visitor comes to one object: what count_held is given.
+static _Thread_local const void *held_sought;
+static _Thread_local int64_t held_found;
+
+static void count_held(void *pointer) {
+    held_found += pointer == held_sought;
+}
+
+static int64_t times_held(SableObject *object, const SableObject *held) {
+    void (*saved)(void *) = visit_hook;
+    held_sought = held;
+    held_found = 0;
+    visit_hook = count_held;
+    SABLE_AT(object->type->visit)(object);
+    visit_hook = saved;
+    return held_found;
+}
+
+// Whether a field that is a value with references in it — a struct, a union,
+// a closure, an inline array — holds the next object strongly: whether the
+// object's visitor comes to it less often without what the field's bytes,
+// from 'offset' to 'end', have of it. A weak reference to it, or a number that
+// is its address, says nothing.
+static bool holds_within(const SableObject *object, int64_t bytes, int64_t offset, int64_t end, const SableObject *next) {
+    SableObject *without = NULL;
+    for (int64_t at = offset; at + (int64_t)sizeof(void *) <= end; at += (int64_t)sizeof(void *)) {
+        if (*(const void *const *)((const char *)object + at) != next) {
+            continue;
+        }
+
+        if (without == NULL) {
+            // One with a relative reference in it cannot be read elsewhere.
+            if ((object_flags(object) & SABLE_LINKED) != 0 || (without = malloc((size_t)bytes)) == NULL) {
+                return true;
+            }
+
+            memcpy(without, object, (size_t)bytes);
+        }
+
+        *(const void **)((char *)without + at) = NULL;
+    }
+
+    bool holds = without != NULL && times_held(without, next) < times_held((SableObject *)object, next);
+    free(without);
+    return holds;
+}
+
+// The field by which an object holds the next, or null where an array holds it
+// as an element. Its superclasses' fields are the class's own, at the same
+// offsets.
+static const SableField *field_holding(const SableObject *object, const SableObject *next) {
+    const SableTypeMetadata *type = object->type == NULL ? NULL : SABLE_AT(object->type->type);
+    if (type == NULL || SABLE_AT(object->type->visit) == NULL) {
+        return NULL;
+    }
+
+    const SableField *fields = type_fields(type);
+    for (int64_t i = 0; i < type->field_count; i++) {
+        const SableField *field = &fields[i];
+        if (field->kind == SABLE_FIELD_STRONG && *(const void *const *)((const char *)object + field->offset) == next) {
+            return field;
+        }
+
+        if (field->kind != SABLE_FIELD_AGGREGATE) {
+            continue;
+        }
+
+        // Its bytes end where another field's begin, or the object's do.
+        int64_t bytes = object_bytes(object), end = bytes;
+        for (int64_t j = 0; j < type->field_count; j++) {
+            if (fields[j].offset > field->offset && fields[j].offset < end) {
+                end = fields[j].offset;
+            }
+        }
+
+        if (holds_within(object, bytes, field->offset, end, next)) {
+            return field;
+        }
+    }
+
+    return NULL;
+}
+
+// Its name, when its metadata has it.
 static const char *step_field(const SableObject *object, const SableObject *next) {
-    const SableField *field = field_holding(object->type, object, next);
+    const SableField *field = field_holding(object, next);
     return field != NULL ? field_name(field) : NULL;
 }
 
@@ -1008,7 +1091,8 @@ static void write_cycle(Buffer *out, const int64_t *path, int64_t length, bool h
             buffer_text(out, field);
             buffer_text(out, "]\n");
         } else {
-            buffer_text(out, "    to break it, make ");
+            const SableField *held = field_holding(holder, leaked[path[(suggested + 1) % length]]);
+            buffer_text(out, held->kind == SABLE_FIELD_STRONG ? "    to break it, make " : "    to break it, make the reference in ");
             buffer_step(out, holder, field);
             buffer_text(out, " weak or unowned\n");
         }

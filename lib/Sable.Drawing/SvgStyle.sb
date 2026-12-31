@@ -68,55 +68,36 @@ struct SvgStyle {
 
 /// The value of `url(#id)`, `url("#id")` or `#id`, and what is after it.
 fn parseUrl(_ text: String) -> (String, String)? {
-    let bytes = text.trimmed().utf8Bytes()
-    if !bytes.isEmpty && bytes[0] == 0x23 {
-        return (.fromUtf8Lossy(bytes[1..<bytes.count]), "")
+    var reader = CssReader(text.trimmed().utf8Bytes(), at: 0)
+    if !reader.bytes.isEmpty && reader.bytes[0] == 0x23 {
+        return (.fromUtf8Lossy(reader.bytes[1..<reader.bytes.count]), "")
     }
 
-    var reader = PathDataReader(bytes: bytes)
     guard let id = reader.urlReference() else { return none }
-    return (id, String.fromUtf8Lossy(bytes[reader.at..<bytes.count]).trimmed())
+    return (id, String.fromUtf8Lossy(reader.bytes[reader.at..<reader.bytes.count]).trimmed())
 }
 
-extension PathDataReader {
+extension CssReader {
     /// The id of a `url(#id)` from here on, which may be in quotes of either
-    /// kind, and is then to the next such; none for another URL, or what is
-    /// not one.
+    /// kind; none for another URL, or what is not one.
     mutating fn urlReference() -> String? {
-        if !feStartsWith(bytes, at, "url(") {
-            return none
-        }
-
-        at += 4
-        skipWhite()
-        guard at < bytes.count else { return none }
-        let quote = bytes[at]
-        let quoted = quote == 0x22 || quote == 0x27
-        if quoted {
-            at += 1
-        }
-
-        let start = at
-        while at < bytes.count && bytes[at] != (quoted ? quote : 0x29) {
-            at += 1
-        }
-
-        var end = at
-        if quoted {
-            at += 1
-            skipWhite()
-        } else {
-            while end > start && isCssSpace(bytes[end - 1]) {
-                end -= 1
+        var token = next()
+        if token.kind == .Function && token.to - token.from == 3 && text(token).equalsIgnoringAsciiCase("url") {
+            token = nextWord()
+            let close = nextWord()
+            if token.kind != .String || close.kind != .Other || close.byte != 0x29 {
+                return none
             }
-        }
-
-        if at >= bytes.count || bytes[at] != 0x29 || end - start < 2 || bytes[start] != 0x23 {
+        } else if token.kind != .Url {
             return none
         }
 
-        at += 1
-        return .fromUtf8Lossy(bytes[start + 1..<end])
+        if token.byte != 0 || token.to - token.from < 2 || bytes[token.from] != 0x23 {
+            return none
+        }
+
+        token.from += 1
+        return text(token)
     }
 }
 
@@ -246,17 +227,51 @@ fn parseFontSize(_ text: String, _ parent: F32) -> F32? {
     return px >= 0 ? px : none
 }
 
-/// The families of a `font-family` list, quoted or not.
+/// The families of a `font-family` list: strings, and names of one or more
+/// words, which one space joins; none for a list in error.
 fn parseFontFamilies(_ text: String) -> String[] {
-    var found: String[] = []
-    for part in text.split(",") {
-        let name = String(String(part).trimmed().trimmed(where: { $0 == '"' || $0 == '\'' })).trimmed()
-        if name != "" {
-            found.append(name)
+    var reader = CssReader(text)
+    return reader.fontFamilies()
+}
+
+extension CssReader {
+    /// The families from here to the end.
+    mutating fn fontFamilies() -> String[] {
+        var found: String[] = []
+        while true {
+            var token = nextWord()
+            if token.kind == .String {
+                found.append(text(token))
+                token = nextWord()
+            } else if token.kind == .Ident {
+                var name = text(token)
+                token = nextWord()
+                while token.kind == .Ident {
+                    name += " " + text(token)
+                    token = nextWord()
+                }
+
+                found.append(name)
+            } else {
+                return []
+            }
+
+            if token.kind == .End {
+                return found
+            }
+
+            if token.kind != .Other || token.byte != 0x2C {
+                return []
+            }
         }
     }
 
-    return found
+    /// The weight the token is, a number from 1 to 1000, rounded; none for
+    /// what is not one.
+    fn fontWeight(_ token: CssToken) -> Int? {
+        guard token.kind == .Number, let value = SvgLength.parse(source(token))?.value else { return none }
+        return value >= 1 && value <= 1000 ? Int(value.rounded()) : none
+    }
 }
 
 extension SvgStyle {
@@ -401,23 +416,27 @@ extension SvgStyle {
         }
 
         if let v = props["font-weight"] {
-            // As usvg reads it: the keywords and the hundreds alone.
             match v.trimmed() {
                 case "normal" => { s.fontWeight = 400 }
                 case "bold"   => { s.fontWeight = 700 }
                 case "bolder" => {
                     // As resvg (and Chrome) step: 300 from 400, else 100.
                     let w = s.fontWeight + (s.fontWeight == 400 ? 300 : 100)
-                    s.fontWeight = w > 900 ? 900 : w
+                    s.fontWeight = w > 900 ? s.fontWeight.max(900) : w
                 }
                 case "lighter" => {
                     let w = s.fontWeight - (s.fontWeight == 400 ? 200 : 100)
-                    s.fontWeight = w < 100 ? 100 : w
+                    s.fontWeight = w < 100 ? s.fontWeight.min(100) : w
                 }
-                case "100", "200", "300", "400", "500", "600", "700", "800", "900" => {
-                    s.fontWeight = (try? Int.parse(v.trimmed())) ?? s.fontWeight
+                case _ => {
+                    var reader = CssReader(v)
+                    let token = reader.nextWord()
+                    if let w = reader.fontWeight(token) {
+                        if reader.nextWord().kind == .End {
+                            s.fontWeight = w
+                        }
+                    }
                 }
-                case _ => { }
             }
         }
 

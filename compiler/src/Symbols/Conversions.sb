@@ -350,19 +350,56 @@ public struct Conversions {
     }
 
     /// Whether a type parameter or an associated type is constrained to a
-    /// class that is 'target' or derives from it.
+    /// class that is 'target' or derives from it, or to the type parameter
+    /// 'target', itself or through another it is constrained to ('T: U',
+    /// #2543).
     fn isBoundedBy(_ source: TypeSymbol, _ target: TypeSymbol) -> Bool {
-        guard source is TypeParameterSymbol || source is DependentMemberTypeSymbol, let wanted = target as? NamedTypeSymbol, wanted.typeKind == .Class || wanted.typeKind == .Actor else {
+        return Conversions.isBounded(source, by: target, equivalence)
+    }
+
+    static fn isBounded(_ source: TypeSymbol, by target: TypeSymbol, _ context: TypeEquivalence?) -> Bool {
+        guard Conversions.isAbstract(source), Conversions.isAbstract(target) || target.typeKind == .Class || target.typeKind == .Actor else {
             return false
         }
 
-        for constraint in AssociatedTypes.constraintsOf(source, equivalence) {
-            if constraint.typeKind == .Class || constraint.typeKind == .Actor, constraint.equals(target) || Conversions.isDerivedFrom(constraint, target) {
-                return true
+        return Conversions.boundsOf(source, context).contains(where: { bound in
+            Conversions.isAbstract(bound) ? bound.equals(target) : bound.equals(target) || Conversions.isDerivedFrom(bound, target)
+        })
+    }
+
+    /// The classes and the type parameters a type parameter is constrained
+    /// to, and those that these are, each once: a circle of them (S3170) ends.
+    static fn boundsOf(_ type: TypeSymbol, _ context: TypeEquivalence?) -> TypeSymbol[] {
+        var found: TypeSymbol[] = []
+        var pending = [type]
+        while let next = pending.popLast() {
+            for constraint in AssociatedTypes.constraintsOf(next, context) {
+                let isParameter = Conversions.isAbstract(constraint)
+                if !isParameter && constraint.typeKind != .Class && constraint.typeKind != .Actor || found.contains(where: { $0.equals(constraint) }) {
+                    continue
+                }
+
+                found.append(constraint)
+                if isParameter {
+                    pending.append(constraint)
+                }
             }
         }
 
-        return false
+        return found
+    }
+
+    static fn isAbstract(_ type: TypeSymbol) -> Bool => type is TypeParameterSymbol || type is DependentMemberTypeSymbol
+
+    /// Whether a type argument is what a constraint to another type parameter
+    /// asks, 'T: U', where that one was given 'wanted', a type parameter of
+    /// the code around: the same, or one constrained to it.
+    static fn isHeld(_ argument: TypeSymbol, to constraint: TypeSymbol, given wanted: TypeSymbol, _ context: TypeEquivalence?) -> Bool {
+        guard constraint is TypeParameterSymbol, wanted is TypeParameterSymbol, !argument.isError else {
+            return true
+        }
+
+        return (context?.areSame(argument, wanted) ?? argument.equals(wanted)) || Conversions.isBounded(argument, by: wanted, context)
     }
 
     /// Whether two tuples differ only where one names an element the other

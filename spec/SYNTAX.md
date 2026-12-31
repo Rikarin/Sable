@@ -1996,6 +1996,11 @@ fn zip<A, B, S1, S2>(_ a: S1, _ b: S2) -> some Sequence<(A, B)>
   Of one that says so, `extension Box where T: Copyable`, and a method's
   `fn copy() -> T where T: Copyable`, give members to the instances whose
   argument is not `@noncopy`; a use on another is an error (S3023, S3007).
+- A type parameter may be constrained to another, `T: U`: T is U, or a class
+  that derives from it. A `T` is then a `U` where one is wanted, as a class is
+  its superclass, and an object where `U` is one, for `===`, `weak` and an
+  `ObjectIdentity`. A call or a type that gives them two type parameters of the
+  code around needs those constrained so there (S3007, S3023).
 - A `where` item is a constraint where a type is followed by `:`, or by `==`
   and a type that ends the item; anything else is a predicate over value
   parameters: `where N == 4`, `where N == M * 2`, `where (N == 0) || N > 8`.

@@ -653,3 +653,69 @@ fn onlyCanonicalTextLosesTheSignOfZero() throws {
         assertEqual(encoder.text(), wanted)
     }
 }
+
+/// A sink of either kind that fails as often as it is told, and then keeps
+/// what it is given.
+final class Failing: AsyncWriter {
+    var failures: Int
+    var taken: U8[][] = []
+
+    init(failures: Int) {
+        self.failures = failures
+    }
+
+    fn take(_ bytes: U8[:]) throws(IoError) {
+        if failures > 0 {
+            failures -= 1
+            throw .TimedOut
+        }
+
+        taken.append(bytes.toArray())
+    }
+
+    fn write(_ bytes: U8[:]) async throws(IoError) {
+        try take(bytes)
+    }
+
+    fn flush() async throws(IoError) { }
+}
+
+struct FailingWriter: Writer {
+    let sink: Failing
+
+    mutating fn write(_ bytes: U8[:]) throws(IoError) {
+        try sink.take(bytes)
+    }
+
+    mutating fn flush() throws(IoError) { }
+}
+
+@test
+fn aFailedFlushLeavesWhatWasWrittenPending() async throws {
+    let waiting = Failing(failures: 2)
+    var sink = FailingWriter { sink: Failing(failures: 2) }
+    var one = JsonWriter()
+    var other = JsonWriter()
+    one.writeBeginArray()
+    other.writeBeginArray()
+    for i in [12345, 6] {
+        one.writeInt(i)
+        other.writeInt(i)
+        await expectThrows(IoError.TimedOut) { try await one.flush(to: waiting) }
+        expectThrows(IoError.TimedOut) { try other.flush(to: &sink) }
+        assertEqual(one.toString(), i == 6 ? "[12345,6" : "[12345")
+        assertEqual(other.toString(), one.toString())
+        assertEqual(one.writtenCount, one.pendingCount)
+        assertEqual(other.writtenCount, one.writtenCount)
+    }
+
+    one.writeEndArray()
+    other.writeEndArray()
+    try await one.flush(to: waiting)
+    try await waiting.flush()
+    try other.flush(to: &sink)
+    assertEqual(waiting.taken.map({ $0.toString() }), ["[12345,6]"])
+    assertEqual(sink.sink.taken.map({ $0.toString() }), ["[12345,6]"])
+    assertEqual(one.pendingCount, 0)
+    assertEqual(one.writtenCount, 9)
+}

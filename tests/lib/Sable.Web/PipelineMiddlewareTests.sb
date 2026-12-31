@@ -1616,3 +1616,43 @@ fn aTimeLimitChangedLaterIsNotTakenForAnother() async throws {
     endpoint.with(RequestTimeoutMiddleware.timeoutKey, "soon")
     expect((await app.handle(HttpServerRequest(.get, "/"))).status == .internalServerError)
 }
+
+// What reads a request's body, which fails.
+@immutable
+final class FailingBody: AsyncReader {
+    init() { }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        throw .InvalidData(what: "a broken chunk")
+    }
+}
+
+// As the same body with no `Content-Encoding` is.
+@test
+fn aBodyThatCannotBeReadIsNotSaidToBeTooLarge() async {
+    let app = decompressing()
+    let bound = WebApplication()
+    bound.use(RequestDecompressionMiddleware())
+    bound.post("/") { (body: Body) in body.text }
+    let coded = await call(app, .post, "/", [HttpField("Content-Encoding", "gzip")], body: HttpBody(stream: FailingBody()))
+    let plain = await call(bound, .post, "/", body: HttpBody(stream: FailingBody()))
+    expect(coded.status == .badRequest && plain.status == .badRequest)
+}
+
+@test
+fn aMalformedChunkOfACompressedBodyIsA400() async throws {
+    let app = decompressing()
+    var options = HttpServerOptions()
+    options.endpoints = [.loopback(port: 0)]
+    let server = HttpServer(options: options, app: ClosureHandler({ request in await app.handle(request) }), clock: MonotonicClock())
+    try await server.start(cancellation: .never)
+    let source = CancellationTokenSource()
+    let token = source.token
+    let task = Task.spawn { try! await server.run(cancellation: token) }
+    let stream = try await TcpStream.connect(SocketAddress(.v4Loopback, port: server.ports[0]))
+    try await stream.write("POST / HTTP/1.1\r\nHost: a\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nabc\r\n0\r\n\r\n".utf8Bytes())
+    expect((try await Http1Reader(stream).readResponseHead()).status == .badRequest)
+    stream.close()
+    source.cancel()
+    await task.value
+}

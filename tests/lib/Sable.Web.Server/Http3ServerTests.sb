@@ -2035,3 +2035,35 @@ fn aQpackStreamThatEndsEndsTheConnection(_ type: Int, isReset: Bool) async throw
     await quic.close(errorCode: 0)
     await running.stop()
 }
+
+/// A request has its connection's version of TLS and its suite, over TCP and
+/// over QUIC; one of a connection that is not TLS has neither.
+@test(timeout: .seconds(60), arguments: [
+    (HttpVersion.Http11, TlsVersion.Tls12, TlsCipherSuite.EcdheEcdsaAes256GcmSha384), (.Http2, .Tls13, .ChaCha20Poly1305Sha256),
+    (.Http3, .Tls13, .Aes256GcmSha384),
+])
+fn aRequestKnowsItsConnectionsTls(_ version: HttpVersion, _ tls: TlsVersion, _ suite: TlsCipherSuite) async throws {
+    let pki = TestPki()
+    var serverOptions = pki.serverOptions()
+    serverOptions.cipherSuites = [suite]
+    serverOptions.maximumVersion = tls
+    let endpoint = ServerEndpoint(SocketAddress(.v4Loopback, port: 0), protocols: protocols(of: version)).tls(serverOptions)
+    let running = await start(HttpServerOptions(endpoints: [endpoint])) { request in
+        let connection = request.connection
+        return text("\(connection.tlsVersion!) \(connection.tlsCipherSuite == suite)")
+    }
+
+    let connections = pki.trustingHandler()
+    let response = try await HttpClient(connections).send(versioned(version, .get, "https://localhost:\(running.port)/"))
+    expect(response.version == version)
+    expect(try await response.body.text() == "\(tls) true")
+    connections.closeConnections()
+    await running.stop()
+    let plain = await start { request in
+        let connection = request.connection
+        return text("\(connection.tlsVersion == none) \(connection.tlsCipherSuite == none)")
+    }
+
+    expect(try await HttpClient().getText("\(plain.base)/") == "true true")
+    await plain.stop()
+}

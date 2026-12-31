@@ -870,6 +870,15 @@ function's parameters and result are always written, and a property's or
 global's type is written or plain from its value alone, public or not. That
 makes error messages local and lets files and modules be checked in parallel.
 
+### Statements that begin with a block
+
+A statement that begins with `unsafe {`, `do {` or `if c {` ends with its
+block. A `()` after the `}` is a statement of its own, so `unsafe { f }()` calls
+nothing; `(unsafe { f })()` calls what the block gives, and so does
+`let r = unsafe { f }()`, where a value is wanted and the block is a part of
+one. A statement that is only a name, a literal, `()` or a tuple of those does
+nothing, and is a warning (S3243).
+
 ### Algorithm
 
 1. Generate constraints over the expression tree (conversion, conformance,

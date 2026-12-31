@@ -97,6 +97,82 @@ extension Binder {
         return value
     }
 
+    /// A statement that is only a name, a literal or '()' does nothing, S3243
+    /// (#6755): 'unsafe { f }()' is a block and then a '()', and calls no 'f'.
+    fn warnIfPointless(_ value: BoundExpression, _ statement: SyntaxNode) {
+        if !Binder.isOnlyRead(value) || Binder.isLeftOver(statement) || Binder.isGivenArguments(statement) {
+            return
+        }
+
+        var message = "nothing is done with this value, so the statement does nothing; write '_ = …' if that is meant"
+        if Binder.followsBlock(statement) {
+            message = "this is a statement of its own and calls nothing: a statement that begins with a block ends with it. "
+                + "To call what the block gives, put the block in parentheses, '(unsafe { f })()'"
+        } else if value.type is FunctionTypeSymbol {
+            message = "'\(statement.text.trimmed())' is named here and not called, so the statement does nothing; write its arguments, '()' where it takes none, to call it"
+        } else if (value as? BoundTuple)?.elements.isEmpty == true {
+            message = "'()' alone is a value and not a call, so the statement does nothing"
+        }
+
+        diagnosticBag.add(.warning(.WRN_StatementDoesNothing, statement.span, message))
+    }
+
+    /// Whether a value is made by reading alone, which nothing can tell was
+    /// done: a local, a parameter, 'self', a function's name, a literal, or a
+    /// tuple of those.
+    static fn isOnlyRead(_ value: BoundExpression) -> Bool {
+        if let tuple = value as? BoundTuple {
+            return !tuple.hasError && tuple.elements.allSatisfy { Binder.isOnlyRead($0) }
+        }
+
+        if let named = value as? BoundFunctionReference {
+            return !named.hasError && (named.receiver.map { Binder.isOnlyRead($0) } ?? true)
+        }
+
+        return !value.hasError && (value is BoundLocalAccess || value is BoundParameterAccess || value is BoundSelfAccess || value is BoundLiteral)
+    }
+
+    /// Whether a statement is what a syntax error left: it begins in the
+    /// middle of a line, after what no statement follows, or what follows it
+    /// on its line begins none or is missing, as in '[9; 9]'.
+    static fn isLeftOver(_ statement: SyntaxNode) -> Bool {
+        if let last = statement.lastToken, let after = last.next {
+            let isSkipped = after.leadingTrivia.first?.kind == SableKind.SkippedTokensTrivia.raw
+            if isSkipped || !Binder.partsLines(last, after) && (after.isMissing || [")", "]", ",", ":"].contains(after.text)) {
+                return true
+            }
+        }
+
+        guard let first = statement.firstToken, let before = first.previous else {
+            return false
+        }
+
+        return !["{", "}", ";", "=>"].contains(before.text) && !Binder.partsLines(before, first)
+    }
+
+    /// Whether a statement is the last of a block with a '(' right after it,
+    /// 'f' in 'unsafe { f }()': the statement that '(' begins says so.
+    static fn isGivenArguments(_ statement: SyntaxNode) -> Bool {
+        guard let closing = statement.lastToken?.next, closing.text == "}", let open = closing.next, open.text == "(" else {
+            return false
+        }
+
+        return !Binder.partsLines(closing, open)
+    }
+
+    static fn partsLines(_ before: SyntaxToken, _ after: SyntaxToken) -> Bool =>
+        before.trailingTrivia.contains(where: { $0.text.contains("\n") }) || after.leadingTrivia.contains(where: { $0.text.contains("\n") })
+
+    /// Whether a statement stands right after a block, on the line its '}' is
+    /// on, and begins with a '(', as the arguments of a call do.
+    static fn followsBlock(_ statement: SyntaxNode) -> Bool {
+        guard let first = statement.firstToken, first.text == "(", let before = first.previous, before.text == "}" else {
+            return false
+        }
+
+        return !Binder.partsLines(before, first)
+    }
+
     fn bindBraceClosure(_ syntax: BraceClosureExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
         let header = syntax.header
         // A list written after the '{', which S1015 reports, is bound as if

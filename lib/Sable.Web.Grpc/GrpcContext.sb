@@ -27,15 +27,91 @@ public final class GrpcContext: ScopeUser {
     /// call ends `deadlineExceeded` and the method is canceled.
     public let timeout: Duration?
 
+    /// What ends as the client goes away, or as the deadline passes.
+    public let cancellation: CancellationToken
+
     let state: Mutex<GrpcCallState>
 
-    init(_ request: RequestContext, _ method: String, _ timeout: Duration?, compressResponses: Bool) {
+    /// When the call came, on the monotonic clock: 0 for one of no deadline.
+    let began: Int
+
+    /// Whether the client takes gzip.
+    let acceptsGzip: Bool
+
+    /// Told true once the response's head is to go before the call ends, and
+    /// false once the call has ended without: the first is what holds.
+    let ready: Oneshot<Bool> = Oneshot()
+
+    init(_ request: RequestContext, _ method: String, _ timeout: Duration?, _ cancellation: CancellationToken, compressResponses: Bool, acceptsGzip: Bool) {
         self.method = method
         self.timeout = timeout
+        self.cancellation = cancellation
+        self.acceptsGzip = acceptsGzip
+        began = timeout == none ? 0 : Runtime.monotonicNanoseconds()
         // The request's context is not Sendable. What has it beside the lock
         // are the middlewares, who wait for the response: till then it is
         // changed for the method's own.
         state = unsafe { Mutex(GrpcCallState(request, compressResponses: compressResponses)) }
+    }
+
+    /// How much of `timeout` is left, zero once it has passed; none if the
+    /// client gave none. A call this one makes is given it, and so ends no
+    /// later than this one.
+    ///
+    /// ```sable
+    /// let relayed = GrpcMethod.unary("/demo.Relay/Check", { (request: GrpcHealthCheckRequest, context: GrpcContext) throws -> GrpcHealthCheckResponse in
+    ///     let channel = try GrpcChannel("http://127.0.0.1:50051")
+    ///     return try await GrpcCall.unary(channel, "/grpc.health.v1.Health/Check", request, options: GrpcCallOptions(timeout: context.timeRemaining))
+    /// })
+    /// assert(relayed.path == "/demo.Relay/Check")
+    /// ```
+    public var timeRemaining: Duration? {
+        get {
+            guard let given = timeout else {
+                return none
+            }
+
+            let left = given.totalNanoseconds - (Runtime.monotonicNanoseconds() - began)
+            return left > 0 ? .nanoseconds(left) : .zero
+        }
+    }
+
+    /// Sends the response's head now, with `responseHeaders`, where it would
+    /// go with the first response: for a client that waits for it before it
+    /// sends more, or a method that has nothing to say for long. Again, or
+    /// after a response, it does nothing; once the call has ended it throws
+    /// its status. A status that ends the call later is in its trailers.
+    ///
+    /// ```sable
+    /// let chat = GrpcMethod.duplex("/demo.Chat/Join", { (requests: GrpcRequests<GrpcHealthCheckRequest>, responses: GrpcResponseWriter<GrpcHealthCheckResponse>, context: GrpcContext) throws in
+    ///     context.responseHeaders.add("x-session", "7f3a")
+    ///     try context.sendHeaders()
+    ///     for try await _ in requests {
+    ///         try await responses.send(GrpcHealthCheckResponse(status: .Serving))
+    ///     }
+    /// })
+    /// assert(chat.path == "/demo.Chat/Join")
+    /// ```
+    public fn sendHeaders() throws(GrpcStatus) {
+        let accepts = acceptsGzip
+        let isReady = ready
+        try state.withLock { (all: inout GrpcCallState) throws(GrpcStatus) in
+            if all.finished {
+                throw all.status ?? GrpcStatus(.canceled, "the call has ended")
+            }
+
+            if all.headSent {
+                return
+            }
+
+            // Told under the lock, that a response sent meanwhile is held for
+            // the call's end or goes to the pipe, and is not lost between.
+            all.sendHead(acceptsGzip: accepts)
+            _ = all.ownRequest(of: self)
+            if isReady.send(true) && all.pipe == none {
+                all.pipe = GrpcResponsePipe()
+            }
+        }
     }
 
     /// The request's context, a copy of the call's own: what the
@@ -51,16 +127,16 @@ public final class GrpcContext: ScopeUser {
         state.withLock { $0.ownRequest(of: self) }
     }
 
-    /// The header fields sent before the first response; set before it. Those
-    /// of a status (`grpc-status`, `grpc-message`) are the call's alone, and
-    /// left out here and of `responseTrailers`.
+    /// The header fields sent before the first response, or by `sendHeaders`;
+    /// set before it. Those of a status (`grpc-status`, `grpc-message`) are
+    /// the call's alone, and left out here and of `responseTrailers`.
     public var responseHeaders: HttpHeaders {
         get {
             return state.withLock { $0.headers }
         }
         set {
             state.withLock { all in
-                if !all.started && !all.finished {
+                if !all.headSent && !all.finished {
                     all.headers = newValue
                 }
             }
@@ -84,8 +160,8 @@ public final class GrpcContext: ScopeUser {
 
     /// Whether the responses sent from now on are compressed with gzip: at
     /// first what the service's options say. Only for a client that takes
-    /// gzip (`grpc-accept-encoding`), and only if it was set when the first
-    /// response was sent: that one's head names the encoding.
+    /// gzip (`grpc-accept-encoding`), and only if it was set when the
+    /// response's head was sent, which names the encoding.
     public var compressResponses: Bool {
         get {
             return state.withLock { $0.compressResponses }
@@ -100,9 +176,6 @@ public final class GrpcContext: ScopeUser {
 
     /// Whether the request message read last came compressed.
     public var lastMessageCompressed: Bool => state.withLock { $0.receivedCompressed }
-
-    /// What ends when the client goes away.
-    public var cancellation: CancellationToken => state.withLock { $0.request.cancellation }
 
     /// A read of the request's body begun by the method: none, or the status
     /// of the call that has ended, whose body is no more the method's.
@@ -207,19 +280,25 @@ public final class GrpcContext: ScopeUser {
 
 /// What a call's method and its answering share, behind the context's lock.
 struct GrpcCallState {
+    /// Whether a response was sent, or is held; whether the response's head
+    /// was, with the first or before it; and whether the call has ended.
     var started: Bool = false
+    var headSent: Bool = false
     var finished: Bool = false
     var status: GrpcStatus? = none
 
-    /// Whether the response's head names gzip: decided by the first
-    /// message, which sends it.
+    /// Whether the response's head names gzip: decided as it is sent.
     var gzip: Bool = false
+
+    /// Where the responses go, one after another. A call of one response
+    /// has none unless its method sends its head first.
+    var pipe: GrpcResponsePipe? = none
 
     /// The frames of a call of one response, held to be sent with its
     /// trailers once the method ends.
     var held: U8[] = []
 
-    /// The fields sent back: the head's up to its first message, the
+    /// The fields sent back: the head's until it is sent, the
     /// trailers up to the call's end.
     var headers: HttpHeaders = HttpHeaders()
     var trailers: HttpHeaders = HttpHeaders()
@@ -262,6 +341,7 @@ struct GrpcCallState {
             original = shared
             let body = HttpBody(stream: GrpcMethodBody(shared.body, call), contentType: shared.body.contentType)
             request = request.copied(shared.copied(body: body))
+            request.cancellation = call.cancellation
             isOwn = true
         }
 
@@ -271,7 +351,7 @@ struct GrpcCallState {
     /// The fields the method added to its request's context, joined to the
     /// head if it is not sent yet: in the method's task alone.
     mutating fn takeOwnFields() {
-        if !isOwn || started || finished {
+        if !isOwn || headSent || finished {
             return
         }
 
@@ -283,6 +363,13 @@ struct GrpcCallState {
 
     /// The fields the method set for the response's head.
     var headFields: HttpHeaders => headers.isEmpty ? headers : GrpcCallState.withoutStatus(headers)
+
+    /// The response's head is on its way: what it says is as it is now.
+    mutating fn sendHead(acceptsGzip: Bool) {
+        takeOwnFields()
+        headSent = true
+        gzip = acceptsGzip && compressResponses
+    }
 
     /// The call ended with the status: from here on nothing the method sets
     /// is taken.
@@ -317,6 +404,18 @@ struct GrpcCallState {
         }
 
         return kept
+    }
+}
+
+/// What carries a call's responses to the server as they are sent.
+struct GrpcResponsePipe {
+    let writer: PipeWriter
+    let body: HttpBody
+
+    init() {
+        let pipe = Pipe()
+        writer = pipe.writer
+        body = HttpBody(stream: pipe.reader)
     }
 }
 

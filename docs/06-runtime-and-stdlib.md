@@ -7133,14 +7133,18 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   it ended and what it threw, for which it may throw a status: of every
   service by `app.use(interceptor)`, of one by its
   `GrpcServiceOptions.interceptors`, within those.
-  The deadline the client sends, or the client going away, cancels the method's task. A method that runs on after that
+  The deadline the client sends, or the client going away, cancels the
+  method's task and the call's token (`context.cancellation`); a call the
+  method makes is given what is left of the deadline,
+  `GrpcCallOptions(timeout: context.timeRemaining)`. A method that runs on after that
   can still use its `GrpcContext`, which is its own: its `request`, the
   route and rates in it, the metadata and the services are there, but what
   it sets goes nowhere, a message it sends throws the call's status, and a
   read of the request's body throws. The call is answered once a read under
   way has seen its canceling, not once the method ends. The response's
-  head is sent with the first message, or with the status alone if there is
-  none (trailers-only). A request body of a stream has no minimum data rate
+  head is sent with the first message, or before it by
+  `context.sendHeaders()`, as for a client that waits for it before it sends;
+  or with the status alone if neither came (trailers-only). A request body of a stream has no minimum data rate
   (`HttpServerRequest.minBodyDataRate`), nor a longest length: each message
   is held to `GrpcServiceOptions.maxReceiveMessageSize`, in the place of
   the server's `maxRequestBodySize`. The client is Sable.Net.Grpc's,

@@ -24,7 +24,8 @@ public final class GrpcMethod {
     let run: @Sendable GrpcRun
 
     /// Whether a call has one response (unary, a client's stream), which
-    /// is sent whole with its status once the method ends.
+    /// is sent whole with its status once the method ends, unless the method
+    /// sends the head before (`GrpcContext.sendHeaders`).
     let oneResponse: Bool
 
     init(_ path: String, oneResponse: Bool = false, _ run: @escaping @Sendable GrpcRun) {
@@ -79,7 +80,7 @@ public final class GrpcMethod {
         return try decodeRequest(bytes, type)
     }
 
-    /// The response to a call: its head once the method sends its first
+    /// The response to a call: its head once the method sends it or its first
     /// response, or a trailers-only response if it ends first; its status
     /// whichever comes first of the method's end, its deadline and the
     /// client going away.
@@ -131,8 +132,10 @@ public final class GrpcMethod {
         }
 
         let around = interceptors
-        let grpc = GrpcContext(context, path, timeout, compressResponses: options.compressResponses)
+        // A call of no deadline ends early with its client alone.
+        let ended = timeout == none ? none : CancellationTokenSource.linked([context.cancellation])
         let acceptsGzip = request.headers.hasToken("gzip", in: "grpc-accept-encoding")
+        let grpc = GrpcContext(context, path, timeout, ended?.token ?? context.cancellation, compressResponses: options.compressResponses, acceptsGzip: acceptsGzip)
         var source: any AsyncReader = request.body
         if web == .Text {
             source = GrpcWebTextReader(request.body)
@@ -140,16 +143,14 @@ public final class GrpcMethod {
 
         // A call of one response needs no pipe: its frame is held until the
         // method ends, and sent with the status.
-        var writer: PipeWriter? = none
-        var body: HttpBody? = none
-        if !oneResponse {
-            let pipe = Pipe()
-            writer = pipe.writer
-            body = HttpBody(stream: pipe.reader, contentType: contentType)
+        let writer: PipeWriter? = oneResponse ? none : grpc.state.withLock { all in
+            let pipe = GrpcResponsePipe()
+            all.pipe = pipe
+            return pipe.writer
         }
 
-        let stream = GrpcServerStream(GrpcFrameReader(source, maxMessageSize: options.maxReceiveMessageSize, encoding: encoding), body, GrpcServerSender(writer, grpc, acceptsGzip: acceptsGzip, web: web))
-        let outcome = Oneshot<GrpcStatus>()
+        let stream = GrpcServerStream(GrpcFrameReader(source, maxMessageSize: options.maxReceiveMessageSize, encoding: encoding), GrpcServerSender(grpc, writer, web: web))
+        let outcome = GrpcOutcome(grpc.ready, endsUnsent: oneResponse)
         // The call's context may be shared. The stream may not: its reader is
         // the method's task's alone, and the rest of it is used in turns.
         let work = unsafe {
@@ -172,6 +173,7 @@ public final class GrpcMethod {
                 }
 
                 if outcome.send(GrpcStatus(.deadlineExceeded, "the deadline of \(deadline) passed")) {
+                    ended?.cancel()
                     work.cancel()
                 }
             }
@@ -184,7 +186,9 @@ public final class GrpcMethod {
             }
         })
 
-        if oneResponse {
+        // What comes first of the head sent before the call's end, and the
+        // end: a stream's is told once the call is finished, below.
+        if oneResponse && await grpc.ready.receive() != true {
             let status = await outcome.receive() ?? GrpcStatus(.unknown)
             timer?.cancel()
             gone.unregister()
@@ -209,14 +213,18 @@ public final class GrpcMethod {
             }
         }
 
-        let started = await stream.sender.ready.receive() ?? false
+        let started = oneResponse || await grpc.ready.receive() == true
         if !grpc.isOver {
             context.keepServices(for: grpc)
         }
 
         if started {
             GrpcMethod.addFields(to: &headers, grpc)
-            return HttpResponse(.ok, headers: headers, body: body!)
+            // The server reads the body; the call's end sets its trailers, before
+            // the last of it can be read.
+            return HttpResponse(.ok, headers: headers, body: unsafe {
+                grpc.state.withLock { $0.pipe!.body }
+            })
         }
 
         let status = grpc.state.withLock { $0.status } ?? GrpcStatus(.unknown)
@@ -289,7 +297,7 @@ public final class GrpcMethod {
         return HttpResponse(.ok, headers: headers, body: body)
     }
 
-    /// The encoding and the fields of a call whose first message has come,
+    /// The encoding and the fields of a call whose head is to be sent,
     /// after which neither changes, added to its response's head.
     static fn addFields(to headers: inout HttpHeaders, _ grpc: GrpcContext) {
         let (gzip, fields) = grpc.state.withLock { ($0.gzip, $0.headFields) }
@@ -302,7 +310,7 @@ public final class GrpcMethod {
         }
     }
 
-    /// A call that ended before it sent a response: its status in the
+    /// A call that ended before its response's head was sent: its status in the
     /// response's head (a trailers-only response).
     static fn trailersOnly(_ status: GrpcStatus, _ head: HttpHeaders, _ grpc: GrpcContext) -> HttpResponse {
         var headers = head
@@ -316,5 +324,38 @@ public final class GrpcMethod {
         }
 
         return HttpResponse(.ok, headers: headers)
+    }
+}
+
+/// The status a call ends with: the first it is told.
+@immutable
+final class GrpcOutcome {
+    let status: Oneshot<GrpcStatus> = Oneshot()
+    let ready: Oneshot<Bool>
+
+    /// Whether the end of the call is the end of the wait for its head.
+    let endsUnsent: Bool
+
+    init(_ ready: Oneshot<Bool>, endsUnsent: Bool) {
+        self.ready = ready
+        self.endsUnsent = endsUnsent
+    }
+
+    /// Whether the call ends with the status: false if it had ended.
+    @discardable
+    fn send(_ given: GrpcStatus) -> Bool {
+        if !status.send(given) {
+            return false
+        }
+
+        if endsUnsent {
+            ready.send(false)
+        }
+
+        return true
+    }
+
+    fn receive() async -> GrpcStatus? {
+        return await status.receive()
     }
 }

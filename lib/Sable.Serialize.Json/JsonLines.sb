@@ -31,13 +31,19 @@ public struct JsonLines {
     }
 
     /// The value of each line that is not blank; a value that is not of
-    /// the type is `.Value` at its line.
+    /// the type is `.Value` at its line, and a line that is not JSON `.Syntax`
+    /// where that is in the text.
     ///
     /// ```sable
     /// do {
     ///     _ = try JsonLines.decode(Int.self, from: "1\n\n\"two\"\n")
     /// } catch {
     ///     assert(error.description() == "line 3: $: expected an integer, found a string")
+    /// }
+    /// do {
+    ///     _ = try JsonLines.decode(Int.self, from: "1\n\n[2")
+    /// } catch {
+    ///     assert(error.description() == "line 3, column 3: the text ends where ',' or ']' was expected")
     /// }
     /// ```
     public static fn decode<T: Serializable>(_ type: T.Type, from text: String, options: ParseOptions = strict()) throws(JsonStreamError) -> T[] {
@@ -54,7 +60,7 @@ public struct JsonLines {
             }
 
             line += 1
-            if let value = try jsonLine(T.self, bytes, start, end, line, options, input) {
+            if let value = try jsonLine(T.self, bytes, start, end, line, 0, options, input) {
                 values.append(value)
             }
 
@@ -112,8 +118,9 @@ public struct JsonLines {
 
 // The value of the line from one offset up to the line feed at the other,
 // or none when the line is blank. A byte order mark that the first line
-// begins with is passed over.
-fn jsonLine<T: Serializable>(_ type: T.Type, _ bytes: U8[:], _ from: Int, _ to: Int, _ line: Int, _ options: ParseOptions, _ input: JsonInput) throws(JsonStreamError) -> T? {
+// begins with is passed over. 'dropped' is how many characters of the text
+// come before the bytes.
+fn jsonLine<T: Serializable>(_ type: T.Type, _ bytes: U8[:], _ from: Int, _ to: Int, _ line: Int, _ dropped: Int, _ options: ParseOptions, _ input: JsonInput) throws(JsonStreamError) -> T? {
     var start = from
     if line == 1 {
         if let found = TextEncoding.detect(byteOrderMark: bytes[from..<to]), found.encoding == .Utf8 {
@@ -136,9 +143,32 @@ fn jsonLine<T: Serializable>(_ type: T.Type, _ bytes: U8[:], _ from: Int, _ to: 
         return none
     }
 
+    let decoder: JsonDecoder
     do {
-        return try Json.decode(T.self, fromBytes: bytes[start..<end], options: options, reusing: input)
+        decoder = try .checked(bytes[start..<end], options, isText: false, reusing: input)
     } catch {
+        input.reset([], comments: false)
+        let offset = dropped + jsonScalars(bytes[0..<from], atStart: dropped == 0)
+        throw .Syntax(error: error.moved(to: Position(offset: offset, line: line, column: 1)))
+    }
+
+    do {
+        let value = try Json.whole(T.self, of: decoder)
+        input.reset([], comments: false)
+        return value
+    } catch {
+        input.reset([], comments: false)
         throw .Value(at: "line \(line)", error: error)
     }
+}
+
+// How many characters the UTF-8 is, but for a byte order mark that a text
+// starts with.
+fn jsonScalars(_ bytes: U8[:], atStart: Bool) -> Int {
+    var count = 0
+    for byte in bytes {
+        count += (byte & 0xC0) == 0x80 ? 0 : 1
+    }
+
+    return atStart && TextEncoding.detect(byteOrderMark: bytes)?.encoding == .Utf8 ? count - 1 : count
 }

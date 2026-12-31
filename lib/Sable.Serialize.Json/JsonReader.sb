@@ -76,13 +76,16 @@ public struct JsonReader {
     // The keys there have been of each open object, if they are asked for.
     var keys: [String: Bool][] = []
 
-    // What the last token is of: a string's or a comment's between its ends.
+    // What the last token is of: a string's or a comment's between its ends;
+    // -1 where its bytes were let go.
     var valueStart: Int = 0
     var valueEnd: Int = 0
     var last: JsonToken? = none
 
-    // Whether the string last scanned has escapes.
+    // Whether the last string, key or comment has escapes, and whether what
+    // there is of a string that has not ended has any.
     var isEscaped: Bool = false
+    var hasScannedEscape: Bool = false
 
     // Of the bytes let go, how many there were, and the Position of the
     // first one kept.
@@ -160,12 +163,14 @@ public struct JsonReader {
     public var isAtEnd: Bool => isFinal && nesting == 0 && at == bytes.count && (wants == jsonWantsNothing || options.allowMultipleValues)
 
     /// Where the token last read starts. Worked out when asked, by counting
-    /// the lines there are before it.
+    /// the lines there are before it; like the token's value, it is let go by
+    /// `append`.
     public var position: Position => position(tokenStart)
 
     // Where the last token starts, its quote or comment's slash included.
     var tokenStart: Int {
         get {
+            checkHeld()
             if last == .Key || last == .String {
                 return valueStart - 1
             }
@@ -200,8 +205,20 @@ public struct JsonReader {
     // ---- Bytes as they come --------------------------------------------------
 
     /// Gives a streaming reader the bytes that come next. The value of the
-    /// token last read is let go, but for an array or object begun, which
-    /// `value()` and `decode(_:)` still take whole.
+    /// token last read is let go, and asking for it after that traps, so that
+    /// what is wanted of it is taken first; `token` and `depth` stay. An array
+    /// or object begun is kept, which `value()` and `decode(_:)` still take
+    /// whole.
+    ///
+    /// ```sable
+    /// var reader = JsonReader.streaming()
+    /// reader.append([0x5B, 0x34, 0x32, 0x2C])
+    /// _ = try! reader.next()
+    /// _ = try! reader.next()
+    /// let answer = try! reader.int()
+    /// reader.append([0x31, 0x5D])
+    /// assert(answer == 42 && reader.token == .Number)
+    /// ```
     public mutating fn append(_ chunk: U8[:]) {
         letGo()
         buffer.append(contentsOf: chunk)
@@ -237,8 +254,14 @@ public struct JsonReader {
         }
 
         at -= from
-        valueStart = 0
-        valueEnd = isBegun ? 1 : 0
+        valueStart = isBegun || last == none ? 0 : -1
+        valueEnd = isBegun ? 1 : valueStart
+    }
+
+    // Traps where the bytes of the last token were let go.
+    @inline(always)
+    fn checkHeld() {
+        precondition(valueStart >= 0, "a JsonReader's token is asked for its value after `append`, which lets it go")
     }
 
     /// Tells a streaming reader it has been given every byte.
@@ -632,13 +655,14 @@ public struct JsonReader {
     mutating fn scanString(_ start: Int) throws(JsonError) -> Bool {
         if scanned <= start {
             let end = jsonPlainEnd(bytes, start + 1)
-            isEscaped = false
             if end < bytes.count && bytes[end] == 0x22 {
+                isEscaped = false
                 valueStart = start + 1
                 valueEnd = end
                 return true
             }
 
+            hasScannedEscape = false
             scanned = end
         }
 
@@ -659,6 +683,7 @@ public struct JsonReader {
             let byte = bytes[i]
             if byte == 0x22 {
                 try checkUtf8(start + 1, i)
+                isEscaped = hasScannedEscape
                 valueStart = start + 1
                 valueEnd = i
                 scanned = 0
@@ -669,7 +694,7 @@ public struct JsonReader {
                 throw .ControlCharacter(at: position(i), code: Int(byte))
             }
 
-            isEscaped = true
+            hasScannedEscape = true
             // Looked at again from its backslash on, if it is not all there.
             scanned = i
             let after = try escape(i)
@@ -864,7 +889,12 @@ public struct JsonReader {
     /// The token's bytes where they are in the document: a string's or a
     /// key's between its quotes, its escapes as they are written; a number's
     /// digits; a comment's text, without the end of its line.
-    public var rawValue: U8[:] => bytes[valueStart..<valueEnd]
+    public var rawValue: U8[:] {
+        get {
+            checkHeld()
+            return bytes[valueStart..<valueEnd]
+        }
+    }
 
     /// Whether the string or key has escapes, so is not its raw value.
     public var hasEscapes: Bool => isEscaped && (last == .String || last == .Key)
@@ -885,6 +915,7 @@ public struct JsonReader {
     }
 
     fn expect(_ token: JsonToken, _ expected: String) throws(JsonError) {
+        checkHeld()
         if last != token {
             throw unexpected(tokenStart, expected)
         }
@@ -892,6 +923,7 @@ public struct JsonReader {
 
     /// The value of a string or a key, or a comment's text.
     public fn string() throws(JsonError) -> String {
+        checkHeld()
         if last != .Key && last != .Comment {
             try expect(.String, "a string")
         }
@@ -910,6 +942,7 @@ public struct JsonReader {
     /// assert(written == [0x61, 0xC3, 0xA9])
     /// ```
     public fn appendString(to written: inout U8[]) throws(JsonError) {
+        checkHeld()
         if last != .Key {
             try expect(.String, "a string")
         }
@@ -928,6 +961,7 @@ public struct JsonReader {
             return false
         }
 
+        checkHeld()
         if isEscaped {
             return self.text() == text
         }
@@ -937,6 +971,7 @@ public struct JsonReader {
 
     /// The value of `true` or `false`.
     public fn bool() throws(JsonError) -> Bool {
+        checkHeld()
         if last == .False {
             return false
         }

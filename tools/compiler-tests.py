@@ -59,6 +59,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.append(os.path.join(ROOT, "tools"))
@@ -2590,15 +2591,31 @@ def write_expected(test, several, sections, order):
         f.write(text)
 
 
+def visible(line):
+    """A line with what does not show in it written as an escape: a carriage
+    return as `\\r`, a byte order mark as `\\ufeff`."""
+    return "".join(c.encode("unicode_escape").decode("ascii") if unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") else c for c in line)
+
+
+def lines_of(text):
+    """The lines of a text, which end at a line feed alone; a last one
+    without it is followed by a line that says so."""
+    lines = text.split("\n")
+    if lines[-1]:
+        return lines + ["//--- no newline at end"]
+    return lines[:-1]
+
+
 def diff(expected, actual):
+    """How the texts differ, a line each; all that differs shows."""
     import difflib
-    lines = list(difflib.unified_diff(expected.splitlines(), actual.splitlines(), "expected", "actual", lineterm="", n=2))[2:]
+    lines = list(difflib.unified_diff(lines_of(expected), lines_of(actual), "expected", "actual", lineterm="", n=2))[2:]
     if len(lines) > 58:
         # Its end too: a hunk's '+' lines follow all its '-' lines, so a
         # run cut short ('fatal error: out of memory' where a dump was)
         # would show only the dump it did not make.
         lines = lines[:40] + [f"... {len(lines) - 58} lines left out ..."] + lines[-18:]
-    return "\n".join("    " + line for line in lines)
+    return "\n".join("    " + visible(line) for line in lines)
 
 
 # ---------------------------------------------------------------------------

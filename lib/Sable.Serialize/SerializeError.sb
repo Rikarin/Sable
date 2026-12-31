@@ -1,5 +1,7 @@
 module Sable.Serialize
 
+import Sable.Text
+
 /// Why a value could not be encoded, or a document not decoded into a type: each
 /// with where, as a JSONPath from the document's root — `$.items[3].name`.
 @derive(Equatable, Debug)
@@ -38,14 +40,53 @@ public union SerializeError: Error {
     }
 }
 
-// A key as JSONPath writes it: '.name' for a plain name, ['…'] otherwise: a
-// step of the paths above, for every format's encoder and decoder.
+// A key as JSONPath writes it: '.name' for a name of ASCII letters, digits and
+// '_' that no digit begins, as RFC 9535's shorthand has one (§2.5.1.1), and
+// ['…'] otherwise: a step of the paths above, for every format's encoder and
+// decoder.
 package fn jsonPathKey(_ key: String) -> String {
     var plain = !key.isEmpty
-    for c in key {
-        let ok = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_'
-        plain = plain && ok
+    var isFirst = true
+    for byte in key.utf8 {
+        let isLetter = byte >= 0x61 && byte <= 0x7A || byte >= 0x41 && byte <= 0x5A || byte == 0x5F
+        plain = plain && (isLetter || !isFirst && byte >= 0x30 && byte <= 0x39)
+        isFirst = false
     }
 
-    return plain ? "." + key : "['" + key.replacing("'", with: "\\'") + "']"
+    return plain ? "." + key : jsonPathName(key)
+}
+
+// A key as a step of a normalized path: ['name'], escaped as RFC 9535 §2.7
+// says, so that no control character of an untrusted key is in it.
+package fn jsonPathName(_ name: String) -> String {
+    var bytes: U8[] = [0x5B, 0x27]
+    for byte in name.utf8 {
+        let letter: U8 = match byte {
+            case 0x27 => 0x27
+            case 0x5C => 0x5C
+            case 0x08 => 0x62
+            case 0x0C => 0x66
+            case 0x0A => 0x6E
+            case 0x0D => 0x72
+            case 0x09 => 0x74
+            default   => 0
+        }
+
+        if letter != 0 {
+            bytes.append(0x5C)
+            bytes.append(letter)
+        } else if byte < 0x20 {
+            bytes.append(utf8: "\\u00")
+            bytes.append(0x30 + (byte >> 4))
+            bytes.append((byte & 15) < 10 ? 0x30 + (byte & 15) : 0x57 + (byte & 15))
+        } else {
+            bytes.append(byte)
+        }
+    }
+
+    bytes.append(0x27)
+    bytes.append(0x5D)
+    unsafe {
+        return .fromUtf8Unchecked(bytes)
+    }
 }

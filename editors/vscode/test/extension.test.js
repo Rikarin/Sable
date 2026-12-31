@@ -2143,3 +2143,79 @@ test("New Package takes the names 'sable new' takes, and opens the package's dir
   const inside = await make([parent], "plain");
   assert.deepEqual(inside.shown.map((uri) => uri.fsPath), [path.join(parent, "plain", "src", "lib.sb")]);
 });
+
+test("the Test Explorer follows the disk: a package or a file made, changed or gone, a folder opened or closed", async () => {
+  const LISTS = 'for (const name of fs.readdirSync("tests").filter((n) => n.endsWith(".sb"))) { console.log(JSON.stringify({ name: "T." + name.slice(0, -3) + fs.readFileSync("tests/" + name), suite: "T", file: "tests/" + name, line: 1 })); }';
+  const root = tree({
+    "one/package.sb": PACKAGE, "one/tests/a.sb": "", "one/tests/b.sb": "",
+    "gone/package.sb": PACKAGE, "gone/tests/a.sb": "",
+  });
+  const at = (...parts) => path.join(root, ...parts);
+  const add = (name) => {
+    fs.mkdirSync(at(name, "tests"), { recursive: true });
+    fs.writeFileSync(at(name, "package.sb"), PACKAGE);
+    fs.writeFileSync(at(name, "tests", "a.sb"), "");
+    fs.writeFileSync(at(name, "test"), `const fs = require("fs"); ${LISTS}`);
+  };
+  ["one", "gone"].forEach((name) => fs.writeFileSync(at(name, "test"), `const fs = require("fs"); fs.appendFileSync("listed", "."); ${LISTS}`));
+  const { modules, recorded } = load({ folders: [root], settings: { "sable.path": process.execPath } });
+  modules.testing.register(context(os.tmpdir()));
+  const [controller] = recorded.controllers;
+  const shown = () => {
+    const found = [];
+    controller.items.forEach((item) => item.children.forEach((suite) => suite.children.forEach((t) => found.push(`${path.basename(item.id)}:${t.label}`))));
+    return found.sort().join(" ");
+  };
+
+  // Before the Test Explorer is looked at, nothing is run.
+  recorded.onDisk("change", at("one", "tests", "a.sb"));
+  recorded.onDisk("create", at("one", "package.sb"));
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.ok(!fs.existsSync(at("one", "listed")));
+  await controller.resolveHandler(undefined);
+  assert.equal(shown(), "gone:a one:a one:b");
+
+  // A test file is deleted, one changed, one made.
+  fs.rmSync(at("one", "tests", "b.sb"));
+  recorded.onDisk("delete", at("one", "tests", "b.sb"));
+  await until(() => shown() === "gone:a one:a");
+  fs.writeFileSync(at("one", "tests", "a.sb"), "2");
+  recorded.onDisk("change", at("one", "tests", "a.sb"));
+  await until(() => shown() === "gone:a one:a2");
+  fs.writeFileSync(at("one", "tests", "c.sb"), "");
+  recorded.onDisk("create", at("one", "tests", "c.sb"));
+  await until(() => shown() === "gone:a one:a2 one:c");
+
+  // Two packages made, one of which is said by its directory alone, and one gone, said so too.
+  add("two");
+  recorded.onDisk("create", at("two", "package.sb"));
+  await until(() => shown() === "gone:a one:a2 one:c two:a");
+  add("three");
+  recorded.onDisk("create", at("three"));
+  await until(() => shown() === "gone:a one:a2 one:c three:a two:a");
+  fs.rmSync(at("gone"), { recursive: true });
+  recorded.onDisk("delete", at("gone"));
+  await until(() => shown() === "one:a2 one:c three:a two:a");
+  fs.rmSync(at("two", "package.sb"));
+  recorded.onDisk("delete", at("two", "package.sb"));
+  await until(() => shown() === "one:a2 one:c three:a");
+
+  // What a build writes lists nothing.
+  let busy;
+  await until(() => {
+    busy = 0;
+    controller.items.forEach((item) => (busy += item.busy ? 1 : 0));
+    return busy === 0;
+  });
+  const before = fs.readFileSync(at("one", "listed"), "utf8");
+  recorded.onDisk("create", at("one", "target", "made.sb"));
+  recorded.onDisk("change", at("one", "target", "made.sb"));
+  recorded.onDisk("delete", at("one", "target"));
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.equal(fs.readFileSync(at("one", "listed"), "utf8"), before);
+
+  recorded.setFolders([at("three")]);
+  await until(() => shown() === "three:a");
+  recorded.setFolders([at("three"), at("one")]);
+  await until(() => shown() === "one:a2 one:c three:a");
+});

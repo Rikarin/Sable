@@ -203,8 +203,21 @@ function notFound(error, cwd) {
 /** A glob for every package manifest in the workspace. */
 const MANIFEST_GLOB = "**/package.sb";
 
-/** A glob for what is no source of the workspace's: what is built, and other people's packages. */
-const EXCLUDE_GLOB = "**/{target,vendor,node_modules,.git}/**";
+/** The directories with no source of the workspace's: what is built, and other people's packages. */
+const EXCLUDED = ["target", "vendor", "node_modules", ".git"];
+
+/** A glob for what is in one of those. */
+const EXCLUDE_GLOB = `**/{${EXCLUDED.join(",")}}/**`;
+
+/**
+ * Whether a path is one of those directories, or in one: what
+ * `EXCLUDE_GLOB` leaves out of a search, of a file system watcher's event.
+ * @param {vscode.Uri} uri
+ */
+function isExcluded(uri) {
+  const folder = vscode.workspace.getWorkspaceFolder(uri)?.uri.fsPath;
+  return folder !== undefined && path.relative(folder, uri.fsPath).split(path.sep).some((/** @type {string} */ part) => EXCLUDED.includes(part));
+}
 
 /**
  * The package manifest in a directory (docs/05 §5.2), if it has one.
@@ -356,4 +369,4 @@ function packageName(root) {
   return declaredName(root)?.split("/").pop();
 }
 
-module.exports = { binary, notFound, folderOf, channel, logged, run, stream, packageRoot, packageName, declaredName, manifestIn, tree, samePath, binaryFor, pathRoot, MANIFEST_GLOB, EXCLUDE_GLOB };
+module.exports = { binary, notFound, folderOf, channel, logged, run, stream, packageRoot, packageName, declaredName, manifestIn, tree, samePath, binaryFor, pathRoot, MANIFEST_GLOB, EXCLUDE_GLOB, isExcluded };

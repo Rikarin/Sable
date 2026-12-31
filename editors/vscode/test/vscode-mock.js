@@ -266,6 +266,12 @@ function createTestController(id, label) {
   return controller;
 }
 
+/** Whether a watcher's glob, any directory's names or every file, has a file. */
+function globHas(glob, file) {
+  const names = glob.replace(/^\*\*\//, "").replace(/^\{(.*)\}$/, "$1").split(",");
+  return names.some((name) => new RegExp(`^${name.replaceAll(".", "\\.").replaceAll("*", ".*")}$`).test(path.basename(file)));
+}
+
 /**
  * A fresh `vscode` with folders, settings and an active editor as given.
  * @param {{ folders?: string[], settings?: Record<string, unknown>, folderSettings?: Record<string, Record<string, unknown>>, extensions?: string[], answer?: (text: string, choices: string[]) => string | undefined }} [world]
@@ -294,6 +300,18 @@ function create(world = {}) {
     saveListeners: new EventEmitter(),
     changeListeners: new EventEmitter(),
     editorListeners: new EventEmitter(),
+    folderListeners: new EventEmitter(),
+    // Opens or closes folders, as the user does, and says so.
+    setFolders: (paths) => {
+      folders.splice(0, folders.length, ...paths.map(folderAt));
+      workspace.workspaceFolders = folders.length > 0 ? folders : undefined;
+      return recorded.folderListeners.fire({});
+    },
+    // Tells the watchers of the workspace of a file: each whose glob has it, and that takes the kind.
+    onDisk: (kind, file) =>
+      recorded.watchers
+        .filter((w) => !w.disposed && !w.ignored[["create", "change", "delete"].indexOf(kind)] && globHas(w.glob, file))
+        .forEach((w) => w.fire(kind, Uri.file(file))),
     statusItems: [],
     statusBarItems: [],
     // Tree views' data providers, by view id; quick picks, as each was shown.
@@ -314,7 +332,8 @@ function create(world = {}) {
     sent: [],
   };
 
-  const folders = (world.folders ?? []).map((folder, index) => ({ uri: Uri.file(folder), name: path.basename(folder), index }));
+  const folderAt = (folder, index) => ({ uri: Uri.file(folder), name: path.basename(folder), index });
+  const folders = (world.folders ?? []).map(folderAt);
   const settings = { ...(world.settings ?? {}) };
   const folderSettings = world.folderSettings ?? {};
 
@@ -368,16 +387,21 @@ function create(world = {}) {
     onDidSaveTextDocument: recorded.saveListeners.event,
     onDidChangeTextDocument: recorded.changeListeners.event,
     textDocuments: world.documents ?? [],
-    onDidChangeWorkspaceFolders: new EventEmitter().event,
-    createFileSystemWatcher: (glob) => {
+    onDidChangeWorkspaceFolders: recorded.folderListeners.event,
+    createFileSystemWatcher: (glob, ...ignored) => {
       const events = { change: new EventEmitter(), create: new EventEmitter(), delete: new EventEmitter() };
       const watcher = {
         glob,
+        // Whether it leaves out what is made, changed and deleted.
+        ignored: ignored.map(Boolean),
+        disposed: false,
         onDidChange: events.change.event,
         onDidCreate: events.create.event,
         onDidDelete: events.delete.event,
         fire: (kind, uri) => events[kind].fire(uri),
-        dispose() {},
+        dispose() {
+          watcher.disposed = true;
+        },
       };
       recorded.watchers.push(watcher);
       return watcher;

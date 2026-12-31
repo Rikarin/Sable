@@ -106,6 +106,9 @@ function register(context) {
   /** Package root → its item: the tests are its children. */
   const packages = new Map();
 
+  /** Whether the packages were looked for: from then on they are kept up to date. */
+  let listed = false;
+
   const inTurn = atMost(LISTED_AT_ONCE);
 
   /**
@@ -196,7 +199,9 @@ function register(context) {
     }
   }
 
-  async function discoverAll() {
+  /** @param {{ onlyNew?: boolean }} [options] onlyNew: list only the packages that were not there */
+  async function discoverAll(options = {}) {
+    listed = true;
     const manifests = await vscode.workspace.findFiles(sable.MANIFEST_GLOB, sable.EXCLUDE_GLOB);
     const roots = manifests.map((m) => path.dirname(m.fsPath));
     for (const [root, item] of packages) {
@@ -206,7 +211,7 @@ function register(context) {
       }
     }
 
-    await Promise.all(roots.map(discover));
+    await Promise.all(roots.filter((root) => !options.onlyNew || !packages.has(root)).map(discover));
   }
 
   controller.resolveHandler = async (item) => {
@@ -217,31 +222,79 @@ function register(context) {
 
   controller.refreshHandler = () => discoverAll();
 
-  // Saving a source file may add, remove or move a test: list that package again.
+  // What is saved, or changes on disk, may add, remove or move a test: the
+  // package is listed again, or, with a manifest or a directory made or gone,
+  // the packages are looked for again; once for all that changes together.
   /** @type {Map<string, NodeJS.Timeout>} */
   const pending = new Map();
+  /** @param {string} what a name for the action, of which one waits @param {() => unknown} action */
+  const later = (what, action) => {
+    // Nothing is listed before someone looks.
+    if (!listed) {
+      return;
+    }
+
+    clearTimeout(pending.get(what));
+    pending.set(what, setTimeout(() => {
+      pending.delete(what);
+      void action();
+    }, 500));
+  };
+  const allAgain = () => later("every package", () => discoverAll());
+
+  const isManifest = (/** @type {vscode.Uri} */ uri) => ["package.sb", "workspace.sb"].includes(path.basename(uri.fsPath));
+  /** Of a file or a directory that is there. */
+  const changed = (/** @type {vscode.Uri} */ uri) => {
+    const root = sable.packageRoot(uri);
+    if (root && packages.has(root)) {
+      later(root, () => packages.has(root) && discover(root));
+    } else if (isManifest(uri)) {
+      allAgain();
+    }
+  };
+
+  const changes = vscode.workspace.createFileSystemWatcher("**/*.sb", true, false, true);
+  // Of a directory that is renamed or deleted, VS Code says that alone.
+  const comings = vscode.workspace.createFileSystemWatcher("**/*", false, true, false);
   context.subscriptions.push(
     vscode.workspace.onDidSaveTextDocument((document) => {
-      const isManifest = ["package.sb", "workspace.sb"].includes(path.basename(document.fileName));
-      if (document.languageId !== "sable" && !isManifest) {
-        return;
+      if (document.languageId === "sable" || isManifest(document.uri)) {
+        changed(document.uri);
       }
-
-      const root = sable.packageRoot(document.uri);
-      if (!root || !packages.has(root)) {
-        if (isManifest) {
-          discoverAll();
-        }
-
-        return;
-      }
-
-      clearTimeout(pending.get(root));
-      pending.set(root, setTimeout(() => {
-        pending.delete(root);
-        discover(root);
-      }, 500));
     }),
+    changes,
+    changes.onDidChange((uri) => {
+      if (!sable.isExcluded(uri)) {
+        changed(uri);
+      }
+    }),
+    comings,
+    comings.onDidCreate((uri) => {
+      if (sable.isExcluded(uri)) {
+        return;
+      }
+
+      if (uri.fsPath.endsWith(".sb")) {
+        changed(uri);
+      } else if (fs.statSync(uri.fsPath, { throwIfNoEntry: false })?.isDirectory()) {
+        // With tests of the package it is in, or with packages.
+        changed(vscode.Uri.joinPath(uri, "new.sb"));
+        later("new packages", () => discoverAll({ onlyNew: true }));
+      }
+    }),
+    comings.onDidDelete((uri) => {
+      if (sable.isExcluded(uri)) {
+        return;
+      }
+
+      const gone = uri.fsPath;
+      if (isManifest(uri) || [...packages.keys()].some((root) => root === gone || root.startsWith(gone + path.sep))) {
+        allAgain();
+      } else if (gone.endsWith(".sb") || path.extname(gone) === "") {
+        changed(uri);
+      }
+    }),
+    vscode.workspace.onDidChangeWorkspaceFolders(allAgain),
   );
 
   controller.createRunProfile("Run", vscode.TestRunProfileKind.Run, (request, token) => runTests(controller, packages, request, token), true);

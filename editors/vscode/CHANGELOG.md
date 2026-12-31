@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The Test Explorer follows the disk: a package or a test file made, changed, moved or deleted outside the
+  editor, and a folder opened or closed.
 - `/** */` and `//!` are colored as the documentation they are, a line of `////` as a comment, and the code
   in a ` ```sable ` example of a doc comment as code.
 - A hexadecimal float, `0x1.8p3`, is colored as one number, and `??=`, `&+=`, `&-=` and `&*=` as one operator.

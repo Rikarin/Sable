@@ -283,8 +283,66 @@ public final class YamlDecoder: Decoder {
 
     // ---- Maps and structs ----------------------------------------------------
 
+    // Keys that are other nodes but one text, as '1' and '"1"': a reader that
+    // takes the first and one that takes the last would see other values.
+    fn requireDistinctKeys(_ node: YamlNode) throws(SerializeError) {
+        // Few texts are alike in a length and two bytes, so most mappings of
+        // a type's size are seen to have none without a look at two of them.
+        var marks: U64 = 0
+        var alike = false
+        for entry in node.entries {
+            if let key = entry.key.keyText {
+                let bytes = key.utf8
+                let count = bytes.count
+                let mark = count == 0 ? 0 : (count * 37 + Int(bytes[0]) * 7 + Int(bytes[count - 1])) & 63
+                alike = alike || (marks >> mark & 1) != 0
+                marks |= U64(1) << mark
+            }
+        }
+
+        if !alike {
+            return
+        }
+
+        if node.entries.count <= 32 {
+            for i in 1..<node.entries.count {
+                if let key = node.entries[i].key.keyText {
+                    for j in 0..<i {
+                        if node.entries[j].key.keyText == key {
+                            throw invalid(twice(key))
+                        }
+                    }
+                }
+            }
+
+            return
+        }
+
+        var seen: [String: Bool] = [:]
+        seen.reserveCapacity(node.entries.count)
+        for entry in node.entries {
+            if let key = entry.key.keyText, !seen.insert(true, forKey: key) {
+                throw invalid(twice(key))
+            }
+        }
+    }
+
+    fn twice(_ key: String) -> String {
+        return "two keys of the mapping have the text '\(key)'"
+    }
+
+    /// The mapping's entries, by their keys' texts. Two keys of one text, as
+    /// `1` and `"1"`, or `a` and `!x a`, are an error, as they are to a
+    /// struct (`beginStruct`): YAML has them as two keys, and decoding cannot
+    /// tell them apart.
+    ///
+    /// ```sable
+    /// let error = try? Yaml.decode([String: Int].self, from: "1: 1\n\"1\": 2\n")
+    /// assert(error == none)
+    /// ```
     public fn decodeMap() throws(SerializeError) -> DecodedMember<YamlDecoder>[] {
         let node = try take(.Mapping, "a mapping")
+        try requireDistinctKeys(node)
         var all: DecodedMember<YamlDecoder>[] = []
         for entry in node.entries {
             guard let key = entry.key.keyText else {
@@ -300,7 +358,7 @@ public final class YamlDecoder: Decoder {
     }
 
     public fn beginStruct(_ name: String) throws(SerializeError) {
-        _ = try take(.Mapping, "a mapping (\(name))")
+        try requireDistinctKeys(try take(.Mapping, "a mapping (\(name))"))
     }
 
     public fn field(_ key: String) -> YamlDecoder {

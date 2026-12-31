@@ -261,7 +261,8 @@ is: `let f: (S) -> String = name` for `fn name(_ x: some Named) -> String`.
 A `some P` result that hides a `some` parameter's type
 (`fn through(_ x: some Named) -> some Named => x`) hides, at each call, the
 type that call gave the parameter, as a generic function's hides its type
-arguments.
+arguments. What a `some P` hides is never `@noncopy`: whoever has one may
+copy it (S3204).
 
 ### `any P` — existentials
 

@@ -33,6 +33,9 @@ public struct ProcessEnd {
 let deathTestBegun = "\u{1}death test begun\n"
 let deathTestReturned = "\u{1}death test returned\n"
 
+// What comes before the error the body threw, where it left it so.
+let deathTestThrew = "\u{1}death test threw "
+
 /// Fails the test unless the body traps — an index out of range, an
 /// overflow, 'fatalError' — with the text in its message; gives how it
 /// ended. The test goes on.
@@ -50,6 +53,8 @@ let deathTestReturned = "\u{1}death test returned\n"
 /// want the same, a loop's say, are told apart by the order they are come to,
 /// which is then to be the same each time the test is run.
 ///
+/// A body that throws has not trapped, which fails the test, with the error.
+///
 /// An expectation of the body's that fails there fails the test. An assertion
 /// that fails there, or a `require`, does too, unless the text is of its
 /// report: that is how a test says what an assertion of its own says.
@@ -59,73 +64,61 @@ let deathTestReturned = "\u{1}death test returned\n"
 /// expectPanic("out of range") { print(numbers[3]) }
 /// ```
 @discardable
-public fn expectPanic(_ containing: String = "", file: String = #file, line: Int = #line, _ body: () -> Void) -> ProcessEnd? {
+public fn expectPanic(_ containing: String = "", file: String = #file, line: Int = #line, _ body: () throws -> Void) -> ProcessEnd? {
     let test = DeathTest("a trap with '\(containing)'", file, line)
-    switch test.part {
-        case .Body:
-            enterDeathTest(trapping: true)
-            body()
-            leaveDeathTest()
-        case .Starter:
-            return panicked(test.run(file, line), containing, file, line)
-        case .Other:
-            return none
+    if test.part != .Body {
+        return panicked(test.run(file, line), containing, file, line)
     }
+
+    enterDeathTest(trapping: true)
+    runBody(body)
+    leaveDeathTest()
 }
 
 /// The same of a body that waits.
 @discardable
-public async fn expectPanic(_ containing: String = "", file: String = #file, line: Int = #line, _ body: async () -> Void) -> ProcessEnd? {
+public async fn expectPanic(_ containing: String = "", file: String = #file, line: Int = #line, _ body: async () throws -> Void) -> ProcessEnd? {
     let test = DeathTest("a trap with '\(containing)'", file, line)
-    switch test.part {
-        case .Body:
-            enterDeathTest(trapping: true)
-            await body()
-            leaveDeathTest()
-        case .Starter:
-            return panicked(test.run(file, line), containing, file, line)
-        case .Other:
-            return none
+    if test.part != .Body {
+        return panicked(test.run(file, line), containing, file, line)
     }
+
+    enterDeathTest(trapping: true)
+    await runBody(body)
+    leaveDeathTest()
 }
 
 /// Fails the test unless the body ends the process with the status, as
 /// 'Process.exit' does; gives how it ended. The body is run as
-/// 'expectPanic''s is, and an expectation or an assertion that fails in it
-/// fails the test. The test goes on.
+/// 'expectPanic''s is, and an error it throws, or an expectation or an
+/// assertion that fails in it, fails the test. The test goes on.
 ///
 /// ```sable
 /// expectExit(3) { Runtime.exit(3) }
 /// ```
 @discardable
-public fn expectExit(_ status: Int, file: String = #file, line: Int = #line, _ body: () -> Void) -> ProcessEnd? {
+public fn expectExit(_ status: Int, file: String = #file, line: Int = #line, _ body: () throws -> Void) -> ProcessEnd? {
     let test = DeathTest("status \(status)", file, line)
-    switch test.part {
-        case .Body:
-            enterDeathTest()
-            body()
-            leaveDeathTest()
-        case .Starter:
-            return exited(test.run(file, line), status, file, line)
-        case .Other:
-            return none
+    if test.part != .Body {
+        return exited(test.run(file, line), status, file, line)
     }
+
+    enterDeathTest()
+    runBody(body)
+    leaveDeathTest()
 }
 
 /// The same of a body that waits.
 @discardable
-public async fn expectExit(_ status: Int, file: String = #file, line: Int = #line, _ body: async () -> Void) -> ProcessEnd? {
+public async fn expectExit(_ status: Int, file: String = #file, line: Int = #line, _ body: async () throws -> Void) -> ProcessEnd? {
     let test = DeathTest("status \(status)", file, line)
-    switch test.part {
-        case .Body:
-            enterDeathTest()
-            await body()
-            leaveDeathTest()
-        case .Starter:
-            return exited(test.run(file, line), status, file, line)
-        case .Other:
-            return none
+    if test.part != .Body {
+        return exited(test.run(file, line), status, file, line)
     }
+
+    enterDeathTest()
+    await runBody(body)
+    leaveDeathTest()
 }
 
 // What a process is to a death test it comes to.
@@ -177,6 +170,23 @@ fn enterDeathTest(trapping: Bool = false) {
     Runtime.writeError(deathTestBegun)
 }
 
+// The body run, and the error it throws said.
+fn runBody(_ body: () throws -> Void) {
+    do {
+        try body()
+    } catch {
+        Runtime.writeError("\(deathTestThrew)\(error)\n")
+    }
+}
+
+async fn runBody(_ body: async () throws -> Void) {
+    do {
+        try await body()
+    } catch {
+        Runtime.writeError("\(deathTestThrew)\(error)\n")
+    }
+}
+
 fn leaveDeathTest() -> Never {
     Runtime.writeError(deathTestReturned)
     TestState.tearDownTrapped()
@@ -184,9 +194,14 @@ fn leaveDeathTest() -> Never {
 }
 
 extension DeathTest {
-    // The body's process, run to its end; none when it cannot be, or when it
-    // never came to the body, which is a failure said.
+    // The body's process, run to its end; none where this process is one of
+    // another's, when none can be started, or when it never came to the body,
+    // which is a failure said.
     fn run(_ file: String, _ line: Int) -> ProcessEnd? {
+        if part == .Other {
+            return none
+        }
+
         guard let ended = TestState.runAgain(as: role) else {
             Runtime.writeError("a death test was not run: there is no process to run it in (\(file):\(line))\n")
             return none
@@ -203,6 +218,11 @@ extension DeathTest {
 
 fn panicked(_ ended: ProcessEnd?, _ containing: String, _ file: String, _ line: Int) -> ProcessEnd? {
     guard let ended = ended else {
+        return none
+    }
+
+    if let error = thrown(in: ended.errors) {
+        recordFailure("the body threw '\(error)', and did not trap\(trapWanted(containing))\(failedToo(ended, containing))", file: file, line: line)
         return none
     }
 
@@ -235,6 +255,11 @@ fn exited(_ ended: ProcessEnd?, _ status: Int, _ file: String, _ line: Int) -> P
         return none
     }
 
+    if let error = thrown(in: ended.errors) {
+        recordFailure("the body threw '\(error)', and did not end the process with status \(status)\(failedToo(ended, ""))", file: file, line: line)
+        return none
+    }
+
     if ended.errors.contains(deathTestReturned) {
         recordFailure("the body was to end the process with status \(status), and it returned\(failedToo(ended, ""))", file: file, line: line)
         return none
@@ -252,6 +277,15 @@ fn exited(_ ended: ProcessEnd?, _ status: Int, _ file: String, _ line: Int) -> P
     }
 
     return ended
+}
+
+// The error the body threw, as it is written; none where it threw none.
+fn thrown(in errors: String) -> String? {
+    guard let threw = errors.firstRange(of: deathTestThrew), let end = errors.lastRange(of: deathTestReturned) else {
+        return none
+    }
+
+    return errors[threw.upperBound..<end.lowerBound].toString().trimmed()
 }
 
 // What the trap that ended the process said, the last there is in the errors:
@@ -309,6 +343,10 @@ fn failures(in errors: String, wanted: String) -> String {
     let failed = TextBuilder()
     var report = ""
     for line in errors.lines() {
+        if line.hasPrefix(deathTestThrew) {
+            break
+        }
+
         if isFailure(line) {
             failed.append(report)
             report = line + "\n"

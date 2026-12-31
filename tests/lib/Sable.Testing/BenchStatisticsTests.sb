@@ -610,3 +610,75 @@ fn theLoopIsTakenOutWithNoWarmUpToo(_ cost: F64, _ overheads: String, _ measured
 fn aBaselineIsKeptUnderItsName(_ name: String, _ style: PathStyle, _ path: String) {
     expect(baselinePath(name, in: "b", style: style) == path)
 }
+
+// #5993: an error ends the measuring, whichever call throws it, and what was
+// made is cleaned up.
+@test(arguments: [1, 2, 9])
+fn anErrorEndsTheMeasuring(_ last: Int) throws {
+    let b = Bencher("throws", .quick)
+    var calls = 0
+    expectThrows(TestSkip("x")) {
+        try b.iterate {
+            calls += 1
+            if calls == last {
+                throw TestSkip("x")
+            }
+        }
+    }
+
+    expect(calls == last)
+    expect(b.measurement == none)
+
+    var made = 0
+    var cleaned = 0
+    calls = 0
+    expectThrows(TestSkip("x")) {
+        try b.iterate(setup: {
+            made += 1
+            return made
+        }, { (n: inout Int) in
+            calls += 1
+            if calls == last {
+                throw TestSkip("x")
+            }
+        }, batch: 4, cleanup: { (n: inout Int) in cleaned += 1 })
+    }
+
+    expect(calls == last)
+    expect(made == cleaned)
+    expect(try b.iterate { try Int.parse("12") } == 12)
+    expect(require(b.measurement).samples.count == 3)
+}
+
+@test(arguments: [1, 2, 9])
+async fn anErrorEndsTheMeasuringOfWhatWaits(_ last: Int) throws {
+    let b = Bencher("throws", .quick)
+    let calls = Atomic(0)
+    await expectThrows(TestSkip("x")) {
+        try await b.iterateAsync {
+            await Task.yield()
+            if calls.add(1) + 1 == last {
+                throw TestSkip("x")
+            }
+        }
+    }
+
+    expect(calls.load() == last)
+    expect(b.measurement == none)
+
+    let made = Atomic(0)
+    let cleaned = Atomic(0)
+    await expectThrows(TestSkip("x")) {
+        try await b.iterateAsync(setup: { made.add(1) }, { n in
+            await Task.yield()
+            if n == last {
+                throw TestSkip("x")
+            }
+        }, batch: 4, cleanup: { n in _ = cleaned.add(1) })
+    }
+
+    expect(made.load() > last && made.load() == cleaned.load())
+    let steady: async () throws(TestSkip) -> Int = { 7 }
+    expect(try await b.iterateAsync(steady) == 7)
+    expect(b.measurement != none)
+}

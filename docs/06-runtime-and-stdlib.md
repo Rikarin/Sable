@@ -2792,6 +2792,8 @@ fn digest(_ b: Bencher, _ size: Int) {
 ```
 
 - `iterate(body)` and `iterateAsync(body)` give what the body returned last.
+  An error the body throws ends the measuring and is passed on; a `@bench`
+  function may throw it, which is the benchmark's failure.
   What it returns is kept from the optimizer by `blackBox`, as the body is;
   a body that does the same thing to the same input many times over should
   put a `blackBox` in its own loop too, or link-time optimization may work a
@@ -2933,9 +2935,9 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
 - `expectPanic("text") { … }` and `expectExit(status) { … }` run their body in
   a process of its own, the test run again as far as there, and give how it
   ended. Where none can be started — `--in-process`, the interpreter, WASI —
-  they are passed by, and say so. An `expect` that fails in the body fails the
-  test, with its report, and so does an assertion or a `require`, but where the
-  text wanted of `expectPanic` is of its report.
+  they are passed by, and say so. An error the body throws, or an `expect` that
+  fails in it, fails the test, with its report, and so does an assertion or a
+  `require`, but where the text wanted of `expectPanic` is of its report.
 - `assertSnapshot(value, named:)` compares with
   `__snapshots__/<file>.<test>.<name>.snap` beside the test's file, the
   test's suite and function in it whichever function asks; a name is given

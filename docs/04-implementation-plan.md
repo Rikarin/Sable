@@ -2913,12 +2913,12 @@ Full design in [05-toolchain.md](05-toolchain.md).
 ### `sable test` and `sable bench`, as implemented
 
 - **The attributes.** `@test` marks a function that takes nothing and returns
-  nothing; it may `throws(E)`, and an error it throws fails it. `@bench`
-  marks one that takes nothing (its whole body is timed) or one
-  `Sable.Testing.Bencher` (it times what it hands `b.iterate { … }`, set-up
+  nothing; it may `throws(E)`, and an error it throws fails it, as it does a
+  benchmark. `@bench` marks one that takes nothing (its whole body is timed) or
+  one `Sable.Testing.Bencher` (it times what it hands `b.iterate { … }`, set-up
   outside). Either is a module's function or a static method of a non-generic
   type; neither is generic or async. The checks run in every build, so a
-  malformed test fails `sable build` too: S3100–S3110
+  malformed test fails `sable build` too: S3100–S3109
   (`Compilation.Testing.cs`, reported by each file's semantic model). In an
   ordinary build the functions are dead code like any other.
 - **Assertions** live in a new library module, `lib/Sable.Testing`, with no

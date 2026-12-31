@@ -111,28 +111,71 @@ struct BenchOptions {
         ].contains(option)
     }
 
+    // The most samples or launches, and the longest time in milliseconds,
+    // 10,000 days, as the command's own options have it.
+    static let mostRuns: Int = 1_000_000
+    static let mostMilliseconds: F64 = 864e9
+
+    // The value of an option of how many: none, having said why, for no such
+    // number.
+    static fn runs(_ option: String, _ value: String) -> Int? {
+        if let number = try? Int.parse(value), number >= 1 && number <= mostRuns {
+            return number
+        }
+
+        _ = refused(option, "a whole number from 1 to \(mostRuns)", value)
+        return none
+    }
+
+    // Milliseconds as nanoseconds, in the same way.
+    static fn nanoseconds(_ option: String, _ value: String, zero: Bool = false) -> Int? {
+        if let number = try? F64.parse(value), (zero ? number >= 0.0 : number > 0.0) && number <= mostMilliseconds {
+            return Int((number * 1e6).rounded(.ToNearestOrEven))
+        }
+
+        _ = refused(option, "a number of milliseconds \(zero ? "from 0" : "above 0,") up to \(Int(mostMilliseconds))", value)
+        return none
+    }
+
+    // Says what the option takes: false, for what reads it to give.
+    static fn refused(_ option: String, _ wanted: String, _ value: String) -> Bool {
+        Runtime.writeError("'\(option)' takes \(wanted), not '\(value)'\n")
+        return false
+    }
+
     mutating fn read(_ option: String, _ value: String) -> Bool {
-        let number = (try? F64.parse(value)) ?? -1.0
         var understood = true
         match option {
-            case "--list"                          => { list = true }
-            case "--describe"                      => { describe = true }
-            case "--exact"                         => { exact = true }
-            case "--in-process"                    => { inProcess = true }
-            case "--run-bench"                     => { only = value }
-            case "--save-baseline"                 => { saveBaseline = value }
-            case "--baseline"                      => { baseline = value }
-            case "--baseline-dir"                  => { directory = value }
-            case "--fail-on-regression"            => { failOnRegression = true }
-            case "--markdown"                      => { markdown = value }
-            case "--csv"                           => { csv = value }
-            case "--json"                          => { json = value }
-            case "--events"                        => { events = true }
-            case "--history"                       => { history = value }
-            case "--stamp"                         => { stamp = value }
-            case "--launches" where number >= 1.0  => { launches = Int(number) }
-            case "--threshold" where number >= 0.0 => { threshold = number / 100.0 }
-            case "--job"                           => { understood = readJob(value) }
+            case "--list"               => { list = true }
+            case "--describe"           => { describe = true }
+            case "--exact"              => { exact = true }
+            case "--in-process"         => { inProcess = true }
+            case "--run-bench"          => { only = value }
+            case "--save-baseline"      => { saveBaseline = value }
+            case "--baseline"           => { baseline = value }
+            case "--baseline-dir"       => { directory = value }
+            case "--fail-on-regression" => { failOnRegression = true }
+            case "--markdown"           => { markdown = value }
+            case "--csv"                => { csv = value }
+            case "--json"               => { json = value }
+            case "--events"             => { events = true }
+            case "--history"            => { history = value }
+            case "--stamp"              => { stamp = value }
+            case "--launches" => {
+                guard let number = BenchOptions.runs(option, value) else {
+                    return false
+                }
+
+                launches = number
+            }
+            case "--threshold" => {
+                guard let number = try? F64.parse(value), number >= 0.0 && number <= 1e6 else {
+                    return BenchOptions.refused(option, "a number of percent from 0 to 1000000", value)
+                }
+
+                threshold = number / 100.0
+            }
+            case "--job" => { understood = readJob(value) }
             case "--filter" => {
                 // Several select what any of them does.
                 do {
@@ -143,7 +186,7 @@ struct BenchOptions {
                     return false
                 }
             }
-            default => { return readSetting(option, value, number) }
+            default => { return readSetting(option, value) }
         }
 
         if !understood {
@@ -154,20 +197,36 @@ struct BenchOptions {
     }
 
     // What a benchmark's own process is given too.
-    mutating fn readSetting(_ option: String, _ value: String, _ number: F64) -> Bool {
+    mutating fn readSetting(_ option: String, _ value: String) -> Bool {
         match option {
-            case "--quick"                                                => { quicken() }
-            case "--counters"                                             => { settings.countsInstructions = true }
-            case "--samples" where number >= 1.0                          => { settings.samples = Int(number) }
-            case "--sample-ms" where number > 0.0                         => { settings.sampleNanoseconds = Int(number * 1e6) }
-            case "--warm-up-ms" where number >= 0.0                       => { settings.warmUpNanoseconds = Int(number * 1e6) }
-            case "--budget-ms" where number > 0.0                         => { settings.budgetNanoseconds = Int(number * 1e6) }
+            case "--quick"    => { quicken() }
+            case "--counters" => { settings.countsInstructions = true }
+            case "--samples" => {
+                guard let number = BenchOptions.runs(option, value) else {
+                    return false
+                }
+
+                settings.samples = number
+            }
+            case "--sample-ms", "--warm-up-ms", "--budget-ms" => {
+                guard let time = BenchOptions.nanoseconds(option, value, zero: option == "--warm-up-ms") else {
+                    return false
+                }
+
+                match option {
+                    case "--sample-ms"  => { settings.sampleNanoseconds = time }
+                    case "--warm-up-ms" => { settings.warmUpNanoseconds = time }
+                    default             => { settings.budgetNanoseconds = time }
+                }
+            }
             case "--metric" where value == "wall" || value == "processor" => { settings.usesProcessorTime = value == "processor" }
+            case "--metric"                                               => { return BenchOptions.refused(option, "wall or processor", value) }
             case "--outliers" where value == "keep"                       => { settings.outliers = .Keep }
             case "--outliers" where value == "remove-upper"               => { settings.outliers = .RemoveUpper }
             case "--outliers" where value == "remove-all"                 => { settings.outliers = .RemoveAll }
+            case "--outliers"                                             => { return BenchOptions.refused(option, "remove-upper, remove-all or keep", value) }
             default => {
-                Runtime.writeError("unknown option '\(value.isEmpty ? option : option + " " + value)'\n\(BenchOptions.usage)")
+                Runtime.writeError("unknown option '\(option)'\n\(BenchOptions.usage)")
                 return false
             }
         }

@@ -9,6 +9,17 @@ import Compiler.Syntax
 import Sable.Collections
 import Sable.Generators
 
+/// Why there is no instance of a type with the arguments it is given.
+public struct InstanceRefusal {
+    public let code: ErrorCode
+    public let why: String
+
+    public init(code: ErrorCode, why: String) {
+        self.code = code
+        self.why = why
+    }
+}
+
 extension TypeBinder {
     /// Why a value parameter of the declaration named cannot be given an
     /// argument, a number its type does not hold or another's value parameter
@@ -98,7 +109,7 @@ extension TypeBinder {
     /// instance is given: each that is false, or has no value. None inside a
     /// generic declaration that passes its own value parameter on, whose
     /// numbers are not known yet: they are where that is given them
-    /// ('predicateRefusal').
+    /// ('instanceRefusal').
     public static fn unmetPredicates(_ type: NamedTypeSymbol, _ arguments: TypeSymbol[]) -> String[] {
         let definition = type.originalDefinition
         if definition.valuePredicates.isEmpty {
@@ -130,12 +141,24 @@ extension TypeBinder {
         return unmet
     }
 
-    /// Why a declaration cannot be given its arguments: an instance it makes
-    /// with them, a function in its signature or a type in what it holds,
-    /// does not meet its type's predicates. None where all do. What bodies
+    /// Why there is no such instance of a type: its predicates do not hold
+    /// for the numbers it is given (S3421), or it is an '@inline_layout'
+    /// struct whose block has no place for a field as it is there (S3084).
+    public static fn refusal(of made: NamedTypeSymbol) -> InstanceRefusal? {
+        if let why = TypeBinder.unmetPredicates(made, made.typeArguments).first {
+            return InstanceRefusal(code: .ERR_ConstGenericPredicateFails, why: why)
+        }
+
+        return LayoutChecker.unplacedField(of: made).map { InstanceRefusal(code: .ERR_InlineLayoutField, why: $0) }
+    }
+
+    /// Why a declaration cannot be given its arguments: there is no instance
+    /// (refusal) of what it makes with them, a function in its signature or a
+    /// type in what it holds. None where there is of all. What bodies
     /// alone make is known as each is lowered (SilGen.reportNotLowered).
-    fn predicateRefusal(_ declaration: Symbol, _ given: TypeSubstitution) -> String? {
-        if !given.parameters.contains(where: { given.lookup($0) is ValueTypeArgumentSymbol }) {
+    fn instanceRefusal(_ declaration: Symbol, _ given: TypeSubstitution) -> InstanceRefusal? {
+        // Most programs give no number, and declare no such struct.
+        if !compilation.hasInlineLayouts && !given.parameters.contains(where: { given.lookup($0) is ValueTypeArgumentSymbol }) {
             return none
         }
 
@@ -144,10 +167,10 @@ extension TypeBinder {
             return none
         }
 
-        return "'\(declaration.name)' makes \("'\(found.made.toDisplayString())'".withArticle()) here, and \(found.why)"
+        return InstanceRefusal(code: found.refusal.code, why: "'\(declaration.name)' makes \("'\(found.made.toDisplayString())'".withArticle()) here, and \(found.refusal.why)")
     }
 
-    fn unmetInstance(_ declaration: Symbol, _ given: TypeSubstitution, _ seen: inout NamedTypeSymbol[]) -> (made: NamedTypeSymbol, why: String)? {
+    fn unmetInstance(_ declaration: Symbol, _ given: TypeSubstitution, _ seen: inout NamedTypeSymbol[]) -> (made: NamedTypeSymbol, refusal: InstanceRefusal)? {
         for type in TypeBinder.typesMade(declaration) where PassedOn.mentionsParameter(type) {
             if let found = unmetInstance(in: type, given, &seen) {
                 return found
@@ -157,16 +180,16 @@ extension TypeBinder {
         return none
     }
 
-    fn unmetInstance(in type: TypeSymbol, _ given: TypeSubstitution, _ seen: inout NamedTypeSymbol[]) -> (made: NamedTypeSymbol, why: String)? {
+    fn unmetInstance(in type: TypeSymbol, _ given: TypeSubstitution, _ seen: inout NamedTypeSymbol[]) -> (made: NamedTypeSymbol, refusal: InstanceRefusal)? {
         // One no parameter is in was checked where it is written.
         if let named = type as? NamedTypeSymbol, named.isConstructed, PassedOn.mentionsParameter(named), let made = given.apply(named) as? NamedTypeSymbol {
-            if let why = TypeBinder.unmetPredicates(made, made.typeArguments).first {
-                return (made: made, why: why)
+            if let refusal = TypeBinder.refusal(of: made) {
+                return (made: made, refusal: refusal)
             }
 
             // Each instance once; one whose arguments grow each time round is
             // given up after many.
-            if made.typeArguments.contains(where: { $0 is ValueTypeArgumentSymbol }) && seen.count < 200 && !seen.contains(where: { $0.equals(made) }) {
+            if (compilation.hasInlineLayouts || made.typeArguments.contains(where: { $0 is ValueTypeArgumentSymbol })) && seen.count < 200 && !seen.contains(where: { $0.equals(made) }) {
                 seen.append(made)
                 if let found = unmetInstance(made.originalDefinition, .forType(made), &seen) {
                     return found

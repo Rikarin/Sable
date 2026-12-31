@@ -17,6 +17,7 @@ import Sable.Net.Grpc
 import Sable.Net.Http
 import Sable.Serialize.Protobuf
 import Sable.Testing
+import Sable.Text
 import Sable.Time
 import Sable.Web
 import Sable.Web.Grpc
@@ -915,8 +916,8 @@ fn application(_ method: GrpcMethod, _ gone: CancellationToken = .never) -> WebA
 }
 
 /// A call of it whose one request is the number 1.
-fn asked(timeout: String? = none) -> HttpServerRequest {
-    var headers = HttpHeaders([HttpField("content-type", "application/grpc")])
+fn asked(_ type: String = "application/grpc", timeout: String? = none) -> HttpServerRequest {
+    var headers = HttpHeaders([HttpField("content-type", type)])
     if let timeout {
         headers.add("grpc-timeout", timeout)
     }
@@ -1614,4 +1615,55 @@ fn aMethodThatRunsOnSharesNoScopeWithTheMiddlewares(_ kind: String) async throws
     answered.send(true)
     expect(await after.receive() == [1, 1])
     expect(await over.receive() == 1)
+}
+
+/// Hands on what a call it made ended with.
+fn handOn(_ context: GrpcContext) {
+    for name in ["grpc-status", "Grpc-Message", "grpc-status-details-bin"] {
+        context.responseHeaders.add(name, "7")
+        context.responseTrailers.add(name, "7")
+    }
+
+    context.responseTrailers.add("x-kept", "1")
+}
+
+/// A call has one status, its own, whatever the method set: one that hands on
+/// the fields of a call it made sets that one's too.
+@test(arguments: ["unary", "unary, thrown", "stream", "stream, thrown", "stream, thrown first"], [false, true])
+fn aCallHasOneStatusWhateverItsMethodSets(_ kind: String, _ web: Bool) async throws {
+    let method: GrpcMethod = kind.hasPrefix("unary")
+        ? .unary("/demo.Given/Run", { (request: Demo.Number, context: GrpcContext) throws in
+            handOn(context)
+            if kind != "unary" {
+                throw GrpcStatus(.notFound, "none")
+            }
+
+            return request
+        })
+        : .serverStreaming("/demo.Given/Run", { (request: Demo.Number, responses: GrpcResponseWriter<Demo.Number>, context: GrpcContext) throws in
+            handOn(context)
+            if kind != "stream, thrown first" {
+                try await responses.send(request)
+            }
+
+            if kind != "stream" {
+                throw GrpcStatus(.notFound, "none")
+            }
+        })
+
+    let response = await application(method).handle(asked(web ? "application/grpc-web" : "application/grpc"))
+    let bytes = try await response.body.bytes()
+    let isThrown = kind.contains("thrown")
+    let isHeadAlone = kind == "unary, thrown" || kind == "stream, thrown first"
+    let trailers = isHeadAlone ? response.headers : response.body.trailers
+    if web && !isHeadAlone {
+        let text = String.fromUtf8Lossy(bytes[GrpcFrame.encode(message: number(1)).count...].toArray())
+        expect(text.split("grpc-status").count == 2 && text.contains("grpc-status: \(isThrown ? 5 : 0)\r\n") && text.contains("x-kept"), text)
+        return
+    }
+
+    expect(trailers.values(for: "grpc-status") == [isThrown ? "5" : "0"])
+    expect(trailers.values(for: "grpc-message") == (isThrown ? ["none"] : []))
+    expect(!trailers.contains("grpc-status-details-bin") && trailers["x-kept"] == "1")
+    expect(isHeadAlone || !response.headers.contains("grpc-status") && !response.headers.contains("grpc-message"))
 }

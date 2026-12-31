@@ -391,3 +391,40 @@ fn rowsReadAreNoneOnceTheConnectionIsClosed() async throws {
     let error = await expectThrows(DataError.self) { _ = try await rows.next() }
     expect(error?.kind == .Closed && rows.isClosed)
 }
+
+// A failure after so many rows comes however the rows are gone through, as a
+// database's error behind them does, and once.
+@test(arguments: [1, 2, 9])
+fn aFailureAfterRowsIsThrownWhereTheyAreSkippedToo(afterRows: Int) async throws {
+    let driver = TestDriver()
+    driver.on("Q", columns: ["n"], rows: [[.Int(1)], [.Int(2)]], affected: 2)
+    driver.fail("Q", DataError(sqlState: .divisionByZero, message: "boom"), afterRows: afterRows)
+    let connection = try await connect(driver)
+    expect(await expectThrows(DataError.self) { _ = try await connection.execute("Q") }?.message == "boom")
+    expect(await expectThrows(DataError.self) { _ = try await connection.query(Int.self, "Q") }?.message == "boom")
+    expect(await expectThrows(DataError.self) { _ = try await connection.queryFirst(Int.self, "Q") }?.message == "boom")
+    let batch = await expectThrows(DataError.self) { _ = try await connection.executeBatch([Statement("A"), Statement("Q")]) }
+    expect(batch?.message == "boom" && batch?.statementIndex == 1)
+
+    let rows = try await connection.query("Q")
+    expect(try await rows.next() != none)
+    expect(await expectThrows(DataError.self) { try await rows.close() }?.message == "boom")
+
+    // The rows before it are read.
+    let read = try await connection.query("Q")
+    var count = 0
+    let error = await expectThrows(DataError.self) {
+        while try await read.next() != none {
+            count += 1
+        }
+    }
+
+    expect(error?.message == "boom" && count == afterRows.min(2))
+    // Said once, it leaves the connection to go on.
+    expect(try await connection.execute("OTHER") == 0 && connection.isOpen)
+}
+
+@test(traps: "a failure after -1 rows")
+fn aFailureAfterNegativeRowsIsRefused() {
+    TestDriver().fail("Q", DataError(.Other, "boom"), afterRows: -1)
+}

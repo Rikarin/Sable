@@ -77,8 +77,22 @@ public final class TestDriver: DataDriver {
     }
 
     /// Statements of the SQL throw the error: at once, or, where it gives
-    /// rows, after so many of them are read.
+    /// rows, after so many of them are read, or at their end if there are no
+    /// more. As from a database, it is there too where the rows left are
+    /// skipped: `execute`, a batch, `queryFirst` and `RowStream.close()`
+    /// throw it.
+    ///
+    /// ```sable
+    /// let driver = TestDriver()
+    /// driver.on("SELECT 1 / n FROM a", columns: ["q"], rows: [[.Int(1)], [.Int(0)]])
+    /// driver.fail("SELECT 1 / n FROM a", DataError(sqlState: .divisionByZero, message: "division by zero"), afterRows: 1)
+    /// let connection = try! await Connection.open(driver, ConnectionString())
+    /// let rows = try! await connection.query("SELECT 1 / n FROM a")
+    /// assert(try! await rows.next() != none)
+    /// assert((try? await rows.next()) == none && rows.isClosed)
+    /// ```
     public fn fail(_ sql: String, _ error: DataError, afterRows: Int = 0) {
+        precondition(afterRows >= 0, "a failure after \(afterRows) rows")
         let failure = TestFailure { sql: sql, error: error, afterRows: afterRows }
         state.withLock { (state: inout TestDriverState) in
             state.failures = state.failures.filter { $0.sql != sql }
@@ -550,11 +564,12 @@ final class TestPrepared: DriverStatement {
 }
 
 // The rows of a script, given one at a time; the failure's error after so
-// many, where it has one.
+// many, or at their end, where it has one: once, whether the rows are read
+// or skipped.
 final class TestResult: DriverResult {
     let connection: TestConnection
     let script: TestScript
-    let failure: TestFailure?
+    var failure: TestFailure?
     var read: Int = 0
 
     init(_ connection: TestConnection, _ script: TestScript, _ failure: TestFailure?) {
@@ -570,10 +585,8 @@ final class TestResult: DriverResult {
     async fn next() throws -> DataValue[]? {
         try connection.check()
         try checkStopped()
-        if let failure = failure {
-            if read == failure.afterRows {
-                throw failure.error
-            }
+        if let failure = failure, read == failure.afterRows || read == script.rows.count {
+            try fail()
         }
 
         if read == script.rows.count {
@@ -603,6 +616,16 @@ final class TestResult: DriverResult {
         try connection.check()
         try checkStopped()
         read = script.rows.count
+        try fail()
+    }
+
+    // The failure's error, if it is still to come: nothing comes after it.
+    fn fail() throws {
+        if let error = failure?.error {
+            failure = none
+            read = script.rows.count
+            throw error
+        }
     }
 
     // Rows left as the statement was stopped are gone, and its error is what
@@ -610,6 +633,7 @@ final class TestResult: DriverResult {
     fn checkStopped() throws {
         if connection.isStopped.load() && read < script.rows.count {
             read = script.rows.count
+            failure = none
             throw canceledStatement()
         }
     }

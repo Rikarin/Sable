@@ -7,8 +7,27 @@ final class YamlPrinter {
     // The anchors written, and whose each is.
     var anchors: [String: YamlNode] = [:]
 
-    init(_ emitter: YamlEmitter) {
+    // The document's root, and the anchors chosen for its nodes once one of
+    // them asks for it.
+    let root: YamlNode
+    var names: YamlNames?
+
+    init(_ emitter: YamlEmitter, _ root: YamlNode, _ names: YamlNames? = none) {
         self.emitter = emitter
+        self.root = root
+        self.names = names
+    }
+
+    fn anchor(_ node: YamlNode) -> String? {
+        if node.anchor != none || !node.isAliased {
+            return node.anchor
+        }
+
+        if names == none {
+            names = YamlNames(root)
+        }
+
+        return names?.anchor(node)
     }
 
     fn node(_ node: YamlNode) throws(YamlError) {
@@ -23,7 +42,7 @@ final class YamlPrinter {
 
             // A node no longer in the document, or whose name another has
             // taken since, is written here in the alias's place.
-            if let name = target.anchor {
+            if let name = anchor(target) {
                 if let named = anchors[name] {
                     if named === target {
                         try emitter.emit(.aliasOf(name))
@@ -36,17 +55,18 @@ final class YamlPrinter {
             return
         }
 
-        if let anchor = node.anchor {
+        let anchor = self.anchor(node)
+        if let anchor = anchor {
             anchors[anchor] = node
         }
 
         if node.kind == .Scalar {
-            try emitter.emit(.scalar(node.value, style: node.style, anchor: node.anchor, tag: node.tag))
+            try emitter.emit(.scalar(node.value, style: node.style, anchor: anchor, tag: node.tag))
             return
         }
 
         if node.kind == .Sequence {
-            try emitter.emit(.sequenceStart(style: node.collectionStyle, anchor: node.anchor, tag: node.tag))
+            try emitter.emit(.sequenceStart(style: node.collectionStyle, anchor: anchor, tag: node.tag))
             for item in node.items {
                 if let comment = item.comment {
                     try emitter.comment(comment)
@@ -59,7 +79,7 @@ final class YamlPrinter {
             return
         }
 
-        try emitter.emit(.mappingStart(style: node.collectionStyle, anchor: node.anchor, tag: node.tag))
+        try emitter.emit(.mappingStart(style: node.collectionStyle, anchor: anchor, tag: node.tag))
         for entry in node.entries {
             if let comment = entry.key.comment {
                 try emitter.comment(comment)
@@ -70,5 +90,91 @@ final class YamlPrinter {
         }
 
         try emitter.emit(.mappingEnd())
+    }
+}
+
+// The anchors that a document's nodes are written with: their own, and for one
+// that has none and that aliases name, one that no other has. Only a document
+// with a node that 'aliasOf' gave no name is looked through for them.
+final class YamlNames {
+    var given: [ObjectIdentity: String] = [:]
+
+    init(_ root: YamlNode) {
+        var search = YamlNameSearch()
+        search.look(root)
+        var next = 0
+        for node in search.unnamed {
+            // Written once, it is named by nothing.
+            if search.places[ObjectIdentity(node), default: 0] < 2 {
+                continue
+            }
+
+            var name = YamlNames.name(next)
+            while search.used[name] != none {
+                next += 1
+                name = YamlNames.name(next)
+            }
+
+            given[ObjectIdentity(node)] = name
+            next += 1
+        }
+    }
+
+    fn anchor(_ node: YamlNode) -> String? {
+        return node.anchor ?? given[ObjectIdentity(node)]
+    }
+
+    // a to z, then aa, ab, and so on.
+    static fn name(_ index: Int) -> String {
+        var text = ""
+        var rest = index + 1
+        while rest > 0 {
+            rest -= 1
+            text = String.fromChar(Char.fromCodePoint(value: 97 + rest % 26)!) + text
+            rest /= 26
+        }
+
+        return text
+    }
+}
+
+struct YamlNameSearch {
+    // The anchors that nodes have, and the nodes that have none and may be
+    // named by an alias, in the document's order.
+    var used: [String: Bool] = [:]
+    var unnamed: YamlNode[] = []
+
+    // How many times each of those is in the document, its aliases with it.
+    var places: [ObjectIdentity: Int] = [:]
+
+    // The nodes looked at: one that is in more places is looked at once.
+    var seen: [ObjectIdentity: Bool] = [:]
+
+    mutating fn look(_ named: YamlNode) {
+        // What an alias names may be nowhere else, and is written in its place.
+        let node = named.resolved
+        if let anchor = node.anchor {
+            used[anchor] = true
+        } else if node.isAliased {
+            let id = ObjectIdentity(node)
+            if places[id] == none {
+                unnamed.append(node)
+            }
+
+            places[id, default: 0] += 1
+        }
+
+        if !seen.insert(true, forKey: ObjectIdentity(node)) {
+            return
+        }
+
+        for item in node.items {
+            look(item)
+        }
+
+        for entry in node.entries {
+            look(entry.key)
+            look(entry.value)
+        }
     }
 }

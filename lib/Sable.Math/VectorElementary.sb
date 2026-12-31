@@ -11,8 +11,10 @@ module Sable.Math
 // its lanes out as F64s and rounds them, as .NET's does for the sine.
 //
 // The sine and cosine are S. Moshier's polynomials (Cephes) of x less the
-// nearest multiple of π/2, π/2 in three parts so that the multiple is taken
-// off exactly; past 10^8 a lane is libm's, worked out on its own. An angle in
+// nearest multiple of π/2, π/2 in three parts, of which the first two are
+// taken off exactly, and in five where that leaves next to nothing, so that
+// it is right to a unit or two there too; past 10^8 a lane is libm's, worked
+// out on its own. An angle in
 // half-turns is reduced exactly (x - 2 round(x / 2), then the nearest
 // quarter), so that sinPi of a whole number is a zero. The exponentials take
 // the whole power of 2 out first and the rest by the exponential's own
@@ -54,12 +56,40 @@ fn sineCosineTurned<N: Int>(_ z: SIMD<F64, N>, _ q: SIMD<F64, N>) -> (sin: SIMD<
     return (sin: .select(sineNegative, -sine, sine), cos: .select(cosineNegative, -cosine, cosine))
 }
 
+/// x less q quarter-turns, q the whole number nearest to x / (π/2) and below
+/// 2^26: within two units in the last place of what is left, however little,
+/// and for lanes that were F32s ('narrow'), of which none is that near to a
+/// multiple, far within an F32's.
+@inline(always)
+fn lessQuarterTurns<N: Int>(_ x: SIMD<F64, N>, _ q: SIMD<F64, N>, narrow: Bool) -> SIMD<F64, N> {
+    // The two parts are of 23 and of 21 bits, so both products are exact, and
+    // both differences are, as x is near the multiple.
+    let part = (x - q * 1.57079625129699707031) - q * 7.54978941586159635335e-8
+    let z = part - q * 5.39030285815811905290e-15
+    if narrow {
+        return z
+    }
+
+    // The third part is π/2's to 2^-101, so what is left is off by about
+    // q 2^-100: a tenth of a unit in the last place, but for a lane that is
+    // less than q 2^-44. Of random angles that is one in hundreds of
+    // thousands; of multiples of π/2, nearly each.
+    let near = z.abs().lanesLess(than: q.abs() * 5.684341886080802e-14)
+    if unlikely(near.anyTrue) {
+        // The third part in three, the first two of 26 and of 20 bits.
+        let rest = (part - q * 5.39030284759512e-15) - q * 1.056299898220315e-23
+        return .select(near, rest - q * 8.4784276603689e-32, z)
+    }
+
+    return z
+}
+
 /// The sine and cosine of each lane, an angle in radians: NaN of an
 /// infinity or a NaN, and a zero's sine the zero.
 @inline(always)
-fn sineCosine<N: Int>(_ x: SIMD<F64, N>) -> (sin: SIMD<F64, N>, cos: SIMD<F64, N>) {
+fn sineCosine<N: Int>(_ x: SIMD<F64, N>, narrow: Bool = false) -> (sin: SIMD<F64, N>, cos: SIMD<F64, N>) {
     let q = (x * 0.63661977236758134308).roundedToNearestOrEven()
-    let z = ((x - q * 1.57079625129699707031) - q * 7.54978941586159635335e-8) - q * 5.39030285815811905290e-15
+    let z = lessQuarterTurns(x, q, narrow: narrow)
     var (s, c) = sineCosineTurned(z, q)
     s = .select(x.lanesEqual(SIMD()), x, s)
     // Past 10^8 the multiple of π/2 is not taken off exactly: libm's.
@@ -78,9 +108,9 @@ fn sineCosine<N: Int>(_ x: SIMD<F64, N>) -> (sin: SIMD<F64, N>, cos: SIMD<F64, N
 
 /// The tangent of each lane, an angle in radians.
 @inline(always)
-fn tangent<N: Int>(_ x: SIMD<F64, N>) -> SIMD<F64, N> {
+fn tangent<N: Int>(_ x: SIMD<F64, N>, narrow: Bool = false) -> SIMD<F64, N> {
     let q = (x * 0.63661977236758134308).roundedToNearestOrEven()
-    let z = ((x - q * 1.57079625129699707031) - q * 7.54978941586159635335e-8) - q * 5.39030285815811905290e-15
+    let z = lessQuarterTurns(x, q, narrow: narrow)
     let (s, c) = sineCosineNear(z)
     let odd = (q - (q * 0.5).floor() * 2.0).lanesEqual(SIMD(repeating: 1.0))
     var t = SIMD.select(odd, -c / s, s / c)

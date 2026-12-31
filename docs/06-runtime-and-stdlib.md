@@ -1708,8 +1708,8 @@ Sable.Audio         audio (below): WavFile, FlacFile (RFC 9639, checked
                     8251), OggOpusFile (RFC 7845), VorbisDecoder and
                     OggVorbisFile (Vorbis I), Mp3Decoder, Mp3File and
                     Mp3FrameHeader (MPEG audio Layer III), SampleBuffer
-                    AudioBuffer, resampling, AudioMixer, AudioOutput and
-                    AudioInput (WASAPI, Audio Queue Services, ALSA)
+                    AudioBuffer, AudioResampler, AudioMixer, AudioOutput
+                    and AudioInput (WASAPI, Audio Queue Services, ALSA)
 Sable.Drawing       2D drawing: Canvas (paths filled and stroked,
                     anti-aliased; Paint's gradients and patterns, clips,
                     layers, BlendMode), Path2D, Stroke, Color, Point, Size
@@ -3311,12 +3311,17 @@ bound.
 - **Buffers.** `SampleBuffer` is integer PCM as a lossless file holds it,
   `AudioBuffer` floats from -1 to 1, both interleaved; `toFloats()` and
   `toSamples(bitsPerSample:)` convert, rounding to even and holding to the
-  range. `AudioBuffer.tone` makes a sine.
+  range. `AudioBuffer.tone` makes a sine, `frames(_:)` cuts, `append`
+  joins, and `converted(toChannels:)` goes from a file's channels to
+  another number of them by the speaker each is for.
 - **Resampling.** `resampled(to:quality:)` filters by a Blackman-windowed
   sinc cut off at the lower rate's Nyquist frequency, `quality` zero
-  crossings each side (16 by default), from a table interpolated linearly.
+  crossings each side (16 by default), from a table interpolated linearly,
+  the weights of each output sample brought to a sum of one.
+  `AudioResampler` does it piece by piece, to the same samples.
 - **Mixing.** `AudioMixer` adds voices — a sound at a gain, panned by equal
-  power from mono into stereo, looped or not — into a block of frames. Its
+  power from mono into stereo, looped or not, paused, resumed and asked
+  where it is — into a block of frames. Its
   voices are made up front and `render` allocates nothing, so an audio
   callback may call it, nor does it free: `play` and `stopAll` let go of
   the sounds that ended. A voice's id is its slot and a number counted over

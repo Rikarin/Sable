@@ -1,0 +1,159 @@
+module Sable.Audio
+
+extension AudioBuffer {
+    /// The frames of a range, as a buffer of their own.
+    ///
+    /// ```sable
+    /// let stereo = AudioBuffer(samples: [1, -1, 0.5, -0.5, 0, 0], channels: 2, sampleRate: 8000)
+    /// assert(stereo.frames(1..<3).samples == [0.5, -0.5, 0, 0])
+    /// ```
+    public fn frames(_ range: Range<Int>) -> AudioBuffer {
+        precondition(range.lowerBound >= 0 && range.upperBound <= frameCount, "AudioBuffer.frames: \(range.lowerBound)..<\(range.upperBound) of \(frameCount) frames")
+        return AudioBuffer(samples: samples[range.lowerBound * channels..<range.upperBound * channels].toArray(), channels: channels, sampleRate: sampleRate)
+    }
+
+    /// Adds another buffer's frames after these: one of the same rate and as
+    /// many channels (`resampled` and `converted` bring it to them).
+    ///
+    /// ```sable
+    /// var sound = AudioBuffer(samples: [0.5], channels: 1, sampleRate: 8000)
+    /// sound.append(contentsOf: AudioBuffer(silence: 2, channels: 1, sampleRate: 8000))
+    /// assert(sound.samples == [0.5, 0, 0])
+    /// ```
+    public mutating fn append(contentsOf other: AudioBuffer) {
+        precondition(other.channels == channels, "AudioBuffer.append: \(other.channels) channels after \(channels)")
+        precondition(other.sampleRate == sampleRate, "AudioBuffer.append: a rate of \(other.sampleRate) after \(sampleRate)")
+        samples.append(contentsOf: other.samples)
+    }
+
+    /// The audio in so many channels, as an AudioMixer of so many plays it.
+    ///
+    /// One channel is copied to every one. Into one, stereo is the mean of
+    /// its two, and more channels what they are in stereo. Otherwise, up to
+    /// 8 are the speakers that a WAV or a FLAC file has them for, as 6 are
+    /// left, right, center, low, back left and back right: each goes to the same speaker, or where there is
+    /// none, to those nearest it: a side to the back or a back to the side,
+    /// and 3 dB down, either to the front, and a center to left and right.
+    /// The low one is left out where there is none.
+    /// Where these could add up past full scale, all is made as much quieter
+    /// as keeps it within. An Ogg file's surround is in Vorbis's own order,
+    /// which is another. Of more than 8, nothing says what they are: each
+    /// stays where it is, and what is past the last is left out.
+    ///
+    /// ```sable
+    /// let stereo = AudioBuffer(samples: [1, 0, 0.5, 0.5], channels: 2, sampleRate: 8000)
+    /// assert(stereo.converted(toChannels: 1).samples == [0.5, 0.5])
+    /// assert(stereo.converted(toChannels: 3).samples == [1, 0, 0, 0.5, 0.5, 0])
+    /// ```
+    public fn converted(toChannels wanted: Int) -> AudioBuffer {
+        precondition(wanted > 0, "AudioBuffer.converted: \(wanted) channels")
+        if wanted == channels {
+            return self
+        }
+
+        if wanted == 1 && channels > 2 && channels <= Speaker.most {
+            return converted(toChannels: 2).converted(toChannels: 1)
+        }
+
+        let gains = AudioBuffer.gains(from: channels, to: wanted)
+        let frames = frameCount
+        var target = F32[](repeating: 0, count: frames * wanted)
+        for to in 0..<wanted {
+            for from in 0..<channels {
+                let gain = gains[to * channels + from]
+                if gain == 0 {
+                    continue
+                }
+
+                for frame in 0..<frames {
+                    target[frame * wanted + to] += samples[frame * channels + from] * gain
+                }
+            }
+        }
+
+        return AudioBuffer(samples: target, channels: wanted, sampleRate: sampleRate)
+    }
+
+    // What of each channel given goes into each one wanted, the given ones of
+    // the first wanted first.
+    static fn gains(from given: Int, to wanted: Int) -> F32[] {
+        if given == 1 || wanted == 1 {
+            return F32[](repeating: 1 / F32(given), count: given * wanted)
+        }
+
+        var gains = F32[](repeating: 0, count: given * wanted)
+        if given > Speaker.most || wanted > Speaker.most {
+            for channel in 0..<given.min(other: wanted) {
+                gains[channel * given + channel] = 1
+            }
+
+            return gains
+        }
+
+        let there = Speaker.of(wanted)
+        for (channel, speaker) in Speaker.of(given).enumerated() {
+            for (place, gain) in speaker.places(in: there) {
+                gains[there.firstIndex(of: place)! * given + channel] = gain
+            }
+        }
+
+        var most: F32 = 1
+        for to in 0..<wanted {
+            var sum: F32 = 0
+            for from in 0..<given {
+                sum += gains[to * given + from]
+            }
+
+            most = most.max(other: sum)
+        }
+
+        return gains.map { $0 / most }.toArray()
+    }
+}
+
+// What a channel is for, in a file of so many.
+@derive(Equatable)
+enum Speaker {
+    Left
+    Right
+    Center
+    Low
+    BackLeft
+    BackRight
+    BackCenter
+    SideLeft
+    SideRight
+
+    static var most: Int => 8
+
+    // The channels of a WAV or a FLAC file of 2 to 8.
+    static fn of(_ channels: Int) -> Speaker[] {
+        match channels {
+            case 2  => return [.Left, .Right]
+            case 3  => return [.Left, .Right, .Center]
+            case 4  => return [.Left, .Right, .BackLeft, .BackRight]
+            case 5  => return [.Left, .Right, .Center, .BackLeft, .BackRight]
+            case 6  => return [.Left, .Right, .Center, .Low, .BackLeft, .BackRight]
+            case 7  => return [.Left, .Right, .Center, .Low, .BackCenter, .SideLeft, .SideRight]
+            default => return [.Left, .Right, .Center, .Low, .BackLeft, .BackRight, .SideLeft, .SideRight]
+        }
+    }
+
+    // Where it is heard among these, and how loud.
+    fn places(in there: Speaker[]) -> (Speaker, F32)[] {
+        if there.contains(self) {
+            return [(self, 1)]
+        }
+
+        let half = F32(0.5).squareRoot()
+        match self {
+            case .Center     => return [(.Left, half), (.Right, half)]
+            case .BackLeft   => return [there.contains(.SideLeft) ? (.SideLeft, 1) : (.Left, half)]
+            case .BackRight  => return [there.contains(.SideRight) ? (.SideRight, 1) : (.Right, half)]
+            case .SideLeft   => return [there.contains(.BackLeft) ? (.BackLeft, 1) : (.Left, half)]
+            case .SideRight  => return [there.contains(.BackRight) ? (.BackRight, 1) : (.Right, half)]
+            case .BackCenter => return there.contains(.BackLeft) ? [(.BackLeft, half), (.BackRight, half)] : [(.Left, 0.5), (.Right, 0.5)]
+            default          => return []
+        }
+    }
+}

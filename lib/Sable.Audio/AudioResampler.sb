@@ -1,0 +1,226 @@
+module Sable.Audio
+
+import Sable.Math
+
+/// Resamples a stream piece by piece, as it is recorded, decoded or
+/// received: pieces of any length come out as the same samples as
+/// `AudioBuffer.resampled` makes of the whole at once, with no seam between
+/// them. It keeps its filter, and the last frames of the input that the
+/// samples to come reach back to.
+///
+/// What a piece gives is what can be said by then: a sample needs the input
+/// that the filter reaches after it, `quality` frames, or that many of the
+/// output where its rate is the lower. `finish` gives the rest, as if silence
+/// followed.
+///
+/// ```sable
+/// let whole = AudioBuffer.tone(frequency: 440, seconds: 0.1, sampleRate: 48000)
+/// var resampler = AudioResampler(from: 48000, to: 16000, channels: 1)
+/// var samples: F32[] = []
+/// for start in stride(from: 0, to: whole.frameCount, by: 480) {
+///     samples.append(contentsOf: resampler.process(whole.samples[start..<start + 480]))
+/// }
+///
+/// samples.append(contentsOf: resampler.finish())
+/// assert(samples == whole.resampled(to: 16000).samples)
+/// ```
+public struct AudioResampler {
+    /// Frames a second of what it is given.
+    public let inputRate: Int
+
+    /// Frames a second of what it gives.
+    public let outputRate: Int
+
+    /// How many channels each frame has.
+    public let channels: Int
+
+    // The two rates in their lowest terms: output frame j is at the input's
+    // j * down / up, so it falls in one of `up` places between two frames.
+    let up: Int
+    let down: Int
+
+    // How many input frames the filter reaches each side of an output frame.
+    let reach: Int
+
+    // The kernel's points to an input frame.
+    let steps: F64
+
+    // The kernel, and the weights of each place, where there are not too many
+    // places to keep them: `reach * 2` for each, adding up to one.
+    let kernel: F64[]
+    var weights: F64[]
+    let keepsWeights: Bool
+
+    // The input still needed, its first frame `first` of the whole input,
+    // from silence of `reach` frames on.
+    var held: F32[] = []
+    var first: Int = 0
+    var given: Int = 0
+    var made: Int = 0
+
+    /// A resampler from one rate to another, of frames of so many channels.
+    /// `quality` is how many zero crossings of the sinc the filter reaches
+    /// each side (from 2 to 64), as `AudioBuffer.resampled` says.
+    public init(from inputRate: Int, to outputRate: Int, channels: Int, quality: Int = 16) {
+        precondition(inputRate > 0 && outputRate > 0, "AudioResampler: a rate of \(inputRate > 0 ? outputRate : inputRate)")
+        precondition(channels > 0, "AudioResampler: \(channels) channels")
+        precondition(quality >= 2 && quality <= 64, "AudioResampler: a quality of \(quality)")
+        self.inputRate = inputRate
+        self.outputRate = outputRate
+        self.channels = channels
+        let common = gcd(inputRate, outputRate)
+        up = outputRate / common
+        down = inputRate / common
+
+        // The filter is cut off at the lower rate's Nyquist frequency, so its
+        // crossings are that much further apart in the input.
+        reach = down > up ? (quality * down + up - 1) / up : quality
+        steps = F64(AudioResampler.kernelSteps) * (down > up ? F64(up) / F64(down) : 1)
+        kernel = AudioResampler.sinc(quality)
+        weights = F64[](repeating: 0, count: reach * 2)
+        keepsWeights = up <= AudioResampler.mostWeights / (reach * 2)
+        if keepsWeights {
+            weights = F64[](repeating: 0, count: up * reach * 2)
+            for place in 0..<up {
+                weigh(place, at: place * reach * 2)
+            }
+        }
+
+        restart()
+    }
+
+    /// The samples that can be made now that these, whole frames that follow
+    /// those given before, have come: none, where they are too few.
+    public mutating fn process(_ samples: F32[:]) -> F32[] {
+        var target: F32[] = []
+        process(samples, into: &target)
+        return target
+    }
+
+    /// The samples left, with silence after the input: with those before,
+    /// `outputRate / inputRate` as many frames as were given, to the nearest.
+    /// It then starts on another stream.
+    public mutating fn finish() -> F32[] {
+        var target: F32[] = []
+        finish(into: &target)
+        return target
+    }
+
+    mutating fn process(_ samples: F32[:], into target: inout F32[]) {
+        precondition(samples.count % channels == 0, "AudioResampler.process: \(samples.count) samples are not frames of \(channels)")
+        if up == down {
+            target.append(contentsOf: samples)
+            return
+        }
+
+        held.append(contentsOf: samples)
+        given += samples.count / channels
+
+        // Frame j reaches the input's j * down / up + reach.
+        let ready = given - reach
+        make(ready > 0 ? (ready * up + down - 1) / down : 0, &target)
+
+        // What no frame to come reaches back to goes.
+        let needed = made * down / up - reach + 1
+        if needed > first {
+            held.replaceSubrange(0..<(needed - first) * channels, with: [])
+            first = needed
+        }
+    }
+
+    mutating fn finish(into target: inout F32[]) {
+        if up == down {
+            return
+        }
+
+        // The last frame falls up to half an output frame past the input.
+        held.append(repeating: 0, count: reach * 2 * channels)
+        make((given * up * 2 + down) / (down * 2), &target)
+        restart()
+    }
+
+    mutating fn restart() {
+        held.removeAll()
+        held.append(repeating: 0, count: reach * channels)
+        first = -reach
+        given = 0
+        made = 0
+    }
+
+    // The frames up to `end`, for which all that they reach is held.
+    mutating fn make(_ end: Int, _ target: inout F32[]) {
+        let count = reach * 2
+        while made < end {
+            let place = made * down % up
+            let from = (made * down / up - reach + 1 - first) * channels
+            let row = keepsWeights ? place * count : 0
+            if !keepsWeights {
+                weigh(place, at: 0)
+            }
+
+            for channel in 0..<channels {
+                target.append(AudioResampler.weighted(held, from + channel, channels, weights, row, count))
+            }
+
+            made += 1
+        }
+    }
+
+    // `count` samples, `step` apart, each by its weight, added up.
+    static fn weighted(_ samples: F32[:], _ from: Int, _ step: Int, _ weights: F64[:], _ row: Int, _ count: Int) -> F32 {
+        var sum: F64 = 0
+        for i in 0..<count {
+            sum += weights[row + i] * F64(samples[from + i * step])
+        }
+
+        return F32(sum)
+    }
+
+    // The weights of the input frames around an output frame at a place, from
+    // `reach - 1` before the one it is at or after to `reach` past that: the
+    // kernel at the distance of each, by linear interpolation, over their sum.
+    mutating fn weigh(_ place: Int, at row: Int) {
+        let offset = F64(place) / F64(up)
+        var total: F64 = 0
+        for i in 0..<reach * 2 {
+            let position = (F64(i - reach + 1) - offset).abs() * steps
+            let index = Int(position)
+            var weight: F64 = 0
+            if index + 1 < kernel.count {
+                weight = kernel[index] + (kernel[index + 1] - kernel[index]) * (position - F64(index))
+            }
+
+            weights[row + i] = weight
+            total += weight
+        }
+
+        for i in 0..<reach * 2 {
+            weights[row + i] = weights[row + i] / total
+        }
+    }
+
+    // Points of the kernel a zero crossing of the sinc.
+    static var kernelSteps: Int => 512
+
+    // The most weights that are kept, 256 KiB of them.
+    static var mostWeights: Int => 32768
+
+    // The kernel from distance 0 out, `kernelSteps` points to a zero
+    // crossing of the cut-off sinc, Blackman-windowed.
+    static fn sinc(_ crossings: Int) -> F64[] {
+        let count = crossings * AudioResampler.kernelSteps + 2
+        var table = F64[](repeating: 0, count: count)
+        for i in 0..<count {
+            let x = F64(i) / F64(AudioResampler.kernelSteps)
+            if x >= F64(crossings) {
+                continue
+            }
+
+            let sinc = i == 0 ? 1.0 : F64.sin(F64.pi * x) / (F64.pi * x)
+            let w = 0.42 + 0.5 * F64.cos(F64.pi * x / F64(crossings)) + 0.08 * F64.cos(2 * F64.pi * x / F64(crossings))
+            table[i] = sinc * w
+        }
+
+        return table
+    }
+}

@@ -34,6 +34,7 @@ struct Voice {
     var looping: Bool
     var generation: Int
     var playing: Bool
+    var paused: Bool
 }
 
 /// Sounds played together into one stream of frames, as a game plays its
@@ -43,7 +44,7 @@ struct Voice {
 /// voices are made up front; `play` finds none free when all are playing.
 ///
 /// A sound plays at the mixer's rate (AudioBuffer.resampled brings it to
-/// it) and has the mixer's channels or one; a mono sound into a stereo
+/// it) and has the mixer's channels or one (AudioBuffer.converted); a mono sound into a stereo
 /// mixer is panned, by equal power, and into any other copied to every
 /// channel. A mixer is used from one thread at a time.
 ///
@@ -85,36 +86,37 @@ public final class AudioMixer {
         silent = AudioBuffer(silence: 0, channels: 1, sampleRate: sampleRate)
         var made: Voice[] = []
         for _ in 0..<voices {
-            made.append(Voice(sound: silent, position: 0, left: 1, right: 1, gain: 1, looping: false, generation: 0, playing: false))
+            made.append(Voice(sound: silent, position: 0, left: 1, right: 1, gain: 1, looping: false, generation: 0, playing: false, paused: false))
         }
 
         self.voices = made
     }
 
     /// Starts a sound: at `gain`, `pan` from -1 (left) to 1 (right) where
-    /// the sound is mono and the mixer stereo, and over again at its end if
-    /// `looping`. The voice, or none if every voice is playing. Lets go of
+    /// the sound is mono and the mixer stereo, `from` a frame of it, and over
+    /// again from its first at its end if `looping`. The voice, or none if every voice is playing. Lets go of
     /// the sounds that have ended.
-    public fn play(_ sound: AudioBuffer, gain: F32 = 1, pan: F32 = 0, looping: Bool = false) -> VoiceId? {
+    public fn play(_ sound: AudioBuffer, gain: F32 = 1, pan: F32 = 0, from start: Int = 0, looping: Bool = false) -> VoiceId? {
         precondition(sound.sampleRate == sampleRate, "AudioMixer.play: a sound at \(sound.sampleRate) for a mixer at \(sampleRate)")
         precondition(sound.channels == 1 || sound.channels == channels, "AudioMixer.play: a sound of \(sound.channels) channels for a mixer of \(channels)")
+        precondition(start >= 0 && start <= sound.frameCount, "AudioMixer.play: from frame \(start) of \(sound.frameCount)")
         for slot in 0..<voices.count where !voices[slot].playing {
             voices[slot].sound = silent
         }
 
         for slot in 0..<voices.count {
             if !voices[slot].playing {
-                let angle = F64((pan.clamped(to: -1...1) + 1)) * F64.pi / 4
-                let panned = sound.channels == 1 && channels == 2
+                let (left, right) = panned(sound, pan)
                 voices[slot] = Voice(
                     sound: sound,
-                    position: 0,
-                    left: panned ? F32(F64.cos(angle)) : 1,
-                    right: panned ? F32(F64.sin(angle)) : 1,
+                    position: start,
+                    left: left,
+                    right: right,
                     gain: gain,
                     looping: looping,
                     generation: VoiceId.started.add(1) + 1,
-                    playing: sound.frameCount > 0,
+                    playing: looping ? sound.frameCount > 0 : start < sound.frameCount,
+                    paused: false,
                 )
                 return VoiceId(slot: slot, generation: voices[slot].generation)
             }
@@ -123,7 +125,18 @@ public final class AudioMixer {
         return none
     }
 
-    /// Whether the voice is still playing.
+    // What of the sound goes left and right.
+    fn panned(_ sound: AudioBuffer, _ pan: F32) -> (F32, F32) {
+        if sound.channels != 1 || channels != 2 {
+            return (1, 1)
+        }
+
+        let angle = F64((pan.clamped(to: -1...1) + 1)) * F64.pi / 4
+        return (F32(F64.cos(angle)), F32(F64.sin(angle)))
+    }
+
+    /// Whether the voice is still playing. One that is paused is: it has yet
+    /// to end, and keeps its place among the mixer's voices.
     public fn isPlaying(_ voice: VoiceId) -> Bool {
         return voice.slot < voices.count && voices[voice.slot].playing && voices[voice.slot].generation == voice.generation
     }
@@ -152,7 +165,60 @@ public final class AudioMixer {
         }
     }
 
-    /// How many voices are playing.
+    /// Changes the pan of a voice playing, from -1 (left) to 1 (right), where
+    /// its sound is mono and the mixer stereo; of any other it changes
+    /// nothing.
+    ///
+    /// ```sable
+    /// let mixer = AudioMixer(channels: 2, sampleRate: 8000)
+    /// let hum = mixer.play(AudioBuffer(samples: [1, 1], channels: 1, sampleRate: 8000), pan: 1)!
+    /// mixer.setPan(-1, of: hum)
+    /// var target = F32[](repeating: 0, count: 2)
+    /// mixer.render(into: &target[0..<target.count])
+    /// assert(target == [1, 0])
+    /// ```
+    public fn setPan(_ pan: F32, of voice: VoiceId) {
+        if isPlaying(voice) {
+            let (left, right) = panned(voices[voice.slot].sound, pan)
+            voices[voice.slot].left = left
+            voices[voice.slot].right = right
+        }
+    }
+
+    /// Holds a voice playing where it is, silent, until `resume`.
+    ///
+    /// ```sable
+    /// let mixer = AudioMixer(channels: 1, sampleRate: 8000)
+    /// let count = mixer.play(AudioBuffer(samples: [1, 2, 3], channels: 1, sampleRate: 8000))!
+    /// var target = F32[](repeating: 0, count: 2)
+    /// mixer.render(into: &target[0..<target.count])
+    /// mixer.pause(count)
+    /// mixer.render(into: &target[0..<target.count])
+    /// assert(target == [0, 0] && mixer.position(of: count) == 2)
+    /// mixer.resume(count)
+    /// mixer.render(into: &target[0..<target.count])
+    /// assert(target == [3, 0] && mixer.position(of: count) == none)
+    /// ```
+    public fn pause(_ voice: VoiceId) {
+        if isPlaying(voice) {
+            voices[voice.slot].paused = true
+        }
+    }
+
+    /// Lets a paused voice go on from where it is.
+    public fn resume(_ voice: VoiceId) {
+        if isPlaying(voice) {
+            voices[voice.slot].paused = false
+        }
+    }
+
+    /// The frame of its sound that a voice plays next; none once it has
+    /// ended.
+    public fn position(of voice: VoiceId) -> Int? {
+        return isPlaying(voice) ? voices[voice.slot].position : none
+    }
+
+    /// How many voices are playing, the paused among them.
     public var playingCount: Int {
         get {
             var count = 0
@@ -180,7 +246,7 @@ public final class AudioMixer {
         }
 
         for slot in 0..<voices.count {
-            if voices[slot].playing {
+            if voices[slot].playing && !voices[slot].paused {
                 mix(slot, &target, frames)
             }
         }

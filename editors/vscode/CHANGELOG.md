@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Debugging a test leaves nothing in the temporary directory: its harness is removed when the last
+  session has ended.
 - The `$sable-test` problem matcher finds a failed test whose argument has a space in it, `each("a b")`.
 - `;` ends a word: a double click on `total` in `var total;` selects the name alone.
 - **Choose What the Package Is Analyzed For…** offers every system `#if os(...)` knows, iOS, Android

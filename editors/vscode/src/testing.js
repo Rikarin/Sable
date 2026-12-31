@@ -289,6 +289,8 @@ function selectedTests(packages, request) {
  */
 async function debugTests(controller, packages, request, token) {
   const run = controller.createTestRun(request);
+  /** Where the harnesses are. @type {string[]} */
+  const directories = [];
   try {
     for (const [root, tests] of selectedTests(packages, request)) {
       if (token.isCancellationRequested) {
@@ -299,7 +301,9 @@ async function debugTests(controller, packages, request, token) {
         continue;
       }
 
-      const harness = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "sable-debug-")), "harness");
+      const directory = fs.mkdtempSync(path.join(os.tmpdir(), "sable-debug-"));
+      directories.push(directory);
+      const harness = path.join(directory, "harness");
       run.appendOutput(`Building the tests of ${root} with debug information...\r\n`);
       const built = await sable.run(["test", "-g", "--output", harness], { cwd: root, token });
       if (token.isCancellationRequested) {
@@ -332,6 +336,20 @@ async function debugTests(controller, packages, request, token) {
     }
   } finally {
     run.end();
+    await Promise.all(directories.map(discard));
+  }
+}
+
+/**
+ * Removes a directory of ours. Windows holds a program's file for a moment
+ * after it has ended, so it is tried again for some seconds, then left.
+ * @param {string} directory
+ */
+async function discard(directory) {
+  try {
+    await fs.promises.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  } catch (error) {
+    sable.channel().appendLine(`'${directory}' was not removed: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 

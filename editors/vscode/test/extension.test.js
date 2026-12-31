@@ -1321,7 +1321,7 @@ test("the Test Explorer debugs a test in a harness built with debug information"
   assert.equal(configuration.type, "sable");
   assert.deepEqual(configuration.args, ["--run-test", "Demo.fails"]);
   assert.equal(configuration.cwd, root);
-  assert.equal(fs.readFileSync(configuration.program, "utf8"), "harness\n");
+  assert.equal(path.basename(configuration.program), "harness");
   const run = controller.runs[0];
   assert.ok(run.ended);
   assert.deepEqual(run.events.map((e) => e.event), ["started", "skipped"]);
@@ -1695,13 +1695,27 @@ test("debugging the tests of several packages passes one without tests by", asyn
   const root = tree({ "a/package.sb": PACKAGE, "b/package.sb": PACKAGE });
   debuggable(path.join(root, "a"), []);
   debuggable(path.join(root, "b"), ["T.one", "T.two"]);
-  const { modules, recorded } = load({ folders: [root], settings: { "sable.path": process.execPath } });
+  /** Whether the harness is there as each session begins. */
+  const there = [];
+  /** @type {any} */
+  const world = { folders: [root], settings: { "sable.path": process.execPath } };
+  const { modules, recorded, vscode } = load(world);
+  world.debugging = (session, start) => {
+    there.push(fs.existsSync(session.configuration.program));
+    start();
+    setImmediate(() => vscode.debug.stopDebugging(session));
+    return true;
+  };
   modules.testing.register(context(root));
   const [controller] = recorded.controllers;
   await controller.resolveHandler(undefined);
   await controller.profiles.find((p) => p.kind === 2).handler({ include: undefined, exclude: [] }, cancellation().token);
   assert.deepEqual(recorded.started.map((s) => s.configuration.args[1]), ["T.one", "T.two"]);
   assert.ok(controller.runs[0].ended);
+
+  // It is gone with its directory once the last session has ended.
+  assert.deepEqual(there, [true, true]);
+  assert.equal(fs.existsSync(path.dirname(recorded.started[0].configuration.program)), false);
 });
 
 test("Stop ends the debug session of a test, and the run", async () => {

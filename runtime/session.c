@@ -316,7 +316,7 @@ static void session_task_trapped(SableTask *task, SableArray *lines) {
     }
 
     SableString **given = (SableString **)lines->elements;
-    fprintf(stderr, "a task an earlier entry left running trapped: %.*s\n", (int)given[0]->length, given[0]->bytes);
+    print_trap_message("a task an earlier entry left running trapped: ", given[0]->bytes, (int)given[0]->length);
     fflush(stderr);
     sable_release(lines);
 }

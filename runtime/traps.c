@@ -52,10 +52,17 @@ __attribute__((noinline)) static void print_backtrace(int own) {
     print_task_backtrace();
 }
 
+// A line of a trap's report: all of the message, a NUL in it too.
+static void print_trap_message(const char *before, const char *message, int message_length) {
+    fputs(before, stderr);
+    fwrite(message, 1, (size_t)message_length, stderr);
+    fputc('\n', stderr);
+}
+
 // The trap as it is said with no panic hook: the message, and the place
 // on the next line.
 static void print_trap(const char *message, int message_length, const char *site) {
-    fprintf(stderr, "fatal error: %.*s\n", message_length, message);
+    print_trap_message("fatal error: ", message, message_length);
     if (site != NULL) {
         fprintf(stderr, "  at %s\n", site);
     }
@@ -300,7 +307,7 @@ _Noreturn static void trap_second(const char *message, int message_length, const
         }
 
         print_trap(first_message, first_length, first_site);
-        fprintf(stderr, "fatal error: another thread trapped while the panic hook ran: %.*s\n", message_length, message);
+        print_trap_message("fatal error: another thread trapped while the panic hook ran: ", message, message_length);
         if (site != NULL) {
             fprintf(stderr, "  at %s\n", site);
         }
@@ -316,17 +323,17 @@ _Noreturn static void trap_second(const char *message, int message_length, const
 //
 // One that can be caught ('catchable') goes back to Task.catchingPanic's
 // call, if the thread is in one it can go back to (catch_trap), and is not
-// said. Under WASI, where there is no going back, it is said as ever, and
+// said. In the hook, only a call the hook made catches. Under WASI, where there is no going back, it is said as ever, and
 // that it was not caught.
 __attribute__((noinline)) _Noreturn static void trap_report(const char *message, int message_length, const char *site, int own, int status, bool catchable) {
-    if (catchable && !trap_reporting) {
+    if (catchable) {
         catch_trap(message, message_length, site, own);
     }
 
     fflush(stdout);
     if (trap_reporting) {
         print_trap(first_message, first_length, first_site);
-        fprintf(stderr, "fatal error: the panic hook trapped: %.*s\n", message_length, message);
+        print_trap_message("fatal error: the panic hook trapped: ", message, message_length);
         if (site != NULL) {
             fprintf(stderr, "  at %s\n", site);
         }
@@ -339,6 +346,8 @@ __attribute__((noinline)) _Noreturn static void trap_report(const char *message,
     }
 
     terminal_restore();
+    bool uncaught = !SABLE_CAN_JUMP && catchable && panic_catches != NULL;
+    panic_catches = NULL;
     trap_reporting = true;
     first_message = message;
     first_length = message_length;
@@ -351,7 +360,7 @@ __attribute__((noinline)) _Noreturn static void trap_report(const char *message,
         print_backtrace(own);
     }
 
-    if (!SABLE_CAN_JUMP && catchable && panic_catches != NULL) {
+    if (uncaught) {
         fprintf(stderr, "note: not caught: Task.catchingPanic is unsupported under WASI\n");
     }
 

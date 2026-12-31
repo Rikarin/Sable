@@ -298,14 +298,20 @@ test("a new signature is asked for, with what a new name was or is given, and se
 });
 
 test("where a declaration is moved to is asked for: a file there is, or a new one", async () => {
-  const folder = tree({ "src/a.sb": "module A", "src/b.sb": "module A" });
+  const folder = tree({
+    "package.sb": PACKAGE, "workspace.sb": "", "src/a.sb": "module A", "src/b.sb": "module A",
+    "target/made.sb": "", "vendor/x/src/lib.sb": "", "node_modules/y/z.sb": "",
+  });
   /** @type {any} */
   const world = { folders: [folder] };
   const { modules, recorded } = load(world);
   await modules.extension.activate(context(os.tmpdir()));
   const a = path.join(folder, "src", "a.sb");
   const asked = { uri: require("url").pathToFileURL(a).toString(), range: {}, id: "move" };
-  world.pick = async (items) => items.find((i) => i.label.endsWith("b.sb"));
+  world.pick = async (items) => {
+    assert.deepEqual(items.map((i) => i.file), ["", path.join(folder, "src", "b.sb")], "no manifest, and nothing that is built or another's");
+    return items.find((i) => i.label.endsWith("b.sb"));
+  };
   await recorded.commands.get("sable.moveDeclaration")(asked);
   world.pick = async (items) => items.find((i) => i.file === "");
   world.input = async () => "c.sb";

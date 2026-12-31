@@ -43,6 +43,10 @@ class Uri {
 
   static parse(text) {
     const url = new URL(text);
+    if (process.platform === "win32" && /^file:\/\/\/[a-z]:/i.test(text)) {
+      return Uri.file(require("url").fileURLToPath(url));
+    }
+
     return new Uri(url.protocol.replace(/:$/, ""), decodeURIComponent(url.pathname));
   }
 
@@ -339,7 +343,8 @@ function create(world = {}) {
       // Only the globs the extension uses: every package manifest, and with workspace.sb; every source.
       const all = glob === "**/*.sb";
       const names = all ? [] : { "**/package.sb": ["package.sb"], "**/{package.sb,workspace.sb}": ["package.sb", "workspace.sb"] }[glob];
-      if (!names || !exclude.includes("target")) {
+      const excluded = /^\*\*\/\{?([^{}/]+)\}?\/\*\*$/.exec(exclude)?.[1].split(",");
+      if (!names || !excluded) {
         throw new Error(`the mock does not know the glob ${glob}`);
       }
 
@@ -348,7 +353,7 @@ function create(world = {}) {
         for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
           const full = path.join(directory, entry.name);
           if (entry.isDirectory()) {
-            if (!["target", "vendor", "node_modules", ".git"].includes(entry.name)) {
+            if (!excluded.includes(entry.name)) {
               walk(full);
             }
           } else if (names.includes(entry.name) || (all && entry.name.endsWith(".sb"))) {

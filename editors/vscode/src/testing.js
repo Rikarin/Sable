@@ -197,7 +197,7 @@ function register(context) {
   }
 
   async function discoverAll() {
-    const manifests = await vscode.workspace.findFiles(sable.MANIFEST_GLOB, "**/{target,vendor,node_modules,.git}/**");
+    const manifests = await vscode.workspace.findFiles(sable.MANIFEST_GLOB, sable.EXCLUDE_GLOB);
     const roots = manifests.map((m) => m.fsPath).filter(sable.isPackage).map((m) => path.dirname(m));
     for (const [root, item] of packages) {
       if (!roots.includes(root)) {

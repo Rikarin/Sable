@@ -210,6 +210,9 @@ const MANIFESTS = ["package.sb"];
 /** A glob for every package manifest in the workspace. */
 const MANIFEST_GLOB = "**/package.sb";
 
+/** A glob for what is no source of the workspace's: what is built, and other people's packages. */
+const EXCLUDE_GLOB = "**/{target,vendor,node_modules,.git}/**";
+
 /**
  * The package manifest in a directory, if it has one.
  * @param {string} directory
@@ -380,4 +383,4 @@ function packageName(root) {
   return declaredName(root)?.split("/").pop();
 }
 
-module.exports = { binary, notFound, folderOf, channel, logged, run, stream, packageRoot, packageName, declaredName, isPackage, manifestIn, tree, samePath, binaryFor, pathRoot, MANIFEST_GLOB };
+module.exports = { binary, notFound, folderOf, channel, logged, run, stream, packageRoot, packageName, declaredName, isPackage, manifestIn, tree, samePath, binaryFor, pathRoot, MANIFEST_GLOB, EXCLUDE_GLOB };

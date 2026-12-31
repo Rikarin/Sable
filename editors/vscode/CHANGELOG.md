@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Move the declaration** offers the workspace's sources alone: no manifest, and nothing under `vendor/` or
+  `node_modules/`.
 - **New Package…** takes a name with an organization, `org/name`.
 - **Collect Logs** writes every `sable.*` setting there is.
 - A long trace in the **Sable** output no longer holds up the other extensions: what Collect Logs keeps is cut

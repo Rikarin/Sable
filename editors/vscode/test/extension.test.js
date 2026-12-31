@@ -2219,3 +2219,25 @@ test("the Test Explorer follows the disk: a package or a file made, changed or g
   recorded.setFolders([at("three"), at("one")]);
   await until(() => shown() === "one:a2 one:c three:a");
 });
+
+test("nothing runs in a folder that is not trusted, and all of it once it is", async () => {
+  const root = tree({ "package.sb": PACKAGE, "src/main.sb": MAIN });
+  const calls = answering(root, { tree: 'console.log("{}");', test: "" });
+  const { modules, recorded } = load({ folders: [root], settings: { "sable.path": process.execPath }, untrusted: true });
+  await modules.extension.activate(context(root));
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.deepEqual(calls(), []);
+  assert.deepEqual([recorded.clients.length, recorded.controllers.length, recorded.taskProviders.size, recorded.commands.size, recorded.watchers.length], [0, 0, 0, 0, 0]);
+  await modules.extension.deactivate();
+
+  await recorded.trust();
+  await until(() => modules.client.running() && calls().length > 0);
+  assert.equal(recorded.clients.length, 1);
+  assert.equal(recorded.controllers.length, 1);
+  assert.ok(recorded.commands.has("sable.run"));
+
+  // Without it declared, VS Code turns the whole extension off there, the grammar too.
+  const { untrustedWorkspaces } = manifest.capabilities;
+  assert.equal(untrustedWorkspaces.supported, "limited");
+  assert.deepEqual(untrustedWorkspaces.restrictedConfigurations, ["sable.path"]);
+});

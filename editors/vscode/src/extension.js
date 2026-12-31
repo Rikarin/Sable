@@ -16,8 +16,22 @@ const build = require("./build");
 const logs = require("./logs");
 const packages = require("./packages");
 
-/** @param {vscode.ExtensionContext} context */
+/**
+ * In a folder that is not trusted nothing is started, and nothing is there
+ * that could run sable, which evaluates manifests and builds generators: the
+ * grammar and the snippets need no code. All of it comes with the trust.
+ * @param {vscode.ExtensionContext} context
+ */
 function activate(context) {
+  if (vscode.workspace.isTrusted) {
+    begin(context);
+  } else {
+    context.subscriptions.push(vscode.workspace.onDidGrantWorkspaceTrust(() => begin(context)));
+  }
+}
+
+/** @param {vscode.ExtensionContext} context */
+function begin(context) {
   commands.register(context);
   tasks.register(context);
   testing.register(context);

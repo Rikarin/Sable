@@ -301,6 +301,12 @@ function create(world = {}) {
     changeListeners: new EventEmitter(),
     editorListeners: new EventEmitter(),
     folderListeners: new EventEmitter(),
+    trustListeners: new EventEmitter(),
+    // The user trusts the workspace, which `world.untrusted` says they do not yet.
+    trust: () => {
+      workspace.isTrusted = true;
+      return recorded.trustListeners.fire();
+    },
     // Opens or closes folders, as the user does, and says so.
     setFolders: (paths) => {
       folders.splice(0, folders.length, ...paths.map(folderAt));
@@ -339,6 +345,8 @@ function create(world = {}) {
 
   const workspace = {
     workspaceFolders: folders.length > 0 ? folders : undefined,
+    isTrusted: !world.untrusted,
+    onDidGrantWorkspaceTrust: recorded.trustListeners.event,
     getWorkspaceFolder(uri) {
       // The deepest folder holding it, as VS Code answers.
       return folders

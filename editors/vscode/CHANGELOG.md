@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- In a folder that is not trusted Sable files are highlighted and the snippets work; `sable` is not run
+  there until the folder is trusted.
 - The Test Explorer follows the disk: a package or a test file made, changed, moved or deleted outside the
   editor, and a folder opened or closed.
 - `/** */` and `//!` are colored as the documentation they are, a line of `////` as a comment, and the code

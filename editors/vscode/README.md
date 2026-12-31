@@ -93,6 +93,10 @@ through `sable` too.
   [LLDB DAP](https://marketplace.visualstudio.com/items?itemName=llvm-vs-code-extensions.lldb-dap)
   (preferred) or [CodeLLDB](https://marketplace.visualstudio.com/items?itemName=vadimcn.vscode-lldb).
 
+In a folder that is not trusted (VS Code's Restricted Mode) there are highlighting and snippets only:
+`sable` evaluates manifests and builds generators, so it is not run there. The rest comes as soon as
+the folder is trusted.
+
 ## Debugging
 
 Press F5 in a `.sb` file with no `launch.json`. The extension debugs the package the file is in, or

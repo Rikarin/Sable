@@ -11,6 +11,7 @@ a branch's commits; what tools/conformance/grpc/run.py makes of a client that en
 tools/conformance/otel/run.py reads of a collector's log; what
 tools/conformance/http/run.py makes of a report with nothing in it;
 what tools/conformance/compression/run.py makes of a compressor that fails, and
+of a file whose bytes no command says, and
 the conformance scripts of data that is not there;
 what tools/bench/compare.py makes of a time the system measures as 0, and what
 fails its comparison with a base; where tools/bench/arc_overhead.py finds
@@ -888,6 +889,58 @@ class ACompressorThatFailsAtOneLevel(unittest.TestCase):
         self.assertEqual(self.tallied(None), [[10, 0], [10, 0]])
         self.assertEqual(self.tallied(5), [[9, 1], [10, 0]])
         self.assertEqual(self.tallied(0), [[9, 1], [10, 0]])
+
+
+class BytesThatWereNotCompared(unittest.TestCase):
+    """#6081: conformance/compression/run.py counted a file as passed that was
+    read, though no command said what it holds."""
+
+    CODE = "import gzip, sys; data = gzip.decompress(open(sys.argv[1], 'rb').read()); sys.exit(1) if data == b'refused' else sys.stdout.buffer.write(data)"
+
+    def tallied(self, commands, wrong=()):
+        """The counts, by part, of zstd's and xz's files, here gzip's under
+        those names: with these commands there, and the files of `wrong` read
+        by Sable as something else."""
+        script = load("conformance/compression/run.py")
+
+        def question(asked, codec, source, target, level=None):
+            if asked == "dictionary":
+                return "1"
+            data = pathlib.Path(source).read_bytes()
+            data = gzip.compress(data) if asked == "compress" else gzip.decompress(data)
+            pathlib.Path(target).write_bytes(b"something else" if pathlib.Path(source).name in wrong else data)
+            return str(len(data))
+
+        tally = script.Tally()
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            contextlib.redirect_stdout(io.StringIO()),
+            mock.patch.object(script, "LEVELS", {"zstd": range(1, 3)}),
+            mock.patch.object(script, "READERS", {codec: [sys.executable, "-I", "-c", self.CODE] for codec in ("zstd", "xz", "lzma", "lzip")}),
+            mock.patch.object(script.shutil, "which", lambda name: name if name in commands else None),
+        ):
+            data = pathlib.Path(directory)
+            for name, holds in (("zstd/tests/golden-decompression/a.zst", b"a"), ("zstd/tests/golden-dictionaries/d", b"d"), ("xz/tests/files/good-a.xz", b"a"),
+                                ("xz/tests/files/good-b.xz", b"refused"), ("xz/tests/files/good-a.lzma", b"a"), ("xz/tests/files/good-a.lz", b"a")):
+                (data / name).parent.mkdir(parents=True, exist_ok=True)
+                (data / name).write_bytes(gzip.compress(holds))
+            (data / "zstd/tests/golden-decompression-errors").mkdir()
+            (data / "zstd/tests/golden-compression").mkdir()
+            script.check_zstd(question, data, tally, data)
+            script.check_xz(question, data, tally, data)
+        return {part: (passed, failed, sum(skipped.values())) for part, (passed, failed, skipped) in tally.parts.items()}, tally
+
+    def test_with_no_command_a_file_read_is_a_skip_that_says_so(self):
+        counts, tally = self.tallied(())
+        self.assertEqual(counts, {"zstd frames": (0, 0, 1), "xz good files": (0, 0, 2), "lzma good files": (0, 0, 1), "lzip good files": (0, 0, 1)})
+        self.assertEqual(list(tally.part("lzip good files")[2]), ["read, its bytes not compared: no lzip command"])
+
+    def test_a_command_says_what_a_file_holds(self):
+        counts, tally = self.tallied(("zstd", "xz", "lzip"))
+        self.assertEqual(counts, {"zstd frames": (1, 0, 0), "xz good files": (1, 0, 1), "lzma good files": (1, 0, 0), "lzip good files": (1, 0, 0)})
+        self.assertEqual(list(tally.part("xz good files")[2]), ["read, its bytes not compared: xz refuses it"])
+        counts, _ = self.tallied(("zstd", "xz", "lzip"), wrong=("a.zst", "good-a.lz"))
+        self.assertEqual((counts["zstd frames"], counts["lzip good files"]), ((0, 1, 0), (0, 1, 0)))
 
 
 def in_the_systems_encoding(source):

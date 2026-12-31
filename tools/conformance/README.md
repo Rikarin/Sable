@@ -259,7 +259,10 @@ of https://github.com/google/brotli v1.0.9, file by file, as its archives leave
 it out: MIT. `data/compression/xz/tests/files/`, that directory of
 https://github.com/tukaani-project/xz/releases/download/v5.8.1/xz-5.8.1.tar.gz
 (SHA-256 `507825b5…795543`): its good, bad and unsupported xz, .lzma and lzip
-files; 0BSD. `data/compression/bzip2/`, `sample1.bz2` to `sample3.ref` of
+files; 0BSD. Neither zstd's frames nor xz's files have what they hold beside
+them: the `zstd`, `xz` and `lzip` commands say it, and a good file that is
+read where its command is not there, or that the command refuses, is counted as
+skipped, its bytes not compared. `data/compression/bzip2/`, `sample1.bz2` to `sample3.ref` of
 https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz (SHA-256
 `ab5a0317…4a2269`); bzip2's license. `data/compression/snappy/`,
 `Isaac.Newton-Opticks.txt` and its `.rawsnappy` from

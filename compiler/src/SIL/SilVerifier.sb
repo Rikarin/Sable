@@ -1763,7 +1763,9 @@ public struct SilVerifier {
     /// Every 'access_begin' is ended by an 'access_end' of the same address
     /// on every path that leaves the function: one left open makes every
     /// later access to that storage trap as a conflict, and an end with
-    /// nothing to end corrupts the runtime's record of what is open. A path
+    /// nothing to end corrupts the runtime's record of what is open. So is
+    /// every loan, and every hold of an array: one put back where it is not
+    /// known to be held stays out of its place (#6744). A path
     /// that ends in 'unreachable' is stopping the program.
     static fn verifyAccesses(_ function: SilFunction, _ error: (SilBlock?, String) -> ()) {
         // Most functions have none to follow.
@@ -1775,8 +1777,8 @@ public struct SilVerifier {
             return
         }
 
-        var onEntry: Dictionary<SilBlock, SilValue[]> = [:]
-        onEntry[function.entry] = []
+        var onEntry: Dictionary<SilBlock, OpenAccesses> = [:]
+        onEntry[function.entry] = OpenAccesses()
         var pending = Deque<SilBlock>()
         pending.append(function.entry)
         var done = Set<SilBlock>()
@@ -1788,30 +1790,20 @@ public struct SilVerifier {
 
             var inProgress = onEntry[block]!
             for instruction in block.instructions {
-                if let builtin = instruction as? BuiltinInst, builtin.name == "access_begin_read" || builtin.name == "access_begin_modify" || builtin.name == LentValues.begin || LentValues.isWaiting(builtin.name) {
-                    inProgress.append(builtin.operands[0])
-                    continue
+                if !inProgress.follow(instruction) {
+                    error(block, "\((instruction as! BuiltinInst).name) ends an access that is not in progress")
+                    return
                 }
 
-                if let end = instruction as? BuiltinInst, end.name == "access_end" || end.name == LentValues.ending || end.name == LentValues.waitingEnd {
-                    guard let index = inProgress.lastIndex(of: end.operands[0]) else {
-                        error(block, "access_end ends an access that is not in progress")
-                        return
-                    }
-
-                    inProgress.remove(at: index)
-                    continue
-                }
-
-                if (instruction is ReturnInst || instruction is ThrowInst) && !inProgress.isEmpty {
-                    error(block, "leaves the function with \(inProgress.count) access(es) still in progress")
+                if (instruction is ReturnInst || instruction is ThrowInst) && !inProgress.places.isEmpty {
+                    error(block, "leaves the function with \(inProgress.places.count) access(es) still in progress")
                     return
                 }
             }
 
             for successor in block.successors {
                 if let existing = onEntry[successor] {
-                    if !SilVerifier.same(existing, inProgress) {
+                    if !SilVerifier.same(existing.places, inProgress.places) {
                         error(successor, "is entered with different accesses in progress on different paths")
                         return
                     }

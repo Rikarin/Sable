@@ -1388,3 +1388,107 @@ fn main() throws {
     try round([Pair("a")])
     try round("no name")
 }
+//=== a-global-of-a-plugins-made-at-first-use-goes-with-the-plugin
+//@ steps
+//@ view: stdout
+//@ env: SABLE_CHECK_LEAKS=1
+//@ timeout: 600
+// (#6748) What ends a global set up on first use, as one of an '#embed' is,
+// is the plugin's code: it runs once, as the plugin is unloaded, and the
+// program's own only as the program ends.
+sable build plugin.sb --emit plugin --shared api.sb -o made.plugin | -
+sable build host.sb --shared api.sb --plugin-host -o host | -
+$ ./host
+//--- words.txt
+text
+//--- api.sb
+module Api
+
+public protocol Filter {
+    fn number() -> Int
+}
+//--- plugin.sb
+module Made
+
+import Api
+import Sable.Collections
+
+@immutable
+class Kept {
+    let name: String
+    let count: Int
+
+    init(_ name: String, _ text: U8[]) {
+        self.name = name
+        count = text.count
+    }
+
+    deinit { print("\(name) goes") }
+}
+
+@immutable
+class Last {
+    let text: U8[]
+
+    init(_ text: U8[]) { self.text = text }
+
+    deinit { print("last goes, after \(second.name)") }
+}
+
+let first: Kept = Kept("first", #embed("words.txt"))
+let second: Kept = Kept("second", #embed("words.txt"))
+let last: Last = Last(#embed("words.txt"))
+let words: U8[] = made(#embed("words.txt"))
+
+fn made(_ text: U8[]) -> U8[] => text.map({ $0 &+ 1 })
+
+@reflectable(callable)
+public struct Upper: Filter {
+    public init() { }
+
+    public fn number() -> Int => first.count + last.text.count + words.count
+}
+//--- host.sb
+module Host
+
+import Api
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Interop
+
+@immutable
+class Own {
+    let text: U8[]
+
+    init(_ text: U8[]) { self.text = text }
+
+    deinit { print("the program's own goes") }
+}
+
+let own: Own = Own(#embed("words.txt"))
+
+fn ask(_ type: Type) throws -> Int {
+    let filter = try type.callable("init")!.call() as! any Filter
+    return filter.number()
+}
+
+fn round(_ name: String, _ body: (Type) throws -> Int) throws {
+    let plugin = try PluginContext.load("./made.plugin")
+    print("\(name): \(try body(plugin.subtypes(of: (any Filter).self)[0]))")
+    try plugin.unload()
+    print("unloaded")
+}
+
+@main
+fn main() throws {
+    print(own.text.count)
+    try round("one thread", { try ask($0) })
+
+    // Made before the program has a second thread, and shared with it.
+    try round("shared", { type in
+        let here = try ask(type)
+        return here + (try Thread.spawn({ try ask(type) }).join())
+    })
+    try round("again", { try ask($0) })
+    print("ends")
+}

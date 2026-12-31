@@ -389,6 +389,15 @@ static SpinLock global_deinits_lock;
 static void (**global_deinits)(void);
 static int64_t global_deinit_count, global_deinit_room;
 
+// The plugin whose globals this thread is ending, as it is unloaded, and
+// nobody else's; 0 for the program, as it ends, which ends all there are.
+static _Thread_local int64_t image_ending;
+static int64_t plugin_holding(const void *address); // objects.c
+
+static bool is_ending(void (*deinit)(void)) {
+    return image_ending == 0 || plugin_holding((const void *)(uintptr_t)deinit) == image_ending;
+}
+
 void sable_global_at_exit(void (*deinit)(void)) {
     spin_lock(&global_deinits_lock);
     if (global_deinit_count == global_deinit_room) {
@@ -445,34 +454,56 @@ void sable_global_used_at_exit(void (*deinit)(void), void (*keep)(void)) {
     spin_unlock(&global_deinits_lock);
 }
 
-// Called by the program's '$globals.deinit' between its own globals that no
-// deinit reads and those that one may (SilGenGlobalEnds.sb), or else as the
-// program exits.
+// The last of those that end now, taken out; false where there is none.
+static bool global_end_taken(GlobalEnd *end) {
+    for (int64_t i = global_end_count - 1; i >= 0; i--) {
+        if (is_ending(global_ends[i].deinit)) {
+            *end = global_ends[i];
+            global_end_count--;
+            memmove(&global_ends[i], &global_ends[i + 1], (size_t)(global_end_count - i) * sizeof *global_ends);
+            return true;
+        }
+    }
+
+    return false;
+}
+
+// Called by the '$globals.deinit' of the program, or of a plugin as it is
+// unloaded, between its own globals that no deinit reads and those that one
+// may (SilGenGlobalEnds.sb), or else as it ends.
 void sable_globals_end_used(void) {
     spin_lock(&global_deinits_lock);
     int64_t left = global_end_count * 2;
-    while (!global_ends_done && global_end_count > 0) {
-        GlobalEnd end = global_ends[--global_end_count];
+    GlobalEnd end;
+    while (!global_ends_done && global_end_taken(&end)) {
         spin_unlock(&global_deinits_lock);
         (left-- > 0 ? end.deinit : end.keep)();
         spin_lock(&global_deinits_lock);
     }
 
-    global_ends_done = true;
+    global_ends_done = global_ends_done || image_ending == 0;
     spin_unlock(&global_deinits_lock);
+}
+
+// The last of the other deinits that run now, taken out; null for none.
+static void (*global_deinit_taken(void))(void) {
+    void (*deinit)(void) = NULL;
+    spin_lock(&global_deinits_lock);
+    for (int64_t i = global_deinit_count - 1; i >= 0 && deinit == NULL; i--) {
+        if (is_ending(global_deinits[i])) {
+            deinit = global_deinits[i];
+            global_deinit_count--;
+            memmove(&global_deinits[i], &global_deinits[i + 1], (size_t)(global_deinit_count - i) * sizeof *global_deinits);
+        }
+    }
+
+    spin_unlock(&global_deinits_lock);
+    return deinit;
 }
 
 static void run_global_deinits(void) {
     sable_globals_end_used();
-    for (;;) {
-        spin_lock(&global_deinits_lock);
-        if (global_deinit_count == 0) {
-            spin_unlock(&global_deinits_lock);
-            return;
-        }
-
-        void (*deinit)(void) = global_deinits[--global_deinit_count];
-        spin_unlock(&global_deinits_lock);
+    for (void (*deinit)(void) = global_deinit_taken(); deinit != NULL; deinit = global_deinit_taken()) {
         deinit();
     }
 }

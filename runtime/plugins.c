@@ -442,12 +442,20 @@ static int64_t plugin_unload(int64_t image) {
     // its objects is alive, which may need it to be copied or destroyed —
     // a box's, a generic class's deinit — and goes with it.
     int slot = (int)(plugin - plugins);
+    int64_t outer = image_ending;
+    image_ending = image;
     if (!plugin->stopped) {
         plugin->stopped = true;
         __atomic_store_n(&plugin_ranges[slot].leaving, true, __ATOMIC_RELAXED);
         run_image_exit_hooks(image);
         forget_image_globals(image);
     }
+
+    // Those set up on first use, which hold objects as any global does, and
+    // whose deinits are the plugin's code: again by a later unload, as an
+    // object that was alive may have had one made anew.
+    run_global_deinits();
+    image_ending = outer;
 
     // A thread may be in a function of the plugin's that it found before, and
     // make an object of the plugin's in it: waited for, then counted.

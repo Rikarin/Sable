@@ -19,6 +19,9 @@ let saved;
 /** @type {vscode.LanguageStatusItem | undefined} */
 let item;
 
+/** How often the server was asked: only the last answer is of the file now active. */
+let asked = 0;
+
 /**
  * @typedef {{ os?: string, arch?: string, symbols?: string[], features?: string[] }} Target
  * @typedef {{ package: string, name: string | null, os: string, arch: string, symbols: string[], features: string[],
@@ -41,6 +44,7 @@ function register(context) {
   item = vscode.languages.createLanguageStatusItem("sable.target", { language: "sable" });
   item.name = "Sable target";
   item.text = "$(sync~spin) target";
+
   item.command = { command: "sable.chooseTarget", title: "Choose…" };
   context.subscriptions.push(
     item,
@@ -67,15 +71,30 @@ async function analyzed() {
   }
 }
 
-/** The status item says what the active file is analyzed for. */
+/**
+ * The status item says what the active file is analyzed for; or, without a
+ * server to say it, that nothing is.
+ */
 async function show() {
+  const turn = ++asked;
+  const isRunning = require("./client").running() !== undefined;
   const found = await analyzed();
-  if (!item || !found) {
+  if (!item || turn !== asked) {
     return;
   }
 
-  item.text = describe(found);
-  item.detail = found.name ? `package ${found.name}` : "files in no package";
+  const { state } = require("./status").shown();
+  if (found) {
+    item.text = describe(found);
+    item.detail = found.name ? `package ${found.name}` : "files in no package";
+  } else if (!isRunning && (state === "starting" || state === "running")) {
+    // One that says it runs is asked in a moment.
+    item.text = "$(sync~spin) target";
+    item.detail = "the language server is starting";
+  } else {
+    item.text = "no target";
+    item.detail = isRunning ? "the language server names none for this file" : "the language server is not running";
+  }
 }
 
 /** @param {Analyzed} found */

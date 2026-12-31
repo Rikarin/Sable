@@ -1992,3 +1992,40 @@ test("with the server's lints off, a task lists those it reports", async () => {
   fs.rmSync(path.join(root, "lint"));
   assert.deepEqual(await listed({ "sable.lints.enable": false }), ["S3300", "S3399"]);
 });
+
+test("the target's status item says that no server runs, and shows only the active file's target", async () => {
+  const file = (name) => editor(path.join(os.tmpdir(), name), MAIN);
+  const answers = [];
+  const analyzed = (name) => ({ package: `file:///w/${name}`, name, os: name, arch: "arm64", symbols: [], features: [], conditions: { symbols: [], features: [] } });
+  const options = { folders: [tree({})], editor: file("a.sb"), answers: { "sable/target": ({ textDocument }) => new Promise((resolve) => answers.push({ uri: textDocument.uri, resolve })) } };
+
+  // Off: nothing is loading.
+  const off = load({ ...options, settings: { "sable.server.enable": false } });
+  await off.modules.extension.activate(context(os.tmpdir()));
+  const shown = (recorded) => recorded.statusItems.find((i) => i.id === "sable.target");
+  await until(() => shown(off.recorded).text === "no target");
+  assert.match(shown(off.recorded).detail, /not running/);
+
+  // The answer for the file left comes after the one for the file now active: it is dropped.
+  const { modules, recorded, vscode } = load(options);
+  await modules.extension.activate(context(os.tmpdir()));
+  const settled = () => new Promise((resolve) => setTimeout(resolve, 0));
+  await until(() => answers.length > 0);
+  await settled();
+  const before = answers.length;
+  assert.match(shown(recorded).text, /sync~spin/);
+  vscode.window.activeTextEditor = file("b.sb");
+  const changed = recorded.editorListeners.fire(vscode.window.activeTextEditor);
+  await until(() => answers.length > before);
+  assert.match(answers[before].uri, /b\.sb$/);
+  answers[before].resolve(analyzed("linux"));
+  await changed;
+  assert.equal(shown(recorded).text, "linux arm64");
+  answers.slice(0, before).forEach(({ resolve }) => resolve(analyzed("macos")));
+  await settled();
+  assert.equal(shown(recorded).text, "linux arm64");
+
+  // A server that stopped leaves no target behind.
+  await recorded.clients[0].stop();
+  await until(() => shown(recorded).text === "no target");
+});

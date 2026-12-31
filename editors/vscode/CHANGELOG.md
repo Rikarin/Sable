@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The target in the `{}` menu says **no target** while no language server runs, instead of turning forever,
+  and never shows the target of the file left for the one now active.
 - With `sable.lints.enable` off, the lints a `check`, `build`, `test` or `bench` task reports are listed in
   Problems.
 - The terminal of a `build`, `check`, `test` or `bench` task shows letters outside ASCII whole.

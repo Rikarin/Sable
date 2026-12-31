@@ -49,11 +49,21 @@ function fileEvents(context) {
   return watchers;
 }
 
+/**
+ * Shows how the server is doing, and what is known of the target with it.
+ * @param {import("./status").ServerState} state
+ * @param {string} detail
+ */
+function say(state, detail) {
+  status.set(state, detail);
+  void targets.show();
+}
+
 /** @param {vscode.ExtensionContext} context */
 async function start(context) {
   status.register(context);
   if (!vscode.workspace.getConfiguration("sable").get("server.enable", true)) {
-    status.set("off", "The language server is off ('sable.server.enable')");
+    say("off", "The language server is off ('sable.server.enable')");
     return;
   }
 
@@ -92,10 +102,10 @@ async function start(context) {
 
     switch (newState) {
       case State.Starting:
-        status.set("starting", "The language server is starting");
+        say("starting", "The language server is starting");
         break;
       case State.Running:
-        status.set("running", `The language server is running: ${command} lsp`);
+        say("running", `The language server is running: ${command} lsp`);
         // The client is not running yet as the state changes.
         setImmediate(() => {
           targets.show();
@@ -105,7 +115,7 @@ async function start(context) {
         });
         break;
       case State.Stopped:
-        status.set("stopped", "The language server stopped. Click to restart it.");
+        say("stopped", "The language server stopped. Click to restart it.");
         break;
     }
   });
@@ -120,7 +130,7 @@ async function start(context) {
     }
 
     const message = error instanceof Error ? error.message : String(error);
-    status.set("failed", `The language server did not start: ${message}`);
+    say("failed", `The language server did not start: ${message}`);
     void offerHelp(command);
   }
 }

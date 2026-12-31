@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `/** */` and `//!` are colored as the documentation they are, a line of `////` as a comment, and the code
+  in a ` ```sable ` example of a doc comment as code.
 - A hexadecimal float, `0x1.8p3`, is colored as one number, and `??=`, `&+=`, `&-=` and `&*=` as one operator.
 - `#file`, `#line`, `#column`, `#function`, `#module`, `#expression`, `#available` and `#embed` are colored, and
   so is a comment after `#if` and `#elseif`.

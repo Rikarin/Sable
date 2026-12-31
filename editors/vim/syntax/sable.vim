@@ -85,14 +85,16 @@ syn region sableRawString     start=+\z(#\+\)"""#\@!+ end=+^\s*"""\z1+
 syn region sableRawString     start=+\z(#\+\)"""\(\s*[^#[:space:]]\)\@=+ end=+"""\z1+
 syn match  sableChar          "'\([^'\\]\|\\.\|\\u{\x\+}\)'"
 
-" Comments: '///' is documentation; block comments nest, and a '//' in one is
-" nothing, so they are a group of their own.
+" Comments: '///', '//!' and '/** */' are documentation, '////' and '/**/' are
+" not; block comments nest, and a '//' in one is nothing, so they are a group
+" of their own.
 syn keyword sableTodo contained TODO FIXME XXX NOTE
-syn match   sableDocKeyword contained "\(///\s*-\s*\)\@<=\([Pp]arameters\=\|[Rr]eturns\|[Tt]hrows\|[Nn]ote\|[Ww]arning\|[Pp]recondition\|[Cc]omplexity\)\>"
+syn match   sableDocKeyword contained "\(//[/!]\s*-\s*\|^\s*\*\=\s*-\s*\)\@<=\([Pp]arameters\=\|[Rr]eturns\|[Tt]hrows\|[Nn]ote\|[Ww]arning\|[Pp]recondition\|[Cc]omplexity\)\>"
 syn match   sableDocCode    contained "`[^`]*`"
-syn match   sableDocComment "///.*$" contains=sableTodo,sableDocKeyword,sableDocCode,@Spell
-syn match   sableComment    "//\(/\)\@!.*$" contains=sableTodo,@Spell
+syn match   sableComment    "//.*$" contains=sableTodo,@Spell
+syn match   sableDocComment "//\(!\|//\@!\).*$" contains=sableTodo,sableDocKeyword,sableDocCode,@Spell
 syn region  sableBlockComment start="/\*" end="\*/" contains=sableBlockComment,sableTodo,@Spell
+syn region  sableDocComment matchgroup=sableDocComment start="/\*\*/\@!" end="\*/" contains=sableBlockComment,sableTodo,sableDocKeyword,sableDocCode,@Spell
 
 syn sync minlines=200
 

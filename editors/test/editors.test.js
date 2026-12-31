@@ -779,3 +779,12 @@ test("Vim highlights what begins with a '#' in an expression", { skip: !has("vim
 test("Vim highlights a number whose prefix is a capital letter", { skip: !has("vim") && "vim is not installed" }, () => {
   assert.deepEqual(vimGroups("0XFE\n0X1.8P3\n0B11\n0O17\n", ".$"), ["sableNumber", "sableNumber", "sableNumber", "sableNumber"]);
 });
+
+test("Vim highlights the three forms of documentation, and a line of slashes as a comment", { skip: !has("vim") && "vim is not installed" }, () => {
+  const text = "/// let\n//! let\n////// let\n/** let `a`\n  * - Returns: let\n  /* let */ let\n*/ let\n/**/ let\n// let\n";
+  const doc = "sableDocComment";
+  assert.deepEqual(vimGroups(text, "let"), [doc, doc, "sableComment", doc, doc, "sableBlockComment", "sableStorage", "sableStorage", "sableComment"]);
+  assert.equal(vimGroups(text, "`a`")[3], "sableDocCode");
+  assert.equal(vimGroups(text, "Returns")[4], "sableDocKeyword");
+  assert.equal(vimGroups(text, "let$")[5], doc);
+});

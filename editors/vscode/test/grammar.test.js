@@ -217,6 +217,29 @@ const TEXTS = [
   // A backslash joins two lines of a multi-line string, and is an error in one of a line.
   ['let t = """\n    one \\\n    two \\q\n    """\nlet next = 1', [[1, "\\", "constant.character.escape.sable", "invalid.illegal.escape.sable"], [2, "\\q", "invalid.illegal.escape.sable"], [4, "let", "storage.type.sable"]]],
   ['let t = "one \\\nlet next = 1', [[0, "\\", "invalid.illegal.escape.sable"], [1, "let", "storage.type.sable", "string.quoted.double.sable"]]],
+  // Documentation has three forms, and a line of slashes is none.
+  ["/** Doc `x`.\n * - Returns: y /* in */ z\n */\nlet next = 1", [[0, "`x`", "markup.inline.raw.sable"], [0, "`x`", "comment.block.documentation.sable"], [1, " * - Returns", "keyword.other.documentation.sable"], [1, " z", "comment.block.documentation.sable"], [3, "let", "storage.type.sable", "comment.block.documentation.sable"]]],
+  ["/**/ let a = 1", [[0, "*/", "comment.block.sable", "comment.block.documentation.sable"], [0, "let", "storage.type.sable"]]],
+  ["//! About `x`.\n//////\nlet next = 1", [[0, "`x`", "comment.line.documentation.sable"], [1, "//////", "comment.line.double-slash.sable", "comment.line.documentation.sable"], [2, "let", "storage.type.sable"]]],
+  // The example in it is code, and what follows is not in it.
+  [
+    '/// Adds.\n///\n/// ```sable\n/// #if DEBUG // so\n/// let t = """\n///     a """ b\n///     """\n/// print(t)\n/// #endif\n/// ```\n/// Then `x`.\nlet next = 1',
+    [
+      [2, " ```sable", "comment.line.documentation.sable"],
+      [3, "///", "comment.line.documentation.sable"],
+      [3, "#if", "keyword.control.directive.conditional.sable", "comment.line.documentation.sable"],
+      [4, "let", "storage.type.sable", "comment.line.documentation.sable"],
+      [5, "///", "comment.line.documentation.sable", "string.quoted.triple.sable"],
+      [6, '"""', "punctuation.definition.string.end.sable"],
+      [7, "print", "entity.name.function.call.sable", "comment.line.documentation.sable"],
+      [9, " ```", "comment.line.documentation.sable", "meta.embedded.block.sable"],
+      [10, "`x`", "markup.inline.raw.sable", "meta.embedded.block.sable"],
+      [11, "let", "storage.type.sable", "meta.embedded.block.sable"],
+    ],
+  ],
+  ["    /// ```sable skip(if: a, \"b\")\n    /// f() /* never closed\n    fn next() { }", [[1, "f", "entity.name.function.call.sable"], [2, "fn", "storage.type.function.sable", "comment.block.sable"]]],
+  ['/// ```sable\n/// let t = """\n/// ```\nlet next = 1', [[2, " ```", "comment.line.documentation.sable", "string.quoted.triple.sable"], [3, "let", "storage.type.sable", "string.quoted.triple.sable"]]],
+  ["/// ```text\n/// let a\n/// ```\nlet next = 1", [[1, " let a", "comment.line.documentation.sable"], [3, "let", "storage.type.sable"]]],
 ];
 
 async function main() {

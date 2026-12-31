@@ -3524,7 +3524,9 @@ fits only a parameter of its shape when overloads are chosen: `pick(.Fast)`
 is `pick(_: Mode)` and `pick { .Fast }` is `pick(_: () -> Mode)`, since a
 function type has no members to name with a dot, and a closure is no enum.
 Of overloads whose types could, an implicit member means the one whose type
-has a member of its name.
+has a member of its name. The values a `match` or an `if` gives as an argument
+are typed by the parameter too, each of them, as those of a `let` with its type
+written are.
 
 ### Braces: record literal, trailing closure, or body
 

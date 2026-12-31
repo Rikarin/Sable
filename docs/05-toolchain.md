@@ -321,8 +321,13 @@ others are as they were.
 *A module is renamed* (#6645) by its name here, and in an editor at its
 `module` line, at an import of it or at a name written with it in front: in
 the `module` line of each of its files, every import, every name with it in
-front, in strings and doc examples too, in the manifest's `modules:`, and in
-the prose of documentation, in each package of the workspace that compiles it.
+front, in strings and doc examples too, and in the manifest's `modules:`, in
+each package of the workspace that compiles it. Found by their text, and
+offered apart by an editor that can ask, are the names in the prose of
+documentation, in `//` and `/* */` comments, and in the Markdown files of these
+packages and of their workspace, its blocks of code too. A module of one word
+is found there in a code span, before a member and in an import, not as a word;
+none is in a path (`src/Shop.Stock/`).
 A longer module's name (`Shop.Stock.Deep`) is another's and stays. A folder
 that holds its files alone and is named after it, whole (`Shop.Stock/`) or by
 its last names (`Shop/Stock/`, `Stock/`), goes with it; one that stays is told

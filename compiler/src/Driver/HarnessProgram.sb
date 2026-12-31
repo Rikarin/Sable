@@ -12,14 +12,24 @@ import Sable.CommandLine
 import Sable.Concurrency
 import Sable.IO
 import Sable.Process
+import Sable.Time
 
 /// Where a package's harness is kept: the program, whose name holds the key
 /// of what it was built from, so that no record vouches for another's
 /// (#2896), beside 'record', which says that key and its build's warnings.
 struct KeptHarness {
-    /// 'target/harness/<package>/test', which the names begin with.
+    /// 'target/harness/<package>/test-<options>', which the names begin with.
     let base: String
     let key: String
+
+    /// What the names of the harnesses that share a bound with this one
+    /// begin with, one kept for each set of options ('keepLast'); none for
+    /// one that has a place to itself.
+    var sets: String[] = []
+
+    /// How many of those are kept: a run and another, each with a filter
+    /// and without.
+    static let mostSets: Int = 4
 
     var record: String => base + ".json"
 
@@ -47,6 +57,12 @@ struct KeptHarness {
                 _ = try? File.copy(from: program + ".pdb", to: Path.withoutExtension(executable) + ".pdb", overwrite: true)
             }
             #endif
+
+            // Written again, it is the last one used ('keepLast').
+            if !sets.isEmpty {
+                ResultCache.write(record, key, [], hit.warnings)
+            }
+
             return hit.warnings
         } catch {
             return none
@@ -75,6 +91,34 @@ struct KeptHarness {
         let directory = Path.directory(base)
         let current = Path.fileName(program)
         for name in (try? Directory.list(directory)) ?? [] where name.hasPrefix(prefix) && !name.hasPrefix(current) {
+            _ = try? File.remove(Path.join(directory, name))
+        }
+
+        if !sets.isEmpty {
+            KeptHarness.keepLast(directory, sets, prefix.dropLast(1).toString())
+        }
+    }
+
+    /// Removes the harnesses of a directory whose names begin with one of
+    /// 'sets' but for 'current' and those used last, 'mostSets' in all. What
+    /// has no record is of none.
+    static fn keepLast(_ directory: String, _ sets: String[], _ current: String) {
+        let names = ((try? Directory.list(directory)) ?? []).filter { name in
+            sets.contains(where: { name.hasPrefix($0) })
+        }
+
+        var records: (name: String, used: UtcDateTime)[] = []
+        for name in names where name.hasSuffix(".json") {
+            let set = name.dropLast(5).toString()
+            if set != current, let used = (try? File.metadata(Path.join(directory, name)))?.modified {
+                records.append((name: set, used: used))
+            }
+        }
+
+        records.sort(by: { $0.used > $1.used })
+        var kept = records.prefix(KeptHarness.mostSets - 1).map { $0.name }
+        kept.append(current)
+        for name in names where !kept.contains(where: { name == $0 + ".json" || name.hasPrefix($0 + "-") }) {
             _ = try? File.remove(Path.join(directory, name))
         }
     }

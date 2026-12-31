@@ -4030,7 +4030,7 @@ the SIL's, about 0.2 MB a test; of a class, the syntax and the declarations
 of every file, about 0.05 MB a test.
 
 **The harness of a filter** (§5.1) is kept beside the package's whole one
-(`target/harness/<package>/filtered-<key>`), its key the sources, the options
+(`target/harness/<package>/filtered-<options>-<key>`), its key the sources, the options
 and the filter as it was written; a run looks for the whole one first, and one
 without a filter never takes a filter's. Its parts are in the same
 `target/test-parts/objects`, keyed by what they hold, as the whole one's are.

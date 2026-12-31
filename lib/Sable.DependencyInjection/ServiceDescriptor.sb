@@ -33,7 +33,11 @@ public struct ServiceDescriptor: Sendable {
     // Whether the provider disposes what it makes.
     let owned: Bool
 
-    init(_ key: ServiceKey, _ lifetime: ServiceLifetime, _ dependencies: ServiceDependency[], owned: Bool, eager: Bool, _ maker: ServiceMaker) {
+    // The type of what it makes, where that is known: 'build' checks that it
+    // is a service of the key.
+    let implementation: Type?
+
+    init(_ key: ServiceKey, _ lifetime: ServiceLifetime, _ dependencies: ServiceDependency[], owned: Bool, eager: Bool, being implementation: Type? = none, _ maker: ServiceMaker) {
         self.key = key
         self.lifetime = lifetime
         self.dependencies = dependencies
@@ -42,9 +46,10 @@ public struct ServiceDescriptor: Sendable {
         metadata = none
         self.maker = maker
         self.owned = owned
+        self.implementation = implementation
     }
 
-    init(_ key: ServiceKey, waiting dependencies: ServiceDependency[], _ start: @escaping @Sendable async (ServiceScope) throws -> any Any) {
+    init(_ key: ServiceKey, waiting dependencies: ServiceDependency[], being implementation: Type? = none, _ start: @escaping @Sendable async (ServiceScope) throws -> any Any) {
         self.key = key
         lifetime = .Singleton
         self.dependencies = dependencies
@@ -53,6 +58,7 @@ public struct ServiceDescriptor: Sendable {
         metadata = none
         maker = ServiceMaker(waiting: start)
         owned = true
+        self.implementation = implementation
     }
 
     init(_ other: ServiceDescriptor, tag: String?, metadata: (any Sendable)?, maker: ServiceMaker, owned: Bool? = none) {
@@ -64,6 +70,7 @@ public struct ServiceDescriptor: Sendable {
         self.metadata = metadata
         self.maker = maker
         self.owned = owned ?? other.owned
+        implementation = other.implementation
     }
 
     /// Whether its making waits, so that `ServiceCollection.buildAsync` is to build it.
@@ -117,7 +124,43 @@ public struct ServiceDescriptor: Sendable {
         return ServiceDescriptor(self, tag: tag, metadata: metadata, maker: maker, owned: false)
     }
 
+    // What is wrong with what it makes: that no value of it is the service.
+    var misfit: ServiceError? {
+        get {
+            guard let implementation = implementation else {
+                return none
+            }
+
+            return isNever(implementation, key.type) ? .WrongType(service: key, implementation: implementation) : none
+        }
+    }
+
     fn entry(slot: Int, place: Int, firstLink: Int) -> ServiceEntry {
         return ServiceEntry(key: key, lifetime: lifetime, dependencies: dependencies, slot: slot, place: place, firstLink: firstLink, owned: owned, maker: maker, eager: isEager, tag: tag, metadata: metadata)
+    }
+}
+
+// Whether it is known that a value of the implementation is no service, as a
+// cast would find. `Type.isSubtype(of:)` does not say what an optional takes,
+// nor what conforms to an instance of a generic protocol, or to a protocol
+// that a file keeps to itself: for those last two the cast has to.
+fn isNever(_ implementation: Type, _ service: Type) -> Bool {
+    if implementation.isSubtype(of: service) {
+        return false
+    }
+
+    match service.kind {
+        case .Optional    => return isNever(implementation, service.argument(at: 0))
+        case .Existential => return !service.name.contains("<") && !service.name.contains("$")
+        case .Union => {
+            for i in 0..<service.argumentCount {
+                if !isNever(implementation, service.argument(at: i)) {
+                    return false
+                }
+            }
+
+            return true
+        }
+        default => return true
     }
 }

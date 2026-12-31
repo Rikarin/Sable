@@ -5683,8 +5683,10 @@ provider.withScope { scope in
   any `ServiceModule`; `addSingleton`, `addScoped` and `addTransient` a type,
   a closure or a value, `open:` a generic; `tryAdd`, `replace…` and `remove`
   change what was added, as a test does. `build` runs the same checks on what
-  the registrations say they are made from, and `ServiceError.Invalid` has
-  all that is wrong; `buildAsync` also makes what is waited for. A closure's
+  the registrations say they are made from, checks that the type registered
+  for a service is one (of an instance of a generic protocol that is known
+  only of a value, so as it is made), and `ServiceError.Invalid` has all that
+  is wrong; `buildAsync` also makes what is waited for. A closure's
   own dependencies are known only `from:` what it says, else as it runs, so
   `resolve` throws a `ServiceError` here.
 - **Keys.** A service is known by its `Type` and, for a keyed one, a key:

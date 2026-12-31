@@ -868,6 +868,13 @@ static bool parent_watch(int64_t id, bool tree) {
     return true;
 }
 
+// Whether the process of the identifier is still the one of the mark, as far
+// as can be told.
+static bool process_mark_is(int64_t id, int64_t mark) {
+    int64_t now = process_mark(id);
+    return now == mark || now == -3;
+}
+
 // Looked for four times a second, the same way everywhere. Linux can have a
 // signal sent (PR_SET_PDEATHSIG), but as the thread that started this process
 // ends, which a pool's may at any time; macOS cannot.
@@ -883,7 +890,7 @@ static void parent_wait(int64_t id) {
     // is looked at too, where the system gives one.
     bool child = getppid() == (pid_t)id;
     int64_t mark = child ? -2 : process_mark(id);
-    while (child ? getppid() == (pid_t)id : (kill((pid_t)id, 0) == 0 || errno == EPERM) && (mark == -2 || process_mark(id) == mark)) {
+    while (child ? getppid() == (pid_t)id : (kill((pid_t)id, 0) == 0 || errno == EPERM) && (mark <= -2 || process_mark_is(id, mark))) {
         struct timespec pause = { .tv_nsec = 250 * 1000 * 1000 };
         nanosleep(&pause, NULL);
     }
@@ -1325,8 +1332,17 @@ static int64_t processes_list(int64_t id, ProcessFound *found, void *context) {
 }
 
 static int64_t process_mark(int64_t id) {
+    if (id < 0 || id > INT32_MAX) {
+        return -2;
+    }
+
     size_t length;
-    char *fields = id < 0 ? NULL : proc_file(id, "stat", &length);
+    errno = 0;
+    char *fields = proc_file(id, "stat", &length);
+    if (fields == NULL && errno != ENOENT && errno != ESRCH) {
+        return kill((pid_t)id, 0) == 0 || errno == EPERM ? -3 : -2;
+    }
+
     // Its state and start, as process_record_linux reads them.
     char *closing = fields == NULL ? NULL : strrchr(fields, ')');
     char state = 0;

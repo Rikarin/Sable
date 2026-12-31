@@ -1217,7 +1217,8 @@ typedef void ProcessFound(void *context, const ProcessRecord *record);
 static int64_t processes_list(int64_t id, ProcessFound *found, void *context);
 // Whether a process is there, read of it alone: the mark of the one of the
 // identifier, -1 where the system does not say it, -2 where there is none or
-// it has ended.
+// it has ended, and -3 where it could not be read now (no descriptor left):
+// there is a process then, which may be another, or have ended unreaped.
 static int64_t process_mark(int64_t id);
 // What is readable once the process of the identifier has ended, for the
 // reactor to watch as a pipe and closed as one: PIPE_NONE where the system

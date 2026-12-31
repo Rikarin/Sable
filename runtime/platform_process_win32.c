@@ -1397,7 +1397,7 @@ static int64_t process_mark(int64_t id) {
         // One that may not be opened: among the system's, or no more.
         PROCESSENTRY32W entry = { .dwSize = sizeof entry };
         HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        int64_t mark = -2;
+        int64_t mark = snapshot == INVALID_HANDLE_VALUE ? -3 : -2;
         for (BOOL more = snapshot != INVALID_HANDLE_VALUE && Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry)) {
             if (entry.th32ProcessID == (DWORD)id) {
                 mark = -1;

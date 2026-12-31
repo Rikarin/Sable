@@ -275,8 +275,7 @@ extension SilGen {
             }
         }
 
-        fn finish(_ block: SilBlock, _ produced: SilValue?) {
-            var result = produced
+        fn letGo(_ block: SilBlock) {
             var j = ends.count - 1
             while j >= 0 {
                 _ = block.append(EndBorrowInst(ends[j]))
@@ -290,7 +289,10 @@ extension SilGen {
             if function is LoadBorrowInst {
                 _ = block.append(EndBorrowInst(function))
             }
+        }
 
+        fn finish(_ block: SilBlock, _ produced: SilValue?) -> SilValue? {
+            var result = produced
             if outResult && resultType != .unit, let written = result {
                 let into = given[own - 1]
                 var stored = into
@@ -311,7 +313,7 @@ extension SilGen {
             }
 
             free(block)
-            _ = block.append(ReturnInst(outResult || target.result == .unit ? none : result))
+            return outResult || target.result == .unit ? none : result
         }
 
         if !outResult && !inResult && resultType != target.result && !SilType.sameErasingOpaque(resultType, target.result)
@@ -327,58 +329,23 @@ extension SilGen {
         var all = before
         all.append(contentsOf: arguments)
         all.append(contentsOf: after)
-        if let thrownType = source.thrown {
-            let normal = thunk.addBlock()
-            var result: SilValue? = none
-            if resultType != .unit {
-                result = normal.addArgument(resultType)
-            }
-
-            let failed = thunk.addBlock()
-            let error = failed.addArgument(thrownType)
-            _ = entry.append(TryApplyInst(function, resultType, all, normal, failed))
-            finish(normal, result)
-            var j = ends.count - 1
-            while j >= 0 {
-                _ = failed.append(EndBorrowInst(ends[j]))
-                j -= 1
-            }
-
-            for value in consumed {
-                _ = failed.append(DestroyValueInst(value))
-            }
-
-            if function is LoadBorrowInst {
-                _ = failed.append(EndBorrowInst(function))
-            }
-
+        SilGen.forward(thunk, entry, to: function, all, result: resultType, thrown: source.thrown, ending: { letGo($0) }, returned: { finish($0, $1) }, raised: { block, error in
+            var raised: SilValue? = error
             if never {
-                free(failed)
-                _ = failed.append(UnreachableInst())
-            } else {
-                var raised: SilValue = error
-                if outError {
-                    if !inError {
-                        _ = failed.append(StoreInst(error, failed.append(BuiltinInst("opaque_cast", .address(error.type), [given[own]])), .Init))
-                    }
-
-                    raised = given[own]
-                } else if let errorSlot = failure {
-                    raised = failed.append(LoadInst(errorSlot, errorSlot.elementType.isTrivial ? .Trivial : .Take))
+                raised = none
+            } else if outError {
+                if !inError {
+                    _ = block.append(StoreInst(error, block.append(BuiltinInst("opaque_cast", .address(error.type), [given[own]])), .Init))
                 }
 
-                free(failed)
-                _ = failed.append(ThrowInst(raised))
-            }
-        } else {
-            let applied = entry.append(ApplyInst(function, resultType, all))
-            var result: SilValue? = none
-            if resultType != .unit {
-                result = applied
+                raised = given[own]
+            } else if let errorSlot = failure {
+                raised = block.append(LoadInst(errorSlot, errorSlot.elementType.isTrivial ? .Trivial : .Take))
             }
 
-            finish(entry, result)
-        }
+            free(block)
+            return raised
+        })
 
         _ = silModule.add(thunk)
         return name

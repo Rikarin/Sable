@@ -37,51 +37,35 @@ public final class ExistentialRequirement {
 }
 
 extension SilGen {
-    /// The requirement of an existential's protocols by its key ('area',
-    /// 'get$name'), or none when none of them, nor what they refine, has it.
-    /// Of a generic protocol of several instances, 'any H<Int> & H<String>',
-    /// that of 'instance' where one is given (#1665).
-    public fn requirementOf(_ layout: StructType, _ key: String, of instance: NamedTypeSymbol? = none) -> ExistentialRequirement? {
-        let parts = layoutProtocolsOf(layout)
-        var only = instance
-        fn search(_ part: Int, _ protocolType: NamedTypeSymbol, _ path: Int[], _ depth: Int) -> ExistentialRequirement? {
-            let requirements = genericRequirements(protocolType)
-            if only.map({ $0.equals(protocolType) }) ?? true, let entry = requirements.firstIndex(where: { $0.key == key }) {
-                return ExistentialRequirement(part, path, protocolType, entry, requirements[entry].member, genericEntryType(protocolType, requirements[entry].member))
+    /// The first protocol 'matches' takes, of those given and what each
+    /// refines, a part's own before the next part's: which part, the steps
+    /// through the bases from there, and what 'matches' gave.
+    static fn searchBases<T>(_ parts: NamedTypeSymbol[], _ matches: (NamedTypeSymbol) -> T?) -> (part: Int, path: Int[], found: T)? {
+        for i in 0..<parts.count {
+            if let (path, found) = SilGen.searchBases(of: parts[i], [], matches) {
+                return (part: i, path: path, found: found)
             }
+        }
 
-            if depth > 32 {
-                return none
-            }
+        return none
+    }
 
-            let through = TypeSubstitution.forType(protocolType)
-            var index = 0
-            for refined in SilGen.bases(protocolType.originalDefinition) {
-                if let instance = through.apply(refined) as? NamedTypeSymbol {
-                    var deeper = path
-                    deeper.append(index)
-                    if let found = search(part, instance, deeper, depth + 1) {
-                        return found
-                    }
-                }
+    /// The same of one protocol, which 'path' leads to.
+    static fn searchBases<T>(of protocolType: NamedTypeSymbol, _ path: Int[], _ matches: (NamedTypeSymbol) -> T?) -> (path: Int[], found: T)? {
+        if let found = matches(protocolType) {
+            return (path: path, found: found)
+        }
 
-                index += 1
-            }
-
+        if path.count > 32 {
             return none
         }
 
-        for i in 0..<parts.count {
-            if let found = search(i, parts[i], [], 0) {
-                return found
-            }
-        }
-
-        // One that is by variance is held as the instance it is.
-        if only != none {
-            only = none
-            for i in 0..<parts.count {
-                if let found = search(i, parts[i], [], 0) {
+        let through = TypeSubstitution.forType(protocolType)
+        for (index, refined) in SilGen.bases(protocolType.originalDefinition).enumerated() {
+            if let instance = through.apply(refined) as? NamedTypeSymbol {
+                var deeper = path
+                deeper.append(index)
+                if let found = SilGen.searchBases(of: instance, deeper, matches) {
                     return found
                 }
             }
@@ -90,53 +74,39 @@ extension SilGen {
         return none
     }
 
+    /// The requirement of an existential's protocols by its key ('area',
+    /// 'get$name'), or none when none of them, nor what they refine, has it.
+    /// Of a generic protocol of several instances, 'any H<Int> & H<String>',
+    /// that of 'instance' where one is given (#1665).
+    public fn requirementOf(_ layout: StructType, _ key: String, of instance: NamedTypeSymbol? = none) -> ExistentialRequirement? {
+        let parts = layoutProtocolsOf(layout)
+        let entryIn = { (protocolType: NamedTypeSymbol) in
+            self.genericRequirements(protocolType).firstIndex(where: { $0.key == key }).map({ (protocolType: protocolType, entry: $0) })
+        }
+
+        // One that is by variance is held as the instance it is.
+        guard let (part, path, found) = instance.flatMap({ only in
+            SilGen.searchBases(parts, { only.equals($0) ? entryIn($0) : none })
+        }) ?? SilGen.searchBases(parts, entryIn) else {
+            return none
+        }
+
+        let member = genericRequirements(found.protocolType)[found.entry].member
+        return ExistentialRequirement(part, path, found.protocolType, found.entry, member, genericEntryType(found.protocolType, member))
+    }
+
     /// Where an existential of some protocols holds the table of another
     /// ('any Sub' as 'any Base'): which of its tables, then the bases from
     /// there. None when none of its protocols is or refines it.
     public fn tablePath(_ parts: NamedTypeSymbol[], _ wanted: NamedTypeSymbol) -> (part: Int, path: Int[])? {
-        var itself = true
-        fn search(_ protocolType: NamedTypeSymbol, _ path: Int[], _ depth: Int) -> Int[]? {
-            if itself ? protocolType.equals(wanted) : protocolType.originalDefinition === wanted.originalDefinition {
-                return path
-            }
-
-            if depth > 32 {
-                return none
-            }
-
-            let through = TypeSubstitution.forType(protocolType)
-            var index = 0
-            for refined in SilGen.bases(protocolType.originalDefinition) {
-                if let instance = through.apply(refined) as? NamedTypeSymbol {
-                    var deeper = path
-                    deeper.append(index)
-                    if let found = search(instance, deeper, depth + 1) {
-                        return found
-                    }
-                }
-
-                index += 1
-            }
-
-            return none
-        }
-
         // The instance itself, where it is one of several, before one that
         // is by variance.
         if let own = parts.firstIndex(where: { $0.equals(wanted) }) {
             return (part: own, path: [])
         }
 
-        for each in [true, false] {
-            itself = each
-            for i in 0..<parts.count {
-                if let path = search(parts[i], [], 0) {
-                    return (part: i, path: path)
-                }
-            }
-        }
-
-        return none
+        let found = SilGen.searchBases(parts, { $0.equals(wanted) ? true : none }) ?? SilGen.searchBases(parts, { $0.originalDefinition === wanted.originalDefinition ? true : none })
+        return found.map({ (part: $0.part, path: $0.path) })
     }
 
     /// The table that holds a requirement, from the existential's table of
@@ -148,6 +118,39 @@ extension SilGen {
         }
 
         return current
+    }
+
+    /// Ends a function that passes its arguments on, from 'entry': calls
+    /// 'callee', and returns what it gives or throws what it throws.
+    ///
+    /// 'ending': what the function lets go of after the call, either way.
+    /// 'returned': the value to return, of the call's, which is none for a
+    /// unit; none returns a unit. 'raised': the value to throw, of the
+    /// call's, in the block left to throw it in; none where the call never
+    /// throws.
+    static fn forward(_ function: SilFunction, _ entry: SilBlock, to callee: SilValue, _ arguments: SilValue[], result: SilType, thrown: SilType?,
+        ending: (SilBlock) -> () = { _ in }, returned: (SilBlock, SilValue?) -> SilValue? = { _, value in value },
+        raised: (inout SilBlock, SilValue) -> SilValue? = { _, error in error }) {
+        guard let error = thrown else {
+            let applied = entry.append(ApplyInst(callee, result, arguments))
+            ending(entry)
+            _ = entry.append(ReturnInst(returned(entry, result == .unit ? none : applied)))
+            return
+        }
+
+        let normal = function.addBlock()
+        let given: SilValue? = result == .unit ? none : normal.addArgument(result)
+        var failed = function.addBlock()
+        let caught = failed.addArgument(error)
+        _ = entry.append(TryApplyInst(callee, result, arguments, normal, failed))
+        ending(normal)
+        _ = normal.append(ReturnInst(returned(normal, given)))
+        ending(failed)
+        if let passed = raised(&failed, caught) {
+            _ = failed.append(ThrowInst(passed))
+        } else {
+            _ = failed.append(UnreachableInst())
+        }
     }
 
     /// What 'd.shout' calls with 'd: any Shout': a closure whose context is
@@ -185,21 +188,9 @@ extension SilGen {
         all.append(contentsOf: arguments)
         all.append(metadata)
 
-        if let thrown = type.thrown {
-            let normal = thunk.addBlock()
-            let result: SilValue? = type.result == .unit ? none : normal.addArgument(type.result)
-            let failed = thunk.addBlock()
-            let error = failed.addArgument(thrown)
-            _ = entry.append(TryApplyInst(callee, type.result, all, normal, failed))
-            _ = normal.append(EndBorrowInst(existential))
-            _ = normal.append(ReturnInst(result))
-            _ = failed.append(EndBorrowInst(existential))
-            _ = failed.append(ThrowInst(error))
-        } else {
-            let result = entry.append(ApplyInst(callee, type.result, all))
-            _ = entry.append(EndBorrowInst(existential))
-            _ = entry.append(ReturnInst(type.result == .unit ? none : result))
-        }
+        SilGen.forward(thunk, entry, to: callee, all, result: type.result, thrown: type.thrown, ending: { block in
+            _ = block.append(EndBorrowInst(existential))
+        })
 
         _ = silModule.add(thunk)
         return thunkName
@@ -252,29 +243,13 @@ extension SilGen {
         var all: SilValue[] = [selfValue]
         all.append(contentsOf: arguments)
 
-        fn release(_ block: SilBlock) {
+        SilGen.forward(thunk, entry, to: callee, all, result: type.result, thrown: type.thrown, ending: { block in
             if borrows {
                 _ = block.append(EndBorrowInst(selfValue))
             } else if !selfValue.type.isTrivial {
                 _ = block.append(DestroyValueInst(selfValue))
             }
-        }
-
-        if let thrown = type.thrown {
-            let normal = thunk.addBlock()
-            let result: SilValue? = type.result == .unit ? none : normal.addArgument(type.result)
-            let failed = thunk.addBlock()
-            let error = failed.addArgument(thrown)
-            _ = entry.append(TryApplyInst(callee, type.result, all, normal, failed))
-            release(normal)
-            _ = normal.append(ReturnInst(result))
-            release(failed)
-            _ = failed.append(ThrowInst(error))
-        } else {
-            let result = entry.append(ApplyInst(callee, type.result, all))
-            release(entry)
-            _ = entry.append(ReturnInst(type.result == .unit ? none : result))
-        }
+        })
 
         _ = silModule.add(thunk)
         return (name: thunkName, type: code)
@@ -907,27 +882,11 @@ extension SilGen {
 
         _ = entry.addArgument(.object)
         let reference = entry.append(FunctionRefInst(name, type))
-        if let thrown = type.thrown {
-            let normal = thunk.addBlock()
-            let result: SilValue? = type.result == .unit ? none : normal.addArgument(type.result)
-            let failed = thunk.addBlock()
-            let error = failed.addArgument(thrown)
-            _ = entry.append(TryApplyInst(reference, type.result, arguments, normal, failed))
+        SilGen.forward(thunk, entry, to: reference, arguments, result: type.result, thrown: type.thrown, ending: { block in
             for argument in taken {
-                _ = normal.append(DestroyValueInst(argument))
-                _ = failed.append(DestroyValueInst(argument))
+                _ = block.append(DestroyValueInst(argument))
             }
-
-            _ = normal.append(ReturnInst(result))
-            _ = failed.append(ThrowInst(error))
-        } else {
-            let result = entry.append(ApplyInst(reference, type.result, arguments))
-            for argument in taken {
-                _ = entry.append(DestroyValueInst(argument))
-            }
-
-            _ = entry.append(ReturnInst(type.result == .unit ? none : result))
-        }
+        })
 
         _ = silModule.add(thunk)
         return thunkName

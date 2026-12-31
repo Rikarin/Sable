@@ -1652,6 +1652,22 @@ public final class OpaqueTypeSymbol: TypeSymbol {
         }
     }
 
+    /// The type with each part as 'read' gives it, in the context given.
+    fn mapped(_ read: (TypeSymbol) -> TypeSymbol, context given: TypeSubstitution?) -> OpaqueTypeSymbol {
+        // Two parts that are one now, 'P<T> & P<U>', are one part.
+        var counts: Int[] = []
+        var parts: TypeSymbol[] = []
+        for (i, count) in argumentCounts.enumerated() {
+            let part = read(CompositionTypeSymbol.partsOf(constraint)[i])
+            if !parts.contains(where: { $0.equals(part) }) {
+                parts.append(part)
+                counts.append(count)
+            }
+        }
+
+        return OpaqueTypeSymbol(read(constraint), origin: origin, context: given, arguments: arguments.map({ read($0) }), argumentCounts: counts, position: position)
+    }
+
     /// The same opaque type, of another origin.
     public fn withOrigin(_ origin: Symbol?, context: TypeSubstitution? = none) -> OpaqueTypeSymbol {
         return OpaqueTypeSymbol(constraint, origin: origin, context: context, arguments: arguments, argumentCounts: argumentCounts)
@@ -1884,6 +1900,21 @@ public struct Copyability {
         return Copyability.isNoncopyable(type, &walked)
     }
 
+    /// The same, asked of many types of one program: 'answers' keeps what is
+    /// found of each declaration of no type arguments. A walk that finds
+    /// nothing has been to all that the type holds, so a group of types that
+    /// hold one another is walked once.
+    public static fn isNoncopyable(_ type: TypeSymbol, keeping answers: HeldAnswers) -> Bool {
+        var walked = HeldTypes()
+        walked.answers = answers
+        let found = Copyability.isNoncopyable(type, &walked)
+        if !found {
+            answers.note(walked, false)
+        }
+
+        return found
+    }
+
     static fn isNoncopyable(_ type: TypeSymbol, _ walked: inout HeldTypes) -> Bool {
         if let named = type as? NamedTypeSymbol {
             return Copyability.holdsNoncopyable(named, &walked)
@@ -1911,7 +1942,15 @@ public struct Copyability {
             return false
         }
 
-        if let structural = type as? StructuralUnionTypeSymbol {
+        if let recursive = type as? RecursiveUnionTypeSymbol {
+            if walked.unions.contains(where: { $0 === recursive.aliasSymbol }) {
+                return false
+            }
+
+            walked.unions.append(recursive.aliasSymbol)
+        }
+
+        if let structural = StructuralUnionTypeSymbol.of(type) {
             for member in structural.cases {
                 if Copyability.isNoncopyable(member, &walked) {
                     return true
@@ -1929,10 +1968,24 @@ public struct Copyability {
             return true
         }
 
-        guard type.typeKind == .Struct || type.typeKind == .Union, walked.enter(type, { (argument, inner) in Copyability.isNoncopyable(argument, &inner) }) else {
+        guard type.typeKind == .Struct || type.typeKind == .Union else {
             return false
         }
 
+        if let known = walked.answers?.answer(of: type) {
+            return known
+        }
+
+        if !walked.enter(type, { (argument, inner) in Copyability.isNoncopyable(argument, &inner) }) {
+            return false
+        }
+
+        let found = Copyability.holdsNoncopyableMember(type, &walked)
+        walked.answers?.note(type, found ? true : none)
+        return found
+    }
+
+    private static fn holdsNoncopyableMember(_ type: NamedTypeSymbol, _ walked: inout HeldTypes) -> Bool {
         let substitution = type.isConstructed ? .forType(type) : TypeSubstitution.empty
         for member in type.originalDefinition.members {
             if let field = member as? FieldSymbol {

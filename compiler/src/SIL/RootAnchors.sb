@@ -1,0 +1,821 @@
+module Compiler.SIL
+
+// What each value of a function is rooted in: the walk RootChecker's checks
+// begin with (RootChecker.walkAnchors).
+
+import Sable.Collections
+
+/// A walk of a function's instructions, over and over, until nothing more is
+/// found of any value or variable.
+final class AnchorWalk {
+    let function: SilFunction
+    let summaries: Dictionary<String, Set<Int>>
+    let localResults: Dictionary<String, RootDescription>?
+    let heapStores: Dictionary<String, Set<Int>>?
+    let arrivals: Arrivals
+    let contexts: ContextSet
+
+    /// The anchors of each value, and of what each variable was given.
+    var anchors: Dictionary<SilValue, Set<Anchor>> = [:]
+    var stored: Dictionary<AllocStackInst, Set<Anchor>> = [:]
+
+    init(_ function: SilFunction, _ summaries: Dictionary<String, Set<Int>>, _ localResults: Dictionary<String, RootDescription>?, _ heapStores: Dictionary<String, Set<Int>>?) {
+        self.function = function
+        self.summaries = summaries
+        self.localResults = localResults
+        self.heapStores = heapStores
+        arrivals = Arrivals(function)
+        contexts = RootChecker.contexts(function)
+    }
+
+    fn run() {
+        // A reference parameter, a value that holds references, a region the caller lends and a closure it gives are rooted in the caller.
+        for i in 0..<function.entry.arguments.count {
+            let type = function.entry.arguments[i].type
+            if RootChecker.holdsReference(type) {
+                _ = add(function.entry.arguments[i], [.Parameter(i)])
+            }
+        }
+
+        // To a fixed point: a loop can carry a reference round to where it came from.
+        var changed = true
+        while changed {
+            changed = false
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if step(instruction) {
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+
+    /// Notes what one instruction says of a value or a variable: whether
+    /// that is more than was known. The first of these that knows the
+    /// instruction answers.
+    fn step(_ instruction: SilInstruction) -> Bool =>
+        addressStep(instruction) ?? captureStep(instruction) ?? regionStep(instruction) ?? objectStep(instruction) ?? partStep(instruction) ?? arrayStep(instruction)
+        ?? variableStep(instruction) ?? valueStep(instruction) ?? memoryStep(instruction) ?? callStep(instruction) ?? opaqueStep(instruction) ?? branchStep(instruction) ?? false
+
+    /// Adds to what a value is rooted in; whether that is more than was known.
+    fn add(_ value: SilValue, _ more: Anchor[]) -> Bool {
+        // What a closure gives is of a value that may hold one, or of what
+        // a closure captured, which is all in its context.
+        if more.contains(where: { $0.isGiven }) && !(value is AllocRefInst) && !RootChecker.givesReferences(value.type) {
+            return RootChecker.insert(more.filter({ !$0.isGiven }), into: &anchors, value)
+        }
+
+        return RootChecker.insert(more, into: &anchors, value)
+    }
+
+    fn of(_ value: SilValue) -> Anchor[] {
+        if let set = anchors[value] {
+            return set.toArray()
+        }
+
+        return []
+    }
+
+    fn storedIn(_ slot: AllocStackInst) -> Anchor[] {
+        if let set = stored[slot] {
+            return set.toArray()
+        }
+
+        return []
+    }
+
+    /// What is at an address: what was put in its variable; for memory not a
+    /// variable's, where it is (rule 4), or for a parameter's, the caller's.
+    fn contents(_ address: SilValue) -> Anchor[] {
+        if let slot = RootChecker.rootSlot(address) {
+            return slot.elementType == .regionType ? [.Local(slot)] : storedIn(slot)
+        }
+
+        return of(address)
+    }
+
+    /// What a region allocates is rooted where the region is: one the heap
+    /// holds, 'Region.make()', in what holds it here.
+    fn allocated(_ from: SilValue) -> Anchor[] {
+        var all: Anchor[] = []
+        for anchor in of(from) {
+            if anchor.isHeap {
+                all.append(contentsOf: RootChecker.blockAnchors(from, arrivals, { self.of($0) }))
+            } else if !anchor.isGiven {
+                all.append(anchor)
+            }
+        }
+
+        return all
+    }
+
+    /// So is what a call gives back that it may have been allocated in a
+    /// region an argument holds.
+    fn regionResult(_ callee: SilValue, _ arguments: SilValue[], _ result: SilType) -> Anchor[] {
+        if !RootChecker.holdsReference(result, closures: false) || RootChecker.holdsOnlyRegions(result) {
+            return []
+        }
+
+        var all: Anchor[] = []
+        var named: Set<Int>? = none
+        if let reference = callee as? FunctionRefInst {
+            named = summaries[reference.function]
+        }
+
+        for i in 0..<arguments.count where named?.contains(i) ?? true {
+            if let address = arguments[i].type as? AddressType {
+                if RootChecker.holdsRegion(address.pointee) {
+                    all.append(contentsOf: of(arguments[i]))
+                }
+            } else if RootChecker.holdsRegion(arguments[i].type) {
+                all.append(contentsOf: allocated(arguments[i]))
+            }
+        }
+
+        return all
+    }
+
+    /// What a call may give back rooted in what a closure captured: of the
+    /// closure called, or one given to a function whose result may be
+    /// rooted in it, whatever the closure is held in.
+    fn capturedResult(_ callee: SilValue, _ arguments: SilValue[], _ result: SilType) -> Anchor[] {
+        if !RootChecker.holdsReference(result, closures: false) {
+            return []
+        }
+
+        var closures: SilValue[] = []
+        if let reference = callee as? FunctionRefInst, let summary = summaries[reference.function] {
+            for i in summary where i >= 0 && i < arguments.count {
+                closures.append(arguments[i])
+            }
+        } else {
+            closures.append(callee)
+            closures.append(contentsOf: arguments)
+        }
+
+        var all: Anchor[] = []
+        for closure in closures {
+            for anchor in closure.type is AddressType ? contents(closure) : of(closure) {
+                guard case .Gives(let given) = anchor else {
+                    continue
+                }
+
+                if !given.isHeap {
+                    all.append(given)
+                } else if let slot = RootChecker.rootSlot(closure) {
+                    all.append(.Local(slot))
+                } else {
+                    // What its context holds: as long as what holds the closure here.
+                    all.append(contentsOf: RootChecker.blockAnchors(closure, arrivals, { self.of($0) }))
+                }
+            }
+        }
+
+        return all
+    }
+
+    /// What a call gives back: its result's anchors.
+    fn given(_ callee: SilValue, _ arguments: SilValue[], _ result: SilType) -> Anchor[] {
+        var all = RootChecker.callResult(callee, arguments, result, summaries, { self.of($0) }, { self.contents($0) })
+        all.append(contentsOf: capturedResult(callee, arguments, result))
+        all.append(contentsOf: regionResult(callee, arguments, result))
+        guard let reference = callee as? FunctionRefInst, let summary = summaries[reference.function] else {
+            if RootChecker.holdsRegion(result) {
+                all.append(.Heap)
+            }
+
+            return all
+        }
+
+        // A closure another function gave back whose call gives back what
+        // it captured (#1156), or a region nothing else holds.
+        if summary.contains(RootChecker.givesCaptured) {
+            all.append(.Gives(.Heap))
+            if RootChecker.holdsRegion(result) {
+                all.append(.Heap)
+            }
+        }
+
+        return all
+    }
+
+    fn hold(_ held: Anchor[], _ slots: AllocStackInst[]) -> Bool {
+        var grew = false
+        for slot in slots {
+            if stored[slot] == none {
+                stored[slot] = Set()
+            }
+
+            if RootChecker.insert(held, into: &stored, slot) {
+                grew = true
+            }
+        }
+
+        return grew
+    }
+
+    /// A variable lent to a call ('inout', '&') may be given any reference the call is given,
+    /// and what the heap holds where the callee may put it there. A variable whose references
+    /// are all in closures is not given the address of a place that holds none: a closure
+    /// that captured a reference to a parameter is refused of the callee itself wherever it
+    /// would be kept, so 'r.root(&sink)' leaves nothing of 'sink' in 'r' (#1057).
+    fn lent(_ call: SilInstruction, _ list: SilValue[]) -> Bool {
+        var grew = false
+        if let known = heapStores {
+            var heapSlots: AllocStackInst[] = []
+            var seenHeapSlots = Set<AllocStackInst>()
+            for given in RootChecker.givenTheHeap(call, function, known) {
+                if let slot = RootChecker.rootSlot(given.argument), seenHeapSlots.insert(slot) {
+                    heapSlots.append(slot)
+                }
+            }
+
+            grew = hold([Anchor.Heap], heapSlots)
+        }
+
+        var parts: SilValue[] = []
+        for argument in list {
+            if let address = argument.type as? AddressType, RootChecker.holdsReference(address.pointee), RootChecker.rootSlot(argument) != none {
+                parts.append(argument)
+            }
+        }
+
+        var slots: AllocStackInst[] = []
+        var seenSlots = Set<AllocStackInst>()
+        for part in parts {
+            let slot = RootChecker.rootSlot(part)!
+            if seenSlots.insert(slot) {
+                slots.append(slot)
+            }
+        }
+
+        for argument in list {
+            if let slot = argument as? AllocStackInst, RootChecker.holdsReference(slot.elementType), seenSlots.insert(slot) {
+                slots.append(slot)
+            }
+        }
+
+        if slots.isEmpty {
+            return grew
+        }
+
+        var held: Anchor[] = []
+        var places: Anchor[] = []
+        for argument in list {
+            if argument is AllocStackInst || parts.contains(where: { $0 === argument }) || !RootChecker.holdsReference(argument.type) {
+                continue
+            }
+
+            if let address = argument.type as? AddressType, !RootChecker.holdsReference(address.pointee) {
+                places.append(contentsOf: of(argument))
+            } else {
+                held.append(contentsOf: of(argument))
+            }
+        }
+
+        for slot in slots {
+            held.append(contentsOf: storedIn(slot))
+        }
+
+        let more = hold(held, slots)
+        let placed = hold(places, slots.filter { RootChecker.holdsReference($0.elementType, closures: false) })
+        return more || placed || grew
+    }
+
+    /// A variable a call may write in, or a box closures share, may be given a reference to
+    /// any other variable the call is given the address of, where its type can hold one (#1074).
+    fn placed(_ call: SilInstruction, _ list: SilValue[]) -> Bool {
+        var grew = false
+        for i in 0..<list.count where RootChecker.mayPutReferences(call, list, i) {
+            let slot = RootChecker.rootSlot(list[i])
+            let box = slot == none ? RootChecker.boxAt(list[i], contexts) : none
+            if slot == none && box == none {
+                continue
+            }
+
+            let given = RootChecker.givenFor(i, list, { self.of($0) }, { self.storedIn($0) })
+            if slot != none ? hold(given, [slot!]) : add(box!, given) {
+                grew = true
+            }
+        }
+
+        return grew
+    }
+
+    /// What a call gives back through an address, in the generic convention.
+    fn genericResults(_ call: SilInstruction, _ callee: SilValue, _ arguments: SilValue[]) -> Bool {
+        var grew = false
+        let indirect = RootChecker.indirectResults(arguments)
+
+        // Compiled once, a closure gives a generic result through an
+        // address: it may be a reference into a region it is given.
+        if !(callee is FunctionRefInst) && !indirect.isEmpty {
+            var held: Anchor[] = []
+            for argument in arguments {
+                if RootChecker.holdsRegion(argument.type) {
+                    held.append(contentsOf: of(argument))
+                }
+            }
+
+            held.append(contentsOf: of(callee))
+            if hold(held, indirect) {
+                grew = true
+            }
+        }
+
+        // Generic code compiled once that may give back what is rooted in a
+        // region of its own, given metadata not yet known: so may this call.
+        if let reference = callee as? FunctionRefInst, let results = localResults, let genericRoot = results[reference.function],
+            arguments.contains(where: { $0.type == .metadata && !($0 is MetadataInst) }) {
+            let generic = RootChecker.genericName(function, reference.function)
+            if hold([.Value(call, RootDescription("\(genericRoot.text) (in '\(generic)')", genericRoot.kind))], indirect) {
+                grew = true
+            }
+        }
+
+        return grew
+    }
+
+    /// Of a closure in an object or a global: nothing says here what was
+    /// put there, so a call of it may give back what its context holds.
+    fn inObject(_ address: SilValue) -> Anchor[] {
+        guard let pointee = (address.type as? AddressType)?.pointee, RootChecker.givesReferences(pointee) else {
+            return []
+        }
+
+        let base = RootChecker.placeBase(address).base
+        if let field = base as? RefElementAddrInst {
+            return RootChecker.isCaptured(field, function) || RootChecker.boxAt(address, contexts) != none ? [] : [.Gives(.Heap)]
+        }
+
+        return base is GlobalAddrInst ? [.Gives(.Heap)] : []
+    }
+
+    fn fromPart(_ address: SilValue) -> Anchor[] {
+        if let slot = RootChecker.rootSlot(address) {
+            return storedIn(slot)
+        }
+
+        // In a variable closures share: what was put in its box.
+        if let box = RootChecker.boxAt(address, contexts) {
+            return of(box)
+        }
+
+        var kept = inObject(address)
+        for anchor in of(address) {
+            if RootChecker.holdsOnlyItsOwn(anchor, function) || RootChecker.isStorageParameter(anchor, function) {
+                kept.append(anchor)
+            }
+        }
+
+        return kept
+    }
+
+    fn read(_ address: SilValue) -> Anchor[] {
+        if let slot = RootChecker.rootSlot(address), let held = stored[slot], !held.isEmpty {
+            return held.toArray()
+        }
+
+        var found = of(address)
+        found.append(contentsOf: inObject(address))
+        return found
+    }
+
+    fn regionIn(_ slot: AllocStackInst) -> Anchor[] {
+        var found: Anchor[] = [.Local(slot)]
+        found.append(contentsOf: storedIn(slot).filter({ !$0.isHeap }))
+        return found
+    }
+
+    fn arrayElementSlot(_ address: SilValue) -> AllocStackInst? {
+        if let element = address as? BuiltinInst, RootChecker.isElementAddress(element.name), !element.operands.isEmpty {
+            return element.operands[0] as? AllocStackInst
+        }
+
+        return none
+    }
+
+    /// An address: of a variable, or of a part of one, of a box closures share or of a closure's context. None for another instruction, as of each of these.
+    fn addressStep(_ instruction: SilInstruction) -> Bool? {
+        if let slot = instruction as? AllocStackInst {
+            return add(slot, [.Local(slot)])
+        }
+
+        if let element = instruction as? StructElementAddrInst {
+            return add(element, of(element.address))
+        }
+
+        if let element = instruction as? TupleElementAddrInst {
+            return add(element, of(element.address))
+        }
+
+        if let element = instruction as? EnumPayloadAddrInst {
+            return add(element, of(element.address))
+        }
+
+        // A variable closures share is in a box of its own: rooted where
+        // the variable is, which is as long as the box is held here.
+        if let element = instruction as? RefElementAddrInst, let boxed = RootChecker.boxedVariable(element) {
+            return add(element, [boxed])
+        }
+
+        // A closure's context holds what it captured: rooted where that is.
+        if let element = instruction as? RefElementAddrInst, let context = contexts.of(element.reference) {
+            return add(element, of(context))
+        }
+
+        return none
+    }
+
+    /// What a closure captures, and the closure.
+    fn captureStep(_ instruction: SilInstruction) -> Bool? {
+        // A region captured is as a reference into it: it ends with its block. A
+        // box captured — an 'inout' parameter's, a 'var's — holds what is put in it.
+        if let captured = instruction as? StoreInst, let capturedAt = captured.address as? RefElementAddrInst, let context = contexts.of(capturedAt.reference) {
+            var more = of(captured.value)
+            // A closure captured holds what it holds; a reference, what it was given.
+            if RootChecker.holdsReference(captured.value.type, closures: false) {
+                more = more.map(RootChecker.taken)
+            }
+
+            if let inner = contexts.of(captured.value) {
+                more.append(contentsOf: of(inner))
+            }
+
+            if !RootChecker.isBox(context.type) {
+                more.append(contentsOf: RootChecker.givenOf(captured.value, function))
+            }
+
+            return add(context, more)
+        }
+
+        // Put in a part of a variable closures share: kept in its box.
+        if let intoBox = instruction as? StoreInst, RootChecker.holdsReference(intoBox.value.type), let box = RootChecker.boxAt(intoBox.address, contexts) {
+            let more = of(intoBox.value)
+            return add(box, RootChecker.holdsReference(intoBox.value.type, closures: false) ? more.map(RootChecker.taken) : more)
+        }
+
+        if let closure = instruction as? PartialApplyInst, let context = closure.context {
+            let held = of(context)
+            return add(closure, RootChecker.givesContext(closure.function, summaries) ? held : held.filter({ !$0.isGiven }))
+        }
+
+        return none
+    }
+
+    /// A region, read or made.
+    fn regionStep(_ instruction: SilInstruction) -> Bool? {
+        // A region read out of its variable is rooted there: it ends with that
+        // scope; and where another variable's was put in it, there too.
+        if let regionLoad = instruction as? LoadInst, let regionSlot = regionLoad.address as? AllocStackInst, regionLoad.type == .regionType {
+            return add(regionLoad, regionIn(regionSlot))
+        }
+
+        if let regionBorrow = instruction as? LoadBorrowInst, let regionSlot = regionBorrow.address as? AllocStackInst, regionBorrow.type == .regionType {
+            return add(regionBorrow, regionIn(regionSlot))
+        }
+
+        // One made for no block, 'Region.make()', is an object that lives as
+        // long as it is held. A block's is rooted in the block's variable,
+        // and a reset of it leaves what is in the region it was lent.
+        if let created = instruction as? BuiltinInst, created.name == "region_create" || created.name == "region_lend" {
+            return add(created, [Anchor.Heap])
+        }
+
+        return none
+    }
+
+    /// An address in an object, in an array's buffer or in the box of an existential.
+    fn objectStep(_ instruction: SilInstruction) -> Bool? {
+        if let element = instruction as? RefElementAddrInst, RootChecker.isCaptured(element, function) {
+            return add(element, [Anchor.Captures])
+        }
+
+        if let element = instruction as? RefElementAddrInst {
+            return add(element, [Anchor.Heap])
+        }
+
+        // A field of an object, or a variable closures share, in its box:
+        // rooted where what keeps that is.
+        if SilBuiltins.isKeptField(instruction) {
+            return add(instruction, of(instruction.operands[0]))
+        }
+
+        // An element where it is, in the buffer of the array at the place: rooted where the array is.
+        if let element = instruction as? BuiltinInst, RootChecker.isElementAddress(element.name) {
+            return add(element, of(element.operands[0]))
+        }
+
+        // What the box of an existential holds: rooted where the existential is.
+        if let projected = instruction as? BuiltinInst, projected.name == "box_project_unique", projected.operands[0].type is AddressType {
+            return add(projected, of(projected.operands[0]))
+        }
+
+        return none
+    }
+
+    /// What is put in, and read from, a part of a variable, or an element of its array.
+    fn partStep(_ instruction: SilInstruction) -> Bool? {
+        // A closure kept in a part of a variable: what was put there. A closure
+        // does not refer to where it is kept, only to what it captured.
+        if let intoPart = instruction as? StoreInst, !(intoPart.address is AllocStackInst), RootChecker.closuresOnly(intoPart.value.type),
+            let partSlot = RootChecker.rootSlot(intoPart.address) {
+            return hold(of(intoPart.value), [partSlot])
+        }
+
+        // Read from a parameter's storage, it is what the caller put there.
+        if let load = instruction as? LoadInst, !(load.address is AllocStackInst), RootChecker.closuresOnly(load.type) {
+            return add(load, fromPart(load.address))
+        }
+
+        if let borrowedPart = instruction as? LoadBorrowInst, !(borrowedPart.address is AllocStackInst), RootChecker.closuresOnly(borrowedPart.type) {
+            return add(borrowedPart, fromPart(borrowedPart.address))
+        }
+
+        // A reference put in a part of a variable is kept in the variable.
+        if let intoRefPart = instruction as? StoreInst, !(intoRefPart.address is AllocStackInst), RootChecker.holdsReference(intoRefPart.value.type),
+            let refSlot = RootChecker.rootSlot(intoRefPart.address) {
+            return hold(of(intoRefPart.value), [refSlot])
+        }
+
+        // A reference put in a variable's array is kept there, as one put in the variable.
+        if let intoElement = instruction as? StoreInst, let arraySlot = arrayElementSlot(intoElement.address), RootChecker.holdsReference(intoElement.value.type) {
+            return hold(of(intoElement.value), [arraySlot])
+        }
+
+        if let fromElement = instruction as? LoadInst, let arraySlot = arrayElementSlot(fromElement.address), RootChecker.holdsReference(fromElement.type) {
+            return add(fromElement, storedIn(arraySlot))
+        }
+
+        if let borrowedElement = instruction as? LoadBorrowInst, let arraySlot = arrayElementSlot(borrowedElement.address),
+            RootChecker.holdsReference(borrowedElement.type) {
+            return add(borrowedElement, storedIn(arraySlot))
+        }
+
+        return none
+    }
+
+    /// A builtin of an array of references.
+    fn arrayStep(_ instruction: SilInstruction) -> Bool? {
+        // An array of references holds what is put in it — appended, set,
+        // inserted — and gives back what it holds.
+        if let arrayBuiltin = instruction as? BuiltinInst, arrayBuiltin.name.hasPrefix("array_"),
+            arrayBuiltin.operands.contains(where: { o in
+                if RootChecker.holdsReference(o.type) {
+                    return true
+                }
+
+                if let slot = o as? AllocStackInst {
+                    return RootChecker.holdsReference(slot.elementType)
+                }
+
+                return false
+            }) {
+            // An array in a variable, or in a part of one, holds what was put in the
+            // variable. One reached through another address holds what was put in it
+            // there, which is not known here: of references, it is taken to be rooted
+            // where the array is; of closures, in a parameter's storage, the caller's.
+            var arraySlots: AllocStackInst[] = []
+            var seenArraySlots = Set<AllocStackInst>()
+            for operand in arrayBuiltin.operands {
+                if let address = operand.type as? AddressType, RootChecker.holdsReference(address.pointee), let slot = RootChecker.rootSlot(operand),
+                    seenArraySlots.insert(slot) {
+                    arraySlots.append(slot)
+                }
+            }
+
+            var held: Anchor[] = []
+            for operand in arrayBuiltin.operands {
+                if (!(operand.type is AddressType) || RootChecker.rootSlot(operand) == none && RootChecker.holdsReference(operand.type, closures: false))
+                    && RootChecker.holdsReference(operand.type) {
+                    held.append(contentsOf: of(operand))
+                } else if RootChecker.isElementGiven(arrayBuiltin, operand) {
+                    // A reference to a variable, put in as an element.
+                    held.append(contentsOf: of(operand))
+                }
+            }
+
+            for operand in arrayBuiltin.operands {
+                if operand.type is AddressType && RootChecker.rootSlot(operand) == none && !RootChecker.isElementGiven(arrayBuiltin, operand) {
+                    held.append(contentsOf: inObject(operand))
+                }
+
+                if operand.type is AddressType && RootChecker.rootSlot(operand) == none && !RootChecker.holdsReference(operand.type, closures: false) {
+                    for anchor in of(operand) {
+                        if RootChecker.isStorageParameter(anchor, function) || RootChecker.holdsOnlyItsOwn(anchor, function) {
+                            held.append(anchor)
+                        }
+                    }
+                }
+            }
+
+            for slot in arraySlots {
+                held.append(contentsOf: storedIn(slot))
+            }
+
+            var grew = hold(held, arraySlots)
+            // Nothing is put in the box of an array that can hold no reference: 'held' is then only where that array is.
+            if let access = SharedStorage.accessOf(arrayBuiltin), access.modify, let array = access.address.type as? AddressType, RootChecker.holdsReference(array.pointee),
+                let box = RootChecker.boxAt(access.address, contexts), add(box, held) {
+                grew = true
+            }
+
+            if RootChecker.holdsReference(arrayBuiltin.type) {
+                if add(arrayBuiltin, held) {
+                    grew = true
+                }
+            }
+
+            return grew
+        }
+
+        return none
+    }
+
+    /// What is kept in a variable, and read from one.
+    fn variableStep(_ instruction: SilInstruction) -> Bool? {
+        // A reference kept in a variable: whatever was put there.
+        if let store = instruction as? StoreInst, RootChecker.holdsReference(store.value.type), let slot = store.address as? AllocStackInst {
+            return hold(of(store.value), [slot])
+        }
+
+        // From a variable, what was put there; from a region's or an
+        // object's memory, where that memory is — rule 4 keeps it so.
+        // From a part of a variable, what was put in the variable.
+        if let load = instruction as? LoadInst, RootChecker.holdsReference(load.type) {
+            if let from = load.address as? AllocStackInst {
+                return add(load, storedIn(from))
+            }
+
+            return add(load, read(load.address))
+        }
+
+        if let borrowed = instruction as? LoadBorrowInst, RootChecker.holdsReference(borrowed.type) {
+            if let borrowedFrom = borrowed.address as? AllocStackInst {
+                return add(borrowed, storedIn(borrowedFrom))
+            }
+
+            return add(borrowed, read(borrowed.address))
+        }
+
+        return none
+    }
+
+    /// A value made of others, or taken from one.
+    fn valueStep(_ instruction: SilInstruction) -> Bool? {
+        // A value holding references holds their anchors; so does
+        // one holding a generic value, which may be one ('Box<T>').
+        if instruction is StructInst || instruction is TupleInst || instruction is EnumInst,
+            RootChecker.holdsReference(instruction.type) || function.isUnspecialized && SilType.mentionsOpaque(instruction.type) {
+            var more: Anchor[] = []
+            for operand in instruction.operands {
+                if RootChecker.holdsReference(operand.type) || function.isUnspecialized && SilType.mentionsOpaque(operand.type) {
+                    more.append(contentsOf: of(operand))
+                }
+            }
+
+            return add(instruction, more)
+        }
+
+        if let extract = instruction as? StructExtractInst, RootChecker.holdsReference(extract.type) {
+            return add(extract, of(extract.value))
+        }
+
+        if let extract = instruction as? TupleExtractInst, RootChecker.holdsReference(extract.type) {
+            return add(extract, of(extract.value))
+        }
+
+        if let copied = instruction as? CopyValueInst {
+            var boxCopied = false
+            if let box = copied.value as? AllocRefInst {
+                boxCopied = contexts.contains(box)
+            }
+
+            if RootChecker.holdsReference(copied.type) || boxCopied {
+                return add(copied, of(copied.value))
+            }
+        }
+
+        if let switched = instruction as? SwitchEnumInst, RootChecker.holdsReference(switched.value.type) {
+            var grew = false
+            for c in switched.cases {
+                if c.target.arguments.count == 1 && RootChecker.holdsReference(c.target.arguments[0].type) {
+                    if add(c.target.arguments[0], of(switched.value)) {
+                        grew = true
+                    }
+                }
+            }
+
+            return grew
+        }
+
+        return none
+    }
+
+    /// What a region allocates, and a view into inline bytes.
+    fn memoryStep(_ instruction: SilInstruction) -> Bool? {
+        // What a region allocates is rooted where the region is.
+        if let allocation = instruction as? BuiltinInst, allocation.name == "region_alloc" {
+            return add(allocation, allocated(allocation.operands[0]))
+        }
+
+        // A view into inline bytes is rooted where the block is held:
+        // the variable it was read from, the parameter it came in as.
+        if let based = instruction as? BuiltinInst, based.name == "inline_base" {
+            return add(based, RootChecker.blockAnchors(based.operands[0], arrivals, { self.of($0) }))
+        }
+
+        if let view = instruction as? BuiltinInst, view.type is InlinePointerType, view.name.hasPrefix("inline_") {
+            return add(view, of(view.name == "inline_next" ? view.operands[1] : view.operands[0]))
+        }
+
+        return none
+    }
+
+    /// A call.
+    fn callStep(_ instruction: SilInstruction) -> Bool? {
+        // The result of one that may throw is on to the normal block.
+        if let call = instruction.call {
+            var grew = false
+            if let result = call.result, RootChecker.holdsReference(result.type) && add(result, given(call.callee, call.arguments, result.type)) {
+                grew = true
+            }
+
+            if lent(instruction, call.arguments) {
+                grew = true
+            }
+
+            if placed(instruction, call.arguments) {
+                grew = true
+            }
+
+            if genericResults(instruction, call.callee, call.arguments) {
+                grew = true
+            }
+
+            return grew
+        }
+
+        return none
+    }
+
+    /// A generic value, in code compiled once.
+    fn opaqueStep(_ instruction: SilInstruction) -> Bool? {
+        // A generic value kept in a variable: what was put there, as it may be a reference.
+        if let opaqueStore = instruction as? StoreInst, opaqueStore.value.type is OpaqueType, let opaqueInto = opaqueStore.address as? AllocStackInst {
+            return hold(of(opaqueStore.value), [opaqueInto])
+        }
+
+        if let opaqueLoad = instruction as? LoadInst, opaqueLoad.type is OpaqueType, let opaqueSlot = opaqueLoad.address as? AllocStackInst {
+            return add(opaqueLoad, storedIn(opaqueSlot))
+        }
+
+        return none
+    }
+
+    /// What a branch hands on.
+    fn branchStep(_ instruction: SilInstruction) -> Bool? {
+        if let branch = instruction as? BranchInst {
+            var grew = false
+            for i in 0..<branch.operands.count {
+                if RootChecker.holdsReference(branch.operands[i].type) {
+                    if add(branch.target.arguments[i], of(branch.operands[i])) {
+                        grew = true
+                    }
+                }
+            }
+
+            return grew
+        }
+
+        if let conditional = instruction as? CondBranchInst {
+            var grew = false
+            var i = 0
+            for argument in conditional.trueArguments {
+                if RootChecker.holdsReference(argument.type) {
+                    if add(conditional.whenTrue.arguments[i], of(argument)) {
+                        grew = true
+                    }
+                }
+
+                i += 1
+            }
+
+            i = 0
+            for argument in conditional.falseArguments {
+                if RootChecker.holdsReference(argument.type) {
+                    if add(conditional.whenFalse.arguments[i], of(argument)) {
+                        grew = true
+                    }
+                }
+
+                i += 1
+            }
+
+            return grew
+        }
+
+        return none
+    }
+}

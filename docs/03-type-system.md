@@ -261,7 +261,8 @@ is: `let f: (S) -> String = name` for `fn name(_ x: some Named) -> String`.
 A `some P` result that hides a `some` parameter's type
 (`fn through(_ x: some Named) -> some Named => x`) hides, at each call, the
 type that call gave the parameter, as a generic function's hides its type
-arguments.
+arguments. What a `some P` hides is never `@noncopy`: whoever has one may
+copy it (S3204).
 
 ### `any P` — existentials
 
@@ -451,7 +452,8 @@ known there: an `Int` on an `any Scales<Int>`. A result of `Self` is erased agai
 as a method's is: `x - 1` of `operator - (a: Self, b: Int) -> Self` is an
 `any P`. Where the other operand is a `Self`, as in `operator * (a: Self,
 b: Self) -> Self`, an `any P` could not say that both are of one type, and
-the message says so (S3009).
+the message says so (S3009). A prefix or postfix operator is of its one
+operand: `-x` of `prefix operator - (a: Self) -> Self` is an `any P` too.
 
 ---
 
@@ -781,7 +783,9 @@ of a generic type or of a `some P<T>` are neither input nor output, and take no
 parameter declared `in` or `out`. What is thrown is an output, and an `any
 P<T>` and an inherited `P<T>` use `T` as P's parameter varies: `protocol
 Counter<out T>: Producer<T>` is right, `protocol Pipe<out T>: Consumer<T>` is
-not. Use-site variance is not supported — it
+not. Only a protocol declares it: `out` or `in` on a type parameter of a
+struct, a class, a union, an alias or a function is an error (S3047), as those
+are invariant. Use-site variance is not supported — it
 complicates inference for a case that is rare in practice.
 
 ---

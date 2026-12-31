@@ -354,9 +354,10 @@ public struct FuzzBuild {
     /// The key of a harness linked: all that goes into it, 'identity' being
     /// its objects' and 'linkInputs' a hash of what is in the libraries
     /// 'link' names, whose names stay the same when a build script writes
-    /// them again (PackageGraph.linkInputs, #2373).
-    public static fn key(_ identity: String, _ engine: FuzzEngine, _ link: String[], _ linkInputs: String) -> String {
-        let text = "sable-fuzz-6\n\(NativeObjects.compilerIdentity)\n\(LlvmLibrary.identity)\n\(FuzzBuild.engineName(engine))\n\(link.joined(separator: " "))\n\(linkInputs)\n\(FuzzBuild.shim)\n\(NativeBuild.runtimeSource)\n\(identity)"
+    /// them again (PackageGraph.linkInputs, #2373). 'compiler' is the clang
+    /// whose libFuzzer and sanitizers it is linked with: its path and version.
+    public static fn key(_ identity: String, _ engine: FuzzEngine, _ link: String[], _ linkInputs: String, compiler: String = NativeObjects.compilerIdentity) -> String {
+        let text = "sable-fuzz-6\n\(compiler)\n\(LlvmLibrary.identity)\n\(FuzzBuild.engineName(engine))\n\(link.joined(separator: " "))\n\(linkInputs)\n\(FuzzBuild.shim)\n\(NativeBuild.runtimeSource)\n\(identity)"
         return "\(HashAlgorithm.Sha256.digest(of: text.utf8Bytes()))"
     }
 
@@ -380,7 +381,7 @@ public struct FuzzBuild {
         let keyFile = output + ".key"
         let key = FuzzBuild.key(identity, engine, link, linkInputs)
         if chosen == none && File.exists(output) && File.exists(keyFile), let kept = try? File.read(keyFile), kept == key {
-            return FuzzBuild.placeSanitizerRuntime(output, host)
+            return FuzzBuild.placeSanitizerRuntime(output, host, linked: false)
         }
 
         // A harness in parts has hundreds of objects, more than a command
@@ -417,22 +418,23 @@ public struct FuzzBuild {
             _ = try? File.write(keyFile, key)
         }
 
-        return FuzzBuild.placeSanitizerRuntime(output, host)
+        return FuzzBuild.placeSanitizerRuntime(output, host, linked: true)
     }
 
     /// On Windows, AddressSanitizer's runtime is a DLL of clang's
     /// (clang_rt.asan_dynamic-<arch>.dll), which Windows looks for beside
     /// the program before it looks on PATH: a copy is put beside the build,
-    /// unless one is there. Nothing elsewhere, where it is linked into the
-    /// program.
-    static fn placeSanitizerRuntime(_ output: String, _ host: NativeTarget) -> NativeBuildResult {
+    /// unless one is there, and in the place of one that is not this clang's
+    /// where the build was just linked. Nothing elsewhere, where it is linked
+    /// into the program.
+    static fn placeSanitizerRuntime(_ output: String, _ host: NativeTarget, linked: Bool) -> NativeBuildResult {
         if host.platform != .Windows {
             return NativeBuildResult(true, "")
         }
 
         let name = "clang_rt.asan_dynamic-\(host.arch == "arm64" ? "aarch64" : host.arch).dll"
         let placed = Path.join(Path.directory(NativeBuild.fullPath(output)), name)
-        if File.exists(placed) {
+        if !linked && File.exists(placed) {
             return NativeBuildResult(true, "")
         }
 
@@ -440,8 +442,14 @@ public struct FuzzBuild {
             return NativeBuildResult(false, "'\(NativeBuild.compilerPath)' has no \(name), AddressSanitizer's runtime, which the fuzz build needs to run")
         }
 
+        // The same one may be in use, by another target being fuzzed.
+        let found = text.trimmed()
+        if let there = try? File.readBytes(placed), let wanted = try? File.readBytes(found), there == wanted {
+            return NativeBuildResult(true, "")
+        }
+
         do {
-            try File.copy(from: text.trimmed(), to: placed)
+            try File.copy(from: found, to: placed)
             return NativeBuildResult(true, "")
         } catch {
             return NativeBuildResult(false, "cannot put \(name) beside the fuzz build: \(ErrorText.of(error))")

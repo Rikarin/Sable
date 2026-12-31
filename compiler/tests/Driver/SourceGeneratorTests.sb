@@ -346,6 +346,9 @@ fn aMessageCanPointAtAFieldACaseOrAParameter() {
             }
             for c in d.cases {
                 output.warning("case \(c.name)", at: c.location)
+                for p in c.payload {
+                    output.warning("payload '\(p.name)'", at: p.location)
+                }
             }
             for p in d.parameters {
                 output.warning("parameter \(p.name)", at: p.location)
@@ -363,7 +366,7 @@ fn aMessageCanPointAtAFieldACaseOrAParameter() {
         }
 
         @checked
-        union U { A, B(Int) }
+        union U { A, B(Int), C(radius: F64, String?) }
 
         @checked
         fn f(x: Int, _ y: String) { }
@@ -374,6 +377,10 @@ fn aMessageCanPointAtAFieldACaseOrAParameter() {
         "S3233 S: checked: about S",
         "S3233 A: checked: case A",
         "S3233 B: checked: case B",
+        "S3233 Int: checked: payload ''",
+        "S3233 C: checked: case C",
+        "S3233 radius: checked: payload 'radius'",
+        "S3233 String?: checked: payload ''",
         "S3233 U: checked: about U",
         "S3233 x: checked: parameter x",
         "S3233 y: checked: parameter y",
@@ -783,4 +790,118 @@ fn aSnapshotIsWrittenWholeOrNotAtAll() throws {
 ])
 fn aDifferenceNotSeenIsSaid(_ expected: String, _ written: String, _ said: String) {
     expect((GeneratorSnapshots.unseen(expected, written) ?? "") == said)
+}
+
+/// A generic protocol is among those a type conforms to, by its name: where
+/// it says so, by a refinement or an extension, and of a field's type
+/// (#4330).
+@test
+fn aGenericProtocolIsAmongThoseATypeConformsTo() {
+    let result = generatedFrom(generatorSet("generators/asked.sb", #"""
+        module Asked
+
+        import Sable.Generators
+
+        @generator("asked")
+        fn asked(_ d: Declaration, into output: inout Output) {
+            var lines = ["// \(d.name) \(d.conforms(to: "Source")) \(d.type!.conforms(to: "Source")) \(d.conforms(to: "Sink"))"]
+            for f in d.fields {
+                lines.append("// \(f.name) \(f.resolved.conforms(to: "Source")) \(f.resolved.conforms(to: "Sink"))")
+            }
+
+            output.add(file: "\(d.name).asked.sb", lines.joined(separator: "\n"))
+        }
+        """#), ["""
+        module App
+
+        protocol Source<T> { fn next(_ hint: T) -> T? }
+        protocol Sink<T> { fn put(_ value: T) }
+        protocol Counted: Source<Int> { }
+
+        @asked
+        struct Ones: Source<Int> { fn next(_ hint: Int) -> Int? => 1 }
+
+        struct Box<T> { var value: T }
+        extension Box: Source<T> where T: Equatable { fn next(_ hint: T) -> T? => value }
+        extension<E> E[]: Sink<E> { fn put(_ value: E) { } }
+
+        class Base: Source<Int> { fn next(_ hint: Int) -> Int? => 1 }
+        final class Derived: Base { }
+
+        @asked
+        struct Holder {
+            var ones: Ones
+            var counted: any Counted
+            var source: any Source<Int>
+            var box: Box<Int>
+            var held: Box<() -> Void>
+            var derived: Derived
+            var list: Int[]
+            var plain: Int
+        }
+        """])
+    require(!result.hasErrors, generatorMessages(result).joined(separator: "\n"))
+    expect(commentsOf(result, "Ones.asked.sb") == "// Ones true true false")
+    expect(commentsOf(result, "Holder.asked.sb") == """
+        // Holder false false false
+        // ones true false
+        // counted true false
+        // source true false
+        // box true false
+        // held false false
+        // derived true false
+        // list false true
+        // plain false false
+        """, commentsOf(result, "Holder.asked.sb"))
+}
+
+/// A function or a method with the attribute itself says what the same one
+/// says as a member of its type (#5732).
+@test(arguments: [
+    (declared: "fn f(_ x: inout Int) throws(Bad) { }", told: "throws Bad"),
+    (declared: "fn f() throws { }", told: "throws"),
+    (declared: "fn f() throws(any Error) { }", told: "throws"),
+    (declared: "mutating fn f() { }", told: "mutating"),
+    (declared: "mutating fn f() async throws(Bad) -> Int { return 1 }", told: "mutating throws Bad"),
+    (declared: "consuming fn f() { }", told: "consuming"),
+    (declared: "fn f() { }", told: ""),
+])
+fn aMarkedMethodSaysWhatItSaysAsAMember(_ declared: String, _ told: String) {
+    let isFree = !declared.contains("mutating") && !declared.contains("consuming")
+    let result = generatedFrom(generatorSet("generators/told.sb", #"""
+        module Told
+
+        import Sable.Generators
+
+        fn effects(_ isMutating: Bool, _ isConsuming: Bool, _ isThrowing: Bool, _ thrown: TypeRef?) -> String {
+            let words = [(isMutating, "mutating"), (isConsuming, "consuming"), (isThrowing, "throws"), (thrown != none, thrown?.name ?? "")]
+            return "// " + words.filter({ $0.0 }).map({ $0.1 }).joined(separator: " ")
+        }
+
+        @generator("told")
+        fn told(_ d: Declaration, into output: inout Output) {
+            if d.keyword == "fn" {
+                output.add(file: "\(d.container)\(d.name).told.sb", effects(d.isMutating, d.isConsuming, d.isThrowing, d.thrown))
+            } else {
+                let f = d.methods[0]
+                output.add(file: "member.told.sb", effects(f.isMutating, f.isConsuming, f.isThrowing, f.thrown))
+            }
+        }
+        """#), ["""
+        module App
+
+        enum Bad: Error { Worse }
+
+        @told
+        struct S {
+            @told
+            \(declared)
+        }
+
+        \(isFree ? "@told\n\(declared)" : "")
+        """])
+    require(!result.hasErrors, generatorMessages(result).joined(separator: "\n"))
+    for name in isFree ? ["member", "Sf", "f"] : ["member", "Sf"] {
+        expect(commentsOf(result, "\(name).told.sb") == "// " + told, name)
+    }
 }

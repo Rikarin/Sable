@@ -9,7 +9,7 @@ module Compiler.SIL
 //
 // The protocols whose requirements a layout holds are SilGen's
 // 'layoutProtocols', keyed by the layout's name (SilGenTypes.sb). The fields
-// are 'boxedTypes', as 'boxed' is the method, and 'waitingForTables', as
+// are 'casts', as 'boxed' is the method, and 'waitingForTables', as
 // 'whenFilled' is. The tables being filled, and what waits for them, are keyed
 // by the table's key in the module (SilModule.witnessKey), which a module has
 // one table of. A type's supertypes are 'SilGen.supertypesOf', until
@@ -535,13 +535,21 @@ extension SilGen {
             boxer(described)
         }
 
-        if concrete is NamedTypeSymbol || concrete is ArrayTypeSymbol || concrete is OptionalTypeSymbol, boxedTypes[described] == none {
-            boxedTypes[described] = concrete
-            let targets = castTargets
-            for target in targets {
-                if !isTabledElsewhere(described, target), Conversions.satisfies(concrete, target) {
-                    _ = witnessTable(concrete, value, target, at)
-                }
+        if concrete is NamedTypeSymbol || concrete is ArrayTypeSymbol || concrete is OptionalTypeSymbol {
+            tableCasts(concrete, value, described, at)
+        }
+    }
+
+    /// A type boxed for the first time has its witness tables for the
+    /// protocols already cast to that it conforms to.
+    private fn tableCasts(_ concrete: TypeSymbol, _ value: SilType, _ described: SilType, _ at: SyntaxNode) {
+        if !casts.box(described, concrete) {
+            return
+        }
+
+        for target in casts.targets(of: concrete) {
+            if !isTabledElsewhere(described, target), Conversions.satisfies(concrete, target) {
+                _ = witnessTable(concrete, value, target, at)
             }
         }
     }
@@ -869,40 +877,24 @@ extension SilGen {
     /// box it: as 'boxed'.
     public fn given(_ concrete: NamedTypeSymbol, _ value: SilType, _ at: SyntaxNode) {
         describable(concrete, value, at)
-        let described = metadataType(concrete, value)
-        if boxedTypes[described] != none {
-            return
-        }
-
-        boxedTypes[described] = concrete
-        let targets = castTargets
-        for target in targets {
-            if !isTabledElsewhere(described, target), Conversions.satisfies(concrete, target) {
-                _ = witnessTable(concrete, value, target, at)
-            }
-        }
+        tableCasts(concrete, value, metadataType(concrete, value), at)
     }
 
     /// A protocol cast to: the witness tables of every type of the program
     /// that conforms to it, and of every type boxed so far that does.
     fn castTarget(_ protocolType: NamedTypeSymbol, _ at: SyntaxNode) {
         noteAsk("cast\t\(SilGen.qualifiedName(protocolType))")
-        if castTargets.contains(where: { $0.equals(protocolType) }) {
+        if !casts.target(protocolType) {
             return
         }
 
-        castTargets.append(protocolType)
         noteAskedAt(protocolType, at)
         serve(ServedKey(.Cast, protocolType), at)
 
-        var boxedSoFar: (value: SilType, concrete: TypeSymbol)[] = []
-        for (described, concrete) in boxedTypes {
-            boxedSoFar.append((value: FlagsType.stored(described), concrete: concrete))
-        }
-
-        for each in boxedSoFar {
-            if !isTabledElsewhere(each.value, protocolType), Conversions.satisfies(each.concrete, protocolType) {
-                _ = witnessTable(each.concrete, each.value, protocolType, at)
+        for each in casts.boxed(as: protocolType) {
+            let value = FlagsType.stored(each.described)
+            if !isTabledElsewhere(value, protocolType), Conversions.satisfies(each.concrete, protocolType) {
+                _ = witnessTable(each.concrete, value, protocolType, at)
             }
         }
     }

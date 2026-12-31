@@ -110,149 +110,8 @@ extension FunctionLowering {
         }
 
         // Sable.Core's @builtin members that name no builtin: the compiler writes their bodies.
-        if SilGen.isCompilerWritten(callee) && callee.name == "blackBox" && callee.containingSymbol is ModuleSymbol {
-            return blackBox(call)
-        }
-
-        if SilGen.isCompilerWritten(callee) && callee.name == "compileError" && callee.containingSymbol is ModuleSymbol {
-            return self.compileError(call)
-        }
-
         if SilGen.isCompilerWritten(callee) {
-            let owner = SilGen.owner(callee)?.originalDefinition
-
-            // 'Runtime.waitForSocket(socket, writable:)': a place the task
-            // suspends until the I/O reactor says the socket is ready.
-            if FunctionLowering.isNamed(owner, "Runtime", inModule: "Sable.Core") && callee.name == "waitForSocket" {
-                guard let socket = expression(call.arguments[0]), let writable = expression(call.arguments[1]) else {
-                    return none
-                }
-
-                _ = emit(BuiltinInst("task_io_wait", .unit, [socket, writable]))
-                return UnitValue.instance
-            }
-
-            // Tasks: made, slept, and yielded to.
-            if let declared = owner, let task = core.task, declared === task {
-                if callee.name == "spawn" || callee.name == "detached" {
-                    return spawn(call, callee.name == "detached")
-                }
-
-                if callee.name == "installCancellationHandler" {
-                    return installCancellationHandler(call)
-                }
-
-                if callee.name == "waitForGroup" {
-                    guard let group = expression(call.arguments[0]) else {
-                        return none
-                    }
-
-                    _ = emit(BuiltinInst("task_group_wait", .unit, [group]))
-                    return UnitValue.instance
-                }
-
-                if callee.name == "park" {
-                    guard let list = expression(call.arguments[0]) else {
-                        return none
-                    }
-
-                    _ = emit(BuiltinInst("task_park", .unit, [list]))
-                    return UnitValue.instance
-                }
-
-                if callee.name == "parkCancellably" {
-                    guard let list = expression(call.arguments[0]), let ticket = expression(call.arguments[1]) else {
-                        return none
-                    }
-
-                    _ = emit(BuiltinInst("task_park_cancellable", .unit, [list, ticket]))
-                    return UnitValue.instance
-                }
-
-                if callee.name == "runBlocking" {
-                    return runBlocking(call)
-                }
-
-                if callee.name == "sleepUncanceled" {
-                    guard let nanoseconds = expression(call.arguments[0]) else {
-                        return none
-                    }
-
-                    _ = emit(BuiltinInst("task_sleep", .unit, [nanoseconds]))
-                    return UnitValue.instance
-                }
-
-                if callee.name == "cancel" {
-                    return cancelTask(call)
-                }
-
-                _ = emit(BuiltinInst("task_yield", .unit))
-                return UnitValue.instance
-            }
-
-            // What runs a closure somewhere else, or later.
-            if FunctionLowering.isNamed(owner, "Runtime", inModule: "Sable.Core") && callee.name == "pushTaskLocal"
-                && callee.parameters.count == 2 && callee.parameters[1].name == "holder" {
-                return keepTaskLocal(call)
-            }
-
-            if FunctionLowering.isNamed(owner, "Runtime", inModule: "Sable.Core")
-                && (callee.name == "startThread" || callee.name == "runLoop" || callee.name == "setThreadLocal" || callee.name == "pushTaskLocal") {
-                var builtin = "task_local_push"
-                if callee.name == "startThread" {
-                    builtin = "thread_start"
-                } else if callee.name == "runLoop" {
-                    builtin = "thread_loop"
-                } else if callee.name == "setThreadLocal" {
-                    builtin = "thread_local_set"
-                }
-
-                return handOver(call, builtin)
-            }
-
-            // 'Runtime.share(value)': its objects counted atomically from now on.
-            if FunctionLowering.isNamed(owner, "Runtime", inModule: "Sable.Core") && callee.name == "share" {
-                return rawMemoryIntrinsic(call, "share")
-            }
-
-            // A value at a raw address (RawMemory.sb): the type is the
-            // call's, as specialized here — the result, or the value given.
-            if FunctionLowering.isNamed(owner, "RawMemory", inModule: "Sable.Core") {
-                return rawMemoryIntrinsic(call, callee.name)
-            }
-
-            // C function pointers.
-            if FunctionLowering.isNamed(owner, "CFunction", inModule: "Sable.Interop") || FunctionLowering.isNamed(callee, "cFunction", inModule: "Sable.Interop") {
-                return foreignIntrinsic(call)
-            }
-
-            // An inline-layout value's bytes.
-            if let declared = owner, let bytes = core.bytes, declared === bytes {
-                return bytesOf(call)
-            }
-
-            // 'arena.alloc(value)'.
-            if let declared = owner, declared.equals(core.regionType) {
-                return regionAlloc(call)
-            }
-
-            // 'text.utf8Slice()': the string's bytes as a slice (String.sb).
-            if let declared = owner, declared.equals(core.string), callee.name == "utf8Slice" {
-                return utf8Slice(call)
-            }
-
-            // A type's metadata, and its value witnesses.
-            if let declared = owner, declared.equals(core.type) {
-                return metadataIntrinsic(call)
-            }
-
-            // 'type(of: x)': the dynamic type of the value.
-            if FunctionLowering.isNamed(callee, "type", inModule: "Sable.Core") {
-                return dynamicType(call)
-            }
-
-            // Reflection.
-            return intrinsic(call)
+            return compilerWrittenCall(call, callee)
         }
 
         // 'flags.contains(.Write)', on a '@flags' enum: every flag of the
@@ -992,6 +851,162 @@ extension FunctionLowering {
         }
 
         return invoked
+    }
+
+    /// A call of a member of the library that '@builtin' marks and names no
+    /// builtin for: the compiler writes what it does.
+    fn compilerWrittenCall(_ call: BoundCall, _ callee: FunctionSymbol) -> SilValue? {
+        if callee.name == "blackBox" && callee.containingSymbol is ModuleSymbol {
+            return blackBox(call)
+        }
+
+        if callee.name == "compileError" && callee.containingSymbol is ModuleSymbol {
+            return self.compileError(call)
+        }
+
+        let owner = SilGen.owner(callee)?.originalDefinition
+
+        // 'Runtime.waitForSocket(socket, writable:)': a place the task
+        // suspends until the I/O reactor says the socket is ready.
+        if FunctionLowering.isNamed(owner, "Runtime", inModule: "Sable.Core") && callee.name == "waitForSocket" {
+            guard let socket = expression(call.arguments[0]), let writable = expression(call.arguments[1]) else {
+                return none
+            }
+
+            _ = emit(BuiltinInst("task_io_wait", .unit, [socket, writable]))
+            return UnitValue.instance
+        }
+
+        // Tasks: made, slept, and yielded to.
+        if let declared = owner, let task = core.task, declared === task {
+            return taskMemberCall(call, callee)
+        }
+
+        // What runs a closure somewhere else, or later.
+        if FunctionLowering.isNamed(owner, "Runtime", inModule: "Sable.Core") && callee.name == "pushTaskLocal"
+            && callee.parameters.count == 2 && callee.parameters[1].name == "holder" {
+            return keepTaskLocal(call)
+        }
+
+        if FunctionLowering.isNamed(owner, "Runtime", inModule: "Sable.Core")
+            && (callee.name == "startThread" || callee.name == "runLoop" || callee.name == "setThreadLocal" || callee.name == "pushTaskLocal") {
+            var builtin = "task_local_push"
+            if callee.name == "startThread" {
+                builtin = "thread_start"
+            } else if callee.name == "runLoop" {
+                builtin = "thread_loop"
+            } else if callee.name == "setThreadLocal" {
+                builtin = "thread_local_set"
+            }
+
+            return handOver(call, builtin)
+        }
+
+        // 'Runtime.share(value)': its objects counted atomically from now on.
+        if FunctionLowering.isNamed(owner, "Runtime", inModule: "Sable.Core") && callee.name == "share" {
+            return rawMemoryIntrinsic(call, "share")
+        }
+
+        // A value at a raw address (RawMemory.sb): the type is the
+        // call's, as specialized here — the result, or the value given.
+        if FunctionLowering.isNamed(owner, "RawMemory", inModule: "Sable.Core") {
+            return rawMemoryIntrinsic(call, callee.name)
+        }
+
+        // C function pointers.
+        if FunctionLowering.isNamed(owner, "CFunction", inModule: "Sable.Interop") || FunctionLowering.isNamed(callee, "cFunction", inModule: "Sable.Interop") {
+            return foreignIntrinsic(call)
+        }
+
+        // An inline-layout value's bytes.
+        if let declared = owner, let bytes = core.bytes, declared === bytes {
+            return bytesOf(call)
+        }
+
+        // 'arena.alloc(value)'.
+        if let declared = owner, declared.equals(core.regionType) {
+            return regionAlloc(call)
+        }
+
+        // 'text.utf8Slice()': the string's bytes as a slice (String.sb).
+        if let declared = owner, declared.equals(core.string), callee.name == "utf8Slice" {
+            return utf8Slice(call)
+        }
+
+        // A type's metadata, and its value witnesses.
+        if let declared = owner, declared.equals(core.type) {
+            return metadataIntrinsic(call)
+        }
+
+        // 'type(of: x)': the dynamic type of the value.
+        if FunctionLowering.isNamed(callee, "type", inModule: "Sable.Core") {
+            return dynamicType(call)
+        }
+
+        // Reflection.
+        return intrinsic(call)
+    }
+
+    /// One of Task's: tasks made, slept, and yielded to.
+    fn taskMemberCall(_ call: BoundCall, _ callee: FunctionSymbol) -> SilValue? {
+        if callee.name == "spawn" || callee.name == "detached" {
+            return spawn(call, callee.name == "detached")
+        }
+
+        if callee.name == "installCancellationHandler" {
+            return installCancellationHandler(call)
+        }
+
+        if callee.name == "waitForGroup" {
+            guard let group = expression(call.arguments[0]) else {
+                return none
+            }
+
+            _ = emit(BuiltinInst("task_group_wait", .unit, [group]))
+            return UnitValue.instance
+        }
+
+        if callee.name == "park" {
+            guard let list = expression(call.arguments[0]) else {
+                return none
+            }
+
+            _ = emit(BuiltinInst("task_park", .unit, [list]))
+            return UnitValue.instance
+        }
+
+        if callee.name == "parkCancellably" {
+            guard let list = expression(call.arguments[0]), let ticket = expression(call.arguments[1]) else {
+                return none
+            }
+
+            _ = emit(BuiltinInst("task_park_cancellable", .unit, [list, ticket]))
+            return UnitValue.instance
+        }
+
+        if callee.name == "runBlocking" {
+            return runBlocking(call)
+        }
+
+        if callee.name == "sleepUncanceled" {
+            guard let nanoseconds = expression(call.arguments[0]) else {
+                return none
+            }
+
+            _ = emit(BuiltinInst("task_sleep", .unit, [nanoseconds]))
+            return UnitValue.instance
+        }
+
+        if callee.name == "cancel" {
+            return cancelTask(call)
+        }
+
+        if callee.name == "yield" {
+            _ = emit(BuiltinInst("task_yield", .unit))
+            return UnitValue.instance
+        }
+
+        return missing(call, "'Task.\(callee.name)', which the compiler writes no body for")
     }
 
     /// A synthesized memberwise initializer's struct, of the values given.

@@ -722,3 +722,176 @@ fn main() {
     print(o?.word ?? "")
     if case Box { word } = Box(value: "p") { print(word) }
 }
+//=== a-nonmutating-setter-is-called-through-a-let
+//@ agree: interpret
+// (#6729)
+module Main
+final class Memory {
+    var items: Int[] = [1, 2, 3]
+    var text: String = "a"
+    deinit { print("freed") }
+}
+
+struct Pair { var x: Int = 0; var y: Int = 0 }
+
+struct Cell {
+    let address: Int
+
+    var both: Int {
+        get => address
+        nonmutating set { print("set \(newValue)") }
+    }
+}
+
+struct Pointer {
+    let memory: Memory
+
+    var first: Int {
+        get => memory.items[0]
+        nonmutating set { memory.items[0] = newValue }
+    }
+
+    var text: String {
+        get => memory.text
+        nonmutating set => memory.text = newValue
+    }
+
+    var pair: Pair {
+        get => Pair(x: memory.items[0], y: memory.items[1])
+        nonmutating set { memory.items[0] = newValue.x; memory.items[1] = newValue.y }
+    }
+
+    subscript(i: Int) -> Int {
+        get => memory.items[i]
+        nonmutating set { memory.items[i] = newValue }
+    }
+
+    subscript(kept i: Int) -> Int {
+        get { print("get"); return memory.items[i] }
+        nonmutating set { print("set"); memory.items[i] = newValue }
+        nonmutating modify {
+            print("opened")
+            yield &memory.items[i]
+            print("closed")
+        }
+    }
+
+    subscript(lent i: Int) -> Int {
+        get { print("get"); return memory.items[i] }
+        nonmutating set { print("set"); memory.items[i] = newValue }
+        nonmutating modify { yield &memory.items[i] }
+    }
+
+    fn change() { first = 10; self[1] += 5; self[kept: 2] *= 2; self[lent: 2] += 1 }
+}
+
+final class Holder {
+    let cell: Cell = Cell(address: 1)
+    let pointer: Pointer
+    init(_ memory: Memory) { pointer = Pointer(memory: memory) }
+
+    fn a() { cell.both = 2 }
+    fn b() { pointer.first += 1; pointer[2] = 9; pointer.pair.y = 7; pointer[kept: 0] += 1; pointer[lent: 0] += 1 }
+}
+
+protocol Pointing {
+    var first: Int { get nonmutating set }
+    subscript(i: Int) -> Int { get nonmutating set }
+}
+
+extension Pointer: Pointing {}
+
+final class Direct: Pointing {
+    var first: Int = 1
+    var other: Int = 2
+    subscript(i: Int) -> Int { get { return other } set { other = newValue } }
+}
+
+protocol Settable { var first: Int { get set } }
+extension Pointer: Settable {}
+
+extension Pointing {
+    var twice: Int { get { return first * 2 } nonmutating set { first = newValue / 2 } }
+}
+
+fn through<T: Pointing>(_ value: T) { value.first = 40; value.first += 2; value[1] = 6; value[1] += 1; value.twice += 2 }
+fn anyOne(_ value: any Pointing) { value.first = 50; value.first += 2; value[1] = 8; value[1] += 1; value.twice += 2 }
+fn settable<T: Settable>(_ value: inout T) { value.first += 100 }
+
+fn bump(_ n: inout Int) { n += 1 }
+fn make(_ m: Memory) -> Pointer { print("made"); return Pointer(memory: m) }
+
+let cell = Cell(address: 1)
+cell.both = 4
+cell.both += 4
+let memory = Memory()
+let holder = Holder(memory)
+holder.a()
+holder.b()
+print(memory.items)
+holder.pointer.change()
+print(memory.items)
+make(memory).first += 1
+make(memory).pair.x += 1
+make(memory)[0] += 1
+bump(&make(memory).first)
+bump(&make(memory)[kept: 0])
+make(memory)[lent: 0] += 1
+make(memory).text += "b"
+make(memory).text += "c"
+print("\(memory.items) \(memory.text)")
+let p = Pointer(memory: memory)
+through(p)
+print(memory.items)
+anyOne(p)
+print(memory.items)
+let d = Direct()
+through(d); anyOne(d)
+print("\(d.first) \(d.other)")
+var v = p
+settable(&v)
+print(memory.items)
+let maybe: Pointer? = p
+maybe?.first = 1
+maybe?.first += 1
+maybe?[1] += 1
+maybe?.pair.y += 1
+maybe?.text += "d"
+maybe?[kept: 2] += 1
+maybe?[lent: 2] += 1
+maybe!.first += 1
+print("\(memory.items) \(memory.text)")
+let f = { p.first = 77 }
+f()
+print(p.first)
+//=== a-value-set-through-a-nonmutating-setter-is-made-once-where-it-cannot-be-copied
+//@ agree: interpret
+// (#6729)
+module Main
+final class M { var n: Int = 1; var c: P = P(a: 1); deinit { print("freed") } }
+struct P { var a: Int }
+@noncopy struct H {
+    let m: M
+    var v: Int { get { return m.n } nonmutating set { m.n = newValue } }
+    var p: P { get { return m.c } nonmutating set { m.c = newValue } }
+    subscript(i: Int) -> Int { get { return m.n } nonmutating set { m.n = newValue } nonmutating modify { yield &m.n } }
+    deinit { print("closed") }
+}
+final class K { let h: H; var g: H; init(_ m: M) { h = H(m: m); g = H(m: m) }
+    fn go() { h.v += 1; g.v += 1; h.p.a = 5; g.p.a += 1; h[0] += 1; g[0] += 1; g[0] = 9 } }
+fn set(_ h: H) { h.v = 3; h.v += 1; h.p.a += 1; h[0] += 1 }
+fn make(_ m: M) -> H => H(m: m)
+fn run() {
+    let m = M()
+    let h = H(m: m)
+    set(h)
+    h.v += 1
+    make(m).v += 1
+    make(m).p.a += 1
+    make(m)[0] += 1
+    print("\(m.n) \(m.c.a)")
+    let k = K(m)
+    k.go()
+    print("\(m.n) \(m.c.a)")
+}
+run()

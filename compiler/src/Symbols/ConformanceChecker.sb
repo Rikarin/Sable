@@ -167,7 +167,7 @@ public struct ConformanceChecker {
                     + "every '@inline_layout' struct, writing 'fromBytes' for its layout; mark the struct '@inline_layout'"
                 )
             } else if named.typeKind == .Protocol {
-                var seen: NamedTypeSymbol[] = []
+                var seen = VisitedTypes()
                 let site = ConformanceChecker.siteOf(type, baseType, program)
                 ConformanceChecker.checkProtocol(type, named, site, diagnostics, ConformanceChecker.hasBuiltins(type, core), &seen)
             } else if named.typeKind == .Class && type.typeKind == .Class {
@@ -488,17 +488,16 @@ public struct ConformanceChecker {
     /// 'Base<Int>' is a 'Put<Int>' where a 'Base<T>' is a 'Put<T>' (#2643).
     public static fn protocolsOf(_ type: NamedTypeSymbol) -> NamedTypeSymbol[] {
         var found: NamedTypeSymbol[] = []
-        var seen: NamedTypeSymbol[] = []
+        var seen = VisitedTypes()
         var queue = [type]
         var next = 0
         while next < queue.count {
             let current = queue[next]
             next += 1
-            if seen.contains(where: { $0.equals(current) }) {
+            if !seen.insert(current) {
                 continue
             }
 
-            seen.append(current)
             if current.typeKind == .Protocol {
                 found.append(current)
             }
@@ -1768,7 +1767,7 @@ public struct ConformanceChecker {
         }
 
         let site = ConformanceSite(route: ConformanceRoute(giver: type, pinned: .empty, within: type), at: type, name: type.name, program: program)
-        var seen: NamedTypeSymbol[] = []
+        var seen = VisitedTypes()
         for supertype in Conversions.supertypes(base) {
             guard let proto = supertype as? NamedTypeSymbol, proto.typeKind == .Protocol else {
                 continue
@@ -1790,14 +1789,12 @@ public struct ConformanceChecker {
         _ site: ConformanceSite,
         _ diagnostics: Compiler.Syntax.DiagnosticBag,
         _ hasBuiltins: Bool,
-        _ seen: inout NamedTypeSymbol[]
+        _ seen: inout VisitedTypes
     ) {
         // A protocol that refines another requires everything the other does.
-        if seen.contains(where: { $0.equals(given) }) {
+        if !seen.insert(given) {
             return
         }
-
-        seen.append(given)
 
         // 'struct Ones: Source<Int>' conforms to Source with T as Int: its
         // requirements are the definition's, read with the arguments.
@@ -2076,12 +2073,23 @@ public struct ConformanceChecker {
         _ bound: TypeSymbol,
         _ diagnostics: Compiler.Syntax.DiagnosticBag
     ) {
-        if bound.isError || associated.constraints.isEmpty {
+        if bound.isError {
             return
         }
 
         let given = site.route.pinned.apply(bound)
         let equivalence = TypeEquivalence.forSymbol(site.route.within)
+        if Copyability.isNoncopyable(given, in: equivalence) {
+            ConformanceChecker.report(
+                diagnostics,
+                .ERR_NoncopyableTypeArgument,
+                site.at,
+                "'\(site.name)' does not conform to '\(proto.name)': '\(associated.name)' is '\(given.toDisplayString())', which \(Copyability.said(given)), "
+                + "and an associated type is always Copyable; make it a class that holds one",
+                associated.declaredHere("'\(proto.name)' requires it here")
+            )
+        }
+
         for written in associated.constraints {
             if ConformanceChecker.asksOfSubclasses(type, proto, written) {
                 ConformanceChecker.reportNotForSubclasses(proto, site, "\(associated.name): \(written.toDisplayString())", diagnostics)
@@ -2535,6 +2543,13 @@ public struct ConformanceChecker {
     /// Whether a property's requirement is '{ get set }'.
     static fn requiresSetter(_ requirement: FieldSymbol) -> Bool => requirement.isComputed ? requirement.hasSetter : requirement.isMutable
 
+    /// Whether a member is of an object, which is changed where it is: a
+    /// class's or an actor's, or an extension's of a protocol only they meet.
+    static fn isOfObject(_ member: Symbol) -> Bool {
+        let owner = (member.containingSymbol as? ExtensionSymbol)?.extendedType ?? member.containingSymbol as? NamedTypeSymbol
+        return owner.map({ $0.isReferenceType || ClassBound.refines($0) }) ?? false
+    }
+
     /// Why a property does not meet a requirement, said of it; none where it
     /// does.
     static fn propertyMismatch(
@@ -2555,6 +2570,12 @@ public struct ConformanceChecker {
         let hasSetter = candidate.isComputed ? candidate.hasSetter : candidate.isMutable
         if requiresSetter && !hasSetter {
             return "cannot be written, but '\(proto.name)' requires '\(requirement.name)' to have a setter"
+        }
+
+        // Set through the protocol, a value need not be in a place that can
+        // change, which a setter that changes it, or a stored 'var', needs.
+        if requirement.hasNonmutatingSetter && !candidate.isStatic && !candidate.hasNonmutatingSetter && !ConformanceChecker.isOfObject(candidate) {
+            return "\(candidate.isComputed ? "has a 'set' that may change" : "is stored in") the value it is set on, but '\(proto.name)' requires a 'nonmutating set'"
         }
 
         // Nothing checks a closure set through the protocol, whose
@@ -3055,6 +3076,10 @@ public struct ConformanceChecker {
             return "it cannot be written, and the requirement has a setter"
         }
 
+        if requirement.functionKind == .Subscript && requirement.hasNonmutatingSetter && !candidate.hasNonmutatingSetter && !ConformanceChecker.isOfObject(candidate) {
+            return "its 'set' may change the value it is called on, and the requirement's is 'nonmutating'"
+        }
+
         // A caller through the protocol vouches for nothing.
         if candidate.isUnsafe && !requirement.isUnsafe {
             return "it is 'unsafe', and the requirement is not"
@@ -3324,18 +3349,15 @@ public struct ConformanceChecker {
     static fn findMembers(_ type: NamedTypeSymbol, _ proto: NamedTypeSymbol?, _ name: String, _ hasBuiltins: Bool = true) -> Symbol[] {
         var sight = ConformanceSight(type, proto)
         var found: Symbol[] = []
-        var seen: NamedTypeSymbol[] = []
+        var seen = VisitedTypes()
         var queue = [type]
         var next = 0
         while next < queue.count {
             let current = queue[next]
             next += 1
-            let definition = current.originalDefinition
-            if seen.contains(where: { $0.originalDefinition === definition && $0.equals(current) }) {
+            if !seen.insert(current) {
                 continue
             }
-
-            seen.append(current)
 
             // An array's members are every array extension's, this one's among them.
             var own: Symbol[] = []

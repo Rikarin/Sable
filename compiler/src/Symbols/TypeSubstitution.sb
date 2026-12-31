@@ -242,25 +242,7 @@ public final class TypeSubstitution {
                 return type
             }
 
-            // Two parts that are one now, 'P<T> & P<U>', are one part.
-            var counts: Int[] = []
-            var parts: TypeSymbol[] = []
-            for (i, count) in opaque.argumentCounts.enumerated() {
-                let part = apply(CompositionTypeSymbol.partsOf(opaque.constraint)[i])
-                if !parts.contains(where: { $0.equals(part) }) {
-                    parts.append(part)
-                    counts.append(count)
-                }
-            }
-
-            return OpaqueTypeSymbol(
-                apply(opaque.constraint),
-                origin: opaque.origin,
-                context: opaque.origin == none ? none : compose(opaque.context),
-                arguments: applyAll(opaque.arguments),
-                argumentCounts: counts,
-                position: opaque.position
-            )
+            return opaque.mapped({ self.apply($0) }, context: opaque.origin == none ? none : compose(opaque.context))
         }
 
         if let member = type as? DependentMemberTypeSymbol {
@@ -480,6 +462,9 @@ public final class TypeSubstitution {
 public struct HeldTypes {
     var met: (definition: NamedTypeSymbol, answers: Bool[])[] = []
 
+    /// Where in 'met' each declaration is, once for each of its constructions.
+    var places: Dictionary<Symbol, Int[]> = [:]
+
     /// Type parameters whose arguments answer for themselves: what declares
     /// them is asked about, not one construction of it.
     let assumed: TypeParameterSymbol[]
@@ -487,6 +472,9 @@ public struct HeldTypes {
     /// What is known of type parameters where the question is asked, beyond
     /// their own constraints: an extension's 'where T: Sendable'.
     let context: TypeEquivalence?
+
+    /// The recursive unions the walk is in, by their aliases.
+    var unions: AliasSymbol[] = []
 
     public init(assuming parameters: TypeParameterSymbol[] = [], in context: TypeEquivalence? = none) {
         assumed = parameters
@@ -498,6 +486,10 @@ public struct HeldTypes {
     /// what holds an argument lead to it again, and each construction around
     /// it doubled the walks (#2768).
     var answers: HeldAnswers? = none
+
+    /// Whether the walk went on past a part with another answer, which is
+    /// then not the answer of all it went to.
+    var isPartial: Bool = false
 
     /// The first of 'met' that the walk came to again since this was reset: what it found leans on that one.
     var leaned: Int = .max
@@ -513,11 +505,12 @@ public struct HeldTypes {
             answers.append(answer(argument, ask))
         }
 
-        if let at = met.firstIndex(where: { $0.definition === definition && $0.answers == answers }) {
+        if let at = places[definition]?.first(where: { met[$0].answers == answers }) {
             leaned = leaned.min(other: at)
             return false
         }
 
+        places[definition, default: []].append(met.count)
         met.append((definition: definition, answers: answers))
         return true
     }
@@ -545,13 +538,56 @@ public struct HeldTypes {
 }
 
 /// What a question of 'HeldTypes' was answered for type arguments, each known by its construction.
-final class HeldAnswers {
+public final class HeldAnswers {
     var known: Dictionary<Symbol, (type: TypeSymbol, answer: Bool)[]> = [:]
 
     /// How many arguments were walked for an answer.
     var asked: Int = 0
 
+    /// What was answered for declarations of no type arguments, where the
+    /// answers are kept from one question to the next (Copyability,
+    /// Sendability); none where they are one question's alone.
+    var declared: Dictionary<Symbol, Bool>? = none
+
+    /// How many declarations' members were gone through for 'declared'.
+    public var walked: Int = 0
+
     init() { }
+
+    /// Answers of one question asked of many types.
+    public static fn kept() -> HeldAnswers {
+        let answers = HeldAnswers()
+        answers.declared = [:]
+        return answers
+    }
+
+    /// What is known of a declaration of no type arguments.
+    fn answer(of type: NamedTypeSymbol) -> Bool? => type.typeArguments.isEmpty ? declared?[type.originalDefinition] : none
+
+    /// Notes what a walk went through the members of a type to find: 'answer'
+    /// where that holds of it wherever it is asked, none where that is not
+    /// known until the walk is over.
+    fn note(_ type: NamedTypeSymbol, _ answer: Bool?) {
+        if declared == none {
+            return
+        }
+
+        walked += 1
+        if let found = answer, type.typeArguments.isEmpty {
+            declared![type.originalDefinition] = found
+        }
+    }
+
+    /// Notes a whole walk's answer of each type it went to.
+    fn note(_ met: HeldTypes, _ answer: Bool) {
+        if declared == none || met.isPartial {
+            return
+        }
+
+        for each in met.met where each.answers.isEmpty {
+            declared![each.definition] = answer
+        }
+    }
 
     fn find(_ type: TypeSymbol) -> Bool? {
         guard let head = HeldAnswers.head(type), let candidates = known[head] else {

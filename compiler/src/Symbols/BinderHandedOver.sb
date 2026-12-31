@@ -16,16 +16,16 @@ import Sable.Syntax
 struct SoleHolder {
     let context: TypeEquivalence?
 
-    /// The body the value is given in, where a local's other uses are.
-    let body: BoundNode
+    /// Where the locals of the body the value is given in are declared and used.
+    let uses: LocalUses
 
     /// The locals being looked into: one whose value is made of another's
     /// that is made of it holds nothing more.
     var looking = Set<LocalSymbol>()
 
-    init(_ context: TypeEquivalence?, _ body: BoundNode) {
+    init(_ context: TypeEquivalence?, _ uses: LocalUses) {
         self.context = context
-        self.body = body
+        self.uses = uses
     }
 
     fn isSendable(_ type: TypeSymbol) -> Bool {
@@ -148,40 +148,24 @@ struct SoleHolder {
             return true
         }
 
-        // Each node on the way down, the one looked at last.
-        var path: BoundNode[] = []
-        var alone = true
-        var declared = false
-
-        fn visit(_ node: BoundNode, _ holder: inout SoleHolder) {
-            if !alone {
-                return
-            }
-
-            if let declaration = node as? BoundLocalDeclaration, declaration.local === local {
-                declared = true
-                alone = declaration.initializer.map { holder.isSole($0) } ?? true
-            } else if let access = node as? BoundLocalAccess, access.local === local, access !== moved {
-                alone = !path.contains(where: { $0 is BoundClosure || $0 is BoundLocalFunction }) && holder.keepsIn(access, path)
-            }
-
-            path.append(node)
-            for child in node.children {
-                visit(child, &holder)
-            }
-
-            path.popLast()
+        guard let declaration = uses.declaration(of: local), declaration.initializer.map({ self.isSole($0) }) ?? true else {
+            return false
         }
 
-        visit(body, &self)
-        return alone && declared
+        for (access, path) in uses.accesses(to: local) where access !== moved {
+            if path.contains(where: { $0 is BoundClosure || $0 is BoundLocalFunction }) || !keepsIn(access, path) {
+                return false
+            }
+        }
+
+        return true
     }
 
     /// Whether what is done with a value where it is named hands it to
-    /// nobody: 'path' is the nodes around it.
+    /// nobody: 'path' is the nodes around it, the nearest first.
     mutating fn keepsIn(_ access: BoundLocalAccess, _ path: BoundNode[]) -> Bool {
         var used: BoundExpression = access
-        for around in path.reversed() {
+        for around in path {
             if around is BoundExpressionStatement || around is BoundDiscard {
                 return true
             }
@@ -244,6 +228,68 @@ struct SoleHolder {
     }
 }
 
+/// Where each local of a body is declared and named: the body is gone through
+/// once, when the first of them is asked about, however many are.
+final class LocalUses {
+    let body: BoundNode
+    let compilation: Compilation
+
+    /// The body's nodes, each with the place of the one around it, -1 for the
+    /// body itself; and those that name a local, in the order written.
+    var nodes: (node: BoundNode, around: Int)[] = []
+    var declarations: Dictionary<LocalSymbol, BoundLocalDeclaration> = [:]
+    var named: Dictionary<LocalSymbol, Int[]> = [:]
+
+    init(_ body: BoundNode, _ compilation: Compilation) {
+        self.body = body
+        self.compilation = compilation
+    }
+
+    fn note() {
+        if !nodes.isEmpty {
+            return
+        }
+
+        var pending = [(node: body, around: -1)]
+        while let next = pending.popLast() {
+            let place = nodes.count
+            nodes.append(next)
+            if let declaration = next.node as? BoundLocalDeclaration {
+                declarations[declaration.local] = declaration
+            } else if let access = next.node as? BoundLocalAccess {
+                named[access.local, default: []].append(place)
+            }
+
+            for child in next.node.children.reversed() {
+                pending.append((node: child, around: place))
+            }
+        }
+
+        compilation.nodesNoted += nodes.count
+    }
+
+    fn declaration(of local: LocalSymbol) -> BoundLocalDeclaration? {
+        note()
+        return declarations[local]
+    }
+
+    /// Each place that names a local, with the nodes around it, the nearest
+    /// first.
+    fn accesses(to local: LocalSymbol) -> (access: BoundLocalAccess, path: BoundNode[])[] {
+        note()
+        return (named[local] ?? []).map { place in
+            var path: BoundNode[] = []
+            var at = nodes[place].around
+            while at >= 0 {
+                path.append(nodes[at].node)
+                at = nodes[at].around
+            }
+
+            return (access: nodes[place].node as! BoundLocalAccess, path: path)
+        }
+    }
+}
+
 extension Binder {
     /// Whether a type is one every task may share whatever it holds: an
     /// '@immutable' class, as 'Mutex' is, or a '@noncopy' struct that says
@@ -297,8 +343,9 @@ extension Binder {
     /// The calls of a body that make what every task may share, given what
     /// is not Sendable: each value must be one nobody else holds (S3207).
     fn checkHandedOver(_ body: BoundNode) {
-        checkLent(body)
-        checkLentStrings(body)
+        let uses = LocalUses(body, compilation)
+        checkLent(uses)
+        checkLentStrings(uses)
         let calls = handedOver
         handedOver = [:]
         for (_, call) in calls {
@@ -308,7 +355,7 @@ extension Binder {
 
             for i in Binder.handedOver(call.function, call.type) where i < call.arguments.count {
                 let given = call.arguments[i]
-                var holder = SoleHolder(conversions.equivalence, body)
+                var holder = SoleHolder(conversions.equivalence, uses)
                 if holder.isSole(given) {
                     continue
                 }

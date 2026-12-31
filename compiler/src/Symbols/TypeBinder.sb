@@ -317,12 +317,13 @@ public final class TypeBinder {
         return named.typeKind == .Builtin && named.name == "Never" && named.typeArguments.isEmpty
     }
 
+    /// 'any Error', of the core's Error and no protocol of a program's own.
     static fn isAnyError(_ type: TypeSymbol) -> Bool {
         guard let existential = type as? ExistentialTypeSymbol, let named = existential.constraint as? NamedTypeSymbol else {
             return false
         }
 
-        return named.name == "Error"
+        return named.name == "Error" && named.typeKind == .Protocol && named.containingSymbol?.name == "Sable.Core"
     }
 
     /// A function's result type, where a 'some P' is the function's own:
@@ -964,11 +965,17 @@ public final class TypeBinder {
         }
 
         if let array = ArrayExpressionSyntax.cast(node), !array.elements.isEmpty {
-            if let element = inferFromSyntax(array.elements[0], context, scope) {
-                return ArrayTypeSymbol(element, .Grow)
+            guard var element = inferFromSyntax(array.elements[0], context, scope) else {
+                return none
             }
 
-            return none
+            for other in array.elements.dropFirst(1) {
+                if let type = inferFromSyntax(other, context, scope) {
+                    element = joined(element, type)
+                }
+            }
+
+            return ArrayTypeSymbol(element, .Grow)
         }
 
         // 'Point { x: 0, y: 0 }': a record of the type it names.
@@ -1000,6 +1007,59 @@ public final class TypeBinder {
         }
 
         return none
+    }
+
+    /// The type of two literals together, of one array or one sum: a
+    /// floating-point number's where the other is a whole one, on either side.
+    fn joined(_ one: TypeSymbol, _ other: TypeSymbol) -> TypeSymbol {
+        if one.equals(compilation.core.int) && compilation.core.isFloat(other) {
+            return other
+        }
+
+        if let left = one as? ArrayTypeSymbol, let right = other as? ArrayTypeSymbol, left.arrayKind == .Grow, right.arrayKind == .Grow {
+            return ArrayTypeSymbol(joined(left.elementType, right.elementType), .Grow)
+        }
+
+        return one
+    }
+
+    /// Whether a number is written as a literal, behind a minus or in
+    /// parentheses too: it takes the type of what is beside it.
+    static fn isNumber(_ expression: ExpressionSyntax) -> Bool {
+        if let parenthesized = ParenthesizedExpressionSyntax.cast(expression.node) {
+            return TypeBinder.isNumber(parenthesized.expression)
+        }
+
+        if let unary = PrefixUnaryExpressionSyntax.cast(expression.node), unary.operatorToken.kind == SableKind.MinusToken.raw {
+            return TypeBinder.isNumber(unary.operand)
+        }
+
+        guard let literal = LiteralExpressionSyntax.cast(expression.node) else {
+            return false
+        }
+
+        return literal.token.kind == SableKind.IntegerLiteralToken.raw || literal.token.kind == SableKind.FloatLiteralToken.raw
+    }
+
+    /// The type of two parts of a constant's value that are of one type, the
+    /// sides of an operator or the branches of a conditional: that of the one
+    /// that is no literal, 'Width * 2' being what Width is.
+    fn joined(_ one: ExpressionSyntax, _ other: ExpressionSyntax, _ context: Symbol, _ scope: FileScope?) -> TypeSymbol? {
+        let left = inferConstant(one, context, scope)
+        let right = inferConstant(other, context, scope)
+        guard let l = left, let r = right else {
+            return TypeBinder.isNumber(other) ? left : TypeBinder.isNumber(one) ? right : none
+        }
+
+        if l === r {
+            return l
+        }
+
+        if TypeBinder.isNumber(other) {
+            return TypeBinder.isNumber(one) ? joined(l, r) : l
+        }
+
+        return TypeBinder.isNumber(one) ? r : none
     }
 
     /// A constant's value when it is a whole number known while types are
@@ -1096,29 +1156,16 @@ public final class TypeBinder {
             if kind == SableKind.PlusToken.raw || kind == SableKind.MinusToken.raw || kind == SableKind.StarToken.raw || kind == SableKind.SlashToken.raw
                 || kind == SableKind.PercentToken.raw || kind == SableKind.AmpersandToken.raw || kind == SableKind.PipeToken.raw || kind == SableKind.CaretToken.raw
                 || kind == SableKind.LessLessToken.raw || kind == SableKind.GreaterGreaterToken.raw {
-                // A literal takes the other side's type: 'Width * 2' is what Width is.
-                let left = inferConstant(binary.left, context, scope)
-                let right = inferConstant(binary.right, context, scope)
-                if let l = left, let r = right, l === r {
-                    return l
-                }
-
-                if let l = left, LiteralExpressionSyntax.cast(binary.right.node) != none {
-                    return l
-                }
-
-                if let r = right, LiteralExpressionSyntax.cast(binary.left.node) != none {
-                    return r
-                }
-
-                return none
+                return joined(binary.left, binary.right, context, scope)
             }
 
             return none
         }
 
         if let conditional = ConditionalExpressionSyntax.cast(node) {
-            return inferConstant(conditional.whenTrue, context, scope) ?? inferConstant(conditional.whenFalse, context, scope)
+            return joined(conditional.whenTrue, conditional.whenFalse, context, scope)
+                ?? inferConstant(conditional.whenTrue, context, scope)
+                ?? inferConstant(conditional.whenFalse, context, scope)
         }
 
         if let name = IdentifierNameSyntax.cast(node), let other = lookupValue(name.identifier.name, context, scope) as? FieldSymbol {
@@ -1164,7 +1211,7 @@ public final class TypeBinder {
         var at = context.containingSymbol
         while let symbol = at {
             if let type = symbol as? NamedTypeSymbol {
-                let members = TypeBinder.values(Visibility.reached(type.members(named: name), scope), false)
+                let members = TypeBinder.values(Visibility.reached(type.members(named: name), scope))
                 if !members.isEmpty {
                     return members
                 }
@@ -1176,7 +1223,7 @@ public final class TypeBinder {
         if let fileScope = scope {
             // One private to another file is given only where nothing else has
             // the name: whoever asks says that it is hidden (#2777).
-            let own = TypeBinder.values(fileScope.moduleSymbol.members(named: name), false)
+            let own = TypeBinder.values(fileScope.moduleSymbol.members(named: name))
             if !own.isEmpty {
                 let seen = own.filter({ Visibility.isVisible($0, scope, compilation) }).toArray()
                 return seen.isEmpty ? own : seen
@@ -1184,11 +1231,12 @@ public final class TypeBinder {
 
             let (named, whole) = fileScope.imported(name)
             for given in [named, whole] {
-                let imported = TypeBinder.values(given, true)
+                let seen = Visibility.nearest(given.filter { Visibility.isVisible($0, scope, compilation) }, scope, compilation)
+                let imported = TypeBinder.values(seen)
                 if !imported.isEmpty {
                     // Of two modules' values neither is meant, and whoever
                     // asks with a place to say so says it here.
-                    if let at = span, let (first, second) = Visibility.clash(given.filter { $0.declaredAccessibility == .Public }) {
+                    if let at = span, let (first, second) = Visibility.clash(seen) {
                         diagnosticBag.add(Visibility.givenTwice(first, second, at))
                     }
 
@@ -1197,13 +1245,13 @@ public final class TypeBinder {
             }
         }
 
-        return TypeBinder.values(compilation.core.unit.members(named: name), true)
+        // Asked for no file, only what every file sees.
+        let ofCore = compilation.core.unit.members(named: name)
+        return TypeBinder.values(ofCore.filter { scope == none ? $0.declaredAccessibility == .Public : Visibility.isVisible($0, scope, compilation) })
     }
 
-    static fn values(_ members: Symbol[], _ publicOnly: Bool) -> Symbol[] {
-        return members.filter({ member in
-            (member is FunctionSymbol || member is FieldSymbol) && (!publicOnly || member.declaredAccessibility == .Public)
-        })
+    static fn values(_ members: Symbol[]) -> Symbol[] {
+        return members.filter({ $0 is FunctionSymbol || $0 is FieldSymbol })
     }
 
     /// Aliases being resolved right now, to catch a cycle.
@@ -2038,6 +2086,66 @@ public final class TypeBinder {
         return "a 'where' clause constrains a type parameter, or an associated type of one, and '\(named)' is a type made of one"
     }
 
+    /// Checks each type argument of a type or an alias, of the name given,
+    /// against the parameter it is for: false where one is of the wrong kind,
+    /// or a number the parameter does not hold, and nothing more is asked.
+    fn areFit(
+        _ arguments: TypeSymbol[],
+        for parameters: TypeParameterSymbol[],
+        of name: String,
+        _ substitution: TypeSubstitution,
+        _ equivalence: TypeEquivalence,
+        _ span: TextSpan,
+        open: TypeParameterSymbol[] = []
+    ) -> Bool {
+        for (parameter, argument) in zip(parameters, arguments) where !open.contains(where: { $0 === parameter }) {
+            // A value parameter is given a number, or a value parameter of
+            // the declaration around; a type parameter, a type.
+            let isValue = TypeBinder.isValueParameter(parameter)
+            let givenValue = argument is ValueTypeArgumentSymbol || ((argument as? TypeParameterSymbol)?.isValue ?? false)
+            if isValue != givenValue {
+                diagnosticBag.error(
+                    .ERR_ValueGenericArgument,
+                    span,
+                    isValue
+                    ? "'\(name)' takes a whole number for '\(parameter.name)', and '\(argument.toDisplayString())' is a type"
+                    : "'\(name)' takes a type for '\(parameter.name)', and '\(argument.toDisplayString())' is a value"
+                )
+                return false
+            }
+
+            if isValue {
+                if let refusal = valueRefusal(parameter, argument, name) {
+                    diagnosticBag.error(.ERR_ValueGenericArgument, span, refusal)
+                    return false
+                }
+
+                continue
+            }
+
+            if let refusal = Copyability.refusal(parameter, argument, name, in: equivalence) {
+                diagnosticBag.error(.ERR_NoncopyableTypeArgument, span, refusal)
+            }
+
+            for constraint in parameter.constraints where !open.contains(where: { TypeSubstitution.mentions(constraint, $0) }) {
+                if Conversions.conforms(argument, substitution.apply(constraint), equivalence) {
+                    continue
+                }
+
+                diagnosticBag.error(
+                    .ERR_DoesNotConform,
+                    span,
+                    "'\(argument.toDisplayString())' does not conform to "
+                    + "'\(constraint.toDisplayString())', which "
+                    + "'\(name)' requires of "
+                    + "'\(parameter.name)'\(Conversions.because(argument, substitution.apply(constraint), equivalence))"
+                )
+            }
+        }
+
+        return true
+    }
+
     /// Checks that a constructed type's arguments meet the declaration's
     /// constraints and its 'where' clause, as understood inside 'context'.
     ///
@@ -2070,59 +2178,8 @@ public final class TypeBinder {
         let substitution = TypeSubstitution(map)
         let equivalence = TypeEquivalence.forSymbol(context)
 
-        i = 0
-        while i < arguments.count && i < definition.typeParameters.count {
-            // A value parameter is given a number, or a value parameter of
-            // the declaration around; a type parameter, a type.
-            let parameter = definition.typeParameters[i]
-            if open.contains(where: { $0 === parameter }) {
-                i += 1
-                continue
-            }
-
-            let isValue = TypeBinder.isValueParameter(parameter)
-            let givenValue = arguments[i] is ValueTypeArgumentSymbol || ((arguments[i] as? TypeParameterSymbol)?.isValue ?? false)
-            if isValue != givenValue {
-                diagnosticBag.error(
-                    .ERR_ValueGenericArgument,
-                    span,
-                    isValue
-                    ? "'\(definition.name)' takes a whole number for '\(parameter.name)', and '\(arguments[i].toDisplayString())' is a type"
-                    : "'\(definition.name)' takes a type for '\(parameter.name)', and '\(arguments[i].toDisplayString())' is a value"
-                )
-                return
-            }
-
-            if isValue {
-                if let refusal = valueRefusal(parameter, arguments[i], definition.name) {
-                    diagnosticBag.error(.ERR_ValueGenericArgument, span, refusal)
-                    return
-                }
-
-                i += 1
-                continue
-            }
-
-            if let refusal = Copyability.refusal(parameter, arguments[i], definition.name, in: equivalence) {
-                diagnosticBag.error(.ERR_NoncopyableTypeArgument, span, refusal)
-            }
-
-            for constraint in parameter.constraints where !open.contains(where: { TypeSubstitution.mentions(constraint, $0) }) {
-                if Conversions.conforms(arguments[i], substitution.apply(constraint), equivalence) {
-                    continue
-                }
-
-                diagnosticBag.error(
-                    .ERR_DoesNotConform,
-                    span,
-                    "'\(arguments[i].toDisplayString())' does not conform to "
-                    + "'\(constraint.toDisplayString())', which "
-                    + "'\(definition.name)' requires of "
-                    + "'\(parameter.name)'\(Conversions.because(arguments[i], substitution.apply(constraint), equivalence))"
-                )
-            }
-
-            i += 1
+        if !areFit(arguments, for: definition.typeParameters, of: definition.name, substitution, equivalence, span, open: open) {
+            return
         }
 
         // What is asked of several is asked once all are known.
@@ -2983,28 +3040,31 @@ public final class TypeBinder {
 
         let substitution = TypeSubstitution(map)
 
-        // Resolving the target binds the parameters' constraints,
-        // which each argument must meet: 'Channel<T: Sendable>'.
+        // Resolving the target binds the parameters' constraints, which each
+        // argument must meet: 'Channel<T: Sendable>'. What the arguments are
+        // and conform to may bind later than this.
         let aliased = aliasSymbol.aliasedType
-        if !arguments.contains(where: { TypeSubstitution.containsError($0) }) {
-            let equivalence = TypeEquivalence.forSymbol(context)
-            for i in 0..<arguments.count {
-                for constraint in aliasSymbol.typeParameters[i].constraints {
-                    if !Conversions.conforms(arguments[i], substitution.apply(constraint), equivalence) {
-                        diagnosticBag.error(
-                            .ERR_DoesNotConform,
-                            span,
-                            "'\(arguments[i].toDisplayString())' does not conform to '\(constraint.toDisplayString())', "
-                            + "which '\(aliasSymbol.name)' requires of '\(aliasSymbol.typeParameters[i].name)'"
-                            + Conversions.because(arguments[i], substitution.apply(constraint), equivalence)
-                        )
-                    }
+        deferLate(
+            about: context,
+            {
+                if arguments.contains(where: { TypeSubstitution.containsError($0) }) {
+                    return
                 }
-            }
-        }
 
-        // What a type conforms to may bind later than this.
-        deferLate(about: context, { self.checkUnions(aliasSymbol, substitution, span, context) })
+                let equivalence = TypeEquivalence.forSymbol(context)
+                if !self.areFit(arguments, for: aliasSymbol.typeParameters, of: aliasSymbol.name, substitution, equivalence, span) {
+                    return
+                }
+
+                if let refusal = self.sizeRefusal(aliasSymbol, substitution) {
+                    self.diagnosticBag.error(.ERR_ArrayCapacity, span, refusal)
+                    return
+                }
+
+                self.checkUnions(aliasSymbol, substitution, span, context)
+            }
+        )
+
         return substitution.apply(aliased)
     }
 
@@ -3853,18 +3913,34 @@ public final class TypeBinder {
             return none
         }
 
+        if let known = constantValues[constant] {
+            return known
+        }
+
+        // One in a ring has no value, wherever the ring is entered.
         if !visiting.insert(constant) {
             return none
         }
 
+        compilation.constantsEvaluated += 1
         var value: I128? = none
         if let range = integerRangeOf(constant) {
             value = evaluateConstantExpression(declaration.initializer.value, range, constant, compilation.fileScopeOf(declaration.node), &visiting)
         }
 
         visiting.remove(constant)
+
+        // That there is none may be for a type that is not known yet.
+        if value != none || typingConstants.isEmpty && inferringConstants.isEmpty {
+            constantValues[constant] = value
+        }
+
         return value
     }
+
+    /// What 'evaluateConstant' found of each constant, which is named many
+    /// times, by others too.
+    var constantValues: Dictionary<Symbol, I128?> = [:]
 
     /// The values a constant's type holds, none where that is no integer, or
     /// is being read now: 'const n: Int[n]' has no value a type can be given.
@@ -4114,7 +4190,27 @@ public final class TypeBinder {
             return none
         }
 
-        return lookup(name.identifier.name, context, scope, name.node.span, report: false) as? TypeParameterSymbol
+        guard let parameter = lookup(name.identifier.name, context, scope, name.node.span, report: false) as? TypeParameterSymbol else {
+            return none
+        }
+
+        // Whether it takes a value is known once its constraints are bound.
+        // Of the count an array extension is for, that is said there.
+        deferLate(
+            about: context,
+            {
+                if !parameter.isValue && (context as? NamedTypeSymbol)?.extendedArray?.capacityParameter !== parameter {
+                    self.diagnosticBag.error(
+                        .ERR_ArrayCapacity,
+                        name.node.span,
+                        "an inline array's size or capacity is a number, and '\(parameter.name)' stands for a type: "
+                        + "declare it '\(parameter.name): Int' to be given a number"
+                    )
+                }
+            }
+        )
+
+        return parameter
     }
 
     /// The 'k' of 'T[k]' and 'T[..k]': a number known while types are read —

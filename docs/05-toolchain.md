@@ -568,7 +568,9 @@ once on Windows), it is killed too. So is all a harness has started, on
 Windows by a job object, on Linux and macOS as its children and theirs; one
 whose own parent had ended before is not found there. What the program of
 `sable run` started runs on, as where it is run, and killed, without
-`sable`. On Windows a process is made suspended, but in its job from the
+`sable`. wasmtime and Node, which run a WebAssembly module, look for no such
+variable: a second `sable`, which does, runs them for the command and takes
+them with it. On Windows a process is made suspended, but in its job from the
 first, so that a program killed meanwhile leaves none that never runs. A
 command that is killed leaves its directory to a later one, which removes it
 when it makes its own: the process that made a directory holds a lock on the
@@ -885,9 +887,12 @@ written with is Sable.Testing's (docs/06 §6.4).
 `sable test --coverage` counts what of the package's own code (not
 `tests/`, `benches/`, dependencies or the library) the tests run: each line, and each
 outcome of every decision — both ways of an `if`, `guard`, `while` (but a
-literal `while true`, which decides nothing) and `?:`; each arm of a `match` and case of a `switch` (and none, without a
-`default`); the right side of `&&` and `||` run or skipped; an `if let`
-holding a value or not; `??` and `try?` giving the value or the fallback.
+literal `while true`, which decides nothing), the `where` of a `for` and `?:`; each arm of a `match` and case of a `switch` (and none, without a
+`default`); which `catch` of a `do` took an error (or none, where one may leave
+it; a single `catch` that takes every error decides nothing); the right side of `&&` and `||` run or skipped; an `if let`
+holding a value or not; `??` and `try?` giving the value or the fallback. How
+often a `for` turns, if ever, is no decision: a body that never ran is lines
+not run.
 It prints the share of lines and of branches run per file, the lines never
 run, and each decision some of whose outcomes never happened
 (`12:5 'if' never: true`), and writes `target/coverage/lcov.info` — `DA`
@@ -1075,8 +1080,9 @@ and where, and neither `--replay` of the saved inputs nor `sable test`
 runs them. Several targets are fuzzed one after another, each for the
 whole duration; `--runs n` tries so many inputs in one process that stops at the first failure.
 `--replay [input...]` runs the saved inputs (or those given, a directory for
-the files in it) once each, and
-`--minimize <input>` shrinks one; `--list` lists the targets. A word that is
+the files in it) once each, stops one that runs longer than `-timeout` (20 s) and
+goes on with the next, and
+`--minimize <input>` shrinks one that fails into `<input>.min`; `--list` lists the targets. A word that is
 a target's whole name chooses it alone, for each form of the command, and
 any other those whose names contain it (#2919). What follows
 `--` goes to libFuzzer, and what of it holds for running one input
@@ -2903,7 +2909,8 @@ branch of its `#if`s, so that what one names, imports or declares, its tests
 among them, counts whichever system or feature the branch is for. A file whose
 whole body, after its module and imports, is one `#if os(a) || os(b)` without
 an `#else` is built for those systems alone, and what it reaches is selected on
-them alone.
+them alone; one that has changed is read as it was at the base too, and is for
+the systems of either text.
 
 *Output.* With `--list`, the selection and, for each test, the changed file
 that reached it, each reach reached and its tests run apart; with `--list
@@ -4024,7 +4031,7 @@ the SIL's, about 0.2 MB a test; of a class, the syntax and the declarations
 of every file, about 0.05 MB a test.
 
 **The harness of a filter** (§5.1) is kept beside the package's whole one
-(`target/harness/<package>/filtered-<key>`), its key the sources, the options
+(`target/harness/<package>/filtered-<options>-<key>`), its key the sources, the options
 and the filter as it was written; a run looks for the whole one first, and one
 without a filter never takes a filter's. Its parts are in the same
 `target/test-parts/objects`, keyed by what they hold, as the whole one's are.
@@ -5328,8 +5335,9 @@ the counts.
 `sable run --hot file.sb` runs the program built for hot reload and, each
 time the file is saved, builds a patch of it, which the program applies
 where it calls `HotReload.applyPending()` (`Sable.Interop`): a game between
-frames, a server between requests. A function's new body runs from the next
-call on; one running finishes in its old body.
+frames, a server between requests. A file saved while the program is still
+being built is a patch as soon as it runs. A function's new body runs from
+the next call on; one running finishes in its old body.
 
 - *Through slots, not patched code.* A program built with `--hot` calls each
   function its files declare through a stub of its name, which jumps to what

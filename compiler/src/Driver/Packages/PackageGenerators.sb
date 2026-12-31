@@ -74,9 +74,9 @@ struct PackageGenerators {
         let reusedBefore = SourceGenerators.reused.load()
         var unread: String[] = []
         let engine = GeneratorEngine(graph, memberName, dev: dev, { pkg in
-            let library = pkg.pkg.librarySources()
+            let library = graph.librarySources(pkg)
             var files: GeneratorPackageFile[] = []
-            for path in PackageGenerators.paths(pkg, memberName, dev, directories) {
+            for path in PackageGenerators.paths(graph, pkg, memberName, dev, directories) {
                 do {
                     files.append(GeneratorPackageFile(tree: try PackageGenerators.deferred(graph, pkg, path, optimize), path: path, isLibrary: library.contains(path)))
                 } catch {
@@ -86,7 +86,7 @@ struct PackageGenerators {
 
             return files
         }, { pkg in
-            for path in PackageGenerators.paths(pkg, memberName, dev, directories) {
+            for path in PackageGenerators.paths(graph, pkg, memberName, dev, directories) {
                 // One that cannot be read is said where it is parsed.
                 if let text = try? Library.source(path), LibraryGenerators.mayImport(text) {
                     return true
@@ -174,10 +174,11 @@ struct PackageGenerators {
     }
 
     /// The paths of a package's files a build's generators run over: its
-    /// library's, and for the member its binaries' (and with 'dev' its
-    /// tests' and benches', or the directories'), each once.
-    static fn paths(_ pkg: ResolvedPackage, _ memberName: String, _ dev: Bool, _ directories: String[] = PackageBuilder.harnessDirectories) -> String[] {
-        var paths = pkg.pkg.librarySources()
+    /// library's, what its build script wrote among them, and for the member
+    /// its binaries' (and with 'dev' its tests' and benches', or the
+    /// directories'), each once.
+    static fn paths(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ memberName: String, _ dev: Bool, _ directories: String[] = PackageBuilder.harnessDirectories) -> String[] {
+        var paths = graph.librarySources(pkg)
         if pkg.name == memberName {
             for file in pkg.pkg.bins.flatMap({ $0.sources }) {
                 if !paths.contains(file) {
@@ -202,6 +203,12 @@ struct PackageGenerators {
     /// full path: a build compiles the file it reads from there, whose
     /// diagnostics LibraryGenerators.format maps by them.
     static let mapped: Mutex<Dictionary<String, SourceMapping[]>> = Mutex([:])
+
+    /// How diagnostics name each generator input a mapping points into, by
+    /// its full path: as the package's other files are named (fileName).
+    static let inputNames: Mutex<Dictionary<String, String>> = Mutex([:])
+
+    static fn inputName(_ path: String) -> String => PackageGenerators.inputNames.withLock({ $0[path] }) ?? path
 
     /// The text of each file this process's generators wrote, by its full
     /// path: what is compiled. The files are for people and editors to read:
@@ -242,12 +249,15 @@ struct PackageGenerators {
         })
     }
 
-    static fn generatedTree(_ path: String, _ file: GeneratedFile, embedsWithin: PathBounds?, inputs directory: String? = none) -> SourceFile {
-        // An input's path is the package's: the tree's is the full one.
+    static fn generatedTree(_ path: String, _ file: GeneratedFile, embedsWithin: PathBounds?, inputs directory: String? = none, shown: (String) -> String = { $0 }) -> SourceFile {
+        // An input's path is the package's: the tree's is the full one, and
+        // what is said of it names it as 'shown' does.
         var mappings: SourceMapping[] = []
         if let package = directory {
             for mapping in file.mappings {
                 let input = NativeBuild.fullPath(Path.join(package, mapping.path))
+                let name = shown(input)
+                PackageGenerators.inputNames.withLock({ $0[input] = name })
                 mappings.append(SourceMapping(start: mapping.start, length: mapping.length, path: input, line: mapping.line, character: mapping.character, endLine: mapping.endLine,
                     endCharacter: mapping.endCharacter, copied: mapping.copied))
             }
@@ -493,9 +503,8 @@ struct PackageGenerators {
         let closure = graph.buildClosure(pkg.name)
         var errors: String[] = []
         let engine = GeneratorEngine(graph, pkg.name, dev: false, { pkg in
-            // Not what its own script wrote, over which no generator runs.
             var files: GeneratorPackageFile[] = []
-            for path in pkg.pkg.librarySources() {
+            for path in graph.librarySources(pkg) {
                 do {
                     files.append(GeneratorPackageFile(tree: try PackageGenerators.deferred(graph, pkg, path, false, forScript: true), path: path, isLibrary: true))
                 } catch {
@@ -509,7 +518,7 @@ struct PackageGenerators {
         // Without generators, nothing is asked of its runs: no key is made.
         // A file that cannot be read is said where it is parsed, below.
         if closure.contains(where: { each in
-            PackageGenerators.setOf(graph, each) != none || each.pkg.librarySources().contains(where: { LibraryGenerators.mayImport((try? Library.source($0)) ?? "") })
+            PackageGenerators.setOf(graph, each) != none || graph.librarySources(each).contains(where: { LibraryGenerators.mayImport((try? Library.source($0)) ?? "") })
         }) {
             engine.keeps = "optimize=False"
         }
@@ -520,10 +529,6 @@ struct PackageGenerators {
         for each in closure {
             let outcome = engine.ensure(each.name)
             libraries.append(contentsOf: outcome.library)
-            for file in graph.buildOutputs[each.name]?.sources ?? [] {
-                libraries.append(try PackageBuilder.parse(graph, each, file, false, forScript: true))
-            }
-
             errors.append(contentsOf: outcome.problems)
             errors.append(contentsOf: LibraryGenerators.formatted(outcome.result.diagnostics, .Error))
             warnings.append(contentsOf: LibraryGenerators.formatted(outcome.result.diagnostics, .Warning))
@@ -866,7 +871,7 @@ final class GeneratorEngine {
             }
 
             written.append((file: file, path: path))
-            let tree = PackageGenerators.generatedTree(path, file, embedsWithin: graph.embedsWithin(pkg, path), inputs: pkg.pkg.directory)
+            let tree = PackageGenerators.generatedTree(path, file, embedsWithin: graph.embedsWithin(pkg, path), inputs: pkg.pkg.directory, shown: { PackageGenerators.fileName(self.graph, pkg, $0) })
             generatedTrees.append(tree)
             if files.contains(where: { $0.isLibrary && $0.tree === file.origin }) {
                 libraryTrees.append(tree)

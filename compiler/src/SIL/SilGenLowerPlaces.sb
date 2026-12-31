@@ -113,7 +113,7 @@ extension FunctionLowering {
     fn modifiedPlace(_ subscripted: BoundIndexAccess, _ modify: FunctionSymbol, _ borrows: inout SilValue[]) -> SilValue? {
         let receiver = subscripted.receiver
         let kind = sub(receiver.type).typeKind
-        let isPlaced = !(receiver is BoundSelfAccess) && kind != .Class && kind != .Actor
+        let isPlaced = modify.isMutating && !(receiver is BoundSelfAccess) && kind != .Class && kind != .Actor
         if isPlaced {
             guard let receiverAddress = address(receiver, &borrows) else {
                 return none
@@ -555,7 +555,8 @@ extension FunctionLowering {
     static fn isObject(_ type: TypeSymbol) -> Bool => type.isReferenceType || ((type as? OptionalTypeSymbol)?.underlyingType.isReferenceType ?? false)
 
     /// The local or parameter a place is part of; none for self's, an
-    /// object's or a global's (leavesAlone).
+    /// object's or a global's, nor for one a 'nonmutating' accessor keeps
+    /// outside the value it is called on (leavesAlone).
     static fn rootOf(_ expression: BoundExpression) -> Symbol? {
         if let access = expression as? BoundLocalAccess {
             return access.local
@@ -565,11 +566,11 @@ extension FunctionLowering {
             return access.parameter.modifier == .InOut ? access.parameter : none
         }
 
-        if let fieldAccess = expression as? BoundFieldAccess, let receiver = fieldAccess.receiver, !FunctionLowering.isObject(receiver.type) {
+        if let fieldAccess = expression as? BoundFieldAccess, let receiver = fieldAccess.receiver, !fieldAccess.field.hasNonmutatingSetter, !FunctionLowering.isObject(receiver.type) {
             return FunctionLowering.rootOf(receiver)
         }
 
-        if let index = expression as? BoundIndexAccess, !FunctionLowering.isObject(index.receiver.type) {
+        if let index = expression as? BoundIndexAccess, !(index.subscriptFunction?.hasNonmutatingSetter ?? false), !FunctionLowering.isObject(index.receiver.type) {
             return FunctionLowering.rootOf(index.receiver)
         }
 
@@ -643,7 +644,7 @@ extension FunctionLowering {
         }
 
         let receiver = subscripted.receiver
-        let opened = openedPlace(receiver, &borrows)
+        let opened = openedPlace(receiver, &borrows, changes: setter.isMutating)
         if opened.failed {
             return none
         }
@@ -669,7 +670,7 @@ extension FunctionLowering {
         // their slots are emptied once it is made: a loop fills them again.
         let emptied = indexSlots
         borrows.append(WriteBack({
-            _ = self.writtenOnOpened(receiver, opened.address, { self.expression(setterCall) })
+            _ = self.writtenOnOpened(receiver, opened.address, changes: setter.isMutating, { self.expression(setterCall) })
             for indexSlot in emptied {
                 _ = self.emit(DestroyAddrInst(indexSlot))
             }
@@ -1442,12 +1443,12 @@ extension FunctionLowering {
             return none
         }
 
-        return payloadTaken(unwrapped(value, optional), value)
+        return payloadTaken(unwrapped(value, optional, "unwrapped a none"), value)
     }
 
-    /// The payload, borrowed, of an optional 'x!' says has one; a trap where
-    /// it has none.
-    fn unwrapped(_ value: SilValue, _ optional: EnumType) -> SilValue {
+    /// The payload, borrowed, of an optional the code says has one; a trap,
+    /// with 'message', where it has none.
+    fn unwrapped(_ value: SilValue, _ optional: EnumType, _ message: String) -> SilValue {
         let someIndex = optional.caseIndex("Some")
         let present = function.addBlock()
         let payload = FunctionLowering.payload(present, optional.cases[someIndex].payload)
@@ -1455,7 +1456,7 @@ extension FunctionLowering {
         jump(SwitchEnumInst(value, [(caseIndex: someIndex, target: present)], absent))
 
         current = absent
-        _ = emit(CondFailInst(emit(IntegerLiteralInst(.bool, 1)), "unwrapped a none"))
+        _ = emit(CondFailInst(emit(IntegerLiteralInst(.bool, 1)), message))
         jump(UnreachableInst())
 
         current = present
@@ -1471,7 +1472,7 @@ extension FunctionLowering {
             return none
         }
 
-        let payload = unwrapped(whole, optional)
+        let payload = unwrapped(whole, optional, "unwrapped a none")
         lentFrom[payload] = whole
         return payload
     }
@@ -1522,12 +1523,27 @@ extension FunctionLowering {
 
         // A requirement no function meets is met by the compiler's own
         // operator, and is itself nothing to call (#2263).
-        guard let callee = operatorWitness(method, unary.operand.type) else {
+        guard let callee = operatorWitness(method, unary.operand.type, asking: unary.owners) else {
             if let named = owner as? NamedTypeSymbol, core.appliesBuiltin(method, to: named), let kind = FunctionLowering.builtinUnary(method.name) {
                 return expression(BoundUnaryOperator(unary.syntax, named, kind, unary.operand))
             }
 
             return missing(unary, "'\(method.name)' for '\(owner.toDisplayString())'")
+        }
+
+        // '-x' on an 'any P': through the existential's table, or on the value
+        // opened where it gives a Self, as an infix one's (userBinaryCall).
+        if let declaring = SilGen.ownerOf(method), declaring.typeKind == .Protocol, owner is ExistentialTypeSymbol {
+            if FunctionLowering.opensForResult(method, method.returnType, method.thrownType) {
+                return openedExistential(unary.operand, method, false, unary, { selfExpression, opened in
+                    let made = BoundUnaryOperator(unary.syntax, FunctionLowering.opening(.empty, opened).apply(method.returnType), .UserDefined, selfExpression, method: method)
+                    made.owners = unary.owners
+                    made.crosses = unary.crosses
+                    return made
+                }, unary.type)
+            }
+
+            return existentialCall(unary.operand, "static$" + SilGen.slotName(method), [], unary, method, of: instanceAsked(method, unary.owners))
         }
 
         // A superclass's, met for a subclass's operand, takes it as that
@@ -1900,18 +1916,7 @@ extension FunctionLowering {
             return none
         }
 
-        let someIndex = result.caseIndex("Some")
-        let present = function.addBlock()
-        let payload = FunctionLowering.payload(present, result.cases[someIndex].payload)
-        let absent = function.addBlock()
-        jump(SwitchEnumInst(cast, [(caseIndex: someIndex, target: present)], absent))
-
-        current = absent
-        _ = emit(CondFailInst(emit(IntegerLiteralInst(.bool, 1)), message))
-        jump(UnreachableInst())
-
-        current = present
-        let value = owned(payload)
+        let value = owned(unwrapped(cast, result, message))
         destroy(cast)
         return value
     }
@@ -2004,20 +2009,7 @@ extension FunctionLowering {
 
         let cast = emit(ApplyInst(emit(FunctionRefInst(made.name, made.type)), result, [boxHolding(existential)]))
         destroy(existential)
-        let someIndex = result.caseIndex("Some")
-        let present = function.addBlock()
-        let payload = FunctionLowering.payload(present, result.cases[someIndex].payload)
-        let absent = function.addBlock()
-        jump(SwitchEnumInst(cast, [(caseIndex: someIndex, target: present)], absent))
-
-        current = absent
-        _ = emit(CondFailInst(emit(IntegerLiteralInst(.bool, 1)), "a result that is not '\(target.toDisplayString())'"))
-        jump(UnreachableInst())
-
-        current = present
-        let value = owned(payload)
-        destroy(cast)
-        return value
+        return forcedSome(cast, "a result that is not '\(target.toDisplayString())'")
     }
 
     /// 'shape is Square', 'shape is Named': whether the existential's box

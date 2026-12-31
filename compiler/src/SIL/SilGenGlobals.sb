@@ -36,6 +36,12 @@ extension SilGen {
 
     public static fn isGlobal(_ field: FieldSymbol) -> Bool => !field.isComputed && (field.isStatic || field.containingSymbol is ModuleSymbol)
 
+    /// Whether a member is of a generic type, in its body or an extension.
+    static fn isOfGenericType(_ member: Symbol) -> Bool {
+        let owner = member.containingSymbol as? NamedTypeSymbol ?? (member.containingSymbol as? ExtensionSymbol)?.extendedType
+        return !(owner?.originalDefinition.typeParameters.isEmpty ?? true)
+    }
+
     /// 'all': declare every global of the program, as the whole program and
     /// the unit the program starts in, which sets them all up, do;
     /// otherwise only the unit's own, and the rest when named.
@@ -110,6 +116,11 @@ extension SilGen {
                 continue
             }
 
+            if isMadeWhereNamed(field, tree) {
+                libraryGlobals[field] = model
+                continue
+            }
+
             if let name = declareGlobal(field) {
                 if silModule.lazyGlobals.contains(name) {
                     if !patch {
@@ -144,6 +155,12 @@ extension SilGen {
             _ = globalOf(field)
         }
     }
+
+    /// Whether a global is of a library's file lowered on demand, as its
+    /// functions are, by a program lowered whole ('libraryGlobals'). One that
+    /// loads others' images is not asked: what they name is not seen here.
+    private fn isMadeWhereNamed(_ field: FieldSymbol, _ tree: SourceFile) -> Bool =>
+        unit == none && evaluation == none && !checking && !patch && !silModule.loadsImages && onDemand?(tree) == true && setUpOnFirstUse(field)
 
     /// 'startShows' of a global of another image, which that image's unit
     /// said; none for any other.
@@ -261,7 +278,7 @@ extension SilGen {
 
         let name = SilGen.storageName(field)
         globalsByField[field] = (name: name, type: type)
-        silModule.globals.append((name: name, type: type))
+        silModule.addGlobal(name, type)
         // A library's always: the units linked with it may be debugged.
         if silModule.debugged || unit?.compilesGenerics == true, let tree = compilation.fileOf(field) {
             silModule.globalPlaces[name] = (file: tree.path, line: lineOf(field, tree))
@@ -293,7 +310,7 @@ extension SilGen {
             return textOf(tree).linePosition(library.start).line
         }
 
-        if tree.bodiesBlanked || unit.map({ !$0.owns(tree) && !SilGen.isStandardLibrary(tree) }) == true || field.declarations.isEmpty {
+        if tree.bodiesBlanked || unit.map({ !$0.owns(tree) && !CoreLibrary.isStandardLibrary(tree) }) == true || field.declarations.isEmpty {
             return 0
         }
 
@@ -779,9 +796,27 @@ extension SilGen {
     public fn globalOf(_ field: FieldSymbol) -> (name: String, type: SilType)? {
         if globalsByField[field] == none && (otherGlobals.remove(field) || literalLet(field) != none) {
             _ = declareGlobal(field)
+        } else if let model = libraryGlobals.remove(field), let name = declareGlobal(field) {
+            namedGlobals.append((field: field, name: name, model: bodyModel(model, field.declarations[0])))
         }
 
         return globalsByField[field]
+    }
+
+    /// Lowers the initializers of the library's globals that what is lowered
+    /// has named since the last time: whether there were any.
+    fn lowerNamedGlobals() -> Bool {
+        if namedGlobals.isEmpty {
+            return false
+        }
+
+        let named = namedGlobals
+        namedGlobals = []
+        for global in named {
+            lowerFirstUse(global)
+        }
+
+        return true
     }
 
     /// Two functions the entry point calls: one that stores each global's
@@ -1380,19 +1415,11 @@ extension SilGen {
         let reference = entry.append(FunctionRefInst(initialize.name, initialize.type))
         var all: SilValue[] = [instance]
         all.append(contentsOf: arguments)
-        guard let thrown = initialize.type.thrown else {
-            _ = entry.append(ApplyInst(reference, .unit, all))
-            _ = entry.append(ReturnInst(instance))
-            return allocator
-        }
+        SilGen.forward(allocator, entry, to: reference, all, result: .unit, thrown: initialize.type.thrown, returned: { _, _ in instance }, raised: { block, error in
+            _ = block.append(DestroyValueInst(instance))
+            return error
+        })
 
-        let normal = allocator.addBlock()
-        let failed = allocator.addBlock()
-        let error = failed.addArgument(thrown)
-        _ = entry.append(TryApplyInst(reference, .unit, all, normal, failed))
-        _ = normal.append(ReturnInst(instance))
-        _ = failed.append(DestroyValueInst(instance))
-        _ = failed.append(ThrowInst(error))
         return allocator
     }
 

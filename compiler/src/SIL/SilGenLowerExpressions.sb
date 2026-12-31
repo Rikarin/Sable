@@ -284,41 +284,116 @@ extension FunctionLowering {
             return narrowedConverted(bound, value, castFrom.type)
         }
 
-        if let literalNode = bound as? BoundLiteral {
-            return literal(literalNode, literalNode.type)
+        // Each kind of node has one function, or one line, that lowers it; the
+        // most common come first.
+        return match bound {
+            case let call as BoundCall                           => callExpression(call)
+            case let access as BoundLocalAccess                  => localExpression(access)
+            case let access as BoundParameterAccess              => parameterExpression(access)
+            case let access as BoundFieldAccess                  => fieldExpression(access)
+            case let conversion as BoundConversion               => conversionExpression(conversion)
+            case let binaryNode as BoundBinaryOperator           => binaryExpression(binaryNode)
+            case let unaryNode as BoundUnaryOperator             => unaryExpression(unaryNode)
+            case let index as BoundIndexAccess                   => indexExpression(index)
+            case let own as BoundSelfAccess                      => selfExpression(own)
+            case let indirect as BoundIndirectCall               => indirectExpression(indirect)
+            case let element as BoundTupleElementAccess          => tupleElementExpression(element)
+            case let tuple as BoundTuple                         => tupleExpression(tuple)
+            case let conditional as BoundConditional             => conditionalExpression(conditional)
+            case let test as BoundTypeTest                       => typeTestExpression(test)
+            case let discard as BoundDiscard                     => discardExpression(discard)
+            case let chained as BoundChainedStatement            => chainedStatementExpression(chained)
+            case let valueParameter as BoundValueParameter       => valueParameterExpression(valueParameter)
+            case let thrown as BoundThrowExpression              => throwExpressionValue(thrown)
+            case let literalNode as BoundLiteral                 => literal(literalNode, literalNode.type)
+            case let payloadPlace as BoundPayloadPlace           => emit(LoadInst(payloadAddress(payloadPlace)))
+            case let interpolated as BoundInterpolatedString     => interpolation(interpolated)
+            case let text as BoundHoleText                       => text.debug ? debugText(text.value) : hole(text.value, none)
+            case let interpolationHole as BoundInterpolationHole => hole(interpolationHole.value, interpolationHole.format)
+            case let spec as BoundFormatSpec                     => expression(spec.value)
+            case let rest as BoundChainRest                      => optionalChain(rest.chained, rest.receiver, rest.through, flatten: rest.flatten, changes: rest.changes)
+            case let closureExpression as BoundClosure           => closureValue(closureExpression)
+            case let read as BoundFromExpression                 => fromExpression(read)
+            case let reference as BoundFunctionReference         => functionValue(reference)
+            // 'Int.self': the type is known here, so its metadata is a constant.
+            case let metatype as BoundMetatype                  => metatypeValue(metatype)
+            case let offset as BoundFieldOffset                 => fieldOffset(offset)
+            case let generic as BoundGenericType                => genericTypeValue(generic)
+            case let assigning as BoundAssignment               => assignmentValue(assigning)
+            case let builtin as BoundBuiltin                    => compilerBuiltin(builtin)
+            case let array as BoundArray                        => arrayLiteral(array, array.type)
+            case let repeated as BoundRepeatedArray             => repeatedArray(repeated)
+            case let dictionary as BoundDictionary              => dictionaryLiteral(dictionary)
+            case let recordExpression as BoundRecordExpression  => record(recordExpression)
+            case let range as BoundRange                        => rangeValue(range)
+            case let construction as BoundUnionCaseConstruction => unionCase(construction.type, construction.unionCase.name, construction.arguments, construction)
+            case let group as BoundUnionCaseGroup               => unionCase(group.type, group.unionCase.name, [], group)
+            case let matchExpression as BoundMatch              => matchValue(matchExpression)
+            case let ifExpression as BoundIfExpression          => ifValue(ifExpression)
+            case let unsafeExpression as BoundUnsafeExpression  => unsafeValue(unsafeExpression)
+            case let tryExpression as BoundTry                  => tryValue(tryExpression)
+            default                                             => unlowered(bound)
         }
+    }
 
-        if let payloadPlace = bound as? BoundPayloadPlace {
-            return emit(LoadInst(payloadAddress(payloadPlace)))
-        }
-
-        if let injection = bound as? BoundConversion, injection.conversionKind == .UnionInjection {
-            return inject(injection)
-        }
-
-        if let interpolated = bound as? BoundInterpolatedString {
-            return interpolation(interpolated)
-        }
-
-        if let text = bound as? BoundHoleText {
-            return text.debug ? debugText(text.value) : hole(text.value, none)
-        }
-
-        if let interpolationHole = bound as? BoundInterpolationHole {
-            return hole(interpolationHole.value, interpolationHole.format)
-        }
-
-        if let spec = bound as? BoundFormatSpec {
-            return expression(spec.value)
-        }
-
+    /// Reports an expression nothing here lowers.
+    fn unlowered(_ bound: BoundExpression) -> SilValue? {
+        var kind = ""
         if let conversion = bound as? BoundConversion {
-            if let lowered = conversionValue(conversion) {
-                return lowered.value
-            }
+            kind = " \(conversion.conversionKind)"
         }
 
-        if let access = bound as? BoundFieldAccess, let receiver = access.receiver, let reached = access.type as? OptionalTypeSymbol, isChainedThrough(receiver, access.field, access.syntax) {
+        return missing(bound, "the expression '\(FunctionLowering.describe(bound.syntax))' (Bound\(BoundDump.kind(bound))\(kind))")
+    }
+
+    /// The same indexing, of another receiver.
+    static fn indexed(_ index: BoundIndexAccess, _ receiver: BoundExpression) -> BoundIndexAccess {
+        let made = BoundIndexAccess(index.syntax, index.type, receiver, index.indices, crosses: index.crosses)
+        made.subscriptFunction = index.subscriptFunction
+        made.substitution = index.substitution
+        return made
+    }
+
+    /// A call, or one through an optional.
+    fn callExpression(_ bound: BoundCall) -> SilValue? {
+        // 'x?.next()' of a method that gives an optional: that optional,
+        // when there is an x. So too 'x?.items.first(where:)', whose '.'
+        // goes on the chain.
+        if let chainedFrom = bound.receiver, bound.type is OptionalTypeSymbol, isChainedThrough(chainedFrom, bound.function, bound.syntax),
+            let invocation = InvocationExpressionSyntax.cast(bound.syntax), let member = MemberAccessExpressionSyntax.cast(invocation.expression.node),
+            member.operatorToken.kind == SableKind.QuestionDotToken.raw || Binder.continuesChain(member.expression, chainedFrom, core.optional) {
+            if let through = usedThroughYield(bound, bound) {
+                return through.value
+            }
+
+            return chainedCall(bound, bound, chainedFrom, flatten: true)
+        }
+
+        if let through = usedThroughYield(bound, bound) {
+            return through.value
+        }
+
+        let result = call(bound)
+
+        // A reference a mutating member gives is into its receiver,
+        // which it holds until its last use (RootChecker.checkExclusive).
+        if let reference = result, reference.type is AddressType, bound.function.isMutating, sub(bound.type) is ReferenceTypeSymbol {
+            function.exclusiveReferences.insert(reference)
+        }
+
+        // A call to a function that gives Never does not come back:
+        // nothing after it runs.
+        if result != none && current != none && sub(bound.type).equals(core.never) {
+            jump(UnreachableInst())
+            return UnitValue.instance
+        }
+
+        return result
+    }
+
+    /// A field or a property read.
+    fn fieldExpression(_ access: BoundFieldAccess) -> SilValue? {
+        if let receiver = access.receiver, let reached = access.type as? OptionalTypeSymbol, isChainedThrough(receiver, access.field, access.syntax) {
             // 'x?.member' and 'x?.call()': reached through the optional.
             let flatten = access.flattensChain
             return optionalChain(
@@ -329,116 +404,84 @@ extension FunctionLowering {
             )
         }
 
-        if let rest = bound as? BoundChainRest {
-            return optionalChain(rest.chained, rest.receiver, rest.through, flatten: rest.flatten, changes: rest.changes)
+        if let through = openedReceiver(access) {
+            return openedMetatypeUse(access, through, none)
         }
 
-        if let chainedStatement = bound as? BoundChainedStatement {
-            guard let left = discardedStatement(chainedStatement.statement) else {
-                return none
-            }
-
-            destroy(left)
-            return UnitValue.instance
+        if let lowered = fieldValue(access) {
+            return lowered.value
         }
 
+        return unlowered(access)
+    }
+
+    /// A tuple's element read.
+    fn tupleElementExpression(_ element: BoundTupleElementAccess) -> SilValue? {
         // 'pair?.0': the element, reached through the optional.
-        if let chainedElement = bound as? BoundTupleElementAccess, let optionalType = sub(chainedElement.receiver.type) as? OptionalTypeSymbol, let chainedTuple = Binder.reachedThrough(optionalType) as? TupleTypeSymbol {
-            let elementType = chainedTuple.elementTypes[chainedElement.index]
+        if let optionalType = sub(element.receiver.type) as? OptionalTypeSymbol, let chainedTuple = Binder.reachedThrough(optionalType) as? TupleTypeSymbol {
+            let elementType = chainedTuple.elementTypes[element.index]
             return optionalChain(
-                chainedElement,
-                chainedElement.receiver,
-                { through in BoundTupleElementAccess(chainedElement.syntax, elementType, through, chainedElement.index) },
+                element,
+                element.receiver,
+                { through in BoundTupleElementAccess(element.syntax, elementType, through, element.index) },
                 flatten: sub(elementType) is OptionalTypeSymbol
             )
         }
 
+        if sub(element.receiver.type) is TupleTypeSymbol && !isTrivialType(element.receiver.type), let elementPlace = place(element) {
+            return emit(LoadInst(elementPlace))
+        }
+
+        if let read = readInBox(element) {
+            return read
+        }
+
+        guard let elementOf = borrow(element.receiver), elementOf.type is TupleType else {
+            return missing(element, "this tuple element")
+        }
+
+        let extracted = owned(emit(TupleExtractInst(elementOf, element.index)))
+        end(elementOf)
+        return extracted
+    }
+
+    /// An element read by its index.
+    fn indexExpression(_ index: BoundIndexAccess) -> SilValue? {
         // 'd?[k]' of a dictionary, whose indexing gives an optional
         // already: that one, when there is a d.
-        if let flatIndex = bound as? BoundIndexAccess, flatIndex.type is OptionalTypeSymbol, let chainedFrom = Binder.chainedIndexReceiver(flatIndex, core.optional) {
+        if index.type is OptionalTypeSymbol, let chainedFrom = Binder.chainedIndexReceiver(index, core.optional) {
             return optionalChain(
-                bound,
+                index,
                 chainedFrom,
-                { through in
-                    let made = BoundIndexAccess(flatIndex.syntax, flatIndex.type, through, flatIndex.indices, crosses: flatIndex.crosses)
-                    made.subscriptFunction = flatIndex.subscriptFunction
-                    made.substitution = flatIndex.substitution
-                    return made
-                },
+                { through in FunctionLowering.indexed(index, through) },
                 flatten: true
             )
         }
 
-        // 'x?.next()' of a method that gives an optional: that optional,
-        // when there is an x. So too 'x?.items.first(where:)', whose '.'
-        // goes on the chain.
-        if let flatCall = bound as? BoundCall, let chainedFrom = flatCall.receiver, flatCall.type is OptionalTypeSymbol, isChainedThrough(chainedFrom, flatCall.function, flatCall.syntax),
-            let invocation = InvocationExpressionSyntax.cast(flatCall.syntax), let member = MemberAccessExpressionSyntax.cast(invocation.expression.node),
-            member.operatorToken.kind == SableKind.QuestionDotToken.raw || Binder.continuesChain(member.expression, chainedFrom, core.optional) {
-            if let through = usedThroughYield(bound, flatCall) {
-                return through.value
-            }
+        return indexRead(index)
+    }
 
-            return chainedCall(bound, flatCall, chainedFrom, flatten: true)
-        }
-
-        if let flatIndirect = bound as? BoundIndirectCall, flatIndirect.callee.type is OptionalTypeSymbol, flatIndirect.type is OptionalTypeSymbol {
+    /// A call of a function value.
+    fn indirectExpression(_ indirect: BoundIndirectCall) -> SilValue? {
+        if indirect.callee.type is OptionalTypeSymbol, indirect.type is OptionalTypeSymbol {
             return optionalChain(
-                bound,
-                flatIndirect.callee,
-                { through in BoundIndirectCall(flatIndirect.syntax, flatIndirect.type, through, flatIndirect.arguments) },
+                indirect,
+                indirect.callee,
+                { through in BoundIndirectCall(indirect.syntax, indirect.type, through, indirect.arguments) },
                 flatten: true
             )
         }
 
-        if let usedField = bound as? BoundFieldAccess, let through = openedReceiver(usedField) {
-            return openedMetatypeUse(usedField, through, none)
-        }
+        return indirectCall(indirect)
+    }
 
-        // 'N' of 'Buf<T, N: Int>': the number this instance gives it.
-        if let valueParameter = bound as? BoundValueParameter {
-            if let number = sub(valueParameter.parameter) as? ValueTypeArgumentSymbol, let numberType = lowerType(valueParameter.type) {
-                return emit(IntegerLiteralInst(numberType, Int(number.value)))
-            }
-
-            return missing(valueParameter, "'\(valueParameter.parameter.name)' with its number unknown here")
-        }
-
-        if let access = bound as? BoundParameterAccess, let spilledSlot = spilled[access.parameter] {
+    /// A parameter read.
+    fn parameterExpression(_ access: BoundParameterAccess) -> SilValue? {
+        if let spilledSlot = spilled[access.parameter] {
             return emit(LoadInst(spilledSlot))
         }
 
-        // A place where a reference is wanted, or '&x': its address.
-        if let addressOf = bound as? BoundUnaryOperator, addressOf.operatorKind == .AddressOf {
-            let target = addressOf.operand
-            if target.isAssignable && isElementPlace(target) {
-                return isFixedElement(target) ? readElement(target, writes: true) ?? elementReference(target) : elementReference(target)
-            }
-
-            return readElement(target, writes: false) ?? referenceTo(target)
-        }
-
-        if let ofHeld = bound as? BoundTypeTest, ofHeld.operand.type is OptionalTypeSymbol, !(sub(ofHeld.testedType) is OptionalTypeSymbol) {
-            return optionalTest(ofHeld)
-        }
-
-        // 'value is any Named' of a 'T' this instance makes an optional:
-        // asked of what it holds, as 'value as? any Named' asks it.
-        if let ofHeld = bound as? BoundTypeTest, !(ofHeld.operand.type is OptionalTypeSymbol), !(sub(ofHeld.testedType) is OptionalTypeSymbol),
-            let known = sub(ofHeld.operand.type) as? OptionalTypeSymbol {
-            return optionalTest(BoundTypeTest(ofHeld.syntax, core.bool, BoundConversion(ofHeld.operand.syntax, known, ofHeld.operand, .Identity), ofHeld.testedType))
-        }
-
-        if let test = bound as? BoundTypeTest {
-            return typeTest(test)
-        }
-
-        // 'move x': the variable's value, taken; the variable is then empty.
-        if let unaryMove = bound as? BoundUnaryOperator, unaryMove.operatorKind == .Move {
-            return move(unaryMove.operand)
-        }
-
-        if let access = bound as? BoundParameterAccess, let parameter = parameters[access.parameter] {
+        if let parameter = parameters[access.parameter] {
             if isByAddress(access.parameter) {
                 return emit(LoadInst(parameter))
             }
@@ -446,283 +489,210 @@ extension FunctionLowering {
             return owned(parameter)
         }
 
-        // A loop's element of an inline array, wanted as a value: a block of its own.
-        if let access = bound as? BoundLocalAccess, views.contains(access.local) {
-            let slot = slots[access.local]!
-            return emit(BuiltinInst("inline_copy", (slot.elementType as! InlinePointerType).pointee, [emit(LoadInst(slot))]))
-        }
-
-        if let access = bound as? BoundLocalAccess, let asyncLet = asyncLets[access.local] {
-            return asyncLetValue(access, asyncLet)
-        }
-
-        if let access = bound as? BoundLocalAccess {
-            return loadLocal(access)
-        }
-
-        if let access = bound as? BoundParameterAccess, let info = closure, let captured = info.captures[.Of(access.parameter)] {
+        if let info = closure, let captured = info.captures[.Of(access.parameter)] {
             var borrows: SilValue[] = []
             let value = emit(LoadInst(capturedParameterAddress(captured, &borrows)))
             endAll(borrows)
             return value
         }
 
-        if let closureExpression = bound as? BoundClosure {
-            return closureValue(closureExpression)
+        return unlowered(access)
+    }
+
+    /// A local read.
+    fn localExpression(_ access: BoundLocalAccess) -> SilValue? {
+        // A loop's element of an inline array, wanted as a value: a block of its own.
+        if views.contains(access.local) {
+            let slot = slots[access.local]!
+            return emit(BuiltinInst("inline_copy", (slot.elementType as! InlinePointerType).pointee, [emit(LoadInst(slot))]))
         }
 
-        if let read = bound as? BoundFromExpression {
-            return fromExpression(read)
+        if let asyncLet = asyncLets[access.local] {
+            return asyncLetValue(access, asyncLet)
         }
 
-        if let reference = bound as? BoundFunctionReference {
-            return functionValue(reference)
-        }
+        return loadLocal(access)
+    }
 
-        // 'Int.self': the type is known here, so its metadata is a constant.
-        if let metatype = bound as? BoundMetatype {
-            return metatypeValue(metatype)
-        }
-
-        if let offset = bound as? BoundFieldOffset {
-            return fieldOffset(offset)
-        }
-
-        if let generic = bound as? BoundGenericType {
-            return genericTypeValue(generic)
-        }
-
-        if let indirect = bound as? BoundIndirectCall {
-            return indirectCall(indirect)
-        }
-
-        if bound is BoundSelfAccess {
-            if let ownSelf = selfValue {
-                return owned(ownSelf)
+    /// A unary operator.
+    fn unaryExpression(_ unaryNode: BoundUnaryOperator) -> SilValue? {
+        // A place where a reference is wanted, or '&x': its address.
+        if unaryNode.operatorKind == .AddressOf {
+            let target = unaryNode.operand
+            if target.isAssignable && isElementPlace(target) {
+                return isFixedElement(target) ? readElement(target, writes: true) ?? elementReference(target) : elementReference(target)
             }
 
-            if let selfSlot = selfAddress {
-                return emit(LoadInst(selfSlot))
-            }
-
-            return capturedSelf() ?? missing(bound, "'self' here")
+            return readElement(target, writes: false) ?? referenceTo(target)
         }
 
-        if let assigning = bound as? BoundAssignment {
-            return assignmentValue(assigning)
+        // 'move x': the variable's value, taken; the variable is then empty.
+        if unaryNode.operatorKind == .Move {
+            return move(unaryNode.operand)
         }
 
-        // '_ = f()': nothing is left of it once the value is made. Its '()'
-        // is the marker, not an instruction: 'f()' as a statement makes
-        // none, and one here would cost the inliner what 'f()' does not
-        // (#804).
-        if let discard = bound as? BoundDiscard {
-            guard let dropped = discarded(discard.value) else {
-                return none
-            }
-
-            destroy(dropped)
-            return UnitValue.instance
-        }
-
-        if let access = bound as? BoundFieldAccess {
-            if let lowered = fieldValue(access) {
-                return lowered.value
-            }
-        }
-
-        if let element = bound as? BoundTupleElementAccess {
-            if sub(element.receiver.type) is TupleTypeSymbol && !isTrivialType(element.receiver.type), let elementPlace = place(element) {
-                return emit(LoadInst(elementPlace))
-            }
-
-            if let read = readInBox(element) {
-                return read
-            }
-
-            guard let elementOf = borrow(element.receiver), elementOf.type is TupleType else {
-                return missing(bound, "this tuple element")
-            }
-
-            let extracted = owned(emit(TupleExtractInst(elementOf, element.index)))
-            end(elementOf)
-            return extracted
-        }
-
-        if let index = bound as? BoundIndexAccess {
-            return indexRead(index)
-        }
-
-        if let builtin = bound as? BoundBuiltin {
-            return compilerBuiltin(builtin)
-        }
-
-        if let tuple = bound as? BoundTuple {
-            guard let elements = evaluate(tuple.elements) else {
-                return none
-            }
-
-            return emit(TupleInst(TupleType(elements.map { $0.type }), elements))
-        }
-
-        if let array = bound as? BoundArray {
-            return arrayLiteral(array, array.type)
-        }
-
-        if let repeated = bound as? BoundRepeatedArray {
-            return repeatedArray(repeated)
-        }
-
-        if let dictionary = bound as? BoundDictionary {
-            return dictionaryLiteral(dictionary)
-        }
-
-        if let recordExpression = bound as? BoundRecordExpression {
-            return record(recordExpression)
-        }
-
-        if let range = bound as? BoundRange {
-            return rangeValue(range)
-        }
-
-        if let construction = bound as? BoundUnionCaseConstruction {
-            return unionCase(construction.type, construction.unionCase.name, construction.arguments, bound)
-        }
-
-        if let group = bound as? BoundUnionCaseGroup {
-            return unionCase(group.type, group.unionCase.name, [], bound)
-        }
-
-        if let binaryNode = bound as? BoundBinaryOperator {
-            if binaryNode.operatorKind == .LogicalAnd || binaryNode.operatorKind == .LogicalOr {
-                return boolFromBranch(bound)
-            }
-        }
-
-        if let unaryNode = bound as? BoundUnaryOperator, unaryNode.operatorKind == .Not, unaryNode.type.equals(core.bool) {
-            return boolFromBranch(bound)
-        }
-
-        if let coalescing = bound as? BoundBinaryOperator, coalescing.operatorKind == .Coalesce {
-            return coalesce(coalescing)
-        }
-
-        // Two arrays or optionals of a type parameter's values in unspecialized code, neither the literal none.
-        if let held = bound as? BoundBinaryOperator, held.method == none, held.operatorKind == .Equal || held.operatorKind == .NotEqual, !genericMetadata.isEmpty,
-            !held.left.isNone, !held.right.isNone {
-            let leftType = sub(held.left.type)
-            if leftType is ArrayTypeSymbol || leftType is OptionalTypeSymbol, SilGen.mentions(leftType, metadataParameters()) {
-                return heldEquality(held)
-            }
-        }
-
-        if let binaryNode = bound as? BoundBinaryOperator, binaryNode.method == none {
-            return binary(binaryNode)
+        if unaryNode.operatorKind == .Not, unaryNode.type.equals(core.bool) {
+            return boolFromBranch(unaryNode)
         }
 
         // 'await x': x. Where it waits, the runtime suspends the task.
-        if let awaiting = bound as? BoundUnaryOperator, awaiting.operatorKind == .Await {
-            return expression(awaiting.operand)
+        if unaryNode.operatorKind == .Await {
+            return expression(unaryNode.operand)
+        }
+
+        if let unaryMethod = unaryNode.method {
+            return userUnary(unaryNode, unaryMethod)
+        }
+
+        return unary(unaryNode)
+    }
+
+    /// A binary operator.
+    fn binaryExpression(_ binaryNode: BoundBinaryOperator) -> SilValue? {
+        if binaryNode.operatorKind == .LogicalAnd || binaryNode.operatorKind == .LogicalOr {
+            return boolFromBranch(binaryNode)
+        }
+
+        if binaryNode.operatorKind == .Coalesce {
+            return coalesce(binaryNode)
+        }
+
+        // Two arrays or optionals of a type parameter's values in unspecialized code, neither the literal none.
+        if binaryNode.method == none, binaryNode.operatorKind == .Equal || binaryNode.operatorKind == .NotEqual, !genericMetadata.isEmpty,
+            !binaryNode.left.isNone, !binaryNode.right.isNone {
+            let leftType = sub(binaryNode.left.type)
+            if leftType is ArrayTypeSymbol || leftType is OptionalTypeSymbol, SilGen.mentions(leftType, metadataParameters()) {
+                return heldEquality(binaryNode)
+            }
         }
 
         // An operator of the program's own: a call to it.
-        if let userBinaryNode = bound as? BoundBinaryOperator, let binaryMethod = userBinaryNode.method {
-            return userBinary(userBinaryNode, binaryMethod)
+        if let binaryMethod = binaryNode.method {
+            return userBinary(binaryNode, binaryMethod)
         }
 
-        if let userUnaryNode = bound as? BoundUnaryOperator, let unaryMethod = userUnaryNode.method {
-            return userUnary(userUnaryNode, unaryMethod)
+        return binary(binaryNode)
+    }
+
+    /// 'x is T'.
+    fn typeTestExpression(_ test: BoundTypeTest) -> SilValue? {
+        if test.operand.type is OptionalTypeSymbol, !(sub(test.testedType) is OptionalTypeSymbol) {
+            return optionalTest(test)
         }
 
-        if let unaryNode = bound as? BoundUnaryOperator {
-            return unary(unaryNode)
+        // 'value is any Named' of a 'T' this instance makes an optional:
+        // asked of what it holds, as 'value as? any Named' asks it.
+        if !(test.operand.type is OptionalTypeSymbol), !(sub(test.testedType) is OptionalTypeSymbol),
+            let known = sub(test.operand.type) as? OptionalTypeSymbol {
+            return optionalTest(BoundTypeTest(test.syntax, core.bool, BoundConversion(test.operand.syntax, known, test.operand, .Identity), test.testedType))
         }
 
-        if let conditional = bound as? BoundConditional {
-            guard let type = lowerType(conditional.type) else {
-                return missing(conditional, "a '?:' of type '\(conditional.type.toDisplayString())'")
-            }
+        return typeTest(test)
+    }
 
-            let whenTrue = function.addBlock()
-            let whenFalse = function.addBlock()
-            let after = function.addBlock()
-            let result = after.addArgument(type)
-            var decision: SilDecision? = none
-            if let written = ConditionalExpressionSyntax.cast(conditional.syntax) {
-                decision = decide(written.node, written.questionToken.span.start, "?:", "true", "false")
-            }
-
-            condition(conditional.condition, mark(whenTrue, decision, 0), mark(whenFalse, decision, 1))
-
-            current = whenTrue
-            if let yes = expression(conditional.whenTrue) {
-                branch(after, yes)
-            }
-
-            current = whenFalse
-            if let no = expression(conditional.whenFalse) {
-                branch(after, no)
-            }
-
-            current = after
-            return result
+    /// A conversion.
+    fn conversionExpression(_ conversion: BoundConversion) -> SilValue? {
+        if conversion.conversionKind == .UnionInjection {
+            return inject(conversion)
         }
 
-        if let matchExpression = bound as? BoundMatch {
-            return matchValue(matchExpression)
+        if let lowered = conversionValue(conversion) {
+            return lowered.value
         }
 
-        if let ifExpression = bound as? BoundIfExpression {
-            return ifValue(ifExpression)
+        return unlowered(conversion)
+    }
+
+    /// 'x?.f()' as a statement.
+    fn chainedStatementExpression(_ chainedStatement: BoundChainedStatement) -> SilValue? {
+        guard let left = discardedStatement(chainedStatement.statement) else {
+            return none
         }
 
-        if let unsafeExpression = bound as? BoundUnsafeExpression {
-            return unsafeValue(unsafeExpression)
+        destroy(left)
+        return UnitValue.instance
+    }
+
+    /// 'N' of 'Buf<T, N: Int>': the number this instance gives it.
+    fn valueParameterExpression(_ valueParameter: BoundValueParameter) -> SilValue? {
+        if let number = sub(valueParameter.parameter) as? ValueTypeArgumentSymbol, let numberType = lowerType(valueParameter.type) {
+            return emit(IntegerLiteralInst(numberType, Int(number.value)))
         }
 
-        // 'throw e' where a value is wanted leaves; nothing after it runs.
-        if let throwExpression = bound as? BoundThrowExpression {
-            statement(throwExpression.body)
-            if current != none {
-                jump(UnreachableInst())
-            }
+        return missing(valueParameter, "'\(valueParameter.parameter.name)' with its number unknown here")
+    }
 
-            return UnitValue.instance
+    /// What is left of a value nothing uses.
+    fn discardExpression(_ discard: BoundDiscard) -> SilValue? {
+        guard let dropped = discarded(discard.value) else {
+            return none
         }
 
-        if let tryExpression = bound as? BoundTry {
-            return tryValue(tryExpression)
+        destroy(dropped)
+        return UnitValue.instance
+    }
+
+    /// A '?:'.
+    fn conditionalExpression(_ conditional: BoundConditional) -> SilValue? {
+        guard let type = lowerType(conditional.type) else {
+            return missing(conditional, "a '?:' of type '\(conditional.type.toDisplayString())'")
         }
 
-        if let callNode = bound as? BoundCall {
-            if let through = usedThroughYield(callNode, callNode) {
-                return through.value
-            }
-
-            let result = call(callNode)
-
-            // A reference a mutating member gives is into its receiver,
-            // which it holds until its last use (RootChecker.checkExclusive).
-            if let reference = result, reference.type is AddressType, callNode.function.isMutating, sub(callNode.type) is ReferenceTypeSymbol {
-                function.exclusiveReferences.insert(reference)
-            }
-
-            // A call to a function that gives Never does not come back:
-            // nothing after it runs.
-            if result != none && current != none && sub(callNode.type).equals(core.never) {
-                jump(UnreachableInst())
-                return UnitValue.instance
-            }
-
-            return result
+        let whenTrue = function.addBlock()
+        let whenFalse = function.addBlock()
+        let after = function.addBlock()
+        let result = after.addArgument(type)
+        var decision: SilDecision? = none
+        if let written = ConditionalExpressionSyntax.cast(conditional.syntax) {
+            decision = decide(written.node, written.questionToken.span.start, "?:", "true", "false")
         }
 
-        var kind = ""
-        if let conversion = bound as? BoundConversion {
-            kind = " \(conversion.conversionKind)"
+        condition(conditional.condition, mark(whenTrue, decision, 0), mark(whenFalse, decision, 1))
+
+        current = whenTrue
+        if let yes = expression(conditional.whenTrue) {
+            branch(after, yes)
         }
 
-        return missing(bound, "the expression '\(FunctionLowering.describe(bound.syntax))' (Bound\(BoundDump.kind(bound))\(kind))")
+        current = whenFalse
+        if let no = expression(conditional.whenFalse) {
+            branch(after, no)
+        }
+
+        current = after
+        return result
+    }
+
+    /// 'throw e' where a value is wanted leaves; nothing after it runs.
+    fn throwExpressionValue(_ throwExpression: BoundThrowExpression) -> SilValue? {
+        statement(throwExpression.body)
+        if current != none {
+            jump(UnreachableInst())
+        }
+
+        return UnitValue.instance
+    }
+
+    /// 'self'.
+    fn selfExpression(_ bound: BoundSelfAccess) -> SilValue? {
+        if let ownSelf = selfValue {
+            return owned(ownSelf)
+        }
+
+        if let selfSlot = selfAddress {
+            return emit(LoadInst(selfSlot))
+        }
+
+        return capturedSelf() ?? missing(bound, "'self' here")
+    }
+
+    /// A tuple.
+    fn tupleExpression(_ tuple: BoundTuple) -> SilValue? {
+        guard let elements = evaluate(tuple.elements) else {
+            return none
+        }
+
+        return emit(TupleInst(TupleType(elements.map { $0.type }), elements))
     }
 
     /// The conversions, in an order that counts: the value one lowers to,
@@ -780,12 +750,7 @@ extension FunctionLowering {
             return ExpressionCase(optionalChain(
                 conversion,
                 chainedFrom,
-                { through in
-                    let made = BoundIndexAccess(chainedIndex.syntax, chainedIndex.type, through, chainedIndex.indices, crosses: chainedIndex.crosses)
-                    made.subscriptFunction = chainedIndex.subscriptFunction
-                    made.substitution = chainedIndex.substitution
-                    return made
-                }
+                { through in FunctionLowering.indexed(chainedIndex, through) }
             ))
         }
 
@@ -879,10 +844,12 @@ extension FunctionLowering {
             return ExpressionCase(upcast)
         }
 
-        if kind != .Explicit {
-            return none
-        }
+        return kind == .Explicit ? explicitConversion(conversion) : none
+    }
 
+    /// A conversion written out, 'x as? T', 'x!' or 'Int(x)', in an order that
+    /// counts: of an optional, a union or an error first, by what holds it.
+    fn explicitConversion(_ conversion: BoundConversion) -> ExpressionCase? {
         let marked = FunctionLowering.isMarkedCast(conversion)
 
         // 'o as! Int?' of an 'Int?', as 'value' is in 'if value is Int?': itself, none too (#1740).
@@ -957,10 +924,16 @@ extension FunctionLowering {
             return ExpressionCase(errorCast(conversion))
         }
 
+        return ExpressionCase(castOrNumeric(conversion, marked))
+    }
+
+    /// The casts by what is asked for, 'marked' where one is written 'as?' or
+    /// 'as!', in an order that counts; else a number's conversion.
+    fn castOrNumeric(_ conversion: BoundConversion, _ marked: Bool) -> SilValue? {
         // 'n as? Status': the case an integer is, or none. Not 'v as? U'
         // where they are that in this instance alone.
         if marked && convertsAsWritten(conversion), let to = castTo(conversion) as? NamedTypeSymbol, to.typeKind == .Enum, core.isInteger(sub(conversion.operand.type)) {
-            return ExpressionCase(caseOfInteger(conversion, to))
+            return caseOfInteger(conversion, to)
         }
 
         // 'object as? Box<T>' of an 'AnyObject' or a 'Box<String>', T here a
@@ -968,36 +941,36 @@ extension FunctionLowering {
         // (#1731, #6310).
         if marked && !genericMetadata.isEmpty && FunctionLowering.isOfClassOrActor(sub(conversion.operand.type)) && SilGen.mentions(castTo(conversion), metadataParameters())
             && !SilGen.mentions(sub(conversion.operand.type), metadataParameters()) {
-            return ExpressionCase(knownToOpaqueCast(conversion))
+            return knownToOpaqueCast(conversion)
         }
 
         // 'x as? AnyObject': the object, if it is one (#938).
         if marked && isObjectCast(conversion) {
-            return ExpressionCase(objectCast(conversion))
+            return objectCast(conversion)
         }
 
         // 'x as? Dog' and 'x as! Dog': a downcast, checked as the program runs.
         if isDowncast(conversion) {
-            return ExpressionCase(downcast(conversion))
+            return downcast(conversion)
         }
 
         // 't as? any P.Type': the type itself, if it conforms.
         if marked, let existential = castTo(conversion) as? ExistentialTypeSymbol, let conformed = existential.metatypeOf, (lowerType(conversion.operand.type) ?? .unit) == .metadata {
-            return ExpressionCase(metatypeDowncast(conversion, conformed))
+            return metatypeDowncast(conversion, conformed)
         }
 
         // 'error as? IoError': what an 'any Error' boxes.
         if marked && isErrorCast(conversion) {
-            return ExpressionCase(errorDowncast(conversion))
+            return errorDowncast(conversion)
         }
 
         // 'provider as? T', T here a type no object is a value of.
         if marked && isNeverCast(conversion) {
             if let unlike = expression(conversion.operand) {
-                return ExpressionCase(settledCast(conversion, unlike, none, castTo(conversion)))
+                return settledCast(conversion, unlike, none, castTo(conversion))
             }
 
-            return ExpressionCase(none)
+            return none
         }
 
         // 'value as? any P', of a value only its metadata knows.
@@ -1014,39 +987,39 @@ extension FunctionLowering {
             }
 
             if erasable && isOpaqueHere(conversion.operand.type) {
-                return ExpressionCase(opaqueAsExistential(conversion))
+                return opaqueAsExistential(conversion)
             }
         }
 
         // 'value as? T', T here a type only its metadata knows.
         if marked && !genericMetadata.isEmpty && (isExistential(conversion.operand.type) || isAnyError(conversion.operand.type)) && SilGen.mentions(castTo(conversion), metadataParameters()) {
-            return ExpressionCase(opaqueDowncast(conversion))
+            return opaqueDowncast(conversion)
         }
 
         // 'Ping(..) as! R', of a value whose type is known here to one only
         // its metadata knows (#864).
         if marked && !genericMetadata.isEmpty && isOpaqueHere(castTo(conversion)) && !SilGen.mentions(sub(conversion.operand.type), metadataParameters())
             && FunctionLowering.isBoxableKnown(sub(conversion.operand.type)) {
-            return ExpressionCase(knownToOpaqueCast(conversion))
+            return knownToOpaqueCast(conversion)
         }
 
         // 'shape as? Square', 'shape as? any Named': asked of the existential's box;
         // 'animal as? any Named', of a box made for the object.
         // 'error as? any Named', of the error's object, which is one (#948).
         if isExistential(conversion.operand.type) || isObjectToProtocol(conversion) || marked && isAnyError(conversion.operand.type) && isExistential(castTo(conversion)) {
-            return ExpressionCase(existentialDowncast(conversion))
+            return existentialDowncast(conversion)
         }
 
         // A type test and a value parameter take none of the conversions'
         // ways.
 
         if marked && (isKnownHere(conversion.operand.type) || isKnownErasure(conversion)) {
-            return ExpressionCase(knownCast(conversion))
+            return knownCast(conversion)
         }
 
         // 'x as! C.Index' and 'x as? U' in unspecialized code, between two types only their metadata knows.
         if marked && isOpaqueHere(conversion.operand.type) && isOpaqueHere(castTo(conversion)) {
-            return ExpressionCase(opaqueCast(conversion))
+            return opaqueCast(conversion)
         }
 
         // 'elements as? Element[]' there, of a value only its metadata knows.
@@ -1058,11 +1031,11 @@ extension FunctionLowering {
             }
 
             if heldKind && SilGen.mentions(castTo(conversion), metadataParameters()) {
-                return ExpressionCase(opaqueCast(conversion))
+                return opaqueCast(conversion)
             }
         }
 
-        return ExpressionCase(numericConversion(conversion))
+        return numericConversion(conversion)
     }
 
     /// A field's access after the conversions, in an order that counts: the
@@ -1440,7 +1413,7 @@ extension FunctionLowering {
         }
 
         if SilGen.isMoveOnly(type) {
-            if let path = function.sourceFile, SilGen.isStandardLibrary(path), generator.refusedByLibrary(type) {
+            if generator.isOfLibrary(assigning.syntax) && generator.refusedByLibrary(type) {
                 return value
             }
 
@@ -1504,7 +1477,8 @@ extension FunctionLowering {
     }
 
     /// What an assignment's place is made of, in the order it is written: an
-    /// object it is in, and the indices along it.
+    /// object it is in, or the value of a 'nonmutating' setter, and the
+    /// indices along it.
     fn targetParts(_ node: BoundExpression, isWhole: Bool = false, _ parts: inout BoundExpression[]) {
         // What a yielding 'modify' gave: there already.
         if standIn(node) != none {
@@ -1517,14 +1491,25 @@ extension FunctionLowering {
         if !isWhole && (kind == .Class || kind == .Actor) {
             parts.append(node)
         } else if let index = node as? BoundIndexAccess {
-            targetParts(index.receiver, &parts)
+            settingParts(index.receiver, changes: !(index.subscriptFunction?.hasNonmutatingSetter ?? false), &parts)
             parts.append(contentsOf: index.indices)
         } else if let access = node as? BoundFieldAccess, let receiver = access.receiver {
-            targetParts(receiver, &parts)
+            settingParts(receiver, changes: !access.field.hasNonmutatingSetter, &parts)
         } else if let element = node as? BoundTupleElementAccess {
             targetParts(element.receiver, &parts)
         } else if let conversion = node as? BoundConversion, conversion.conversionKind == .Identity || conversion.isForceUnwrap {
             targetParts(conversion.operand, &parts)
+        }
+    }
+
+    /// The parts of what a place is reached from: that itself where setting
+    /// the place 'changes' nothing in it, as an object is, but for a value
+    /// that cannot be copied, which is lent where it is (openedPlace).
+    fn settingParts(_ receiver: BoundExpression, changes: Bool, _ parts: inout BoundExpression[]) {
+        if changes || (lowerType(sub(receiver.type)).map({ SilGen.isMoveOnly($0) }) ?? true) {
+            targetParts(receiver, &parts)
+        } else {
+            parts.append(receiver)
         }
     }
 
@@ -1973,7 +1958,9 @@ extension FunctionLowering {
         // handed to the setter. The whole of one, 'p.count += f()', is read
         // by its getter and stored by its setter below, each once, after
         // the right side (#869).
-        if let container = FunctionLowering.container(assigning.target), writesBack(container), let operands = compoundOperands(assigning) {
+        // So is a place set through a value that cannot be copied and is made
+        // here, 'make().count += 1', which is made once.
+        if let container = FunctionLowering.container(assigning.target), writesBack(container) || setsThroughMade(container, assigning.target), let operands = compoundOperands(assigning) {
             return compoundInPlace(assigning, operands, assigning.target)
         }
 
@@ -1983,6 +1970,13 @@ extension FunctionLowering {
         }
 
         return afterRightSide(assigning, { self.assignmentStored(assigning) })
+    }
+
+    /// Whether a place is set by a 'nonmutating' setter of a value that
+    /// cannot be copied and is more than a read.
+    fn setsThroughMade(_ receiver: BoundExpression, _ place: BoundExpression) -> Bool {
+        let isNonmutating = (place as? BoundFieldAccess)?.field.hasNonmutatingSetter ?? (place as? BoundIndexAccess)?.subscriptFunction?.hasNonmutatingSetter ?? false
+        return isNonmutating && !FunctionLowering.isRead(receiver, none) && (lowerType(sub(receiver.type)).map({ SilGen.isMoveOnly($0) }) ?? false)
     }
 
     /// Whether a place is stored to by a call: a subscript's setter, a
@@ -3025,8 +3019,24 @@ extension FunctionLowering {
     /// 'borrows' — the slot's value is handed to the setter, so 'willSet'
     /// and 'didSet' run once, for the whole change.
     fn readForWriteBack(_ property: BoundFieldAccess, _ setter: FunctionSymbol, _ borrows: inout SilValue[]) -> SilValue? {
-        let receiver = property.receiver
-        let opened = openedPlace(receiver, &borrows)
+        return heldForWriteBack(property, property.receiver, changes: setter.isMutating, &borrows, { taken in self.expression(self.setterCall(property, setter, taken, property.syntax)) })
+    }
+
+    /// A property an existential's table reaches has no address either: as
+    /// Swift does, its value is read through the getter's slot into a slot
+    /// of its own, changed there, and handed to the setter's slot — the
+    /// value's address, the box made the existential's own — once the
+    /// caller ends 'borrows'. Each witness runs once for the whole change.
+    fn existentialForWriteBack(_ property: BoundFieldAccess, _ holder: BoundExpression, _ borrows: inout SilValue[]) -> SilValue? {
+        let setter = SilGen.setterSlot(property.field)
+        return heldForWriteBack(property, holder, changes: !property.field.hasNonmutatingSetter, &borrows, { taken in self.existentialCall(holder, setter, [taken], property) })
+    }
+
+    /// The slot a property's value is read into, to be changed there; 'write'
+    /// calls the setter with what it then holds, once 'borrows' ends. The
+    /// setter 'changes' the value it is called on, or leaves it as it is.
+    fn heldForWriteBack(_ property: BoundFieldAccess, _ receiver: BoundExpression?, changes: Bool, _ borrows: inout SilValue[], _ write: @escaping (BoundExpression) -> SilValue?) -> SilValue? {
+        let opened = openedPlace(receiver, &borrows, changes: changes)
         guard !opened.failed, let currentValue = readOnOpened(receiver, opened.address, { self.expression(property) }) else {
             return none
         }
@@ -3037,30 +3047,7 @@ extension FunctionLowering {
         slots[temporary] = slot
 
         let taken = BoundUnaryOperator(property.syntax, property.type, .Move, BoundLocalAccess(property.syntax, temporary, narrowed: property.type))
-        let writeCall = setterCall(property, setter, taken, property.syntax)
-        borrows.append(WriteBack({ _ = self.writtenOnOpened(receiver, opened.address, { self.expression(writeCall) }) }))
-        return slot
-    }
-
-    /// A property an existential's table reaches has no address either: as
-    /// Swift does, its value is read through the getter's slot into a slot
-    /// of its own, changed there, and handed to the setter's slot — the
-    /// value's address, the box made the existential's own — once the
-    /// caller ends 'borrows'. Each witness runs once for the whole change.
-    fn existentialForWriteBack(_ property: BoundFieldAccess, _ holder: BoundExpression, _ borrows: inout SilValue[]) -> SilValue? {
-        let opened = openedPlace(holder, &borrows)
-        guard !opened.failed, let currentValue = readOnOpened(holder, opened.address, { self.expression(property) }) else {
-            return none
-        }
-
-        let slot = newSlot(currentValue.type, "$\(property.field.name)")
-        _ = emit(StoreInst(owned(currentValue), slot, .Init))
-        let temporary = LocalSymbol("$\(property.field.name)", core.unit, none, true)
-        slots[temporary] = slot
-
-        let taken = BoundUnaryOperator(property.syntax, property.type, .Move, BoundLocalAccess(property.syntax, temporary, narrowed: property.type))
-        let setter = SilGen.setterSlot(property.field)
-        borrows.append(WriteBack({ _ = self.writtenOnOpened(holder, opened.address, { self.existentialCall(holder, setter, [taken], property) }) }))
+        borrows.append(WriteBack({ _ = self.writtenOnOpened(receiver, opened.address, changes: changes, { write(taken) }) }))
         return slot
     }
 
@@ -3070,14 +3057,15 @@ extension FunctionLowering {
     /// setter's call, and its setter after theirs. An object that is more
     /// than a read — 'p.owner' of 'p.owner.box', 'owner' computed — is
     /// evaluated once for both, and held until the setter's call is made
-    /// (#869). None for any other receiver, read and written as it is;
+    /// (#869); so is the value of a 'nonmutating' setter, which 'changes'
+    /// nothing in it. None for any other receiver, read and written as it is;
     /// failed when it cannot be opened.
-    fn openedPlace(_ place: BoundExpression?, _ borrows: inout SilValue[]) -> (failed: Bool, address: SilValue?) {
+    fn openedPlace(_ place: BoundExpression?, _ borrows: inout SilValue[], changes: Bool) -> (failed: Bool, address: SilValue?) {
         guard let receiver = place else {
             return (failed: false, address: none)
         }
 
-        if sub(receiver.type).isReferenceType {
+        if !changes || sub(receiver.type).isReferenceType {
             guard evaluated[receiver] == none, standIn(receiver) == none, !FunctionLowering.isRead(receiver, BoundSelfAccess(receiver.syntax, receiver.type)),
                 lowerType(sub(receiver.type)) != none else {
                 return (failed: false, address: none)
@@ -3085,6 +3073,15 @@ extension FunctionLowering {
 
             guard let object = expression(receiver) else {
                 return (failed: true, address: none)
+            }
+
+            // What cannot be copied is lent from a place of its own, to the
+            // getter and to the setter, until the change is done.
+            if SilGen.isMoveOnly(object.type) {
+                let slot = newSlot(object.type, "$receiver")
+                _ = emit(StoreInst(owned(object), slot, .Init))
+                borrows.append(WriteBack({ _ = self.emit(DestroyAddrInst(slot)) }))
+                return (failed: false, address: slot)
             }
 
             let held = hold(owned(object))
@@ -3130,8 +3127,12 @@ extension FunctionLowering {
 
     /// What 'evaluate' gives with an opened place (openedPlace) stored to
     /// where it is, as the setter's call takes it; with an object, that
-    /// object.
-    fn writtenOnOpened<T>(_ place: BoundExpression?, _ at: SilValue?, _ evaluate: () -> T) -> T {
+    /// object. A setter that 'changes' nothing there reads it.
+    fn writtenOnOpened<T>(_ place: BoundExpression?, _ at: SilValue?, changes: Bool, _ evaluate: () -> T) -> T {
+        if !changes {
+            return readOnOpened(place, at, evaluate)
+        }
+
         guard let receiver = place, let receiverAddress = at else {
             return evaluate()
         }
@@ -3213,37 +3214,81 @@ extension FunctionLowering {
             return localAddress(local.local, local.syntax, &borrows)
         }
 
-        if let access = target as? BoundParameterAccess, let byAddress = parameters[access.parameter], isByAddress(access.parameter) {
-            return byAddress
+        if let access = target as? BoundFieldAccess {
+            return fieldAddress(access, &borrows)
         }
 
-        if let access = target as? BoundParameterAccess, let info = closure, let captured = info.captures[.Of(access.parameter)], captured.boxed {
-            return capturedParameterAddress(captured, &borrows)
+        if let access = target as? BoundParameterAccess {
+            return parameterAddress(access, &borrows)
         }
 
-        if let access = target as? BoundParameterAccess, let spilledSlot = spilled[access.parameter] {
-            return spilledSlot
+        if let index = target as? BoundIndexAccess {
+            return indexedAddress(index, &borrows)
+        }
+
+        if let conversion = target as? BoundConversion {
+            return convertedAddress(conversion, &borrows)
         }
 
         if target is BoundSelfAccess, let ownSelf = selfAddress {
             return ownSelf
         }
 
+        if let element = target as? BoundTupleElementAccess {
+            if let tuple = address(element.receiver, &borrows) {
+                return emit(TupleElementAddrInst(tuple, element.index))
+            }
+
+            return none
+        }
+
+        if let payloadPlace = target as? BoundPayloadPlace {
+            return payloadAddress(payloadPlace)
+        }
+
+        // A slice's elements seen as another type's, where they are:
+        // 'xs.reinterpreted(as: U8.self)[0] = 1'.
+        if let reinterpretation = target as? BoundCall, reinterpretation.isView, reinterpretation.receiver != none {
+            return reinterpretedPlace(reinterpretation, &borrows)
+        }
+
+        return missing(target, "storing to '\(FunctionLowering.describe(target.syntax))'")
+    }
+
+    /// Where a parameter is.
+    fn parameterAddress(_ access: BoundParameterAccess, _ borrows: inout SilValue[]) -> SilValue? {
+        if let byAddress = parameters[access.parameter], isByAddress(access.parameter) {
+            return byAddress
+        }
+
+        if let info = closure, let captured = info.captures[.Of(access.parameter)], captured.boxed {
+            return capturedParameterAddress(captured, &borrows)
+        }
+
+        if let spilledSlot = spilled[access.parameter] {
+            return spilledSlot
+        }
+
+        return missing(access, "storing to '\(FunctionLowering.describe(access.syntax))'")
+    }
+
+    /// Where a field is, or a property's value is held while it is changed.
+    fn fieldAddress(_ access: BoundFieldAccess, _ borrows: inout SilValue[]) -> SilValue? {
         // Part of 'x.name' for x: T, T: Named, where T stands for a known
         // type now: that type's own property, stored or with a setter, as
         // an assignment to it is ('box.add(x)' in a protocol's mutating
         // extension method, #815).
-        if let requirement = target as? BoundFieldAccess, let holder = requirement.receiver, let own = propertyWitness(requirement.field, holder) {
-            return address(BoundFieldAccess(requirement.syntax, holder, own, type: requirement.type, crosses: FunctionLowering.knownCrossing(requirement)), &borrows)
+        if let holder = access.receiver, let own = propertyWitness(access.field, holder) {
+            return address(BoundFieldAccess(access.syntax, holder, own, type: access.type, crosses: FunctionLowering.knownCrossing(access)), &borrows)
         }
 
         // 'count' in a protocol's extension, 'T.count', changed in part or
         // lent: the static property of the type Self or T stands for (#868).
-        if let requirement = target as? BoundFieldAccess, let own = staticRequirementWitness(requirement) {
+        if let own = staticRequirementWitness(access) {
             return address(own, &borrows)
         }
 
-        if let access = target as? BoundFieldAccess, let receiver = access.receiver, !access.field.isComputed, !access.field.isStatic {
+        if let receiver = access.receiver, !access.field.isComputed, !access.field.isStatic {
             let receiverKind = sub(receiver.type).typeKind
             if receiverKind == .Class || receiverKind == .Actor {
                 guard let reference = borrow(receiver), let classType = reference.type as? ClassType else {
@@ -3253,7 +3298,7 @@ extension FunctionLowering {
                 borrows.append(reference)
                 let index = classFieldIndex(classType, receiver.type, access.field)
                 if index < 0 {
-                    return missing(target, "storing to '\(access.field.name)'")
+                    return missing(access, "storing to '\(access.field.name)'")
                 }
 
                 return emit(RefElementAddrInst(reference, index))
@@ -3267,7 +3312,7 @@ extension FunctionLowering {
                 let structType = (receiverAddress.type as? AddressType)?.pointee as? StructType
                 let index = structType?.fieldIndex(access.field.name) ?? -1
                 if index < 0 {
-                    return missing(target, "storing to '\(access.field.name)'")
+                    return missing(access, "storing to '\(access.field.name)'")
                 }
 
                 return emit(StructElementAddrInst(receiverAddress, index))
@@ -3276,94 +3321,84 @@ extension FunctionLowering {
 
         // Part of a property reached through an existential: 'e.box.add(7)',
         // 'e.box.items.append(7)'.
-        if let member = target as? BoundFieldAccess, let holder = member.receiver, !member.field.isStatic, sub(holder.type) is ExistentialTypeSymbol,
-            isRequirementOf(holder, SilGen.setterSlot(member.field)) {
-            return existentialForWriteBack(member, holder, &borrows)
+        if let holder = access.receiver, !access.field.isStatic, sub(holder.type) is ExistentialTypeSymbol, isRequirementOf(holder, SilGen.setterSlot(access.field)) {
+            return existentialForWriteBack(access, holder, &borrows)
         }
 
         // Part of a computed or observed property: 'h.c.n = 7',
         // 'h.c.bump()', '&h.c', '&T.count'.
-        if let computed = target as? BoundFieldAccess, computed.field.isComputed,
-            let setter = generator.setterOf(computed.field) {
-            return readForWriteBack(computed, setter, &borrows)
+        if access.field.isComputed, let setter = generator.setterOf(access.field) {
+            return readForWriteBack(access, setter, &borrows)
         }
 
-        if let element = target as? BoundTupleElementAccess {
-            if let tuple = address(element.receiver, &borrows) {
-                return emit(TupleElementAddrInst(tuple, element.index))
-            }
+        return missing(access, "storing to '\(FunctionLowering.describe(access.syntax))'")
+    }
 
-            return none
-        }
-
+    /// Where an element is, or what a subscript gives is held while it is changed.
+    fn indexedAddress(_ place: BoundIndexAccess, _ borrows: inout SilValue[]) -> SilValue? {
         // A range of an array's elements, read out and written back:
         // 'sortAll(&values[1..<^1])', 'values[2...].sort()'.
-        if let sliced = target as? BoundIndexAccess, let rangeIndex = slicingRange(sliced), !isInlineArray(sliced.receiver) {
-            return sliceForWriteBackOfIndex(sliced, rangeIndex, &borrows)
-        }
-
-        // The whole of an array, where an inout slice is wanted: 'fill(&values)'.
-        if let viewed = target as? BoundConversion, viewed.conversionKind == .Identity, isArrayView(viewed), !isInlineArray(viewed.operand) {
-            return arrayForWriteBack(viewed, &borrows)
-        }
-
-        // An 'inout T' as the tuple 'where T == (Int, Int)' says it is.
-        if let read = target as? BoundConversion, read.conversionKind == .Identity, read.operand.type is TypeParameterSymbol || read.operand.type is DependentMemberTypeSymbol {
-            return address(read.operand, &borrows)
-        }
-
-        // What a reference that writes refers to: 'r.v = 1', 'c.at(0).bump()'.
-        if let dereference = target as? BoundConversion, dereference.conversionKind == .Dereference {
-            if let referredTo = expression(dereference.operand), referredTo.type is AddressType {
-                return referredTo
-            }
-
-            return missing(target, "storing through '\(FunctionLowering.describe(target.syntax))'")
-        }
-
-        if let forced = target as? BoundConversion, forced.isForceUnwrap {
-            return unwrappedAddress(forced, &borrows)
-        }
-
-        if let payloadPlace = target as? BoundPayloadPlace {
-            return payloadAddress(payloadPlace)
-        }
-
-        // A slice's elements seen as another type's, where they are:
-        // 'xs.reinterpreted(as: U8.self)[0] = 1'.
-        if let reinterpretation = target as? BoundCall, reinterpretation.isView, reinterpretation.receiver != none {
-            return reinterpretedPlace(reinterpretation, &borrows)
+        if let rangeIndex = slicingRange(place), !isInlineArray(place.receiver) {
+            return sliceForWriteBackOfIndex(place, rangeIndex, &borrows)
         }
 
         // An element of an array, where it is: 'bump(&values[0])'.
-        if let element = target as? BoundIndexAccess, element.subscriptFunction == none, element.indices.count == 1, sub(element.receiver.type) is ArrayTypeSymbol, !isInlineArray(element.receiver) {
-            let indexExpression = element.indices[0]
-            guard let array = address(element.receiver, &borrows), let arrayAddressType = array.type as? AddressType, let elementType = ArrayType.elementOf(arrayAddressType.pointee),
+        if place.subscriptFunction == none, place.indices.count == 1, sub(place.receiver.type) is ArrayTypeSymbol, !isInlineArray(place.receiver) {
+            let indexExpression = place.indices[0]
+            guard let array = address(place.receiver, &borrows), let arrayAddressType = array.type as? AddressType, let elementType = ArrayType.elementOf(arrayAddressType.pointee),
                 let index = unmodifying({ self.expression(indexExpression) }) else {
                 return none
             }
 
-            checkKeptSlice(element.receiver)
+            checkKeptSlice(place.receiver)
             return emit(BuiltinInst("array_element_addr", .address(elementType), [array, index]))
         }
 
-        if let subscripted = target as? BoundIndexAccess, let written = subscripted.subscriptFunction, asArrayIndexing(subscripted) == none {
+        if let written = place.subscriptFunction, asArrayIndexing(place) == none {
             // Part of what a subscript gives, where its 'modify' keeps it:
             // 'groups[key, default: []].append(v)', one access.
-            if modifying > 0, let modify = generator.subscriptModify(subscriptWitness(written, subscripted)) {
-                return modifiedPlace(subscripted, modify, &borrows)
+            if modifying > 0, let modify = generator.subscriptModify(subscriptWitness(written, place)) {
+                return modifiedPlace(place, modify, &borrows)
             }
 
             // Part of what a subscript gives, read out and set back.
-            if let subscriptSetter = generator.subscriptSetter(subscriptWitness(written, subscripted)) {
-                return subscriptForWriteBack(subscripted, subscriptSetter, &borrows)
+            if let subscriptSetter = generator.subscriptSetter(subscriptWitness(written, place)) {
+                return subscriptForWriteBack(place, subscriptSetter, &borrows)
             }
         }
 
-        if let subscripted = target as? BoundIndexAccess, let arrayIndexing = asArrayIndexing(subscripted) {
+        if let arrayIndexing = asArrayIndexing(place) {
             return address(arrayIndexing, &borrows)
         }
 
-        return missing(target, "storing to '\(FunctionLowering.describe(target.syntax))'")
+        return missing(place, "storing to '\(FunctionLowering.describe(place.syntax))'")
+    }
+
+    /// Where the value converted is, or is held while it is changed.
+    fn convertedAddress(_ conversion: BoundConversion, _ borrows: inout SilValue[]) -> SilValue? {
+        // The whole of an array, where an inout slice is wanted: 'fill(&values)'.
+        if conversion.conversionKind == .Identity, isArrayView(conversion), !isInlineArray(conversion.operand) {
+            return arrayForWriteBack(conversion, &borrows)
+        }
+
+        // An 'inout T' as the tuple 'where T == (Int, Int)' says it is.
+        if conversion.conversionKind == .Identity, conversion.operand.type is TypeParameterSymbol || conversion.operand.type is DependentMemberTypeSymbol {
+            return address(conversion.operand, &borrows)
+        }
+
+        // What a reference that writes refers to: 'r.v = 1', 'c.at(0).bump()'.
+        if conversion.conversionKind == .Dereference {
+            if let referredTo = expression(conversion.operand), referredTo.type is AddressType {
+                return referredTo
+            }
+
+            return missing(conversion, "storing through '\(FunctionLowering.describe(conversion.syntax))'")
+        }
+
+        if conversion.isForceUnwrap {
+            return unwrappedAddress(conversion, &borrows)
+        }
+
+        return missing(conversion, "storing to '\(FunctionLowering.describe(conversion.syntax))'")
     }
 }

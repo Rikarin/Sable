@@ -1766,3 +1766,121 @@ fn aCopysWayToItsEndIsLookedAtOnlyWhereItMayEnd() {
         expect(each[0] > 0 && each[1] < 5 * each[0], "\(work)")
     }
 }
+
+/// A module of 'n' functions, each dispatching to two methods of a class of
+/// its own that it makes: 'f0' calls 'f1', and so on.
+fn dispatching(_ n: Int) -> SilModule {
+    var text = ""
+    for i in 0..<n {
+        text += "sil @A\(i).m : $(A\(i)) -> Int {\nbb0(%0 : $A\(i)):\n  %1 = integer_literal $Int, \(i)\n  return %1\n}\n"
+        text += "sil @f\(i) : $() -> Int {\nbb0:\n  %0 = alloc_ref $A\(i)\n"
+        text += "  %1 = class_method %0, #m : $(A\(i)) -> Int\n  %2 = apply %1(%0) : $Int\n  %3 = class_method %0, #m : $(A\(i)) -> Int\n  %4 = apply %3(%0) : $Int\n  destroy_value %0\n"
+        text += i + 1 < n ? "  %5 = function_ref @f\(i + 1) : $() -> Int\n  %6 = apply %5() : $Int\n  return %6\n}\n" : "  return %4\n}\n"
+    }
+
+    let classes = (0..<n).map({ "sil_class A\($0) { } vtable { m: @A\($0).m }\n" }).joined(separator: "")
+    return passInput(classes + text)
+}
+
+// Each call of a method went over every type for the errors among them: a
+// thousand classes and five calls of each took 0.7 s (#2307).
+@test
+fn aCallOfAMethodLooksThroughNoOtherClass() {
+    var looked: Int[] = []
+    for n in [20, 40] {
+        let (names, work) = SilPassManager.reached(dispatching(n), from: ["f0"])
+        expect(names.contains("f\(n - 1)") && names.contains("A\(n - 1).m"), "\(names.count)")
+        looked.append(work)
+    }
+
+    expect(looked[1] < looked[0] * 5 / 2, "\(looked)")
+}
+
+/// A function, 'f', that puts a copy of an object in each of 'n' slots, takes
+/// it out and lets go of it, in a block of its own for each slot.
+fn storedOnce(_ n: Int) -> SilModule {
+    var text = "sil_class A { x: $Int }\nsil @f : $(A) -> Int {\nbb0(%0 : $A):\n"
+    for i in 0..<n {
+        text += "  %\(i + 1) = alloc_stack $A\n"
+    }
+
+    text += "  br bb1\n"
+    var last = 0
+    for i in 0..<n {
+        let v = n + 1 + 4 * i
+        last = v + 3
+        text += "bb\(i + 1):\n  %\(v) = copy_value %0\n  store %\(v) to [init] %\(i + 1)\n  %\(v + 1) = load [take] %\(i + 1)\n"
+        text += "  %\(v + 2) = ref_element_addr %\(v + 1), #x\n  %\(v + 3) = load [trivial] %\(v + 2)\n  destroy_value %\(v + 1)\n  br bb\(i + 2)\n"
+    }
+
+    text += "bb\(n + 1):\n"
+    for i in 0..<n {
+        text += "  dealloc_stack %\(n - i)\n"
+    }
+
+    return passInput(text + "  return %\(last)\n}\n")
+}
+
+// Each slot was followed through every block after its store, and each place
+// in a block looked for from its start: 2,000 lines took 0.9 s (#2306).
+@test
+fn aSlotStoredToOnceIsFollowedToItsLastUseAlone() {
+    var work: Int[] = []
+    for n in [100, 200] {
+        let silModule = storedOnce(n)
+        let function = require(silModule.find("f"))
+        work.append(PromoteSlots.promoteStoredOnce(function))
+        expect(SilVerifier.verify(silModule).isEmpty)
+        expect(!instructions(function).contains(where: { $0 is AllocStackInst }))
+    }
+
+    expect(work[0] > 0 && work[1] < work[0] * 5 / 2, "\(work)")
+}
+
+// A global was looked for in the list of all, by each use of one (#2352).
+@test
+fn aGlobalIsFoundByItsName() {
+    let silModule = SilModule()
+    for name in ["b", "a", "c"] {
+        silModule.addGlobal(name, name == "a" ? .bool : .int)
+    }
+
+    silModule.sortGlobals()
+    expect(silModule.globals.map({ $0.name }) == ["a", "b", "c"])
+    expect(require(silModule.findGlobal("a")) == .bool)
+    expect(require(silModule.findGlobal("c")) == .int)
+    expect(silModule.findGlobal("d") == none)
+}
+
+/// How many types are asked, each on its own, for whether 'type' is trivial.
+fn askedForTrivial(_ type: SilType) -> Int {
+    var asked = 0
+    _ = SilType.everyPart(type) { part in
+        asked += 1
+        return SilType.trivialAlone(part)
+    }
+
+    return asked
+}
+
+// A type that holds one twice, which holds another twice, was asked about
+// two to the levels times (#2336). Once it has its members the answer is
+// kept; until then each part is asked about once.
+@test
+fn aTypeOfThirtyLevelsIsAskedOnce() {
+    var types: EnumType[] = []
+    for i in 0...30 {
+        let part: SilType = i == 0 ? .int : types[i - 1]
+        let made = EnumType("U\(i)")
+        made.cases = [(name: "A", payload: part), (name: "B", payload: part)]
+        types.append(made)
+    }
+
+    expect(askedForTrivial(types[30]) <= 2 * 31 + 16, "\(askedForTrivial(types[30]))")
+    for type in types {
+        type.settle()
+    }
+
+    expect(askedForTrivial(types[30]) == 1)
+    expect(types[30].isTrivial && SilType.isBitwise(types[30]))
+}

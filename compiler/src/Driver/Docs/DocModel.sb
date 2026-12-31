@@ -132,9 +132,10 @@ final class DocModule {
     var functions: DocEntry[] = []
     var values: DocEntry[] = []
 
-    /// Members this module's extensions add to types of other modules, by
-    /// type.
-    var extensions: (type: NamedTypeSymbol, members: DocEntry[])[] = []
+    /// Members, types among them, this module's extensions add to types of
+    /// other modules, by type: its name is with those of the types it is in,
+    /// 'Box.Inner'.
+    var extensions: (type: NamedTypeSymbol, name: String, members: DocEntry[])[] = []
 
     init(_ name: String) {
         self.name = name
@@ -157,6 +158,9 @@ final class DocSet {
     /// Documented types by simple name, for linking the names in signatures
     /// and comments.
     var typesByName: Dictionary<String, DocEntry[]> = [:]
+
+    /// The entry of each documented type.
+    var types: Dictionary<Symbol, DocEntry> = [:]
 
     /// The file of each module's page, by its name, and of each type's, by
     /// its id, which has a '/' that no module's name has.
@@ -333,38 +337,37 @@ final class DocBuilder {
         // type is another module's.
         for other in compilation.modules {
             for symbol in other.members {
-                guard let type = symbol as? NamedTypeSymbol else {
-                    continue
-                }
-
-                if type.containingModule?.name == doc.name {
-                    continue
-                }
-
-                for member in type.members {
-                    if !DocBuilder.isPublic(member) || member.isSynthesized || declaringModule(member) != doc.name {
-                        continue
-                    }
-
-                    var index = -1
-                    for i in 0..<doc.extensions.count {
-                        if doc.extensions[i].type === type {
-                            index = i
-                        }
-                    }
-
-                    if index < 0 {
-                        let noMembers: DocEntry[] = []
-                        doc.extensions.append((type: type, members: noMembers))
-                        index = doc.extensions.count - 1
-                    }
-
-                    let id = DocBuilder.id("\(doc.name)/\(type.name)", member.name, set)
-                    if let entry = self.member(member, doc.name, none, id) {
-                        doc.extensions[index].members.append(DocBuilder.add(set, entry))
-                    }
+                if let type = symbol as? NamedTypeSymbol {
+                    extensions(of: type, type.name, isOwn: type.containingModule?.name == doc.name, doc, set)
                 }
             }
+        }
+    }
+
+    /// What a module adds to a type, one of its own or another module's, and
+    /// to the types nested in it: nothing of its own ones, whose members are
+    /// documented with them.
+    fn extensions(of type: NamedTypeSymbol, _ name: String, isOwn: Bool, _ doc: DocModule, _ set: DocSet) {
+        var members: DocEntry[] = []
+        let under = "\(doc.name)/\(name.replacing(".", with: "/"))"
+        for member in type.members {
+            if !DocBuilder.isPublic(member) || member.isSynthesized {
+                continue
+            }
+
+            let nested = member as? NamedTypeSymbol
+            let isMine = !isOwn && declaringModule(member) == doc.name
+            if let inner = nested, !isMine {
+                extensions(of: inner, "\(name).\(inner.name)", isOwn: isOwn && declaringModule(inner) == doc.name, doc, set)
+            } else if let added = nested {
+                members.append(self.type(added, doc.name, none, set, under: under))
+            } else if isMine, let entry = self.member(member, doc.name, none, DocBuilder.id(under, member.name, set)) {
+                members.append(DocBuilder.add(set, entry))
+            }
+        }
+
+        if !members.isEmpty {
+            doc.extensions.append((type: type, name: name, members: members))
         }
     }
 
@@ -385,9 +388,13 @@ final class DocBuilder {
         return id
     }
 
-    fn type(_ type: NamedTypeSymbol, _ moduleName: String, _ parent: DocEntry?, _ set: DocSet) -> DocEntry {
-        let entry = DocEntry(id: DocBuilder.id(parent?.id ?? moduleName, type.name, set), kind: DocBuilder.kindOf(type), name: type.name, moduleName: moduleName, signature: DocBuilder.typeSignature(type), doc: DocBuilder.docComment(type), parent: parent, symbol: type)
+    /// A type with its members. 'under' is what its id is under, where that is
+    /// not its parent's or its module's: the type of another module it is
+    /// added to.
+    fn type(_ type: NamedTypeSymbol, _ moduleName: String, _ parent: DocEntry?, _ set: DocSet, under: String? = none) -> DocEntry {
+        let entry = DocEntry(id: DocBuilder.id(under ?? parent?.id ?? moduleName, type.name, set), kind: DocBuilder.kindOf(type), name: type.name, moduleName: moduleName, signature: DocBuilder.typeSignature(type), doc: DocBuilder.docComment(type), parent: parent, symbol: type)
         _ = DocBuilder.add(set, entry)
+        set.types[type] = entry
         for parameter in type.typeParameters {
             entry.typeParameters.insert(parameter.name)
         }
@@ -504,7 +511,7 @@ final class DocBuilder {
         var text = SignatureText.attributes(type) + "public " + SignatureText.modifiers(type)
         text += type.typeKind == .Builtin ? "struct" : DocBuilder.kindOf(type)
         text += " " + SyntaxFacts.written(type.name)
-        text += SignatureText.typeParameters(type.typeParameters)
+        text += SignatureText.typeParameters(of: type)
         let supertypes = SignatureText.supertypes(type).filter({ $0.condition == none }).map({ $0.name })
         if !supertypes.isEmpty {
             text += ": " + supertypes.joined(separator: ", ")

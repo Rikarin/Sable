@@ -30,6 +30,16 @@ struct AnsweredQuestion {
     }
 }
 
+/// What a question leaves as it was (Binder.saveQuestion).
+struct QuestionState {
+    let effects: Effects
+    let thrownInBody: TypeSymbol?
+    let unsentErrors: UnsentError[]
+    let ownThrown: TypeSymbol?
+    let closureThrows: TypeSymbol?
+    let narrowed: Narrowings[]
+}
+
 /// What the types in an expression follow from besides what is written: the
 /// names in sight, what tests have said of them, the function or closure
 /// around it, and the type parameters being inferred.
@@ -314,12 +324,7 @@ extension Binder {
     /// waits for its parameter to say what it gives, as a question, with
     /// nothing kept of it: it is bound again once the parameter is known.
     fn bindArgument(_ syntax: ExpressionSyntax) -> BoundExpression {
-        let effects = saveEffects()
-        let thrown = thrownInBody
-        let unsent = unsentErrors
-        let threwOwn = ownThrown
-        let claimed = closureThrows
-        let known = narrowed
+        let state = saveQuestion()
         let reported = diagnosticBag.count
         let suppressed = diagnosticBag.suppressedErrors
         let result = bindExpression(syntax)
@@ -332,12 +337,7 @@ extension Binder {
             openCalls.insert(Binder.unparenthesized(syntax).node)
         }
 
-        narrowed = known
-        restoreEffects(effects)
-        thrownInBody = thrown
-        unsentErrors = unsent
-        ownThrown = threwOwn
-        closureThrows = claimed
+        restoreQuestion(state)
         diagnosticBag.takeBack(to: reported)
         diagnosticBag.suppressedErrors = suppressed
         speculated.insert(syntax.node)
@@ -417,23 +417,27 @@ extension Binder {
     }
 
     fn speculate(_ syntax: ExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
-        let effects = saveEffects()
-        let thrown = thrownInBody
-        let unsent = unsentErrors
-        let threwOwn = ownThrown
-        let claimed = closureThrows
-        // Bound again where it belongs, from what was known before it.
-        let known = narrowed
+        let state = saveQuestion()
         diagnosticBag.suppress()
         let result = bindExpression(syntax, expectedType: expectedType)
         diagnosticBag.unsuppress()
-        narrowed = known
-        restoreEffects(effects)
-        thrownInBody = thrown
-        unsentErrors = unsent
-        ownThrown = threwOwn
-        closureThrows = claimed
+        restoreQuestion(state)
         return result
+    }
+
+    /// What binding an expression as a question leaves as it was: it is bound
+    /// again where it belongs, from what was known before it.
+    fn saveQuestion() -> QuestionState {
+        return QuestionState(effects: saveEffects(), thrownInBody: thrownInBody, unsentErrors: unsentErrors, ownThrown: ownThrown, closureThrows: closureThrows, narrowed: narrowed)
+    }
+
+    fn restoreQuestion(_ state: QuestionState) {
+        narrowed = state.narrowed
+        restoreEffects(state.effects)
+        thrownInBody = state.thrownInBody
+        unsentErrors = state.unsentErrors
+        ownThrown = state.ownThrown
+        closureThrows = state.closureThrows
     }
 
     fn bindInvocation(_ syntax: InvocationExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
@@ -447,7 +451,7 @@ extension Binder {
 
         // A call that may pass an '@autoclosure' parameter binds its
         // arguments as a question first.
-        let result = bindInvocationArguments(syntax, expectedType, speculative: mayTakeAutoclosure(syntax.expression))
+        let result = afterItsType(syntax, bindInvocationArguments(syntax, expectedType, speculative: mayTakeAutoclosure(syntax.expression)))
 
         // One left as a question by a call that never chose an overload is
         // bound for real now, so its diagnostics are had.
@@ -513,6 +517,19 @@ extension Binder {
         }
 
         return BoundUnaryOperator(syntax.node, operand.type, .Move, operand)
+    }
+
+    /// 'pick().init()': a call of a static member or an initializer through
+    /// an expression that gives the type. Which type is known without it, and
+    /// it is evaluated first, for what else it does: '{ pick(); T() }'.
+    fn afterItsType(_ syntax: InvocationExpressionSyntax, _ made: BoundExpression) -> BoundExpression {
+        guard let call = made as? BoundCall, call.receiver == none || call.receiver is BoundTypeExpression, let member = MemberAccessExpressionSyntax.cast(syntax.expression.node),
+            let on = bound[member.expression.node] as? BoundExpression, on.type is MetatypeTypeSymbol, !(on is BoundMetatype || on is BoundLocalAccess || on is BoundParameterAccess) else {
+            return made
+        }
+
+        let block = BoundBlock(syntax.node, [], [BoundExpressionStatement(on.syntax, on), BoundExpressionStatement(syntax.node, made)])
+        return BoundUnsafeExpression(syntax.node, made.type, BoundScopedBlock(syntax.node, .Unsafe, none, none, block))
     }
 
     /// True when the function a call names may be one with an
@@ -614,12 +631,19 @@ extension Binder {
         }
 
         var callee = bindCallee(syntax.expression, expectedType)
-        if syntax.questionToken.isNone {
-            callee = Binder.implicitlyUnwrapped(callee)
-        } else {
+        if let question = syntax.questionToken {
             // 'f?()' inside 'if f != none' calls through the optional 'f' is
             // declared: narrowing takes nothing away (#811).
             callee = asDeclaredOptional(callee)
+            if let group = callee as? BoundFunctionGroup {
+                if !group.isOptionalChain {
+                    reportNothingToAsk("'\(group.candidates[0].name)'", question, "?(…)", "(…)")
+                }
+            } else if callee.type is FunctionTypeSymbol {
+                checkReachesThroughOptional(callee, question, "?(…)", "(…)")
+            }
+        } else {
+            callee = Binder.implicitlyUnwrapped(callee)
         }
 
         // 'f(1)' of an 'f: ((Int) -> Int)&' calls what it refers to.
@@ -1314,14 +1338,29 @@ extension Binder {
             let taking = Binder.parameterFor(resolved, slots, i)
             let isSendable = taking?.isSendable ?? false
             let deferred = slots[i] < resolved.parameters.count && resolved.parameters[slots[i]].isAutoclosure
+            var settled: BoundExpression? = none
             if ready && !deferred && Binder.isFunctionSyntax(syntaxes[i]), let known = expected, let early = Binder.closureExpected(resolved, slots, i, strong), !early.equals(known) {
                 openTypeParameters = strongOpen
                 let before = diagnosticBag.suppressedErrors
-                let trial = asTaskBody(syntaxes[i].node, isSendable, { self.speculate(syntaxes[i], early) })
+                let state = saveQuestion()
+                diagnosticBag.suppress()
+                let trial = bindGiven(syntaxes[i], early, isSendable: isSendable)
+                diagnosticBag.unsuppress()
                 var tried = arguments
                 tried[i] = trial
-                if diagnosticBag.suppressedErrors == before && !TypeSubstitution.containsError(trial.type)
-                    && literalsFit(resolved, tried, labels, Binder.combine(outer, infer(resolved, tried, labels, outer, expectedType: expectedType)), inferrable) {
+                let fits = diagnosticBag.suppressedErrors == before && !TypeSubstitution.containsError(trial.type)
+                    && literalsFit(resolved, tried, labels, Binder.combine(outer, infer(resolved, tried, labels, outer, expectedType: expectedType)), inferrable)
+
+                // Within a question itself, nothing would be said of it that
+                // was not: it is what binding it again would give, and one
+                // closure within another is not bound twice at each level.
+                if fits && diagnosticBag.isSuppressed && steps <= compilation.stepBudget {
+                    settled = trial
+                } else {
+                    restoreQuestion(state)
+                }
+
+                if fits {
                     expected = early
                 } else {
                     openTypeParameters = fullOpen
@@ -1335,7 +1374,9 @@ extension Binder {
             }
 
             let reported = diagnosticBag.items.count + diagnosticBag.suppressedErrors
-            if slots[i] < resolved.parameters.count && resolved.parameters[slots[i]].isAutoclosure, let lazyType = expected as? FunctionTypeSymbol, lazyType.parameterTypes.isEmpty {
+            if let known = settled {
+                arguments[i] = known
+            } else if slots[i] < resolved.parameters.count && resolved.parameters[slots[i]].isAutoclosure, let lazyType = expected as? FunctionTypeSymbol, lazyType.parameterTypes.isEmpty {
                 arguments[i] = asTaskBody(syntaxes[i].node, isSendable, { self.bindAutoclosure(syntaxes[i], lazyType) })
             } else {
                 arguments[i] = bindGiven(syntaxes[i], expected, isSendable: isSendable)
@@ -2131,7 +2172,8 @@ extension Binder {
                 || kind == SableKind.SlashToken.raw || kind == SableKind.PercentToken.raw || kind == SableKind.AmpersandToken.raw
                 || kind == SableKind.PipeToken.raw || kind == SableKind.CaretToken.raw || kind == SableKind.LessLessToken.raw
                 || kind == SableKind.GreaterGreaterToken.raw
-            return arithmetic && Binder.isLiteralOnly(binary.left.node) && Binder.isLiteralOnly(binary.right.node)
+            // The right first: the left of a long chain is all the rest.
+            return arithmetic && Binder.isLiteralOnly(binary.right.node) && Binder.isLiteralOnly(binary.left.node)
         }
 
         return false
@@ -2151,7 +2193,7 @@ extension Binder {
 
         if let binary = BinaryExpressionSyntax.cast(syntax), Binder.passesContextToLeft(binary.operatorToken.kind) {
             let isShift = binary.operatorToken.kind == SableKind.LessLessToken.raw || binary.operatorToken.kind == SableKind.GreaterGreaterToken.raw
-            return Binder.isNumberOfContext(binary.left.node) && (isShift || Binder.isNumberOfContext(binary.right.node))
+            return (isShift || Binder.isNumberOfContext(binary.right.node)) && Binder.isNumberOfContext(binary.left.node)
         }
 
         return Binder.isLiteralOnly(syntax)

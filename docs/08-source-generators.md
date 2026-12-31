@@ -191,6 +191,9 @@ A generator is given the declarations that carry its attribute:
 - functions at the top level of a file, and methods in a type or an
   extension.
 
+Those of its library's files are the package's own under `src/` and what its
+build script wrote (docs/05 §5.6), which the compiler compiles with them.
+
 A doc example's code is the body of a test function (`sable test --doc`), so
 what it declares is local, and a local declaration is given to no generator
 (S3093). A declaration with a generator's attribute that has its lines to
@@ -229,7 +232,7 @@ not the compiler's symbols:
 | `isPackage` | Whether every module of its package sees it: it and each type it is in is `public` or `package`. A `Member` has it too |
 | `typeParameters` | Its generic parameters' names, in order |
 | `conformances` | Its base list, each as written |
-| `allConformances` | Every protocol it conforms to, by name, its base list's and those declared elsewhere |
+| `allConformances` | Every protocol it conforms to, by name, its base list's and those declared elsewhere: `"Source"` for `Source<Int>`, whose arguments `supertypes` has |
 | `superclass` | A class's superclass, by name, or none |
 | `trigger` | The attribute that started this run, with its arguments (one written twice on a declaration starts two; a package generator is given the declaration once, with the first): an `AttributeUse` (Sable.Core's `Attribute` is the protocol an attribute type conforms to) |
 | `attributes` | Every attribute on the declaration, each an `AttributeUse` |
@@ -240,10 +243,11 @@ not the compiler's symbols:
 | `isFinal` | Whether nothing derives from it |
 | `packageName` | A dependency's declaration's package (§8.1, `with:`), or `""` |
 | `fields` | A type's stored fields: name, type, `var` or `let`, `isPublic`, `isSettable` (where it can be read: `private(set)` is not), whether it has a default, its attributes |
-| `cases` | A union's cases and their payloads, or an enum's cases and their raw values |
+| `cases` | A union's cases and their payloads, each a field whose `location` is its name, or its type where it has none, or an enum's cases and their raw values |
 | `parameters` | A function's parameters: label, name, type, whether it has a default and which, its attributes, its `modifier` (`"inout"`, `"out"`, `"consuming"`, `"in"` or `""`), `isVariadic`, `isAutoclosure`, `isEscaping` and `isSendable`. A `Member`'s are the same |
 | `returnType`, `returned` | A function's return type, as written and resolved |
-| `isAsync`, `isThrowing` | A function's effects |
+| `isAsync`, `isThrowing`, `thrown` | A function's effects, and the type it says it throws; none for `throws` alone |
+| `isMutating`, `isConsuming` | Whether a method is `mutating`, or `consuming` |
 | `imports` | The imports of the file it is in, each as written after `import`, on one line and without comments: `Sable.Text as Words`, `Sable.Collections.{Deque as Line}` |
 | `importedModules` | The modules that file imports, by name: those `imports` names, and what each hands on by `public import`, through any number of modules, a dependency's and the standard library's too. Output that depends on whether the file has a library asks this |
 | `file` | That file's name, for messages |
@@ -265,7 +269,7 @@ compiler resolved it to:
 | `argumentMarks` | What it says of each of its `arguments`: a tuple's label, or a function parameter's `inout`, `@escaping` and `@Sendable`; else `""` |
 | `thrown` | The one type a function says that it throws; empty for `throws` alone |
 | `isPublic`, `isFinal` | Whether it and all it is made of is public, and whether nothing derives from it |
-| `conformances` | Every protocol it conforms to, by name |
+| `conformances` | Every protocol it conforms to, by name: `"Source"` for `Source<Int>` |
 | `attributes` | The attributes on its declaration, by name |
 | `identity`, `short` | The type written with the modules its names are in, which tells it from every other, and without them, for a message |
 

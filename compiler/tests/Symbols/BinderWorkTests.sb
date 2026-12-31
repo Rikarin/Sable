@@ -92,3 +92,139 @@ fn whatAModuleHandsOnIsWorkedOutOnceForAllTheNamesImported() {
     ])
     expect(compilation.scopesMade == 1, "\(compilation.scopesMade)")
 }
+
+/// 'levels' calls of a generic function, each in the closure the one around
+/// it is given, whose literal says something of the type too.
+fn nestedClosures(levels: Int) -> String {
+    var text = "1"
+    for _ in 0..<levels {
+        text = "f(0, { let k = 1; return \(text) })"
+    }
+
+    return "module M\nfn f<T>(_ a: T, _ g: () -> T) -> T { return g() }\nfn use() -> Int => \(text)\n"
+}
+
+// (#2487) Each level bound its closure twice: 20 were a million of the
+// innermost.
+@test
+fn aClosureInAClosureIsBoundOnceForEachAroundItAtMost() {
+    let bound = [10, 20].map { boundWithoutErrors([nestedClosures(levels: $0)]).closuresBound }
+    expect(bound[1] - bound[0] < 400, "\(bound)")
+}
+
+/// 'levels' diamonds of generic protocols, each refining the one before it
+/// by two ways.
+fn protocolDiamonds(levels: Int) -> String {
+    var text = "module M\nprotocol P0<T> { fn base() -> Int }\n"
+    for i in 1...levels {
+        text += "protocol L\(i)<T>: P\(i - 1)<T> { }\nprotocol R\(i)<T>: P\(i - 1)<T> { }\nprotocol P\(i)<T>: L\(i)<T>, R\(i)<T> { }\n"
+    }
+
+    return text + "fn use(_ x: any P\(levels)<Int>) -> Int => x.base()\nstruct S: P\(levels)<Int> { fn base() -> Int => 4 }\n"
+}
+
+// (#2566) A generic protocol reached by two ways was looked in twice, and so
+// was all it refines: 15 levels took seconds.
+@test
+fn aGenericProtocolReachedByTwoWaysIsLookedInOnce() {
+    let looked = [10, 30].map { boundWithoutErrors([protocolDiamonds(levels: $0)]).typesLookedIn }
+    expect(looked[1] - looked[0] < 200, "\(looked)")
+}
+
+/// 'count' constants, each made of the one before it twice, and an array of
+/// as many elements as the last says.
+fn constantChain(_ count: Int) -> String {
+    var text = "module M\nconst A0 = 1\n"
+    for i in 1...count {
+        text += "const A\(i) = A\(i - 1) & A\(i - 1)\n"
+    }
+
+    return text + "fn use(_ x: Int[A\(count)]) -> Int => x[0]\n"
+}
+
+// (#2749) Each mention of a constant worked out its value again: 24 took 40
+// seconds.
+@test
+fn aConstantsValueIsWorkedOutOnce() {
+    let worked = [20, 60].map { boundWithoutErrors([constantChain($0)]).constantsEvaluated }
+    expect(worked[1] - worked[0] < 200, "\(worked)")
+}
+
+/// A function of one chain of 'else if', each branch leaving.
+fn elseIfChain(_ branches: Int) -> String {
+    var text = "module M\nfn go(_ x: Int) -> Int {\n    if x == -1 { return 0 }\n"
+    for i in 0..<branches {
+        text += "    else if x == \(i) { return \(i % 7) }\n"
+    }
+
+    return text + "    return 7\n}\n"
+}
+
+// (#2488) Whether an 'if' always exits was asked of all its 'else' part
+// again for each branch before it.
+@test
+fn whetherAnIfAlwaysExitsIsWorkedOutFromItsBranches() {
+    let made = [100, 200].map { boundWithoutErrors([elseIfChain($0)]).exitBlocksMade }
+    expect(made[1] < 2 * made[0] + 100, "\(made)")
+}
+
+// (#2534) Each operator of a chain went down its left side to the first
+// operand, where a type was wanted.
+@test
+fn theFirstOperandOfAChainIsNotLookedForByEachOperator() {
+    let looked = [100, 400].map { count in
+        let sum = " + e".repeated(count)
+        let both = " && b".repeated(count)
+        return boundWithoutErrors(["module M\nfn use(_ e: String, _ b: Bool) {\n    let s: String = e\(sum)\n    let t: Bool = b\(both)\n    _ = (s, t)\n}\n"]).dotsLookedFor
+    }
+
+    expect(looked[1] - looked[0] < 100, "\(looked)")
+}
+
+// (#2478) Each lock given a moved local went through the whole function for
+// that local's uses.
+@test
+fn theUsesOfWhatLocksAreGivenAreNotedInOneWalk() {
+    let noted = [50, 200].map { count in
+        var text = "module M\nimport Sable.Concurrency\nclass C { var n = 0 }\nfn use() {\n"
+        for i in 0..<count {
+            text += "    let c\(i) = C()\n    let m\(i) = Mutex(move c\(i))\n    m\(i).withLock { $0.n += 1 }\n"
+        }
+
+        return boundWithoutErrors([text + "}\n"]).nodesNoted
+    }
+
+    expect(noted[0] > 0 && noted[1] < 5 * noted[0], "\(noted)")
+}
+
+// (#2644) Each protocol of a type was compared with every one before it, for
+// each requirement of each.
+@test
+fn aTypeMetIsComparedWithThoseOfItsDefinitionAlone() {
+    let compilation = kept(compiledWithLibrary([parsedFile("m.sb", "module M\n" + (0..<400).map { "protocol P\($0)<T> { }\n" }.joined())]))
+    let protocols = compilation.getModule("M")!.members.compactMap({ $0 as? NamedTypeSymbol }).toArray()
+    expect(protocols.count == 400)
+    var seen = VisitedTypes()
+    for made in protocols {
+        expect(seen.insert(made.construct([compilation.core.int])))
+        expect(!seen.insert(made.construct([compilation.core.int])))
+        expect(seen.insert(made.construct([compilation.core.string])))
+    }
+
+    expect(seen.compared < 3000, "\(seen.compared)")
+}
+
+// (#2644) A name used in a type was looked for in each of its protocols, each
+// compared with every one before it.
+@test
+fn aNameLooksInEachOfManyProtocolsOnce() {
+    let work = [50, 200].map { count in
+        let protocols = (0..<count).map { "protocol P\($0) { fn f\($0)() -> Int }\n" }.joined()
+        let names = (0..<count).map { "P\($0)" }.joined(separator: ", ")
+        let met = (0..<count).map { "    fn f\($0)() -> Int => 1\n" }.joined()
+        let bound = boundWithoutErrors(["module M\n\(protocols)struct S: \(names) {\n    let a: Int\n\(met)    fn use() -> Int => a\n}\n"])
+        return bound.typesCompared + bound.typesLookedIn
+    }
+
+    expect(work[1] < 5 * work[0], "\(work)")
+}

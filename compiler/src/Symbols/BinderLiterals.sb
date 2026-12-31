@@ -346,16 +346,17 @@ extension Binder {
         return result
     }
 
-    fn bindRecordExpression(_ syntax: RecordExpressionSyntax) -> BoundExpression {
+    fn bindRecordExpression(_ syntax: RecordExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
         // 'Pair { first: 1, second: "a" }' names a generic type without its
-        // arguments, which the field values settle — so the name is resolved
-        // first and the arguments inferred, rather than demanded up front.
-        var type: TypeSymbol
+        // arguments, which the field values and what is wanted settle, so the
+        // name is resolved first and the arguments inferred, rather than
+        // demanded up front.
+        var type = recordType(syntax)
         var answers: Dictionary<SyntaxNode, BoundExpression> = [:]
-        if let inferred = inferredRecordType(syntax, &answers) {
-            type = inferred
-        } else {
-            type = writtenType(sub(compilation.typeBinder.bindType(syntax.type, containingSymbol, scope)), syntax.type.node.span)
+        var unsaid: (parameter: TypeParameterSymbol, why: String)? = none
+        let (reported, suppressed) = (diagnosticBag.count, diagnosticBag.suppressedErrors)
+        if let definition = type as? NamedTypeSymbol, Binder.isBareGeneric(definition), Binder.otherwiseMade(definition) == none {
+            (type, unsaid) = inferredRecordType(syntax, definition, expectedType, &answers)
         }
 
         guard let named = type as? NamedTypeSymbol else {
@@ -420,7 +421,12 @@ extension Binder {
             }
 
             guard let target = field else {
-                error(.ERR_NameNotFound, initializer.nameToken.span, "'\(named.toDisplayString())' has no field named '\(name)'")
+                let shown = unsaid == none ? named.toDisplayString() : named.name
+                error(.ERR_NameNotFound, initializer.nameToken.span, "'\(shown)' has no field named '\(name)'")
+                if unsaid != none, let dropped = initializer.expression {
+                    bindFieldAnyway(dropped)
+                }
+
                 continue
             }
 
@@ -445,7 +451,15 @@ extension Binder {
             let fieldType = substitution.apply(target.type)
 
             var value: BoundExpression
-            if let expression = initializer.expression {
+            if unsaid != none {
+                // Of which type is not known: what is wrong with the value
+                // itself is said.
+                if let expression = initializer.expression {
+                    bindFieldAnyway(expression)
+                }
+
+                value = BoundError(initializer.node)
+            } else if let expression = initializer.expression {
                 // What it was asked to be may serve, as an argument's does.
                 var given: BoundExpression
                 if !target.isSendable, let answer = answers[expression.node], servesAsBound(answer, expression, fieldType) {
@@ -491,6 +505,15 @@ extension Binder {
             error(.ERR_MissingFieldInitializer, syntax.node.span, message)
         }
 
+        // Said where nothing else is wrong that may be why.
+        if let (parameter, why) = unsaid {
+            if diagnosticBag.suppressedErrors == suppressed && !diagnosticBag.items.dropFirst(reported).contains(where: { $0.severity == .Error }) {
+                error(.ERR_CannotInferTypeArgument, syntax.node.span, "cannot infer '\(parameter.name)' of '\(named.name)' from these values\(why)")
+            }
+
+            return BoundError(syntax.node, fields.map { $0.value })
+        }
+
         // What a generic type's record leaves out, read with the type
         // arguments it has here.
         if missing.isEmpty && hidden.isEmpty && !substitution.isEmpty {
@@ -529,47 +552,138 @@ extension Binder {
         }
     }
 
-    /// A generic type written without its arguments in a record literal,
-    /// with the arguments read off the field values: 'answers' is what each
-    /// was found to be.
-    fn inferredRecordType(_ syntax: RecordExpressionSyntax, _ answers: inout Dictionary<SyntaxNode, BoundExpression>) -> NamedTypeSymbol? {
-        guard let name = SimpleNameTypeSyntax.cast(syntax.type.node), name.typeArgumentList == none else {
-            return none
-        }
-
+    /// The type a record literal names; a generic one written without its
+    /// arguments, by whatever name, is the generic type itself.
+    fn recordType(_ syntax: RecordExpressionSyntax) -> TypeSymbol {
         let types = compilation.typeBinder
-        let previous = types.diagnosticBag.anchoredAt(name.node)
-        let found = types.lookup(name.identifier.name, containingSymbol, scope, name.node.span)
-        types.diagnosticBag.restore(previous)
-        guard let definition = found as? NamedTypeSymbol, definition.typeArguments.isEmpty, !definition.typeParameters.isEmpty else {
-            return none
+        if let name = SimpleNameTypeSyntax.cast(syntax.type.node), name.typeArgumentList == none {
+            let previous = types.diagnosticBag.anchoredAt(name.node)
+            let found = types.lookup(name.identifier.name, containingSymbol, scope, name.node.span)
+            types.diagnosticBag.restore(previous)
+            // One of a generic function's, with no parameters of its own, is
+            // of the function's here.
+            if let definition = found as? NamedTypeSymbol, Binder.isBareGeneric(definition), definition.typeParameters.count > definition.outerParameterCount {
+                return definition
+            }
+        } else if let qualified = QualifiedNameSyntax.cast(syntax.type.node) {
+            return writtenType(sub(types.bindDefinition(qualified, containingSymbol, scope)), syntax.type.node.span)
         }
 
-        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        return writtenType(sub(types.bindType(syntax.type, containingSymbol, scope)), syntax.type.node.span)
+    }
 
-        // The field values are bound again below, in the position they turn
-        // out to have, so this pass asks rather than tells. Its answers are
-        // kept: a literal in a literal is bound once a level (#6427).
+    /// Binds a field's value for what is wrong with it alone.
+    fn bindFieldAnyway(_ expression: ExpressionSyntax) {
+        if Binder.isClosure(expression) {
+            bindClosuresAnyway([expression])
+        } else {
+            _ = bindExpression(expression)
+        }
+    }
+
+    /// A generic type written without its arguments in a record literal,
+    /// with the arguments its memberwise initializer would have, called with
+    /// the same values: 'answers' is what each was found to be. Where one is
+    /// left open, the first and why, and an error in its place.
+    fn inferredRecordType(
+        _ syntax: RecordExpressionSyntax,
+        _ definition: NamedTypeSymbol,
+        _ expectedType: TypeSymbol?,
+        _ answers: inout Dictionary<SyntaxNode, BoundExpression>
+    ) -> (NamedTypeSymbol, (parameter: TypeParameterSymbol, why: String)?) {
+        // What makes one of the fields given: none may be declared, or only
+        // one that takes something else.
+        let maker = FunctionSymbol("init", definition, none, .Private, .Initializer)
+        maker.returnTypeResolver = { definition }
+        var syntaxes: ExpressionSyntax[] = []
+        var labels: String?[] = []
         for initializer in syntax.fields {
-            guard let expression = initializer.expression else {
+            let name = initializer.nameToken.name
+            guard let expression = initializer.expression, let target = recordField(definition, name), !labels.contains(where: { $0 == name }) else {
                 continue
             }
 
-            guard let target = recordField(definition, initializer.nameToken.name) else {
-                continue
+            let parameter = ParameterSymbol(name, name, maker, none, labels.count)
+            parameter.isSendable = target.isSendable
+            parameter.typeResolver = { target.type }
+            maker.parameters.append(parameter)
+            syntaxes.append(expression)
+            labels.append(name)
+        }
+
+        // The values are bound again, for the types their fields turn out to
+        // have, so this pass asks rather than tells. Its answers are kept: a
+        // literal in a literal is bound once a level (#6427).
+        var arguments: BoundExpression[] = []
+        for expression in syntaxes {
+            if Binder.isClosure(expression) {
+                arguments.append(BoundUnboundClosure(expression.node))
+            } else {
+                let answer = answered(expression)
+                answers[expression.node] = answer
+                arguments.append(answer)
+            }
+        }
+
+        let slots = Binder.align(maker, labels, arguments.count)
+        let savedOwner = ownerTypeParameters
+
+        // The type wanted says them first, then what each value is, and what
+        // the type asks of them only where both leave one open.
+        var known: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        var wanted = Binder.expand(expectedType)
+        while let optional = wanted as? OptionalTypeSymbol {
+            wanted = Binder.expand(optional.underlyingType)
+        }
+
+        if let named = wanted as? NamedTypeSymbol, named.isConstructed, named.originalDefinition === definition {
+            for (parameter, argument) in zip(definition.typeParameters, named.typeArguments) {
+                known[parameter] = argument
             }
 
-            let answer = answered(expression)
-            answers[expression.node] = answer
-            _ = TypeSubstitution.unify(target.type, answer.type, definition.typeParameters, &map)
+            // An operator's right side is offered its left side's type, which
+            // it need not be of: the values say then.
+            let offered = TypeSubstitution(known)
+            for i in 0..<arguments.count where !mayBe(arguments[i], offered.apply(maker.parameters[i].type)) {
+                known = [:]
+                break
+            }
         }
 
-        if map.count != definition.typeParameters.count {
-            return none
+        // Those of the generic function or type around are what they are here.
+        for parameter in definition.typeParameters.prefix(definition.outerParameterCount) where known[parameter] == none && isInScope(parameter) {
+            known[parameter] = parameter
         }
 
-        let substitution = TypeSubstitution(map)
-        let made = definition.construct(definition.typeParameters.map { substitution.apply($0) })
+        let around = TypeSubstitution(known)
+        let asked = definition.typeParameters.filter { known[$0] == none }
+        ownerTypeParameters = asked
+        unifyArguments(maker, arguments, asked, &known)
+        var substitution = TypeSubstitution(known)
+        if known.count != definition.typeParameters.count {
+            substitution = Binder.combine(around, infer(maker, arguments, labels, around, expectedType: expectedType))
+        }
+
+        var untold: BoundExpression[] = []
+        if definition.typeParameters.contains(where: { substitution.lookup($0) == none }), arguments.contains(where: { $0 is BoundUnboundClosure }) {
+            let state = saveQuestion()
+            diagnosticBag.suppress()
+            untold = bindClosureArguments(maker, slots, &arguments, labels, syntaxes, expectedType, around, &substitution)
+            diagnosticBag.unsuppress()
+            restoreQuestion(state)
+        }
+
+        ownerTypeParameters = savedOwner
+        let made = definition.construct(definition.typeParameters.map { substitution.lookup($0) ?? ErrorTypeSymbol.instance })
+        if let open = definition.typeParameters.first(where: { substitution.lookup($0).map({ TypeSubstitution.containsError($0) }) ?? true }) {
+            var why: String? = none
+            for i in 0..<arguments.count where TypeSubstitution.mentions(maker.parameters[i].type, open) {
+                why = why ?? Binder.whyUnsaid(arguments[i], syntaxes[i], untold)
+            }
+
+            let example = Binder.exampleOfType(open).map({ ": write its type arguments, as in '\($0) { … }'" })
+            return (made, (parameter: open, why: why ?? example ?? ""))
+        }
 
         // What the type asks of its arguments, as where they are written.
         // The type checker reports apart from this binder, so a literal bound
@@ -578,7 +692,26 @@ extension Binder {
             compilation.typeBinder.checkTypeArguments(definition, made.typeArguments, syntax.node.span, containingSymbol, syntax.node)
         }
 
-        return made
+        return (made, none)
+    }
+
+    /// Whether a value bound with no type wanted may be of one: it converts to
+    /// it, or is still to be told its type, as another literal of the same
+    /// generic type is.
+    fn mayBe(_ value: BoundExpression, _ wanted: TypeSymbol) -> Bool {
+        if Binder.waitsForItsType(value) || TypeSubstitution.containsError(value.type) || fitsPart(value, wanted) {
+            return true
+        }
+
+        if let array = value as? BoundArray, let written = array.asWritten, let taken = Binder.arrayWanted(wanted) {
+            return written.allSatisfy({ self.mayBe($0, taken.elementType) })
+        }
+
+        guard RecordExpressionSyntax.cast(value.syntax) != none, let given = value.type as? NamedTypeSymbol, let taken = Binder.unwrapped(wanted) as? NamedTypeSymbol else {
+            return false
+        }
+
+        return given.originalDefinition === taken.originalDefinition
     }
 
     /// How a field's setter is declared, where the code here does not see it.

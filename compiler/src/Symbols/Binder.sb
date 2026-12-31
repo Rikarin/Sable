@@ -741,12 +741,37 @@ public final class Binder {
     }
 
     /// Whether control cannot fall off the end of the statement
-    /// (FlowAnalysis.alwaysExits), timed as 'bind: exits'.
+    /// (ControlFlowGraph.endIsReachable), timed as 'bind: exits'.
     fn alwaysExits(_ statement: BoundStatement) -> Bool {
         let started = compilation.phaseStart()
-        let exits = FlowAnalysis.alwaysExits(statement, core.optional)
-        compilation.phaseEnd("bind: exits", started)
-        return exits
+        defer {
+            compilation.phaseEnd("bind: exits", started)
+        }
+
+        // Each 'if' of an 'else if' chain is asked about by the one before,
+        // and answers from what is known of its branches.
+        if let branch = statement as? BoundIf, let known = branch.branchesExit {
+            if let answer = branch.exits {
+                return answer
+            }
+
+            let exits = known.consequence && known.alternative || leavesNoWayOn(branch.condition, known)
+            branch.exits = exits
+            return exits
+        }
+
+        let graph = ControlFlowGraph.build(statement, optional: core.optional)
+        compilation.exitBlocksMade += graph.blocks.count
+        return !graph.endIsReachable
+    }
+
+    /// Whether an 'if' always exits for its condition: one that never comes
+    /// back, or that comes back only for a branch that exits.
+    fn leavesNoWayOn(_ condition: BoundExpression, _ branches: (consequence: Bool, alternative: Bool)) -> Bool {
+        let (graph, whenTrue, whenFalse) = ControlFlowGraph.build(condition: condition, optional: core.optional)
+        compilation.exitBlocksMade += graph.blocks.count
+        let reachable = graph.reachable()
+        return (branches.consequence || !reachable[whenTrue.ordinal]) && (branches.alternative || !reachable[whenFalse.ordinal])
     }
 
     /// What may not outlive the call, does not. A local function's body is
@@ -1593,6 +1618,10 @@ public final class Binder {
                 local.hiddenType = value.type
             }
 
+            if let hidden = local.hiddenType {
+                checkHidden(hidden, opaque, value.syntax.span)
+            }
+
             type = opaque.withOrigin(local)
         }
 
@@ -1782,6 +1811,19 @@ public final class Binder {
         }
     }
 
+    /// S3204 where a 'some P' hides a move-only type: whoever has a value of
+    /// it may copy it, and nothing in 'some P' says otherwise.
+    fn checkHidden(_ hidden: TypeSymbol, _ opaque: OpaqueTypeSymbol, _ span: TextSpan) {
+        if Copyability.isNoncopyable(hidden, in: conversions.equivalence) {
+            error(
+                .ERR_NoncopyableTypeArgument,
+                span,
+                "'\(hidden.toDisplayString())' \(Copyability.said(hidden)), and a '\(opaque.toDisplayString())' may be copied by whoever has it, so it cannot hide one: "
+                + "write '\(hidden.toDisplayString())' as the type, or hide a class that holds it"
+            )
+        }
+    }
+
     static fn hiddenBehind(_ origin: Symbol) -> TypeSymbol? {
         if let function = origin as? FunctionSymbol {
             return function.hiddenResultType
@@ -1861,9 +1903,10 @@ public final class Binder {
 
     /// What a 'mutating' member returns may be written through (SYNTAX.md
     /// "References that write"), so it returns only a reference that writes:
-    /// one it was lent to read, or to a 'let', would be changed (#2539).
+    /// one it was lent to read, or to a 'let', would be changed (#2539). So
+    /// does a subscript's 'nonmutating modify', whose 'self' is as a 'let'.
     fn checkReturnedReference(_ value: BoundExpression, _ syntax: SyntaxNode) {
-        guard value.type is ReferenceTypeSymbol, let function = containingSymbol as? FunctionSymbol, function.isMutating, function.functionKind == .Ordinary else {
+        guard value.type is ReferenceTypeSymbol, let function = containingSymbol as? FunctionSymbol, function.isMutating && function.functionKind == .Ordinary || !function.isMutating && SemanticModel.isModify(function) else {
             return
         }
 
@@ -1872,10 +1915,11 @@ public final class Binder {
             return
         }
 
+        let what = function.isMutating ? "a 'mutating' member" : "a 'nonmutating modify'"
         error(
             .ERR_NotAssignable,
             syntax.span,
-            "what a 'mutating' member returns may be written through, and this reference only reads: return '&' of a place that may be written, or what a 'mutating' member returns, or give the member another result"
+            "what \(what) returns may be written through, and this reference only reads: return '&' of a place that may be written, or what a 'mutating' member returns\(function.isMutating ? ", or give the member another result" : "")"
         )
     }
 
@@ -1916,6 +1960,7 @@ public final class Binder {
 
         guard let first = opaqueReturns[containingSymbol] else {
             opaqueReturns[containingSymbol] = OpaqueReturn(type: value.type)
+            checkHidden(value.type, opaque, syntax.span)
 
             // What the first return gives is the type the result hides.
             if let origin = opaque.origin as? FunctionSymbol, isOwnResult(origin) {
@@ -2122,7 +2167,7 @@ public final class Binder {
         }
 
         if let written = RecordExpressionSyntax.cast(node) {
-            return bindRecordExpression(written)
+            return bindRecordExpression(written, expectedType)
         }
 
         if let cast = CastExpressionSyntax.cast(node) {

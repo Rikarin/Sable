@@ -164,11 +164,11 @@ extension Bindgen {
             } else if c == 0x2F && i + 1 < n && bytes[i + 1] == 0x2A {
                 builder.append(Lexer.slice(text, start, i))
                 builder.append(" ")
-                guard let close = Bindgen.find(bytes, "*/", i + 2) else {
+                guard let close = bytes[(i + 2)...].firstRange(of: "*/".utf8Bytes()) else {
                     return builder.build()
                 }
 
-                i = close + 2
+                i += 2 + close.upperBound
                 start = i
             } else {
                 i += 1
@@ -177,29 +177,6 @@ extension Bindgen {
 
         builder.append(Lexer.slice(text, start, n))
         return builder.build()
-    }
-
-    /// Where the text is in the bytes, from 'from' on.
-    static fn find(_ bytes: U8[], _ text: String, _ from: Int) -> Int? {
-        let wanted = text.utf8Bytes()
-        var at = from
-        while at + wanted.count <= bytes.count {
-            var same = true
-            for k in 0..<wanted.count {
-                if bytes[at + k] != wanted[k] {
-                    same = false
-                    break
-                }
-            }
-
-            if same {
-                return at
-            }
-
-            at += 1
-        }
-
-        return none
     }
 
     /// '^\(?(-?(?:0[xX][0-9A-Fa-f]+|\d+))[uUlL]*\)?$': the literal, with its sign.
@@ -564,11 +541,16 @@ extension Bindgen {
     }
 
     /// Those of the macros whose expansion, as clang's preprocessor writes
-    /// it, can be put in a probe; all of them where it cannot say, whose
-    /// errors the probe itself gives.
-    static fn contained(_ names: String[], _ unit: String, _ given: String[], _ directory: FilePath) throws(BindgenError) -> String[] {
+    /// it, can be put in a probe, each with it; all of them where it cannot
+    /// say, whose errors the probe itself gives. What says where or when it
+    /// is used ('__FILE__') is not expanded, being another text in each use.
+    static fn contained(_ names: String[], _ unit: String, _ given: String[], _ directory: FilePath) throws(BindgenError) -> (name: String, expansion: String)[] {
         let asked = TextBuilder()
         asked.append(Bindgen.includes(unit))
+        for name in ["__FILE__", "__BASE_FILE__", "__FILE_NAME__", "__DATE__", "__TIME__", "__TIMESTAMP__"] {
+            asked.append("#undef \(name)\n#define \(name) \(Bindgen.placeOfUse)\n")
+        }
+
         for (i, name) in names.enumerated() {
             asked.append("__sable_expansion_\(i)\n\(name)\n")
         }
@@ -580,7 +562,7 @@ extension Bindgen {
         arguments.append(contentsOf: ["-E", "-P", "-Wno-everything", "\(file)"])
         let (output, _, exitCode) = try Bindgen.clang(arguments)
         if exitCode != 0 {
-            return names
+            return names.map { (name: $0, expansion: "") }
         }
 
         var expansions = String[](repeating: "", count: names.count)
@@ -593,7 +575,36 @@ extension Bindgen {
             }
         }
 
-        return names.enumerated().filter { Bindgen.staysInside(expansions[$0.0]) }.map { $0.1 }
+        return names.enumerated().filter { Bindgen.staysInside(expansions[$0.0]) }.map { (name: $0.1, expansion: expansions[$0.0].trimmed()) }
+    }
+
+    /// What stands for '__FILE__' and its like in a macro's expansion.
+    static var placeOfUse: String => "__sable_place_of_use"
+
+    /// The constant of a macro that expands to string literals ('#define
+    /// FULL A "x"'), its text in Sable; a reason where it is a string that
+    /// Sable cannot have as one, and neither where it is no string.
+    static fn expandedString(_ expansion: String) -> (String?, String?) {
+        var text = expansion.trimmed()
+        while text.hasPrefix("(") && text.hasSuffix(")") {
+            text = Lexer.slice(text, 1, text.utf8Count - 1).trimmed()
+        }
+
+        // What was not UTF-8 is that by now.
+        if let literals = Bindgen.stringLiterals(text) {
+            let written = text.contains(character: '\u{FFFD}') ? none : Bindgen.sableString(literals)
+            return (written, written == none ? "its text is not UTF-8" : none)
+        }
+
+        if ["L\"", "u\"", "U\""].contains(where: { text.hasPrefix($0) || text.contains(" " + $0) }) {
+            return (none, "it is a string of wide characters")
+        }
+
+        if text.contains(Bindgen.placeOfUse) {
+            return (none, "it is of the place it is used in")
+        }
+
+        return (none, text.hasPrefix("\"") ? "its value is not a constant" : none)
     }
 
     /// The line that includes the unit whose macros a probe asks for.
@@ -656,7 +667,8 @@ extension Bindgen {
             _ = try? directory.remove()
         }
 
-        candidates = try Bindgen.contained(candidates, unit, given, directory.path)
+        let contained = try Bindgen.contained(candidates, unit, given, directory.path)
+        candidates = contained.map { $0.name }
         let file = directory.path.appending("probe.c")
         try Bindgen.writeProbe(file, Bindgen.probeText(candidates, unit))
         let output = try Bindgen.probeDump(file, given, "the macros' values and the layouts")
@@ -678,7 +690,7 @@ extension Bindgen {
 
         for (i, name) in candidates.enumerated() {
             if let type = types["__sable_probe_\(i)"] {
-                probed[name] = Probed(type: type, bits: bits["__sable_probe_\(i)_v"])
+                probed[name] = Probed(type: type, bits: bits["__sable_probe_\(i)_v"], expansion: contained[i].expansion)
             }
         }
 

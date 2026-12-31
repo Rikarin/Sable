@@ -32,7 +32,7 @@ extension SilGen {
         // Each unit makes the boxes of the errors it throws, so that one that
         // only catches knows of none.
         anyError.subclassedElsewhere = unit != none || library
-        anyError.vTable.append((method: SilGen.errorDescribeSlot, function: errorDescriber(anyError, none, none)))
+        anyError.vTable.append((method: SilGen.errorDescribeSlot, function: errorDescriber(anyError, none, none, none)))
         for slot in errorSlots(anyError) {
             anyError.vTable.append((method: slot.slot, function: errorSlotDefault(anyError, slot.slot, slot.type)))
         }
@@ -63,10 +63,11 @@ extension SilGen {
         made.typeArguments = [described]
         let box = silModule.addType(made)
         box.fields.append((name: "value", type: error))
-        box.vTable.append((method: SilGen.errorDescribeSlot, function: errorDescriber(anyError, box, described)))
+        let symbol = errorSymbol(described)
+        box.vTable.append((method: SilGen.errorDescribeSlot, function: errorDescriber(anyError, box, described, symbol)))
 
         var concrete: NamedTypeSymbol? = none
-        if let key = errorSymbol(described) {
+        if let key = symbol {
             if let named = key as? NamedTypeSymbol {
                 concrete = named
             } else if let optional = key as? OptionalTypeSymbol {
@@ -110,15 +111,7 @@ extension SilGen {
     /// first lowered to it that is described as it is.
     fn errorSymbol(_ described: SilType) -> TypeSymbol? {
         let stored = FlagsType.stored(described)
-        // What describing one lowers may add to them.
-        let entries = types.entries
-        for entry in entries {
-            if let found = entry, let loweredType = found.silType, loweredType == stored, metadataType(found.type, loweredType) == described {
-                return found.type
-            }
-        }
-
-        return none
+        return types.types(loweredTo: stored).first(where: { metadataType($0, stored) == described })
     }
 
     /// The types of a union's cases as their metadata has them, in the order
@@ -917,25 +910,17 @@ extension SilGen {
         // Borrowed from the box, which outlives the call: no retain and
         // release of the function's own context on every call through it.
         let callee = entry.append(LoadBorrowInst(entry.append(RefElementAddrInst(entry.append(UncheckedRefCastInst(context, box)), 0))))
-        if let thrown = source.thrown {
-            let normal = thunk.addBlock()
-            let result: SilValue? = source.result == .unit ? none : normal.addArgument(source.result)
-            let failed = thunk.addBlock()
-            let error = failed.addArgument(thrown)
-            _ = entry.append(TryApplyInst(callee, source.result, arguments, normal, failed))
-            _ = normal.append(EndBorrowInst(callee))
-            _ = normal.append(ReturnInst(result))
-            _ = failed.append(EndBorrowInst(callee))
-            var current = failed
-            guard let converted = convertError(thunk, &current, error, from: fromThrown ?? thrown, toThrown ?? to.signature.thrown!) else {
-                return none
-            }
+        var isConverted = true
+        SilGen.forward(thunk, entry, to: callee, arguments, result: source.result, thrown: source.thrown, ending: { block in
+            _ = block.append(EndBorrowInst(callee))
+        }, raised: { block, error in
+            let converted = self.convertError(thunk, &block, error, from: fromThrown ?? error.type, toThrown ?? to.signature.thrown!)
+            isConverted = converted != none
+            return converted
+        })
 
-            _ = current.append(ThrowInst(converted))
-        } else {
-            let result = entry.append(ApplyInst(callee, source.result, arguments))
-            _ = entry.append(EndBorrowInst(callee))
-            _ = entry.append(ReturnInst(source.result == .unit ? none : result))
+        if !isConverted {
+            return none
         }
 
         thunk.removeUnreachableBlocks()

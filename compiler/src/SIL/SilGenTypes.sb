@@ -26,8 +26,15 @@ final class LoweredTypes {
     /// told apart by 'equals'.
     var buckets: Dictionary<String, Int[]> = [:]
 
+    /// The places of the entries that lowered to each SIL type, in the order
+    /// they were added in, once one is asked for ('places(loweredTo:)').
+    var byValue: Dictionary<SilType, Int[]>? = none
+
     /// How many entries were compared with a type looked for.
     var compared: Int = 0
+
+    /// How many entries were gone through for what lowered to a SIL type.
+    var lookedThrough: Int = 0
 
     init() { }
 
@@ -69,6 +76,11 @@ final class LoweredTypes {
     fn set(_ type: TypeSymbol, _ silType: SilType?) {
         let key = LoweredTypes.key(type)
         if let at = find(type, key), let entry = entries[at] {
+            if byValue != none {
+                forgetValue(at)
+                noteValue(at, silType)
+            }
+
             entries[at] = (type: entry.type, silType: silType)
             return
         }
@@ -82,6 +94,24 @@ final class LoweredTypes {
         }
 
         buckets[key, default: []].append(at)
+        if byValue != none {
+            noteValue(at, silType)
+        }
+    }
+
+    private fn noteValue(_ at: Int, _ silType: SilType?) {
+        if let value = silType {
+            byValue![value, default: []].append(at)
+        }
+    }
+
+    private fn forgetValue(_ at: Int) {
+        guard let value = entries[at]?.silType, var places = byValue![value], let place = places.firstIndex(of: at) else {
+            return
+        }
+
+        places.remove(at: place)
+        byValue![value] = places
     }
 
     fn remove(_ type: TypeSymbol) {
@@ -93,6 +123,10 @@ final class LoweredTypes {
         if let place = bucket.firstIndex(of: at) {
             bucket.remove(at: place)
             buckets[key] = bucket
+        }
+
+        if byValue != none {
+            forgetValue(at)
         }
 
         entries[at] = none
@@ -113,13 +147,24 @@ final class LoweredTypes {
     /// The first language type, in the order of the entries, lowered to one
     /// equal to this SIL type.
     fn firstType(loweredTo silType: SilType) -> TypeSymbol? {
-        for entry in entries {
-            if let found = entry, let lowered = found.silType, lowered == silType {
-                return found.type
+        return types(loweredTo: silType).first
+    }
+
+    /// The language types lowered to one equal to this SIL type, in the order
+    /// of the entries.
+    fn types(loweredTo silType: SilType) -> TypeSymbol[] {
+        if byValue == none {
+            byValue = [:]
+            for (at, entry) in entries.enumerated() {
+                noteValue(at, entry?.silType)
             }
+
+            lookedThrough += entries.count
         }
 
-        return none
+        let places = (byValue![silType] ?? []).sorted()
+        lookedThrough += places.count
+        return places.compactMap({ entries[$0]?.type })
     }
 }
 
@@ -303,7 +348,7 @@ extension SilGen {
     fn writtenByProgram(_ definition: NamedTypeSymbol) -> NamedTypeSymbol {
         var at = loweringTypes.count
         var type = definition
-        while let file = compilation.fileOf(type), SilGen.isStandardLibrary(file) {
+        while let file = compilation.fileOf(type), CoreLibrary.isStandardLibrary(file) {
             if at == 0 {
                 return definition
             }
@@ -517,8 +562,13 @@ extension SilGen {
 
         // What its metadata says it is made of.
         let atRunTime = nominal.typeArguments.contains(where: { SilType.mentionsOpaque($0) })
-        var walked = HeldTypes(assuming: opaque)
-        nominal.isSendable = Sendability.why(symbol, &walked) == none
+        if opaque.isEmpty {
+            nominal.isSendable = Sendability.isSendable(symbol, keeping: sendability)
+        } else {
+            var walked = HeldTypes(assuming: opaque)
+            nominal.isSendable = Sendability.why(symbol, &walked) == none
+        }
+
         nominal.isPlainData = nominal is StructType && !atRunTime && PlainData.why(symbol) == none
 
         // What it declares it conforms to: its metadata's conformance
@@ -572,6 +622,17 @@ extension SilGen {
     }
 
     fn lowerUncached(_ type: TypeSymbol) -> SilType? {
+        let made = lowerByKind(type)
+        // One made for the type itself. What a 'some P' hides may be being
+        // made still.
+        if type is NamedTypeSymbol || type is OptionalTypeSymbol || type is StructuralUnionTypeSymbol {
+            (made as? NominalType)?.settle()
+        }
+
+        return made
+    }
+
+    fn lowerByKind(_ type: TypeSymbol) -> SilType? {
         // A 'some P' result or local is laid out as what it hides; inside
         // an optional or an array, too.
         if let opaque = type as? OpaqueTypeSymbol, opaque.origin != none {
@@ -1180,7 +1241,7 @@ extension SilGen {
     /// type that holds it and is held by it, in a box, asks before it has its
     /// members (#1084). In unspecialized code its members say so.
     fn isNoncopyable(_ named: NamedTypeSymbol) -> Bool =>
-        named.originalDefinition.isNoncopyable || opaque.isEmpty && Copyability.isNoncopyable(named)
+        named.originalDefinition.isNoncopyable || opaque.isEmpty && Copyability.isNoncopyable(named, keeping: copyability)
 
     fn lowerDeclaredUnion(_ named: NamedTypeSymbol) -> SilType? {
         let made = EnumType(typeName(named))
@@ -1449,6 +1510,7 @@ extension SilGen {
             }
         }
 
+        enumType.settle()
         return SilGen.holdsItself(enumType) ? none : enumType
     }
 

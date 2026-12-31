@@ -1,8 +1,9 @@
 module Compiler.SIL
 
 // Decisions marked for branch coverage ('sable test --coverage'): where the
-// source chooses — an 'if', a 'while', a ternary, '&&' and '||', a 'match' or
-// 'switch', an 'if let', '??', 'try?' — each outcome gets a block that only it
+// source chooses — an 'if', a 'while', a 'for''s 'where', a ternary, '&&' and
+// '||', a 'match' or 'switch', the catches of a 'do', an 'if let', '??',
+// 'try?' — each outcome gets a block that only it
 // enters, tagged with the decision and the outcome, for Coverage.Instrument to
 // count. Where an outcome's target is entered other ways too (the join after
 // an 'if' without 'else', a 'switch' case a 'fallthrough' reaches), the
@@ -39,6 +40,59 @@ extension FunctionLowering {
         let decision = SilDecision(SilLocation(position.line, position.column, scope: scope), kind, outcomes)
         function.decisions.append(decision)
         return decision
+    }
+
+    /// The decision of the 'where' of a 'for', given the loop or its body,
+    /// which is what an 'if' the binder makes of it is written as; none for
+    /// any other node.
+    fn decideFilter(_ syntax: SyntaxNode) -> SilDecision? {
+        if !marksDecisions(of: syntax) {
+            return none
+        }
+
+        guard let loop = ForStatementSyntax.cast(syntax) ?? syntax.parent.flatMap({ ForStatementSyntax.cast($0) }), let clause = loop.whereClause else {
+            return none
+        }
+
+        return decide(clause.node, clause.whereKeyword.span.start, "where", "true", "false")
+    }
+
+    /// Goes on, in a loop's body, where the loop's 'where' holds, and to
+    /// 'step', the loop's next turn, where it does not.
+    fn filtered(_ loop: BoundForEach, _ step: SilBlock) {
+        guard let filter = loop.filter else {
+            return
+        }
+
+        let decision = decideFilter(loop.syntax)
+        let taken = function.addBlock()
+        condition(filter, mark(taken, decision, 0), land(step, decision, 1))
+        current = taken
+    }
+
+    /// The decision of which catch of a 'do' takes an error, an outcome for
+    /// each and, but where every error 'isCaught', one for none of them. A
+    /// 'do' with one outcome decides nothing.
+    fn decideCatch(_ doing: BoundDo, isCaught: Bool) -> SilDecision? {
+        guard marksDecisions(of: doing.syntax), doing.catches.count > 1 || !isCaught, let first = CatchClauseSyntax.cast(doing.catches[0].syntax) else {
+            return none
+        }
+
+        var outcomes: String[] = []
+        for each in doing.catches {
+            guard let written = CatchClauseSyntax.cast(each.syntax), let pattern = written.pattern else {
+                outcomes.append("any")
+                continue
+            }
+
+            outcomes.append(textOf(pattern.node) + (written.whereClause.map { " " + textOf($0.node) } ?? ""))
+        }
+
+        if !isCaught {
+            outcomes.append("no catch")
+        }
+
+        return decide(first.node, first.catchKeyword.span.start, "catch", outcomes)
     }
 
     /// The source's text of a node, on one line: a match arm's patterns, a

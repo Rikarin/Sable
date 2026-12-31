@@ -1868,3 +1868,120 @@ module App
 struct Other { }
 
 fn main() { }
+//=== generators-run-over-the-files-a-build-script-writes
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// (#4392) What a script leaves in $OUT_DIR is of the package's library: the
+// types it declares are given to the generators, and are what a type of the
+// package's own files that names one is of. So it is in a build dependency's
+// library, which the script is compiled with.
+sable run -q
+sable run -q
+sable check -q
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "1.0.0",
+    build: .script("build.sb"),
+    dependencies: [.path("gen", "gen")],
+    buildDependencies: [.path("kit", "kit")],
+}
+//--- build.sb
+module Build
+
+import Kit
+import Sable.IO
+
+fn main() {
+    try! File.write(Environment.variable("OUT_DIR")! + "/made.sb", "module App\n\n@hello\nstruct Made { var a: Int = \(Kitted.hello().count) }\n")
+}
+//--- src/main.sb
+module App
+
+@hello
+struct Holder { var made: Made }
+
+fn main() {
+    print(Made.hello())
+    print(Holder.hello())
+}
+//--- kit/package.sb
+import Sable.Build
+
+let manifest = Package { name: "kit", version: "1.0.0", build: .script("build.sb"), dependencies: [.path("gen", "../gen")] }
+//--- kit/build.sb
+module Build
+
+import Sable.IO
+
+fn main() {
+    try! File.write(Environment.variable("OUT_DIR")! + "/kitted.sb", "module Kit\n\n@hello\npublic struct Kitted { }\n")
+}
+//--- kit/src/lib.sb
+module Kit
+//--- gen/package.sb
+import Sable.Build
+
+let manifest = Package { name: "gen", version: "1.0.0" }
+//--- gen/generators/hello.sb
+module Hello
+
+import Sable.Generators
+
+@generator("hello")
+fn hello(_ d: Declaration, into output: inout Output) {
+    let fields = d.fields.map({ "\($0.name): \($0.resolved.kind)" }).joined(separator: ", ")
+    output.add(file: "\(d.name).hello.sb", "extension \(d.name) {\n    public static fn hello() -> String => \"\(d.name)(\(fields))\"\n}\n")
+}
+//=== a-diagnostic-mapped-to-an-input-names-it-as-other-files-are
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// (#5740) An input of the package's, and one of a dependency's.
+sable check -q
+sable check -q --json | grep -o "file":"[^"]*"
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "1.0.0", generatorInputs: ["ui/"], dependencies: [.path("dep", "dep")] }
+//--- ui/a.txt
+one wrong
+//--- generators/v.sb
+module V
+
+import Sable.Generators
+
+@generator("view", always: true)
+fn view(_ pkg: Package, into output: inout Output) {
+    output.add(file: "V.sb", "public fn shown() -> Int => wrong\n", mappings: [
+        SourceMapping(start: 28, length: 5, path: "ui/a.txt", line: 0, character: 4, endLine: 0, endCharacter: 9),
+    ])
+}
+//--- src/main.sb
+module App
+
+fn main() { }
+//--- dep/package.sb
+import Sable.Build
+
+let manifest = Package { name: "dep", version: "1.0.0", generatorInputs: ["ui/"] }
+//--- dep/ui/b.txt
+absent
+//--- dep/generators/w.sb
+module W
+
+import Sable.Generators
+
+@generator("other", always: true)
+fn other(_ pkg: Package, into output: inout Output) {
+    if pkg.name == "dep" {
+        output.add(file: "W.sb", "public fn other() -> Int => absent\n", mappings: [
+            SourceMapping(start: 28, length: 6, path: "ui/b.txt", line: 0, character: 0, endLine: 0, endCharacter: 6),
+        ])
+    }
+}
+//--- dep/src/lib.sb
+module Dep

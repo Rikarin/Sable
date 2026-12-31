@@ -15,7 +15,7 @@ struct HtmlDocWriter {
         var files = [(name: "index.html", text: HtmlDocWriter.index(set))]
         for moduleName in set.modules {
             files.append((name: HtmlDocWriter.pageOf(set, moduleName.name), text: HtmlDocWriter.modulePage(set, moduleName)))
-            for outer in moduleName.types {
+            for outer in [moduleName.types, moduleName.extensions.flatMap({ $0.members.filter({ $0.isType }) })].flatMap({ $0 }) {
                 for type in HtmlDocWriter.flatten(outer) {
                     files.append((name: HtmlDocWriter.pageOf(set, type.id), text: HtmlDocWriter.typePage(set, type)))
                 }
@@ -117,15 +117,15 @@ struct HtmlDocWriter {
         HtmlDocWriter.section(body, set, "Types", moduleName.types, summaryOnly: true)
         HtmlDocWriter.section(body, set, "Functions", moduleName.functions, summaryOnly: false)
         HtmlDocWriter.section(body, set, "Values", moduleName.values, summaryOnly: false)
-        for (type, members) in moduleName.extensions {
-            let target = set.resolveType(type.name, type.containingModule?.name ?? "")
-            var name = Html.escape(type.name)
-            if let found = target {
-                name = "<a href=\"\(HtmlDocWriter.href(set, found))\">\(Html.escape(type.name))</a>"
+        for (type, path, members) in moduleName.extensions {
+            var name = Html.escape(path)
+            if let found = set.types[type] {
+                name = "<a href=\"\(HtmlDocWriter.href(set, found))\">\(name)</a>"
             }
 
             body.append("<h2>Extensions to \(name)</h2>\n")
-            for member in members {
+            HtmlDocWriter.list(body, set, members.filter({ $0.isType }))
+            for member in members where !member.isType {
                 HtmlDocWriter.declaration(body, set, member, HtmlDocWriter.anchor(member))
             }
         }
@@ -146,7 +146,7 @@ struct HtmlDocWriter {
         for moduleName in set.modules {
             var extends = false
             for extended in moduleName.extensions {
-                if extended.type.name == type.name, let resolved = set.resolveType(type.name, extended.type.containingModule?.name ?? ""), resolved === type {
+                if extended.type === type.symbol {
                     extends = true
                 }
             }
@@ -216,18 +216,27 @@ struct HtmlDocWriter {
 
         body.append("<h2>\(Html.escape(title))</h2>\n")
         if summaryOnly {
-            body.append("<ul class=\"list\">\n")
-            for entry in entries {
-                body.append("<li><span class=\"kind\">\(Html.escape(entry.kind))</span> <a href=\"\(HtmlDocWriter.href(set, entry))\">\(Html.escape(entry.name))</a> \(HtmlDocWriter.summary(entry.doc))</li>\n")
-            }
-
-            body.append("</ul>\n")
+            HtmlDocWriter.list(body, set, entries)
             return
         }
 
         for entry in entries {
             HtmlDocWriter.declaration(body, set, entry, entry.parent == none ? HtmlDocWriter.anchor(entry) : entry.anchor)
         }
+    }
+
+    /// Entries by their names and the first sentences of their comments.
+    static fn list(_ body: TextBuilder, _ set: DocSet, _ entries: DocEntry[:]) {
+        if entries.isEmpty {
+            return
+        }
+
+        body.append("<ul class=\"list\">\n")
+        for entry in entries {
+            body.append("<li><span class=\"kind\">\(Html.escape(entry.kind))</span> <a href=\"\(HtmlDocWriter.href(set, entry))\">\(Html.escape(entry.name))</a> \(HtmlDocWriter.summary(entry.doc))</li>\n")
+        }
+
+        body.append("</ul>\n")
     }
 
     static fn declaration(_ body: TextBuilder, _ set: DocSet, _ entry: DocEntry, _ anchor: String) {
@@ -273,29 +282,6 @@ struct HtmlDocWriter {
         return HtmlDocWriter.isIdentifierStart(c) || (c >= '0' && c <= '9')
     }
 
-    /// Where 'needle' first is in 'haystack', or -1.
-    static fn indexOf(_ haystack: Char[:], _ needle: Char[:]) -> Int {
-        if needle.count > haystack.count {
-            return -1
-        }
-
-        for i in 0...(haystack.count - needle.count) {
-            var found = true
-            for j in 0..<needle.count {
-                if haystack[i + j] != needle[j] {
-                    found = false
-                    break
-                }
-            }
-
-            if found {
-                return i
-            }
-        }
-
-        return -1
-    }
-
     /// An entry's signature, escaped, with each name of a documented type
     /// linked to it.
     static fn signature(_ set: DocSet, _ entry: DocEntry, _ written: String) -> String {
@@ -303,7 +289,7 @@ struct HtmlDocWriter {
         let text = TextBuilder()
         var last = 0
         var i = 0
-        let declared = HtmlDocWriter.indexOf(signature, HtmlDocWriter.chars(" " + entry.name)) + 1
+        let declared = signature.firstRange(of: HtmlDocWriter.chars(" " + entry.name)).map({ $0.lowerBound + 1 }) ?? 0
         while i < signature.count {
             if !HtmlDocWriter.isIdentifierStart(signature[i]) {
                 i += 1

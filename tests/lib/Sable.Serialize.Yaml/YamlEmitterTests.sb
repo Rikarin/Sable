@@ -211,8 +211,7 @@ fn anchorsTagsAndAliases() throws {
     ]
     let text = try Yaml.print(events: wrapped(events))
     assertEqual(text, "&s !!seq\n- &a !!str a\n- *a\n- &m\n  *a : *a\n  &e : !l x\n  ? &q\n    - y\n  : !m\n    y: z\n- &f []\n- {*a : *a, ? : , ? [k] : v}\n- ! t\n- !<tag:x.org,2000:a%20b> t\n- &lit |-\n  t\n")
-    let again = shape(try Yaml.events(text))
-    assertEqual(again, shape(wrapped(events)).replacing("a b>", with: "a%20b>"))
+    assertEqual(shape(try Yaml.events(text)), shape(wrapped(events)))
     assertEqual(try written([.scalar("x", tag: "!a!é{")]), "!a%21%C3%A9%7B x\n")
     assertEqual(try written([.scalar("x", tag: "tag:yaml.org,2002:a%")]), "!!a%25 x\n")
     assertEqual(try written([.mappingStart(tag: "!x"), plain("a"), plain("b"), .mappingEnd()]), "!x\na: b\n")
@@ -349,7 +348,7 @@ struct Maker {
     }
 
     fn tag() -> String? {
-        let tags = ["!", "!x", "tag:yaml.org,2002:str", "tag:e.com,2000:t", "!é!"]
+        let tags = ["!", "!x", "tag:yaml.org,2002:str", "tag:e.com,2000:t", "!é!", "tag:e.com,2000:é %41,"]
         return below(6) == 0 ? tags[below(tags.count)] : none
     }
 
@@ -480,4 +479,39 @@ fn aCharacterYamlDoesNotAllowIsRefusedInAComment(character: String) throws {
     after.documents[0].root["a"]!.trailingComment = "x" + character
     expectThrows(saying: message) { _ = try after.text() }
     expectThrows(saying: message) { _ = try Yaml.print(after.documents[0].root) }
+}
+
+/// A tag the parser would refuse is refused when it is written (#5248).
+@test(arguments: ["int", "", "foo", "\u{e9}:x", "$:?"])
+fn aTagThatIsNoneIsNotWritten(tag: String) throws {
+    let message = "'\(tag)' is no tag: one is a URI, or starts with '!'"
+    for event in [YamlEvent.scalar("a", tag: tag), .sequenceStart(tag: tag), .mappingStart(style: .Flow, tag: tag)] {
+        var events = [event]
+        if event.kind != .Scalar {
+            events.append(event.kind == .SequenceStart ? .sequenceEnd() : .mappingEnd())
+        }
+
+        let error = expectThrows(YamlError.self) { _ = try Yaml.print(events: wrapped(events)) }
+        expect(error?.kind == .Structure && error?.reason == message)
+    }
+
+    let node = try Yaml.parse("a: 1\n")
+    node["a"]!.tag = tag
+    expectThrows(saying: message) { _ = try Yaml.print(node) }
+    let stream = try YamlStream("a: 1\n")
+    stream.documents[0].root["a"]!.tag = tag
+    expectThrows(saying: message) { _ = try stream.text() }
+}
+
+/// A tag of any characters is read back as it was (#5282).
+@test(arguments: [
+    ("tag:x.org,1:café", "!<tag:x.org,1:caf%C3%A9>"), ("tag:x.org,1:a b", "!<tag:x.org,1:a%20b>"), ("tag:x.org,1:a%20b", "!<tag:x.org,1:a%2520b>"),
+    ("tag:x.org,1:a>b[1],!", "!<tag:x.org,1:a%3Eb[1],!>"), ("!café, x", "!caf%C3%A9%2C%20x"), ("!%41", "!%2541"),
+    ("tag:yaml.org,2002:", "!<tag:yaml.org,2002:>"), ("tag:yaml.org,2002:a\u{0}\n", "!!a%00%0A"),
+])
+fn aTagOfAnyCharactersIsReadBack(tag: String, text: String) throws {
+    assertEqual(try written([.scalar("v", tag: tag)]), text + " v\n")
+    assertEqual((try Yaml.parse(text + " v")).tag ?? "", tag)
+    let node = try Yaml.parse("%TAG !e! tag:x.org,1:\n--- !e!caf%C3%A9 v\n")
+    assertEqual((try Yaml.parse(try Yaml.print(node))).tag ?? "", "tag:x.org,1:café")
 }

@@ -912,16 +912,14 @@ public final class YamlParser {
     fn tag() throws(YamlError) -> String {
         let start = at
         if byte(start + 1) == 0x3C {
+            // Its escapes are read as a shorthand's are, so that one that
+            // cannot be written without them is read back as it was.
             var i = start + 2
-            while yamlIsUriChar(byte(i)) {
-                i += 1
-            }
-
+            let whole = try tagText(&i, start, yamlIsUriChar)
             if byte(i) != 0x3E {
                 throw error(i, "\(describe(i)) in a verbatim tag")
             }
 
-            let whole = text(start + 2, i)
             if whole == "!" || !yamlIsWholeTag(whole) {
                 throw error(start, "'\(whole)' is no tag: one is a URI, or starts with '!'")
             }
@@ -944,8 +942,44 @@ public final class YamlParser {
         }
 
         i = suffix
+        let rest = try tagText(&i, start, yamlIsTagChar)
+        if rest.isEmpty {
+            if handle != "!" {
+                throw error(start, "the tag '\(handle)' is a handle with nothing after it")
+            }
+
+            take(i - at)
+            return "!"
+        }
+
+        var lead = ""
+        if let known = tags[handle] {
+            lead = known
+        } else if handle == "!" {
+            lead = "!"
+        } else if handle == "!!" {
+            lead = "tag:yaml.org,2002:"
+        } else {
+            throw error(start, "the tag handle '\(handle)' is not declared: '%TAG \(handle) …' before '---' does")
+        }
+
+        let whole = lead + rest
+        // A prefix that %TAG gave may make a global tag that is no URI, as
+        // '%TAG ! g' does of '!b': it would be written '!<gb>', which does
+        // not read.
+        if !yamlIsWholeTag(whole) {
+            throw error(start, "'\(whole)' is no tag: one is a URI, or starts with '!'")
+        }
+
+        take(i - at)
+        return whole
+    }
+
+    // A tag's characters from there on, its escapes as the bytes they are;
+    // 'start' is where the tag starts.
+    fn tagText(_ i: inout Int, _ start: Int, _ isIn: (U8) -> Bool) throws(YamlError) -> String {
         var written: U8[] = []
-        while yamlIsTagChar(byte(i)) {
+        while isIn(byte(i)) {
             if byte(i) == 0x25 {
                 let high = yamlHexValue(byte(i + 1))
                 let low = yamlHexValue(byte(i + 2))
@@ -961,44 +995,13 @@ public final class YamlParser {
             }
         }
 
-        if written.isEmpty {
-            if handle != "!" {
-                throw error(start, "the tag '\(handle)' is a handle with nothing after it")
-            }
-
-            take(i - at)
-            return "!"
-        }
-
         if Runtime.validateUtf8(bytes: written) >= 0 {
             throw error(start, "a tag that is not UTF-8")
         }
 
-        var lead = ""
-        if let known = tags[handle] {
-            lead = known
-        } else if handle == "!" {
-            lead = "!"
-        } else if handle == "!!" {
-            lead = "tag:yaml.org,2002:"
-        } else {
-            throw error(start, "the tag handle '\(handle)' is not declared: '%TAG \(handle) …' before '---' does")
-        }
-
-        var whole = ""
         unsafe {
-            whole = lead + String.fromUtf8Unchecked(written)
+            return .fromUtf8Unchecked(written)
         }
-
-        // A prefix that %TAG gave may make a global tag that is no URI, as
-        // '%TAG ! g' does of '!b': it would be written '!<gb>', which does
-        // not read.
-        if !yamlIsWholeTag(whole) {
-            throw error(start, "'\(whole)' is no tag: one is a URI, or starts with '!'")
-        }
-
-        take(i - at)
-        return whole
     }
 
     fn aliasNode() throws(YamlError) {

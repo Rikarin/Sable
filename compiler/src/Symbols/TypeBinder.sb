@@ -2038,6 +2038,66 @@ public final class TypeBinder {
         return "a 'where' clause constrains a type parameter, or an associated type of one, and '\(named)' is a type made of one"
     }
 
+    /// Checks each type argument of a type or an alias, of the name given,
+    /// against the parameter it is for: false where one is of the wrong kind,
+    /// or a number the parameter does not hold, and nothing more is asked.
+    fn areFit(
+        _ arguments: TypeSymbol[],
+        for parameters: TypeParameterSymbol[],
+        of name: String,
+        _ substitution: TypeSubstitution,
+        _ equivalence: TypeEquivalence,
+        _ span: TextSpan,
+        open: TypeParameterSymbol[] = []
+    ) -> Bool {
+        for (parameter, argument) in zip(parameters, arguments) where !open.contains(where: { $0 === parameter }) {
+            // A value parameter is given a number, or a value parameter of
+            // the declaration around; a type parameter, a type.
+            let isValue = TypeBinder.isValueParameter(parameter)
+            let givenValue = argument is ValueTypeArgumentSymbol || ((argument as? TypeParameterSymbol)?.isValue ?? false)
+            if isValue != givenValue {
+                diagnosticBag.error(
+                    .ERR_ValueGenericArgument,
+                    span,
+                    isValue
+                    ? "'\(name)' takes a whole number for '\(parameter.name)', and '\(argument.toDisplayString())' is a type"
+                    : "'\(name)' takes a type for '\(parameter.name)', and '\(argument.toDisplayString())' is a value"
+                )
+                return false
+            }
+
+            if isValue {
+                if let refusal = valueRefusal(parameter, argument, name) {
+                    diagnosticBag.error(.ERR_ValueGenericArgument, span, refusal)
+                    return false
+                }
+
+                continue
+            }
+
+            if let refusal = Copyability.refusal(parameter, argument, name, in: equivalence) {
+                diagnosticBag.error(.ERR_NoncopyableTypeArgument, span, refusal)
+            }
+
+            for constraint in parameter.constraints where !open.contains(where: { TypeSubstitution.mentions(constraint, $0) }) {
+                if Conversions.conforms(argument, substitution.apply(constraint), equivalence) {
+                    continue
+                }
+
+                diagnosticBag.error(
+                    .ERR_DoesNotConform,
+                    span,
+                    "'\(argument.toDisplayString())' does not conform to "
+                    + "'\(constraint.toDisplayString())', which "
+                    + "'\(name)' requires of "
+                    + "'\(parameter.name)'\(Conversions.because(argument, substitution.apply(constraint), equivalence))"
+                )
+            }
+        }
+
+        return true
+    }
+
     /// Checks that a constructed type's arguments meet the declaration's
     /// constraints and its 'where' clause, as understood inside 'context'.
     ///
@@ -2070,59 +2130,8 @@ public final class TypeBinder {
         let substitution = TypeSubstitution(map)
         let equivalence = TypeEquivalence.forSymbol(context)
 
-        i = 0
-        while i < arguments.count && i < definition.typeParameters.count {
-            // A value parameter is given a number, or a value parameter of
-            // the declaration around; a type parameter, a type.
-            let parameter = definition.typeParameters[i]
-            if open.contains(where: { $0 === parameter }) {
-                i += 1
-                continue
-            }
-
-            let isValue = TypeBinder.isValueParameter(parameter)
-            let givenValue = arguments[i] is ValueTypeArgumentSymbol || ((arguments[i] as? TypeParameterSymbol)?.isValue ?? false)
-            if isValue != givenValue {
-                diagnosticBag.error(
-                    .ERR_ValueGenericArgument,
-                    span,
-                    isValue
-                    ? "'\(definition.name)' takes a whole number for '\(parameter.name)', and '\(arguments[i].toDisplayString())' is a type"
-                    : "'\(definition.name)' takes a type for '\(parameter.name)', and '\(arguments[i].toDisplayString())' is a value"
-                )
-                return
-            }
-
-            if isValue {
-                if let refusal = valueRefusal(parameter, arguments[i], definition.name) {
-                    diagnosticBag.error(.ERR_ValueGenericArgument, span, refusal)
-                    return
-                }
-
-                i += 1
-                continue
-            }
-
-            if let refusal = Copyability.refusal(parameter, arguments[i], definition.name, in: equivalence) {
-                diagnosticBag.error(.ERR_NoncopyableTypeArgument, span, refusal)
-            }
-
-            for constraint in parameter.constraints where !open.contains(where: { TypeSubstitution.mentions(constraint, $0) }) {
-                if Conversions.conforms(arguments[i], substitution.apply(constraint), equivalence) {
-                    continue
-                }
-
-                diagnosticBag.error(
-                    .ERR_DoesNotConform,
-                    span,
-                    "'\(arguments[i].toDisplayString())' does not conform to "
-                    + "'\(constraint.toDisplayString())', which "
-                    + "'\(definition.name)' requires of "
-                    + "'\(parameter.name)'\(Conversions.because(arguments[i], substitution.apply(constraint), equivalence))"
-                )
-            }
-
-            i += 1
+        if !areFit(arguments, for: definition.typeParameters, of: definition.name, substitution, equivalence, span, open: open) {
+            return
         }
 
         // What is asked of several is asked once all are known.
@@ -2983,28 +2992,31 @@ public final class TypeBinder {
 
         let substitution = TypeSubstitution(map)
 
-        // Resolving the target binds the parameters' constraints,
-        // which each argument must meet: 'Channel<T: Sendable>'.
+        // Resolving the target binds the parameters' constraints, which each
+        // argument must meet: 'Channel<T: Sendable>'. What the arguments are
+        // and conform to may bind later than this.
         let aliased = aliasSymbol.aliasedType
-        if !arguments.contains(where: { TypeSubstitution.containsError($0) }) {
-            let equivalence = TypeEquivalence.forSymbol(context)
-            for i in 0..<arguments.count {
-                for constraint in aliasSymbol.typeParameters[i].constraints {
-                    if !Conversions.conforms(arguments[i], substitution.apply(constraint), equivalence) {
-                        diagnosticBag.error(
-                            .ERR_DoesNotConform,
-                            span,
-                            "'\(arguments[i].toDisplayString())' does not conform to '\(constraint.toDisplayString())', "
-                            + "which '\(aliasSymbol.name)' requires of '\(aliasSymbol.typeParameters[i].name)'"
-                            + Conversions.because(arguments[i], substitution.apply(constraint), equivalence)
-                        )
-                    }
+        deferLate(
+            about: context,
+            {
+                if arguments.contains(where: { TypeSubstitution.containsError($0) }) {
+                    return
                 }
-            }
-        }
 
-        // What a type conforms to may bind later than this.
-        deferLate(about: context, { self.checkUnions(aliasSymbol, substitution, span, context) })
+                let equivalence = TypeEquivalence.forSymbol(context)
+                if !self.areFit(arguments, for: aliasSymbol.typeParameters, of: aliasSymbol.name, substitution, equivalence, span) {
+                    return
+                }
+
+                if let refusal = self.sizeRefusal(aliasSymbol, substitution) {
+                    self.diagnosticBag.error(.ERR_ArrayCapacity, span, refusal)
+                    return
+                }
+
+                self.checkUnions(aliasSymbol, substitution, span, context)
+            }
+        )
+
         return substitution.apply(aliased)
     }
 

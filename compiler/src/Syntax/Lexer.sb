@@ -1,12 +1,9 @@
 module Compiler.Syntax
 
-// src/Sable.Syntax/Lexer.cs, spec/lexical.md: text into tokens with all
-// their trivia, so that the tokens give the text back.
+// spec/lexical.md: text into tokens with all their trivia, so that the tokens
+// give the text back.
 //
-// The C# lexer reads UTF-16 and this one UTF-8, so positions here are
-// bytes; where C# steps over one char this steps over one scalar, and its
-// spans cover the same characters; C# reads a surrogate pair as one
-// character, as this reads a scalar.
+// The text is UTF-8, so positions are bytes, and a character is a scalar.
 
 import Sable.Diagnostics
 import Sable.Syntax
@@ -114,8 +111,16 @@ public final class Lexer {
 
     var conditionals: BranchState[] = []
 
-    /// Where the '#if' of each open conditional is.
-    var openedAt: TextSpan[] = []
+    /// Where the '#if' of each open conditional is, and whether its '#else'
+    /// was read.
+    var opened: (at: TextSpan, hasElse: Bool)[] = []
+
+    /// The last run of '#' that begins no raw string: none of it is asked
+    /// again (#2799).
+    var plainHashes: Range<Int> = 0..<0
+
+    /// How many '#' were looked at for the quote after them, for the tests.
+    var hashesRead: Int = 0
 
     /// Where the argument of the directive being read starts.
     var directiveArgument: Int = 0
@@ -219,8 +224,8 @@ public final class Lexer {
     /// Reports each conditional left open at the end of the file, at its
     /// '#if'.
     public fn reportUnterminatedConditionals() {
-        for span in openedAt {
-            report(.ERR_UnterminatedConditional, span, "this '#if' is never closed with '#endif'")
+        for conditional in opened {
+            report(.ERR_UnterminatedConditional, conditional.at, "this '#if' is never closed with '#endif'")
         }
     }
 
@@ -567,12 +572,22 @@ public final class Lexer {
     }
 
     fn isRawStringStart() -> Bool {
+        if plainHashes.contains(position) {
+            return false
+        }
+
         var i = position
         while i < length && bytes[i] == 0x23 {
             i += 1
         }
 
-        return i < length && bytes[i] == 0x22
+        hashesRead += i - position
+        if i < length && bytes[i] == 0x22 {
+            return true
+        }
+
+        plainHashes = position..<i
+        return false
     }
 
     fn scanIdentifierOrKeyword() -> Scanned {
@@ -638,7 +653,9 @@ public final class Lexer {
             return Scanned(.IdentifierToken)
         }
 
-        let content = textBetween(contentStart, position)
+        // Compared in NFC, as a name without the backticks is.
+        let written = textBetween(contentStart, position)
+        let content = isTriviallyNfc(contentStart, position) ? written : written.normalized(.NFC)
         position += 1
         if content.isEmpty {
             report(.ERR_EmptyEscapedIdentifier, TextSpan(from: start, to: position), "escaped identifier cannot be empty")
@@ -685,7 +702,7 @@ public final class Lexer {
                 position += 1
             }
 
-            if Lexer.isDigit(current) {
+            if isDigitRunAhead() {
                 isFloat = true
                 scanDigitRun(10)
             } else {
@@ -695,23 +712,21 @@ public final class Lexer {
 
         let literal = textBetween(start, position)
         let span = TextSpan(from: start, to: position)
-        checkUnderscores(literal, span)
+        checkUnderscores(literal, span, 10)
         checkNoTrailingDigits(start, 10)
-        let cleaned = Lexer.withoutUnderscores(literal)
-
         if isFloat {
-            do {
-                return Scanned(.FloatLiteralToken, .Float(try F64.parse(cleaned)))
-            } catch {
+            guard let value = FloatFormat.F64.nearest(literal: literal) else {
                 report(.ERR_InvalidFloatLiteral, span, "'\(literal)' is not a valid floating-point literal")
                 return Scanned(.FloatLiteralToken, .Float(0.0))
             }
+
+            return Scanned(.FloatLiteralToken, .Float(value))
         }
 
         // A literal is a U64 when it fits one and a U128 when only the
         // 128-bit types hold it; both are an integer here.
         var value: U128 = 0
-        for byte in cleaned.utf8 {
+        for byte in Lexer.withoutUnderscores(literal).utf8 {
             let digit = U128(byte - 0x30)
             if value > (U128.max - digit) / 10 {
                 report(.ERR_IntegerLiteralOverflow, span, "integer literal '\(literal)' does not fit in 128 bits")
@@ -730,12 +745,12 @@ public final class Lexer {
         scanDigitRun(radix)
         let span = TextSpan(from: start, to: position)
         let digits = textBetween(digitsStart, position)
-        if digits.isEmpty {
+        if digits.utf8.allSatisfy({ $0 == 0x5F }) {
             report(.ERR_NumericLiteralNoDigits, span, "expected at least one base-\(radix) digit after '\(textBetween(start, digitsStart))'")
             return Scanned(.IntegerLiteralToken, .Integer(0))
         }
 
-        checkUnderscores(textBetween(start, position), span)
+        checkUnderscores(textBetween(start, position), span, radix)
         checkNoTrailingDigits(start, radix)
         return Scanned(.IntegerLiteralToken, .Integer(parseRadix(digits, radix, span)))
     }
@@ -766,8 +781,9 @@ public final class Lexer {
         scanDigitRun(16)
         let intDigits = textBetween(digitsStart, position)
         var isFloat = false
+        var hasExponent = false
 
-        if current == 0x2E && Lexer.isRadixDigit(next, 16) {
+        if isHexFractionAhead() {
             isFloat = true
             position += 1
             scanDigitRun(16)
@@ -780,9 +796,9 @@ public final class Lexer {
                 position += 1
             }
 
-            let expStart = position
+            hasExponent = isDigitRunAhead()
             scanDigitRun(10)
-            if position == expStart {
+            if !hasExponent {
                 report(.ERR_HexFloatNeedsExponent, TextSpan(from: start, to: position), "hexadecimal floating-point literal requires digits after 'p'")
             }
         } else if isFloat {
@@ -791,7 +807,7 @@ public final class Lexer {
 
         let span = TextSpan(from: start, to: position)
         let literal = textBetween(start, position)
-        checkUnderscores(literal, span)
+        checkUnderscores(literal, span, 16)
 
         // A hexadecimal float needs a digit before its point as well as
         // after it, and underscores are no digits.
@@ -802,10 +818,41 @@ public final class Lexer {
 
         checkNoTrailingDigits(start, 16)
         if isFloat {
-            return Scanned(.FloatLiteralToken, .Float(parseHexFloat(literal, span)))
+            // Its missing exponent was said.
+            return Scanned(.FloatLiteralToken, .Float(hasExponent ? parseHexFloat(literal, span) : 0.0))
         }
 
         return Scanned(.IntegerLiteralToken, .Integer(parseRadix(intDigits, 16, span)))
+    }
+
+    /// Whether the '.' here starts a hexadecimal literal's fraction: digits
+    /// with a binary exponent after them, or a decimal digit, which starts no
+    /// name. 'byteSwapped' is a member (spec/lexical.md §6).
+    fn isHexFractionAhead() -> Bool {
+        if current != 0x2E || !Lexer.isRadixDigit(next, 16) {
+            return false
+        }
+
+        if Lexer.isDigit(next) {
+            return true
+        }
+
+        var i = position + 1
+        while i < length && (bytes[i] == 0x5F || Lexer.isRadixDigit(bytes[i], 16)) {
+            i += 1
+        }
+
+        if i >= length || bytes[i] != 0x70 && bytes[i] != 0x50 {
+            return false
+        }
+
+        // A 'p' with no exponent is a letter of a name, 'cap'.
+        i += 1
+        if i < length && (bytes[i] == 0x2B || bytes[i] == 0x2D) {
+            i += 1
+        }
+
+        return i < length && Lexer.isDigit(bytes[i])
     }
 
     fn scanDigitRun(_ radix: Int) {
@@ -814,41 +861,59 @@ public final class Lexer {
         }
     }
 
-    fn checkUnderscores(_ literal: String, _ span: TextSpan) {
-        let digits = literal.utf8
-        if !digits.isEmpty && digits[digits.count - 1] == 0x5F {
-            report(.ERR_TrailingUnderscoreInNumber, span, "numeric literal may not end with '_'")
+    /// Whether digits follow, a '_' before them or not, which is an error
+    /// said of the whole literal (checkUnderscores).
+    fn isDigitRunAhead() -> Bool {
+        var i = position
+        while i < length && bytes[i] == 0x5F {
+            i += 1
         }
 
-        // "Underscores are separators and may not lead" (spec/lexical.md §6).
-        if Lexer.leadsWithUnderscore(literal) {
-            report(.ERR_LeadingUnderscoreInNumber, span, "'_' is a separator in a numeric literal, so it may not lead a digit run")
-        }
+        return i < length && Lexer.isDigit(bytes[i])
     }
 
-    static fn leadsWithUnderscore(_ literal: String) -> Bool {
+    /// Holds each run of digits of a literal, the whole part, the fraction
+    /// and the exponent, to the one rule there is: a '_' stands between two
+    /// digits (spec/lexical.md §6). A run with no digit is another error's.
+    fn checkUnderscores(_ literal: String, _ span: TextSpan, _ radix: Int) {
         let digits = literal.utf8
-        let count = digits.count
+        if !digits.contains(0x5F) {
+            return
+        }
+
+        var (leads, ends, doubled) = (false, false, false)
         // '0x', '0o' and '0b' are the prefix, not a run of digits.
-        var start = 0
-        if count > 1 && digits[0] == 0x30 {
-            let p = digits[1]
-            if p == 0x78 || p == 0x58 || p == 0x6F || p == 0x4F || p == 0x62 || p == 0x42 {
-                start = 2
+        var start = radix == 10 ? 0 : 2
+        while start < digits.count {
+            var end = start
+            var hasDigit = false
+            while end < digits.count && (digits[end] == 0x5F || Lexer.isRadixDigit(digits[end], radix)) {
+                hasDigit = hasDigit || digits[end] != 0x5F
+                end += 1
             }
+
+            if hasDigit {
+                leads = leads || digits[start] == 0x5F
+                ends = ends || digits[end - 1] == 0x5F
+                for i in start + 1..<end where digits[i] == 0x5F && digits[i - 1] == 0x5F {
+                    doubled = true
+                }
+            }
+
+            start = end + 1
         }
 
-        for i in start..<count {
-            if digits[i] != 0x5F {
-                continue
-            }
-
-            if i == start || !Lexer.isRadixDigit(digits[i - 1], 16) {
-                return true
-            }
+        if leads {
+            report(.ERR_MisplacedUnderscoreInNumber, span, "'_' is a separator in a numeric literal, so it may not lead a digit run")
         }
 
-        return false
+        if doubled {
+            report(.ERR_MisplacedUnderscoreInNumber, span, "'_' is a separator in a numeric literal, so only one may stand between two digits")
+        }
+
+        if ends {
+            report(.ERR_TrailingUnderscoreInNumber, span, "'_' is a separator in a numeric literal, so it may not end a digit run")
+        }
     }
 
     fn parseRadix(_ digits: String, _ radix: Int, _ span: TextSpan) -> U128 {
@@ -876,111 +941,55 @@ public final class Lexer {
         return value
     }
 
-    /// A hexadecimal float, rounded once: as many digits as 64 bits hold,
-    /// and whether any after them is not zero, times two to the exponent
-    /// less four for each digit after the point.
+    /// A hexadecimal float, rounded once.
     fn parseHexFloat(_ literal: String, _ span: TextSpan) -> F64 {
-        let all = Lexer.withoutUnderscores(literal).utf8Bytes()
-        var digits: U8[] = []
-        var i = 2
+        guard let value = FloatFormat.F64.nearest(literal: literal) else {
+            report(.ERR_InvalidFloatLiteral, span, "'\(literal)' has an invalid binary exponent")
+            return 0.0
+        }
+
+        return value
+    }
+
+    /// The number a hexadecimal literal with no '_' in it is, a float or
+    /// not: as many digits as 64 bits hold, two to what they are times, and
+    /// whether any digit after them is not zero. None where its exponent is
+    /// in no Int32.
+    static fn hexFloatParts(_ literal: String) -> (mantissa: U64, exponent: Int, sticky: Bool)? {
+        let all = literal.utf8Bytes()
+        var mantissa: U64 = 0
         var exponent = 0
-        var dot = -1
+        var sticky = false
+        var hasPoint = false
+        var i = 2
         while i < all.count && all[i] != 0x70 && all[i] != 0x50 {
-            if all[i] == 0x2E && dot < 0 {
-                dot = digits.count
+            if all[i] == 0x2E {
+                hasPoint = true
             } else {
-                digits.append(all[i])
+                // A digit left out is four places more, one after the point
+                // that is kept four fewer.
+                let digit = U64(Lexer.hexValue(all[i]))
+                if mantissa >> 60 == 0 {
+                    mantissa = mantissa << 4 | digit
+                    exponent -= hasPoint ? 4 : 0
+                } else {
+                    sticky = sticky || digit != 0
+                    exponent += hasPoint ? 0 : 4
+                }
             }
 
             i += 1
         }
 
         if i < all.count {
-            // int.TryParse with a leading sign: digits, in the range of an Int32.
-            var j = i + 1
-            var negative = false
-            if j < all.count && (all[j] == 0x2B || all[j] == 0x2D) {
-                negative = all[j] == 0x2D
-                j += 1
+            guard let power = try? I32.parse(String.fromUtf8Lossy(all[i + 1..<all.count])) else {
+                return none
             }
 
-            var magnitude = 0
-            var valid = j < all.count
-            while j < all.count && valid {
-                magnitude = magnitude * 10 + Int(all[j] - 0x30)
-                if magnitude > 2147483648 || (!negative && magnitude > 2147483647) {
-                    valid = false
-                }
-
-                j += 1
-            }
-
-            if !valid {
-                report(.ERR_InvalidFloatLiteral, span, "'\(literal)' has an invalid binary exponent")
-                return 0.0
-            }
-
-            exponent = negative ? -magnitude : magnitude
+            exponent += Int(power)
         }
 
-        let fractionDigits = dot < 0 ? 0 : digits.count - dot
-        var mantissa: U64 = 0
-        var dropped = 0
-        var sticky = false
-        for c in digits {
-            if !Lexer.isRadixDigit(c, 16) {
-                report(.ERR_InvalidFloatLiteral, span, "'\(literal)' is not a valid hexadecimal floating-point literal")
-                return 0.0
-            }
-
-            let digit = U64(Lexer.hexValue(c))
-            if mantissa >> 60 == 0 {
-                mantissa = mantissa << 4 | digit
-            } else {
-                dropped += 1
-                sticky = sticky || digit != 0
-            }
-        }
-
-        return Lexer.nearest(mantissa, exponent: exponent + 4 * (dropped - fractionDigits), sticky: sticky)
-    }
-
-    /// The nearest float to a number times two to a power, of two as near
-    /// the even one. 'sticky' says it is a little more than that: by less
-    /// than one of its last place.
-    static fn nearest(_ mantissa: U64, exponent: Int, sticky: Bool) -> F64 {
-        if mantissa == 0 {
-            return 0.0
-        }
-
-        let bits = 64 - Int(mantissa.leadingZeroCount)
-        if exponent + bits - 1 > 1023 {
-            return .infinity
-        }
-
-        // Two to this is the last place of a float this large, no smaller
-        // than the least subnormal one.
-        let place = exponent + bits - 53 > -1074 ? exponent + bits - 53 : -1074
-        let shift = place - exponent
-        if shift > 64 {
-            return 0.0
-        }
-
-        var rounded: U64 = 0
-        if shift <= 0 {
-            rounded = mantissa << U64(-shift)
-        } else {
-            let half = U64(1) << U64(shift - 1)
-            let rest = shift == 64 ? mantissa : mantissa & ((U64(1) << U64(shift)) - 1)
-            rounded = shift == 64 ? 0 : mantissa >> U64(shift)
-            if rest > half || rest == half && (sticky || (rounded & 1) == 1) {
-                rounded += 1
-            }
-        }
-
-        // The leading bit adds one to the exponent it is kept with, and one
-        // rounded up to two goes on to the next: past the last, infinity.
-        return .fromBits((U64(place + 1074) << 52) + rounded)
+        return (mantissa: mantissa, exponent: exponent, sticky: sticky)
     }
 
     // ---- Characters and strings -------------------------------------------
@@ -991,7 +1000,9 @@ public final class Lexer {
         let builder = TextBuilder()
         let reported = diagnostics.count
         while !atEnd && current != 0x27 && current != 0x0A && current != 0x0D {
-            if current == 0x5C {
+            if isBackslashAtLineEnd() {
+                position += 1
+            } else if current == 0x5C {
                 scanEscape(builder)
             } else {
                 appendScalar(builder)
@@ -1032,6 +1043,12 @@ public final class Lexer {
         position += c.utf8Length
     }
 
+    /// Whether a '\' is the last of its line or of the text: there is no
+    /// escape there, and the literal it is in does not go on past it.
+    fn isBackslashAtLineEnd() -> Bool {
+        return current == 0x5C && (position + 1 >= length || next == 0x0A || next == 0x0D)
+    }
+
     /// One escape, its cooked value appended.
     fn scanEscape(_ builder: TextBuilder) {
         let start = position
@@ -1061,9 +1078,8 @@ public final class Lexer {
             return
         } else {
             let other = scalarAt(position)
-            // A control character in it is shown as the escape it has, and a
-            // line's end in words, as '\n' would be an escape there is.
-            let message = other == '\n' || other == '\r' ? "unrecognized escape sequence: '\\' at the end of a line" : "unrecognized escape sequence '\\\(String(other.debugDescription().dropFirst(1).dropLast(1)))'"
+            // A control character in it is shown as the escape it has.
+            let message = "unrecognized escape sequence '\\\(String(other.debugDescription().dropFirst(1).dropLast(1)))'"
             report(.ERR_InvalidEscapeSequence, TextSpan(from: start, to: position + other.utf8Length), message)
             builder.append(other)
             position += other.utf8Length
@@ -1106,7 +1122,7 @@ public final class Lexer {
         }
 
         guard let rune = Char.fromCodePoint(value: scalar) else {
-            report(.ERR_UnicodeScalarOutOfRange, span, "U+\(Lexer.hex(scalar, 1)) is not a valid Unicode scalar value")
+            report(.ERR_UnicodeScalarOutOfRange, span, "U+\(scalar:X) is not a valid Unicode scalar value")
             return
         }
 
@@ -1136,6 +1152,11 @@ public final class Lexer {
                 flushLiteral(&parts, builder, rawStart)
                 scanInterpolation(&parts)
                 rawStart = position
+                continue
+            }
+
+            if isBackslashAtLineEnd() {
+                position += 1
                 continue
             }
 
@@ -1584,7 +1605,7 @@ public final class Lexer {
     fn skipNestedChar() {
         position += 1
         while !atEnd && current != 0x27 && current != 0x0A && current != 0x0D {
-            position += current == 0x5C ? 2 : 1
+            position += current == 0x5C && !isBackslashAtLineEnd() ? 2 : 1
         }
 
         position = position < length ? position : length
@@ -1687,7 +1708,7 @@ public final class Lexer {
         let c = scalarAt(at)
         position = at + c.utf8Length
         let category = c.generalCategory
-        let message = category == .Control || category == .Format ? "unexpected character U+\(Lexer.hex(c.codePoint, 4))" : "unexpected character '\(c)' (U+\(Lexer.hex(c.codePoint, 4)))"
+        let message = category == .Control || category == .Format ? "unexpected character U+\(c.codePoint:04X)" : "unexpected character '\(c)' (U+\(c.codePoint:04X))"
         report(.ERR_UnexpectedCharacter, TextSpan(from: at, to: position), message)
         return .BadToken
     }
@@ -1887,7 +1908,7 @@ public final class Lexer {
         }
 
         let next = tokens[i + 1]
-        if !Lexer.hasNewLine(tokens[i].trailingTrivia) && !Lexer.hasNewLine(next.leadingTrivia) {
+        if !GreenNode.hasNewLine(tokens[i].trailingTrivia) && !GreenNode.hasNewLine(next.leadingTrivia) {
             return false
         }
 
@@ -1936,16 +1957,6 @@ public final class Lexer {
         // starts a statement of its own, so it continues only the
         // 'repeat { }' its '}' closes.
         return !(SyntaxFacts.continuesStatement(next) && (next != .WhileKeyword || kind == .CloseBraceToken))
-    }
-
-    static fn hasNewLine(_ trivia: GreenNode[:]) -> Bool {
-        for piece in trivia {
-            if piece.kind == SableKind.NewLineTrivia.raw {
-                return true
-            }
-        }
-
-        return false
     }
 
     // ---- Conditional compilation (spec/lexical.md §9) ---------------------
@@ -2032,7 +2043,7 @@ public final class Lexer {
             directiveArgument += scalarAt(directiveArgument).utf8Length
         }
 
-        let argument = Lexer.trimmed(textBetween(argumentStart, position))
+        let argument = textBetween(argumentStart, position).trimmed()
         applyDirective(name, argument, TextSpan(from: start, to: position))
         sawDirective = true
         builder.append(trivia(.DirectiveTrivia, start))
@@ -2045,7 +2056,7 @@ public final class Lexer {
         }
 
         if name == "if" {
-            openedAt.append(TextSpan(start: span.start, length: 3))
+            opened.append((at: TextSpan(start: span.start, length: 3), hasElse: false))
             conditionals.append(.Skipping)
             if isEnclosingActive {
                 conditionals[conditionals.count - 1] = evaluateCondition(argument, span) ? .Taking : .Skipping
@@ -2053,7 +2064,7 @@ public final class Lexer {
                 conditionals[conditionals.count - 1] = .Done
             }
         } else if name == "elseif" {
-            if !requireOpenConditional("#elseif", span) {
+            if !requireOpenConditional("#elseif", span) || !requireNoElse("#elseif", span) {
                 return
             }
 
@@ -2072,6 +2083,10 @@ public final class Lexer {
                 return
             }
 
+            if !requireNoElse("#else", span) {
+                return
+            }
+
             // '#else if c' is read as the '#elseif c' it is meant as.
             if let condition = Lexer.conditionAfterIf(argument) {
                 let written = TextSpan(from: span.start, to: directiveArgument + 2)
@@ -2084,6 +2099,7 @@ public final class Lexer {
             }
 
             reportTextAfter("#else", argument)
+            opened[opened.count - 1].hasElse = true
             let state = conditionals[conditionals.count - 1]
             conditionals[conditionals.count - 1] = state == .Skipping && isEnclosingActive && (options.takenBranches?.contains(span.start) ?? true) ? .Taking : .Done
         } else if name == "endif" {
@@ -2093,14 +2109,14 @@ public final class Lexer {
 
             reportTextAfter("#endif", argument)
             conditionals.removeLast()
-            openedAt.removeLast()
+            opened.removeLast()
         } else if name == "error" {
-            if isActive {
-                report(.ERR_UserError, span, Lexer.directiveMessage(argument))
+            if isActive, let message = directiveMessage("#error", argument, span) {
+                report(.ERR_UserError, span, message)
             }
         } else if name == "warning" {
-            if isActive {
-                warning(.WRN_UserWarning, span, Lexer.directiveMessage(argument))
+            if isActive, let message = directiveMessage("#warning", argument, span) {
+                warning(.WRN_UserWarning, span, message)
             }
         } else {
             report(.ERR_UnknownDirective, span, "unknown directive '#\(name)'")
@@ -2113,7 +2129,7 @@ public final class Lexer {
             return none
         }
 
-        return trimmed(slice(argument, 2, argument.utf8Count))
+        return slice(argument, 2, argument.utf8Count).trimmed()
     }
 
     /// Says that what follows '#else' or '#endif' is not read, unless it is
@@ -2144,6 +2160,18 @@ public final class Lexer {
         return false
     }
 
+    /// Reports a branch after the '#else' of its '#if', which nothing would
+    /// ever take: whether there was no '#else'.
+    fn requireNoElse(_ directive: String, _ span: TextSpan) -> Bool {
+        if !opened[opened.count - 1].hasElse {
+            return true
+        }
+
+        report(.ERR_UnmatchedDirective, span, "'\(directive)' after the '#else' of its '#if' is never taken: '#else' is the last branch")
+        conditionals[conditionals.count - 1] = .Done
+        return false
+    }
+
     fn evaluateCondition(_ condition: String, _ span: TextSpan) -> Bool {
         if let taken = options.takenBranches {
             return taken.contains(span.start)
@@ -2167,17 +2195,35 @@ public final class Lexer {
         }
     }
 
-    /// The message of '#error' or '#warning', out of its '("…")'.
-    static fn directiveMessage(_ argument: String) -> String {
-        var message = Lexer.trimmed(argument)
-        let count = message.utf8Count
-        if count >= 2 && message.utf8[0] == 0x28 && message.utf8[count - 1] == 0x29 {
-            message = Lexer.trimmed(Lexer.slice(message, 1, count - 1))
+    /// The message of '#error' or '#warning': the one string literal in the
+    /// parentheses after it, which comments alone may follow. None, with an
+    /// error, where that is not what is there.
+    fn directiveMessage(_ directive: String, _ argument: String, _ span: TextSpan) -> String? {
+        var rest = DirectiveCondition(argument, options)
+        let isOpen = rest.matches("(")
+        rest.skipWhitespace()
+        let literalAt = rest.position
+        let lexer = Lexer(argument, options, start: literalAt)
+        let scanned = lexer.scanToken()
+        rest.position = lexer.position
+        let isClosed = !isOpen || rest.matches(")")
+        guard scanned.kind == .StringLiteralToken || scanned.kind == .RawStringLiteralToken, case .Text(let message)? = scanned.value, isOpen, isClosed, rest.atEnd(), !rest.unterminatedComment else {
+            var diagnostic = SableDiagnostic.error(.ERR_DirectiveMessage, span, "'\(directive)' takes its message as one string literal in parentheses: '\(directive)(\"...\")'")
+            // A string alone wants the parentheses only.
+            if !isOpen && literalAt == 0 && lexer.diagnostics.isEmpty && scanned.value != none && rest.atEnd() && !rest.unterminatedComment {
+                diagnostic.fixes = [DiagnosticFix("Put it in parentheses", [
+                    TextChange(TextSpan(from: span.start + directive.utf8Count, to: directiveArgument), "("),
+                    TextChange(TextSpan(start: directiveArgument + lexer.position, length: 0), ")"),
+                ])]
+            }
+
+            diagnostics.append(diagnostic)
+            return none
         }
 
-        let length = message.utf8Count
-        if length >= 2 && message.utf8[0] == 0x22 && message.utf8[length - 1] == 0x22 {
-            message = Lexer.slice(message, 1, length - 1)
+        // What is wrong in the string is said where it is.
+        for problem in lexer.diagnostics {
+            report(problem.code, TextSpan(start: directiveArgument + problem.span.start, length: problem.span.length), problem.message)
         }
 
         return message.isEmpty ? "(no message)" : message
@@ -2250,20 +2296,6 @@ public final class Lexer {
         return "\(Char.fromCodePoint(value: Int(c))!)"
     }
 
-    /// The number in upper-case hexadecimal, at least so many digits.
-    public static fn hex(_ value: Int, _ digits: Int) -> String {
-        let alphabet = "0123456789ABCDEF".utf8Bytes()
-        var kept: U8[] = []
-        var v = value
-        while v > 0 || kept.count < digits {
-            kept.append(alphabet[v % 16])
-            v /= 16
-        }
-
-        kept.reverse()
-        return .fromUtf8Lossy(kept)
-    }
-
     static fn withoutUnderscores(_ text: String) -> String {
         if !text.utf8.contains(0x5F) {
             return text
@@ -2277,46 +2309,5 @@ public final class Lexer {
         }
 
         return .fromUtf8Lossy(kept)
-    }
-
-    /// White space as .NET's char.IsWhiteSpace has it: Unicode's
-    /// White_Space.
-    public static fn isWhiteSpace(_ c: Char) -> Bool {
-        return c.isWhitespace
-    }
-
-    /// The text without white space at either end, as .NET's Trim().
-    public static fn trimmed(_ text: String) -> String {
-        var start = 0
-        var end = text.utf8Count
-        while start < end {
-            let c = Lexer.scalar(text, start)
-            if !c.isWhitespace {
-                break
-            }
-
-            start += c.utf8Length
-        }
-
-        while end > start {
-            var i = end - 1
-            while i > start && (text.utf8[i] & 0xC0) == 0x80 {
-                i -= 1
-            }
-
-            if !Lexer.scalar(text, i).isWhitespace {
-                break
-            }
-
-            end = i
-        }
-
-        return Lexer.slice(text, start, end)
-    }
-
-    /// Whether two names are the same, ignoring the case of ASCII letters,
-    /// as the target's names are compared.
-    public static fn equalsIgnoringCase(_ a: String, _ b: String) -> Bool {
-        return a.lowercased() == b.lowercased()
     }
 }

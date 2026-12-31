@@ -1,8 +1,7 @@
 module Compiler.CodeGen
 
-// src/Sable.CodeGen/AtomicDirectory.cs: a directory of build products that
-// is there whole or not at all. The C#'s Guid in a temporary name is a
-// UUID here.
+// A directory of build products that is there whole or not at all. A temporary
+// name holds a UUID.
 
 import Sable.Concurrency
 import Sable.IO
@@ -33,6 +32,21 @@ public struct AtomicDirectory {
     /// What every temporary directory's name has in it, so that one an
     /// interrupted build left behind can be told apart and collected.
     public static var temporaryMarker: String => ".tmp-"
+
+    /// Which processes a process's number is one of, as a temporary
+    /// directory's name says it: this system's, and on Linux those of this
+    /// container, which has numbers of its own. The user's cache may be
+    /// shared with another machine, or with another container (#2322).
+    static let machine: String = AtomicDirectory.thisMachine()
+
+    static fn thisMachine() -> String {
+        var text = Platform.hostName
+        if let started = try? File.read("/proc/sys/kernel/random/boot_id"), let space = try? File.readLink("/proc/self/ns/pid") {
+            text += "\n\(started)\n\(space)"
+        }
+
+        return CacheKey.checksum(text).slice(from: 0, to: 12)
+    }
 
     /// 'directory' as it is when it is there; otherwise made by 'make' in a
     /// new, empty temporary directory and renamed into place when it
@@ -106,20 +120,22 @@ public struct AtomicDirectory {
         }
 
         let unique = "\(UUID.random())".replacing("-", with: "")
-        return trimmed + "\(AtomicDirectory.temporaryMarker)\(Process.id())-\(unique)"
+        return trimmed + "\(AtomicDirectory.temporaryMarker)\(Process.id())-\(AtomicDirectory.machine)-\(unique)"
     }
 
     /// Whether 'path' has a temporary's name, which nothing will rename
     /// into place any more: the process that made it is gone, or was last
     /// at it more than a day before 'now' (its identifier may be another
-    /// process's by then). Where processes cannot be listed, the day alone
-    /// says so.
+    /// process's by then). Where processes cannot be listed, and of another
+    /// machine's or container's, whose number says nothing here, the day
+    /// alone says so.
     public static fn isAbandoned(_ path: String, _ now: UtcDateTime) -> Bool {
         guard let (_, made) = Path.fileName(path).splitLastOnce(AtomicDirectory.temporaryMarker) else {
             return false
         }
 
-        if let (process, _) = made.splitOnce("-"), let id = try? Int.parse(process) {
+        let parts = made.split("-")
+        if parts.count == 3 && parts[1] == AtomicDirectory.machine, let id = try? Int.parse(parts[0]) {
             do {
                 if try Process.find(id: id) == none {
                     return true
@@ -134,6 +150,22 @@ public struct AtomicDirectory {
         }
 
         return metadata.modified < now.adding(.days(-1))
+    }
+
+    /// Removes the temporary directories in 'parent', named with 'start'
+    /// first, that stopped commands left there (isAbandoned); how many.
+    @discardable
+    public static fn removeAbandoned(in parent: String, startingWith start: String) -> Int {
+        var removed = 0
+        let now = UtcDateTime.now()
+        for name in (try? Directory.list(parent)) ?? [] where name.hasPrefix(start) {
+            let path = Path.join(parent, name)
+            if AtomicDirectory.isAbandoned(path, now), (try? Directory.remove(path, recursive: true)) != none {
+                removed += 1
+            }
+        }
+
+        return removed
     }
 
     /// Renames 'temporary' to 'directory' — one step, which a reader sees

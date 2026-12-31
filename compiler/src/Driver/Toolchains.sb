@@ -1,10 +1,10 @@
 module Main
 
-// src/Sable.Driver/Toolchains.cs: 'sable toolchain' (docs/05 §5.1),
-// toolchains installed side by side under '$SABLE_HOME/toolchains/<version>/',
-// and a workspace's pin on one in a 'sable-toolchain' file at its root — so
-// that the toolchain version, which with the manifest and the lock file
-// determines the artifact, is written down and used.
+// 'sable toolchain' (docs/05 §5.1), toolchains installed side by side under
+// '$SABLE_HOME/toolchains/<version>/', and a workspace's pin on one in a
+// 'sable-toolchain' file at its root — so that the toolchain version, which
+// with the manifest and the lock file determines the artifact, is written down
+// and used.
 //
 // A pinned workspace is built by the pinned toolchain: the 'sable' on the
 // path hands the command to it, as rustup's proxies do ('redirect'). A pin
@@ -448,6 +448,26 @@ struct Toolchains {
         return found
     }
 
+    /// The name of the directory a toolchain asked for as 'version' is in, as
+    /// it is listed; none where there is none. It is another than 'version'
+    /// where the file system takes one case for another, as Windows' does, and
+    /// 'version' is then no toolchain installed (#4338).
+    static fn installedName(_ home: String, _ version: String) -> String? {
+        let root = Toolchains.directory(home)
+        if !Directory.exists(Path.join(root, version)) {
+            return none
+        }
+
+        let names = (try? Directory.list(root)) ?? []
+        let folded = version.lowercased()
+        return names.contains(version) ? version : names.first(where: { $0.lowercased() == folded }) ?? version
+    }
+
+    /// The error for a version that is not installed: with the one that is by
+    /// another case of its name, if any.
+    static fn notInstalled(_ version: String, _ there: String?, _ otherwise: String) -> PackageError =>
+        PackageError("toolchain \(version) is not installed\(there.map({ $0 == version ? otherwise : ", but \($0) is" }) ?? otherwise)")
+
     /// The pin in effect in 'directory': the nearest 'sable-toolchain' at or
     /// above it, with where it is. One that names no version is an error, and
     /// not the same as none: the workspace is not to be built by another
@@ -502,7 +522,7 @@ struct Toolchains {
     }
 
     /// Pins the workspace in 'directory' (or the directory itself, outside
-    /// one) to 'version'; returns the file written.
+    /// one) to 'version'; returns the file written, whose other lines stay.
     static fn writePin(_ directory: String, _ version: String) throws(PackageError) -> String {
         try Toolchains.checkVersion(version)
         var root = NativeBuild.fullPath(directory)
@@ -512,12 +532,35 @@ struct Toolchains {
 
         let file = Path.join(root, Toolchains.pinFile)
         do {
-            try FileChanges.write(file, version + "\n")
+            try FileChanges.write(file, Toolchains.repinned((try? File.readBytes(file)) ?? [], version))
         } catch {
             throw PackageError("cannot write '\(file)': \(error.reason)")
         }
 
         return file
+    }
+
+    /// A 'sable-toolchain' of these bytes with 'version' in place of the one
+    /// it names, on a line after the others where it names none (#4340). One
+    /// that is UTF-16 text holds nothing 'pinned' reads, and is written anew.
+    static fn repinned(_ bytes: U8[], _ version: String) -> String {
+        if bytes.starts(with: [0xFF, 0xFE]) || bytes.starts(with: [0xFE, 0xFF]) {
+            return version + "\n"
+        }
+
+        let text = String.fromUtf8Lossy(bytes)
+        var lines = text.split(separator: '\n').map { String($0) }
+        for (i, line) in lines.enumerated() {
+            let held = line.trimmingPrefix("\u{FEFF}").trimmed()
+            if !held.isEmpty && !held.hasPrefix("#") {
+                let mark = i == 0 && line.hasPrefix("\u{FEFF}") ? "\u{FEFF}" : ""
+                lines[i] = mark + version + (line.hasSuffix("\r") ? "\r" : "")
+                let written = lines.joined(separator: "\n")
+                return written.hasSuffix("\n") ? written : written + "\n"
+            }
+        }
+
+        return text.isEmpty || text.hasSuffix("\n") ? "\(text)\(version)\n" : "\(text)\n\(version)\n"
     }
 
     /// Installs the toolchain at 'source' — a build's directory, or a
@@ -526,20 +569,23 @@ struct Toolchains {
     static fn install(_ home: String, _ version: String, _ source: String) throws(PackageError) -> String {
         try Toolchains.checkVersion(version)
         let target = Path.join(Toolchains.directory(home), version)
-        if Directory.exists(target) {
-            throw PackageError("toolchain \(version) is already installed at \(target); 'sable toolchain uninstall \(version)' first to replace it")
+        if let there = Toolchains.installedName(home, version) {
+            let taken = there == version ? "toolchain \(version) is already installed at \(target)" : "toolchain \(there) is installed, and the file system takes its directory for that of \(version)"
+            throw PackageError("\(taken); 'sable toolchain uninstall \(there)' first to replace it")
         }
 
-        let temporary = Path.join(Toolchains.directory(home), ".\(version).tmp-") + "\(UUID.random())".replacing("-", with: "")
+        // Named with a dot, which no version starts with. A stopped install
+        // leaves its own, up to all of a toolchain (#4339).
+        AtomicDirectory.removeAbandoned(in: Toolchains.directory(home), startingWith: ".")
+        let temporary = AtomicDirectory.temporaryFor(Path.join(Toolchains.directory(home), ".\(version)"))
         defer {
             if Directory.exists(temporary) {
                 _ = try? Directory.remove(temporary, recursive: true)
             }
         }
 
-        // The C# makes the temporary directory, and so its parents, first;
-        // Directory.copy makes the directory it copies to, so here only
-        // the parents are made before it.
+        // Directory.copy makes the directory it copies to, so only its parents
+        // are made before it.
         do {
             try Directory.create(Toolchains.directory(home), recursive: true)
         } catch {
@@ -662,11 +708,13 @@ struct Toolchains {
     static fn uninstall(_ home: String, _ version: String) throws(PackageError) {
         try Toolchains.checkVersion(version)
         let target = Path.join(Toolchains.directory(home), version)
-        if !Directory.exists(target) {
-            throw PackageError("toolchain \(version) is not installed")
+        let there = Toolchains.installedName(home, version)
+        if there != version {
+            throw Toolchains.notInstalled(version, there, "")
         }
 
-        if Toolchains.defaultVersion(home) == version {
+        // The default may be written in another case, by an older sable.
+        if let current = Toolchains.defaultVersion(home), Toolchains.installedName(home, current) == version {
             let entry = Toolchains.defaultEntry(home)
             throw PackageError("toolchain \(version) is the default, which \(entry) runs, so it was not removed: make another the default first with 'sable toolchain default <version>', or remove \(entry)")
         }
@@ -787,8 +835,9 @@ struct Toolchains {
     static fn setDefault(_ home: String, _ version: String) throws(PackageError) {
         try Toolchains.checkVersion(version)
         let directory = Path.join(Toolchains.directory(home), version)
-        if !Directory.exists(directory) || Toolchains.entry(directory) == none {
-            throw PackageError("toolchain \(version) is not installed: 'sable toolchain install \(version)' installs it")
+        let there = Toolchains.installedName(home, version)
+        if there != version || Toolchains.entry(directory) == none {
+            throw Toolchains.notInstalled(version, there, ": 'sable toolchain install \(version)' installs it")
         }
 
         #if os(windows)

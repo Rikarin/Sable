@@ -1,0 +1,109 @@
+module Compiler.Syntax
+
+/// A floating-point type, for the number a literal of it is: a literal is
+/// rounded once, to its own type's nearest value (spec/lexical.md §6). What
+/// is given is an F64, which holds each of the others' values.
+@derive(Equatable)
+public enum FloatFormat {
+    F16
+    BF16
+    F32
+    F64
+
+    /// How many bits a number has, its leading 1 among them.
+    var precision: Int => match self {
+        case .F16  => 11
+        case .BF16 => 8
+        case .F32  => 24
+        case .F64  => 53
+    }
+
+    /// Two to this is the least number above 0.
+    var least: Int => match self {
+        case .F16  => -24
+        case .BF16 => -133
+        case .F32  => -149
+        case .F64  => -1074
+    }
+
+    /// Two to this is the greatest power of two.
+    var greatest: Int => match self {
+        case .F16        => 15
+        case .BF16, .F32 => 127
+        case .F64        => 1023
+    }
+
+    /// The nearest number to a numeric literal's text, or none for text that
+    /// is none. One past the greatest is an infinity.
+    public fn nearest(literal: String) -> F64? {
+        let text = Lexer.withoutUnderscores(literal)
+        if text.hasPrefix("0x") || text.hasPrefix("0X") {
+            guard let (mantissa, exponent, sticky) = Lexer.hexFloatParts(text) else {
+                return none
+            }
+
+            return nearest(mantissa, exponent: exponent, sticky: sticky)
+        }
+
+        return match self {
+            case .F16  => (try? F16.parse(text)).map { F64($0) }
+            case .BF16 => (try? BF16.parse(text)).map { F64($0) }
+            case .F32  => (try? F32.parse(text)).map { F64($0) }
+            case .F64  => try? F64.parse(text)
+        }
+    }
+
+    /// The nearest number to a whole one.
+    public fn nearest(whole: U128) -> F64 {
+        let past = 64 - Int(whole.leadingZeroCount)
+        if past <= 0 {
+            return nearest(U64(whole), exponent: 0, sticky: false)
+        }
+
+        let rest = whole & ((U128(1) << past) - 1)
+        return nearest(U64(whole >> past), exponent: past, sticky: rest != 0)
+    }
+
+    /// The nearest number to one times two to a power, of two as near the
+    /// even one. 'sticky' says it is a little more than that: by less than
+    /// one of its last place, where it has its 61 leading bits at least.
+    fn nearest(_ mantissa: U64, exponent: Int, sticky: Bool) -> F64 {
+        if mantissa == 0 {
+            return 0.0
+        }
+
+        let bits = 64 - Int(mantissa.leadingZeroCount)
+        if exponent + bits - 1 > greatest {
+            return .infinity
+        }
+
+        // Two to this is the last place of a number this large, no smaller
+        // than the least one.
+        let place = exponent + bits - precision > least ? exponent + bits - precision : least
+        let shift = place - exponent
+        if shift > 64 {
+            return 0.0
+        }
+
+        var rounded: U64 = 0
+        if shift <= 0 {
+            rounded = mantissa << U64(-shift)
+        } else {
+            let half = U64(1) << U64(shift - 1)
+            let rest = shift == 64 ? mantissa : mantissa & ((U64(1) << U64(shift)) - 1)
+            rounded = shift == 64 ? 0 : mantissa >> U64(shift)
+            if rest > half || rest == half && (sticky || (rounded & 1) == 1) {
+                rounded += 1
+            }
+        }
+
+        // An F64 has it as it is, unless it was rounded up past the greatest.
+        if self != .F64 {
+            return place + 63 - Int(rounded.leadingZeroCount) > greatest ? .infinity : FloatFormat.F64.nearest(rounded, exponent: place, sticky: false)
+        }
+
+        // The leading bit adds one to the exponent it is kept with, and one
+        // rounded up to two goes on to the next: past the last, infinity.
+        return .fromBits((U64(place + 1074) << 52) + rounded)
+    }
+}

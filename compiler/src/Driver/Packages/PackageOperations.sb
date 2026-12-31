@@ -1,9 +1,8 @@
 module Main
 
-// src/Sable.Driver/Packages/PackageOperations.cs: the package commands
-// that are not building: add, remove, update, publish, yank, vendor ('tree'
-// is PackageTree.sb's). What 'sable publish' checks first is 'sable check'
-// of the package (PackageBuilder.check, PackageCheck.sb).
+// The package commands that are not building: add, remove, update, publish,
+// yank, vendor ('tree' is PackageTree.sb's). What 'sable publish' checks first
+// is 'sable check' of the package (PackageBuilder.check, PackageCheck.sb).
 
 import Compiler.CodeGen
 import Compiler.Syntax
@@ -23,7 +22,7 @@ struct PublishPlan {
 }
 
 struct PackageOperations {
-    /// 'name@requirement' split at its '@' (Manifest.SplitSpecification);
+    /// 'name@requirement' split at its '@' (Manifest.splitSpecification);
     /// an '@' first is the name's.
     static fn splitSpecification(_ specification: String) -> (name: String, version: String?) {
         let bytes = specification.utf8Bytes()
@@ -660,6 +659,7 @@ struct PackageOperations {
                 // first, so that the next 'sable vendor' knows it as its
                 // own and removes it.
                 let temporary = AtomicDirectory.temporaryFor(target)
+                let replaced = AtomicDirectory.temporaryFor(target)
                 defer {
                     _ = try? Directory.remove(temporary, recursive: true)
                 }
@@ -669,16 +669,22 @@ struct PackageOperations {
                     try File.copy(from: Path.join(source, SourceStore.checksumFile), to: Path.join(temporary, SourceStore.checksumFile), overwrite: false)
                     // When a build last used the cache's copy says nothing here.
                     try PackageOperations.copy(source, temporary, but: SourceStore.usedFile)
+                    // The copy there before is only renamed until this one is
+                    // in its place: stopped as it was deleted, there would be
+                    // neither.
                     if Directory.exists(target) {
-                        try Directory.remove(target, recursive: true)
+                        try File.rename(from: target, to: replaced, overwrite: false)
                     }
                 } catch {
                     throw PackageError(ErrorText.of(error, at: target))
                 }
 
                 if let reason = AtomicDirectory.publish(temporary, target) {
+                    _ = try? File.rename(from: replaced, to: target, overwrite: false)
                     throw PackageError("\(target): \(reason)")
                 }
+
+                _ = try? PackageOperations.removeVendored(replaced)
             }
 
             vendored.append("\(locked.name) v\(locked.version)")
@@ -694,7 +700,7 @@ struct PackageOperations {
                     }
 
                     GlobalOptions.status("    Removing \(workspace.relative(stale)), which no dependency needs any more")
-                    try Directory.remove(stale, recursive: true)
+                    try PackageOperations.removeVendored(stale)
                 }
             } catch {
                 throw PackageError(ErrorText.of(error, at: workspace.vendorDirectory))
@@ -719,6 +725,23 @@ struct PackageOperations {
         }
 
         return metadata.kind == .Directory
+    }
+
+    /// Removes a directory that 'sable vendor' wrote, its checksum last: one
+    /// that is stopped on the way is still known as its own by the next.
+    static fn removeVendored(_ directory: String) throws(IoError) {
+        if Directory.exists(directory) {
+            for name in try Directory.list(directory) where name != SourceStore.checksumFile {
+                let path = Path.join(directory, name)
+                if try File.metadata(path, followLinks: false).kind == .Directory {
+                    try Directory.remove(path, recursive: true)
+                } else {
+                    try File.remove(path)
+                }
+            }
+
+            try Directory.remove(directory, recursive: true)
+        }
     }
 
     /// Copies a folder's files, but one directly in it of the name 'left'.

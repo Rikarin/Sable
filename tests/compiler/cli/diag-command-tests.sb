@@ -673,3 +673,207 @@ import json, sys
 
 events, stacks = (json.load(open(name, encoding="utf-8")) for name in sys.argv[1:])
 print("events:", len(events["traceEvents"]) > 0, "profiles:", len(stacks["profiles"]))
+//=== a-time-that-is-none-is-refused-before-the-program-is-asked
+//@ steps
+// #4356: each option, as numbers were read: 'nan' and 1e300 ended the command
+// with a trap, the trace begun, and 0 and -1 asked without a pause.
+$ {python} -I times.py {sable}
+//--- times.py
+import subprocess, sys
+
+for command, option in [("counters", "refresh"), ("trace", "duration"), ("trace", "interval"), ("trace", "sample-every")]:
+    zero = ["0"] if option in ("refresh", "interval") else []
+    refused = []
+    for value in ["nan", "inf", "-1", "1e300", *zero]:
+        done = subprocess.run([sys.argv[1], "diag", command, "999999999", f"--{option}={value}"], capture_output=True, encoding="utf-8")
+        said = done.stderr.startswith(f"error: --{option} takes a time such as ") and f"not '{value}'" in done.stderr
+        refused.append(value if done.returncode == 2 and said else f"{value}: {done.returncode} {done.stderr}")
+    print(option, *refused)
+//=== a-trace-whose-files-cannot-be-written-is-not-begun
+//@ steps
+//@ timeout: 600
+// #4357: said before the program is asked, so not after the whole trace; and
+// nothing is left where no trace was taken. The endpoint is this script's: the
+// program that listens there says what it was asked.
+sable build asked.sb -o asked | -
+start program $ ./asked
+wait program ^listening$
+sable diag trace {program.pid} --duration 3000 -o nodir/t.json --samples s.json
+sable diag trace {program.pid} --duration 3000 -o t.json --samples nodir/s.json
+sable diag trace {program.pid} --duration 3000 -o t.json --samples ./t.json
+sable diag dump {program.pid} -o nodir/state.sabledump
+sable diag trace 999999999 --duration 0 -o t.json --samples s.json | -
+$ {python} -I -c "import os; print(sorted(n for n in os.listdir('.') if n.endswith('.json')))"
+sable diag tasks {program.pid}
+end program
+//--- asked.sb
+module Asked
+
+import Sable.IO
+import Sable.IO.Ipc
+import Sable.Net
+import Sable.Process
+import Sable.Text
+
+@main
+fn main() async throws {
+    #if os(windows)
+    let listener = try LocalListener.bind(name: "sable-diagnostics-\(Process.id())")
+    #else
+    let path = Path.join(Environment.variable("TMPDIR") ?? "/tmp", "sable-diagnostics-\(Process.id()).sock")
+    let listener = try UnixListener.bind(path)
+    #endif
+    print("listening")
+    try Console.flush()
+    while true {
+        // One that asks nothing only looked whether a program is here, as
+        // the message for a pid that does not listen has it (DiagList.sb).
+        let stream = try await listener.accept()
+        let asked = (try? await stream.read(upTo: 100)) ?? []
+        if asked.isEmpty {
+            continue
+        }
+
+        print("asked: \(String.fromUtf8Lossy(asked).trimmed())")
+        try await stream.write("task\t-1\t-2\trunning\t-2\t0\n".utf8Bytes())
+        return
+    }
+}
+//=== a-trace-writes-one-file-where-the-other-cannot-be
+//@ steps
+//@ timeout: 600
+//@ stderr: grep ^error.*
+// #4357: the events' file becomes a directory during the trace, which no
+// system writes to
+sable build sleeps.sb -o sleeps | -
+env SABLE_DIAGNOSTICS=1
+start program $ ./sleeps
+wait program ^asleep$
+start trace sable diag trace {program.pid} --duration 3000 --all-threads -o trace.json --samples stacks.json
+wait trace tracing (?P<id>\d+) for 3000
+$ {python} -I -c "import os; os.remove('trace.json'); os.mkdir('trace.json')"
+signal trace INT
+end trace
+$ {python} -I -c "import json; print(len(json.load(open('stacks.json', encoding='utf-8'))['profiles']))"
+kill program
+//--- sleeps.sb
+import Sable.Concurrency
+import Sable.IO
+
+print("asleep")
+try! Console.flush()
+while true {
+    Thread.sleep(.seconds(1000))
+}
+//=== a-dumps-objects-are-those-the-running-program-gives
+//@ steps
+//@ timeout: 600
+//@ stderr: grep ^error
+// #4359: of a program that does nothing meanwhile. What it counts goes on.
+sable build waits.sb -o waits | -
+env SABLE_DIAGNOSTICS=1 SABLE_CHECK_LEAKS=1
+start program $ ./waits
+wait program ^waiting$
+$ {python} -I same.py {sable} {program.pid}
+kill program
+//--- waits.sb
+module Waits
+
+import Sable.Concurrency
+import Sable.IO
+
+final class Kept {
+    var next: Kept? = none
+}
+
+unsafe var kept: Kept[] = []
+
+@main
+fn main() async {
+    unsafe {
+        kept.append(Kept())
+        kept[0].next = Kept()
+    }
+
+    let sleeper = Task.spawn { _ = try? await Task.sleep(nanoseconds: 3_600_000_000_000) }
+    await Task.settle()
+    print("waiting")
+    try! Console.flush()
+    Thread.sleep(.seconds(3600))
+    await sleeper.value
+}
+//--- same.py
+import json, subprocess, sys
+
+def objects(*arguments):
+    done = subprocess.run([sys.argv[1], "--message-format", "json", "diag", *arguments], capture_output=True, encoding="utf-8", check=True)
+    return [json.loads(line) for line in done.stdout.splitlines()]
+
+pid = sys.argv[2]
+objects("dump", pid, "-o", "state.sabledump")
+dump = objects("analyze", "state.sabledump")
+print("text among them:", any(o["type"] == "output" for o in dump))
+of = lambda *types: [o for o in dump if o["type"] in types]
+tasks = objects("tasks", pid)
+print("tasks:", len(tasks) >= 2, tasks == of("task"))
+heap = objects("heap", pid, "--retained")
+print("heap:", any(o.get("typeName") == "Waits.Kept" for o in heap), any(o["type"] == "retainer" for o in heap), heap == of("heap", "retainer"))
+counters = objects("counters", pid)
+print("counters:", [(o["type"], o["pid"], sorted(o["counters"])) for o in counters] == [(o["type"], o["pid"], sorted(o["counters"])) for o in of("counters")])
+//=== a-dump-of-many-tasks-is-read-in-a-time-that-grows-with-their-number
+//@ steps
+//@ timeout: 600
+// #4358: for each task written every other was gone through, and one under
+// another took a call: 200,000 took minutes, or the stack.
+$ {python} -I many.py {sable}
+//--- many.py
+import subprocess, sys
+
+count = 200_000
+for name, parent in [("wide", lambda i: -1), ("deep", lambda i: i - 1)]:
+    lines = ["sable-dump 1", "pid 1", "== tasks", "task\t-1\t-2\trunning\t-2\t0"]
+    lines += [f"task\t{i}\t{parent(i)}\tready\t-2\t0" for i in range(count)]
+    with open(name, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(lines) + "\n")
+    done = subprocess.run([sys.argv[1], "diag", "analyze", name], capture_output=True, encoding="utf-8")
+    written = [line for line in done.stdout.splitlines() if line.endswith(": ready")]
+    print(name, done.returncode, len(written) == len(set(line.strip() for line in written)) == count, f"{count + 1} task(s) alive" in done.stdout)
+//=== the-programs-that-listen-are-listed
+//@ steps
+//@ timeout: 600
+// #4364: two that do, and not one started without SABLE_DIAGNOSTICS, nor one
+// that ended. What else listens on the machine is left out here.
+sable build waits.sb -o waits | -
+start silent $ ./waits
+wait silent ^waiting$
+env SABLE_DIAGNOSTICS=1
+start first $ ./waits
+wait first ^waiting$
+start second $ ./waits
+wait second ^waiting$
+$ {python} -I listed.py {sable} {silent.pid} {first.pid} {second.pid}
+send first "\n"
+end first
+$ {python} -I listed.py {sable} {silent.pid} {first.pid} {second.pid}
+send second "\n"
+end second
+send silent "\n"
+end silent
+//--- waits.sb
+print("waiting")
+_ = Runtime.readLine()
+//--- listed.py
+import json, os, re, subprocess, sys
+
+sable, silent, *pids = sys.argv[1:]
+
+def ran(*arguments):
+    return subprocess.run([sable, *arguments], capture_output=True, encoding="utf-8")
+
+lines = [line for line in ran("diag", "list").stdout.splitlines() if line.split()[0] in (silent, *pids)]
+print("in text:", sorted(pids.index(line.split()[0]) for line in lines), all(re.fullmatch(r" *\d+  waits(\.exe)? +running( \d+[smhd]){1,2}", line) for line in lines))
+found = [json.loads(line) for line in ran("--message-format", "json", "diag", "list").stdout.splitlines()]
+found = [o for o in found if str(o["pid"]) in (silent, *pids)]
+print("as objects:", sorted(pids.index(str(o["pid"])) for o in found), found == sorted(found, key=lambda o: o["pid"]), all(list(o) == ["type", "pid", "name", "path", "started"] and o["type"] == "program" and os.path.basename(o["path"]).startswith("waits") for o in found))
+refused = ran("diag", "tasks", silent)
+print("instead of one that does not listen:", refused.returncode, [i for i, pid in enumerate(pids) if f"{pid} (waits" in refused.stderr])

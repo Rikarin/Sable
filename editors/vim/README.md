@@ -89,12 +89,8 @@ autocmd User lsp_setup call lsp#register_server({
 
 ## Settings the server takes
 
-Both in `init_options` (at start) and under `sable` in `settings` (later):
-
-| Setting | Default | |
-| --- | --- | --- |
-| `inlayHints.enable` | `true` | Inferred types, and the roots a returned reference may point into. |
-| `lints.enable` | `true` | `sable check`'s lints as you type, at the levels of `lints:` in `package.sb`. |
+In `init_options` (at start) and under `sable` in `settings` (later):
+[`../README.md`](../README.md) lists them.
 
 ## Tests
 

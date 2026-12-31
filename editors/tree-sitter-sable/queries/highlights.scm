@@ -75,7 +75,6 @@
 (field_initializer name: (identifier) @variable.member)
 (tuple_element label: (identifier) @label)
 (closure_parameter name: (identifier) @variable.parameter)
-(closure_signature name: (identifier) @variable.parameter)
 (trailing_closure label: (identifier) @label)
 (shorthand_parameter) @variable.parameter
 (self) @variable.builtin

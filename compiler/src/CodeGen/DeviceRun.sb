@@ -1,11 +1,9 @@
 module Compiler.CodeGen
 
-// src/Sable.CodeGen/DeviceRun.cs: running a program built for a phone
-// (docs/05 §5.2.13), for WASI or for the browser, and an iOS program's app.
+// Running a program built for a phone (docs/05 §5.2.13), for WASI or for the
+// browser, and an iOS program's app.
 //
-// The C#'s IReadOnlyDictionary of variables is a list of pairs here, in the
-// order given. A program that cannot be started is none from 'exec', and
-// the run says so, where the C#'s Process.Start throws.
+// The variables are a list of pairs, in the order given.
 
 import Compiler.Syntax
 import Sable.Collections
@@ -42,8 +40,8 @@ public struct DeviceOutcome {
 /// A browser's module is run by Node ('node'), which stands in for the
 /// page: the loader a page imports ('runtime/browser/sable.mjs')
 /// instantiates it, and 'run.mjs' calls its 'main' and exits with what that
-/// returns ('nodeArguments'). It has the standard streams, the clocks and
-/// random bytes, as a page does, and no files; the JavaScript functions it
+/// returns ('nodeArguments'). It has standard output and error, the clocks
+/// and random bytes, as a page does, an empty standard input and no files; the JavaScript functions it
 /// imports are those the modules 'imports' names give ('sable run
 /// --imports', 'sable test --imports', #619), and one that none gives
 /// stops it when called.
@@ -65,13 +63,17 @@ public struct DeviceRun {
                 return (none, "running for the iOS simulator needs one booted: 'xcrun simctl boot <device>', or name it with SABLE_IOS_SIMULATOR")
             }
 
+            // One 'sable build' put there stays.
+            let isKept = Directory.exists(DeviceRun.appPath(executable))
             let (made, error) = DeviceRun.appBundle(executable, target)
             guard let app = made else {
                 return (none, error)
             }
 
             defer {
-                _ = try? Directory.remove(app, recursive: true)
+                if !isKept {
+                    _ = try? Directory.remove(app, recursive: true)
+                }
             }
 
             return DeviceRun.runOnSimulator(device, app, arguments, environment, capture)
@@ -82,14 +84,9 @@ public struct DeviceRun {
                 return (none, "running for Android needs adb: the SDK's platform-tools (ANDROID_HOME), on the path, or named with ADB")
             }
 
-            guard let serial = DeviceRun.androidDevice(adb) else {
-                return (none, "running for Android needs a device or a booted emulator that adb lists: 'emulator -avd <name> -no-window', or name it with ANDROID_SERIAL")
-            }
-
-            let abis = DeviceRun.androidAbis(adb, serial)
-            let wanted = DeviceRun.androidAbi(target)
-            if !abis.isEmpty && !abis.contains(wanted) {
-                return (none, "\(serial) runs \(abis.joined(separator: ", ")), not \(wanted): build for \(abis[0] == "x86_64" ? "x86_64" : "aarch64")-linux-android")
+            let (chosen, problem) = DeviceRun.androidDevice(adb, target, named: Environment.variable("ANDROID_SERIAL") ?? "")
+            guard let serial = chosen else {
+                return (none, problem)
             }
 
             return DeviceRun.runOnAndroid(adb, serial, executable, arguments, environment, capture)
@@ -135,12 +132,20 @@ public struct DeviceRun {
     }
 
     /// A run's outcome, or why there is none: the program could not start.
-    static fn outcome(_ program: String, _ arguments: String[], _ environment: (name: String, value: String)[], _ capture: Bool) -> (DeviceOutcome?, String?) {
-        guard let (exitCode, output, said) = DeviceRun.exec(program, arguments, environment, capture) else {
-            return (none, "could not start \(program)")
+    public static fn outcome(_ program: String, _ arguments: String[], _ environment: (name: String, value: String)[], _ capture: Bool) -> (DeviceOutcome?, String?) {
+        do {
+            let (exitCode, output, said) = try DeviceRun.exec(program, arguments, environment, capture)
+            return (DeviceOutcome(exitCode: exitCode, stdout: output, stderr: said), none)
+        } catch {
+            return (none, DeviceRun.notStarted(program, error))
         }
+    }
 
-        return (DeviceOutcome(exitCode: exitCode, stdout: output, stderr: said), none)
+    /// That 'program' could not be started, the variable that names it where
+    /// one does, and why (#2321).
+    public static fn notStarted(_ program: String, _ error: ProcessError, variable: (String) -> String? = { Environment.variable($0) }) -> String {
+        let names = ["WASMTIME", "NODE", "ADB"].first(where: { variable($0) == program })
+        return "could not start \(program)\(names.map { ", which \($0) names" } ?? ""): \(ErrorText.of(error))"
     }
 
     // =======================================================================
@@ -160,7 +165,7 @@ public struct DeviceRun {
         }
 
         // No Xcode, or simctl said something else: none.
-        guard let (exitCode, output, _) = DeviceRun.exec("xcrun", ["simctl", "list", "devices", "booted", "--json"], [], true), exitCode == 0 else {
+        guard let (exitCode, output, _) = try? DeviceRun.exec("xcrun", ["simctl", "list", "devices", "booted", "--json"], [], true), exitCode == 0 else {
             return none
         }
 
@@ -187,11 +192,21 @@ public struct DeviceRun {
         return none
     }
 
+    /// An iOS executable's whole name, which is its app's too: 'tool.v1' of
+    /// 'tool.v1' and of 'tool.v1.app'. It has no suffix for the system.
+    public static fn appName(_ executable: String) -> String {
+        let name = Path.fileName(executable)
+        return name.hasSuffix(".app") ? name.slice(from: 0, to: name.count - ".app".count) : name
+    }
+
+    /// Where 'appBundle' writes an executable's app: beside it, '<name>.app'.
+    public static fn appPath(_ executable: String) -> String => Path.join(Path.directory(NativeBuild.fullPath(executable)), DeviceRun.appName(executable) + ".app")
+
     /// The bundle identifier an executable's app is given: 'dev.sable.' and
     /// its name, as an identifier may be written.
     public static fn bundleIdentifier(_ executable: String) -> String {
         let name = TextBuilder()
-        for c in Path.withoutExtension(Path.fileName(executable)) {
+        for c in DeviceRun.appName(executable) {
             name.append(c.isAsciiAlphanumeric || c == '-' || c == '.' ? c : '-')
         }
 
@@ -205,8 +220,8 @@ public struct DeviceRun {
     /// simulator, that platform; signed ad hoc with 'codesign -s -'. None,
     /// with why, when it cannot be made.
     public static fn appBundle(_ executable: String, _ target: NativeTarget) -> (String?, String?) {
-        let name = Path.withoutExtension(Path.fileName(executable))
-        let app = Path.join(Path.directory(NativeBuild.fullPath(executable)), name + ".app")
+        let name = DeviceRun.appName(executable)
+        let app = DeviceRun.appPath(executable)
         if Directory.exists(app) {
             _ = try? Directory.remove(app, recursive: true)
         }
@@ -219,17 +234,20 @@ public struct DeviceRun {
             return (none, ErrorText.of(error, "could not write", app))
         }
 
-        guard let (exitCode, output, said) = DeviceRun.exec("codesign", ["--force", "--sign", "-", "--timestamp=none", app], [], true) else {
-            _ = try? Directory.remove(app, recursive: true)
-            return (none, "signing an iOS app needs Xcode's codesign")
+        var problem = ""
+        do {
+            let (exitCode, output, said) = try DeviceRun.exec("codesign", ["--force", "--sign", "-", "--timestamp=none", app], [], true)
+            if exitCode == 0 {
+                return (app, none)
+            }
+
+            problem = "codesign could not sign \(app) ad hoc:\n\(output)\(said)"
+        } catch {
+            problem = "signing an iOS app needs Xcode's codesign: \(DeviceRun.notStarted("codesign", error))"
         }
 
-        if exitCode != 0 {
-            _ = try? Directory.remove(app, recursive: true)
-            return (none, "codesign could not sign \(app) ad hoc:\n\(output)\(said)")
-        }
-
-        return (app, none)
+        _ = try? Directory.remove(app, recursive: true)
+        return (none, problem)
     }
 
     /// The app's 'Info.plist': what iOS reads of an app before it starts
@@ -289,7 +307,7 @@ public struct DeviceRun {
             return (none, error)
         }
 
-        let executable = Path.join(installed, Path.withoutExtension(Path.fileName(app)))
+        let executable = Path.join(installed, DeviceRun.appName(app))
         var variables: (name: String, value: String)[] = []
         for variable in environment {
             variables.append((name: "SIMCTL_CHILD_" + variable.name, value: variable.value))
@@ -304,12 +322,12 @@ public struct DeviceRun {
     /// why, when it could not.
     public static fn install(_ device: String, _ app: String) -> (String?, String?) {
         let identifier = DeviceRun.bundleIdentifier(app)
-        let (exitCode, output, said) = DeviceRun.exec("xcrun", ["simctl", "install", device, app], [], true) ?? (-1, "", "could not start xcrun")
+        let (exitCode, output, said) = DeviceRun.ran("xcrun", ["simctl", "install", device, app])
         if exitCode != 0 {
             return (none, "simctl could not install \(app) on \(device):\n\(output)\(said)")
         }
 
-        let (found, container, saidAgain) = DeviceRun.exec("xcrun", ["simctl", "get_app_container", device, identifier, "app"], [], true) ?? (-1, "", "could not start xcrun")
+        let (found, container, saidAgain) = DeviceRun.ran("xcrun", ["simctl", "get_app_container", device, identifier, "app"])
         let path = container.trimmed()
         if found != 0 || path.isEmpty {
             return (none, "simctl installed \(identifier) but cannot say where:\n\(container)\(saidAgain)")
@@ -428,31 +446,69 @@ public struct DeviceRun {
         return DeviceRun.onPath("adb")
     }
 
-    /// The device to run on: '$ANDROID_SERIAL', else the first that 'adb
-    /// devices' lists as ready, an emulator or a phone; none for none.
-    public static fn androidDevice(_ adb: String) -> String? {
-        if let named = Environment.variable("ANDROID_SERIAL"), !named.isEmpty {
-            return named
-        }
-
-        guard let (exitCode, output, _) = DeviceRun.exec(adb, ["devices"], [], true), exitCode == 0 else {
-            return none
-        }
-
-        var first = true
-        for line in output.split("\n", maxSplits: .max, omittingEmpty: false) {
-            if first {
-                first = false
-                continue
+    /// The device to run 'target''s program on: 'named' ($ANDROID_SERIAL),
+    /// else the first that 'adb devices' lists as ready, an emulator or a
+    /// phone, and that runs the target's ABI (#2320). None, with why, where
+    /// there is none.
+    public static fn androidDevice(_ adb: String, _ target: NativeTarget, named: String) -> (String?, String?) {
+        var ready = [named]
+        if named.isEmpty {
+            let (exitCode, output, said) = DeviceRun.ran(adb, ["devices"])
+            if exitCode != 0 {
+                return (none, "adb could not list the devices:\n\(output)\(said)")
             }
 
+            ready = DeviceRun.readyDevices(output)
+        }
+
+        // No more are asked than it takes to find one.
+        var asked: (serial: String, abis: String[])[] = []
+        for serial in ready {
+            let abis = DeviceRun.androidAbis(adb, serial)
+            if abis.contains(DeviceRun.androidAbi(target)) {
+                return (serial, none)
+            }
+
+            asked.append((serial: serial, abis: abis))
+        }
+
+        // One that does not say what it runs is tried.
+        if let silent = asked.first(where: { $0.abis.isEmpty }) {
+            return (silent.serial, none)
+        }
+
+        return (none, DeviceRun.noDevice(asked, target))
+    }
+
+    /// The serials 'adb devices' lists as ready: what follows its heading, a
+    /// serial and its state on each line.
+    public static fn readyDevices(_ output: String) -> String[] {
+        var ready: String[] = []
+        for line in output.split("\n", maxSplits: .max, omittingEmpty: false).dropFirst(1) {
             let parts = line.trimmed().split("\t", maxSplits: .max, omittingEmpty: false)
             if parts.count == 2 && parts[1] == "device" {
-                return parts[0]
+                ready.append(parts[0])
             }
         }
 
-        return none
+        return ready
+    }
+
+    /// Why no device of those asked runs the target's program: what each
+    /// runs, and the target to build for, where there is one it runs.
+    public static fn noDevice(_ asked: (serial: String, abis: String[])[], _ target: NativeTarget) -> String {
+        if asked.isEmpty {
+            return "running for Android needs a device or a booted emulator that adb lists: 'emulator -avd <name> -no-window', or name it with ANDROID_SERIAL"
+        }
+
+        let wanted = DeviceRun.androidAbi(target)
+        let other = wanted == "x86_64" ? "arm64-v8a" : "x86_64"
+        let lines = asked.map { device in
+            let advice = device.abis.contains(other) ? "build for \(other == "x86_64" ? "x86_64" : "aarch64")-linux-android" : "there is no target for it"
+            return "\(device.serial) runs \(device.abis.joined(separator: ", ")), not \(wanted): \(advice)"
+        }
+
+        return lines.count == 1 ? lines[0] : "no device adb lists runs \(wanted):\n  \(lines.joined(separator: "\n  "))"
     }
 
     /// The Android ABI a target's code is, as an APK's 'lib/' and a device's
@@ -463,7 +519,7 @@ public struct DeviceRun {
     /// The ABIs a device runs, its own first ('ro.product.cpu.abilist');
     /// empty when adb cannot say.
     public static fn androidAbis(_ adb: String, _ serial: String) -> String[] {
-        guard let (exitCode, output, _) = DeviceRun.exec(adb, ["-s", serial, "shell", "getprop", "ro.product.cpu.abilist"], [], true), exitCode == 0 else {
+        guard let (exitCode, output, _) = try? DeviceRun.exec(adb, ["-s", serial, "shell", "getprop", "ro.product.cpu.abilist"], [], true), exitCode == 0 else {
             return []
         }
 
@@ -484,13 +540,13 @@ public struct DeviceRun {
     static fn runOnAndroid(_ adb: String, _ serial: String, _ executable: String, _ arguments: String[], _ environment: (name: String, value: String)[], _ capture: Bool) -> (DeviceOutcome?, String?) {
         let unique = "\(UUID.random())".replacing("-", with: "")
         let remote = "/data/local/tmp/sable-\(unique)"
-        let (exitCode, output, said) = DeviceRun.exec(adb, ["-s", serial, "push", executable, remote], [], true) ?? (-1, "", "could not start \(adb)")
+        let (exitCode, output, said) = DeviceRun.ran(adb, ["-s", serial, "push", executable, remote])
         if exitCode != 0 {
             return (none, "adb could not push \(executable) to \(serial):\n\(output)\(said)")
         }
 
         defer {
-            _ = DeviceRun.exec(adb, ["-s", serial, "shell", "rm", "-f", remote], [], true)
+            _ = DeviceRun.ran(adb, ["-s", serial, "shell", "rm", "-f", remote])
         }
 
         let command = TextBuilder("cd /data/local/tmp && chmod 700 \(remote) && ")
@@ -511,31 +567,37 @@ public struct DeviceRun {
     public static fn shellQuote(_ text: String) -> String => "'" + text.replacing("'", with: "'\\''") + "'"
 
     /// Runs 'program' to its end: its status, and with 'capture' what it
-    /// wrote, as UTF-8; without, it writes to this process's streams. None
-    /// when it cannot be started.
-    static fn exec(_ program: String, _ arguments: String[], _ environment: (name: String, value: String)[], _ capture: Bool) -> (Int, String, String)? {
+    /// wrote, as UTF-8; without, it writes to this process's streams. Throws
+    /// where it cannot be started.
+    static fn exec(_ program: String, _ arguments: String[], _ environment: (name: String, value: String)[], _ capture: Bool) throws(ProcessError) -> (Int, String, String) {
         var command = Command(program).arguments(arguments)
         for variable in environment {
             command = command.environment(variable.name, variable.value)
         }
 
         let started = command
+        if !capture {
+            let status = try Thread.blockOn {
+                try await started.status()
+            }
+
+            return (status.shellStatus, "", "")
+        }
+
+        let done = try Thread.blockOn {
+            try await started.output()
+        }
+
+        return (done.status.shellStatus, done.output, done.errors)
+    }
+
+    /// The same of a program asked for something, where that it could not be
+    /// started is one more way it failed: a status of -1, and why.
+    public static fn ran(_ program: String, _ arguments: String[]) -> (Int, String, String) {
         do {
-            if !capture {
-                let status = try Thread.blockOn {
-                    try await started.status()
-                }
-
-                return (status.shellStatus, "", "")
-            }
-
-            let done = try Thread.blockOn {
-                try await started.output()
-            }
-
-            return (done.status.shellStatus, done.output, done.errors)
+            return try DeviceRun.exec(program, arguments, [], true)
         } catch {
-            return none
+            return (-1, "", DeviceRun.notStarted(program, error))
         }
     }
 }

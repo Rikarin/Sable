@@ -1,13 +1,8 @@
 module Compiler.Symbols
 
-// src/Sable.Symbols/Binder.cs: closures in both spellings, what they
-// capture and the type their body gives (Dropped to BindHeldCapture,
-// 8603-9114; BindImplicitParameter, IsOpen and MentionsOpen, 9131-9170),
-// '@autoclosure' arguments (BindAutoclosure, WrapAutoclosure, 6493-6575;
-// BindDefaultValue, 6463), a named function taken as a value
-// (Materialize, InferFromFunctionType, 11552-11680), and local functions
-// and types (HoistLocalTypes, LocalTypeDeclarations,
-// BindDeclarationStatement, 1540-1631).
+// Closures, what they capture and the type their body gives, '@autoclosure'
+// arguments and default values, a named function taken as a value, and local
+// functions and types.
 
 import Compiler.Syntax
 import Sable.Collections
@@ -27,7 +22,7 @@ extension Binder {
 
         // '{ x }' is a closure already, and not the T it would be wrapped
         // as: the argument is written as the value.
-        if ClosureExpressionSyntax.cast(bare) != none || BraceClosureExpressionSyntax.cast(bare) != none {
+        if BraceClosureExpressionSyntax.cast(bare) != none {
             let closure = bindExpression(syntax)
             return convert(closure, type.returnType, syntax.node)
         }
@@ -106,47 +101,20 @@ extension Binder {
     // -----------------------------------------------------------------------
 
     /// A value a statement drops: a closure made there and dropped is never
-    /// run, which nothing could mean (#518). Braces around an arrow
-    /// closure, '{ (x: Int) -> Void => print(x) }', make a closure of none
-    /// that makes it, so it is reported, as is an arrow closure written
-    /// alone as a statement.
+    /// run, which nothing could mean (#518).
     fn dropped(_ syntax: ExpressionSyntax, _ value: BoundExpression) -> BoundExpression {
+        if Binder.givesNoneOnly(value) {
+            error(.ERR_CannotInferType, syntax.node.span, "'none' alone does not say what it is optional of, and as a statement it does nothing")
+            return BoundError(syntax.node, [value])
+        }
+
         let closure = Binder.unparenthesized(syntax).node
-        let isArrow = ClosureExpressionSyntax.cast(closure) != none
-        if !isArrow && BraceClosureExpressionSyntax.cast(closure) == none || value is BoundError {
+        if BraceClosureExpressionSyntax.cast(closure) == none || value is BoundError {
             return value
         }
 
-        var braced = false
-        if isArrow, let parent = Compilation.syntaxParent(syntax.node), ExpressionStatementSyntax.cast(parent) != none, let outer = Compilation.syntaxParent(parent),
-            let brace = BraceClosureExpressionSyntax.cast(outer), brace.header == none, Binder.saying(brace.statements).count == 1 {
-            braced = true
-        }
-
-        error(
-            .ERR_ClosureDropped,
-            closure.span,
-            braced
-            ? "the braces around this closure make a closure of their own, which makes it and drops it, so it never runs; write it without the braces, or as '{ (x: T) -> U in ... }'"
-            : "this closure is made and dropped, so it never runs; call it, or keep it"
-        )
+        error(.ERR_ClosureDropped, closure.span, "this closure is made and dropped, so it never runs; call it, or keep it")
         return value
-    }
-
-    /// '(x) => x * 2': a closure written with an arrow.
-    fn bindArrowClosure(_ closure: ClosureExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
-        let signature = closure.signature
-        return bindClosure(
-            ExpressionSyntax.cast(closure.node)!,
-            closure.captureList,
-            signature.parameters,
-            signature.asyncKeyword != none,
-            signature.throwsSpec,
-            signature.returnType,
-            closure.body,
-            expectedType,
-            hasParameterList: signature.openParenToken != none
-        )
     }
 
     fn bindBraceClosure(_ syntax: BraceClosureExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
@@ -166,8 +134,7 @@ extension Binder {
         )
     }
 
-    /// Binds a closure in either spelling, against the type the context
-    /// wants.
+    /// Binds a closure against the type the context wants.
     ///
     /// A closure parameter may leave its type out, in which case the
     /// expected function type supplies it. When the closure declares no
@@ -410,7 +377,7 @@ extension Binder {
         let savedInferring = inferringReturn
         let savedOptional = inferringOptional
         let savedLoopDepth = loopDepth
-        let savedLoopLabels = loopLabels
+        let savedLoopLabels = (loopLabels, loopLabelsOutside)
         let savedSwitchCases = switchCases
         let savedOpen = openTypeParameters
 
@@ -441,6 +408,7 @@ extension Binder {
         }
 
         loopDepth = 0
+        loopLabelsOutside.append(contentsOf: loopLabels)
         loopLabels = []
         switchCases = []
         openTypeParameters = []
@@ -559,7 +527,7 @@ extension Binder {
         restoreEffects(savedEffects)
         openTypeParameters = savedOpen
         loopDepth = savedLoopDepth
-        loopLabels = savedLoopLabels
+        (loopLabels, loopLabelsOutside) = savedLoopLabels
         switchCases = savedSwitchCases
         generator = savedGenerator.0
         notGenerator = savedGenerator.1
@@ -1144,8 +1112,26 @@ extension Binder {
             return BoundError(group.syntax)
         }
 
+        // 'let g = Need.f', whose body reads the 'Q' that nothing says.
+        if function.isStatic, let unsaid = unsaidOfTaken(function, substitution) {
+            let example = Binder.exampleOfType(unsaid).map({ ": give the type its arguments, as in '\($0).\(function.name)'" }) ?? ""
+            error(.ERR_CannotInferTypeArgument, group.syntax.span, "cannot infer '\(unsaid.name)' of '\(unsaid.containingSymbol?.name ?? "")' from '\(function.name)' taken as a value\(example)")
+            return BoundError(group.syntax)
+        }
+
         checkUnsafeUse(function, group.syntax, "take it as a value")
         checkUnions(function, substitution, group.syntax)
+
+        // A function's type says 'inout' of a parameter, and never 'out'.
+        if let given = function.parameters.first(where: { $0.modifier == .Out }) {
+            error(
+                .ERR_NotAValue,
+                group.syntax.span,
+                "'\(function.name)' gives '\(given.name)' its value, an 'out' parameter, which a function type has none of, so it cannot be taken as a value; call it in a closure instead"
+            )
+            return BoundError(group.syntax)
+        }
+
         if let why = whyNoValue(function, substitution) {
             error(.ERR_NotSendable, group.syntax.span, why)
             return BoundError(group.syntax)
@@ -1596,7 +1582,7 @@ extension Binder {
                 continue
             }
 
-            if ClosureExpressionSyntax.cast(child) != none || BraceClosureExpressionSyntax.cast(child) != none {
+            if BraceClosureExpressionSyntax.cast(child) != none {
                 continue
             }
 
@@ -1675,6 +1661,17 @@ extension Binder {
         defer {
             (thrownInBody, ownThrown, unsentErrors) = savedThrown
         }
+
+        // Nor does it leave a loop or a 'switch' it is declared in (#2552).
+        let savedLoops = (loopDepth, loopLabels, loopLabelsOutside, switchCases)
+        defer {
+            (loopDepth, loopLabels, loopLabelsOutside, switchCases) = savedLoops
+        }
+
+        loopDepth = 0
+        loopLabelsOutside.append(contentsOf: loopLabels)
+        loopLabels = []
+        switchCases = []
 
         let logMessage = Binder.logMessageOf(declaration)
         var body: BoundBlock? = none

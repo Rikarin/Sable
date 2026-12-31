@@ -1,16 +1,13 @@
 module Compiler.SIL
 
-// src/Sable.SIL/SilGen.Constants.cs, lines 1-560: compile-time evaluation
-// (SYNTAX.md §21), each 'const' computed, and each 'comptime' block run,
-// while the program is compiled; and the program's side, each constant
-// written where it is read as the literal it came to.
+// Compile-time evaluation (SYNTAX.md §21), each 'const' computed, and each
+// 'comptime' block run, while the program is compiled; and the program's side,
+// each constant written where it is read as the literal it came to.
 //
-// The values the C#'s interpreter gives, objects of several kinds, are a
-// ComputedValue here; what ConstantRead gives, an object, is a
-// ConstantReading. The C#'s null value is ComputedValue.Nothing, so its
-// 's_none', which stands for one, is not needed. The C#'s
-// ConditionalWeakTable of each compilation's table is a field of the
-// compilation (Compilation.computedConstants).
+// The values compile-time evaluation gives are a ComputedValue; what a
+// constant is read as is a ConstantReading. A missing value is
+// ComputedValue.Nothing. Each compilation's table of constants is a field of
+// the compilation (Compilation.computedConstants).
 
 import Compiler.Symbols
 import Compiler.Syntax
@@ -18,27 +15,27 @@ import Sable.Collections
 import Sable.Syntax
 import Sable.Text
 
-/// A constant's value as compile-time evaluation computed it: what the
-/// C#'s interpreter gives, a number, a Bool, a Char, a string, the parts of
-/// a struct or tuple, an array's elements, an enum's case — or Opaque, for
-/// one no literal can say (SilInterpreter.Opaque).
+/// A constant's value as compile-time evaluation computed it: a number, a
+/// Bool, a Char, a string, the parts of a struct or tuple, an array's
+/// elements, an enum's case — or Opaque, for one no literal can say
+/// (SilInterpreter.Opaque).
 public union ComputedValue {
-    /// The C#'s null: an enum case's missing payload, an empty array.
+    /// No value: an enum case's missing payload, an empty array.
     Nothing
     Text(String)
     Flag(Bool)
     Scalar(Char)
 
-    /// A C# 'long'.
+    /// A signed integer.
     Signed(Int)
 
-    /// A C# 'ulong'.
+    /// An unsigned integer.
     Unsigned(U64)
 
-    /// A C# 'double' or 'float'.
+    /// A floating-point number.
     Real(F64)
 
-    /// A struct's fields or a tuple's elements, in order (the C#'s 'object?[]').
+    /// A struct's fields or a tuple's elements, in order.
     Parts(ComputedValue[])
 
     /// An array's elements (SilInterpreter.ArrayValue).
@@ -65,8 +62,8 @@ public union ComputedValue {
     Opaque
 }
 
-/// What a read of a constant is lowered to (the C#'s object ConstantRead
-/// gives): its initializer, a literal; or the value computed.
+/// What a read of a constant is lowered to: its initializer, a literal; or the
+/// value computed.
 public union ConstantReading {
     Literal(BoundLiteral)
     Computed(ComputedValue)
@@ -498,9 +495,7 @@ extension SilGen {
         evaluation.inProgress.remove(field)
     }
 
-    /// The try block of the C#'s EnsureEvaluated
-    /// (src/Sable.SIL/SilGen.Constants.cs:284-309), whose finally its
-    /// caller runs.
+    /// The evaluation itself, after which the caller puts the state back.
     fn computeConstant(_ field: FieldSymbol, _ declaration: ConstDeclarationSyntax, _ model: SemanticModel, _ evaluation: Evaluation) {
         guard let initial = model.getFieldInitializer(field), let symbol = model.getConstantFunction(field), let global = globalOf(field) else {
             evaluation.failed.insert(field)
@@ -629,7 +624,7 @@ extension SilGen {
                 return false
             }
 
-            return reportTrap(error.message, at, tree, what)
+            return reportTrap(error, at, tree, what)
         }
     }
 
@@ -686,39 +681,38 @@ extension SilGen {
         return (diagnostic: error, tree: tree)
     }
 
-    /// What Run does when the interpreter traps
-    /// (src/Sable.SIL/SilGen.Constants.cs:326-347): says why, and is false.
-    /// A 'compileError("...")' is reported at its call.
-    fn reportTrap(_ message: String, _ at: SyntaxNode, _ tree: SourceFile, _ what: String) -> Bool {
+    /// What Run does when the interpreter traps: says why, and is false. A
+    /// 'compileError("...")' is reported at its call.
+    fn reportTrap(_ trap: SilTrap, _ at: SyntaxNode, _ tree: SourceFile, _ what: String) -> Bool {
         let evaluation = self.evaluation!
         let table = evaluation.table
-        if let said = compileErrorSaid(message) {
+        if let said = compileErrorSaid(trap.message) {
             table.diagnostics.append(SilGen.errorSaid(said, at, tree, what))
             return false
         }
 
-        table.diagnostics.append((diagnostic: SilGen.trapSaid(message, at, what), tree: tree))
+        table.diagnostics.append((diagnostic: SilGen.trapSaid(trap, at, what), tree: tree))
         return false
     }
 
     /// The error for a trap of code run while compiling.
-    static fn trapSaid(_ message: String, _ at: SyntaxNode, _ what: String) -> SableDiagnostic {
+    static fn trapSaid(_ trap: SilTrap, _ at: SyntaxNode, _ what: String) -> SableDiagnostic {
+        let message = trap.message
         // What a function reached asked, that the rules the binder holds code
         // to (CompileTimeRules) could not see from its name.
-        if message.hasPrefix(SilInterpreter.askedSystem) {
+        if trap.kind == .Asked {
             return .error(.ERR_NotConstant, at.span, "\(what) cannot be computed while compiling: it \(message), and each build would differ")
         }
 
-        if message == SilInterpreter.printed {
+        if trap.kind == .Printed {
             return .error(.ERR_NotConstant, at.span, "\(what) cannot be computed while compiling: it prints, and code run at compile time neither reads nor writes")
         }
 
         // Arithmetic that overflows or divides by zero is what the binder's
         // folding of plain arithmetic reports too (S3201): one code,
         // whether the arithmetic was written here or in a const fn.
-        let arithmetic = message == "integer overflow" || message == "division by zero"
-        let reason = message.contains("step limit") ? "computing it took more than 20,000,000 steps" : message
-        return .error(arithmetic ? .ERR_ConstantOverflow : .ERR_ConstantEvaluationFailed, at.span, "\(what) cannot be computed while compiling: \(reason)")
+        let reason = trap.kind == .Steps ? "computing it took more than 20,000,000 steps" : message
+        return .error(trap.kind == .Arithmetic ? .ERR_ConstantOverflow : .ERR_ConstantEvaluationFailed, at.span, "\(what) cannot be computed while compiling: \(reason)")
     }
 
     /// Lowers what the code lowered so far refers to and is not lowered yet

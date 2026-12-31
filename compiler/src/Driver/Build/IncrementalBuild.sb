@@ -1,17 +1,13 @@
 module Main
 
-// src/Sable.Driver/Build/IncrementalBuild.cs: a program of many files built
-// into an executable, doing again only what its inputs' changes call for
-// (docs/05 §5.4) — the C#'s SourceFile (here PlannedFile: the port's
-// SourceFile is a parsed file), UnitPlan, PackageUnit, BuildSettings,
-// BuildOutcome and IncrementalBuild.
+// A program of many files built into an executable, doing again only what its
+// inputs' changes call for (docs/05 §5.4).
 //
-// The port builds on one thread but for code generation: the units are
-// lowered one after another, and each one's IR is compiled to its objects
-// as soon as it is emitted, while the next unit is lowered, as many at once
-// as '-j' says (CodegenPool), and the runtime's C after those, where the C#
-// runs them all at once. What it is doing it says as it goes (BuildSteps),
-// for the progress line, '-v' and an editor.
+// The build is on one thread but for code generation: the units are lowered
+// one after another, and each one's IR is compiled to its objects as soon as
+// it is emitted, while the next unit is lowered, as many at once as '-j' says
+// (CodegenPool), and the runtime's C after those. What it is doing it says as
+// it goes (BuildSteps), for the progress line, '-v' and an editor.
 //
 // The library units keep their symbols ('.symbols', LibrarySymbols) beside
 // their archives. A build that reuses the standard library's unit, and the dependencies' after it,
@@ -32,10 +28,10 @@ import Sable.Syntax
 import Sable.Text
 import Sable.Time
 
-/// A source file of a program (the C#'s SourceFile): where it is, the name
-/// diagnostics give it, the features it is parsed with, for a registry
-/// dependency the workspace outside this one it comes from, and the package
-/// it belongs to, whose modules are its own.
+/// A source file of a program: where it is, the name diagnostics give it, the
+/// features it is parsed with, for a registry dependency the workspace outside
+/// this one it comes from, and the package it belongs to, whose modules are
+/// its own.
 struct PlannedFile {
     let path: String
     let name: String
@@ -596,10 +592,9 @@ final class ProgramSources {
         return SourceFile(file.name, parsed, packageName: file.packageName, workspace: file.workspace, directory: file.directory, embedsWithin: file.embedsWithin, bodiesBlanked: bodiesBlanked, embedded: file.embedded)
     }
 
-    /// Files parsed several at once, as the C#'s Parallel.ForEach parses
-    /// them: a ParsedFile is Sendable, and each SourceFile is made here.
-    /// 'blanked': the files that are their units' interfaces.
-    /// 'meter' is told of each.
+    /// Files parsed several at once: a ParsedFile is Sendable, and each
+    /// SourceFile is made here. 'blanked': the files that are their units'
+    /// interfaces. 'meter' is told of each.
     fn parseAll(_ files: (file: PlannedFile, text: String)[], blanked: Bool[] = [], meter: WorkMeter? = none) -> SourceFile[] {
         var wanted: (name: String, text: String, options: ParseOptions)[] = []
         for each in files {
@@ -886,12 +881,30 @@ final class BuildUnit {
     /// PackageUnit.isLocal.
     var isLocal: Bool = false
 
+    /// Of the standard library's: whether it is; the units it depends on,
+    /// directly or not; and of Sable.Core's, which every program has, the
+    /// others' of the program, each after those it depends on, and the files
+    /// of them all.
+    var isStandard: Bool = false
+    var needs: Set<String> = Set()
+
+    /// The last of those: of no file, what the others leave to one that sees
+    /// them all (SilUnit.joins).
+    var joins: Bool = false
+    var rest: BuildUnit[] = []
+    var every: SourceFile[] = []
+
     init(_ name: String, _ trees: SourceFile[], _ contentHash: String, library: Bool = false) {
         self.name = name
         self.trees = trees
         self.contentHash = contentHash
         isLibrary = library
     }
+
+    /// Of Sable.Core's: every unit of the standard library's, it first, and
+    /// those one depends on.
+    var everyUnit: BuildUnit[] => [[self], rest].flatMap { $0 }
+    fn within(_ unit: BuildUnit) -> BuildUnit[] => everyUnit.filter { unit.needs.contains($0.name) }
 
     /// For the unit that sets up the globals, beside its object: the other
     /// units' files whose bodies ordering its globals read, each with its
@@ -1000,6 +1013,10 @@ struct LoweredUnit {
     /// their closures, as lowering made them: what its symbols keep.
     /// None for any other unit, and for one lowering said something of.
     var copies: String? = none
+
+    /// Of the standard library's, that of its small functions
+    /// (LibraryInterface.smallSil).
+    var small: String? = none
 
     /// For a unit compiled in parts (UnitParts): each part, with its module
     /// where it was written, none where its object is kept.
@@ -1126,8 +1143,8 @@ struct IncrementalBuild {
     static let toolchainHash: OnceCell<String> = OnceCell()
 
     /// The toolchain's identity: the compiler's own, LLVM's library's, the
-    /// machine's, and what is switched ('switches'). Worked out once, by whichever thread
-    /// asks first (the C#'s Lazy).
+    /// machine's, and what is switched ('switches'). Worked out once, by
+    /// whichever thread asks first.
     static var toolchain: String => IncrementalBuild.toolchainHash.getOrInit({ IncrementalBuild.hash(CompilerIdentity.current + LlvmLibrary.identity + "\(Library.hostOs())|\(Library.hostArch())" + IncrementalBuild.switches) })
 
     /// The variables of the environment that change the code compiled, for
@@ -1867,9 +1884,9 @@ struct IncrementalBuild {
             libraryNames.append(tree.path)
         }
 
-        let standard = BuildUnit("std", library, IncrementalBuild.hash(libraryNames.joined(separator: "\n")), library: true)
-        standard.packageName = "sable-std"
+        let standard = IncrementalBuild.standardUnits(library, IncrementalBuild.hash(libraryNames.joined(separator: "\n")), settings)
         var units = own
+        units.append(contentsOf: standard.rest.reversed())
         units.append(standard)
         if !settings.shared.isEmpty {
             settings.isElsewhere = IncrementalBuild.filesOf(units.filter({ settings.sharing($0.name) != none }).map { $0.trees })
@@ -1918,10 +1935,14 @@ struct IncrementalBuild {
         // the libraries' entries by their options (codeOptions).
         let fields = settings.fieldDescriptors ? "\nfields" : ""
         standard.key = IncrementalBuild.hash("\(settingsKey)\nunit \(standard.name)\n\(standard.contentHash)\n\(prints.library)\(fields)")
-        let standardEntry = IncrementalBuild.standardLibraryKey(cache, settings.keyingLibraries, standard.trees, prints.library)
-        standard.entry = standardEntry
+        // Where the program's extensions conform its types to something, each
+        // is compiled with the program (makeUnits), and so for its imports.
+        let conforming = prints.library == "none" || standard.rest.isEmpty ? prints.library : IncrementalBuild.hash("\(prints.library)\n\(standard.contentHash)")
+        standard.entry = IncrementalBuild.standardLibraryKey(cache, settings.keyingLibraries, standard.trees, conforming)
+        IncrementalBuild.keyRest(standard, cache, settings.keyingLibraries, conforming)
+        let standardEntries = standard.everyUnit.map { $0.entry!.hash }
 
-        let dependencyEntries = IncrementalBuild.keyDependencies(own, plans, prints.conformances, standardEntry, settings, cache)
+        let dependencyEntries = IncrementalBuild.keyDependencies(own, plans, prints.conformances, standardEntries, settings, cache)
 
         let used = IncrementalBuild.keyUnits(own, plans, standard, declared.faces, modules, dependencies, prints, settings, settingsKey, fileHashes, dependencyEntries, fields)
         if made.records.isEmpty {
@@ -1959,15 +1980,55 @@ struct IncrementalBuild {
             }
         }
 
+        // The standard library's units are one of those said, compiled where
+        // any of them is: how many there are goes by what it imports itself.
+        let ofStandard = Set(standard.everyUnit.map { $0.name })
+        let madeOfStandard = stale.contains(where: { $0.isStandard }) || made.records.contains(where: { ofStandard.contains($0.0) })
+        let compiledNow = stale.count(where: { !$0.isStandard }) + made.records.count(where: { !ofStandard.contains($0.0) }) + (madeOfStandard ? 1 : 0)
+        let reusedNow = own.count + 1 - compiledNow
+        let staleNow = stale.count(where: { !$0.isStandard }) + (stale.contains(where: { $0.isStandard }) && !made.records.contains(where: { ofStandard.contains($0.0) }) ? 1 : 0)
+
         // Said by the last pass, in the place of the first.
-        timings?.count("units reused", by: makesLibraries ? 0 : units.count - stale.count - made.records.count)
-        timings?.count("units compiled", by: stale.count)
+        timings?.count("units reused", by: makesLibraries ? 0 : reusedNow)
+        timings?.count("units compiled", by: staleNow)
         if made.records.isEmpty {
             IncrementalBuild.sayLooked(own, standard, cacheDirectory, cache, settings.profile)
         }
 
         let steps = BuildSteps.current
         steps.of(own[0].packageName)
+        let ofLibrary = standard.everyUnit.filter({ !$0.cached }).toArray()
+        if !standard.rest.isEmpty && !ofLibrary.isEmpty {
+            // A declaration of the program's own that is wrong is said before
+            // the library is compiled for it.
+            for k in 0..<own.count {
+                if !own[k].cached {
+                    own[k].trees = sources.full(k)
+                }
+            }
+
+            started = BuildTimings.start(timings)
+            let wrong = IncrementalBuild.wrongDeclarations(own, sources.program, library)
+            BuildTimings.end(timings, "bind", started)
+            if !wrong.isEmpty {
+                return .failed(wrong, isWrong: true)
+            }
+
+            progress.add(ofLibrary.count)
+            let compiling = settings.compiling(isLocal: false)
+            let errors = IncrementalBuild.makeUnits(standard, ofLibrary, sources.program[0].options, compiling, Pipeline.embeddedSources(library, []), cache, made.staging, made.pool, timings, with: prints.library == "none" ? [] : sources.program)
+            if !errors.isEmpty {
+                _ = made.pool.finish()
+                return .failed(errors)
+            }
+
+            for unit in ofLibrary {
+                made.records[unit.name] = Path.join(made.staging, unit.entry!.hash)
+            }
+
+            return BuildOutcome(true, [], "libraries", ofLibrary.count, 0)
+        }
+
         if !stale.isEmpty {
             // The program checked, and each unit compiled.
             progress.add(makesLibraries ? stale.count : 1 + stale.count)
@@ -2244,11 +2305,10 @@ struct IncrementalBuild {
             }
 
             // Each unit's objects are begun as the unit is emitted, and made
-            // while the next is lowered. A unit that could not be compiled
-            // is said after the loop, as the C# reads its compiling tasks'
-            // results: a later unit that cannot be lowered on its own falls
-            // back to the whole program first, and one that has errors says
-            // them.
+            // while the next is lowered. A unit that could not be compiled is
+            // said after the loop: a later unit that cannot be lowered on its
+            // own falls back to the whole program first, and one that has
+            // errors says them.
             //
             // The units of a package cut into several call one another, so
             // one of them is lowered before another whose functions it calls
@@ -2306,7 +2366,7 @@ struct IncrementalBuild {
                     compilation, index, unit.trees, unit.isLibrary, compiling, embedded, timings,
                     sees: entry && !unit.isLibrary ? none : IncrementalBuild.filesSeen(unit, own, plans, standard), asked: IncrementalBuild.asksOf(unit, own, plans, standard),
                     named: entry && !unit.isLibrary ? IncrementalBuild.namedByOthers(own, plans, standard) : [], written: entry ? sources : none,
-                    leads: leads, pluginUnit: settings.plugin && !(settings.hotPatch && unit.isLibrary) ? unit.name : none, libraryName: unit.libraryName,
+                    standard: unit.isStandard, leads: leads, pluginUnit: settings.plugin && !(settings.hotPatch && unit.isLibrary) ? unit.name : none, libraryName: unit.libraryName,
                     hot: unit.isLibrary ? none : settings.hotManifest, patch: settings.hotPatch && !unit.isLibrary, promised: promises,
                     parts: parts, split: split, kept: keeping[unit.name], settles: settles, compiling: compiler, takingParts: taking
                 )
@@ -2348,7 +2408,7 @@ struct IncrementalBuild {
                         compilation, index, unit.trees, unit.isLibrary, compiling, embedded, timings,
                         sees: entry && !unit.isLibrary ? none : IncrementalBuild.filesSeen(unit, own, plans, standard), asked: IncrementalBuild.asksOf(unit, own, plans, standard),
                         named: entry && !unit.isLibrary ? IncrementalBuild.namedByOthers(own, plans, standard) : [], written: entry ? sources : none,
-                        leads: leads, pluginUnit: settings.plugin && !(settings.hotPatch && unit.isLibrary) ? unit.name : none, libraryName: unit.libraryName,
+                        standard: unit.isStandard, leads: leads, pluginUnit: settings.plugin && !(settings.hotPatch && unit.isLibrary) ? unit.name : none, libraryName: unit.libraryName,
                         hot: unit.isLibrary ? none : settings.hotManifest, patch: settings.hotPatch && !unit.isLibrary, promised: promises,
                         parts: parts, split: split, kept: tries > 2 ? none : plan, settles: settles, takingParts: unit.isLibrary ? taking : none
                     )
@@ -2389,7 +2449,7 @@ struct IncrementalBuild {
                 // name no member that does (readsFields): the libraries kept
                 // were not keyed to carry them, so the program is compiled
                 // whole, which has them.
-                let unforeseen = lowered.readsFields && !settings.fieldDescriptors && unit !== standard
+                let unforeseen = lowered.readsFields && !settings.fieldDescriptors && !unit.isStandard
                 if lowered.alone && !lowered.isSettled && !unit.isLibrary && unit !== own[0] && !retried.contains(unit.name) {
                     let last = ordered.last === own[0] ? ordered.count - 1 : ordered.count
                     if at < last {
@@ -2410,9 +2470,8 @@ struct IncrementalBuild {
                 // it, says nothing of the program.
                 let led = unit.isLibrary && !lowered.errors.isEmpty && lowered.unit?.foreign.isEmpty == false
                 if lowered.alone || !lowered.errors.isEmpty || unforeseen {
-                    // The units before it are compiled all the same, as the
-                    // C# waits for theirs before it returns: none is left in
-                    // the cache with its '.abi' and no object.
+                    // The units before it are compiled all the same: none is
+                    // left in the cache with its '.abi' and no object.
                     _ = pool.finish()
                 }
 
@@ -2473,7 +2532,7 @@ struct IncrementalBuild {
                     promised[function] = said
                 }
 
-                if unit !== standard && !recorded {
+                if !unit.isStandard && !recorded {
                     fronts.add(unit.name, compilation, unit.trees, roots: lowered.unit?.roots, relied: lowered.unit?.relied, layouts: lowered.unit?.layouts ?? [], timings)
                 }
 
@@ -2482,7 +2541,7 @@ struct IncrementalBuild {
                 if let kept = unit.library {
                     let abi = lowered.abi
                     let asks = lowered.asks
-                    let symbolBytes = IncrementalBuild.symbolsOf(lowered.copies, unit === standard ? library : none, program[0].options, lowered: compilation, dependency: unit === standard ? none : (compilation, unit.trees), shaped: settings.makesShared)
+                    let symbolBytes = IncrementalBuild.symbolsOf(lowered.copies, unit === standard ? unit.trees : none, program[0].options, lowered: compilation, dependency: unit === standard ? none : (compilation, unit.trees), shaped: settings.makesShared)
                     // What the passes after this one read of it.
                     let staged = LibraryUnit(cache, unit.entry!, settings.profile, unit.libraryName, target, records: records)
                     if staged.writeRecords(abi, asks, roots, symbolBytes, in: records) {
@@ -2594,7 +2653,7 @@ struct IncrementalBuild {
                     return again
                 }
 
-                var outcome = BuildOutcome(true, [], again.kind, again.compiled + stale.count + made.records.count, again.reused - stale.count - made.records.count)
+                var outcome = BuildOutcome(true, [], again.kind, again.compiled + compiledNow, again.reused - compiledNow)
                 outcome.warnings = again.warnings
                 return outcome
             }
@@ -2609,7 +2668,7 @@ struct IncrementalBuild {
                     return again
                 }
 
-                var outcome = BuildOutcome(true, [], again.kind, again.compiled + stale.count + made.records.count, again.reused - stale.count - made.records.count)
+                var outcome = BuildOutcome(true, [], again.kind, again.compiled + compiledNow, again.reused - compiledNow)
                 outcome.warnings = again.warnings
                 return outcome
             }
@@ -2628,7 +2687,7 @@ struct IncrementalBuild {
         // A shared library's unit: linked by SharedLibraries, which made it.
         if settings.makesShared {
             IncrementalBuild.collectObjects(own, units, standard, sources, library, settings, executable, cacheDirectory, partsContext, usedFiles)
-            var outcome = BuildOutcome(true, [], "library", stale.count + made.records.count, 0)
+            var outcome = BuildOutcome(true, [], "library", compiledNow, 0)
             outcome.warnings = warnings
             outcome.modules = settings.images?.modules ?? []
             if let parts = made.objects[own[0].name], let staged = made.records[own[0].name] {
@@ -2662,7 +2721,7 @@ struct IncrementalBuild {
             return IncrementalBuild.fallBack("the units '\(found.first)' and '\(found.second)' disagree about \(found.type)", found.shapes, sources, settings, executable, cache, timings, progress)
         }
 
-        var outcome = BuildOutcome(true, [], "incremental", stale.count + made.records.count, units.count - stale.count - made.records.count)
+        var outcome = BuildOutcome(true, [], "incremental", compiledNow, reusedNow)
         outcome.warnings = warnings
         if settings.pluginManifest != none {
             let linked = IncrementalBuild.linkPlugin(units, own, standard, settings, executable, cacheDirectory, objects, outcome, timings)
@@ -2685,8 +2744,8 @@ struct IncrementalBuild {
         // that conforms no type of the library's by extension: proof that the
         // library checks cleanly, which a fresh process then need not learn
         // again.
-        if prints.library == "none", let kept = standard.library, File.exists(kept.symbols) {
-            LibraryCheck.markChecked(standard.trees, program[0].options, cache.root)
+        if prints.library == "none", let kept = standard.library, File.exists(kept.symbols), standard.rest.allSatisfy({ $0.library.map { File.exists($0.symbols) } ?? false }) {
+            LibraryCheck.markChecked(library, program[0].options, cache.root)
         }
 
         BuildTimings.end(timings, "cache upkeep", started)
@@ -2713,12 +2772,12 @@ struct IncrementalBuild {
         // the library's all the same (#2932).
         let extendedNames = InterfaceFingerprint.namesOfOthers(ownTrees)
 
-        let libraryFileTypes = extendedNames.isEmpty ? [] : IncrementalBuild.typeWords(standard.trees)
+        let libraryFileTypes = extendedNames.isEmpty ? [] : IncrementalBuild.typeWords(standard.every)
         var naming = ownTrees
         if !extendedNames.isEmpty {
             for (i, names) in libraryFileTypes.enumerated() {
                 if extendedNames.contains(where: { names.contains($0) }) {
-                    naming.append(standard.trees[i])
+                    naming.append(standard.every[i])
                 }
             }
         }
@@ -2919,7 +2978,7 @@ struct IncrementalBuild {
         if conforming {
             var libraryFileTypes = declared.libraryFileTypes
             if libraryFileTypes.isEmpty {
-                libraryFileTypes = IncrementalBuild.typeWords(standard.trees)
+                libraryFileTypes = IncrementalBuild.typeWords(standard.every)
             }
 
             for names in libraryFileTypes {
@@ -2953,7 +3012,7 @@ struct IncrementalBuild {
     /// A dependency's entry: its source, and the entries it was compiled
     /// against — the standard library's, and its own dependencies', each
     /// worked out before it (they come after it). All of them are given back.
-    static fn keyDependencies(_ own: BuildUnit[], _ plans: UnitPlan[], _ conformances: String[], _ standardEntry: CacheKey, _ settings: BuildSettings, _ cache: BuildCache) -> String {
+    static fn keyDependencies(_ own: BuildUnit[], _ plans: UnitPlan[], _ conformances: String[], _ standardEntries: String[], _ settings: BuildSettings, _ cache: BuildCache) -> String {
         var byName: Dictionary<String, Int> = [:]
         for i in 0..<own.count {
             byName[own[i].name] = i
@@ -2973,7 +3032,7 @@ struct IncrementalBuild {
 
                 var options = settings.keying(isLocal: owner.isLocal).codeOptions
                 options.append("conformances=\(conformances[i])")
-                var entries = [standardEntry.hash]
+                var entries = standardEntries
                 for dependency in owner.dependencies {
                     if let index = byName[dependency], let entry = own[index].entry {
                         entries.append(entry.hash)
@@ -3463,7 +3522,7 @@ struct IncrementalBuild {
     /// Says how many files of the libraries were parsed, for '--timings'.
     static fn countParsed(_ own: BuildUnit[], _ standard: BuildUnit, _ timings: BuildTimings?) {
         var parsed = 0
-        for tree in standard.trees {
+        for tree in standard.every {
             if tree.isParsed {
                 parsed += 1
             }
@@ -3962,7 +4021,16 @@ struct IncrementalBuild {
             return IncrementalBuild.filesOf([unit.trees])
         }
 
-        var seen = [unit.trees, standard.trees]
+        if unit.isStandard {
+            var trees = [unit.trees, standard.trees]
+            for other in standard.rest where unit.needs.contains(other.name) {
+                trees.append(other.trees)
+            }
+
+            return IncrementalBuild.filesOf(trees)
+        }
+
+        var seen = [unit.trees, standard.every]
         let needs = IncrementalBuild.needsOf(unit, own, plans)
         for other in own {
             if other.isLibrary && other !== unit && (!unit.isLibrary || needs.contains(other.name)) {
@@ -3978,6 +4046,10 @@ struct IncrementalBuild {
 
     /// The units a library depends on, directly or not.
     static fn needsOf(_ unit: BuildUnit, _ own: BuildUnit[], _ plans: UnitPlan[]) -> Set<String> {
+        if unit.isStandard {
+            return unit.needs
+        }
+
         guard let at = own.firstIndex(where: { $0 === unit }), let owner = plans[at].packageUnit else {
             return Set()
         }
@@ -4001,6 +4073,17 @@ struct IncrementalBuild {
             all.append(NamedInstances(ofStandard, told: Set(standard.asks.filter({ $0.hasPrefix("instance\t") }))))
         }
 
+        for unit in standard.rest {
+            var told = Set(unit.asks.filter({ $0.hasPrefix("instance\t") }))
+            for asking in standard.within(unit) {
+                for line in asking.asks where line.hasPrefix("instance\t") {
+                    told.insert(line)
+                }
+            }
+
+            all.append(NamedInstances(unit.asks.filter({ $0.hasPrefix("named\t") }), told: told))
+        }
+
         for unit in own {
             if unit === own[0] || unit === standard {
                 continue
@@ -4016,8 +4099,10 @@ struct IncrementalBuild {
                 }
             }
 
-            for line in standard.asks where line.hasPrefix("instance\t") {
-                told.insert(line)
+            for asking in standard.everyUnit {
+                for line in asking.asks where line.hasPrefix("instance\t") {
+                    told.insert(line)
+                }
             }
 
             all.append(NamedInstances(unit.asks.filter({ $0.hasPrefix("named\t") }), told: told))
@@ -4041,7 +4126,7 @@ struct IncrementalBuild {
             }
         }
 
-        let casts = own.contains(where: { $0.asks.contains(where: { $0.hasPrefix("tried\t") }) }) || standard.asks.contains(where: { $0.hasPrefix("tried\t") })
+        let casts = own.contains(where: { $0.asks.contains(where: { $0.hasPrefix("tried\t") }) }) || standard.everyUnit.contains(where: { $0.asks.contains(where: { $0.hasPrefix("tried\t") }) })
         let text = TextBuilder()
         for others in IncrementalBuild.namedByOthers(own, plans, standard) {
             for line in others.lines {
@@ -4074,6 +4159,41 @@ struct IncrementalBuild {
         return (try? File.read(entry.askedPath)) == IncrementalBuild.asksBetween(own, plans, standard)
     }
 
+    /// What two of the standard library's units ask of each other's types,
+    /// of which neither sees the other: but for what the other was asked by
+    /// those it depends on, or asked itself, and has made.
+    static fn asksAcross(_ standard: BuildUnit) -> UnitAsks[] {
+        var others: UnitAsks[] = []
+        let modules = standard.rest.filter({ !$0.joins }).toArray()
+        var answered: Dictionary<String, Set<String>> = [:]
+        for other in modules {
+            var lines = Set(other.asks)
+            for needed in standard.within(other) {
+                lines.formUnion(Set(needed.asks))
+            }
+
+            answered[other.name] = lines
+        }
+
+        for asking in modules {
+            let asked = asking.asks.filter({ !$0.hasPrefix("named\t") && !$0.hasPrefix("instance\t") && !$0.hasPrefix("serves\t") && !$0.hasPrefix("when\t") && $0 != "wants\t" })
+            var apart: Dictionary<String, SourceFile[][]> = [:]
+            for other in modules where other !== asking && !asking.needs.contains(other.name) && !other.needs.contains(asking.name) {
+                let known = answered[other.name]!
+                let left = asked.filter({ !known.contains($0) })
+                if !left.isEmpty {
+                    apart[left.joined(separator: "\n"), default: []].append(other.trees)
+                }
+            }
+
+            for left in apart.map({ $0.0 }).sorted() {
+                others.append(UnitAsks(left.split(separator: '\n').map({ String($0) }).toArray(), IncrementalBuild.filesOf(apart[left]!)))
+            }
+        }
+
+        return others
+    }
+
     /// What other units ask that this one answers (#953): what the
     /// libraries ask, each unit of the program for its own types, and a
     /// library for its own what those it depends on ask. The unit the
@@ -4088,8 +4208,16 @@ struct IncrementalBuild {
         let mine = IncrementalBuild.filesOf([unit.trees])
         var lines = SortedSet<String>()
         var others: UnitAsks[] = []
-        for line in standard.asks {
-            lines.insert(line)
+        for asking in unit.isStandard ? standard.within(unit) : standard.everyUnit {
+            for line in asking.asks {
+                lines.insert(line)
+            }
+        }
+
+        // No program's: what those it depends on ask of its types, or the
+        // rest of what they ask of one another's.
+        if unit.isStandard {
+            return unit.joins ? IncrementalBuild.asksAcross(standard) : [UnitAsks(lines.map({ $0 }), mine)]
         }
 
         for asking in own {
@@ -4158,14 +4286,16 @@ struct IncrementalBuild {
     /// globals, the program's sources, which give the files parsed from
     /// their interfaces as written. 'sees', 'asked' and 'named': SilUnit's.
     /// 'compiling' and 'takingParts' compile a library's parts and those of
-    /// a unit of the program's as each is written.
+    /// a unit of the program's as each is written. 'across': of the unit that
+    /// joins the standard library's, SilUnit.namedAcross. 'inlined': of its
+    /// others, what those it depends on have for it to inline (smallSil).
     static fn lower(
         _ compilation: Compilation, _ index: SilProgram, _ trees: SourceFile[], _ library: Bool, _ settings: BuildSettings,
         _ embedded: Dictionary<String, String>, _ timings: BuildTimings?, sees: ((SourceFile) -> Bool)? = none, asked: UnitAsks[] = [], named: NamedInstances[] = [],
         written: ProgramSources? = none,
-        leads: Bool = false, pluginUnit: String? = none, libraryName: String = "std", hot: String? = none, patch: Bool = false, session: Bool = false,
+        standard: Bool = false, leads: Bool = false, pluginUnit: String? = none, libraryName: String = "std", hot: String? = none, patch: Bool = false, session: Bool = false,
         promised: Dictionary<String, String> = [:], parts: UnitPartsContext? = none, split: UnitPartsContext? = none, kept: KeptPlan? = none,
-        settles: ((KeptPlan, SilUnitInfo) -> ReachedBody[])? = none, compiling: LibraryCompiler? = none, takingParts: PartsCompiler? = none
+        settles: ((KeptPlan, SilUnitInfo) -> ReachedBody[])? = none, compiling: LibraryCompiler? = none, takingParts: PartsCompiler? = none, across: String[]? = none, inlined: String[]? = none
     ) -> LoweredUnit {
         // Only the files a change reached (KeptParts): as before where what
         // that lowers is not what the parts kept lack.
@@ -4240,7 +4370,10 @@ struct IncrementalBuild {
         unit.sees = sees
         // The standard library's, which alone is asked nothing: what 'as? any
         // Debug' takes of its types (#6260).
-        unit.serves = library && asked.isEmpty && settings.images == none ? ["Sable.Core.Debug"] : []
+        unit.serves = (library && asked.isEmpty || standard) && settings.images == none ? ["Sable.Core.Debug"] : []
+        unit.isStandard = standard
+        unit.joins = across != none
+        unit.namedAcross = across ?? []
         unit.isElsewhere = settings.isElsewhere
         unit.starts = settings.starts
         unit.isMade = settings.isMade
@@ -4276,11 +4409,12 @@ struct IncrementalBuild {
         if let context = split, settings.keepsBodies, !library, whole == none, lowering.isEmpty, silModule.profileSites == none {
             KeptParts.inAnyOrder(silModule)
             KeptParts.keepRaw(silModule, none, context.directory, &said)
-            IncrementalBuild.record(silModule, none, &said)
+            IncrementalBuild.record(silModule, none, &said, calls: KeptParts.callsOf(silModule))
         }
 
         // A library's symbols keep the SIL of what other units copy.
         let copies = library && lowering.isEmpty ? LibraryInterface.copiesSil(silModule, silModule.unit!) : none
+        let small = inlined != none && lowering.isEmpty ? LibraryInterface.smallSil(silModule, silModule.unit!) : none
 
         // An optimized build copies in the functions it calls that a kept
         // library's symbols keep the SIL of (SilGen.isCopied, #1108): its file is not read.
@@ -4288,9 +4422,15 @@ struct IncrementalBuild {
             for text in compilation.libraryCopies {
                 LibraryInterface.linkCopies(silModule, text)
             }
+
+            for text in inlined ?? [] {
+                LibraryInterface.linkCopies(silModule, text, onlyKnown: true)
+            }
         }
 
-        if split != none {
+        // Compiled the first time too, so that a unit too small to split is
+        // the same object then and after an edit (#4297).
+        if split != none || settings.splitsOptimized && !library {
             KeptParts.inAnyOrder(silModule)
         }
 
@@ -4452,8 +4592,7 @@ struct IncrementalBuild {
         if split != none {
             lowered.take(said)
         } else if parts != none {
-            IncrementalBuild.record(silModule, none, &lowered)
-            lowered.calls = foreignCalls
+            IncrementalBuild.record(silModule, none, &lowered, calls: foreignCalls)
             lowered.shared = shared
         }
 
@@ -4462,15 +4601,17 @@ struct IncrementalBuild {
         lowered.readsFields = readsFields
         lowered.readForOrder = unit.readForOrder
         lowered.copies = copies
+        lowered.small = small
         lowered.unit = silModule.unit
         return lowered
     }
 
     /// What the next build keeps the bodies of a unit by (KeptUnit), of its
     /// module lowered: whole, or of 'plan', with what is kept in place.
-    static fn record(_ silModule: SilModule, _ plan: KeptPlan?, _ lowered: inout LoweredUnit) {
+    /// 'calls' what its parts call of other units' (KeptParts.callsOf).
+    static fn record(_ silModule: SilModule, _ plan: KeptPlan?, _ lowered: inout LoweredUnit, calls: Dictionary<String, String[]>) {
         lowered.askedAt = KeptParts.askedAt(silModule, plan?.record)
-        lowered.calls = KeptParts.callsOf(silModule)
+        lowered.calls = calls
         lowered.laidOut = KeptParts.laidOutOf(silModule, plan)
         lowered.instances = KeptParts.instancesOf(silModule, plan)
         lowered.shared = KeptParts.sharedPrints(silModule)
@@ -4529,12 +4670,52 @@ struct IncrementalBuild {
         return shapes.isEmpty ? "none" : IncrementalBuild.hash(shapes.joined(separator: "\n"))
     }
 
+    /// The standard library's units of a program that reaches 'library': one
+    /// for each group of modules that import one another, Sable.Core's, which
+    /// has the others' (BuildUnit.rest), named 'std'.
+    static fn standardUnits(_ library: SourceFile[], _ contentHash: String, _ settings: BuildSettings) -> BuildUnit {
+        let isOne = settings.session != none || settings.plugin || settings.hotPatch || settings.hotManifest != none || settings.library != none || settings.native.sharedLibraries || settings.makesShared || settings.images != none
+        let groups = isOne ? [(name: "std", files: library, needs: Set<String>())] : LibraryGroups.of(library)
+        let core = BuildUnit("std", groups[0].files, contentHash, library: true)
+        core.packageName = "sable-std"
+        core.isStandard = true
+        core.every = library
+        for group in groups[1...] {
+            let unit = BuildUnit(group.name, group.files, contentHash, library: true)
+            unit.packageName = "sable-std"
+            unit.libraryName = IncrementalBuild.sanitize(group.name).replacing("-", with: "_")
+            unit.isStandard = true
+            unit.needs = group.needs
+            core.rest.append(unit)
+        }
+
+        if !core.rest.isEmpty {
+            let across = BuildUnit("std across", [], contentHash, library: true)
+            across.packageName = "sable-std"
+            across.libraryName = "std_across"
+            across.isStandard = true
+            across.joins = true
+            across.needs = Set(core.everyUnit.map { $0.name })
+            core.rest.append(across)
+        }
+
+        return core
+    }
+
+    /// Keys the standard library's units but Sable.Core's, each by its files
+    /// and the entries of those it depends on.
+    static fn keyRest(_ standard: BuildUnit, _ cache: BuildCache, _ settings: BuildSettings, _ conformances: String) {
+        for unit in standard.rest {
+            unit.entry = IncrementalBuild.standardLibraryKey(cache, settings, unit.trees, conformances, needs: standard.within(unit).map { $0.entry!.hash })
+        }
+    }
+
     /// The build cache's key for the standard library's unit — Sable.Core
     /// and the modules the program imports, parsed for its target and
     /// profile: the files' names and text, the compiler, the target, the
     /// settings that change code, and the conformances the program's
     /// extensions declare.
-    static fn standardLibraryKey(_ cache: BuildCache, _ settings: BuildSettings, _ trees: SourceFile[], _ conformances: String) -> CacheKey {
+    static fn standardLibraryKey(_ cache: BuildCache, _ settings: BuildSettings, _ trees: SourceFile[], _ conformances: String, needs: String[] = []) -> CacheKey {
         var named: (name: String, text: String)[] = []
         for tree in trees {
             named.append((name: tree.path, text: tree.text))
@@ -4557,7 +4738,7 @@ struct IncrementalBuild {
         var options = settings.codeOptions
         options.append("modules=\(modules.joined(separator: ","))")
         options.append("conformances=\(conformances)")
-        return cache.key("library", "sable-std", CompilerIdentity.version, CacheKey.checksum(lines.joined(separator: "\n")), settings.native.targetOrHost.triple, options)
+        return cache.key("library", "sable-std", CompilerIdentity.version, CacheKey.checksum(lines.joined(separator: "\n")), settings.native.targetOrHost.triple, options, dependencies: needs)
     }
 
     /// 'sable cache warm': puts the standard library a program importing
@@ -4574,38 +4755,29 @@ struct IncrementalBuild {
 
         let program = SourceFile("warm.sb", .parse(text.build(), options))
         let trees = Library.forProgram([program], options)
-        let unit = LibraryUnit(cache, IncrementalBuild.standardLibraryKey(cache, settings.forLibrary, trees, "none"), settings.profile, "std", target)
+        let standard = IncrementalBuild.standardUnits(trees, "", settings)
+        standard.entry = IncrementalBuild.standardLibraryKey(cache, settings.forLibrary, standard.trees, "none")
+        IncrementalBuild.keyRest(standard, cache, settings.forLibrary, "none")
+        for unit in standard.everyUnit {
+            unit.library = LibraryUnit(cache, unit.entry!, settings.profile, unit.libraryName, target)
+        }
+
         let runtime = NativeBuild.runtime(settings.native, NativeBuild.ltoFlags(settings.native, target.platform, NativeBuild.linksBitcodeFor(settings.native)), cache, profile: settings.profile)
         if !runtime.result.succeeded {
             return .failed([NativeBuild.explained(runtime.result, settings.native).report])
         }
 
-        if unit.exists {
-            return BuildOutcome(true, [], "fresh", 0, 2)
+        if standard.everyUnit.allSatisfy({ $0.library!.exists }) {
+            return BuildOutcome(true, [], "fresh", 0, standard.rest.count + 2)
         }
 
-        return IncrementalBuild.makeStandard(unit, program, trees, options, settings.forLibrary, cache)
+        return IncrementalBuild.makeStandard(standard, program, trees, options, settings.forLibrary, cache)
     }
 
     /// Compiles the standard library 'program' imports, for programs that
-    /// conform none of its types by extension, into its entry, 'unit'.
-    static fn makeStandard(_ unit: LibraryUnit, _ program: SourceFile, _ trees: SourceFile[], _ options: ParseOptions, _ settings: BuildSettings, _ cache: BuildCache) -> BuildOutcome {
-        let target = settings.native.targetOrHost
-        var all = [program]
-        all.append(contentsOf: trees)
-        let compilation = Compilation.create(all, options)
-        // Every body of it: what marks the library as checking cleanly.
-        var errors: String[] = []
-        for (diagnostic, tree) in compilation.getAllDiagnosticsByFile() {
-            if diagnostic.severity == .Error {
-                errors.append(IncrementalBuild.formatted(diagnostic, tree, among: compilation.syntaxTrees))
-            }
-        }
-
-        if !errors.isEmpty {
-            return .failed(errors)
-        }
-
+    /// conform none of its types by extension, into the entries of its units
+    /// ('standardUnits') that the cache has none of.
+    static fn makeStandard(_ standard: BuildUnit, _ program: SourceFile, _ trees: SourceFile[], _ options: ParseOptions, _ settings: BuildSettings, _ cache: BuildCache) -> BuildOutcome {
         guard let staging = try? Scratch.directory(startingWith: "sable-warm-") else {
             return .failed(["cannot make a temporary directory in '\(Environment.temporaryDirectory)'"])
         }
@@ -4615,21 +4787,12 @@ struct IncrementalBuild {
             _ = staging.path
         }
 
-        let native = settings.native
         let pool = CodegenPool(none)
-        let compiler = LibraryCompiler(unit, native, target, unit: "std", "\(staging.path)", pool)
-        let lowered = IncrementalBuild.lower(compilation, .index(compilation), trees, true, settings, Pipeline.embeddedSources(trees, [program]), none, sees: IncrementalBuild.filesOf([trees]), compiling: compiler)
-        if !lowered.errors.isEmpty {
+        let lacking = standard.everyUnit.filter({ !$0.library!.exists }).toArray()
+        let errors = IncrementalBuild.makeUnits(standard, lacking, options, settings, Pipeline.embeddedSources(trees, [program]), cache, "\(staging.path)", pool, none)
+        if !errors.isEmpty {
             _ = pool.finish()
-            return .failed(lowered.errors)
-        }
-
-        let declared = IncrementalBuild.symbolsOf(lowered.copies, trees, program.options, lowered: compilation)
-        let roots = IncrementalBuild.rootLines(lowered.unit?.roots)
-        if let whole = lowered.ir {
-            unit.compile(whole, native, lowered.abi, lowered.asks, roots, target, declared, unit: "std", pool)
-        } else {
-            compiler.finish(LibraryRecords(abi: lowered.abi, asks: lowered.asks, roots: roots, declared: declared))
+            return .failed(errors)
         }
 
         if let failed = pool.finish() {
@@ -4638,10 +4801,117 @@ struct IncrementalBuild {
 
         LibraryCheck.markChecked(trees, program.options, cache.root)
         if cache.shipping {
+            var all = [program]
+            all.append(contentsOf: trees)
+            let compilation = Compilation.create(all, options)
+            _ = SilGen.check(compilation)
             Library.keepSymbols([program], trees, program.options, SilGen.constantValues(compilation), into: cache.root)
         }
 
-        return BuildOutcome(true, [], "warm", 1, 1)
+        return BuildOutcome(true, [], "warm", lacking.count, standard.everyUnit.count + 1 - lacking.count)
+    }
+
+    /// Compiles the standard library's units 'lacking', in the order of those
+    /// they depend on, into their entries; their records, which those after
+    /// them read, into a directory each of 'staging' first. Gives what is
+    /// wrong, once 'pool' is done with what it was given.
+    ///
+    /// Each is compiled in a compilation of its own, of its files and of the
+    /// units it depends on alone: what it is does not go by what else the
+    /// program that is the first to have it imports. But for one whose
+    /// extensions conform types of the library's to something ('program'):
+    /// what they add is in the metadata of those types, and in the library's
+    /// code that asks for it, so each is compiled with it and all it imports.
+    static fn makeUnits(
+        _ standard: BuildUnit, _ lacking: BuildUnit[], _ options: ParseOptions, _ settings: BuildSettings, _ embedded: Dictionary<String, String>, _ cache: BuildCache, _ staging: String,
+        _ pool: CodegenPool, _ timings: BuildTimings?, with program: SourceFile[] = []
+    ) -> String[] {
+        let steps = BuildSteps.current
+        let target = settings.native.targetOrHost
+        let isMade = Set(lacking.map { $0.name })
+        for unit in standard.everyUnit {
+            let library = unit.library!
+            if !isMade.contains(unit.name) {
+                unit.cached = true
+                continue
+            }
+
+            steps.of(unit.packageName, unit: unit.name)
+            timings?.count("lowered: \(unit.name)")
+            var started = BuildTimings.start(timings)
+            let within = standard.within(unit)
+            var all = program.isEmpty ? unit.trees : [program, standard.every].flatMap({ $0 })
+            if program.isEmpty {
+                for needed in within {
+                    all.append(contentsOf: needed.trees)
+                }
+            }
+
+            let compilation = Compilation.create(all, options, libraries: IncrementalBuild.librariesOf(program.isEmpty ? within : standard.everyUnit))
+            _ = compilation.getDiagnostics()
+            // Every body of it: what marks the library as checking cleanly.
+            let errors = IncrementalBuild.diagnostics(compilation, all, [], Set(unit.trees), .Error)
+            BuildTimings.end(timings, "bind", started)
+            if !errors.isEmpty {
+                return errors
+            }
+
+            started = BuildTimings.start(timings)
+            let index = SilProgram.index(compilation)
+            BuildTimings.end(timings, "index", started)
+            var promised: Dictionary<String, String> = [:]
+            for needed in within {
+                IncrementalBuild.readRoots(needed.rootsPath, into: &promised)
+            }
+
+            let records = Path.join(staging, library.key.hash)
+            _ = try? Directory.create(records, recursive: true)
+            let compiler = LibraryCompiler(library, settings.native, target, unit: unit.name, records, pool)
+            let lowered = IncrementalBuild.lower(
+                compilation, index, unit.trees, true, settings, embedded, timings, sees: IncrementalBuild.filesSeen(unit, [], [], standard),
+                asked: IncrementalBuild.asksOf(unit, [], [], standard), standard: true, libraryName: unit.libraryName, promised: promised, compiling: compiler,
+                across: unit.joins ? within.flatMap({ $0.asks }).filter({ $0.hasPrefix("named\t") }).toArray() : none,
+                inlined: unit.joins || standard.rest.isEmpty ? none : within.map({ (try? File.read($0.library!.small)) ?? "" })
+            )
+            if !lowered.errors.isEmpty {
+                return lowered.errors
+            }
+
+            let declared = unit.joins ? none : IncrementalBuild.symbolsOf(lowered.copies, unit === standard ? unit.trees : none, options, lowered: compilation, dependency: unit === standard ? none : (compilation, unit.trees))
+            let roots = IncrementalBuild.rootLines(lowered.unit?.roots)
+            if !library.writeRecords(lowered.abi, lowered.asks, roots, declared, small: lowered.small, in: records) {
+                return ["could not write the records of '\(unit.name)' in '\(records)'"]
+            }
+
+            unit.library = LibraryUnit(cache, library.key, library.profile, unit.libraryName, target, records: records)
+            unit.abiPath = unit.library!.abi
+            unit.cached = true
+            unit.lines = lowered.asks
+            if let whole = lowered.ir {
+                library.compile(whole, settings.native, lowered.abi, lowered.asks, roots, target, declared, unit: unit.name, pool, small: lowered.small)
+            } else {
+                compiler.finish(LibraryRecords(abi: lowered.abi, asks: lowered.asks, roots: roots, declared: declared, small: lowered.small))
+            }
+        }
+
+        return []
+    }
+
+    /// The declarations of the standard library's units, each after those it
+    /// depends on, from their symbols: as far as each has them.
+    static fn librariesOf(_ units: BuildUnit[]) -> LibrarySymbols[] {
+        var libraries: LibrarySymbols[] = []
+        var fromSource = Set<String>()
+        for unit in units where !unit.joins {
+            guard LibrarySymbols.mode != .Source, unit.cached, !unit.needs.contains(where: { fromSource.contains($0) }), let kept = unit.library, File.exists(kept.symbols), let bytes = try? File.readBytes(kept.symbols), let read = LibrarySymbols.read(bytes, unit.trees) else {
+                fromSource.insert(unit.name)
+                continue
+            }
+
+            libraries.append(read)
+        }
+
+        return libraries
     }
 
     /// What a release ships for a program of one file, which is compiled
@@ -4688,7 +4958,7 @@ struct IncrementalBuild {
         let now = UtcDateTime.now()
         for unit in used {
             if let kept = unit.library {
-                BuildCache.markUsed(kept.directory)
+                kept.cache.markUsed(kept.directory)
             } else {
                 _ = try? File.setModified(unit.abiPath, now)
             }
@@ -4717,12 +4987,14 @@ struct IncrementalBuild {
     /// a unit of the program it called nothing of, and its code was
     /// generated again whenever that one changed (#927). Where several units
     /// have a copy of a function, the link keeps the first too: a library's
-    /// own, whatever the program's units have.
+    /// own, whatever the program's units have. The unit that joins the
+    /// library's (BuildUnit.joins) is before them, as its metadata of a type
+    /// has what each lacks of what another conforms the type to.
     static fn linkInputs(_ given: BuildUnit[], _ settings: BuildSettings, archives: Bool = true) -> String[] {
         let units = IncrementalBuild.linkedIn(given, settings)
         if !NativeObjects.bitcode(settings.native).isEmpty {
             var inputs: String[] = []
-            for unit in units.reversed() {
+            for unit in [units.filter({ $0.joins }).toArray(), units.filter({ !$0.joins }).toArray().reversed().toArray()].flatMap({ $0 }) {
                 inputs.append(contentsOf: unit.partObjects ?? unit.objects)
             }
 
@@ -4731,7 +5003,7 @@ struct IncrementalBuild {
 
         var inputs: String[] = []
         for unit in units {
-            inputs.append(contentsOf: unit.partObjects ?? (archives ? [unit.linked] : unit.objects))
+            inputs.append(contentsOf: unit.partObjects ?? (archives && !unit.joins ? [unit.linked] : unit.objects))
         }
 
         return inputs
@@ -4847,19 +5119,18 @@ struct IncrementalBuild {
         return none
     }
 
-    /// What a program's declarations of the standard library are taken from
-    /// (LibrarySymbols), when its unit is kept: the symbols its entry has.
-    /// None when it is compiled now, or has none.
-    static fn symbolsOf(_ standard: BuildUnit) -> LibrarySymbols? {
-        guard LibrarySymbols.mode != .Source, standard.cached, let kept = standard.library, File.exists(kept.symbols) else {
-            return none
+    /// What is wrong with the declarations of a program none of whose
+    /// libraries is compiled yet; and, where anything is, with its bodies.
+    static fn wrongDeclarations(_ own: BuildUnit[], _ program: SourceFile[], _ library: SourceFile[]) -> String[] {
+        var all = program
+        all.append(contentsOf: library)
+        let compilation = Compilation.create(all, program[0].options)
+        _ = compilation.getDiagnostics()
+        if IncrementalBuild.diagnostics(compilation, all, program, Set(), .Error).isEmpty {
+            return []
         }
 
-        guard let bytes = try? File.readBytes(kept.symbols) else {
-            return none
-        }
-
-        return LibrarySymbols.read(bytes, standard.trees)
+        return IncrementalBuild.diagnostics(compilation, all, program, Set(own.flatMap({ $0.trees })), .Error)
     }
 
     /// The libraries whose declarations a compilation of the program takes
@@ -4870,11 +5141,11 @@ struct IncrementalBuild {
     /// symbols, is declared from source, and so is every one that depends on
     /// it.
     static fn librariesOf(_ standard: BuildUnit, _ own: BuildUnit[], _ plans: UnitPlan[], _ sources: ProgramSources) -> LibrarySymbols[] {
-        guard let symbols = IncrementalBuild.symbolsOf(standard) else {
-            return []
+        var libraries = IncrementalBuild.librariesOf(standard.everyUnit)
+        if libraries.count != standard.everyUnit.count(where: { !$0.joins }) {
+            return libraries
         }
 
-        var libraries = [symbols]
         var fromSource = Set<String>()
         var i = own.count
         while i > 0 {

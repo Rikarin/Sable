@@ -135,6 +135,35 @@ struct WastedWork {
         return changes
     }
 
+    /// Reports something with the edits that would fix it; without them
+    /// where they take out a comment, which says something still (#2710).
+    static fn report(_ context: LintContext, _ node: SyntaxNode, _ message: String, _ title: String, _ changes: TextChange[]) {
+        if changes.contains(where: { WastedWork.hasComment(context.tree.root, $0.span) }) {
+            context.report(node, message)
+        } else {
+            context.report(node, message, LintContext.fix(title, changes))
+        }
+    }
+
+    /// Whether a comment begins in a span of the text.
+    static fn hasComment(_ root: SyntaxNode, _ span: TextSpan) -> Bool {
+        var at = root.token(at: span.start)
+        while let token = at, token.position < span.end {
+            for trivia in [token.leadingTrivia, token.trailingTrivia].flatMap({ $0 }) {
+                let isComment = [
+                    SableKind.LineCommentTrivia.raw, SableKind.BlockCommentTrivia.raw, SableKind.DocCommentTrivia.raw, SableKind.ModuleDocCommentTrivia.raw
+                ].contains(trivia.kind)
+                if isComment && span.contains(trivia.span.start) {
+                    return true
+                }
+            }
+
+            at = token.next
+        }
+
+        return false
+    }
+
     /// The tokens of an expression, without what is between them, as one
     /// text, which two expressions written alike share: a space in a string
     /// is a part of its token.
@@ -150,13 +179,26 @@ struct WastedWork {
         return words.build()
     }
 
+    /// Whether what a method is given may hold an object: asked of what is
+    /// written, not of the protocol it is passed as.
+    static fn mayHoldObject(_ value: BoundExpression, _ compilation: Compilation) -> Bool {
+        var given = value
+        while let conversion = given as? BoundConversion {
+            given = conversion.operand
+        }
+
+        return ValueParts.mayHoldObject(given.type, compilation.core)
+    }
+
     /// An expression that gives the same value each time it is worked out,
     /// while nothing between changes what it reads: locals, parameters,
     /// 'self', literals, properties and elements of those, put together by
-    /// the built-in operators, and the calls of a value's methods that do
-    /// not change it. A call through an object, or of a free function, may
-    /// give something else each time.
-    static fn isStable(_ expression: BoundExpression) -> Bool {
+    /// the built-in operators and those '@derive' wrote, and the calls of a
+    /// value's methods that do not change it. A free function may give
+    /// something else each time, and so may a method or a property that is
+    /// worked out where it has an object to change: one the value holds, or
+    /// one it is given (#2703).
+    static fn isStable(_ expression: BoundExpression, _ compilation: Compilation) -> Bool {
         if expression is BoundLocalAccess || expression is BoundParameterAccess || expression is BoundLiteral || expression is BoundSelfAccess
             || expression is BoundTypeExpression {
             return true
@@ -167,48 +209,66 @@ struct WastedWork {
                 return !field.field.isComputed
             }
 
-            return WastedWork.isStable(receiver)
+            if field.field.isComputed && (field.field.isStatic || ValueParts.mayHoldObject(receiver.type, compilation.core)) {
+                return false
+            }
+
+            return WastedWork.isStable(receiver, compilation)
         }
 
         if let element = expression as? BoundTupleElementAccess {
-            return WastedWork.isStable(element.receiver)
+            return WastedWork.isStable(element.receiver, compilation)
         }
 
         if let index = expression as? BoundIndexAccess {
-            return index.subscriptFunction == none && WastedWork.isStable(index.receiver) && index.indices.allSatisfy({ WastedWork.isStable($0) })
+            return index.subscriptFunction == none && WastedWork.isStable(index.receiver, compilation) && index.indices.allSatisfy({ WastedWork.isStable($0, compilation) })
         }
 
         if let binary = expression as? BoundBinaryOperator {
-            return binary.method == none && WastedWork.isStable(binary.left) && WastedWork.isStable(binary.right)
+            return !WastedWork.runsMethod(binary, compilation) && WastedWork.isStable(binary.left, compilation) && WastedWork.isStable(binary.right, compilation)
         }
 
         if let unary = expression as? BoundUnaryOperator {
             let kind = unary.operatorKind
-            return unary.method == none && (kind == .Negate || kind == .Plus || kind == .Not || kind == .Complement) && WastedWork.isStable(unary.operand)
+            return unary.method == none && (kind == .Negate || kind == .Plus || kind == .Not || kind == .Complement) && WastedWork.isStable(unary.operand, compilation)
         }
 
         if let conversion = expression as? BoundConversion {
-            return WastedWork.isStable(conversion.operand)
+            return WastedWork.isStable(conversion.operand, compilation)
         }
 
         if let test = expression as? BoundTypeTest {
-            return WastedWork.isStable(test.operand)
+            return WastedWork.isStable(test.operand, compilation)
+        }
+
+        if let made = expression as? BoundUnionCaseConstruction {
+            return made.arguments.allSatisfy({ WastedWork.isStable($0, compilation) })
         }
 
         if let binding = expression as? BoundConditionBinding {
-            return WastedWork.isStable(binding.source)
+            return WastedWork.isStable(binding.source, compilation)
         }
 
         if let call = expression as? BoundCall {
-            guard let receiver = call.receiver, !receiver.type.isReferenceType, !call.function.isMutating, !call.function.isAsync, !call.function.isStatic else {
+            guard let receiver = call.receiver, !call.function.isMutating, !call.function.isAsync, !call.function.isStatic else {
                 return false
             }
 
-            return WastedWork.isStable(receiver) && call.arguments.allSatisfy({ WastedWork.isStable($0) })
+            if WastedWork.mayHoldObject(receiver, compilation) || call.arguments.contains(where: { WastedWork.mayHoldObject($0, compilation) }) {
+                return false
+            }
+
+            return WastedWork.isStable(receiver, compilation) && call.arguments.allSatisfy({ WastedWork.isStable($0, compilation) })
         }
 
         return false
     }
+
+    /// Whether an operator runs code the program wrote for it: none of the
+    /// built-in ones does, nor one '@derive' wrote, which compares what the
+    /// values are made of (#2713).
+    static fn runsMethod(_ binary: BoundBinaryOperator, _ compilation: Compilation) -> Bool =>
+        binary.method.map({ compilation.getDerivation($0) == none }) ?? false
 
     /// The line a position is on, from 1.
     static fn lineOf(_ context: LintContext, _ position: Int) -> Int {
@@ -273,8 +333,8 @@ final class EmptyCountLint: Lint {
             changes.append(TextChange(TextSpan(from: access.syntax.span.end, to: binary.syntax.span.end), ""))
         }
 
-        context.report(binary.syntax, "'\(binary.syntax.text.trimmed())' asks the count only to compare it with zero; '\(written)' says the same without counting",
-            LintContext.fix("Use '\(written)'", changes))
+        WastedWork.report(context, binary.syntax, "'\(binary.syntax.text.trimmed())' asks the count only to compare it with zero; '\(written)' says the same without counting",
+            "Use '\(written)'", changes)
     }
 
     /// A property of that name compared with zero: the property, and whether
@@ -390,7 +450,7 @@ final class FilterFirstLint: Lint {
 
             let message = "'filter' makes an array of every match to read its \(property); '\(replacement)(where:)' finds the one without it"
             if let changes = WastedWork.relabel(filter.syntax, replacement, "where", through: access.syntax.span.end) {
-                context.report(access.syntax, message, LintContext.fix("Use '\(replacement)(where:)'", changes))
+                WastedWork.report(context, access.syntax, message, "Use '\(replacement)(where:)'", changes)
             } else {
                 context.report(access.syntax, message)
             }
@@ -453,7 +513,7 @@ final class FilterCountLint: Lint {
             changes.insert(TextChange(TextSpan(from: whole.span.start, to: access.span.start), negated ? "!" : ""), at: 0)
         }
 
-        context.report(whole, message, LintContext.fix("Use '\(written)'", changes))
+        WastedWork.report(context, whole, message, "Use '\(written)'", changes)
     }
 }
 
@@ -497,7 +557,7 @@ final class SortedFirstLint: Lint {
                 continue
             }
 
-            context.report(access.syntax, message, LintContext.fix("Use '\(replacement)()'", [TextChange(TextSpan(from: name.span.start, to: access.syntax.span.end), "\(replacement)()")]))
+            WastedWork.report(context, access.syntax, message, "Use '\(replacement)()'", [TextChange(TextSpan(from: name.span.start, to: access.syntax.span.end), "\(replacement)()")])
         }
     }
 }
@@ -530,8 +590,7 @@ final class MapJoinedLint: Lint {
             return
         }
 
-        context.report(joined.syntax, message,
-            LintContext.fix("Use 'flatMap'", [TextChange(name.span, "flatMap"), TextChange(TextSpan(from: map.syntax.span.end, to: joined.syntax.span.end), "")]))
+        WastedWork.report(context, joined.syntax, message, "Use 'flatMap'", [TextChange(name.span, "flatMap"), TextChange(TextSpan(from: map.syntax.span.end, to: joined.syntax.span.end), "")])
     }
 }
 
@@ -584,7 +643,7 @@ final class IdenticalOperandsLint: Lint {
         }
 
         let left = WastedWork.words(syntax.left.node)
-        if left.isEmpty || left != WastedWork.words(syntax.right.node) || !WastedWork.isStable(binary.left) || !WastedWork.isStable(binary.right) {
+        if left.isEmpty || left != WastedWork.words(syntax.right.node) || !WastedWork.isStable(binary.left, context.compilation) || !WastedWork.isStable(binary.right, context.compilation) {
             return
         }
 
@@ -629,7 +688,7 @@ final class DuplicateConditionLint: Lint {
 
         for i in 1..<chain.count.max(other: 1) {
             for j in 0..<i {
-                if chain[i].words == chain[j].words && WastedWork.isStable(chain[j].bound.condition) && !DuplicateConditionLint.changes(body, chain[j].bound.condition, chain[(j + 1)..<i].map { $0.bound.condition }) {
+                if chain[i].words == chain[j].words && WastedWork.isStable(chain[j].bound.condition, context.compilation) && !DuplicateConditionLint.changes(body, chain[j].bound.condition, chain[(j + 1)..<i].map { $0.bound.condition }, context.compilation) {
                     let line = WastedWork.lineOf(context, chain[j].conditions.span.start)
                     context.report(chain[i].conditions, "'\(chain[i].conditions.text.trimmed())' is the condition of the 'if' on line \(line) too, so this branch never runs")
                     break
@@ -640,13 +699,13 @@ final class DuplicateConditionLint: Lint {
 
     /// Whether one of the conditions worked out after 'condition' may change
     /// what it reads (#2702).
-    static fn changes(_ body: BoundBlock, _ condition: BoundExpression, _ between: BoundExpression[]) -> Bool {
+    static fn changes(_ body: BoundBlock, _ condition: BoundExpression, _ between: BoundExpression[], _ compilation: Compilation) -> Bool {
         if between.isEmpty {
             return false
         }
 
         let reads = ConditionReads(condition, body)
-        return between.contains(where: { reads.mayChange(in: $0) })
+        return between.contains(where: { reads.mayChange(in: $0, compilation) })
     }
 
     /// Whether an 'if' is the 'else if' of another.
@@ -741,13 +800,13 @@ struct ConditionReads {
 
     /// Whether working out an expression may change what is read: it writes
     /// one of the bindings, or runs code that may write what is shared.
-    fn mayChange(in expression: BoundExpression) -> Bool {
+    fn mayChange(in expression: BoundExpression, _ compilation: Compilation) -> Bool {
         let facts = BodyFacts()
         facts.walk(expression, .Pattern)
-        return bindings.contains(where: { facts.changed.contains($0) }) || isShared && ConditionReads.runsCode(expression)
+        return bindings.contains(where: { facts.changed.contains($0) }) || isShared && ConditionReads.runsCode(expression, compilation)
     }
 
-    static fn runsCode(_ node: BoundNode) -> Bool {
+    static fn runsCode(_ node: BoundNode, _ compilation: Compilation) -> Bool {
         if node is BoundCall || node is BoundIndirectCall || node is BoundAssignment {
             return true
         }
@@ -760,7 +819,7 @@ struct ConditionReads {
             return true
         }
 
-        if let binary = node as? BoundBinaryOperator, binary.method != none {
+        if let binary = node as? BoundBinaryOperator, WastedWork.runsMethod(binary, compilation) {
             return true
         }
 
@@ -768,7 +827,7 @@ struct ConditionReads {
             return true
         }
 
-        return node.children.contains(where: { ConditionReads.runsCode($0) })
+        return node.children.contains(where: { ConditionReads.runsCode($0, compilation) })
     }
 }
 
@@ -797,7 +856,7 @@ final class DuplicateKeyLint: Lint {
         var seen: Dictionary<String, Int> = [:]
         for entry in dictionary.entries {
             let key = WastedWork.words(entry.key.syntax)
-            if key.isEmpty || !WastedWork.isStable(entry.key) {
+            if key.isEmpty || !WastedWork.isStable(entry.key, context.compilation) {
                 continue
             }
 
@@ -833,8 +892,8 @@ final class NoneCoalescingLint: Lint {
         }
 
         let left = syntax.left.node.text.trimmed()
-        context.report(binary.syntax, "'?? none' gives what '\(left)' is already; write '\(left)'",
-            LintContext.fix("Remove '?? none'", [TextChange(TextSpan(from: syntax.left.node.span.end, to: syntax.node.span.end), "")]))
+        WastedWork.report(context, binary.syntax, "'?? none' gives what '\(left)' is already; write '\(left)'",
+            "Remove '?? none'", [TextChange(TextSpan(from: syntax.left.node.span.end, to: syntax.node.span.end), "")])
     }
 }
 
@@ -873,7 +932,7 @@ final class WildcardBindingLint: Lint {
                 changes.append(TextChange(TextSpan(start: value.span.end, length: 0), ") != none"))
             }
 
-            context.report(condition.node, "'\(condition.letOrVarKeyword.text) _ =' binds nothing; '\(written)' asks the same", LintContext.fix("Use '!= none'", changes))
+            WastedWork.report(context, condition.node, "'\(condition.letOrVarKeyword.text) _ =' binds nothing; '\(written)' asks the same", "Use '!= none'", changes)
         }
     }
 }
@@ -901,7 +960,12 @@ final class UnusedEnumeratedLint: Lint {
             return
         }
 
-        let element = tuple.elements[1].node.text.trimmed()
+        let message = "the offset 'enumerated()' counts is never read; go through the elements themselves"
+        guard let element = UnusedEnumeratedLint.alone(tuple.elements[1]) else {
+            context.report(tuple.node, message)
+            return
+        }
+
         var changes = [TextChange(tuple.node.span, element)]
         if let member = MemberAccessExpressionSyntax.cast(invocation.expression.node) {
             changes.append(TextChange(TextSpan(from: member.expression.node.span.end, to: invocation.node.span.end), ""))
@@ -909,7 +973,20 @@ final class UnusedEnumeratedLint: Lint {
             changes.append(TextChange(invocation.node.span, "self"))
         }
 
-        context.report(tuple.node, "the offset 'enumerated()' counts is never read; go through the elements themselves", LintContext.fix("Drop 'enumerated()'", changes))
+        WastedWork.report(context, tuple.node, message, "Drop 'enumerated()'", changes)
+    }
+
+    /// A tuple's element as the pattern of the whole loop: a name, '(a, b)'
+    /// or '{ x, y }'. None for one a 'for' takes in a tuple alone, as the 'var
+    /// x' of '(_, var x)' (#2709).
+    static fn alone(_ element: PatternSyntax) -> String? {
+        if let binding = BindingPatternSyntax.cast(element.node) {
+            return binding.letOrVarKeyword?.kind == SableKind.VarKeyword.raw ? none : binding.identifier.text
+        }
+
+        let first = element.node.firstToken?.kind
+        let isAlone = first == SableKind.OpenParenToken.raw || first == SableKind.OpenBraceToken.raw || first == SableKind.UnderscoreToken.raw
+        return isAlone ? element.node.text.trimmed() : none
     }
 }
 

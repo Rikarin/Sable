@@ -1,10 +1,9 @@
 module Main
 
-// src/Sable.LanguageServer/Navigation.cs: hover, definition, references,
-// rename, the outline of a file; and Hierarchy.cs's type definition.
-// Hover binds through the edit context (Completion.sb editContext), and
-// references and rename answer from an older analysis when the edits since
-// are inside members' bodies (BodyEdit.sb), as the C#'s do.
+// Hover, definition, references, rename, the outline of a file; and type
+// definition. Hover binds through the edit context (Completion.sb
+// editContext), and references and rename answer from an older analysis when
+// the edits since are inside members' bodies (BodyEdit.sb).
 
 import Compiler.Symbols
 import Compiler.Syntax
@@ -48,7 +47,7 @@ extension LanguageServer {
         }
 
         let markdown = TextBuilder()
-        if let symbol = model.getDeclarationNamed(by: token) {
+        if let symbol = LanguageServer.declarationAt(model, token) {
             markdown.append("```sable\n")
             markdown.append(SymbolDisplay.signature(symbol))
             markdown.append("\n```")
@@ -90,6 +89,24 @@ extension LanguageServer {
 
         return model.getMemberModel(own)
     }
+
+    /// What a token names (getDeclarationNamed), or the initializer or the
+    /// subscript whose keyword it is, which has no other name (#2875).
+    static fn declarationAt(_ model: SemanticModel, _ token: SyntaxToken) -> Symbol? {
+        if let symbol = model.getDeclarationNamed(by: token) {
+            return symbol
+        }
+
+        guard let parent = token.parent, LanguageServer.keywordNaming(parent) == token else {
+            return none
+        }
+
+        return model.getSymbolOf(parent)
+    }
+
+    /// The keyword an initializer or a subscript is declared by.
+    static fn keywordNaming(_ declaration: SyntaxNode) -> SyntaxToken? =>
+        InitDeclarationSyntax.cast(declaration)?.initKeyword ?? SubscriptDeclarationSyntax.cast(declaration)?.subscriptKeyword
 
     static fn containerOf(_ symbol: Symbol) -> String? {
         if symbol is LocalSymbol || symbol is ParameterSymbol || symbol is ModuleSymbol {
@@ -146,14 +163,14 @@ extension LanguageServer {
     /// they are only where none there is can answer (EarlierAnalysis.sb).
     fn definition(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
         let (given, offset) = try locate(snapshot, parameters)
-        if let place = knownPlace(snapshot, given, offset), let symbol = place.model.getDeclarationNamed(by: place.token),
+        if let place = knownPlace(snapshot, given, offset), let symbol = LanguageServer.declarationAt(place.model, place.token),
             let found = locationNow(snapshot, given, place.analysis, symbol) {
             return found
         }
 
         let analysis = try analysisOf(snapshot, given)
         let document = analysis.snapshot.find(given.uri) ?? given
-        guard let token = SemanticModel.findToken(document.file.root, offset), let symbol = analysis.model(document.file).getDeclarationNamed(by: token), !symbol.declarations.isEmpty else {
+        guard let token = SemanticModel.findToken(document.file.root, offset), let symbol = LanguageServer.declarationAt(analysis.model(document.file), token), !symbol.declarations.isEmpty else {
             return .Null
         }
 
@@ -181,9 +198,10 @@ extension LanguageServer {
         return .Object(members: [Member("uri", .Text(value: uri)), Member("range", Lsp.range(lines.rangeOf(span)))])
     }
 
-    /// The token a declaration is shown at: its name, or an operator's sign.
+    /// The token a declaration is shown at: its name, an operator's sign, or
+    /// the keyword of an initializer or a subscript.
     static fn nameOrSignOf(_ symbol: Symbol, _ declaration: SyntaxNode) -> SyntaxToken? {
-        return OperatorDeclarationSyntax.cast(declaration)?.operatorToken ?? Symbol.nameTokenOf(symbol, declaration)
+        return OperatorDeclarationSyntax.cast(declaration)?.operatorToken ?? LanguageServer.keywordNaming(declaration) ?? Symbol.nameTokenOf(symbol, declaration)
     }
 
     /// The file a node of an analysis is in, as the editor can open it: a
@@ -737,9 +755,8 @@ extension LanguageServer {
         return "the package '\(project.name)', which is not in the workspace"
     }
 
-    /// A letter, a decimal digit or '_', as the C#'s char.IsLetterOrDigit
-    /// reads a UTF-16 unit: a scalar past U+FFFF is two units that are
-    /// neither (Completion.cs).
+    /// A letter, a decimal digit or '_': a scalar past U+FFFF is two units
+    /// that are neither.
     static fn isNameCharacter(_ c: Char) -> Bool => c == '_' || c.codePoint <= 0xFFFF && (c.isLetter || c.generalCategory == .DecimalNumber)
 
     static fn isIdentifier(_ name: String) -> Bool {
@@ -968,12 +985,11 @@ extension LanguageServer {
         return (document: document, span: span)
     }
 
-    /// A rename's workspace edit: the code's edits by document, in the
-    /// order each document is first met, as LINQ's GroupBy keeps them; and
-    /// the names in prose among them, or apart, to be confirmed, where the
-    /// client takes annotated edits. Those in disabled code, which there are
-    /// only for such a client, are apart too. The folders that go elsewhere
-    /// come after.
+    /// A rename's workspace edit: the code's edits by document, in the order
+    /// each document is first met; and the names in prose among them, or
+    /// apart, to be confirmed, where the client takes annotated edits. Those
+    /// in disabled code, which there are only for such a client, are apart
+    /// too. The folders that go elsewhere come after.
     static fn renameEdit(_ code: NamedPlace[], _ prose: NamedPlace[], _ disabled: NamedPlace[], _ annotations: Bool, folders: (from: String, to: String)[] = []) -> JsonValue {
         var uris: String[] = []
         var documents: Dictionary<String, LspDocument> = [:]
@@ -1054,7 +1070,29 @@ extension LanguageServer {
     /// compilation.
     fn documentSymbols(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
         let document = try documentOf(snapshot, parameters)
-        return .Array(items: LanguageServer.outline(document, LanguageServer.membersOfFile(document.file.root)))
+        var members: SyntaxNode[] = []
+        for member in LanguageServer.membersOfFile(document.file.root) {
+            let bound = LanguageServer.bindingsOf(member)
+            members.append(contentsOf: bound.isEmpty ? [member] : bound)
+        }
+
+        return .Array(items: LanguageServer.outline(document, members))
+    }
+
+    /// The parts of its pattern that name the variables a script's 'let' or
+    /// 'var' declares, or a module's of several, 'let (a, b)': a declaration
+    /// of one name is that itself.
+    static fn bindingsOf(_ member: SyntaxNode) -> SyntaxNode[] {
+        let statement = TopLevelStatementSyntax.cast(member).flatMap { LocalDeclarationStatementSyntax.cast($0.statement.node) }
+        guard let pattern = (statement?.declarator ?? FieldDeclarationSyntax.cast(member)?.declarator)?.pattern.node else {
+            return []
+        }
+
+        if BindingPatternSyntax.cast(pattern) != none {
+            return statement == none ? [] : [pattern]
+        }
+
+        return pattern.descendantNodes().filter({ LanguageServer.boundName($0) != none }).toArray()
     }
 
     /// A file's own declarations.
@@ -1079,11 +1117,14 @@ extension LanguageServer {
                 continue
             }
 
+            // A script's variable is the whole of what declares it alone.
+            let variable = BindingPatternSyntax.cast(declaration) != none ? declaration.parent.flatMap { VariableDeclaratorSyntax.cast($0) } : none
+            let whole = variable?.node.parent ?? declaration
             var node = [
                 Member("name", .Text(value: name)),
                 Member("detail", .Text(value: LanguageServer.detailOf(declaration))),
                 Member("kind", .integer(SymbolDisplay.symbolKindOf(declaration))),
-                Member("range", Lsp.range(document.lines.rangeOf(declaration.span))),
+                Member("range", Lsp.range(document.lines.rangeOf(whole.span))),
                 Member("selectionRange", Lsp.range(document.lines.rangeOf(LanguageServer.selectionOf(declaration)))),
             ]
 
@@ -1107,8 +1148,7 @@ extension LanguageServer {
         return nodes
     }
 
-    /// The text of a node, as the C#'s ToString writes it — without the
-    /// trivia at either end — trimmed.
+    /// The text of a node.
     static fn written(_ node: SyntaxNode) -> String => node.text.trimmed()
 
     /// What a declaration is called in an outline, and the declarations
@@ -1146,10 +1186,6 @@ extension LanguageServer {
             return (name: "operator " + op.operatorToken.text, children: [])
         }
 
-        if AssociatedTypeDeclarationSyntax.cast(member) != none {
-            return (name: "", children: [])
-        }
-
         let name = LanguageServer.nameTokenOf(member)?.name ?? ""
 
         // 'fn G<Int>.put()' and 'fn G<String>.put()' are two in the outline.
@@ -1179,7 +1215,7 @@ extension LanguageServer {
             return op.operatorToken
         }
 
-        return SyntaxFacts.nameToken(of: member)
+        return LanguageServer.boundName(member) ?? SyntaxFacts.nameToken(of: member)
     }
 
     /// What of a declaration an outline selects: its name, taken from the
@@ -1216,10 +1252,14 @@ extension LanguageServer {
             }
         }
 
+        if let variable = member.parent.flatMap({ VariableDeclaratorSyntax.cast($0) }), let annotation = variable.typeAnnotation {
+            return LanguageServer.written(annotation.type.node)
+        }
+
         return ""
     }
 
-    // Type definition (Hierarchy.cs)
+    // Type definition
     // -----------------------------------------------------------------------
 
     /// 'textDocument/typeDefinition': where the type of what is at the

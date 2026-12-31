@@ -225,13 +225,12 @@ A closing bracket's has no levels."
                        (not (string-match-p sable--case first)))))
         (setf (sable--bracket-arm bracket) 0))
        ((zerop statement))
-       ;; The statements of a `case …:' go in from its last line.
+       ;; The statements of a `case …:' go in from its first line.
        ((and (string-match-p sable--case first)
              (not (string-match-p "=>" first))
              (or (string-suffix-p ":" last)
                  (string-match-p "\\`\\(?:case\\|default\\)\\>[^:]*:[ \t]" first)))
-        (setf (sable--bracket-arm bracket)
-              (if (= (sable--bracket-at bracket) statement) 1 2)))
+        (setf (sable--bracket-arm bracket) 1))
        ((or (string-match-p sable--continues code)
             (string-match-p sable--goes-on last)
             (and (string-suffix-p "," last)

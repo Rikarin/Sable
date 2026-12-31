@@ -41,6 +41,10 @@ python3 -I tools/conformance/hashing/run.py data/xxhash
 python3 -I tools/conformance/net/run.py data/iana
 python3 -I tools/conformance/time/fetch.py data/cldr
 python3 -I tools/conformance/time/run.py data/cldr [--table]
+python3 -I tools/conformance/openapi/fetch.py data/openapi
+python3 -I tools/conformance/openapi/run.py data/openapi
+python3 -I tools/conformance/tensors/numpy_cases.py > tests/lib/Sable.Math.Tensors/NumpyTests.sb
+python3 -I tools/conformance/tensors/numpy_linalg_cases.py > tests/lib/Sable.Math.Tensors/NumpyLinearAlgebraTests.sb
 python3 -I tools/conformance/http/run.py h2spec path/to/h2spec | redbot path/to/redbot
 python3 -I tools/conformance/random/run.py data/practrand/RNG_test --size 8GB
 python3 -I tools/conformance/text/run.py data/bidi
@@ -54,15 +58,20 @@ python3 -I tools/conformance/text/html.py run data/whatwg-html
 python3 -I tools/conformance/semver/run.py fetch data/node-semver
 python3 -I tools/conformance/semver/run.py run data/node-semver
 python3 -I tools/conformance/audio/run.py data/flac-test-files/subset --opus data/opus_newvectors --mp3 data/mp3-reference --vorbis data/vorbis-ogg data/vorbis-ref
+python3 -I tools/conformance/audio/opus_excerpts.py data/opus_newvectors
+python3 -I tools/conformance/audio/opus_tone.py path/to/libopus.so.0
 python3 -I tools/conformance/audio/mp3_tables.py data/dist10 data/minimp3/minimp3.h
 python3 -I tools/conformance/websocket/report.py reports/server
 python3 -I tools/conformance/grpc/run.py self | server <interop_client> | client <interop_server> [--tls <grpc testdata>] [--compression]
-python3 -I tools/conformance/quic/run.py self [case ...]   # the runner itself: quic/README.md, quic-interop.yml
+python3 -I tools/conformance/quic/run.py self [case ...]
 python3 -I tools/conformance/otel/run.py path/to/otelcol-contrib [--bless]
 python3 -I tools/conformance/clef/run.py clef path/to/clef | seq http://127.0.0.1:5341
 python3 -I tools/conformance/sparse/fetch.py data/suitesparse
 python3 -I tools/conformance/sparse/run.py data/suitesparse
 python3 -I tools/conformance/webauthn/vectors.py data/webauthn-3.html
+dotnet run tools/conformance/geometry/reference.cs > tests/lib/Sable.Math.Geometry/DotNetReference.sb
+dotnet run tools/conformance/xpath/reference.cs > tests/lib/Sable.Serialize.Xml/XPathReference.sb
+dotnet run tools/conformance/xmlserializer/reference.cs > tests/lib/Sable.Serialize.Xml/XmlSerializerReference.sb
 ```
 
 A script builds the Sable program beside it (`answer.sb`, `stream.sb`), which
@@ -311,6 +320,7 @@ each fetched beside the page (the 61 files, concatenated in order, SHA-256
 frames of each valid image are compared with what the reader in `run.py`
 makes of them, put together by the frame controls, with their delays, and
 encoded again as APNG; the last frame must show what the page says it does.
+Each invalid one's frames must be refused, and its default image still read.
 
 `data/libjpeg-turbo/` (after `--jpeg`), five files of libjpeg-turbo's
 `testimages/` at commit `5b2e0e9269f1fff760d867be97b7ba5f79188227`, each from
@@ -352,7 +362,6 @@ also written by `WebP.encode` (lossy) at QuestPDF's qualities, 100, 90, 75,
 the size, of libwebp's own encoding at the quality (`cwebp -q`, or Pillow's
 of method 4). When it was run, its sizes were within 6% of libwebp's and its
 PSNR from 0.1 to 0.8 dB above.
-Each invalid one's frames must be refused, and its default image still read.
 
 `data/gif/` (after `--gif`), the `test-suite/` directory of Robert Ancell's
 pygif,
@@ -600,8 +609,8 @@ parametrized CRC algorithms, each first held to its check value; CRC-32 and
 Adler-32 also to Python's zlib. Run it again with `SABLE_PORTABLE=1` for the
 CRCs' portable code.
 
-`tools/conformance/hashing/constants.py` works out `runtime/checksums.c`'s
-folding constants and checks the folding, for each polynomial, against a CRC
+`tools/conformance/hashing/constants.py` works out the folding constants of
+`lib/Sable.IO.Hashing/CrcFolding.sb` and checks the folding, for each polynomial, against a CRC
 computed a bit at a time; it needs no data.
 
 ## csv: csv-spectrum
@@ -623,6 +632,34 @@ written back byte for byte, by the descriptor and as unknown fields, and
 through JSON. protobuf's own conformance suite is not run: its cases are in
 its C++ runner, which would have to be built and run, and downloaded code is
 not.
+
+## openapi: the OpenAPI Initiative's schemas
+
+`openapi/fetch.py` downloads the schemas of OpenAPI 3.1 documents (with and
+without the dialect their Schema Objects are held to) from
+https://spec.openapis.org/oas/3.1/ and the JSON Schema 2020-12 meta-schemas
+they refer to, each checked against its SHA-256. `openapi/run.py` has each
+document `answer.sb` makes with Sable.Web (of minimal APIs, controllers, every
+option) validated against them by Sable.Serialize.Json's `JsonSchema`; a
+control, a document whose path parameter is not required, must be refused.
+
+## tensors: NumPy
+
+No data to download: the scripts need `numpy` (CI's job names the version).
+`tensors/numpy_cases.py` prints the test file of broadcasting, basic indexing,
+reductions, matrix products and shape operations, with what NumPy gives for
+each case, and `tensors/numpy_linalg_cases.py` that of the linear algebra. Both
+files are in the repository, `NumpyTests.sb` and `NumpyLinearAlgebraTests.sb`
+of `tests/lib/Sable.Math.Tensors/`: `ci.yml`'s NumPy job makes them again and
+fails if they differ. Run them after a change to the scripts, and commit what
+they write.
+
+## quic: the QUIC interop runner
+
+`quic/run.py self` runs `quic/endpoint.sb` against itself over loopback, with
+no data and no Docker. Against quiche and quinn it runs in the QUIC interop
+runner, which `.github/workflows/quic-interop.yml` does when dispatched.
+[quic/README.md](quic/README.md) lists the cases and what each checks.
 
 ## websocket: the Autobahn testsuite
 
@@ -812,8 +849,9 @@ again; every number of the tree must be the number written, exactly. `run.py`
 lists under `DECISIONS` what is made of the `i_` documents, which RFC 8259
 leaves open: any number of its grammar is taken, and kept exactly by the tree
 (a `BigNumber` where an F64 does not hold it), though an F64 is not made of
-one past them all; a lone surrogate's escape, ill-formed UTF-8, UTF-16 and a
-byte order mark are refused; arrays and objects nest 512 deep. All 318
+one past them all; a UTF-8 byte order mark at the start is passed over; a lone
+surrogate's escape, ill-formed UTF-8 and UTF-16, with a byte order mark or
+without, are refused; arrays and objects nest 512 deep. All 318
 pass.
 
 ## jsonpath: the JSONPath Compliance Test Suite
@@ -924,8 +962,9 @@ differ, the difference must be one its docstring lists with its reason (a
 control 0 for -1; a prepended concatenation mark 1; a format character 0; a
 spacing mark 1, or 0 where it extends a cluster; Hangul's V and T 0; a code
 point the C library's older Unicode has not; the symbols Unicode 16 made
-wide). On macOS 27: 285,977 scalars agree, none differs without a reason.
-Not yet run against glibc.
+wide). On macOS 27: 285,977 scalars agree, none differs without a reason. On
+glibc 2.35 (Unicode 14, in C.UTF-8): 281,977 agree, and none differs without
+one.
 
 ## text: HTML's named character references
 
@@ -989,6 +1028,12 @@ is all its streams. Each file is decoded and held to its WAV within one
 16-bit step. Not yet run: at the user's choice the decoder was not yet
 checked against them (#528).
 
+`opus_excerpts.py` writes `tests/lib/Sable.Audio/opus/*.bit`, the runs of
+packets of those vectors that the module's own tests decode, which are in the
+repository, and prints the MD5 of the reference's output for those the tests
+hold to it. `opus_tone.py` writes `tone.bit` there, a steady tone coded by
+libopus, for the tests of concealment.
+
 `mp3_tables.py` writes `lib/Sable.Audio/Mp3Tables.sb` from ISO's reference
 software, dist10 (http://www.mp3-tech.org/programmer/sources/dist10.tgz,
 unpacked), and checks every table against minimp3's (CC0,
@@ -1008,9 +1053,12 @@ http/protobuf, http/json and gRPC. What its file exporter writes must be
 that test's snapshots; what its debug exporter writes must be
 `otel/debug/<signal>.txt`, which `--bless` writes from a run (the collector's
 own reading of what it was sent: look it over before it is committed).
-`.github/workflows/telemetry.yml` runs it nightly with the release it names;
-while `otel/debug/` is not committed, that run blesses it, warns that it
-did, and uploads it (the artifact `otel-debug-goldens`) to be committed.
+`.github/workflows/telemetry.yml` runs it nightly with the release it names.
+The three files, `logs.txt`, `metrics.txt` and `traces.txt`, are in the
+repository. After a change to what is sent, or to the collector's release, run
+the script with `--bless` and commit what it writes; or delete one of them on a
+branch and dispatch the workflow there, which then blesses them and uploads
+them as the artifact `otel-debug-goldens`.
 
 ## clef: Seq and clef-tool
 

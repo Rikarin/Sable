@@ -1,11 +1,12 @@
 module Compiler.Symbols
 
-// src/Sable.Symbols/Lints/MoreLints.cs: the lints of shadowed locals,
-// self-assignment, unused private and internal declarations and constant
-// arithmetic.
+// The lints of shadowed locals, self-assignment, unused private and internal
+// declarations and constant arithmetic.
 
 import Compiler.Syntax
 import Sable.Collections
+import Sable.Generators
+import Sable.Math
 import Sable.Syntax
 
 /// 'shadowed_local': a 'let' or 'var' in an inner block that hides a local
@@ -808,7 +809,8 @@ final class UnusedInternalLint: Lint {
 
 /// 'constant_arithmetic': integer arithmetic in a function whose operands
 /// are all written out, and that overflows its type or divides by zero — a
-/// trap whenever it runs; and division by a zero written out.
+/// trap whenever it runs; division by a zero written out; and a shift by a
+/// number written out that the type has not the bits for.
 ///
 /// A 'const''s initializer is already worked out by the compiler, and its
 /// overflow is the error S3201; this is the same arithmetic in a body,
@@ -819,7 +821,7 @@ final class ConstantArithmeticLint: Lint {
     public override var name: String => "constant_arithmetic"
     public override var code: ErrorCode => .LNT_ConstantArithmetic
     public override var defaultLevel: LintLevel => .Warn
-    public override var description: String => "integer arithmetic on constants that overflows or divides by zero, and so traps whenever it runs"
+    public override var description: String => "integer arithmetic on constants that overflows, divides by zero or shifts by too much, and so traps whenever it runs"
 
     public override fn check(_ context: LintContext) {
         for body in context.bodies {
@@ -853,11 +855,30 @@ final class ConstantArithmeticLint: Lint {
                 if let divisor = right.of(division.right), divisor.isZero {
                     context.report(node.syntax, "'\(node.syntax.text.trimmed())' divides by zero, so it traps whenever it runs")
                 }
+            } else if let shift = node as? BoundBinaryOperator, shift.operatorKind == .LeftShift || shift.operatorKind == .RightShift {
+                ConstantArithmeticLint.checkShift(context, shift)
             }
         }
 
         for child in LintBody.written(in: node) {
             ConstantArithmeticLint.walk(context, child)
+        }
+    }
+
+    /// '1 << 70', 'n << 64' and 'n >> -1' of an 'Int', whose bits are
+    /// numbered 0 to 63 (#2701).
+    static fn checkShift(_ context: LintContext, _ shift: BoundBinaryOperator) {
+        let core = context.compilation.core
+        var folding = ConstantFolding(core)
+        guard let bits = core.integerBits(shift.type), let count = folding.of(shift.right) else {
+            return
+        }
+
+        let text = shift.syntax.text.trimmed()
+        if count < BigInt(0) {
+            context.report(shift.syntax, "'\(text)' shifts by a negative number, so it traps whenever it runs")
+        } else if count >= BigInt(bits) {
+            context.report(shift.syntax, "'\(text)' shifts by more than the \(bits - 1) \("'\(shift.type.toDisplayString())'".withArticle()) can, so it traps whenever it runs")
         }
     }
 }

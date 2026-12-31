@@ -67,7 +67,10 @@ still falls back to "pa".
 
 The data is under the Unicode License V3, which allows copying it as long as
 its notice goes with it. Both generated files begin with the notice, and they
-are part of the compiler and its packages as source.
+are part of the compiler and its packages as source. `licenses/` has it too
+(`unicode.txt`, and `harfbuzz.txt` for the tables made from HarfBuzz's
+sources), for the tables of the other modules, whose headers name it; a release
+has the directory.
 
 `tools/locale-tables.py --cldr <dir>` writes `CalendarTables.sb` from the
 CLDR's JSON (the `cldr-json` release of the same CLDR, its full locales,

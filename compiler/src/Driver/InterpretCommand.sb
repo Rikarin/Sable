@@ -4,16 +4,16 @@ module Main
 //
 //     sable interpret <file.sb> [-O<level>] [--steps <limit>] [-- <arguments>]
 //
-// The C#'s is src/Sable.Driver/Commands/InterpretCommand.cs, made for the
-// compiler's tests (tests/compiler/sil). It does what the CodeGen tests'
-// harness does (tests/Sable.CodeGen.Tests, Programs.AssertAgree): it
-// compiles the program as Pipeline.Compile does, at -O0 unless an -O level
-// is given, and runs it with a step limit, 50,000,000 as for the examples
-// (ExampleProgramTests). Standard input is the interpreter's input, what
-// the program printed is written to standard output and standard error,
-// and the program ends as the harness takes it to — 0, the status it ended
-// itself with, or the trap's (134, or 1 for an error main threw). A leak is
-// said on standard error, as the harness fails one.
+// 'sable interpret', made for the compiler's tests (tests/compiler/sil). It
+// does what the CodeGen tests' harness does (tests/Sable.CodeGen.Tests,
+// Programs.AssertAgree): it compiles the program as Pipeline.Compile does, at
+// -O0 unless an -O level is given, and runs it with a step limit, 50,000,000
+// as for the examples (ExampleProgramTests). Standard input is the
+// interpreter's input, what the program printed is written to standard output
+// and standard error, and the program ends as the harness takes it to — 0, the
+// status it ended itself with, or the trap's (134, as where it ran out of
+// steps, or 1 for an error main threw). A leak is said on standard error, as
+// the harness fails one.
 
 import Compiler.CodeGen
 import Compiler.SIL
@@ -33,8 +33,8 @@ struct InterpretCommand {
         let programArguments = parsed.values("arguments")
         var steps = 50_000_000
         if let text = parsed.value("steps") {
-            guard let limit = try? Int.parse(text) else {
-                return ToolCommands.badUsage("interpret", "--steps takes a number of steps, not '\(text)'")
+            guard let limit = try? Int.parse(text), limit >= 1 else {
+                return ToolCommands.badUsage("interpret", "--steps takes a number of steps, 1 or more, not '\(text)'")
             }
 
             steps = limit
@@ -67,6 +67,9 @@ struct InterpretCommand {
         let interpreter = SilInterpreter(silModule, steps)
         let entry = silModule.entryPoint!
         interpreter.readInput = { InterpretCommand.standardInput() }
+        // A stream no one reads any more is no failure of the program's.
+        interpreter.output.passOn = { try? Console.standardOutput.write($0[0...]) }
+        interpreter.errorOutput.passOn = { try? Console.standardError.write($0[0...]) }
         interpreter.arguments = programArguments
         var status = 0
         var report = ""
@@ -77,14 +80,15 @@ struct InterpretCommand {
                 report = "the interpreter found \(interpreter.liveObjects) object(s) leaked\n"
             }
         } catch {
-            report = error.report
+            // The command's limit, and no trap of the program's (#2261).
+            report = error.kind == .Steps
+                ? "error: the program was stopped after \(SourceGenerators.grouped(steps)) steps; '--steps <limit>' lets it run for another number of them\n\(error.site.map { "  at \($0)\n" } ?? "")"
+                : error.report
             status = error.exitStatus
         }
 
-        // Its bytes, text or not. A stream no one reads any more is no
-        // failure of the program's.
-        try? Console.standardOutput.write(interpreter.output.bytes[0...])
-        try? Console.standardError.write(interpreter.errorOutput.bytes[0...])
+        interpreter.output.flush()
+        interpreter.errorOutput.flush()
         var stderr = StandardError()
         stderr.write(report)
         return status

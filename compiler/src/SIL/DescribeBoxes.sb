@@ -1,0 +1,253 @@
+module Compiler.SIL
+
+import Sable.Collections
+
+/// Gives each type a box may hold what writes a value of it out.
+///
+/// What an existential holds is written out by its type's describer, found by
+/// the metadata the box holds ('generic_describe'). SilGen makes one for each
+/// type it boxes where the type is known; a type code compiled once makes,
+/// '(T, Int)', the runtime writes from its parts (metadata.c's
+/// described_as_made). The passes name types neither has seen: Specialize
+/// puts 'String' in for 'T', and the metadata of '(String, Int)' is then a
+/// record of the program's, which says nothing of its parts (#6668).
+///
+/// So this runs once the last pass has: no type is named after it. A type is
+/// named by a pass only by putting others in for type parameters, so that
+/// what it is made of has describers already, and a describer that writes it
+/// from its parts, as one made at run time is written, is all it lacks. One
+/// that is made of nothing else has none only by a mistake of SilGen's:
+/// 'undescribed', a verifier's error.
+public struct DescribeBoxes {
+    /// What writes a value out from its type's parts: the value and the
+    /// metadata, a constant, of a type 'needsOne' says has none otherwise.
+    public static let builtin: String = "describe_made"
+    public static let debugBuiltin: String = "debug_describe_made"
+
+    /// The builtins that hand a type's metadata on to what may box a value by
+    /// it, or by one made of it; the others only ask it something.
+    static let passing: Set<String> = Set(["opaque_box", "opaque_box_unwrapped", "metadata_array", "metadata_slice", "metadata_argument", "opaque_type", "opaque_held_type"])
+
+    let silModule: SilModule
+
+    /// The types made sure of, and those with no describer that are made of nothing else.
+    var seen: Set<SilType> = Set()
+    var missing: SilType[] = []
+
+    init(_ silModule: SilModule) {
+        self.silModule = silModule
+    }
+
+    static fn run(_ silModule: SilModule) {
+        // In a program lowered whole, only where it writes a value out so.
+        if silModule.unit == none && !DescribeBoxes.writesOut(silModule) {
+            return
+        }
+
+        var describing = DescribeBoxes(silModule)
+        for (type, _) in DescribeBoxes.boxed(silModule, passed: true) {
+            describing.describe(type)
+        }
+    }
+
+    /// Each type a box is made of whose values cannot be written out, though
+    /// the program may, and the function that makes the box.
+    static fn undescribed(_ silModule: SilModule) -> String[] {
+        // Another image's types are described by that image.
+        if !silModule.describesBoxes && silModule.unit == none || silModule.images != none {
+            return []
+        }
+
+        // One is made for each type a call that opens a 'Type' may give back,
+        // which is not to say that any does.
+        var boxers = Set<String>()
+        for (_, each) in silModule.boxers {
+            boxers.insert(each.function)
+        }
+
+        var errors: String[] = []
+        for (type, function) in DescribeBoxes.boxed(silModule, passed: false, but: boxers) {
+            var looking = DescribeBoxes(silModule)
+            looking.look(type)
+            for each in looking.missing {
+                errors.append("@\(function.name): a box is made of '\(type.description)', and '\(each.description)' has no describer")
+            }
+        }
+
+        return errors
+    }
+
+    static fn writesOut(_ silModule: SilModule) -> Bool => silModule.functions.contains(where: { function in
+        function.blocks.contains(where: { block in
+            block.instructions.contains(where: { instruction in
+                if let builtin = instruction as? BuiltinInst {
+                    return builtin.name == "generic_describe" || builtin.name == "generic_debug_describe"
+                }
+
+                return false
+            })
+        })
+    })
+
+    /// The types the module's code makes a box of, each once, with the first
+    /// function that does; and, 'passed', those whose metadata it hands on to
+    /// code that may. Of 'but' it looks in none.
+    static fn boxed(_ silModule: SilModule, passed: Bool, but: Set<String> = Set()) -> (type: SilType, function: SilFunction)[] {
+        var seen = Set<SilType>()
+        var found: (type: SilType, function: SilFunction)[] = []
+        for function in silModule.functions where !but.contains(function.name) {
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let made = instruction as? AllocRefInst {
+                        if made.classType.typeArguments.count == 1 && made.classType.name.hasPrefix("any$box$of$"), seen.insert(made.classType.typeArguments[0]) {
+                            found.append((type: made.classType.typeArguments[0], function: function))
+                        }
+
+                        continue
+                    }
+
+                    if let builtin = instruction as? BuiltinInst {
+                        if !(passed ? DescribeBoxes.passing.contains(builtin.name) : builtin.name.hasPrefix("opaque_box")) {
+                            continue
+                        }
+                    } else if !passed {
+                        continue
+                    }
+
+                    for operand in instruction.operands {
+                        if let metadata = operand as? MetadataInst, seen.insert(metadata.described) {
+                            found.append((type: metadata.described, function: function))
+                        }
+                    }
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// Whether the module, or its runtime, writes a value of the type out.
+    fn isDescribed(_ type: SilType) -> Bool => silModule.describers[type.description] != none && silModule.debugDescribers[type.description] != none
+
+    /// Makes the type's describers, where it has none, and those of what it is made of.
+    mutating fn describe(_ type: SilType) {
+        if isDescribed(type) || !seen.insert(type) {
+            return
+        }
+
+        for part in DescribeBoxes.partsOf(type) {
+            describe(part)
+        }
+
+        if SilType.mentionsOpaque(type) || !DescribeBoxes.needsOne(type) {
+            return
+        }
+
+        let key = type.description
+        if silModule.describers[key] == none {
+            silModule.describers[key] = (type: type, function: made("$describe$", DescribeBoxes.builtin, type))
+        }
+
+        if silModule.debugDescribers[key] == none {
+            silModule.debugDescribers[key] = (type: type, function: made("$debugdescribe$", DescribeBoxes.debugBuiltin, type))
+        }
+    }
+
+    fn made(_ prefix: String, _ builtin: String, _ type: SilType) -> String {
+        let name = prefix + SilGen.sanitize(type.description)
+        if silModule.find(name) != none {
+            return name
+        }
+
+        let function = SilFunction(name, FunctionType([OpaqueType("T"), .metadata], .string))
+        let block = function.addBlock()
+        let value = block.addArgument(OpaqueType("T"))
+        _ = block.addArgument(.metadata)
+        _ = block.append(ReturnInst(block.append(BuiltinInst(builtin, .string, [value, block.append(MetadataInst(type))]))))
+        _ = silModule.add(function)
+        return name
+    }
+
+    /// Finds what a value of the type could not be written out for.
+    mutating fn look(_ type: SilType) {
+        // An 'AnyObject' is written by the describer of its object's class,
+        // which each class one is made of has (SilGen.boxesAnObject).
+        if isDescribed(type) || type is OpaqueType || type == .object || silModule.withoutDescriber.contains(type) || !seen.insert(type) {
+            return
+        }
+
+        if !DescribeBoxes.isMade(type) {
+            missing.append(type)
+        }
+
+        for part in DescribeBoxes.partsOf(type) {
+            look(part)
+        }
+    }
+
+    /// Whether the type is made of others, which a pass may put in it.
+    static fn isMade(_ type: SilType) -> Bool {
+        if type is ArrayType || type is SliceType || type is TupleType || type is ThickFunctionType {
+            return true
+        }
+
+        // Code compiled once makes no 'any P<T>' (S7005), so that no pass names one.
+        guard let nominal = type as? NominalType, !TypeMetadata.isExistential(type) else {
+            return false
+        }
+
+        return !nominal.typeArguments.isEmpty || TypeMetadata.isStructuralUnion(type) || TypeMetadata.kindOf(type) == .Optional
+    }
+
+    /// Whether the runtime needs to be told of the type to write it from its
+    /// parts: an array and a closure say all of theirs as the program has
+    /// them, a union 'A | B' which it holds.
+    static fn needsOne(_ type: SilType) -> Bool {
+        if type is TupleType || type is FlagsType {
+            return DescribeBoxes.isMade(FlagsType.stored(type))
+        }
+
+        return type is NominalType && DescribeBoxes.isMade(type) && !TypeMetadata.isStructuralUnion(type)
+    }
+
+    /// The types the runtime writes a value of one out by: its fields', or,
+    /// of one that says itself how it is written, its type arguments, whose
+    /// values that may write.
+    static fn partsOf(_ type: SilType) -> SilType[] {
+        if let flags = type as? FlagsType {
+            return flags.parts
+        }
+
+        if type is ThickFunctionType || !DescribeBoxes.isMade(type) {
+            return []
+        }
+
+        if let nominal = type as? NominalType, DescribeBoxes.isDebug(nominal) {
+            return nominal.typeArguments
+        }
+
+        if let structType = type as? StructType {
+            return structType.fields.map({ $0.type }).toArray()
+        }
+
+        if let classType = type as? ClassType {
+            return classType.fields.filter({ !$0.name.hasPrefix(SilGen.executorField) }).map({ $0.type }).toArray()
+        }
+
+        if let enumType = type as? EnumType {
+            var parts: SilType[] = []
+            for each in enumType.cases {
+                if let payload = each.payload {
+                    // One that would hold the union itself is in a box.
+                    parts.append((payload as? ClassType)?.boxed ?? payload)
+                }
+            }
+
+            return parts
+        }
+
+        return TypeMetadata.argumentsOf(type)
+    }
+
+    static fn isDebug(_ type: NominalType) -> Bool => type.conformances.contains("Sable.Core.Debug") || type.conditionalConformances.contains(where: { $0.protocolName == "Sable.Core.Debug" })
+}

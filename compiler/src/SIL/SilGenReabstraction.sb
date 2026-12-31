@@ -1,16 +1,13 @@
 module Compiler.SIL
 
-// src/Sable.SIL/SilGen.Unspecialised.cs:3046-3385: reabstraction — a
-// closure given where the generic convention is wanted, and the conversion
-// thunk under it — error erasers, and describers. The fields of this part
-// are SilGen's (SilGen.sb).
+// Reabstraction — a closure given where the generic convention is wanted, and
+// the conversion thunk under it — error erasers, and describers. The fields of
+// this part are SilGen's (SilGen.sb).
 //
 // A reabstraction thunk is named for the first 16 hexadecimal digits of the
-// SHA-256 of its pair, as the C#'s Convert.ToHexStringLower gives them:
-// Sable.Crypto's Sha256 writes its digest so.
+// SHA-256 of its pair: Sable.Crypto's Sha256 writes its digest so.
 //
-// ConvertError and AnyErrorType (SilGen.cs:2937, 3284) are called as the C#
-// calls them: they are SilGenErrors.sb's.
+// The conversions of errors are SilGenErrors.sb's.
 
 import Compiler.Symbols
 import Compiler.Syntax
@@ -579,6 +576,8 @@ extension SilGen {
                 made.removeUnreachableBlocks()
                 _ = silModule.add(made)
                 silModule.debugDescribers[value.description] = (type: value, function: debugName)
+            } else {
+                silModule.withoutDescriber.insert(value)
             }
         }
 
@@ -596,6 +595,7 @@ extension SilGen {
         lowering.lower(BoundBlock(syntax, [], []))
         diagnosticBag.unsuppress()
         if lowering.failed {
+            silModule.withoutDescriber.insert(value)
             return
         }
 
@@ -659,6 +659,37 @@ extension SilGen {
         describeKnownParts(fields, at)
         return debugDescribed.count != before
     }
+
+    /// What writes a value of a type made at run time that is Formattable
+    /// ('Two<T, Int>' of a 'Two' with a 'format' of its own), which the
+    /// runtime takes where the type's metadata finds a table of Formattable
+    /// (#6687): one function for all of them, a describer that asks the
+    /// table. True when it made it.
+    fn madeFormatter(_ instance: NamedTypeSymbol) -> Bool {
+        if formatsMadeTypes || !SilGen.declaredProtocols(instance.originalDefinition, conditional: true).contains("Sable.Core.Formattable") {
+            return false
+        }
+
+        guard let print = printSymbol(), let syntax = compilation.placeOf(print), let source = sourceOf(syntax), let formattable = core.formattable else {
+            return false
+        }
+
+        formatsMadeTypes = true
+        let opaque = SilGen.madeDescribed
+        let function = SilFunction("$describe$made", FunctionType([opaque, .metadata], .string))
+        function.sourceFile = source.fileName
+        function.line = source.text.linePosition(syntax.span.start).line
+        let lowering = FunctionLowering(self, print, function, source.text, TypeSubstitution([:]))
+        if lowering.formatsMade(formattable, syntax) {
+            _ = silModule.add(function)
+            silModule.describers[opaque.description] = (type: opaque, function: function.name)
+        }
+
+        return true
+    }
+
+    /// The type 'madeFormatter''s describer is registered of: none's own.
+    static var madeDescribed: OpaqueType => OpaqueType("T")
 
     /// The describers of the known types that types made at run time are
     /// made of, the Int of a '(T, Int)' that code compiled once writes out:

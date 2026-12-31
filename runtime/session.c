@@ -329,7 +329,7 @@ typedef struct {
 static void session_step_code(void *context) {
     SessionStep *step = context;
     if (step->task->frame == NULL) {
-        step->task->frame = step->task->start(step->task->context);
+        task_begin(step->task);
     }
 
     step->finished = step->task->resume(step->task->frame);
@@ -585,6 +585,7 @@ void sable_session_serve(void) {
     set_environment_variable("SABLE_SESSION", NULL);
     char *terminal = environment_variable("SABLE_SESSION_TERMINAL");
     int input = session_input(terminal != NULL);
+    standard_input_replaced = terminal == NULL;
     free(terminal);
     set_environment_variable("SABLE_SESSION_TERMINAL", NULL);
     if (input < 0 || !thread_start_sized(session_listen, (void *)(intptr_t)input, 0)) {

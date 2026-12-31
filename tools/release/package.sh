@@ -11,7 +11,8 @@
 # <output-directory>: it carries the library and the runtime in itself, so
 # the package is sable (sable.exe), the library it emits code through
 # (sable-llvm.so, .dylib or .dll, #926) beside it with its licenses in
-# licenses/llvm/, and its cache. Then prebuilds the host's
+# licenses/llvm/, those of the data the library's tables are made from in
+# licenses/, and its cache. Then prebuilds the host's
 # build-cache entries into <output-directory>/cache with `sable cache warm
 # --output`: the runtime's bitcode in each profile (minimal, standard, full),
 # which clang on this machine makes and every build compiles its runtime
@@ -29,11 +30,10 @@
 # F16) are copied from this machine's clang into lib/, where the compiler
 # links them from.
 #
-# The library is warmed alone (Sable.Core: what a program that imports
-# nothing more links), not with each module: an entry is the whole library
-# for one set of imports, 5-25 MB, so every module is hundreds of megabytes,
-# and a program importing two modules uses none of it. --modules warms each
-# module as well, for a machine's own cache.
+# Sable.Core alone is warmed (what a program that imports nothing more
+# links), not the other modules, though each is an entry of its own that every
+# program reaching it uses (#4296): they are 1.2 GB for the two profiles, 0.4
+# compressed. --modules warms them all, for a machine's own cache.
 #
 # The entries are keyed by this very build of the compiler, so they must be
 # warmed by the `sable` they ship with: never copy a cache/ from another
@@ -138,6 +138,8 @@ mkdir -p "$output/licenses/llvm"
 cp "$built" "$sable"
 cp "$llvm/$library" "$output/$library"
 cp "$llvm"/licenses/* "$output/licenses/llvm/"
+# Of the data and the sources the library's tables are made from.
+cp "$(cd "$(dirname "$0")/../.." && pwd)"/licenses/*.txt "$output/licenses/"
 
 case $rid in
     win-*)

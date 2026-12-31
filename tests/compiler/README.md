@@ -146,7 +146,7 @@ A `--filter` that no case matches is an error (exit 2), but with `--shard` or
 | `//@ no-final-newline` | the case's main file without its last newline |
 | `//@ timeout: <seconds>` | default 300 |
 | `//@ source: <case>` | the case runs on that earlier case's files, its own text being empty but for comments: a second command on one program (`dump sil` and `interpret`); the main file is still `<name>.sb` |
-| `//@ requires: <need>...` | skipped, with the need named, on a machine that lacks one: a program on `PATH` (`gdb`, `wasmtime`), `os:linux\|macos\|windows`, `arch:x64\|arm64`, `env:NAME` (a variable set), `target:<triple>` (that compiler writes objects for the triple: Apple's has no WebAssembly), `links:<triple>` (it links a program for it too), `libfuzzer` (that compiler links `-fsanitize=fuzzer`, as `sable fuzz` needs: Apple's cannot), `ipv6` (the machine has the address `::1`), `pseudoterminal` (it makes one: Windows from 10 1809 on), `unprivileged` (the user is not root, who may write a read-only file), `unelevated` (nor an administrator on Windows, who lists a folder it is denied), or `sanitizers` (a program it links with `-fsanitize=address,undefined` runs, as `sable fuzz --replay` needs). `lldb` must start, and `lldb:python` run Python too (the plugin's); `clang++` (`CXX` or `clang++`) must read the C++ library's `<string>` |
+| `//@ requires: <need>...` | skipped, with the need named, on a machine that lacks one: a program on `PATH` (`gdb`, `wasmtime`), `os:linux\|macos\|windows`, `arch:x64\|arm64`, `env:NAME` (a variable set), `target:<triple>` (that compiler writes objects for the triple: Apple's has no WebAssembly), `links:<triple>` (it links a program for it too), `libfuzzer` (that compiler links `-fsanitize=fuzzer`, as `sable fuzz` needs: Apple's cannot), `ipv6` (the machine has the address `::1`), `pseudoterminal` (it makes one: Windows from 10 1809 on), `unprivileged` (the user is not root, who may write a read-only file), `unelevated` (nor an administrator on Windows, who lists a folder it is denied), `sanitizers` (a program it links with `-fsanitize=address,undefined` runs, as `sable fuzz --replay` needs), or `llvm:<symbol>` (the `sable-llvm` that compiler loads exports the function of tools/llvm/shim.cpp). `lldb` must start, and `lldb:python` run Python too (the plugin's); `clang++` (`CXX` or `clang++`) must read the C++ library's `<string>` |
 | `//@ skip: <reason>` | not run, and counted as skipped with the reason. What a runner may lack is a skip that says so, not a silent pass. |
 | `//@ nightly: <reason>` | too long for every push: left out with `--nightly skip` (CI's shards), run alone with `--nightly only` (the nightly workflow); run like any other case by default (below) |
 
@@ -342,8 +342,7 @@ a comment):
 | `file <path>... [\| <view>]` | files as the `file` view shows them, from the current directory, then through the view if one is given (`file sable.lock \| grep name`) |
 | `files <dir> [<glob>...] [\| <view>]` | the files under a directory, as the `files` view shows them |
 | `start <name> sable\|$ ... [\| <view>]` | a program started in the background, named for the steps that drive it; nothing is shown. Its output is read as it comes, a line at a time |
-| `send <name> "<text>"` | text written to its standard input (as JSON writes a string: `"quit
-"`) |
+| `send <name> "<text>"` | text written to its standard input (as JSON writes a string: `"quit\n"`) |
 | `signal <name> <SIG>` | a signal sent to it: `HUP`, `INT`, `QUIT`, `KILL`, `USR1`, `USR2` or `TERM` (below, for Windows) |
 | `wait <name> <regex>` | waits for a line of its output (standard output, then standard error) that the regular expression matches, then shows that line, which no later `wait` or `end` shows again; the lines it passed over stay for them. A named group (`(?P<url>http://\S+)`) is shown as `{url}`, and `{url}` in the following lines is its text. It waits 60 seconds at most, within the case's `timeout:`, and the case fails with the output so far if the line does not come |
 | `wait <name> file <path>` | waits for a file to be there, for a program that prints nothing when it is ready (an entry of the REPL that writes it, then runs on); looked for a tenth of a second apart, 60 seconds at most, and the case fails if the program ends first |
@@ -428,8 +427,7 @@ with no error that has no place in the source. A case of `view: claims` has no
 `.out` section.
 
 A case's text may hold `{{repeat N "text"}}`, which is the text N times
-(`
-`, `\"` and `\` escaped in it): a nesting 20,000 deep is a line, not
+(`\n`, `\"` and `\\` escaped in it): a nesting 20,000 deep is a line, not
 megabytes.
 
 ## Writing tests

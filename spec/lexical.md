@@ -16,11 +16,13 @@ the IDE, and the refactoring engine can all operate on the same tree.
 - Leading trivia attaches to the following token.
 - Trailing trivia (up to and including the end of line) attaches to the
   preceding token.
-- `token.ToFullString()` for every token in a tree, concatenated, reproduces the
-  source file byte for byte. This is a tested invariant, not an aspiration.
+- The full text of every token in a tree, its trivia with it (`SyntaxNode.fullText`),
+  reproduces the source file byte for byte. This is a tested invariant, not an aspiration.
 
 Trivia kinds: `Whitespace`, `NewLine`, `LineComment`, `BlockComment`,
-`DocComment`, `DisabledText` (inactive `#if` regions), `ShebangLine`.
+`DocComment`, `ModuleDocComment` (`//!`), `Shebang` (§10), `DisabledText`
+(inactive `#if` regions), `Directive` (§9) and `SkippedTokens` (what the parser
+could make nothing of).
 
 ## 3. Identifiers
 
@@ -51,10 +53,15 @@ line cannot yet be a complete statement. Concretely, the lexer suppresses the
 statement terminator when:
 
 1. The last token on the line is one of:
-   `( [ { , . : = => -> | & && || + - * / % << == != < <= >= ?? as is where`
+   `( [ { , . ?. : = => -> | & ^ && || + - * / % &+ &- &* << == != === !== < <= >= ?? .. ..< as is where`
    or any assignment operator, or any keyword that must be followed by more
-   (`return` on its own line *does* terminate — see below). `>`, `>>` and `?`
-   are deliberately absent: they close a type, so they can end a statement.
+   (`return` on its own line *does* terminate — see below). `>`, `>>`, `?`,
+   `!` and `...` are deliberately absent. The first three close a type, `!`
+   follows a value, and `...` may have nothing after it (`5...`), so they can
+   end a statement. So can the `&` of a type, `T&`: one that touches the type
+   before it and ends its line is the reference's mark, and the next line is
+   another statement or member. In an expression, or with a space before it,
+   `&` goes on.
 2. The first token on the next line is one of:
    `. ?. ? : => -> , ) ]`, `else`, `catch`, `where`, or a binary operator — or
    `while` directly after a `}`, which continues `repeat { }`. A `while`
@@ -83,9 +90,9 @@ Three consequences are deliberate and worth stating:
 - **`{` must be on the same line as its header.** An opening brace that starts a
   line would be ambiguous with a trailing closure, so Sable takes Go's rule
   rather than Swift's and rejects Allman style. The diagnostic says so.
-- **`>`, `>>` and `?` can end a statement**, so that `var xs: List<Int>`,
+- **`>`, `>>`, `?` and `...` can end a statement**, so that `var xs: List<Int>`,
   `List<List<Int>>` and `var x: Int?` terminate at the newline. The cost is
-  that a multi-line expression may not end a line on `>`, `>>` or `?`;
+  that a multi-line expression may not end a line on `>`, `>>`, `?` or `...`;
   parenthesize it instead.
 
 A `;` may be written explicitly to put several statements on one line. The
@@ -191,7 +198,7 @@ Everywhere else each one is a name, so it may be any of these: a `let` or
 `var`, local, global or a property's, and its uses (`self.open`, `x.any`);
 a pattern's binding (`case let open`, `if let any = …`, `let (get, set) =
 pair`, `for open in xs`); a parameter, its external label, or a closure's
-(`any => any + 1`); a function's or a method's name and its calls; an enum's
+(`{ any in any + 1 }`); a function's or a method's name and its calls; an enum's
 or a union's case; an argument's label (`f(open: 1)`). `let any: Int` is a
 name and `let x: any P` the existential: what decides is whether a type is
 wanted where the word stands.
@@ -213,15 +220,19 @@ Each is an ordinary name today, and a warning where a name is declared (S0031).
 
 ```
 IntegerLiteral = DecimalLit | HexLit | OctalLit | BinaryLit
-DecimalLit     = Digit { Digit | "_" }
-HexLit         = "0x" HexDigit { HexDigit | "_" }
-OctalLit       = "0o" OctalDigit { OctalDigit | "_" }
-BinaryLit      = "0b" BinDigit { BinDigit | "_" }
+DecimalLit     = Digit { [ "_" ] Digit }
+HexLit         = ( "0x" | "0X" ) HexDigits
+HexDigits      = HexDigit { [ "_" ] HexDigit }
+OctalLit       = ( "0o" | "0O" ) OctalDigit { [ "_" ] OctalDigit }
+BinaryLit      = ( "0b" | "0B" ) BinDigit { [ "_" ] BinDigit }
 ```
 
-Underscores are separators and may not lead. Default type is `Int`; the type
-is adjusted by context (`let x: U8 = 200`). A literal that does not fit its
-inferred type is a compile error, not a wrap.
+An underscore is a separator and stands between two digits, in the fraction and
+the exponent of a float too: one that leads a run of digits or stands next to
+another is an error (S0012), as is one that ends a run (S0013).
+
+Default type is `Int`; the type is adjusted by context (`let x: U8 = 200`). A
+literal that does not fit its inferred type is a compile error, not a wrap.
 
 Suffixes are **not** supported — use a type annotation or `as`.
 
@@ -236,7 +247,9 @@ Exponent       = ( "e" | "E" ) [ "+" | "-" ] DecimalLit
 
 Default type `F64`. `1.` and `.5` are **not** valid — a digit is required on
 both sides, so that `1..<5` and `x.0` lex unambiguously. A hexadecimal one
-always has its binary exponent: `0x1.8p3`, `0x1p-1075`.
+always has its binary exponent: `0x1.8p3`, `0x1p-1075`. After one, a `.` and
+letters with no exponent after them are a member, `0xFF.byteSwapped`; a `.` and
+a decimal digit start a fraction, whose exponent is missing (S0016).
 
 A literal is rounded to its type's nearest value, to zero where that is nearest
 (`1e-400`). One so large that it would round to an infinity is a compile error
@@ -317,8 +330,10 @@ empty dictionary in expression position.
 & | ^ ~ << >>
 == != === !== < <= > >=
 && || !
-?? @ # _ \
+?? @ # $ _ \
 ```
+
+`$` begins a closure's unnamed parameter, `$0` (SYNTAX.md §17).
 
 `&` is overloaded three ways and resolved by position: binary bitwise-and,
 prefix address-of (which, before a call's argument, marks one the call may
@@ -364,7 +379,10 @@ opening delimiter, not at EOF.
 not parsed, but they are preserved in the tree so the IDE can offer to switch
 configurations. `#else` and `#endif` take nothing: only a comment that ends on
 the line may follow them (S0033), and a branch with a condition is `#elseif`,
-one word. The formatter reads the file once for each branch, whatever the
+one word. `#else` is the last branch: an `#elseif` or another `#else` after it
+is an error (S0026), in text that is not taken too.
+
+The formatter reads the file once for each branch, whatever the
 conditions say, so `sable fmt` writes the same on every machine; it leaves a
 branch that does not parse as it is, and says so. A file is refused only where
 it parses with no choice of its branches, and an `#error` refuses none. The directive lines
@@ -376,9 +394,13 @@ wherever they appear, and any other `#name` at the start of a line is a
 directive, reported as unknown if it is not one of the directives above. `#available(macos: "14", *)` asks whether the running system is at least that version (SYNTAX.md §22.1), and `#embed("file.txt")` is a file's text, read as the program is compiled (SYNTAX.md §21.1). The condition after `#if` and `#elseif` may
 use identifiers, `true`, `false`, `os(...)`, `arch(...)`, `feature(...)`, `!`,
 `&&`, `||` and parentheses, and nothing else: it is evaluated before any
-semantic analysis exists. A malformed condition disables its region and reports
+semantic analysis exists. It nests 256 levels deep at most, as expressions
+do. A malformed condition disables its region and reports
 a diagnostic rather than derailing the parse. A name in `os(...)` or `arch(...)`
 that no target has is a warning (S0032), and false.
+The message of `#error` and `#warning` is one string literal in parentheses, raw
+or not, its escapes read and nothing interpolated, and only comments may follow
+it (S0034).
 The systems are `macos`, `ios`, `linux`, `android`, `windows`, `wasi` and
 `browser`, the architectures `arm64`, `x86_64` and `wasm32`.
 

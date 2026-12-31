@@ -3,8 +3,7 @@ module Compiler.Syntax
 import Sable.Collections
 import Sable.Text
 
-// src/Sable.Syntax/ParseOptions.cs and DirectiveCondition.cs: what a parse
-// is for, and the condition after '#if' and '#elseif'.
+// What a parse is for, and the condition after '#if' and '#elseif'.
 
 /// An attribute the generators of a dev-dependency answer to ('isType') or
 /// read on members ('isMember'), and the message it gives '@expressionOnly'.
@@ -222,6 +221,11 @@ struct DirectiveCondition {
     let options: ParseOptions
     var position: Int = 0
     var failed: Bool = false
+
+    /// How many '(' and '!' it is in, and whether that is more than the
+    /// parser's limit (Parser.maxNesting), past which nothing is read.
+    var depth: Int = 0
+    var tooDeep: Bool = false
     var unterminatedComment: Bool = false
     var unknown: UnknownTarget[] = []
 
@@ -245,12 +249,16 @@ struct DirectiveCondition {
 
         let value = evaluator.parseOr()
         evaluator.skipWhitespace()
+        if evaluator.tooDeep {
+            return (false, "a conditional-compilation condition may not nest more than \(Parser.maxNesting) levels deep", [])
+        }
+
         if evaluator.unterminatedComment {
             return (false, DirectiveCondition.unterminated, [])
         }
 
         if !evaluator.failed && evaluator.position < evaluator.bytes.count {
-            let rest = Lexer.trimmed(String(text[String.Index(utf8Offset: evaluator.position)...]))
+            let rest = text[String.Index(utf8Offset: evaluator.position)...].trimmed()
             return (false, "unexpected '\(rest)' in a conditional-compilation condition", [])
         }
 
@@ -264,7 +272,7 @@ struct DirectiveCondition {
     mutating fn skipWhitespace() {
         while position < bytes.count {
             let c = Lexer.scalar(text, position)
-            if Lexer.isWhiteSpace(c) {
+            if c.isWhitespace {
                 position += c.utf8Length
             } else if startsWith("//") {
                 position = bytes.count
@@ -346,10 +354,26 @@ struct DirectiveCondition {
 
     mutating fn parseUnary() -> Bool {
         if matches("!") {
-            return !parseUnary()
+            return !nested { $0.parseUnary() }
         }
 
         return parsePrimary()
+    }
+
+    /// What is read one level deeper: false past the limit, where all that
+    /// is left of the condition is stepped over.
+    mutating fn nested(_ read: (inout DirectiveCondition) -> Bool) -> Bool {
+        if depth >= Parser.maxNesting {
+            tooDeep = true
+            failed = true
+            position = bytes.count
+            return false
+        }
+
+        depth += 1
+        let value = read(&self)
+        depth -= 1
+        return value
     }
 
     mutating fn parsePrimary() -> Bool {
@@ -359,7 +383,7 @@ struct DirectiveCondition {
         }
 
         if matches("(") {
-            let value = parseOr()
+            let value = nested { $0.parseOr() }
             if !matches(")") {
                 failed = true
             }
@@ -382,7 +406,7 @@ struct DirectiveCondition {
                 }
 
                 note(os, in: ParseOptions.systems, isSystem: true)
-                return Lexer.equalsIgnoringCase(os, options.targetOs)
+                return os.equalsIgnoringAsciiCase(options.targetOs)
             }
             case "arch" => {
                 guard let arch = readPredicateArgument() else {
@@ -390,7 +414,7 @@ struct DirectiveCondition {
                 }
 
                 note(arch, in: ParseOptions.architectures, isSystem: false)
-                return Lexer.equalsIgnoringCase(arch, options.targetArch)
+                return arch.equalsIgnoringAsciiCase(options.targetArch)
             }
             case "feature" => {
                 guard let feature = readPredicateArgument() else {
@@ -405,14 +429,19 @@ struct DirectiveCondition {
 
     /// Remembers the argument just read where it is no target's name.
     mutating fn note(_ name: String, in known: String[], isSystem: Bool) {
-        if !known.contains(where: { Lexer.equalsIgnoringCase(name, $0) }) {
+        if !known.contains(where: { name.equalsIgnoringAsciiCase($0) }) {
             unknown.append(UnknownTarget(name: name, offset: argumentAt, isSystem: isSystem))
         }
     }
 
+    /// The word here, or "" where none starts: a number is none.
     mutating fn readIdentifier() -> String {
         skipWhitespace()
         let start = position
+        if start >= bytes.count || !SyntaxFacts.isIdentifierStart(Lexer.scalar(text, start)) {
+            return ""
+        }
+
         while position < bytes.count {
             let c = Lexer.scalar(text, position)
             if !SyntaxFacts.isIdentifierContinue(c) {

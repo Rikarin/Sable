@@ -1,7 +1,6 @@
 module Main
 
-// src/Sable.Driver/Build/LibraryUnit.cs: a library's unit compiled, an
-// entry of the build cache.
+// A library's unit compiled, an entry of the build cache.
 
 import Compiler.CodeGen
 import Sable.Concurrency
@@ -48,6 +47,10 @@ final class LibraryUnit {
     /// (SilUnitInfo.roots), a line each (#1057).
     let rootsPath: String
 
+    /// Of the standard library's: the SIL of its small functions, which the
+    /// library's other units, compiled after it, inline (LibraryInterface.smallSil).
+    let small: String
+
     /// 'records': where its records are read from while its entry is still
     /// being made (LibrariesMade), rather than from that.
     init(_ cache: BuildCache, _ key: CacheKey, _ profile: String, _ name: String, _ target: NativeTarget, records: String? = none) {
@@ -63,6 +66,7 @@ final class LibraryUnit {
         symbols = Path.join(kept, name + ".symbols")
         asksPath = Path.join(kept, name + ".asks")
         rootsPath = Path.join(kept, name + ".roots")
+        small = Path.join(kept, name + ".small")
     }
 
     /// Whether the entry is made, and every file of it there.
@@ -85,10 +89,10 @@ final class LibraryUnit {
     }
 
     /// Compiles the unit, written whole as 'ir', on 'pool', and writes it.
-    fn compile(_ ir: EmittedIr, _ native: NativeOptions, _ abiText: String, _ asks: String[], _ roots: String, _ target: NativeTarget, _ declared: U8[]?, unit: String, _ pool: CodegenPool) {
+    fn compile(_ ir: EmittedIr, _ native: NativeOptions, _ abiText: String, _ asks: String[], _ roots: String, _ target: NativeTarget, _ declared: U8[]?, unit: String, _ pool: CodegenPool, small: String? = none) {
         let making = pool.unit(key.packageName, unit, objects: 1)
         pool.start(unit, making, library: true, waitsForTasks: true) {
-            write(abiText, asks, roots, { temporary in LlvmCompile.compile(ir, temporary, native, unit: unit) }, target, declared)
+            write(abiText, asks, roots, { temporary in LlvmCompile.compile(ir, temporary, native, unit: unit) }, target, declared, small: small)
         }
     }
 
@@ -99,9 +103,9 @@ final class LibraryUnit {
     /// declarations ('declared', LibrarySymbols' bytes: worked out before the
     /// object is compiled, IncrementalBuild.symbolsOf), where it has them. 'parts': the objects of a unit
     /// compiled in parts (UnitParts.emitLibrary) after the first, copied in.
-    fn write(_ abiText: String, _ asks: String[], _ roots: String, _ compile: (String) -> NativeBuildResult, _ target: NativeTarget, _ declared: U8[]? = none, parts: String[] = []) -> NativeBuildResult {
+    fn write(_ abiText: String, _ asks: String[], _ roots: String, _ compile: (String) -> NativeBuildResult, _ target: NativeTarget, _ declared: U8[]? = none, parts: String[] = [], small: String? = none) -> NativeBuildResult {
         let (_, result) = cache.getOrCreate(key, profile, { temporary in
-            if !writeRecords(abiText, asks, roots, declared, in: temporary) {
+            if !writeRecords(abiText, asks, roots, declared, small: small, in: temporary) {
                 return NativeBuildResult(false, "could not write the records of '\(name)' in '\(temporary)'")
             }
 
@@ -123,7 +127,7 @@ final class LibraryUnit {
                 members.append(member)
             }
 
-            let archiving = BuildSteps.current.begin(.Archive, of: key.packageName, unit: name == "std" ? name : "lib \(key.packageName)-\(key.version)")
+            let archiving = BuildSteps.current.begin(.Archive, of: key.packageName, unit: name == "std" ? name : key.packageName == "sable-std" ? "std \(name.dropFirst(4))" : "lib \(key.packageName)-\(key.version)")
             defer {
                 archiving.end()
             }
@@ -137,13 +141,17 @@ final class LibraryUnit {
 
     /// Writes all of the unit but its object and its archive in 'directory';
     /// whether it could.
-    fn writeRecords(_ abiText: String, _ asks: String[], _ roots: String, _ declared: U8[]?, in directory: String) -> Bool {
+    fn writeRecords(_ abiText: String, _ asks: String[], _ roots: String, _ declared: U8[]?, small smallText: String? = none, in directory: String) -> Bool {
         do {
             try File.write(Path.join(directory, Path.fileName(abi)), abiText)
             try File.write(Path.join(directory, Path.fileName(asksPath)), asks.map({ $0 + "\n" }).joined())
             try File.write(Path.join(directory, Path.fileName(rootsPath)), roots)
             if let bytes = declared {
                 try File.writeBytes(Path.join(directory, Path.fileName(symbols)), bytes)
+            }
+
+            if let text = smallText {
+                try File.write(Path.join(directory, Path.fileName(small)), text)
             }
 
             return true
@@ -159,6 +167,7 @@ struct LibraryRecords {
     let asks: String[]
     let roots: String
     let declared: U8[]?
+    var small: String? = none
 }
 
 /// A library's unit compiled in parts as they are written
@@ -264,6 +273,6 @@ final class LibraryEntryWriter {
             } catch {
                 return NativeBuildResult(false, "'\(first)' cannot be copied to '\(temporary)': \(ErrorText.of(error))")
             }
-        }, target, said.declared, parts: objects[1...].toArray())
+        }, target, said.declared, parts: objects[1...].toArray(), small: said.small)
     }
 }

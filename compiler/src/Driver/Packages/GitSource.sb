@@ -1,15 +1,13 @@
 module Main
 
-// src/Sable.Driver/Packages/GitSource.cs: git dependencies (docs/05
-// §5.2.4), fetched into the cache and checked out at the commit chosen for
-// each. Each repository is fetched once into a bare clone,
-// 'cache/git/db/<name>-<hash>', and each commit used is checked out once,
-// 'cache/git/checkouts/<name>-<hash>/<commit>'. A dependency the lock file
-// already pins stays at its commit (no network, if the checkout is on
-// disk) unless it is being updated. Uses the 'git' on PATH, so credentials
-// and proxies are git's own. Whether a manifest's 'git' is a URL is
-// GitSource.isUrl (Manifest.sb); the instance the C# makes per resolution
-// is GitCheckouts here.
+// Git dependencies (docs/05 §5.2.4), fetched into the cache and checked out at
+// the commit chosen for each. Each repository is fetched once into a bare
+// clone, 'cache/git/db/<name>-<hash>', and each commit used is checked out
+// once, 'cache/git/checkouts/<name>-<hash>/<commit>'. A dependency the lock
+// file already pins stays at its commit (no network, if the checkout is on
+// disk) unless it is being updated. Uses the 'git' on PATH, so credentials and
+// proxies are git's own. Every git the driver runs is GitSource's; what one
+// resolution checked out is GitCheckouts.
 
 import Compiler.CodeGen
 import Compiler.Syntax
@@ -19,6 +17,92 @@ import Sable.Crypto
 import Sable.IO
 import Sable.Process
 import Sable.Text
+
+/// The git on PATH, and what it takes for a repository: what a manifest, the
+/// fetching below and 'sable test --affected' use of it.
+struct GitSource {
+    static let urlPattern: Regex = try! Regex(#"^((https?|ssh|git|file)://\S+|[A-Za-z0-9._][A-Za-z0-9._-]*@[A-Za-z0-9._-]+:\S+)$"#)
+
+    static fn isUrl(_ text: String) -> Bool => GitSource.urlPattern.isMatch(text)
+
+    /// The variables that name a repository, or part of one, to git: what
+    /// 'git rev-parse --local-env-vars' lists (of git 2.45, and those of
+    /// older ones) and a quarantine's, but for the GIT_CONFIG_* ones, which
+    /// are settings a user gives. git sets them for the hooks it runs, and
+    /// a command run by one has them: GIT_DIR wins over '-C' and over the
+    /// working directory, so that a git started with it works on the
+    /// user's own repository, whichever it was meant for (#2436).
+    static let repositoryVariables = [
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_CONFIG",
+        "GIT_DIR",
+        "GIT_GRAFT_FILE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_INTERNAL_SUPER_PREFIX",
+        "GIT_NAMESPACE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_PREFIX",
+        "GIT_QUARANTINE_PATH",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_SHALLOW_FILE",
+        "GIT_WORK_TREE",
+    ]
+
+    /// git with the arguments, in the repository they and its working
+    /// directory name, whatever the environment says, and without a prompt
+    /// for credentials nobody will type. Every git the driver runs is made
+    /// here.
+    static fn command(_ arguments: String[]) -> Command {
+        var git = Command("git").arguments(arguments).environment("GIT_TERMINAL_PROMPT", "0").environment("GCM_INTERACTIVE", "never")
+        for name in GitSource.repositoryVariables {
+            git = git.removeEnvironment(name)
+        }
+
+        return git
+    }
+
+    /// Runs git (in 'directory', if given) without a prompt: its exit code,
+    /// its output trimmed, and its errors. Throws when there is no git to
+    /// run.
+    static fn run(_ directory: String?, _ arguments: String[]) throws(PackageError) -> (code: Int, output: String, error: String) {
+        let (code, output, error) = try GitSource.run(directory, arguments, input: none)
+        return (code: code, output: String.fromUtf8Lossy(output).trimmed(), error: error)
+    }
+
+    /// The same, given 'input', if any, on its standard input, with its
+    /// output as it wrote it.
+    static fn run(_ directory: String?, _ arguments: String[], input: String?) throws(PackageError) -> (code: Int, output: U8[], error: String) {
+        var all: String[] = []
+        if let given = directory {
+            all.append("-C")
+            all.append(given)
+        }
+
+        all.append(contentsOf: arguments)
+        let passed = all
+        do {
+            let completed = try Thread.blockOn {
+                let git = GitSource.command(passed)
+                if let given = input {
+                    return try await git.output(input: given)
+                }
+
+                return try await git.output()
+            }
+
+            return (code: completed.status.shellStatus, output: completed.outputBytes, error: completed.errors)
+        } catch {
+            if case .NotFound(let program) = error, program == "git" {
+                throw PackageError("this needs git, and there is no 'git' on PATH")
+            }
+
+            throw PackageError("could not start git: \(ErrorText.of(error))")
+        }
+    }
+}
 
 /// A git dependency at the commit chosen for it, and the directory its
 /// package is in: the checkout, or a directory inside it.
@@ -67,9 +151,9 @@ struct GitCheckout {
     }
 }
 
-/// Fetches git dependencies into the cache and chooses their commits, for
-/// one resolution (the C#'s GitSource instance): the lock file before it,
-/// and the packages being updated (none: none; empty: all).
+/// Fetches git dependencies into the cache and chooses their commits, for one
+/// resolution: the lock file before it, and the packages being updated (none:
+/// none; empty: all).
 final class GitCheckouts {
     let cacheDirectory: String
     let previous: LockFile?
@@ -83,7 +167,10 @@ final class GitCheckouts {
     /// dependency, or 'sable new''s template.
     let kind: String
 
+    /// The bare clones fetched into, and those whose repository was asked for
+    /// its default branch too.
     var fetched = Set<String>()
+    var askedForHead = Set<String>()
 
     /// The packages that came from git, by name, each with the commit
     /// chosen and its directory.
@@ -177,8 +264,10 @@ final class GitCheckouts {
     }
 
     /// The bare clone of a repository, fetched once per resolution; offline,
-    /// as it is in the cache, which has it.
-    fn database(_ url: String) throws(PackageError) -> String {
+    /// as it is in the cache, which has it. 'head': with the repository's
+    /// default branch at 'refs/sable/HEAD', which is then not there where the
+    /// repository has none.
+    fn database(_ url: String, head: Bool) throws(PackageError) -> String {
         let database = databasePath(url)
         if offline {
             return database
@@ -197,10 +286,32 @@ final class GitCheckouts {
             }
         }
 
+        if fetched.contains(database) && (!head || askedForHead.contains(database)) {
+            return database
+        }
+
         if !fetched.contains(database) {
-            fetched.insert(database)
             GlobalOptions.status("    Updating git repository `\(url)`")
-            _ = try GitCheckouts.git(database, ["fetch", "--quiet", "--force", "--prune", "--tags", "--", url, "+refs/heads/*:refs/heads/*", "+HEAD:refs/sable/HEAD"])
+        }
+
+        fetched.insert(database)
+        let fetch = ["fetch", "--quiet", "--force", "--prune", "--tags", "--", url, "+refs/heads/*:refs/heads/*"]
+        if head {
+            askedForHead.insert(database)
+            var all = fetch
+            all.append("+HEAD:refs/sable/HEAD")
+            if try GitCheckouts.tryGit(database, all) != none {
+                return database
+            }
+
+            // git fetches nothing where one ref it is asked for is not there,
+            // as a HEAD that names a branch nobody pushed is not (#2443). What
+            // else is wrong, the fetch without it says.
+        }
+
+        _ = try GitCheckouts.git(database, fetch)
+        if head {
+            _ = try GitCheckouts.git(database, ["update-ref", "-d", "refs/sable/HEAD"])
         }
 
         return database
@@ -213,7 +324,7 @@ final class GitCheckouts {
             throw kept(name, url, reference == none ? "the default branch" : what)
         }
 
-        let database = try database(url)
+        let database = try database(url, head: reference == none)
         var spec = "refs/sable/HEAD"
         if let given = reference {
             spec = given.kind == "tag" ? "refs/tags/\(given.value)" : given.kind == "branch" ? "refs/heads/\(given.value)" : given.value
@@ -232,6 +343,10 @@ final class GitCheckouts {
             throw kept(name, url, reference == none ? "the default branch" : what)
         }
 
+        if reference == none {
+            throw PackageError("\(kind) '\(name)': the git repository \(url) has no default branch: its HEAD names none that is there; name \(kind == "template" ? "a commit with --tag, --branch or --rev" : "one of 'tag', 'branch' and 'rev'")")
+        }
+
         throw PackageError("\(kind) '\(name)': the git repository \(url) has no \(what)")
     }
 
@@ -244,7 +359,7 @@ final class GitCheckouts {
                 throw kept(name, url, "commit \(GitCheckout.short(commit))")
             }
 
-            database = try self.database(url)
+            database = try self.database(url, head: false)
             if try GitCheckouts.tryGit(database, ["cat-file", "-e", "\(commit)^{commit}"]) == none, try fetchCommit(database, url, commit) == none {
                 throw PackageError("dependency '\(name)': \(Workspace.lockName) pins commit \(commit), which the git repository \(url) does not have; run 'sable update \(name)'")
             }
@@ -359,8 +474,11 @@ extension Workspace {
     /// Where in a git checkout the package called 'name' is: the top, if
     /// its manifest is that package's, else the nearest directory below
     /// whose is, so one repository can hold several packages, as a
-    /// workspace. GitPackageDirectory.
-    static fn gitPackageDirectory(_ checkout: String, _ name: String) throws(PackageError) -> String? {
+    /// workspace. None where no manifest there is, with the first error of
+    /// each that could not be read, any of which may be that package's
+    /// (#2444). gitPackageDirectory.
+    static fn gitPackageDirectory(_ checkout: String, _ name: String) throws(PackageError) -> (found: String?, unread: String[]) {
+        var unread: String[] = []
         var queue = [(directory: checkout, depth: 0)]
         var next = 0
         while next < queue.count {
@@ -370,13 +488,16 @@ extension Workspace {
             if ManifestFiles.exists(directory) {
                 do {
                     if (try ManifestFiles.load(directory)).pkg?.name == name {
-                        return directory
+                        return (found: directory, unread: [])
                     }
                 } catch {
-                    // A broken manifest elsewhere in the repository is not this package's problem.
+                    // A broken manifest elsewhere in the repository is not
+                    // this package's problem, while another one is its.
                     if directory == checkout {
                         throw error
                     }
+
+                    unread.append(error.errors.first?.description ?? "\(ManifestFiles.pathIn(directory)): \(error.message)")
                 }
             }
 
@@ -398,6 +519,6 @@ extension Workspace {
             }
         }
 
-        return none
+        return (found: none, unread: unread)
     }
 }

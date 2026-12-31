@@ -1,14 +1,11 @@
 module Compiler.SIL
 
-// src/Sable.SIL/SilInterpreter.Processes.cs. The state is the class's
-// (SilInterpreter.sb). Where the C# starts a .NET Process and has .NET's
-// threads read, write and wait for it, telling the interpreter's thread
-// through an event, the port starts the child with the runtime's own call
-// (Runtime.spawn) and asks its pipes and its end itself, nonblocking, each
-// time the executor goes round: no thread tells it, so where nothing can go
-// on it looks again after a moment (SilInterpreter.pollInterval). A stream
-// the child is to inherit is a pipe here, read as it comes and printed, as
-// the C#'s is. The C#'s 'kill' through libc is the runtime's signal.
+// The state is the class's (SilInterpreter.sb). A child is started with the
+// runtime's own call (Runtime.spawn), and its pipes and its end are asked for,
+// nonblocking, each time the executor goes round: no thread tells it, so where
+// nothing can go on it looks again after a moment
+// (SilInterpreter.pollInterval). A stream the child is to inherit is a pipe
+// here, read as it comes and printed. A signal is sent by the runtime.
 
 import Sable.Collections
 import Sable.Text
@@ -147,18 +144,18 @@ final class EndedEvent: InterpretedSource {
     override fn close() { }
 }
 
-/// A child: the runtime's, its pipes' handles here, and what reads the
-/// streams it was to inherit (and those to go nowhere), as the C#'s pumps
-/// do.
+/// A child: the runtime's, its pipes' handles here, and what reads the streams
+/// it was to inherit (and those to go nowhere).
 final class InterpretedChild {
     let native: Int
     var pipes: Int[] = [0, 0, 0]
     var id: Int = 0
 
     /// The streams read for it: the pipe, whether it is standard error, and
-    /// whether what comes is kept to print, and what has come.
+    /// whether what comes is kept to print; and what has come of a character
+    /// that is not all there.
     var pumps: (pipe: PipeFrom, errors: Bool, kept: Bool)[] = []
-    var gathered: U8[][] = []
+    var begun: U8[][] = []
 
     /// When it was first seen ended, while its streams were still open.
     var endedAt: Int? = none
@@ -259,32 +256,42 @@ final class SignalWatch: InterpretedSource {
 /// prints does here, and standard input is at its end.
 extension SilInterpreter {
     /// How long the executor waits, where nothing can go on, before it asks
-    /// again whether a pipe, a child, a signal or a socket is ready: no
-    /// thread tells it, as .NET's tell the C#'s.
+    /// again whether a pipe, a child, a signal or a socket is ready: no thread
+    /// tells it.
     static var pollInterval: Int => 1_000_000
 
-    /// What children wrote to streams they inherited, printed as it is read
-    /// to its end.
+    /// How many chunks of a child's stream are read at once: far more than a
+    /// pipe holds, so all that was written before, and an end where the child
+    /// writes on and on.
+    static var chunksAtOnce: Int => 16
+
+    /// What children wrote so far to streams they inherited, printed as far
+    /// as its characters are whole.
     fn printWritten() {
         var i = 0
         while i < pumping.count {
             let child = pumping[i]
             for p in 0..<child.pumps.count {
                 let pump = child.pumps[p]
-                while let bytes = pump.pipe.read(65536), !bytes.isEmpty {
+                var left = SilInterpreter.chunksAtOnce
+                while left > 0, let bytes = pump.pipe.read(65536), !bytes.isEmpty {
                     if pump.kept {
-                        child.gathered[p].append(contentsOf: bytes)
+                        child.begun[p].append(contentsOf: bytes)
                     }
+
+                    left -= 1
+                }
+
+                let come = child.begun[p]
+                let whole = pump.pipe.ended ? come.count : SilInterpreter.wholeCharacters(come)
+                if whole > 0 {
+                    (pump.errors ? errorOutput : output).append(bytes: SilInterpreter.bytesIn(come, 0, whole))
+                    child.begun[p] = SilInterpreter.bytesIn(come, whole, come.count)
                 }
             }
 
             if child.pumped {
-                for p in 0..<child.pumps.count {
-                    let pump = child.pumps[p]
-                    if pump.kept {
-                        (pump.errors ? errorOutput : output).append(bytes: child.gathered[p])
-                    }
-
+                for pump in child.pumps {
                     pump.pipe.close()
                 }
 
@@ -293,6 +300,50 @@ extension SilInterpreter {
                 i += 1
             }
         }
+    }
+
+    /// The run ends: what the children that still run have written is
+    /// printed, and no one waits for more.
+    fn endPumping() {
+        if pumping.isEmpty {
+            return
+        }
+
+        printWritten()
+        for child in pumping {
+            for p in 0..<child.pumps.count {
+                let pump = child.pumps[p]
+                (pump.errors ? errorOutput : output).append(bytes: child.begun[p])
+                pump.pipe.close()
+            }
+        }
+
+        pumping = []
+    }
+
+    /// How many of the bytes come before a character of UTF-8 that is begun
+    /// at their end and not all there: all of them where none is, and of
+    /// bytes that are no text.
+    static fn wholeCharacters(_ bytes: U8[]) -> Int {
+        var at = bytes.count - 1
+        while at >= 0 && at >= bytes.count - 3 {
+            let byte = bytes[at]
+            if !SilInterpreter.isContinuation(byte) {
+                let width = byte >= 0xF0 && byte < 0xF8 ? 4 : byte >= 0xE0 && byte < 0xF0 ? 3 : byte >= 0xC0 && byte < 0xE0 ? 2 : 1
+                return at + width > bytes.count ? at : bytes.count
+            }
+
+            at -= 1
+        }
+
+        return bytes.count
+    }
+
+    /// Standard output (1) or error (2), to be written to: what children
+    /// wrote before comes before.
+    fn stream(_ handle: Int) -> InterpretedOutput {
+        printWritten()
+        return handle == 1 ? output : errorOutput
     }
 
     fn opened(_ source: InterpretedSource) -> Int {
@@ -459,11 +510,7 @@ extension SilInterpreter {
         var all: Dictionary<String, String> = [:]
         var order: String[] = []
         fn put(_ variable: String, _ setting: String?) {
-            // On Windows a name is the same in any case.
-            var key = variable
-            #if os(windows)
-            key = variable.uppercased()
-            #endif
+            let key = SilInterpreter.variableKey(variable)
             if all[key] == none && setting != none {
                 order.append(key)
             }
@@ -496,9 +543,14 @@ extension SilInterpreter {
                 }
             }
         } else {
-            for (variable, setting) in environment {
+            for (_, own) in environment {
                 // One it unset is not there, but for what a program needs.
-                put(variable, setting ?? sandbox?.programEnvironment[variable])
+                var needed: String? = none
+                if own.value == none, let all = sandbox?.programEnvironment {
+                    needed = all[SilInterpreter.spelled(own.name, among: all.keys)]
+                }
+
+                put(own.name, own.value ?? needed)
             }
         }
 
@@ -769,7 +821,7 @@ extension SilInterpreter {
                 child.pipes[i] = opened(PipeFrom(Runtime.childPipe(native, i)))
             } else if kinds[i] == 0 {
                 child.pumps.append((pipe: PipeFrom(Runtime.childPipe(native, i)), errors: i == 2, kept: true))
-                child.gathered.append([])
+                child.begun.append([])
             }
         }
 

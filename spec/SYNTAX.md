@@ -137,6 +137,11 @@ private   // visible within the enclosing declaration (and its extensions in-mod
 
 One before `extension` is what each member that has none of its own is (§11).
 
+With `(set)` after it, a level is the one a property or a subscript is set at,
+beside the level it is read at: `public private(set) var count = 0` is read
+everywhere and set where a `private` one is seen. Each of the four may be
+written so: `public package(set)`, `public internal(set)`.
+
 At the top level the enclosing declaration is the file: a `private` one is seen
 only there. Its name is still the module's, which its symbols, its interface
 and a debugger write it by, so two files of a module cannot each have one of
@@ -353,7 +358,8 @@ to a shallower one: that takes unwrapping.
 T?                  // optional
 T!                  // implicitly-unwrapped optional (interop only, discouraged)
 T&                  // reference (machine address); the one way to write one
-T&<u32>             // relative reference, 4-byte offset from the field
+T&<u32>             // relative reference, 4-byte offset from the field; a u8
+                    // or a u16 is a narrower one, and no other width is (S3684)
 T&<u16 in pool>     // relative reference from a named pool base: planned (S3003)
 T&?                 // optional reference
 T[]                 // the array: on the heap, grows and shrinks, copy-on-write;
@@ -362,6 +368,8 @@ T[8]                // exactly 8, its elements inline where the array is;
                     // made from a literal of 8 or one value repeated, T[8](repeating: v)
 T[..64]             // room for 64 inline, growing and shrinking within it
                     // (k in T[k], T[..k]: a literal, a const, or a value parameter; docs/03 §3.4)
+                    // where a U8[..k] or a U8[] is wanted, a string literal is
+                    // its UTF-8 bytes; more than k of them is S3004
 T[:]                // slice view
                     // (the '?' of 'T?[]' and 'T?[:]' touches its type:
                     // 'c ? [] : a' is a conditional)
@@ -425,7 +433,12 @@ A static member called through a generic type or alias named bare is held to wha
 the type asks of its parameters, as the type written out is: `Need.unary(x)` of a
 `Need<Q: Equatable>` and an `x` that is not `Equatable` is S3023. A static property
 whose type has a parameter in it takes that from its place, `let f: Call<Int,
-String> = Call.zero`; `let f = Call.zero`, where nothing says it, is S3022.
+String> = Call.zero`; `let f = Call.zero`, where nothing says it, is S3022. So is
+any other static member of a generic type named bare whose body reads a parameter
+that its place and arguments do not say: of a `static var name: String =>
+"\(Q.self)"`, `Need.name` is written `Need<Int>.name`. One that reads none, as
+`Task.yield()`, needs none said. Inside the type the name alone is of the type's
+own arguments.
 
 ### Structural unions
 
@@ -442,12 +455,12 @@ fn render(v: Int | String | Vec3) -> String {
 ```
 
 Narrowing is flow-sensitive: `is`, `== none` and `!= none` narrow the variable
-tested, and in a `match` an arm has what the arms before it leave (after
-`case none`, the value). `case is T` does not change the type of the value
-matched, and `if let` and `case let` give a new name instead.
-What a test said of a `var` holds until it may have been written, by its name or
-by a closure that changes it, wherever that may be called from (docs/03 §3.5);
-`if n != none { n += 1 }` changes what `n` holds.
+tested (`none` written `.None` too), and in a `match` an arm has what the arms
+before it leave (after `case none`, the value). `case is T` does not change
+the type of the value matched, and `if let` and `case let` give a new name
+instead. What a test said of a `var` holds until it may have been written, by
+its name or by a closure that changes it, wherever that may be called from
+(docs/03 §3.5); `if n != none { n += 1 }` changes what `n` holds.
 Structural unions are bounded — all cases must be known at compile time — and
 are lowered to a nominal tagged union. Its cases are told apart by what a value of
 each is kept as, so two that are kept alike are refused (S3151): a `@flags` enum
@@ -606,7 +619,11 @@ or element of one, and what a `mutating` member returns, which may be only one
 that writes (S3010). Every other one only reads — a `T&` parameter, `&` of a
 `let`, what any other function returns — and a write through it is S3010. A
 local holds what it is given: `let r = c.at(0)` writes through, and a `var`
-that writes is given only references that write.
+that writes is given only references that write. An `if`, a `match` or an
+`unsafe` block gives a reference that writes where every branch that gives one
+does. A local given its reference after its declaration, `let r: Node&`, writes
+while all it is given does: one that only reads makes it read from there on, and
+is S3010 where the local was written through before.
 
 ```sable
 struct Chunk {
@@ -764,7 +781,7 @@ left at all.
 ```sable
 fn outer() {
     fn helper(x: Int) -> Int => x + 1     // captures nothing: a plain function
-    let f = (x: Int) => x + offset        // captures 'offset': a closure
+    let f = { (x: Int) in x + offset }    // captures 'offset': a closure
 }
 ```
 
@@ -980,7 +997,7 @@ struct Vec3 {
     // memberwise init is generated automatically unless one is declared
     // init(x: F32, y: F32, z: F32)
 
-    var length: F32 { get => (x*x + y*y + z*z).squareRoot() }
+    var length: F32 => (x*x + y*y + z*z).squareRoot()
 
     fn normalized() -> Vec3 {
         let l = length
@@ -1277,17 +1294,18 @@ class Log: Sink<Int>, Sink<String> {
 public protocol Collection {
     associatedtype Element
     associatedtype Index: Comparable = Int      // with a default
+    associatedtype Iter: Iterator where Iter.Element == Element
 
     var count: Int { get }
     subscript(i: Index) -> Element { get }
 
-    fn makeIterator() -> some Iterator<Element>
+    fn makeIterator() -> Iter
 
     // default implementation
-    var isEmpty: Bool { get => count == 0 }
+    var isEmpty: Bool => count == 0
 }
 
-public protocol Drawable where Self: Sized {
+public protocol Drawable: Sendable {
     fn draw(into ctx: inout Context)
     static fn defaultStyle() -> Style
 }
@@ -1312,7 +1330,7 @@ public protocol Sequence {
 extension Range: RandomAccessCollection where Bound: FixedWidthInteger {
     var startIndex: Bound => lowerBound
     var endIndex: Bound => isEmpty ? lowerBound : upperBound
-    subscript(position: Bound) -> Bound { get => position }
+    subscript(position: Bound) -> Bound => position
     fn makeIterator() -> RangeIterator<Bound> => RangeIterator<Bound> { upcoming: lowerBound, end: upperBound }
 }
 ```
@@ -1326,7 +1344,7 @@ the protocol's module, never a third.
 
 ```sable
 fn makeShape() -> some Drawable { return Circle(r: 1) }   // one concrete type, static
-fn allShapes() -> any Drawable[] { return [Circle(), Rect()] }  // heterogeneous, boxed
+fn allShapes() -> (any Drawable)[] { return [Circle(), Rect()] }  // heterogeneous, boxed
 
 fn draw(_ d: some Drawable) { }   // generic, monomorphized — same as <D: Drawable>
 fn draw(_ d: any Drawable) { }    // existential, one copy of the code, vtable call
@@ -1596,7 +1614,7 @@ with empty parentheses, `.East()`, is `.East`.
 
 ```sable
 extension String {
-    var isBlank: Bool { get => trimmed().isEmpty }
+    var isBlank: Bool => trimmed().isEmpty
     fn repeated(_ n: Int) -> String { }
 }
 
@@ -1756,9 +1774,8 @@ neither meets the requirement nor replaces the protocol's default.
 
 An array type has no name to write parameters after, so an extension of every
 array of a kind declares them after the keyword, as a generic function does
-after `fn`:
-
-`T[..]` with no capacity is an error (S3422), outside an array extension.
+after `fn`. `T[..]`, with no capacity, is written in such an extension alone,
+for every bounded inline array: anywhere else it is an error (S3422).
 
 ```sable
 // every array on the heap, whatever its element
@@ -1873,7 +1890,7 @@ let points: Vector3[] = [Vector3(x: 1, y: 2, z: 3), Vector3(x: 4, y: 5, z: 6)]
 let floats = points.reinterpreted(as: F32.self)        // F32[:], count 6, the same buffer
 let again = floats.reinterpreted(as: Vector3.self)     // and back
 let raw = points.bytes                                 // U8[:], count 24
-points[1..<2].reinterpreted(as: U64.self)              // traps: starts 12 bytes in
+points[1..<2].reinterpreted(as: U64.self)              // traps: 12 bytes are no whole number of U64s
 ```
 
 Where the receiver may be written, so may the view, and writing through it
@@ -1920,7 +1937,7 @@ fn zip<A, B, S1, S2>(_ a: S1, _ b: S2) -> some Sequence<(A, B)>
   `inout` (S3512). Taken as a value rather than called, the function is still
   compiled for its types.
 - Constraints: protocol conformance (`T: P`), class inheritance (`T: Widget`),
-  same-type (`where S.Element == T`), `Sized`, `Copyable`, `Sendable`.
+  same-type (`where S.Element == T`), `Copyable`, `Sendable`.
 - `Copyable` is what every type parameter is asked unless it says `~Copyable`.
   Of one that says so, `extension Box where T: Copyable`, and a method's
   `fn copy() -> T where T: Copyable`, give members to the instances whose
@@ -1989,9 +2006,9 @@ class Temperature {
         set { celsius = (newValue - 32) * 5/9 }
     }
 
-    var readonly: F64 { get => celsius }
+    var readonly: F64 => celsius
 
-    private(set) var updates: Int = 0       // public get, private set
+    private(set) var updates: Int = 0       // read as the class is, set here alone
 
     var tracked: Int = 0 {
         willSet { log("about to become \(newValue)") }
@@ -2013,7 +2030,8 @@ without observing either. An observed property is a `var`, declares no `get`
 or `set`, and belongs to a struct, class or actor (S3140).
 
 A property with a getter alone may write it without the braces or the
-keyword: `=>` and the value, as a function written `=> e` does.
+keyword: `=>` and the value, as a function written `=> e` does. The lint
+`needless_getter` (S3343) reports one written the long way.
 
 ```sable whole
 struct Rect {
@@ -2034,7 +2052,8 @@ written through its accessors. `get` or `set` written alone is the plain one,
 it does not have, as for any computed property; but one with a `set` has a
 `get` too (S3677), as every computed property and subscript does, and none has
 two of a kind (S2000). Descriptions and reflection show the storage under the
-property's name. An extension cannot add one, since `field` is storage, and a
+property's name. A local, a parameter or a pattern's binding that an accessor
+names `field` is that, and no storage, where it is seen. An extension cannot add one, since `field` is storage, and a
 protocol, an enum and a union have none (S3144): neither a protocol's property
 nor one of an enum's or a union's value says `field`.
 
@@ -2076,10 +2095,10 @@ it:
 var tracked: Int = 0 { willSet { } }    // accessors
 var level: Int = 0 { @inline(always) didSet { } }
 var count: Int = 0 { get private set }  // accessors, which want bodies (S3112)
-let handler = makeHandler { }           // trailing closure
-let first = run { get }                 // and so is this: a 'let' has no 'get'
-var next = run { set(0) }               // and this: 'set' is called
-var last = (run { get })                // and this, in parentheses
+let onClose: Handler = makeHandler { }  // trailing closure
+let first: Int = run { get }            // and so is this: a 'let' has no 'get'
+var next: Int = run { set(0) }          // and this: 'set' is called
+var last: Int = (run { get })           // and this, in parentheses
 ```
 
 A computed property and a protocol's requirement store nothing, so they have
@@ -2093,7 +2112,7 @@ struct Grid<T> {
         get => storage[y * width + x]
         set { storage[y * width + x] = newValue }
     }
-    subscript(row r: Int) -> T[:] { get => storage[r*width ..< (r+1)*width] }
+    subscript(row r: Int) -> T[:] => storage[r*width ..< (r+1)*width]
 }
 ```
 
@@ -2330,18 +2349,18 @@ does: `(a, b) = f()` gives `a` the first element and `b` the second.
 ((a, b), _) = nested()          // nested; '_' drops its element
 ```
 
-Each element is a place a plain `=` could write, a `_`, or a tuple of them
-(written with parentheses, or not). The right side is evaluated whole first,
-then each place is given its element, left to right, as by an assignment of
-its own: an element is converted to its place's type, and what the places
-are typed tells a tuple written out what its literals are (`(small, _) = (1,
-2)` with `small: U8`). The right side must be a tuple of the same shape
-(S3004), and a place's label, `(x: a, y: b) = pair()`, is the element's where both
-have one: a label says nothing of the order, and is never changed (S3004). Only
-`=` takes a tuple apart (S3010). An element that is not such a place is named
-(S3010). A `let` declared with no value may be one of
-the places, and the rule of §3 holds: each place counts as its assignment.
-`_` is no expression anywhere else.
+Each element is a place a plain `=` could write, a `_`, or a tuple of them, and
+the parentheses are always written: `a, b = pair()` is an error (S1010). The
+right side is evaluated whole first, then each place is given its element,
+left to right, as by an assignment of its own: an element is converted to its
+place's type, and what the places are typed tells a tuple written out what its
+literals are (`(small, _) = (1, 2)` with `small: U8`). The right side must be
+a tuple of the same shape (S3004), and a place's label, `(x: a, y: b) =
+pair()`, is the element's where both have one: a label says nothing of the
+order, and is never changed (S3004). Only `=` takes a tuple apart (S3010). An
+element that is not such a place is named (S3010). A `let` declared with no
+value may be one of the places, and the rule of §3 holds: each place counts as
+its assignment. `_` is no expression anywhere else.
 
 Custom operators are **not** supported. Precedence is fixed by the grammar.
 
@@ -2557,12 +2576,6 @@ must fit the type of the value matched (S3200), and a string has no hole
 range of literals covers; one with a named bound covers nothing it can count,
 so a `match` on them needs a `default` or a `case let`.
 
-### `=>` in a `where` clause
-
-Inside a match arm's `where` clause, a trailing `ident =>` is the arm's arrow,
-not a one-parameter closure: `case .Busy(let t) where t > limit => retry()`
-reads as expected. Parenthesize the closure if one is genuinely wanted there.
-
 ### `match` on multiple values
 
 ```sable
@@ -2593,7 +2606,8 @@ switch code {
 ```
 
 The values are compared with the subject in order, and `default`, wherever it
-is written, runs when none is equal. A case ends where the next begins:
+is written, runs when none is equal. A literal, a case of an enum or a union,
+or `none` that a case above has already is warned of (S6006). A case ends where the next begins:
 `fallthrough` goes on into the case written after it, `break` leaves the
 `switch` early, and `continue` goes on with the loop around it.
 
@@ -2683,7 +2697,9 @@ A generic function, or an initializer of a generic type, takes its type
 arguments from the function type wanted: `[1, 2].map(Box.init)` makes a
 `Box<Int>` of each. One that `rethrows` throws, as a value, what its closures
 throw in that type: `let f: ((Int) -> Int) -> Int[] = xs.map` throws nothing,
-and a `((Int) throws -> Int) throws -> Int[]` may.
+and a `((Int) throws -> Int) throws -> Int[]` may. A function with an `out`
+parameter is no value (S3020), as a function type has no `out`: a closure that
+calls it is one.
 
 ```sable
 let make = Thing.init(seed:)             // (Int) -> Thing, of several inits
@@ -3372,11 +3388,11 @@ other end.
 ## 17. Closures
 
 ```sable
-let double = (x: Int) => x * 2
-let add    = (a: Int, b: Int) => a + b
-let noop   = () => { }
+let double = { (x: Int) in x * 2 }
+let add    = { (a: Int, b: Int) in a + b }
+let noop   = { }
 
-items.map(x => x.name)                      // types inferred
+items.map { x in x.name }                    // types inferred
 items.filter { $0.isActive }                // trailing closure, positional params
 items.sorted { a, b in a.score > b.score }  // trailing closure, named params
 
@@ -3390,13 +3406,13 @@ withLock(mutex) {
 // of it: it is not inferred from the body, and elsewhere a 'try' in one is
 // S3033. Never 'rethrows': a closure's type says what it throws.
 let parse = { (s: String) throws(ParseError) -> Int in try Int.parse(s) }
-let check = (s: String) throws(ParseError) => try validate(s)
+let check = { (s: String) throws(ParseError) in try validate(s) }
 
 // A closure is async where the context wants an async function, or where it
 // says 'async' before 'throws', as a function type does: then it is async
 // even if it never awaits, and converts to no function type that is not.
 let next  = { (x: Int) async throws(E) -> Int in try await step(x) }
-let ready = () async => true
+let ready = { () async in true }
 
 // After the first trailing closure, more, each with its parameter's label,
 // starting on the line the one before ends on
@@ -3485,7 +3501,7 @@ Closures capture by reference for `var`, by value for `let`, with an explicit
 capture list to override:
 
 ```sable
-let c = [weak self, count = localCount] (x: Int) => {
+let c = [weak self, count = localCount] { (x: Int) in
     guard let self else { return 0 }
     return self.total + count + x
 }
@@ -3670,7 +3686,8 @@ leave as `throw` does: `case .Some(let r) => return r` is `=> { return r }`.
   an `EA | EB` whose every `EA` is caught, an `EB`, for the function, a `do`
   around it and a closure's type alike. A `catch … where` catches nothing for
   certain.
-- `rethrows` means "throws iff a closure parameter throws". Its body may throw
+- `rethrows` means "throws iff a closure parameter throws"; one a call leaves
+  out is its default, which may throw as one given does. Its body may throw
   what a closure of its own throws that throws only what the parameters do,
   `try each(xs) { try body($0) }`, and `throw` on the error a `catch` was given
   by a `do` where nothing else that threw is left for it. An error of the
@@ -4216,7 +4233,8 @@ let site = #embed(directory: "wwwroot", bytes: true)  // [(path: String, bytes: 
 `(path: String, text: String)` literals in the ordinal order of their paths,
 each path relative to the directory and written with `/`. With `bytes: true`
 last, a file is its bytes as they are, a `U8[]` of literals (a constant,
-in read-only memory), and a directory's files are `(path: String, bytes:
+in read-only memory; where a `U8[k]` is wanted, k of them, and where a
+`U8[..k]`, at most k, else S3004), and a directory's files are `(path: String, bytes:
 U8[])`: what is not text, images and fonts, is embedded so. The glob is
 `Sable.IO`'s `Glob`, and matches what it matches: `*` is any run of characters
 in a name, `?` any one, `[a-z]` one of those, `{md,txt}` either, and `**` any

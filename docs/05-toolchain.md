@@ -13,11 +13,14 @@ sable new <name> [--lib|--bin|--template <dir|git url>]  scaffold a package, or 
 sable init                         scaffold in the current directory
 sable build [--release] [-O<level>] [-g] [--target] compile
 sable run [-- args...]             build and execute
+sable debug [-- args...]           build with debug information and run in a debugger
+sable interpret <file.sb>          run a program without machine code (below)
 sable test [filter] [--filter expr] [--doc] [-j n] [--timeout 5s] [--coverage]  run @test functions and doc examples
 sable test --affected <base> [--list [--json]]  run only the tests a change since <base> reaches (§5.2.17)
 sable bench [filter] [--filter expr] [--compare ref] [--job how] [--json]  run @bench functions; compare with a baseline, a commit or another build
 sable fuzz [target] [--duration 8h] fuzz a @fuzz function with libFuzzer; --replay, --minimize, --status, --clean, --output
 sable check [--deny-warnings] [--json] [path...]  type-check and lint, no codegen (fast)
+sable lint [path...] [--list]      the lints' findings alone; --list: the lints and their levels
 sable fix [--check | --dry-run]    apply the fixes the lints suggest
 sable fmt [--check]                format; no options, ever
 sable doc [--open] [--json]        generate documentation + symbol graph
@@ -26,11 +29,14 @@ sable remove <pkg>
 sable update [pkg] [--dry-run]     re-resolve within semver bounds
 sable outdated                     each dependency: locked, newest allowed, newest there is
 sable tree [--json] [--locked]     print the resolved dependency graph; with --json, for an editor
+sable vendor                       copy the dependencies from git and registries into vendor/
 sable publish [--dry-run]          publish to the registry
+sable yank <pkg>@<ver> [--undo]    keep new builds from choosing a version of a package
 sable search <query> [--json]      search the registry; --versions: a package's every version
 sable login / logout               keep or forget a network registry's token
 sable owner [<pkg>] [--add|--remove <key>]  who may publish a package
 sable install <pkg>[@<ver>]|--path <dir>  build a package's binaries into ~/.sable/bin, or with --libraries <dir> its shared libraries there (§5.4)
+sable uninstall <pkg>              remove what sable install put in ~/.sable/bin
 sable libraries <program>          the shared libraries of Sable's a program needs, and where each is (§5.4)
 sable workspace <init|add|remove>  make a workspace, add a member, take one out (§5.2.3)
 sable tool <run|list>              run or list the package's tools, built at their locked versions
@@ -43,12 +49,14 @@ sable refactor <what> <place>      rename, or refactor, across the workspace; a 
 sable repl                         interactive: each entry compiled and run at once
 sable lsp                          language server (stdio)
 sable explain <S1234>              print the full documentation for a diagnostic
-sable diag <counters|trace|heap> <pid>  a running program's counters, events and heap (§6.4, "Runtime diagnostics")
+sable diag <counters|trace|heap|tasks|dump> <pid>  a running program's counters, events, heap and tasks, or a dump of it (§6.4, "Runtime diagnostics")
+sable diag list                    the running programs it can ask
+sable diag analyze <file>          what a dump of a program holds
 sable dump <layer> <file>          a layer's output as text — tree, diagnostics, interface, SIL, IR — for comparing compilers (#496)
 sable toolchain <install|list|default|pin|uninstall>  manage toolchain versions
 sable target <add|list|remove>     the targets there are, and another machine's C library (§5.2.14)
 sable completions <bash|zsh|fish|powershell>  print a shell completion script
-sable help <command>               a command's arguments, as <command> --help
+sable help <command> [subcommand]  a command's arguments, as <command> [subcommand] --help
 sable <name> [args...]             a package's command: runs sable-<name> (below)
 ```
 
@@ -222,8 +230,15 @@ build's own steps and into its cache (§5.2.17), as the session starts;
 imported later is built then, and given to the same process.
 
 - *An expression's* value is bound to `res0`, `res1`…, and shown with its
-  type. A binding at an entry's top level, `let x = …`, is the session's; one
-  whose value needs a name bound in a `guard`, say, is the entry's alone.
+  type. A binding at an entry's top level, `let x = …`, is the session's. One
+  with no value where it is declared, `let x: Int`, is the entry's alone, as are
+  a name bound in a `guard` and what needs one for its value; the session says
+  which names it does not keep, and why (#4560).
+- *An import* is a file's, in any of its forms (`import Sable.IO as IO`,
+  `import Sable.IO.{ File }`), and adds to those before it. One that gives a
+  name by itself is the name's last meaning, until it is declared again. An
+  entry may have imports before its statements; where these fail, nothing is
+  imported (#4608).
 - *A name declared again* means the new declaration in the entries after it.
   What was compiled before goes on using the old one: a function that called
   it still calls the old. An `extension`, which has no name, stays.
@@ -241,6 +256,11 @@ imported later is built then, and given to the same process.
   that an entry starts and does not wait for runs on beside the entries after
   it. A trap in a task ends the entry that started it, as the entry's own
   would, or, where that has ended, is said and ends the task alone.
+- *Standard input* is the terminal, for an entry of a session on one. Where the
+  session reads its entries from a pipe or a file, or is an editor's
+  (`--json`), what is left there is the session's: an entry has an empty input,
+  `Console.readLine()` gives `none`, and the first entry that reads is told so
+  on standard error (#4561).
 - *Ctrl-C* stops the entry that runs, where its own code next calls one of
   its functions or goes round a loop, or where it waits for async code; its
   tasks are canceled. What cannot be stopped so is a call into code that was
@@ -390,7 +410,7 @@ given another meaning is, and is said in the release's notes. The types:
 | `step` | as `progress` | `step`, `id` (the same in each object of the one step), `state` (`start`, `running`, `end`, `stopped`; `on` with `-vv`), `package`, `unit` (or null), what it counts: `counts`, `done`, `total` (or null); for `codegen`, `threads` of `jobs`; `on`, `milliseconds`, `bytes` |
 | `cache` | as `progress` | `package`, `unit` (or null), `hit`, `key`, and for a miss `against` (the key of the entry it is compared with, or null), `changed` (`[{field, name, was, now}]`, each null where there is none) and `reason` (or null) |
 | `timings` | `build --timings`, `check --timings` | `phases` (`[{name, milliseconds, processorMilliseconds, peakBytes}]`), `counts` (`[{name, count}]`), `units` (`[{package, unit, milliseconds, steps}]`, `steps` an object of each step's milliseconds), `peakBytes` |
-| `artifact` | `build`, `run` | `kind` (`executable`, `library`; of a file, `object`, `plugin` and `patch` too), `package` (null for a file's), `name`, `path` (whole), `profile` (a file's: `release` where it is optimized, else `dev`): what a build made, for an editor to run or debug |
+| `artifact` | `build`, `run` | `kind` (`executable`, `library`; of a file, `object`, `plugin` and `patch` too), `package` (null for a file's), `name`, `path` (whole), `app` (an iOS program's `.app`), `profile` (a file's: `release` where it is optimized, else `dev`): what a build made, for an editor to run or debug |
 | `run` | `run` | `executable`, `arguments`: the program starts; what follows is its |
 | `toolchain` | `toolchain list` | `version`, `directory` (null where not installed), `installed`, `running`, `default`, `pinned` |
 | `release` | `toolchain list --available` | `version`, `date` (ISO 8601, or null), `build` (whether there is one for `platform`), `platform`, `notes` (an address, or null), `installed` |
@@ -430,6 +450,7 @@ given another meaning is, and is said in the release's notes. The types:
 | `symbolGraph` | `doc --json` | `formatVersion`, `modules`, `symbols`, `relationships` |
 | `dependency` | `outdated` | §5.2.7 |
 | `dump` | `diag analyze` | first: `pid`, `time` (ISO 8601) of the program dumped (each null where the file does not say), `heap` (whether it kept its objects); then what the dump holds, as `counters`, `thread`, `task`, `heap` and `retainer` |
+| `program` | `diag list` | a program that listens for `sable diag`: `pid`, `name`, `path` and `started` (ISO 8601), these two null where the system does not say |
 | `counters` | `diag counters`, `diag analyze` | `pid`, `counters` (an object of each counter's value by name; with `--uncounted`, only of those that need no counting, without `memory.bytes_allocated`, `memory.retains`, `memory.releases`, `memory.native_allocations`, `memory.native_bytes`, `tasks.most_alive`, `tasks.stolen` and `reactor.wakes`); a line each `--refresh` |
 | `thread` | `diag analyze` | a thread's stack: `number`, `waiting` (blocked in the system, or the runtime's own for `sable diag`), `frames` (the innermost first, `[{name, function, offset, file, line, column}]`): `name` as a backtrace writes it, whole; the `function`, and the `offset` in bytes into it, null where only an image or an address is known; `file` (whole), `line` and `column` from 1, null where there is no debug information, and on Windows no column |
 | `task` | `diag tasks`, `diag analyze` | `number` (-1 is `main`), `parent` and `waitsFor` (or null), `state`, `canceled`, `calls` (`[{function, await}]`) |
@@ -472,7 +493,7 @@ the input's end is a `quit` after them.
 | `result` | once for `eval`, once for each entry of `file` that was begun: `status`, `file`, `line`, `endLine` (where the entry begins and ends), `names` it declared, and for an expression with a value `name` (`res0`), `valueType`, `value` |
 | `type` | `valueType` |
 | `completions` | `start` (where the name being written begins, in UTF-16 units), `items` (`[{name, kind, detail}]`) |
-| `message` | `text`: what was imported, that the process ended and its values are gone, or what is wrong with a request |
+| `message` | `text`: what was imported, which names an entry bound are not kept, that the process ended and its values are gone, or what is wrong with a request |
 | `done` | `status`: the last line about a request, and there is one for each |
 
 A `status` is `ok`; `error`, it did not compile, or threw an error, which a
@@ -650,7 +671,11 @@ a look into a cache:
 {"type":"cache","package":"app","unit":"bin app/app","hit":false,"key":"05d0691a","against":"3494ec9b","changed":[{"field":"source","name":"src/main.sb","was":"258e545a","now":"582c18d3"}],"reason":null}
 ```
 
-and `--timings`, whose table is one object (#1354):
+The keys and hashes are shortened here: each is written whole, 64 hexadecimal
+digits, or 32 for a unit of the cache every package shares. `-v` prints the
+first eight.
+
+And `--timings`, whose table is one object (#1354):
 
 ```
 {"type":"timings","phases":[{"name":"parse","milliseconds":41.2,"processorMilliseconds":156.3,"peakBytes":104857600}],"counts":[{"name":"units compiled","count":2}],"units":[{"package":"app","unit":"lib app-0.1.0","milliseconds":9.1,"steps":{"sil":3.0,"codegen":6.1}}],"peakBytes":209715200}
@@ -879,8 +904,8 @@ file under it, built as one program — so the library's tests are run as
 `sable test --cover lib/Sable.Collections tests/lib/Sable.Collections/`
 (what `tools/stdlib-coverage.sh` does, CONTRIBUTING.md).
 
-`sable bench` builds the `@bench` functions, at `-O2` as `sable build` does
-a file (`-O0` to `-Oz` for another level, `--release` or `--profile` for a
+`sable bench` builds the `@bench` functions, at `-O2`, of a file and of a
+package (`-O0` to `-Oz` for another level, `--release` or `--profile` for a
 profile's), and runs each in a process of its own.
 They are selected and discovered as tests are: names, `--filter` with
 `TestFilter`'s expressions, `@bench(tags:)`, `--list`, and `-- --describe`'s
@@ -1432,7 +1457,9 @@ error naming `sable toolchain install <version>`, for `default` as for a
 pin. The toolchain handed a command has `SABLE_TOOLCHAIN_ACTIVE` set to the version
 pinned, which stops it from handing the command on for that pin again; a
 `sable` that one starts where another version is pinned is handed on as any
-other (#4337). The file holds the version on a line of its own, `#` beginning a comment;
+other (#4337). The file is UTF-8 text that holds the version on a line of its own: the
+first that is neither empty nor a comment, which begins with `#`. `pin` puts
+another version in its place, and leaves the other lines as they are;
 one that cannot be read, or holds none, or something else, stops every command
 there with an error (#4336), but for `sable toolchain` and `sable --version`,
 which warn of it. `sable --version` there says both (#1750): the pinned toolchain, which
@@ -1441,9 +1468,21 @@ the one started, `default: 0.25.0 (89a9a608efd7)`, or `this one:` where it is
 not the default.
 
 Design rules:
-- **No global state that changes the result of a build.** No environment
-  variable may alter the output. The lock file plus the manifest plus the
-  toolchain version fully determine the artifact.
+- **No global state that changes the result of a build.** An artifact is
+  determined by the package's sources, its manifest, its lock file (with it the
+  dependencies' sources), the options given, the toolchain's version, and
+  what of the machine is linked with it: the C compiler (`$CC`, or the
+  clang on `PATH`) that compiles the runtime and a package's C, and the target's SDK or
+  sysroot. The variables that choose one of those, or where it is, are `CC`,
+  `CXX`, `PATH`, `SABLE_HOME`, `SDKROOT`, `VCToolsInstallDir`,
+  `ANDROID_NDK_HOME`, `ANDROID_NDK_ROOT`, `WASI_SDK_PATH` and
+  `WASI_SYSROOT`; and those for work on Sable itself, which no package's
+  build sets: `SABLE_LIBRARY_SOURCE`, `SABLE_LLVM_LIBRARY`,
+  `SABLE_SHARE_LAYOUTS`, `SABLE_OPTIMIZED_PART_SIZE` and
+  `SABLE_FIRST_PART_SIZE`. No other may alter the output, but in what a
+  build script or a generator of the package reads. What `target/` holds may, in a large package
+  built again after an edit, unless the build is `--from-scratch` (§5.4,
+  "The same bytes"; #4297).
 - **`sable check` is the fast path** and must stay fast: it is what the editor
   and pre-commit hooks run. It checks the whole package: its library, its
   binaries, and the files under `tests/` and `benches/` as `sable test`
@@ -1485,7 +1524,7 @@ never runs anything that could fail differently tomorrow.
 | Conditions, reuse, computed values | No: every repetition is written out | Yes, as string-typed conditions and properties evaluated in phases | Yes, the whole language | Yes, the whole language at compile time |
 | Editor help | A JSON schema at best | Some | The language's own | The language server's: completion, hover, go-to-definition, type errors |
 | Same result on every machine | Yes | Only by discipline | Only by discipline | Yes: no I/O, no clock, no environment, no host conditions (§5.2.4) |
-| Readable without running code | Yes | No: evaluation is MSBuild | No: configuration time is a build step | Yes: the evaluated form is cached and published (§5.2.6) |
+| Readable without running code | Yes | No: evaluation is MSBuild | No: configuration time is a build step | Yes: the registry's index says what a published package depends on (§5.2.6) |
 | Edited by `sable add` | Yes | Yes | No, in general | Yes, where the list is literal (§5.2.7) |
 
 The flexibility of a `.csproj` is MSBuild's, a full build language written in
@@ -1587,7 +1626,8 @@ let manifest = Package {
   can be imported: not the package's own code, not its dependencies — they
   are what the manifest decides.
 - `.git(name, url)` takes one of `tag:`, `branch:` or `rev:` (a commit),
-  else the repository's default branch, and optionally `version:` for when
+  else the repository's default branch (what its `HEAD` names; one whose
+  `HEAD` names no branch there needs one of the three), and optionally `version:` for when
   the package is published. Any URL git fetches from works (`https://`,
   `ssh://`, `file://`, `git@host:path`); credentials are git's own. The
   repository is fetched into `$SABLE_HOME/cache/git/`, and the package is
@@ -1641,7 +1681,8 @@ let manifest = Package {
 - `.library(path:, native: .staticLibrary)` (or `.dynamicLibrary`) also
   builds the library as one C links: `sable build` writes `libname.a` or `libname.so`/`.dylib`
   (`name.lib`, `name.dll` on Windows) to `target/<profile>/`, named for the
-  package with `-` made `_`. It holds the library, its dependencies and the
+  package with `-` made `_`. A DLL's debug information is in `name.dll.pdb`,
+  as a program of the same name beside it has `name.pdb`. It holds the library, its dependencies and the
   runtime, compiled whole with no entry point; C calls its `@export`
   functions. As it is loaded, a constructor starts the runtime, takes the
   process's arguments (where the C library passes them to constructors:
@@ -1682,6 +1723,18 @@ let manifest = Package {
   compiler has no lint by, or a level there is not, is an error at its line,
   as S3399 is for `// sable:allow`; the editor completes the names and the
   levels.
+- `buildDependencies:` are the packages the build script imports (§5.6), written
+  as `dependencies:` are, and no part of the program.
+- `registry:` is a registry of the package's own, as a directory relative to
+  it: its `.registry` dependencies are looked for there and `sable publish`
+  publishes there, where neither `--registry` nor `$SABLE_REGISTRY` names
+  another (§5.5).
+- `modules:` lists the package's modules, each with its tier:
+  `modules: [.core("Shapes"), .extension("Shapes.Svg")]`. A core module that
+  imports an extension, even through another module, is an error (S3239), and
+  so is a module listed that no file of the package declares.
+- `generatorInputs:` are the files its generators are given (docs/08 §8.3), and
+  `generatorStepLimit:` the steps a run of them may take (docs/08 §8.5).
 - `linkedLibraries:` are the C libraries the package's `@extern("c")`
   functions are in, with their folders (§5.2.18).
 - The files a package is built of are its own (#4565): the `path:` of its
@@ -1703,8 +1756,11 @@ let manifest = Package {
   error at publish if it is missing); `keywords:` (at most five, lower-case,
   recorded in the registry's index and matched by `sable search` as the
   description is); `include:` and `exclude:`, globs of the files published
-  (`*` within a name, `**` across directories, a pattern with no `/` a
-  name at any depth, a directory standing for what is under it; with no
+  (as `Glob` of Sable.IO reads them: `*` and `?` within a name, `[a-z]`,
+  `[!a-z]`, `{png,jpg}`, and `**`, as a whole part, any number of directories;
+  a pattern with no `/` is of a name at any depth, and a directory stands for
+  what is under it; one with a `\` or a `..`, or a `[` or `{` not closed, is an
+  error of the manifest; with no
   `include`, every file but those git ignores, in a repository: an ignored
   file, a key or what a build wrote, is in no commit, and is published only
   where `include:` names it (#3090); the manifest and the readme whatever they
@@ -1906,8 +1962,9 @@ surprise later:
 - **No host conditions.** `#if os()` and `#if arch()` are rejected in a
   manifest, because a manifest that branched on the machine evaluating it
   would give a different lock file on each one. Platform-specific choices are
-  data that the resolver applies per target: `when: .os(.MacOS)`,
-  `when: .target("wasm32-wasip1")`, `when: .feature("metal")`.
+  data that the build applies per target: `when: .os(.MacOS)`,
+  `when: .arch(.Wasm32)`. A choice by feature is an optional dependency that
+  the feature turns on (`dep:`, §5.2.2).
 - **Bounded.** 20,000,000 steps, and 64 MB for what its strings, arrays and
   objects hold together; a manifest past either is an error of the manifest.
   A build script and a generator are held to 1 GB so.
@@ -2004,7 +2061,7 @@ builds the list.
 tip of the repository's default branch, or with `--tag`, `--branch` or
 `--rev` (one of them) `.git("util", "<url>", tag: "v1.2")`; `@<requirement>`
 adds `version:`. The lock file pins the commit, as for any git dependency
-(§5.2.4); `sable update util` moves a branch's (or the default branch's) to
+(§5.2.2); `sable update util` moves a branch's (or the default branch's) to
 its tip now, saying `Updating util v0.1.0 (0ad5dffb -> ac3423e6)` where the
 version stays, and `sable add` again with another `--rev` or `--tag`
 replaces the entry; `sable remove util` takes it out. `sable update
@@ -2068,8 +2125,8 @@ it was to bring has gone and what it would cost has not:
   and may, when what it reads grows.
 
 What matters is that the two never read one file differently:
-`TomlAgreementTests` holds them to the same texts being TOML and to the same
-values.
+`TomlAgreementTests` (`compiler/tests/Driver/`) holds them to the same texts
+being TOML and to the same values.
 
 ### 5.2.10 Not built yet
 
@@ -2077,7 +2134,8 @@ values.
   its `lints:`) and `.workspace` (§5.2.3); the canonical TOML's reader has
   what they will evaluate to.
 - `when:` covers `os()` and `arch()` only. `sable build --target <triple>`
-  builds for another machine, and `when:` is tested against that target.
+  builds for another machine, into `target/<triple>/<profile>/`, and `when:` is
+  tested against that target.
   The per-target settings are built: `reflection = false` builds for that
   target as `--deny-reflection` does, and `runtime = "minimal"` (or
   `"standard"`, `"full"`) links that runtime profile (docs/06 §6.1), as
@@ -2138,7 +2196,7 @@ on overflow whatever the profile says. The rest of the library, other integer
 types there, and every package's own code wrap: a package that does `unsafe`
 work on sizes it computed has to check them itself (`checkedMul`).
 
-The SIL passes each opt-level runs (`SilPassManager.ForLevel`):
+The SIL passes each opt-level runs (`SilPassManager.forLevel`):
 
 | Level | SIL passes |
 |---|---|
@@ -2216,6 +2274,8 @@ A build is for the oldest version of its target's system it names — the
 target:
 
 ```sable
+import Sable.Build
+
 let manifest = Package {
     name: "viewer",
     version: "1.0.0",
@@ -2260,11 +2320,11 @@ triple's version — the program's IR says `target triple =
 for the runtime and the link, as `-mmacosx-version-min=13.0` would — so each
 object's and the executable's `LC_BUILD_VERSION` says `minos 13.0`. Windows's
 triple has no version: the minimum is the compiler's alone. The front end
-reads it from `ParseOptions.MinimumOs` and checks `@available` versions
+reads it from `ParseOptions.minimumOs` and checks `@available` versions
 against it, folding `#available` where it settles the answer (SYNTAX.md
 §22.1, S3668). It is part of every key a cached result is kept under — the
 build cache's, the library interfaces' settings and the standard library's
-checked symbols (`ParseOptions.TargetKey`, `macos13-arm64`) — so a build for
+checked symbols (`ResultCache.targetKey`, `macos13-arm64`) — so a build for
 another minimum compiles anew.
 
 ### 5.2.13 Phones: iOS and Android
@@ -2277,7 +2337,7 @@ system image at its own speed; iOS's simulator is arm64 alone).
 `#if os(ios)` and `#if os(android)` are their
 own, as Swift has them: Android is not `os(linux)` nor iOS `os(macos)`,
 and the library's tests of those that hold for both say so
-(`#if os(linux) || os(android)`). `NativeTarget.Family` is what each builds
+(`#if os(linux) || os(android)`). `NativeTarget.family` is what each builds
 and links as — macOS for iOS (Mach-O, Apple's linker, frame pointers),
 Linux for Android (ELF, lld, unwind tables, a section per function).
 
@@ -2319,15 +2379,16 @@ directories named) run the program where it runs (`DeviceRun`):
   gives its status; `simctl launch` starts it as iOS starts an app, its
   output and errors sent to files in its data container as it is spawned,
   and waits until the simulator's `launchctl` no longer lists it, but says
-  nothing of how it ended. `sable build` writes the `.app`
-  beside the executable. A device's app is signed with a team's
+  nothing of how it ended. `sable build`, of a file or a package, writes
+  the `.app` beside the executable, which keeps its whole name (`tool.v1`
+  is `tool.v1.app`). A device's app is signed with a team's
   certificate by Xcode, and is not run here.
 - Android: the executable is pushed to `/data/local/tmp` and run by `adb
   shell`, whose status is the program's, on `ANDROID_SERIAL` or the first
-  device adb lists — an emulator booted with `emulator -avd <name>
-  -no-window`. A device that does not run the target's ABI
-  (`ro.product.cpu.abilist`: `arm64-v8a`, `x86_64`) is said, with the
-  target that it does run.
+  device adb lists that runs the target's ABI (`ro.product.cpu.abilist`:
+  `arm64-v8a`, `x86_64`) — an emulator booted with `emulator -avd <name>
+  -no-window`. Where none does, each is said with what it runs, and the
+  target to build for it where there is one.
 - WASI (not a phone, but run as one is): the module is run by wasmtime
   (`WASMTIME`, or on the path) with this directory (`--dir=.`), the network
   and name lookups (`-S inherit-network=y,allow-ip-name-lookup=y`), and
@@ -2379,14 +2440,14 @@ image's NDK. `aarch64-linux-android` is built there, not run.
 A build for another machine compiles the runtime with that machine's C
 headers and links the program with its C library: a *sysroot*, given with
 `--sysroot <dir>` or found at `$SABLE_HOME/sysroots/<triple>` (the triple as
-`--target` writes it; `NativeTarget.SysrootHome`). Nothing else changes for
+`--target` writes it; `NativeTarget.sysrootHome`). Nothing else changes for
 the build: the sysroot is part of its key (`NativeOptions.key`), by its
 path and by what tells another put at that path since from it
 (`NativeBuild.sysrootStamp`: the stamp `sable target add` leaves in one, or
 the size and time of a few headers), and so of the key of the runtime
 compiled with its headers. A
 missing one is said with where it is looked for and how to get one
-(`NativeBuild.NoSysroot`).
+(`NativeBuild.noSysroot`).
 
 `sable target add <triple>` provides one (#396), as `rustup target add`
 does: `sable target list` names every target there is to build for, whether
@@ -2417,7 +2478,7 @@ build says that first as well (`NativeBuild.missingWasmLinker`).
 How a sysroot is made (`compiler/src/Driver/Sysroots.sb`), which every
 provided target follows:
 
-- **A pin.** `Sysroots.Pinned` lists, for each triple, the release it is
+- **A pin.** `Sysroots.pinned` lists, for each triple, the release it is
   from, the archive and each package's path and SHA-256 — those of the
   release's `Packages` index, whose own checksum the release's signed
   `Release` file holds. Moving to a newer release is a change of the pins,
@@ -2426,11 +2487,12 @@ provided target follows:
 - **Every package is checked before any is opened.** They are downloaded to
   a temporary directory and the sysroot made beside its place
   (`<triple>.tmp-<id>`), then moved there whole: a failed `add` leaves
-  nothing behind.
+  nothing behind, and what one that was killed left the next `add` or
+  `remove` of the triple removes.
 - **Only what a build needs** is taken out: `lib`, `lib64`, `usr/lib`,
   `usr/lib64` and `usr/include`, not documentation or programs. A `.deb` is
   an `ar` archive whose `data.tar` is zstd's (Ubuntu's since 21.10) or
-  gzip's; xz (Debian's) is not read, since .NET has no reader for it. An
+  gzip's; one with xz (Debian's) is refused, as no pinned release has one. An
   entry that leaves the root (`..`) refuses the package.
 - **Links become copies** of what they name — a symbolic link to another
   package's file, to a link, a hard link, a linked directory — so that the
@@ -2446,7 +2508,7 @@ provided target follows:
 A target with no pin keeps `--sysroot`, or a sysroot put at its place by
 hand. Windows's is one of these: Microsoft's license lets nobody
 redistribute its C runtime and SDK, so the user makes it with xwin (§5.2.15).
-Another target provided next is a pin of its own in `Sysroots.Pinned`, with a
+Another target provided next is a pin of its own in `Sysroots.pinned`, with a
 reader for its packages' format beside the `.deb`'s and the directories its
 build needs, made, checked and stamped as above.
 
@@ -2489,7 +2551,10 @@ fetch it as it fetches a Linux sysroot: Microsoft's license lets each user
 download the packages, having accepted it, and nobody redistribute them,
 so there is no pinned archive to check — the user runs xwin, whose
 `--accept-license` is theirs to give. On Windows, clang finds Visual
-Studio's by itself, and `--sysroot` is needed only to use another.
+Studio's by itself, and `--sysroot` is needed only to use another; `sable
+target list` says of this machine's own target too that it needs them where
+they are found neither by the prompt's variables (`VCToolsInstallDir`, `LIB`,
+the `cl.exe` on `PATH`) nor by Visual Studio's setup (`vswhere`).
 
 *The link* is `-fuse-ld=lld`, which for an MSVC triple is `lld-link`; with
 link-time optimization too, as lld reads bitcode. LLVM calls compiler-rt's
@@ -2595,7 +2660,8 @@ after an export of the program that left tasks to run;
 count)`, `floats`, `ints` and `string` read what the program gives by
 address, a view made afresh each time, as the memory's buffer is replaced
 when it grows. What WASI asks it answers so: the standard output and error
-to the console a line at a time (or to `options.stdout` and `stderr`), the
+to the console a line at a time (or to `options.stdout` and `stderr`),
+standard input as one that is empty, whose first read is its end, the
 clocks from `Date` and `performance`, random bytes from `crypto`, the
 arguments and variables the page gives, a sleep the executor cannot go
 back to the page for (a thread's, or a task's in `Thread.blockOn`) spun
@@ -2627,8 +2693,9 @@ gives it the arguments and `--env` variables, and exits with what `main`
 returns, once it has finished (`program.ended`): an async `main` waiting for
 the page is run on as the page settles its calls, and one waiting for a
 call the page never settles leaves Node nothing to run, which ends saying
-so, with 1. The harness runs its tests in the one process, as for WASI,
-from its async `main`, so a test may wait for the page. The
+so, with 1. Standard input is empty here too: what is piped to `sable run` or
+`sable test` does not reach the program. The harness runs its tests in the one
+process, as for WASI, from its async `main`, so a test may wait for the page. The
 page's imports are what the modules `--imports <module.mjs>` names give,
 to `sable run` and `sable test` alike (#619), and to a package's tests
 also its `tests/**/*.imports.mjs`, in the order of their paths, before
@@ -2732,6 +2799,8 @@ and what a change selects beyond imports, each a `TestReach` of `code` and
 the `tests` a change to it selects.
 
 ```sable
+import Sable.Build
+
 let manifest = Package {
     name: "parser",
     version: "0.1.0",
@@ -2819,7 +2888,8 @@ that reached it, each reach reached and its tests run apart; with `--list
 --json`, one object for CI: `count`, the `platforms` the whole needs
 (`["all"]`, or the systems named), the `tests` (each `name`, `package`,
 `kind` — `tests`, `program`, `generator` (a snapshot case, named
-`generators/tests/<case>`) or `library` — `directory`, `reason` and
+`generators/tests/<case>`) or `library` — `directory`, `tests` and
+`docExamples` (whether it has tests to run, and doc examples), `reason` and
 `platforms`), the `changed` files, the `unmapped` ones, `everything`, why
 every test was selected, or null, and `reached`: each reach naming tests that
 a change reached, its `package`, `reason`, `tests` and `apart` (patterns
@@ -2899,8 +2969,8 @@ against a full run, which only CI's runs of them can measure.
   reflection; with nothing looking a type up by name, the list had nothing
   to do, and `[reflect]` is an error.
 - **No `categories`, `homepage` or `documentation`.** The registry records
-  a package's description, repository and keywords; the others are warned
-  about and ignored.
+  a package's description, repository and keywords; `Package` has no field for
+  the others, so one written is an error.
 - **Memory-model knobs in profiles** (`arcChecks`, `exclusivity`,
   `leakCheck`) — these are the ones programmers will actually want to toggle.
 - **`edition` is a year, and editions may change syntax** but never ABI. A
@@ -2908,8 +2978,8 @@ against a full run, which only CI's runs of them can measure.
   An edition the running toolchain does not have is an error at `edition:`
   that lists those it has, and says of a later one that a later sable is
   needed for it (#4408). There is one so far, 2027.
-- **The manifest is Sable**, evaluated before the build and published
-  evaluated (§5.2.1).
+- **The manifest is Sable**, evaluated before the build and published as it is
+  written (§5.2.6).
 
 ### 5.2.18 C libraries a package links
 
@@ -3614,8 +3684,12 @@ checked and lowered whole in the same process: each file is checked and
 its warnings compared with those kept and said now; each part written has
 the functions and the IR the whole unit's has; each part kept has the
 functions it had and the key the whole unit's lowering gives it, but for
-the globals and the C functions it does not name and the text of its file,
-which may be another unit's (`UnitPart.like`); the shared part's functions are as kept;
+the globals, the C functions and the witness tables it does not name and the
+text of its file, which may be another unit's (`UnitPart.like`): a key says all
+that the unit declares, more than the part depends on, so that a part of a unit
+lowered whole is never found by a key that says too little, and one kept is
+right though its key would be another now (#2994); the shared part's functions
+are as kept;
 and the unit's roots and types are the same, what it relied on of other
 units, and what it asks, but for what a body that is gone asked before. An
 internal error says which, and writes the IR of a part that differs
@@ -4255,9 +4329,31 @@ first (#927). `lto = "fat"`, and
 an optimized build with debug information, compile the program whole. A
 package's native library (a `.library` with `native:`, §5.2.2) is built the same way, its own
 unit leading in place of an entry file.
-The standard library's unit is compiled to an archive (`libsable_std.a`) and
+The standard library is compiled to archives (`libsable_std.a`, Sable.Core's,
+and one for each other module the program reaches) and
 the runtime to another (`libsable_runtime.a`), each kept in the shared build
 cache below; a program's link takes its units' objects, then those archives.
+*Each module of the standard library is a unit* (#4296, `LibraryGroups`), or
+the modules that import one another are (Sable.Serialize and
+Sable.Serialize.Json, the only ones): an entry of the cache keyed by its own
+files and by the entries of those it imports, so that every program that
+reaches the module uses it, whatever else it imports, and a program that
+imports one module more compiles none of the others again. Each is
+compiled in a compilation of its own files and the symbols of those it imports
+alone (`IncrementalBuild.makeUnits`), so its entry is the same bytes whichever
+program made it. It makes for its own types what the code of those asks, and
+inlines their small functions, whose SIL their entries keep for it (`.small`):
+a call from one module to another costs what it would in one unit. What no
+module's unit can say is in a last one, of no file, that sees them all
+(`BuildUnit.joins`) and is made for each set of modules: what one asks of the
+types of another it does not see, and the metadata of each type that another
+module than its own conforms to something (`extension Int: Serializable`),
+which is linked before theirs. That one is compiled again for a new set: some
+2 seconds with Sable.IO, 10 with Sable.Collections too, 60 with Sable.Web's 43
+modules, in a dev build. A program whose extensions conform a type of
+the library's has each module compiled with it, in entries of its own.
+`--timings` counts all of the library as one unit. A program with a shared library, a plugin, a hot program, a session
+and a library for C have the library as one unit, of the modules reached.
 An archive holds nothing of the program it was first built for: what a
 library's code asks of every type that conforms to a protocol (a cast to
 `any Disposable`, a type opened as `Hashable`) it makes for the types it sees
@@ -4509,8 +4605,8 @@ would only fill with versions nobody else can use.
 The key is a SHA-256 over:
 
 - the package's name and version, and its source checksum — every file's
-  name and text (the standard library's: Sable.Core's and the modules the
-  program imports, parsed for the target and profile);
+  name and text (a module's of the standard library: its own, parsed for the
+  target and profile);
 - the **compiler's identity** (`CompilerIdentity`): a hash of its version and of
   its executable's bytes, which embed `lib/`'s source and the runtime's, and of
   the files `SABLE_LIBRARY_SOURCE` has it read instead — so a
@@ -4528,7 +4624,8 @@ The key is a SHA-256 over:
   way share its entries;
 - the enabled features, and the keys of the entries it was compiled
   against: a dependency's, the standard library's and those of its own
-  dependencies (the standard library depends on nothing kept);
+  dependencies; a module's of the standard library, those of the modules it
+  imports (Sable.Core depends on nothing kept);
 - and the fingerprint of the conformances the program's extensions declare
   of the types the library can see, its own and those of what it depends on,
   whose metadata lists them — none, in most programs, so they all link one
@@ -4564,8 +4661,12 @@ and evaluated manifests no build has used in that many days (default 30; a
 build notes that it used one at most once an hour, so one stays up to an hour
 longer than that, but for `--max-age 0`, which removes all),
 entries that lost a file, and what an interrupted build left
-half-made: a `<hash>.tmp-<pid>-…` directory whose process is gone, or that is
-older than a day. A build removes those too as it starts, and `sable cache
+half-made: a `<hash>.tmp-<pid>-<machine>-…` directory whose process is gone, or
+that is older than a day. The cache may be shared by several machines or
+containers, as a volume for `$SABLE_HOME` that CI jobs mount is, where the file
+system renames a directory in one step: `<machine>` says whose process it is (a
+hash of the host's name and, on Linux, of the start of the system and the
+process namespace), and another's is judged by the day alone (#2322). A build removes those too as it starts, and `sable cache
 list` counts what is unfinished, being made or left, and what is broken in
 its last line (#1414), and the records kept for each compiler, those two and
 the identities (`compiler-identity/`, a file for each executable, and on
@@ -4577,14 +4678,17 @@ finds half of one. What cannot be removed, as a file another program has open
 on Windows, is named with the reason and not counted: a warning of `prune`,
 an error of `clean`, which then exits with 1 (#2313). `sable cache warm [--target <triple>]
 [--profile dev|release]` makes the entries a build for that target and
-profile needs now: the runtime, and the standard library alone and with each
-module a program may import (`--import <Module>` for one set). With
+profile needs now: the runtime, and every module of the standard library
+(`--import <Module>` for that one and what it imports). With
 `--output <dir>` it writes them to `<dir>` instead: a release of the compiler
-carries the host's library alone, for the dev and the release profile (an
-entry per module set is 5–25 MB, too many to ship), in a `cache/` directory beside `sable`, which is read as
+carries the host's Sable.Core alone, for the dev and the release profile, in
+a `cache/` directory beside `sable`, which is read as
 prebuilt and never written (`tools/release/package.sh`), so a first build
-on a fresh machine compiles only the program, and the library where the
-program imports a module of it that Sable.Core does not. The release
+on a fresh machine compiles only the program, and the modules it reaches
+that Sable.Core does not, each once for all that come after: with Sable.IO
+five modules, 16 seconds in a dev build and 12 in a release one at `-j 2`.
+(All of the modules are 1.2 GB for the two profiles, 0.4 compressed; those
+five 60 and 21 MB, Sable.Core 19 and 6.) The release
 profile's is `-O3` with ThinLTO, which is what a package's release build is
 unless its manifest says otherwise. Another target's entries are
 made in the user's cache on first use.
@@ -4595,6 +4699,18 @@ and a library alike (#686). A dev build made again from nothing in the same
 folder, with the same `$SABLE_HOME`, is the same too; in another folder it
 differs, since its debug information names its source files by where they are.
 This is of one compiler, one target and one system's libraries and SDK.
+
+What `target/` held can make a difference, to the order of the code and to
+what is inlined: a unit compiled again is made of what the build before kept,
+and a large one (from about 120,000 SIL instructions) is
+split in parts from its second compile on ("Optimized units in parts",
+above), as a dev build's is whatever its size. An optimized unit that is not split is written in the order of its
+functions' names the first time as after an edit, so a small package's
+release build is the same after an edit too (#4297). `sable build --from-scratch`, in any
+profile, uses nothing that is kept of the package, nor changes it: it makes
+the program that a build with no `target/` makes, and takes as long. It is
+the one to publish from a folder that was built in before. The libraries
+kept in `$SABLE_HOME` are used: each is made from nothing once, for its key.
 `reproducible-build-tests.sb` holds it.
 
 **The library, known to check cleanly.** A standard library unit in the
@@ -5825,14 +5941,16 @@ What it leaves: the `.sb` files it writes under `$OUT_DIR` are compiled into
 the package's library, and what it prints as `sable:link-lib=NAME`,
 `sable:link-search=DIR`, `sable:rerun-if-changed=PATH` and
 `sable:warning=TEXT` goes to the link (and the test harness's), the cache and
-the user. A C library whose name and folder are known needs no script: the
+the user, a warning in every build, whether the script runs in it or not (a path tool's as its script runs alone). A C library whose name and folder are known needs no script: the
 package names it (§5.2.18). It runs again only when its text, the manifest, the profile, the
 features (its package's, or those of a build-dependency, which are the whole
 graph's), the target, the toolchain (its identity, §5.4, not its version alone), a variable `allowEnv` names, a tool it runs (its locked version and
 source; for a path tool, the executable built), or a file it read or
 directory it listed changed, or what `$OUT_DIR` holds is not what it left —
 the sandbox records those, so they need not be declared; what a program it ran
-read, it names with `rerun-if-changed`. Its `buildDependencies` are resolved
+read, it names with `rerun-if-changed`: a file, or a directory, which stands
+for every file under it, by its path and what it holds, but for what builds
+write in `target/`. Its `buildDependencies` are resolved
 and locked with the rest, and the script is compiled with their libraries (and
 theirs) — but they are not part of the package's program. What those
 libraries' source generators write (docs/08), and the standard library's
@@ -5874,7 +5992,8 @@ the declarations but cannot read, write or run anything.
   that start on that line; on a line of its own, the statement or
   declaration after it; `// sable:allow-file <lint>` among a file's first
   comments, before `module`, the whole file. `sable:warn` and `sable:deny`
-  (an error) are written the same, to raise a lint's level. What follows a
+  (an error) are written the same, to raise a lint's level. A lint set to
+  `allow` is not run over a file where none of these raises it. What follows a
   `:` after the names is the reason, `// sable:allow unused_private: it keeps
   the timer alive`, for whoever reads it. The innermost
   wins: a line's over a statement's, a statement's over the one around it,
@@ -5972,7 +6091,8 @@ where `SABLE_LLVM_LIBRARY` says, if set; else beside the running `sable`
 (`LlvmLibrary.pinned`, a test holds the two equal). Without it the
 compiler says where it looked and how to get it, and stops when it first
 emits code. A release carries the library beside `sable`
-(`tools/release/package.sh --llvm`, its licenses in `licenses/llvm/`), and CI
+(`tools/release/package.sh --llvm`, its licenses in `licenses/llvm/`,
+beside those of `licenses/`), and CI
 copies it beside each compiler it builds. One of another major than the compiler
 is for, whose C API may differ, is refused.
 
@@ -6225,7 +6345,9 @@ A Windows program or DLL is linked by lld in the process
 (`SableLlvmLink`, `LlvmCompile.link`): the arguments clang's driver is given
 are made lld-link's as clang 23 makes them (`clang -###`: the output, the
 static C runtime's and `oldnames` default libraries, `-nologo`, `-debug`
-for `-g`, `-dll` and its import library, `-Wl,` taken off), and lld-link
+for `-g`, `-dll` and its import library, `-Wl,` taken off, and with `-flto`
+the link's optimizer's level, `-opt:lldlto=`, as ld64.lld's `--lto-O` and
+ld.lld's `-plugin-opt=O` say it: the build's own), and lld-link
 finds Visual Studio's libraries and the Windows SDK itself. Any argument it
 does not know leaves the link to clang. ThinLTO's link is lld's own, in
 the process. The link runs in its directory: one at a time, the

@@ -123,6 +123,96 @@ extension Binder {
         return none
     }
 
+    /// Whether a static member reads a type parameter of its generic type that
+    /// its own types need not mention: 'static var name: String =>
+    /// "\(Q.self)"' (#6685), itself or through another static member it names.
+    /// 'shown' is what a type is to who names the type, through an alias too.
+    /// One that reads none, as 'Task.yield()', is the same for every argument,
+    /// and needs none said. A library's interface has no bodies to look in.
+    fn isRead(_ parameter: TypeParameterSymbol, by member: Symbol, _ shown: (TypeSymbol) -> TypeSymbol = { $0 }) -> Bool {
+        guard let around = member.containingSymbol else {
+            return false
+        }
+
+        guard let type = (around as? ExtensionSymbol)?.extendedType.originalDefinition ?? (around as? NamedTypeSymbol)?.originalDefinition else {
+            return false
+        }
+
+        let own = type.typeParameters.filter({ TypeSubstitution.mentions(shown($0), parameter) }).map({ $0.name })
+        var seen: Symbol[] = []
+        return !own.isEmpty && Binder.names(own, member, type, self, &seen)
+    }
+
+    /// The type parameter that a static function taken as a value reads, and
+    /// nothing says, where its type was named bare.
+    fn unsaidOfTaken(_ function: FunctionSymbol, _ known: TypeSubstitution) -> TypeParameterSymbol? {
+        let around = function.containingSymbol
+        guard let type = (around as? ExtensionSymbol)?.extendedType.originalDefinition ?? (around as? NamedTypeSymbol)?.originalDefinition, type.typeKind != .Protocol else {
+            return none
+        }
+
+        for parameter in type.typeParameters where !isInScope(parameter) {
+            if let given = known.lookup(parameter) {
+                guard let open = given as? TypeParameterSymbol, !isInScope(open), open === parameter || open.containingSymbol is AliasSymbol else {
+                    continue
+                }
+            }
+
+            if isRead(parameter, by: function) {
+                return parameter
+            }
+        }
+
+        return none
+    }
+
+    static fn names(_ parameters: String[], _ member: Symbol, _ type: NamedTypeSymbol, _ binder: Binder, _ seen: inout Symbol[]) -> Bool {
+        if member.source != none || seen.contains(where: { $0 === member }) {
+            return false
+        }
+
+        seen.append(member)
+        for declaration in member.declaringSyntax {
+            let tokens = declaration.descendantTokens().toArray()
+            for i in 0..<tokens.count {
+                let token = tokens[i]
+                let isSelf = token.kind == SableKind.SelfKeyword.raw || token.kind == SableKind.CapitalSelfKeyword.raw
+                if !isSelf && token.kind != SableKind.IdentifierToken.raw || i > 0 && tokens[i - 1].kind == SableKind.DotToken.raw {
+                    continue
+                }
+
+                if parameters.contains(token.name) {
+                    return true
+                }
+
+                // 'Need', 'Self' and 'self' are the type with its own
+                // arguments, but where only a member of it is named.
+                var named = token.name
+                if isSelf || named == type.name {
+                    let next = i + 1 < tokens.count ? tokens[i + 1].kind : 0
+                    if next == SableKind.LessToken.raw {
+                        continue
+                    }
+
+                    guard next == SableKind.DotToken.raw, i + 2 < tokens.count, tokens[i + 2].kind != SableKind.SelfKeyword.raw else {
+                        return true
+                    }
+
+                    named = tokens[i + 2].name
+                }
+
+                let unmet = binder.unmetRequirement
+                let used = binder.lookupMember(type, named, { Binder.isStaticMember($0) })?.members ?? []
+                binder.unmetRequirement = unmet
+                if used.contains(where: { Binder.names(parameters, $0, type, binder, &seen) }) {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
     /// The type parameters of the type an initializer taken as a value makes
     /// that are not known yet: 'Box.init' of a 'Box<T>', which the function
     /// type wanted says, as it says a function's own.

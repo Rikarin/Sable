@@ -158,31 +158,36 @@ workspace pins (or the latest), puts `sable` on the path and caches builds:
 
 Elsewhere (Intel Macs, or a commit no release has), build from source. The
 compiler is written in Sable (`compiler/`), so it is built by a released
-`sable`: one you have, or the one the repository pins, which Python fetches
-and checks:
+`sable`: one you have, or the one the repository pins. Python 3 fetches and
+checks what the build needs: the LLVM library the compiler emits code through
+(once, into `~/.sable/llvm`), and the pinned release:
 
 ```bash
-git clone https://github.com/Rikarin/Sable.git
+git clone https://github.com/Rikarin/Sable.git && cd Sable
+python3 -I tools/bootstrap/bootstrap.py fetch-llvm
 ```
 
+With a released `sable`, built against the library and the runtime of the
+checkout, not those the release carries:
+
 ```bash
-cd Sable/compiler && sable build --release
+cd compiler && SABLE_LIBRARY_SOURCE=$PWD/.. sable build --release
 ```
 
-or, with no `sable` at hand (Python 3, and a platform a release is for):
+With no `sable` at hand, on a platform a release is for:
 
 ```bash
-cd Sable && python3 -I tools/bootstrap/bootstrap.py fetch
+python3 -I tools/bootstrap/bootstrap.py fetch
 python3 -I tools/bootstrap/bootstrap.py stages --stages 1
 cd compiler && ../target/stages/stage1/sable build --release
 ```
 
-The compiler is `compiler/target/release/sable` (`sable.exe` on Windows),
-the library and the runtime inside it: copy it to `~/.sable/bin`, or, to keep
-it beside released toolchains, install it as a toolchain with `sable
-toolchain install <version> --from <directory>` and `sable toolchain default
-<version>`. On Windows the default is `~/.sable/bin/sable.cmd`, which runs
-the toolchain `~/.sable/default-toolchain` names.
+The compiler is `compiler/target/release/sable` (`sable.exe` on Windows), the
+library and the runtime inside it. Run it from there, or install it as a
+toolchain beside the released ones, with `sable toolchain install <version>
+--from <directory>` and `sable toolchain default <version>`. On Windows the
+default is `~/.sable/bin/sable.cmd`, which runs the toolchain
+`~/.sable/default-toolchain` names.
 
 ### Your first program
 
@@ -338,4 +343,6 @@ and the tools that help when working on it.
 
 Sable is licensed under the [Apache License 2.0](LICENSE). Test data from
 other projects keeps its own license, which lies beside it, as in
-[tests/lib/Sable.Drawing/shaping](tests/lib/Sable.Drawing/shaping/).
+[tests/lib/Sable.Drawing/shaping](tests/lib/Sable.Drawing/shaping/), and
+[licenses](licenses/) has those of the data the library's tables are made
+from.

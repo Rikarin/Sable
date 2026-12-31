@@ -1,0 +1,116 @@
+module Main
+
+// 'sable diag list': the programs that listen for 'sable diag', found by the
+// names of their endpoints (runtime/platform_ipc_posix.c and _win32.c,
+// diagnostics_listen), and what the system tells of each.
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net
+import Sable.Process
+import Sable.Text
+import Sable.Time
+
+extension DiagCommand {
+    /// The programs of this user's that listen, by their pids; this one, which
+    /// may too, left out.
+    static fn listening() -> RunningProcess[] {
+        #if os(windows)
+        let (directory, ending) = ("\\\\.\\pipe\\", "")
+        #else
+        let (directory, ending) = (DiagCommand.temporaryDirectory(), ".sock")
+        #endif
+
+        var found: RunningProcess[] = []
+        for name in (try? Directory.list(directory)) ?? [] where name.hasPrefix("sable-diagnostics-") && name.hasSuffix(ending) {
+            let digits = "\(name.trimmingPrefix("sable-diagnostics-").trimmingSuffix(ending))"
+            guard let pid = DiagCommand.parseDigits(digits), pid != Process.id(), DiagCommand.answers(pid) else {
+                continue
+            }
+
+            if let program = try? Process.find(id: pid) {
+                found.append(program)
+            }
+        }
+
+        return found.sorted(by: { $0.id < $1.id })
+    }
+
+    /// Whether a program is at the endpoint: a pipe is gone with its program,
+    /// but a socket's file stays where one was killed, and its pid may be
+    /// another program's since.
+    static fn answers(_ pid: Int) -> Bool {
+        #if os(windows)
+        return true
+        #else
+        do {
+            _ = try Thread.blockOn { try await UnixStream.connect(DiagCommand.endpoint(pid), timeout: .seconds(1)) }
+            return true
+        } catch {
+            // One that answers another tool is there.
+            if case .TimedOut = error {
+                return true
+            }
+
+            return false
+        }
+        #endif
+    }
+
+    static fn list() -> Int {
+        let programs = DiagCommand.listening()
+        if GlobalOptions.current.messageFormat == "json" {
+            for program in programs {
+                let line = JsonLine()
+                line.string("type", "program")
+                line.number("pid", program.id)
+                line.string("name", program.name)
+                PackageOperations.optional(line, "path", program.executablePath)
+                PackageOperations.optional(line, "started", program.startTime.map({ DiagCommand.roundTrip($0) }))
+                Lines.out(line.build())
+            }
+
+            return 0
+        }
+
+        if programs.isEmpty {
+            GlobalOptions.status("sable diag: no Sable program listens for diagnostics: run one with SABLE_DIAGNOSTICS=1")
+            return 0
+        }
+
+        let now = UtcDateTime.now()
+        let width = programs.map({ $0.name.count }).max() ?? 0
+        for program in programs {
+            let running = program.startTime.map({ "  running \(DiagCommand.lasted(now.durationSince($0)))" }) ?? ""
+            Lines.out("\(DiagCommand.right("\(program.id)", 8))  \(running.isEmpty ? program.name : DiagCommand.left(program.name, width))\(running)")
+        }
+
+        return 0
+    }
+
+    /// How long a program has run, in the two largest units it has: '45s',
+    /// '3m 20s', '2h 5m', '4d 1h'.
+    static fn lasted(_ time: Duration) -> String {
+        let seconds = time < .zero ? 0 : time.totalSeconds
+        if seconds < 60 {
+            return "\(seconds)s"
+        }
+
+        if seconds < 3600 {
+            return "\(seconds / 60)m \(seconds % 60)s"
+        }
+
+        if seconds < 86400 {
+            return "\(seconds / 3600)h \(seconds % 3600 / 60)m"
+        }
+
+        return "\(seconds / 86400)d \(seconds % 86400 / 3600)h"
+    }
+
+    /// What the refusal of a pid that does not listen ends with: those that
+    /// do.
+    static fn others() -> String {
+        let programs = DiagCommand.listening()
+        return programs.isEmpty ? "" : "; listening are \(programs.map({ "\($0.id) (\($0.name))" }).joined(separator: ", "))"
+    }
+}

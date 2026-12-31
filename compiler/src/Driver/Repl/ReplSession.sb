@@ -167,6 +167,46 @@ struct EntryText {
     }
 }
 
+/// What an import brings into a session's scope: a module whole, the module by
+/// another name ('as'), or one name of it. An import of several names is as
+/// many of these.
+@derive(Equatable)
+struct SessionImport {
+    let home: String
+
+    /// What is written after the module's name: '', ' as M' or '.{ A as B }'.
+    let rest: String
+
+    /// The name it gives by itself; none for a module's own names.
+    let name: String?
+
+    /// It as a file writes it.
+    var text: String => "import \(home)\(rest)\n"
+
+    static fn of(_ declaration: ImportDeclarationSyntax) -> SessionImport[] {
+        let home = declaration.name.node.fullText.trimmed()
+        if let other = declaration.aliasName {
+            return [SessionImport(home: home, rest: " as \(other.text)", name: other.name)]
+        }
+
+        var all: SessionImport[] = []
+        if let list = declaration.items {
+            for item in list.items {
+                if item.nameToken.text == "*" {
+                    return [SessionImport(home: home, rest: "", name: none)]
+                }
+
+                let written = item.aliasName.map({ "\(item.nameToken.text) as \($0.text)" }) ?? item.nameToken.text
+                all.append(SessionImport(home: home, rest: ".{ \(written) }", name: (item.aliasName ?? item.nameToken).name))
+            }
+
+            return all
+        }
+
+        return [SessionImport(home: home, rest: "", name: none)]
+    }
+}
+
 final class ReplSession {
     struct Entry {
         let index: Int
@@ -214,7 +254,7 @@ final class ReplSession {
     /// lacks until then, given an image of it after.
     var hasRun: Bool = false
 
-    var imports: String[] = []
+    var imports: SessionImport[] = []
     var entries: Entry[] = []
 
     /// The entry each name means, by its index.
@@ -280,7 +320,8 @@ final class ReplSession {
           :help          this text
           :quit          leave (or end of input)
 
-        'import Sable.Collections' brings in a library module. An entry may span
+        'import Sable.Collections' brings in a library module, 'import Sable.IO as
+        IO' and 'import Sable.IO.{ File }' as in a file. An entry may span
         lines: it continues while a bracket is open. Up and down recall earlier
         lines, Tab completes a name, and Ctrl-C stops an entry that runs too long.
         """
@@ -337,8 +378,11 @@ final class ReplSession {
 
         let bytes = text.utf8Bytes()
         let caret = ReplSession.byteOffset(text, offset)
-        let start = LanguageServer.nameStart(bytes, caret)
-        let typed = ReplSession.slice(bytes, start, caret)
+        let nameStart = LanguageServer.nameStart(bytes, caret)
+        let typed = ReplSession.slice(bytes, nameStart, caret)
+
+        // A backtick before the name is of it.
+        let start = nameStart > 0 && bytes[nameStart - 1] == 0x60 ? nameStart - 1 : nameStart
         last += 1
         let head = moduleHead(last) + "fn __entry() {\n"
         let (compilation, tree) = build!.open("Repl.E\(last)", "\(head)\(text)\n}\n")
@@ -346,7 +390,9 @@ final class ReplSession {
         let at = head.utf8Count + start
         var offers: Offer[] = []
         var names: String[] = []
+        var isMember = false
         if let dot = at > 0 ? SemanticModel.findTokenAt(tree.root, at - 1) : none, dot.kind == SableKind.DotToken.raw || dot.kind == SableKind.QuestionDotToken.raw {
+            isMember = true
             names = LanguageServer.addAfterDot(model, compilation, none, tree.root, dot, at, &offers)
         } else {
             for symbol in model.lookupSymbols(at) where !symbol.name.hasPrefix("__") {
@@ -358,10 +404,15 @@ final class ReplSession {
 
         var items: (name: String, kind: String, detail: String)[] = []
         for offer in offers where offer.importing == none && LanguageServer.matches(typed, offer.symbol.name) {
-            items.append((name: offer.symbol.name, kind: ReplSession.kindOf(offer.symbol), detail: SymbolDisplay.signature(offer.symbol)))
+            // As the language server writes it: a keyword is a bare name in
+            // backticks, and a member's as it is.
+            let name = offer.symbol.name
+            let written = !isMember ? SyntaxFacts.written(name) : offer.symbol is FunctionSymbol ? SyntaxFacts.writtenMember(name) : SyntaxFacts.writtenProperty(name)
+            items.append((name: written, kind: ReplSession.kindOf(offer.symbol), detail: SymbolDisplay.signature(offer.symbol)))
         }
 
-        for name in names where LanguageServer.matches(typed, name) {
+        // After a backtick there is no keyword.
+        for name in names where start == nameStart && LanguageServer.matches(typed, name) {
             items.append((name: name, kind: "keyword", detail: ""))
         }
 
@@ -449,23 +500,31 @@ final class ReplSession {
     }
 
     /// What a name being typed could become, for Tab: the commands after a
-    /// colon; otherwise the keywords, the core's common names, and what the
-    /// session has declared, bound and imported.
-    fn completions(_ typed: String) -> String[] {
+    /// colon; after an 'import' the library's modules and the package's;
+    /// otherwise the keywords, the core's common names, and what the session
+    /// has declared, bound and imported. 'before' is the line up to the name.
+    fn completions(_ typed: String, after before: String = "") -> String[] {
         if typed.hasPrefix(":") {
             return [":type", ":reset", ":help", ":quit"]
         }
 
+        if before.trimmed() == "import" {
+            var modules = ReplSession.libraryModuleNames
+            modules.append(contentsOf: packageModules)
+            return modules.filter({ $0.hasPrefix(typed) })
+        }
+
         var names = SyntaxFacts.keywordTexts
         names.append(contentsOf: ["Int", "String", "Bool", "F64", "Char", "print", "Runtime", "Reflect"])
-        names.append(contentsOf: imports)
+        names.append(contentsOf: importedModules)
+        names.append(contentsOf: imports.compactMap({ $0.name.map({ SyntaxFacts.written($0) }) }))
         for (name, _) in owners {
-            names.append(name)
+            names.append(SyntaxFacts.written(name))
         }
 
         var found: String[] = []
         for name in names {
-            if name.hasPrefix(typed) && !found.contains(name) {
+            if LineEditor.completes(name, typed) && !found.contains(name) {
                 found.append(name)
             }
         }
@@ -626,7 +685,7 @@ final class ReplSession {
             made = new
         }
 
-        let (path, errors) = made!.build(imports.filter({ !packageModules.contains($0) }))
+        let (path, errors) = made!.build(importedModules.filter({ !packageModules.contains($0) }))
         guard let program = path else {
             return ReplResult(errors.joined(separator: "\n"), .Error)
         }
@@ -686,6 +745,16 @@ final class ReplSession {
         self.at = at
         let asFile = ParsedFile.parse(entry, ReplSession.parseOptions)
         let wrong = ReplSession.errorsOf(asFile)
+        if let unit = ReplSession.unitOf(asFile), !unit.imports.isEmpty, !unit.members.isEmpty {
+            return importing(unit, before: entry, wrong)
+        }
+
+        if let misplaced = wrong.first(where: { ReplSession.isImport(entry, at: $0.start) }) {
+            var result = ReplResult("", .Error)
+            result.errors = [ReplError(id: misplaced.id, message: "an 'import' comes before what else an entry has, or is entered by itself", start: misplaced.start, length: misplaced.length)]
+            return result
+        }
+
         if let unit = ReplSession.unitOf(asFile), !wrong.isEmpty {
             // Declarations with something wrong: said of them, not of the
             // statements they are not.
@@ -696,7 +765,7 @@ final class ReplSession {
             }
         } else if let unit = ReplSession.unitOf(asFile) {
             if !unit.imports.isEmpty && unit.members.isEmpty {
-                return importing(unit)
+                return importing(unit, entry)
             }
 
             if unit.imports.isEmpty && !unit.members.isEmpty && !unit.members.contains(where: { !ReplSession.isDeclaration($0) }) {
@@ -753,8 +822,74 @@ final class ReplSession {
         return result
     }
 
-    fn importing(_ unit: CompilationUnitSyntax) -> ReplResult {
-        var added: String[] = []
+    /// Whether the word at a place of an entry is 'import'.
+    static fn isImport(_ entry: String, at start: Int) -> Bool {
+        let bytes = entry.utf8Bytes()
+        let end = start + 6
+        return start >= 0 && end < bytes.count && ReplSession.slice(bytes, start, end) == "import" && LanguageServer.isSpaceByte(bytes[end])
+    }
+
+    /// The modules the session imports, each once.
+    var importedModules: String[] {
+        get {
+            var modules: String[] = []
+            for each in imports where !modules.contains(each.home) {
+                modules.append(each.home)
+            }
+
+            return modules
+        }
+    }
+
+    /// Evaluates an entry of imports and what follows them: the imports, then
+    /// the rest at its place. Where that fails, nothing is imported.
+    fn importing(_ unit: CompilationUnitSyntax, before entry: String, _ wrong: ReplError[]) -> ReplResult {
+        var bytes = entry.utf8Bytes()
+
+        // A file has no ';' after an import, and another import on its line:
+        // an entry does.
+        let errors = wrong.filter({ ($0.start < 0 || $0.start >= bytes.count || bytes[$0.start] != 0x3B) && !ReplSession.isImport(entry, at: $0.start) })
+        var end = 0
+        for declaration in unit.imports {
+            let start = declaration.node.span.start
+            end = start + declaration.node.span.length
+            while end < bytes.count && (bytes[end] == 0x20 || bytes[end] == 0x3B) {
+                end += 1
+            }
+
+            for i in start..<end where bytes[i] != 0x0A && bytes[i] != 0x0D {
+                bytes[i] = 0x20
+            }
+        }
+
+        if errors.contains(where: { $0.start >= 0 && $0.start <= end }) {
+            var result = ReplResult("", .Error)
+            result.errors = errors
+            return result
+        }
+
+        let (imports, owners) = (self.imports, self.owners)
+        let imported = importing(unit, entry)
+        if imported.status != .Ok {
+            return imported
+        }
+
+        var result = evaluate(ReplSession.slice(bytes, 0, bytes.count), at)
+        if result.status == .Ok {
+            result.message = result.message.isEmpty ? imported.message : "\(imported.message)\n\(result.message)"
+        } else {
+            self.imports = imports
+            for (name, index) in owners where self.owners[name] == none && entries.contains(where: { $0.index == index }) {
+                self.owners[name] = index
+            }
+        }
+
+        return result
+    }
+
+    /// Adds an entry's imports to the session's, each as it is written.
+    fn importing(_ unit: CompilationUnitSyntax, _ entry: String) -> ReplResult {
+        var added: SessionImport[] = []
         let known = ReplSession.libraryModuleNames
         for declaration in unit.imports {
             let named = declaration.name.node.fullText.trimmed()
@@ -765,22 +900,82 @@ final class ReplSession {
                 return ReplResult("no library module '\(named)'; there are \(all.joined(separator: ", "))", .Error)
             }
 
-            if !imports.contains(named) && !added.contains(named) {
-                added.append(named)
+            for each in SessionImport.of(declaration) where !added.contains(each) && !(imports.contains(each) && isMeant(each)) {
+                added.append(each)
             }
         }
 
-        imports.append(contentsOf: added)
+        // A name means what was last given it, an import's too.
+        let (before, owned) = (imports, owners)
+        for each in added {
+            if let name = each.name {
+                imports = imports.filter({ $0.name != name })
+                owners.remove(name)
+            }
+
+            imports.append(each)
+        }
+
+        if let problem = reach(added, unit, entry) {
+            (imports, owners) = (before, owned)
+            return problem
+        }
+
+        return ReplResult(added.isEmpty ? "already imported" : "imported \(ReplSession.shown(added))")
+    }
+
+    /// Whether an import's name is still its own: no entry after it has
+    /// declared the name.
+    fn isMeant(_ each: SessionImport) -> Bool => each.name.map({ owners[$0] == none }) ?? true
+
+    /// Imports as a person is told them, those of one module's names together.
+    static fn shown(_ added: SessionImport[]) -> String {
+        var texts: String[] = []
+        var last = ""
+        for each in added {
+            if each.rest.hasPrefix(".{ ") && each.home == last {
+                texts[texts.count - 1] = "\(texts[texts.count - 1].trimmingSuffix(" }")), \(each.rest.trimmingPrefix(".{ "))"
+            } else {
+                texts.append("\(each.home)\(each.rest)")
+            }
+
+            last = each.rest.hasPrefix(".{ ") ? each.home : ""
+        }
+
+        return texts.joined(separator: ", ")
+    }
+
+    /// Sees that the session's program has the modules imported, and that they
+    /// have the names: what is wrong.
+    fn reach(_ added: SessionImport[], _ unit: CompilationUnitSyntax, _ entry: String) -> ReplResult? {
+        let hasNames = added.contains(where: { $0.rest.hasPrefix(".") })
+        if hasNames, let problem = prepare() {
+            return problem
+        }
+
         if let made = build, executable != none {
             let tree = SourceFile("repl", .parse(moduleHead(0), made.options))
             let missing = made.missing(tree)
             if !missing.isEmpty, let problem = bring(missing) {
-                imports = imports.filter({ !added.contains($0) })
                 return problem
             }
         }
 
-        return ReplResult(added.isEmpty ? "already imported" : "imported \(added.joined(separator: ", "))")
+        if !hasNames {
+            return none
+        }
+
+        last += 1
+        var text = EntryText()
+        text.add("module Repl.E\(last)\n")
+        let bytes = entry.utf8Bytes()
+        for declaration in unit.imports {
+            let span = declaration.node.span
+            text.add(bytes, span.start, span.start + span.length)
+            text.add("\n")
+        }
+
+        return check(text, entry).failed
     }
 
     /// Gives the session library files its program was built without.
@@ -821,8 +1016,8 @@ final class ReplSession {
     fn moduleHead(_ index: Int, but declared: Set<String> = Set()) -> String {
         let text = TextBuilder()
         text.append("module Repl.E\(index)\n")
-        for imported in imports {
-            text.append("import \(imported)\n")
+        for imported in imports where isMeant(imported) && !(imported.name.map({ declared.contains($0) }) ?? false) {
+            text.append(imported.text)
         }
 
         for entry in entries {
@@ -1172,7 +1367,6 @@ final class ReplSession {
             }
         }
 
-
         """
 
     /// The start of the function that an entry's statements are of, and what
@@ -1214,7 +1408,6 @@ final class ReplSession {
             return held.value!
         }
 
-
         """
 
     /// The helper an entry that awaits has: it waits for the async code, which
@@ -1240,14 +1433,13 @@ final class ReplSession {
             return held.value!
         }
 
-
         """
 
     /// Whether an error may leave code, by a 'try' or a 'throw' that is not in
     /// a function or closure of its own. Whether a 'do' about it catches all
     /// is not looked at: code that may throw need not.
     static fn mayThrow(_ node: SyntaxNode) -> Bool {
-        if ClosureExpressionSyntax.cast(node) != none || BraceClosureExpressionSyntax.cast(node) != none || DeclarationSyntax.cast(node) != none && FieldDeclarationSyntax.cast(node) == none {
+        if BraceClosureExpressionSyntax.cast(node) != none || DeclarationSyntax.cast(node) != none && FieldDeclarationSyntax.cast(node) == none {
             return false
         }
 
@@ -1268,7 +1460,7 @@ final class ReplSession {
 
     /// Whether code waits, but in functions and closures of its own.
     static fn waits(_ node: SyntaxNode) -> Bool {
-        if ClosureExpressionSyntax.cast(node) != none || BraceClosureExpressionSyntax.cast(node) != none || DeclarationSyntax.cast(node) != none && FieldDeclarationSyntax.cast(node) == none {
+        if BraceClosureExpressionSyntax.cast(node) != none || DeclarationSyntax.cast(node) != none && FieldDeclarationSyntax.cast(node) == none {
             return false
         }
 
@@ -1290,17 +1482,41 @@ final class ReplSession {
     /// Runs an entry's statements, the bindings and declarations at their top
     /// level kept where they can stand outside a function. What they need may
     /// be had only inside — a name the entry bound in a 'guard', say: the
-    /// entry then runs as it is written, and they last only while it does.
+    /// entry then runs as it is written, and they last only while it does,
+    /// which is said.
     fn statements(_ entry: String) -> ReplResult {
         let (found, failed) = checkStatements(entry, runs: true)
-        guard let (checked, names) = found else {
+        guard let (checked, names, unkept) = found else {
             return failed!
         }
 
-        return run(checked, names, hasExtensions: false, runs: true)
+        var result = run(checked, names, hasExtensions: false, runs: true)
+        if result.status == .Ok {
+            result.message = ReplSession.described(unkept)
+        }
+
+        return result
     }
 
-    fn checkStatements(_ entry: String, runs: Bool) -> (found: (checked: CheckedEntry, names: Dictionary<String, String>)?, failed: ReplResult?) {
+    /// What is said of the names an entry bound that the next do not have: a
+    /// line for each reason.
+    static fn described(_ unkept: (name: String, why: String)[]) -> String {
+        var reasons: String[] = []
+        for (_, why) in unkept where !reasons.contains(why) {
+            reasons.append(why)
+        }
+
+        return reasons.map({ why in
+            var names: String[] = []
+            for (name, reason) in unkept where reason == why && !names.contains("'\(name)'") {
+                names.append("'\(name)'")
+            }
+
+            return "\(names.joined(separator: ", ")) \(names.count == 1 ? "is" : "are") not kept after this entry: \(why)"
+        }).joined(separator: "\n")
+    }
+
+    fn checkStatements(_ entry: String, runs: Bool) -> (found: (checked: CheckedEntry, names: Dictionary<String, String>, unkept: (name: String, why: String)[])?, failed: ReplResult?) {
         let bytes = entry.utf8Bytes()
         let before = ReplSession.opening(throwing: false)
         let parsed = ParsedFile.parse("\(before)\(entry)\n}", ReplSession.parseOptions)
@@ -1312,6 +1528,7 @@ final class ReplSession {
             waits = ReplSession.waits(body.node)
         }
 
+        var unkept = kept.unkept
         if !kept.names.isEmpty || waits && !kept.parts.isEmpty {
             last += 1
             var text = EntryText()
@@ -1333,7 +1550,14 @@ final class ReplSession {
             text.add(ReplSession.closing(throwing: throwing))
             let (checked, failed) = check(text, entry)
             if failed == none {
-                return (found: (checked: checked, names: kept.names), failed: none)
+                return (found: (checked: checked, names: kept.names, unkept: unkept), failed: none)
+            }
+
+            // Why nothing of it can stand outside: a name it lacks there,
+            // before what follows from that.
+            let errors = failed!.errors
+            if let error = errors.first(where: { $0.id == "S2002" }) ?? errors.first {
+                unkept.append(contentsOf: kept.names.values.sorted().map({ (name: $0, why: "outside it, \(error.message)") }))
             }
         }
 
@@ -1345,7 +1569,7 @@ final class ReplSession {
         text.add(bytes, 0, bytes.count)
         text.add((waits ? "\n})" : "") + ReplSession.closing(throwing: throwing))
         let (checked, failed) = check(text, entry)
-        return failed == none ? (found: (checked: checked, names: [:]), failed: none) : (found: none, failed: failed)
+        return failed == none ? (found: (checked: checked, names: [:], unkept: unkept), failed: none) : (found: none, failed: failed)
     }
 
     /// An entry's statements, with what of them is kept written outside its
@@ -1357,6 +1581,9 @@ final class ReplSession {
 
         /// The entries of names this one binds again, which it uses before.
         var earlier: Set<Int> = Set()
+
+        /// The names it binds that only its own code has, and why.
+        var unkept: (name: String, why: String)[] = []
 
         init() { }
 
@@ -1370,6 +1597,51 @@ final class ReplSession {
 
             var names: (name: SyntaxToken, path: String)[] = []
             return ReplSession.Kept.parts(local.declarator.pattern.node, "", &names) ? names : none
+        }
+
+        /// The names a statement binds for what follows it that are none of
+        /// 'bound's, as they are written, and why they are the entry's alone.
+        static fn unkept(by statement: SyntaxNode) -> (name: String, why: String)[] {
+            var names: String[] = []
+            var why = "bound by a 'guard'"
+            if let local = LocalDeclarationStatementSyntax.cast(statement) {
+                if ReplSession.Kept.bound(by: statement) != none {
+                    return []
+                }
+
+                ReplSession.Kept.bindings(local.declarator.pattern.node, bare: true, &names)
+                why = local.asyncKeyword != none ? "an 'async let' is the entry's alone" : local.usingKeyword != none ? "a 'using let' ends with the entry" : local.declarator.initializer == none ? "declared with no value" : "bound by a pattern of more than names"
+            } else if let unless = GuardStatementSyntax.cast(statement) {
+                for condition in unless.conditions {
+                    if let optional = OptionalBindingConditionSyntax.cast(condition.node) {
+                        ReplSession.Kept.bindings(optional.declarator.pattern.node, bare: true, &names)
+                    } else if let one = CasePatternConditionSyntax.cast(condition.node) {
+                        ReplSession.Kept.bindings(one.pattern.node, bare: false, &names)
+                    }
+                }
+            }
+
+            return names.map({ (name: $0, why: why) })
+        }
+
+        /// The names a pattern binds; one with no 'let' of its own where
+        /// 'bare'.
+        static fn bindings(_ pattern: SyntaxNode, bare: Bool, _ names: inout String[]) {
+            if let binding = BindingPatternSyntax.cast(pattern) {
+                if bare || binding.letOrVarKeyword != none {
+                    names.append(binding.identifier.text)
+                }
+            } else if let test = BindingTypeTestPatternSyntax.cast(pattern) {
+                names.append(test.identifier.text)
+            } else if let rest = RestPatternSyntax.cast(pattern), let name = rest.identifier {
+                names.append(name.text)
+            } else if let field = FieldPatternSyntax.cast(pattern), field.pattern == none {
+                names.append(field.nameToken.text)
+            } else if ExpressionSyntax.cast(pattern) == none {
+                for child in LanguageServer.childNodes(pattern) {
+                    ReplSession.Kept.bindings(child, bare: bare, &names)
+                }
+            }
         }
 
         static fn parts(_ pattern: SyntaxNode, _ path: String, _ names: inout (name: SyntaxToken, path: String)[]) -> Bool {
@@ -1485,6 +1757,7 @@ final class ReplSession {
                         text.add("\n")
                     })
                 } else {
+                    kept.unkept.append(contentsOf: ReplSession.Kept.unkept(by: node))
                     let whole = kept.copy(node, bytes, offset, start, end, later)
                     let waits = ReplSession.waits(node)
                     kept.parts.append({ text in

@@ -98,7 +98,7 @@ fn aMacOSProgramIsLinkedAsClangsDriverLinksIt() {
     let linked = LlvmCompile.ld64LldArguments(["-O2", "-flto=thin", "-flto-jobs=2", "-fuse-ld=lld", "a.o", "-o", "prog", "-Wl,-dead_strip", "-Wl,-cache_path_lto,c", "-lm"], target, files)
     let expected = [
         "ld64.lld", "-demangle", "-dynamic", "-arch", "arm64", "-platform_version", "macos", "11.0.0", "15.2", "-syslibroot", "/sdk",
-        "-mllvm", "-enable-linkonceodr-outlining", "-o", "prog", "--thinlto-jobs=2", "a.o", "-dead_strip", "-cache_path_lto", "c", "-lm", "-lSystem",
+        "-mllvm", "-enable-linkonceodr-outlining", "-o", "prog", "--lto-O2", "--thinlto-jobs=2", "a.o", "-dead_strip", "-cache_path_lto", "c", "-lm", "-lSystem",
         "/clang/lib/darwin/libclang_rt.osx.a"
     ]
     expect(linked == expected)
@@ -297,11 +297,55 @@ fn bitcodeIsJoinedIntoOneObject() throws {
 @test
 fn aWindowsProgramIsLinkedAsClangsDriverLinksIt() {
     let linked = LlvmCompile.lldLinkArguments(["-fms-runtime-lib=dll", "-O2", "-flto=thin", "-fuse-ld=lld", "-g", "a.o", "-o", "p.exe", "-Wl,/OPT:NOICF", "-lws2_32"])
-    expect(linked == ["lld-link", "-out:p.exe", "-defaultlib:libcmt", "-defaultlib:oldnames", "-nologo", "-debug", "-subsystem:console", "a.o", "/OPT:NOICF", "ws2_32.lib"])
+    expect(linked == ["lld-link", "-out:p.exe", "-defaultlib:libcmt", "-defaultlib:oldnames", "-nologo", "-debug", "-subsystem:console", "-opt:lldlto=2", "a.o", "/OPT:NOICF", "ws2_32.lib"])
     // Clang's own but '-subsystem', which a program is not told twice, nor a DLL.
     expect(LlvmCompile.lldLinkArguments(["a.o", "-o", "p.exe", "-Wl,/SUBSYSTEM:WINDOWS"]) == ["lld-link", "-out:p.exe", "-defaultlib:libcmt", "-defaultlib:oldnames", "-nologo", "a.o", "/SUBSYSTEM:WINDOWS"])
     expect(LlvmCompile.lldLinkArguments(["a.o", "-shared", "-o", "p.dll"]) == ["lld-link", "-out:p.dll", "-defaultlib:libcmt", "-defaultlib:oldnames", "-nologo", "-dll", "-implib:p.lib", "a.o"])
     expect(LlvmCompile.lldLinkArguments(["a.o", "-o", "p.exe", "-static"]) == none)
+}
+
+/// A link that optimizes does so at the build's level, whichever linker it
+/// is; one that does not is told no level (#2367).
+@test(arguments: [("1", "1"), ("2", "2"), ("3", "3"), ("s", "2"), ("z", "2")])
+fn aLinkOptimizesAtTheBuildsLevel(_ level: String, _ told: String) {
+    let linux = NativeTarget.of("x86_64-unknown-linux-gnu")
+    let mac = NativeTarget.of("arm64-apple-macosx").withMinimumOs(OsVersion(11, 0))
+    let files = AppleLinkFiles(sdk: "/sdk", sdkVersion: none, builtins: none)
+    for lto in ["-flto", "-flto=thin"] {
+        let given = ["-O" + level, lto, "a.o", "-o", "p"]
+        expect(LlvmCompile.ldLldArguments(given, linux, ubuntu, cpu: "x86-64")!.contains("-plugin-opt=O" + told))
+        expect(LlvmCompile.lldLinkArguments(given)!.contains("-opt:lldlto=" + told))
+        expect(LlvmCompile.ld64LldArguments(given, mac, files)!.contains("--lto-O" + told))
+    }
+
+    let objects = ["-O" + level, "a.o", "-o", "p"]
+    let links = [LlvmCompile.ldLldArguments(objects, linux, ubuntu, cpu: "x86-64")!, LlvmCompile.lldLinkArguments(objects)!, LlvmCompile.ld64LldArguments(objects, mac, files)!]
+    for arguments in links {
+        expect(!arguments.contains(where: { $0.contains("lto") || $0.contains("-plugin-opt") }), "\(arguments)")
+    }
+}
+
+/// Lists of arguments, one after another.
+fn allOf(_ lists: String[][]) -> String[] => lists.flatMap { $0 }
+
+/// A name or a directory with a comma in it is one argument of the
+/// linker's, on each system: the library's own name, and the directory
+/// ThinLTO keeps what it made in (#2408).
+@test
+fn aNameWithACommaReachesEachLinkerWhole() {
+    let linux = NativeTarget.of("x86_64-unknown-linux-gnu")
+    let elf = LlvmCompile.ldLldArguments(allOf([NativeBuild.sharedFlags("liba,b.so", linux), NativeBuild.thinLtoCacheFlags("c,d", linux, files: 1), ["a.o", "-o", "liba,b.so"]]), linux, ubuntu, cpu: "x86-64")!
+    expect(elf.contains("liba,b.so") && elf.contains("--thinlto-cache-dir=c,d"), "\(elf)")
+    expect(elf[elf.firstIndex(of: "-soname")! + 1] == "liba,b.so", "\(elf)")
+
+    let mac = NativeTarget.of("arm64-apple-macosx").withMinimumOs(OsVersion(11, 0))
+    let machO = LlvmCompile.ld64LldArguments(allOf([NativeBuild.sharedFlags("liba,b.dylib", mac), NativeBuild.thinLtoCacheFlags("c,d", mac, files: 1), ["a.o", "-o", "liba,b.dylib"]]), mac, AppleLinkFiles(sdk: "/sdk", sdkVersion: none, builtins: none))!
+    expect(machO[machO.firstIndex(of: "-install_name")! + 1] == "@rpath/liba,b.dylib", "\(machO)")
+    expect(machO[machO.firstIndex(of: "-cache_path_lto")! + 1] == "c,d", "\(machO)")
+
+    let windows = NativeTarget.of("x86_64-pc-windows-msvc")
+    let coff = LlvmCompile.lldLinkArguments(allOf([NativeBuild.sharedFlags("a,b.dll", windows), NativeBuild.thinLtoCacheFlags("c,d", windows, files: 1), ["a.o", "-o", "a,b.dll"]]))!
+    expect(coff.contains("/PDB:a,b.dll.pdb") && coff.contains("/lldltocache:c,d") && coff.contains("-out:a,b.dll"), "\(coff)")
 }
 
 /// A module of bitcode for the host, as clang's front end writes the
@@ -830,4 +874,26 @@ fn whatIsHeldAcrossManyCallsCountsAsAcrossBlocks() {
     expect(near < 100_000, "\(near)")
     let own = LlvmCompile.work(n, callingFunction(n, "own", "llvm.readcyclecounter", calls: 4000, slots: 4000))
     expect(own == 0, "\(own)")
+}
+
+/// GlobalISel is off for every arm64 of Apple's, optimized or not, and
+/// LLVM's own choice elsewhere: it lays out arguments on the stack another
+/// way (LlvmCompileSettings.globalIsel). WebAssembly's code is static.
+@test(arguments: [
+    ("arm64-apple-macosx", false, true),
+    ("arm64-apple-ios-simulator", false, true),
+    ("aarch64-apple-ios", false, true),
+    ("x86_64-apple-macosx", none, true),
+    ("aarch64-unknown-linux-gnu", none, true),
+    ("aarch64-pc-windows-msvc", none, true),
+    ("wasm32-wasi", none, false),
+])
+fn anApplesArm64IsNotCompiledByGlobalISel(_ triple: String, _ globalIsel: Bool?, _ positionIndependent: Bool) {
+    for optimize in [false, true] {
+        var options = NativeOptions.of(optimize, !optimize)
+        options.target = .of(triple)
+        let settings = LlvmCompileSettings.of(options)
+        expect(settings.globalIsel == globalIsel, triple)
+        expect(settings.positionIndependent == positionIndependent, triple)
+    }
 }

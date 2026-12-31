@@ -12,7 +12,7 @@ can also be loaded by hand, `source sable_gdb.py`, which
 
 It is the lldb plugin's port (tools/lldb/sable_lldb.py): the same DWARF, the
 same runtime layouts, read the same way, so what the two show of a value
-agrees. What the compiler's DWARF says (src/Sable.CodeGen/LlvmEmitter.Debug.cs):
+agrees. What the compiler's DWARF says (compiler/src/CodeGen/LlvmEmitterDebug.sb):
 every Sable type that needs help to read well is a typedef named as Sable
 names it, over a type whose name ends in a suffix saying what kind of thing
 it is:
@@ -33,6 +33,9 @@ it is:
     T, T?, (T, Int) -> SableValue$dynamic     in unspecialized code: $address (where it is), $metadata (its type's)
     @inline_layout  -> S$inline               $block -> header, length, capacity, fields, then $varying
     T[..k]          -> T[..k]$bounded         count, elements (a C array of k, the first count of them elements)
+    S with a deinit -> S$owned                $live (false once moved away or destroyed), then the fields
+    BF16            -> BF16$bfloat            $bits (an F32's upper half)
+    SIMDMask<n>     -> SIMDMask<n>$mask       $bits (a bit for each lane, the first the lowest)
 
 The printers are chosen by those names, by regular expression, the type's
 own (what its typedefs come to) first, then each typedef's from the
@@ -536,7 +539,7 @@ def _is_tuple(value):
         info = _dynamic_info(value)
         return info is not None and info.kind == TUPLE
     name = _canonical_name(value)
-    return (name.startswith("(") and not name.endswith("$closure")) or name.endswith("$case")
+    return (name.startswith("(") and name.endswith(")")) or name.endswith("$case")
 
 
 class _Printer(object):
@@ -598,6 +601,13 @@ class CharPrinter(_Printer):
         if text == "'":
             return "'\\''"
         return "'\"'" if text == '"' else "'%s'" % _quote(text)[1:-1]
+
+
+class BfloatPrinter(_Printer):
+    """A BF16: its bits are an F32's upper half."""
+
+    def to_string(self):
+        return "%g" % struct.unpack("<f", struct.pack("<I", _unsigned(self.value["$bits"]) << 16))
 
 
 class TypePrinter(_Printer):
@@ -732,6 +742,19 @@ class BoundedPrinter(_Printer):
         # Storage not written yet may say anything: no more than the room.
         for i in range(count if 0 <= count <= room else 0):
             yield "[%d]" % i, self.value["elements"][i]
+
+    def display_hint(self):
+        return "array"
+
+
+class MaskPrinter(_Printer):
+    """A SIMD mask: each of its lanes, true or false."""
+
+    def children(self):
+        count = int(re.search(r"<(\d+)>\$mask$", _canonical_name(self.value)).group(1))
+        bits = _unsigned(self.value["$bits"])
+        for i in range(count):
+            yield "[%d]" % i, "true" if bits >> i & 1 else "false"
 
     def display_hint(self):
         return "array"
@@ -1470,6 +1493,17 @@ class DynamicPrinter(_Printer):
         return iter([c for c in view.children if c[1] is not None])
 
 
+class OwnedPrinter(_Printer):
+    """A struct with a 'deinit': its fields, after '[live] = false' once it was moved away or destroyed."""
+
+    def children(self):
+        for field in self.value.type.strip_typedefs().fields():
+            if field.name != "$live":
+                yield field.name, self.value[field]
+            elif _unsigned(self.value[field]) == 0:
+                yield "[live]", "false"
+
+
 class TuplePrinter(_Printer):
     """A tuple: its elements in parentheses, '(1, "one")'."""
 
@@ -1494,6 +1528,9 @@ PRINTERS = [(re.compile(regex), printer) for regex, printer in [
     (STRUCT_COLLECTIONS, CollectionPrinter),
     (r"\$slice$", SlicePrinter),
     (r"\$bounded$", BoundedPrinter),
+    (r"\$mask$", MaskPrinter),
+    (r"\$bfloat$", BfloatPrinter),
+    (r"\$owned$", OwnedPrinter),
     (r"\$inline_(bounded[0-9]+|grow)$", InlineArrayPrinter),
     (r"\$inline_value$", InlineValuePrinter),
     (r"\$inline$", InlinePrinter),
@@ -1537,12 +1574,15 @@ def break_pattern(name):
 
     gdb reads it as a POSIX basic one, whose groups are '\\(...\\)'; and it
     matches a function by its linkage name, an instance's: 'Demo.describe<Int>'.
+    The arguments of the name's last part start with no sign:
+    'Demo.V.<<<Int>' is '<<', not '<'.
     """
-    return "^" + "\\(<.*>\\)\\?\\.".join(name.split(".")) + "\\(<.*>\\)\\?$"
+    parts = [re.sub(r"[*^]", r"\\\g<0>", part) for part in name.split(".")]
+    return "^" + "\\(<.*>\\)\\?\\.".join(parts) + "\\(<[^<>=].*>\\)\\?$"
 
 
-# A function's Sable name, with no type arguments: 'Demo.describe', 'Demo.Box.get'.
-SABLE_FUNCTION = re.compile(r"^[A-Za-z_]\w*(\.[A-Za-z_]\w*)+$")
+# A function's Sable name, with no type arguments: 'Demo.describe', 'Demo.Box.get', 'Demo.V.+'.
+SABLE_FUNCTION = re.compile(r"^[A-Za-z_]\w*(\.[A-Za-z_]\w*)*\.([A-Za-z_]\w*|[-+*/%<>=!&|^~]+)$")
 
 
 class SableBreak(gdb.Command):

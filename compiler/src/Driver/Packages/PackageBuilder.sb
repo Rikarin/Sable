@@ -1,7 +1,7 @@
 module Main
 
-// src/Sable.Driver/Packages/PackageBuilder.cs: 'sable build' and 'sable
-// run' of a package — its binaries built to 'target/<profile>/'.
+// 'sable build' and 'sable run' of a package — its binaries built to
+// 'target/<profile>/'.
 //
 // 'sable fix' is PackageCheck.sb's; the generators, PackageGenerators.sb;
 // the build scripts, BuildScripts.sb; the tools, ToolBuilder.sb; git
@@ -27,6 +27,9 @@ struct BuildRequest {
     var bin: String? = none
     var features: FeatureRequest? = none
     var locked: Bool = false
+
+    /// '--from-scratch': built with nothing of what 'target/' keeps.
+    var fromScratch: Bool = false
 
     /// The profile by name: '--release' is "release", '--profile' any.
     var profile: String = "dev"
@@ -256,7 +259,7 @@ struct PackageBuilder {
         return trees
     }
 
-    /// A member's own files, as '--deny-unsafe' holds them (OwnSources):
+    /// A member's own files, as '--deny-unsafe' holds them (ownSources):
     /// its binaries' files and its library's, not its dependencies'.
     static fn ownSources(_ graph: PackageGraph, _ memberName: String, _ bins: BinTarget[], _ optimize: Bool) throws(PackageError) -> SourceFile[] {
         let own = graph.packages[memberName]!
@@ -306,7 +309,7 @@ struct PackageBuilder {
         return denied
     }
 
-    /// A file of a package, parsed as the build parses it (SourceOf): named
+    /// A file of a package, parsed as the build parses it (sourceOf): named
     /// as the workspace's root sees it, with the package's features and the
     /// attributes its generators answer to, for what the graph builds or,
     /// 'forScript', for a build script, which runs on this machine; one that
@@ -383,7 +386,7 @@ struct PackageBuilder {
         Lines.fail("could not compile \(memberName)")
     }
 
-    /// Whether the build carries no reflection (DeniesReflection):
+    /// Whether the build carries no reflection (deniesReflection):
     /// '--deny-reflection', or the root manifest's settings for the target
     /// built for ('[targets.<triple>] reflection = false').
     static fn deniesReflection(_ workspace: Workspace, _ request: BuildRequest) -> Bool {
@@ -398,7 +401,7 @@ struct PackageBuilder {
         return false
     }
 
-    /// The runtime profile the build links (RuntimeProfileOf, docs/06
+    /// The runtime profile the build links (runtimeProfileOf, docs/06
     /// §6.1): '--runtime', or the root manifest's for the target built for
     /// ('[targets.<triple>] runtime'), or the full runtime.
     static fn runtimeProfileOf(_ workspace: Workspace, _ request: BuildRequest) -> RuntimeProfile {
@@ -435,6 +438,14 @@ struct PackageBuilder {
         return count
     }
 
+    /// Where a build keeps what the next of its profile uses again: of one
+    /// from scratch, in a folder of its own, gone once it ends. Of the same
+    /// name, as the PDB has it.
+    static fn cacheOf(_ output: String, _ request: BuildRequest) -> String =>
+        Path.join(request.fromScratch ? PackageBuilder.scratchOf(output) : output, "cache")
+
+    static fn scratchOf(_ output: String) -> String => Path.join(output, "scratch")
+
     /// 'sable build': every binary of the selected members (or the one
     /// 'request.bin' names), to 'target/<profile>/'; a member with only a
     /// library is type-checked. None means it failed.
@@ -465,6 +476,17 @@ struct PackageBuilder {
         }
 
         var built: BuiltBinary[] = []
+        // A build from scratch keeps what it makes for itself alone (#4297).
+        let cache = PackageBuilder.cacheOf(output, request)
+        if request.fromScratch {
+            _ = try? Directory.remove(PackageBuilder.scratchOf(output), recursive: true)
+        }
+
+        defer {
+            if request.fromScratch {
+                _ = try? Directory.remove(PackageBuilder.scratchOf(output), recursive: true)
+            }
+        }
 
         // What the profile in use asks for and this target does not give is
         // said, not taken silently; the manifest's own warnings 'resolve' said.
@@ -474,7 +496,7 @@ struct PackageBuilder {
 
         let runtime = PackageBuilder.runtimeProfileOf(workspace, request)
         let selected = MemberChecks.dependenciesFirst(graph, try PackageBuilder.selected(workspace, request.packageNames))
-        let checks = MemberChecks(graph, selected.filter { $0.bins.isEmpty }, cache: Path.join(output, "cache"))
+        let checks = MemberChecks(graph, selected.filter { $0.bins.isEmpty }, cache: cache)
         defer {
             checks.write()
         }
@@ -553,7 +575,7 @@ struct PackageBuilder {
                 // Of what is installed there are not the bodies to check with it:
                 // its library's build says all there is to say.
                 let isWhole = !closure.contains(where: { $0.pkg.installed != none })
-                let (errors, warnings) = isWhole ? try PackageBuilder.checkLibrary(graph, member, generated, profile, Path.join(output, "cache"), plan, checks, timings, denyReflection: PackageBuilder.deniesReflection(workspace, request)) : (errors: [], warnings: [])
+                let (errors, warnings) = isWhole ? try PackageBuilder.checkLibrary(graph, member, generated, profile, cache, plan, checks, timings, denyReflection: PackageBuilder.deniesReflection(workspace, request)) : (errors: [], warnings: [])
                 PackageBuilder.report(warnings)
                 if !errors.isEmpty {
                     PackageBuilder.failed(errors, member.name)
@@ -578,7 +600,7 @@ struct PackageBuilder {
                 }
 
                 let warned = BuildWarnings({ PackageBuilder.report($0) })
-                let outcome = IncrementalBuild.build(try PackageUnits.of(graph, member.name, bin, generated, shared: settings.native.sharedLibraries), settings, executable, Path.join(output, "cache"), timings: timings, warned: warned)
+                let outcome = IncrementalBuild.build(try PackageUnits.of(graph, member.name, bin, generated, shared: settings.native.sharedLibraries), settings, executable, cache, timings: timings, warned: warned)
                 warned.rest(outcome.warnings)
                 if !outcome.succeeded {
                     PackageBuilder.failed(outcome.errors, member.name)
@@ -589,8 +611,21 @@ struct PackageBuilder {
                     GlobalOptions.status("       Built \(bin.name): \(outcome.kind), \(outcome.compiled) unit(s) compiled, \(outcome.reused) reused")
                 }
 
+                // An iOS program is an app: its executable, packaged and
+                // signed beside it.
+                var app: String? = none
+                if target.platform == .IOS {
+                    let (made, problem) = DeviceRun.appBundle(executable, target)
+                    if made == none {
+                        Lines.fail("\(problem ?? "")")
+                        return none
+                    }
+
+                    app = made
+                }
+
                 built.append(BuiltBinary(name: bin.name, path: executable, profile: profile))
-                PackageBuilder.artifact("executable", member.name, bin.name, executable, profile.name)
+                PackageBuilder.artifact("executable", member.name, bin.name, executable, profile.name, app: app)
             }
         }
 
@@ -703,7 +738,7 @@ struct PackageBuilder {
     /// with its cache beside it: its path and how the build went, or none
     /// having said why it failed. 'graph' is resolved for this machine, and
     /// its build scripts have run for the tool's package and what it
-    /// depends on. BuildTool.
+    /// depends on. buildTool.
     ///
     /// The warnings of a tool on disk, whose source is the user's own, are
     /// said when it is built, not when it is found up to date; a git or
@@ -758,7 +793,7 @@ struct PackageBuilder {
     /// (IncrementalBuild): each package a unit, cached, where the profile
     /// compiles separately, the member's own unit setting up the globals
     /// as the library loads, and else whole. False, having said why, when
-    /// it failed. BuildNativeLibrary.
+    /// it failed. buildNativeLibrary.
     static fn buildNativeLibrary(_ graph: PackageGraph, _ member: LocalPackage, _ kind: LibraryKind, _ profile: Profile, _ request: BuildRequest, _ generated: GeneratedSources, _ output: String, _ timings: BuildTimings?) throws(PackageError) -> Bool {
         var asked = NativeOptions()
         asked.target = request.target
@@ -775,7 +810,7 @@ struct PackageBuilder {
         native.positionIndependent = true
         settings.nativeGiven = native
         let warned = BuildWarnings({ PackageBuilder.report($0) })
-        let outcome = IncrementalBuild.build(try PackageUnits.libraryUnits(graph, member.name, generated), settings, path, Path.join(output, "cache"), timings: timings, warned: warned)
+        let outcome = IncrementalBuild.build(try PackageUnits.libraryUnits(graph, member.name, generated), settings, path, PackageBuilder.cacheOf(output, request), timings: timings, warned: warned)
         warned.rest(outcome.warnings)
         if !outcome.succeeded {
             PackageBuilder.report(outcome.errors)
@@ -806,7 +841,7 @@ struct PackageBuilder {
 
         settings.librariesAlone = true
         let record = Path.join(output, "shared \(member.name)")
-        let outcome = IncrementalBuild.build(try PackageUnits.libraryUnits(graph, member.name, generated, shared: true, alone: true), settings, record, Path.join(output, "cache"), timings: timings)
+        let outcome = IncrementalBuild.build(try PackageUnits.libraryUnits(graph, member.name, generated, shared: true, alone: true), settings, record, PackageBuilder.cacheOf(output, request), timings: timings)
         if !outcome.succeeded {
             PackageBuilder.failed(outcome.errors, member.name)
             return false
@@ -824,8 +859,9 @@ struct PackageBuilder {
     /// '{"type":"artifact","kind":"executable"|"library","package":...,
     /// "name":...,"path":...,"profile":...}', the path whole, for an editor
     /// to run or debug it by; the package null for one file built, and the
-    /// profile the one its options are nearest to.
-    static fn artifact(_ kind: String, _ package: String?, _ name: String, _ path: String, _ profile: String) {
+    /// profile the one its options are nearest to. An iOS program's has its
+    /// app too, '"app":...', which is what a device installs.
+    static fn artifact(_ kind: String, _ package: String?, _ name: String, _ path: String, _ profile: String, app: String? = none) {
         if GlobalOptions.current.messageFormat != "json" {
             return
         }
@@ -836,6 +872,10 @@ struct PackageBuilder {
         PackageOperations.optional(json, "package", package)
         json.string("name", name)
         json.string("path", NativeBuild.fullPath(path))
+        if let bundle = app {
+            json.string("app", bundle)
+        }
+
         json.string("profile", profile)
         Lines.out(json.build())
     }

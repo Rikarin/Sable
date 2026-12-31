@@ -74,7 +74,7 @@ struct Interrupts {
             return
         }
 
-        let wanted = [Signal.Interrupt, .Terminate, .Quit, .Hangup].filter { signalIsIgnored($0.number) == 0 }
+        let wanted = Interrupts.answered.filter { signalIsIgnored($0.number) == 0 }
         guard !wanted.isEmpty, let signals = try? Signals.on(wanted) else {
             return
         }
@@ -188,21 +188,21 @@ struct Interrupts {
         return program
     }
 
-    /// Its status, once it has ended; where a signal that came ended it, so
+    /// Its status, once it has ended; where the signal that came ended it, so
     /// it does this command, which does not return. A signal heard of after
     /// a program ended some other way changes nothing: its code is this
     /// command's.
     static fn ended(_ status: ExitStatus) -> ExitStatus {
-        let byInterrupt = Interrupts.isByInterrupt(status)
         let last = Interrupts.state.withLock { (state: inout State) in
             let came = state.came
+            let byInterrupt = Interrupts.isByInterrupt(status, came)
             state.program = none
             state.came = none
             state.isOver = !byInterrupt
-            return came
+            return byInterrupt ? came : none
         }
 
-        if let signal = last, byInterrupt {
+        if let signal = last {
             Interrupts.stop(signal)
         }
 
@@ -219,14 +219,24 @@ struct Interrupts {
     }
 
     /// Whether a program ended as one does that does not catch a signal to
-    /// end: on Windows, by the console's event (STATUS_CONTROL_C_EXIT).
-    static fn isByInterrupt(_ status: ExitStatus) -> Bool {
+    /// end: on Windows, by the console's event (STATUS_CONTROL_C_EXIT);
+    /// elsewhere by the one that 'came', or, where none has been heard of yet,
+    /// by any of those 'watch' answers. One that trapped, or was killed, as it
+    /// answered the signal ended in a way of its own (#2861).
+    static fn isByInterrupt(_ status: ExitStatus, _ came: Signal?) -> Bool {
         #if os(windows)
         return status.code == 0xC000013A
         #else
-        return status.signal != none
+        guard let ending = status.signal else {
+            return false
+        }
+
+        return came.map { $0 == ending } ?? Interrupts.answered.contains(ending)
         #endif
     }
+
+    /// The signals to end that 'watch' answers.
+    static var answered: Signal[] => [.Interrupt, .Terminate, .Quit, .Hangup]
 
     /// Nothing more is said once the command is being ended: what clang or a
     /// harness had not done when it was is no failure of the program's.

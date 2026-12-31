@@ -1,8 +1,7 @@
 module Main
 
-// src/Sable.LanguageServer/Diagnostics.cs: the rounds of diagnostics, kept
-// per document, published to the client or pulled by it.
-//
+// The rounds of diagnostics, kept per document, published to the client or
+// pulled by it.
 
 import Compiler.Symbols
 import Compiler.Syntax
@@ -14,12 +13,10 @@ import Sable.Serialize.Json
 import Sable.Syntax
 import Sable.Text
 
-/// Where a diagnostic code's long-form page is, for the editor to link to
-/// (the driver's DiagnosticDocs.Link): the C# carries docs/diagnostics as
-/// resources, the port with '#embed' (diagnosticPages, ExplainCommand.sb).
+/// Where a diagnostic code's long-form page is, for the editor to link to: the
+/// pages are embedded (diagnosticPages, ExplainCommand.sb).
 struct DiagnosticPages {
-    /// Whether each code asked for has a page: any thread reporting may ask
-    /// (the C#'s pages are a Lazy).
+    /// Whether each code asked for has a page: any thread reporting may ask.
     static let known: Mutex<Dictionary<String, Bool>> = Mutex([:])
 
     static let published: String = "https://github.com/Rikarin/Sable/blob/master/docs/diagnostics/"
@@ -55,9 +52,8 @@ extension LanguageServer {
         let turn = documentsInTurn(snapshot)
         let documents = turn.filter { !snapshot.isClosedScript($0.key) }
 
-        // Every package the round reaches is built meanwhile, as many at
-        // once as the cache builds (the C# awaits them in turn, each built
-        // on the thread pool as fast as the C# builds).
+        // Every package the round reaches is built meanwhile, as many at once
+        // as the cache builds.
         var keys = Set<String>()
         for (_, key) in documents {
             if keys.insert(key) {
@@ -87,6 +83,7 @@ extension LanguageServer {
             }
 
             diagnosed.append((document: document, analysis: analysis))
+            noteHints(document, analysis)
 
             // A file whose text is as it was keeps its whole report until the
             // whole one is ready.
@@ -106,6 +103,15 @@ extension LanguageServer {
         }
 
         forgetRemoved(snapshot)
+        for (key, _) in hinted where !(snapshot.documents[key]?.isOpen ?? false) {
+            hinted[key] = none
+        }
+
+        if hintsStale {
+            hintsStale = false
+            askForHintsAgain()
+        }
+
         if pull && refresh && changedAny {
             _ = sendRequest("workspace/diagnostic/refresh", .Null)
         }
@@ -132,9 +138,9 @@ extension LanguageServer {
                 }
             }
 
-            // The package is lowered on a thread of its own, as the C#'s
-            // is on the thread pool: the loop answers meanwhile, and the
-            // round goes on once it has ended (Frame.Lowered).
+            // The package is lowered on a thread of its own: the loop answers
+            // meanwhile, and the round goes on once it has ended
+            // (Frame.Lowered).
             if lowersOffTheLoop(analysis) {
                 if pull && refresh && changedAny {
                     _ = sendRequest("workspace/diagnostic/refresh", .Null)
@@ -160,9 +166,25 @@ extension LanguageServer {
 
         due = false
 
-        // The library's names, for completion, once the first diagnostics
-        // are out of the way (Diagnostics.cs 84).
+        // The library's names, for completion, once the first diagnostics are
+        // out of the way.
         _ = libraryReady()
+    }
+
+    /// Whether a document's inlay hints are of an analysis that is no more,
+    /// its own text the same (#4450).
+    fn noteHints(_ document: LspDocument, _ analysis: Analysis) {
+        if !document.isOpen || document.isInput {
+            return
+        }
+
+        let key = LspWorkspace.keyOf(document.uri)
+        let generation = analysis.snapshot.generation
+        if let last = hinted[key], last.file === document.file && last.generation != generation {
+            hintsStale = true
+        }
+
+        hinted[key] = (file: document.file, generation: generation)
     }
 
     /// The end of a round: the scripts that are not open, each a compilation
@@ -316,18 +338,14 @@ extension LanguageServer {
         return DiagnosticReport(document.uri, document.version, document.isOpen, LanguageServer.resultIdOf(items), items, document.file, complete)
     }
 
+    /// What says of something that nobody uses it.
+    static var unusedCodes: ErrorCode[] => [.LNT_UnusedLocal, .LNT_UnusedParameter, .LNT_UnusedImport, .LNT_UnusedCapture, .LNT_UnusedPrivate, .LNT_UnusedInternal]
+
     /// What a report is known by: its content, so a pull of what the client
     /// has is answered "unchanged". Twelve bytes of the SHA-256 of its JSON.
     static fn resultIdOf(_ items: JsonValue[]) -> String {
-        let digest = HashAlgorithm.Sha256.digest(of: NetJson.render(.Array(items: items)).utf8Bytes())
-        var hex: U8[] = []
-        for i in 0..<12 {
-            let b = Int(digest.bytes[i])
-            hex.append(NetJson.hex[b >> 4])
-            hex.append(NetJson.hex[b & 15])
-        }
-
-        return .fromUtf8Lossy(hex)
+        let digest = HashAlgorithm.Sha256.digest(of: JsonValue.Array(items: items).text().utf8Bytes())
+        return Hex.encode(digest.bytes[..<12])
     }
 
     /// A document gone from the workspace — closed, deleted, its folder
@@ -384,9 +402,11 @@ extension LanguageServer {
             members.append(Member("relatedInformation", .Array(items: related)))
         }
 
-        // What nobody uses is shown faded, as editors show unused code.
-        if diagnostic.code == .LNT_UnusedLocal || diagnostic.code == .LNT_UnusedParameter || diagnostic.code == .LNT_UnusedImport {
-            members.append(Member("tags", .Array(items: [.integer(1)])))
+        // What nobody uses is shown faded, as editors show unused code, and
+        // what is deprecated is struck through.
+        let tag = LanguageServer.unusedCodes.contains(diagnostic.code) ? 1 : diagnostic.code == .WRN_Deprecated ? 2 : 0
+        if diagnosticTags.contains(tag) {
+            members.append(Member("tags", .Array(items: [.integer(tag)])))
         }
 
         return .Object(members: members)

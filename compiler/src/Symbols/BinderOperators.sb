@@ -1,11 +1,11 @@
 module Compiler.Symbols
 
-// src/Sable.Symbols/Binder.cs: assignment and compound assignment
-// (BindAssignment), 'c ? a : b' (BindConditionalExpression), the prefix
-// and postfix operators (BindPrefixUnary, BindFromEnd, BindPostfixUnary)
-// and the binary ones (BindBinary, BindBinaryOperator): built-in operators,
-// the operators a type or a protocol declares, comparisons, equality with
-// 'none', '??', and what '&&' and '||' establish for their right side.
+// Assignment and compound assignment (bindAssignment), 'c ? a : b'
+// (bindConditionalExpression), the prefix and postfix operators
+// (bindPrefixUnary, bindFromEnd, bindPostfixUnary) and the binary ones
+// (bindBinary, bindBinaryOperator): built-in operators, the operators a type
+// or a protocol declares, comparisons, equality with 'none', '??', and what
+// '&&' and '||' establish for their right side.
 
 import Compiler.Syntax
 import Sable.Collections
@@ -216,10 +216,53 @@ extension Binder {
         return true
     }
 
-    /// A 'var' that writes through what it holds is given only references that write.
+    /// A 'var' that writes through what it holds is given only references that
+    /// write. One declared without a value writes while all it is given does:
+    /// one that only reads makes it read from there on, and is an error where
+    /// it was written through already, which the store may come before.
     fn checkStoredReference(_ target: BoundExpression, _ converted: BoundExpression, _ right: SyntaxNode) {
+        if let access = target as? BoundLocalAccess, access.local.type is ReferenceTypeSymbol, access.local.isDeclaredEmpty, !converted.hasError {
+            let local = access.local
+            if BoundExpression.isWritableReference(converted) && !(local.isMutable && BoundExpression.isRegionAllocation(converted)) {
+                noteWrittenThrough(converted)
+                local.isWritableReference = !local.isGivenReading
+                return
+            }
+
+            if !local.isWrittenThrough {
+                local.isGivenReading = true
+                local.isWritableReference = false
+                return
+            }
+        }
+
         if let writerAccess = target as? BoundLocalAccess, writerAccess.local.isWritableReference, !converted.hasError, !BoundExpression.isWritableReference(converted) {
             error(.ERR_NotAssignable, right.span, "'\(writerAccess.local.name)' writes through the reference it holds, so it is given only one that writes: '&' of a place that may be written, or what a 'mutating' member returns")
+        }
+    }
+
+    /// Notes that a place is written, or a reference is handed on to one that
+    /// may write: the local that holds the reference it goes through, declared
+    /// without a value, is to hold only references that write.
+    fn noteWrittenThrough(_ place: BoundExpression) {
+        if let access = place as? BoundLocalAccess {
+            if access.local.type is ReferenceTypeSymbol {
+                access.local.isWrittenThrough = true
+            }
+        } else if let field = place as? BoundFieldAccess, let receiver = field.receiver {
+            noteWrittenThrough(receiver)
+        } else if let index = place as? BoundIndexAccess {
+            noteWrittenThrough(index.receiver)
+        } else if let element = place as? BoundTupleElementAccess {
+            noteWrittenThrough(element.receiver)
+        } else if let conversion = place as? BoundConversion {
+            noteWrittenThrough(conversion.operand)
+        } else if let unary = place as? BoundUnaryOperator, unary.operatorKind == .AddressOf {
+            noteWrittenThrough(unary.operand)
+        } else {
+            for value in Binder.givenValues(place) {
+                noteWrittenThrough(value)
+            }
         }
     }
 
@@ -639,6 +682,11 @@ extension Binder {
             return Binder.isWritableThroughChain(place, root, core.optional)
         }
 
+        // A store to the local itself gives it another reference.
+        if place.isAssignable && !(place is BoundLocalAccess) {
+            noteWrittenThrough(place)
+        }
+
         return place.isAssignable
     }
 
@@ -965,7 +1013,7 @@ extension Binder {
         return nodes
     }
 
-    /// Adds nodes to a set kept as a list (the C#'s UnionWith).
+    /// Adds nodes to a set kept as a list.
     static fn addAll(_ set: inout SyntaxNode[], _ nodes: SyntaxNode[]) {
         for node in nodes {
             if !set.contains(where: { $0 == node }) {
@@ -974,7 +1022,7 @@ extension Binder {
         }
     }
 
-    /// Takes nodes out of a set kept as a list (the C#'s ExceptWith).
+    /// Takes nodes out of a set kept as a list.
     static fn removeAll(_ set: inout SyntaxNode[], _ nodes: SyntaxNode[]) {
         var kept: SyntaxNode[] = []
         for each in set {
@@ -1157,6 +1205,7 @@ extension Binder {
         }
 
         // 'x != none' unwraps when it holds; 'x == none' when it does not.
+        // 'none' may be written '.None', which has the type of the other side.
         if let comparison = node as? BoundBinaryOperator, comparison.operatorKind == .NotEqual || comparison.operatorKind == .Equal {
             let unwrapsWhenTrue = comparison.operatorKind == .NotEqual
             if whenTrue != unwrapsWhenTrue {
@@ -1164,9 +1213,9 @@ extension Binder {
             }
 
             var binding: BoundExpression? = none
-            if Binder.isNone(comparison.right) {
+            if comparison.right.isNone {
                 binding = comparison.left
-            } else if Binder.isNone(comparison.left) {
+            } else if comparison.left.isNone {
                 binding = comparison.right
             }
 
@@ -1512,11 +1561,14 @@ extension Binder {
                 return negative
             }
 
-            // Past -2^63, there is no integer type it fits.
-            if let value = literal.value, let digits = Binder.digitsOfU64(value) {
+            // Below -2^127, there is no integer type it fits.
+            if core.isInteger(operand.type), let value = literal.value, case .Token(let token) = value, case .Integer(let digits) = token {
                 error(.ERR_IntegerDoesNotFit, node.span, "'-\(digits)' does not fit in any integer type")
                 return BoundError(node, [operand])
             }
+
+            // One of a floating-point type rounds as it does without the '-'.
+            checkLiteralFits(literal, type)
         }
 
         let result = BoundUnaryOperator(node, type, kind, operand)
@@ -1561,19 +1613,6 @@ extension Binder {
                     default            => return none
                 }
             }
-        }
-    }
-
-    /// The digits of a literal the C# holds as a 'ulong'.
-    static fn digitsOfU64(_ value: LiteralValue) -> U128? {
-        match value {
-            case .Token(let token) => {
-                match token {
-                    case .Integer(let n) => return n <= U128(U64.max) ? n : none
-                    default              => return none
-                }
-            }
-            default => return none
         }
     }
 
@@ -1675,6 +1714,11 @@ extension Binder {
 
         let left = bindExpression(syntax.left, expectedType: operandExpected)
         let isCoalesce = operatorKind == SableKind.QuestionQuestionToken.raw
+        if isCoalesce && Binder.givesNoneOnly(left) {
+            let right = bindExpression(syntax.right, expectedType: expectedType)
+            error(.ERR_CannotInferType, syntax.left.node.span, "'none' alone does not say what it is optional of, and before '??' it always gives what comes after: write that alone")
+            return BoundError(node, [left, right])
+        }
 
         // The right side of '??' is typed by the left's unwrapped type, or,
         // 'a ?? none' and 'a ?? (c ? b : none)', the left's own. Of an
@@ -2211,6 +2255,21 @@ extension Binder {
         )
     }
 
+    /// S3009: '==' or '!=' of tuples, arrays or optionals of a part whose own
+    /// '==' gives something other than a Bool (#2529).
+    fn reportUncompared(_ syntax: SyntaxNode, _ kind: BinaryOperatorKind, _ part: TypeSymbol, _ gives: TypeSymbol, _ left: TypeSymbol, _ right: TypeSymbol) {
+        if gives.isError {
+            return
+        }
+
+        let symbol = kind == .Equal ? "==" : "!="
+        error(
+            .ERR_OperatorNotDefined,
+            syntax.span,
+            "'\(symbol)' is not defined for '\(left.toDisplayString())' and '\(right.toDisplayString())': what they hold is compared with '==', which must give 'Bool', and the '==' of '\(part.toDisplayString())' gives '\(gives.toDisplayString())'"
+        )
+    }
+
     /// A type whose operators are the ones its constraints require: a type
     /// parameter, an associated type read through one, and a 'some P',
     /// which a parameter's is one of and a result's hides one (#1123).
@@ -2336,6 +2395,11 @@ extension Binder {
             var all: BoundExpression? = none
             for i in 0..<tuple.elementTypes.count {
                 let element = bindBinaryOperator(syntax, .Equal, BoundTupleElementAccess(syntax, tuple.elementTypes[i], leftAccess, i), BoundTupleElementAccess(syntax, other.elementTypes[i], rightAccess, i), operatorToken, symbolOverride: "==")
+                if !element.hasError && !element.type.equals(core.bool) {
+                    reportUncompared(syntax, kind, tuple.elementTypes[i], element.type, left.type, right.type)
+                    return BoundError(syntax, [left, right])
+                }
+
                 if let before = all {
                     all = BoundBinaryOperator(syntax, core.bool, .LogicalAnd, before, element)
                 } else {
@@ -2349,6 +2413,11 @@ extension Binder {
         }
 
         if equal.hasError {
+            return BoundError(syntax, [left, right])
+        }
+
+        if !equal.type.equals(core.bool) {
+            reportUncompared(syntax, kind, compared, equal.type, left.type, right.type)
             return BoundError(syntax, [left, right])
         }
 
@@ -2810,10 +2879,9 @@ extension Binder {
         return Binder.refinedClosure(pending, of: type, conversions.equivalence)
     }
 
-    /// Protocols popped from a stack, each once, and what each refines
-    /// pushed after it (the C#'s Stack and HashSet): not what an extension
-    /// of it gives where 'conformer', where it is said, does not meet its
-    /// condition.
+    /// Protocols popped from a stack, each once, and what each refines pushed
+    /// after it: not what an extension of it gives where 'conformer', where it
+    /// is said, does not meet its condition.
     static fn refinedClosure(_ start: NamedTypeSymbol[], of conformer: TypeSymbol? = none, _ context: TypeEquivalence? = none) -> NamedTypeSymbol[] {
         var pending = start
         var seen: NamedTypeSymbol[] = []
@@ -3219,7 +3287,7 @@ extension Binder {
     // -----------------------------------------------------------------------
 
     /// A derived member, called on a construction its conformance does not
-    /// hold for (src/Sable.Symbols/Binder.Derive.cs).
+    /// hold for.
     fn reportUnmetDerivation(_ function: FunctionSymbol, _ receiver: TypeSymbol?, _ syntax: SyntaxNode) {
         if let derivation = compilation.getDerivation(function), let named = receiver as? NamedTypeSymbol, named.isConstructed {
             _ = reportUnmet(named, derivation.proto, syntax)
@@ -3227,8 +3295,7 @@ extension Binder {
     }
 
     /// An operator a generic type derives, on a construction that does not
-    /// conform: reported, and true, so that the caller looks no further
-    /// (src/Sable.Symbols/Binder.Derive.cs).
+    /// conform: reported, and true, so that the caller looks no further.
     fn reportUnmetDerivedOperator(_ basis: String, _ operand: TypeSymbol, _ syntax: SyntaxNode) -> Bool {
         guard let named = operand as? NamedTypeSymbol, named.isConstructed else {
             return false

@@ -1,14 +1,13 @@
 module Compiler.SIL
 
-// src/Sable.SIL/AsyncLowering.cs.
-//
-// The C#'s Lowering class is AsyncLowerer here, and its Suspension record
-// AsyncSuspension. Its InvalidOperationExceptions, a compiler's bug, are
-// fatalErrors. Where an order decides what is written — the owned values
-// live at each suspension, which the drop destroys in it, and the values
-// kept in the frame, each a field — it is the one they are made in.
+// What lowers a function is AsyncLowerer, and where it is suspended an
+// AsyncSuspension. What only a bug of the compiler's can bring is a
+// fatalError. Where an order decides what is written — the owned values live
+// at each suspension, which the drop destroys in it, and the values kept in
+// the frame, each a field — it is the one they are made in.
 
 import Sable.Collections
+import Sable.Crypto
 import Sable.Text
 
 /// Async functions as state machines (#276): the coroutine split, made once
@@ -147,6 +146,30 @@ public struct AsyncLowering {
     /// The name of an async function's drop function.
     public static fn dropName(_ function: String) -> String => function + "$drop"
 
+    /// Whether the name is a resume function's, by 'resumeName' or as
+    /// 'AsyncLowerer.nameParts' has it.
+    public static fn isResume(_ function: String) -> Bool {
+        let suffix = AsyncLowering.resumeName("")
+        guard let at = function.lastRange(of: suffix) else {
+            return false
+        }
+
+        let after = function[at.upperBound...]
+        return after.isEmpty || after.hasPrefix("$") && after.utf8Count == AsyncLowerer.lowering + 1 && !after.dropFirst(1).contains('$')
+    }
+
+    /// The resume function and the drop a start gives the frame it makes.
+    public static fn parts(of start: SilFunction) -> String[] {
+        var names: String[] = []
+        for instruction in start.entry.instructions {
+            if let reference = instruction as? FunctionRefInst {
+                names.append(reference.function)
+            }
+        }
+
+        return names
+    }
+
     /// Whether the function is what an async one's start was made into: what
     /// makes its frame and gives it, running nothing.
     public static fn isStart(_ function: SilFunction) -> Bool => (function.type.result as? ClassType)?.isCoroutineFrame ?? false
@@ -196,7 +219,7 @@ final class AsyncLowerer {
     /// place, by the load that took it out (HeldStorage.move).
     var heldElements: Dictionary<SilInstruction, SilValue[]> = [:]
 
-    /// For the function being split, its places it may suspend so far (the C#'s list Suspend is given).
+    /// For the function being split, its places it may suspend so far.
     var suspensions: AsyncSuspension[] = []
 
     /// And the instruction each is made of: a wait, or a call.
@@ -204,6 +227,13 @@ final class AsyncLowerer {
 
     /// What each call to an async function gives, read from its frame.
     var results: Dictionary<SilInstruction, SilValue> = [:]
+
+    /// The start of each function split, with its resume function, its drop
+    /// and its frame (nameParts).
+    var parts: (start: SilFunction, resume: SilFunction, drop: SilFunction, frame: ClassType)[] = []
+
+    /// How many characters say what a frame's functions were lowered to.
+    static var lowering: Int => 32
 
     /// How many instructions were moved, operands looked at and values that
     /// came to a block as live there: what a test bounds.
@@ -474,38 +504,7 @@ final class AsyncLowerer {
             }
         }
 
-        // A task is given its body's start and resume functions: the
-        // executor makes the root frame when the task first runs, and
-        // polls it each time the task is resumed.
-        for function in silModule.functions {
-            for block in function.blocks {
-                var i = 0
-                while i < block.instructions.count {
-                    if let spawn = block.instructions[i] as? BuiltinInst, spawn.name == "task_spawn", spawn.operands.count == 4, let run = spawn.operands[0] as? FunctionRefInst {
-                        let context = spawn.operands[1]
-                        let priority = spawn.operands[2]
-                        let detached = spawn.operands[3]
-                        let resume = FunctionRefInst(AsyncLowering.resumeName(run.function), AsyncLowering.resumeType)
-                        resume.block = block
-                        resume.location = spawn.location
-                        block.instructions.insert(resume, at: i)
-                        i += 1
-                        let dropRef = FunctionRefInst(AsyncLowering.dropName(run.function), AsyncLowering.dropType)
-                        dropRef.block = block
-                        dropRef.location = spawn.location
-                        block.instructions.insert(dropRef, at: i)
-                        i += 1
-                        let started = BuiltinInst("task_spawn", .int, [run, resume, dropRef, context, priority, detached])
-                        started.block = block
-                        started.location = spawn.location
-                        block.instructions[i] = started
-                        AsyncLowerer.replaceUses(function, spawn, started)
-                    }
-
-                    i += 1
-                }
-            }
-        }
+        nameParts()
 
         // Every reference to such a function is to its start.
         for function in silModule.functions {
@@ -515,6 +514,47 @@ final class AsyncLowerer {
                         reference.retype(startType(type))
                     } else if let method = instruction as? ClassMethodInst, let type = method.type as? FunctionType, type.isAsync {
                         method.retype(startType(type))
+                    }
+                }
+            }
+        }
+    }
+
+    /// In a unit of several, names the resume function and the drop of a
+    /// function other units may have too, an instance of a generic one say,
+    /// by what they were lowered to: the frame's fields, and the code of all
+    /// three. Each unit lowers its own once its passes have run, with what it
+    /// knows, so two may lay the frame out in two ways, or number what they
+    /// keep in it in two. The linker keeps one function of a name, and a
+    /// start may be inlined before it does: named so, a frame is run and
+    /// dropped by what was made with its start, or by what is the same, and
+    /// units that lowered it alike still share theirs (#6711). Where a line
+    /// is written is no part of it.
+    fn nameParts() {
+        guard let unit = silModule.unit else {
+            return
+        }
+
+        for (start, resume, drop, frame) in parts where !unit.owned.contains(start.name) {
+            let text = TextBuilder()
+            for field in frame.fields {
+                text.append(field.name)
+                text.append(" : ")
+                text.append(field.type.description)
+                text.append("\n")
+            }
+
+            for function in [start, resume, drop] {
+                text.append(SilPrinter.printUnplaced(function))
+            }
+
+            let made = "\(Sha256.hash(utf8: text.build()))".prefix(AsyncLowerer.lowering)
+            for part in [resume, drop] {
+                let named = part.name
+                silModule.rename(part, "\(named)$\(made)")
+                for instruction in start.entry.instructions {
+                    if let reference = instruction as? FunctionRefInst, reference.function == named {
+                        reference.function = part.name
                     }
                 }
             }
@@ -1023,7 +1063,7 @@ final class AsyncLowerer {
             spilled[parameters[i]] = parameterFields[i]
         }
 
-        drop(name, frame, suspensions, spilled, slotFields, unspecialized ? function : none, (resume: function, frame: frameSelf, parameterFields: parameterFields))
+        let dropFunction = drop(name, frame, suspensions, spilled, slotFields, unspecialized ? function : none, (resume: function, frame: frameSelf, parameterFields: parameterFields))
         if unspecialized {
             function.hiddenFrame = frame
         }
@@ -1054,6 +1094,7 @@ final class AsyncLowerer {
 
         _ = startBlock.append(ReturnInst(startBlock.append(UpcastInst(made, frameHead))))
         _ = silModule.add(start)
+        parts.append((start: start, resume: function, drop: dropFunction, frame: frame))
         if let owner = silModule.unit, owner.owned.contains(function.name) {
             owner.owned.insert(name)
             owner.owned.insert(AsyncLowering.dropName(name))
@@ -1076,7 +1117,7 @@ final class AsyncLowerer {
     fn drop(
         _ name: String, _ frame: ClassType, _ suspensions: AsyncSuspension[], _ spilled: Dictionary<SilValue, Int>, _ slotFields: Int[], _ unspecialized: SilFunction?,
         _ lowered: (resume: SilFunction, frame: SilValue, parameterFields: Int[])
-    ) {
+    ) -> SilFunction {
         let dropFunction = SilFunction(AsyncLowering.dropName(name), AsyncLowering.dropType)
         dropFunction.parameterNames.append("$frame")
         if let generic = unspecialized {
@@ -1258,6 +1299,7 @@ final class AsyncLowerer {
 
         _ = slots.append(ReturnInst(none))
         _ = silModule.add(dropFunction)
+        return dropFunction
     }
 
     /// What is shared as each array held for a call is put back.

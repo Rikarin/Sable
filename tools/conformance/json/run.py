@@ -22,8 +22,9 @@ from common import Tally, ask, build
 # taken, as .NET's JsonElement takes it, and the tree keeps it exactly, so
 # that it is printed as the same number; only a caller that wants an F64 of
 # one past them all is refused. Text must be well-formed Unicode, so a
-# surrogate alone, ill-formed UTF-8, UTF-16 and a byte order mark are
-# refused; arrays and objects nest 512 deep.
+# surrogate alone, ill-formed UTF-8 and UTF-16, with a byte order mark or
+# without, are refused. A UTF-8 byte order mark at the start is passed over.
+# Arrays and objects nest 512 deep.
 DECISIONS = {
     "i_number_double_huge_neg_exp": "accept",
     "i_number_huge_exp": "accept",

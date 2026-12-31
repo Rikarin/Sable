@@ -3344,6 +3344,17 @@ static void after_suspend(SableTask *task) {
 static bool session_serving;
 static bool session_resume(SableTask *task, bool *finished);
 
+// Makes the task's root frame, which says what runs it and what destroys it
+// where its spawner did not (sable_task_spawn).
+static void task_begin(SableTask *task) {
+    task->frame = task->start(task->context);
+    if (task->resume == NULL) {
+        void *const *head = (void *const *)((char *)task->frame + sizeof(SableObject));
+        memcpy(&task->resume, head, sizeof task->resume);
+        memcpy(&task->drop, head + 1, sizeof task->drop);
+    }
+}
+
 // Resumes a task until it finishes or waits: its root frame made the first time.
 static void step(SableTask *task) {
     // One dropped as the program ends (drain) is not begun again, nor
@@ -3358,7 +3369,7 @@ static void step(SableTask *task) {
     // (Task.catchingPanic): past here is the executor's.
     panic_barrier_enter();
     if (task->frame == NULL) {
-        task->frame = task->start(task->context);
+        task_begin(task);
     }
 
     // The task's accesses in progress are the thread's while it runs; with
@@ -3713,7 +3724,8 @@ static void pool_start_once(void) {
 }
 
 // A new task, queued: 'start(context)' makes its root frame when it first
-// runs, 'resume' runs it, and 'drop' destroys it should it never finish. A
+// runs, 'resume' runs it, and 'drop' destroys it should it never finish: both
+// NULL from compiled code, whose frames say theirs (task_begin). A
 // child of the running task unless detached; its priority its parent's (or
 // medium, detached) unless given, 0 or more. It runs on no actor, as
 // Swift's child tasks do, whatever its parent's. The program holds the handle until it releases

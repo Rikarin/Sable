@@ -1,8 +1,8 @@
 module Main
 
-// src/Sable.LanguageServer/Structure.cs: what the editor asks of a file's
-// shape: the uses of a name to highlight, the declarations of the workspace
-// by name, the regions to fold, and the ranges a selection grows through.
+// What the editor asks of a file's shape: the uses of a name to highlight, the
+// declarations of the workspace by name, the regions to fold, and the ranges a
+// selection grows through.
 
 import Compiler.Symbols
 import Compiler.Syntax
@@ -33,17 +33,50 @@ extension LanguageServer {
         let places = LanguageServer.isOperator(symbol) ? LanguageServer.operatorTokens(model, document.file.root, family).map { $0.span }
             : model.findReferences(family, labels: LanguageServer.labelsArguments(symbol))
         for span in places {
-            // The declaration is where the name is written, as a write is;
-            // every other place reads it, as far as the editor shows.
-            var kind = 2
-            if let name = declaration, name.span == span {
-                kind = 3
-            }
+            // The declaration is where the name is written, as a write is.
+            let isWritten = declaration?.span == span || !LanguageServer.isOperator(symbol) && LanguageServer.writes(model, document.file.root, span)
 
-            highlights.append(.Object(members: [Member("range", Lsp.range(document.lines.rangeOf(span))), Member("kind", .integer(kind))]))
+            highlights.append(.Object(members: [Member("range", Lsp.range(document.lines.rangeOf(span))), Member("kind", .integer(isWritten ? 3 : 2))]))
         }
 
         return .Array(items: highlights)
+    }
+
+    /// Whether a use of a name writes what it names (#4489): it is assigned
+    /// to, or an '&' or 'out' argument, which the callee may write. A part
+    /// of a value that is written, 'p.x' or 'p[0]', writes 'p' as well; a
+    /// part of an object does not write what refers to it.
+    static fn writes(_ model: SemanticModel, _ root: SyntaxNode, _ use: TextSpan) -> Bool {
+        var at = SemanticModel.findTokenAt(root, use.start)?.parent
+        while let node = at, let outer = node.parent {
+            if let assignment = AssignmentExpressionSyntax.cast(outer) {
+                return assignment.left.node == node
+            }
+
+            if let argument = ArgumentSyntax.cast(outer) {
+                return ["&", "out"].contains(argument.modifierToken?.text ?? "") && argument.expression.node == node
+            }
+
+            // The value a written part is of, if it is a value.
+            var whole: SyntaxNode? = none
+            if let access = MemberAccessExpressionSyntax.cast(outer), access.name.node != node {
+                whole = access.expression.node
+            } else if let access = ElementAccessExpressionSyntax.cast(outer) {
+                whole = access.expression.node
+            } else if MemberAccessExpressionSyntax.cast(outer) == none && ParenthesizedExpressionSyntax.cast(outer) == none && ImplicitMemberAccessExpressionSyntax.cast(outer) == none {
+                return false
+            }
+
+            if let part = whole {
+                guard part == node, let bound = model.getBoundNode(part) as? BoundExpression, !(bound is BoundTypeExpression), !bound.type.isReferenceType else {
+                    return false
+                }
+            }
+
+            at = outer
+        }
+
+        return false
     }
 
     // Workspace symbols
@@ -106,7 +139,7 @@ extension LanguageServer {
     }
 
     /// Whether a name is offered for what has been typed: its letters in
-    /// order, ignoring case, the first one first (Completion.cs's Matches).
+    /// order, ignoring case, the first one first.
     static fn matches(_ typed: String, _ name: String) -> Bool {
         if typed.isEmpty {
             return true
@@ -147,37 +180,27 @@ extension LanguageServer {
 
     /// 'textDocument/foldingRange': what a pair of braces, brackets or
     /// parentheses spans over several lines; a run of imports; a block
-    /// comment, or a run of line comments.
+    /// comment, or a run of line comments, each alone on its line.
     fn foldingRanges(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
         let document = try documentOf(snapshot, parameters)
         let lines = document.lines
         var ranges: JsonValue[] = []
         var seen = Set<String>()
 
-        // Each closing token folds back to its opener in the same node; the
-        // closing line stays visible. A node may have either without its text:
-        // the braces of 'var b: Int => 1', or one that is not typed yet.
+        // Each closing token folds back to the opener of its kind in the
+        // same node; the closing line stays visible. A node may have either
+        // without its text: the braces of 'var b: Int => 1', or one that is
+        // not typed yet.
         var opened: SyntaxToken[] = []
-        var comments: (first: Int, last: Int)[] = []
         var importStart: Int? = none
         var importEnd: Int? = none
         for token in document.file.root.descendantTokens() {
-            var trivia = token.leadingTrivia
-            trivia.append(contentsOf: token.trailingTrivia)
-            for each in trivia {
-                let kind = each.kind as SableKind
-                if kind == .LineCommentTrivia || kind == .BlockCommentTrivia || kind == .DocCommentTrivia || kind == .ModuleDocCommentTrivia {
-                    let last = each.span.end - 1 > each.span.start ? each.span.end - 1 : each.span.start
-                    comments.append((first: lines.positionOf(each.span.start).line, last: lines.positionOf(last).line))
-                }
-            }
-
             let kind = token.kind as SableKind
             if kind == .OpenBraceToken || kind == .OpenBracketToken || kind == .OpenParenToken {
                 if !token.isMissing {
                     opened.append(token)
                 }
-            } else if kind == .CloseBraceToken || kind == .CloseBracketToken || kind == .CloseParenToken, let at = opened.lastIndex(where: { $0.parent == token.parent }) {
+            } else if kind == .CloseBraceToken || kind == .CloseBracketToken || kind == .CloseParenToken, let at = opened.lastIndex(where: { LanguageServer.closes(kind, $0) && $0.parent == token.parent }) {
                 let opener = opened[at]
                 opened.removeLast(opened.count - at)
                 if !token.isMissing {
@@ -205,22 +228,55 @@ extension LanguageServer {
             LanguageServer.addFold(&ranges, &seen, a, b, "imports")
         }
 
-        // A comment over several lines folds; so does a run of comments on
-        // lines one after another, a line comment each.
-        var i = 0
-        while i < comments.count {
-            let first = comments[i].first
-            var last = comments[i].last
-            i += 1
-            while i < comments.count && comments[i].first == last + 1 && comments[i].first == comments[i].last {
-                last = comments[i].last
-                i += 1
-            }
-
-            LanguageServer.addFold(&ranges, &seen, first, last, "comment")
+        for run in LanguageServer.commentRuns(document) {
+            LanguageServer.addFold(&ranges, &seen, run[0].first, run[run.count - 1].last, "comment")
         }
 
         return .Array(items: ranges)
+    }
+
+    /// Whether a closing token's kind is that of an opening one's.
+    static fn closes(_ kind: SableKind, _ opener: SyntaxToken) -> Bool {
+        return match opener.kind as SableKind {
+            case .OpenBraceToken   => kind == .CloseBraceToken
+            case .OpenBracketToken => kind == .CloseBracketToken
+            case _                 => kind == .CloseParenToken
+        }
+    }
+
+    /// The comments of a file, with the lines each is on: one by itself, or a
+    /// run of them on lines one after another, each alone on its line. What
+    /// is after code is a comment by itself: with the next line's it would
+    /// take the code between (#4482).
+    static fn commentRuns(_ document: LspDocument) -> (span: TextSpan, first: Int, last: Int)[][] {
+        let lines = document.lines
+        var runs: (span: TextSpan, first: Int, last: Int)[][] = []
+        var joins = false
+        for token in document.file.root.descendantTokens() {
+            var trivia = token.leadingTrivia
+            trivia.append(contentsOf: token.trailingTrivia)
+            for each in trivia {
+                let kind = each.kind as SableKind
+                if kind != .LineCommentTrivia && kind != .BlockCommentTrivia && kind != .DocCommentTrivia && kind != .ModuleDocCommentTrivia {
+                    continue
+                }
+
+                let start = each.span.start
+                let first = lines.positionOf(start).line
+                let last = lines.positionOf((each.span.end - 1).max(other: start)).line
+                let lineStart = LanguageServer.lineStartOf(lines.bytes, start)
+                let isAlone = lines.bytes[lineStart..<start].allSatisfy({ $0 == 0x20 || $0 == 0x09 })
+                let comment = (span: each.span, first: first, last: last)
+                if joins && isAlone && first == last && first == runs[runs.count - 1].last!.last + 1 {
+                    runs[runs.count - 1].append(comment)
+                } else {
+                    runs.append([comment])
+                    joins = isAlone
+                }
+            }
+        }
+
+        return runs
     }
 
     static fn addFold(_ ranges: inout JsonValue[], _ seen: inout Set<String>, _ startLine: Int, _ endLine: Int, _ kind: String?) {
@@ -234,34 +290,48 @@ extension LanguageServer {
         }
     }
 
-    /// 'textDocument/selectionRange': for each position, the name or token
-    /// there, then each node around it — each range larger than the one
-    /// before.
+    /// 'textDocument/selectionRange': for each position, the name, token or
+    /// comment there, then each node around it — each range larger than the
+    /// one before, and each with the position in it.
     fn selectionRanges(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
         let document = try documentOf(snapshot, parameters)
+        let root = document.file.root
         var result: JsonValue[] = []
         for position in Lsp.items(Lsp.get(parameters, "positions")) {
             let offset = document.lines.offsetOf(Lsp.readPosition(position))
-            let token = SemanticModel.findToken(document.file.root, offset)
+            let token = SemanticModel.findToken(root, offset)
             var spans: TextSpan[] = []
-            var at: SyntaxNode? = document.file.root
-            if let found = token {
-                spans.append(found.span)
-                at = found.parent
+            let add = { (span: TextSpan) in
+                if span.start <= offset && offset <= span.end
+                    && (spans.isEmpty || span.length > spans[spans.count - 1].length && span.start <= spans[spans.count - 1].start && span.end >= spans[spans.count - 1].end) {
+                    spans.append(span)
+                }
             }
 
-            // The C#'s lists are no nodes of their own: a list here is
-            // passed over.
+            // What is before or after a token's own text, a comment or white
+            // space, is no part of it (#4483).
+            if let found = token, found.span.start <= offset && offset <= found.span.end {
+                add(found.span)
+            } else if let run = LanguageServer.commentRuns(document).first(where: { $0[0].span.start <= offset && offset <= $0[$0.count - 1].span.end }) {
+                if let own = run.first(where: { $0.span.start <= offset && offset <= $0.span.end }) {
+                    add(own.span)
+                }
+
+                add(TextSpan(from: run[0].span.start, to: run[run.count - 1].span.end))
+            }
+
+            // A list is no node of the outline's: it is passed over.
+            var at: SyntaxNode? = token?.parent ?? root
             while let node = at {
                 if !node.isList {
-                    let span = node.span
-                    if spans.isEmpty || span.length > spans[spans.count - 1].length && span.start <= spans[spans.count - 1].start && span.end >= spans[spans.count - 1].end {
-                        spans.append(span)
-                    }
+                    add(node.span)
                 }
 
                 at = node.parent
             }
+
+            // Before the first token, or after the last.
+            add(TextSpan(start: 0, length: document.lines.bytes.count))
 
             var range: JsonValue? = none
             var i = spans.count - 1
@@ -275,7 +345,7 @@ extension LanguageServer {
                 i -= 1
             }
 
-            result.append(range ?? JsonValue.Object(members: [Member("range", Lsp.range(document.lines.rangeOf(TextSpan(start: offset, length: 0))))]))
+            result.append(range!)
         }
 
         return .Array(items: result)

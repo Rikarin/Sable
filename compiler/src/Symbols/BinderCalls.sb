@@ -1,11 +1,10 @@
 module Compiler.Symbols
 
-// src/Sable.Symbols/Binder.cs: calls: what is called (a function group, a
-// value of function type, a type's initializers), its arguments, and the
-// call bound once an overload is chosen, with the defaults it leaves off
-// (BindInvocation, BindInvocationArguments, BindCallToValue,
-// BindCallToGroup, BindResolvedCall, DefaultArgument). Choosing the
-// overload is BinderOverloads.sb.
+// Calls: what is called (a function group, a value of function type, a type's
+// initializers), its arguments, and the call bound once an overload is chosen,
+// with the defaults it leaves off (bindInvocation, bindInvocationArguments,
+// bindCallToValue, bindCallToGroup, bindResolvedCall, defaultArgument).
+// Choosing the overload is BinderOverloads.sb.
 
 import Compiler.Syntax
 import Sable.Collections
@@ -144,7 +143,7 @@ extension Binder {
     /// a closure, or a key path.
     static fn isFunctionSyntax(_ expression: ExpressionSyntax) -> Bool {
         let node = Binder.unparenthesized(expression).node
-        return ClosureExpressionSyntax.cast(node) != none || BraceClosureExpressionSyntax.cast(node) != none || KeyPathExpressionSyntax.cast(node) != none
+        return BraceClosureExpressionSyntax.cast(node) != none || KeyPathExpressionSyntax.cast(node) != none
     }
 
     /// The type the argument at 'index' is bound to under 'substitution':
@@ -175,9 +174,7 @@ extension Binder {
 
         let node = Binder.unparenthesized(syntax).node
         var declared: SeparatedSyntaxList<ClosureParameterSyntax>? = none
-        if let arrow = ClosureExpressionSyntax.cast(node) {
-            declared = arrow.signature.parameters
-        } else if let brace = BraceClosureExpressionSyntax.cast(node) {
+        if let brace = BraceClosureExpressionSyntax.cast(node) {
             declared = brace.header?.parameters
         } else {
             return false
@@ -209,7 +206,7 @@ extension Binder {
     /// literals that hold them.
     static fn isClosure(_ expression: ExpressionSyntax) -> Bool {
         let node = expression.node
-        if ClosureExpressionSyntax.cast(node) != none || BraceClosureExpressionSyntax.cast(node) != none || KeyPathExpressionSyntax.cast(node) != none {
+        if BraceClosureExpressionSyntax.cast(node) != none || KeyPathExpressionSyntax.cast(node) != none {
             return true
         }
 
@@ -439,10 +436,10 @@ extension Binder {
         return result
     }
 
-    /// 'r.toOwned()' of a reference 'r: T&' (docs/02 §2.1): what it refers
-    /// to, copied out into a value of its own, which outlives the region or
-    /// the place the reference is rooted in. None for any other call, and
-    /// where 'T' has a 'toOwned' of its own (Binder.cs:5150, OwnedCopy).
+    /// 'r.toOwned()' of a reference 'r: T&' (docs/02 §2.1): what it refers to,
+    /// copied out into a value of its own, which outlives the region or the
+    /// place the reference is rooted in. None for any other call, and where
+    /// 'T' has a 'toOwned' of its own.
     fn ownedCopy(_ syntax: InvocationExpressionSyntax) -> BoundExpression? {
         guard let access = MemberAccessExpressionSyntax.cast(syntax.expression.node), access.operatorToken.kind == SableKind.DotToken.raw,
             let name = IdentifierNameSyntax.cast(access.name.node), name.identifier.name == "toOwned",
@@ -470,10 +467,9 @@ extension Binder {
         return BoundConversion(syntax.node, reference.referencedType, dereferenced, .Identity)
     }
 
-    /// 'move(x)' where nothing named 'move' is in scope: the operator on
-    /// 'x', as 'move x' is. Where a function or a method named 'move' is, it
-    /// is a call to it, bound as any other (#511). None for any other call
-    /// (Binder.cs:5185, MoveWrittenAsCall).
+    /// 'move(x)' where nothing named 'move' is in scope: the operator on 'x',
+    /// as 'move x' is. Where a function or a method named 'move' is, it is a
+    /// call to it, bound as any other (#511). None for any other call.
     fn moveWrittenAsCall(_ syntax: InvocationExpressionSyntax) -> BoundExpression? {
         guard let callee = IdentifierNameSyntax.cast(syntax.expression.node), callee.identifier.kind == SableKind.MoveKeyword.raw,
             syntax.trailingClosure == none, syntax.labeledClosures.isEmpty, let list = syntax.argumentList, list.arguments.count == 1 else {
@@ -1475,7 +1471,7 @@ extension Binder {
             }
         }
 
-        let functions = resolved.isRethrows ? Binder.givenFunctions(arguments, converted) : []
+        var functions = resolved.isRethrows ? Binder.givenFunctions(arguments, converted) : []
 
         // The parameters the call leaves off take their defaults, so every
         // call passes every argument, in the parameters' order.
@@ -1505,6 +1501,13 @@ extension Binder {
             } else if let value = defaultArgument(syntax, resolved.parameters[p], substitution) {
                 leftOut.append(passed.count)
                 passed.append(value)
+
+                // What a 'rethrows' callee is left to call throws as what it
+                // is given does (#2464); 'none' is no function.
+                let taken = Binder.functionTaken(value)
+                if resolved.isRethrows && !(taken is BoundLiteral) {
+                    functions.append(taken)
+                }
             }
         }
 
@@ -1564,8 +1567,9 @@ extension Binder {
             // A bare generic type's: outside the type, every one of its
             // initializer's, which makes the type, so 'Empty()' with
             // nothing to say what 'T' is is refused here, not in lowering
-            // (#886), and a static function's its result mentions; where
-            // its parameters mention it; or its extension's requirements.
+            // (#886), and a static function's its result mentions, or its
+            // body reads (#6685); where its parameters mention it; or its
+            // extension's requirements.
             var checked = resolved.typeParameters
             for p in ownerTypeParameters {
                 if resolved.functionKind != .Initializer && isInScope(p) {
@@ -1574,7 +1578,7 @@ extension Binder {
 
                 // Inside the type, 'Empty()' is of its own 'T'.
                 var mentioned = resolved.parameters.contains(where: { TypeSubstitution.mentions(asNamed($0.type), p) })
-                    || !isInScope(p) && (resolved.functionKind == .Initializer || TypeSubstitution.mentions(asNamed(resolved.returnType), p))
+                    || !isInScope(p) && (resolved.functionKind == .Initializer || TypeSubstitution.mentions(asNamed(resolved.returnType), p) || substitution.lookup(p) == none && isRead(p, by: resolved, asNamed))
                 if !mentioned, let declaredIn = resolved.containingSymbol as? ExtensionSymbol, declaredIn.isConstrained {
                     mentioned = declaredIn.conformanceRequirements.contains(where: { TypeSubstitution.mentions(asNamed($0.subject), p) })
                         || declaredIn.sameTypeRequirements.contains(where: { TypeSubstitution.mentions(asNamed($0.left), p) })
@@ -1942,7 +1946,30 @@ extension Binder {
             return ": give the call a type to produce, as in 'let x: Int = ...'"
         }
 
+        // 'Need.f()', where neither what it takes nor what it gives says it.
+        let isTaken = resolved.parameters.contains(where: { TypeSubstitution.mentions(outer.apply($0.type), typeParameter) })
+        if !isTaken, let example = Binder.exampleOfType(typeParameter) {
+            return ", nor from what is wanted: give the type its arguments, as in '\(example).\(resolved.name)'"
+        }
+
         return ""
+    }
+
+    /// The generic type or alias a type parameter is of, with an argument for
+    /// each of its parameters: 'Need<Int>'. None for a function's.
+    static fn exampleOfType(_ typeParameter: TypeParameterSymbol) -> String? {
+        var parameters: TypeParameterSymbol[] = []
+        if let type = typeParameter.containingSymbol as? NamedTypeSymbol {
+            parameters = type.typeParameters
+        } else if let named = typeParameter.containingSymbol as? AliasSymbol {
+            parameters = named.typeParameters
+        }
+
+        guard let owner = typeParameter.containingSymbol, !parameters.isEmpty else {
+            return none
+        }
+
+        return "\(owner.name)<\(parameters.map({ $0.isValue ? "1" : "Int" }).joined(separator: ", "))>"
     }
 
     /// What about an argument leaves the type of its parameter unsaid, and
@@ -1963,7 +1990,7 @@ extension Binder {
         }
 
         let bare = Binder.unparenthesized(syntax).node
-        if ClosureExpressionSyntax.cast(bare) != none || BraceClosureExpressionSyntax.cast(bare) != none {
+        if BraceClosureExpressionSyntax.cast(bare) != none {
             return ": the closure does not say what it is, so write its type, as in '{ (x: Int) -> Int? in ... }'"
         }
 

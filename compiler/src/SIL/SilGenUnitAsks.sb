@@ -143,7 +143,7 @@ extension SilGen {
         // The standard library, given nothing, names instances of its own
         // types, by the hundred, that no program's code is handed as one: of
         // them, those a box may hold (#6567).
-        let isStandard = owner.asked.isEmpty
+        let isStandard = owner.isStandard || owner.asked.isEmpty
         let held = typesHeld()
         for entry in loweredTypesInOrder() {
             guard let value = entry.silType, !SilType.mentionsOpaque(value) else {
@@ -189,7 +189,7 @@ extension SilGen {
 
         for protocolType in askedProtocols() {
             let name = SilGen.qualifiedName(protocolType)
-            if !owner.servesOthers || asked.contains(name) || describesMadeTypes && protocolType.name == "Debug" {
+            if !owner.servesOthers || asked.contains(name) || describesMadeTypes && protocolType.name == "Debug" || formatsMadeTypes && protocolType.name == "Formattable" {
                 info.asks.insert("template\t\(name)")
             }
         }
@@ -393,6 +393,79 @@ extension SilGen {
         answerServed()
     }
 
+    /// In the unit that joins the standard library's (SilUnit.joins), the
+    /// types an extension of another module than their own conforms to a
+    /// protocol: their metadata as a unit that sees every module has it.
+    fn recordAcross() {
+        guard let owner = unit, owner.joins else {
+            return
+        }
+
+        var primitives = compilation.core.numerics
+        primitives.append(compilation.core.bool)
+        primitives.append(compilation.core.char)
+        primitives.append(compilation.core.string)
+        for primitive in primitives {
+            if isConformedAcross(primitive), let value = lower(primitive) {
+                silModule.recorded.append(value)
+            }
+        }
+
+        var generic = Set<String>()
+
+        fn visit(_ members: Symbol[]) {
+            for member in members {
+                guard let type = member as? NamedTypeSymbol else {
+                    continue
+                }
+
+                visit(type.members)
+                if type.typeKind == .Protocol || !isConformedAcross(type) {
+                    continue
+                }
+
+                if type.typeParameters.isEmpty {
+                    if let value = lower(type) {
+                        silModule.recorded.append(metadataType(type, value))
+                    }
+
+                    continue
+                }
+
+                generic.insert(SilGen.qualifiedName(type))
+                if type.extendedOptional == none && type.extendedArray == none && SilGen.isMadeAtRunTime(type.typeKind) && SilGen.isPlainGeneric(type) && !type.typeParameters.contains(where: { $0.isValue }) {
+                    _ = lowerProgramInstance(type)
+                    if let instance = runtimeInstances.first(where: { $0.symbol.originalDefinition === type }) {
+                        silModule.recordedShapes.append(instance.type)
+                    }
+                }
+            }
+        }
+
+        for declared in compilation.modules {
+            visit(declared.members)
+        }
+
+        var seen = Set<String>()
+        for line in owner.namedAcross where seen.insert(line) {
+            let parts = line.split(separator: '\t')
+            if parts[0] == "named", generic.contains(String(parts[1])), let type = SymbolReader.type(SilGen.bytes(hex: String(parts[2])), compilation.modules), let value = lower(type), !SilType.mentionsOpaque(value) {
+                silModule.recorded.append(metadataType(type, value))
+            }
+        }
+
+        lowerReached()
+    }
+
+    /// Whether an extension of another module than the type's own conforms it
+    /// to a protocol.
+    fn isConformedAcross(_ type: NamedTypeSymbol) -> Bool {
+        let home = compilation.fileOf(type).flatMap({ CoreLibrary.moduleOf($0) }) ?? CoreLibrary.moduleName
+        return type.extensions.contains(where: { extended in
+            !extended.conformances.isEmpty && (compilation.fileOf(extended).map({ CoreLibrary.moduleOf($0) != home }) ?? false)
+        })
+    }
+
     /// Whether this unit asks for what the library has made unasked.
     var wantsServed: Bool {
         get {
@@ -481,8 +554,17 @@ extension SilGen {
     fn isMadeByLibrary(_ type: NamedTypeSymbol, _ protocolType: NamedTypeSymbol) -> Bool {
         let made = servedByLibrary
         let name = SilGen.qualifiedName(protocolType)
-        return (type.typeParameters.isEmpty ? made.asked : made.protocols).contains(name) && wantsServed && SilGen.isStandardLibraryMember(type)
+        return (type.typeParameters.isEmpty ? made.asked : made.protocols).contains(name) && wantsServed && SilGen.isStandardLibraryMember(type) && !(unit?.isStandard == true && ownsType(type))
             && type.extensions.allSatisfy({ $0.conformances.isEmpty || SilGen.isStandardLibraryMember($0) })
+    }
+
+    /// Whether the type is of the unit's own files.
+    fn ownsType(_ type: NamedTypeSymbol) -> Bool {
+        guard let owner = unit, let tree = compilation.fileOf(type.originalDefinition) else {
+            return false
+        }
+
+        return owner.owns(tree)
     }
 
     /// Whether another image, or the library, has the template of every array

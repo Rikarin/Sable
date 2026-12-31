@@ -10,6 +10,7 @@ module Main
 import Compiler.CodeGen
 import Sable.IO
 import Sable.Testing
+import Sable.Text
 
 /// A tag is what the server wrote, and may be anything (#1329).
 @test
@@ -99,5 +100,116 @@ fn aToolchainThatFindsNoLlvmIsSaid() throws {
         try Directory.remove(home, recursive: true)
         try File.write(Path.join(toolchain, LlvmLibrary.fileName), "")
         expect(Toolchains.lacksLlvm(toolchain, home, setting: none) == none)
+    })
+}
+
+/// A home with a toolchain of each version, whose 'sable' is an empty file.
+fn withToolchains(_ versions: String[], _ body: (String) throws -> Void) throws {
+    try withTemporaryDirectory({ home in
+        for version in versions {
+            let directory = Path.join(Toolchains.directory(home), version)
+            try Directory.create(directory, recursive: true)
+            for name in ["sable", "sable.exe"] {
+                try File.write(Path.join(directory, name), "")
+            }
+        }
+
+        try body(home)
+    })
+}
+
+/// A version in another case is another version, also where the file system
+/// takes one directory for the other's (#4338).
+@test
+fn aVersionInAnotherCaseIsNotInstalled() throws {
+    try withToolchains(["1.0.0-rc"], { home in
+        let isFolded = Directory.exists(Path.join(Toolchains.directory(home), "1.0.0-RC"))
+        let refused = packageErrorOf({ () throws(PackageError) in
+            try Toolchains.setDefault(home, "1.0.0-RC")
+            return true
+        })
+
+        expect(refused.hasPrefix("toolchain 1.0.0-RC is not installed"), refused)
+        expect(refused.contains("but 1.0.0-rc is") == isFolded, refused)
+        expect(Toolchains.defaultVersion(home) == none)
+
+        try Toolchains.setDefault(home, "1.0.0-rc")
+        let kept = packageErrorOf({ () throws(PackageError) in
+            try Toolchains.uninstall(home, "1.0.0-RC")
+            return true
+        })
+
+        expect(kept.hasPrefix("toolchain 1.0.0-RC is not installed"), kept)
+        if isFolded {
+            let taken = packageErrorOf({ () throws(PackageError) in
+                _ = try Toolchains.install(home, "1.0.0-RC", home)
+                return true
+            })
+
+            expect(taken.hasPrefix("toolchain 1.0.0-rc is installed, and the file system takes"), taken)
+        }
+
+        #if os(windows)
+        // As an older sable wrote it.
+        try File.write(Path.join(home, Toolchains.defaultFile), "1.0.0-RC\r\n")
+        #endif
+        let isDefault = packageErrorOf({ () throws(PackageError) in
+            try Toolchains.uninstall(home, "1.0.0-rc")
+            return true
+        })
+
+        expect(isDefault.contains("is the default"), isDefault)
+        expect(Toolchains.installed(home).map({ $0.version }) == ["1.0.0-rc"])
+    })
+}
+
+/// What a stopped install leaves is no toolchain to any command, and is
+/// removed by a later one once the process that made it is gone (#4339).
+@test
+fn aStoppedInstallLeavesNoToolchain() throws {
+    let left = leftoverOf(".2.0.0")
+    try withToolchains(["1.0.0", left], { home in
+        let root = Toolchains.directory(home)
+        let making = AtomicDirectory.temporaryFor(Path.join(root, ".3.0.0"))
+        try Directory.copy(from: Path.join(root, "1.0.0"), to: making)
+        expect(Toolchains.installed(home).map({ $0.version }) == ["1.0.0"])
+        let refused = packageErrorOf({ () throws(PackageError) in
+            try Toolchains.setDefault(home, left)
+            return true
+        })
+
+        expect(refused.contains("is not a toolchain version"), refused)
+
+        // It fails, and has removed what was left by then.
+        let source = Path.join(home, "empty")
+        try Directory.create(source)
+        let failed = packageErrorOf({ () throws(PackageError) in
+            _ = try Toolchains.install(home, "2.0.0", source)
+            return true
+        })
+
+        expect(failed.contains("so it is not a toolchain"), failed)
+        expect(try Directory.list(root).sorted() == [Path.fileName(making), "1.0.0"].sorted())
+    })
+}
+
+/// A pin takes the place of the version there was, and the comments stay
+/// (#4340).
+@test(arguments: [
+    ("# keep: CI uses this too\n9.9.9\n", "# keep: CI uses this too\n1.2.3\n"),
+    ("\r\n# a\r\n  9.9.9 \r\n# b\r\n", "\r\n# a\r\n1.2.3\r\n# b\r\n"),
+    ("\u{FEFF}9.9.9\n# b", "\u{FEFF}1.2.3\n# b\n"),
+    ("\u{FEFF}# größer\nno version", "\u{FEFF}# größer\n1.2.3\n"),
+    ("# none yet", "# none yet\n1.2.3\n"),
+    ("", "1.2.3\n"),
+])
+fn aPinKeepsTheOtherLines(_ text: String, _ pinned: String) throws {
+    expect(Toolchains.repinned(text.utf8Bytes(), "1.2.3") == pinned)
+    try withTemporaryDirectory({ directory in
+        let file = Path.join(directory, Toolchains.pinFile)
+        try File.write(file, text)
+        _ = try Toolchains.writePin(directory, "1.2.3")
+        expect(try File.read(file) == pinned)
+        expect((try Toolchains.pin(directory))?.version == "1.2.3")
     })
 }

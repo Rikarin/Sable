@@ -48,7 +48,9 @@ fn parse(src: String) -> Ast.Module {
 A growable array given to `alloc` keeps its elements in the region's memory,
 grown there and freed with it; a copy of it kept past the region is moved
 to the heap as the region ends, and one written to is copied there, as any
-copy-on-write array's is.
+copy-on-write array's is. A value in a region is at a multiple of 16, as one
+in the heap is, also where its type's alignment is more (a `SIMD<F64, 8>`'s
+is 64).
 
 Values allocated in a region are referenced with `&` references whose **root is
 inferred** — see §2.4. A region reference may not outlive its region, and the
@@ -173,8 +175,11 @@ ARC follows Swift closely, because Swift's design is correct and well-trodden.
 
 `deinit` runs at the moment the last strong reference goes away. This is a
 feature, not an implementation detail — it is why `defer`-free RAII works and
-why file handles close when you expect. Release order within a deinit is
-field-declaration order, reversed.
+why file handles close when you expect. A class's fields are released after its
+`deinit` has run, in the reverse of the order they are declared in, and so are
+the locals of a block as it ends. The parts of a value, a struct's fields (after
+its `deinit`, where it is `@noncopy` and has one), a tuple's and an array's
+elements, are released in order.
 
 What an object's fields hold goes with it, and what those hold in turn. Past 64
 objects let go of so inside one another, the rest wait until those are gone,
@@ -269,9 +274,8 @@ ARC leaks cycles. Sable does three things about it:
    tests (`tests/lib/<Module>`) pass under `SABLE_CHECK_LEAKS=1 sable test`,
    and a leak one finds is fixed, or its test marked with why.
    There is no `sable check --leaks`:
-   the check is of a run, not of the source. No background collector ships in
-   release builds; optional cycle collection is a library (`Sable.Collections.Cycles`)
-   for programs that genuinely need it.
+   the check is of a run, not of the source. Nothing collects cycles as a
+   program runs, neither the runtime nor a library.
 
 ### ARC elimination — the part that matters
 
@@ -471,11 +475,14 @@ as `File`, is refused where it is given (S3204).
 `move s.field`, of a local struct or a `consuming` parameter's (with no
 deinit), or a stored field inside one, takes that field out where the local
 holds it: the field is dead until written again, and so is the whole local,
-while its other fields stay usable and go with it. A `match move e` whose arm
-binds a case's whole payload, with no guard, takes the payload: neither
-copies. One that binds the whole of a `@noncopy` value, `case let f`, has the
-value itself. A `where` on an arm that takes one is asked while the value is
-only lent to its names: they have it once the `where` holds.
+while its other fields stay usable and go with it. The field's type has to be
+one that may be copied: a `@noncopy` field stays where it is, and the whole
+struct is moved (S3059). An element of a tuple is taken whatever its type. A
+`match move e` whose arm binds a case's whole payload, with no guard, takes
+the payload: neither copies. One that binds the whole of a `@noncopy` value,
+`case let f`, has the value itself. A `where` on an arm that takes one is
+asked while the value is only lent to its names: they have it once the `where`
+holds.
 
 ### `consuming`, `inout` and `T&` parameters
 
@@ -703,8 +710,9 @@ In Rust this needs `<'a>` on both parameters and the return. In Sable, the
 return's root is inferred as `{a, b}` — the *join* of the two parameter roots —
 and the caller checks that the result does not outlive either argument. No
 annotation is written, and no annotation is inferred into the signature either:
-the **root set is part of the function's serialized interface**, computed by the
-compiler and displayed by `sable doc`, but not written by hand.
+the **root set is computed by the compiler**, from the body, and never written by
+hand. A build keeps it for the packages that call the function (docs/05 §5.4);
+`sable doc` does not show it.
 
 ### The rules
 
@@ -1225,31 +1233,43 @@ as Swift's `Array` is, not a Tier 2 object.
 
 ```sable
 @reflectable
-class Scene {                        // Tier 2: identity, observers, reflection
-    private var entities: Entity[] // Tier 0 inline array of Tier 0 structs
-    private let frameArena: region    // Tier 1, reset every frame
+final class Scene {                  // Tier 2: identity, observers, reflection
+    private var entities: Entity[] = []                      // Tier 0 structs, inline
+    private let frames = FrameAllocator(framesInFlight: 1)   // Tier 1, reset every frame
 
     fn update(dt: F32) {
-        frameArena.reset()                       // one store
-        region frame = frameArena {
-            let visible = frame.alloc(Entity&[]())   // refs rooted in 'frame'
-            cull(entities, into: visible)             // no allocation, no ARC
-            for e in visible { e.step(dt) }           // borrowed, zero retains
-        }                                             // released, one store
+        let frame = frames.beginFrame()       // the memory of the frame before, again
+        let visible = frame.alloc(Int[]())    // an Int[]&, rooted in 'frame'
+        cull(entities, into: &visible)        // the array is lent, not counted
+        for i in visible {
+            entities[i].step(dt)              // changed where it is
+        }
     }
 }
 
-@inline_layout
-struct Entity {                      // Tier 0: 48 bytes, no header, no count
-    transform: Mat4x3
-    flags:     EntityFlags
-    name:      U8[..24]
+fn cull(_ entities: Entity[], into visible: inout Int[]) {
+    for i in 0..<entities.count where entities[i].isVisible {
+        visible.append(i)
+    }
+}
+
+struct Entity {                      // Tier 0: 56 bytes, no header, no count
+    var position: F32[2]
+    var velocity: F32[2]
+    var isVisible: Bool
+    var name: U8[..24]
+
+    mutating fn step(_ dt: F32) {
+        position[0] += velocity[0] * dt
+        position[1] += velocity[1] * dt
+    }
 }
 ```
 
-The `Scene` pays for ARC once, at the top. Everything below it is bytes. The
-per-frame working set is one bump pointer. And `Scene` is `@reflectable`, so a
-level editor can enumerate it, bind to it, and serialize it.
+The `Scene` pays for ARC once, at the top. Everything below it is bytes in one
+array, which `cull` is lent. The per-frame working set is one bump pointer.
+And `Scene` is `@reflectable`, so a level editor can enumerate it, bind to it,
+and serialize it.
 
 That layering — **ARC at the boundaries, values in the interior, regions for
 the churn** — is the idiom the language is designed to make natural.

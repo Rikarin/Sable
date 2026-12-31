@@ -77,6 +77,24 @@ static void standard_input_start(void) {
     mutex_init(&standard_input.lock);
 }
 
+// Set in a session's process whose entries have an empty input in place of
+// the session's own (session.c): the first of them that reads it is told so,
+// as nothing else tells it from an input that has ended.
+static bool standard_input_replaced;
+
+// 'input_read', the lock held.
+static int64_t standard_input_more(void *into, int64_t most, FileError *error) {
+    int64_t got = input_read(into, most, error);
+    if (got == 0 && most > 0 && standard_input_replaced) {
+        standard_input_replaced = false;
+        fflush(stdout);
+        fputs("sable repl: an entry's standard input is empty, as the session's own is not a terminal\n", stderr);
+        fflush(stderr);
+    }
+
+    return got;
+}
+
 // With SABLE_LINE_BUFFERED set (to anything but '0'), standard output is
 // written out as each line ends, as stdio does for a terminal, whatever it
 // is: a program on a pipe whose reader shows each line as it comes (an
@@ -100,7 +118,7 @@ static void standard_output_start(void) {
 // lock held.
 static int standard_input_byte(FileError *error) {
     if (standard_input.at == standard_input.end) {
-        int64_t got = input_read(standard_input.bytes, (int64_t)sizeof standard_input.bytes, error);
+        int64_t got = standard_input_more(standard_input.bytes, (int64_t)sizeof standard_input.bytes, error);
         if (got <= 0) {
             return got == 0 ? -1 : -2;
         }
@@ -123,7 +141,7 @@ static int64_t standard_input_read(char *into, int64_t most, FileError *error) {
         memcpy(into, standard_input.bytes + standard_input.at, (size_t)got);
         standard_input.at += got;
     } else {
-        got = input_read(into, most, error);
+        got = standard_input_more(into, most, error);
     }
 
     mutex_unlock(&standard_input.lock);

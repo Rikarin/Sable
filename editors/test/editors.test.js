@@ -478,7 +478,7 @@ test("the tree-sitter grammar has the syntax added since it was written", () => 
     walk(rules.get(name));
     return found;
   };
-  for (const rule of ["yield_statement", "async_let_statement", "lambda_expression", "closure_signature", "shorthand_parameter", "unsafe_expression",
+  for (const rule of ["yield_statement", "async_let_statement", "closure_expression", "closure_header", "shorthand_parameter", "unsafe_expression",
     "field_declaration", "import_item", "composition_type", "attributed_type", "negative_pattern", "or_pattern", "array_pattern", "range_pattern",
     "key_path_expression", "builtin_expression", "region_statement", "labeled_statement", "format_specifier"]) {
     assert.ok(rules.has(rule), `${rule} is a rule`);

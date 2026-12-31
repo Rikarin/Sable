@@ -1,0 +1,79 @@
+module Compiler.Symbols
+
+// How much the lints look at, counted: what the time they take grows with.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Syntax
+import Sable.Testing
+
+/// The unions reported with a fix, and how many nodes were walked to know
+/// what is written of them, of a program of so many unions in two files.
+fn unionsWithFixes(_ count: Int) -> (fixes: Int, walked: Int) {
+    var uses = "module M\n"
+    var declared = "module M\n"
+    for i in 0..<count {
+        declared += "union U\(i) {\n    A\n    B\n}\n"
+        uses += "fn f\(i)(_ u: U\(i), _ n: Int) -> Int => match u { case .A => n case .B => n * 2 }\n"
+    }
+
+    let compilation = Compilation([SourceFile("a.sb", .parse(declared, .host)), SourceFile("b.sb", .parse(uses, .host))], .host)
+    let names = NameUses(linted: compilation.syntaxTrees)
+    let found = Lints.found(compilation, .default, compilation.syntaxTrees, names, stop: none)
+    let fixes = found.filter { $0.diagnostic.code == .LNT_UnionWithoutPayload && !$0.diagnostic.fixes.isEmpty }
+    return (fixes: fixes.count, walked: names.fileUnionTexts.values.reduce(0) { $0 + $1.walked })
+}
+
+// 400 took 6.8 s: each walked every file of its own (#2705).
+@test
+fn theFilesAreWalkedOnceForAllUnions() {
+    let few = unionsWithFixes(10)
+    let many = unionsWithFixes(40)
+    expect(few.fixes == 10 && many.fixes == 40, "\(few.fixes) \(many.fixes)")
+    expect(few.walked > 0 && many.walked == few.walked * 4, "\(few.walked) \(many.walked)")
+}
+
+/// The lints run over a file, by what is said to be timed, and what they
+/// report.
+fn ran(_ text: String, _ configuration: LintConfiguration) -> (lints: Set<String>, reported: String[]) {
+    let compilation = Compilation([SourceFile("m.sb", .parse(text, .host))], .host)
+    let phases: Mutex<Set<String>> = Mutex(Set())
+    compilation.phaseSink = { (phase, _, _) in
+        if phase.hasPrefix("lint: ") {
+            _ = phases.withLock({ $0.insert(phase.slice(from: 6, to: phase.count)) })
+        }
+    }
+
+    let found = Lints.run(compilation, configuration)
+    return (lints: phases.withLock({ $0 }), reported: found.map { $0.message })
+}
+
+// '--allow redundant_types' saved nothing of its 30 s (#2707).
+@test
+fn aLintSetToAllowIsNotRun() {
+    let text = "module M\npublic fn f(_ o: Int?) -> Int {\n    let n: Int = 1\n    return n + o!\n}\n"
+    let configuration = require(LintConfiguration.default.with("redundant_types", .Allow))
+    let quiet = ran(text, configuration)
+    expect(quiet.reported == [], "\(quiet.reported)")
+    // The others that are off by default are not run either.
+    let on = Lints.all.filter { $0.defaultLevel != .Allow }
+    expect(quiet.lints.count == on.count - 1, "\(quiet.lints)")
+    for name in ["redundant_types", "force_unwrap", "force_try", "force_cast"] {
+        expect(!quiet.lints.contains(name), name)
+    }
+}
+
+@test(arguments: [
+    (before: "// sable:warn-file redundant_types\nmodule M\n", around: "", beside: ""),
+    (before: "module M\n", around: "// sable:warn redundant_types\n", beside: ""),
+    (before: "module M\n", around: "", beside: " // sable:deny unused_local, redundant_types: as it says"),
+])
+fn aCommentTurnsOnALintThatIsSetToAllow(before: String, around: String, beside: String) {
+    let text = "\(before)\(around)public fn f() -> Int {\n    let n: Int = 1\(beside)\n    return n\n}\n"
+    let configuration = require(LintConfiguration.default.with("redundant_types", .Allow))
+    let found = ran(text, configuration)
+    expect(found.lints.contains("redundant_types"))
+    expect(!found.lints.contains("force_unwrap"))
+    expect(found.reported.count == 1, "\(found.reported)")
+}

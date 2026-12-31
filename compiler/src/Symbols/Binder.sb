@@ -1,7 +1,7 @@
 module Compiler.Symbols
 
-// src/Sable.Symbols/Binder.cs: binds statements and expressions, resolving
-// every name to a symbol and every expression to a type.
+// Binds statements and expressions, resolving every name to a symbol and every
+// expression to a type.
 //
 // Scopes are a stack of name tables rather than a chain of binder objects:
 // here they only carry names. Lookup order for a bare name: locals
@@ -14,8 +14,8 @@ import Sable.Collections
 import Sable.Generators
 import Sable.Syntax
 
-/// One scope's names, in the order declared: a block's locals are its
-/// table's, in that order (the C#'s Dictionary iterates so).
+/// One scope's names, in the order declared: a block's locals are its table's,
+/// in that order.
 final class NameScope {
     var names: String[] = []
     var symbols: Symbol[] = []
@@ -100,9 +100,9 @@ public final class Binder {
     /// outside its own body, or a reference that is kept may. Such a body
     /// can run wherever unknown code does, a call, a getter, a 'deinit', so
     /// that ends whatever a test established about them: after
-    /// 'let clear = () => { p = none }', 'if p != none { clear(); p.x }' must
+    /// 'let clear = { p = none }', 'if p != none { clear(); p.x }' must
     /// not read 'p' as narrowed (BinderNarrowingWrites.sb). A list searched
-    /// with '===' (the C#'s HashSet).
+    /// with '==='.
     var writtenByNestedBodies: Symbol[] = []
 
     /// The body being bound, the outermost, and every use in it that may
@@ -214,8 +214,8 @@ public final class Binder {
     /// Why the last candidate 'score' looked at was rejected.
     var rejection: String? = none
 
-    /// The types calls open their 'Type' arguments as, one for each
-    /// argument and type parameter (the C#'s _openedTypes).
+    /// The types calls open their 'Type' arguments as, one for each argument
+    /// and type parameter.
     var openedTypes: OpenedTypeEntry[] = []
 
     // Operators
@@ -254,8 +254,8 @@ public final class Binder {
     /// 'await' around it began, as 'threwInTry' is for 'try' (S3242).
     var suspendedInAwait: Bool = false
 
-    /// The expressions an assignment being bound writes through: its
-    /// target, and what that is a part of (the C#'s HashSet).
+    /// The expressions an assignment being bound writes through: its target,
+    /// and what that is a part of.
     var assignedSpine: SyntaxNode[] = []
 
     /// The expressions an '&' being bound passes inout: its operand, and
@@ -301,6 +301,10 @@ public final class Binder {
     /// The labels of the loops around, innermost last.
     var loopLabels: String[] = []
 
+    /// The labels of the loops around the closures and local functions the
+    /// statement is in, which no jump of theirs reaches (#2552).
+    var loopLabelsOutside: String[] = []
+
     /// The labels around of what is no loop, each reported where it is.
     var refusedLabels: String[] = []
 
@@ -334,9 +338,8 @@ public final class Binder {
 
     // Literals
 
-    /// The array literals among a call's arguments, until each is bound:
-    /// what their elements are may be for the parameter to say (the C#'s
-    /// HashSet).
+    /// The array literals among a call's arguments, until each is bound: what
+    /// their elements are may be for the parameter to say.
     var arrayArguments: SyntaxNode[] = []
 
     // Effects
@@ -388,8 +391,7 @@ public final class Binder {
     var iterating: ForStatementSyntax? = none
 
     /// The throwing closures a 'rethrows' body is allowed to throw through:
-    /// its own parameters, and the locals that hold one (the C#'s HashSet,
-    /// searched with '===').
+    /// its own parameters, and the locals that hold one.
     var rethrowSources: Symbol[] = []
 
     /// The errors of the 'catch'es whose 'do' threw only what a rethrow
@@ -1059,7 +1061,7 @@ public final class Binder {
     // -----------------------------------------------------------------------
 
     /// An attribute of the program's own, bound as a call to its type's
-    /// initializer (Binder.BindAttribute).
+    /// initializer (Binder.bindAttribute).
     public fn bindAttribute(_ attribute: AttributeSyntax, _ type: NamedTypeSymbol) -> BoundExpression {
         steps = 0
         budgetSpent = false
@@ -1119,7 +1121,7 @@ public final class Binder {
     }
 
     /// Records the scope as it is on entering a node that holds the
-    /// capture position (CaptureScope).
+    /// capture position (captureScope).
     fn captureScope(_ node: SyntaxNode) {
         if capturePosition >= 0 {
             captureScopeAt(node.span)
@@ -1593,6 +1595,9 @@ public final class Binder {
         // walked or built, mostly to references that only read: it reads.
         if let value = initializer, type is ReferenceTypeSymbol {
             local.isWritableReference = BoundExpression.isWritableReference(value) && !(local.isMutable && BoundExpression.isRegionAllocation(value))
+            if local.isWritableReference {
+                noteWrittenThrough(value)
+            }
         }
 
         declare(local.name, local)
@@ -1850,8 +1855,12 @@ public final class Binder {
     /// "References that write"), so it returns only a reference that writes:
     /// one it was lent to read, or to a 'let', would be changed (#2539).
     fn checkReturnedReference(_ value: BoundExpression, _ syntax: SyntaxNode) {
-        guard value.type is ReferenceTypeSymbol, let function = containingSymbol as? FunctionSymbol, function.isMutating, function.functionKind == .Ordinary,
-            !BoundExpression.isWritableReference(value) else {
+        guard value.type is ReferenceTypeSymbol, let function = containingSymbol as? FunctionSymbol, function.isMutating, function.functionKind == .Ordinary else {
+            return
+        }
+
+        if BoundExpression.isWritableReference(value) {
+            noteWrittenThrough(value)
             return
         }
 
@@ -2157,10 +2166,6 @@ public final class Binder {
             return makeFromExpression(bindExpressionCore(expression, function), wanted)
         }
 
-        if let closure = ClosureExpressionSyntax.cast(node) {
-            return bindArrowClosure(closure, expectedType)
-        }
-
         if let brace = BraceClosureExpressionSyntax.cast(node) {
             return bindBraceClosure(brace, expectedType)
         }
@@ -2452,6 +2457,30 @@ public final class Binder {
             return expression
         }
 
+        // A string literal is its UTF-8 bytes where those are wanted (#2662).
+        if kind == .LiteralTyping, let literal = expression as? BoundLiteral, let array = target as? ArrayTypeSymbol, let value = literal.value, case .Token(let token) = value, case .Text(let text) = token {
+            let bytes = U8[](text.utf8)
+            guard holds(array, bytes.count, "and this literal is \(Binder.plural(bytes.count, "byte")) of UTF-8", syntax) else {
+                return BoundError(syntax, [expression])
+            }
+
+            let made = BoundArray(syntax, array, bytes: bytes)
+            if syntax == expression.syntax {
+                bound[syntax] = made
+            }
+
+            return made
+        }
+
+        // What '#embed' gives has as many elements as there are bytes, or
+        // files (#2431).
+        if kind == .LiteralTyping, let embedded = expression as? BoundArray, BuiltinExpressionSyntax.cast(embedded.syntax) != none, let array = target as? ArrayTypeSymbol {
+            let count = embedded.bytes?.count ?? embedded.elements.count
+            guard holds(array, count, "and what is embedded has \(count)", syntax) else {
+                return BoundError(syntax, [expression])
+            }
+        }
+
         // A function where one of a type it is a subtype of is wanted: a
         // closure that converts what goes in and out.
         if kind == .Upcast, let thunk = convertFunction(expression, target, syntax) {
@@ -2529,6 +2558,22 @@ public final class Binder {
         return converted
     }
 
+    /// Whether an array of its type can hold as many elements as a literal
+    /// has, S3004 where it cannot: a 'T[k]' holds k, a 'T[..k]' at most k.
+    /// 'has' says how many the literal has.
+    fn holds(_ array: ArrayTypeSymbol, _ count: Int, _ has: String, _ syntax: SyntaxNode) -> Bool {
+        guard let capacity = array.capacity else {
+            return true
+        }
+
+        if array.arrayKind == .Fixed ? count == Int(capacity) : count <= Int(capacity) {
+            return true
+        }
+
+        error(.ERR_TypeMismatch, syntax.span, "'\(array.toDisplayString())' holds \(array.arrayKind == .Fixed ? "exactly" : "at most") \(Binder.plural(Int(capacity), "element")), \(has)")
+        return false
+    }
+
     /// For a message that a value is of no one type of a union: the several
     /// of them it derives from, or nothing.
     fn severalBases(_ source: TypeSymbol, _ target: TypeSymbol) -> String {
@@ -2544,8 +2589,7 @@ public final class Binder {
         return ": it is \(bases.map({ "'\(joined.shown($0))'".withArticle() }).joined(separator: " and ")), so say which with 'as'"
     }
 
-    /// An array literal's element as written: the literal a conversion
-    /// wraps (the C#'s local 'Written').
+    /// An array literal's element as written: the literal a conversion wraps.
     static fn writtenElement(_ element: BoundExpression) -> BoundExpression {
         if let conversion = element as? BoundConversion, let literal = conversion.operand as? BoundLiteral {
             return literal

@@ -1,40 +1,34 @@
 module Compiler.SIL
 
-// src/Sable.SIL/SilInterpreter.cs: the SIL interpreter, which runs SIL
-// directly — what compile-time evaluation computes constants and runs
-// 'comptime' blocks with (SilGenConstants.sb). Its parts are in
-// SilInterpreter*.sb, one for each of the C#'s partial files.
+// The SIL interpreter, which runs SIL directly — what compile-time evaluation
+// computes constants and runs 'comptime' blocks with (SilGenConstants.sb). Its
+// parts are in SilInterpreter*.sb.
 //
-// A value is a '(any Any)?' (AnyValue), as the C#'s is an 'object?': an Int
-// for a C# 'long' (every integer type but U64, UInt, I128 and U128), a U64
-// for a 'ulong' (U64 and UInt), an I128 and a U128 for 'Int128' and
-// 'UInt128', an F64, F32, F16 or BF16 for 'double', 'float', 'Half' and
-// 'BFloat16', a Char for a 'Rune', a Bool; an 'AnyValue[]' for the C#'s
-// 'object?[]', a struct's or a tuple's parts; a String for a function's
-// name; and the classes and structs below for the C#'s records. The C#'s
-// BigInteger is Sable.Math's BigInt.
+// A value is a '(any Any)?' (AnyValue): an Int for every integer type but U64,
+// UInt, I128 and U128, a U64 for U64 and UInt, an I128 and a U128, an F64,
+// F32, F16 or BF16, a Char, a Bool; an 'AnyValue[]' for a struct's or a
+// tuple's parts; a String for a function's name; and the classes and structs
+// below. A whole number of any width is Sable.Math's BigInt.
 //
-// The C#'s exceptions are SilTrap, which every function that can trap
-// throws ('throws(SilTrap)'); its try/finally is a 'defer'. Its interface
-// IReference is an abstract class here, StorageReference, so that two
-// addresses compare by identity (StorageOf's paths). Its ReferenceEquals is
-// '===', and its Equals of two values 'SilInterpreter.same'.
+// A trap is a SilTrap, which every function that can trap throws
+// ('throws(SilTrap)'). An address is an abstract class, StorageReference, so
+// that two of them compare by identity ('storageOf''s paths). Two objects are
+// compared with '===', and two values with 'SilInterpreter.same'.
 //
 // Run's 'ref current' is a field of the frame (InterpretedFrame).
 //
-// Renamed from the C#, for keywords: the module is 'silModule'; a Field's
-// Index and an instruction's Field are 'index' and 'fieldIndex'; an
-// EnumValue's and an EnumPayload's Case 'caseIndex'.
+// Named so for keywords: the module is 'silModule'; a field's index and an
+// instruction's field are 'index' and 'fieldIndex'; an EnumValue's and an
+// EnumPayload's case 'caseIndex'.
 //
 // A Sable extension holds no stored property, so the state of every partial
 // (tasks, threads, files, the file system, processes, the network) is
 // declared here, in the class, each group under the partial's name.
 //
-// What the C# reaches through .NET or the C library (files, directories,
-// the environment, the machine, the clocks, processes, sockets) the port
-// reaches through Sable.IO and Sable.Core's Runtime calls, the native
-// runtime's own (runtime/*.c). Where that differs from the C#, the partial
-// says so in its header, and what is missing is marked TODO(#496).
+// The system (files, directories, the environment, the machine, the clocks,
+// processes, sockets) is reached through Sable.IO and Sable.Core's Runtime
+// calls, the native runtime's own (runtime/*.c). What is missing is marked
+// TODO(#496).
 
 import Sable.Collections
 import Sable.Concurrency
@@ -43,7 +37,7 @@ import Sable.Interop
 import Sable.Math
 import Sable.Text
 
-/// A value, as the interpreter holds it: the C#'s 'object?'.
+/// A value, as the interpreter holds it.
 public alias AnyValue = (any Any)?
 
 /// An access in progress: where, whether it is a change, and whether it is a
@@ -54,14 +48,45 @@ struct InterpretedAccess {
     let waits: Bool
 }
 
+/// What stopped a program: asked, never read from the message, which may be
+/// the program's own words.
+public enum SilTrapKind {
+    /// A trap of the program's: its own message, a check that failed, or what
+    /// the interpreter has not.
+    Program
+
+    /// A number that does not fit its type, or a division by zero.
+    Arithmetic
+
+    /// Code run while compiling asked the system for something.
+    Asked
+
+    /// Code run while compiling printed.
+    Printed
+
+    /// The steps the interpreter was given are used up.
+    Steps
+
+    /// The memory it was given is.
+    Memory
+}
+
 /// A program stopped where the language says it must: overflow, division by
 /// zero, unreachable code. 'message' is why, as the native program says it
 /// after 'fatal error: '. 'located' is false for a trap with no place in the
 /// source — calls nested too deeply, an object kept alive by its deinit,
-/// every task waiting — which the native program reports without one too.
+/// every task waiting — which the native program reports without one too. The
+/// limits of the interpreter's own ('isLimit') are no trap of the program's.
 public final class SilTrap {
     public let message: String
     let located: Bool
+
+    /// What stopped the program: a limit of the interpreter's is said by
+    /// whoever set it.
+    public let kind: SilTrapKind
+
+    /// Whether the interpreter's own limit did, wherever the program was.
+    var isLimit: Bool => kind == .Steps || kind == .Memory
 
     /// Where it happened, as 'file:line:column': the instruction that
     /// trapped, when it has a place.
@@ -86,10 +111,15 @@ public final class SilTrap {
     /// A trap in the panic hook, as it ran with this one.
     public var hookTrap: SilTrap? = none
 
-    public init(_ message: String, located: Bool = true) {
+    public init(_ message: String, located: Bool = true, kind: SilTrapKind = .Program) {
         self.message = message
         self.located = located
+        self.kind = kind
     }
+
+    /// The steps the interpreter was given are used up, or the memory.
+    static var stepsUsedUp: SilTrap => SilTrap("step limit reached", located: false, kind: .Steps)
+    static var memoryUsedUp: SilTrap => SilTrap("memory limit reached", located: false, kind: .Memory)
 
     /// What the native program writes to standard error as it stops: the
     /// message, and the place on the next line — unless the panic hook said
@@ -211,7 +241,7 @@ public final class SilInterpreter {
 
         /// The objects '@immortal' globals hold: never released, and what
         /// they keep alive no leak.
-        var immortal: (type: SilType, object: Counted)[] = []
+        var immortal: Counted[] = []
 
         /// The last address given to an object, 0 before the first
         /// (SilInterpreterBytes.sb).
@@ -258,6 +288,9 @@ public final class SilInterpreter {
     /// pipe left open included.
     public var readInput: (() -> U8[])? = none
 
+    /// The same once it was read, to read it again after a seek.
+    var inputSource: (() -> U8[])? = none
+
     /// The program's arguments, after its own name.
     public var arguments: String[] = []
 
@@ -301,9 +334,26 @@ public final class SilInterpreter {
                 return state.live.count
             }
 
+            // What they hold, and what that holds, strongly.
             var reached = Set<Counted>()
-            for (type, immortal) in state.immortal {
-                SilInterpreter.reach(type, immortal, &reached, root: true)
+            var next = state.immortal
+            while let holder = next.popLast() {
+                var held: Counted[] = []
+                if let instance = holder as? HeapObject {
+                    for i in 0..<instance.fields.count {
+                        SilInterpreter.heldDirectly(instance.type.fields[i].type, instance.fields[i], &held)
+                    }
+                } else if let array = holder as? HeapArray {
+                    for element in array.elements {
+                        SilInterpreter.heldDirectly(array.type.element, element, &held)
+                    }
+                }
+
+                for counted in held {
+                    if reached.insert(counted) {
+                        next.append(counted)
+                    }
+                }
             }
 
             var count = 0
@@ -317,107 +367,16 @@ public final class SilInterpreter {
         }
     }
 
-    /// Every counted object a value holds, and those they hold, strongly.
-    static fn reach(_ type: SilType, _ value: AnyValue, _ reached: inout Set<Counted>, root: Bool = false) {
-        guard let value = value else {
-            return
-        }
-
-        if type.isTrivial || type is WeakStorageType || type is UnownedStorageType {
-            return
-        }
-
-        if type is ThickFunctionType, let closure = value as? ClosureValue {
-            SilInterpreter.reach(.object, closure.context, &reached)
-            return
-        }
-
-        if let counted = value as? Counted {
-            if !root && !reached.insert(counted) {
-                return
-            }
-
-            if let instance = counted as? HeapObject {
-                for i in 0..<instance.fields.count {
-                    SilInterpreter.reach(instance.type.fields[i].type, instance.fields[i], &reached)
-                }
-            } else if let array = counted as? HeapArray {
-                for element in array.elements {
-                    SilInterpreter.reach(array.type.element, element, &reached)
-                }
-            }
-
-            return
-        }
-
-        if let structType = type as? StructType, let fields = value as? AnyValue[] {
-            for i in 0..<fields.count {
-                SilInterpreter.reach(structType.fields[i].type, fields[i], &reached)
-            }
-
-            return
-        }
-
-        if let tuple = type as? TupleType, let elements = value as? AnyValue[] {
-            for i in 0..<elements.count {
-                SilInterpreter.reach(tuple.elements[i], elements[i], &reached)
-            }
-
-            return
-        }
-
-        if let enumType = type as? EnumType, let enumValue = value as? EnumValue {
-            if let payload = enumType.cases[enumValue.caseIndex].payload {
-                SilInterpreter.reach(payload, enumValue.payload, &reached)
-            }
-        }
-    }
-
     /// '@immortal': each object the value holds is made immortal, its count
     /// never touched again, and no longer one of the live objects.
     fn makeImmortal(_ type: SilType, _ value: AnyValue) throws(SilTrap) {
-        guard let value = value else {
-            return
-        }
-
-        if type.isTrivial || type is WeakStorageType || type is UnownedStorageType {
-            return
-        }
-
-        if type is ThickFunctionType, let closure = value as? ClosureValue {
-            try makeImmortal(.object, closure.context)
-            return
-        }
-
-        if let counted = value as? Counted {
+        var held: Counted[] = []
+        SilInterpreter.heldDirectly(type, value, &held)
+        for counted in held {
             if !(try SilInterpreter.alive(counted)).immortal {
                 counted.makeImmortal()
                 state.live.remove(counted)
-                state.immortal.append((type: type, object: counted))
-            }
-
-            return
-        }
-
-        if let structType = type as? StructType, let fields = value as? AnyValue[] {
-            for i in 0..<fields.count {
-                try makeImmortal(structType.fields[i].type, fields[i])
-            }
-
-            return
-        }
-
-        if let tuple = type as? TupleType, let elements = value as? AnyValue[] {
-            for i in 0..<elements.count {
-                try makeImmortal(tuple.elements[i], elements[i])
-            }
-
-            return
-        }
-
-        if let enumType = type as? EnumType, let enumValue = value as? EnumValue {
-            if let payload = enumType.cases[enumValue.caseIndex].payload {
-                try makeImmortal(payload, enumValue.payload)
+                state.immortal.append(counted)
             }
         }
     }
@@ -432,21 +391,72 @@ public final class SilInterpreter {
     /// How many values were put in memory one at a time to be lent by address, for a test to count.
     var valuesLent: Int = 0
 
-    // What the program set and removed in its environment (a removal is
-    // none): over the process's, never written to it.
-    var environment: Dictionary<String, String?> = [:]
+    /// What the program set and removed in its environment (a removal has no
+    /// value), by 'variableKey': over the process's, never written to it.
+    var environment: Dictionary<String, (name: String, value: String?)> = [:]
+
+    /// What the system knows a variable by: its name, on Windows in any case.
+    static fn variableKey(_ name: String) -> String {
+        #if os(windows)
+        let key = TextBuilder()
+        for c in name {
+            key.append(c.simpleUppercase)
+        }
+
+        return key.build()
+        #else
+        return name
+        #endif
+    }
 
     /// An environment variable as the program sees it: its own writes first.
     fn variableOf(_ name: String) -> String? {
-        if let own = environment[name] {
-            return own
+        if let own = environment[SilInterpreter.variableKey(name)] {
+            return own.value
         }
 
         if let within = sandbox {
-            return within.environment(name)
+            return within.environment(SilInterpreter.spelled(name, among: within.environmentNames))
         }
 
         return Environment.variable(name)
+    }
+
+    /// The name of those given that the system takes for this one, or this.
+    static fn spelled(_ name: String, among names: String[]) -> String {
+        #if os(windows)
+        let key = SilInterpreter.variableKey(name)
+        return names.first(where: { SilInterpreter.variableKey($0) == key }) ?? name
+        #else
+        return name
+        #endif
+    }
+
+    /// A variable set, or removed with no value. One that is there keeps the
+    /// name it has, as the system keeps it.
+    fn setVariable(_ name: String, _ value: String?) {
+        let key = SilInterpreter.variableKey(name)
+        var kept = name
+        if let own = environment[key] {
+            if own.value != none {
+                kept = own.name
+            }
+        } else if value != none {
+            #if os(windows)
+            var names = sandbox?.environmentNames ?? []
+            if sandbox == none {
+                for entry in Runtime.environmentEntries() {
+                    if let (variable, _) = SilInterpreter.variableIn(entry) {
+                        names.append(variable)
+                    }
+                }
+            }
+
+            kept = SilInterpreter.spelled(name, among: names)
+            #endif
+        }
+
+        environment[key] = (name: kept, value: value)
     }
 
     public var retains: Int = 0
@@ -502,12 +512,6 @@ public final class SilInterpreter {
     var keepsResult: Bool = false
     var computed: ComputedValue = .Nothing
 
-    /// What a trap for that starts with, before what was asked for.
-    public static let askedSystem: String = "asked the system for "
-
-    /// The trap of code run while compiling that prints.
-    static let printed: String = "printed while compiling"
-
     /// What a runtime call asks the system for, or does to it; none for one
     /// that only computes.
     static fn asks(_ builtin: String) -> String? {
@@ -539,10 +543,11 @@ public final class SilInterpreter {
         return none
     }
 
-    // ---- What the C#'s partial files keep, which a Sable extension cannot --
+    // ---- What the parts in other files keep: an extension holds no fields
+    // ----
 
-    // The C#'s 'ReleaseNesting' (SilInterpreter.cs): how deep last releases
-    // nest now, and the objects that wait for the outermost.
+    // How deep last releases nest now, and the objects that wait for the
+    // outermost.
     var releaseNesting: Int = 0
     var releaseDeferred: Counted[] = []
 
@@ -626,10 +631,9 @@ public final class SilInterpreter {
     var libraries: Dictionary<Int, DynamicLibrary> = [:]
     var nextLibrary: Int = 0
 
-    // SilInterpreterRaw.sb: the blocks allocated so far, by where each
-    // starts (the C#'s SortedList: 'rawStarts' in order, 'rawBlocks' by
-    // start); where the next block may start, clear of zero, so no block is
-    // at a null pointer; the loans in progress, the latest last.
+    // SilInterpreterRaw.sb: the blocks allocated so far, by where each starts;
+    // where the next block may start, clear of zero, so no block is at a null
+    // pointer; the loans in progress, the latest last.
     var rawBlocks: Dictionary<Int, RawBlock> = [:]
     var rawStarts: Int[] = []
     var rawNext: Int = 0x1_0000
@@ -706,8 +710,19 @@ public final class SilInterpreter {
     // Tasks and groups name one another (a parent its children and each
     // child its parent, a group the task waiting on it and each task its
     // group), until each is done with: those a program left unfinished are
-    // unlinked as the interpreter goes.
+    // unlinked as the interpreter goes. So are the files it left open closed:
+    // the process may go on for long after it.
     deinit {
+        for (_, file) in openFiles {
+            _ = Runtime.fileClose(file.native)
+        }
+
+        for (_, mapping) in mappings {
+            if let through = mapping.through {
+                _ = Runtime.fileClose(through)
+            }
+        }
+
         var unfinished = [mainTask]
         for (_, task) in tasks {
             unfinished.append(task)
@@ -811,9 +826,8 @@ public final class SilInterpreter {
 // The heap
 // ===========================================================================
 
-/// A counted heap object: a string, a class instance or an array buffer.
-/// Equal only to itself, and hashed by a number of its own, as the C#'s
-/// sets of them compare by reference.
+/// A counted heap object: a string, a class instance or an array buffer. Equal
+/// only to itself, and hashed by a number of its own.
 abstract class Counted: Hashable {
     /// How many have been made: any thread may make one.
     static let made: Atomic<Int> = Atomic(0)
@@ -1105,7 +1119,7 @@ final class HeapArray: Counted {
     /// text keeps them (HeapString.lentBytes), which nothing writes there.
     var lentRaw: U8[]? = none
 
-    /// The room it has, as the C#'s List.Capacity (HeapArray.grow).
+    /// The room it has.
     var capacity: Int
 
     override var room: Int => 64 + elements.count * SilInterpreter.valueRoom
@@ -1223,6 +1237,9 @@ extension SilInterpreter {
         memory -= object.charged
         object.charged = 0
         state.live.remove(object)
+        if !mappings.isEmpty {
+            endMapping(object)
+        }
     }
 
     /// Traps where so many bytes more are past the limit: asked before one
@@ -1230,7 +1247,7 @@ extension SilInterpreter {
     fn ask(_ bytes: Int) throws(SilTrap) {
         if bytes > memoryLimit - memory {
             stepBound = -1
-            throw SilTrap("memory limit reached", located: false)
+            throw .memoryUsedUp
         }
     }
 
@@ -1657,8 +1674,7 @@ extension SilInterpreter {
 // Storage
 // ===========================================================================
 
-/// An address: something that can be read and written (the C#'s
-/// IReference).
+/// An address: something that can be read and written.
 abstract class StorageReference {
     init() { }
 
@@ -1958,7 +1974,7 @@ extension SilInterpreter {
                 i -= 1
             }
 
-            // The C#'s RemoveAt(-1) throws: an end of an access never begun.
+            // An end of an access never begun is refused.
             fatalError("access_end of an access never begun")
         }
 
@@ -2045,9 +2061,8 @@ extension SilInterpreter {
         return [address]
     }
 
-    /// The C#'s object.Equals of two values: numbers, flags and scalars by
-    /// value, strings by text, anything else — an object, an address — by
-    /// identity.
+    /// Whether two values are equal: numbers, flags and scalars by value,
+    /// strings by text, anything else — an object, an address — by identity.
     static fn same(_ a: AnyValue, _ b: AnyValue) -> Bool {
         guard let a = a else {
             return b == none
@@ -2156,11 +2171,11 @@ extension SilInterpreter {
         return false
     }
 
-    /// What the global holds, as plain values: numbers, Bools, Chars,
-    /// strings, the parts of a struct or tuple, an enum's case, an array's
-    /// elements (Nothing, for an empty one); anything else is Opaque. None
-    /// when nothing is stored there. The C#'s 'object?' it gives is a
-    /// ComputedValue here, its EnumValue and ArrayValue the cases of one.
+    /// What the global holds, as plain values: numbers, Bools, Chars, strings,
+    /// the parts of a struct or tuple, an enum's case, an array's elements
+    /// (Nothing, for an empty one); anything else is Opaque. None when nothing
+    /// is stored there. What it gives is a ComputedValue, an enum's and an
+    /// array's among its cases.
     public fn globalValue(_ name: String) -> ComputedValue? {
         guard let slot = state.globals[name] else {
             return none
@@ -2324,8 +2339,8 @@ extension SilInterpreter {
 // Running
 // ===========================================================================
 
-/// A call running: its values, and the instruction it is at — the C#'s
-/// 'ref current', which the innermost call that sees a trap reads.
+/// A call running: its values, and the instruction it is at, which the
+/// innermost call that sees a trap reads.
 final class InterpretedFrame {
     var values: Dictionary<SilValue, AnyValue> = [:]
     var current: SilInstruction? = none
@@ -2421,6 +2436,10 @@ extension SilInterpreter {
 
     fn runHere(_ target: SilFunction, _ arguments: AnyValue[]) throws(SilTrap) -> AnyValue {
         steps = 0
+        defer {
+            endPumping()
+        }
+
         var passed: AnyValue[] = []
         for argument in arguments {
             if let given = argument as? String {
@@ -2493,7 +2512,8 @@ extension SilInterpreter {
     /// hook called with the message, the place and no frames (the
     /// interpreter has none to give), and the trap's own report then left
     /// out. A trap in the hook gives the default report of the trap it was
-    /// given, and then its own.
+    /// given, and then its own; one that ends the program ends it, with
+    /// nothing said.
     fn runTrapHook(_ trap: SilTrap) {
         guard let hook = trapHook else {
             return
@@ -2513,7 +2533,13 @@ extension SilInterpreter {
             _ = try call(function, passed, 0)
             trap.hooked = true
         } catch {
-            trap.hookTrap = error
+            // The hook may end the program itself, with a status of its own.
+            if error.exits {
+                trap.exits = true
+                trap.exitStatus = error.exitStatus
+            } else {
+                trap.hookTrap = error
+            }
         }
     }
 
@@ -2583,7 +2609,7 @@ extension SilInterpreter {
         } catch {
             // The innermost call that sees it says where: the instruction
             // that trapped, as the native program's trap does.
-            if error.site == none && error.located {
+            if error.site == none && (error.located || error.isLimit) {
                 error.site = frame.current?.trapSite(function)
             }
 
@@ -2611,7 +2637,7 @@ extension SilInterpreter {
                 frame.current = instruction
                 steps += 1
                 if steps > stepBound {
-                    throw SilTrap(stepBound < 0 ? "memory limit reached" : "step limit reached", located: false)
+                    throw stepBound < 0 ? .memoryUsedUp : .stepsUsedUp
                 }
 
                 if carries {
@@ -2661,16 +2687,19 @@ extension SilInterpreter {
                         next = tryApply.normal
                         incoming = tryApply.normal.arguments.isEmpty ? [] : [result]
                     }
-                } else if let apply = instruction as? ApplyInst, describesOnce(frame.get(apply.callee)!) {
-                    frame.values[apply] = none
                 } else if let apply = instruction as? ApplyInst {
                     var passing: AnyValue[] = []
                     for argument in apply.arguments {
                         passing.append(frame.get(argument))
                     }
 
-                    let (callee, passed) = try callee(frame.get(apply.callee)!, passing)
-                    frame.values[apply] = try call(callee, passed, depth + 1)
+                    let target = frame.get(apply.callee)!
+                    if let answer = try foreignAnswer(target, passing) {
+                        frame.values[apply] = answer.value
+                    } else {
+                        let (callee, passed) = try callee(target, passing)
+                        frame.values[apply] = try call(callee, passed, depth + 1)
+                    }
                 } else if let branch = instruction as? BranchInst {
                     var passing: AnyValue[] = []
                     for operand in branch.operands {
@@ -2747,11 +2776,12 @@ extension SilInterpreter {
         } else if let builtin = instruction as? BuiltinInst {
             if builtin.operation == .Print {
                 if isCompileTime && !printsAnswer {
-                    throw SilTrap(SilInterpreter.printed)
+                    throw SilTrap("printed while compiling", kind: .Printed)
                 }
 
-                output.append(try SilInterpreter.format(frame.get(builtin.operands[0])))
-                output.append("\n")
+                let written = stream(1)
+                written.append(try SilInterpreter.format(frame.get(builtin.operands[0])))
+                written.append("\n")
                 return
             }
 
@@ -2967,7 +2997,7 @@ extension SilInterpreter {
             frame.values[enumInst] = EnumValue(enumInst.caseIndex, payload)
         } else if let condFail = instruction as? CondFailInst {
             if frame.get(condFail.condition)! as! Bool {
-                throw SilTrap(condFail.message)
+                throw SilTrap(condFail.message, kind: condFail.message == CondFailInst.overflow ? .Arithmetic : .Program)
             }
         } else if let reference = instruction as? FunctionRefInst {
             frame.values[reference] = reference.function
@@ -3028,7 +3058,7 @@ extension SilInterpreter {
         }
     }
 
-    /// An address operand: the C#'s '(IReference)Get(…)!'.
+    /// An address operand.
     static fn reference(_ value: AnyValue) -> StorageReference => value! as! StorageReference
 
     /// Where an address in a slot is once the slot's value is in the place:
@@ -3077,8 +3107,7 @@ extension SilInterpreter {
         return false
     }
 
-    /// The entry an object's weak references share: the C#'s
-    /// 'target.Side ??= new WeakEntry(target)'.
+    /// The entry an object's weak references share, made when first asked for.
     static fn sideOf(_ target: HeapObject) -> WeakEntry {
         if let side = target.side {
             return side
@@ -3089,12 +3118,13 @@ extension SilInterpreter {
         return side
     }
 
-    /// Runs the call when it is of one of the runtime's two functions
-    /// around a description that writes each object once, which
-    /// Sable.Testing calls as C's (runtime/metadata.c); false for any other.
-    fn describesOnce(_ callee: any Any) -> Bool {
+    /// What a C function the interpreter has itself gives: C's 'strlen',
+    /// which Sable.Interop counts a C string with, and the runtime's two
+    /// functions around a description that writes each object once, which
+    /// Sable.Testing calls as C's (runtime/metadata.c). None for any other.
+    fn foreignAnswer(_ callee: any Any, _ arguments: AnyValue[]) throws(SilTrap) -> Answer? {
         guard let name = callee as? String, let foreign = silModule.foreign[name] else {
-            return false
+            return none
         }
 
         match foreign.symbol {
@@ -3105,10 +3135,24 @@ extension SilInterpreter {
                     describedOnce = Set()
                 }
             }
-            default => return false
+            case "strlen" => {
+                // A pointer, or a struct of nothing else (CStr).
+                var text = arguments.first ?? none
+                while let parts = text as? AnyValue[], parts.count == 1 {
+                    text = parts[0]
+                }
+
+                guard let address = text as? Int else {
+                    return none
+                }
+
+                return Answer(SilInterpreter.narrow(I128((try cBytes(address)).count), foreign.type.result))
+            }
+
+            default => return none
         }
 
-        return true
+        return Answer(none)
     }
 
     /// What a call runs: a function by name, or a closure's code with its
@@ -3147,16 +3191,16 @@ extension SilInterpreter {
 // ===========================================================================
 
 extension SilInterpreter {
-    /// An operand that is an Int: the C#'s '(long)operands[i]!'.
+    /// An operand that is an Int.
     static fn integer(_ value: AnyValue) -> Int => value! as! Int
 
-    /// An operand that is a Bool: the C#'s '(bool)operands[i]!'.
+    /// An operand that is a Bool.
     static fn flag(_ value: AnyValue) -> Bool => value! as! Bool
 
-    /// An operand that is a Char: the C#'s '(Rune)operands[i]!'.
+    /// An operand that is a Char.
     static fn scalar(_ value: AnyValue) -> Char => value! as! Char
 
-    /// The C#'s Convert.ToInt64 of a number of any width.
+    /// A number of any width as an Int.
     static fn anyInteger(_ value: AnyValue) -> Int {
         if let unsigned = value as? U64 {
             return .truncating(unsigned)
@@ -3165,7 +3209,7 @@ extension SilInterpreter {
         return SilInterpreter.integer(value)
     }
 
-    /// A pair of a flag and a value: the C#'s 'new object?[] { ok, value }'.
+    /// A pair of a flag and a value.
     static fn pair(_ first: AnyValue, _ second: AnyValue) -> AnyValue {
         let parts = [first, second]
         return parts
@@ -3185,7 +3229,7 @@ extension SilInterpreter {
 
         let name = builtin.name
         if isCompileTime, let asked = SilInterpreter.asks(name), !(readsInput && (operation == .IoReadLine || operation == .IoSucceeded)), !(printsAnswer && operation == .ProcessorHas) {
-            throw SilTrap(SilInterpreter.askedSystem + asked)
+            throw SilTrap("asked the system for \(asked)", kind: .Asked)
         }
 
         // Lowering compile-time evaluation makes of a closure's parts
@@ -3391,12 +3435,12 @@ extension SilInterpreter {
             case .StringSplit => return try stringSplitBuiltin(operands)
 
             case .IoWrite => {
-                output.append((try text(operands[0])).value)
+                stream(1).append((try text(operands[0])).value)
                 return none
             }
 
             case .IoWriteError => {
-                errorOutput.append((try text(operands[0])).value)
+                stream(2).append((try text(operands[0])).value)
                 return none
             }
 
@@ -3916,9 +3960,8 @@ extension SilInterpreter {
     }
 }
 
-/// A result that may be none, of something that may not have one: the C#'s
-/// 'out object? result' beside a Bool, or its 'object?' that is null for
-/// "not this builtin".
+/// A result that may be none, of something that may not have one: none itself
+/// for "not this builtin".
 struct Answer {
     let value: AnyValue
 
@@ -4207,9 +4250,9 @@ extension SilInterpreter {
         return none
     }
 
-    /// How far an operation has overflowed (VersionLoops.DeferOverflow).
+    /// How far an operation has overflowed (VersionLoops.deferOverflow).
     static fn overflow(_ name: String, _ operands: AnyValue[]) throws(SilTrap) -> Answer? {
-        // The first iteration an operation overflowed in (VersionLoops.DeferOverflow).
+        // The first iteration an operation overflowed in (VersionLoops.deferOverflow).
         if name.hasPrefix("overflow_at_"), let overflowing = SilInterpreter.numberNamed(name.slice(from: 16, to: name.count)) {
             let width = SilType.integerInfo(overflowing)!.bits
             let left = try SilInterpreter.big(operands[0])
@@ -4226,7 +4269,7 @@ extension SilInterpreter {
         }
 
         // Whether an operation has overflowed so far, as a running 'or' of
-        // bits (VersionLoops.DeferOverflow), the bits the native code has: of
+        // bits (VersionLoops.deferOverflow), the bits the native code has: of
         // a sum or a difference, those whose sign says it overflowed; of a
         // product, its high half xor its low half's sign.
         if name.hasPrefix("overflowed_"), let wrappedType = SilInterpreter.numberNamed(name.slice(from: 15, to: name.count)) {
@@ -4324,7 +4367,7 @@ extension SilInterpreter {
             case .Abs => return Answer(try SilInterpreter.fit(x < 0 ? -x : x, bits, signed, type))
             case .Div, .Rem => {
                 if y == 0 {
-                    throw SilTrap("division by zero")
+                    throw SilTrap("division by zero", kind: .Arithmetic)
                 }
 
                 // The least value by -1 traps for its remainder too, whose
@@ -4356,11 +4399,10 @@ extension SilInterpreter {
         }
     }
 
-    /// A result that must fit its type: the C#'s Fit, which traps where it
-    /// does not.
+    /// A result that must fit its type: a trap where it does not.
     static fn fit(_ value: I128, _ bits: Int, _ signed: Bool, _ type: SilType) throws(SilTrap) -> AnyValue {
         if !SilInterpreter.inRange(value, bits, signed) {
-            throw SilTrap("integer overflow")
+            throw SilTrap("integer overflow", kind: .Arithmetic)
         }
 
         return SilInterpreter.narrow(value, type)
@@ -4427,7 +4469,7 @@ extension SilInterpreter {
             case .Abs => return Answer(try SilInterpreter.fitBig(x.magnitude, signed, type))
             case .Div, .Rem => {
                 if y.isZero {
-                    throw SilTrap("division by zero")
+                    throw SilTrap("division by zero", kind: .Arithmetic)
                 }
 
                 _ = try SilInterpreter.fitBig(x / y, signed, type)
@@ -4459,7 +4501,7 @@ extension SilInterpreter {
 
     static fn fitBig(_ value: BigInt, _ signed: Bool, _ type: SilType) throws(SilTrap) -> AnyValue {
         if !SilInterpreter.inRange(value, 128, signed) {
-            throw SilTrap("integer overflow")
+            throw SilTrap("integer overflow", kind: .Arithmetic)
         }
 
         return SilInterpreter.narrowBig(value, type)
@@ -4620,8 +4662,7 @@ extension SilInterpreter {
         return try SilInterpreter.convertNumber(value, from, to)
     }
 
-    /// A whole F64 below 2^128 in magnitude as a BigInt: the C#'s
-    /// 'new BigInteger(double)'.
+    /// A whole F64 below 2^128 in magnitude as a BigInt.
     static fn bigOf(_ whole: F64) -> BigInt {
         if whole < 0 {
             return -BigInt(U128(-whole))
@@ -4686,7 +4727,7 @@ extension SilInterpreter {
 extension HeapArray {
     /// Room for at least 'minimum' elements, grown as .NET's List grows: to
     /// twice what it had, or four, or the minimum if that is more. What
-    /// 'array_capacity' reads is that room, as the C#'s List.Capacity.
+    /// 'array_capacity' reads is that room.
     fn grow(_ minimum: Int) {
         var grown = capacity == 0 ? 4 : 2 * capacity
         if grown < minimum {
@@ -4723,21 +4764,10 @@ extension HeapArray {
             elements.append(value)
         }
     }
-
-    fn removeRange(_ at: Int, _ count: Int) {
-        var made: AnyValue[] = []
-        for i in 0..<elements.count {
-            if i < at || i >= at + count {
-                made.append(elements[i])
-            }
-        }
-
-        elements = made
-    }
 }
 
 extension SilInterpreter {
-    /// Elements [start, start + count) of a list of values: the C#'s GetRange.
+    /// Elements [start, start + count) of a list of values.
     static fn range(_ values: AnyValue[], _ start: Int, _ count: Int) -> AnyValue[] {
         var made: AnyValue[] = []
         for i in start..<start + count {
@@ -4924,8 +4954,7 @@ extension SilInterpreter {
         return made.build()
     }
 
-    /// The sign of the byte-wise comparison of two runs: the C#'s
-    /// Math.Sign(SequenceCompareTo).
+    /// The sign of the byte-wise comparison of two runs.
     static fn compareBytes(_ a: U8[], _ b: U8[]) -> Int {
         let shorter = a.count < b.count ? a.count : b.count
         for i in 0..<shorter {
@@ -4948,8 +4977,8 @@ extension SilInterpreter {
     }
 
     /// The scalar whose well-formed UTF-8 starts at the offset, and how many
-    /// bytes it takes: the C#'s Rune.DecodeFromUtf8, which gives U+FFFD and
-    /// the ill-formed part's length for one that is not.
+    /// bytes it takes: U+FFFD and the ill-formed part's length for one that is
+    /// not.
     static fn decodeUtf8(_ bytes: U8[], _ at: Int) -> (scalar: Char, width: Int) {
         let replacement = Char.fromCodePoint(value: 0xFFFD)!
         if at >= bytes.count {
@@ -5090,14 +5119,14 @@ extension SilInterpreter {
                 case .Mul         => return Answer(try SilInterpreter.checked(a.overflowingMul(b)))
                 case .Div => {
                     if b == 0 {
-                        throw SilTrap("division by zero")
+                        throw SilTrap("division by zero", kind: .Arithmetic)
                     }
 
                     return Answer(try SilInterpreter.checked(a.overflowingDiv(b)))
                 }
                 case .Rem => {
                     if b == 0 {
-                        throw SilTrap("division by zero")
+                        throw SilTrap("division by zero", kind: .Arithmetic)
                     }
 
                     return Answer(try SilInterpreter.checked(a.overflowingRem(b)))
@@ -5203,10 +5232,10 @@ extension SilInterpreter {
         return none
     }
 
-    /// An operation's result, or the trap its overflow is: the C#'s Wrap.
+    /// An operation's result, or the trap its overflow is.
     static fn checked(_ result: (Int, Bool)) throws(SilTrap) -> AnyValue {
         if result.1 {
-            throw SilTrap("integer overflow")
+            throw SilTrap("integer overflow", kind: .Arithmetic)
         }
 
         return result.0
@@ -5215,10 +5244,8 @@ extension SilInterpreter {
     /// A printed value, exactly as the native runtime writes it: integers in
     /// decimal, Booleans as words, and floating point with its point kept.
     ///
-    /// The C# lays out a float's shortest digits as the runtime's
-    /// 'layout_float' does (FormatDouble, FormatFloat, FormatHalf,
-    /// FormatBFloat16, Layout); here the runtime itself writes it, as the
-    /// port is a native program.
+    /// The runtime itself writes a float's shortest digits, as it does for the
+    /// native program.
     public static fn format(_ value: AnyValue) throws(SilTrap) -> String {
         guard let value = value else {
             return "?"

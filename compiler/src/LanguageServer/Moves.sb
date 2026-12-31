@@ -45,6 +45,9 @@ final class MovePlanner {
     /// The declarations seen to, by where they are.
     var opened = Set<String>()
 
+    /// The analyses of the packages that compile what moves.
+    var analyses: Analysis[] = []
+
     /// The memberwise initializers another module is to call.
     var memberwise: (analysis: Analysis, made: FunctionSymbol)[] = []
 
@@ -106,7 +109,6 @@ final class MovePlanner {
 
         // Every analysis first: one that has to be waited for starts the
         // request again.
-        var analyses: Analysis[] = []
         for key in keys {
             analyses.append(try server.analysisOf(snapshot, key))
         }
@@ -526,6 +528,89 @@ final class MovePlanner {
             }
         }
     }
+
+    /// Takes out, once the others are added, the imports that name nothing
+    /// after: in a file that moves that of its own module now, and in every
+    /// file that of a module none of whose files is left (#4442).
+    fn removeImports() {
+        // The files that change their module, by path: a package may have a
+        // copy of another's, parsed with other features.
+        var leaving = Set<String>()
+        for each in moved {
+            if let now = each.moduleName, now != LanguageServer.moduleOf(each.document) {
+                leaving.insert(LspWorkspace.fullPath(each.document.file.path))
+                removeImports(of: Set([now]), from: each.document, instead: [:])
+            }
+        }
+
+        for analysis in analyses {
+            let compiled = Set(analysis.compilation.syntaxTrees.map({ LspWorkspace.fullPath($0.path) }))
+            // Where the files of each module go; none for two places.
+            var places: Dictionary<String, String?> = [:]
+            for each in moved {
+                guard let old = LanguageServer.moduleOf(each.document), let now = each.moduleName, old != now, compiled.contains(LspWorkspace.fullPath(each.document.file.path)) else {
+                    continue
+                }
+
+                places[old] = places[old].map({ $0 == now }) ?? true ? now : (none as String?)
+            }
+
+            for tree in analysis.compilation.syntaxTrees where !leaving.contains(LspWorkspace.fullPath(tree.path)) {
+                if let name = CoreLibrary.moduleOf(tree) {
+                    places.remove(name)
+                }
+            }
+
+            if places.isEmpty {
+                continue
+            }
+
+            for document in analysis.documents {
+                removeImports(of: Set(places.keys), from: document, instead: places)
+            }
+        }
+    }
+
+    /// Takes the imports of some modules out of a file, and the blank line
+    /// after them where it has no other; in the code of its comments, which
+    /// no check reads, the module 'instead' has is imported.
+    fn removeImports(of names: Set<String>, from document: LspDocument, instead: Dictionary<String, String?>) {
+        guard let unit = CompilationUnitSyntax.cast(document.file.root) else {
+            return
+        }
+
+        let bytes = document.lines.bytes
+        let all = unit.imports.map({ $0 }).toArray()
+        let going = all.filter { names.contains($0.name.node.text.trimmed()) }
+        let examples = instead.flatMap({ (name, place) in
+            place.map({ now in
+                LanguageServer.exampleImports(document, name).map({ (span: $0, name: now) }).toArray()
+            }) ?? []
+        }).toArray()
+
+        if going.isEmpty && examples.isEmpty {
+            return
+        }
+
+        let isBare = going.count == all.count && (plan.importsAdded[LspWorkspace.keyOf(document.uri)] ?? []).isEmpty
+        let index = plan.source(document)
+        for (i, each) in going.enumerated() {
+            var end = LanguageServer.nextLineOf(bytes, each.node.span.end)
+            let next = LanguageServer.nextLineOf(bytes, end)
+            if isBare && i == going.count - 1 && TextSpan(from: end, to: next).of(document.text).trimmed().isEmpty {
+                end = next
+            }
+
+            let span = TextSpan(from: LanguageServer.lineStartOf(bytes, each.node.span.start), to: end)
+            if !plan.changes[index].contains(where: { $0.span == span }) {
+                plan.change(document, span, "")
+            }
+        }
+
+        for (span, name) in examples where !plan.changes[index].contains(where: { $0.span == span }) {
+            plan.change(document, span, name)
+        }
+    }
 }
 
 extension LanguageServer {
@@ -603,13 +688,6 @@ extension LanguageServer {
                 } else {
                     plan.insert(each.document, 0, "module \(name)\n\n")
                 }
-
-                // An import of what is its own now.
-                for importing in unit.imports where importing.name.node.text.trimmed() == name {
-                    let bytes = each.document.lines.bytes
-                    let start = LanguageServer.lineStartOf(bytes, importing.node.span.start)
-                    plan.change(each.document, TextSpan(from: start, to: LanguageServer.nextLineOf(bytes, importing.node.span.end)), "")
-                }
             }
         }
 
@@ -617,6 +695,7 @@ extension LanguageServer {
         let planner = MovePlanner(self, snapshot, plan, moved)
         try planner.run()
         planner.addImports()
+        planner.removeImports()
         if let reason = try problem(with: plan, snapshot, rewrites: false) {
             let names = moved.map { Path.fileName($0.document.file.path) }.joined(separator: ", ")
             showOnce("move", names + reason, "\(names) moved without an edit, which would leave the program wrong: \(reason)")

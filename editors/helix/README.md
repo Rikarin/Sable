@@ -7,7 +7,8 @@ runs `sable`) and its language server, `sable lsp`. Copy it into
 
 Helix sends `[language-server.sable-lsp.config]` as the server's
 initialization options: `inlayHints.enable` and `lints.enable` turn inlay hints
-and `sable check`'s lints off. Inlay hints show with `lsp.display-inlay-hints =
+and `sable check`'s lints off, and [`../README.md`](../README.md) lists the
+others. Inlay hints show with `lsp.display-inlay-hints =
 true` in Helix's `config.toml`.
 
 Helix highlights through tree-sitter, with the grammar in

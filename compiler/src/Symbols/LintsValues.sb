@@ -1,0 +1,86 @@
+module Compiler.Symbols
+
+// What a value of a type holds, as the lints ask it: an object that code
+// elsewhere may change, or a buffer that its first change copies.
+
+/// What a value has in it, through its optionals, tuples, arrays, structs and
+/// unions.
+struct ValueParts {
+    /// How many structs and unions are looked into: a generic one may hold
+    /// itself of another type without end.
+    static let most: Int = 64
+
+    /// Whether a value of a type may hold an object, or an address, by which
+    /// it changes though nothing is written to it. One whose parts are not
+    /// known, of a type parameter or a protocol, may.
+    static fn mayHoldObject(_ type: TypeSymbol, _ core: CoreTypes) -> Bool {
+        return ValueParts.holds(type) { part in
+            if core.isNumeric(part) || part.equals(core.bool) || part.equals(core.char) || part.equals(core.string) {
+                return false
+            }
+
+            // Its one field is a number, which is where something else is.
+            if let named = part as? NamedTypeSymbol, named.name == "RawPtr", CoreLibrary.isStandardLibrary(named.containingModule?.name) {
+                return true
+            }
+
+            return none
+        }
+    }
+
+    /// Whether a value of a type may share a buffer with its copies, which
+    /// the first change of one makes its own: a string, an array on the heap,
+    /// and what is made of one, as a dictionary is. An object of a class is
+    /// shared and never copied.
+    static fn mayHoldBuffer(_ type: TypeSymbol, _ core: CoreTypes) -> Bool {
+        return ValueParts.holds(type) { part in
+            if core.isNumeric(part) || part.equals(core.bool) || part.equals(core.char) || part.isReferenceType || part is FunctionTypeSymbol {
+                return false
+            }
+
+            if let array = part as? ArrayTypeSymbol {
+                return array.arrayKind == .Fixed || array.arrayKind == .Inline ? none : true
+            }
+
+            return part.equals(core.string) ? true : none
+        }
+    }
+
+    /// Whether a value of a type holds what 'answer' says it does: true or
+    /// false of a part, or none for one whose own parts are to be asked. True
+    /// of one that has none that are known.
+    static fn holds(_ type: TypeSymbol, _ answer: (TypeSymbol) -> Bool?) -> Bool {
+        var seen: NamedTypeSymbol[] = []
+        return ValueParts.holds(type, answer, &seen)
+    }
+
+    private static fn holds(_ type: TypeSymbol, _ answer: (TypeSymbol) -> Bool?, _ seen: inout NamedTypeSymbol[]) -> Bool {
+        if let known = answer(type) {
+            return known
+        }
+
+        var parts = CycleChecker.partsHeld(type)
+        if let named = type as? NamedTypeSymbol {
+            if named.typeKind == .Enum || seen.contains(where: { $0.equals(named) }) {
+                return false
+            }
+
+            if named.typeKind != .Struct && named.typeKind != .Union || seen.count == ValueParts.most {
+                return true
+            }
+
+            seen.append(named)
+            parts = CycleChecker.parts(named, strong: false)
+        } else if parts.isEmpty {
+            return true
+        }
+
+        for part in parts {
+            if ValueParts.holds(part, answer, &seen) {
+                return true
+            }
+        }
+
+        return false
+    }
+}

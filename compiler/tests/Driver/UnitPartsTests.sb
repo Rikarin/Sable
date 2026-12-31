@@ -136,6 +136,43 @@ fn aTypeChangedChangesOnlyThePartsThatNameIt() throws {
     })
 }
 
+/// A key has all that the unit declares, and says a part is another where
+/// that is. What a part kept has to be like (UnitPart.like, which
+/// SABLE_CHECK_FRONT goes by, #2994) has what the part's code names of it: a
+/// witness table where it names the type and the protocol, not another, nor a
+/// global it does not name. The shared part has every table.
+@test
+fn aPartIsLikeWhatItWasUntilWhatItNamesChanges() throws {
+    try withTemporaryDirectory({ root in
+        // useA and useB name P too.
+        let bodies = unitSil(a: "x: $Int", b: "y: $Int", unused: "z: $Int").replacing("bb0(%0 : $A):\n", with: "bb0(%0 : $A):\n  %2 = string_literal \"P\"\n").replacing("bb0(%0 : $B):\n", with: "bb0(%0 : $B):\n  %2 = string_literal \"P\"\n")
+        let unit = { (a: String, b: String, global: String) in
+            "sil_global @seen : $Int\n\(global)" + bodies.replacing("{ x: $Int }", with: "{ x: $Int } conforms(\"P\")").replacing("{ y: $Int }", with: "{ y: $Int } conforms(\"P\")")
+                + "\nsil_witness_table $A : \"P\" {\n  \"go\": @useA : $(A) -> Int\n\(a)}\n\nsil_witness_table $B : \"P\" {\n  \"go\": @useB : $(B) -> Int\n\(b)}\n"
+        }
+
+        let last = try planned(unit("", "", ""), root)
+        let kept = { (now: UnitPart[]) in
+            zip(last, now).filter({ $0.0.like == $0.1.like }).map({ $0.0.file })
+        }
+
+        let more = "  \"more\": none\n"
+        expect(kept(try planned(unit("", "", ""), root)) == ["", "a.sb", "b.sb"])
+        expect(kept(try planned(unit(more, "", ""), root)) == ["b.sb"])
+        expect(kept(try planned(unit("", more, ""), root)) == ["a.sb"])
+
+        // A table of a protocol its code does not name is not the part's.
+        let unnamed = { (text: String) in text.replacing("string_literal \"P\"", with: "string_literal \"Q\"") }
+        let quiet = try planned(unnamed(unit("", "", "")), root)
+        let added = try planned(unnamed(unit(more, "", "")), root)
+        expect(zip(quiet, added).filter({ $0.0.like == $0.1.like }).map({ $0.0.file }) == ["a.sb", "b.sb"])
+
+        let another = try planned(unit("", "", "sil_global @added : $Int\n"), root)
+        expect(kept(another).contains("a.sb") && kept(another).contains("b.sb"), "\(kept(another))")
+        expect(zip(last, another).allSatisfy({ $0.0.key != $0.1.key }))
+    })
+}
+
 /// A caller that lends an object to a function of another file leaves the
 /// object's header out where that one does not read it, but for a build with
 /// debug information: so it is keyed by whether it does (#1419).
@@ -225,5 +262,75 @@ fn aLibrarysPartsAreCompiledAsTheyAreWritten() throws {
         expect(library.exists)
         expect(library.objects.count == 3)
         expect(try File.read(library.abi) == "C\t1")
+    })
+}
+
+/// What no code can reach goes before the passes, a witness of a type whose
+/// metadata nothing names among it. A describer made after them for a type
+/// that is only handed on, '(Mark?, Int)', names that metadata again, by what
+/// the type is made of: the witness's place in its table stays empty, as in a
+/// program compiled whole, and no part names a function that none has (#6668).
+@test
+fn aPartNamesNoWitnessDroppedBeforeADescriberWasMade() throws {
+    let silModule = try SilParser.parse(
+        """
+        sil_struct Mark { n: $Int } conforms("Sable.Core.Equatable")
+        sil_enum Optional$Mark { Some($Mark), None }
+
+        sil_template_table $[@opaque(Element)] : "Sable.Core.Equatable" {
+          "==": @listsEqual : $(@opaque(Self), @opaque(Self), Metadata) -> Bool
+        }
+        sil_witness_table $Mark : "Sable.Core.Equatable" {
+          "==": @marksEqual : $(@opaque(Self), @opaque(Self), Metadata) -> Bool
+        }
+
+        sil @listsEqual : $(@opaque(Self), @opaque(Self), Metadata) -> Bool {
+        bb0(%0 : $@opaque(Self), %1 : $@opaque(Self), %2 : $Metadata):
+          %3 = builtin "witness_table_required:Sable.Core.Equatable"(%2) : $WitnessTable
+          %4 = integer_literal $Bool, 1
+          return %4
+        }
+
+        sil @marksEqual : $(@opaque(Self), @opaque(Self), Metadata) -> Bool {
+        bb0(%0 : $@opaque(Self), %1 : $@opaque(Self), %2 : $Metadata):
+          %3 = integer_literal $Bool, 1
+          return %3
+        }
+
+        sil @text : $(@opaque(T), Metadata) -> String {
+        bb0(%0 : $@opaque(T), %1 : $Metadata):
+          %2 = builtin "generic_describe"(%0, %1) : $String
+          return %2
+        }
+
+        sil @hand : $(Metadata) -> () {
+        bb0(%0 : $Metadata):
+          %1 = function_ref @text : $(@opaque(T), Metadata) -> String
+          return
+        }
+
+        sil @main : $() -> () {
+        bb0:
+          %0 = metadata $(Optional$Mark, Int)
+          %1 = function_ref @hand : $(Metadata) -> ()
+          apply %1(%0) : $()
+          return
+        }
+        """)
+    silModule.entryPoint = "main"
+    SilPassManager.removeUnreachable(silModule)
+    require(silModule.find("marksEqual") == none, "the witness is dropped")
+    try SilPassManager.run(silModule, [])
+    require(silModule.describers["(Optional$Mark, Int)"] != none, "the type has a describer")
+    require(SilPassManager.reachable(silModule)!.contains("marksEqual"), "the describer names the type's parts")
+
+    try withTemporaryDirectory({ root in
+        let context = UnitPartsContext("salt", [:], root)
+        let (parts, problem) = UnitParts.emit(silModule, context, debugDirectory: none, target: .host, optimized: false, sources: none, jobs: 1, timings: none, prepared: HarnessParts.asUnit)
+        expect(problem == none, problem ?? "")
+        expect(!parts.isEmpty)
+        for (part, ir) in parts {
+            expect(!ir!.names.contains("marksEqual"), "\(part.file): \(ir!.names)")
+        }
     })
 }

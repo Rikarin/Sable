@@ -15,6 +15,7 @@ import Compiler.CodeGen
 import Sable.Collections
 import Sable.Concurrency
 import Sable.IO
+import Sable.Process
 import Sable.Testing
 import Sable.Time
 
@@ -224,7 +225,8 @@ fn pruneRemovesWhatNoBuildUsedAndWhatAStoppedBuildLeft() throws {
         // A build stopped half-way through making an entry: its process is
         // gone (no system has one of this identifier).
         let stopped = Path.join(root, cacheKeyFor(cache, "stopped").hash)
-        let interrupted = stopped + "\(AtomicDirectory.temporaryMarker)2147483646-0123"
+        let mark = AtomicDirectory.temporaryMarker
+        let interrupted = AtomicDirectory.temporaryFor(stopped).replacing("\(mark)\(Process.id())-", with: "\(mark)2147483646-")
         try Directory.create(interrupted)
         try File.write(Path.join(interrupted, "half.o"), "half")
 
@@ -237,15 +239,24 @@ fn pruneRemovesWhatNoBuildUsedAndWhatAStoppedBuildLeft() throws {
         try Directory.create(making)
         expect(ordinalSorted(cache.unfinished()) == ordinalSorted([interrupted, old, making]))
 
+        // And one another machine or container that shares the cache is
+        // making: that no process here has its number says nothing (#2322).
+        // An older one of those is no build's any more either.
+        let foreign = stopped + "\(mark)2147483646-0123456789ab-0123"
+        try Directory.create(foreign)
+        let foreignOld = stopped + "\(mark)2147483646-0123456789ab-4567"
+        try Directory.create(foreignOld)
+        try File.setModified(foreignOld, now.adding(.days(-2)))
+
         // And a fetched package, which is the package cache's to collect.
         let fetched = Path.join(root, "numbers-1.0.0")
         try Directory.create(fetched)
 
         let removed = cache.prune(30).removed
-        expect(ordinalSorted(removed) == ordinalSorted([stale, interrupted, old]), "\(removed)")
+        expect(ordinalSorted(removed) == ordinalSorted([stale, interrupted, old, foreignOld]), "\(removed)")
         expect(Directory.exists(used))
         expect(Directory.exists(fetched))
-        expect(cache.unfinished() == [making])
+        expect(ordinalSorted(cache.unfinished()) == ordinalSorted([making, foreign]))
 
         expect(cache.clean().bytes > 0)
         expect(cache.entries().isEmpty)
@@ -342,7 +353,13 @@ fn aPrebuiltEntryIsReadAndNeverWritten() throws {
     try withTemporaryDirectory({ root in
         let prebuilt = BuildCache(joinedPath([root, "release", "cache"]), identity: "a")
         let (shipped, _) = prebuilt.getOrCreate(cacheKeyFor(prebuilt), "dev", { madeEntry($0) })
+        // Long enough ago for a use to be noted, which its stamp says (#2316).
+        let long = UtcDateTime.now().adding(.days(-40))
+        for name in try Directory.list(shipped) {
+            try File.setModified(Path.join(shipped, name), long)
+        }
 
+        let before = try stamps(of: shipped)
         let user = BuildCache(joinedPath([root, "home", "cache"]), identity: "a", prebuilt: [prebuilt.root])
         let (found, result) = user.getOrCreate(cacheKeyFor(user), "dev", { _ in
             fail("built again")
@@ -352,7 +369,26 @@ fn aPrebuiltEntryIsReadAndNeverWritten() throws {
         expect(result.succeeded)
         expect(found == shipped)
         expect(!Directory.exists(user.root))
+        user.markUsed(shipped)
+        expect(try stamps(of: shipped) == before)
+
+        // One without a stamp is not given one either.
+        try File.remove(Path.join(shipped, ".used"))
+        user.markUsed(shipped)
+        expect(!File.exists(Path.join(shipped, ".used")))
     })
+}
+
+/// A directory's files, each with when it was last written.
+fn stamps(of directory: String) throws -> String[] {
+    var names = try Directory.list(directory)
+    names.sort()
+    var stamps: String[] = []
+    for name in names {
+        stamps.append("\(name) \(try File.metadata(Path.join(directory, name)).modified)")
+    }
+
+    return stamps
 }
 
 /// The program clang names, when it names a path to one that is there.
@@ -379,7 +415,7 @@ fn theRuntimesArchiveHoldsItsObjects() throws {
     try withTemporaryDirectory({ root in
         var options = NativeOptions()
         options.optLevel = "2"
-        let lto = NativeBuild.ltoFlags(options, NativeTarget.host.platform, NativeBuild.linksBitcode)
+        let lto = NativeBuild.ltoFlags(options, NativeTarget.host.platform, NativeBuild.linksBitcodeFor(options))
         let runtime = NativeBuild.runtime(options, lto, BuildCache(root))
         expect(runtime.result.succeeded, runtime.result.output)
         var held = 0

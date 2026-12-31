@@ -430,7 +430,7 @@ Order matters; each of these is a self-contained lowering:
       its tests — `tests/programs/json.sb`, 2,100 lines: strict RFC 8259
       parsing with line/column errors and opt-in comments, trailing commas,
       duplicate-key and depth checks; compact, pretty, sorted and ASCII-only
-      printing; JSON Pointer (RFC 6901); Merge Patch (RFC 7386); comparison,
+      printing; JSON Pointer (RFC 6901); Merge Patch (RFC 7396); comparison,
       transforms and statistics. Its own suite of 237 checks passes natively
       and in the interpreter, which agree, with nothing leaked
 - [x] SIL verifier is clean on the corpus — every function in
@@ -2257,7 +2257,13 @@ wait, the caller records its state and returns, and so on up to the task.
 Every frame starts as its signature's head does — the resume function,
 the state, the result, the error — so a caller that knows only the
 signature, through a closure, a vtable or an existential, starts and polls
-any of them alike. An async function that cannot reach a point where it may
+any of them alike. The rest of a frame is laid out by each unit that
+compiles the function, once its passes have run, and two may do so
+differently: in a unit, the resume function and the drop of one that others
+may have too, an instance of a generic function say, are named by a hash of
+what they were lowered to (`$resume$<hash>`), so that a frame is run and
+dropped by what its start was made with, and units that lowered it alike
+share one (#6711). An async function that cannot reach a point where it may
 suspend, called only by name, stays an ordinary function, as do its calls,
 in a program compiled whole; a unit compiled separately keeps the async
 convention for every async function, which is all another unit can see. An
@@ -3328,7 +3334,8 @@ member at a time.
   line; it imports what it used of its old module, what used it imports the
   new one, and what is named across the two is made `public` with what its
   signature names (a struct's own initializer written out), in every member of the
-  workspace that depends on the package and in doc examples. Files moved
+  workspace that depends on the package and in doc examples. A module none
+  of whose files is left is imported nowhere after (#4442). Files moved
   together see each other as they did. Where the folder has no module, more
   than one, or the file's own, there is no edit. The `public`s are annotated,
   to be confirmed, for a client that takes annotations.
@@ -3398,7 +3405,9 @@ member at a time.
   where those are; formatting a range or on type leaves the ends of lines
   alone too, where formatting the whole document writes line feeds, as
   `sable fmt` does.
-- Inlay hints: the type of each `let`/`var` written without one; the
+- Inlay hints: the type of each name written without one, whether a
+  `let`/`var`, an `if let`, `guard let` or `while let`, a `for` or a `match`
+  case binds it, alone or in a pattern (#4449); the
   parameter an argument without a label is for, where the call takes more than
   one and the argument is not already that name; a closure's inferred
   parameter and result types; and the inferred roots — after a function's reference result, `roots(a, b)`, the
@@ -3406,8 +3415,12 @@ member at a time.
   (`SilFunction.ResultRoots`, read from a separate lowering so the server's
   compilation is not held); and on a local reference, what it refers into
   (`let q = &p` shows `roots(p)`), worked out in the front end through
-  fields, joins, other references and calls by those summaries. Lowering runs
+  fields, joins, other references and calls by those summaries: `roots()`
+  where that is only an object or static storage (#4448). Lowering runs
   only when the requested range has a function returning a reference or a `&`.
+  An editor that takes `workspace/inlayHint/refresh` is sent one when their
+  settings change, and when a change in one file led to a new analysis of
+  others that are open (#4450).
 
 The semantic model grew what an editor needs (`SemanticModel.Tooling.cs`,
 `tests/compiler/symbols/tooling.sb`): member models, which bind one
@@ -3501,18 +3514,18 @@ against a stand-in for the `vscode` module and the language client
 against the manifest, the server's command and settings, tasks, Run and
 Debug, lenses, quick fixes, debug configurations (the lldb-dap one included;
 CodeLLDB's only as far as being chosen), and the Test Explorer against a
-`sable` that prints what the real one does. The server takes
-`inlayHints.enable` and `lints.enable` as initialization options or
-configuration, which the extension sets from `sable.inlayHints.enable` and
-`sable.lints.enable`; `sable.path` and `${workspaceFolder}` are those of the
-folder a file, task or test is in. Beyond VS Code, `editors/` has Vim and Neovim (syntax,
-filetype, indentation, and `lsp/sable.lua` for Neovim 0.11), Helix
-(`languages.toml`), Emacs (`sable-mode` with Eglot) and Sublime Text (the
-TextMate grammar, generated from VS Code's), checked by
-`editors/test/editors.test.js` — in Vim itself when it is installed, which
-CI's runner has. Not yet: a tree-sitter grammar (no tree-sitter CLI here to
-generate and test one), and so Zed and highlighting in Helix; Emacs is not
-loaded in any test.
+`sable` that prints what the real one does. The server takes its settings
+(`editors/README.md`) as initialization options or configuration, which the
+extension sets from those under `sable.`; `sable.path` and
+`${workspaceFolder}` are those of the folder a file, task or test is in.
+Beyond VS Code, `editors/` has Vim and Neovim (syntax, filetype, indentation,
+and `lsp/sable.lua` for Neovim 0.11), Helix (`languages.toml`), Emacs
+(`sable-mode` with Eglot) and Sublime Text (the TextMate grammar, generated
+from VS Code's), checked by `editors/test/editors.test.js` — in Vim itself
+when it is installed, which CI's runner has. `editors/tree-sitter-sable` is a
+tree-sitter grammar, for highlighting in Helix and Neovim, whose parser is
+generated where it is used. Not yet: a Zed extension; Emacs is not loaded in
+any test.
 
 ### Formatting, docs, explain, repl and lints, as implemented
 
@@ -3638,7 +3651,9 @@ loaded in any test.
   `unused_internal` (S3315) declarations not public that no file of their
   module uses, and the cases of an enum or a union not public that nothing
   makes. `union_without_payload` (S3341, #954) reports a union none of whose
-  cases carries a value, which is an enum. Deprecated use, unknown and misplaced
+  cases carries a value, which is an enum, and `needless_getter` (S3343,
+  #6700) a getter alone written `{ get => e }` or `{ get { return e } }`,
+  which `=> e` says. Deprecated use, unknown and misplaced
   attributes are the compiler's (S3095, S3092, S3093), and a `catch` whose
   `do` throws nothing has its body reported unreachable (S6005). A lint's
   report can carry a fix (`Diagnostic.Fixes`, text edits): prefixing `_`,

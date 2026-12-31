@@ -10,6 +10,7 @@ module Main
 
 import Compiler.CodeGen
 import Sable.IO
+import Sable.Process
 import Sable.Testing
 
 let iosSimulator: NativeTarget = .of("arm64-apple-ios-simulator")
@@ -20,7 +21,6 @@ let androidPhone: NativeTarget = .of("aarch64-linux-android")
 /// LlvmBuilderTests' functionsTakeWhatTheirBuildAsksFor.)
 @test
 fn eachBuildsAsItsFamilyDoes() {
-    expect(iosSimulator.irFlags.contains("-fno-global-isel"), "\(iosSimulator.irFlags)")
     let sections = ["-ffunction-sections", "-fdata-sections"]
     expect(NativeBuild.sectionFlags(androidPhone) == sections)
     expect(NativeBuild.linkFlags(NativeOptions.of(true, false), .IOS).contains("-Wl,-dead_strip"))
@@ -67,6 +67,11 @@ fn aSysrootBringsWhatItsPlatformLinksWith() throws {
 @test
 fn anAppSaysWhatItIsAndWhereItRuns() {
     expect(DeviceRun.bundleIdentifier("/tmp/my_tool") == "dev.sable.my-tool", DeviceRun.bundleIdentifier("/tmp/my_tool"))
+    // What follows a dot is part of an executable's name (#2323).
+    expect(DeviceRun.bundleIdentifier("/tmp/tool.v1") == "dev.sable.tool.v1", DeviceRun.bundleIdentifier("/tmp/tool.v1"))
+    expect(DeviceRun.bundleIdentifier("/tmp/tool.v1.app") == "dev.sable.tool.v1", DeviceRun.bundleIdentifier("/tmp/tool.v1.app"))
+    expect(Path.fileName(DeviceRun.appPath("/tmp/tool.v1")) == "tool.v1.app", DeviceRun.appPath("/tmp/tool.v1"))
+    expect(Path.fileName(DeviceRun.appPath("/tmp/tool.v2")) == "tool.v2.app", DeviceRun.appPath("/tmp/tool.v2"))
     let plist = DeviceRun.infoPlist("tool", "dev.sable.tool", iosSimulator)
     expect(plist.contains("<key>CFBundleExecutable</key>\n\t<string>tool</string>"), plist)
     expect(plist.contains("<key>MinimumOSVersion</key>\n\t<string>17.0</string>"), plist)
@@ -75,4 +80,60 @@ fn anAppSaysWhatItIsAndWhereItRuns() {
     expect(DeviceRun.shellQuote("it's") == "'it'\\''s'")
     expect(DeviceRun.androidAbi(androidPhone) == "arm64-v8a")
     expect(DeviceRun.androidAbi(NativeTarget.of("x86_64-linux-android")) == "x86_64")
+}
+
+/// Why, and the variable that names the program, where one does (#2321).
+@test
+fn aProgramThatCannotBeStartedIsSaidWithWhy() {
+    let missing = NativeBuild.fullPath("target/no-such-wasmtime")
+    let (outcome, problem) = DeviceRun.outcome(missing, ["run"], [], true)
+    expect(outcome == none)
+    expect(problem == "could not start \(missing): no program '\(missing)' could be started", problem ?? "none")
+    expect(DeviceRun.ran(missing, []).0 == -1)
+
+    let named = DeviceRun.notStarted(missing, .PermissionDenied(program: missing), variable: { $0 == "WASMTIME" ? missing : none })
+    expect(named == "could not start \(missing), which WASMTIME names: '\(missing)' may not be run", named)
+}
+
+/// With a phone and an emulator attached, each target's program goes to the
+/// one that runs it (#2320).
+@test
+fn theDevicesAdbListsAreReadAndSaidWithWhatTheyRun() {
+    let listed = "List of devices attached\nphone\tdevice\ngone\toffline\r\nemulator-5554\tdevice\r\n\n"
+    expect(DeviceRun.readyDevices(listed) == ["phone", "emulator-5554"])
+    expect(DeviceRun.readyDevices("List of devices attached\n\n").isEmpty)
+
+    let phone = (serial: "phone", abis: ["arm64-v8a", "armeabi-v7a"])
+    let old = (serial: "old", abis: ["armeabi-v7a", "armeabi"])
+    let emulator = NativeTarget.of("x86_64-linux-android")
+    expect(DeviceRun.noDevice([phone], emulator) == "phone runs arm64-v8a, armeabi-v7a, not x86_64: build for aarch64-linux-android")
+    expect(DeviceRun.noDevice([old], androidPhone) == "old runs armeabi-v7a, armeabi, not arm64-v8a: there is no target for it")
+    let both = DeviceRun.noDevice([phone, old], emulator)
+    expect(both == "no device adb lists runs x86_64:\n  phone runs arm64-v8a, armeabi-v7a, not x86_64: build for aarch64-linux-android\n  old runs armeabi-v7a, armeabi, not x86_64: there is no target for it", both)
+    expect(DeviceRun.noDevice([], emulator).contains("needs a device or a booted emulator"))
+}
+
+/// The same asked of an adb: a script that stands in for it.
+@test(skip(if: PathStyle.native == .Windows, "Windows starts no script as a program"))
+fn aProgramForAndroidRunsOnTheFirstDeviceThatCan() throws {
+    try withTemporaryDirectory({ directory in
+        let adb = "\(directory)/adb"
+        try File.write(adb, """
+            #!/bin/sh
+            case "$*" in
+            devices) printf 'List of devices attached\\nold\\tdevice\\nphone\\tdevice\\nemulator-5554\\tdevice\\n' ;;
+            *old*) echo armeabi-v7a,armeabi ;;
+            *phone*) echo arm64-v8a,armeabi-v7a ;;
+            *) echo x86_64 ;;
+            esac
+
+            """)
+        try File.setPermissions(adb, FilePermissions(mode: 0o700))
+        let emulator = NativeTarget.of("x86_64-linux-android")
+        expect(DeviceRun.androidDevice(adb, emulator, named: "").0 == "emulator-5554")
+        expect(DeviceRun.androidDevice(adb, androidPhone, named: "").0 == "phone")
+        let (chosen, problem) = DeviceRun.androidDevice(adb, emulator, named: "phone")
+        expect(chosen == none)
+        expect(problem == "phone runs arm64-v8a, armeabi-v7a, not x86_64: build for aarch64-linux-android", problem ?? "")
+    })
 }

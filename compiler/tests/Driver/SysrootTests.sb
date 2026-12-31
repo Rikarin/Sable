@@ -9,9 +9,11 @@ module Main
 //
 //     sable test compiler/src compiler/tests
 
+import Compiler.CodeGen
 import Sable.IO
 import Sable.IO.Archives
 import Sable.IO.Compression
+import Sable.Process
 import Sable.Testing
 import Sable.Text
 
@@ -272,4 +274,46 @@ fn aLinkThatCannotBeCopiedInstallsNothing() throws {
         expect(refused.contains("could not copy \(target) to \(link.dropFirst(2))"), refused)
         expect((try Directory.list(sysroots)).isEmpty)
     }
+}
+
+/// What a stopped 'sable target add' left is removed by the next, and by
+/// 'sable target remove'; what one that runs is making is not (#2917).
+/// What a process of this machine that is gone left of 'path'.
+fn leftoverOf(_ path: String) -> String {
+    let mark = AtomicDirectory.temporaryMarker
+    return AtomicDirectory.temporaryFor(path).replacing("\(mark)\(Process.id())-", with: "\(mark)2147483646-")
+}
+
+@test
+fn whatAStoppedAddLeftIsRemoved() throws {
+    let root = try Temp.directory(startingWith: "sable-sysroot-test-")
+    defer {
+        _ = try? root.remove()
+    }
+
+    let archive = Path.join("\(root.path)", "archive")
+    let pin = try sysrootArchive(archive, [(name: "libc6", bytes: try deb(libC)), (name: "libc6-dev", bytes: try deb(libCDev))])
+    let sysroots = joinedPath(["\(root.path)", "home", "sysroots"])
+    let sysroot = Path.join(sysroots, sysrootTriple)
+    let left = leftoverOf(sysroot)
+    let other = leftoverOf(joinedPath([sysroots, "x86_64-linux"]))
+    let making = AtomicDirectory.temporaryFor(sysroot)
+    for directory in [left, other, making] {
+        try Directory.create(Path.join(directory, "usr"), recursive: true)
+    }
+
+    expect(try Sysroots.add(pin, sysroot, archive))
+    expect(!Directory.exists(left) && Directory.exists(other) && Directory.exists(making))
+
+    // Where nothing else of it is there, too.
+    for again in [true, false] {
+        try Directory.create(Path.join(left, "usr"), recursive: true)
+        try Sysroots.remove(sysrootTriple, sysroot, under: sysroots)
+        expect(!Directory.exists(left) && !Directory.exists(sysroot) && Directory.exists(making), "\(again)")
+    }
+
+    expect(packageErrorOf({
+        try Sysroots.remove(sysrootTriple, sysroot, under: sysroots)
+        return true
+    }).contains("there is no sysroot"))
 }

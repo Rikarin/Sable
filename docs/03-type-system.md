@@ -227,7 +227,8 @@ abstraction barrier, not an indirection. Two calls to the same function return
 the same concrete type; the compiler knows it, the programmer does not. The
 function's `return`s say which it is, so one that gives only what the function
 itself returns, straight, through other functions or as part of another value,
-and one with no value to return, has none and is an error (S3166).
+has none and is an error (S3166), and so is one with no value to return
+(S6004).
 
 Only the whole result of a function, an operator, a subscript or a computed
 property is hidden so. A `some P` inside a result's type (`(some P)[]`,
@@ -267,16 +268,11 @@ arguments.
 The existential is always written with `any`: a protocol's name alone is what a
 value conforms to, not the type of one (S3068).
 
-```
-struct Existential {
-    witness: *WitnessTable
-    storage: [3 words] | *Box      // inline buffer, or a pointer when too big
-}
-```
-
-Four words. Values of three words or fewer with trivial copy semantics live
-inline; anything else is boxed on the heap with ARC. This is Swift's layout and
-the three-word threshold is the right one empirically.
+It is three words, and one more for each further protocol of `any A & B`: a
+counted box on the heap that holds the value, whatever its size, the metadata
+of the value's type, and a witness table for each protocol. Copying one shares
+the box, and a change through one copy gives it a box of its own. The layout,
+and what a call through it costs, are in docs/06 §6.2.
 
 **Variable-size types can be existentials.** An `@inline_layout` struct with
 a `T[]` field has no statically known size, but a value of it is one counted
@@ -388,8 +384,11 @@ cannot shrink for ever.
 A protocol extension member that is **not** a protocol requirement is
 statically dispatched on the static type. A member that **is** a requirement is
 dynamically dispatched through the witness table. This is Swift's model and it
-is a known source of confusion, so the compiler warns when an extension member
-shadows a requirement-like name in a way that will surprise.
+is a known source of confusion: with `extension P { fn describe() … }` that no
+requirement of `P` names, and a `struct S: P` with a `describe()` of its own, an
+`S` runs its own and an `any P` that holds it the extension's. Nothing is
+reported of it. A member that conforming types are to replace is declared in the
+protocol, with the extension's as its default.
 
 A conformance belongs to the class that says it, and so does what meets each
 requirement: that class's member, the nearest base's, or the protocol's
@@ -474,7 +473,8 @@ Three optimizations, all required for the standard library to be efficient:
    bits. `T?` for a class `T` is one pointer, with `none` as the null pointer.
 2. **Single-payload optimization.** A union with one payload case and `k`
    empty cases uses the payload's extra inhabitants for the empty cases.
-   `Outcome<T, Never>` is exactly `T`.
+   A case whose payload is `Never` counts as any other, though no value of it
+   can be made: `Outcome<Int, Never>` is an `Int` and a tag, 16 bytes.
 3. **Indirect cases.** A recursive case is boxed automatically; the box is a
    Tier 2 allocation and participates in ARC. `@indirect` on a case forces it,
    and on a union every case that holds something;
@@ -580,13 +580,13 @@ is worth having from day one.
 ### Monomorphization by default
 
 Every distinct instantiation gets its own code. Pros: zero-cost abstraction,
-inlining across the boundary, layout specialization (a `List<Vec3>` stores
-`Vec3` inline). Cons: code size, compile time.
+inlining across the boundary, layout specialization (a `Vec3[]` stores
+its `Vec3`s inline). Cons: code size, compile time.
 
 Mitigations, in the order they should be implemented:
 
 1. **Identical-code folding** at link time (`--icf=all`). Catches
-   `List<*T>` for every class `T`, which is most of the duplication.
+   `Deque<T>` for every class `T`, which is most of the duplication.
 2. **`@polymorphic`** — an opt-in single boxed instantiation taking witness
    tables as runtime arguments, for generic code that is cold or deeply nested.
 3. **Layout-equivalence classes.** Two instantiations whose type arguments have
@@ -600,8 +600,7 @@ Mitigations, in the order they should be implemented:
 | `T: P` | conforms to protocol `P` |
 | `T: Widget` | is or inherits from class `Widget` |
 | `where T.Element == U` | same-type: a value of either is one of the other, so after `T == Int?` a `T` is unwrapped, matched and tested as an `Int?` |
-| `T: Sized` | statically known size (excludes variable-size types) |
-| `T: Copyable` | not `@noncopy` — **implicit unless `~Copyable` is written** |
+| `T: Copyable` | not `@noncopy` — **implicit unless `T: ~Copyable` is written** |
 | `T: Sendable` | safe to cross an isolation boundary |
 | `where N > 0`, `where N == 4` | const-generic predicate, evaluated at instantiation |
 
@@ -797,9 +796,14 @@ subtyping family but deliberately more limited to keep it fast and predictable.
 |---|---|
 | Local `let`/`var` types from the initializer | Function parameter types |
 | Generic arguments at call sites | Function return types, of a `=>` body too |
-| Closure parameter and return types from context | Stored property types |
-| Literal types from context | Public API signatures |
+| Closure parameter and return types from context | The type of a stored property or a global whose value is none of the simple ones below |
+| Literal types from context | |
 | Union case from leading-dot syntax | |
+
+A stored property's and a global's type may be left out, `public` or not, where
+its value says it at sight: a literal, an array of literals, or a call to a
+type's initializer (`var n = 0`, `let names = ["a"]`, `let line = Deque<Int>()`).
+With any other value, `3 + 4` or a function's, it is written (S2001).
 
 An argument says what a type parameter is by its own type, and, where that
 does not, by the types it derives from or conforms to: with
@@ -828,9 +832,10 @@ its elements: for `where S.Element == K`, `[.A, .B]` is a `K[]`, and S that
 array (`Set<K>([.A, .B])`). So is a dictionary literal, where the elements are
 pairs. Where nothing says what the elements are, the literal's own do.
 
-**Public signatures are always fully explicit.** This is a hard rule: it makes
-module interfaces stable, makes error messages local, and makes parallel
-type-checking of modules trivially possible.
+**A signature is read without binding a body or another file's expression.** A
+function's parameters and result are always written, and a property's or
+global's type is written or plain from its value alone, public or not. That
+makes error messages local and lets files and modules be checked in parallel.
 
 ### Algorithm
 
@@ -846,11 +851,12 @@ type-checking of modules trivially possible.
    penalizing implicit conversions and `any` boxing.
 4. Apply the best solution; if several tie, report ambiguity with the candidates.
 
-**A hard limit on solver steps** (default 10,000, configurable) exists from
-day one. Swift's "expression too complex" errors come from not having designed
-for this; a hard limit with a diagnostic that says *which subexpression* blew
-the budget and suggests adding an annotation is strictly better than an
-exponential type checker.
+**A hard limit on steps.** A statement may take 10,000 of them, a step being an
+expression bound, counted again each time an overload has it bound again. No
+option changes the limit (`Compilation.stepBudget`). Swift's "expression too
+complex" errors come from not having designed for this; a hard limit with a
+diagnostic that says *which subexpression* blew the budget and suggests adding
+an annotation is strictly better than an exponential type checker.
 
 ### Flow-sensitive narrowing
 
@@ -1058,9 +1064,10 @@ members, not conformances — SYNTAX.md §11):
   `mutating` member of `T[:]` called on an array changes the array where it
   is (docs/02 §2.5), and called on a range of one, `xs[1..<4].sort()`, or
   passed one inout, `f(&xs[^3...])`, changes those elements (SYNTAX.md §5,
-  "A range of an array as a place"). The non-mutating pairs (`reversed()`,
-  `sorted()`) give a `T[]`. Sorting is the arrays' own: there are no free
-  `sort` and `sorted` functions.
+  "A range of an array as a place"). Of the non-mutating pairs, `sorted()`
+  gives a `T[]`, and `reversed()` a view that goes over the elements from the
+  last (`ReversedCollection`), whose `toArray()` is a `T[]`. Sorting is the
+  arrays' own: there are no free `sort` and `sorted` functions.
 - **An array of one element type** may have members of its own that a
   generic one has too, and they are chosen over the generic ones where both
   fit: `U8[:]`'s `contains`, `firstIndex(of:)`, `firstIndex(ofAny:)` and

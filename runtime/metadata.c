@@ -152,10 +152,20 @@ static bool holds_object(const SableTypeMetadata *type) {
 }
 
 // 'any Error', which is held as an object of a class made for its type: not
-// one of the program's. Its name alone tells, and no other starts so.
+// one of the program's. Its name alone tells: no class of a program has a
+// space in its own.
 static inline bool is_any_error(const SableTypeMetadata *type) {
     const char *name = type->kind == SABLE_KIND_CLASS ? type_name_of(type) : NULL;
-    return name != NULL && name[0] == 'a' && strcmp(name, "any$Error") == 0;
+    return name != NULL && name[0] == 'a' && strcmp(name, "any Error") == 0;
+}
+
+// Whether a type's name is in parentheses before '[]' and '?', as
+// TypeMetadata.suffixedName has it: a function's, an existential's, and a
+// union's that is no alias.
+bool sable_is_name_wrapped(const SableTypeMetadata *type) {
+    const char *name = type_name_of(type);
+    return type->kind == SABLE_KIND_FUNCTION || type->kind == SABLE_KIND_EXISTENTIAL || is_any_error(type)
+           || ((type->flags & SABLE_TYPE_STRUCTURAL) != 0 && name != NULL && strstr(name, " | ") != NULL);
 }
 
 // The class of the object a box of that class holds, its value. The class has
@@ -660,15 +670,30 @@ bool sable_describe_again(void *object) {
     return once->count == before;
 }
 
+static void no_description(const SableTypeMetadata *type) {
+    char message[512];
+    snprintf(message, sizeof message, "a '%s' with no description", type_name_of(type) == NULL ? "?" : type_name_of(type));
+    trap_here(message);
+}
+
 static SableString *described_by(const SableRegistry *registry, void *value, const SableTypeMetadata *type, bool debug) {
     bool entered;
     SableDescriber describe = (SableDescriber)function_for(registry, type, &entered);
     SableString *text = describe != NULL ? describe(value, type) : described_as_made(value, type, debug);
     function_done(entered);
     if (text == NULL) {
-        char message[512];
-        snprintf(message, sizeof message, "a '%s' with no description", type_name_of(type) == NULL ? "?" : type_name_of(type));
-        trap_here(message);
+        no_description(type);
+    }
+
+    return text;
+}
+
+// A value of a type a pass of the compiler named (DescribeBoxes), written
+// from its parts: 'made' is the metadata made here of the same type.
+SableString *sable_describe_made(void *value, const SableTypeMetadata *made, int64_t debug) {
+    SableString *text = described_as_made(value, made, debug != 0);
+    if (text == NULL) {
+        no_description(made);
     }
 
     return text;
@@ -1852,7 +1877,8 @@ static char *aggregate_name(const SableAggregateInstance *made) {
     }
 
     if (shape->kind == SABLE_KIND_OPTIONAL) {
-        return joined_name("", 1, &made->parts[made->some], "?");
+        bool wrapped = sable_is_name_wrapped(made->parts[made->some]);
+        return joined_name(wrapped ? "(" : "", 1, &made->parts[made->some], wrapped ? ")?" : "?");
     }
 
     if (shape->argument_count == 0) {
@@ -2410,7 +2436,7 @@ const SableTypeMetadata *sable_function_type(void **cache, const SableTypeMetada
 // its parts as Debug writes them, in brackets or parentheses; an optional
 // as what it holds, or 'none'; a type that is Debug, by its table's
 // 'debugDescription' — the first requirement, in a describer's convention —
-// where a plain description is not Formattable's; a struct, an object and a
+// where a plain description is not its 'format''s; a struct, an object and a
 // union by its name and its fields (#1862). Each part is found by
 // its own describer, so the types it is made of are the compiler's to
 // register (SilGen.partDescribers). Null for any other.
@@ -2704,8 +2730,14 @@ static SableString *described_as_made(void *value, const SableTypeMetadata *type
         return debug ? sable_opaque_debug_describe(payload, wrapped) : sable_opaque_describe(payload, wrapped);
     }
 
+    // One that is Formattable, by what calls its table's 'format', which is
+    // registered of a null type (SilGen.madeFormatter, #6687).
     if (!debug && table_by_name(type, "Sable.Core.Formattable") != NULL) {
-        return NULL;
+        bool entered;
+        SableDescriber format = (SableDescriber)function_for(&describers, NULL, &entered);
+        SableString *text = format == NULL ? NULL : format(value, type);
+        function_done(entered);
+        return text;
     }
 
     const SableWitnessTable *table = table_by_name(type, "Sable.Core.Debug");

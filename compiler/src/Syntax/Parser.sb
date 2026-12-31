@@ -1,12 +1,11 @@
 module Compiler.Syntax
 
-// src/Sable.Syntax/Parser.cs: the recursive-descent parser. Error recovery
-// never drops text: a token that cannot be used rides on the next one as
-// SkippedTokensTrivia, and one that is required but absent is a missing
-// token, so the tree gives back every byte of the file.
+// The recursive-descent parser. Error recovery never drops text: a token that
+// cannot be used rides on the next one as SkippedTokensTrivia, and one that is
+// required but absent is a missing token, so the tree gives back every byte of
+// the file.
 //
-// The parser's parts are in the same order as the C#'s, and each method is
-// the C# method of the same name, so that the two can be read side by side.
+// The parser's parts are ParserTypes.sb, ParserStatements.sb and this file.
 
 import Sable.Collections
 import Sable.Syntax
@@ -27,7 +26,6 @@ struct LookaheadKey {
     let kind: LookaheadKind
     let index: Int
     let noBrace: Bool
-    let noArrow: Bool
     let bodyOf: SableKind?
 }
 
@@ -41,7 +39,7 @@ struct LookaheadAnswer {
     let tooDeep: Bool
     let member: Int
 
-    /// Whether the answer stands at another nesting (Parser.cs).
+    /// Whether the answer stands at another nesting.
     fn holdsAt(_ nesting: Int, _ member: Int) -> Bool {
         if tooDeep {
             return nesting == self.nesting || member == self.member
@@ -85,9 +83,8 @@ enum BinaryLevel: U8 {
     None
 }
 
-/// What a piece of source parsed alone is parsed as: the C#'s
-/// SyntaxTree.ParseExpression, ParseStatement and ParseType, for the fuzzers
-/// and the tests of error recovery.
+/// What a piece of source parsed alone is parsed as, for the fuzzers and the
+/// tests of error recovery.
 public enum SourcePiece {
     Expression
     Statement
@@ -132,9 +129,6 @@ public final class Parser {
     /// expression opens, where a closure written there can be told from it
     /// (isClosureBeforeBody).
     var bodyOf: SableKind? = none
-
-    /// Whether '=>' ends the expression being parsed: a match arm's 'where'.
-    var noArrow: Bool = false
 
     /// Whether a '{' after the expression being parsed may hold no more than
     /// 'get': the initial value of a 'var' that is a property.
@@ -241,8 +235,7 @@ public final class Parser {
     }
 
     /// The text parsed as an expression, a statement or a type, and what
-    /// follows it skipped onto the end of file, with an error: the C#'s
-    /// Parser.Finish.
+    /// follows it skipped onto the end of file, with an error.
     public static fn parsePiece(_ text: String, as piece: SourcePiece, _ options: ParseOptions) -> ParsedPiece {
         let parser = Parser.over(text, options)
         let root = match piece {
@@ -270,32 +263,25 @@ public final class Parser {
 
     // ---- Suppressions -----------------------------------------------------
 
-    /// Inside brackets both suppressions lift again.
+    /// Inside brackets the suppression lifts again.
     fn withBracesAllowed(_ parse: () -> GreenNode) -> GreenNode {
-        return with(noBrace: false, noArrow: false, none, parse)
-    }
-
-    fn withArrowSuppressed(_ parse: () -> GreenNode) -> GreenNode {
-        return with(noBrace: true, noArrow: true, none, parse)
+        return with(noBrace: false, none, parse)
     }
 
     /// 'bodyOf' is the keyword of the statement whose body comes after.
     fn withBracesSuppressed(bodyOf: SableKind? = none, _ parse: () -> GreenNode) -> GreenNode {
-        return with(noBrace: true, noArrow: noArrow, bodyOf, parse)
+        return with(noBrace: true, bodyOf, parse)
     }
 
-    fn with(noBrace: Bool, noArrow: Bool, _ bodyOf: SableKind?, _ parse: () -> GreenNode) -> GreenNode {
+    fn with(noBrace: Bool, _ bodyOf: SableKind?, _ parse: () -> GreenNode) -> GreenNode {
         let savedBrace = self.noBrace
-        let savedArrow = self.noArrow
         let savedBody = self.bodyOf
         let savedAccessors = self.beforeAccessors
         self.noBrace = noBrace
-        self.noArrow = noArrow
         self.bodyOf = bodyOf
         self.beforeAccessors = false
         defer {
             self.noBrace = savedBrace
-            self.noArrow = savedArrow
             self.bodyOf = savedBody
             self.beforeAccessors = savedAccessors
         }
@@ -475,7 +461,7 @@ public final class Parser {
     fn lookahead(_ kind: LookaheadKind, _ parse: (Parser) -> Bool) -> Bool {
         // The second half of a split token is not what the stream says is here.
         let remembered = !gaveUp && split[index] == none
-        let key = LookaheadKey(kind: kind, index: index, noBrace: noBrace, noArrow: noArrow, bodyOf: bodyOf)
+        let key = LookaheadKey(kind: kind, index: index, noBrace: noBrace, bodyOf: bodyOf)
         if remembered {
             if let known = answers[key] {
                 if known.holdsAt(nesting, member) {
@@ -1468,7 +1454,7 @@ public final class Parser {
             return false
         }
 
-        // A type must be one as written: '[missing] (x: Int) => x' is a
+        // A type must be one as written: '[missing] { x in x }' is a
         // capture list, and '[Dog.self, Cat.self]' an array literal.
         return lookahead(.CompoundType, { parser in
             let type = parser.parseCompoundTypeExpression()
@@ -1624,17 +1610,7 @@ public final class Parser {
         }
 
         if kind == .OpenBracketToken && looksLikeCaptureList() {
-            return parseCaptureListClosure()
-        }
-
-        if kind == .OpenParenToken && !noArrow && looksLikeArrowClosure() {
-            return parseArrowClosure(none)
-        }
-
-        // 'set => set + 1': a soft keyword names a parameter too, and a
-        // reserved one is said not to ('class => 1').
-        if !noArrow && peekKind(1) == .FatArrowToken && (SyntaxFacts.canName(kind) || atKeywordMeantAsName()) {
-            return parseArrowClosure(none)
+            return parseBraceClosure(parseCaptureList())
         }
 
         if kind == .OpenParenToken {

@@ -45,7 +45,7 @@ final class InfiniteRecursionLint: Lint {
 
             let walk = RecursionWalk(context.compilation.core, function)
             if walk.flow(body.body) == .Recurses, let call = walk.call {
-                context.report(call, "every path through '\(walk.what)' comes here, to \(walk.again), before it can return, so it never does")
+                context.report(call, "every path through \(walk.what) comes here, to \(walk.again), before it can return, so it never does")
             }
         }
     }
@@ -57,8 +57,10 @@ final class RecursionWalk {
     let core: CoreTypes
     let function: FunctionSymbol
 
-    /// The property whose getter or setter the function is, if it is one.
+    /// The property, or the subscript, whose getter or setter the function
+    /// is, if it is one.
     let property: FieldSymbol?
+    let indexer: FunctionSymbol?
     let isGetter: Bool
     let isSetter: Bool
 
@@ -70,18 +72,36 @@ final class RecursionWalk {
         self.function = function
         let owner = function.functionKind == .Accessor ? function.containingSymbol as? FieldSymbol : none
         property = owner
-        isGetter = owner != none && function.name == "get"
-        isSetter = owner != none && function.name == "set"
+
+        // 'subscript(i: Int) -> Int => self[i]' is the getter itself.
+        let around = function.functionKind == .Accessor ? function.containingSymbol as? FunctionSymbol : function
+        let subscripted = around?.functionKind == .Subscript ? around : none
+        indexer = subscripted
+        let isAccessor = owner != none || subscripted != none
+        isGetter = isAccessor && (function.name == "get" || subscripted === function)
+        isSetter = isAccessor && function.name == "set"
     }
 
     /// The function as a message names it.
-    var what: String => property.map { "\($0.name)'s \(function.name)ter" } ?? function.name
+    var what: String {
+        get {
+            if indexer != none {
+                return "the subscript's \(isSetter ? "set" : "get")ter"
+            }
+
+            return "'" + (property.map { "\($0.name)'s \(function.name)ter" } ?? function.name) + "'"
+        }
+    }
 
     /// What the call found does, as a message says it.
     var again: String {
         get {
             if let own = property {
                 return isGetter ? "a read of '\(own.name)', which runs the getter again" : "a write of '\(own.name)', which runs the setter again"
+            }
+
+            if indexer != none {
+                return isGetter ? "a read of the same subscript, which runs the getter again" : "a write of the same subscript, which runs the setter again"
             }
 
             return "a call of '\(function.name)' itself"
@@ -349,6 +369,10 @@ final class RecursionWalk {
                 return found(node)
             }
 
+            if isSetter, let written = assignment.target as? BoundIndexAccess, isOwn(written) {
+                return found(node)
+            }
+
             return .Continues
         }
 
@@ -365,7 +389,22 @@ final class RecursionWalk {
             return .Continues
         }
 
+        if isGetter, let access = node as? BoundIndexAccess, isOwn(access) {
+            let reached = sequence(access.children)
+            return reached == .Continues ? found(node) : reached
+        }
+
         return sequence(node.children)
+    }
+
+    /// Whether an element is reached by the subscript the function is of, on
+    /// the same value.
+    fn isOwn(_ access: BoundIndexAccess) -> Bool {
+        guard let own = indexer, let called = access.subscriptFunction else {
+            return false
+        }
+
+        return called === own && RecursionWalk.isOwnReceiver(access.receiver)
     }
 
     /// The flow of what an assignment writes to: it is not read, only what it
@@ -519,14 +558,7 @@ final class UnusedCaptureLint: Lint {
 
     public override fn check(_ context: LintContext) {
         for node in context.tree.root.descendantNodes() {
-            var list: CaptureListSyntax? = none
-            if let closure = BraceClosureExpressionSyntax.cast(node) {
-                list = closure.captureList
-            } else if let closure = ClosureExpressionSyntax.cast(node) {
-                list = closure.captureList
-            }
-
-            if let captures = list {
+            if let closure = BraceClosureExpressionSyntax.cast(node), let captures = closure.captureList {
                 UnusedCaptureLint.check(context, node, captures)
             }
         }

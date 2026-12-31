@@ -139,8 +139,9 @@ attributes are known in the files that do: Sable.CommandLine's
 `@commandLine` (and `@option`, `@flag` and `@argument` on its fields),
 Sable.Diagnostics' `@events`
 (and `@event` on its methods), Sable.DependencyInjection's
-`@injectable` and `@container`, Sable.Localization's `@localizable` (which
-reads the package's inputs, §8.3), Sable.Syntax's `@syntax`,
+`@injectable`, `@container` and `@interceptable`, Sable.Localization's
+`@localizable` (which reads the package's inputs, §8.3),
+Sable.Serialize.Protobuf's `@protobuf`, Sable.Syntax's `@syntax`,
 Sable.Testing's `@mockable`, and Sable.Web's `@controller` (and the verbs,
 binding sources, filters and versions on its methods and their parameters)
 and `@openApiClient` (a typed client of an OpenAPI document, which may be
@@ -159,6 +160,8 @@ A package written over others, such as an SDK whose module hands on theirs with
 
 ```sable
 // sdk/package.sb
+import Sable.Build
+
 let manifest = Package {
     name: "sdk",
     version: "1.0.0",
@@ -240,7 +243,7 @@ not the compiler's symbols:
 | `cases` | A union's cases and their payloads, or an enum's cases and their raw values |
 | `parameters` | A function's parameters: label, name, type, whether it has a default and which, its attributes, its `modifier` (`"inout"`, `"out"`, `"consuming"`, `"in"` or `""`), `isVariadic`, `isAutoclosure`, `isEscaping` and `isSendable`. A `Member`'s are the same |
 | `returnType`, `returned` | A function's return type, as written and resolved |
-| `isAsync`, `throws` | A function's effects |
+| `isAsync`, `isThrowing` | A function's effects |
 | `imports` | The imports of the file it is in, each as written after `import`, on one line and without comments: `Sable.Text as Words`, `Sable.Collections.{Deque as Line}` |
 | `importedModules` | The modules that file imports, by name: those `imports` names, and what each hands on by `public import`, through any number of modules, a dependency's and the standard library's too. Output that depends on whether the file has a library asks this |
 | `file` | That file's name, for messages |
@@ -297,6 +300,8 @@ package's manifest lists for its generators. Each is a directory, meaning
 every file under it, or a single file:
 
 ```sable
+import Sable.Build
+
 let manifest = Package {
     name: "api",
     version: "1.0.0",
@@ -422,6 +427,8 @@ checked the same way:
   for every generator run over its files, up to 2,147,483,647 for one run:
 
   ```sable
+  import Sable.Build
+
   let manifest = Package {
       name: "ui",
       version: "1.0.0",

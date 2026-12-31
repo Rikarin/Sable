@@ -111,10 +111,14 @@ public struct LlvmCompileSettings {
     /// target's triple here but WebAssembly's, whose code is static.
     public let positionIndependent: Bool
 
-    /// The instruction selector clang chooses otherwise than LLVM would
-    /// (NativeTarget.irFlags): AArch64 macOS's SelectionDAG for unoptimized
-    /// code, not GlobalISel ('-fno-global-isel'). WebAssembly's is the
-    /// process's to say (LlvmCompile.prepareProcess).
+    /// Whether GlobalISel selects the instructions, where that is not left to
+    /// LLVM: not for Apple's arm64, where it would at -O0 alone. A small
+    /// struct passed on the stack, '{ i8 }', takes a byte there as GlobalISel
+    /// has it and four as SelectionDAG has it, which compiles the functions
+    /// GlobalISel gives up on and everything optimized: a caller and a callee
+    /// would find its arguments in different places. (C's calls are clang's
+    /// to lay out, and are not affected.) FastISel, which WebAssembly's code
+    /// goes without, is the process's to say (LlvmCompile.prepareProcess).
     public let globalIsel: Bool?
 
     /// What clang sets that only the shim's machine takes
@@ -253,8 +257,10 @@ public struct LlvmCompile {
             }
 
             // LLVM selects unoptimized code with FastISel whatever a target
-            // machine is told: only this keeps it from WebAssembly's
-            // (NativeTarget.irFlags).
+            // machine is told: only this keeps it from WebAssembly's. Where
+            // a constant is indexed by a number not known, it gives the load
+            // the 64-bit index as its 32-bit address, and the module is
+            // refused.
             if options.targetOrHost.arch == "wasm32" && done.insert("-fast-isel") {
                 let arguments = ["sable", "-fast-isel=false"]
                 arguments.withCStrings { strings in
@@ -343,9 +349,8 @@ public struct LlvmCompile {
 
     /// A target machine for the options' target, or what LLVM said.
     /// 'objectName': what CodeView names the object by: its unit's name, not
-    /// its path, so that a unit built in two folders is one object
-    /// (NativeBuild.reproducibleFlags does the same for C), nor its file's
-    /// name, a hash of what it was made from, which differs between a part
+    /// its path, so that a unit built in two folders is one object (#686),
+    /// nor its file's name, a hash of what it was made from, which differs between a part
     /// compiled beside kept ones and the same part of a clean build.
     static fn targetMachine(_ c: LlvmApi, _ options: NativeOptions, _ settings: LlvmCompileSettings, _ triple: String, objectName: String) -> (machine: LlvmRef, problem: String) {
         let (cpu, features) = LlvmCompile.processor(options.targetOrHost)
@@ -1130,11 +1135,15 @@ public struct LlvmCompile {
     /// output, the C runtime's default libraries, and the rest in order,
     /// '-Wl,' taken off. None where an argument is one this does not know,
     /// which clang links as before. lld-link finds Microsoft's libraries
-    /// and the Windows SDK itself, as clang finds them for it.
+    /// and the Windows SDK itself, as clang finds them for it. Besides,
+    /// where '-flto' is given, the link's optimizer's level, which clang
+    /// says to ld.lld alone: lld-link's own is 2 whatever the build's (#2367).
     public static fn lldLinkArguments(_ given: String[]) -> String[]? {
         var output: String? = none
         var debug = false
         var dll = false
+        var optimizes = false
+        var level = "2"
         var rest: String[] = []
         var i = 0
         while i < given.count {
@@ -1145,6 +1154,9 @@ public struct LlvmCompile {
                 i += 1
             } else if argument == "-Xmicrosoft-windows-sys-root" && i < given.count {
                 rest.append("-winsysroot:" + given[i])
+                i += 1
+            } else if argument == "-Xlinker" && i < given.count {
+                rest.append(given[i])
                 i += 1
             } else if argument == "-g" {
                 debug = true
@@ -1158,6 +1170,10 @@ public struct LlvmCompile {
                 rest.append("-libpath:" + argument.slice(from: 2, to: argument.count))
             } else if argument.hasPrefix("-l") {
                 rest.append(argument.slice(from: 2, to: argument.count) + ".lib")
+            } else if argument.hasPrefix("-O") {
+                level = LlvmCompile.ltoLevel(argument.slice(from: 2, to: argument.count))
+            } else if argument.hasPrefix("-flto") {
+                optimizes = true
             } else if LlvmCompile.compileOnly(argument) {
                 continue
             } else if argument.hasPrefix("-") {
@@ -1186,6 +1202,10 @@ public struct LlvmCompile {
         // there (#1646).
         if !dll && !rest.contains(where: { $0.lowercased().dropFirst(1).hasPrefix("subsystem:") }) {
             arguments.append("-subsystem:console")
+        }
+
+        if optimizes {
+            arguments.append("-opt:lldlto=" + level)
         }
 
         arguments.append(contentsOf: rest)
@@ -1372,7 +1392,9 @@ public struct LlvmCompile {
     /// macOS, as clang 23 makes them ('clang -###', its Darwin toolchain):
     /// the architecture, the system's oldest version and the SDK's, the SDK,
     /// '-dylib', and the rest in order, '-Wl,' taken off, then libSystem and
-    /// compiler-rt's builtins where 'files' has them. None where an argument
+    /// compiler-rt's builtins where 'files' has them; and the link's
+    /// optimizer's level where '-flto' is given ('--lto-O<n>'), as ld.lld's
+    /// and lld-link's are told it (#2367). None where an argument
     /// is one this does not know, which is clang's to link; and none for a
     /// relocatable link ('-r'), which ld64.lld does not do (its driver
     /// warns "Option `-r' is not yet implemented" and links a program,
@@ -1390,6 +1412,8 @@ public struct LlvmCompile {
         var output: String? = none
         var dylib = false
         var standard = true
+        var optimizes = false
+        var level = "2"
         var rest: String[] = []
         var i = 0
         while i < given.count {
@@ -1406,6 +1430,10 @@ public struct LlvmCompile {
                 i += 1
             } else if argument.hasPrefix("-flto-jobs=") {
                 rest.append("--thinlto-jobs=" + argument.slice(from: "-flto-jobs=".count, to: argument.count))
+            } else if argument.hasPrefix("-O") {
+                level = LlvmCompile.ltoLevel(argument.slice(from: 2, to: argument.count))
+            } else if argument.hasPrefix("-flto") {
+                optimizes = true
             } else if argument.hasPrefix("--sysroot=") || argument.hasPrefix("--target=") || argument == "-fuse-ld=lld" || argument == "-g" || LlvmCompile.compileOnly(argument) {
                 continue
             } else if argument == "-shared" || argument == "-dynamiclib" {
@@ -1444,6 +1472,10 @@ public struct LlvmCompile {
 
         arguments.append(contentsOf: ["-arch", target.arch, "-platform_version", "macos", oldest, files.sdkVersion ?? oldest, "-syslibroot", files.sdk])
         arguments.append(contentsOf: ["-mllvm", "-enable-linkonceodr-outlining", "-o", written])
+        if optimizes {
+            arguments.append("--lto-O" + level)
+        }
+
         arguments.append(contentsOf: rest)
         if standard {
             arguments.append("-lSystem")
@@ -1477,6 +1509,9 @@ public struct LlvmCompile {
             i += 1
             if argument == "-o" && i < given.count {
                 output = given[i]
+                i += 1
+            } else if argument == "-Xlinker" && i < given.count {
+                rest.append(given[i])
                 i += 1
             } else if argument == "-mexec-model=reactor" {
                 reactor = true

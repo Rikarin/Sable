@@ -755,6 +755,154 @@ fn main() {
     let box: Box<any Named>? = none
     print(box == none)
 }
+//=== an-import-more-compiles-only-the-modules-it-brings-in
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1800
+// Each module of the standard library is an entry of its own (#4296): a
+// program that imports one more compiles what that module brings in, and
+// another project with the modules compiled before, in another set of imports,
+// compiles none of them.
+// (Which modules Sable.CommandLine imports in turn is not said.)
+$ {python} -I made.py {sable}
+$ target/dev/app
+$ {python} -I add.py
+$ {python} -I made.py {sable}
+$ target/dev/app
+cd other
+$ {python} -I ../made.py {sable}
+$ target/dev/other
+//--- add.py
+path = "src/main.sb"
+with open(path, encoding="utf-8", newline="") as file:
+    text = file.read()
+with open(path, "w", encoding="utf-8", newline="") as file:
+    file.write(text.replace("import Sable.Text\n", "import Sable.CommandLine\nimport Sable.Text\n"))
+//--- made.py
+import re
+import subprocess
+import sys
+
+run = subprocess.run([sys.argv[1], "build", "-v"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8")
+looks = dict(re.findall(r"cache sable-std (?:([A-Z]\S*) )?[0-9.]+ library dev: (hit|miss)", run.stdout))
+named = {name or "Sable.Core": look for name, look in looks.items()}
+for name in ("Sable.Core", "Sable.Text", "Sable.CommandLine"):
+    print(name, named.get(name, "not looked for"))
+print("compiled whole:", "compiling the program whole" in run.stdout)
+print("others compiled:", any(look == "miss" for name, look in named.items() if name not in ("Sable.Core", "Sable.Text", "Sable.CommandLine")))
+sys.exit(run.returncode)
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/main.sb
+module App
+
+import Sable.Text
+
+@main
+fn main() {
+    print("a-b".split("-").joined(","))
+}
+//--- other/package.sb
+import Sable.Build
+
+let manifest = Package { name: "other", version: "0.1.0" }
+//--- other/src/main.sb
+module App
+
+import Sable.CommandLine
+
+@main
+fn main() {
+    print("other")
+}
+//=== a-modules-entry-is-the-same-whatever-the-program-that-made-it-imports
+//@ steps
+//@ timeout: 1800
+// A module of the standard library is compiled with those it imports alone
+// (#4296): what Sable.Serialize conforms Sable.Core's types to is not in
+// Sable.Core's entry where the program that made it imports both, or a
+// program without it would be another than the next one.
+// (A development build's objects name the folder of the library's sources.)
+$ {python} -I made.py {sable}
+$ target/release/app
+//--- made.py
+import glob
+import hashlib
+import os
+import subprocess
+import sys
+
+
+def build(home, imports, body):
+    with open("src/main.sb", "w", encoding="utf-8", newline="") as file:
+        file.write("module App\n\n" + "".join(f"import {name}\n" for name in imports) + "\n@main\nfn main() {\n" + body + "}\n")
+    environment = dict(os.environ, SABLE_HOME=os.path.abspath(home))
+    run = subprocess.run([sys.argv[1], "build", "--release"], env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8")
+    if run.returncode != 0 or "whole" in run.stdout:
+        sys.exit(run.stdout)
+    found = {}
+    for path in glob.glob(home + "/cache/*/std*"):
+        with open(path, "rb") as file:
+            found["/".join(path.replace(os.sep, "/").split("/")[-2:])] = hashlib.sha256(file.read()).hexdigest()
+    return found
+
+
+# What the values are is asked of their metadata, which the units that have
+# made Sable.Core's types without Sable.Serialize have too.
+shown = """    for value in [5 as any Any, I64(5), UUID(high: 1, low: 2), [1: "a"], 1..<3] {
+        print(value is any Serializable)
+    }
+"""
+alone = build("alone", ["Sable.Text"], '    print("alone")\n')
+together = build("together", ["Sable.Serialize", "Sable.Text"], shown)
+shared = [name for name in alone if name in together]
+print("shared:", len(shared) > 0)
+print("other than alone:", sorted(name.split("/")[1] for name in shared if alone[name] != together[name]))
+after = build("alone", ["Sable.Serialize", "Sable.Text"], shown)
+print("as in one of its own:", after == {name: together.get(name, after[name]) for name in after})
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/main.sb
+module App
+//=== the-first-build-of-a-web-package-holds-less-than-4-gb
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 3600
+//@ nightly: compiles 44 modules of the standard library, twice
+// From an empty cache, as a runner with 8 GB has it (#3921): it was 5.4 GB.
+$ {python} -I peak.py {sable} dev
+$ target/dev/app
+$ {python} -I peak.py {sable} release
+$ target/release/app
+//--- peak.py
+import re
+import subprocess
+import sys
+
+run = subprocess.run([sys.argv[1], "-j", "2", "build", "--timings", "--profile", sys.argv[2]], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8")
+peak = re.search(r"peak memory +([0-9]+) MB", run.stdout)
+if run.returncode != 0 or peak is None or "the program whole" in run.stdout:
+    sys.exit(run.stdout)
+print("less than 4 GB" if int(peak.group(1)) < 4000 else f"{peak.group(1)} MB")
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/main.sb
+module App
+
+import Sable.Net.Http
+import Sable.Web
+
+fn main() async {
+    let app = WebApplication()
+    app.get("/") { "hi" }
+    print(try! await TestServer(app).client().getText("/"))
+}
 //=== warming-the-cache-leaves-a-build-only-its-own-unit
 //@ steps
 //@ env: SABLE_HOME={case}/home
@@ -3126,9 +3274,11 @@ fn main() {
 //@ steps
 //@ env: SABLE_HOME={case}/home
 //@ timeout: 900
-// An entry is made in '<hash>.tmp-<pid>-…': one whose process is gone (no
-// system has one of this number) is listed as unfinished, and removed by
-// 'cache prune', and by a build as it starts (#1414).
+// An entry is made in '<hash>.tmp-<pid>-<machine>-…': one of two days ago is
+// listed as unfinished, and removed by 'cache prune', and by a build as it
+// starts (#1414). One made now by another machine or container that shares
+// the cache is left to it, though no process here has its number (#2322).
+// (One of this machine's: BuildCacheTests.)
 $ {python} -I left.py leave
 sable cache list | grep -o \d+ unfinished
 sable cache prune | grep Removed
@@ -3136,14 +3286,21 @@ $ {python} -I left.py left
 $ {python} -I left.py leave
 sable build one.sb -o one | -
 $ {python} -I left.py left
+$ {python} -I left.py make
+sable cache prune | grep Removed
+sable build one.sb -o one | -
+$ {python} -I left.py left
 //--- left.py
-import os, sys
+import os, sys, time
 
-left = os.path.join("home", "cache", "0" * 32 + ".tmp-2147483646-0123")
-if sys.argv[1] == "leave":
+left = os.path.join("home", "cache", "0" * 32 + ".tmp-2147483646-0123456789ab-0123")
+if sys.argv[1] != "left":
     os.makedirs(left)
     with open(os.path.join(left, "half.o"), "wb") as f:
         f.write(b"half")
+    if sys.argv[1] == "leave":
+        before = time.time() - 2 * 24 * 60 * 60
+        os.utime(left, (before, before))
 else:
     print("left" if os.path.exists(left) else "removed")
 //--- one.sb

@@ -855,3 +855,53 @@ fn aRecursiveFunctionToInlineAlwaysIsInlinedOnceIntoItsOtherCallers() {
     expect(count(use) { $0 is CondBranchInst } == 1)
     expect(interpreted(silModule, "use") == 10)
 }
+
+/// An async function of two awaits, 'g', that keeps 'kept' values across the
+/// second, split in a unit that owns 'owned'.
+fn asyncParts(_ kept: Int, owning owned: String[] = []) -> SilModule {
+    var text = "sil @step : $(Int) async -> Int {\nbb0(%0 : $Int):\n  return %0\n}\nsil @g : $(Int) async -> Int {\nbb0(%0 : $Int):\n  %1 = function_ref @step : $(Int) async -> Int\n  %2 = apply %1(%0) : $Int\n"
+    for i in 0..<kept {
+        text += "  %\(3 + i) = builtin \"add_Int\"(%\(2 + i), %0) : $Int\n"
+    }
+
+    var last = 3 + kept
+    text += "  %\(last) = apply %1(%\(last - 1)) : $Int\n"
+    for i in 0..<kept {
+        text += "  %\(last + 1) = builtin \"add_Int\"(%\(last), %\(3 + i)) : $Int\n"
+        last += 1
+    }
+
+    let silModule = passInput(text + "  return %\(last)\n}\n")
+    let info = SilUnitInfo()
+    for name in owned {
+        info.owned.insert(name)
+    }
+
+    silModule.unit = info
+    AsyncLowering.run(silModule)
+    expect(SilVerifier.verify(silModule).isEmpty)
+    return silModule
+}
+
+/// Two units that each have an instance of a generic async function may lay
+/// its frame out in two ways, as each lowers it once its own passes have run,
+/// and the linker keeps one function of a name (#6711): the resume function
+/// and the drop are named by what they were lowered to, so that a frame is run
+/// and dropped by the code its start was made with. Alike, they are one still.
+@test
+fn aFramesPartsAreNamedByWhatTheyWereLoweredTo() {
+    fn parts(_ silModule: SilModule) -> String[] {
+        let names = AsyncLowering.parts(of: require(silModule.find("g")))
+        expect(names.count == 2 && names.allSatisfy({ silModule.find($0) != none }), "\(names)")
+        expect(names.filter({ AsyncLowering.isResume($0) }).count == 1, "\(names)")
+        return names
+    }
+
+    let few = parts(asyncParts(1))
+    let more = parts(asyncParts(4))
+    expect(!few.contains(where: { more.contains($0) }), "\(few) \(more)")
+    expect(parts(asyncParts(1)) == few)
+
+    // The one unit's own has the plain names: no other has it.
+    expect(Set(parts(asyncParts(1, owning: ["g"]))) == Set(["g$resume", "g$drop"]))
+}

@@ -19,7 +19,7 @@ by Sable's (SCALAR_NAMES: Int and I64 are one type there, as are UInt and
 U64).
 
 What the compiler's DWARF says, and what this file builds on (see
-src/Sable.CodeGen/LlvmEmitter.Debug.cs): every Sable type that needs help to
+compiler/src/CodeGen/LlvmEmitterDebug.sb): every Sable type that needs help to
 read well is a typedef named as Sable names it, over a type whose name ends
 in a suffix saying what kind of thing it is:
 
@@ -42,6 +42,9 @@ in a suffix saying what kind of thing it is:
                                               then $varying: the variable-size ones, each where the last ends
     T[k]            -> T[k]                   a C array of k, where the value is (lldb's own)
     T[..k]          -> T[..k]$bounded         count, elements (a C array of k, the first count of them elements)
+    S with a deinit -> S$owned                $live (false once moved away or destroyed), then the fields
+    BF16            -> BF16$bfloat            $bits (an F32's upper half)
+    SIMDMask<n>     -> SIMDMask<n>$mask       $bits (a bit for each lane, the first the lowest)
 
 It also replaces two commands: 'b Demo.describe' stops in every instance of
 a generic function ('Demo.describe<Int>', 'Demo.describe<T>'), and 'p' reads
@@ -573,7 +576,7 @@ def _substitute(text, arguments):
 
 # What a type's name ends in that says what kind of thing it is: a PDB names
 # a value's type by it, where DWARF has the typedef over it, the Sable name.
-KIND_SUFFIX = re.compile(r"\$(list|slice|bounded|ref|union|optional|niche|some|closure|existential|inline|generic)$")
+KIND_SUFFIX = re.compile(r"\$(list|slice|bounded|ref|union|optional|niche|some|closure|existential|inline|generic|mask|bfloat|owned)$")
 
 
 def _sable_name(name):
@@ -785,6 +788,7 @@ SCALAR_NAMES = {
     "bool": "Bool",
     "double": "F64",
     "float": "F32",
+    "__fp16": "F16",
     "char32_t": "Char",
 }
 
@@ -815,6 +819,41 @@ class ScalarProvider(object):
     def get_type_name(self):
         name = self.valobj.GetTypeName() or ""
         return SCALAR_NAMES.get(name, name)
+
+
+def _bfloat(value):
+    """A BF16's number: its bits are an F32's upper half."""
+    bits = _raw(value).GetChildMemberWithName("$bits").GetValueAsUnsigned(0)
+    return struct.unpack("<f", struct.pack("<I", bits << 16))[0]
+
+
+def bfloat_summary(valobj, internal_dict):
+    return "%g" % _bfloat(valobj)
+
+
+class BfloatProvider(object):
+    """A BF16: its number is its summary, and it has no children."""
+
+    def __init__(self, valobj, internal_dict):
+        self.valobj = valobj
+
+    def update(self):
+        return False
+
+    def num_children(self, max_children=None):
+        return 0
+
+    def has_children(self):
+        return False
+
+    def get_child_index(self, name):
+        return -1
+
+    def get_child_at_index(self, index):
+        return None
+
+    def get_type_name(self):
+        return _type_name(self.valobj)
 
 
 class StringProvider(object):
@@ -1075,7 +1114,7 @@ def _is_tuple(value):
         info = _dynamic_info(value)
         return info is not None and info.kind == TUPLE
     name = value.GetType().GetCanonicalType().GetName() or ""
-    return (name.startswith("(") and not name.endswith("$closure")) or name.endswith("$case")
+    return (name.startswith("(") and name.endswith(")")) or name.endswith("$case")
 
 
 class UnionProvider(object):
@@ -1823,6 +1862,52 @@ def existential_summary(valobj, internal_dict):
     return dynamic
 
 
+def _mask_lanes(value):
+    """A SIMD mask's lanes, a bool each; None where they cannot be read."""
+    raw = _raw(value)
+    count = int(re.search(r"<(\d+)>\$mask$", _canonical_name(value)).group(1))
+    error = lldb.SBError()
+    data = raw.GetData().ReadRawData(error, 0, raw.GetByteSize()) if raw.GetByteSize() * 8 >= count else None
+    if data is None or error.Fail():
+        return None
+    return [data[i // 8] >> (i % 8) & 1 != 0 for i in range(count)]
+
+
+class MaskProvider(object):
+    """A SIMD mask's lanes as children, [0] to [n - 1], each a Bool."""
+
+    def __init__(self, valobj, internal_dict):
+        self.valobj = valobj
+        self.lanes = []
+
+    def update(self):
+        self.lanes = _mask_lanes(self.valobj) or []
+        return False
+
+    def num_children(self, max_children=None):
+        return len(self.lanes)
+
+    def has_children(self):
+        return True
+
+    def get_child_index(self, name):
+        try:
+            return int(name.lstrip("[").rstrip("]"))
+        except ValueError:
+            return -1
+
+    def get_child_at_index(self, index):
+        if index < 0 or index >= len(self.lanes):
+            return None
+        target = self.valobj.GetTarget()
+        data = lldb.SBData()
+        data.SetData(lldb.SBError(), bytes([self.lanes[index]]), target.GetByteOrder(), target.GetAddressByteSize())
+        return self.valobj.CreateValueFromData("[%d]" % index, data, target.GetBasicType(lldb.eBasicTypeBool))
+
+    def get_type_name(self):
+        return _type_name(self.valobj)
+
+
 # ---------------------------------------------------------------------------
 # Values whose type only metadata knows (#297)
 # ---------------------------------------------------------------------------
@@ -2012,29 +2097,53 @@ def dynamic_summary(valobj, internal_dict):
     return view.text or ""
 
 
-class GenericProvider(object):
-    """A struct of unspecialized code's: its fields, under the name its type has in the frame."""
+class StructProvider(object):
+    """A struct of unspecialized code's, or one with a 'deinit': its fields, under the name its type has in the frame.
+
+    One that was moved away or destroyed has a '[live] = false' before them.
+    """
 
     def __init__(self, valobj, internal_dict):
         self.valobj = valobj
+        self.hidden = 0
+        self.dead = 0
 
     def update(self):
+        live = self.valobj.GetChildAtIndex(0)
+        self.hidden = 1 if live.IsValid() and live.GetName() == "$live" else 0
+        self.dead = 1 if self.hidden and live.GetValueAsUnsigned(1) == 0 else 0
         return False
 
     def num_children(self, max_children=None):
-        return self.valobj.GetNumChildren()
+        return self.valobj.GetNumChildren() - self.hidden + self.dead
 
     def has_children(self):
         return True
 
     def get_child_index(self, name):
-        return self.valobj.GetIndexOfChildWithName(name)
+        if name == "[live]":
+            return 0 if self.dead else -1
+        index = self.valobj.GetIndexOfChildWithName(name)
+        return index - self.hidden + self.dead if self.hidden <= index < self.valobj.GetNumChildren() else -1
 
     def get_child_at_index(self, index):
-        return self.valobj.GetChildAtIndex(index)
+        if self.dead and index == 0:
+            return self.valobj.GetChildAtIndex(0).Clone("[live]")
+        return self.valobj.GetChildAtIndex(index + self.hidden - self.dead) if index >= 0 else None
 
     def get_type_name(self):
         return _type_name(self.valobj)
+
+
+class OwnedPointerProvider(StructProvider):
+    """A pointer to a struct with a 'deinit' from a PDB, 'self' of its methods: as lldb has it, its type named as Sable names it."""
+
+    def update(self):
+        return False
+
+    def get_type_name(self):
+        # The pointer's name or what it points at's, as with StringProvider.
+        return re.sub(r"(\$owned)?( \*)?$", "", self.valobj.GetTypeName() or "", count=1) + " *"
 
 
 # ---------------------------------------------------------------------------
@@ -2145,6 +2254,7 @@ def _register(debugger, module):
         ("\\$existential$", "existential_summary", "-e"),
         ("\\$dynamic$", "dynamic_summary", "-e"),
         ("^\\(.*\\)$", "tuple_summary", ""),
+        ("\\$bfloat$", "bfloat_summary", ""),
         ("^SableWeakEntry \\*$", "weak_summary", "-v"),
     ]
     synthetics = [
@@ -2153,6 +2263,8 @@ def _register(debugger, module):
         (STRUCT_COLLECTIONS, "CollectionProvider"),
         ("\\$slice$", "SliceProvider"),
         ("\\$bounded$", "BoundedProvider"),
+        ("\\$mask$", "MaskProvider"),
+        ("\\$bfloat$", "BfloatProvider"),
         ("\\$union$", "UnionProvider"),
         ("\\$optional$", "OptionalProvider"),
         ("\\$niche$", "NicheProvider"),
@@ -2163,7 +2275,7 @@ def _register(debugger, module):
         ("\\$inline$", "InlineProvider"),
         ("\\$inline_(bounded[0-9]+|grow)$", "InlineArrayProvider"),
         ("\\$inline_value$", "InlineValueProvider"),
-        ("\\$generic$", "GenericProvider"),
+        ("\\$(generic|owned)$", "StructProvider"),
         ("\\$dynamic$", "DynamicProvider"),
     ]
     # A byte is a number, which lldb 18 shows as a character.
@@ -2173,6 +2285,7 @@ def _register(debugger, module):
         # Only for a PDB, which names a String 'SableString *': lldb shows no
         # struct on one line that has a child with a provider.
         synthetics.append(("^SableString \\*$", "StringProvider"))
+        synthetics.append(("\\$owned \\*$", "OwnedPointerProvider"))
         # A scalar is C's there: named back (SCALAR_NAMES), and a byte shown
         # as its number rather than as a character.
         synthetics.append((SCALARS, "ScalarProvider"))
@@ -2249,17 +2362,18 @@ def _register(debugger, module):
 # Breakpoints
 # ---------------------------------------------------------------------------
 
-# A function's Sable name, with no type arguments: 'Demo.describe', 'Demo.Box.get'.
-SABLE_FUNCTION = re.compile(r"^[A-Za-z_]\w*(\.[A-Za-z_]\w*)+$")
+# A function's Sable name, with no type arguments: 'Demo.describe', 'Demo.Box.get', 'Demo.V.+'.
+SABLE_FUNCTION = re.compile(r"^[A-Za-z_]\w*(\.[A-Za-z_]\w*)*\.([A-Za-z_]\w*|[-+*/%<>=!&|^~]+)$")
 
 
 def break_pattern(name, symbols=False):
     """The regular expression 'b' sets a breakpoint by for a Sable function's name: each part with or without type arguments.
 
     From a PDB (symbols), lldb names a function by its public symbol, the
-    name with 'sable.' before it.
+    name with 'sable.' before it. The arguments of the name's last part
+    start with no sign: 'Demo.V.<<<Int>' is '<<', not '<'.
     """
-    return "^" + ("(sable\\.)?" if symbols else "") + "(<.*>)?\\.".join(re.escape(part) for part in name.split(".")) + "(<.*>)?$"
+    return "^" + ("(sable\\.)?" if symbols else "") + "(<.*>)?\\.".join(re.escape(part) for part in name.split(".")) + "(<[^<>=].*>)?$"
 
 
 def break_command(debugger, command, result, internal_dict):
@@ -2527,7 +2641,9 @@ def _is_optional(value):
 def _named_unwrapped(value):
     """An optional reference that is one, by the type without the '?': its bits are the same."""
     name = value.GetTypeName() or ""
-    sbtype = value.GetTarget().FindFirstType(name[:-1]) if name.endswith("?") else None
+    # Of a function and 'any Error' in parentheses: '(() -> Int)?'.
+    held = name[1:-2] if re.match(r"^\((.* -> .*|any Error)\)\?$", name) else name[:-1]
+    sbtype = value.GetTarget().FindFirstType(held) if name.endswith("?") else None
     if sbtype is None or not sbtype.IsValid() or sbtype.GetCanonicalType() != value.GetType().GetCanonicalType():
         return value
     unwrapped = value.Cast(sbtype)
@@ -2594,6 +2710,8 @@ def _scalar(value, shown="the value"):
         return _whole_text(value, shown)
     raw = _raw(value)
     canonical = raw.GetType().GetCanonicalType()
+    if canonical.GetName() == "BF16$bfloat":
+        return _Number(_bfloat(value), "BF16")
     if canonical.GetTypeClass() != lldb.eTypeClassBuiltin:
         return value
     size, basic = canonical.GetByteSize(), canonical.GetBasicType()
@@ -2640,6 +2758,9 @@ def _sequence(value, shown):
     elif canonical.endswith("$bounded"):
         count = raw.GetChildMemberWithName("count").GetValueAsSigned(-1)
         marker = None if 0 <= count <= raw.GetChildMemberWithName("elements").GetNumChildren() else "<invalid count: %d>" % count
+    elif canonical.endswith("$mask"):
+        lanes = _mask_lanes(value)
+        count, marker = len(lanes or []), None if lanes is not None else "<unreadable>"
     elif _is_inline_array(raw.GetType()):
         count, _ = _inline_count(raw.GetProcess(), raw.GetType(), raw.GetLoadAddress())
         marker = None if count is not None else "<unreadable>"
@@ -2791,6 +2912,12 @@ def _fitted(value, type, shown):
             raise SableExpressionError("integer overflow: %s" % shown)
         return _Number(value, type)
     try:
+        if type == "BF16":
+            # The nearest whose bits are an F32's upper half, the even one of two.
+            bits = struct.unpack("<I", struct.pack("<f", value))[0]
+            if value == value and not math.isinf(value):
+                bits += 0x7FFF + (bits >> 16 & 1)
+            return _Number(struct.unpack("<f", struct.pack("<I", bits & 0xFFFF0000))[0], type)
         return _Number(struct.unpack(FLOATS[type], struct.pack(FLOATS[type], value))[0], type)
     except OverflowError:
         return _Number(float("inf") if value > 0 else float("-inf"), type)

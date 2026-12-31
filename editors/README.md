@@ -2,14 +2,31 @@
 
 Every editor gets the language server, `sable lsp`: diagnostics with
 `sable check`'s lints, completion, hover, go to definition, references, rename,
-signature help, inlay hints and formatting. The server takes two settings, as
-initialization options or under `sable` in `workspace/didChangeConfiguration`:
-`inlayHints.enable` and `lints.enable`, both on by default. It serves every
-folder of a multi-root workspace. A file outside every package (an IDE's
-scratch file) is read with a package's modules, as `sable repl` in that
-package reads it, when the `scratches` setting maps the file's URI, or a
-directory's that holds it, to the package's directory URI:
-`"scratches": {"file:///home/me/.den/scratches": "file:///home/me/tp"}`.
+signature help, inlay hints and formatting. It serves every folder of a
+multi-root workspace.
+
+## Settings the server takes
+
+As initialization options, or under `sable` in
+`workspace/didChangeConfiguration`; one not given keeps its value:
+
+| Setting | Default | |
+| --- | --- | --- |
+| `inlayHints.enable` | `true` | Inlay hints, all of them; each kind has its own switch: |
+| `inlayHints.types` | `true` | A local's type, where it is inferred. |
+| `inlayHints.closureTypes` | `true` | A closure's parameter and result types, where they are inferred. |
+| `inlayHints.parameterNames` | `true` | The parameter an argument without a label is for, unless the argument already says it. |
+| `inlayHints.roots` | `true` | What a reference a local holds, or a function returns, may refer into. |
+| `lints.enable` | `true` | `sable check`'s lints as you type, at the levels of `lints:` in `package.sb`. |
+| `diagnostics.workspace` | `true` | The problems of every file in the workspace, not only of the open ones. |
+| `targets` | none | What a package is analyzed for in place of this machine, by its directory's URI (`""` for the files in no package): `{"file:///home/me/tp": {"os": "windows", "arch": "x86_64", "symbols": ["TRACE"], "features": []}}`, each member where it is given. |
+| `scratches` | none | The package a file outside every package (an IDE's scratch file) is read with, as `sable repl` in it reads an entry: the file's URI, or that of a directory that holds it, to the package's directory URI, `{"file:///home/me/.den/scratches": "file:///home/me/tp"}`. |
+
+Two more are read at start alone, for an extension that has commands of its own
+for them: `prompts` (it asks for what a refactoring needs) and `references` (it
+shows the places a references lens lists).
+
+## The editors
 
 | Editor | Directory | Highlighting | Language server |
 | --- | --- | --- | --- |
@@ -31,7 +48,7 @@ parser and read `tests/corpus` and `test/constructs.sb` with it, without an
 error node; CI has no `tree-sitter`, so run them where it is after a change to
 the grammar. It follows the syntax as it now is: generators
 (`yield`), `for try`, `unsafe fn`, `throws(E)` and `rethrows(E)` on functions and function types, `async let`,
-arrow closures (`(x: Int) => x * 2`, `x => x.name`) and `$0`, labeled trailing
+closures with a header (`{ (x: Int) in x * 2 }`) and `$0`, labeled trailing
 closures, `x unchecked as T`, `try f() catch fallback` and `T[..N]`.
 
 Not yet: a Zed extension. Zed takes a language server only from an extension

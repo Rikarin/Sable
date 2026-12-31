@@ -172,8 +172,9 @@ struct ReplCommand {
             let prompt = pending.isEmpty ? "> " : ". "
             var line: String? = none
             if let lines = editor {
+                let before = lines.history.last
                 let (read, canceled) = Console.withRawMode(interruptsAsKeys: true) {
-                    lines.readLine(prompt)
+                    lines.readLine(prompt, continues: !pending.isEmpty)
                 }
 
                 if canceled {
@@ -182,8 +183,8 @@ struct ReplCommand {
                 }
 
                 line = read
-                if let entered = read, !entered.isEmpty {
-                    ReplCommand.saveHistory(entered)
+                if let entered = read, !entered.isEmpty, entered != before {
+                    ReplCommand.saveHistory(entered, to: ReplCommand.historyPath)
                 }
             } else {
                 if interactive {
@@ -200,6 +201,12 @@ struct ReplCommand {
             }
 
             guard let text = line else {
+                // What a file or a pipe ends in the midst of is an entry too:
+                // the compiler says what is not closed.
+                if !interactive && !pending.trimmed().isEmpty {
+                    output.screen.show(session.submit(pending), of: pending)
+                }
+
                 break
             }
 
@@ -279,13 +286,10 @@ struct ReplCommand {
         let editor = LineEditor({ try? Console.readKey() }, { text in
             Console.write(text)
             _ = try? Console.flush()
-        }, { typed in session.completions(typed) }, size: { Console.size })
+        }, { typed, before in session.completions(typed, after: before) }, size: { Console.size })
 
-        if File.exists(ReplCommand.historyPath), let lines = try? File.readLines(ReplCommand.historyPath) {
-            let first = lines.count > ReplCommand.historyLength ? lines.count - ReplCommand.historyLength : 0
-            for i in first..<lines.count {
-                editor.addHistory(lines[i])
-            }
+        for line in ReplCommand.history(ReplCommand.historyPath) {
+            editor.addHistory(line)
         }
 
         return editor
@@ -297,9 +301,39 @@ struct ReplCommand {
     /// package cache, under the Sable home.
     static var historyPath: String => Path.join(NativeBuild.sableHome, "repl_history")
 
-    static fn saveHistory(_ line: String) {
-        _ = try? Directory.create(Path.directory(ReplCommand.historyPath), recursive: true)
+    /// The lines of earlier sessions, the last 'historyLength' of them: the
+    /// file is cut to these where it has more. It is this user's alone, as
+    /// what was typed may be a password: one that an earlier version made is
+    /// made so.
+    static fn history(_ path: String) -> String[] {
+        guard File.exists(path), let lines = try? File.readLines(path) else {
+            return []
+        }
+
+        if lines.count > ReplCommand.historyLength {
+            let kept = lines[(lines.count - ReplCommand.historyLength)...].toArray()
+            _ = try? File.replaceContents(path, kept.joined(separator: "\n") + "\n", permissions: ReplCommand.historyPermissions)
+            return kept
+        }
+
+        #if !os(windows)
+        _ = try? File.setPermissions(path, ReplCommand.historyPermissions)
+        #endif
+        return lines
+    }
+
+    static var historyPermissions: FilePermissions => FilePermissions(mode: 0o600)
+
+    static fn saveHistory(_ line: String, to path: String) {
+        _ = try? Directory.create(Path.directory(path), recursive: true)
         let flat = line.replacing("\r\n", with: " ").replacing("\n", with: " ").replacing("\r", with: " ")
-        _ = try? File.append(ReplCommand.historyPath, flat + "\n")
+        var options = OpenOptions.appending
+        options.permissions = ReplCommand.historyPermissions.mode
+        guard let file = try? File.open(path, options: options) else {
+            return
+        }
+
+        _ = try? file.write((flat + "\n").utf8Bytes())
+        file.close()
     }
 }

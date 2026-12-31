@@ -4,7 +4,7 @@ CLDR's windowsZones table.
 
     python3 -I tools/conformance/time/fetch.py <data>
     python3 -I tools/conformance/time/run.py <data>
-    python3 -I tools/conformance/time/run.py --table <data>
+    python3 -I tools/conformance/time/run.py <data> --table
 
 Every mapZone of windowsZones.xml is asked of: its Windows id with its
 territory must give its first zone (by the name the IANA database has it
@@ -85,13 +85,13 @@ fn ianaAliasTable() -> String {{
 
 
 def main():
-    arguments = sys.argv[1:]
-    if arguments and arguments[0] == "--table":
-        write_table(pathlib.Path(arguments[1]))
-        return
-    if len(arguments) != 1:
+    arguments = [argument for argument in sys.argv[1:] if argument != "--table"]
+    if len(arguments) != 1 or arguments[0].startswith("-"):
         sys.exit(__doc__)
     data = pathlib.Path(arguments[0])
+    if "--table" in sys.argv[1:]:
+        write_table(data)
+        return
     names = preferred_names(data)
     aliases = {}
     for alias, name in names.items():

@@ -7527,3 +7527,232 @@ public struct Record {
     private var inner: Base = Base()
     public init() { }
 }
+//=== a-class-gone-from-a-body-is-gone-from-what-the-next-build-keeps
+//@ steps
+//@ env: SABLE_HOME={case}/home SABLE_CHECK_FRONT=1
+//@ timeout: 900
+// #6640: the record of a release unit's kept bodies had a class the build had
+// just found that no body names any more, as one no function of the unit
+// names, and the next build kept it for that.
+sable build --release | -
+write src/more.sb "module App\n\npublic fn other() -> Int => 3\n\npublic fn third(_ n: Int) -> Int => n + 3\n\npublic fn fourth(_ n: Int) -> Int => n + 4\n\npublic fn fifth(_ n: Int) -> Int => n + 5\n"
+sable build --release | grep ^error|^internal
+write src/used.sb "module App\n\nimport Low\n\npublic open class Holder {\n    private var inner: First = First()\n    public init() { }\n    public open fn sum() -> Int => inner.depth()\n}\n"
+sable build --release | grep ^error|^internal
+write src/used.sb "module App\n\nimport Low\n\npublic open class Holder {\n    public init() { }\n    public open fn sum() -> Int => 7\n}\n"
+sable build --release | grep ^error|^internal
+write low/src/low.sb "module Low\n\npublic open class First {\n    private var count: Int = 3\n    public init() { }\n    public open fn depth() -> Int => count\n}\n\npublic open class Second: First {\n    private var more: Int[] = [5]\n    public override init() {\n        super.init()\n    }\n    public override fn depth() -> Int => 5\n    public open fn weight() -> Int => 6\n}\n"
+sable build --release | grep ^error|^internal|disagree
+$ target/release/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0", dependencies: [.path("low", "low")] }
+//--- src/main.sb
+module App
+
+fn main() {
+    print("\(Holder().sum()) \(other())")
+}
+//--- src/more.sb
+module App
+
+public fn other() -> Int => 2
+
+public fn third(_ n: Int) -> Int => n + 3
+
+public fn fourth(_ n: Int) -> Int => n + 4
+
+public fn fifth(_ n: Int) -> Int => n + 5
+//--- src/used.sb
+module App
+
+import Low
+
+public open class Holder {
+    private var inner: Second = Second()
+    public init() { }
+    public open fn sum() -> Int => inner.weight()
+}
+//--- low/package.sb
+import Sable.Build
+
+let manifest = Package { name: "low", version: "0.1.0" }
+//--- low/src/low.sb
+module Low
+
+public open class First {
+    private var count: Int = 3
+    public init() { }
+    public open fn depth() -> Int => count
+}
+
+public open class Second: First {
+    public override init() {
+        super.init()
+    }
+    public override fn depth() -> Int => 5
+    public open fn weight() -> Int => 6
+}
+//=== the-deinit-of-a-class-that-only-a-kept-body-names-is-lowered-once
+//@ steps
+//@ env: SABLE_HOME={case}/home SABLE_CHECK_FRONT=1
+//@ timeout: 900
+// What a unit sees of the others changed, so the instances it has of the
+// library's generic functions are lowered again, a deinit among them. Its
+// class, which only a body kept names, was laid out by that, which asks for
+// the deinit too: the unit had it twice, and the compiler ended.
+sable build | -
+sable build --release | -
+write src/more.sb "module App\n\nimport Low\n\npublic fn other() -> Int => 3\n\npublic fn third() -> Int => one()\n\npublic fn fourth() -> Int => 4\n\npublic fn fifth() -> Int => 5\n"
+sable build | -
+sable build --release | -
+write low/src/low.sb "module Low\n\nimport Sable.Concurrency\n\npublic open class Held {\n    let count: Mutex<Dictionary<String, Int>> = Mutex([\"a\": 3])\n    public init() { }\n    public open fn sum() -> Int => count.withLock { $0.count }\n}\n\npublic fn one() -> Int => 1\n\npublic fn two() -> Int => 2\n"
+write src/more.sb "module App\n\nimport Low\n\npublic fn other() -> Int => 3\n\npublic fn third() -> Int => two()\n\npublic fn fourth() -> Int => 4\n\npublic fn fifth() -> Int => 5\n"
+sable build | grep ^error|^internal|^fatal
+$ target/dev/app
+sable build --release | grep ^error|^internal|^fatal
+$ target/release/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0", dependencies: [.path("low", "low")] }
+//--- src/main.sb
+module App
+
+fn main() {
+    print("\(total()) \(other()) \(third())")
+}
+//--- src/more.sb
+module App
+
+import Low
+
+public fn other() -> Int => 2
+
+public fn third() -> Int => one()
+
+public fn fourth() -> Int => 4
+
+public fn fifth() -> Int => 5
+//--- src/used.sb
+module App
+
+import Low
+
+@inline(never)
+public fn total() -> Int => Held().sum() + 1
+//--- low/package.sb
+import Sable.Build
+
+let manifest = Package { name: "low", version: "0.1.0" }
+//--- low/src/low.sb
+module Low
+
+import Sable.Concurrency
+
+public open class Held {
+    let count: Mutex<Dictionary<String, Int>> = Mutex(["a": 3])
+    public init() { }
+    public open fn sum() -> Int => count.withLock { $0.count }
+}
+
+public fn one() -> Int => 1
+//=== a-global-added-or-removed-and-a-requirement-added-or-removed-are-no-disagreement
+//@ steps
+//@ env: SABLE_HOME={case}/home SABLE_CHECK_FRONT=1 SABLE_CHECK_PARTS=1
+//@ timeout: 900
+// What the rest of the unit declares is in each part's key, a global's
+// declaration and a witness table among it. The checks refused a part kept
+// for a global or a requirement it does not name (#2994).
+sable build | -
+write src/c.sb "module App\n\npublic fn c1(_ n: Int) -> Int => n + 2\n\npublic fn c2(_ n: Int) -> Int => n * 2\n\npublic fn c3(_ n: Int) -> Int => n * 3\n"
+write src/a.sb "module App\n\nimport Low\n\nlet mine: Int = 7\nlet list: Int[] = [mine, 4]\nlet two: Int = 8\n\nprotocol Named {\n    fn first() -> Int\n}\n\nstruct Thing: Named {\n    let n: Int\n    fn first() -> Int => n\n    fn second() -> Int => n + 1\n}\n"
+sable build | grep ^error|^internal
+write src/c.sb "module App\n\npublic fn c1(_ n: Int) -> Int => n + 3\n\npublic fn c2(_ n: Int) -> Int => n * 2\n\npublic fn c3(_ n: Int) -> Int => n * 3\n"
+write src/a.sb "module App\n\nimport Low\n\nlet mine: Int = 7\nlet list: Int[] = [mine, 4]\n\nprotocol Named {\n    fn first() -> Int\n}\n\nstruct Thing: Named {\n    let n: Int\n    fn first() -> Int => n\n    fn second() -> Int => n + 1\n}\n"
+sable build | grep ^error|^internal
+write src/c.sb "module App\n\npublic fn c1(_ n: Int) -> Int => n + 4\n\npublic fn c2(_ n: Int) -> Int => n * 2\n\npublic fn c3(_ n: Int) -> Int => n * 3\n"
+write src/a.sb "module App\n\nimport Low\n\nlet mine: Int = 7\nlet list: Int[] = [mine, 4]\n\nprotocol Named {\n    fn first() -> Int\n    fn second() -> Int\n}\n\nstruct Thing: Named {\n    let n: Int\n    fn first() -> Int => n\n    fn second() -> Int => n + 1\n}\n"
+sable build | grep ^error|^internal
+write src/c.sb "module App\n\npublic fn c1(_ n: Int) -> Int => n + 5\n\npublic fn c2(_ n: Int) -> Int => n * 2\n\npublic fn c3(_ n: Int) -> Int => n * 3\n"
+write src/a.sb "module App\n\nimport Low\n\nlet mine: Int = 7\nlet list: Int[] = [mine, 4]\n\nprotocol Named {\n    fn first() -> Int\n}\n\nstruct Thing: Named {\n    let n: Int\n    fn first() -> Int => n\n    fn second() -> Int => n + 1\n}\n"
+sable build | grep ^error|^internal
+write src/c.sb "module App\n\npublic fn c1(_ n: Int) -> Int => n + 6\n\npublic fn c2(_ n: Int) -> Int => n * 2\n\npublic fn c3(_ n: Int) -> Int => n * 3\n"
+write low/src/low.sb "module Low\n\npublic let one: Int[] = [1, 2]\n\npublic protocol Shape {\n    fn area() -> Int\n    fn name() -> Int\n}\n\nextension Shape {\n    public fn name() -> Int => 5\n}\n\npublic struct Square: Shape {\n    public init() { }\n    public fn area() -> Int => 4\n}\n\npublic fn ask(_ s: any Shape) -> Int => s.area() + one.count\n"
+sable build | grep ^error|^internal
+write src/c.sb "module App\n\npublic fn c1(_ n: Int) -> Int => n + 7\n\npublic fn c2(_ n: Int) -> Int => n * 2\n\npublic fn c3(_ n: Int) -> Int => n * 3\n"
+write low/src/low.sb "module Low\n\npublic let one: Int[] = [1, 2]\n\npublic protocol Shape {\n    fn area() -> Int\n}\n\nextension Shape {\n    public fn name() -> Int => 5\n}\n\npublic struct Square: Shape {\n    public init() { }\n    public fn area() -> Int => 4\n}\n\npublic fn ask(_ s: any Shape) -> Int => s.area() + one.count\n"
+sable build | grep ^error|^internal
+$ target/dev/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0", dependencies: [.path("low", "low")] }
+//--- low/package.sb
+import Sable.Build
+
+let manifest = Package { name: "low", version: "0.1.0" }
+//--- low/src/low.sb
+module Low
+
+public let one: Int[] = [1, 2]
+
+public protocol Shape {
+    fn area() -> Int
+}
+
+extension Shape {
+    public fn name() -> Int => 5
+}
+
+public struct Square: Shape {
+    public init() { }
+    public fn area() -> Int => 4
+}
+
+public fn ask(_ s: any Shape) -> Int => s.area() + one.count
+//--- src/a.sb
+module App
+
+import Low
+
+let mine: Int = 7
+let list: Int[] = [mine, 4]
+
+protocol Named {
+    fn first() -> Int
+}
+
+struct Thing: Named {
+    let n: Int
+    fn first() -> Int => n
+    fn second() -> Int => n + 1
+}
+//--- src/b.sb
+module App
+
+import Low
+
+fn used(_ n: any Named) -> Int => n.first() + list.count
+
+fn generic<T: Named>(_ n: T) -> Int => n.first() + mine
+
+public open class Kept {
+    public init() { }
+    public open fn go() -> Int => ask(Square()) + one[0]
+}
+//--- src/c.sb
+module App
+
+public fn c1(_ n: Int) -> Int => n + 1
+
+public fn c2(_ n: Int) -> Int => n * 2
+
+public fn c3(_ n: Int) -> Int => n * 3
+//--- src/main.sb
+module App
+
+fn main() {
+    print("\(used(Thing(n: 3))) \(generic(Thing(n: 4))) \(Kept().go()) \(c1(1))")
+}

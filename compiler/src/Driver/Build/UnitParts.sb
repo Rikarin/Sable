@@ -29,8 +29,8 @@ struct UnitPart {
     /// SABLE_CHECK_FRONT compares them: all but its file's text, which may be
     /// another unit's and say otherwise what the part has nothing of; where
     /// the globals are declared, which 'KeptParts.missed' compares; and of
-    /// the unit's globals, their tables and the C functions, those it does
-    /// not name.
+    /// the unit's globals, their tables, the C functions and the witness
+    /// tables, those it does not name.
     var like: String = ""
 
     /// The functions always inlined that its code calls and another part
@@ -244,7 +244,7 @@ struct UnitParts {
         let types = ModuleTypes(silModule)
         let shared = "\(UnitParts.version)\n\(context.salt)\n\(reached == none ? "" : "reached\n")\(UnitParts.context(silModule, types))"
         let common = CacheKey.checksum(shared)
-        let (declarations, others) = UnitParts.declarations(shared)
+        let (declarations, tables, others) = UnitParts.declarations(shared)
         let held = CacheKey.checksum(others)
         var parts: UnitPart[] = []
         for file in files {
@@ -321,7 +321,11 @@ struct UnitParts {
             // those that text names.
             var named = Set<String>()
             UnitParts.names(text.build(), &named)
-            let declared = named.filter({ declarations[$0] != none }).sorted().flatMap({ declarations[$0]! })
+            var declared = named.filter({ declarations[$0] != none }).sorted().flatMap({ declarations[$0]! })
+            for table in tables where file.isEmpty || table.types.contains(where: { named.contains($0) }) && table.protocols.contains(where: { named.contains($0) }) {
+                declared.append(table.text)
+            }
+
             if file.isEmpty {
                 UnitParts.names(types.rest, &named)
             }
@@ -615,11 +619,31 @@ struct UnitParts {
     /// What every part is keyed by ('plan'), apart: the lines that declare a
     /// global, its table or a C function, by its name, and those that say
     /// which function describes a type, boxes it and the like, by the names
-    /// in the type: only a part that names it depends on them; and the others.
-    static fn declarations(_ shared: String) -> (named: Dictionary<String, String[]>, others: String) {
+    /// in the type: only a part that names it depends on them; each witness
+    /// table, which one that names its type and its protocol depends on, and
+    /// the shared part; and the others.
+    static fn declarations(_ shared: String) -> (named: Dictionary<String, String[]>, tables: (types: Set<String>, protocols: Set<String>, text: String)[], others: String) {
         var named: Dictionary<String, String[]> = [:]
+        var tables: (types: Set<String>, protocols: Set<String>, text: String)[] = []
         let others = TextBuilder()
+        var inTable = false
         for line in shared.split(separator: '\n') {
+            if inTable {
+                tables[tables.count - 1].text += "\n\(line)"
+                inTable = line != "}"
+                continue
+            }
+
+            if line.hasPrefix(UnitParts.tableOf), let (type, protocolName) = line.dropFirst(UnitParts.tableOf.count).splitOnce(" : \"") {
+                var types = Set<String>()
+                var protocols = Set<String>()
+                UnitParts.names(String(type), &types)
+                UnitParts.names(String(protocolName), &protocols)
+                tables.append((types: types, protocols: protocols, text: String(line)))
+                inTable = true
+                continue
+            }
+
             var name: String? = none
             var typeNames = Set<String>()
             if line.hasPrefix("sil_global ") || line.hasPrefix("sil_extern ") {
@@ -642,8 +666,12 @@ struct UnitParts {
             }
         }
 
-        return (named: named, others: others.build())
+        return (named: named, tables: tables, others: others.build())
     }
+
+    /// What the line that begins a witness table's text begins with
+    /// (SilPrinter.shared).
+    static let tableOf: String = "sil_witness_table $"
 
     /// What the lines begin with that register a function for a type
     /// (SilPrinter.registered).

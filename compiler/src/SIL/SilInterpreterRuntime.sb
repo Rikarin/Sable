@@ -1,12 +1,11 @@
 module Compiler.SIL
 
-// src/Sable.SIL/SilInterpreter.Runtime.cs. What the C# asks the system for
-// through P/Invoke is asked through the library: a descriptor closed or
-// duplicated by Sable.Interop's OwnedFd, a Windows handle by its
-// OwnedHandle, a library opened by its DynamicLibrary (under a handle of
-// the interpreter's: the library gives no loader's handle), the system's
-// version as the runtime says it (Runtime.systemText), a symbol's address
-// as the library's variable of it gives it. The state is the class's
+// What is asked of the system is asked through the library: a descriptor
+// closed or duplicated by Sable.Interop's OwnedFd, a Windows handle by its
+// OwnedHandle, a library opened by its DynamicLibrary (under a handle of the
+// interpreter's: the library gives no loader's handle), the system's version
+// as the runtime says it (Runtime.systemText), a symbol's address as the
+// library's variable of it gives it. The state is the class's
 // (SilInterpreter.sb): 'callbacks', 'libraryError', 'pluginError' and
 // 'libraries'.
 
@@ -14,14 +13,14 @@ import Sable.Collections
 import Sable.Interop
 import Sable.Text
 
-/// The library's calls into the runtime that are its C functions and no
-/// more (SilBuiltins.runtimeCall), interpreted: a descriptor or handle
-/// closed and duplicated by the system's own call, a library opened through
-/// .NET's loader, a closure given to C counted. What lives in the runtime
-/// alone — its I/O sources (pipes, local sockets, serial ports), shared
-/// memory, semaphores, raw sockets, the system's tables of connections,
-/// arrays over C's memory, DLPack capsules — is a trap that says so:
-/// natively the program has it.
+/// The library's calls into the runtime that are its C functions and no more
+/// (SilBuiltins.runtimeCall), interpreted: a descriptor or handle closed and
+/// duplicated by the system's own call, a library opened by the system's
+/// loader, a closure given to C counted. What lives in the runtime alone — its
+/// I/O sources (pipes, local sockets, serial ports), shared memory,
+/// semaphores, raw sockets, the system's tables of connections, arrays over
+/// C's memory, DLPack capsules — is a trap that says so: natively the program
+/// has it.
 extension SilInterpreter {
     fn runtimeCall(_ name: String, _ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
         match name {
@@ -116,18 +115,21 @@ extension SilInterpreter {
 
                 let path = try cText(SilInterpreter.integer(operands[0]))
                 let flags = SilInterpreter.integer(operands[1])
-                var opened: DynamicLibrary? = none
                 unsafe {
-                    opened = try? .open(path, global: (flags & 1) != 0, staysLoaded: (flags & 2) != 0)
-                }
+                    do {
+                        let library = try DynamicLibrary.open(path, global: (flags & 1) != 0, staysLoaded: (flags & 2) != 0)
+                        nextLibrary += 1
+                        libraries[nextLibrary] = library
+                        return nextLibrary
+                    } catch {
+                        // Why, as the system said it to the library.
+                        if case .NotLoaded(_, let reason) = error {
+                            return libraryFailed(reason)
+                        }
 
-                guard let library = opened else {
-                    return libraryFailed("\(path): cannot be opened")
+                        return libraryFailed("\(path): cannot be opened")
+                    }
                 }
-
-                nextLibrary += 1
-                libraries[nextLibrary] = library
-                return nextLibrary
             }
 
             case "library_symbol" => {
@@ -233,21 +235,27 @@ extension SilInterpreter {
     }
 
     /// The NUL-terminated UTF-8 text at an address in raw memory.
-    fn cText(_ address: Int) throws(SilTrap) -> String {
-        var bytes: U8[] = []
-        var at = address
+    fn cText(_ address: Int) throws(SilTrap) -> String => .fromUtf8Lossy(try cBytes(address))
+
+    /// The bytes at an address in raw memory, before the first that is 0.
+    fn cBytes(_ address: Int) throws(SilTrap) -> U8[] {
+        let (block, start) = try rawRange(address, 1)
+        var offset = start
         while true {
-            let (block, offset) = try rawRange(at, 1)
+            // The end of the block, with no NUL before it: a trap.
+            if offset == block.size {
+                _ = try rawRange(address, offset - start + 1)
+            }
+
             if !block.written[offset] {
                 try bare(block, offset, 1, "a C string at 0x\(SilInterpreter.hex(address)) reads a byte no one wrote")
             }
 
             if block.bytes[offset] == 0 {
-                return .fromUtf8Lossy(bytes)
+                return SilInterpreter.bytesIn(block.bytes, start, offset)
             }
 
-            bytes.append(block.bytes[offset])
-            at += 1
+            offset += 1
         }
     }
 

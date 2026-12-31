@@ -269,6 +269,12 @@ extension FunctionLowering {
             return variadicForeignCall(call, callee, cName)
         }
 
+        return knownCall(call, callee)
+    }
+
+    /// A call of a function known here, by its name or through its class's
+    /// vtable: an instance of a generic one, or the one compiled once.
+    fn knownCall(_ call: BoundCall, _ callee: FunctionSymbol) -> SilValue? {
         var name = ""
         var resolvedType: FunctionType? = none
         var genericShape: GenericShape? = none
@@ -381,96 +387,12 @@ extension FunctionLowering {
 
         // Everything passed is borrowed for the call: a parameter as it
         // is, anything evaluated as a temporary destroyed after.
-        var arguments: SilValue[] = []
-        var borrows: SilValue[] = []
-        var ownedArguments: SilValue[] = []
+        var passed = PassedArguments()
         let inPlace = unspecialized && lendsInPlace(callee, type, call)
         if SilGen.hasSelf(callee) || superInit {
-            var selfArgument: SilValue? = none
-            if !superInit && (callee.isConsuming || call.function.isConsuming), let receiver = call.receiver {
-                // Taken: a value of its own, held until the call, as a
-                // 'consuming' argument is.
-                guard let taken = takenReceiver(receiver, type, unspecialized: unspecialized, &borrows) else {
-                    return none
-                }
-
-                selfArgument = taken
-                if type.isOwned(0) {
-                    ownedArguments.append(taken)
-                }
-            } else if type.parameters[0] is AddressType {
-                if let receiver = call.receiver, !(receiver is BoundSelfAccess) {
-                    // Part of what a subscript's 'modify' gives, changed
-                    // where it is when the arguments cannot reach it.
-                    checkKeptSlice(receiver)
-                    selfArgument = placeOf(receiver, &borrows, call.arguments)
-                } else {
-                    selfArgument = selfAddress
-                }
-
-                if let place = selfArgument {
-                    // No member of the standard library puts a slice of
-                    // another count in its 'self', so none is asked.
-                    selfArgument = asMutableSliceReceiver(call, place, type.parameters[0], &borrows, checked: !SilGen.isStandardLibraryMember(call.function))
-                }
-            } else if let receiver = call.receiver {
-                if inPlace && SilType.isIndirect(type.parameters[0]), let receiverType = lowerType(sub(receiver.type)), !SilType.isIndirect(receiverType),
-                    let lentInPlace = genericInPlace(receiver, receiverType, type.parameters[0], &borrows) {
-                    // A local the callee knows only as Self: lent where it is.
-                    selfArgument = lentInPlace
-                } else {
-                    let shared = receiver is BoundSelfAccess && selfValue == none && leavesSharedSelf(call.arguments)
-                    if let lent = shared ? lendSelf(selfAddress!) : borrow(receiver) {
-                        let borrowed = keptForResult(receiver, lent, type.result)
-                        borrows.append(borrowed)
-                        selfArgument = asSliceReceiver(borrowed, type.parameters[0], &borrows)
-                    }
-                }
-            } else {
-                // A self nothing here can change is lent to the call, not
-                // copied; so is a @noncopy one, which cannot be (#1113).
-                let lends = (selfIsUnchanging || leavesSharedSelf(call.arguments)) && !type.isOwned(0)
-                if let value = selfValue {
-                    selfArgument = value
-                } else if let address = selfAddress {
-                    let moveOnly = (address.type as? AddressType).map({ SilGen.isMoveOnly($0.pointee) }) ?? false
-                    selfArgument = lends || moveOnly && !type.isOwned(0) ? lendSelf(address) : hold(emit(LoadInst(address)))
-                }
-
-                if selfArgument == none, let captured = capturedSelf() {
-                    selfArgument = hold(captured)
-                }
-
-                // One lent here ends with the call, as an owned one does: left
-                // on the temporaries, it would end after an 'if' the call is
-                // in, where it need not have begun (#1711).
-                if let held = selfArgument, isOwned(held) || selfValue == none && held is LoadBorrowInst {
-                    borrows.append(held)
-                }
-
-                // A protocol's default, its Self an array, calling what the
-                // slice's extension declares: self, viewed as a slice.
-                if let held = selfArgument {
-                    selfArgument = asSliceReceiver(held, type.parameters[0], &borrows)
-                }
+            if !passReceiver(call, callee, type, isInitializing: superInit, unspecialized: unspecialized, inPlace: inPlace, &passed) {
+                return none
             }
-
-            guard var selfPassed = selfArgument else {
-                return missing(call, "the receiver of this call")
-            }
-
-            // A method a superclass declares takes the object as that class.
-            if let selfClass = selfPassed.type as? ClassType, let parameterClass = type.parameters[0] as? ClassType, selfClass != parameterClass {
-                selfPassed = asClass(selfPassed, selfClass, parameterClass)
-            }
-
-            // One unspecialized code knows only by its metadata (a protocol
-            // extension's member) takes it where it is, seen as Self.
-            if unspecialized && SilType.mentionsOpaque(type.parameters[0]) && !SilType.sameErasingOpaque(selfPassed.type, type.parameters[0]) {
-                selfPassed = genericReceiver(selfPassed, type.parameters[0], &borrows)
-            }
-
-            arguments.append(selfPassed)
         }
 
         // A variadic parameter takes the arguments from its position on,
@@ -488,237 +410,48 @@ extension FunctionLowering {
             }
         }
 
-        var passed = call.arguments.count
-        if variadicAt >= 0 {
-            passed = variadicAt
-        }
+        let written = variadicAt >= 0 ? variadicAt : call.arguments.count
 
         checkExclusivity(call, callee, !type.parameters.isEmpty && type.parameters[0] is AddressType && SilGen.hasSelf(callee))
-        if !arguments.isEmpty && arguments[0].type is AddressType && SilGen.hasSelf(callee) {
-            beginAccess(arguments[0], modify: true, &borrows)
+        if !passed.values.isEmpty && passed.values[0].type is AddressType && SilGen.hasSelf(callee) {
+            beginAccess(passed.values[0], modify: true, &passed.borrows)
         }
 
-        let firstArgument = arguments.count
-        var readArguments: Int[] = []
-        var outArguments: Int[] = []
-        for i in 0..<passed {
-            // A value of a type parameter's type, to unspecialized code: borrowed where it is.
-            // So is an optional or a tuple of them, laid out at run time.
-            if unspecialized && i < callee.parameters.count && SilType.isIndirect(type.parameters[arguments.count]) {
-                let parameterType = SilGen.substitute(SilGen.withAssociatedTypes(callee, bound), callee.parameters[i].type)
-                // A 'consuming' one is handed it, as a specialized callee is (#342).
-                if type.isOwned(arguments.count) {
-                    guard let handed = genericOwnedArgument(call.arguments[i], parameterType, type.parameters[arguments.count]) else {
-                        return none
-                    }
+        let firstArgument = passed.values.count
+        var taking = CallParameters(type, called: call.receiver)
+        taking.declared = callee.parameters
+        if unspecialized {
+            taking.isCompiledOnce = true
+            taking.bound = SilGen.withAssociatedTypes(callee, bound)
+            taking.inPlace = inPlace
+        }
 
-                    arguments.append(hold(handed))
-                    ownedArguments.append(handed)
-                    continue
-                }
-
-                guard let genericArgument = genericArgument(call.arguments[i], parameterType, type.parameters[arguments.count], &borrows, inPlace) else {
-                    return none
-                }
-
-                readArguments.append(arguments.count)
-                arguments.append(genericArgument)
-                continue
-            }
-
-            // A function of them, in the generic convention: the closure
-            // as it is, or a thunk over it that converts (#297).
-            let parameterModifier = i < callee.parameters.count ? callee.parameters[i].modifier : .None
-            if unspecialized && i < callee.parameters.count && !callee.parameters[i].isByReference && (parameterModifier == .None || parameterModifier == .In)
-                && !type.isOwned(arguments.count), let genericFunction = type.parameters[arguments.count] as? ThickFunctionType, SilType.mentionsOpaque(genericFunction) {
-                guard let functionArgument = genericFunctionArgument(call.arguments[i], genericFunction, &borrows) else {
-                    endAll(borrows)
-                    return none
-                }
-
-                arguments.append(functionArgument)
-                continue
-            }
-
-            // An optional function of them, likewise.
-            if unspecialized && i < callee.parameters.count && FunctionLowering.isOptionalFunction(type.parameters[arguments.count])
-                && SilType.mentionsOpaque(type.parameters[arguments.count]) && !type.isOwned(arguments.count) {
-                let optionalFunction = type.parameters[arguments.count]
-                guard let given = expression(call.arguments[i]) else {
-                    endAll(borrows)
-                    return none
-                }
-
-                let converted = hold(asFunction(owned(given), optionalFunction))
-                arguments.append(converted)
-                borrows.append(converted)
-                continue
-            }
-
-            // An array of them, or a generic struct holding them by reference: the same bits, seen as the callee's.
-            if unspecialized && i < callee.parameters.count && !callee.parameters[i].isByReference && (parameterModifier == .None || parameterModifier == .In)
-                && !type.isOwned(arguments.count) && SilType.mentionsOpaque(type.parameters[arguments.count]) && !(type.parameters[arguments.count] is AddressType) {
-                let arrayParameter = type.parameters[arguments.count]
-                guard var array = borrow(call.arguments[i]) else {
-                    endAll(borrows)
-                    return none
-                }
-
-                borrows.append(array)
-
-                // A generic struct with closures of them, which the callee
-                // holds in the generic convention (#867).
-                if FunctionLowering.reconvenes(array.type, arrayParameter) {
-                    guard let lent = reconvenedLent(array, array.type, arrayParameter, &borrows) else {
-                        endAll(borrows)
-                        return missing(call.arguments[i], "a value of type '\(array.type.description)' where unspecialized code takes '\(arrayParameter.description)'")
-                    }
-
-                    arguments.append(lent)
-                    continue
-                }
-
-                array = asSliceReceiver(array, arrayParameter, &borrows)
-                arguments.append(array.type == arrayParameter ? array : emit(BuiltinInst("opaque_borrow_as", arrayParameter, [array])))
-                continue
-            }
-
-            // A 'T&' argument of inline bytes is a view of them.
-            if i < callee.parameters.count && callee.parameters[i].isByReference
-                && arguments.count < type.parameters.count && type.parameters[arguments.count] is InlinePointerType {
-                var viewed = call.arguments[i]
-                if let shared = viewed as? BoundConversion, shared.conversionKind == .Reference {
-                    viewed = shared.operand
-                }
-
-                guard let viewValue = view(viewed, &borrows) else {
-                    return none
-                }
-
-                arguments.append(viewValue)
-                continue
-            }
-
-            // A 'T&' argument passes where it is, or a temporary when it
-            // is nowhere: the binder made it a reference.
-            if i < callee.parameters.count && callee.parameters[i].isByReference
-                && arguments.count < type.parameters.count && type.parameters[arguments.count] is AddressType {
-                guard let referred = referenceArgument(call.arguments[i], type, &borrows) else {
-                    return none
-                }
-
-                readArguments.append(arguments.count)
-                arguments.append(referred)
-                continue
-            }
-
-            // An inout or out argument passes where it is; the rest are borrowed.
-            if i < callee.parameters.count && (callee.parameters[i].modifier == .InOut || callee.parameters[i].modifier == .Out) {
-                if callee.parameters[i].modifier == .InOut {
-                    checkKeptSlice(call.arguments[i])
-                }
-
-                guard let inoutAddress = inoutArgument(call.arguments[i], &borrows, givenBeside(i, call.arguments, called: call.receiver)) else {
-                    return none
-                }
-
-                if callee.parameters[i].modifier == .Out {
-                    outArguments.append(arguments.count)
-                }
-
-                arguments.append(inoutAddress)
-
-                // To unspecialized code, a type parameter's: the same storage, seen as the callee's.
-                let changed = type.parameters[arguments.count - 1]
-                if unspecialized && changed != inoutAddress.type && SilType.mentionsOpaque(changed) {
-                    let parameterType = SilGen.substitute(SilGen.withAssociatedTypes(callee, bound), callee.parameters[i].type)
-                    guard let seen = genericInout(inoutAddress, parameterType, changed, &borrows) else {
-                        return none
-                    }
-
-                    arguments[arguments.count - 1] = seen
-                }
-
-                continue
-            }
-
-            // An owned parameter is handed a value of its own, held until the call.
-            if type.isOwned(arguments.count) {
-                guard let handed = expression(call.arguments[i]) else {
-                    return none
-                }
-
-                arguments.append(hold(asInherited(owned(handed), type.parameters[arguments.count], isOwned: true)))
-                ownedArguments.append(arguments[arguments.count - 1])
-                continue
-            }
-
-            guard let borrowed = borrow(call.arguments[i]) else {
+        for i in 0..<written {
+            if !pass(call.arguments, i, to: taking, &passed) {
+                endAll(passed.borrows)
                 return none
             }
-
-            // A parameter of Self, met for an array by a slice's extension: the array viewed as one.
-            let value = keptForResult(call.arguments[i], borrowed, type.result)
-            borrows.append(value)
-            arguments.append(arguments.count < type.parameters.count
-                ? asInherited(asSliceReceiver(value, type.parameters[arguments.count], &borrows), type.parameters[arguments.count], isOwned: false) : value)
         }
 
-        for handed in ownedArguments {
+        for handed in passed.handed {
             _ = unhold(handed)
         }
 
         // The closures the callee's parameters say it does not keep: one argument each.
         var lentArguments: Int[] = []
-        if arguments.count == firstArgument + passed {
+        if passed.values.count == firstArgument + written {
             var indices: Int[] = []
-            for i in 0..<passed {
+            for i in 0..<written {
                 if i < callee.parameters.count && FunctionLowering.lendsClosure(callee.parameters[i]) {
                     indices.append(firstArgument + i)
                 }
             }
 
-            lentArguments = FunctionLowering.lentOf(arguments, indices)
+            lentArguments = FunctionLowering.lentOf(passed.values, indices)
         }
 
-        if variadicAt >= 0 {
-            // To unspecialized code, gathered as the type they are here, and seen as the callee's.
-            let taken = type.parameters[arguments.count]
-            var gatheredAs: SilType? = taken
-            var reconvening: TypeSymbol? = none
-            if unspecialized && SilType.mentionsOpaque(taken) {
-                let list = SilGen.substitute(SilGen.withAssociatedTypes(callee, bound), callee.parameters[callee.parameters.count - 1].type)
-                gatheredAs = lowerType(list)
-
-                // Each a struct with closures of type parameters here, which
-                // the callee holds as its type parameter's values (#894).
-                if let elements = list as? ArrayTypeSymbol, (callee.parameters[callee.parameters.count - 1].type as? ArrayTypeSymbol)?.elementType is TypeParameterSymbol,
-                    holdsClosuresHere(elements.elementType) {
-                    reconvening = elements.elementType
-                }
-            }
-
-            var rest: BoundExpression[] = []
-            var j = variadicAt
-            while j < call.arguments.count {
-                rest.append(call.arguments[j])
-                j += 1
-            }
-
-            guard let gatherType = gatheredAs, let gathered = gather(gatherType, rest, reconvening: reconvening) else {
-                return missing(call, "the variadic arguments of this call")
-            }
-
-            if gatherType != taken {
-                _ = hold(gathered)
-                borrows.append(gathered)
-                arguments.append(emit(BuiltinInst("opaque_borrow_as", taken, [gathered])))
-            } else if type.isOwned(arguments.count) {
-                arguments.append(gathered)
-            } else {
-                arguments.append(hold(gathered))
-                borrows.append(gathered)
-            }
+        if variadicAt >= 0 && !passGathered(call, callee, type, taking.bound, &passed) {
+            return none
         }
 
         // Unspecialized code's metadata and witness tables, after the rest,
@@ -727,39 +460,39 @@ extension FunctionLowering {
         var genericError: (passed: SilValue, slot: AllocStackInst?, cannotThrow: Bool)? = none
         var openedBuffer: SilValue? = none
         if let shape = genericShape {
-            if type.result == .unit && arguments.count < type.parameters.count, let calleeResult = SilGen.resultOf(callee), !calleeResult.equals(core.void) {
+            if type.result == .unit && passed.values.count < type.parameters.count, let calleeResult = SilGen.resultOf(callee), !calleeResult.equals(core.void) {
                 let returned = SilGen.substitute(SilGen.withAssociatedTypes(callee, bound), calleeResult)
-                if type.parameters[arguments.count] is AddressType, let resultMetadata = openedBufferMetadata(returned) {
+                if type.parameters[passed.values.count] is AddressType, let resultMetadata = openedBufferMetadata(returned) {
                     // Of a type a Type was opened as: a buffer its metadata sizes, let go if the call throws.
-                    let buffer = emit(BuiltinInst("opaque_alloc", type.parameters[arguments.count], [resultMetadata]))
+                    let buffer = emit(BuiltinInst("opaque_alloc", type.parameters[passed.values.count], [resultMetadata]))
                     openedBuffer = buffer
-                    arguments.append(buffer)
-                    borrows.append(OnError({ _ = self.emit(BuiltinInst("opaque_free", .unit, [buffer])) }))
+                    passed.values.append(buffer)
+                    passed.borrows.append(OnError({ _ = self.emit(BuiltinInst("opaque_free", .unit, [buffer])) }))
                 } else {
-                    genericOutPlace = genericOut(type.parameters[arguments.count], returned)
+                    genericOutPlace = genericOut(type.parameters[passed.values.count], returned)
                     if let into = genericOutPlace {
-                        arguments.append(into.passed)
+                        passed.values.append(into.passed)
                     }
                 }
             }
 
             // An error of a type parameter's type or an associated type's: where it goes.
-            if let errorAddress = type.thrown as? AddressType, arguments.count < type.parameters.count && type.parameters[arguments.count] == errorAddress {
+            if let errorAddress = type.thrown as? AddressType, passed.values.count < type.parameters.count && type.parameters[passed.values.count] == errorAddress {
                 guard let calleeThrown = callee.thrownType, let place = genericErrorOut(errorAddress, SilGen.substitute(SilGen.withAssociatedTypes(callee, bound), calleeThrown)) else {
-                    endAll(borrows)
+                    endAll(passed.borrows)
                     return missing(call, "where this call's error goes")
                 }
 
                 genericError = place
-                arguments.append(place.passed)
+                passed.values.append(place.passed)
             }
 
             guard let hidden = genericHiddenArguments(shape, bound, call.syntax, callee: callee, growing: recursion) else {
-                endAll(borrows)
+                endAll(passed.borrows)
                 return none
             }
 
-            arguments.append(contentsOf: hidden)
+            passed.values.append(contentsOf: hidden)
         }
 
         // A generic local function that captures: its context, last.
@@ -769,15 +502,15 @@ extension FunctionLowering {
             }
 
             _ = hold(localContext)
-            arguments.append(localContext)
-            borrows.append(localContext)
+            passed.values.append(localContext)
+            passed.borrows.append(localContext)
         }
 
         // A method a subclass may override is found through the vtable;
         // 'super.m()' calls the superclass's own.
         var code: SilValue
         if SilGen.hasSelf(callee) && !(call.receiver is BoundSuperAccess) && generator.isDynamic(callee) {
-            code = emit(ClassMethodInst(arguments[0], SilGen.vTableSlot(callee), type, shown: SilGen.shownInMessages(callee)))
+            code = emit(ClassMethodInst(passed.values[0], SilGen.vTableSlot(callee), type, shown: SilGen.shownInMessages(callee)))
         } else {
             code = emit(FunctionRefInst(name, type))
         }
@@ -787,9 +520,9 @@ extension FunctionLowering {
         var back: SilValue? = none
         let crosses = crossing(call, callee)
         if crosses == .Main {
-            back = hopInto(none, arguments, for: call)
-        } else if crosses == .Actor, let entered = arguments.first, entered.type is ClassType {
-            back = hopInto(entered, arguments, for: call)
+            back = hopInto(none, passed.values, for: call)
+        } else if crosses == .Actor, let entered = passed.values.first, entered.type is ClassType {
+            back = hopInto(entered, passed.values, for: call)
         }
 
         // A 'rethrows' callee given functions that throw nothing throws
@@ -812,9 +545,9 @@ extension FunctionLowering {
             _ = emit(StoreInst(emit(IntegerLiteralInst(.bool, 1)), made, .Assign))
         }
 
-        let invoked = invoke(code, type, arguments, &borrows, call.syntax, throwing: callee.thrownType.map({ call.substitution.apply($0) }), cannotThrow: cannotThrow, hopBack: back, errorSlot: errorSlot, lent: lentArguments, reads: readArguments, outs: outArguments)
-        if let written = genericOutPlace {
-            return shareWritten(takeOut(invoked, written.slot), back)
+        let invoked = invoke(code, type, passed.values, &passed.borrows, call.syntax, throwing: callee.thrownType.map({ call.substitution.apply($0) }), cannotThrow: cannotThrow, rethrowing: call, hopBack: back, errorSlot: errorSlot, lent: lentArguments, reads: passed.reads, outs: passed.outs)
+        if let place = genericOutPlace {
+            return shareWritten(takeOut(invoked, place.slot), back)
         }
 
         if let buffer = openedBuffer {
@@ -825,14 +558,153 @@ extension FunctionLowering {
             return buffer
         }
 
+        return unspecialized ? asResultHere(invoked, call) : invoked
+    }
+
+    /// Passes the receiver of a call of a function known here, or the self it
+    /// is called on where none is written. False where it could not be
+    /// lowered, which is reported.
+    fn passReceiver(
+        _ call: BoundCall, _ callee: FunctionSymbol, _ type: FunctionType, isInitializing: Bool, unspecialized: Bool, inPlace: Bool, _ passed: inout PassedArguments
+    ) -> Bool {
+        var selfArgument: SilValue? = none
+        if !isInitializing && (callee.isConsuming || call.function.isConsuming), let receiver = call.receiver {
+            // Taken: a value of its own, held until the call, as a
+            // 'consuming' argument is.
+            guard let taken = takenReceiver(receiver, type, unspecialized: unspecialized, &passed.borrows) else {
+                return false
+            }
+
+            selfArgument = taken
+            if type.isOwned(0) {
+                passed.handed.append(taken)
+            }
+        } else if type.parameters[0] is AddressType {
+            if let receiver = call.receiver, !(receiver is BoundSelfAccess) {
+                // Part of what a subscript's 'modify' gives, changed
+                // where it is when the arguments cannot reach it.
+                checkKeptSlice(receiver)
+                selfArgument = placeOf(receiver, &passed.borrows, call.arguments)
+            } else {
+                selfArgument = selfAddress
+            }
+
+            if let place = selfArgument {
+                // No member of the standard library puts a slice of
+                // another count in its 'self', so none is asked.
+                selfArgument = asMutableSliceReceiver(call, place, type.parameters[0], &passed.borrows, checked: !SilGen.isStandardLibraryMember(call.function))
+            }
+        } else if let receiver = call.receiver {
+            if inPlace && SilType.isIndirect(type.parameters[0]), let receiverType = lowerType(sub(receiver.type)), !SilType.isIndirect(receiverType),
+                let lentInPlace = genericInPlace(receiver, receiverType, type.parameters[0], &passed.borrows) {
+                // A local the callee knows only as Self: lent where it is.
+                selfArgument = lentInPlace
+            } else {
+                let shared = receiver is BoundSelfAccess && selfValue == none && leavesSharedSelf(call.arguments)
+                if let lent = shared ? lendSelf(selfAddress!) : borrow(receiver) {
+                    let borrowed = keptForResult(receiver, lent, type.result)
+                    passed.borrows.append(borrowed)
+                    selfArgument = asSliceReceiver(borrowed, type.parameters[0], &passed.borrows)
+                }
+            }
+        } else {
+            // A self nothing here can change is lent to the call, not
+            // copied; so is a @noncopy one, which cannot be (#1113).
+            let lends = (selfIsUnchanging || leavesSharedSelf(call.arguments)) && !type.isOwned(0)
+            if let value = selfValue {
+                selfArgument = value
+            } else if let address = selfAddress {
+                let moveOnly = (address.type as? AddressType).map({ SilGen.isMoveOnly($0.pointee) }) ?? false
+                selfArgument = lends || moveOnly && !type.isOwned(0) ? lendSelf(address) : hold(emit(LoadInst(address)))
+            }
+
+            if selfArgument == none, let captured = capturedSelf() {
+                selfArgument = hold(captured)
+            }
+
+            // One lent here ends with the call, as an owned one does: left
+            // on the temporaries, it would end after an 'if' the call is
+            // in, where it need not have begun (#1711).
+            if let held = selfArgument, isOwned(held) || selfValue == none && held is LoadBorrowInst {
+                passed.borrows.append(held)
+            }
+
+            // A protocol's default, its Self an array, calling what the
+            // slice's extension declares: self, viewed as a slice.
+            if let held = selfArgument {
+                selfArgument = asSliceReceiver(held, type.parameters[0], &passed.borrows)
+            }
+        }
+
+        guard var selfPassed = selfArgument else {
+            _ = missing(call, "the receiver of this call")
+            return false
+        }
+
+        // A method a superclass declares takes the object as that class.
+        if let selfClass = selfPassed.type as? ClassType, let parameterClass = type.parameters[0] as? ClassType, selfClass != parameterClass {
+            selfPassed = asClass(selfPassed, selfClass, parameterClass)
+        }
+
+        // One unspecialized code knows only by its metadata (a protocol
+        // extension's member) takes it where it is, seen as Self.
+        if unspecialized && SilType.mentionsOpaque(type.parameters[0]) && !SilType.sameButForParameters(selfPassed.type, type.parameters[0]) {
+            selfPassed = genericReceiver(selfPassed, type.parameters[0], &passed.borrows)
+        }
+
+        passed.values.append(selfPassed)
+        return true
+    }
+
+    /// Passes what a variadic parameter takes: the arguments from its position
+    /// on, gathered into an array. 'bound' as 'CallParameters' has it.
+    fn passGathered(_ call: BoundCall, _ callee: FunctionSymbol, _ type: FunctionType, _ bound: TypeSubstitution?, _ passed: inout PassedArguments) -> Bool {
+        // To unspecialized code, gathered as the type they are here, and seen as the callee's.
+        let taken = type.parameters[passed.values.count]
+        var gatheredAs: SilType? = taken
+        var reconvening: TypeSymbol? = none
+        if let given = bound, SilType.mentionsOpaque(taken) {
+            let list = SilGen.substitute(given, callee.parameters[callee.parameters.count - 1].type)
+            gatheredAs = lowerType(list)
+
+            // Each a struct with closures of type parameters here, which
+            // the callee holds as its type parameter's values (#894).
+            if let elements = list as? ArrayTypeSymbol, (callee.parameters[callee.parameters.count - 1].type as? ArrayTypeSymbol)?.elementType is TypeParameterSymbol,
+                holdsClosuresHere(elements.elementType) {
+                reconvening = elements.elementType
+            }
+        }
+
+        let rest = call.arguments[(callee.parameters.count - 1)..<call.arguments.count].toArray()
+        guard let gatherType = gatheredAs, let gathered = gather(gatherType, rest, reconvening: reconvening) else {
+            _ = missing(call, "the variadic arguments of this call")
+            return false
+        }
+
+        if gatherType != taken {
+            _ = hold(gathered)
+            passed.borrows.append(gathered)
+            passed.values.append(emit(BuiltinInst("opaque_borrow_as", taken, [gathered])))
+        } else if type.isOwned(passed.values.count) {
+            passed.values.append(gathered)
+        } else {
+            passed.values.append(hold(gathered))
+            passed.borrows.append(gathered)
+        }
+
+        return true
+    }
+
+    /// What code compiled once gave back, of the type it has here.
+    fn asResultHere(_ invoked: SilValue?, _ call: BoundCall) -> SilValue? {
         // A function of them it gives back, as a function of the types it has here.
-        if unspecialized, let function1 = invoked, function1.type is ThickFunctionType || FunctionLowering.isOptionalFunction(function1.type),
+        if let function1 = invoked, function1.type is ThickFunctionType || FunctionLowering.isOptionalFunction(function1.type),
             let here = lowerType(call.type), here != function1.type, current != none {
             return asFunction(function1, here)
         }
 
         // A result of an array of them, or of a generic struct holding them by reference, seen as the type it is here.
-        if unspecialized, let arrayResult = invoked {
+        if let arrayResult = invoked {
             let resultType = arrayResult.type
             var openedArray = false
             if let listed = call.type as? ArrayTypeSymbol, FunctionLowering.isOpenedHere(listed.elementType), resultType is ArrayType {
@@ -1099,7 +971,7 @@ extension FunctionLowering {
     /// 'throwing': the type of the error it throws.
     fn invoke(
         _ reference: SilValue, _ type: FunctionType, _ arguments: SilValue[], _ borrows: inout SilValue[], _ at: SyntaxNode, throwing: TypeSymbol? = none, cannotThrow: Bool = false,
-        hopBack back: SilValue? = none, errorSlot: AllocStackInst? = none, lent lentGiven: Int[] = [],
+        rethrowing call: BoundCall? = none, hopBack back: SilValue? = none, errorSlot: AllocStackInst? = none, lent lentGiven: Int[] = [],
         reads readOnly: Int[] = [], outs: Int[] = []
     ) -> SilValue? {
         beginAccesses(borrows, of: at)
@@ -1182,6 +1054,8 @@ extension FunctionLowering {
         } else if let slot = errorSlot {
             // An error written where it was told, of a type known here: taken from there.
             routeError(shareWritten(emit(LoadInst(slot, slot.elementType.isTrivial ? .Trivial : .Take)), back)!, throwing, at)
+        } else if let rethrowing = call, let (narrowed, only) = rethrown(rethrowing, error, throwing) {
+            routeError(narrowed, only, at)
         } else {
             routeError(error, throwing, at)
         }
@@ -1203,6 +1077,35 @@ extension FunctionLowering {
         }
 
         return UnitValue.instance
+    }
+
+    /// What an 'out' argument passes for a place: a field of the object an
+    /// initializer makes has no value before its first, so the call writes a
+    /// slot of its own, which is assigned to the field as it returns and let
+    /// go of as it throws (#2598). Any other place, itself.
+    fn assignedAfter(_ argument: BoundExpression, _ place: SilValue, _ borrows: inout SilValue[]) -> SilValue {
+        guard initializing, let field = place as? RefElementAddrInst, let access = argument as? BoundFieldAccess, access.receiver is BoundSelfAccess, let fieldType = (field.type as? AddressType)?.pointee else {
+            return place
+        }
+
+        // The field itself is not the call's to have.
+        borrows.removeAll { ($0 as? AccessMarker)?.address === place }
+
+        let slot = newSlot(fieldType)
+        var failed = false
+        borrows.append(WriteBack({
+            if failed {
+                failed = false
+                if !fieldType.isTrivial {
+                    _ = self.emit(DestroyAddrInst(slot))
+                }
+            } else {
+                _ = self.emit(StoreInst(self.emit(LoadInst(slot, fieldType.isTrivial ? .Trivial : .Take)), place, .Assign))
+            }
+        }))
+
+        borrows.append(OnError({ failed = true }))
+        return slot
     }
 
     /// Invoke's 'Release': already off the temporaries, a borrow of a
@@ -1252,7 +1155,7 @@ extension FunctionLowering {
     /// An object as a class it is of, or inherits from — seen as the one
     /// code compiled once for its arguments takes.
     fn asClass(_ value: SilValue, _ from: ClassType, _ to: ClassType) -> SilValue {
-        if SilType.sameErasingOpaque(from, to, opaqueOnly: true) {
+        if SilType.sameLayoutWhereOpaque(from, to) {
             return emit(BuiltinInst("opaque_borrow_as", to, [value]))
         }
 
@@ -1264,7 +1167,7 @@ extension FunctionLowering {
 
         var walk = from.superclass
         while let at = walk {
-            if at != to && SilType.sameErasingOpaque(at, to, opaqueOnly: true) {
+            if at != to && SilType.sameLayoutWhereOpaque(at, to) {
                 return emit(BuiltinInst("opaque_borrow_as", to, [emit(UpcastInst(value, at))]))
             }
 
@@ -1509,9 +1412,8 @@ extension FunctionLowering {
         for level in levels {
             let own = TypeSubstitution.forType(level)
             for member in level.originalDefinition.members {
-                guard let f = member as? FunctionSymbol, let named = f.explicitProtocol as? NamedTypeSymbol, named.originalDefinition === protocolType, f.name == requirement.name,
-                    (f.isStatic == requirement.isStatic || requirement.functionKind == .Operator), f.parameters.count == requirement.parameters.count, SilGen.sameLabels(f, requirement), sight.counts(f), rule.allows(f),
-                    (0..<asked.count).allSatisfy({ own.apply(named.typeArguments[$0]).equals(asked[$0]) }), !SilGen.implementsOverload(f, requirement, protocolType) else {
+                guard let f = member as? FunctionSymbol, let named = f.explicitProtocol as? NamedTypeSymbol, named.originalDefinition === protocolType, f.name == requirement.name, sight.counts(f), rule.allows(f),
+                    (0..<asked.count).allSatisfy({ own.apply(named.typeArguments[$0]).equals(asked[$0]) }) else {
                     continue
                 }
 
@@ -1526,8 +1428,7 @@ extension FunctionLowering {
         for level in levels {
             let own = TypeSubstitution.forType(level)
             for member in level.originalDefinition.members {
-                guard let f = member as? FunctionSymbol, f.explicitProtocol == none, f.name == requirement.name, (f.isStatic == requirement.isStatic || requirement.functionKind == .Operator), f.typeParameters.isEmpty,
-                    f.parameters.count == given.count, SilGen.sameLabels(f, requirement), sight.counts(f), rule.allows(f) else {
+                guard let f = member as? FunctionSymbol, f.explicitProtocol == none, f.name == requirement.name, f.typeParameters.isEmpty, f.parameters.count == given.count, sight.counts(f), rule.allows(f) else {
                     continue
                 }
 
@@ -1538,26 +1439,6 @@ extension FunctionLowering {
         }
 
         return none
-    }
-
-    /// An argument borrowed for a call of the type: the reference it is, for
-    /// a 'T&' parameter, or the value.
-    fn lentArgument(_ argument: BoundExpression, _ type: FunctionType, _ borrows: inout SilValue[]) -> SilValue? {
-        if argument.type is ReferenceTypeSymbol, lowerType(argument.type) is AddressType {
-            let reference = referenceArgument(argument, type, &borrows)
-            if let given = reference {
-                borrows.append(given)
-            }
-
-            return reference
-        }
-
-        guard let value = borrow(argument) else {
-            return none
-        }
-
-        borrows.append(value)
-        return value
     }
 
     /// A requirement of Error's called on 'any Error': the slot of the
@@ -1573,18 +1454,16 @@ extension FunctionLowering {
             return none
         }
 
-        var arguments = [error]
-        var borrows = [error]
-        for argument in argumentExpressions {
-            guard let value = lentArgument(argument, type, &borrows) else {
+        var passed = PassedArguments(values: [error], borrows: [error])
+        for i in 0..<argumentExpressions.count {
+            if !pass(argumentExpressions, i, to: CallParameters(type, called: receiver), &passed) {
+                endAll(passed.borrows)
                 return none
             }
-
-            arguments.append(value)
         }
 
         let method = emit(ClassMethodInst(error, slot, type))
-        return invoke(method, type, arguments, &borrows, at.syntax)
+        return invoke(method, type, passed.values, &passed.borrows, at.syntax, reads: passed.reads)
     }
 
     /// A requirement called on an existential (#299): its entry of the
@@ -1606,8 +1485,7 @@ extension FunctionLowering {
         }
 
         let changes = type.parameters[0] is AddressType
-        var arguments: SilValue[] = []
-        var borrows: SilValue[] = []
+        var passed = PassedArguments()
         var existentialValue: SilValue? = none
         if !changes {
             existentialValue = borrow(receiver)
@@ -1615,42 +1493,32 @@ extension FunctionLowering {
                 return none
             }
 
-            borrows.append(borrowed)
+            passed.borrows.append(borrowed)
         }
 
-        var handed: SilValue[] = []
+        // Passed after the value itself, which is projected out of its box once
+        // they are evaluated.
+        var taking = CallParameters(type, called: receiver)
+        if let called = requirement {
+            taking.declared = called.parameters
+        }
+
+        passed.values.append(UnitValue.instance)
         for i in 0..<(gathers ? type.parameters.count - 3 : argumentExpressions.count) {
-            // A 'consuming' one is the witness's to keep: a value of its
-            // own, held until the call.
-            if type.isOwned(i + 1) {
-                guard let own = expression(argumentExpressions[i]) else {
-                    endAll(borrows)
-                    return none
-                }
-
-                handed.append(hold(owned(own)))
-                arguments.append(handed[handed.count - 1])
-                continue
-            }
-
-            // An 'inout' one is where it is; a 'T&' one is a reference already.
-            let refers = lowerType(argumentExpressions[i].type) is AddressType
-            let argument = type.parameters[i + 1] is AddressType && !refers ? inoutArgument(argumentExpressions[i], &borrows, givenBeside(i, argumentExpressions, called: receiver)) : lentArgument(argumentExpressions[i], type, &borrows)
-            guard let given = argument else {
-                endAll(borrows)
+            if !pass(argumentExpressions, i, to: taking, &passed) {
+                endAll(passed.borrows)
                 return none
             }
-
-            arguments.append(given)
         }
 
         if gathers {
-            guard let rest = gathered(argumentExpressions, type.parameters[arguments.count + 1], from: arguments.count, &borrows) else {
-                endAll(borrows)
+            let taken = passed.values.count
+            guard let rest = gathered(argumentExpressions, type.parameters[taken], from: taken - 1, &passed.borrows) else {
+                endAll(passed.borrows)
                 return missing(at, "the variadic arguments of this call")
             }
 
-            arguments.append(rest)
+            passed.values.append(rest)
         }
 
         // The main actor's, from code that runs elsewhere: there, as a call
@@ -1664,7 +1532,7 @@ extension FunctionLowering {
                 shared.append(existential)
             }
 
-            shared.append(contentsOf: arguments)
+            shared.append(contentsOf: passed.values.dropFirst(1))
             back = hopInto(none, shared, for: at)
         }
 
@@ -1676,44 +1544,38 @@ extension FunctionLowering {
             table = emit(StructExtractInst(existential, SilGen.existentialTables + requiredEntry.part))
             selfValue = emit(BuiltinInst("box_project", type.parameters[0], [emit(StructExtractInst(existential, 0)), metadata]))
         } else {
-            guard let receiverAddress = address(receiver, &borrows) else {
-                endAll(borrows)
+            guard let receiverAddress = address(receiver, &passed.borrows) else {
+                endAll(passed.borrows)
                 return none
             }
 
             metadata = emit(LoadInst(emit(StructElementAddrInst(receiverAddress, 1))))
             table = emit(LoadInst(emit(StructElementAddrInst(receiverAddress, SilGen.existentialTables + requiredEntry.part))))
-            beginAccess(receiverAddress, modify: true, &borrows)
+            beginAccess(receiverAddress, modify: true, &passed.borrows)
             selfValue = emit(BuiltinInst("box_project_unique", type.parameters[0], [emit(StructElementAddrInst(receiverAddress, 0)), metadata]))
         }
 
         let code = emit(BuiltinInst("witness_generic:\(requiredEntry.entry)", type, [SilGen.requirementTable({ self.emit($0) }, table, requiredEntry)]))
 
-        var passed = [selfValue]
-        passed.append(contentsOf: arguments)
-        passed.append(metadata)
+        passed.values[0] = selfValue
         var lentIndices: Int[] = []
-        var outIndices: Int[] = []
-        if let called = requirement, called.parameters.count == arguments.count {
+        if let called = requirement, called.parameters.count == passed.values.count - 1 {
             var indices: Int[] = []
-            for i in 0..<arguments.count {
-                if called.parameters[i].modifier == .Out {
-                    outIndices.append(i + 1)
-                }
-
-                if FunctionLowering.lendsClosure(called.parameters[i]) {
-                    indices.append(i + 1)
-                }
+            for i in 0..<called.parameters.count where FunctionLowering.lendsClosure(called.parameters[i]) {
+                indices.append(i + 1)
             }
 
-            lentIndices = FunctionLowering.lentOf(passed, indices)
+            lentIndices = FunctionLowering.lentOf(passed.values, indices)
         }
 
-        for each in handed {
+        passed.values.append(metadata)
+        for each in passed.handed {
             _ = unhold(each)
         }
 
-        return invoke(code, type, passed, &borrows, at.syntax, throwing: requirement?.thrownType, cannotThrow: rethrowsNothing(at, requirement), hopBack: back, lent: lentIndices, outs: outIndices)
+        return invoke(
+            code, type, passed.values, &passed.borrows, at.syntax, throwing: requirement?.thrownType, cannotThrow: rethrowsNothing(at, requirement), rethrowing: at as? BoundCall, hopBack: back, lent: lentIndices, reads: passed.reads, outs: passed.outs
+        )
     }
 
     /// Whether a requirement's last parameter is variadic and the call
@@ -1749,6 +1611,34 @@ extension FunctionLowering {
         let list = hold(made)
         borrows.append(list)
         return list
+    }
+
+    /// The error of a call of a 'rethrows' function as what its arguments
+    /// throw, where the function's signature allows more and a handler here
+    /// takes another type: the binder checked that what the arguments throw
+    /// goes there. None where nothing is to change.
+    fn rethrown(_ call: BoundCall, _ error: SilValue, _ throwing: TypeSymbol?) -> (error: SilValue, type: TypeSymbol)? {
+        guard call.function.isRethrows, let allowed = throwing, let handled = handlers.isEmpty ? function.type.thrown : handlers[handlers.count - 1].type, handled != error.type else {
+            return none
+        }
+
+        var thrown: TypeSymbol? = none
+        for each in [FunctionLowering.rethrownBy(call), call.function.rethrownAlso] {
+            if let one = each {
+                let known = sub(call.substitution.apply(one))
+                if !throwsNothing(known) {
+                    thrown = TypeBinder.errorUnion(thrown, known)
+                }
+            }
+        }
+
+        guard let only = thrown, !only.equals(sub(allowed)), let wanted = lowerType(only), wanted != error.type, !SilType.mentionsOpaque(wanted), !SilGen.isMoveOnly(error.type), var block = current,
+            let narrowed = generator.convertError(function, &block, owned(error), from: errorKind(allowed, error.type), errorKind(only, wanted), narrowing: true) else {
+            return none
+        }
+
+        current = block
+        return (error: narrowed, type: only)
     }
 
     /// Whether a call of a 'rethrows' requirement throws nothing, as it is
@@ -1962,49 +1852,26 @@ extension FunctionLowering {
 
         callee = keptForResult(call.callee, callee, thick.signature.result)
 
-        var arguments: SilValue[] = []
-        var handed: SilValue[] = []
-        var borrows = [callee]
         let functionType = sub(call.callee.type) as? FunctionTypeSymbol
         if let declared = functionType {
             checkExclusivity(call, declared)
         }
 
+        var taking = CallParameters(thick.signature, called: call.callee)
+        taking.closure = functionType
+        var passed = PassedArguments(borrows: [callee])
         for i in 0..<call.arguments.count {
-            let argument = call.arguments[i]
-
-            // An inout argument passes where it is, as to a declared function.
-            if let declared = functionType, declared.isInOut(i) {
-                checkKeptSlice(argument)
-                guard let inoutAddress = inoutArgument(argument, &borrows, givenBeside(i, call.arguments, called: call.callee)) else {
-                    return none
-                }
-
-                arguments.append(inoutAddress)
-                continue
-            }
-
-            // A 'consuming' one is handed a value of its own, held until the call.
-            if thick.signature.isOwned(i) {
-                guard let given = expression(argument) else {
-                    return none
-                }
-
-                handed.append(hold(owned(given)))
-                arguments.append(handed[handed.count - 1])
-                continue
-            }
-
-            guard let value = lentArgument(argument, thick.signature, &borrows) else {
+            if !pass(call.arguments, i, to: taking, &passed) {
+                endAll(passed.borrows)
                 return none
             }
-
-            arguments.append(value)
         }
 
-        for value in handed {
+        for value in passed.handed {
             _ = unhold(value)
         }
+
+        var arguments = passed.values
 
         // A function of a type parameter's values, in the generic
         // convention: its result written where this call says (#297).
@@ -2026,7 +1893,7 @@ extension FunctionLowering {
         var error: (passed: SilValue, slot: AllocStackInst?, cannotThrow: Bool)? = none
         if writesError {
             guard let declared = functionType, let thrown = declared.thrownType, let place = genericErrorOut(thick.signature.thrown! as! AddressType, thrown) else {
-                endAll(borrows)
+                endAll(passed.borrows)
                 return missing(call, "where this call's error goes")
             }
 
@@ -2054,7 +1921,10 @@ extension FunctionLowering {
             errorSlot = place.slot
         }
 
-        let invoked = invoke(callee, thick.signature, arguments, &borrows, call.syntax, throwing: functionType?.thrownType, cannotThrow: cannotThrow, errorSlot: errorSlot, lent: lentIndices)
+        let invoked = invoke(
+            callee, thick.signature, arguments, &passed.borrows, call.syntax, throwing: functionType?.thrownType, cannotThrow: cannotThrow, errorSlot: errorSlot, lent: lentIndices,
+            reads: passed.reads
+        )
         if let written = into {
             return takeOut(invoked, written.slot)
         }
@@ -2152,6 +2022,14 @@ extension FunctionLowering {
         if name == "objectAddress" && call.arguments.count == 1 {
             guard let held = borrow(call.arguments[0]) else {
                 return none
+            }
+
+            // An 'any P' in code for any 'T: P' is the object it holds.
+            if let object = generator.objectHeld(held, { self.emit($0) }) {
+                let objectAt = emit(BuiltinInst("object_address", .int, [object]))
+                destroy(object)
+                end(held)
+                return objectAt
             }
 
             if !SilType.isObjectReference(held.type) {

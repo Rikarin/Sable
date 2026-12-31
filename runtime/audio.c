@@ -32,6 +32,7 @@
 #include <dlfcn.h>
 #elif defined(__linux__) && !defined(__ANDROID__)
 #include <dlfcn.h>
+#include <errno.h>
 #endif
 
 enum {
@@ -654,6 +655,12 @@ static bool audio_alsa_calls(AudioAlsa *calls) {
         && calls->delay != NULL && calls->drop != NULL && calls->close != NULL;
 }
 
+// Why ALSA opened no device: there is none, or it says something else of it,
+// as that another program holds it (EBUSY) or that the user may not (EACCES).
+static int audio_alsa_failure(int status) {
+    return status == -ENOENT || status == -ENODEV || status == -ENXIO ? AUDIO_NO_DEVICE : AUDIO_FAILED;
+}
+
 // The device side: periods written as the device takes them, or read as it
 // gives them, the device pacing the thread, until the stream is closed or
 // the device fails.
@@ -669,7 +676,7 @@ static void audio_run(void *argument) {
     int status = audio_alsa.open(&out->pcm, "default", out->capture ? 1 : 0, 0);
     if (status < 0) {
         free(period);
-        audio_fail(out, AUDIO_NO_DEVICE, status);
+        audio_fail(out, audio_alsa_failure(status), status);
         return;
     }
 
@@ -744,6 +751,12 @@ static void audio_stop(AudioStream *out) {
 #if SABLE_AUDIO
 
 static int64_t audio_open(int64_t rate, int64_t channels, int64_t frames, bool capture) {
+    // No ring whose size in bytes, or rate, does not fit.
+    if (rate > INT32_MAX || frames <= 0 || frames > (int64_t)(PTRDIFF_MAX / sizeof(float)) / channels) {
+        audio_status = 0;
+        return AUDIO_FAILED;
+    }
+
     AudioStream *out = calloc(1, sizeof(AudioStream));
     float *ring = out == NULL ? NULL : malloc((size_t)(frames * channels) * sizeof(float));
     if (ring == NULL) {

@@ -267,7 +267,10 @@ copy it (S3204).
 ### `any P` — existentials
 
 The existential is always written with `any`: a protocol's name alone is what a
-value conforms to, not the type of one (S3068).
+value conforms to, not the type of one (S3068). The order of a composition's
+protocols makes no other type: `any A & B` and `any B & A` are one, as `A | B`
+and `B | A` are, so an array of one is passed for an array of the other, and a
+function of one is declared again by a function of the other (S2000).
 
 It is three words, and one more for each further protocol of `any A & B`: a
 counted box on the heap that holds the value, whatever its size, the metadata
@@ -834,7 +837,11 @@ and beside an optional too: `(7, 2) == (small, 2)`, `[7] == [small]` and
 `7 == maybe` are what they are the other way round. So does a `none` in a
 compared tuple or array: `(none, 2) == (maybe, 2)`. An operand that starts with a dot is of the
 type an operator that takes the other operand has there, which may be another:
-`instant + .seconds(2)` is a `Duration`'s. Evaluation is still left to right.
+`instant + .seconds(2)` is a `Duration`'s. An operator that has a type
+parameter of its own for the right operand, `operator * <U>(a: Box<T>, b:
+Box<U>)`, says nothing of its type, so `Box(1) * Box("s")` is a `Box<Int>` and a
+`Box<String>`; where the operand can be of the left's type too, it is that.
+Evaluation is still left to right.
 
 An array literal for an `S: Sequence` is typed by what a requirement says of
 its elements: for `where S.Element == K`, `[.A, .B]` is a `K[]`, and S that

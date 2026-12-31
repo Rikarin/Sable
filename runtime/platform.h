@@ -225,15 +225,19 @@ static int64_t resident_memory(void);
 
 // The diagnostics endpoint (diagnostics.c): a local socket or named pipe,
 // named for the process, its name written to 'path'; -1 where there is none
-// (WASI). Accepted one connection at a time, read and written blocking, and
-// hung up; unlistened as the program ends.
+// (WASI). Accepted one connection at a time, read and written, and hung up;
+// unlistened as the program ends.
 static intptr_t diagnostics_listen(int64_t pid, char *path, size_t size);
 // The next client's connection; -1 where none can be had now, as while there are
 // no descriptors left, and DIAGNOSTICS_BROKEN where none ever will be.
 enum { DIAGNOSTICS_BROKEN = -2 };
 static intptr_t diagnostics_accept(intptr_t listener);
-static int64_t diagnostics_read(intptr_t connection, char *bytes, size_t size);
-static bool diagnostics_write(intptr_t connection, const char *bytes, size_t size);
+// What the client has sent, as much as there is; 0 at its end, and -1 where it
+// fails or nothing has come within so many milliseconds.
+static int64_t diagnostics_read(intptr_t connection, char *bytes, size_t size, int milliseconds);
+// All of the bytes; false where it fails or the client has taken nothing for so
+// many milliseconds. On Windows it has read them all once this returns.
+static bool diagnostics_write(intptr_t connection, const char *bytes, size_t size, int milliseconds);
 static void diagnostics_hang_up(intptr_t connection);
 static void diagnostics_unlisten(const char *path);
 
@@ -249,6 +253,13 @@ static int64_t hardware_counter(bool cycles);
 // counting while the machine sleeps; since 1970; and a wait of at least so
 // many.
 int64_t sable_time_monotonic(void);
+
+// So many nanoseconds from now, on that clock: the end of time where there is
+// no such moment.
+static inline int64_t time_after(int64_t nanoseconds) {
+    int64_t now = sable_time_monotonic();
+    return nanoseconds > INT64_MAX - now ? INT64_MAX : now + nanoseconds;
+}
 int64_t sable_time_suspending(void);
 int64_t sable_time_wall_clock(void);
 void sable_time_sleep(int64_t nanoseconds);
@@ -458,6 +469,10 @@ typedef struct ReactorEvent {
     void *key;  // as the socket was added with
     int events; // REACTOR_*
 } ReactorEvent;
+
+// Why the last of the calls below, or pipe_watch, failed on this thread: the
+// system's own code, or 0 where it has nothing to watch what was given with.
+static _Thread_local int reactor_refusal;
 
 // The reactor made; false when the system will not make one.
 static bool reactor_open(void);
@@ -1206,7 +1221,8 @@ typedef void ProcessFound(void *context, const ProcessRecord *record);
 static int64_t processes_list(int64_t id, ProcessFound *found, void *context);
 // Whether a process is there, read of it alone: the mark of the one of the
 // identifier, -1 where the system does not say it, -2 where there is none or
-// it has ended.
+// it has ended, and -3 where it could not be read now (no descriptor left):
+// there is a process then, which may be another, or have ended unreaped.
 static int64_t process_mark(int64_t id);
 // What is readable once the process of the identifier has ended, for the
 // reactor to watch as a pipe and closed as one: PIPE_NONE where the system

@@ -10,9 +10,10 @@ import Sable.Syntax
 
 extension Binder {
     /// The leading dot an operand's type rests on: '.seconds(2)' itself, in
-    /// parentheses, in a branch of a conditional, or on the left of an
-    /// operator that gives its left operand's type, '.seconds(2) * 3'. None
-    /// for an operand that has a type of its own.
+    /// parentheses, in a branch of a conditional, behind a sign,
+    /// '-.seconds(2)', or on the left of an operator that gives its left
+    /// operand's type, '.seconds(2) * 3'. None for an operand that has a type
+    /// of its own.
     static fn leadingDot(_ operand: ExpressionSyntax) -> ExpressionSyntax? {
         let syntax = Binder.unparenthesized(operand)
         let node = syntax.node
@@ -22,6 +23,10 @@ extension Binder {
 
         if let conditional = ConditionalExpressionSyntax.cast(node) {
             return Binder.leadingDot(conditional.whenTrue) ?? Binder.leadingDot(conditional.whenFalse)
+        }
+
+        if let prefixed = PrefixUnaryExpressionSyntax.cast(node), Binder.passesContextToOperand(prefixed.operatorToken.kind) {
+            return Binder.leadingDot(prefixed.operand)
         }
 
         if let binary = BinaryExpressionSyntax.cast(node), Binder.passesContextToLeft(binary.operatorToken.kind) {
@@ -100,6 +105,55 @@ extension Binder {
         }
 
         return meant.first ?? fitting[0]
+    }
+
+    /// Whether the right operand of an operator is bound with nothing to
+    /// expect, as an operator with a type parameter of its own for it takes it
+    /// beside the left one, of the type 'given': the 'Box("s")' of 'Box(1) *
+    /// Box("s")' by 'operator * <U>(a: Box<T>, b: Box<U>)' (#6735). Where an
+    /// operator takes two of the left one's type too, and for a literal, which
+    /// may need a type to be of, only where the operand is none of that type.
+    fn isOfOwnParameter(_ operand: ExpressionSyntax, _ kind: BinaryOperatorKind, _ symbol: String, beside given: TypeSymbol) -> Bool {
+        if compilation.genericOperators.isEmpty || given.isError || Binder.leadingDot(operand) != none {
+            return false
+        }
+
+        // '!=' follows from '==', and '>' and '<=' pass their operands to '<'
+        // the other way round.
+        var asked = [(symbol: symbol, isRight: true)]
+        if kind == .NotEqual {
+            asked.append((symbol: "==", isRight: true))
+        } else if Binder.isDerivedFromLess(kind) {
+            asked.append((symbol: "<", isRight: kind != .GreaterThan && kind != .LessThanOrEqual))
+        }
+
+        let known = conversions.equivalence.canonical(Binder.readAs(given))
+        var isOwn = false
+        var isAny = false
+        var takesSame = Binder.isEquality(kind) || resultTypeOf(kind, known, known) != none
+        for (name, isRight) in asked where compilation.genericOperators.contains(name) {
+            for function in operatorCandidates(name, [known], .Infix, reversed: false, taking: 2).functions {
+                let taken = function.parameters[isRight ? 1 : 0].type
+                if function.typeParameters.contains(where: { TypeSubstitution.mentions(taken, $0) }) {
+                    isOwn = true
+                    isAny = isAny || taken is TypeParameterSymbol
+                } else {
+                    takesSame = true
+                }
+            }
+        }
+
+        if !isOwn {
+            return false
+        }
+
+        if !takesSame, !isAny, InvocationExpressionSyntax.cast(Binder.unparenthesized(operand).node) != none {
+            return true
+        }
+
+        let before = diagnosticBag.suppressedErrors
+        let tried = speculate(operand, given)
+        return tried.hasError || diagnosticBag.suppressedErrors != before
     }
 
     /// Whether an operand is a leading dot that the type its context wants

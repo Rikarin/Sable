@@ -4,6 +4,7 @@ module TensorViewTests
 // run with
 //     tools/stdlib-coverage.sh Sable.Math.Tensors
 
+import Sable.Diagnostics
 import Sable.Math.Tensors
 import Sable.Testing
 
@@ -176,4 +177,114 @@ fn anArrayIsLentAsATensor() {
 fn lendingAnArrayOfAnotherSizeTraps() {
     var pixels: F32[] = [0, 0, 0, 0, 0, 0]
     pixels.withTensorView(shape: [4]) { (_: inout MutableTensorView<F32>) in }
+}
+
+// ---- The view that comes back is the one lent (#4100) ----
+
+/// What the body panics with, in this process, so that what it had is here
+/// to be looked at; empty where it does not.
+fn panicOf(_ body: () -> Void) -> String {
+    do {
+        try Task.catchingPanic { body() }
+        return ""
+    } catch {
+        return error.description()
+    }
+}
+
+let replacedMessage = "'assign' copies another view's elements"
+
+@test(leaks: "a caught panic leaks what its calls held")
+fn aViewReplacedByAnotherTraps() {
+    // 'b = s' does not compile, as a view is no value to copy (S3059).
+    fn replaced(_ other: inout Tensor<Int>, _ indices: TensorIndex[], _ others: TensorIndex[]) -> Int[] {
+        var t = Tensor(shape: [2, 2], elements: [1, 2, 3, 4])
+        let message = panicOf {
+            t.withMutableView(indices) { (view: inout MutableTensorView<Int>) in
+                other.withMutableView(others) { (from: inout MutableTensorView<Int>) in
+                    Memory.swap(&view, &from)
+                }
+            }
+        }
+
+        expect(message.contains(replacedMessage), "\(message)")
+        return t.toArray()
+    }
+
+    var smaller = Tensor(shape: [1], elements: [9])
+    expect(replaced(&smaller, [.All], [.All]) == [1, 2, 3, 4])
+    // As many elements, of the same shape too, and one of no dimensions.
+    var line = Tensor(shape: [4], elements: [5, 6, 7, 8])
+    expect(replaced(&line, [.All], [.All]) == [1, 2, 3, 4])
+    var same = Tensor(shape: [2, 2], elements: [5, 6, 7, 8])
+    expect(replaced(&same, [.All], [.All]) == [1, 2, 3, 4])
+    expect(replaced(&line, [.At(1), .At(1)], [.At(0)]) == [1, 2, 3, 4])
+
+    var numbers = [1, 2, 3, 4]
+    let message = panicOf {
+        numbers.withTensorView(shape: [2, 2]) { (view: inout MutableTensorView<Int>) in
+            smaller.withMutableView([.All]) { (from: inout MutableTensorView<Int>) in Memory.swap(&view, &from) }
+        }
+    }
+
+    expect(message.contains(replacedMessage), "\(message)")
+
+    expect(numbers == [1, 2, 3, 4])
+}
+
+@test
+fn anotherViewsElementsAreAssigned() {
+    var small = Tensor(shape: [1], elements: [9])
+    var big = Tensor(shape: [2, 2], elements: [1, 2, 3, 4])
+    big.withMutableView([.At(0)]) { (row: inout MutableTensorView<Int>) in
+        small.withMutableView([.All]) { (from: inout MutableTensorView<Int>) in row.assign(from.view) }
+    }
+
+    expect(big.toArray() == [9, 9, 3, 4] && small.toArray() == [9])
+}
+
+// ---- After a panic (#3728) ----
+
+@test(leaks: "a caught panic leaks what its calls held")
+fn aTensorHasItsElementsAfterAPanic() {
+    let before = Tensor(shape: [2, 2], elements: ["a", "b", "c", "d"])
+    var t = before
+    let stopped = panicOf {
+        t.withMutableView([.At(1)]) { (row: inout MutableTensorView<String>) in
+            row[0] = "z"
+            fatalError("stop")
+        }
+    }
+
+    expect(stopped.contains("stop"))
+    // What was written is, and what another tensor shares is not written to.
+    expect(t.shape == [2, 2] && t.count == 4 && t.toArray() == ["a", "b", "z", "d"])
+    expect(before.toArray() == ["a", "b", "c", "d"])
+    // It is lent, written and copied as before.
+    t.withMutableView([]) { (all: inout MutableTensorView<String>) in all[0, 0] = "y" }
+    let copy = t
+    t[0, 1] = "x"
+    expect(t.toArray() == ["y", "x", "z", "d"] && copy.toArray() == ["y", "b", "z", "d"])
+
+    var numbers = [1, 2, 3, 4]
+    let outside = panicOf {
+        numbers.withTensorView(shape: [2, 2]) { (view: inout MutableTensorView<Int>) in
+            view.update { $0 * 10 }
+            view[2, 2] = 0
+        }
+    }
+
+    expect(!outside.isEmpty && numbers == [10, 20, 30, 40])
+    numbers.append(5)
+    expect(numbers == [10, 20, 30, 40, 5])
+}
+
+@test
+fn aTensorOfNoElementsIsLent() {
+    var hollow = Tensor<Int>(shape: [0, 3], elements: [])
+    hollow.withMutableView([.All]) { (view: inout MutableTensorView<Int>) in view.fill(1) }
+    expect(hollow.shape == [0, 3] && hollow.count == 0)
+    var nothing: Int[] = []
+    nothing.withTensorView(shape: [0]) { (view: inout MutableTensorView<Int>) in view.fill(1) }
+    expect(nothing.isEmpty)
 }

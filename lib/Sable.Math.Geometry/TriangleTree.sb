@@ -129,8 +129,10 @@ public struct TriangleTree {
         return (triangle: Int(found.payload), point: nearest.point, distanceSquared: found.distanceSquared, barycentric: nearest.barycentric)
     }
 
-    /// Each triangle that has a point in the box, faces and edges included;
-    /// false where the visitor stopped it by giving false.
+    /// Each triangle that has a point in the box, faces and edges included,
+    /// and the box may be infinite; false where the visitor stopped it by
+    /// giving false. One that touches is never left out: a gap no larger than
+    /// F64's rounding of the coordinates counts as none.
     ///
     /// ```sable
     /// let floor = TriangleTree(vertices: [Vector3(-10, 0, -10), Vector3(10, 0, -10), Vector3(0, 0, 10)], indices: [0, 2, 1])
@@ -282,42 +284,56 @@ struct RayShear {
 // separates them (Akenine-Möller's): the box's three, the triangle's
 // normal, and the nine crosses of an axis with an edge.
 fn triangleOverlaps(_ box: BoundingBox, _ a: Vector3, _ b: Vector3, _ c: Vector3) -> Bool {
-    let center = box.center
-    let half = box.extent
-    let v0 = a - center
-    let v1 = b - center
-    let v2 = c - center
-    for axis in 0..<3 {
-        let low = v0[axis].minimum(v1[axis]).minimum(v2[axis])
-        let high = v0[axis].maximum(v1[axis]).maximum(v2[axis])
-        if low > half[axis] || high < -half[axis] {
-            return false
-        }
-    }
-
-    let e0 = v1 - v0
-    let e1 = v2 - v1
-    let e2 = v0 - v2
-    let normal = e0.cross(e1)
-    if normal.dot(v0).abs() > half.dot(normal.abs()) {
+    // By the box's three, as the coordinates are, so that one that touches is
+    // in it.
+    let least = a.min(b).min(c)
+    let most = a.max(b).max(c)
+    if least.x > box.maximum.x || least.y > box.maximum.y || least.z > box.maximum.z || most.x < box.minimum.x || most.y < box.minimum.y || most.z < box.minimum.z {
         return false
     }
 
-    for edge in [e0, e1, e2] as Vector3[3] {
-        for unit in [.unitX, .unitY, .unitZ] as Vector3[3] {
-            let axis = unit.cross(edge)
-            let p0 = v0.dot(axis)
-            let p1 = v1.dot(axis)
-            let p2 = v2.dot(axis)
-            let reach = half.dot(axis.abs())
-            if p0.minimum(p1).minimum(p2) > reach || p0.maximum(p1).maximum(p2) < -reach {
-                return false
-            }
-        }
+    // What of the box is around the triangle is all it can meet, and is no
+    // larger than the triangle, whatever the box is. The rest in F64, whose
+    // rounding is told from a gap: 'slack' is of what the products are of.
+    let lower = Vector3D(least.max(box.minimum))
+    let upper = Vector3D(most.min(box.maximum))
+    let center = (lower + upper) * 0.5
+    let half = (upper - lower) * 0.5
+    let v0 = Vector3D(a) - center
+    let v1 = Vector3D(b) - center
+    let v2 = Vector3D(c) - center
+    let e0 = v1 - v0
+    let e1 = v2 - v1
+    let e2 = v0 - v2
+    let size = Vector3D(most) - Vector3D(least)
+    let extent = size.x.maximum(size.y).maximum(size.z)
+    let furthest = Vector3D(least.abs().max(most.abs()))
+    let slack = overlapSlack * extent * furthest.x.maximum(furthest.y).maximum(furthest.z)
+    let normal = e0.cross(e1)
+    if normal.dot(v0).abs() > half.dot(normal.abs()) + slack * extent {
+        return false
     }
 
-    return true
+    return !isApart(e0, v0, v2, half, slack) && !isApart(e1, v0, v1, half, slack) && !isApart(e2, v0, v1, half, slack)
 }
+
+// How much of the products of a triangle's size and its corners' greatest
+// coordinate F64's rounding can be, and some: 64 units of 2^-53.
+const overlapSlack: F64 = 0.000000000000007105427357601002
+
+// Whether the cross of the edge with an axis of the box is one that a gap
+// shows along: 'v' and 'w' are a corner on the edge and the one that is not,
+// in either order, from the box's center.
+@inline(always)
+fn isApart(_ edge: Vector3D, _ v: Vector3D, _ w: Vector3D, _ half: Vector3D, _ slack: F64) -> Bool {
+    let size = edge.abs()
+    return isApart(v.z * edge.y - v.y * edge.z, w.z * edge.y - w.y * edge.z, half.y * size.z + half.z * size.y + slack)
+        || isApart(v.x * edge.z - v.z * edge.x, w.x * edge.z - w.z * edge.x, half.x * size.z + half.z * size.x + slack)
+        || isApart(v.y * edge.x - v.x * edge.y, w.y * edge.x - w.x * edge.y, half.x * size.y + half.y * size.x + slack)
+}
+
+@inline(always)
+fn isApart(_ p: F64, _ q: F64, _ reach: F64) -> Bool => (p > reach && q > reach) || (p < -reach && q < -reach)
 
 // The solid angle of the triangle seen from the origin, signed by its
 // winding (van Oosterom and Strackee's), in F64.

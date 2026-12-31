@@ -86,6 +86,7 @@ static bool frame_function(const void *at, const void *image, const char **name,
 #include "profile.c"
 #else
 static void coverage_write(void) {}
+static void profile_write(void) {}
 #endif
 #include "traps.c"
 #include "processor.c"
@@ -117,6 +118,8 @@ static void coverage_write(void) {}
 #else
 // tasks.c's, for the tests of two threads that close: there is one here.
 static void close_hold(void) {}
+// plugins.c's: none is loaded.
+static void plugins_abandon(int32_t held) { (void)held; }
 #endif
 #include "io.c"
 #if SABLE_RUNTIME_STANDARD

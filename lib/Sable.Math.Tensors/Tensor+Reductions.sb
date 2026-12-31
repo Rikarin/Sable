@@ -221,21 +221,37 @@ fn vectorTotal<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ view: TensorView<T
 @inline(always)
 fn isBetter<T: Comparable>(_ x: T, _ best: T, _ greatest: Bool) -> Bool => greatest ? best < x : x < best
 
+/// The place in a run of its first element that is one a comparison can order,
+/// which a NaN, not equal to itself, is not; none where it has none.
+@inline(always)
+fn firstOrdered<T: Equatable>(_ x: T[:], _ start: Int, _ step: Int, _ count: Int) -> Int? {
+    var at = start
+    for i in 0..<count {
+        if x[at] == x[at] {
+            return i
+        }
+
+        at += step
+    }
+
+    return none
+}
+
 /// The first least or greatest element of F32s or F64s by '<', a run at a
-/// time: what 'extreme' gives, so a NaN where the first element is one, and
-/// else no other NaN.
+/// time: what 'extreme' gives, so a NaN only where there is nothing else.
 @inline(always)
 fn vectorExtreme<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ view: TensorView<T>, _ _zero: SIMD<T, N>, greatest: Bool) -> T {
     if view.count == 0 {
         preconditionFailure("the least or greatest of no elements")
     }
 
-    let first = view.storage[view.offset]
+    let first = view.firstOrdered().value
     if first.isNaN {
         return first
     }
 
-    // Each lane is the best of what it has seen and the first: never a NaN.
+    // Each lane is the best of what it has seen and the first number: never
+    // a NaN.
     var lanes = SIMD<T, N>(repeating: first)
     var best = first
     var runs = Runs(view.shape, view.strides, view.offset)
@@ -338,7 +354,7 @@ fn vectorRunExtreme<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ x: T[:], _ st
         return runExtreme(x, start, step, count, greatest: greatest)
     }
 
-    let first = x[start]
+    let first = x[start + (firstOrdered(x, start, step, count) ?? 0)]
     if first.isNaN {
         return 0
     }
@@ -361,9 +377,30 @@ fn slicedRuns<T>(_ view: TensorView<T>, axis at: Int) -> AxisRuns? {
     return along.step == 1 || along.length <= 1 || elementCount(along.rest) < slicedRest ? none : along
 }
 
-/// The first slice across an axis, row-major: the best of each run so far.
-fn firstSlice<T>(_ view: TensorView<T>, _ along: AxisRuns) -> T[] {
-    return mapped(TensorView(storage: view.storage, offset: view.offset, shape: along.rest, strides: along.restStrides), layout: .RowMajor) { $0 }.storage
+/// The first slice across an axis, row-major: the best of each run so far, and
+/// where that is, empty for the start of each. A run that starts with a NaN has
+/// its first number instead.
+fn firstSlice<T: Comparable>(_ view: TensorView<T>, _ along: AxisRuns) -> (best: T[], places: Int[]) {
+    var best = mapped(TensorView(storage: view.storage, offset: view.offset, shape: along.rest, strides: along.restStrides), layout: .RowMajor) { $0 }.storage
+    if !best.contains(where: { $0 != $0 }) {
+        return (best: best, places: [])
+    }
+
+    var places = Int[](repeating: 0, count: best.count)
+    var runs = Runs(along.rest, along.restStrides, view.offset)
+    var o = 0
+    while runs.next() {
+        var start = runs.a
+        for _ in 0..<runs.length {
+            let place = firstOrdered(view.storage, start, along.step, along.length) ?? 0
+            best[o] = view.storage[start + place * along.step]
+            places[o] = place
+            start += runs.aStep
+            o += 1
+        }
+    }
+
+    return (best: best, places: places)
 }
 
 /// The least or greatest elements along an axis: the best of each run kept
@@ -375,7 +412,7 @@ fn extremes<T: Comparable>(_ view: TensorView<T>, axis: Int, keepingDimension: B
         return view.reduced(axis: at, keepingDimension: keepingDimension) { $0[$1 + $2 * runExtreme($0, $1, $2, $3, greatest: greatest)] }
     }
 
-    var made = firstSlice(view, along)
+    var made = firstSlice(view, along).best
     let x = view.storage
     var runs = Runs(along.rest, along.restStrides, view.offset)
     for k in 1..<along.length {
@@ -431,7 +468,7 @@ fn vectorExtremes<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ view: TensorVie
         return view.reduced(axis: at, keepingDimension: keepingDimension) { $0[$1 + $2 * vectorRunExtreme($0, $1, $2, $3, zero, greatest: greatest)] }
     }
 
-    var made = firstSlice(view, along)
+    var made = firstSlice(view, along).best
     let x = view.storage
     var runs = Runs(along.rest, along.restStrides, view.offset)
     for k in 1..<along.length {
@@ -458,8 +495,11 @@ fn places<T: Comparable>(_ view: TensorView<T>, axis: Int, keepingDimension: Boo
 }
 
 fn slicedPlaces<T: Comparable>(_ view: TensorView<T>, _ along: AxisRuns, _ greatest: Bool) -> Int[] {
-    var best = firstSlice(view, along)
-    var made = Int[](repeating: 0, count: best.count)
+    var (best, made) = firstSlice(view, along)
+    if made.isEmpty {
+        made = Int[](repeating: 0, count: best.count)
+    }
+
     let x = view.storage
     var runs = Runs(along.rest, along.restStrides, view.offset)
     for k in 1..<along.length {
@@ -509,16 +549,17 @@ fn runSum<T: Numeric>(_ storage: T[:], _ start: Int, _ step: Int, _ count: Int) 
     return total
 }
 
-/// The place in a run of its first least or greatest element.
+/// The place in a run of its first least or greatest element, a NaN passed
+/// over: its start where it has nothing else.
 fn runExtreme<T: Comparable>(_ storage: T[:], _ start: Int, _ step: Int, _ count: Int, greatest: Bool) -> Int {
     if count == 0 {
         preconditionFailure("the least or greatest of no elements")
     }
 
-    var best = storage[start]
-    var place = 0
-    var at = start + step
-    var i = 1
+    var place = firstOrdered(storage, start, step, count) ?? 0
+    var best = storage[start + place * step]
+    var i = place + 1
+    var at = start + i * step
     while i < count {
         let x = storage[at]
         if greatest ? best < x : x < best {
@@ -583,30 +624,42 @@ extension TensorView where T: FloatingPoint {
 }
 
 extension TensorView where T: Comparable {
-    /// The least element, by '<': traps for none.
+    /// The least element, by '<': traps for none. A NaN is passed over,
+    /// wherever it is, unless every element is one, as an array's `min()` and
+    /// `TensorPrimitives.min` do and as NumPy's `nanmin` does.
     public fn min() -> T => self.extreme(greatest: false).value
 
-    /// The greatest element, by '<': traps for none.
+    /// The greatest element, by '<': traps for none. A NaN is passed over
+    /// unless every element is one (NumPy's `nanmax`).
+    ///
+    /// ```sable
+    /// let t = Tensor<F64>(shape: [3], elements: [.nan, 1, 2])
+    /// assert(t.view.max() == 2 && t.view.argmax() == 2 && t.view.argmin() == 1)
+    /// ```
     public fn max() -> T => self.extreme(greatest: true).value
 
-    /// The place, row-major, of the first greatest element: NumPy's flat
-    /// `argmax`. Traps for none.
+    /// The place, row-major, of the first greatest element, as `max()` gives
+    /// it: 0 where every element is a NaN. Traps for none.
     public fn argmax() -> Int => self.extreme(greatest: true).place
 
-    /// The place, row-major, of the first least element. Traps for none.
+    /// The place, row-major, of the first least element, as `min()` gives it:
+    /// 0 where every element is a NaN. Traps for none.
     public fn argmin() -> Int => self.extreme(greatest: false).place
 
-    /// The least elements along the axis.
+    /// The least elements along the axis: of each run what `min()` is of a
+    /// whole, so a NaN only for a run of nothing else.
     public fn min(axis: Int, keepingDimension: Bool = false) -> Tensor<T> {
         return extremes(self, axis: axis, keepingDimension: keepingDimension, greatest: false)
     }
 
-    /// The greatest elements along the axis.
+    /// The greatest elements along the axis: of each run what `max()` is of a
+    /// whole, so a NaN only for a run of nothing else.
     public fn max(axis: Int, keepingDimension: Bool = false) -> Tensor<T> {
         return extremes(self, axis: axis, keepingDimension: keepingDimension, greatest: true)
     }
 
-    /// The place along the axis of the first greatest element of each run.
+    /// The place along the axis of the first greatest element of each run, a
+    /// NaN passed over: 0 for a run of nothing else.
     ///
     /// ```sable
     /// let t = Tensor(shape: [2, 3], elements: [1, 9, 2, 7, 0, 7])
@@ -617,7 +670,8 @@ extension TensorView where T: Comparable {
         return places(self, axis: axis, keepingDimension: keepingDimension, greatest: true)
     }
 
-    /// The place along the axis of the first least element of each run.
+    /// The place along the axis of the first least element of each run, a NaN
+    /// passed over: 0 for a run of nothing else.
     public fn argmin(axis: Int, keepingDimension: Bool = false) -> Tensor<Int> {
         return places(self, axis: axis, keepingDimension: keepingDimension, greatest: false)
     }
@@ -628,8 +682,7 @@ extension TensorView where T: Comparable {
             preconditionFailure("the least or greatest of no elements")
         }
 
-        var best = storage[offset]
-        var place = 0
+        var (best, place) = self.firstOrdered()
         var passed = 0
         var runs = Runs(shape, strides, offset)
         while runs.next() {
@@ -654,6 +707,27 @@ extension TensorView where T: Comparable {
 }
 
 extension TensorView where T: Equatable {
+    // The first element that a comparison can order, a NaN not, and its place
+    // in row-major order; the first of all where there is none.
+    fn firstOrdered() -> (value: T, place: Int) {
+        let first = storage[offset]
+        if first == first {
+            return (value: first, place: 0)
+        }
+
+        var passed = 0
+        var runs = Runs(shape, strides, offset)
+        while runs.next() {
+            if let i = Sable.Math.Tensors.firstOrdered(storage, runs.a, runs.aStep, runs.length) {
+                return (value: storage[runs.a + i * runs.aStep], place: passed + i)
+            }
+
+            passed += runs.length
+        }
+
+        return (value: first, place: 0)
+    }
+
     // The first element that is equal to one that the view has.
     fn first(equalTo wanted: T) -> T {
         var runs = Runs(shape, strides, offset)
@@ -741,28 +815,36 @@ extension Tensor where T: FloatingPoint {
 }
 
 extension Tensor where T: Comparable {
-    /// The least element: traps for none.
+    /// The least element: traps for none. A NaN is passed over unless every
+    /// element is one.
     public fn min() -> T => self.view.min()
 
-    /// The greatest element: traps for none.
+    /// The greatest element: traps for none. A NaN is passed over unless every
+    /// element is one.
     public fn max() -> T => self.view.max()
 
-    /// The row-major place of the first greatest element.
+    /// The row-major place of the first greatest element, a NaN passed over: 0
+    /// where every element is one.
     public fn argmax() -> Int => self.view.argmax()
 
-    /// The row-major place of the first least element.
+    /// The row-major place of the first least element, a NaN passed over: 0
+    /// where every element is one.
     public fn argmin() -> Int => self.view.argmin()
 
-    /// The least elements along the axis.
+    /// The least elements along the axis, a NaN passed over unless a run has
+    /// nothing else.
     public fn min(axis: Int, keepingDimension: Bool = false) -> Tensor<T> => self.view.min(axis: axis, keepingDimension: keepingDimension)
 
-    /// The greatest elements along the axis.
+    /// The greatest elements along the axis, a NaN passed over unless a run has
+    /// nothing else.
     public fn max(axis: Int, keepingDimension: Bool = false) -> Tensor<T> => self.view.max(axis: axis, keepingDimension: keepingDimension)
 
-    /// The place along the axis of the first greatest element of each run.
+    /// The place along the axis of the first greatest element of each run, a
+    /// NaN passed over: 0 for a run of nothing else.
     public fn argmax(axis: Int, keepingDimension: Bool = false) -> Tensor<Int> => self.view.argmax(axis: axis, keepingDimension: keepingDimension)
 
-    /// The place along the axis of the first least element of each run.
+    /// The place along the axis of the first least element of each run, a
+    /// NaN passed over: 0 for a run of nothing else.
     public fn argmin(axis: Int, keepingDimension: Bool = false) -> Tensor<Int> => self.view.argmin(axis: axis, keepingDimension: keepingDimension)
 }
 
@@ -777,30 +859,38 @@ extension Tensor where T: ElementaryFunctions {
 }
 
 extension TensorView where T == F32 {
-    /// The least element, by '<' and by vectors: traps for none.
+    /// The least element, by '<' and by vectors: traps for none. A NaN is
+    /// passed over unless every element is one.
     public fn min() -> F32 => vectorExtreme(self, SIMD<F32, f32Step>(), greatest: false)
 
-    /// The greatest element, by '<' and by vectors: traps for none.
+    /// The greatest element, by '<' and by vectors: traps for none. A NaN is
+    /// passed over unless every element is one.
     public fn max() -> F32 => vectorExtreme(self, SIMD<F32, f32Step>(), greatest: true)
 
-    /// The least elements along the axis, by vectors.
+    /// The least elements along the axis, by vectors, a NaN passed over unless
+    /// a run has nothing else.
     public fn min(axis: Int, keepingDimension: Bool = false) -> Tensor<F32> => vectorExtremes(self, axis: axis, keepingDimension: keepingDimension, SIMD<F32, f32Step>(), greatest: false)
 
-    /// The greatest elements along the axis, by vectors.
+    /// The greatest elements along the axis, by vectors, a NaN passed over unless
+    /// a run has nothing else.
     public fn max(axis: Int, keepingDimension: Bool = false) -> Tensor<F32> => vectorExtremes(self, axis: axis, keepingDimension: keepingDimension, SIMD<F32, f32Step>(), greatest: true)
 
-    /// The place, row-major, of the first greatest element, by vectors.
+    /// The place, row-major, of the first greatest element, by vectors, a NaN
+    /// passed over: 0 where every element is one.
     public fn argmax() -> Int => vectorPlace(self, SIMD<F32, f32Step>(), greatest: true)
 
     /// The place along the axis of the first greatest element of each run, by
-    /// vectors where the axis is the contiguous one.
+    /// vectors where the axis is the contiguous one, a NaN passed over: 0 for a
+    /// run of nothing else.
     public fn argmax(axis: Int, keepingDimension: Bool = false) -> Tensor<Int> => vectorPlaces(self, axis: axis, keepingDimension: keepingDimension, SIMD<F32, f32Step>(), greatest: true)
 
-    /// The place, row-major, of the first least element, by vectors.
+    /// The place, row-major, of the first least element, by vectors, a NaN
+    /// passed over: 0 where every element is one.
     public fn argmin() -> Int => vectorPlace(self, SIMD<F32, f32Step>(), greatest: false)
 
     /// The place along the axis of the first least element of each run, by
-    /// vectors where the axis is the contiguous one.
+    /// vectors where the axis is the contiguous one, a NaN passed over: 0 for a
+    /// run of nothing else.
     public fn argmin(axis: Int, keepingDimension: Bool = false) -> Tensor<Int> => vectorPlaces(self, axis: axis, keepingDimension: keepingDimension, SIMD<F32, f32Step>(), greatest: false)
 
     /// The sum of every element, by vectors: added in lanes, a block at a
@@ -823,30 +913,38 @@ extension TensorView where T == F32 {
 }
 
 extension TensorView where T == F64 {
-    /// The least element, by '<' and by vectors: traps for none.
+    /// The least element, by '<' and by vectors: traps for none. A NaN is
+    /// passed over unless every element is one.
     public fn min() -> F64 => vectorExtreme(self, SIMD<F64, f64Step>(), greatest: false)
 
-    /// The greatest element, by '<' and by vectors: traps for none.
+    /// The greatest element, by '<' and by vectors: traps for none. A NaN is
+    /// passed over unless every element is one.
     public fn max() -> F64 => vectorExtreme(self, SIMD<F64, f64Step>(), greatest: true)
 
-    /// The least elements along the axis, by vectors.
+    /// The least elements along the axis, by vectors, a NaN passed over unless
+    /// a run has nothing else.
     public fn min(axis: Int, keepingDimension: Bool = false) -> Tensor<F64> => vectorExtremes(self, axis: axis, keepingDimension: keepingDimension, SIMD<F64, f64Step>(), greatest: false)
 
-    /// The greatest elements along the axis, by vectors.
+    /// The greatest elements along the axis, by vectors, a NaN passed over unless
+    /// a run has nothing else.
     public fn max(axis: Int, keepingDimension: Bool = false) -> Tensor<F64> => vectorExtremes(self, axis: axis, keepingDimension: keepingDimension, SIMD<F64, f64Step>(), greatest: true)
 
-    /// The place, row-major, of the first greatest element, by vectors.
+    /// The place, row-major, of the first greatest element, by vectors, a NaN
+    /// passed over: 0 where every element is one.
     public fn argmax() -> Int => vectorPlace(self, SIMD<F64, f64Step>(), greatest: true)
 
     /// The place along the axis of the first greatest element of each run, by
-    /// vectors where the axis is the contiguous one.
+    /// vectors where the axis is the contiguous one, a NaN passed over: 0 for a
+    /// run of nothing else.
     public fn argmax(axis: Int, keepingDimension: Bool = false) -> Tensor<Int> => vectorPlaces(self, axis: axis, keepingDimension: keepingDimension, SIMD<F64, f64Step>(), greatest: true)
 
-    /// The place, row-major, of the first least element, by vectors.
+    /// The place, row-major, of the first least element, by vectors, a NaN
+    /// passed over: 0 where every element is one.
     public fn argmin() -> Int => vectorPlace(self, SIMD<F64, f64Step>(), greatest: false)
 
     /// The place along the axis of the first least element of each run, by
-    /// vectors where the axis is the contiguous one.
+    /// vectors where the axis is the contiguous one, a NaN passed over: 0 for a
+    /// run of nothing else.
     public fn argmin(axis: Int, keepingDimension: Bool = false) -> Tensor<Int> => vectorPlaces(self, axis: axis, keepingDimension: keepingDimension, SIMD<F64, f64Step>(), greatest: false)
 
     /// The sum of every element, by vectors.
@@ -867,30 +965,38 @@ extension TensorView where T == F64 {
 }
 
 extension Tensor where T == F32 {
-    /// The least element, by '<' and by vectors: traps for none.
+    /// The least element, by '<' and by vectors: traps for none. A NaN is
+    /// passed over unless every element is one.
     public fn min() -> F32 => vectorExtreme(self.view, SIMD<F32, f32Step>(), greatest: false)
 
-    /// The greatest element, by '<' and by vectors: traps for none.
+    /// The greatest element, by '<' and by vectors: traps for none. A NaN is
+    /// passed over unless every element is one.
     public fn max() -> F32 => vectorExtreme(self.view, SIMD<F32, f32Step>(), greatest: true)
 
-    /// The least elements along the axis, by vectors.
+    /// The least elements along the axis, by vectors, a NaN passed over unless
+    /// a run has nothing else.
     public fn min(axis: Int, keepingDimension: Bool = false) -> Tensor<F32> => vectorExtremes(self.view, axis: axis, keepingDimension: keepingDimension, SIMD<F32, f32Step>(), greatest: false)
 
-    /// The greatest elements along the axis, by vectors.
+    /// The greatest elements along the axis, by vectors, a NaN passed over unless
+    /// a run has nothing else.
     public fn max(axis: Int, keepingDimension: Bool = false) -> Tensor<F32> => vectorExtremes(self.view, axis: axis, keepingDimension: keepingDimension, SIMD<F32, f32Step>(), greatest: true)
 
-    /// The place, row-major, of the first greatest element, by vectors.
+    /// The place, row-major, of the first greatest element, by vectors, a NaN
+    /// passed over: 0 where every element is one.
     public fn argmax() -> Int => vectorPlace(self.view, SIMD<F32, f32Step>(), greatest: true)
 
     /// The place along the axis of the first greatest element of each run, by
-    /// vectors where the axis is the contiguous one.
+    /// vectors where the axis is the contiguous one, a NaN passed over: 0 for a
+    /// run of nothing else.
     public fn argmax(axis: Int, keepingDimension: Bool = false) -> Tensor<Int> => vectorPlaces(self.view, axis: axis, keepingDimension: keepingDimension, SIMD<F32, f32Step>(), greatest: true)
 
-    /// The place, row-major, of the first least element, by vectors.
+    /// The place, row-major, of the first least element, by vectors, a NaN
+    /// passed over: 0 where every element is one.
     public fn argmin() -> Int => vectorPlace(self.view, SIMD<F32, f32Step>(), greatest: false)
 
     /// The place along the axis of the first least element of each run, by
-    /// vectors where the axis is the contiguous one.
+    /// vectors where the axis is the contiguous one, a NaN passed over: 0 for a
+    /// run of nothing else.
     public fn argmin(axis: Int, keepingDimension: Bool = false) -> Tensor<Int> => vectorPlaces(self.view, axis: axis, keepingDimension: keepingDimension, SIMD<F32, f32Step>(), greatest: false)
 
     /// The sum of every element, by vectors.
@@ -913,30 +1019,38 @@ extension Tensor where T == F32 {
 }
 
 extension Tensor where T == F64 {
-    /// The least element, by '<' and by vectors: traps for none.
+    /// The least element, by '<' and by vectors: traps for none. A NaN is
+    /// passed over unless every element is one.
     public fn min() -> F64 => vectorExtreme(self.view, SIMD<F64, f64Step>(), greatest: false)
 
-    /// The greatest element, by '<' and by vectors: traps for none.
+    /// The greatest element, by '<' and by vectors: traps for none. A NaN is
+    /// passed over unless every element is one.
     public fn max() -> F64 => vectorExtreme(self.view, SIMD<F64, f64Step>(), greatest: true)
 
-    /// The least elements along the axis, by vectors.
+    /// The least elements along the axis, by vectors, a NaN passed over unless
+    /// a run has nothing else.
     public fn min(axis: Int, keepingDimension: Bool = false) -> Tensor<F64> => vectorExtremes(self.view, axis: axis, keepingDimension: keepingDimension, SIMD<F64, f64Step>(), greatest: false)
 
-    /// The greatest elements along the axis, by vectors.
+    /// The greatest elements along the axis, by vectors, a NaN passed over unless
+    /// a run has nothing else.
     public fn max(axis: Int, keepingDimension: Bool = false) -> Tensor<F64> => vectorExtremes(self.view, axis: axis, keepingDimension: keepingDimension, SIMD<F64, f64Step>(), greatest: true)
 
-    /// The place, row-major, of the first greatest element, by vectors.
+    /// The place, row-major, of the first greatest element, by vectors, a NaN
+    /// passed over: 0 where every element is one.
     public fn argmax() -> Int => vectorPlace(self.view, SIMD<F64, f64Step>(), greatest: true)
 
     /// The place along the axis of the first greatest element of each run, by
-    /// vectors where the axis is the contiguous one.
+    /// vectors where the axis is the contiguous one, a NaN passed over: 0 for a
+    /// run of nothing else.
     public fn argmax(axis: Int, keepingDimension: Bool = false) -> Tensor<Int> => vectorPlaces(self.view, axis: axis, keepingDimension: keepingDimension, SIMD<F64, f64Step>(), greatest: true)
 
-    /// The place, row-major, of the first least element, by vectors.
+    /// The place, row-major, of the first least element, by vectors, a NaN
+    /// passed over: 0 where every element is one.
     public fn argmin() -> Int => vectorPlace(self.view, SIMD<F64, f64Step>(), greatest: false)
 
     /// The place along the axis of the first least element of each run, by
-    /// vectors where the axis is the contiguous one.
+    /// vectors where the axis is the contiguous one, a NaN passed over: 0 for a
+    /// run of nothing else.
     public fn argmin(axis: Int, keepingDimension: Bool = false) -> Tensor<Int> => vectorPlaces(self.view, axis: axis, keepingDimension: keepingDimension, SIMD<F64, f64Step>(), greatest: false)
 
     /// The sum of every element, by vectors.

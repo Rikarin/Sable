@@ -32,6 +32,13 @@ struct CallableMember {
     var property: FieldSymbol? => member as? FieldSymbol
 
     var enumCase: EnumCaseSymbol? => member as? EnumCaseSymbol
+
+    /// Whether a call of a property's getter or setter may change a value it
+    /// is of: a setter, and a lazy property's getter, whose first read makes
+    /// what the value then keeps.
+    fn changesValue(of selfType: NamedTypeSymbol) -> Bool {
+        return !selfType.isReferenceType && (setter || (property?.isLazy ?? false))
+    }
 }
 
 extension DerivedBodies {
@@ -132,7 +139,7 @@ extension DerivedBodies {
             return "its extension holds only of some instances of the type"
         }
 
-        if DerivedBodies.unboxable(of) {
+        if !Conversions.anyHolds(of) {
             return "it is of type '\(property.type.toDisplayString())', which 'any Any' does not hold"
         }
 
@@ -179,7 +186,7 @@ extension DerivedBodies {
             return "its class is abstract"
         }
 
-        if function.functionKind != .Initializer && DerivedBodies.unboxable(members.apply(function.returnType)) {
+        if function.functionKind != .Initializer && !Conversions.anyHolds(members.apply(function.returnType)) {
             return "its result is of type '\(function.returnType.toDisplayString())', which 'any Any' does not hold"
         }
 
@@ -192,7 +199,7 @@ extension DerivedBodies {
                 return "its parameter '\(parameter.name)' is variadic"
             }
 
-            if DerivedBodies.unboxable(members.apply(parameter.type)) {
+            if !Conversions.anyHolds(members.apply(parameter.type)) {
                 return "its parameter '\(parameter.name)' is of type '\(parameter.type.toDisplayString())', which 'any Any' does not hold"
             }
         }
@@ -214,28 +221,6 @@ extension DerivedBodies {
         }
 
         return none
-    }
-
-    /// What a box does not hold: a value that is moved, not copied, a view,
-    /// a reference, a function, a hidden type.
-    static fn unboxable(_ type: TypeSymbol) -> Bool {
-        if Copyability.isNoncopyable(type) {
-            return true
-        }
-
-        if type is OpaqueTypeSymbol || type is ReferenceTypeSymbol || type is FunctionTypeSymbol || type is MetatypeTypeSymbol || type is ErrorTypeSymbol {
-            return true
-        }
-
-        if let array = type as? ArrayTypeSymbol, array.arrayKind == .Slice {
-            return true
-        }
-
-        if let optional = type as? OptionalTypeSymbol {
-            return DerivedBodies.unboxable(optional.underlyingType)
-        }
-
-        return false
     }
 
     /// A type as a value of 'Type': 'Int.self'.
@@ -267,7 +252,7 @@ extension DerivedBodies {
             // 'var count: Int { get }', and its setter 'var count: Int { set }', given 'newValue'.
             let of = members.apply(property.type)
             let callableProperty = member.refusal == none
-            let propertyFlags = (member.setter && !selfType.isReferenceType ? 2 : 0) | (member.waits ? 4 : 0) | (member.setter ? 128 : 64)
+            let propertyFlags = (member.changesValue(of: selfType) ? 2 : 0) | (member.waits ? 4 : 0) | (member.setter ? 128 : 64)
             var names: BoundExpression[] = []
             if member.setter {
                 names.append(literal("newValue"))
@@ -436,17 +421,18 @@ extension DerivedBodies {
     }
 
     /// 'return CallableMember.boxed(try CallableMember.receiver(receiver, S.self).count)';
-    /// a setter assigns the argument taken out of its box, and puts a
-    /// value's receiver back.
+    /// a setter assigns the argument taken out of its box. One that changes
+    /// the value it is of puts it back.
     fn propertyArm(_ member: CallableMember, _ property: FieldSymbol, _ selfType: NamedTypeSymbol) -> BoundBlock {
         let of = TypeSubstitution.forType(selfType).apply(property.type)
         let boxed = function.parameters[1]
-        let putBack = member.setter && !selfType.isReferenceType
+        let putBack = member.changesValue(of: selfType)
         var locals: LocalSymbol[] = []
         var statements: BoundStatement[] = []
 
         let receiverValue = tried(helper("receiver", [selfType], [BoundParameterAccess(at, boxed), BoundMetatype(at, selfType)]))
         let receiver = keep("receiver", selfType, receiverValue, &locals, &statements, isMutable: putBack)
+        let changed = putBack ? [statement(BoundAssignment(at, BoundParameterAccess(at, boxed), helper("boxed", [selfType], [local(receiver)])))] : []
         var access: BoundExpression = BoundFieldAccess(at, local(receiver), property, type: of)
         if !member.setter {
             if member.waits {
@@ -454,6 +440,7 @@ extension DerivedBodies {
             }
 
             let result = keep("result", of, access, &locals, &statements)
+            statements.append(contentsOf: changed)
             statements.append(BoundReturn(at, helper("boxed", [of], [local(result)])))
             return BoundBlock(at, locals, statements)
         }
@@ -461,10 +448,7 @@ extension DerivedBodies {
         let argument = tried(helper("argument", [of], [BoundParameterAccess(at, function.parameters[2]), literal(0), BoundMetatype(at, of)]))
         let value = keep("value", of, argument, &locals, &statements)
         statements.append(statement(BoundAssignment(at, access, local(value))))
-        if putBack {
-            statements.append(statement(BoundAssignment(at, BoundParameterAccess(at, boxed), helper("boxed", [selfType], [local(receiver)]))))
-        }
-
+        statements.append(contentsOf: changed)
         statements.append(BoundReturn(at, helper("nothing", [], [])))
         return BoundBlock(at, locals, statements)
     }

@@ -5,6 +5,10 @@ module Sable.Math.Tensors
 /// written in place. It is had only as an `inout` parameter, so that nothing
 /// else reaches what it writes while it does, as docs/02's exclusivity asks.
 ///
+/// It is not copied, so `a = b` of two views does not compile, and a view that
+/// `Memory.swap` puts another in the place of traps as the closure returns:
+/// `a.assign(b.view)` copies the elements.
+///
 /// ```sable
 /// var t = Tensor(shape: [3, 3], repeating: 0)
 /// t.withMutableView([.range(1..<3), .range(1..<3)]) { (corner: inout MutableTensorView<Int>) in
@@ -13,6 +17,7 @@ module Sable.Math.Tensors
 /// }
 /// assert(t.toArray() == [0, 0, 0, 0, 1, 2, 0, 1, 2])
 /// ```
+@noncopy
 public struct MutableTensorView<T> {
     var storage: T[]
     let offset: Int
@@ -114,7 +119,9 @@ public struct MutableTensorView<T> {
 extension<T> T[] {
     /// Lends the array, seen as a tensor of a shape (row-major, as many
     /// elements as the shape has), to be written in place for as long as the
-    /// body runs.
+    /// body runs. As `Tensor.withMutableView` does, it traps where another view
+    /// is put in the place of the one lent, and the array has its elements
+    /// after a panic that is caught.
     ///
     /// ```sable
     /// var pixels: F32[] = [0, 0, 0, 0, 0, 0]
@@ -129,10 +136,29 @@ extension<T> T[] {
             preconditionFailure("\(self.count) elements for a tensor of shape \(shape)")
         }
 
-        var lent = MutableTensorView(storage: self, offset: 0, shape: shape.toArray(), strides: contiguousStrides(shape, .RowMajor))
-        self = []
-        let result = body(&lent)
-        self = lent.storage
-        return result
+        let whole = Indexed(offset: 0, shape: shape.toArray(), strides: contiguousStrides(shape, .RowMajor))
+        return lending(&self[0..<self.count], whole, body)
     }
 }
+
+/// Runs the body with a view of a part of the elements, which are all of what
+/// they were lent from.
+fn lending<T, R>(_ elements: inout T[:], _ part: Indexed, _ body: (inout MutableTensorView<T>) -> R) -> R {
+    let count = elements.count
+    var lent = MutableTensorView(storage: elements.toArray(), offset: part.offset, shape: part.shape, strides: part.strides)
+    // Let go of while the view has them, so that they are the view's alone and
+    // written in place.
+    elements = []
+    let result = body(&lent)
+    // The strides were made for this view, so no other's are the same array,
+    // but for those of rank 0, which are no array.
+    if !isSameArray(lent.strides, part.strides) || lent.offset != part.offset || lent.storage.count != count {
+        preconditionFailure("the MutableTensorView lent was replaced by another: 'assign' copies another view's elements")
+    }
+
+    elements = lent.storage[0..<count]
+    return result
+}
+
+/// Whether two arrays are one, elements and all.
+fn isSameArray(_ a: Int[], _ b: Int[]) -> Bool => a.withPointer { $0.address } == b.withPointer { $0.address }

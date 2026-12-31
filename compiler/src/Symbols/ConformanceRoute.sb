@@ -284,11 +284,18 @@ struct ConformanceRoute {
 }
 
 /// Which members may meet one requirement on one type, as its conformances
-/// to the requirement's protocol say. Where nothing says it — the member
-/// asked for is no requirement's, or the type is a protocol's existential —
-/// any may.
+/// to the requirement's protocol say. Where nothing says it, those that could
+/// be it as far as they are written ('resembles'):
+///
+/// - an array that conforms by a slice's extension, which every array has,
+///   and has members of its own kind besides;
+/// - a type that is not said to conform, a protocol's existential among them.
 public struct WitnessRule {
-    let conformer: NamedTypeSymbol
+    /// The type; none of an array that conforms by a slice's extension.
+    let conformer: NamedTypeSymbol?
+
+    /// What was asked for: the requirement, or a protocol's default for it.
+    let asked: Symbol
     let requirement: Symbol?
     let proto: NamedTypeSymbol?
     let routes: (route: ConformanceRoute, instance: NamedTypeSymbol)[]
@@ -298,8 +305,9 @@ public struct WitnessRule {
     /// override, meets nothing (docs/03 §3.2, #2237).
     let saying: NamedTypeSymbol?
 
-    public init(_ type: NamedTypeSymbol, _ asked: Symbol) {
-        conformer = type.originalDefinition
+    public init(_ type: NamedTypeSymbol?, _ asked: Symbol) {
+        self.asked = asked
+        conformer = type?.originalDefinition
         requirement = WitnessRule.requirementOf(asked)
         proto = requirement?.containingSymbol as? NamedTypeSymbol
         var found: (route: ConformanceRoute, instance: NamedTypeSymbol)[] = []
@@ -307,8 +315,8 @@ public struct WitnessRule {
 
         // The conformance is the class's that declares it, for each that
         // derives from it.
-        if let wanted = proto, conformer.typeKind != .Protocol {
-            var at: NamedTypeSymbol? = conformer
+        if let wanted = proto, let definition = conformer, definition.typeKind != .Protocol {
+            var at: NamedTypeSymbol? = definition
             while let giver = at {
                 let declared = ConformanceRoute.declared(giver, wanted)
                 if !declared.isEmpty {
@@ -325,7 +333,8 @@ public struct WitnessRule {
     }
 
     /// The requirement a member of a protocol is, or, a default its
-    /// extension gives, is for: the first it has the signature of.
+    /// extension gives, is for: the first it has the signature of, or else
+    /// that it could have ('resembles'), its types written another way.
     public static fn requirementOf(_ asked: Symbol) -> Symbol? {
         if let owner = asked.containingSymbol as? NamedTypeSymbol {
             return owner.typeKind == .Protocol && !((asked as? FunctionSymbol)?.functionKind == .Accessor) ? asked : none
@@ -343,6 +352,7 @@ public struct WitnessRule {
             }
         }
 
+        var likely: Symbol? = none
         for each in protocols {
             for member in each.members(named: asked.name) where member.containingSymbol is NamedTypeSymbol {
                 if let wanted = member as? FunctionSymbol, let given = asked as? FunctionSymbol {
@@ -350,22 +360,77 @@ public struct WitnessRule {
                         && ConformanceChecker.sameLabels(wanted, given) && ConformanceChecker.alikeParameters(wanted, given) {
                         return wanted
                     }
+
+                    if likely == none && WitnessRule.resembles(given, wanted) {
+                        likely = wanted
+                    }
                 } else if let wanted = member as? FieldSymbol, let given = asked as? FieldSymbol, wanted.isStatic == given.isStatic {
                     return wanted
                 }
             }
         }
 
-        return none
+        return likely
     }
 
     /// Whether the member meets the requirement by one of the conformances.
     public fn allows(_ member: Symbol) -> Bool {
         guard let wanted = requirement, let definition = proto, !routes.isEmpty else {
-            return true
+            guard let given = member as? FunctionSymbol, let sought = asked as? FunctionSymbol else {
+                return true
+            }
+
+            return WitnessRule.resembles(given, sought, of: conformer)
         }
 
-        return !isBelow(member) && routes.contains(where: { each in fits(member, wanted, definition, each.route, .forType(each.instance)) })
+        return !isBelow(member) && meets(member, wanted, definition) && !isOtherwiseLabeled(member, wanted, definition)
+    }
+
+    fn meets(_ member: Symbol, _ wanted: Symbol, _ definition: NamedTypeSymbol) -> Bool =>
+        routes.contains(where: { each in fits(member, wanted, definition, each.route, .forType(each.instance)) })
+
+    /// Whether a subscript has other labels than the one required, which it
+    /// need not share, and those tell it apart: it meets another requirement
+    /// by them, or one with the labels required meets this one.
+    fn isOtherwiseLabeled(_ member: Symbol, _ wanted: Symbol, _ definition: NamedTypeSymbol) -> Bool {
+        guard let given = member as? FunctionSymbol, let required = wanted as? FunctionSymbol, required.functionKind == .Subscript, !given.acceptsLabels(of: required) else {
+            return false
+        }
+
+        var others = definition.members(named: required.name)
+        others.append(contentsOf: conformer?.members(named: required.name) ?? [])
+        return others.contains(where: { member in
+            guard let other = member as? FunctionSymbol, other !== given && other !== required else {
+                return false
+            }
+
+            if other.containingSymbol === definition {
+                return given.acceptsLabels(of: other) && meets(given, other, definition)
+            }
+
+            return other.acceptsLabels(of: required) && meets(other, required, definition)
+        })
+    }
+
+    /// Of members that all meet a requirement, the one that does: one written
+    /// for its protocol, 'fn Printable.render()', before an ordinary 'render';
+    /// and of others the one whose extension asks more of the type (#2596),
+    /// or else the first.
+    public static fn best(_ candidates: FunctionSymbol[]) -> FunctionSymbol? {
+        var best: FunctionSymbol? = none
+        for candidate in candidates {
+            guard let known = best else {
+                best = candidate
+                continue
+            }
+
+            if known.explicitProtocol == none && candidate.explicitProtocol != none
+                || (known.explicitProtocol == none) == (candidate.explicitProtocol == none) && Binder.moreAsked(candidate, known) === candidate {
+                best = candidate
+            }
+        }
+
+        return best
     }
 
     /// Whether a member is one that a class deriving from the one that
@@ -373,7 +438,7 @@ public struct WitnessRule {
     /// as by its own, and has one answer: the base class's, its override's
     /// or the protocol's default. An initializer makes the class it is of.
     fn isBelow(_ member: Symbol) -> Bool {
-        guard let conforming = saying, conformer.typeKind == .Class, conformer !== conforming, (member as? FunctionSymbol)?.functionKind != .Initializer else {
+        guard let conforming = saying, let type = conformer, type.typeKind == .Class, type !== conforming, (member as? FunctionSymbol)?.functionKind != .Initializer else {
             return false
         }
 
@@ -387,7 +452,7 @@ public struct WitnessRule {
         }
 
         // The classes below the one that conforms.
-        var at: NamedTypeSymbol? = conformer
+        var at: NamedTypeSymbol? = type
         var isAbove = true
         while let below = at, below !== conforming {
             if below === owner {
@@ -413,6 +478,68 @@ public struct WitnessRule {
         return !isAbove
     }
 
+    /// Whether a function could be another's, as far as the types both name
+    /// go: of its labels, and taking and, a subscript, giving what it does. A
+    /// type parameter or an associated type may be any type, but 'Self' only
+    /// the type itself, where that is known: BigInt's '>>' by an Int is not
+    /// the one by a BigInt that BinaryInteger asks for.
+    static fn resembles(_ given: FunctionSymbol, _ wanted: FunctionSymbol, of conformer: NamedTypeSymbol? = none) -> Bool {
+        // An operator is static wherever it is written, and its operands have
+        // no labels, whatever they are called (#2262).
+        let isOperator = wanted.functionKind == .Operator
+        guard isOperator ? given.functionKind == .Operator && given.fixity == wanted.fixity && given.parameters.count == wanted.parameters.count
+            : given.isStatic == wanted.isStatic && given.acceptsLabels(of: wanted) else {
+            return false
+        }
+
+        let selfType = conformer.flatMap({ $0.typeKind == .Protocol ? none : wanted.containingSymbol.flatMap({ Compilation.protocolOf($0) })?.originalDefinition.selfTypeParameter })
+        for (i, parameter) in wanted.parameters.enumerated() {
+            let type = given.parameters[i].type
+            if let own = selfType, parameter.type === own, (type as? NamedTypeSymbol)?.originalDefinition !== conformer!.originalDefinition {
+                return false
+            }
+
+            if !WitnessRule.couldBe(type, parameter.type) {
+                return false
+            }
+        }
+
+        return wanted.functionKind != .Subscript || WitnessRule.couldBe(given.returnType, wanted.returnType)
+    }
+
+    /// Whether one type could be another: an array is never a type with a
+    /// name, nor one of other elements; 'Int?[]' is not 'Int[]?', nor
+    /// 'Int&[]' 'Int[]&'. A type parameter, or a protocol, may be any.
+    static fn couldBe(_ given: TypeSymbol, _ wanted: TypeSymbol) -> Bool {
+        if let a = given as? ArrayTypeSymbol, let b = wanted as? ArrayTypeSymbol {
+            return WitnessRule.couldBe(a.elementType, b.elementType)
+        }
+
+        if let a = given as? OptionalTypeSymbol, let b = wanted as? OptionalTypeSymbol {
+            return WitnessRule.couldBe(a.underlyingType, b.underlyingType)
+        }
+
+        if let a = given as? ReferenceTypeSymbol, let b = wanted as? ReferenceTypeSymbol {
+            return WitnessRule.couldBe(a.referencedType, b.referencedType)
+        }
+
+        guard WitnessRule.isWrittenOut(given) && WitnessRule.isWrittenOut(wanted) else {
+            return true
+        }
+
+        guard let g = given as? NamedTypeSymbol, let w = wanted as? NamedTypeSymbol else {
+            return false
+        }
+
+        return g.originalDefinition === w.originalDefinition && g.typeArguments.count == w.typeArguments.count
+            && (0..<g.typeArguments.count).allSatisfy({ WitnessRule.couldBe(g.typeArguments[$0], w.typeArguments[$0]) })
+    }
+
+    /// Whether a type is an array, an optional, a reference or one with a
+    /// name, each never another.
+    static fn isWrittenOut(_ type: TypeSymbol) -> Bool =>
+        type is ArrayTypeSymbol || type is OptionalTypeSymbol || type is ReferenceTypeSymbol || ((type as? NamedTypeSymbol).map({ $0.typeKind != .Protocol }) ?? false)
+
     fn fits(_ member: Symbol, _ wanted: Symbol, _ definition: NamedTypeSymbol, _ route: ConformanceRoute, _ arguments: TypeSubstitution) -> Bool {
         // A subclass's override stands for what it overrides, whatever its
         // own result is.
@@ -427,11 +554,11 @@ public struct WitnessRule {
 
         // One a subclass of the class that conforms declares anew is held
         // to the requirement as the subclass's own.
-        if conformer === route.giver {
+        guard let type = conformer, type !== route.giver else {
             return false
         }
 
-        let own = ConformanceRoute(giver: conformer, pinned: .empty, within: conformer)
+        let own = ConformanceRoute(giver: type, pinned: .empty, within: type)
         return own.fits(member, wanted, definition, arguments)
     }
 }

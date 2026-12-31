@@ -38,6 +38,7 @@ typedef struct SableThread {
     int64_t allocations, gone_objects;
     int64_t frames_made, frame_chunks; // async frames (frames.c)
     int64_t tasks_spawned;
+    int64_t threads_spawned;
     struct SableThread *next; // every thread's, the latest first
     int32_t index;            // how many were made before it
     int32_t local_count;      // the places of its table of thread-locals, and
@@ -51,7 +52,8 @@ typedef struct SableThread {
     // it pinned in, twice, plus one; how deep it is pinned, and how many
     // times it has pinned.
     int64_t epoch_local;
-    int32_t epoch_depth, epoch_pins;
+    int32_t epoch_depth;
+    uint32_t epoch_pins;
     // How deep its releases nest, and those put off past the limit
     // (memory.c): here rather than a _Thread_local, which on Apple's systems
     // is reached through a call, each last release.

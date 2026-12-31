@@ -32,11 +32,20 @@ syn keyword sableOperatorWord is as
 syn keyword sableReserved    macro trait impl become effect handler
 syn keyword sableBuiltinType Int UInt I8 I16 I32 I64 I128 U8 U16 U32 U64 U128 F16 F32 F64 Bool Char String Never Void
 
+" Where a keyword is a name (spec/lexical.md §5): after a '.', in backticks and
+" as a label. A keyword wins over a match that begins where it does, so each
+" begins before the name: at the '.', the backtick, or the '(' or ',' of a label.
+syn match sableMember    "\.\@1<!\.\%(\%(init\|self\|none\)\>\)\@![a-z_]\w*"
+syn match sableQuoted    "`[^`]\+`"
+syn match sableLabelName contained "\<[a-z_]\w*"
+syn match sableLabel     "[(,]\s*\%(\%(true\|false\)\>\)\@![a-z_]\w*\ze\s*:" contains=sableLabelName
+syn match sableLabel     "[(,]\s*\%(\%(let\|var\|case\|_\)\>\)\@![a-z_]\w*\ze\s\+[a-z_]\w*\s*:" contains=sableLabelName
+
 " Declared names.
 syn match sableFunction "\<fn\s\+\zs`\?\h\w*`\?"
 syn match sableTypeDecl "\<\(struct\|class\|actor\|union\|enum\|protocol\|alias\|associatedtype\|extension\)\s\+\zs\h[A-Za-z0-9_.]*"
 syn match sableType     "\<\u\w*\>"
-syn match sableAccessor "\<\(get\|set\|willSet\|didSet\)\>\ze\s*\({\|(\|=>\)"
+syn match sableAccessor "\<\(get\|set\|willSet\|didSet\)\>\ze\s*\((\s*\w\+\s*)\s*\)\=\({\|=>\)"
 syn match sableShorthand "\$\d\+"
 
 " Attributes and directives.
@@ -90,6 +99,7 @@ hi def link sableType                  Type
 hi def link sableTypeDecl              Typedef
 hi def link sableFunction              Function
 hi def link sableAccessor              StorageClass
+hi def link sableLabelName             Identifier
 hi def link sableAttribute             PreProc
 hi def link sableDirective             PreCondit
 hi def link sableShebang               Comment

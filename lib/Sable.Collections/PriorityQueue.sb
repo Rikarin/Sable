@@ -98,9 +98,7 @@ public struct PriorityQueue<Element> {
     public mutating fn push(_ value: Element) {
         match order {
             case .Natural(let change) => {
-                let end = items.count
-                items.append(value)
-                _ = change(&items, .Up(end))
+                _ = change(&items, .Push(value))
             }
             case .Given(let before) => {
                 pushGiven(value, before)
@@ -196,15 +194,7 @@ public struct PriorityQueue<Element> {
     public mutating fn pop() -> Element? {
         match order {
             case .Natural(let change) => {
-                let end = items.count - 1
-                if end < 1 {
-                    return end < 0 ? none : items.removeLast()
-                }
-
-                let last = items.removeLast()
-                let first = items[0]
-                _ = change(&items, .Sink(last))
-                return first
+                return change(&items, .Pop)
             }
             case .Given(let before) => {
                 return popGiven(before)
@@ -220,10 +210,7 @@ public struct PriorityQueue<Element> {
         }
 
         let to = PriorityQueue.below(items, 0, items[end], among: end, before)
-        let last = items.removeLast()
-        let first = items[0]
-        PriorityQueue.put(&items, last, at: 0, to)
-        return first
+        return PriorityQueue.takeFirst(&items, to)
     }
 
     /// The value pushed and then the first popped, in one step: the value
@@ -393,30 +380,35 @@ public struct PriorityQueue<Element> {
     }
 
     // The value put at 'to', on the way from 'at' to the root or to the
-    // leaves, those between moved over by one to where 'at' was.
+    // leaves, and those between moved over by one to where 'at' was.
     static fn put(_ items: inout Element[], _ value: Element, at: Int, _ to: Int) {
-        if to <= at {
-            var child = at
-            while child > to {
-                let parent = (child - 1) / 2
-                items[child] = items[parent]
-                child = parent
-            }
-
-            items[to] = value
-            return
+        var gap = at
+        while gap > to {
+            let parent = (gap - 1) >> 1
+            items[gap] = items[parent]
+            gap = parent
         }
 
-        var held = value
-        var child = to
-        while child > at {
-            let next = items[child]
-            items[child] = held
-            held = next
-            child = (child - 1) / 2
+        // Down, the way is in the bits of the place, counted from 1: each but
+        // the first says which child is next.
+        var levels = (at + 1).leadingZeroCount - (to + 1).leadingZeroCount
+        while gap < to {
+            levels -= 1
+            let child = ((to + 1) >> levels) - 1
+            items[gap] = items[child]
+            gap = child
         }
 
-        items[at] = held
+        items[to] = value
+    }
+
+    // The first of two or more taken out, and the last put at 'to'.
+    @inline(always)
+    static fn takeFirst(_ items: inout Element[], _ to: Int) -> Element {
+        let last = items.removeLast()
+        let first = items[0]
+        PriorityQueue.put(&items, last, at: 0, to)
+        return first
     }
 
     // Floyd's: each parent sifted down, the last first.
@@ -449,19 +441,10 @@ public struct PriorityQueue<Element> {
         match order {
             case .Natural(let change) => {
                 // The first of the heap put behind it, again and again.
-                var end = result.count - 1
                 var sorted: Element[] = []
                 sorted.reserveCapacity(result.count)
-                while end >= 0 {
-                    let last = result.removeLast()
-                    if end == 0 {
-                        sorted.append(last)
-                    } else {
-                        sorted.append(result[0])
-                        _ = change(&result, .Sink(last))
-                    }
-
-                    end -= 1
+                while let first = change(&result, .Pop) {
+                    sorted.append(first)
                 }
 
                 return sorted
@@ -484,11 +467,11 @@ union HeapOrder<Element> {
 
 // What a queue asks that function to do to its heap.
 union HeapChange<Element> {
-    // The element at the position, the last, moved up to where it belongs.
-    Up(Int)
+    // The value added.
+    Push(Element)
 
-    // The first replaced by the value, which was the last.
-    Sink(Element)
+    // The first taken out and given back, none where there is none.
+    Pop
 
     // The value in place of the element at the position, among so many.
     Replace(Int, Element, among: Int)
@@ -520,9 +503,7 @@ extension PriorityQueue where Element: Comparable {
     public mutating fn push(_ value: Element) {
         match order {
             case .Natural(_) => {
-                let end = items.count
-                items.append(value)
-                PriorityQueue.siftUpAscending(&items, end)
+                PriorityQueue.pushAscending(&items, value)
             }
             case .Given(let before) => {
                 pushGiven(value, before)
@@ -535,15 +516,7 @@ extension PriorityQueue where Element: Comparable {
     public mutating fn pop() -> Element? {
         match order {
             case .Natural(_) => {
-                let end = items.count - 1
-                if end < 1 {
-                    return end < 0 ? none : items.removeLast()
-                }
-
-                let last = items.removeLast()
-                let first = items[0]
-                PriorityQueue.sinkAscending(&items, last)
-                return first
+                return PriorityQueue.popAscending(&items)
             }
             case .Given(let before) => {
                 return popGiven(before)
@@ -567,18 +540,18 @@ extension PriorityQueue where Element: Comparable {
     // A change to a heap in the order of 'sortsBefore'.
     static fn changed(_ items: inout Element[], _ change: HeapChange<Element>) -> Element? {
         match change {
-            case .Up(let at) => {
-                PriorityQueue.siftUpAscending(&items, at)
+            case .Push(let value) => {
+                PriorityQueue.pushAscending(&items, value)
             }
-            case .Sink(let value) => {
-                PriorityQueue.sinkAscending(&items, value)
+            case .Pop => {
+                return PriorityQueue.popAscending(&items)
             }
             case .Replace(let at, let value, let count) => {
-                items[at] = value
                 if at > 0 && value.sortsBefore(items[(at - 1) / 2]) {
-                    PriorityQueue.siftUpAscending(&items, at)
+                    let to = PriorityQueue.aboveAscending(&items, at, value)
+                    PriorityQueue.put(&items, value, at: at, to)
                 } else {
-                    PriorityQueue.siftDownAscending(&items, at, count)
+                    PriorityQueue.replaceAscending(&items, at, value, count)
                 }
             }
             case .PushPop(let value) => {
@@ -587,8 +560,7 @@ extension PriorityQueue where Element: Comparable {
                     return none
                 }
 
-                items[0] = value
-                PriorityQueue.siftDownAscending(&items, 0, items.count)
+                PriorityQueue.replaceAscending(&items, 0, value, items.count)
                 return first
             }
             case .Make => {
@@ -603,25 +575,69 @@ extension PriorityQueue where Element: Comparable {
         return none
     }
 
-    // An element moved to its place, comparing with 'sortsBefore'. The array
-    // is theirs alone while these run, so that it is checked once for another
-    // reference to it, not at each element moved.
-    static fn siftUpAscending(_ items: inout Element[], _ start: Int) {
-        let value = items[start]
-        var child = start
-        while child > 0 {
-            let parent = (child - 1) >> 1
+    // What 'above' and 'below' are of an ordering, comparing with
+    // 'sortsBefore': where the value belongs, found before anything is moved,
+    // as a comparison may panic. The array is theirs alone while these run, so
+    // that it is checked once for another reference to it, not at each element
+    // moved.
+    static fn aboveAscending(_ items: inout Element[], _ start: Int, _ value: Element) -> Int {
+        var to = start
+        while to > 0 {
+            let parent = (to - 1) >> 1
             if !value.sortsBefore(items[parent]) {
                 break
             }
 
-            items[child] = items[parent]
-            child = parent
+            to = parent
         }
 
-        items[child] = value
+        return to
     }
 
+    static fn belowAscending(_ items: inout Element[], _ start: Int, _ value: Element, _ n: Int) -> Int {
+        var to = start
+        while true {
+            var child = to * 2 + 1
+            if child >= n {
+                break
+            }
+
+            if child + 1 < n && items[child + 1].sortsBefore(items[child]) {
+                child = child + 1
+            }
+
+            if !items[child].sortsBefore(value) {
+                break
+            }
+
+            to = child
+        }
+
+        return to
+    }
+
+    static fn pushAscending(_ items: inout Element[], _ value: Element) {
+        let end = items.count
+        let to = PriorityQueue.aboveAscending(&items, end, value)
+        items.append(value)
+        PriorityQueue.put(&items, value, at: end, to)
+    }
+
+    // The value in place of the element at 'start', from where it goes toward
+    // the leaves.
+    static fn replaceAscending(_ items: inout Element[], _ start: Int, _ value: Element, _ n: Int) {
+        if comparesWithoutPanic(Element.self) {
+            items[start] = value
+            PriorityQueue.siftDownAscending(&items, start, n)
+        } else {
+            let to = PriorityQueue.belowAscending(&items, start, value, n)
+            PriorityQueue.put(&items, value, at: start, to)
+        }
+    }
+
+    // The element sifted down, and those it passes moved as it goes: for a
+    // comparison that cannot panic, or a heap being made, of which there is no
+    // queue yet.
     static fn siftDownAscending(_ items: inout Element[], _ start: Int, _ n: Int) {
         let value = items[start]
         var parent = start
@@ -646,10 +662,44 @@ extension PriorityQueue where Element: Comparable {
         items[parent] = value
     }
 
-    // The root replaced by a value that was at the end, which belongs near it
-    // again: the gap goes all the way down, each time to the child that goes
-    // first, and the value comes up from there — one comparison a level, not
+    // The first taken out, and the last put where it belongs from there, which
+    // is near the leaves again: the way goes all down, each time to the child
+    // that goes first, and the last comes up it — one comparison a level, not
     // two, and none whose answer the machine cannot guess.
+    static fn popAscending(_ items: inout Element[]) -> Element? {
+        let end = items.count - 1
+        if end < 1 {
+            return end < 0 ? none : items.removeLast()
+        }
+
+        if comparesWithoutPanic(Element.self) {
+            let last = items.removeLast()
+            let first = items[0]
+            PriorityQueue.sinkAscending(&items, last)
+            return first
+        }
+
+        let value = items[end]
+        var to = 0
+        var child = 1
+        while child + 1 < end {
+            to = child + (items[child + 1].sortsBefore(items[child]) ? 1 : 0)
+            child = to * 2 + 1
+        }
+
+        if child < end {
+            to = child
+        }
+
+        while to > 0 && value.sortsBefore(items[to]) {
+            to = (to - 1) >> 1
+        }
+
+        return PriorityQueue.takeFirst(&items, to)
+    }
+
+    // The same with each element moved as it is passed, which is a fifth
+    // faster: the root replaced by the value, which was the last.
     static fn sinkAscending(_ items: inout Element[], _ value: Element) {
         let n = items.count
         var gap = 0
@@ -679,6 +729,14 @@ extension PriorityQueue where Element: Comparable {
 
         items[gap] = value
     }
+}
+
+// Whether a comparison of two of the type runs no code but the library's, which
+// does not panic: known as the queue is compiled for it. The elements may then
+// be moved between two comparisons.
+@inline(always)
+fn comparesWithoutPanic<T>(_ type: T.Type) -> Bool {
+    return T.self == Int.self || T.self == I64.self || T.self == I32.self || T.self == U64.self || T.self == UInt.self || T.self == U32.self || T.self == F64.self || T.self == F32.self || T.self == String.self
 }
 
 // Smallest first, as 'init(_:)' makes it.

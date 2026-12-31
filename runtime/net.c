@@ -102,8 +102,8 @@ static int64_t net_open(PlatformSocket socket, uint8_t ready) {
     net_last_status = NET_DONE;
     if (handle == 0) {
         net_last_status = NET_FAILED;
-        net_last_failure.kind = NET_ERROR_OTHER;
-        net_last_failure.code = 0;
+        net_last_failure.code = reactor_refusal;
+        net_last_failure.kind = reactor_refusal == 0 ? NET_ERROR_UNSUPPORTED : socket_error_kind(reactor_refusal);
     }
 
     return handle;

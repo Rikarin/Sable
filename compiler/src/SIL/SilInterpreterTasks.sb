@@ -236,34 +236,62 @@ extension SilInterpreter {
         }
     }
 
-    /// Raised to at least this priority, with what it waits for and its
-    /// children: a higher-priority task waits for it. One queued already
-    /// moves to the back of its new band, as the runtime's does.
+    /// Raised to at least this priority, if it had a lower one: whether it
+    /// had. One queued already moves to the back of its new band, as the
+    /// runtime's does.
+    fn raise(_ task: InterpretedTask, _ priority: Int) -> Bool {
+        if task.done || task.escalated >= priority {
+            return false
+        }
+
+        let from = SilInterpreter.band(task.escalated)
+        task.escalated = priority
+        if task.queued && SilInterpreter.band(priority) < from {
+            var others: InterpretedTask[] = []
+            while let queued = runQueues[from].removeFirst() {
+                if queued !== task {
+                    others.append(queued)
+                }
+            }
+
+            for other in others {
+                runQueues[from].append(other)
+            }
+
+            enqueue(task)
+        }
+
+        return true
+    }
+
+    /// Raised to at least this priority, with its children and then what it
+    /// waits for: a higher-priority task waits for it. Those above the one it
+    /// is at are kept here, not on the stack, which a chain of tasks that wait
+    /// for their children may be deeper than.
     fn escalate(_ given: InterpretedTask?, _ priority: Int) {
+        var above: (task: InterpretedTask, next: Int)[] = []
         var at = given
-        while let task = at, !task.done, task.escalated < priority {
-            let from = SilInterpreter.band(task.escalated)
-            task.escalated = priority
-            if task.queued && SilInterpreter.band(priority) < from {
-                var others: InterpretedTask[] = []
-                while let queued = runQueues[from].removeFirst() {
-                    if queued !== task {
-                        others.append(queued)
-                    }
+        while true {
+            while let task = at, raise(task, priority) {
+                if !task.children.isEmpty {
+                    above.append((task: task, next: 0))
+                    break
                 }
 
-                for other in others {
-                    runQueues[from].append(other)
-                }
-
-                enqueue(task)
+                at = task.waitingOn
             }
 
-            for child in task.children {
-                escalate(child, priority)
+            guard let last = above.last else {
+                return
             }
 
-            at = task.waitingOn
+            if last.next < last.task.children.count {
+                above[above.count - 1].next += 1
+                at = last.task.children[last.next]
+            } else {
+                above.removeLast()
+                at = last.task.waitingOn
+            }
         }
     }
 
@@ -595,10 +623,25 @@ extension SilInterpreter {
     }
 
     /// Marked; its handlers run, the latest first; woken if it sleeps; and
-    /// so on through its children.
+    /// so on through its children, those left to go to kept as escalate has
+    /// them.
     fn cancel(_ task: InterpretedTask, _ depth: Int) throws(SilTrap) {
+        var left = [(tasks: [task], next: 0)]
+        while let last = left.last {
+            if last.next == last.tasks.count {
+                left.removeLast()
+                continue
+            }
+
+            left[left.count - 1].next += 1
+            left.append((tasks: try cancelOne(last.tasks[last.next], depth), next: 0))
+        }
+    }
+
+    /// One task canceled, unless it was: its children to cancel.
+    fn cancelOne(_ task: InterpretedTask, _ depth: Int) throws(SilTrap) -> InterpretedTask[] {
         if task.done || task.canceled || task.cancelHeld {
-            return
+            return []
         }
 
         let shielded = task.shields > 0
@@ -625,11 +668,7 @@ extension SilInterpreter {
 
         let children = task.children
         if shielded {
-            for child in children where child.madeIn != task.shield {
-                try cancel(child, depth)
-            }
-
-            return
+            return children.filter { $0.madeIn != task.shield }
         }
 
         if task.sleeping {
@@ -644,9 +683,7 @@ extension SilInterpreter {
         }
 
         ioCancel(task, resume: true)
-        for child in children {
-            try cancel(child, depth)
-        }
+        return children
     }
 
     /// A task that can no longer go on, as the program ends: its frames

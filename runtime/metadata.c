@@ -326,26 +326,43 @@ uint64_t sable_metadata_hash(const SableTypeMetadata *type) {
     return hash;
 }
 
+// The text's first length bytes with a zero after them: in 'room', or where
+// they do not fit there, allocated ('part_done').
+enum { PART_ROOM = 256 };
+
+static char *part_text(char room[PART_ROOM], const char *text, size_t length) {
+    char *part = length < PART_ROOM ? room : malloc(length + 1);
+    if (part == NULL) {
+        sable_trap("out of memory");
+    }
+
+    memcpy(part, text, length);
+    part[length] = 0;
+    return part;
+}
+
+static void part_done(const char room[PART_ROOM], char *part) {
+    if (part != room) {
+        free(part);
+    }
+}
+
 // Whether the type, or a superclass, conforms to the protocol named by the
 // text's first length bytes.
 static bool conforms_by_name(const SableTypeMetadata *type, const char *name, size_t length) {
-    char buffer[256];
-    if (length >= sizeof buffer) {
-        return false;
-    }
-
-    memcpy(buffer, name, length);
-    buffer[length] = 0;
-
+    char room[PART_ROOM];
+    char *part = part_text(room, name, length);
     // What a type is made of says it, and no record.
-    if (((type->flags & SABLE_TYPE_SENDABLE) != 0 && strcmp(buffer, "Sable.Core.Sendable") == 0)
-        || ((type->flags & SABLE_TYPE_PLAIN) != 0 && strcmp(buffer, "Sable.Core.PlainData") == 0)) {
-        return true;
+    bool conforms = ((type->flags & SABLE_TYPE_SENDABLE) != 0 && strcmp(part, "Sable.Core.Sendable") == 0)
+                    || ((type->flags & SABLE_TYPE_PLAIN) != 0 && strcmp(part, "Sable.Core.PlainData") == 0);
+    if (!conforms) {
+        SableProtocol protocol;
+        sable_set_ref(&protocol.name, part);
+        conforms = type_conforms(type, &protocol);
     }
 
-    SableProtocol protocol;
-    sable_set_ref(&protocol.name, buffer);
-    return type_conforms(type, &protocol);
+    part_done(room, part);
+    return conforms;
 }
 
 // Whether a value of the first type is one of the second — 't.isInstance(x)'
@@ -1292,39 +1309,45 @@ static bool existential_made(void *box, const SableTypeMetadata *held, const Sab
         return false;
     }
 
-    const void *tables[16];
-    int count = 0;
-    if (strcmp(parts, "Any") != 0) {
-        for (;;) {
-            const char *end = strstr(parts, " & ");
-            size_t length = end == NULL ? strlen(parts) : (size_t)(end - parts);
-            char name[256];
-            if (length >= sizeof name || count == 16) {
-                return false;
-            }
-
-            memcpy(name, parts, length);
-            name[length] = 0;
-            SableProtocol protocol;
-            sable_set_ref(&protocol.name, name);
-            tables[count] = sable_witness_table(held, &protocol);
-            if (tables[count++] == NULL) {
-                return false;
-            }
-
-            if (end == NULL) {
-                break;
-            }
-
-            parts = end + 3;
-        }
+    // Nothing is written before each of the tables is found.
+    const void *few[16];
+    size_t count = 0;
+    for (const char *at = strcmp(parts, "Any") == 0 ? NULL : parts; at != NULL; count++) {
+        at = strstr(at, " & ");
+        at = at == NULL ? NULL : at + 3;
     }
 
-    sable_retain(box);
-    into[0] = box;
-    memcpy((char *)into + sizeof(void *), &held, sizeof held);
-    memcpy(into + 2, tables, (size_t)count * sizeof tables[0]);
-    return true;
+    const void **tables = count <= sizeof few / sizeof few[0] ? few : malloc(count * sizeof *tables);
+    if (tables == NULL) {
+        sable_trap("out of memory");
+    }
+
+    bool conforms = true;
+    for (size_t i = 0; i < count && conforms; i++) {
+        const char *end = strstr(parts, " & ");
+        size_t length = end == NULL ? strlen(parts) : (size_t)(end - parts);
+        char room[PART_ROOM];
+        char *part = part_text(room, parts, length);
+        SableProtocol protocol;
+        sable_set_ref(&protocol.name, part);
+        tables[i] = sable_witness_table(held, &protocol);
+        part_done(room, part);
+        conforms = tables[i] != NULL;
+        parts += length + 3;
+    }
+
+    if (conforms) {
+        sable_retain(box);
+        into[0] = box;
+        memcpy((char *)into + sizeof(void *), &held, sizeof held);
+        memcpy(into + 2, tables, count * sizeof *tables);
+    }
+
+    if (tables != few) {
+        free(tables);
+    }
+
+    return conforms;
 }
 
 static bool box_cast(void *box, const SableTypeMetadata *to, void *into);
@@ -2307,9 +2330,11 @@ typedef struct SableFunctionInstance {
     int64_t count;                   // -1: of an image let go, never found again
     const SableTypeMetadata **parts; // the parameters, the result, then the error, if it throws
     int64_t thrown;
-    int64_t inouts;   // bit i: parameter i is inout
+    int64_t inouts;   // bit i: parameter i is inout; FUNCTION_ASYNC: it is async
     int64_t consumed; // bit i: parameter i is consuming
 } SableFunctionInstance;
+
+#define FUNCTION_ASYNC INT64_MIN // bit 63, which is no parameter's (FunctionEmitter's partMetadata)
 
 static SableFunctionInstance *function_instances;
 
@@ -2328,11 +2353,11 @@ static bool function_matches(const SableFunctionInstance *at, const SableTypeMet
     return true;
 }
 
-// '(A, inout B) throws(E) -> R', as TypeMetadata.functionName writes one.
+// 'async (A, inout B) throws(E) -> R', as TypeMetadata.functionName writes one.
 static char *function_name(int64_t count, const SableTypeMetadata *const *parts, int64_t thrown, int64_t inouts, int64_t consumed) {
     const char *result = name_of(parts[count]);
     const char *error = thrown != 0 ? name_of(parts[count + 1]) : "";
-    size_t length = strlen(result) + strlen(error) + 24;
+    size_t length = strlen(result) + strlen(error) + 32;
     for (int64_t i = 0; i < count; i++) {
         length += name_length(parts[i]) + 12;
     }
@@ -2342,15 +2367,15 @@ static char *function_name(int64_t count, const SableTypeMetadata *const *parts,
         sable_trap("out of memory");
     }
 
-    strcpy(name, "(");
+    strcpy(name, (inouts & FUNCTION_ASYNC) != 0 ? "async (" : "(");
     for (int64_t i = 0; i < count; i++) {
         if (i > 0) {
             strcat(name, ", ");
         }
 
-        if (i < 64 && (inouts & ((int64_t)1 << i)) != 0) {
+        if (i < 63 && (inouts & ((int64_t)1 << i)) != 0) {
             strcat(name, "inout ");
-        } else if (i < 64 && (consumed & ((int64_t)1 << i)) != 0) {
+        } else if (i < 63 && (consumed & ((int64_t)1 << i)) != 0) {
             strcat(name, "consuming ");
         }
 
@@ -3282,6 +3307,81 @@ static bool forget_made_types(int64_t image) {
     }
 
     return any;
+}
+
+static bool parts_leave(int64_t image, const ObjectSet *leaving, const SableTypeMetadata *const *parts, int64_t count) {
+    for (int64_t i = 0; i < count; i++) {
+        if (parts[i] != NULL && (image_owns(image, parts[i]) || set_contains(leaving, (const SableObject *)(const void *)parts[i]))) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static void type_leaves(ObjectSet *leaving, const SableTypeMetadata *type) {
+    if (!set_contains(leaving, (const SableObject *)(const void *)type)) {
+        set_insert(leaving, (SableObject *)(uintptr_t)type, 1);
+    }
+}
+
+// The types made as the program ran that go with the image: those
+// forget_made_types forgets, of which an object may be alive.
+static ObjectSet types_leaving(int64_t image) {
+    ObjectSet leaving = { 0 };
+    for (size_t before = SIZE_MAX; before != leaving.count;) {
+        before = leaving.count;
+        spin_lock(&class_lock);
+        for (SableClassInstance *at = class_instances; at != NULL; at = at->next) {
+            if (at->shape != &dead_shape
+                && (image_owns(image, at->shape) || image_owns(image, (const void *)at->deinit)
+                    || parts_leave(image, &leaving, at->parts, at->shape->part_count + at->shape->argument_count))) {
+                type_leaves(&leaving, &at->type);
+            }
+        }
+
+        spin_unlock(&class_lock);
+        for (SableAggregateInstance *at = __atomic_load_n(&aggregate_instances, __ATOMIC_ACQUIRE); at != NULL; at = at->next) {
+            if (at->key_count >= 0 && (image_owns(image, at->shape) || parts_leave(image, &leaving, at->parts, at->key_count))) {
+                type_leaves(&leaving, &at->type);
+            }
+        }
+
+        for (SableFunctionInstance *at = __atomic_load_n(&function_instances, __ATOMIC_ACQUIRE); at != NULL; at = at->next) {
+            if (at->count >= 0 && (image_owns(image, at->like) || parts_leave(image, &leaving, at->parts, at->count + 1 + at->thrown))) {
+                type_leaves(&leaving, &at->type);
+            }
+        }
+
+        for (SableArrayInstance *at = __atomic_load_n(&array_instances, __ATOMIC_ACQUIRE); at != NULL; at = at->next) {
+            if (parts_leave(image, &leaving, &at->argument, 1) && at->element != &dead_element) {
+                type_leaves(&leaving, &at->type);
+                type_leaves(&leaving, &at->slice);
+            }
+        }
+
+        for (SableStructuralUnion *at = __atomic_load_n(&structural_unions, __ATOMIC_ACQUIRE); at != NULL; at = at->next) {
+            if (at->count >= 0 && parts_leave(image, &leaving, at->cases, at->count)) {
+                type_leaves(&leaving, at->type);
+            }
+        }
+    }
+
+    return leaving;
+}
+
+// Whether an object of this metadata needs the image to be destroyed.
+static bool object_needs_image(int64_t image, const ObjectSet *leaving, const SableMetadata *type) {
+    if (image_owns(image, type)) {
+        return true;
+    }
+
+    if (SABLE_AT(type->destroy_element) == witnessed_element_destroy) {
+        const SableTypeMetadata *element = witnessed_element(type);
+        return parts_leave(image, leaving, &element, 1);
+    }
+
+    return SABLE_AT(type->destroy) == class_destroy && set_contains(leaving, (const SableObject *)(const void *)SABLE_AT(type->type));
 }
 
 // The fields kept of other images' classes whose types are the image's own

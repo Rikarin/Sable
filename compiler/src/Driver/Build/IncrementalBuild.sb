@@ -1822,10 +1822,22 @@ struct IncrementalBuild {
         let started = BuildTimings.start(timings)
         // The errors and the warnings go with the outcome, whose reporter
         // says the warnings first.
-        let (compiled, warnings, errors) = Pipeline.compileCollected(program, optLevel: settings.silLevel, debug: settings.debug, checkExclusivity: settings.exclusivity, checkOverflow: settings.overflowChecks, checkArc: settings.arcChecks, denyReflection: settings.denyReflection, library: settings.library != none, timings: timings)
+        let compiled = Pipeline.compile(program, CompileOptions(
+            optLevel: settings.silLevel,
+            debug: settings.debug,
+            checkExclusivity: settings.exclusivity,
+            checkOverflow: settings.overflowChecks,
+            checkArc: settings.arcChecks,
+            denyReflection: settings.denyReflection,
+            library: settings.library != none,
+            collectsErrors: true,
+            warnings: .Returned,
+            timings: timings
+        ))
         BuildTimings.end(timings, "compile", started)
-        guard let silModule = compiled else {
-            return .failed(errors, warnings: warnings, isWrong: true)
+        let warnings = compiled.warnings
+        guard let silModule = compiled.silModule else {
+            return .failed(compiled.errors, warnings: warnings, isWrong: true)
         }
 
         progress.step()
@@ -1944,6 +1956,7 @@ struct IncrementalBuild {
         let types = InterfaceFingerprint.typeNames(naming)
         let concrete = InterfaceFingerprint.concreteOf(types)
         var read = 0
+        var workedOut = 0
         for i in 0..<own.count {
             let unit = own[i]
             var extended: String[] = []
@@ -1975,7 +1988,9 @@ struct IncrementalBuild {
             let last = IncrementalBuild.lastInterface(interfaces, settingsKey, unit.name, assumed: extended)
             for j in 0..<unit.trees.count {
                 let tree = unit.trees[j]
-                let face = last[fileHashes[i][j]] ?? InterfaceFingerprint.of(tree, concrete)
+                let kept = last[fileHashes[i][j]]
+                let face = kept ?? InterfaceFingerprint.of(tree, concrete)
+                workedOut += kept == none ? 1 : 0
                 unitFaces.append(face)
                 named.append((file: tree.path, face: face))
             }
@@ -1996,6 +2011,7 @@ struct IncrementalBuild {
         }
 
         timings?.count("interfaces read", by: read)
+        timings?.count("files whose interface was worked out", by: workedOut)
         return UnitInterfaces(faces: faces, files: interfaceFiles, types: types, libraryFileTypes: libraryFileTypes)
     }
 
@@ -3556,6 +3572,7 @@ struct IncrementalBuild {
         unit.isMade = settings.isMade
         unit.asked = asked
         unit.named = named
+        unit.loadsImages = sees == none && !library && settings.native.pluginHostManifest != none && settings.hotManifest == none
         unit.promised = promised
         unit.saysOrigins = parts != none || split != none
 
@@ -3914,7 +3931,7 @@ struct IncrementalBuild {
             named.append((name: tree.path, text: tree.text))
         }
 
-        named.sort(by: { EmbeddedFiles.ordinalLess($0.name, $1.name) })
+        named.sort(by: { $0.name < $1.name })
         var lines: String[] = []
         for entry in named {
             lines.append("\(entry.name)=\(CacheKey.checksum(entry.text))")
@@ -3927,7 +3944,7 @@ struct IncrementalBuild {
             }
         }
 
-        modules.sort(by: { EmbeddedFiles.ordinalLess($0, $1) })
+        modules.sort()
         var options = settings.codeOptions
         options.append("modules=\(modules.joined(separator: ","))")
         options.append("conformances=\(conformances)")

@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Choose What the Package Is Analyzed For…** offers every system `#if os(...)` knows, iOS, Android
+  and a browser too, each with its own architectures, and this machine, the default, again.
+- A keyword used as a name is not highlighted as a keyword: a label (`in:`, `for:`), a member
+  (`cache.get(k)`, `x.default`), a name in backticks. Every label has the same color.
+- The `docatch` snippet binds the error (`catch let error`), and `test` has an `expect`.
+- The Sable Packages view shows a workspace whose root is a package too once, with all its members.
+- Restarting the language server while it starts leaves no second one running.
+- The extension's commands work while the language server starts, and where it did not start before
+  the message about it is closed.
+- `build`, `check`, `test` and `bench` tasks take variables (`${input:filter}`) in their `args` and
+  `cwd`, and a relative `cwd` is from the workspace folder. Where `sable` cannot be started, a task
+  says why as the commands do.
 - The Test Explorer lists the tests of two packages at a time, not of every package at once.
 - A selection of tests whose names are too long for one command line (32,767 characters on Windows) is
   run in several, instead of failing with "spawn ENAMETOOLONG".

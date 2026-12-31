@@ -541,7 +541,8 @@ static void counters_write(Buffer *out, bool counted) {
 // With SABLE_DIAGNOSTICS set (to anything but "" or "0"), the program
 // listens, from its start to its end, on a local endpoint named for its pid
 // (diagnostics_listen) — like .NET's diagnostics IPC — and a thread of its
-// own answers one command a connection, a line each, then hangs up:
+// own answers one command a connection, a line each, then "end" in a line of
+// its own, by which a tool knows that the answer is whole, and hangs up:
 //
 //     counters      the counters, a "name value" line each. Retains, releases,
 //                   bytes and what the executor does are counted from the
@@ -570,17 +571,28 @@ static void counters_write(Buffer *out, bool counted) {
 //     threads       every thread's frames but the endpoint's, named
 //                   (threads_write)
 //
-// Anything else is answered "unknown command". On WASI there is no endpoint,
+// Anything else is answered "unknown command". A client that has not sent its
+// command, or has taken nothing of the answer, for DIAGNOSTICS_PATIENCE is hung
+// up on, so that it does not keep the next from being answered. On WASI there is no endpoint,
 // and the program says so as it starts.
+enum { DIAGNOSTICS_PATIENCE = 3000 }; // milliseconds: less than 'sable diag' waits to be taken
 static char diagnostics_path[512];
 static intptr_t diagnostics_listener = -1;
 
 static void diagnostics_answer(intptr_t connection) {
     char command[64];
     size_t length = 0;
+    int64_t until = sable_time_monotonic() + DIAGNOSTICS_PATIENCE * INT64_C(1000000);
     while (length < sizeof command - 1) {
-        int64_t got = diagnostics_read(connection, command + length, sizeof command - 1 - length);
-        if (got <= 0) {
+        // What is left of it for the whole command, however it comes.
+        int64_t left = (until - sable_time_monotonic()) / 1000000;
+        int64_t got = left <= 0 ? -1 : diagnostics_read(connection, command + length, sizeof command - 1 - length, (int)left);
+        if (got < 0) {
+            diagnostics_hang_up(connection);
+            return;
+        }
+
+        if (got == 0) {
             break;
         }
 
@@ -620,10 +632,12 @@ static void diagnostics_answer(intptr_t connection) {
         buffer_text(&out, "unknown command\n");
     }
 
-    if (out.length > 0) {
-        diagnostics_write(connection, out.bytes, out.length);
+    if (out.length > 0 && out.bytes[out.length - 1] != '\n') {
+        buffer_text(&out, "\n");
     }
 
+    buffer_text(&out, "end\n");
+    diagnostics_write(connection, out.bytes, out.length, DIAGNOSTICS_PATIENCE);
     free(out.bytes);
     diagnostics_hang_up(connection);
 }

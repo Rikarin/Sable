@@ -40,6 +40,11 @@ import Sable.Collections
 /// value handed over, and a value handed on is no borrow: the function
 /// would retain it each time, also where nothing fails (#4312).
 ///
+/// So does all up to the last end of an access, a loan or a hold the path
+/// did not begin (OpenAccesses): what the rest runs, as an error's
+/// description, may reach the place, and would find the access still in
+/// progress, or an array still held out of it (#6744).
+///
 /// Each instruction keeps its source position and the place a trap there
 /// reports (trapSite), as the new function has the source file and the
 /// scopes of the one it came from. The message and the line a trap names
@@ -54,7 +59,7 @@ import Sable.Collections
 /// It may not use any other address of the function's (a slot it writes,
 /// an 'inout' parameter), a value held in memory, or a closure, which
 /// inlining may yet take apart (InlineClosures). It may not end a borrow
-/// or a slot it did not begin.
+/// or a slot it did not begin, nor, past its first block, an access.
 /// Paths are not moved out of an async function, a vectorized one, or code
 /// compiled once for every type.
 public struct OutlineCold {
@@ -87,7 +92,7 @@ public struct OutlineCold {
         var moved = 0
         var next = 0
         for entry in entries {
-            guard let path = OutlineCold.path(entry, cold, predecessors), OutlineCold.cost(path) > OutlineCold.worthAbove else {
+            guard let path = OutlineCold.path(entry, cold, predecessors), OutlineCold.cost(path) > OutlineCold.worthAbove, !OutlineCold.endsAccess(path) else {
                 continue
             }
 
@@ -175,18 +180,51 @@ public struct OutlineCold {
     }
 
     /// The block's instructions that move with the path: all but, of its
-    /// entry, the ends of the function's holds it starts with. They run
-    /// first either way, so what a 'deinit' does there comes before the
-    /// path's own effects as it did.
+    /// entry, the ends of the function's holds it starts with, and what comes
+    /// before the last end of an access of the function's. They run first
+    /// either way, so what a 'deinit' does there comes before the path's own
+    /// effects as it did.
     static fn moved(_ block: SilBlock, _ entry: SilBlock) -> SilInstruction[:] {
         var start = 0
         if block === entry {
+            var open = OpenAccesses()
+            for i in 0..<block.instructions.count {
+                if !open.follow(block.instructions[i]) {
+                    start = i + 1
+                }
+            }
+
             while block.instructions[start] is DestroyValueInst || block.instructions[start] is EndBorrowInst {
                 start += 1
             }
         }
 
         return block.instructions[start...]
+    }
+
+    /// Whether what would be moved ends an access, a loan or a hold that the
+    /// path did not begin: one in a block after its entry.
+    static fn endsAccess(_ path: SilBlock[]) -> Bool {
+        var onEntry: Dictionary<SilBlock, OpenAccesses> = [:]
+        onEntry[path[0]] = OpenAccesses()
+
+        // Each block comes after one that goes on to it.
+        for block in path {
+            var open = onEntry[block]!
+            for instruction in OutlineCold.moved(block, path[0]) {
+                if !open.follow(instruction) {
+                    return true
+                }
+            }
+
+            for next in block.successors {
+                if onEntry[next] == none {
+                    onEntry[next] = open
+                }
+            }
+        }
+
+        return false
     }
 
     /// Moves the path into a function of its own, which its entry then

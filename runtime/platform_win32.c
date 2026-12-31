@@ -1418,12 +1418,15 @@ static bool sockets_start(void) {
 }
 
 static bool reactor_open(void) {
-    if (!sockets_start()) {
-        return false;
+    if (sockets_start()) {
+        reactor_port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+        if (reactor_port != NULL) {
+            return true;
+        }
     }
 
-    reactor_port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
-    return reactor_port != NULL;
+    reactor_refusal = (int)GetLastError();
+    return false;
 }
 
 static bool reactor_notify(PlatformSocket socket, void *key, UINT8 operation, int events) {
@@ -1436,8 +1439,14 @@ static bool reactor_notify(PlatformSocket socket, void *key, UINT8 operation, in
                                | (UINT16)(events & REACTOR_WRITABLE ? SOCK_NOTIFY_REGISTER_EVENT_OUT : 0);
     registration.operation = operation;
     registration.triggerFlags = SOCK_NOTIFY_TRIGGER_LEVEL | SOCK_NOTIFY_TRIGGER_ONESHOT;
-    return ProcessSocketNotifications(reactor_port, 1, &registration, 0, 0, NULL, NULL) == ERROR_SUCCESS
-           && registration.registrationResult == ERROR_SUCCESS;
+    DWORD refused = ProcessSocketNotifications(reactor_port, 1, &registration, 0, 0, NULL, NULL);
+    refused = refused == ERROR_SUCCESS ? registration.registrationResult : refused;
+    if (refused == ERROR_SUCCESS) {
+        return true;
+    }
+
+    reactor_refusal = (int)refused;
+    return false;
 }
 
 // Armed for both ways at first: what the socket is ready for already is

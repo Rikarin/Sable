@@ -337,7 +337,21 @@ extension Binder {
             return isMisshapen(conditional.whenTrue, wanted) || isMisshapen(conditional.whenFalse, wanted)
         }
 
+        if let values = Binder.valuesGiven(node) {
+            return values.contains(where: { isMisshapen($0, wanted) })
+        }
+
         if let member = ImplicitMemberAccessExpressionSyntax.cast(node) {
+            // A case that carries values is the function that makes it.
+            if let function = type as? FunctionTypeSymbol, !function.parameterTypes.isEmpty {
+                return caseMaking(Binder.writtenName(member.name.node), node, function) == none
+            }
+
+            // And no value of the union without them.
+            if let named = type as? NamedTypeSymbol, let unionCase = reached(named.members(named: Binder.writtenName(member.name.node))).first as? UnionCaseSymbol, unionCase.hasPayload {
+                return true
+            }
+
             return lacksMember(member, type)
         }
 
@@ -716,7 +730,16 @@ extension Binder {
         }
 
         if ImplicitMemberAccessExpressionSyntax.cast(node) != none || Binder.callsImplicitMember(node) {
-            return target is FunctionTypeSymbol ? "an implicit member, which no function type has" : none
+            guard let function = target as? FunctionTypeSymbol else {
+                return none
+            }
+
+            // A case with values, as the function that makes it (#2172).
+            if let member = ImplicitMemberAccessExpressionSyntax.cast(node), Binder.makesCase(Binder.writtenName(member.name.node), function) {
+                return none
+            }
+
+            return "an implicit member, which no function type has"
         }
 
         if KeyPathExpressionSyntax.cast(node) != none {
@@ -881,6 +904,11 @@ extension Binder {
 
         if let array = argument as? BoundArray, array.isEmpty, ArrayExpressionSyntax.cast(array.syntax) != none {
             return true
+        }
+
+        // 'if c { none } else { n }': optional of what its place says.
+        if argument is BoundIfExpression || argument is BoundMatch || argument is BoundUnsafeExpression {
+            return Binder.isUntypedOptional(argument.type) && !argument.hasError
         }
 
         return false
@@ -1459,6 +1487,10 @@ extension Binder {
 
         if let conditional = ConditionalExpressionSyntax.cast(syntax) {
             return Binder.isNumberWritten(conditional.whenTrue.node) && Binder.isNumberWritten(conditional.whenFalse.node)
+        }
+
+        if let values = Binder.valuesGiven(syntax) {
+            return !values.isEmpty && values.allSatisfy({ Binder.isNumberWritten($0.node) })
         }
 
         return Binder.isLiteralOnly(syntax)
@@ -2077,7 +2109,7 @@ extension Binder {
         let node = syntax.node
         let target = Binder.expand(wanted)
         if ImplicitMemberAccessExpressionSyntax.cast(node) != none || Binder.callsImplicitMember(node) {
-            if target == none || (target as? FunctionTypeSymbol) != none || isMisshapen(syntax, wanted) {
+            if target == none || Binder.shapeMismatch(syntax, wanted) != none || isMisshapen(syntax, wanted) {
                 return none
             }
 
@@ -2212,7 +2244,39 @@ extension Binder {
             }
         }
 
-        if let found = bound[node] as? BoundExpression {
+        // As far from the type wanted as the farthest value of a 'match' or
+        // an 'if', of those that come back.
+        if let values = Binder.valuesGiven(node), isTypedByContext(syntax) || ((bound[node] as? BoundExpression)?.type.isError ?? false) {
+            // What a call among them makes may name what its arm binds, so
+            // the whole is asked where that is in sight.
+            if values.contains(where: { waitsInScope($0) }) {
+                return classifyOpenCall(syntax, wanted)
+            }
+
+            var kind: ConversionKind = .Identity
+            for value in values {
+                if let alone = bound[value.node] as? BoundExpression, alone.type.equals(core.never) {
+                    continue
+                }
+
+                guard let each = classifyPart(value, wanted) else {
+                    return none
+                }
+
+                if each != .Identity {
+                    kind = Binder.costlier(kind == .Identity ? .LiteralTyping : kind, each)
+                }
+            }
+
+            return kind
+        }
+
+        if var found = bound[node] as? BoundExpression {
+            // Converted beside a 'none' already, to an optional of no type.
+            if let given = found as? BoundConversion, Binder.isUntypedOptional(given.type) {
+                found = given.operand
+            }
+
             return conversions.classify(found.type, wanted, Binder.isLiteral(found) || Binder.isNumberOfContext(node))
         }
 
@@ -2223,6 +2287,37 @@ extension Binder {
         }
 
         return TypeSubstitution.containsError(alone.type) ? none : conversions.classify(alone.type, wanted, Binder.isLiteral(alone) || Binder.isNumberOfContext(node))
+    }
+
+    /// Whether a value of a 'match' or an 'if' is, or holds, a generic call
+    /// whose place says its type, or was not bound: 'Box(n)', '[n].made()'.
+    fn waitsInScope(_ value: ExpressionSyntax) -> Bool {
+        let node = Binder.unparenthesized(value).node
+        if isOpenCall(value) || callsBareGenericType(node) {
+            return true
+        }
+
+        if let array = ArrayExpressionSyntax.cast(node) {
+            return array.elements.contains(where: { waitsInScope($0) })
+        }
+
+        if let dictionary = DictionaryExpressionSyntax.cast(node) {
+            return dictionary.entries.contains(where: { waitsInScope($0.key) || waitsInScope($0.value) })
+        }
+
+        if let tuple = TupleExpressionSyntax.cast(node) {
+            return tuple.elements.contains(where: { waitsInScope($0.expression) })
+        }
+
+        if let conditional = ConditionalExpressionSyntax.cast(node) {
+            return waitsInScope(conditional.whenTrue) || waitsInScope(conditional.whenFalse)
+        }
+
+        if let values = Binder.valuesGiven(node) {
+            return values.contains(where: { waitsInScope($0) })
+        }
+
+        return bound[node] == none && !Binder.isClosure(value)
     }
 
     /// Of two conversions, the one that costs more.
@@ -2898,6 +2993,14 @@ extension Binder {
                 continue
             }
 
+            // The values of a 'match' or an 'if' that have no one type alone,
+            // and are not of this one either: chosen only when nothing else
+            // fits, and the value that is not says so.
+            if byContext == none, arguments[i].type.isError, Binder.valuesGiven(arguments[i].syntax) != none {
+                cost += Binder.misshapenArgumentCost
+                continue
+            }
+
             // '[ShaderStage.Vertex, .Fragment]' is the flags of the enum its
             // elements are of, and of no other.
             if byContext == none, let flagsSyntax = ExpressionSyntax.cast(arguments[i].syntax), isFlagsLiteral(flagsSyntax, wanted) {
@@ -3013,7 +3116,8 @@ extension Binder {
 
             for constraint in typeParameter.constraints {
                 let applied = substitution.apply(constraint)
-                if !meets(argument, applied) {
+                let isOther = !isOpen(applied) && !Conversions.isHeld(argument, to: constraint, given: applied, conversions.equivalence)
+                if isOther || !meets(argument, applied) {
                     return "'\(typeParameter.name)' would be '\(argument.toDisplayString())', "
                         + "which is not '\(applied.toDisplayString())'\(Conversions.because(argument, applied, conversions.equivalence))"
                 }
@@ -3064,7 +3168,9 @@ extension Binder {
 
             let applied = substitution.apply(requirement.constraint)
             var isMet = Conversions.satisfies(subjectType, applied, conversions.equivalence)
-            if isMet && Conversions.whyNotItself(subjectType, applied) != none {
+            if isMet && !isOpen(applied) && !Conversions.isHeld(subjectType, to: requirement.constraint, given: applied, conversions.equivalence) {
+                isMet = false
+            } else if isMet && Conversions.whyNotItself(subjectType, applied) != none {
                 isMet = false
                 if let asked = requirement.subject as? TypeParameterSymbol, function.typeParameters.contains(where: { $0 === asked }) {
                     isMet = Binder.opensExistential(function, asked, subjectType)
@@ -3413,7 +3519,7 @@ extension Binder {
 
         // 'c ? A() : B()' for an 'any Named': neither branch is the
         // other's type, but each is the parameter's.
-        if ConditionalExpressionSyntax.cast(node) != none {
+        if ConditionalExpressionSyntax.cast(node) != none || Binder.valuesGiven(node) != none {
             return true
         }
 
@@ -3461,6 +3567,10 @@ extension Binder {
 
         if let conditional = ConditionalExpressionSyntax.cast(node) {
             return isTypedByContext(conditional.whenTrue) || isTypedByContext(conditional.whenFalse)
+        }
+
+        if let values = Binder.valuesGiven(node) {
+            return values.contains(where: { isTypedByContext($0) })
         }
 
         return Binder.isNumberOfContext(node)

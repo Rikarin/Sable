@@ -378,12 +378,13 @@ static VOID CALLBACK pipe_signaled(PVOID context, BOOLEAN timed_out) {
 static bool pipe_watch(PlatformPipe which, void *key) {
     WinPipe *pipe = (WinPipe *)which;
     pipe->key = key;
-    if (pipe->ends) {
-        // Told once: a process that has ended stays so.
-        return RegisterWaitForSingleObject(&pipe->wait, pipe->handle, pipe_signaled, pipe, INFINITE, WT_EXECUTEONLYONCE) != FALSE;
+    // Told once of an end: a process that has ended stays so.
+    if (RegisterWaitForSingleObject(&pipe->wait, pipe->ends ? pipe->handle : pipe->event, pipe_signaled, pipe, INFINITE, pipe->ends ? WT_EXECUTEONLYONCE : WT_EXECUTEDEFAULT)) {
+        return true;
     }
 
-    return RegisterWaitForSingleObject(&pipe->wait, pipe->event, pipe_signaled, pipe, INFINITE, WT_EXECUTEDEFAULT) != FALSE;
+    reactor_refusal = (int)GetLastError();
+    return false;
 }
 
 // Returns once no callback runs or will: the key is not used after.
@@ -1397,7 +1398,7 @@ static int64_t process_mark(int64_t id) {
         // One that may not be opened: among the system's, or no more.
         PROCESSENTRY32W entry = { .dwSize = sizeof entry };
         HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        int64_t mark = -2;
+        int64_t mark = snapshot == INVALID_HANDLE_VALUE ? -3 : -2;
         for (BOOL more = snapshot != INVALID_HANDLE_VALUE && Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry)) {
             if (entry.th32ProcessID == (DWORD)id) {
                 mark = -1;

@@ -20,6 +20,7 @@ import Sable.Collections
 import Sable.Crypto
 import Sable.IO
 import Sable.IO.Archives
+import Sable.Serialize.Json
 import Sable.Text
 import Sable.Time
 
@@ -103,8 +104,8 @@ struct IndexEntry {
     }
 
     /// An entry as the index writes one; or what is wrong with it.
-    static fn read(_ name: String, _ v: ClangNode) -> (IndexEntry?, String) {
-        guard let versionText = ClangJson.string(v, "version") else {
+    static fn read(_ name: String, _ v: JsonValue) -> (IndexEntry?, String) {
+        guard let versionText = v["version"]?.string else {
             return (none, "an entry has no 'version'")
         }
 
@@ -115,9 +116,9 @@ struct IndexEntry {
             return (none, "'\(versionText)' is not a version: \(error.description())")
         }
 
-        guard let checksum = ClangJson.string(v, "checksum"), let dependencyList = ClangJson.get(v, "dependencies"), ClangJson.isArray(dependencyList),
-            let featureTable = ClangJson.get(v, "features"), ClangJson.isObject(featureTable), let yanked = ClangJson.bool(v, "yanked"),
-            let key = ClangJson.string(v, "key"), let signature = ClangJson.string(v, "signature") else {
+        guard let checksum = v["checksum"]?.string, let dependencyList = v["dependencies"], dependencyList.items != none,
+            let featureTable = v["features"], featureTable.members != none, let yanked = v["yanked"]?.bool,
+            let key = v["key"]?.string, let signature = v["signature"]?.string else {
             return (none, "\(name) \(versionText) lacks a field of an entry")
         }
 
@@ -126,10 +127,10 @@ struct IndexEntry {
         }
 
         var dependencies: IndexDependency[] = []
-        for d in ClangJson.items(dependencyList) {
-            guard let dependencyName = ClangJson.string(d, "name"), let requirement = ClangJson.string(d, "req"), let kind = ClangJson.string(d, "kind"),
-                let optional = ClangJson.bool(d, "optional"), let defaultFeatures = ClangJson.bool(d, "default-features"),
-                let features = RegistryJson.stringsOf(ClangJson.get(d, "features")) else {
+        for d in dependencyList.items ?? [] {
+            guard let dependencyName = d["name"]?.string, let requirement = d["req"]?.string, let kind = d["kind"]?.string,
+                let optional = d["optional"]?.bool, let defaultFeatures = d["default-features"]?.bool,
+                let features = RegistryJson.stringsOf(d["features"]) else {
                 return (none, "a dependency of \(name) \(versionText) lacks a field")
             }
 
@@ -141,7 +142,7 @@ struct IndexEntry {
         }
 
         var features: Dictionary<String, String[]> = [:]
-        for (feature, values) in ClangJson.members(featureTable) {
+        for (feature, values) in RegistryJson.members(featureTable) {
             guard let list = RegistryJson.stringsOf(values) else {
                 return (none, "the feature '\(feature)' of \(name) \(versionText) is not a list of strings")
             }
@@ -152,13 +153,13 @@ struct IndexEntry {
         var entry = IndexEntry(name: name, version: version, checksum: checksum, dependencies: dependencies, features: features, yanked: yanked)
         entry.publicKey = key
         entry.signature = signature
-        entry.description = ClangJson.string(v, "description")
-        entry.keywords = RegistryJson.stringsOf(ClangJson.get(v, "keywords")) ?? []
+        entry.description = v["description"]?.string
+        entry.keywords = RegistryJson.stringsOf(v["keywords"]) ?? []
         return (entry, "")
     }
 
-    fn write() -> ClangNode {
-        var dependencyNodes: ClangNode[] = []
+    fn write() -> JsonValue {
+        var dependencyNodes: JsonValue[] = []
         for d in dependencies {
             dependencyNodes.append(RegistryJson.object([
                 ("name", RegistryJson.string(d.name)),
@@ -170,7 +171,7 @@ struct IndexEntry {
             ]))
         }
 
-        var featureMembers: (String, ClangNode)[] = []
+        var featureMembers: (String, JsonValue)[] = []
         for feature in IndexEntry.sortedKeys(features) {
             featureMembers.append((feature, RegistryJson.strings(features[feature]!)))
         }
@@ -220,16 +221,16 @@ struct OwnerChange {
 
     fn isSigned(_ name: String) -> Bool => Registry.verifySignature(signer, RegistryRequests.ownerChange(name, OwnerChange.text(adds), owner, owners), signature)
 
-    static fn read(_ c: ClangNode) -> OwnerChange? {
-        guard let action = ClangJson.string(c, "action"), action == "add" || action == "remove", let owner = ClangJson.string(c, "owner"),
-            let owners = RegistryJson.stringsOf(ClangJson.get(c, "owners")), let signer = ClangJson.string(c, "key"), let signature = ClangJson.string(c, "signature") else {
+    static fn read(_ c: JsonValue) -> OwnerChange? {
+        guard let action = c["action"]?.string, action == "add" || action == "remove", let owner = c["owner"]?.string,
+            let owners = RegistryJson.stringsOf(c["owners"]), let signer = c["key"]?.string, let signature = c["signature"]?.string else {
             return none
         }
 
         return OwnerChange(adds: action == "add", owner: owner, owners: owners, signer: signer, signature: signature)
     }
 
-    fn write() -> ClangNode => RegistryJson.object([
+    fn write() -> JsonValue => RegistryJson.object([
         ("action", RegistryJson.string(OwnerChange.text(adds))),
         ("owner", RegistryJson.string(owner)),
         ("owners", RegistryJson.strings(owners)),
@@ -277,24 +278,24 @@ struct PackageIndex {
 
     static fn parse(_ name: String, _ json: String) throws(PackageError) -> PackageIndex {
         let (parsed, why) = RegistryJson.parse(json)
-        guard let root = parsed, ClangJson.isObject(root) else {
+        guard let root = parsed, root.members != none else {
             throw PackageError("the registry's index for '\(name)' is damaged: \(parsed == none ? Registry.shown(why) : "it is not an object")")
         }
 
         var owners: String[] = []
-        if let list = RegistryJson.stringsOf(ClangJson.get(root, "owners")) {
+        if let list = RegistryJson.stringsOf(root["owners"]) {
             owners = list
-        } else if let owner = ClangJson.string(root, "owner") {
+        } else if let owner = root["owner"]?.string {
             owners = [owner]
         }
 
-        let keys = RegistryJson.stringsOf(ClangJson.get(root, "keys")) ?? owners
-        guard let versionList = ClangJson.get(root, "versions"), ClangJson.isArray(versionList) else {
+        let keys = RegistryJson.stringsOf(root["keys"]) ?? owners
+        guard let versionList = root["versions"], versionList.items != none else {
             throw PackageError("the registry's index for '\(name)' is damaged: it has no 'versions'")
         }
 
         var versions: IndexEntry[] = []
-        for v in ClangJson.items(versionList) {
+        for v in versionList.items ?? [] {
             let (entry, error) = IndexEntry.read(name, v)
             guard let read = entry else {
                 throw PackageError("the registry's index for '\(name)' is damaged: \(Registry.shown(error))")
@@ -304,7 +305,7 @@ struct PackageIndex {
         }
 
         var changes: OwnerChange[] = []
-        for c in ClangJson.items(ClangJson.get(root, "changes")) {
+        for c in root["changes"]?.items ?? [] {
             guard let change = OwnerChange.read(c) else {
                 throw PackageError("the registry's index for '\(name)' is damaged: a change of its owners lacks a field")
             }

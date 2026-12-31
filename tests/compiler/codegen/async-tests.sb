@@ -1491,3 +1491,89 @@ async fn main() {
     print(await grow(1, 9))
     print(await twice(1, 5))
 }
+//=== a-long-chain-of-tasks-is-canceled-and-escalated
+//@ agree:
+module Test
+// #1998: both go down a chain of tasks that wait for each other in memory of
+// their own, not on the stack.
+import Sable.Concurrency
+
+fn nest(_ n: Int) async -> Int {
+    if n == 0 {
+        try? await Task.sleep(nanoseconds: 3_600_000_000_000)
+        return 0
+    }
+
+    return await Task.spawn { await nest(n - 1) }.value + 1
+}
+
+@main
+fn main() async {
+    let root = Task.spawn { await nest(100_000) }
+    await Task.settle()
+    root.cancel()
+    print(await root.value)
+
+    let low = Task.detached(priority: .low) { await nest(100_000) }
+    await Task.settle()
+    let high = Task.detached(priority: .high) { await low.value }
+    await Task.settle()
+    low.cancel()
+    print(await high.value)
+}
+//=== a-chain-of-tasks-is-canceled-and-escalated
+//@ env: SABLE_WORKERS=0
+module Test
+// The same of a shorter one, for the interpreter.
+import Sable.Concurrency
+
+fn nest(_ n: Int) async -> Int {
+    if n == 0 {
+        try? await Task.sleep(nanoseconds: 3_600_000_000_000)
+        return 0
+    }
+
+    return await Task.spawn { await nest(n - 1) }.value + 1
+}
+
+@main
+fn main() async {
+    let root = Task.spawn { await nest(5_000) }
+    await Task.settle()
+    root.cancel()
+    print(await root.value)
+
+    let low = Task.detached(priority: .low) { await nest(5_000) }
+    await Task.settle()
+    let high = Task.detached(priority: .high) { await low.value }
+    await Task.settle()
+    low.cancel()
+    print(await high.value)
+}
+//=== tasks-that-wait-for-one-go-on-in-the-order-they-came
+//@ env: SABLE_WORKERS=0
+module Test
+// #2000: the last to come went on first, but for the interpreter.
+import Sable.Concurrency
+
+@main
+fn main() async {
+    let gate = Channel<Int>(capacity: 1)
+    let first = Task.spawn { (await gate.receive()) ?? 0 }
+    let log = Mutex<Int[]>([])
+    var tasks: Task<()>[] = []
+    for i in 1...4 {
+        tasks.append(Task.spawn {
+            _ = await first.value
+            log.withLock { $0.append(i) }
+        })
+    }
+
+    await Task.settle()
+    await gate.send(1)
+    await Task.settle()
+    print("resumed in the order \(log.withLock { $0 })")
+    for task in tasks {
+        await task.value
+    }
+}

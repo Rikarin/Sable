@@ -87,7 +87,11 @@ extension LanguageServer {
             let start = document.lines.offsetOf(r.start)
             let end = document.lines.offsetOf(r.end)
             let span = TextSpan(from: start, to: end > start ? end : start)
-            let message = Lsp.string(diagnostic, "message") ?? ""
+            var message = Lsp.string(diagnostic, "message") ?? ""
+            if let (said, _) = message.splitOnce(LanguageServer.scriptNoteStart) {
+                message = String(said)
+            }
+
             guard let lint = LanguageServer.lintName.captures(in: message), let lintGroup = lint[1] else {
                 let analysis = try analysisOf(snapshot, document)
                 if errors == none {
@@ -390,12 +394,13 @@ extension LanguageServer {
     fn startLibraryIndex() -> LibraryIndexing {
         let indexing = LibraryIndexing()
         let outcome = indexing.outcome
+        let stopped = indexing.stopped
         let frames = inbox
         let signal = arrived
         indexing.thread = Thread.spawn(name: "sable-lsp-library-index", stackSize: Compilation.stackSize, {
             var built: (entries: LibraryEntry[], compilation: Compilation?) = (entries: [], compilation: none)
             do {
-                built = try Task.catchingPanic({ LibraryIndexing.build() })
+                built = try Task.catchingPanic({ LibraryIndexing.build(until: { stopped.load(.Relaxed) }) })
             } catch {
                 LanguageServer.logLine("indexing the library failed: \(error.message)")
             }
@@ -420,7 +425,7 @@ extension LanguageServer {
             return
         }
 
-        indexing.thread?.join()
+        indexing.end()
         let (_, entries, compilation) = unsafe {
             indexing.outcome.withLock({ $0 })
         }
@@ -436,12 +441,29 @@ final class LibraryIndexing {
     let outcome: Mutex<(done: Bool, entries: LibraryEntry[], compilation: Compilation?)> = Mutex((done: false, entries: [], compilation: none))
     var thread: JoinHandle<Void, Never>? = none
 
+    /// Whether nobody waits for it any more: its thread ends at the next
+    /// signature.
+    let stopped: Atomic<Bool> = Atomic(false)
+
+    // The server that asked for it is let go: its thread works on no longer
+    // than that.
+    deinit {
+        stopped.store(true, .Relaxed)
+        end()
+    }
+
+    /// Waits for its thread to end.
+    fn end() {
+        thread?.join()
+        thread = none
+    }
+
     /// The public names of every library module. A package's compilation holds
     /// only the library modules its files import, so a name from one no file
-    /// imports yet is found here. Every signature is bound (getDiagnostics
-    /// forces them; no body is bound), with the extensions that add
-    /// conformances to a type, which its signature in a completion shows.
-    static fn build() -> (entries: LibraryEntry[], compilation: Compilation?) {
+    /// imports yet is found here. Every signature is bound, and no body, with
+    /// the extensions that add conformances to a type, which its signature in
+    /// a completion shows. None once 'isStopped' says so.
+    static fn build(until isStopped: () -> Bool = { false }) -> (entries: LibraryEntry[], compilation: Compilation?) {
         var modules = Library.moduleNames()
         modules.sort(by: { compareText($0, $1) < 0 })
         if modules.isEmpty {
@@ -458,8 +480,16 @@ final class LibraryIndexing {
         var files = [tree]
         files.append(contentsOf: LspLibrary.forProgram([tree]))
         files.append(contentsOf: LspLibrary.core())
+        if isStopped() {
+            return (entries: [], compilation: none)
+        }
+
         let compilation = Compilation(files, LspWorkspace.options)
-        _ = compilation.getDiagnostics()
+        compilation.typeBinder.forceAll(until: isStopped)
+        if isStopped() {
+            return (entries: [], compilation: none)
+        }
+
         var wanted = Set<String>()
         for named in modules {
             wanted.insert(named)

@@ -767,7 +767,7 @@ fn run() {
         print("\(nameOf(work.listener)) \(work.both?.shout() ?? "-") \(work.both?.mark() ?? "-") \(nameOf(link.target))")
         print("\(work.listener?.ended() ?? 0) \(after!()) \(d.count) \(now(d)())")
         if let same = work.listener {
-            print((same as? AnyObject)! === (d as AnyObject))
+            print((same as AnyObject) === (d as AnyObject))
         }
 
         let copy = link
@@ -1243,3 +1243,116 @@ async fn main() {
 
     print("wrong: \(wrong)")
 }
+//=== an-actor-and-an-existential-are-held-unowned-both-ways
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #2725: 'unowned(unsafe)' takes what 'unowned' does.
+module Main
+actor Bank {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+}
+protocol Delegate: AnyObject { fn told() -> String }
+class Told: Delegate {
+    let text: String
+    init(_ text: String) { self.text = text }
+    fn told() -> String => text
+}
+struct Checked {
+    unowned let bank: Bank
+    unowned let to: any Delegate
+}
+struct Unchecked {
+    unowned(unsafe) let bank: Bank
+    unowned(unsafe) let to: any Delegate
+}
+class Holder {
+    weak var bank: Bank? = none
+    weak var to: (any Delegate)? = none
+}
+
+fn main() {
+    let bank = Bank(4)
+    let told = Told("told")
+    let one = Checked(bank: bank, to: told)
+    let two = Unchecked(bank: bank, to: told)
+    print("\(one.bank.n) \(one.to.told())")
+    print("\(two.bank.n) \(two.to.told())")
+    let holder = Holder()
+    holder.bank = bank
+    holder.to = told
+    print("\(holder.bank?.n ?? 0) \(holder.to?.told() ?? "none")")
+}
+//=== a-weak-existential-is-read-without-an-object-made
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+protocol Listener: AnyObject {
+    fn heard(_ n: Int) -> Int
+}
+
+final class Plain: Listener {
+    let by: Int
+
+    init(_ by: Int) {
+        self.by = by
+    }
+
+    fn heard(_ n: Int) -> Int => n + by
+}
+
+final class Loud: Listener {
+    fn heard(_ n: Int) -> Int => n * 10
+}
+
+final class Source {
+    weak var listener: (any Listener)? = none
+    unowned var always: any Listener
+
+    init(_ always: any Listener) {
+        self.always = always
+    }
+}
+
+@inline(never)
+fn tell(_ source: Source, _ n: Int) -> Int => source.listener?.heard(n) ?? -1
+
+@inline(never)
+fn tellTwice(_ source: Source, _ n: Int) -> Int {
+    if let listener = source.listener {
+        return listener.heard(n) + listener.heard(n + 1)
+    }
+
+    return -2
+}
+
+@inline(never)
+fn tellAlways(_ source: Source, _ n: Int) -> Int => source.always.heard(n)
+
+// What is read and kept is boxed.
+@inline(never)
+fn kept(_ source: Source) -> (any Listener)? => source.listener
+
+@main
+fn main() {
+    let loud = Loud()
+    let source = Source(loud)
+    var held: (any Listener)? = none
+    do {
+        let plain = Plain(1)
+        source.listener = plain
+        print("\(tell(source, 1)) \(tellTwice(source, 1)) \(tellAlways(source, 1))")
+        held = kept(source)
+    }
+
+    print("\(tell(source, 2)) \(held!.heard(2))")
+    held = none
+    print("\(tell(source, 3)) \(tellTwice(source, 3)) \(tellAlways(source, 3))")
+    source.listener = loud
+    print("\(tell(source, 4)) \(tellTwice(source, 4))")
+}
+//=== a-weak-existential-is-read-without-an-object-made-in-optimized-sil
+//@ source: a-weak-existential-is-read-without-an-object-made
+//@ run: dump sil -O2 --function Test.tell --function Test.tellTwice --function Test.tellAlways --function Test.kept
+//@ view: grep ^sil @|alloc_ref

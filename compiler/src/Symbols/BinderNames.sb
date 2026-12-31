@@ -473,7 +473,15 @@ extension Binder {
 
         // A type nested in one of those around the enclosing type, itself
         // among them: 'Way.On' in the body of 'S.Way' (#1665).
-        if let type = nestedAround(name, syntax), isAccessible(type) {
+        let nested = nestedAround(name, syntax).flatMap { isAccessible($0) ? $0 : none }
+
+        // Or a static member of one of those, 'base' for 'Outer.base', where
+        // no type is nearer (#2571).
+        if let (outer, found) = staticAround(name, nearerThan: nested) {
+            return bindMemberGroup(syntax, BoundTypeExpression(syntax, outer), found.members, found.owner, found.substitution)
+        }
+
+        if let type = nested {
             return bindMemberGroup(syntax, none, [type], none, TypeBinder.inheritedSubstitution(type, containingSymbol))
         }
 
@@ -610,6 +618,38 @@ extension Binder {
         }
 
         return found
+    }
+
+    /// The static properties and functions of the name that the nearest type
+    /// around the enclosing one has, and that type, up to the one that
+    /// declares 'nested'. A case is no member named so, but by its type or
+    /// after a dot: a union's 'String(…)' would hide the type of its name in
+    /// every type nested in it.
+    fn staticAround(_ name: String, nearerThan nested: Symbol?) -> (type: TypeSymbol, found: MemberLookup)? {
+        guard let enclosing = enclosingType() else {
+            return none
+        }
+
+        let unmet = unmetRequirement
+        defer {
+            unmetRequirement = unmet
+        }
+
+        let last = nested.flatMap { TypeBinder.declaringType($0) }
+        var at = TypeBinder.declaringType(enclosing.originalDefinition)
+        while let outer = at, outer !== last {
+            let type = Binder.selfTypeOf(outer)
+            if let found = lookupMember(type, name) {
+                let members = found.members.filter { ($0 is FieldSymbol || $0 is FunctionSymbol) && Binder.isStaticMember($0) && isAccessible($0) }
+                if !members.isEmpty {
+                    return (type: type, found: MemberLookup(members, found.owner, found.substitution))
+                }
+            }
+
+            at = TypeBinder.declaringType(outer)
+        }
+
+        return none
     }
 
     /// The property whose accessor is being bound, if any.
@@ -1016,8 +1056,8 @@ extension Binder {
                 receiver = implicitSelf(syntax, type)
             }
 
-            if isOfSeveralInstances(field, substitution, syntax) {
-                return BoundError(syntax)
+            if let read = readThroughInstance(field, receiver, substitution, syntax) {
+                return read
             }
 
             // A lazy property of a value is computed by its first read, which
@@ -1954,7 +1994,7 @@ extension Binder {
             }
 
             // A concrete method does not hide a generic one of the same
-            // labels, nor one that takes another named type. What is
+            // labels, nor one that takes a value of another type. What is
             // overridden is hidden, whatever its index is called (#4278).
             if a.isStatic != b.isStatic || !(a.acceptsLabels(of: b) || a.isOverride && ConformanceChecker.sameLabels(a, b)) || a.typeParameters.isEmpty != b.typeParameters.isEmpty {
                 return false
@@ -1977,16 +2017,64 @@ extension Binder {
         return false
     }
 
+    /// Whether two parameters take values of different types, whatever the
+    /// type parameters in them are. False where one takes values of many, a
+    /// protocol, a union or a function, whose closure says no type.
     static fn distinct(_ a: TypeSymbol, _ b: TypeSymbol) -> Bool {
-        guard let left = a as? NamedTypeSymbol, left.typeArguments.isEmpty, left.typeKind != .Protocol else {
+        return !Binder.takesMany(a) && !Binder.takesMany(b) && Binder.neverSame(a, b)
+    }
+
+    static fn takesMany(_ type: TypeSymbol) -> Bool {
+        if let named = type as? NamedTypeSymbol {
+            return named.typeKind == .Protocol
+        }
+
+        return !(type is ArrayTypeSymbol || type is OptionalTypeSymbol || type is TupleTypeSymbol)
+    }
+
+    /// Whether no type arguments make two types the same: 'Box<A>' and
+    /// 'Box<B>', but not 'Box<A>' and 'Box<T>'. False where their shapes do
+    /// not tell.
+    static fn neverSame(_ a: TypeSymbol, _ b: TypeSymbol) -> Bool {
+        if a.equals(b) || AssociatedTypes.isAbstract(a) || AssociatedTypes.isAbstract(b) || a.isError || b.isError {
             return false
         }
 
-        guard let right = b as? NamedTypeSymbol, right.typeArguments.isEmpty, right.typeKind != .Protocol else {
-            return false
+        if let one = a as? NamedTypeSymbol, let other = b as? NamedTypeSymbol {
+            return one.originalDefinition !== other.originalDefinition || one.typeArguments.isEmpty && other.typeArguments.isEmpty
+                || Binder.partsNeverSame(one.typeArguments, other.typeArguments)
         }
 
-        return !a.equals(b)
+        if let one = a as? ArrayTypeSymbol, let other = b as? ArrayTypeSymbol {
+            if let count = one.capacity, let otherCount = other.capacity, count != otherCount {
+                return true
+            }
+
+            return one.arrayKind != other.arrayKind || Binder.neverSame(one.elementType, other.elementType)
+        }
+
+        if let one = a as? OptionalTypeSymbol, let other = b as? OptionalTypeSymbol {
+            return Binder.neverSame(one.underlyingType, other.underlyingType)
+        }
+
+        if let one = a as? TupleTypeSymbol, let other = b as? TupleTypeSymbol {
+            return one.elementTypes.count != other.elementTypes.count || Binder.partsNeverSame(one.elementTypes, other.elementTypes)
+        }
+
+        if a is ValueTypeArgumentSymbol && b is ValueTypeArgumentSymbol {
+            return true
+        }
+
+        return a.kind != b.kind && Binder.hasShape(a) && Binder.hasShape(b)
+    }
+
+    static fn partsNeverSame(_ a: TypeSymbol[], _ b: TypeSymbol[]) -> Bool {
+        return zip(a, b).contains(where: { Binder.neverSame($0.0, $0.1) })
+    }
+
+    /// Whether a type is of one kind whatever its type arguments are.
+    static fn hasShape(_ type: TypeSymbol) -> Bool {
+        return type is NamedTypeSymbol || type is ArrayTypeSymbol || type is OptionalTypeSymbol || type is TupleTypeSymbol
     }
 
     /// A type's bases in the order its members are looked for in them: a
@@ -2032,24 +2120,7 @@ extension Binder {
 
     /// How many protocols a protocol refines, directly or not.
     static fn refined(_ proto: TypeSymbol) -> Int {
-        var seen: NamedTypeSymbol[] = []
-        var pending = [(proto as! NamedTypeSymbol).originalDefinition]
-        while !pending.isEmpty {
-            let next = pending.removeLast()
-            for base in next.baseTypes {
-                guard let named = base as? NamedTypeSymbol, named.typeKind == .Protocol else {
-                    continue
-                }
-
-                let definition = named.originalDefinition
-                if !seen.contains(where: { $0 === definition }) {
-                    seen.append(definition)
-                    pending.append(definition)
-                }
-            }
-        }
-
-        return seen.count
+        return AssociatedTypes.refinedProtocols(proto as! NamedTypeSymbol).count
     }
 
     /// What both say. An 'outer' that names an open alias's parameters is

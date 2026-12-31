@@ -132,6 +132,9 @@ static int failing;
 static int goes = -1;
 static int64_t passed, given, heard, lost;
 
+// What the system says as it is asked for a device: 0 opens it.
+static int64_t opening;
+
 static bool gone(int call) {
     return goes >= 0 && passed >= goes && call == failing;
 }
@@ -184,6 +187,10 @@ enum { RECORDING_CALLS = 3, PLAYING_CALLS = 3, PACKET = 100, ROOM = 2400 };
 // AUDCLNT_E_DEVICE_INVALIDATED, and AUDCLNT_E_BUFFER_ERROR, which passes.
 #define GONE ((HRESULT)0x88890004)
 #define LATER ((HRESULT)0x88890018)
+
+// E_NOTFOUND, and AUDCLNT_E_DEVICE_IN_USE.
+static const int64_t none_there[] = { 0x80070490 }, held_by_another[] = { 0x8889000A };
+enum { WITHOUT_ONE = AUDIO_NO_DEVICE };
 
 static HANDLE signal_event;
 static int calls;
@@ -294,7 +301,7 @@ static IMMDevice device = { &device_calls };
 
 static HRESULT STDMETHODCALLTYPE default_device(IMMDeviceEnumerator *self, EDataFlow flow, ERole role, IMMDevice **made) {
     *made = &device;
-    return S_OK;
+    return (HRESULT)opening;
 }
 
 static IMMDeviceEnumeratorVtbl enumerator_calls = { .Release = (void *)released, .GetDefaultAudioEndpoint = default_device };
@@ -386,6 +393,10 @@ static void *device_library(const char *name, int flags) {
 #if defined(__APPLE__)
 enum { RECORDING_CALLS = 2, PLAYING_CALLS = 2, PACKET = AUDIO_QUEUE_FRAMES };
 
+// kAudioQueueErr_InvalidDevice, which does not say that there is none.
+static const int64_t none_there[] = { -66680 }, held_by_another[] = { -66680 };
+enum { WITHOUT_ONE = AUDIO_FAILED };
+
 // The one queue there is at a time: its buffers in the order they were given,
 // gone through by a thread of its own from its start to its stop. Failing the
 // first way it takes no buffer back; the second, it says that it stopped.
@@ -428,14 +439,14 @@ static int queue_create(const AudioDescription *description, AudioQueueCallback 
     taking = NULL;
     queue_user = user;
     line_count = 0;
-    *made = &failing;
-    return 0;
+    *made = opening == 0 ? &failing : NULL;
+    return (int)opening;
 }
 
 static int queue_create_input(const AudioDescription *description, AudioQueueInputCallback callback, void *user, void *loop, void *mode, uint32_t flags, void **made) {
-    queue_create(description, NULL, user, loop, mode, flags, made);
+    int status = queue_create(description, NULL, user, loop, mode, flags, made);
     taking = callback;
-    return 0;
+    return status;
 }
 
 static int queue_allocate(void *queue, uint32_t size, AudioQueueBufferRecord **made) {
@@ -510,10 +521,14 @@ static void *device_call(void *library, const char *name) {
 #else
 enum { RECORDING_CALLS = 1, PLAYING_CALLS = 1, PACKET = AUDIO_ALSA_FRAMES, ROOM = 4800 };
 
+// ENOENT, ENXIO and ENODEV; EACCES and EBUSY.
+static const int64_t none_there[] = { -2, -6, -19 }, held_by_another[] = { -13, -16 };
+enum { WITHOUT_ONE = AUDIO_NO_DEVICE };
+
 // A buffer of ROOM frames, played as far as another write needs room in it.
 static int pcm_open(void **pcm, const char *name, int stream, int mode) {
     *pcm = &failing;
-    return 0;
+    return (int)opening;
 }
 
 static int pcm_set_params(void *pcm, int format, int access, unsigned channels, unsigned rate, int resample, unsigned latency) {
@@ -584,6 +599,15 @@ static void *device_call(void *library, const char *name) {
 #endif
 
 
+// Whether neither stream opens, for that reason and with the system's status.
+static bool refused(int64_t status, int64_t reason) {
+    opening = status;
+    bool right = sable_audio_output_open(48000, 1, 1000) == reason && sable_audio_last_status() == status
+                 && sable_audio_input_open(48000, 1, 1000) == reason && sable_audio_last_status() == status;
+    opening = 0;
+    return right;
+}
+
 static void start_over(int call, int after) {
     failing = call;
     goes = after;
@@ -644,6 +668,24 @@ int main(void) {
     sable_audio_output_close(output);
     right = right && heard == total && lost == 0;
     printf("what is drained is heard: %s\n", right ? "right" : "WRONG");
+
+    // That there is no device is told from one that would not open (#1807).
+    right = true;
+    for (size_t i = 0; i < sizeof none_there / sizeof *none_there; i++) {
+        right = right && refused(none_there[i], WITHOUT_ONE);
+    }
+
+    for (size_t i = 0; i < sizeof held_by_another / sizeof *held_by_another; i++) {
+        right = right && refused(held_by_another[i], AUDIO_FAILED);
+    }
+
+    printf("why no device opened: %s\n", right ? "right" : "WRONG");
+
+    // The size in bytes of these rings does not fit, or fits only as it wraps
+    // (#1808); nor does the rate.
+    right = sable_audio_output_open(48000, 1, INT64_C(1) << 62) == AUDIO_FAILED && sable_audio_input_open(48000, 8, INT64_C(1) << 59) == AUDIO_FAILED
+            && sable_audio_output_open(48000, 2, INT64_MAX) == AUDIO_FAILED && sable_audio_output_open(INT64_C(1) << 32, 2, 1000) == AUDIO_FAILED;
+    printf("a ring that does not fit: %s\n", right ? "refused" : "WRONG");
     return 0;
 }
 

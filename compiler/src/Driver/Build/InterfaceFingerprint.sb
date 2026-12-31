@@ -378,12 +378,12 @@ struct DeclaredTypes {
 /// objects stay valid.
 ///
 /// A body is left out only where it is certain that it is lowered in its
-/// own unit and nowhere else: a function, initializer, deinit, operator or
-/// property getter with no type parameters, no 'some' and no 'ref' in its
-/// signature, no '@autoclosure' parameter and no attribute, at module
-/// level or in a struct, class, union, enum or actor with no type
-/// parameters — or in an extension of a type that the program declares,
-/// and declares only as such a type.
+/// own unit and nowhere else: a function, initializer, deinit, operator, or
+/// the 'get' or 'set' of a property or a subscript, with no type parameters,
+/// no 'some' and no 'ref' in its signature, no '@autoclosure' parameter and
+/// no attribute, at module level or in a struct, class, union, enum or actor
+/// with no type parameters — or in an extension of a type that the program
+/// declares, and declares only as such a type.
 /// Everything else counts as interface. Where code is lowered into another
 /// unit its position matters too, so the tokens of a body that is kept, of
 /// a declaration with an initial value and of a signature with a default
@@ -1464,8 +1464,10 @@ final class FingerprintWriter {
             return
         }
 
+        // A subscript's accessors are its own to leave out, as a property's are,
+        // where nothing else of it is code.
         var placed = positional
-        if !placed && FingerprintWriter.isFunctionLike(node) {
+        if !placed && FingerprintWriter.isFunctionLike(node) && !(elide && ownsAccessors(node)) {
             placed = true
         }
 
@@ -1595,6 +1597,53 @@ final class FingerprintWriter {
         return open == 0
     }
 
+    /// Whether a node is a subscript whose accessors are looked at each on its
+    /// own ('body'): not one with a default argument, which is code too, made
+    /// at each use.
+    fn ownsAccessors(_ node: SyntaxNode) -> Bool {
+        guard let accessors = SubscriptDeclarationSyntax.cast(node)?.accessors?.node else {
+            return false
+        }
+
+        return !InterfaceFingerprint.anyToken(node, accessors, SableKind.EqualsToken.raw)
+    }
+
+    /// Whether what a property or a subscript is declared with leaves its
+    /// accessors' bodies to its own unit, as a function's own signature does.
+    static fn leavesAccessors(_ declaration: SyntaxNode, _ body: SyntaxNode) -> Bool {
+        var signature: SyntaxNode? = none
+        var isStatic = false
+        if let field = FieldDeclarationSyntax.cast(declaration) {
+            // A 'const var's getter runs as a 'const fn' does.
+            guard field.attributes.isEmpty, !FingerprintWriter.hasModifier(field.modifiers, SableKind.ConstKeyword.raw) else {
+                return false
+            }
+
+            signature = field.declarator.typeAnnotation?.node
+            isStatic = FingerprintWriter.hasModifier(field.modifiers, SableKind.StaticKeyword.raw)
+        } else if let indexer = SubscriptDeclarationSyntax.cast(declaration) {
+            guard indexer.attributes.isEmpty, indexer.typeParameters == none, indexer.whereClause == none, !FingerprintWriter.hasModifier(indexer.modifiers, SableKind.ConstKeyword.raw),
+                !InterfaceFingerprint.namesAutoclosure(declaration, body), !InterfaceFingerprint.anyToken(indexer.parameters.node, none, SableKind.SomeKeyword.raw, SableKind.AmpersandToken.raw) else {
+                return false
+            }
+
+            signature = indexer.returnClause.node
+            isStatic = FingerprintWriter.hasModifier(indexer.modifiers, SableKind.StaticKeyword.raw)
+        } else {
+            return false
+        }
+
+        // A type that hides the one its body gives, or is a reference, is
+        // written there and not in the accessor (#2931).
+        if let written = signature, InterfaceFingerprint.anyToken(written, none, SableKind.SomeKeyword.raw, SableKind.AmpersandToken.raw) {
+            return false
+        }
+
+        // What any of its accessors says 'Self' of, a static one of a class is
+        // compiled for (Compilation.saysSelf).
+        return !isStatic || !InterfaceFingerprint.anyToken(declaration, none, SableKind.CapitalSelfKeyword.raw)
+    }
+
     /// The body of a declaration whose body is not interface, or none.
     fn body(_ node: SyntaxNode) -> SyntaxNode? {
         var found: SyntaxNode? = none
@@ -1617,9 +1666,18 @@ final class FingerprintWriter {
                 found = o.body?.node ?? o.expressionBody?.node
             }
         } else if let a = AccessorSyntax.cast(node) {
-            if a.attributes.isEmpty && a.keyword.kind == SableKind.GetKeyword.raw {
+            // Not a 'modify': whether it gives an address or yields one, which
+            // its body alone says, is how each use of it calls it. Nor an
+            // observer, which is of a stored property. One that keeps its value
+            // in 'field' has an initial value, with which all of it is
+            // interface ('write').
+            if a.attributes.isEmpty && (a.keyword.kind == SableKind.GetKeyword.raw || a.keyword.kind == SableKind.SetKeyword.raw) {
                 found = a.body?.node ?? a.expressionBody?.node
                 accessor = true
+            }
+        } else if let indexer = SubscriptDeclarationSyntax.cast(node) {
+            if let expression = indexer.expressionBody?.node, FingerprintWriter.leavesAccessors(node, expression) {
+                found = expression
             }
         }
 
@@ -1636,13 +1694,13 @@ final class FingerprintWriter {
         // Nor a result of Self, which in a class that is not 'final' each unit
         // with a subclass of it compiles the body for.
         var signature = node
-        if accessor, let list = InterfaceFingerprint.parentOf(node), let property = InterfaceFingerprint.parentOf(list) {
-            // A 'const var's getter runs as a 'const fn' does.
-            if let declared = FieldDeclarationSyntax.cast(property), FingerprintWriter.hasModifier(declared.modifiers, SableKind.ConstKeyword.raw) {
+        if accessor {
+            guard let list = InterfaceFingerprint.parentOf(node), list.kind == SableKind.AccessorList.raw, let declared = InterfaceFingerprint.parentOf(list),
+                FingerprintWriter.leavesAccessors(declared, body) else {
                 return none
             }
 
-            signature = property
+            signature = declared
         }
 
         if let written = FingerprintWriter.resultOf(signature), InterfaceFingerprint.anyToken(written, none, SableKind.CapitalSelfKeyword.raw) {
@@ -1662,39 +1720,7 @@ final class FingerprintWriter {
             return none
         }
 
-        // A getter's own tokens are not its property's: a type that hides
-        // the one its body gives, or is a reference, is written there
-        // (#2931), and so may an attribute be.
-        if accessor {
-            if let declared = FieldDeclarationSyntax.cast(signature), !declared.attributes.isEmpty {
-                return none
-            }
-
-            if let written = FingerprintWriter.resultOf(signature), InterfaceFingerprint.anyToken(written, none, SableKind.SomeKeyword.raw, SableKind.AmpersandToken.raw) {
-                return none
-            }
-        }
-
-        // A getter's property: a stored-or-computed member of a type, not static.
-        var container = InterfaceFingerprint.parentOf(node)
-        if accessor {
-            guard let list = container, list.kind == SableKind.AccessorList.raw, let owner = InterfaceFingerprint.parentOf(list), let field = FieldDeclarationSyntax.cast(owner) else {
-                return none
-            }
-
-            if FingerprintWriter.hasModifier(field.modifiers, SableKind.StaticKeyword.raw) {
-                return none
-            }
-
-            let fieldParent = InterfaceFingerprint.parentOf(owner)
-            if let up = fieldParent, up.kind == SableKind.CompilationUnit.raw {
-                return none
-            }
-
-            container = fieldParent
-        }
-
-        guard let holder = container else {
+        guard let holder = InterfaceFingerprint.parentOf(signature) else {
             return none
         }
 

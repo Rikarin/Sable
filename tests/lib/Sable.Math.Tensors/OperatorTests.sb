@@ -138,3 +138,76 @@ fn aTensorWithAView() {
     let whole = Tensor(shape: [2, 2], elements: [1, 2, 3, 4])
     mixed(whole, whole.view[.At(1)])
 }
+
+// ---- Extremes of a run with NaNs (#4106) ----
+
+/// The place of the first greatest or least of the values that are numbers, one
+/// at a time; 0 where none is.
+fn placeOfExtreme<T: BinaryFloatingPoint>(_ values: T[:], greatest: Bool) -> Int {
+    var place: Int? = none
+    for i in 0..<values.count {
+        if values[i].isNaN {
+            continue
+        }
+
+        if let best = place, greatest ? values[i] <= values[best] : values[i] >= values[best] {
+            continue
+        }
+
+        place = i
+    }
+
+    return place ?? 0
+}
+
+fn isSame<T: BinaryFloatingPoint>(_ a: T, _ b: T) -> Bool => a == b || (a.isNaN && b.isNaN)
+
+/// Every extreme of a tensor against that of its elements one at a time, of
+/// itself and of its transposed view.
+fn checkExtremes<T: BinaryFloatingPoint>(_ t: Tensor<T>, _ name: String, _ made: (TensorView<T>, Bool) -> (T, Int), _ along: (TensorView<T>, Int, Bool) -> (Tensor<T>, Tensor<Int>)) {
+    for view in [t.view, t.view.transposed()] {
+        for greatest in [true, false] {
+            let all = view.toArray()
+            let place = placeOfExtreme(all, greatest: greatest)
+            let (value, at) = made(view, greatest)
+            expect(at == place && isSame(value, all[place]), "\(name), greatest \(greatest): \(value) at \(at) for \(all[place]) at \(place)")
+            for axis in 0..<2 {
+                let (values, places) = along(view, axis, greatest)
+                for i in 0..<view.shape[1 - axis] {
+                    let run = view.sliced(axis == 1 ? [.At(i), .All] : [.All, .At(i)]).toArray()
+                    let wanted = placeOfExtreme(run, greatest: greatest)
+                    expect(places[i] == wanted && isSame(values[i], run[wanted]), "\(name), greatest \(greatest), axis \(axis), run \(i): \(values[i]) at \(places[i]) for \(run[wanted]) at \(wanted)")
+                }
+            }
+        }
+    }
+}
+
+// By vectors and by runs, in slices and along the contiguous axis.
+@test(arguments: ["none", "the first", "the middle", "the last", "the first run", "the first of each run", "all but one", "all"])
+fn aNanIsPassedOverWhereverItIs(_ places: String) {
+    for (rows, columns) in [(3, 5), (9, 40), (40, 9), (1, 70)] {
+        let isNan: (Int, Int) -> Bool = { (i, j) in
+            return match places {
+                case "none"                  => false
+                case "the first"             => i == 0 && j == 0
+                case "the middle"            => i == rows / 2 && j == columns / 2
+                case "the last"              => i == rows - 1 && j == columns - 1
+                case "the first run"         => i == 0 || j == 0
+                case "the first of each run" => i < 2 || j < 2 && i != 2
+                case "all but one"           => i != rows - 1 || j != 1
+                case _                       => true
+            }
+        }
+
+        let t = Tensor<F64>(shape: [rows, columns]) { isNan($0[0], $0[1]) ? .nan : F64(($0[0] * 31 + $0[1] * 17) % 23) - 11 }
+        let name = "\(places) of \(rows) by \(columns)"
+        checkExtremes(t, name, { (v, g) in (g ? v.max() : v.min(), g ? v.argmax() : v.argmin()) }, { (v, a, g) in g ? (v.max(axis: a), v.argmax(axis: a)) : (v.min(axis: a), v.argmin(axis: a)) })
+        checkExtremes(t.map { F32($0) }, "\(name), F32", { (v, g) in (g ? v.max() : v.min(), g ? v.argmax() : v.argmin()) }, { (v, a, g) in g ? (v.max(axis: a), v.argmax(axis: a)) : (v.min(axis: a), v.argmin(axis: a)) })
+        checkExtremes(t.map { F16($0) }, "\(name), F16", { (v, g) in (g ? v.max() : v.min(), g ? v.argmax() : v.argmin()) }, { (v, a, g) in g ? (v.max(axis: a), v.argmax(axis: a)) : (v.min(axis: a), v.argmin(axis: a)) })
+        // And of a tensor itself.
+        let all = t.toArray()
+        expect(t.argmax() == placeOfExtreme(all, greatest: true) && isSame(t.min(), all[placeOfExtreme(all, greatest: false)]))
+        expect(t.argmax(axis: 1) == t.view.argmax(axis: 1) && t.argmin(axis: 0) == t.view.argmin(axis: 0))
+    }
+}

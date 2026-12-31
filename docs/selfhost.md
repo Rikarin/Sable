@@ -1030,7 +1030,7 @@ JSON files and the `--json -` events are the C#'s but for times and GUIDs
 (the TRX test ids the same); a workspace's member headers and summary,
 and the several-members refusals, are the C#'s.
 Every JSON the port writes escapes strings as `JsonText.quoted`
-(`Docs/JsonDocWriter.sb`) does, which was compared with the C#'s
+(`JsonText.sb`) does, which was compared with the C#'s
 `JavaScriptEncoder.UnsafeRelaxedJsonEscaping` on every Unicode scalar;
 what the C# wrote with its default encoder (the symbol graph, the
 registry's files) is escaped so too since #2456, its values the same.
@@ -2978,7 +2978,9 @@ casts: in Sable a `union` of value kinds.
    `$SABLE_HOME/cache/compiler-identity/<hash of its path, size and time>`.
 3. **Hashing by identity**: ~170 `ReferenceEqualityComparer` uses key maps
    and sets by object. Closed by Sable.Core's `ObjectIdentity` (#578): an
-   object's identity as a `Hashable` key, equal exactly when `===` is.
+   object's identity as a `Hashable` key, equal exactly when `===` is. Bound
+   nodes, SIL values and the resolver's incompatibilities are keyed by it; a
+   symbol by a number of its own, which also orders it.
 4. **Weak-keyed caches** (`ConditionalWeakTable`, 15 files): closed by
    Sable.Collections' `WeakKeyDictionary` (#578).
 5. **Surviving a crash**: 88 `catch (Exception)`, 16 in the language server,

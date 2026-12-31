@@ -5,8 +5,9 @@ module Main
 // every place that names the module, in each package that compiles it: the
 // 'module' lines, the imports, the names written with it in front, in code
 // and in the examples of doc comments, and the manifest's 'modules:'; and it
-// offers apart what only the text says, the names in backquotes in
-// documentation and those in code an '#if' leaves out. A folder that is
+// offers apart what only the text says, the names in documentation, in
+// comments and in the packages' Markdown files, and those in code an '#if'
+// leaves out. A folder that is
 // named after the module goes with it. Like any rename it is made on the
 // packages first, and refused where it would leave the program wrong.
 
@@ -220,6 +221,100 @@ struct ModuleText {
         return starts
     }
 
+    /// Where a line that is not code names it: of a comment, or of a
+    /// Markdown file. A dotted name is seldom anything else. One word is the
+    /// module's in a code span, before a member, and where the line is an
+    /// import of it; with 'isShared', where something else has the name too,
+    /// not before a member outside a code span. One in a path is a folder's
+    /// or a file's.
+    fn mentions(_ text: String, isShared: Bool) -> Int[] {
+        if !text.contains(old) {
+            return []
+        }
+
+        let bytes = text.utf8Bytes()
+        let isWord = !old.contains(".")
+        var found = Set(quoted(text, dotted: isShared))
+        if !isWord || !isShared {
+            found.formUnion(Set(places(text, dotted: isWord)))
+        }
+
+        // The line without what marks it as a comment.
+        let marks = bytes.firstIndex(where: { !" \t/*!".utf8Bytes().contains($0) }) ?? 0
+        if let (name, start, _) = ModuleText.line(.fromUtf8Lossy(bytes[marks...])), name == old {
+            let rest = String.fromUtf8Lossy(bytes[(marks + start + old.utf8Count)...]).trimmed()
+            if rest.isEmpty || [".{", "as ", "//"].contains(where: { rest.hasPrefix($0) }) {
+                found.insert(marks + start)
+            }
+        }
+
+        return found.filter { !isInPath(bytes, $0) }.sorted()
+    }
+
+    /// Whether the name at an offset is a part of a path, or a file's.
+    fn isInPath(_ bytes: U8[], _ start: Int) -> Bool {
+        let end = start + old.utf8Count
+        let isSlash = { (at: Int) in at >= 0 && at < bytes.count && (bytes[at] == 0x2F || bytes[at] == 0x5C) }
+        let after = String.fromUtf8Lossy(bytes[end..<(end + 4).min(other: bytes.count)])
+        let isFile = [".sb", ".md"].contains(where: { after.hasPrefix($0) }) && !(after.utf8Count > 3 && Analysis.isWordByte(bytes[end + 3]))
+        return isSlash(start - 1) || isSlash(end) || isFile
+    }
+
+    /// Where the comments of a file name it, but for those of documentation.
+    fn inComments(_ document: LspDocument, isShared: Bool) -> TextSpan[] {
+        if !document.text.contains(old) {
+            return []
+        }
+
+        var found: TextSpan[] = []
+        for trivia in document.file.root.descendantTrivia() where trivia.kind == SableKind.LineCommentTrivia.raw || trivia.kind == SableKind.BlockCommentTrivia.raw {
+            var at = trivia.span.start
+            for line in trivia.text.split("\n", maxSplits: .max, omittingEmpty: false) {
+                for start in mentions(String(line), isShared: isShared) {
+                    found.append(TextSpan(start: at + start, length: old.utf8Count))
+                }
+
+                at += line.utf8Count + 1
+            }
+        }
+
+        return found
+    }
+
+    /// Where a Markdown file names it, in its text and in its blocks of
+    /// code. One word in a block of another language is that language's.
+    fn inMarkdown(_ text: String, isShared: Bool) -> TextSpan[] {
+        let isWord = !old.contains(".")
+        var found: TextSpan[] = []
+        var fence: (mark: String, isSable: Bool)? = none
+        var at = 0
+        for each in text.split("\n", maxSplits: .max, omittingEmpty: false) {
+            let line = String(each)
+            let written = line.trimmed()
+            if let open = fence {
+                if written.hasPrefix(open.mark) && written.allSatisfy({ $0 == open.mark.first! }) {
+                    fence = none
+                }
+            } else if let first = written.first, first == '`' || first == '~' {
+                let mark = String(written.prefix(while: { $0 == first }))
+                let info = written.dropFirst(mark.count).trimmed()
+                if mark.count >= 3 && !info.contains("`") {
+                    fence = (mark: mark, isSable: info.prefix(while: { $0.isLetter }) == "sable")
+                }
+            }
+
+            if !isWord || (fence?.isSable ?? true) {
+                for start in mentions(line, isShared: isShared) {
+                    found.append(TextSpan(start: at + start, length: old.utf8Count))
+                }
+            }
+
+            at += line.utf8Count + 1
+        }
+
+        return found
+    }
+
     /// What a line names that is a 'module' line or an import, and where.
     static fn line(_ text: String) -> (name: String, start: Int, isModule: Bool)? {
         let bytes = text.utf8Bytes()
@@ -348,6 +443,10 @@ extension LanguageServer {
 
         for file in declared(asked) where paths.insert(LspWorkspace.fullPath(file.file.path)) {
             files.append(file)
+        }
+
+        if let script = asked.compilation.syntaxTrees.filter({ $0.moduleName == name }).compactMap({ snapshot.layout.scriptPackage($0.path) }).first {
+            throw LspError(LspError.requestFailed, "'\(name)' is declared in a file that the build script of '\(script)' writes, and cannot be renamed")
         }
 
         if files.isEmpty || files.contains(where: { snapshot.layout.projectOf(LspWorkspace.pathOf($0.uri))?.isDependency ?? false }) {
@@ -485,8 +584,14 @@ extension LanguageServer {
                 }
             }
 
-            for (owner, span) in LanguageServer.proseReferences(documents, old, at: { text.quoted($0, dotted: isShared) }) {
+            for (owner, span) in LanguageServer.proseReferences(documents, old, at: { text.mentions($0, isShared: isShared) }) {
                 add(&prose, owner, span, newName)
+            }
+
+            for each in documents {
+                for span in text.inComments(each, isShared: isShared) {
+                    add(&prose, each, span, newName)
+                }
             }
 
             // A use a generator copied from its input is renamed there.
@@ -516,6 +621,13 @@ extension LanguageServer {
             }
         }
 
+        for each in markdownFiles(snapshot, analyses) {
+            try goOn()
+            for span in text.inMarkdown(each.text, isShared: isShared) {
+                add(&prose, each, span, newName)
+            }
+        }
+
         for file in files {
             for (manifest, span) in LanguageServer.listedModules(snapshot, file, old) {
                 add(&code, manifest, span, "\"\(newName)\"")
@@ -533,7 +645,57 @@ extension LanguageServer {
         }
 
         code.append(contentsOf: inputs)
-        return LanguageServer.renameEdit(code, prose, offered(disabled, old, newName), changeAnnotations, folders: folders(snapshot, files, old, newName))
+        return LanguageServer.renameEdit(code, prose, offered(disabled, old, newName), changeAnnotations,
+            proseIs: "written in documentation, in a comment or in a Markdown file, found by their text", folders: folders(snapshot, files, old, newName))
+    }
+
+    /// The Markdown files of the packages of some analyses, and of the
+    /// workspaces they are in, as they are on disk: no editor says what it
+    /// has of one. Those of a package that does not compile the module are
+    /// not among them, nor those a build wrote.
+    fn markdownFiles(_ snapshot: LspSnapshot, _ analyses: Analysis[]) -> LspDocument[] {
+        var packages = Set<String>()
+        for analysis in analyses {
+            if let project = snapshot.layout.project(analysis.key), !project.isDependency {
+                packages.insert(LspWorkspace.fullPath((project.package ?? project).directory))
+            }
+        }
+
+        var roots = packages
+        for package in packages {
+            var at = Path.directory(package)
+            while folders.contains(where: { LspWorkspace.fullPath($0) == at || SourcePath.isInside(at, $0) }) {
+                if ManifestFiles.has(at, ManifestFiles.workspaceFile) && !ManifestFiles.has(at, ManifestFiles.packageFile) {
+                    roots.insert(at)
+                }
+
+                let up = Path.directory(at)
+                if up == at {
+                    break
+                }
+
+                at = up
+            }
+        }
+
+        var paths = Set<String>()
+        for root in roots {
+            let isSkipped = { (directory: String) in
+                LspWorkspace.isSkipped(directory) || ManifestFiles.has(directory, ManifestFiles.packageFile) && !packages.contains(LspWorkspace.fullPath(directory))
+            }
+
+            FolderWalk.through(root, skipping: isSkipped, { directory, names in
+                for name in names where [".md", ".markdown"].contains(where: { name.lowercased().hasSuffix($0) }) {
+                    paths.insert(LspWorkspace.fullPath(Path.join(directory, name)))
+                }
+            })
+        }
+
+        return paths.sorted(by: { compareText($0, $1) < 0 }).compactMap { path in
+            let uri = LspWorkspace.uriOf(path)
+            // One a generator reads is a document of the editor's.
+            return snapshot.inputs[LspWorkspace.keyOf(uri)] ?? (try? Library.editable(path)).map { LspDocument(input: uri, path, $0, none, isOpen: false) }
+        }
     }
 
     /// Where the modules of some analyses have a name, as a refusal goes on

@@ -50,12 +50,13 @@ struct DiagThread {
     var isWaiting: Bool => waits || frames.prefix(3).contains { DiagTraceSamples.blocks($0.name) }
 }
 
-/// No program with the pid listens (DiagnosticsUnavailableException's
-/// message), or, 'busy', its endpoint took no connection in time: another
-/// tool's was being answered.
+/// No program with the pid listens; or, 'busy', its endpoint took no
+/// connection in time: another tool's was being answered; or, 'ended', it hung
+/// up before its answer was whole.
 struct DiagUnavailable: Error {
     var message: String
     var busy: Bool = false
+    var ended: Bool = false
 }
 
 struct DiagCommand {
@@ -113,7 +114,7 @@ struct DiagCommand {
                 outcome = try DiagCommand.dump(pid, parsed.value("output") ?? "sable-\(pid).sabledump")
             }
         } catch {
-            Lines.fail(error.message + (error.busy ? "" : DiagCommand.others()))
+            Lines.fail(error.message + (error.busy || error.ended ? "" : DiagCommand.others()))
             return 1
         }
 
@@ -150,7 +151,9 @@ struct DiagCommand {
         return directory
     }
 
-    /// The program's answer to the command, read to the end.
+    /// The program's answer to the command, without the line "end" that says
+    /// it is whole (runtime/diagnostics.c): one that hangs up before it wrote
+    /// that has ended.
     static fn ask(_ pid: Int, _ command: String) throws(DiagUnavailable) -> String {
         let endpoint = DiagCommand.endpoint(pid)
         let failure = DiagUnavailable(message: "no Sable program with pid \(pid) listens for diagnostics at \(endpoint): run it with SABLE_DIAGNOSTICS=1")
@@ -162,19 +165,24 @@ struct DiagCommand {
         #endif
 
         do {
-            let answer = try Thread.blockOn {
+            let bytes = try Thread.blockOn {
                 #if os(windows)
                 let stream = try await LocalStream.connect(name: endpoint, access: .AnyUser, timeout: .seconds(5))
-                try await stream.write(request)
-                return try await stream.readToEnd()
                 #else
                 let stream = try await UnixStream.connect(endpoint, timeout: .seconds(5))
-                try await stream.write(request)
-                return try await stream.readToEnd()
                 #endif
+                // It listened: what fails from here on is that it ended.
+                do {
+                    try await stream.write(request)
+                    return try await stream.readToEnd()
+                } catch {
+                    return U8[]()
+                }
             }
 
-            return .fromUtf8Lossy(answer)
+            if let whole = DiagCommand.whole(.fromUtf8Lossy(bytes)) {
+                return whole
+            }
         } catch {
             // A program that listens but answers another tool: the endpoint
             // is there, and the connection waited for it in vain.
@@ -184,6 +192,18 @@ struct DiagCommand {
 
             throw failure
         }
+
+        throw DiagUnavailable(message: "program \(pid) ended before it answered", ended: true)
+    }
+
+    /// An answer without its last line, "end"; none where that is not there,
+    /// as the program ended before it had written all of it.
+    static fn whole(_ answer: String) -> String? {
+        guard answer == "end\n" || answer.hasSuffix("\nend\n") else {
+            return none
+        }
+
+        return String(answer.trimmingSuffix("end\n"))
     }
 
     /// The counters' "name value" lines, in the order the program gave them.

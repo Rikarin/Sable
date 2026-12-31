@@ -670,7 +670,11 @@ so it is held indirectly, and nothing is allocated on the heap for it.
 - The SIL inliner leaves unspecialized code alone: its opaque values are
   sized by its own metadata parameters. But an optimized build (`-O2`,
   `-O3`, `-Os`) first specializes it where the types are known (#297
-  stage 5, `Specialize` in compiler/src/SIL/Specialize.sb): a call passing
+  stage 5, `Specialize` in compiler/src/SIL/Specialize.sb). Two kinds of
+  call from code that knows the types reach it, since the lowering makes the
+  instance of any other: of a requirement with type parameters of its own
+  through an existential whose value is known or tested for (`GuessWitnesses`),
+  and recursion with a growing type that a test of the type ends. A call passing
   constant metadata and tables calls a copy of the function made for those
   types (`M.pick$specialized$Int`), with each opaque type the type it is,
   its views of a value the value, its metadata constants, a requirement
@@ -1351,7 +1355,9 @@ mutating method called on an `any Any` in a variable changes it.
 A public instance property is two members of the same name: its getter
 (`CallableKind.Getter`, `var x: Int { get }`, called on a value) and,
 where its setter is public too, its setter (`.Setter`, `var x: Int { set }`,
-given `newValue`), mutating for a value, not for an object;
+given `newValue`), mutating for a value, not for an object. The getter of a
+value's `lazy` property is mutating too: the first read makes what the value
+then keeps.
 `callable("x")` finds the getter and `callable("x", kind: .Setter)` the
 setter. An actor's `var` is read on the actor, so its getter waits, and is
 not written from outside (refused); a property isolated to the main actor
@@ -1507,6 +1513,16 @@ try plugin.unload()     // PluginError.InUse while any of its objects is alive
   registered, which its objects may need to be copied or destroyed, until an
   unload finds none. A rebuilt plugin is loaded again by its path,
   and its types are new ones.
+- *A start that panics* leaves no plugin, where the panic is caught
+  (`Task.catchingPanic`): the globals it had set are destroyed, what it
+  registered is forgotten and its code goes. An object of its own that is
+  alive then is one a frame the panic left held, and is leaked as that frame
+  is. Only where the start had begun a task or a thread, whose code it may
+  be, does it stay loaded, stopped.
+- *The program has its own tables.* Built with `--plugin-host` it has the
+  witness tables of its types for each protocol of its own modules, cast to in
+  its code or not, as a plugin may cast its values to any: what the plugin's
+  code would look up in its own tables would go with it.
 - *While other threads run.* The registries (runtime/objects.c) are read
   with no lock: a block of records is only added to past its count, and
   replaced whole where it grows or loses an image's, the old one freed once
@@ -3216,7 +3232,9 @@ bound.
   32 bits and IEEE floats of 32 and 64, plain or WAVE_FORMAT_EXTENSIBLE,
   other chunks passed over, a `data` chunk longer than the file (as a
   recorder leaves it) cut to what is there. `samples()` gives the integers
-  exactly, `floats()` any of them as floats; `WavFile.encode` writes either.
+  exactly, `floats()` any of them as floats; `WavFile.encode` writes either,
+  samples of other bits (12, 20) in the high bits of whole bytes, the count
+  that is valid written and read back.
 - **FLAC.** `FlacFile(parsing:)` reads STREAMINFO and `decode()` every frame:
   constant, verbatim, fixed and LPC subframes, Rice and Rice2 partitions with
   escapes, the three stereo decorrelations, wasted bits, fixed and variable
@@ -3237,7 +3255,7 @@ bound.
   allocation, PVQ, the inverse MDCT by a mixed-radix FFT, the post-filter),
   hybrid, the moves between them with redundant frames, and packets lost,
   concealed by pitch or noise. `OggOpusFile(parsing:)` reads Ogg pages
-  (RFC 3533, each CRC checked) and OpusHead (RFC 7845), and decodes at
+  (RFC 3533, each CRC checked, and none missing by their numbers) and OpusHead (RFC 7845), and decodes at
   48 kHz less the pre-skip, cut at the last granule position, at the output
   gain; one or two channels, the first logical stream. RFC 6716's twelve
   test vectors (tools/conformance/audio) decode with every packet's final
@@ -4231,13 +4249,16 @@ A `Tensor` owns its elements and is a value, copied on write.
   `t.withMutableView([...]) { ... }` or an array's
   `withTensorView(shape:) { ... }`, which give the view the elements and
   take them back, so nothing else reaches them while it writes (§2.3's
-  exclusivity) and nothing is copied.
+  exclusivity) and nothing is copied. The view is `@noncopy`: `a = b` of two
+  does not compile, and `a.assign(b.view)` copies the elements.
 - **NumPy's rules.** Broadcasting (shapes aligned at their last dimensions,
   each pair equal or one of them 1), basic indexing (`.At` drops the
   dimension, a negative place counts from the end, a slice's bounds are
   held to the dimension, `.NewAxis`), reductions along an axis with or
   without `keepingDimension`, `argmax` the first greatest, and `matmul`'s
-  vectors and stacks. `tools/conformance/tensors/numpy_cases.py` writes
+  vectors and stacks. A NaN is passed over by `min`, `max`, `argmin` and
+  `argmax`, of the whole and along an axis, unless there is nothing else:
+  NumPy's `nanmin` and `nanmax`, as an array's `min()` does. `tools/conformance/tensors/numpy_cases.py` writes
   `tests/lib/Sable.Math.Tensors/NumpyTests.sb` from what NumPy makes of each
   case; its output must be the file in the repository.
 - **matmul.** F32 and F64 matrices go by a kernel of vectors: a tile of four
@@ -5106,7 +5127,11 @@ a reference-counted runtime (#244):
   `counters uncounted`), `trace-start` (with a number, the threads' stacks as
   often as so many microseconds), `trace-take`, `trace-stop`, `heap`,
   `heap-retained` (and the objects that keep the most alive), `tasks` and
-  `threads` (every thread's stack). It is the standard runtime's (not the
+  `threads` (every thread's stack). The last line of each answer is `end`: one
+  without it was cut off as the program ended, and `sable diag` says so and
+  fails, where it would read as a program with nothing in it. A client that
+  has not sent its command, or takes nothing of its answer, for three seconds
+  is hung up on, as the next waits for it. The endpoint is the standard runtime's (not the
   minimal one's), and WASI has none: the program says so. `sable diag list`
   finds them by these names, with what the system says of each process
   (#4364). `sable diag counters <pid>` prints the counters (and `--refresh`): what is only counted while
@@ -8518,10 +8543,10 @@ became of the element is one rule (#6356):
   element of an array, a `Deque`, a `SmallVec` or a `SlabPool`, an optional's
   value, and what a `modify` closure is given.
 
-A `Tensor` whose elements were lent (`withMutableView`) keeps its shape and
-has no elements: reading one traps. A closure that throws comes back through
-the function that called it, so nothing is lost, and what it had changed is
-changed.
+A `Tensor` whose elements were lent (`withMutableView`), and an array lent as
+one (`withTensorView`), has them all, those the body had written changed. A
+closure that throws comes back through the function that called it, so nothing
+is lost, and what it had changed is changed.
 
 ## 6.7 Concurrency runtime
 
@@ -8529,8 +8554,9 @@ changed.
   a Chase–Lev deque per worker and priority band, a global injection
   queue, workers parked on a condition each, and one heap of timers that
   whichever worker looks for work serves. `SABLE_WORKERS` sets the size;
-  0 runs every task on the main thread, in a deterministic order. (See
-  docs/04, "Async, as implemented".)
+  0 runs every task on the main thread, in a deterministic order, and what is
+  no whole number from 0 to 4096 is said on standard error and leaves the
+  default. (See docs/04, "Async, as implemented".)
 - An I/O reactor — kqueue, epoll, an I/O completion port, or poll() for
   WASI preview 2's sockets — which the
   parked worker waits in until the earliest timer: a task waiting for a

@@ -760,7 +760,13 @@ extension Binder {
                 item.node.span,
                 "'\(item.specifierToken?.text ?? "")' holds an object without keeping it alive, so it captures a class instance; '\(name)' is '\(value.type.toDisplayString())'\(ClassBound.howToHold(objectType))"
             )
-            return none
+
+            // A name of the closure's own still, of which nothing more is
+            // said: as the one outside it is not optional, 'x?.' would be an
+            // error of its own.
+            let refused = LocalSymbol(name, containingSymbol, item.node, false)
+            refused.typeResolver = { ErrorTypeSymbol.instance }
+            return BoundCapture(item.node, refused, kind, BoundError(item.node))
         }
 
         let type = isWeak ? OptionalTypeSymbol(objectType) : objectType
@@ -828,13 +834,13 @@ extension Binder {
     /// gives, those whose parameters' labels are the ones written, one for
     /// one ('_' for a parameter with none). Still a group, which the place
     /// it is used in makes a value as it does a bare name's, or calls.
-    fn bindLabeledReference(_ syntax: LabeledReferenceExpressionSyntax) -> BoundExpression {
+    fn bindLabeledReference(_ syntax: LabeledReferenceExpressionSyntax, _ expectedType: TypeSymbol? = none) -> BoundExpression {
         var written: String[] = []
         for label in syntax.labels {
             written.append(label.nameToken.name)
         }
 
-        let named = bindExpression(syntax.expression)
+        let named = bindExpression(syntax.expression, expectedType: ImplicitMemberAccessExpressionSyntax.cast(syntax.expression.node) == none ? none : expectedType)
         if named is BoundError {
             return named
         }
@@ -945,6 +951,14 @@ extension Binder {
         if let opened = group.receiver as? BoundConversion, opened.conversionKind == .Open {
             error(.ERR_NotAValue, group.syntax.span, "'\(group.candidates[0].name)' of a type known only at run time is not a value: call it here, or in a closure")
             return BoundError(group.syntax, [opened])
+        }
+
+        // A case that carries values, where no function is wanted: said to be
+        // one by its labels, 'Shape.Rect(width:height:)', or left without them.
+        if group.candidates.count == 1, group.candidates[0].isCase, !(Binder.expand(expected) is FunctionTypeSymbol), LabeledReferenceExpressionSyntax.cast(group.syntax) == none {
+            let only = group.candidates[0]
+            error(.ERR_WrongPayloadCount, group.syntax.span, "'\(only.name)' carries \(only.parameters.count) value(s), so it needs them here")
+            return BoundError(group.syntax)
         }
 
         // 'f<300>': the instance written, as a call of it is (#6044).
@@ -1146,9 +1160,74 @@ extension Binder {
         // 'a?.save' is there only where 'a' is, as 'a?.count' is (#1661).
         let type = takenAs(function, substitution, Binder.expand(expected) as? FunctionTypeSymbol)
         noteExpressionOnly(function)
+        if function.isCase {
+            return makingClosure(group.syntax, function, type)
+        }
+
         let reference = BoundFunctionReference(group.syntax, group.isOptionalChain ? OptionalTypeSymbol(type) : type, through, function)
         reference.substitution = substitution
         return reference
+    }
+
+    /// A union's case that carries values as the function that makes it, a
+    /// static one of its union: 'Shape.Circle' of 'Circle(radius: Int)' is
+    /// 'fn Circle(radius: Int) -> Shape'.
+    static fn caseAsFunction(_ syntax: SyntaxNode, _ type: TypeSymbol, _ unionCase: UnionCaseSymbol) -> BoundFunctionGroup {
+        let owner = (type as? NamedTypeSymbol) ?? unionCase.containingSymbol as! NamedTypeSymbol
+        let function = FunctionSymbol(unionCase.name, owner.originalDefinition, none, unionCase.declaredAccessibility, .Ordinary)
+        function.madeCase = unionCase
+        function.parameters = unionCase.payload
+        let made = TypeBinder.ownConstruction(owner.originalDefinition)
+        return Binder.asCase(syntax, function, made, owner.typeArguments.isEmpty ? .empty : .forType(owner))
+    }
+
+    /// 'Int?.Some' as the function that wraps an Int, and 'Optional.Some' as
+    /// the one that wraps whatever the function type wanted takes.
+    fn someAsFunction(_ syntax: SyntaxNode, _ type: TypeSymbol) -> BoundFunctionGroup {
+        let wrapped = core.optional.typeParameters[0]
+        let function = FunctionSymbol("Some", core.optional, none, .Public, .Ordinary)
+        let value = ParameterSymbol("value", none, function, none, 0)
+        value.typeResolver = { wrapped }
+        function.parameters = [value]
+        let known = (type as? OptionalTypeSymbol).map { TypeSubstitution([wrapped: $0.underlyingType]) }
+        return Binder.asCase(syntax, function, OptionalTypeSymbol(wrapped), known ?? .empty)
+    }
+
+    static fn asCase(_ syntax: SyntaxNode, _ function: FunctionSymbol, _ made: TypeSymbol, _ substitution: TypeSubstitution) -> BoundFunctionGroup {
+        function.isCase = true
+        function.isStatic = true
+        function.returnTypeResolver = { made }
+        let group = BoundFunctionGroup(syntax, none, [function])
+        group.substitution = substitution
+        return group
+    }
+
+    /// A case taken as a value of a function type: the closure that makes it,
+    /// '{ Shape.Circle(radius: $0) }'.
+    fn makingClosure(_ syntax: SyntaxNode, _ function: FunctionSymbol, _ type: FunctionTypeSymbol) -> BoundClosure {
+        let code = FunctionSymbol("", containingSymbol, syntax, .Private, .Ordinary)
+        code.returnTypeResolver = { type.returnType }
+        var parameters: ParameterSymbol[] = []
+        for i in 0..<type.parameterTypes.count {
+            let parameter = ParameterSymbol("$\(i)", none, code, none, i)
+            parameter.modifier = type.modifier(i)
+            parameter.isEscaping = type.isEscaping(i)
+            parameter.isSendable = type.isSendable(i)
+            let parameterType = type.parameterTypes[i]
+            parameter.typeResolver = { parameterType }
+            parameters.append(parameter)
+        }
+
+        code.parameters = parameters
+        let given = parameters.map { Binder.handedOn($0, syntax) }
+        var made: BoundExpression = BoundConversion(syntax, type.returnType, given[0], .OptionalWrap)
+        if let unionCase = function.madeCase {
+            made = BoundUnionCaseConstruction(syntax, type.returnType, unionCase, given)
+        }
+
+        let closure = BoundClosure(syntax, type, code, [], BoundBlock(syntax, [], [BoundReturn(syntax, made)]))
+        closure.madeCase = function.madeCase
+        return closure
     }
 
     /// Whether a function taken as a value can have the type arguments
@@ -1180,8 +1259,8 @@ extension Binder {
             return false
         }
 
-        if let refusal = compilation.typeBinder.predicateRefusal(function, given) {
-            error(.ERR_ConstGenericPredicateFails, span, refusal)
+        if let refusal = compilation.typeBinder.instanceRefusal(function, given) {
+            error(refusal.code, span, refusal.why)
             return false
         }
 

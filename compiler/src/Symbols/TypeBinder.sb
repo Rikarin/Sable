@@ -144,15 +144,27 @@ public final class TypeBinder {
     /// else. Binding one signature can add more work, so both are drained by
     /// index, and the cursors persist so a second call does not repeat the
     /// diagnostics.
-    public fn forceAll() {
+    ///
+    /// It binds no body but where a signature needs one. Once 'isStopped'
+    /// says so, which it is asked before each, it returns with the rest
+    /// deferred still: what a compilation nobody waits for any more does.
+    public fn forceAll(until isStopped: () -> Bool = { false }) {
         while forced < forcers.count || forcedLate < late.count {
             while forced < forcers.count {
+                if isStopped() {
+                    return
+                }
+
                 let force = forcers[forced]
                 forced += 1
                 force.run()
             }
 
             if forcedLate < late.count {
+                if isStopped() {
+                    return
+                }
+
                 let force = late[forcedLate]
                 forcedLate += 1
                 force.run()
@@ -849,6 +861,17 @@ public final class TypeBinder {
                 return bound
             }
 
+            // 'Atomic(0)': no code is bound to say what its 'T' is.
+            if let initializer = declaration.declarator.initializer, let named = self.genericCalled(initializer.value, field, scope) {
+                return self.errorIn(
+                    declaration.node,
+                    .ERR_TypeNotFound,
+                    declaration.declarator.node.span,
+                    "'\(field.name)' needs a type annotation, or the type arguments of '\(named)' written, '\(named)<…>(…)': "
+                    + "what they are is not worked out from the call's arguments here"
+                )
+            }
+
             return self.errorIn(
                 declaration.node,
                 .ERR_TypeNotFound,
@@ -1007,6 +1030,18 @@ public final class TypeBinder {
         }
 
         return none
+    }
+
+    /// The name of the generic type a value calls with no type arguments
+    /// written, 'Atomic(0)'; none for any other value.
+    fn genericCalled(_ value: ExpressionSyntax, _ context: Symbol, _ scope: FileScope?) -> String? {
+        guard let invocation = InvocationExpressionSyntax.cast(value.node), let callee = IdentifierNameSyntax.cast(invocation.expression.node) else {
+            return none
+        }
+
+        let found = lookup(callee.identifier.name, context, scope, callee.node.span)
+        let isGeneric = (found as? NamedTypeSymbol)?.isGenericDefinition ?? !((found as? AliasSymbol)?.typeParameters.isEmpty ?? true)
+        return isGeneric ? callee.identifier.name : none
     }
 
     /// The type of two literals together, of one array or one sum: a
@@ -1864,6 +1899,8 @@ public final class TypeBinder {
                             "a const-generic predicate is made of the value generic parameters (\(valueNames.sorted().joined(separator: ", "))), "
                             + "whole numbers, 'true', 'false' and operators, and '\(part.node.text.trimmed())' is none of those"
                         )
+                    } else if let (part, why) = TypeBinder.mistypedPart(predicate.expression, truth: true, "a const-generic predicate is true or false") {
+                        diagnosticBag.error(.ERR_ConstGenericPredicate, part.node.span, why)
                     } else if let bound = ValuePredicate.bind(predicate.expression) {
                         declaring.valuePredicates.append(bound)
                     } else {
@@ -2128,7 +2165,8 @@ public final class TypeBinder {
             }
 
             for constraint in parameter.constraints where !open.contains(where: { TypeSubstitution.mentions(constraint, $0) }) {
-                if Conversions.conforms(argument, substitution.apply(constraint), equivalence) {
+                let applied = substitution.apply(constraint)
+                if Conversions.isHeld(argument, to: constraint, given: applied, equivalence) && Conversions.conforms(argument, applied, equivalence) {
                     continue
                 }
 
@@ -2199,8 +2237,15 @@ public final class TypeBinder {
             diagnosticBag.error(.ERR_ConstGenericPredicateFails, span, each)
         }
 
-        if unmet.isEmpty, let refusal = predicateRefusal(definition, substitution) {
-            diagnosticBag.error(.ERR_ConstGenericPredicateFails, span, refusal)
+        // And an '@inline_layout' struct's fields, as they are here.
+        let made = definition.isInlineLayout ? substitution.apply(Compilation.selfOf(definition)) as? NamedTypeSymbol : none
+        if let refusal = made.flatMap({ LayoutChecker.unplacedField(of: $0) }) {
+            diagnosticBag.error(.ERR_InlineLayoutField, span, refusal)
+            return
+        }
+
+        if unmet.isEmpty, let refusal = instanceRefusal(definition, substitution) {
+            diagnosticBag.error(refusal.code, span, refusal.why)
         }
 
         for requirement in definition.sameTypeRequirements {
@@ -2220,7 +2265,8 @@ public final class TypeBinder {
 
         for requirement in definition.conformanceRequirements {
             let subjectType = substitution.apply(requirement.subject)
-            if Conversions.conforms(subjectType, substitution.apply(requirement.constraint), equivalence) {
+            let applied = substitution.apply(requirement.constraint)
+            if Conversions.isHeld(subjectType, to: requirement.constraint, given: applied, equivalence) && Conversions.conforms(subjectType, applied, equivalence) {
                 continue
             }
 
@@ -4167,6 +4213,53 @@ public final class TypeBinder {
         return expression
     }
 
+    /// The first part of a const-generic predicate, all of which can be
+    /// evaluated, that is a number where something true or false is taken,
+    /// 'truth', or the other way round, and what is wrong with it: 'asked' is
+    /// what takes it. None where each part is what its operator takes.
+    static fn mistypedPart(_ expression: ExpressionSyntax, truth: Bool, _ asked: String) -> (part: ExpressionSyntax, why: String)? {
+        let written = Binder.unparenthesized(expression)
+        if TypeBinder.isTruth(written) != truth {
+            let text = "'\(written.node.text.trimmed())'"
+            return (part: written, why: truth ? "\(asked), and \(text) is a number: compare it with one, as in '\(written.node.text.trimmed()) > 0'" : "\(asked), and \(text) is true or false")
+        }
+
+        if let unary = PrefixUnaryExpressionSyntax.cast(written.node) {
+            return TypeBinder.mistypedPart(unary.operand, truth: truth, truth ? "'!' takes what is true or false" : "'-' takes a number")
+        }
+
+        guard let binary = BinaryExpressionSyntax.cast(written.node) else {
+            return none
+        }
+
+        let kind = binary.operatorToken.kind
+        let isLogical = kind == SableKind.AmpersandAmpersandToken.raw || kind == SableKind.PipePipeToken.raw
+        let isEquality = kind == SableKind.EqualsEqualsToken.raw || kind == SableKind.BangEqualsToken.raw
+        let ofTruths = isLogical || isEquality && TypeBinder.isTruth(binary.left)
+        let takes = "'\(binary.operatorToken.text)' takes \(isEquality ? "two of one kind" : ofTruths ? "what is true or false" : "numbers")"
+        return TypeBinder.mistypedPart(binary.left, truth: ofTruths, takes) ?? TypeBinder.mistypedPart(binary.right, truth: ofTruths, takes)
+    }
+
+    /// Whether a part of a const-generic predicate is true or false, by its
+    /// operator, and no number.
+    static fn isTruth(_ expression: ExpressionSyntax) -> Bool {
+        let node = Binder.unparenthesized(expression).node
+        if let literal = LiteralExpressionSyntax.cast(node) {
+            return literal.token.kind != SableKind.IntegerLiteralToken.raw
+        }
+
+        if let unary = PrefixUnaryExpressionSyntax.cast(node) {
+            return unary.operatorToken.kind == SableKind.BangToken.raw
+        }
+
+        guard let binary = BinaryExpressionSyntax.cast(node) else {
+            return false
+        }
+
+        let numeric: SableKind[] = [.PlusToken, .MinusToken, .StarToken, .SlashToken, .PercentToken]
+        return !numeric.contains(where: { $0.raw == binary.operatorToken.kind })
+    }
+
     /// What a const-generic predicate may join its parts with.
     static fn isPredicateOperator(_ kind: U16) -> Bool {
         let operators: SableKind[] = [
@@ -4231,10 +4324,13 @@ public final class TypeBinder {
 
         let text = written.node.text
         if let known = value {
+            let given = text == "\(known)" ? "this is" : "'\(text)' is"
             diagnosticBag.error(
                 .ERR_ArrayCapacity,
                 written.node.span,
-                "an inline array's size or capacity is a whole number above zero, and '\(text)' is \(known)"
+                known > 0
+                ? "an inline array holds at most \(I32.max) elements, and \(given) \(known): an array on the heap, 'T[]', holds more"
+                : "an inline array's size or capacity is a whole number above zero, and \(given) \(known)"
             )
         } else {
             diagnosticBag.error(

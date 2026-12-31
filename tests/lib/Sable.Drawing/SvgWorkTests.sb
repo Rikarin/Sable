@@ -230,3 +230,96 @@ fn aSinkOfVectorsIsGivenAnImageAsItIs() {
     svg("<image id='a' href='\(url)' width='5' height='5'/><use href='#a'/>").render(into: &sink)
     expect(sink.images.count == 2 && sink.images.allSatisfy { $0[1, 1] == half })
 }
+
+/// A sink that counts the steps of the paths it is asked to fill or stroke.
+struct StepCounter: DrawingSink {
+    var paths: Int = 0
+    var steps: Int = 0
+
+    mutating fn pushTransform(_ transform: Matrix3x2) { }
+    mutating fn popTransform() { }
+    mutating fn pushClip(_ path: Path2D, rule: FillRule) { }
+    mutating fn popClip() { }
+    mutating fn pushLayer(opacity: F32, blend: BlendMode) { }
+    mutating fn popLayer() { }
+    mutating fn pushMask(_ kind: MaskKind) { }
+    mutating fn beginMaskedContent() { }
+    mutating fn popMask() { }
+
+    mutating fn fill(_ path: Path2D, with paint: Paint, rule: FillRule) {
+        paths += 1
+        steps += path.elements.count
+    }
+
+    mutating fn stroke(_ path: Path2D, _ stroke: Stroke, with paint: Paint) {
+        paths += 1
+        steps += path.elements.count
+    }
+
+    mutating fn drawImage(_ image: Image<Rgba8>, in rect: RectF, filter: SamplingFilter) { }
+    mutating fn drawGlyphs(_ run: GlyphRun, with paint: Paint) { }
+}
+
+@test(arguments: ["path", "polygon", "clip"])
+fn whatAPathHoldsCountsEachTimeItIsDrawn(_ kind: String) {
+    // 100 paths of 10,000 lines, each of some 40,000 bytes, which are 312
+    // elements, so 4 of them are drawn before the limit of 1,000.
+    let points = (0..<5000).map { "\($0 % 10) \($0 % 7) " }.joined().repeated(2)
+    let shape = kind == "polygon" ? "<polygon points='\(points)'/>" : "<path d='M\(points)'/>"
+    var body = "<defs>\(tens(shape, 3))</defs><use href='#g2'/>"
+    if kind == "clip" {
+        body = "<clipPath id='c'>\(shape)<rect width='1' height='1'/></clipPath>" + "<rect clip-path='url(#c)' width='9' height='9'/>".repeated(100)
+    }
+
+    var sink = StepCounter()
+    svg(body).render(into: &sink, options: limited(1000))
+    expect(sink.steps >= 10000 && sink.steps < 60000, "\(sink.paths) paths of \(sink.steps) steps")
+
+    // Drawn once, one of ten times as many elements is drawn whole.
+    var once = StepCounter()
+    svg("<path d='M\(points.repeated(10))'/>").render(into: &once, options: limited(1000))
+    expect(once.steps >= 100000 / 2)
+}
+
+@test
+fn aGradientOfManyStopsCountsForEachShapeItPaints() {
+    let stops = "<stop/>".repeated(12800)
+    var sink = FillCounter()
+    svg("<linearGradient id='g'>\(stops)</linearGradient>" + "<rect width='2' height='2' fill='url(#g)' opacity='.5'/>".repeated(100)).render(into: &sink, options: limited(1010))
+    expect(sink.fills == 10, "\(sink.fills)")
+}
+
+@test
+fn theSearchForCirclesIsBoundedInADocumentAndThoseInItTogether() {
+    // Twenty documents, each with a mask over 10^6 uses.
+    let head = "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>"
+    let body = (0..<20).map { k in
+        let inner = "\(head)<title>\(k)</title><mask id='m'>\(tens("<rect width='9' height='9'/>", 7))</mask></svg>"
+        return "<image href='data:image/svg+xml;base64,\(Base64.encode(inner.utf8Bytes()))'/>"
+    }.joined()
+
+    let document = svg(body)
+
+    fn made(_ limit: Int) -> Int {
+        var sink = FillCounter()
+        let before = MemoryStatistics.current().allocations
+        document.render(into: &sink, options: limited(limit))
+        return MemoryStatistics.current().allocations - before
+    }
+
+    // Each use searched makes an object or two: some 20,000 for each document
+    // were the limit each one's own.
+    let least = made(100)
+    let more = made(20000) - least
+    expect(more > 5000 && more < 100000, "\(more) objects beyond \(least)")
+}
+
+@test
+fn aMarkerIsOnEachVertexOfAPathOfManySubpaths() {
+    // After a close with no move, a subpath starts where the last did: at
+    // (2, 2), to where the end marker of a closed path is turned.
+    let marker = "<marker id='m' markerWidth='2' markerHeight='1' orient='auto' markerUnits='userSpaceOnUse'><rect width='2' height='1' fill='lime'/></marker>"
+    let image = svg("\(marker)<path fill='none' marker-end='url(#m)' d='M9 9H10M2 2H12V12zH2V12z'/>").rasterize()
+    // Up from (2, 2), the way it came: right of the line, two long.
+    expect(image[2, 1].g == 255 && image[2, 0].g == 255 && image[2, 2].a == 0 && image[9, 8].a == 0, "\(image[2, 1]), \(image[2, 2])")
+}

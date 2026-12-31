@@ -169,6 +169,10 @@ static int32_t images_held(void) {
     return __atomic_load_n(&images_thread, __ATOMIC_RELAXED) == current_thread() ? images_depth : 0;
 }
 
+// The plugins whose start a trap that was caught left (plugins.c): those
+// loaded in more images than so many, stopped, and let go where they can be.
+static void plugins_abandon(int32_t held);
+
 static void images_take(void) {
     if (images_held() == 0) {
         spin_lock(&images_lock);
@@ -1246,24 +1250,6 @@ bool sable_conforms(const void *object, const SableProtocol *protocol) {
     return metadata != NULL && type_conforms(SABLE_AT(metadata->type), protocol);
 }
 
-// The field of the object's type that holds 'target' at 'object', or null:
-// what names the edges of a reported reference cycle. Its superclasses'
-// fields are the class's own, at the same offsets.
-static const SableField *field_holding(const SableMetadata *type, const void *object, const void *target) {
-    if (type == NULL || SABLE_AT(type->type) == NULL) {
-        return NULL;
-    }
-
-    for (int64_t i = 0; i < SABLE_AT(type->type)->field_count; i++) {
-        const SableField *field = &type_fields(SABLE_AT(type->type))[i];
-        if (field->kind == SABLE_FIELD_STRONG && *(const void *const *)((const char *)object + field->offset) == target) {
-            return field;
-        }
-    }
-
-    return NULL;
-}
-
 // The header of docs/06 §6.2: metadata (null in a string literal, which never
 // goes: nothing asks), the strong count, and a word of
 // flags in its low byte with the unowned count above them.
@@ -1508,6 +1494,8 @@ static int64_t slabs_held, slabs_most, slabs_returned;
 
 // Writes the counts of a coverage build (coverage.c, after this file).
 static void coverage_write(void);
+// And a profiled one's (profile.c).
+static void profile_write(void);
 
 // Says that standard output lost what was written to it, and ends the
 // program so (io.c, after this file); returns where it did not.
@@ -1528,6 +1516,7 @@ SABLE_AT_EXIT(sable_report) {
 
     // After the globals' deinits, which run measured code too (#776).
     coverage_write();
+    profile_write();
 
     trap_hook_forget();
     forget_immortal_reach();

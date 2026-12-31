@@ -142,8 +142,11 @@ def merged(lines, signal):
 # the detailed text follows it: in the releases of 0.115, as an entry of its
 # own ("<timestamp> info ResourceSpans #0", its other lines not timestamped,
 # the last ending in the exporter's fields); in older ones, lines not
-# timestamped after the first. The times the sample cannot choose are made 0.
+# timestamped after the first. The signals are sent at the same time, so in 0.115
+# another's lines may be between a signal's head and its text: the text is known
+# by how it begins. The times the sample cannot choose are made 0.
 DEBUG_HEADS = {"traces": "Traces", "metrics": "Metrics", "logs": "Logs"}
+DEBUG_TEXTS = {"traces": "ResourceSpans #", "metrics": "ResourceMetrics #", "logs": "ResourceLog #"}
 TIMESTAMPED = re.compile(r"^\d{4}-\d\d-\d\dT")
 FIELDS = re.compile(r"\t\{\"kind\": .*\}$")
 
@@ -151,17 +154,14 @@ FIELDS = re.compile(r"\t\{\"kind\": .*\}$")
 def debug_text(log, signal):
     kept = []
     taking = False
-    headed = False
     for line in log.splitlines():
         if TIMESTAMPED.match(line):
             fields = line.split("\t")
-            if headed and len(fields) > 2 and fields[2].startswith("Resource"):
-                taking, headed = True, False
-                line = "\t".join(fields[2:])
-            else:
-                headed = len(fields) > 2 and fields[2] == DEBUG_HEADS[signal]
-                taking = headed
+            said = fields[2] if len(fields) > 2 else ""
+            taking = said == DEBUG_HEADS[signal] or said.startswith(DEBUG_TEXTS[signal])
+            if not said.startswith(DEBUG_TEXTS[signal]):
                 continue
+            line = "\t".join(fields[2:])
         if taking:
             line = FIELDS.sub("", line)
             line = re.sub(r"^(\s*(StartTimestamp|ObservedTimestamp): ).*$", r"\g<1>0", line)

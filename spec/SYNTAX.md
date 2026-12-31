@@ -135,12 +135,19 @@ internal fn c() { }  // visible within the module  — DEFAULT
 private fn d() { }   // visible within the enclosing declaration (and its extensions in-module)
 ```
 
+A workspace is the packages one `workspace.sb` has as its `members`. A package
+that no workspace has is one by itself, wherever a program takes it from: a
+dependency by `.path(...)` that is no member with the program sees none of its
+`package` declarations, and shows it none, as one from a registry does.
+
 One before `extension` is what each member that has none of its own is (§11).
 
 With `(set)` after it, a level is the one a property or a subscript is set at,
 beside the level it is read at: `public private(set) var count = 0` is read
 everywhere and set where a `private` one is seen. Each of the four may be
-written so: `public package(set)`, `public internal(set)`.
+written so: `public package(set)`, `public internal(set)`. One wider than the
+level it is read at is an error (S1016): who may not read a property cannot
+set it. The same level again says nothing more, and may be written.
 
 At the top level the enclosing declaration is the file: a `private` one is seen
 only there. Its name is still the module's, which its symbols, its interface
@@ -795,6 +802,12 @@ the type parameter of a function or of a nested type hides one of its name that
 is declared around it: in `struct Outer<T> { struct In<T> { let v: T } }`, the
 `v` of an `Outer<Int>.In<String>` is a `String`.
 
+The body of a nested type sees the static properties and functions of the types
+around it by their names alone, as its nested types and constants are: its own
+members first, then those of the nearest type outward, then what the module
+declares. An instance member of a type around is no name there, as there is no
+instance of it.
+
 A type declared in a body may use the type parameters of the functions around
 it and of the type or the extension they are members of, as a type nested in a
 generic one does: `struct Pair { var a: T, var b: T }` in a `fn f<T>` is a
@@ -1179,7 +1192,7 @@ public open class Document: Node, Equatable {
   may be left to it: one that never calls `super.init` has that `init()`
   called for it, before the body begins.
 - A `let` field gets its value in the initializer once on every path, by `=` or
-  as an `out` argument, `fill(out size)`, and is no `inout` argument there or
+  as an `out` argument, `fill(out size)` or `fill(out self.size)`, and is no `inout` argument there or
   anywhere (S3010), as that reads and changes one it has.
 - The order is the fields, then `super.init(…)`, then the rest. Each of the
   class's own fields without an initial value is set before `super.init(…)`
@@ -1426,7 +1439,10 @@ fn feed<S: Sink<Int> & Sink<String>>(_ s: S) {
 One that fits every instance alike, as `flush` does, is ambiguous (S3008):
 the value converted to one of them, `s as any Sink<Int>`, says which. A static
 member or an initializer that does is reached through a type parameter held to
-one of them, `T: Sink<Int>`.
+one of them, `T: Sink<Int>`. A property whose type is not the same in each is
+that of the one whose type the context asks for: with a `var last: T { get }` in
+`Sink<T>`, `let n: Int = s.last` reads the `Sink<Int>`'s, and `let n = s.last`
+is ambiguous.
 
 So is a method or a property that the extensions of two protocols both give,
 neither of which refines the other: the order a type or a constraint lists them
@@ -1458,7 +1474,15 @@ public union Shape {
 
 let s = Shape.Circle(radius: 2.0)
 let t: Shape = .Rect(width: 3, height: 4)      // leading-dot inference
+let circles = [1.0, 2.0].map(Shape.Circle)     // a case as the function that makes it
 ```
+
+A case with values, named without them, is the function that makes it, of its
+values to the union: `Shape.Rect` is a `(F64, F64) -> Shape`, and with its
+labels written, `Shape.Rect(width:height:)`, as a function's are. So where a
+function type is wanted `.Circle` is a case of what that function gives, and
+`Int?.Some` or `.Some` the function that wraps a value. Named so where no
+function type is wanted, nor its labels written, it is S6002.
 
 ### Variant-sized unions
 
@@ -1750,6 +1774,15 @@ several it meets the one that asks more; where neither does it is ambiguous
 (S3008). Two properties of one name under the same condition, or one beside a
 property that has none, are S2000.
 
+A type's own method hides one that a protocol's extension, or its superclass,
+gives by the same name and labels, and a call means the type's own. It hides
+none with a parameter of a type that its own is never the same as: beside
+`fn view(_ d: Dog)` those that take an `Int[]`, an `Int?` or a `Box<Dog>` are
+there to call too, and beside `fn view(_ b: Box<Cat>)` the one that takes a
+`Box<Dog>`. One that may be the same, a `T` or a `Box<T>` beside a `Box<Dog>`,
+is hidden, and so is one where either parameter takes values of many types: an
+`any P`, a union or a function.
+
 ### What a file sees of them
 
 A member an extension gives a type is seen in a file where the extension is in
@@ -1871,8 +1904,12 @@ extension<Element, N: Int> Element[N] {
   as an object has, and has an `ObjectIdentity`, the object's identity as a
   `Hashable` value (#578). An `any Delegate`, of a protocol limited to
   classes, can be held `weak` or `unowned` too: its object is, and makes an
-  `any Delegate` again when it is read. Of a protocol that is not limited so it
-  cannot (S3055, S3056).
+  `any Delegate` again when it is read. That object is what `===` compares, so
+  `listeners.firstIndex(where: { $0 === listener })` finds one in an
+  `(any Delegate)[]`; it is an `AnyObject` where one is wanted, as an object is,
+  and has an `ObjectIdentity`. So of an `(any Delegate)?`, and `none` is
+  identical to `none` alone. Of a protocol that is not limited so it
+  cannot (S3055, S3056, S3009).
 - It may conform the arrays to protocols, `extension<Element: Debug>
   Element[:]: Debug`, and conforms them where its element meets its
   constraints. So every kind of array, and a slice, is Equatable, Hashable and
@@ -1970,6 +2007,11 @@ fn zip<A, B, S1, S2>(_ a: S1, _ b: S2) -> some Sequence<(A, B)>
   Of one that says so, `extension Box where T: Copyable`, and a method's
   `fn copy() -> T where T: Copyable`, give members to the instances whose
   argument is not `@noncopy`; a use on another is an error (S3023, S3007).
+- A type parameter may be constrained to another, `T: U`: T is U, or a class
+  that derives from it. A `T` is then a `U` where one is wanted, as a class is
+  its superclass, and an object where `U` is one, for `===`, `weak` and an
+  `ObjectIdentity`. A call or a type that gives them two type parameters of the
+  code around needs those constrained so there (S3007, S3023).
 - A `where` item is a constraint where a type is followed by `:`, or by `==`
   and a type that ends the item; anything else is a predicate over value
   parameters: `where N == 4`, `where N == M * 2`, `where (N == 0) || N > 8`.
@@ -2533,6 +2575,7 @@ case (0, _)                    // tuple with wildcard
 case .Circle(let r)            // union case with payload
 case .Rect(width: let w, _)    // union case, by label
 case Box<Int>.Full(let n)      // ... of a type named, a generic one too
+case Color.Red                 // ... of the value an optional or a union holds
 case Point { x: 0, y: let y }  // record pattern
 case let s as String           // type test with binding
 case is Drawable               // type test
@@ -2544,6 +2587,11 @@ case "a" | "b" | "c"           // string alternatives
 case crc32Kind                 // a value in scope, compared with '=='
 case (crc32Kind, let rest)     // ... anywhere a pattern goes
 ```
+
+A case with its type before it matches what a value of an optional or of a
+structural union holds, as `let c as Color` does: `case Color.Red` takes a
+`Color?` and a `Color | Int` that hold a `Red`, and counts as that value where a
+match is checked for what it leaves out.
 
 A label in a union case's pattern is the one its payload has at that place, or
 is left out: `case .Rect(height: let h, width: let w)` is an error (S2002), as
@@ -3191,7 +3239,8 @@ B>() where R == (Int, A, B)` the second is called, of String and Bool.
 Written as an operator's operand, a leading dot names a member of the type the
 operator takes there beside the other operand: `deadline + .seconds(2)` and
 `deadline += .seconds(2)` add a Duration to an Instant, and `color == .Red`
-compares two of one type. Where the operator takes several types there, it is
+compares two of one type. So it does behind a prefix `-`, `+` or `~`, which
+gives what it takes: `deadline + -.seconds(2)`. Where the operator takes several types there, it is
 the one with such a member; where none has it, the error names them (S2002),
 and where more than one has it, the type has to be written (S3008).
 
@@ -3295,8 +3344,11 @@ operand of `-`, `+` or `~` the operator's. With no context they are `Int` and
 takes nothing from the count: `1 << n` is of the type the context asks for, or
 else an `Int`, whatever integer `n` is. An array literal's literals take the element type its context asks for,
 or else the type of its other elements: `[0x54, 0x5A, version]` with
-`version: U8` is a `U8` array. A dictionary literal's keys do so among
-themselves, and its values among theirs. Where every element is numbers written
+`version: U8` is a `U8` array. An empty literal among them, which has no type
+of its own, does so too, wherever it is written: `[[], [1]]` is an `Int[][]`.
+A dictionary literal's keys do so among
+themselves, and its values among theirs: `["a": [], "b": [1]]` is a
+`[String: Int[]]`. Where every element is numbers written
 out, they are `F64` if any is a float, in whatever order: `[1, 2.5]` is an
 `F64[]`, `["a": 1, "b": 2.5]` a `[String: F64]` and `[1: "a", 2.5: "b"]` an
 `[F64: String]`. It is so, too, of numbers inside an element that is itself a
@@ -3522,9 +3574,12 @@ where nothing does.
 An argument whose type its parameter decides, a closure or an implicit member,
 fits only a parameter of its shape when overloads are chosen: `pick(.Fast)`
 is `pick(_: Mode)` and `pick { .Fast }` is `pick(_: () -> Mode)`, since a
-function type has no members to name with a dot, and a closure is no enum.
+function type has no members to name with a dot but the cases with values that
+it makes (§9), and a closure is no enum.
 Of overloads whose types could, an implicit member means the one whose type
-has a member of its name.
+has a member of its name. The values a `match` or an `if` gives as an argument
+are typed by the parameter too, each of them, as those of a `let` with its type
+written are.
 
 ### Braces: record literal, trailing closure, or body
 
@@ -3762,7 +3817,12 @@ leave as `throw` does: `case .Some(let r) => return r` is `=> { return r }`.
   `try each(xs) { try body($0) }`, and `throw` on the error a `catch` was given
   by a `do` where nothing else that threw is left for it. An error of the
   function's own it catches itself: one that a `catch` of the `do` takes for
-  certain, by its type, does not leave. `rethrows(E)`
+  certain, by its type, does not leave. What a call of it throws is what the
+  closures it is given throw, and nothing of what the parameters could: over
+  parameters that throw `any Fault` and `B`, one given a closure that throws `B`
+  and one that throws nothing throws `B`. An error type beside a protocol it
+  conforms to stays in the union, `B | any Fault`: a `B` is thrown as the `B`,
+  and any other `Fault` as the `any Fault`. `rethrows(E)`
   throws E as well: a Sequence algorithm is `rethrows(Failure)`, throwing what
   its closures throw and what going through the sequence throws, so over an
   array with closures that cannot throw it needs no `try`.
@@ -4666,7 +4726,10 @@ name of Sable's runtime or, in a program rather than a library, `main`
 same way — an integer type (`I128` and `U128` are clang's `__int128`), `F32`,
 `F64`, `Bool`, a `RawPtr`, a `@flags`
 enum (the integer it is), or a struct of those, which is passed as the
-platform's C passes the struct of the same fields (S3224). An inline array
+platform's C passes the struct of the same fields (S3224). An `@extern` function
+that does not return, as C's `exit` and `abort`, gives `Never`: nothing after a
+call of it runs, and should C return all the same, the program traps there. An
+inline array
 in a struct (C's `float color[4]`, `CFloat[4]`) is C's array there, and is
 passed as its elements: four floats are a homogeneous aggregate on arm64, two
 SSE eightbytes on x86-64. A union is bound as a struct of storage as large and

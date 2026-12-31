@@ -96,31 +96,37 @@ static void profile_write_one(const SableProfile *profile) {
         }
     }
 
-    fclose(file);
+    bool written = !ferror(file);
+    if (fclose(file) == 0 && written) {
+        return;
+    }
+
+    // What there is of it could be read as a whole one: emptied, which
+    // '--profile-use' says is none.
+    fprintf(stderr, "sable: cannot write the profile '%s'\n", path);
+    file = open_file(path, "wb");
+    if (file != NULL) {
+        fclose(file);
+    }
 }
 
+// Called wherever the program ends, as coverage_write is. Under the lock to
+// the end: another thread that ends the program too waits for the file.
 static void profile_write(void) {
     spin_lock(&profiles_lock);
     SableProfile *all = profiles;
     profiles = NULL;
-    spin_unlock(&profiles_lock);
     for (SableProfile *profile = all; profile != NULL; profile = profile->next) {
         profile_write_one(profile);
     }
+
+    spin_unlock(&profiles_lock);
 }
 
 void sable_profile_count(SableProfile *profile, int64_t index, void *target) {
     if (__builtin_expect(__atomic_load_n(&profile->registered, __ATOMIC_ACQUIRE) == 0, 0)) {
         spin_lock(&profiles_lock);
         if (profile->registered == 0) {
-            if (profiles == NULL) {
-                static bool written;
-                if (!written) {
-                    written = true;
-                    atexit(profile_write);
-                }
-            }
-
             profile->next = profiles;
             profiles = profile;
             __atomic_store_n(&profile->registered, 1, __ATOMIC_RELEASE);

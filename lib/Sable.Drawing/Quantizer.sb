@@ -109,7 +109,7 @@ public struct Quantizer: Sendable {
             return exact.0
         }
 
-        return medianCut(histogram(images), maximumColors)
+        return medianCut(histogram(images, maximumColors), maximumColors)
     }
 
     /// The image reduced to the palette of `palette(for:)`.
@@ -118,7 +118,7 @@ public struct Quantizer: Sendable {
             return indexedImage(image.view, exact)
         }
 
-        return quantized(image, to: medianCut(histogram([image.view]), maximumColors))
+        return quantized(image, to: medianCut(histogram([image.view], maximumColors), maximumColors))
     }
 
     /// The image reduced to the palette given, each pixel the nearest of its
@@ -278,35 +278,126 @@ struct ColorCount {
     }
 }
 
-/// The images' colors gathered into cells of 5 bits a color channel and 4
+/// A cell of a histogram: the sums of its pixels' channels and how many they
+/// are, and its first color and whether all are of it.
+struct ColorCell {
+    var red: Int = 0
+    var green: Int = 0
+    var blue: Int = 0
+    var alpha: Int = 0
+    var count: Int = 0
+    let first: U32
+    var isMixed: Bool = false
+
+    /// Whether its pixels are in finer cells instead.
+    var isSplit: Bool = false
+
+    init(first: U32) {
+        self.first = first
+    }
+}
+
+/// How many low bits of a color channel, and of alpha, the cells of a
+/// histogram leave out: at first, and as they are split again and again.
+let cellShifts: (U8, U8)[] = [(3, 5), (2, 3), (1, 1), (0, 0)]
+
+/// The images' colors gathered into cells of 5 bits a color channel and 3
 /// of alpha, each the mean of its pixels; the color of no alpha is one cell
-/// of its own, first.
-fn histogram<P: Pixel>(_ images: ImageView<P>[:]) -> ColorCount[] {
-    var cells = Dictionary<U32, Int>()
-    var sums: (Int, Int, Int, Int, Int)[] = []
+/// of its own, first. A cell of several colors is split into finer ones, down
+/// to one color, where it has more than its share of the pixels, as one of
+/// so many colors of a palette, or where there are fewer cells than that:
+/// a box of median cut is never less than a cell.
+fn histogram<P: Pixel>(_ images: ImageView<P>[:], _ limit: Int) -> ColorCount[] {
+    var levels: Dictionary<U32, Int>[] = []
+    var cells: ColorCell[] = []
     var clear = 0
-    for image in images {
-        for y in 0..<image.height {
-            for p in image.row(y) {
-                let c = quantizerColor(p, image.alphaMode)
-                if c.a == 0 {
-                    clear += 1
-                    continue
-                }
+    var total = 0
+    for (level, (shift, alphaShift)) in cellShifts.enumerated() {
+        let old = cells.count
+        var found = Dictionary<U32, Int>()
+        // The cell of the last color, as many pixels are like the one before
+        // them: -1 for one that needs no more.
+        var last: U32 = 0
+        var lastCell = -1
+        for image in images {
+            for y in 0..<image.height {
+                for p in image.row(y) {
+                    let c = quantizerColor(p, image.alphaMode)
+                    if c.a == 0 {
+                        clear += level == 0 ? 1 : 0
+                        continue
+                    }
 
-                let key = U32(c.r >> 3) << 13 | U32(c.g >> 3) << 8 | U32(c.b >> 3) << 3 | U32(c.a >> 5)
-                var at = sums.count
-                if let known = cells[key] {
-                    at = known
-                } else {
-                    cells.insert(at, forKey: key)
-                    sums.append((0, 0, 0, 0, 0))
-                }
+                    let color = packed(c)
+                    var at = lastCell
+                    if color != last {
+                        // At the first level each color has a cell to be
+                        // found; at the others those whose cell was split.
+                        at = 0
+                        for k in 0..<level {
+                            at = levels[k][cellKey(color, cellShifts[k].0, cellShifts[k].1)]!
+                            if !cells[at].isSplit {
+                                at = -1
+                                break
+                            }
+                        }
 
-                let s = sums[at]
-                sums[at] = (s.0 + Int(c.r), s.1 + Int(c.g), s.2 + Int(c.b), s.3 + Int(c.a), s.4 + 1)
+                        if at >= 0 {
+                            let key = cellKey(color, shift, alphaShift)
+                            if let known = found[key] {
+                                at = known
+                            } else {
+                                at = cells.count
+                                found.insert(at, forKey: key)
+                                cells.append(ColorCell(first: color))
+                            }
+                        }
+
+                        last = color
+                        lastCell = at
+                    }
+
+                    if at < 0 {
+                        continue
+                    }
+
+                    cells[at].red += Int(c.r)
+                    cells[at].green += Int(c.g)
+                    cells[at].blue += Int(c.b)
+                    cells[at].alpha += Int(c.a)
+                    cells[at].count += 1
+                    if color != cells[at].first {
+                        cells[at].isMixed = true
+                    }
+                }
             }
         }
+
+        if level == 0 {
+            for cell in cells {
+                total += cell.count
+            }
+        }
+
+        // Those not split, of this level and those before.
+        var whole = 0
+        for cell in cells {
+            whole += cell.isSplit ? 0 : 1
+        }
+
+        var splits = false
+        for i in old..<cells.count {
+            if cells[i].isMixed && (whole < limit || cells[i].count * limit > total) {
+                cells[i].isSplit = true
+                splits = true
+            }
+        }
+
+        if !splits {
+            break
+        }
+
+        levels.append(found)
     }
 
     var counts: ColorCount[] = []
@@ -314,12 +405,24 @@ fn histogram<P: Pixel>(_ images: ImageView<P>[:]) -> ColorCount[] {
         counts.append(ColorCount(channels: (0, 0, 0, 0), count: clear))
     }
 
-    for s in sums {
-        let n = s.4
-        counts.append(ColorCount(channels: ((s.0 + n / 2) / n, (s.1 + n / 2) / n, (s.2 + n / 2) / n, (s.3 + n / 2) / n), count: n))
+    for s in cells {
+        if s.isSplit {
+            continue
+        }
+
+        let n = s.count
+        counts.append(ColorCount(channels: ((s.red + n / 2) / n, (s.green + n / 2) / n, (s.blue + n / 2) / n, (s.alpha + n / 2) / n), count: n))
     }
 
     return counts
+}
+
+/// The cell a packed color is in, so many low bits of its channels and of its
+/// alpha left out.
+@inline(always)
+fn cellKey(_ color: U32, _ shift: U8, _ alphaShift: U8) -> U32 {
+    let kept = (U32(0xFF) >> U32(shift)) << U32(shift)
+    return color & (kept << 24 | kept << 16 | kept << 8 | (U32(0xFF) >> U32(alphaShift)) << U32(alphaShift))
 }
 
 /// So many colors, or fewer, for the counts by median cut: the color of no

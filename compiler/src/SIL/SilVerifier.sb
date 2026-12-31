@@ -31,7 +31,7 @@ module Compiler.SIL
 // then objects.
 //
 // 'verifyTypes' returns its own errors for 'verify' to append. A call's argument
-// types are compared with its callee's parameters by 'sameErasingOpaque'. What
+// types are compared with its callee's parameters by 'sameButForParameters'. What
 // each function stores of its self is an 'InitializedFields' object, shared by
 // the functions of a module and keyed by the function's name, with the
 // functions for which that cannot be known kept apart. The ownership walk's
@@ -357,13 +357,13 @@ public struct SilVerifier {
 
     /// A call's arguments against its callee's parameters: a callee's opaque
     /// types are its own (OpaqueType).
-    static fn sameErasingOpaque(_ a: SilType[], _ b: SilType[]) -> Bool {
+    static fn sameButForParameters(_ a: SilType[], _ b: SilType[]) -> Bool {
         if a.count != b.count {
             return false
         }
 
         for i in 0..<a.count {
-            if !SilType.sameErasingOpaque(a[i], b[i]) {
+            if !SilType.sameButForParameters(a[i], b[i]) {
                 return false
             }
         }
@@ -725,7 +725,7 @@ public struct SilVerifier {
                 return "apply of a throwing function; it needs try_apply"
             }
 
-            if !SilVerifier.sameErasingOpaque(apply.arguments.map({ $0.type }), callee.parameters) {
+            if !SilVerifier.sameButForParameters(apply.arguments.map({ $0.type }), callee.parameters) {
                 return "apply passes (\(SilVerifier.types(apply.arguments))) to \(callee.description)"
             }
 
@@ -866,7 +866,7 @@ public struct SilVerifier {
             return "try_apply needs a throwing function; call others with apply"
         }
 
-        if !SilVerifier.sameErasingOpaque(tryApply.arguments.map({ $0.type }), callee.parameters) {
+        if !SilVerifier.sameButForParameters(tryApply.arguments.map({ $0.type }), callee.parameters) {
             return "try_apply passes (\(SilVerifier.types(tryApply.arguments))) to \(callee.description)"
         }
 
@@ -926,7 +926,7 @@ public struct SilVerifier {
         onEntry[function.entry] = -1
         var pending = Deque<SilBlock>()
         pending.append(function.entry)
-        // The loads and stores of slots, looked at once the slots are known.
+        // What is given an address in a slot, looked at once the slots are known.
         var uses: (instruction: SilInstruction, block: SilBlock, slot: AllocStackInst, top: Int)[] = []
         // A use found dead comes before what stops the walk after it.
         fn stop(_ block: SilBlock, _ message: String) {
@@ -953,7 +953,11 @@ public struct SilVerifier {
                     continue
                 }
 
-                if let slot = SilVerifier.slotUsed(instruction) {
+                for operand in instruction.operands {
+                    guard operand.type is AddressType, let slot = operand.stackSlot else {
+                        continue
+                    }
+
                     uses.append((instruction: instruction, block: block, slot: slot, top: top))
                 }
 
@@ -979,24 +983,6 @@ public struct SilVerifier {
         }
 
         _ = SilVerifier.reportDeadSlot(slots, uses, error)
-    }
-
-    /// The stack slot a load, store or destroy_addr reads or writes; none
-    /// for any other instruction or address.
-    static fn slotUsed(_ instruction: SilInstruction) -> AllocStackInst? {
-        if let load = instruction as? LoadInst {
-            return load.address as? AllocStackInst
-        }
-
-        if let store = instruction as? StoreInst {
-            return store.address as? AllocStackInst
-        }
-
-        if let destroy = instruction as? DestroyAddrInst {
-            return destroy.address as? AllocStackInst
-        }
-
-        return none
     }
 
     /// Reports the first use of a slot that is not live where it is, if
@@ -1383,12 +1369,14 @@ public struct SilVerifier {
 
                 // Nothing writes storage while a borrow of it is live: another
                 // field of a struct is other storage (#1692).
-                if !borrowsOf.isEmpty, let written = SilVerifier.written(instruction), let known = borrowsOf[written.slot] {
-                    let borrows = known.filter({ live.contains($0) && !SilVerifier.isApart($0, written.addresses) })
-                    if !borrows.isEmpty {
-                        let borrowed = SilVerifier.inDefinitionOrder(function, Set(borrows))[0]
-                        error(block, "'\(instruction.opcode)' writes storage that \(describe(borrowed)) borrows")
-                        return
+                if !borrowsOf.isEmpty {
+                    for written in SilVerifier.written(instruction) {
+                        let borrows = (borrowsOf[written.slot] ?? []).filter({ live.contains($0) && !SilVerifier.isApart($0, written.addresses) })
+                        if !borrows.isEmpty {
+                            let borrowed = SilVerifier.inDefinitionOrder(function, Set(borrows))[0]
+                            error(block, "'\(instruction.opcode)' writes storage that \(describe(borrowed)) borrows")
+                            return
+                        }
                     }
                 }
 
@@ -1510,10 +1498,10 @@ public struct SilVerifier {
         return ordered
     }
 
-    /// The addresses in a stack slot an instruction may write, if it writes
-    /// one: a call's in the first of its slots, each of which it may; one
-    /// of an array's element writes what the array holds.
-    static fn written(_ instruction: SilInstruction) -> (slot: AllocStackInst, addresses: SilValue[])? {
+    /// The stack slots an instruction may write, each with the addresses in
+    /// it: those a call is given, each of which it may; one of an array's
+    /// element writes what the array holds.
+    static fn written(_ instruction: SilInstruction) -> (slot: AllocStackInst, addresses: SilValue[])[] {
         var address: SilValue? = none
         if let store = instruction as? StoreInst {
             address = store.address
@@ -1529,33 +1517,35 @@ public struct SilVerifier {
 
         if let at = address {
             let holder = SilVerifier.holders(at)[0]
-            return holder.stackSlot.map({ (slot: $0, addresses: [holder]) })
+            return holder.stackSlot.map({ [(slot: $0, addresses: [holder])] }) ?? []
         }
 
         // An inline array lent from its slot is read there, not written:
         // another borrow of it may be live, as a range of a range's is.
         if let lend = instruction as? BuiltinInst, lend.name == "fixed_lend" || lend.name == "fixed_lend_slice" {
-            return none
+            return []
         }
 
         if !(instruction is BuiltinInst || instruction is ApplyInst || instruction is TryApplyInst) {
-            return none
+            return []
         }
 
-        var slot: AllocStackInst? = none
-        var addresses: SilValue[] = []
+        var written: (slot: AllocStackInst, addresses: SilValue[])[] = []
         for operand in instruction.operands where operand.type is AddressType {
             for holder in SilVerifier.holders(operand) {
-                guard let given = holder.stackSlot, slot == none || slot! === given else {
+                guard let given = holder.stackSlot else {
                     continue
                 }
 
-                slot = given
-                addresses.append(holder)
+                if let known = written.firstIndex(where: { $0.slot === given }) {
+                    written[known].addresses.append(holder)
+                } else {
+                    written.append((slot: given, addresses: [holder]))
+                }
             }
         }
 
-        return slot.map({ (slot: $0, addresses: addresses) })
+        return written
     }
 
     /// An address, or for one in an array's buffer or a box that of what holds it.
@@ -1773,7 +1763,9 @@ public struct SilVerifier {
     /// Every 'access_begin' is ended by an 'access_end' of the same address
     /// on every path that leaves the function: one left open makes every
     /// later access to that storage trap as a conflict, and an end with
-    /// nothing to end corrupts the runtime's record of what is open. A path
+    /// nothing to end corrupts the runtime's record of what is open. So is
+    /// every loan, and every hold of an array: one put back where it is not
+    /// known to be held stays out of its place (#6744). A path
     /// that ends in 'unreachable' is stopping the program.
     static fn verifyAccesses(_ function: SilFunction, _ error: (SilBlock?, String) -> ()) {
         // Most functions have none to follow.
@@ -1785,8 +1777,8 @@ public struct SilVerifier {
             return
         }
 
-        var onEntry: Dictionary<SilBlock, SilValue[]> = [:]
-        onEntry[function.entry] = []
+        var onEntry: Dictionary<SilBlock, OpenAccesses> = [:]
+        onEntry[function.entry] = OpenAccesses()
         var pending = Deque<SilBlock>()
         pending.append(function.entry)
         var done = Set<SilBlock>()
@@ -1798,30 +1790,20 @@ public struct SilVerifier {
 
             var inProgress = onEntry[block]!
             for instruction in block.instructions {
-                if let builtin = instruction as? BuiltinInst, builtin.name == "access_begin_read" || builtin.name == "access_begin_modify" || builtin.name == LentValues.begin || LentValues.isWaiting(builtin.name) {
-                    inProgress.append(builtin.operands[0])
-                    continue
+                if !inProgress.follow(instruction) {
+                    error(block, "\((instruction as! BuiltinInst).name) ends an access that is not in progress")
+                    return
                 }
 
-                if let end = instruction as? BuiltinInst, end.name == "access_end" || end.name == LentValues.ending || end.name == LentValues.waitingEnd {
-                    guard let index = inProgress.lastIndex(of: end.operands[0]) else {
-                        error(block, "access_end ends an access that is not in progress")
-                        return
-                    }
-
-                    inProgress.remove(at: index)
-                    continue
-                }
-
-                if (instruction is ReturnInst || instruction is ThrowInst) && !inProgress.isEmpty {
-                    error(block, "leaves the function with \(inProgress.count) access(es) still in progress")
+                if (instruction is ReturnInst || instruction is ThrowInst) && !inProgress.places.isEmpty {
+                    error(block, "leaves the function with \(inProgress.places.count) access(es) still in progress")
                     return
                 }
             }
 
             for successor in block.successors {
                 if let existing = onEntry[successor] {
-                    if !SilVerifier.same(existing, inProgress) {
+                    if !SilVerifier.same(existing.places, inProgress.places) {
                         error(successor, "is entered with different accesses in progress on different paths")
                         return
                     }
@@ -2253,7 +2235,7 @@ public struct SilVerifier {
                 given = .unit
             }
 
-            if (given != type && !SilType.sameErasingOpaque(given, type, opaqueOnly: true)) || deinitType.result != .unit || deinitType.thrown != none {
+            if (given != type && !SilType.sameLayoutWhereOpaque(given, type)) || deinitType.result != .unit || deinitType.thrown != none {
                 errors.append("\(type.name): its deinit @\(deinitName) is \(deinitType.description), not (\(type is StructType ? "*" : "")\(type.name)) -> ()")
             }
         }
@@ -2357,7 +2339,7 @@ public struct SilVerifier {
             return (0..<made.elements.count).allSatisfy { SilVerifier.standsFor(made.elements[$0], wanted.elements[$0]) }
         }
 
-        if let made = result as? EnumType, let wanted = expected as? EnumType, made.name.hasPrefix("Optional$"), wanted.name.hasPrefix("Optional$"),
+        if let made = result as? EnumType, let wanted = expected as? EnumType, made.isOptional, wanted.isOptional,
             let held = made.cases[made.caseIndex("Some")].payload, let other = wanted.cases[wanted.caseIndex("Some")].payload {
             return SilVerifier.standsFor(held, other)
         }
@@ -2369,7 +2351,7 @@ public struct SilVerifier {
     static fn inheritsErasing(_ type: ClassType, _ selfType: ClassType) -> Bool {
         var at: ClassType? = type
         while let current = at {
-            if SilType.sameErasingOpaque(current, selfType, opaqueOnly: true) {
+            if SilType.sameLayoutWhereOpaque(current, selfType) {
                 return true
             }
 

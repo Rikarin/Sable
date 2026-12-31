@@ -10,6 +10,7 @@ module TiffTests
 import DrawingSupport
 import Sable.Drawing
 import Sable.IO
+import Sable.IO.Compression
 import Sable.Testing
 
 fn image(_ name: String) -> U8[] => try! File.readBytes(drawingData("images/" + name))
@@ -359,4 +360,97 @@ fn aStripIsNotReadFarPastWhatItsRowsNeed() throws(ImageError) {
 
     expect((try Tiff.decode(padded(4000)) as Image<L8>)[1, 1].value == 9)
     expectThrows(ImageError.Truncated) { _ = try Tiff.decode(padded(5000)) as Image<L8> }
+}
+
+/// A gray TIFF of 8 bits in tiles, each of which is the same data.
+fn tiles(_ width: Int, _ height: Int, _ tileWidth: Int, _ tileHeight: Int, compression: Int, _ data: U8[]) -> U8[] {
+    let count = ((width + tileWidth - 1) / tileWidth) * ((height + tileHeight - 1) / tileHeight)
+    require(count > 1)
+    let after = 8 + 2 + 12 * 10 + 4
+    var arrays = ByteBuffer(endian: .Little)
+    for _ in 0..<count {
+        arrays.writeU32(U32(after + 8 * count))
+    }
+
+    for _ in 0..<count {
+        arrays.writeU32(U32(data.count))
+    }
+
+    arrays.write(bytes: data)
+    let entries = [(256, 4, 1, width), (257, 4, 1, height), (258, 3, 1, 8), (259, 3, 1, compression), (262, 3, 1, 1), (277, 3, 1, 1),
+        (322, 4, 1, tileWidth), (323, 4, 1, tileHeight), (324, 4, count, after), (325, 4, count, after + 4 * count)]
+    return tiff(false, entries, arrays.takeBytes())
+}
+
+@test
+fn aTileIsUnpackedOnlyAsFarDownAsTheImageReaches() throws(ImageError) {
+    // Tiles of 16 by 67,108,864, a GiB each, for an image one pixel high:
+    // each has the one row that is wanted, so any more of it is `Truncated`.
+    let row: U8[] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    var deflated = ByteBuffer()
+    Zlib.compress(row, into: &deflated, level: 6)
+    // PackBits: sixteen literals.
+    var packed: U8[] = [15]
+    packed.append(contentsOf: row)
+    // An LZW stream of codes of 9 bits: clear, 7 sixteen times, the end.
+    var lzw = BitsOfNine()
+    lzw.add(256)
+    for _ in 0..<16 {
+        lzw.add(7)
+    }
+
+    lzw.add(257)
+    for (compression, data, wanted) in [(1, row, row), (8, deflated.takeBytes(), row), (32773, packed, row), (5, lzw.bytes(), U8[](repeating: 7, count: 16))] {
+        let img = try Tiff.decode(tiles(3200, 1, 16, 1 << 26, compression: compression, data)) as Image<L8>
+        expect(img.width == 3200 && img.height == 1)
+        expect((0..<3200).allSatisfy { img[$0, 0].value == wanted[$0 % 16] }, "compression \(compression)")
+    }
+
+    let twice = (0..<32).map { row[$0 % 16] }
+    // The last row of tiles, of which one row is in the image; and the limit
+    // is on what is unpacked, not on the whole tile.
+    let two = try Tiff.decode(tiles(16, 3, 16, 2, compression: 1, twice), limits: ImageLimits(maximumBytes: 48)) as Image<L8>
+    expect((0..<48).allSatisfy { two[$0 % 16, $0 / 16].value == row[$0 % 16] })
+}
+
+@test
+fn whatTilesHavePastTheRightEdgeIsBoundedTogether() throws(ImageError) {
+    // 100 tiles of 1,000 by 1 for an image 20 wide: 968 bytes of each are
+    // past the width of a tile that would do.
+    let data = U8[](repeating: 9, count: 1000)
+    let bytes = tiles(20, 100, 1000, 1, compression: 1, data)
+    expect((try Tiff.decode(bytes, limits: ImageLimits(maximumBytes: 96800)) as Image<L8>)[19, 99].value == 9)
+    expectThrows(ImageError.TooLarge(width: 20, height: 100)) { _ = try Tiff.decode(bytes, limits: ImageLimits(maximumBytes: 96799)) as Image<L8> }
+
+    // The pages' together, beside the pixels of those before: three pages
+    // of a pixel, each with 1,000 bytes past the edge.
+    let place = 8 + 3 * (6 + 12 * 9)
+    let page = [(256, 3, 1, 1), (257, 3, 1, 1), (258, 3, 1, 8), (262, 3, 1, 1), (277, 3, 1, 1), (322, 4, 1, 1016), (323, 4, 1, 1), (324, 4, 1, place), (325, 4, 1, 1016)]
+    var pages = ifds([page, page, page])
+    require(pages.count == place)
+    pages.append(contentsOf: U8[](repeating: 5, count: 1016))
+    expect((try Tiff.decodeAnimation(pages, limits: ImageLimits(maximumBytes: 3002)) as Animation<L8>).frames.count == 3)
+    expectThrows(ImageError.TooLarge(width: 1, height: 1)) { _ = try Tiff.decodeAnimation(pages, limits: ImageLimits(maximumBytes: 3001)) as Animation<L8> }
+
+    // A tile wider than the image only to be a multiple of 16 counts for
+    // nothing, so an image that just fits the limit still does.
+    let narrow = tiles(20, 100, 32, 16, compression: 1, U8[](repeating: 9, count: 512))
+    expect((try Tiff.decode(narrow, limits: ImageLimits(maximumBytes: 2000)) as Image<L8>)[19, 99].value == 9)
+}
+
+/// Codes of 9 bits, the high bit first.
+struct BitsOfNine {
+    var bits: Int[] = []
+
+    mutating fn add(_ code: Int) {
+        for i in 0..<9 {
+            bits.append((code >> (8 - i)) & 1)
+        }
+    }
+
+    fn bytes() -> U8[] {
+        return (0..<(bits.count + 7) / 8).map { b in
+            U8((0..<8).reduce(0) { v, i in v * 2 + (8 * b + i < bits.count ? bits[8 * b + i] : 0) })
+        }
+    }
 }

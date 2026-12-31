@@ -725,14 +725,30 @@ static void *told_at; // where it was: a function with no frame of its own is in
 static void *told_link; // what the link register held, which the walk begins with
 #endif
 static int told_count;
-static int told_state; // 0 unasked, 1 asked, 2 answered
+// The thread asked, by the system's name for it, which takes the question by
+// one exchange as it answers: a signal that reaches its thread once another
+// is asked finds nothing for it. Else 0, none asked, or one of these.
+static uintptr_t told_state;
+#define TOLD_ANSWERING (UINTPTR_MAX - 1)
+#define TOLD_ANSWERED UINTPTR_MAX
+// How often a thread is looked at, a millisecond apart, before it is let be.
+#define TELL_TRIES 200
+
+static uintptr_t own_thread(void) {
+#if defined(__APPLE__)
+    return (uintptr_t)pthread_self();
+#else
+    return (uintptr_t)syscall(SYS_gettid);
+#endif
+}
 
 static void tell_frames(int number, siginfo_t *info, void *pointer) {
     (void)number;
     (void)info;
     const ucontext_t *context = pointer;
     int error = errno;
-    if (__atomic_load_n(&told_state, __ATOMIC_ACQUIRE) == 1) {
+    uintptr_t asked = own_thread();
+    if (__atomic_compare_exchange_n(&told_state, &asked, TOLD_ANSWERING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         told_count = backtrace(told_frames, BACKTRACE_DEPTH + 2);
 #if defined(__APPLE__) && defined(__aarch64__)
         told_at = (void *)__darwin_arm_thread_state64_get_pc(context->uc_mcontext->__ss);
@@ -747,7 +763,7 @@ static void tell_frames(int number, siginfo_t *info, void *pointer) {
         (void)context;
         told_at = NULL;
 #endif
-        __atomic_store_n(&told_state, 2, __ATOMIC_RELEASE);
+        __atomic_store_n(&told_state, TOLD_ANSWERED, __ATOMIC_RELEASE);
     }
 
     errno = error;
@@ -771,13 +787,35 @@ static bool in_one_function(const void *a, const void *b) {
 }
 #endif
 
+// The thread is the one asked from now on, to be sent the signal; false while
+// one that was let be is still at its answer, which has the only place for one.
+static bool ask_thread(uintptr_t thread) {
+    for (int tries = 0; __atomic_load_n(&told_state, __ATOMIC_ACQUIRE) == TOLD_ANSWERING; tries++) {
+        if (tries == TELL_TRIES) {
+            return false;
+        }
+
+        sable_time_sleep(1000000);
+    }
+
+    __atomic_store_n(&told_state, thread, __ATOMIC_RELEASE);
+    return true;
+}
+
+// None is asked, unless one is at its answer: ask_thread waits for that one.
+static void ask_no_thread(void) {
+    uintptr_t left = __atomic_load_n(&told_state, __ATOMIC_ACQUIRE);
+    while (left != TOLD_ANSWERING && !__atomic_compare_exchange_n(&told_state, &left, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    }
+}
+
 // What the thread asked answers, told on: where it was in place of the
 // handler's own frame and the one the system calls a handler by, unless it
 // follows those by itself. (A frame is an address after a call: name_frame
 // looks a byte back.)
 static void tell_thread(void (*told)(void **frames, int count, bool waits), bool waits) {
-    for (int tries = 0; tries < 200; tries++) {
-        if (__atomic_load_n(&told_state, __ATOMIC_ACQUIRE) == 2) {
+    for (int tries = 0; tries < TELL_TRIES; tries++) {
+        if (__atomic_load_n(&told_state, __ATOMIC_ACQUIRE) == TOLD_ANSWERED) {
             void **frames = told_frames + 2;
             int count = told_count > 2 ? told_count - 2 : 0;
             if (told_at != NULL && (count == 0 || *frames != told_at)) {
@@ -805,7 +843,7 @@ static void tell_thread(void (*told)(void **frames, int count, bool waits), bool
         sable_time_sleep(1000000);
     }
 
-    __atomic_store_n(&told_state, 0, __ATOMIC_RELEASE);
+    ask_no_thread();
 }
 
 // The threads that serve a tool, by the system's name for each (its id on
@@ -813,11 +851,7 @@ static void tell_thread(void (*told)(void **frames, int count, bool waits), bool
 static uintptr_t tool_threads[4];
 
 static void serves_tool(bool serves) {
-#if defined(__APPLE__)
-    uintptr_t own = (uintptr_t)pthread_self();
-#else
-    uintptr_t own = (uintptr_t)syscall(SYS_gettid);
-#endif
+    uintptr_t own = own_thread();
     for (size_t i = 0; i < sizeof tool_threads / sizeof tool_threads[0]; i++) {
         uintptr_t before = serves ? 0 : own;
         if (__atomic_compare_exchange_n(&tool_threads[i], &before, serves ? own : 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
@@ -873,6 +907,8 @@ static void each_thread_frames(void (*told)(void **frames, int count, bool waits
     }
 
     pthread_mutex_lock(&asking);
+    // False once one is stuck at its answer: the rest are not waited for too.
+    bool asking_on = true;
 #if defined(__APPLE__)
     thread_act_array_t threads;
     mach_msg_type_number_t count = 0;
@@ -886,8 +922,8 @@ static void each_thread_frames(void (*told)(void **frames, int count, bool waits
                 bool waits = is_tool_thread((uintptr_t)thread)
                     || (thread_info(threads[i], THREAD_BASIC_INFO, (thread_info_t)&state, &size) == KERN_SUCCESS
                         && (state.run_state == TH_STATE_WAITING || state.run_state == TH_STATE_UNINTERRUPTIBLE));
-                __atomic_store_n(&told_state, 1, __ATOMIC_RELEASE);
-                if (pthread_kill(thread, SIGURG) == 0) {
+                asking_on = asking_on && ask_thread((uintptr_t)thread);
+                if (asking_on && pthread_kill(thread, SIGURG) == 0) {
                     tell_thread(told, waits);
                 }
             }
@@ -906,8 +942,8 @@ static void each_thread_frames(void (*told)(void **frames, int count, bool waits
             long id = strtol(entry->d_name, NULL, 10);
             if (id > 0 && id != own) {
                 bool waits = is_tool_thread((uintptr_t)id) || thread_waits(entry->d_name);
-                __atomic_store_n(&told_state, 1, __ATOMIC_RELEASE);
-                if (syscall(SYS_tgkill, (long)getpid(), id, (long)SIGURG) == 0) {
+                asking_on = asking_on && ask_thread((uintptr_t)id);
+                if (asking_on && syscall(SYS_tgkill, (long)getpid(), id, (long)SIGURG) == 0) {
                     tell_thread(told, waits);
                 }
             }
@@ -918,7 +954,7 @@ static void each_thread_frames(void (*told)(void **frames, int count, bool waits
 #endif
 
     // Not put back: one that answers late is not to find another handler.
-    __atomic_store_n(&told_state, 0, __ATOMIC_RELEASE);
+    ask_no_thread();
     pthread_mutex_unlock(&asking);
 }
 
@@ -2297,18 +2333,34 @@ static int reactor_waker = -1;
 
 static bool reactor_open(void) {
     reactor_fd = epoll_create1(EPOLL_CLOEXEC);
-    reactor_waker = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (reactor_fd < 0 || reactor_waker < 0) {
-        return false;
+    reactor_waker = reactor_fd < 0 ? -1 : eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    struct epoll_event event = { .events = EPOLLIN | EPOLLET, .data.ptr = NULL };
+    if (reactor_waker >= 0 && epoll_ctl(reactor_fd, EPOLL_CTL_ADD, reactor_waker, &event) == 0) {
+        return true;
     }
 
-    struct epoll_event event = { .events = EPOLLIN | EPOLLET, .data.ptr = NULL };
-    return epoll_ctl(reactor_fd, EPOLL_CTL_ADD, reactor_waker, &event) == 0;
+    // Asked for again by the next that needs it.
+    reactor_refusal = errno;
+    if (reactor_waker >= 0) {
+        close(reactor_waker);
+    }
+
+    if (reactor_fd >= 0) {
+        close(reactor_fd);
+    }
+
+    return false;
 }
 
 static bool reactor_add(PlatformSocket socket, void *key) {
     struct epoll_event event = { .events = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET, .data.ptr = key };
-    return epoll_ctl(reactor_fd, EPOLL_CTL_ADD, (int)socket, &event) == 0;
+    if (epoll_ctl(reactor_fd, EPOLL_CTL_ADD, (int)socket, &event) == 0) {
+        return true;
+    }
+
+    // EPERM is of a descriptor that has no readiness, a file's.
+    reactor_refusal = errno == EPERM ? 0 : errno;
+    return false;
 }
 
 static void reactor_remove(PlatformSocket socket) {
@@ -2358,20 +2410,34 @@ static void reactor_wake(void) {
 static bool reactor_open(void) {
     reactor_fd = kqueue();
     if (reactor_fd < 0) {
+        reactor_refusal = errno;
         return false;
     }
 
     fcntl(reactor_fd, F_SETFD, FD_CLOEXEC);
     struct kevent wake;
     EV_SET(&wake, 0, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
-    return kevent(reactor_fd, &wake, 1, NULL, 0, NULL) == 0;
+    if (kevent(reactor_fd, &wake, 1, NULL, 0, NULL) == 0) {
+        return true;
+    }
+
+    // Asked for again by the next that needs it.
+    reactor_refusal = errno;
+    close(reactor_fd);
+    return false;
 }
 
 static bool reactor_add(PlatformSocket socket, void *key) {
     struct kevent changes[2];
     EV_SET(&changes[0], (uintptr_t)socket, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, key);
     EV_SET(&changes[1], (uintptr_t)socket, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, key);
-    return kevent(reactor_fd, changes, 2, NULL, 0, NULL) == 0;
+    if (kevent(reactor_fd, changes, 2, NULL, 0, NULL) == 0) {
+        return true;
+    }
+
+    // EINVAL is of a descriptor of a kind that no filter knows.
+    reactor_refusal = errno == EINVAL ? 0 : errno;
+    return false;
 }
 
 static void reactor_remove(PlatformSocket socket) {
@@ -2773,6 +2839,8 @@ static PlatformSocket socket_listen(const PlatformAddress *address, int backlog,
     return fd;
 }
 
+enum { SOCKET_ACCEPT_TRIES = 128 };
+
 static PlatformSocket socket_accept(PlatformSocket listener, PlatformAddress *peer) {
 #if !defined(__linux__)
     // macOS takes the connection off the queue before it looks for a
@@ -2786,6 +2854,10 @@ static PlatformSocket socket_accept(PlatformSocket listener, PlatformAddress *pe
     close(spare);
 #endif
 
+    // How many errors that pass there were in a row: each takes a connection off
+    // the queue where it is one's, so that it ends, and one that lasts, as a
+    // network that is down, is the caller's to wait for.
+    int passing = 0;
     for (;;) {
         struct sockaddr_storage from;
         socklen_t length = sizeof from;
@@ -2811,14 +2883,20 @@ static PlatformSocket socket_accept(PlatformSocket listener, PlatformAddress *pe
             return fd;
         }
 
+        if (errno == EINTR) {
+            continue;
+        }
+
         switch (errno) {
             // A connection that went before it was accepted is the next
             // one's turn; Linux gives its pending errors here too.
-            case EINTR: case ECONNABORTED: case EPROTO:
+            case ECONNABORTED: case EPROTO:
 #if defined(__linux__)
             case ENETDOWN: case ENOPROTOOPT: case EHOSTDOWN: case ENONET: case EHOSTUNREACH: case EOPNOTSUPP: case ENETUNREACH:
 #endif
-                continue;
+                if (++passing < SOCKET_ACCEPT_TRIES) {
+                    continue;
+                }
         }
 
         return socket_blocks() ? IO_WOULD_BLOCK : socket_fail();

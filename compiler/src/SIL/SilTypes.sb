@@ -67,25 +67,43 @@ public abstract class SilType: Hashable, Formattable {
     public static let u128: ScalarType = ScalarType("U128")
 
     /// Every integer type, 'Int' first.
-    public static var integers: SilType[] => [.int, .i8, .i16, .i32, .i64, .u8, .u16, .u32, .u64, .uInt, .i128, .u128]
+    public static let integers: ScalarType[] = [.int, .i8, .i16, .i32, .i64, .u8, .u16, .u32, .u64, .uInt, .i128, .u128]
 
     /// The floating-point types, widest first.
-    public static var floats: SilType[] => [.f64, .f32, .f16, .bf16]
+    public static let floats: ScalarType[] = [.f64, .f32, .f16, .bf16]
 
     /// What an atomic operation works on: every integer up to 64 bits, and Bool.
-    public static var atomicTypes: SilType[] => [.int, .i8, .i16, .i32, .i64, .u8, .u16, .u32, .u64, .uInt, .bool]
+    public static let atomicTypes: ScalarType[] = [.int, .i8, .i16, .i32, .i64, .u8, .u16, .u32, .u64, .uInt, .bool]
 
     /// The integer and floating-point types.
-    public static var numbers: SilType[] {
-        get {
-            var all = SilType.integers
-            for real in SilType.floats {
-                all.append(real)
-            }
+    public static let numbers: ScalarType[] = [.int, .i8, .i16, .i32, .i64, .u8, .u16, .u32, .u64, .uInt, .i128, .u128, .f64, .f32, .f16, .bf16]
 
-            return all
+    /// The integer or floating-point type of the name, as a builtin's ends in
+    /// one ('add_I32'); none for any other.
+    public static fn number(named name: String) -> SilType? {
+        match name {
+            case "Int"  => return .int
+            case "I8"   => return .i8
+            case "I16"  => return .i16
+            case "I32"  => return .i32
+            case "I64"  => return .i64
+            case "U8"   => return .u8
+            case "U16"  => return .u16
+            case "U32"  => return .u32
+            case "U64"  => return .u64
+            case "UInt" => return .uInt
+            case "I128" => return .i128
+            case "U128" => return .u128
+            case "F64"  => return .f64
+            case "F32"  => return .f32
+            case "F16"  => return .f16
+            case "BF16" => return .bf16
+            default     => return none
         }
     }
+
+    /// The type an atomic operation's name ends in: a number or Bool.
+    public static fn atomic(named name: String) -> SilType => name == "Bool" ? .bool : SilType.number(named: name)!
 
     /// An integer type's width in bits and whether it is signed; none for anything else.
     public static fn integerInfo(_ type: SilType) -> (bits: Int, signed: Bool)? {
@@ -111,6 +129,8 @@ public abstract class SilType: Hashable, Formattable {
     public static fn isInteger(_ type: SilType) -> Bool => SilType.integerInfo(type) != none
 
     public static fn isFloat(_ type: SilType) -> Bool => type == .f64 || type == .f32 || type == .f16 || type == .bf16
+
+    public static fn isNumber(_ type: SilType) -> Bool => SilType.isInteger(type) || SilType.isFloat(type)
 
     /// A floating-point type's width in bits; none for anything else.
     public static fn floatBits(_ type: SilType) -> Int? {
@@ -194,7 +214,7 @@ public abstract class SilType: Hashable, Formattable {
     /// Whether two types are the same but for which type parameter each
     /// OpaqueType in them names: how a call's arguments match a callee's
     /// parameters, whose opaque types are its own.
-    public static fn sameErasingOpaque(_ a: SilType, _ b: SilType) -> Bool {
+    public static fn sameButForParameters(_ a: SilType, _ b: SilType) -> Bool {
         return a == b || SilType.erasedOpaque(a.description) == SilType.erasedOpaque(b.description)
     }
 
@@ -258,7 +278,7 @@ public abstract class SilType: Hashable, Formattable {
             return x.elements.count == y.elements.count && zip(x.elements, y.elements).allSatisfy({ SilType.isWithSuperclasses($0.0, $0.1) })
         }
 
-        if let x = a as? EnumType, let y = b as? EnumType, x.name.hasPrefix("Optional$"), y.name.hasPrefix("Optional$"), let held = x.cases[0].payload,
+        if let x = a as? EnumType, let y = b as? EnumType, x.isOptional, y.isOptional, let held = x.cases[0].payload,
             let other = y.cases[0].payload {
             return SilType.isWithSuperclasses(held, other)
         }
@@ -266,24 +286,24 @@ public abstract class SilType: Hashable, Formattable {
         return a is ThickFunctionType && b is ThickFunctionType && SilType.sameErasingClasses(a, b)
     }
 
-    /// With 'opaqueOnly': whether two types differ only where one has an
-    /// opaque type and the other any type — an array of a type parameter's
-    /// values and an array of Ints, laid out alike.
-    public static fn sameErasingOpaque(_ a: SilType, _ b: SilType, opaqueOnly: Bool) -> Bool {
+    /// Whether two types differ only where one has an opaque type and the
+    /// other any type — an array of a type parameter's values and an array of
+    /// Ints, laid out alike.
+    public static fn sameLayoutWhereOpaque(_ a: SilType, _ b: SilType) -> Bool {
         var seen: (SilType, SilType)[] = []
-        return SilType.sameErasingOpaque(a, b, opaqueOnly, &seen)
+        return SilType.sameLayoutWhereOpaque(a, b, &seen)
     }
 
     /// 'seen': the classes, structs and unions whose fields are being
     /// compared, which come round again where they refer to themselves or each
     /// other, a struct in an array of its own (#4925).
-    static fn sameErasingOpaque(_ a: SilType, _ b: SilType, _ opaqueOnly: Bool, _ seen: inout (SilType, SilType)[]) -> Bool {
+    static fn sameLayoutWhereOpaque(_ a: SilType, _ b: SilType, _ seen: inout (SilType, SilType)[]) -> Bool {
         if a == b {
             return true
         }
 
         if a is OpaqueType || b is OpaqueType {
-            return opaqueOnly
+            return true
         }
 
         // A function's convention differs where a value is indirect: only another opaque type's name may.
@@ -292,15 +312,15 @@ public abstract class SilType: Hashable, Formattable {
         }
 
         if let x = a as? ArrayType, let y = b as? ArrayType {
-            return SilType.sameErasingOpaque(x.element, y.element, opaqueOnly, &seen)
+            return SilType.sameLayoutWhereOpaque(x.element, y.element, &seen)
         }
 
         if let x = a as? SliceType, let y = b as? SliceType {
-            return SilType.sameErasingOpaque(x.element, y.element, opaqueOnly, &seen)
+            return SilType.sameLayoutWhereOpaque(x.element, y.element, &seen)
         }
 
         if let x = a as? AddressType, let y = b as? AddressType {
-            return SilType.sameErasingOpaque(x.pointee, y.pointee, opaqueOnly, &seen)
+            return SilType.sameLayoutWhereOpaque(x.pointee, y.pointee, &seen)
         }
 
         if a is NominalType && b is NominalType {
@@ -313,7 +333,7 @@ public abstract class SilType: Hashable, Formattable {
 
         if let x = a as? StructType, let y = b as? StructType {
             return x.fields.count == y.fields.count && (SilType.mentionsOpaque(x) || SilType.mentionsOpaque(y)) && SilType.genericBase(x.name) == SilType.genericBase(y.name)
-                && SilType.sameFields(x.fields, y.fields, opaqueOnly, &seen)
+                && SilType.sameFields(x.fields, y.fields, &seen)
         }
 
         if let x = a as? TupleType, let y = b as? TupleType {
@@ -322,7 +342,7 @@ public abstract class SilType: Hashable, Formattable {
             }
 
             for i in 0..<x.elements.count {
-                if !SilType.sameErasingOpaque(x.elements[i], y.elements[i], opaqueOnly, &seen) {
+                if !SilType.sameLayoutWhereOpaque(x.elements[i], y.elements[i], &seen) {
                     return false
                 }
             }
@@ -333,7 +353,7 @@ public abstract class SilType: Hashable, Formattable {
         // A generic class's reference, its fields laid out alike whatever its arguments.
         if let x = a as? ClassType, let y = b as? ClassType {
             return x.fields.count == y.fields.count && (SilType.mentionsOpaque(x) || SilType.mentionsOpaque(y)) && SilType.genericBase(x.name) == SilType.genericBase(y.name)
-                && SilType.sameFields(x.fields, y.fields, opaqueOnly, &seen)
+                && SilType.sameFields(x.fields, y.fields, &seen)
         }
 
         if let x = a as? EnumType, let y = b as? EnumType {
@@ -350,10 +370,10 @@ public abstract class SilType: Hashable, Formattable {
 
                 // 'Void?' carries nothing, where a 'T?' carries a T that is nothing.
                 if let p = first.payload, let q = second.payload {
-                    if !SilType.sameErasingOpaque(p, q, opaqueOnly, &seen) {
+                    if !SilType.sameLayoutWhereOpaque(p, q, &seen) {
                         return false
                     }
-                } else if !(first.payload == second.payload || opaqueOnly && (first.payload ?? second.payload) is OpaqueType) {
+                } else if !(first.payload == second.payload || (first.payload ?? second.payload) is OpaqueType) {
                     return false
                 }
             }
@@ -442,9 +462,9 @@ public abstract class SilType: Hashable, Formattable {
         return false
     }
 
-    static fn sameFields(_ x: (name: String, type: SilType)[], _ y: (name: String, type: SilType)[], _ opaqueOnly: Bool, _ seen: inout (SilType, SilType)[]) -> Bool {
+    static fn sameFields(_ x: (name: String, type: SilType)[], _ y: (name: String, type: SilType)[], _ seen: inout (SilType, SilType)[]) -> Bool {
         for i in 0..<x.count {
-            if x[i].name != y[i].name || !SilType.sameErasingOpaque(x[i].type, y[i].type, opaqueOnly, &seen) {
+            if x[i].name != y[i].name || !SilType.sameLayoutWhereOpaque(x[i].type, y[i].type, &seen) {
                 return false
             }
         }
@@ -468,92 +488,27 @@ public abstract class SilType: Hashable, Formattable {
             return text
         }
 
-        // '@opaque\([^)]*\)' → '@opaque'.
-        var chars: Char[] = []
-        for c in text {
-            chars.append(c)
-        }
-
-        var first: Char[] = []
-        let opener = SilType.charsOf("@opaque(")
-        var i = 0
-        while i < chars.count {
-            if SilType.startsAt(chars, i, opener) {
-                var j = i + opener.count
-                while j < chars.count && chars[j] != ')' {
-                    j += 1
-                }
-
-                if j < chars.count {
-                    for c in SilType.charsOf("@opaque") {
-                        first.append(c)
-                    }
-
-                    i = j + 1
-                    continue
-                }
-            }
-
-            first.append(chars[i])
-            i += 1
-        }
-
-        // '\$opaque\$\w*?\$' → '$opaque$': '\w' takes no '$', so the
-        // shortest run of word characters is the run up to the next '$'.
-        var second: Char[] = []
-        let marker = SilType.charsOf("$opaque$")
-        i = 0
-        while i < first.count {
-            if SilType.startsAt(first, i, marker) {
-                var j = i + marker.count
-                while j < first.count && SilType.isWordCharacter(first[j]) {
-                    j += 1
-                }
-
-                if j < first.count && first[j] == '$' {
-                    for c in marker {
-                        second.append(c)
-                    }
-
-                    i = j + 1
-                    continue
-                }
-            }
-
-            second.append(first[i])
-            i += 1
-        }
-
-        return String(second)
+        let named = SilType.replacingOpaque(text, "@opaque(", ")") { _ in "@opaque" }
+        return SilType.replacingOpaque(named, SilType.opaqueMarker, "$") { _ in SilType.opaqueMarker }
     }
 
-    static fn charsOf(_ text: String) -> Char[] {
-        var chars: Char[] = []
-        for c in text {
-            chars.append(c)
+    /// What is before an opaque type's name in the name of a type made of
+    /// it, 'Optional$$opaque$S.Element$', as 'SilGen.sanitize' writes
+    /// '@opaque(S.Element)'; the next '$' ends it.
+    static let opaqueMarker: String = "$opaque$"
+
+    /// The text with each opaque type in it, from 'opener' to the next
+    /// 'closer', replaced by what 'replacement' gives for the name between.
+    static fn replacingOpaque(_ text: String, _ opener: String, _ closer: String, _ replacement: (String) throws -> String) rethrows -> String {
+        var made = ""
+        var rest = text
+        while let (before, after) = rest.splitOnce(opener), let (name, following) = after.splitOnce(closer) {
+            made += before
+            made += try replacement(name)
+            rest = following
         }
 
-        return chars
-    }
-
-    static fn startsAt(_ chars: Char[], _ at: Int, _ part: Char[]) -> Bool {
-        if at + part.count > chars.count {
-            return false
-        }
-
-        for k in 0..<part.count {
-            if chars[at + k] != part[k] {
-                return false
-            }
-        }
-
-        return true
-    }
-
-    /// '\w' of .NET's regular expressions: a letter, a digit, a joining
-    /// punctuation mark ('_') or a mark.
-    static fn isWordCharacter(_ c: Char) -> Bool {
-        return c == '_' || c.isLetter || c.isNumeric
+        return made + rest
     }
 
     /// True when the type is, or holds, an OpaqueType: in its parts, or in
@@ -859,7 +814,7 @@ public abstract class SilType: Hashable, Formattable {
 ///
 /// Its name says only where its metadata is in the function at hand: at a
 /// call, a callee's '@opaque(T)' takes a caller's '@opaque(U)', as
-/// SilType.sameErasingOpaque compares them.
+/// SilType.sameLayoutWhereOpaque compares them.
 @immutable
 public final class OpaqueType: SilType {
     public let name: String
@@ -1647,6 +1602,32 @@ public final class EnumType: NominalType {
     public override init(_ name: String) {
         super.init(name)
     }
+
+    /// What an optional's name starts with, before that of what it holds.
+    static let optionalPrefix: String = "Optional$"
+
+    static fn optionalName(_ payload: SilType) -> String => EnumType.optionalPrefix + SilGen.sanitize(payload.description)
+
+    /// An optional of the type, in no module yet (SilModule.optional). An
+    /// optional move-only value is move-only too: a copy of it, destroyed,
+    /// would run the value's deinit. 'Void?', what 'try?' makes of a call
+    /// that returns nothing, has nothing to carry: whether there was a value
+    /// is all of it.
+    static fn optional(of payload: SilType) -> EnumType {
+        let made = EnumType(EnumType.optionalName(payload))
+        made.isNoncopyable = SilGen.isMoveOnly(payload)
+        made.cases.append((name: "Some", payload: payload == .unit ? none : payload))
+        made.cases.append((name: "None", payload: none))
+        return made
+    }
+
+    /// Whether it is an optional, by its name: one the parser has only seen
+    /// named has no cases yet.
+    public var isOptional: Bool => name.hasPrefix(EnumType.optionalPrefix)
+
+    /// The name of what an optional holds, which is the type's own for one
+    /// that is declared.
+    var optionalHolds: String => String(name.dropFirst(EnumType.optionalPrefix.count))
 
     public override var componentTypes: SilType[] {
         get {

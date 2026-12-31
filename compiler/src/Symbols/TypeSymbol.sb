@@ -53,6 +53,45 @@ public abstract class TypeSymbol: Symbol {
     /// and no walk over types passes over it (#950).
     public abstract var componentTypes: TypeSymbol[] { get }
 
+    /// 'structuralHash', once asked for.
+    private var hashKept: Int? = none
+
+    /// The same number for every symbol of one type, by 'equals': what keys
+    /// a table of types without the type written out. Kept here, so that one
+    /// asked for again looks at nothing.
+    public var structuralHash: Int {
+        get {
+            if let known = hashKept {
+                return known
+            }
+
+            var hash = kind as Int
+            var parts = componentTypes
+            if let named = self as? NamedTypeSymbol {
+                hash = named.originalDefinition.serial
+            } else if self is TypeParameterSymbol || self is RecursiveUnionTypeSymbol {
+                hash = serial
+            } else if let member = self as? DependentMemberTypeSymbol {
+                hash = member.associated.serial
+            } else if let array = self as? ArrayTypeSymbol {
+                hash = hash &* 31 &+ (array.arrayKind as Int)
+                hash = hash &* 31 &+ Int(array.capacity ?? 0)
+            } else if let argument = self as? ValueTypeArgumentSymbol {
+                hash = hash &* 31 &+ Int(argument.value)
+            } else if let opaque = self as? OpaqueTypeSymbol {
+                hash = hash &* 31 &+ (opaque.origin?.serial ?? 0)
+                parts = [opaque.constraint]
+            }
+
+            for part in parts {
+                hash = (hash ^ (hash >> 29)) &* 0x9E37_79B9_7F4A_7C1 &+ part.structuralHash
+            }
+
+            hashKept = hash
+            return hash
+        }
+    }
+
     /// The type as it would be written in source, with its sugar: a
     /// dictionary as '[Key: Value]'. What every message names it by.
     public fn toDisplayString() -> String => spelled(.Source)
@@ -1654,18 +1693,23 @@ public final class OpaqueTypeSymbol: TypeSymbol {
 
     /// The type with each part as 'read' gives it, in the context given.
     fn mapped(_ read: (TypeSymbol) -> TypeSymbol, context given: TypeSubstitution?) -> OpaqueTypeSymbol {
-        // Two parts that are one now, 'P<T> & P<U>', are one part.
-        var counts: Int[] = []
-        var parts: TypeSymbol[] = []
-        for (i, count) in argumentCounts.enumerated() {
-            let part = read(CompositionTypeSymbol.partsOf(constraint)[i])
-            if !parts.contains(where: { $0.equals(part) }) {
-                parts.append(part)
-                counts.append(count)
-            }
+        let made = read(constraint)
+        if argumentCounts.isEmpty {
+            return OpaqueTypeSymbol(made, origin: origin, context: given, arguments: arguments.map({ read($0) }), position: position)
         }
 
-        return OpaqueTypeSymbol(read(constraint), origin: origin, context: given, arguments: arguments.map({ read($0) }), argumentCounts: counts, position: position)
+        // Two parts that are one now, 'P<T> & P<U>', are one part, and what
+        // the parts are now says their order.
+        let before = argumentsByPart.map { (part: read($0.part), given: $0.given) }
+        var counts: Int[] = []
+        var all: TypeSymbol[] = []
+        for part in CompositionTypeSymbol.partsOf(made) {
+            let own = before.first(where: { $0.part.equals(part) })?.given ?? []
+            counts.append(own.count)
+            all.append(contentsOf: own.map({ read($0) }))
+        }
+
+        return OpaqueTypeSymbol(made, origin: origin, context: given, arguments: all, argumentCounts: counts.count == 1 ? [] : counts, position: position)
     }
 
     /// The same opaque type, of another origin.
@@ -1788,7 +1832,7 @@ public final class ValueTypeArgumentSymbol: TypeSymbol {
     }
 }
 
-/// 'P & Q': a value conforming to every part.
+/// 'P & Q': a value conforming to every part. 'Q & P' is the same type.
 public final class CompositionTypeSymbol: TypeSymbol {
     public let parts: TypeSymbol[]
 
@@ -1807,6 +1851,19 @@ public final class CompositionTypeSymbol: TypeSymbol {
 
             if !seen {
                 distinct.append(type)
+            }
+        }
+
+        // By name, so that 'P & Q' and 'Q & P' are one type, with one layout;
+        // two of one name by what they are given, or where each is declared.
+        if distinct.count > 1 {
+            distinct.sort { left, right in
+                if left.name != right.name {
+                    return left.name < right.name
+                }
+
+                let (first, second) = (left.toPlainString(), right.toPlainString())
+                return first == second ? left.toWholeString() < right.toWholeString() : first < second
             }
         }
 
@@ -1856,6 +1913,10 @@ public final class CompositionTypeSymbol: TypeSymbol {
 }
 
 extension NamedTypeSymbol {
+    /// The cases of an enum, in the order they are declared; none of any
+    /// other type.
+    public var enumCases: EnumCaseSymbol[] => members.compactMap({ $0 as? EnumCaseSymbol })
+
     /// What 'self' is in a member of the type: the array or optional an
     /// extension of one extends, else the type as its own parameters construct
     /// it.

@@ -596,7 +596,7 @@ extension FunctionLowering {
             closuresOuts.append((slot: slot, type: given))
         }
 
-        if SilType.sameErasingOpaque(type, address.pointee) && SilType.isIndirect(type) {
+        if SilType.sameButForParameters(type, address.pointee) && SilType.isIndirect(type) {
             return (passed: slot, slot: slot)
         }
 
@@ -648,7 +648,7 @@ extension FunctionLowering {
                         return named
                     }
 
-                    if let instance = FunctionLowering.supertypeOf(named, protocolType) {
+                    if let instance = SilGen.supertypeOf(named, protocolType) {
                         return instance
                     }
                 }
@@ -716,71 +716,21 @@ extension FunctionLowering {
             arguments.append(selfGiven)
         }
 
-        // Where each of the call's arguments is passed: the closures the
-        // requirement only lends.
-        var positions: Int[] = []
-        var outs: Int[] = []
-        var handed: SilValue[] = []
+        var taking = CallParameters(type, called: call.receiver)
+        taking.declared = callee.parameters
+        taking.isCompiledOnce = true
+        var passed = PassedArguments(values: arguments, borrows: borrows)
+        let first = arguments.count
         let gathers = gathersVariadic(call.arguments, callee, call)
         for i in 0..<(gathers ? callee.parameters.count - 1 : call.arguments.count) {
-            var argument: SilValue? = none
-            positions.append(arguments.count)
-            if type.isOwned(arguments.count) {
-                // A 'consuming' one: a value of its own, held until the call.
-                if let value = expression(call.arguments[i]) {
-                    let own = hold(owned(value))
-                    handed.append(own)
-                    argument = own
-                }
-            } else if callee.parameters[i].modifier == .InOut || callee.parameters[i].modifier == .Out {
-                if callee.parameters[i].modifier == .Out {
-                    outs.append(arguments.count)
-                }
-
-                // One of the requirement's own type parameter's type, of a
-                // type known here: the same storage, seen as the witness's
-                // (#1688).
-                argument = inoutArgument(call.arguments[i], &borrows, givenBeside(i, call.arguments, called: call.receiver))
-                let expected = type.parameters[arguments.count]
-                if let place = argument, place.type != expected, SilType.mentionsOpaque(expected) {
-                    argument = genericInout(place, sub(call.arguments[i].type), expected, &borrows)
-                }
-            } else if SilType.isIndirect(type.parameters[arguments.count]) {
-                // Where it is, or, of a type the requirements in force make
-                // known here, in a slot of its own.
-                let passed = SilGen.passedAsItIs(call.arguments[i])
-                argument = genericArgument(passed, sub(passed.type), type.parameters[arguments.count], &borrows)
-            } else if let expected = type.parameters[arguments.count] as? ThickFunctionType {
-                // A function of the requirement's own type parameters'
-                // values, which its witness calls in the generic
-                // convention (#863).
-                argument = genericFunctionArgument(call.arguments[i], expected, &borrows)
-            } else {
-                argument = lentArgument(call.arguments[i], type, &borrows)
-                if let borrowed = argument {
-                    // A generic class's reference, or an array of the
-                    // requirement's own type parameters' values: the same
-                    // bits, seen as the witness's.
-                    let expected = type.parameters[arguments.count]
-                    if borrowed.type != expected && SilType.sameErasingOpaque(borrowed.type, expected, opaqueOnly: true) {
-                        argument = emit(BuiltinInst("opaque_borrow_as", expected, [borrowed]))
-                    } else if FunctionLowering.reconvenes(borrowed.type, expected) {
-                        // A generic struct with closures of them, which
-                        // the witness holds in the generic convention
-                        // (#867).
-                        argument = reconvenedLent(borrowed, borrowed.type, expected, &borrows)
-                    }
-                }
-            }
-
-            guard let given = argument else {
-                endAll(borrows)
+            if !pass(call.arguments, i, to: taking, &passed) {
+                endAll(passed.borrows)
                 return none
             }
-
-            arguments.append(given)
         }
 
+        arguments = passed.values
+        borrows = passed.borrows
         if gathers {
             guard let rest = gathered(call.arguments, type.parameters[arguments.count], from: callee.parameters.count - 1, &borrows) else {
                 endAll(borrows)
@@ -897,10 +847,8 @@ extension FunctionLowering {
 
         arguments.append(selfMetadata)
         var lending: Int[] = []
-        for (i, position) in positions.enumerated() {
-            if i < callee.parameters.count && FunctionLowering.lendsClosure(callee.parameters[i]) {
-                lending.append(position)
-            }
+        for i in 0..<(gathers ? callee.parameters.count - 1 : call.arguments.count) where FunctionLowering.lendsClosure(callee.parameters[i]) {
+            lending.append(first + i)
         }
 
         let lentPositions = FunctionLowering.lentOf(arguments, lending)
@@ -915,11 +863,11 @@ extension FunctionLowering {
             cannotThrow = rethrowsNothing(call, callee)
         }
 
-        for each in handed {
+        for each in passed.handed {
             _ = unhold(each)
         }
 
-        let invoked = invoke(code, type, arguments, &borrows, call.syntax, throwing: throwing, cannotThrow: cannotThrow, errorSlot: errorSlot, lent: lentPositions, outs: outs)
+        let invoked = invoke(code, type, arguments, &borrows, call.syntax, throwing: throwing, cannotThrow: cannotThrow, rethrowing: call, errorSlot: errorSlot, lent: lentPositions, reads: passed.reads, outs: passed.outs)
         if let buffer = openedBuffer {
             if invoked == none || current == none {
                 return invoked
@@ -952,7 +900,7 @@ extension FunctionLowering {
             return asFunction(value, here)
         }
 
-        if !SilType.isIndirect(here) && SilType.sameErasingOpaque(value.type, here, opaqueOnly: true) {
+        if !SilType.isIndirect(here) && SilType.sameLayoutWhereOpaque(value.type, here) {
             return emit(BuiltinInst("opaque_take_as", here, [value]))
         }
 
@@ -1192,7 +1140,7 @@ extension FunctionLowering {
             }
 
             borrows.append(value)
-            if SilType.sameErasingOpaque(value.type, expected) {
+            if SilType.sameButForParameters(value.type, expected) {
                 return value
             }
 
@@ -1257,7 +1205,7 @@ extension FunctionLowering {
         }
 
         if isOpaqueHere(given) || SilType.isIndirect(handed.type) {
-            if SilType.sameErasingOpaque(handed.type, expected) {
+            if SilType.sameButForParameters(handed.type, expected) {
                 return handed
             }
 

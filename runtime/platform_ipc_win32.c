@@ -1331,10 +1331,13 @@ static bool protocol_counters(int protocol, int64_t counters[8]) {
 
 // ---- The diagnostics endpoint ----------------------------------------------
 
+static HANDLE diagnostics_done; // the event of the one call on the endpoint at a time
+
 // A named pipe, named for the process, local clients only: 'sable diag'
 // finds it by the pid. One instance, which each connection uses in turn, and
 // this user's alone, as the POSIX one is: by the system's default another
-// user may open it to read, and hold it.
+// user may open it to read, and hold it. It has no buffer for what is written
+// to it, so that a write is done once the client has read it all.
 static intptr_t diagnostics_listen(int64_t pid, char *path, size_t size) {
     int written = snprintf(path, size, "\\\\.\\pipe\\sable-diagnostics-%lld", (long long)pid);
     if (written < 0 || (size_t)written >= size) {
@@ -1347,15 +1350,45 @@ static intptr_t diagnostics_listen(int64_t pid, char *path, size_t size) {
     }
 
     SECURITY_ATTRIBUTES security = { sizeof security, descriptor, FALSE };
-    HANDLE pipe = CreateNamedPipeA(path, PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
-        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 64 * 1024, 4096, 0, &security);
+    HANDLE pipe = CreateNamedPipeA(path, PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 0, 4096, 0, &security);
     free(descriptor);
-    return pipe == INVALID_HANDLE_VALUE ? -1 : (intptr_t)pipe;
+    if (pipe == INVALID_HANDLE_VALUE) {
+        return -1;
+    }
+
+    diagnostics_done = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (diagnostics_done == NULL) {
+        CloseHandle(pipe);
+        return -1;
+    }
+
+    return (intptr_t)pipe;
+}
+
+// Whether a call on the pipe that was begun is done, 'begun' what it returned
+// and GetLastError why not: waited for so long, then canceled.
+static bool diagnostics_finish(HANDLE pipe, OVERLAPPED *call, BOOL begun, DWORD *bytes, DWORD milliseconds) {
+    if (!begun && GetLastError() != ERROR_IO_PENDING) {
+        return false;
+    }
+
+    if (WaitForSingleObject(call->hEvent, milliseconds) != WAIT_OBJECT_0) {
+        CancelIoEx(pipe, call);
+    }
+
+    return GetOverlappedResult(pipe, call, bytes, TRUE);
 }
 
 static intptr_t diagnostics_accept(intptr_t listener) {
     HANDLE pipe = (HANDLE)listener;
-    while (!ConnectNamedPipe(pipe, NULL)) {
+    for (;;) {
+        OVERLAPPED call = { .hEvent = diagnostics_done };
+        DWORD none = 0;
+        if (diagnostics_finish(pipe, &call, ConnectNamedPipe(pipe, &call), &none, INFINITE)) {
+            break;
+        }
+
         DWORD error = GetLastError();
         if (error == ERROR_PIPE_CONNECTED) {
             break;
@@ -1371,19 +1404,23 @@ static intptr_t diagnostics_accept(intptr_t listener) {
     return listener;
 }
 
-static int64_t diagnostics_read(intptr_t connection, char *bytes, size_t size) {
+static int64_t diagnostics_read(intptr_t connection, char *bytes, size_t size, int milliseconds) {
+    OVERLAPPED call = { .hEvent = diagnostics_done };
     DWORD got = 0;
-    if (!ReadFile((HANDLE)connection, bytes, (DWORD)size, &got, NULL)) {
+    BOOL begun = ReadFile((HANDLE)connection, bytes, (DWORD)size, NULL, &call);
+    if (!diagnostics_finish((HANDLE)connection, &call, begun, &got, (DWORD)milliseconds)) {
         return GetLastError() == ERROR_BROKEN_PIPE ? 0 : -1;
     }
 
     return got;
 }
 
-static bool diagnostics_write(intptr_t connection, const char *bytes, size_t size) {
+static bool diagnostics_write(intptr_t connection, const char *bytes, size_t size, int milliseconds) {
     while (size > 0) {
+        OVERLAPPED call = { .hEvent = diagnostics_done };
         DWORD sent = 0;
-        if (!WriteFile((HANDLE)connection, bytes, size > 65536 ? 65536 : (DWORD)size, &sent, NULL) || sent == 0) {
+        BOOL begun = WriteFile((HANDLE)connection, bytes, size > 65536 ? 65536 : (DWORD)size, NULL, &call);
+        if (!diagnostics_finish((HANDLE)connection, &call, begun, &sent, (DWORD)milliseconds) || sent == 0) {
             return false;
         }
 
@@ -1394,10 +1431,8 @@ static bool diagnostics_write(intptr_t connection, const char *bytes, size_t siz
     return true;
 }
 
-// The client has read all before the pipe is let go of, and the instance is
-// ready for the next.
+// The instance is ready for the next. The client has read all that was written.
 static void diagnostics_hang_up(intptr_t connection) {
-    FlushFileBuffers((HANDLE)connection);
     DisconnectNamedPipe((HANDLE)connection);
 }
 

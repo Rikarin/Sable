@@ -6,6 +6,7 @@ module PaintTests
 
 import Sable.Drawing
 import Sable.Math.Geometry
+import Sable.Math
 import Sable.Testing
 
 let blackToWhite: GradientStop[] = [GradientStop(0, .black), GradientStop(1, .white)]
@@ -542,5 +543,110 @@ fn aGradientIsReadAtAnyDistance(_ spread: Spread) {
             let got = gradient.color(at: PointF(x: far, y: 0))
             expect(got == .red || got.a == 0, "\(got) at \(far)")
         }
+    }
+}
+
+@test
+fn gradientsOfManyStopsAreMixedAsThoseOfFew() {
+    // 65 stops, each a color of its own, one at every fourth of 256 pixels;
+    // the same array for fills in a row, then changed.
+    var stops = (0..<65).map { GradientStop(F32($0) / 64, Color(Rgba8(r: U8($0 * 37 % 256), g: U8($0 * 101 % 256), b: U8($0 * 3)))) }
+
+    fn check(_ canvas: Canvas, _ row: Int, _ stops: GradientStop[], backward: Bool) {
+        let image = canvas.image
+        for x in 0..<256 {
+            let at = (F32(backward ? 255 - x : x) + 0.5) / 4
+            let i = Int(at)
+            let f = at - F32(i)
+            let red = (stops[i].color.r * (1 - f) + stops[i + 1].color.r * f) * 255
+            let green = (stops[i].color.g * (1 - f) + stops[i + 1].color.g * f) * 255
+            expect((F32(image[x, row].r) - red).abs() <= 1 && (F32(image[x, row].g) - green).abs() <= 1, "row \(row), \(x): \(image[x, row]), not \(red), \(green)")
+        }
+    }
+
+    var canvas = Canvas(width: 256, height: 5)
+    fn fill(_ canvas: inout Canvas, _ row: Int, _ paint: Paint) {
+        canvas.fill(.rect(RectF(x: 0, y: F32(row), width: 256, height: 1)), with: paint)
+    }
+
+    let left = PointF(x: 0, y: 0)
+    let right = PointF(x: 256, y: 0)
+    fill(&canvas, 0, .Linear(LinearGradient(from: left, to: right, stops: stops)))
+    fill(&canvas, 1, .Linear(LinearGradient(from: right, to: left, stops: stops)))
+    fill(&canvas, 2, .Solid(.red))
+    fill(&canvas, 2, .Linear(LinearGradient(from: left, to: right, stops: stops, interpolation: .Straight)))
+    let before = stops
+    stops[30].color = .white
+    fill(&canvas, 3, .Linear(LinearGradient(from: left, to: right, stops: stops)))
+    fill(&canvas, 4, .Linear(LinearGradient(from: left, to: right, stops: [before[0], before[64]])))
+    check(canvas, 0, before, backward: false)
+    check(canvas, 1, before, backward: true)
+    check(canvas, 2, before, backward: false)
+    check(canvas, 3, stops, backward: false)
+    expect((Int(canvas.image[128, 4].b) - 96).abs() <= 1, "\(canvas.image[128, 4])")
+}
+
+@test(arguments: [0.5, 0.99, 0.9999, 0.99999, 1, 1.0001] as F64[])
+fn aRadialGradientsFocusMayBeOnTheEdge(_ share: F64) {
+    // The colors of points within the circle, from a focus so far out at
+    // each of 100 angles, beside the roots found in F64 of the focus as it
+    // was meant.
+    let stops = [GradientStop(0, .black), GradientStop(1, .white)]
+    var worst: F64 = 0
+    var seen = 0
+    for k in 0..<100 {
+        let angle = F64(k) * 0.0628318
+        let fx = 300 + 100 * share * F64.cos(angle)
+        let fy = 300 + 100 * share * F64.sin(angle)
+        let gradient = RadialGradient(center: PointF(x: 300, y: 300), radius: 100, focus: PointF(x: F32(fx), y: F32(fy)), stops: stops)
+        for i in 0..<20 {
+            for j in 0..<20 {
+                let x = 205 + 10 * F64(i)
+                let y = 205 + 10 * F64(j)
+                let px = x - fx
+                let py = y - fy
+                if (x - 300) * (x - 300) + (y - 300) * (y - 300) >= 9999 {
+                    continue
+                }
+
+                // How far to the edge from the focus through the point.
+                let cx = 300 - fx
+                let cy = 300 - fy
+                let a = share == 1 ? 0 : cx * cx + cy * cy - 10000
+                let b = px * cx + py * cy
+                let c = px * px + py * py
+                let d = b * b - a * c
+                if d < 0 {
+                    continue
+                }
+
+                // The larger root, which is one circle's of the gradient
+                // where it is not below 0; the only one where a is 0.
+                let q = b >= 0 ? b + d.squareRoot() : b - d.squareRoot()
+                let want = (a == 0 ? c / q : (q / a).maximum(c / q)).minimum(1)
+                if want < 0 {
+                    continue
+                }
+
+                let got = gradient.color(at: PointF(x: F32(x), y: F32(y)))
+                worst = worst.maximum((F64(got.r) - want).abs()).maximum(F64((got.a - 1).abs()))
+                seen += 1
+            }
+        }
+    }
+
+    expect(seen > 10000 && worst < 4.0 / 255, "\(worst) off of \(seen)")
+}
+
+@test
+fn beyondTheTangentAtAFocusOnTheEdgeNothingIsPainted() {
+    // Whichever side of the circle the focus is rounded to.
+    let stops = [GradientStop(0, .black), GradientStop(1, .white)]
+    for k in 0..<100 {
+        let away = (F32.cos(F32(k) * 0.0628), F32.sin(F32(k) * 0.0628))
+        let center = PointF(x: 300, y: 300)
+        let at: (F32) -> PointF = { PointF(x: 300 + away.0 * $0, y: 300 + away.1 * $0) }
+        let gradient = RadialGradient(center: center, radius: 100, focus: at(100), stops: stops)
+        expect(gradient.color(at: at(120)).a == 0 && gradient.color(at: at(80)).a == 1, "\(k)")
     }
 }

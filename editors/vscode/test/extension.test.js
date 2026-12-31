@@ -157,6 +157,96 @@ test("the language server is started as 'sable lsp' with the editor's settings",
   assert.ok(client.isRunning());
 });
 
+test("activation is done though the server does not start, and its message is not answered", async () => {
+  const { modules, recorded, vscode, languageclient } = load({ folders: [tree({})] });
+  languageclient.LanguageClient.prototype.start = async () => {
+    throw new Error("spawn sable ENOENT");
+  };
+  const chosen = [];
+  vscode.window.showErrorMessage = (text) => {
+    recorded.messages.push({ text });
+    return new Promise((resolve) => chosen.push(resolve));
+  };
+  await modules.extension.activate(context(os.tmpdir()));
+  await until(() => recorded.messages.length > 0);
+  assert.match(recorded.messages[0].text, /could not start '.* lsp'/);
+  assert.equal(modules.status.shown().state, "failed");
+  // Answered later, it does what was chosen.
+  chosen[0]("Open Settings");
+  await until(() => recorded.executed.some((e) => e.id === "workbench.action.openSettings"));
+
+  // Nor is a server waited for that never says it is there.
+  const slow = load({ folders: [tree({})] });
+  slow.languageclient.LanguageClient.prototype.start = () => new Promise(() => {});
+  await slow.modules.extension.activate(context(os.tmpdir()));
+  assert.ok(slow.recorded.commands.has("sable.restartServer"));
+});
+
+test("restarts, during a start and at once, end with one server and the same watchers", async () => {
+  const { modules, recorded, languageclient } = load({ folders: [tree({})] });
+  // Each start is held until the test lets it go.
+  const held = [];
+  const { start, stop } = languageclient.LanguageClient.prototype;
+  languageclient.LanguageClient.prototype.start = function () {
+    return new Promise((resolve, reject) => held.push({ go: () => resolve(start.call(this)), fail: reject }));
+  };
+  // As the real client: one that does not run cannot be stopped.
+  languageclient.LanguageClient.prototype.stop = async function () {
+    assert.ok(this.isRunning(), "stopped while it does not run");
+    await stop.call(this);
+  };
+  const running = () => recorded.clients.filter((c) => c.isRunning());
+  const watchers = () => recorded.watchers.filter((w) => w.glob !== "**/{package.sb,workspace.sb,sable.lock}").length;
+  const ctx = context(os.tmpdir());
+  await modules.extension.activate(ctx);
+  await until(() => held.length === 1);
+  const before = watchers();
+
+  // Restarted while it starts: it is stopped once it runs, and another started.
+  const restarted = modules.client.restart(ctx);
+  assert.equal(recorded.clients.length, 1);
+  held[0].go();
+  await until(() => held.length === 2);
+  assert.equal(running().length, 0);
+  held[1].go();
+  await restarted;
+  assert.deepEqual(running(), [recorded.clients[1]]);
+  assert.equal(modules.client.running(), recorded.clients[1]);
+  assert.equal(modules.status.shown().state, "running");
+
+  // Three at once: one server more.
+  const all = Promise.all([modules.client.restart(ctx), modules.client.restart(ctx), modules.client.restart(ctx)]);
+  await until(() => held.length === 3);
+  held[2].go();
+  await all;
+  assert.equal(recorded.clients.length, 3);
+  assert.deepEqual(running(), [recorded.clients[2]]);
+
+  // One that crashed is started again by the client itself: that start is waited for too.
+  const crashed = recorded.clients[2];
+  Object.assign(crashed, { running: false, state: 3 });
+  const over = modules.client.restart(ctx);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(recorded.clients.length, 3);
+  crashed.state = 2;
+  crashed.stateListeners.forEach((l) => l({ oldState: 3, newState: 2 }));
+  crashed.running = true;
+  await until(() => held.length === 4);
+  held[3].go();
+  await over;
+  assert.deepEqual(running(), [recorded.clients[3]]);
+
+  // A start that fails after it was told to stop says nothing.
+  const again = modules.client.restart(ctx);
+  await until(() => held.length === 5);
+  const ending = modules.extension.deactivate();
+  held[4].fail(new Error("gone"));
+  await Promise.all([again, ending]);
+  assert.deepEqual(running(), []);
+  assert.deepEqual(recorded.messages, []);
+  assert.equal(watchers(), before);
+});
+
 test("inlay hints and lints can be turned off, and the server turned off", async () => {
   const off = load({
     folders: [tree({})],
@@ -304,20 +394,28 @@ test("the target a package is analyzed for is chosen, kept in the workspace's st
     symbols: [],
     features: ["default"],
     conditions: { symbols: ["TRACING"], features: ["quiet"] },
+    systems: [
+      { os: "macos", architectures: ["arm64", "x86_64"] },
+      { os: "windows", architectures: ["arm64", "x86_64"] },
+      { os: "browser", architectures: ["wasm32"] },
+    ],
   };
   const state = {};
   const picks = [];
+  const offers = [];
+  let wanted = ["windows", "x86_64"];
   const { modules, recorded } = load({
     folders: [tree({})],
     editor: editor(path.join(os.tmpdir(), "main.sb"), MAIN),
     answers: { "sable/target": () => analyzed },
     pick: (items, options) => {
       picks.push(options.title);
+      offers.push(items.map((i) => i.label));
       if (options.canPickMany) {
         return items.filter((i) => i.label === "TRACING");
       }
 
-      return items.find((i) => i.label === (picks.length === 1 ? "windows" : "x86_64"));
+      return items.find((i) => wanted.includes(i.label));
     },
   });
   await modules.extension.activate(context(os.tmpdir(), state));
@@ -333,10 +431,27 @@ test("the target a package is analyzed for is chosen, kept in the workspace's st
   assert.equal(target.text, "macos arm64 · feature(default)");
   assert.equal(target.detail, "package app");
 
+  // The systems are the server's, each with its own architectures; one that has one is not asked about.
+  assert.deepEqual(offers.slice(0, 2), [["This machine (the default)", "macos", "windows", "browser"], ["arm64", "x86_64"]]);
+  wanted = ["browser"];
+  picks.length = 0;
+  await recorded.commands.get("sable.chooseTarget")();
+  assert.equal(picks.length, 2);
+  assert.deepEqual(state["sable.targets"]["file:///w/app"], { os: "browser", arch: "wasm32", symbols: ["TRACING"], features: [] });
+
+  // The default forgets the package's entry, and no other's.
+  state["sable.targets"]["file:///w/other"] = { os: "linux" };
+  wanted = ["This machine (the default)"];
+  picks.length = 0;
+  await recorded.commands.get("sable.chooseTarget")();
+  assert.equal(picks.length, 1);
+  assert.deepEqual(state["sable.targets"], { "file:///w/other": { os: "linux" } });
+  assert.deepEqual(recorded.sent.findLast((s) => s.method === "workspace/didChangeConfiguration").params, { settings: { sable: { targets: state["sable.targets"] } } });
+
   // The next session's server starts with it.
   const next = load({ folders: [tree({})] });
   await next.modules.extension.activate(context(os.tmpdir(), state));
-  assert.deepEqual(next.recorded.clients[0].clientOptions.initializationOptions.targets, chosen);
+  assert.deepEqual(next.recorded.clients[0].clientOptions.initializationOptions.targets, state["sable.targets"]);
 });
 
 test("the excluded-code token type is declared, dimmed as a comment", () => {
@@ -415,6 +530,52 @@ test("a listed task runs sable in a terminal of its own, shows what it prints, a
   // No server: all three are listed.
   const listed = recorded.diagnostics.get("sable build");
   assert.deepEqual(listed.get(path.join(root, "src", "main.sb")).map((d) => d.code), ["S3004", "S7003"]);
+});
+
+test("a listed task runs with the variables VS Code replaced, in a directory of its folder", async () => {
+  const root = tree({
+    "sub/test": 'process.stdout.write(JSON.stringify({ cwd: process.cwd(), args: process.argv.slice(2) }));',
+  });
+  const { modules, recorded, vscode } = load({ folders: [root], settings: { "sable.path": process.execPath } });
+  modules.tasks.register(context(os.tmpdir()));
+  const scope = vscode.workspace.workspaceFolders[0];
+  const provider = recorded.taskProviders.get("sable");
+  // What the terminal of a task shows, and the status it ends with.
+  const run = async (definition, given) => {
+    const terminal = await provider.resolveTask({ definition, scope }).execution.callback({ ...definition, ...given });
+    let shown = "";
+    terminal.onDidWrite((text) => (shown += text));
+    const code = await new Promise((resolve) => {
+      terminal.onDidClose(resolve);
+      terminal.open();
+    });
+    return { shown, code };
+  };
+
+  const definition = { type: "sable", command: "test", args: ["--filter", "${input:filter}"], cwd: "${input:where}" };
+  const filtered = await run(definition, { args: ["--filter", "tag:fast"], cwd: "sub" });
+  assert.equal(filtered.code, 0, filtered.shown);
+  assert.deepEqual(JSON.parse(filtered.shown.split("\r\n")[1]), { cwd: path.join(root, "sub"), args: ["--filter", "tag:fast"] });
+
+  // A program that is not there, and a directory that is not.
+  const gone = await run({ type: "sable", command: "check", cwd: "gone" }, {});
+  assert.match(gone.shown, /cannot run sable in '.*gone': there is no such directory/);
+  assert.equal(gone.code, 1);
+  const missing = load({ folders: [root], settings: { "sable.path": path.join(root, "no-sable") } });
+  missing.modules.tasks.register(context(os.tmpdir()));
+  const terminal = await missing.recorded.taskProviders.get("sable").resolveTask({ definition: { type: "sable", command: "check" }, scope: missing.vscode.workspace.workspaceFolders[0] }).execution.callback({ type: "sable", command: "check" });
+  let shown = "";
+  terminal.onDidWrite((text) => (shown += text));
+  await new Promise((resolve) => {
+    terminal.onDidClose(resolve);
+    terminal.open();
+  });
+  assert.match(shown, /cannot run '.*no-sable': install sable, or set 'sable\.path' to it/);
+
+  // 'run' is started by VS Code, which takes a directory that is whole, or begins with a variable.
+  const started = (cwd) => provider.resolveTask({ definition: { type: "sable", command: "run", cwd }, scope }).execution.options.cwd;
+  assert.equal(started("sub"), path.join(root, "sub"));
+  assert.equal(started("${env:HOME}/x"), "${env:HOME}/x");
 });
 
 test("the language status item shows the file's package and the server's state; the status bar only an error", async () => {
@@ -616,6 +777,33 @@ test("the Sable Packages view lists each member's targets, modules and dependenc
   await recorded.commands.get("sable.packages.goToSource")(digits);
   await recorded.commands.get("sable.packages.openManifest")(app);
   assert.deepEqual(recorded.shown.map((u) => u.fsPath), [path.join(w.home, "numbers", "src", "lib.sb"), path.join(w.home, "digits", "package.sb"), w.at("app", "package.sb")]);
+});
+
+test("a workspace whose root is a package too is one node, with every member", async () => {
+  // As 'sable tree --json' does there: each directory lists its own package.
+  const root = tree({ "workspace.sb": "", "package.sb": PACKAGE, "crates/app/package.sb": PACKAGE, "crates/lib/package.sb": PACKAGE, "apart/package.sb": PACKAGE });
+  const at = (...parts) => path.join(root, ...parts);
+  const listing = (name, directory, top = root) => {
+    const dependencies = name === "app" ? [{ name: "lib", kind: "normal", requirement: null, version: "0.1.0", source: "member", directory: at("crates", "lib") }] : [];
+    const resolved = (each, where) => ({ name: each, version: "0.1.0", source: "member", directory: where, manifest: path.join(where, "package.sb"), features: [], dependencies: [] });
+    const member = { name, version: "0.1.0", directory, manifest: path.join(directory, "package.sb"), targets: [], modules: [], dependencies };
+    const packages = [resolved(name, directory), ...dependencies.map((d) => resolved(d.name, d.directory))];
+    fs.writeFileSync(path.join(directory, "tree"), `process.stdout.write(${JSON.stringify(JSON.stringify({ root: top, lock: path.join(top, "sable.lock"), members: [member], packages }))});`);
+  };
+  listing("wk", root);
+  listing("app", at("crates", "app"));
+  listing("lib", at("crates", "lib"));
+  listing("apart", at("apart"), at("apart"));
+
+  const { modules, recorded } = load({ folders: [root], settings: { "sable.path": process.execPath } });
+  await modules.extension.activate(context(os.tmpdir()));
+  await modules.packages.refresh();
+  const view = recorded.treeProviders.get("sable.packages");
+  assert.deepEqual(shownBelow(view, undefined), [[path.basename(root), "workspace"], ["apart", "0.1.0"]]);
+  const [workspace] = view.getChildren(undefined);
+  assert.deepEqual(shownBelow(view, workspace), [["wk", "0.1.0"], ["app", "0.1.0"], ["lib", "0.1.0"]]);
+  const [dependencies] = view.getChildren(view.getChildren(workspace)[1]);
+  assert.deepEqual(shownBelow(view, dependencies), [["lib", "0.1.0 · member"]]);
 });
 
 test("a member with an error is shown with it, in its place among the others", async () => {
@@ -868,7 +1056,7 @@ test("tasks are offered for every package of every folder", async () => {
 
   // A tasks.json entry is resolved against its own folder.
   const resolved = provider.resolveTask({ definition: { type: "sable", command: "test", args: ["--exact", "x"], cwd: "${workspaceFolder}/tools/gen" }, scope: vscode.workspace.workspaceFolders[1] });
-  assert.equal(resolved.execution.options.cwd, `${second}/tools/gen`);
+  assert.equal(resolved.execution.options.cwd, path.join(second, "tools", "gen"));
   assert.deepEqual(resolved.execution.args, ["test", "--exact", "x"]);
   assert.equal(resolved.name, "test --exact x");
 });

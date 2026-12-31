@@ -18,29 +18,24 @@ extension<Element> Element[:] {
     public mutating fn swapAt(_ i: Int, _ j: Int) {
         if (Element.self).isNoncopyable {
             self.exchange(i, j)
-        } else {
+        } else if Element.self.isTrivial {
             let held = self[i]
             self[i] = self[j]
             self[j] = held
+        } else {
+            self.exchange(i, j)
         }
     }
 
     // The elements at 'i' and 'j' swapped as they are, their bytes moved:
-    // how what cannot be copied is swapped.
+    // nothing is copied, retained or shared.
     mutating fn exchange(_ i: Int, _ j: Int) {
         self.checkIndex(i)
         self.checkIndex(j)
-        if i == j {
-            return
-        }
-
         unsafe {
             let stride = MemoryLayout<Element>.stride
             let base = RawMemory.arrayAddress(&self)
-            let first: Element = RawMemory.take(base &+ i &* stride)
-            let second: Element = RawMemory.take(base &+ j &* stride)
-            RawMemory.initialize(base &+ i &* stride, second)
-            RawMemory.initialize(base &+ j &* stride, first)
+            swapElements(base &+ i &* stride, base &+ j &* stride, stride)
             RawMemory.addressEnd(&self)
         }
     }
@@ -63,10 +58,28 @@ extension<Element> Element[:] {
     mutating fn reverse(from: Int, to: Int) {
         var low = from
         var high = to - 1
-        while low < high {
-            self.swapAt(low, high)
-            low = low + 1
-            high = high - 1
+        if Element.self.isTrivial {
+            while low < high {
+                self.swapAt(low, high)
+                low = low + 1
+                high = high - 1
+            }
+        } else if low < high {
+            self.checkIndex(low)
+            self.checkIndex(high)
+            unsafe {
+                let stride = MemoryLayout<Element>.stride
+                let base = RawMemory.arrayAddress(&self)
+                var a = base &+ low &* stride
+                var b = base &+ high &* stride
+                while a < b {
+                    swapElements(a, b, stride)
+                    a = a &+ stride
+                    b = b &- stride
+                }
+
+                RawMemory.addressEnd(&self)
+            }
         }
     }
 
@@ -110,40 +123,19 @@ extension<Element> Element[:] {
         // or released, once the array is the only one with its elements.
         // The range is the array's, so no product of a stride overflows.
         // One element brought round, as an insertion or a removal brings
-        // it, is held as itself while the rest move over by one.
+        // it, is held as its bytes while the rest move over by one.
         unsafe {
             let stride = MemoryLayout<Element>.stride
             let base = RawMemory.arrayAddress(&self) &+ from &* stride
             let rest = (to &- from &- 1) &* stride
             if shift == 1 {
-                let first: Element = RawMemory.take(base)
-                moveBytes(base, base &+ stride, rest, stride)
-                RawMemory.initialize(base &+ rest, first)
+                bringFirstLast(base, rest, stride)
             } else if shift == to &- from &- 1 {
-                let last: Element = RawMemory.take(base &+ rest)
-                moveBytes(base &+ stride, base, rest, stride)
-                RawMemory.initialize(base, last)
+                bringLastFirst(base, rest, stride)
             } else {
                 rotateBytes(base, shift &* stride, (to &- from &- shift) &* stride)
             }
 
-            RawMemory.addressEnd(&self)
-        }
-    }
-
-    // The element put at 'index', those from there up to 'hole', a slot with
-    // no element (Array.sb), each one place on: the last of them fills it.
-    // Unlike 'rotate', which brings one element round as a value, this and
-    // 'closeHole' read no hole.
-    @inline(always)
-    package mutating fn fillHole(at hole: Int, putting element: consuming Element, at index: Int) {
-        precondition(index: hole, inBounds: self.count)
-        precondition(index: index, inBounds: hole + 1)
-        unsafe {
-            let stride = MemoryLayout<Element>.stride
-            let place = RawMemory.arrayAddress(&self) &+ index &* stride
-            moveBytes(place &+ stride, place, (hole &- index) &* stride, stride)
-            RawMemory.initialize(place, element)
             RawMemory.addressEnd(&self)
         }
     }
@@ -158,6 +150,20 @@ extension<Element> Element[:] {
             let stride = MemoryLayout<Element>.stride
             let place = RawMemory.arrayAddress(&self) &+ from &* stride
             moveBytes(place &- stride, place, (to &- from) &* stride, stride)
+            RawMemory.addressEnd(&self)
+        }
+    }
+
+    // The elements from 'from' up to 'hole', a slot with none, each one place
+    // on: the one at 'from' is then in two slots, until the first is written.
+    @inline(always)
+    mutating fn moveOn(from: Int, to hole: Int) {
+        precondition(index: hole, inBounds: self.count)
+        precondition(index: from, inBounds: hole + 1)
+        unsafe {
+            let stride = MemoryLayout<Element>.stride
+            let place = RawMemory.arrayAddress(&self) &+ from &* stride
+            moveBytes(place &+ stride, place, (hole &- from) &* stride, stride)
             RawMemory.addressEnd(&self)
         }
     }
@@ -260,6 +266,17 @@ extension<Element: Equatable> Element[:] {
 }
 
 extension<Element> Element[] {
+    // The element put at 'index', those from there up to 'hole', a slot with
+    // no element (Array.sb), each one place on: the last of them fills it.
+    // The one put there is shared if the array is, as any store shares it.
+    @inline(always)
+    package mutating fn fillHole(at hole: Int, putting element: Element, at index: Int) {
+        self.moveOn(from: index, to: hole)
+        unsafe {
+            RawMemory.initializeElement(self, index, element)
+        }
+    }
+
     // The elements after 'hole', a slot with none, up to 'end', each one
     // place back, so that the last of those slots is the hole.
     @inline(always)

@@ -27,7 +27,8 @@ public struct Tiff {
     /// `applyOrientation` is false.
     public static fn decode<P: Pixel>(_ bytes: U8[:], limits: ImageLimits = ImageLimits(), applyOrientation: Bool = true) throws(ImageError) -> Image<P> {
         let file = try TiffFile.read(bytes, pages: 1)
-        let image: Image<P> = try TiffPage.read(bytes, file.endian, file.pages[0]).decode(bytes, file.endian, limits)
+        var past = 0
+        let image: Image<P> = try TiffPage.read(bytes, file.endian, file.pages[0]).decode(bytes, file.endian, limits, &past)
         return applyOrientation ? image.oriented(exifOrientation(bytes) ?? .Normal) : image
     }
 
@@ -45,9 +46,10 @@ public struct Tiff {
         let file = try TiffFile.read(bytes, pages: .max)
         var frames: AnimationFrame<P>[] = []
         var left = limits
+        var past = 0
         for at in file.pages {
             let page = try TiffPage.read(bytes, file.endian, at)
-            let image: Image<P> = try page.decode(bytes, file.endian, left)
+            let image: Image<P> = try page.decode(bytes, file.endian, left, &past)
             left.maximumBytes -= image.pixelCount * MemoryLayout<P>.stride
             frames.append(AnimationFrame(image: image, delay: 0))
         }
@@ -369,14 +371,17 @@ struct TiffPage {
         return TiffLayout(depth: depth, color: color, alpha: alpha, associated: associated)
     }
 
-    /// The pixels of the page.
-    fn decode<P: Pixel>(_ bytes: U8[:], _ endian: Endian, _ limits: ImageLimits) throws(ImageError) -> Image<P> {
+    /// The pixels of the page. `past` is how many bytes the tiles of the
+    /// pages before it unpacked beyond their images' right edges, to which
+    /// this page's are added: `TooLarge` where they are more than the limit
+    /// on bytes.
+    fn decode<P: Pixel>(_ bytes: U8[:], _ endian: Endian, _ limits: ImageLimits, _ past: inout Int) throws(ImageError) -> Image<P> {
         let layout = try check(bytes, endian)
         try limits.check(width: width, height: height, bytesPerPixel: MemoryLayout<P>.stride)
         let depth = layout.depth
         let tiled = tileWidth > 0 || tileHeight > 0
         let chunkWidth = tiled ? tileWidth : width
-        var chunkHeight = tiled ? tileHeight : (rowsPerStrip < 1 || rowsPerStrip > height ? height : rowsPerStrip)
+        let chunkHeight = tiled ? tileHeight : (rowsPerStrip < 1 || rowsPerStrip > height ? height : rowsPerStrip)
         if chunkWidth <= 0 || chunkHeight <= 0 || chunkWidth > 1 << 24 {
             throw .Corrupt("tiles of \(tileWidth) by \(tileHeight)")
         }
@@ -399,14 +404,30 @@ struct TiffPage {
             }
         }
 
-        // The planes are held as they are stored, uncompressed; then the
-        // pixels.
-        if limits.maximumBytes / planes / rowBytes < height || limits.maximumBytes / chunkRowBytes < chunkHeight {
+        // The planes are held as they are stored, uncompressed, and a tile
+        // as far down as the image reaches in it; then the pixels.
+        let highest = chunkHeight.min(height)
+        if limits.maximumBytes / planes / rowBytes < height || limits.maximumBytes / chunkRowBytes < highest {
             throw .TooLarge(width: width, height: height)
         }
 
+        // Tiles no wider than the image reach past its edge by less than its
+        // own width, so they unpack at most twice what it takes. One that is
+        // wider than the image, by more than a tile's width must be to be a
+        // multiple of 16, is unpacked for nothing: all of them together are
+        // held to the limit, or many low tiles of the same few bytes, or
+        // many pages of them, would each be allowed all of it.
+        let needed = ((width + 15) / 16 * 16 * perPixel * depth + 7) / 8
+        if chunkRowBytes > needed {
+            if (limits.maximumBytes - past) / planes / height < chunkRowBytes - needed {
+                throw .TooLarge(width: width, height: height)
+            }
+
+            past += (chunkRowBytes - needed) * planes * height
+        }
+
         var raw = U8[](repeating: 0, count: planes * rowBytes * height)
-        var chunk = U8[](repeating: 0, count: tiled ? chunkRowBytes * chunkHeight : 0)
+        var chunk = U8[](repeating: 0, count: tiled ? chunkRowBytes * highest : 0)
         var table = LzwTable()
         for plane in 0..<planes {
             for c in 0..<chunks {
@@ -419,8 +440,9 @@ struct TiffPage {
 
                 let cx = (c % across) * chunkWidth
                 let cy = (c / across) * chunkHeight
-                // A strip's last is as high as the image leaves it.
-                let rows = tiled ? chunkHeight : (cy + chunkHeight > height ? height - cy : chunkHeight)
+                // The last strip is as high as the image leaves it. A tile
+                // is whole, but no more of it is unpacked than that.
+                let rows = chunkHeight.min(height - cy)
                 let expected = rows * chunkRowBytes
                 let base = plane * rowBytes * height
                 if !tiled {
@@ -438,12 +460,7 @@ struct TiffPage {
                 let xByte = cx * perPixel * depth / 8
                 let copied = chunkRowBytes < rowBytes - xByte ? chunkRowBytes : rowBytes - xByte
                 for r in 0..<rows {
-                    let y = cy + r
-                    if y >= height {
-                        break
-                    }
-
-                    let target = base + y * rowBytes + xByte
+                    let target = base + (cy + r) * rowBytes + xByte
                     let source = r * chunkRowBytes
                     for k in 0..<copied {
                         raw[target + k] = chunk[source + k]

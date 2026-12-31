@@ -321,8 +321,13 @@ others are as they were.
 *A module is renamed* (#6645) by its name here, and in an editor at its
 `module` line, at an import of it or at a name written with it in front: in
 the `module` line of each of its files, every import, every name with it in
-front, in strings and doc examples too, in the manifest's `modules:`, and in
-the prose of documentation, in each package of the workspace that compiles it.
+front, in strings and doc examples too, and in the manifest's `modules:`, in
+each package of the workspace that compiles it. Found by their text, and
+offered apart by an editor that can ask, are the names in the prose of
+documentation, in `//` and `/* */` comments, and in the Markdown files of these
+packages and of their workspace, its blocks of code too. A module of one word
+is found there in a code span, before a member and in an import, not as a word;
+none is in a path (`src/Shop.Stock/`).
 A longer module's name (`Shop.Stock.Deep`) is another's and stays. A folder
 that holds its files alone and is named after it, whole (`Shop.Stock/`) or by
 its last names (`Shop/Stock/`, `Stock/`), goes with it; one that stays is told
@@ -927,7 +932,8 @@ has the API):
 2. *Warm-up*, for `--warm-up` (100 ms), and on until two runs have been no
    faster than the one before, for at most three times that.
 3. *Overhead.* An empty body is run as often, five times, when an iteration
-   takes under a microsecond; the median is taken from every sample.
+   takes under a microsecond; the least of the five, as an interruption only
+   ever adds to one, is taken from every sample.
 4. *Samples.* 15 at least and 100 at most, until half the mean's 99.9 %
    confidence interval is within 2 % of it, or `--budget` (3 s) is up,
    which it may be from the eighth on; `--samples n` asks for a number. Where a
@@ -1020,7 +1026,7 @@ where only what its entry point reaches is (#1221).
 *Profile-guided builds.* `sable build --profile-generate <file.sb>` builds a program that
 counts, before each call through a vtable, a witness table or a closure, the
 function the call is about to reach: at each such site, the first four and
-how often each, and how often anything else. As it ends it writes them to
+how often each, and how often anything else. As it ends, by a panic too, it writes them to
 `<output>.sableprof` (`--profile-generate=<path>` names another file; the
 variable `SABLE_PROFILE_FILE`, where set, wins), anew each run. `sable build
 --profile-use <path> <file.sb>` then has each site of at least 64 calls whose
@@ -1662,6 +1668,10 @@ let manifest = Package {
   as they do where it is built itself; any other package from git is, like a
   registry package, a workspace of its own. A published package cannot depend
   on git alone.
+- `.path(name, directory)` takes a package on this disk, from the manifest's
+  directory. One that is a member of the program's workspace sees the
+  `package` declarations of its other members; any other is of the workspace
+  that has it as a member, or, like a registry package, one of its own.
 - `isPublic: true` on one of the `dependencies:` hands it on: whoever depends on
   the package has its source generators, as if it had named it itself, as a
   `public import` hands on a module (docs/08 §8.2). On one of the
@@ -3172,7 +3182,9 @@ fingerprint)`, where the fingerprint is the unit's content and the interfaces
 of the units it depends on. An interface is a hash of each file's public
 surface —
 declarations, signatures and the bodies other units lower (generic
-functions, `const fn`s, defaults). Each unit's is written to a binary
+functions, `const fn`s, a subscript's `modify`, defaults); the body of an
+ordinary function, or of the `get` or `set` of a property or a subscript, is no
+part of it. Each unit's is written to a binary
 `.sbi` in `cache/interfaces/`, keyed by the unit's content (`SBI`, a
 version, the payload and its SHA-256; one of another version, cut short or
 corrupt is worked out again): each file's fingerprint, its extensions'
@@ -3186,7 +3198,9 @@ information and trap messages come out the same. The next build reads an
 unchanged unit's interface from it rather than working it out, and parses
 and binds a unit whose object it keeps from that source rather than from
 the unit's own: the compiled units are type-checked and lowered against the
-others' interfaces. What gives a `some P` — a function, or a property's or a
+others' interfaces. Of a unit that changed, the files that did not change keep
+what they had: `--timings` counts the `files whose interface was worked out`.
+What gives a `some P` — a function, or a property's or a
 subscript's getter — keeps its body there, as what it hides is what the body
 gives: the body is bound for the units compiled against it (#2931). A unit found to need compiling is parsed from its
 source; so is the whole program, when a build falls back to compiling it
@@ -6052,6 +6066,14 @@ libraries' source generators write (docs/08), and the standard library's
 (`@syntax`), is part of them, under `target/generated-for-build-scripts/`; the
 script may use its build-dependencies' generators itself, but not its own
 package's, which are compiled after it.
+
+The language server and the commands that ask it (`sable query`, `sable
+refactor`) run no script: they read the `.sb` files the last build's left, of
+whichever profile was built last, as part of the package. The server reads
+them again when a build has run the script. Until one has, a name that is not
+found says that the script may be what writes it. Such a file has no lints,
+and a rename that would change one is refused.
+
 A build script is for code that comes from outside the program, such as a
 schema file, a C header or a shader. Code that comes from the program's own
 declarations is written by a source generator (docs/08). A generator can read

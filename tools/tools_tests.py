@@ -7,6 +7,7 @@ tools/selfhost/baseline.py --hold compares, and what it takes no times of; which
 tools/lsp-bench.py takes no times of; what tools/ci/select.py runs a change
 on; how tools/compiler-tests.py sends a console event; how tools/spelling/ respells files and
 a branch's commits; what tools/conformance/grpc/run.py makes of a client that ends early; what
+tools/conformance/otel/run.py reads of a collector's log; what
 tools/conformance/http/run.py makes of a report with nothing in it;
 what tools/conformance/compression/run.py makes of a compressor that fails, and
 the conformance scripts of data that is not there;
@@ -601,6 +602,30 @@ class ALanguageServerThatAnswersWrongly(unittest.TestCase):
 
     def test_one_late_answer_is_not_the_percentile(self):
         self.assertEqual(lsp_bench.percentile([1.0] * 38 + [50.0] * 2, 95), 1.0)
+
+
+class ACollectorsLogOfSignalsSentAtOnce(unittest.TestCase):
+    """conformance/otel/run.py's reading of the debug exporter's text."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.otel = load("conformance/otel/run.py")
+
+    TIME = "2026-12-31T11:56:08.844Z\tinfo\t"
+    END = '\t{"kind": "exporter", "name": "debug"}\n'
+
+    def test_a_signals_text_is_found_after_anothers(self):
+        log = (self.TIME + "Metrics" + self.END + self.TIME + "Traces" + self.END
+               + self.TIME + "ResourceSpans #0\nSpan #0\n" + self.END
+               + self.TIME + "ResourceMetrics #0\nMetric #0\n" + self.END
+               + self.TIME + "Starting shutdown...\n")
+        self.assertEqual(self.otel.debug_text(log, "traces"), "ResourceSpans #0\nSpan #0\n")
+        self.assertEqual(self.otel.debug_text(log, "metrics"), "ResourceMetrics #0\nMetric #0\n")
+        self.assertEqual(self.otel.debug_text(log, "logs"), "\n")
+
+    def test_text_that_follows_the_head_with_no_time_of_its_own_is_read(self):
+        log = self.TIME + "Logs" + self.END + "ResourceLog #0\nObservedTimestamp: 5\n" + self.END + self.TIME + "done\n"
+        self.assertEqual(self.otel.debug_text(log, "logs"), "ResourceLog #0\nObservedTimestamp: 0\n")
 
 
 class AGrpcClientThatEndsEarly(unittest.TestCase):

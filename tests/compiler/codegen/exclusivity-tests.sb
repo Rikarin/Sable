@@ -4390,3 +4390,240 @@ fn with(_ x: inout Int[], _ body: () -> ()) { body(); x.append(1) }
 }
 @main
 fn main() { Box().apart(Box()) }
+//=== a-value-is-moved-out-across-the-start-or-end-of-another-slot
+//@ run: run -O2 --exclusivity=unchecked
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_VERIFY_PASSES=1
+//@ agree: run -O0 --exclusivity=unchecked
+// The table is moved out of its place from the first call that may reach it to
+// the last (#6461), and a slot of the code between begins before that and ends
+// within, or begins within and ends after: the verifier found it freed out of
+// turn (#6741).
+module Test
+
+struct Refused: Error { let at: Int }
+
+/// What reaches the table while it is out of its place.
+unsafe var told: ((Int) -> Void)? = none
+
+@inline(never)
+fn tell(_ n: Int) { unsafe { if let told { told(n) } } }
+
+@inline(never)
+fn refuse(_ n: Int) throws(Refused) {
+    tell(n)
+    if n > 2 { throw Refused(at: n) }
+}
+
+@inline(never)
+fn bump(_ n: inout F64) { n += 1 }
+
+// Each with a slot of its own around what may reach the table.
+@inline(always)
+fn bumped(_ index: Int) {
+    var n = F64(index)
+    bump(&n)
+    tell(Int(n))
+    bump(&n)
+}
+
+@inline(always)
+fn tried(_ index: Int) throws(Refused) {
+    var n = F64(index)
+    bump(&n)
+    try refuse(Int(n))
+    bump(&n)
+}
+
+@noncopy
+struct Table {
+    var values: Int[]
+    var rare: Int = -1
+
+    @inline(always)
+    mutating fn first(_ index: Int) {
+        if index == rare {
+            bumped(index)
+            tell(index)
+        }
+
+        values[index] &+= 1
+    }
+
+    @inline(always)
+    mutating fn second(_ index: Int) {
+        if index == rare {
+            tell(index)
+            bumped(index)
+        }
+
+        values[index] &+= 1
+    }
+
+    @inline(always)
+    mutating fn third(_ index: Int) throws(Refused) {
+        if index == rare { try tried(index) }
+        values[index] &+= 1
+    }
+
+    @inline(always)
+    mutating fn fourth(_ index: Int) throws(Refused) {
+        if index == rare {
+            tell(index)
+            try tried(index)
+        }
+
+        values[index] &+= 1
+    }
+}
+
+final class Holder { var table: Table = Table(values: [0, 0, 0, 0]) }
+
+@inline(never)
+fn firsts(_ holder: Holder) { for i in 0..<3 { holder.table.first(i) } }
+
+@inline(never)
+fn seconds(_ holder: Holder) { for i in 0..<3 { holder.table.second(i) } }
+
+@inline(never)
+fn thirds(_ holder: Holder) {
+    do { for i in 0..<3 { try holder.table.third(i) } } catch { print("refused \(error.at)") }
+}
+
+@inline(never)
+fn fourths(_ holder: Holder) {
+    do { for i in 0..<3 { try holder.table.fourth(i) } } catch { print("refused \(error.at)") }
+}
+
+@main
+fn main() {
+    let holder = Holder()
+    unsafe {
+        told = { n in
+            print("told \(n) of \(holder.table.values.count)")
+            holder.table.values = [9]
+        }
+    }
+
+    for rare in 1..<3 {
+        holder.table.rare = rare
+        firsts(holder)
+        seconds(holder)
+        thirds(holder)
+        fourths(holder)
+        print("\(holder.table.values)")
+    }
+
+    unsafe { told = none }
+}
+//=== a-failed-call-is-done-with-its-place-when-the-error-is-described
+//@ run: run -O2 --exclusivity=checked
+//@ agree: run -O2 --exclusivity=unchecked
+//@ agree: run -O0 --exclusivity=checked
+//@ agree: run -O0 --exclusivity=unchecked
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=
+// What fails in a call given a place of an object is stopped once the call is
+// done with the place: what describes the error may read it, also where the
+// failing path is a function of its own, moved out of line (#6744).
+module Test
+
+import Sable.Core
+
+unsafe var shown: Writer? = none
+unsafe var told: () -> Void = { }
+unsafe var times: Int = 0
+
+struct Refused: Error {
+    let height: F32
+
+    public fn description() -> String {
+        let writer = unsafe { shown }!
+        return "\(height) after \(writer.one.bytes.count), \(writer.many.count) and \(writer.owned.count)"
+    }
+}
+
+struct Encoder {
+    var bytes: U8[] = []
+
+    mutating fn real(_ value: F32) throws(Refused) {
+        if value > 1000 { throw Refused(height: value) }
+        bytes.append(utf8: "\(value)")
+    }
+
+    // Holds the array it is in for as long as what is told may change it.
+    mutating fn told(_ value: F32) throws(Refused) {
+        unsafe { Test.told() }
+        if value > 1000 { throw Refused(height: value) }
+        bytes.append(utf8: "\(value)")
+    }
+}
+
+@noncopy
+struct Owned {
+    var bytes: U8[] = []
+    var count: Int => bytes.count
+
+    mutating fn real(_ value: F32) throws(Refused) {
+        if value > 1000 { throw Refused(height: value) }
+        bytes.append(utf8: "\(value)")
+    }
+
+    fn look(_ value: F32) throws(Refused) -> Int {
+        unsafe { Test.told() }
+        if value > 1000 { throw Refused(height: value) }
+        return bytes.count
+    }
+}
+
+final class Writer {
+    var one: Encoder = Encoder()
+    var many: Encoder[] = [Encoder(), Encoder()]
+    var owned: Owned = Owned()
+
+    @inline(never)
+    fn write(_ height: F32) { try! one.real(height) }
+
+    @inline(never)
+    fn element(_ height: F32) { try! many[1].real(height) }
+
+    @inline(never)
+    fn held(_ height: F32) { try! many[1].told(height) }
+
+    @inline(never)
+    fn own(_ height: F32) { try! owned.real(height) }
+
+    @inline(never)
+    fn look(_ height: F32) { print("looked at \(try! owned.look(height))") }
+}
+
+@main
+fn main() {
+    let writer = Writer()
+    unsafe {
+        shown = writer
+        told = { unsafe { times += 1 } }
+    }
+
+    for height in [F32(1), 2000] {
+        for i in 0..<5 {
+            let failed = Runtime.catchPanic {
+                match i {
+                    case 0 => writer.write(height)
+                    case 1 => writer.element(height)
+                    case 2 => writer.held(height)
+                    case 3 => writer.own(height)
+                    default => writer.look(height)
+                }
+            }
+
+            print(failed.first ?? "written")
+        }
+
+        // Every place is as free as before.
+        writer.many.append(Encoder())
+        print("\(writer.one.bytes.count) \(writer.many.count) \(writer.many[1].bytes.count) \(writer.owned.count)")
+    }
+
+    print("told \(unsafe { times }) times")
+    unsafe { shown = none }
+}

@@ -39,6 +39,63 @@ struct OperatorChoice {
     var alike: FunctionSymbol? = none
 }
 
+/// What an infix operator's token says of it, a compound assignment's,
+/// '+=', as the operator's it derives from.
+struct InfixForm {
+    let kind: BinaryOperatorKind
+
+    /// '+=': the left operand is written.
+    let isCompound: Bool
+
+    /// The result has the left operand's type: arithmetic, bitwise, a
+    /// shift.
+    let passesContextToLeft: Bool
+
+    /// The operands are, as written in Sable.Core, of one type:
+    /// arithmetic, bitwise, comparison.
+    let sharesOperandType: Bool
+
+    /// Every infix operator, by its token: what is added is added here.
+    static let all: Dictionary<U16, InfixForm> = InfixForm.made()
+
+    static fn made() -> Dictionary<U16, InfixForm> {
+        var forms: Dictionary<U16, InfixForm> = [:]
+        fn add(_ tokens: (SableKind, SableKind?), _ kind: BinaryOperatorKind, left: Bool = false, shared: Bool = false) {
+            forms[tokens.0.raw] = InfixForm(kind: kind, isCompound: false, passesContextToLeft: left, sharesOperandType: shared)
+            if let compound = tokens.1 {
+                forms[compound.raw] = InfixForm(kind: kind, isCompound: true, passesContextToLeft: false, sharesOperandType: false)
+            }
+        }
+
+        add((.PlusToken, .PlusEqualsToken), .Add, left: true, shared: true)
+        add((.MinusToken, .MinusEqualsToken), .Subtract, left: true, shared: true)
+        add((.StarToken, .StarEqualsToken), .Multiply, left: true, shared: true)
+        add((.SlashToken, .SlashEqualsToken), .Divide, left: true, shared: true)
+        add((.PercentToken, .PercentEqualsToken), .Remainder, left: true, shared: true)
+        add((.AmpersandToken, .AmpersandEqualsToken), .And, left: true, shared: true)
+        add((.PipeToken, .PipeEqualsToken), .Or, left: true, shared: true)
+        add((.CaretToken, .CaretEqualsToken), .ExclusiveOr, left: true, shared: true)
+        add((.LessLessToken, .LessLessEqualsToken), .LeftShift, left: true)
+        add((.GreaterGreaterToken, .GreaterGreaterEqualsToken), .RightShift, left: true)
+        add((.EqualsEqualsToken, none), .Equal, shared: true)
+        add((.BangEqualsToken, none), .NotEqual, shared: true)
+        add((.EqualsEqualsEqualsToken, none), .ReferenceEqual)
+        add((.BangEqualsEqualsToken, none), .ReferenceNotEqual)
+        add((.LessToken, none), .LessThan, shared: true)
+        add((.LessEqualsToken, none), .LessThanOrEqual, shared: true)
+        add((.GreaterToken, none), .GreaterThan, shared: true)
+        add((.GreaterEqualsToken, none), .GreaterThanOrEqual, shared: true)
+        add((.AmpersandAmpersandToken, none), .LogicalAnd)
+        add((.PipePipeToken, none), .LogicalOr)
+        add((.QuestionQuestionToken, .QuestionQuestionEqualsToken), .Coalesce)
+        // '&+', '&-' and '&*' are FixedWidthInteger's, declared in Sable.Core.
+        add((.AmpersandPlusToken, .AmpersandPlusEqualsToken), .UserDefined, left: true, shared: true)
+        add((.AmpersandMinusToken, .AmpersandMinusEqualsToken), .UserDefined, left: true, shared: true)
+        add((.AmpersandStarToken, .AmpersandStarEqualsToken), .UserDefined, left: true, shared: true)
+        return forms
+    }
+}
+
 extension Binder {
     // -----------------------------------------------------------------------
     // Assignment
@@ -946,56 +1003,18 @@ extension Binder {
     }
 
     static fn compoundOperatorKind(_ kind: U16) -> BinaryOperatorKind? {
-        if kind == SableKind.PlusEqualsToken.raw {
-            return .Add
-        }
-
-        if kind == SableKind.MinusEqualsToken.raw {
-            return .Subtract
-        }
-
-        if kind == SableKind.StarEqualsToken.raw {
-            return .Multiply
-        }
-
-        if kind == SableKind.SlashEqualsToken.raw {
-            return .Divide
-        }
-
-        if kind == SableKind.PercentEqualsToken.raw {
-            return .Remainder
-        }
-
-        if kind == SableKind.AmpersandEqualsToken.raw {
-            return .And
-        }
-
-        if kind == SableKind.PipeEqualsToken.raw {
-            return .Or
-        }
-
-        if kind == SableKind.CaretEqualsToken.raw {
-            return .ExclusiveOr
-        }
-
-        if kind == SableKind.LessLessEqualsToken.raw {
-            return .LeftShift
-        }
-
-        if kind == SableKind.GreaterGreaterEqualsToken.raw {
-            return .RightShift
-        }
-
-        if kind == SableKind.QuestionQuestionEqualsToken.raw {
-            return .Coalesce
-        }
-
-        if kind == SableKind.AmpersandPlusEqualsToken.raw || kind == SableKind.AmpersandMinusEqualsToken.raw || kind == SableKind.AmpersandStarEqualsToken.raw {
-            return .UserDefined
-        }
-
-        return none
+        return InfixForm.all[kind].flatMap { $0.isCompound ? $0.kind : none }
     }
+
+    static fn binaryKindOf(_ kind: U16) -> BinaryOperatorKind? {
+        return InfixForm.all[kind].flatMap { $0.isCompound ? none : $0.kind }
+    }
+
+    /// An operator whose result has its left operand's type.
+    static fn passesContextToLeft(_ kind: U16) -> Bool => InfixForm.all[kind]?.passesContextToLeft ?? false
+
+    /// An operator whose operands are of one type.
+    static fn sharesOperandType(_ kind: U16) -> Bool => InfixForm.all[kind]?.sharesOperandType ?? false
 
     /// The expressions a store writes through: its target, and what that is
     /// a part of.
@@ -1434,6 +1453,12 @@ extension Binder {
     // Prefix and postfix operators
     // -----------------------------------------------------------------------
 
+    /// '-', '+' and '~' give their operand's type, so it is the one the
+    /// context asks for: 'x & ~(1 << 127)' complements a U128.
+    static fn passesContextToOperand(_ kind: U16) -> Bool {
+        return kind == SableKind.MinusToken.raw || kind == SableKind.PlusToken.raw || kind == SableKind.TildeToken.raw
+    }
+
     fn bindPrefixUnary(_ syntax: PrefixUnaryExpressionSyntax, _ expectedType: TypeSymbol? = none) -> BoundExpression {
         let node = syntax.node
         let operatorKind = syntax.operatorToken.kind
@@ -1478,10 +1503,7 @@ extension Binder {
         let passed = operatorKind == SableKind.AmpersandToken.raw ? Binder.spine(syntax.operand) : []
         Binder.addAll(&inoutSpine, passed)
 
-        // '-', '+' and '~' give their operand's type, so it is the one the
-        // context asks for: 'x & ~(1 << 127)' complements a U128.
-        let takesContext = operatorKind == SableKind.MinusToken.raw || operatorKind == SableKind.PlusToken.raw || operatorKind == SableKind.TildeToken.raw
-        var operand = bindExpression(syntax.operand, expectedType: takesContext ? expectedType : none)
+        var operand = bindExpression(syntax.operand, expectedType: Binder.passesContextToOperand(operatorKind) ? expectedType : none)
         Binder.removeAll(&inoutSpine, passed)
         if operatorKind != SableKind.AmpersandToken.raw && operatorKind != SableKind.MoveKeyword.raw {
             operand = asCanonical(Binder.implicitlyUnwrapped(asRead(operand)))
@@ -1752,7 +1774,8 @@ extension Binder {
                 return BoundError(node, [left])
             }
 
-            expected = tellsItsOwn(syntax.right, wanted, besideNumbers: left, syntax.left) ? none : wanted
+            let isItsOwn = tellsItsOwn(syntax.right, wanted, besideNumbers: left, syntax.left) || isOfOwnParameter(syntax.right, operation, syntax.operatorToken.text, beside: wanted)
+            expected = isItsOwn ? none : wanted
         }
 
         // The right side of 'a && b' is evaluated only when 'a' holds, and
@@ -1798,19 +1821,8 @@ extension Binder {
         return result
     }
 
-    /// An operator whose result has its left operand's type.
-    static fn passesContextToLeft(_ kind: U16) -> Bool {
-        return kind == SableKind.PlusToken.raw || kind == SableKind.MinusToken.raw || kind == SableKind.StarToken.raw || kind == SableKind.SlashToken.raw || kind == SableKind.PercentToken.raw || kind == SableKind.AmpersandToken.raw || kind == SableKind.PipeToken.raw || kind == SableKind.CaretToken.raw || kind == SableKind.LessLessToken.raw || kind == SableKind.GreaterGreaterToken.raw || kind == SableKind.AmpersandPlusToken.raw || kind == SableKind.AmpersandMinusToken.raw || kind == SableKind.AmpersandStarToken.raw
-    }
-
     static fn comparesOperands(_ kind: U16) -> Bool {
-        return kind == SableKind.EqualsEqualsToken.raw || kind == SableKind.BangEqualsToken.raw || kind == SableKind.LessToken.raw || kind == SableKind.LessEqualsToken.raw || kind == SableKind.GreaterToken.raw || kind == SableKind.GreaterEqualsToken.raw
-    }
-
-    /// An operator whose operands are, as written in Sable.Core, of one
-    /// type: arithmetic, bitwise, comparison.
-    static fn sharesOperandType(_ kind: U16) -> Bool {
-        return kind == SableKind.PlusToken.raw || kind == SableKind.MinusToken.raw || kind == SableKind.StarToken.raw || kind == SableKind.SlashToken.raw || kind == SableKind.PercentToken.raw || kind == SableKind.AmpersandToken.raw || kind == SableKind.PipeToken.raw || kind == SableKind.CaretToken.raw || kind == SableKind.AmpersandPlusToken.raw || kind == SableKind.AmpersandMinusToken.raw || kind == SableKind.AmpersandStarToken.raw || kind == SableKind.EqualsEqualsToken.raw || kind == SableKind.BangEqualsToken.raw || kind == SableKind.LessToken.raw || kind == SableKind.LessEqualsToken.raw || kind == SableKind.GreaterToken.raw || kind == SableKind.GreaterEqualsToken.raw
+        return Binder.sharesOperandType(kind) && !Binder.passesContextToLeft(kind)
     }
 
     /// An operand whose type its context settles, by its form: '.zero',
@@ -1823,6 +1835,10 @@ extension Binder {
         let node = syntax.node
         if let parenthesized = ParenthesizedExpressionSyntax.cast(node) {
             return takesTypeFromContext(parenthesized.expression)
+        }
+
+        if let prefixed = PrefixUnaryExpressionSyntax.cast(node), Binder.passesContextToOperand(prefixed.operatorToken.kind) {
+            return takesTypeFromContext(prefixed.operand)
         }
 
         if ImplicitMemberAccessExpressionSyntax.cast(node) != none {
@@ -1920,99 +1936,6 @@ extension Binder {
         }
 
         return false
-    }
-
-    static fn binaryKindOf(_ kind: U16) -> BinaryOperatorKind? {
-        if kind == SableKind.PlusToken.raw {
-            return .Add
-        }
-
-        if kind == SableKind.MinusToken.raw {
-            return .Subtract
-        }
-
-        if kind == SableKind.StarToken.raw {
-            return .Multiply
-        }
-
-        if kind == SableKind.SlashToken.raw {
-            return .Divide
-        }
-
-        if kind == SableKind.PercentToken.raw {
-            return .Remainder
-        }
-
-        if kind == SableKind.AmpersandToken.raw {
-            return .And
-        }
-
-        if kind == SableKind.PipeToken.raw {
-            return .Or
-        }
-
-        if kind == SableKind.CaretToken.raw {
-            return .ExclusiveOr
-        }
-
-        if kind == SableKind.LessLessToken.raw {
-            return .LeftShift
-        }
-
-        if kind == SableKind.GreaterGreaterToken.raw {
-            return .RightShift
-        }
-
-        if kind == SableKind.EqualsEqualsToken.raw {
-            return .Equal
-        }
-
-        if kind == SableKind.BangEqualsToken.raw {
-            return .NotEqual
-        }
-
-        if kind == SableKind.EqualsEqualsEqualsToken.raw {
-            return .ReferenceEqual
-        }
-
-        if kind == SableKind.BangEqualsEqualsToken.raw {
-            return .ReferenceNotEqual
-        }
-
-        if kind == SableKind.LessToken.raw {
-            return .LessThan
-        }
-
-        if kind == SableKind.LessEqualsToken.raw {
-            return .LessThanOrEqual
-        }
-
-        if kind == SableKind.GreaterToken.raw {
-            return .GreaterThan
-        }
-
-        if kind == SableKind.GreaterEqualsToken.raw {
-            return .GreaterThanOrEqual
-        }
-
-        if kind == SableKind.AmpersandAmpersandToken.raw {
-            return .LogicalAnd
-        }
-
-        if kind == SableKind.PipePipeToken.raw {
-            return .LogicalOr
-        }
-
-        if kind == SableKind.QuestionQuestionToken.raw {
-            return .Coalesce
-        }
-
-        // '&+', '&-' and '&*' are FixedWidthInteger's, declared in Sable.Core.
-        if kind == SableKind.AmpersandPlusToken.raw || kind == SableKind.AmpersandMinusToken.raw || kind == SableKind.AmpersandStarToken.raw {
-            return .UserDefined
-        }
-
-        return none
     }
 
     static fn isEquality(_ kind: BinaryOperatorKind) -> Bool {
@@ -2164,19 +2087,6 @@ extension Binder {
 
             if reportUnmetDerivedOperator(derivedFrom ?? symbol, left.type, syntax) {
                 return BoundError(syntax, [left, right])
-            }
-        }
-
-        // Strings have no ordering instruction: they order by Sable.Core's
-        // '<', written in Sable, and the other three follow from it.
-        if Binder.isOrdering(kind) && left.type.equals(core.string) && right.type.equals(core.string) {
-            if let order = findUserOperator("<", left.type, right.type, swapped: kind == .GreaterThan || kind == .LessThanOrEqual) {
-                let (passedLeft, passedRight) = userOperands(order, left, right)
-                if kind == .LessThan {
-                    return BoundBinaryOperator(syntax, core.bool, .UserDefined, passedLeft, passedRight, method: order.method)
-                }
-
-                return BoundBinaryOperator(syntax, core.bool, kind, passedLeft, passedRight, method: order.method)
             }
         }
 
@@ -2874,9 +2784,11 @@ extension Binder {
 
     /// What '===' compares: a class reference, or an optional one, and a
     /// value of a type parameter bounded by a class, which is one whatever
-    /// the parameter is made (#563).
+    /// the parameter is made (#563); and the object an 'any P' of a P limited
+    /// to classes holds (#2182).
     static fn isIdentityOperand(_ type: TypeSymbol) -> Bool {
-        return ClassBound.isClass((type as? OptionalTypeSymbol)?.underlyingType ?? type)
+        let held = (type as? OptionalTypeSymbol)?.underlyingType ?? type
+        return ClassBound.isClass(held) || ClassBound.holdsObject(held)
     }
 
     /// A type the built-in operators are defined on: what never looks for
@@ -2924,27 +2836,20 @@ extension Binder {
         return Binder.refinedClosure(pending, of: type, conversions.equivalence)
     }
 
-    /// Protocols popped from a stack, each once, and what each refines pushed
-    /// after it: not what an extension of it gives where 'conformer', where it
-    /// is said, does not meet its condition.
+    /// Protocols, each instance once, and those each refines: not what an
+    /// extension of it gives where 'conformer', where it is said, does not
+    /// meet its condition.
     static fn refinedClosure(_ start: NamedTypeSymbol[], of conformer: TypeSymbol? = none, _ context: TypeEquivalence? = none) -> NamedTypeSymbol[] {
-        var pending = start
-        var seen: NamedTypeSymbol[] = []
-        while !pending.isEmpty {
-            let proto = pending.removeLast()
-            if seen.contains(where: { $0.equals(proto) }) {
-                continue
-            }
-
-            seen.append(proto)
+        return NamedTypeSymbol.reached(from: start) { proto in
+            var refined: NamedTypeSymbol[] = []
             for base in proto.baseTypes {
-                if let refined = base as? NamedTypeSymbol, refined.typeKind == .Protocol, conformer.map({ proto.unmetFor(base, of: $0, context) == none }) ?? true {
-                    pending.append(Conversions.refined(refined, by: proto, .forType(proto), of: conformer) as? NamedTypeSymbol ?? refined)
+                if let each = base as? NamedTypeSymbol, each.typeKind == .Protocol, conformer.map({ proto.unmetFor(base, of: $0, context) == none }) ?? true {
+                    refined.append(Conversions.refined(each, by: proto, .forType(proto), of: conformer) as? NamedTypeSymbol ?? each)
                 }
             }
-        }
 
-        return seen
+            return refined
+        }
     }
 
     /// The operands of a user operator, each converted to the parameter it

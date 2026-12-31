@@ -174,7 +174,7 @@ typedef struct SableTask {
     struct LocalTask *local;         // a LocalExecutor's: its place there (executors.c); else NULL
     struct SableTask *next_injected, *previous_injected; // in an injection queue
     struct SableTask *next_mail;     // in an actor's inbox or queue
-    struct SableTask *waiters;       // tasks waiting for this one, through 'next_waiter'; WAITERS_DONE once it has finished
+    struct SableTask *waiters;       // tasks waiting for this one, the last to come first, through 'next_waiter'; WAITERS_DONE once it has finished
     struct SableWaitList *finish_list; // tasks waiting for this one until they are canceled; made for the first
     struct SableTask *next_waiter;   // there, or in a wait list, by when it parked
     union {
@@ -200,7 +200,7 @@ typedef struct SableTask {
     void *held;                      // the actor's executor it holds, or NULL
     void *pending_on;                // what it waits for
     int32_t pending;                 // PENDING_*
-    int32_t suspended;               // what it is suspended for, PENDING_* (PENDING_NONE while it runs or is queued): for 'sable diag tasks'
+    int32_t suspended;               // what it is suspended for, PENDING_* (PENDING_NONE once it has run on, not as it is queued to): for 'sable diag tasks'
     int32_t io_direction;            // PENDING_IO: 0 to read, 1 to write
     bool io_background;              // and what it waits for is a background event
     void *io_source;                 // the socket it waits on, or NULL; under the source's lock
@@ -866,6 +866,8 @@ static struct {
     int64_t background_waiting;
     // How many times a task has begun, or ended, such a wait.
     int64_t background_changes;
+    // Those of them that wait for an event.
+    int64_t background_io;
     _Alignas(128) char after[1];
 } waits;
 
@@ -1976,10 +1978,11 @@ static void source_close(PlatformSocket socket, uint8_t kind) {
 }
 
 // The socket watched from now on: its handle, or 0 — the socket closed —
-// when the reactor will not take it. 'ready' is what it is taken to be
+// when the reactor will not take it, with why in reactor_refusal. 'ready' is what it is taken to be
 // ready for until the reactor says more: both, to be tried first; for a
 // connection still being made, not writing.
 static int64_t io_source_open(PlatformSocket socket, uint8_t kind, uint8_t ready) {
+    reactor_refusal = 0;
     if (!reactor_start()) {
         source_close(socket, kind);
         return 0;
@@ -2008,15 +2011,22 @@ static int64_t io_source_open(PlatformSocket socket, uint8_t kind, uint8_t ready
     return handle;
 }
 
+// One task more, or less, that waits on a source, of the task's kind.
+static void io_count(const SableTask *task, int64_t change) {
+    if (task->io_background) {
+        __atomic_fetch_add(&waits.background_changes, 1, __ATOMIC_SEQ_CST);
+        __atomic_fetch_add(&waits.background_io, change, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&waits.background_waiting, change, __ATOMIC_SEQ_CST);
+    } else {
+        __atomic_fetch_add(&waits.io_waiting, change, __ATOMIC_SEQ_CST);
+    }
+}
+
 // A task taken from a source's waiters, queued: active before it stops
 // waiting, so the program never looks finished between.
 static void io_resume(SableTask *task) {
     hold_active();
-    if (task->io_background) {
-        __atomic_fetch_add(&waits.background_changes, 1, __ATOMIC_SEQ_CST);
-    }
-
-    __atomic_fetch_sub(task->io_background ? &waits.background_waiting : &waits.io_waiting, 1, __ATOMIC_SEQ_CST);
+    io_count(task, -1);
     schedule_held(task);
 }
 
@@ -2341,11 +2351,7 @@ static void io_wait_after_suspend(SableTask *task, IoSource *source) {
     int direction = task->io_direction;
     spin_lock(&source->lock);
     task->io_background = source->kind == SOURCE_BACKGROUND || source->kind == SOURCE_WATCH;
-    if (task->io_background) {
-        __atomic_fetch_add(&waits.background_changes, 1, __ATOMIC_SEQ_CST);
-    }
-
-    __atomic_fetch_add(task->io_background ? &waits.background_waiting : &waits.io_waiting, 1, __ATOMIC_SEQ_CST);
+    io_count(task, 1);
     bool go_on = (source->ready & (direction == 0 ? REACTOR_READABLE : REACTOR_WRITABLE)) != 0 || source->socket == -1
                  || source_handle(source) != task->io_handle;
     if (!go_on) {
@@ -2380,7 +2386,7 @@ static void io_cancel(SableTask *task, bool resume) {
     if (taken && resume) {
         io_resume(task);
     } else if (taken) {
-        __atomic_fetch_sub(task->io_background ? &waits.background_waiting : &waits.io_waiting, 1, __ATOMIC_SEQ_CST);
+        io_count(task, -1);
     }
 }
 
@@ -3055,15 +3061,21 @@ static void complete(SableTask *task) {
         if (waiters != NULL || task->held_actor) {
             // Whoever looks at it, having come from a waiter or an actor, is done.
             spin_lock(&hot.tree_lock);
-            for (SableTask *waiter = waiters; waiter != NULL; waiter = waiter->next_waiter) {
-                waiter->waiting_on = NULL;
+            // The first to wait goes on first: the list turned round.
+            SableTask *first = NULL;
+            while (waiters != NULL) {
+                SableTask *before = waiters->next_waiter;
+                waiters->waiting_on = NULL;
+                waiters->next_waiter = first;
+                first = waiters;
+                waiters = before;
             }
 
             spin_unlock(&hot.tree_lock);
-            while (waiters != NULL) {
-                SableTask *after = waiters->next_waiter;
-                schedule(waiters);
-                waiters = after;
+            while (first != NULL) {
+                SableTask *after = first->next_waiter;
+                schedule(first);
+                first = after;
             }
         }
 
@@ -3098,6 +3110,40 @@ static void complete(SableTask *task) {
         task_release(task);
         task = parent != NULL && __atomic_sub_fetch(&parent->live, 1, __ATOMIC_ACQ_REL) == 0 ? parent : NULL;
     }
+}
+
+// The tasks above the one a walk down a tree of them is at, each with the
+// children it has still to go to: in memory of its own past the first few, as
+// tasks that wait for their children may be nested deeper than a stack is.
+typedef struct WalkedTask {
+    SableTask *task, *first, *next;
+    bool shielded;
+} WalkedTask;
+
+typedef struct TaskWalk {
+    int64_t depth, capacity; // those in 'more', from where 'few' ends
+    WalkedTask *more;
+    WalkedTask few[16];
+} TaskWalk;
+
+static WalkedTask *walk_top(TaskWalk *walk) {
+    const int64_t few = sizeof walk->few / sizeof walk->few[0];
+    return walk->depth <= few ? &walk->few[walk->depth - 1] : &walk->more[walk->depth - 1 - few];
+}
+
+// A place for the next task down.
+static WalkedTask *walk_down(TaskWalk *walk) {
+    const int64_t few = sizeof walk->few / sizeof walk->few[0];
+    walk->depth++;
+    if (walk->depth - few > walk->capacity) {
+        walk->capacity = walk->capacity == 0 ? 64 : walk->capacity * 2;
+        walk->more = realloc(walk->more, (size_t)walk->capacity * sizeof(WalkedTask));
+        if (walk->more == NULL) {
+            sable_trap("out of memory");
+        }
+    }
+
+    return walk_top(walk);
 }
 
 // The list of children from here, the other way about. Under tree_lock, where
@@ -3135,25 +3181,71 @@ static void escalate_children(SableTask *task, const SableGroup *group, int64_t 
     siblings_reversed(first);
 }
 
-// Raised to at least this priority, with what it waits for and its
-// children: a higher-priority task waits for it. One queued already moves
-// to its new band now, and one that waits for an actor as that is let go of
-// next, whose holder is raised as what it waits for. Under tree_lock.
+// Raised to at least this priority, if it had a lower one: whether it had.
+// One queued already moves to its new band now.
+static bool raise_priority(SableTask *task, int64_t priority) {
+    if (task == NULL || __atomic_load_n(&task->done, __ATOMIC_ACQUIRE) || __atomic_load_n(&task->priority, __ATOMIC_RELAXED) >= priority) {
+        return false;
+    }
+
+    bool higher_band = band_of(priority) < band_of(task->priority);
+    __atomic_store_n(&task->priority, priority, __ATOMIC_SEQ_CST);
+    if (higher_band) {
+        requeue(task);
+    }
+
+    return true;
+}
+
+// What a task raised waits for, which is raised next: a task, or the holder
+// of an actor.
+static SableTask *raised_next(SableTask *task, int64_t priority) {
+    SableTask *holder = executor_escalated(task);
+    if (holder != NULL && __atomic_load_n(&holder->priority, __ATOMIC_RELAXED) < priority) {
+        actor_escalations++;
+    }
+
+    return holder != NULL ? holder : task_awaited(task);
+}
+
+// Raised to at least this priority, with its children and then what it waits
+// for: a higher-priority task waits for it. One that waits for an actor moves
+// to its new band as that is let go of next. Under tree_lock.
 static void escalate(SableTask *task, int64_t priority) {
-    while (task != NULL && !__atomic_load_n(&task->done, __ATOMIC_ACQUIRE) && __atomic_load_n(&task->priority, __ATOMIC_RELAXED) < priority) {
-        bool higher_band = band_of(priority) < band_of(task->priority);
-        __atomic_store_n(&task->priority, priority, __ATOMIC_SEQ_CST);
-        if (higher_band) {
-            requeue(task);
+    TaskWalk walk;
+    walk.depth = walk.capacity = 0;
+    walk.more = NULL;
+    for (;;) {
+        while (raise_priority(task, priority)) {
+            SableTask *last = __atomic_load_n(&task->children, __ATOMIC_ACQUIRE);
+            if (last != NULL) {
+                // As escalate_children goes through them.
+                SableTask *first = siblings_reversed(last);
+                *walk_down(&walk) = (WalkedTask){ .task = task, .first = first, .next = first };
+                break;
+            }
+
+            task = raised_next(task, priority);
         }
 
-        escalate_children(task, NULL, priority);
-        SableTask *holder = executor_escalated(task);
-        if (holder != NULL && __atomic_load_n(&holder->priority, __ATOMIC_RELAXED) < priority) {
-            actor_escalations++;
+        if (walk.depth == 0) {
+            break;
         }
 
-        task = holder != NULL ? holder : task_awaited(task);
+        WalkedTask *above = walk_top(&walk);
+        task = above->next;
+        if (task != NULL) {
+            above->next = task->next_sibling;
+            continue;
+        }
+
+        siblings_reversed(above->first);
+        task = raised_next(above->task, priority);
+        walk.depth--;
+    }
+
+    if (walk.more != NULL) {
+        free(walk.more);
     }
 }
 
@@ -3644,10 +3736,9 @@ static void worker_main(void *argument) {
 // (placement_workers); 0, none — the main thread runs every task, as it
 // always does where there are no threads (WASI).
 static void pool_start(void) {
-    const char *setting = getenv("SABLE_WORKERS");
-    int count = setting != NULL && setting[0] != '\0' ? atoi(setting) : placement_workers(processor_count());
-    if (count < 0 || !PLATFORM_THREADS) {
-        count = 0;
+    int count = PLATFORM_THREADS ? workers_set() : 0;
+    if (count < 0) {
+        count = placement_workers(processor_count());
     }
 
     if (count > 0) {
@@ -4068,10 +4159,12 @@ static void handler_finish(SableHandler *handler) {
     mutex_unlock(&handler_lock);
 }
 
-static void cancel(SableTask *task, HandlerList *handlers) {
+// One task canceled, of those below: whether it was not before. In a shield, which
+// '*shielded_now' says, it is once it is out of it.
+static bool cancel_one(SableTask *task, HandlerList *handlers, bool *shielded_now) {
     if (__atomic_load_n(&task->done, __ATOMIC_ACQUIRE) || __atomic_load_n(&task->canceled, __ATOMIC_RELAXED)
         || __atomic_load_n(&task->cancel_held, __ATOMIC_RELAXED)) {
-        return;
+        return false;
     }
 
     bool shielded = __atomic_load_n(&task->shields, __ATOMIC_RELAXED) > 0;
@@ -4113,10 +4206,39 @@ static void cancel(SableTask *task, HandlerList *handlers) {
         }
     }
 
-    for (SableTask *child = __atomic_load_n(&task->children, __ATOMIC_SEQ_CST); child != NULL; child = child->next_sibling) {
-        if (!shielded || child->made_in != task->shield) {
-            cancel(child, handlers);
+    *shielded_now = shielded;
+    return true;
+}
+
+static void cancel(SableTask *task, HandlerList *handlers) {
+    TaskWalk walk;
+    walk.depth = walk.capacity = 0;
+    walk.more = NULL;
+    for (;;) {
+        bool shielded;
+        if (task != NULL && cancel_one(task, handlers, &shielded)) {
+            *walk_down(&walk) = (WalkedTask){ .task = task, .next = __atomic_load_n(&task->children, __ATOMIC_SEQ_CST), .shielded = shielded };
         }
+
+        if (walk.depth == 0) {
+            break;
+        }
+
+        WalkedTask *above = walk_top(&walk);
+        task = above->next;
+        if (task == NULL) {
+            walk.depth--;
+            continue;
+        }
+
+        above->next = task->next_sibling;
+        if (above->shielded && task->made_in == above->task->shield) {
+            task = NULL; // made in the shield, which keeps it too
+        }
+    }
+
+    if (walk.more != NULL) {
+        free(walk.more);
     }
 }
 
@@ -4955,8 +5077,9 @@ typedef struct AsyncCall {
 
 // The calls whose frames are in the 'length' bytes at 'from', a chunk's or the
 // task's own, put before the 'count' there are in 'calls', the innermost
-// first: how many there are then, or -1 where the memory has gone.
-static int region_calls(const char *from, size_t length, AsyncCall *calls, int count) {
+// first: how many there are then, or -1 where the memory has gone. '*all'
+// counts those there was no place for too.
+static int region_calls(const char *from, size_t length, AsyncCall *calls, int count, int64_t *all) {
     char *copy = length == 0 ? NULL : malloc(length);
     if (copy == NULL) {
         return count;
@@ -4984,6 +5107,7 @@ static int region_calls(const char *from, size_t length, AsyncCall *calls, int c
     }
 
     free(copy);
+    *all += found;
     for (int64_t i = found - 1; i >= 0 && i >= found - ASYNC_DEPTH && count < ASYNC_DEPTH; i--) {
         calls[count++] = newest[i % ASYNC_DEPTH];
     }
@@ -4992,19 +5116,21 @@ static int region_calls(const char *from, size_t length, AsyncCall *calls, int c
 }
 
 // The calls a slab has frames of, the innermost first, at most ASYNC_DEPTH:
-// how many, or -1 where the slab changed meanwhile.
-static int slab_calls(const FrameSlab *slab, const char *first, AsyncCall *calls) {
+// how many, or -1 where the slab changed meanwhile. '*outer' is how many there
+// are beyond those.
+static int slab_calls(const FrameSlab *slab, const char *first, AsyncCall *calls, int64_t *outer) {
     const char *top = __atomic_load_n(&slab->top, __ATOMIC_ACQUIRE), *end = top;
     FrameChunk *newest = __atomic_load_n(&slab->chunk, __ATOMIC_ACQUIRE);
     int count = 0;
-    for (FrameChunk *chunk = newest; chunk != NULL && count < ASYNC_DEPTH;) {
+    int64_t all = 0;
+    for (FrameChunk *chunk = newest; chunk != NULL;) {
         FrameChunk head;
         const char *start = chunk_frames(chunk);
         if (!copy_if_mapped(&head, chunk, sizeof head) || end < start || (size_t)(end - start) > head.size) {
             return -1;
         }
 
-        count = region_calls(start, (size_t)(end - start), calls, count);
+        count = region_calls(start, (size_t)(end - start), calls, count, &all);
         if (count < 0) {
             return -1;
         }
@@ -5013,30 +5139,28 @@ static int slab_calls(const FrameSlab *slab, const char *first, AsyncCall *calls
         chunk = head.previous;
     }
 
-    if (count < ASYNC_DEPTH) {
-        if (end < first || end - first > FRAME_FIRST_CHUNK) {
-            // Its chunks were not all followed, or are another task's now.
-            return -1;
-        }
-
-        count = region_calls(first, (size_t)(end - first), calls, count);
+    if (end < first || end - first > FRAME_FIRST_CHUNK) {
+        // Its chunks were not all followed, or are another task's now.
+        return -1;
     }
 
+    count = region_calls(first, (size_t)(end - first), calls, count, &all);
+    *outer = all - count;
     bool same = __atomic_load_n(&slab->top, __ATOMIC_ACQUIRE) == top && __atomic_load_n(&slab->chunk, __ATOMIC_ACQUIRE) == newest;
     return same ? count : -1;
 }
 
 // The calls of a task that waits, the innermost first: how many, or -1 where
 // it runs, whose frames change under the reader. One resumed as it is looked
-// at is looked at again. The task is alive.
-static int task_calls(SableTask *task, AsyncCall *calls) {
+// at is looked at again. The task is alive. '*outer' as slab_calls says it.
+static int task_calls(SableTask *task, AsyncCall *calls, int64_t *outer) {
     for (int attempt = 0; attempt < 4; attempt++) {
         int32_t pending = __atomic_load_n(&task->suspended, __ATOMIC_SEQ_CST);
         if (pending == PENDING_NONE) {
             return -1;
         }
 
-        int count = slab_calls(&task->frames, task->first_frames, calls);
+        int count = slab_calls(&task->frames, task->first_frames, calls, outer);
         if (count >= 0 && __atomic_load_n(&task->suspended, __ATOMIC_SEQ_CST) == pending) {
             return count;
         }
@@ -5058,21 +5182,19 @@ static void name_async_call(const AsyncCall *call, char *text, size_t size) {
     }
 }
 
-// The calls of a task, the innermost first, numbered from 'index': the next
-// number. A running task's innermost is where it is; the others are at the
-// await they were last suspended at.
-static int print_async_calls(const AsyncCall *calls, int count, int index, bool running) {
-    for (int i = 0; i < count; i++) {
-        char text[600];
-        name_async_call(&calls[i], text, sizeof text);
-        if ((running && i == 0) || calls[i].state <= 0) {
-            fprintf(stderr, "  %2d  %s\n", index++, text);
-        } else {
-            fprintf(stderr, "  %2d  %s, at await %lld\n", index++, text, (long long)calls[i].state);
-        }
-    }
+// A line for a call of a task, of that number. One that runs is where it is;
+// another is at the await it was last suspended at.
+enum { ASYNC_CALL_LINE = 660 };
+#define OUTER_CALLS_LINE "      (%lld outer calls not shown)\n"
 
-    return index;
+static void async_call_line(char line[ASYNC_CALL_LINE], const AsyncCall *call, int index, bool running) {
+    char text[600];
+    name_async_call(call, text, sizeof text);
+    if (running || call->state <= 0) {
+        snprintf(line, ASYNC_CALL_LINE, "  %2d  %s\n", index, text);
+    } else {
+        snprintf(line, ASYNC_CALL_LINE, "  %2d  %s, at await %lld\n", index, text, (long long)call->state);
+    }
 }
 
 // Where the program's tasks are, and how each is laid out: what a debugger's
@@ -5116,7 +5238,8 @@ static void print_task_backtrace(void) {
     for (int depth = 0; task != NULL && depth < 16; depth++) {
         // The running task's are this thread's, and its parents are all alive.
         AsyncCall calls[ASYNC_DEPTH];
-        int count = depth == 0 ? slab_calls(&task->frames, task->first_frames, calls) : task_calls(task, calls);
+        int64_t outer = 0;
+        int count = depth == 0 ? slab_calls(&task->frames, task->first_frames, calls, &outer) : task_calls(task, calls, &outer);
         if (count > 0 && index == 0) {
             fprintf(stderr, "async backtrace:\n");
         }
@@ -5125,7 +5248,17 @@ static void print_task_backtrace(void) {
             fprintf(stderr, "  in the task that spawned it, waiting:\n");
         }
 
-        index = print_async_calls(calls, count, index, depth == 0);
+        for (int i = 0; i < count; i++) {
+            char line[ASYNC_CALL_LINE];
+            async_call_line(line, &calls[i], index++, depth == 0 && i == 0);
+            fputs(line, stderr);
+        }
+
+        if (count > 0 && outer > 0) {
+            fprintf(stderr, OUTER_CALLS_LINE, (long long)outer);
+            index += (int)outer;
+        }
+
         task = task->parent;
     }
 }
@@ -5199,7 +5332,8 @@ static int64_t task_number(SableTask *task, SableTask *const *kept, int64_t coun
 // task it waits for (-2 for none), and 1 if it was canceled; then a line
 // for each of its async calls, the innermost first: "call", its number, the
 // function, and the await it is suspended at (0 where it runs, or where
-// that is not known). Its calls are read only while it waits (task_calls).
+// that is not known); one more in place of the outer calls there was no room
+// for says how many. Its calls are read only while it waits (task_calls).
 // 'kept' is every task that may be named.
 static void task_write(Buffer *out, SableTask *task, SableTask *const *kept, int64_t kept_count) {
     static const char *const doing[] = {
@@ -5222,7 +5356,8 @@ static void task_write(Buffer *out, SableTask *task, SableTask *const *kept, int
     int64_t parent = task_number(__atomic_load_n(&task->parent, __ATOMIC_ACQUIRE), kept, kept_count);
     bool done = __atomic_load_n(&task->done, __ATOMIC_ACQUIRE);
     AsyncCall calls[ASYNC_DEPTH];
-    int count = done || pending == PENDING_NONE ? -1 : task_calls(task, calls);
+    int64_t outer = 0;
+    int count = done || pending == PENDING_NONE ? -1 : task_calls(task, calls, &outer);
     bool queued = __atomic_load_n(&task->runnable, __ATOMIC_ACQUIRE) != 0;
     const char *state = done ? "done"
         : queued ? "queued"
@@ -5247,6 +5382,11 @@ static void task_write(Buffer *out, SableTask *task, SableTask *const *kept, int
         // A compiled function's symbol, without the prefix every one has.
         buffer_text(out, strncmp(text, "sable.", 6) == 0 ? text + 6 : text);
         snprintf(line, sizeof line, "\t%lld\n", (long long)(calls[i].state > 0 ? calls[i].state : 0));
+        buffer_text(out, line);
+    }
+
+    if (count > 0 && outer > 0) {
+        snprintf(line, sizeof line, "call\t%lld\t(%lld outer calls not shown)\t0\n", (long long)number, (long long)outer);
         buffer_text(out, line);
     }
 }
@@ -5335,19 +5475,8 @@ int64_t sable_task_statistic(int64_t which) {
             spin_unlock(&sources_lock);
             return open;
         }
-        case 8: {
-            int64_t waiting = 0;
-            for (int i = 0; i < ALIVE_LISTS; i++) {
-                spin_lock(&alive_lists[i].lock);
-                for (SableTask *task = alive_lists[i].head; task != NULL; task = task->next_alive) {
-                    waiting += __atomic_load_n(&task->suspended, __ATOMIC_ACQUIRE) == PENDING_IO;
-                }
-
-                spin_unlock(&alive_lists[i].lock);
-            }
-
-            return waiting;
-        }
+        case 8:
+            return __atomic_load_n(&waits.io_waiting, __ATOMIC_ACQUIRE) + __atomic_load_n(&waits.background_io, __ATOMIC_RELAXED);
         case 9:
             return __atomic_load_n(&timers.count, __ATOMIC_ACQUIRE);
         default:

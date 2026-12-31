@@ -186,13 +186,19 @@ function stream(args, options) {
 }
 
 /**
+ * Why sable could not be started, as every command says it. Node's error is
+ * the same for a program and for a directory that is not there.
  * @param {Error & { code?: string }} error
  * @param {string} [cwd]
  */
 function notFound(error, cwd) {
-  return error.code === "ENOENT"
-    ? new Error(`cannot run '${binary(cwd)}': install sable, or set 'sable.path' to it`)
-    : error;
+  if (error.code !== "ENOENT") {
+    return error;
+  }
+
+  return cwd !== undefined && !fs.existsSync(cwd)
+    ? new Error(`cannot run sable in '${cwd}': there is no such directory`)
+    : new Error(`cannot run '${binary(cwd)}': install sable, or set 'sable.path' to it`);
 }
 
 /** The file a package's manifest is in (docs/05 §5.2). */
@@ -371,4 +377,4 @@ function packageName(root) {
   return declaredName(root)?.split("/").pop();
 }
 
-module.exports = { binary, folderOf, channel, logged, run, stream, packageRoot, packageName, declaredName, isPackage, manifestIn, tree, samePath, binaryFor, pathRoot, MANIFEST_GLOB };
+module.exports = { binary, notFound, folderOf, channel, logged, run, stream, packageRoot, packageName, declaredName, isPackage, manifestIn, tree, samePath, binaryFor, pathRoot, MANIFEST_GLOB };

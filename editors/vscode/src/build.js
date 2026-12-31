@@ -178,13 +178,19 @@ function severityOf(severity) {
  * How a task runs `sable <args>` in `cwd`: in a terminal of the
  * extension's own, which lists its diagnostics as above when it ends. The
  * command is on it as a ProcessExecution has it (`process`, `args`,
- * `options.cwd`), for what looks.
+ * `options.cwd`), for what looks. What it runs is what `resolve` makes of
+ * the task's definition as VS Code gives it then, its variables
+ * (`${input:filter}`) replaced.
  * @param {string} binary
  * @param {string[]} args
  * @param {string} cwd
+ * @param {(definition: vscode.TaskDefinition) => { args: string[], cwd: string }} [resolve]
  */
-function execution(binary, args, cwd) {
-  const created = new vscode.CustomExecution(async () => terminal(binary, args, cwd));
+function execution(binary, args, cwd, resolve = () => ({ args, cwd })) {
+  const created = new vscode.CustomExecution(async (definition) => {
+    const resolved = resolve(definition);
+    return terminal(binary, resolved.args, resolved.cwd);
+  });
   return Object.assign(created, { process: binary, args, options: { cwd } });
 }
 
@@ -214,7 +220,7 @@ function terminal(binary, args, cwd) {
       child.stdout?.on("data", show);
       child.stderr?.on("data", show);
       child.on("error", (error) => {
-        written.fire(`${error.message}\r\n`);
+        written.fire(`${sable.notFound(error, cwd).message}\r\n`);
         closed.fire(1);
       });
       child.on("close", async (code) => {

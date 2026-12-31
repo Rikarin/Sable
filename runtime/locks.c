@@ -584,12 +584,6 @@ static bool lock_acquire_until(PlatformMutex *mutex, int64_t until) {
 #endif
 }
 
-// The deadline of a wait of so many nanoseconds from now.
-static int64_t lock_deadline(int64_t nanoseconds) {
-    int64_t now = sable_time_monotonic();
-    return nanoseconds > INT64_MAX - now ? INT64_MAX : now + nanoseconds;
-}
-
 // The rest are called by '@builtin' declarations of Runtime (Sable.Core),
 // which give a lock as the Int it is held in.
 
@@ -597,7 +591,7 @@ static int64_t lock_deadline(int64_t nanoseconds) {
 // tries): whether it did.
 bool sable_lock_acquire_within(int64_t lock, int64_t nanoseconds) {
     PlatformMutex *mutex = (PlatformMutex *)(intptr_t)lock;
-    return nanoseconds <= 0 ? mutex_try_lock(mutex) : lock_acquire_until(mutex, lock_deadline(nanoseconds));
+    return nanoseconds <= 0 ? mutex_try_lock(mutex) : lock_acquire_until(mutex, time_after(nanoseconds));
 }
 
 // In to read if no writer is there or waits: where it counted itself, for
@@ -615,7 +609,7 @@ int64_t sable_rwlock_try_read(int64_t pointer) {
 // as sable_rwlock_try_read.
 int64_t sable_rwlock_read_within(int64_t pointer, int64_t nanoseconds) {
     SableRwLock *lock = (SableRwLock *)(intptr_t)pointer;
-    int64_t until = lock_deadline(nanoseconds > 0 ? nanoseconds : 0);
+    int64_t until = time_after(nanoseconds > 0 ? nanoseconds : 0);
     for (;;) {
         int64_t *counted = rw_try_read(lock);
         if (counted != NULL) {
@@ -663,7 +657,7 @@ bool sable_rwlock_write_within(int64_t pointer, int64_t nanoseconds) {
     }
 
     SableRwLock *lock = (SableRwLock *)(intptr_t)pointer;
-    int64_t until = lock_deadline(nanoseconds);
+    int64_t until = time_after(nanoseconds);
     __atomic_fetch_add(&lock->writers, 1, __ATOMIC_SEQ_CST);
     if (!lock_acquire_until(&lock->exclusive, until)) {
         rw_writer_gone(lock);

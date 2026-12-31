@@ -553,6 +553,7 @@ static bool reactor_add(PlatformSocket socket, void *key) {
         int capacity = watched_capacity == 0 ? 16 : watched_capacity * 2;
         WatchedSocket *more = realloc(watched, (size_t)capacity * sizeof *more);
         if (more == NULL) {
+            reactor_refusal = ENOMEM;
             return false;
         }
 
@@ -1155,6 +1156,13 @@ static int host_resolve(const char *host, int family, PlatformAddress **addresse
 // None: no socket is ever added (socket_listen and socket_connect fail).
 static bool reactor_open(void) {
     return false;
+}
+
+// What the reactor's reason is as a socket's failure: it is never there, and
+// gives none.
+static int socket_error_kind(int code) {
+    (void)code;
+    return NET_ERROR_UNSUPPORTED;
 }
 
 static bool reactor_add(PlatformSocket socket, void *key) {
@@ -2082,13 +2090,13 @@ static intptr_t diagnostics_accept(intptr_t listener) {
     return DIAGNOSTICS_BROKEN;
 }
 
-static int64_t diagnostics_read(intptr_t connection, char *bytes, size_t size) {
-    (void)connection, (void)bytes, (void)size;
+static int64_t diagnostics_read(intptr_t connection, char *bytes, size_t size, int milliseconds) {
+    (void)connection, (void)bytes, (void)size, (void)milliseconds;
     return -1;
 }
 
-static bool diagnostics_write(intptr_t connection, const char *bytes, size_t size) {
-    (void)connection, (void)bytes, (void)size;
+static bool diagnostics_write(intptr_t connection, const char *bytes, size_t size, int milliseconds) {
+    (void)connection, (void)bytes, (void)size, (void)milliseconds;
     return false;
 }
 

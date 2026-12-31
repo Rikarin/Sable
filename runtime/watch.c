@@ -114,6 +114,12 @@ static bool watch_empty(FileWatch *watch) {
     return empty;
 }
 
+// Why the reactor would not take what the watch waits with.
+static void watch_refused(FileError *error) {
+    error->kind = reactor_refusal == 0 ? FILE_ERROR_UNSUPPORTED : file_error_of(reactor_refusal);
+    error->code = reactor_refusal;
+}
+
 // Watching the path, and, when asked, all inside it: a handle, or 0.
 int64_t sable_fs_watch(const SableString *path, bool recursive) {
     FileError *error = file_error_cleared();
@@ -125,8 +131,7 @@ int64_t sable_fs_watch(const SableString *path, bool recursive) {
     mutex_init(&watch->reading);
     watch->source = io_event_open(true);
     if (watch->source == 0) {
-        // No reactor: WASI.
-        error->kind = FILE_ERROR_UNSUPPORTED;
+        watch_refused(error);
         mutex_destroy(&watch->reading);
         free(watch);
         return 0;
@@ -149,7 +154,7 @@ int64_t sable_fs_watch(const SableString *path, bool recursive) {
         watch->polled = true;
         watch->source = io_source_open(descriptor, SOURCE_WATCH, REACTOR_READABLE);
         if (watch->source == 0) {
-            error->kind = FILE_ERROR_OTHER;
+            watch_refused(error);
             watch_close(watch->state);
             watch_events_free(watch->first);
             mutex_destroy(&watch->reading);

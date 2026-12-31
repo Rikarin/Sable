@@ -61,7 +61,7 @@ extension SilGen {
         // The body, until it has run: the task lets go of it, and of what it
         // captured, as it ends, though the task itself is kept (#1243).
         let bodyType = ThickFunctionType(FunctionType([], result, thrown: thrown, isAsync: true))
-        let bodyOptional = SilGen.optionalBody(silModule, bodyType)
+        let bodyOptional = silModule.optional(of: bodyType)
         task.fields.append((name: "body", type: bodyOptional as SilType))
         if let error = optionalError {
             task.fields.append((name: "error", type: error as SilType))
@@ -133,19 +133,6 @@ extension SilGen {
 
     static fn taskRunName(_ task: ClassType) -> String => "$task.run$\(task.name)"
 
-    /// A task's body as its field holds it: an optional, none once run.
-    static fn optionalBody(_ types: SilModule, _ body: ThickFunctionType) -> EnumType {
-        let name = "Optional$\(SilGen.sanitize(body.description))"
-        if let existing = types.findType(name) as? EnumType {
-            return existing
-        }
-
-        let made = EnumType(name)
-        made.cases.append((name: "Some", payload: body as SilType))
-        made.cases.append((name: "None", payload: none))
-        return types.addType(made)
-    }
-
     /// What runs a task: async, the root of its task's frames, given the
     /// task to keep its result in.
     static fn runType(_ task: ClassType) -> FunctionType => FunctionType([task], .unit, thrown: none, owned: [true], isAsync: true)
@@ -202,35 +189,53 @@ extension SilGen {
 }
 
 extension FunctionLowering {
-    /// 'Task.installCancellationHandler(handler)': the closure kept in an
-    /// object the runtime holds, and runs if the task is canceled (at once,
-    /// if it already is), until the handler is removed.
+    /// A closure that takes and gives nothing, as the runtime runs one: a
+    /// function given an object, which it borrows, and that object, to be let
+    /// go of once it has run.
+    ///
+    /// A closure just made, whose code takes its context alone and gives
+    /// nothing, is that already: its code and its context, as they are. Any
+    /// other is kept in an object made for it, with the function that calls it.
+    fn runnable(_ work: SilValue) -> (code: SilValue, context: SilValue) {
+        if let apply = work as? PartialApplyInst, let code = apply.function as? FunctionRefInst, let context = apply.context, context.type is ClassType,
+            let block = current, !block.instructions.isEmpty, block.instructions[block.instructions.count - 1] === apply,
+            let signature = code.type as? FunctionType, signature.parameters.count == 1, signature.thrown == none, !signature.isAsync, signature.owned.isEmpty,
+            signature.parameters[0] == .object && signature.result == .unit {
+            block.instructions.removeLast()
+            return (code: code, context: context)
+        }
+
+        let made = emit(AllocRefInst(generator.cancellationHandler()))
+        _ = emit(StoreInst(owned(work), emit(RefElementAddrInst(made, 0)), .Assign))
+        return (code: emit(FunctionRefInst(SilGen.handlerRunName, SilGen.handlerRunType)), context: made)
+    }
+
+    /// 'Task.installCancellationHandler(handler)': the closure given to the
+    /// runtime, which runs it if the task is canceled (at once, if it already
+    /// is), until the handler is removed. One given as a parameter, as
+    /// 'withTaskCancellationHandler's is, is no closure made here, and has an
+    /// object made for it.
     fn installCancellationHandler(_ call: BoundCall) -> SilValue? {
         guard let body = expression(call.arguments[0]), body.type is ThickFunctionType else {
             return none
         }
 
-        let handlerClass = generator.cancellationHandler()
-        let made = emit(AllocRefInst(handlerClass))
-        _ = emit(StoreInst(owned(body), emit(RefElementAddrInst(made, 0)), .Assign))
-        _ = emit(BuiltinInst("task_handler_push", .unit, [emit(FunctionRefInst(SilGen.handlerRunName, SilGen.handlerRunType)), made]))
+        let (code, context) = runnable(body)
+        _ = emit(BuiltinInst("task_handler_push", .unit, [code, context]))
         return UnitValue.instance
     }
 
-    /// 'Task.runBlocking(work)': the closure kept in an object, which the
-    /// frame holds while the task waits and the blocking pool runs it
-    /// through the same function a cancellation handler is run by; the
-    /// task goes on once it has run.
+    /// 'Task.runBlocking(work)': the closure run by the blocking pool, its
+    /// context held by the frame while the task waits; the task goes on once
+    /// it has run.
     fn runBlocking(_ call: BoundCall) -> SilValue? {
         guard let body = expression(call.arguments[0]), body.type is ThickFunctionType else {
             return none
         }
 
-        let holder = generator.cancellationHandler()
-        let made = emit(AllocRefInst(holder))
-        _ = emit(StoreInst(owned(body), emit(RefElementAddrInst(made, 0)), .Assign))
-        _ = emit(BuiltinInst("task_blocking", .unit, [emit(FunctionRefInst(SilGen.handlerRunName, SilGen.handlerRunType)), made]))
-        destroy(made)
+        let (code, context) = runnable(body)
+        _ = emit(BuiltinInst("task_blocking", .unit, [code, context]))
+        destroy(context)
         return UnitValue.instance
     }
 
@@ -254,9 +259,7 @@ extension FunctionLowering {
     }
 
     /// A closure given to the runtime, with the numbers before it, to run
-    /// somewhere else or later: kept in an object, which the runtime holds
-    /// from then on, and runs it through the function a cancellation
-    /// handler is run by.
+    /// somewhere else or later: the runtime holds its context from then on.
     fn handOver(_ call: BoundCall, _ builtin: String) -> SilValue? {
         var numbers: SilValue[] = []
         for i in 0..<call.arguments.count - 1 {
@@ -271,24 +274,8 @@ extension FunctionLowering {
             return none
         }
 
-        // A closure just made, whose code takes its context alone (and
-        // borrows it) and gives nothing, is already what the runtime runs:
-        // its code and its context, given as they are, with no object made
-        // to hold them.
-        if let apply = work as? PartialApplyInst, let code = apply.function as? FunctionRefInst, let context = apply.context, context.type is ClassType,
-            let block = current, !block.instructions.isEmpty, block.instructions[block.instructions.count - 1] === apply,
-            let signature = code.type as? FunctionType, signature.parameters.count == 1, signature.thrown == none, !signature.isAsync, signature.owned.isEmpty,
-            signature.parameters[0] == .object && signature.result == .unit {
-            block.instructions.removeLast()
-            var operands: SilValue[] = [code, context]
-            operands.append(contentsOf: numbers)
-            _ = emit(BuiltinInst(builtin, .unit, operands))
-            return UnitValue.instance
-        }
-
-        let made = emit(AllocRefInst(generator.cancellationHandler()))
-        _ = emit(StoreInst(owned(work), emit(RefElementAddrInst(made, 0)), .Assign))
-        var operands: SilValue[] = [emit(FunctionRefInst(SilGen.handlerRunName, SilGen.handlerRunType)), made]
+        let (code, context) = runnable(work)
+        var operands = [code, context]
         operands.append(contentsOf: numbers)
         _ = emit(BuiltinInst(builtin, .unit, operands))
         return UnitValue.instance

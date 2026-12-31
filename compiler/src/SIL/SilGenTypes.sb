@@ -12,19 +12,19 @@ import Sable.Collections
 
 /// The language types lowered so far and their SIL types, none for one that
 /// has none, found by structure: two 'Int?' are one type. It is looked through
-/// in the order the entries were added in, an entry added after one was
-/// removed taking the place of the last one removed.
+/// in the order the entries were added in.
 final class LoweredTypes {
     /// The entries in order, none where one was removed.
     var entries: (type: TypeSymbol, silType: SilType?)?[] = []
 
-    /// The places of the entries removed, the last removed last: the next
-    /// added takes its place.
-    var free: Int[] = []
+    /// For the hash of a type (TypeSymbol.structuralHash) the place of the
+    /// last entry that has it, and for each place the one before it with the
+    /// same hash, or -1: types of one hash are told apart by 'equals'.
+    var last: Dictionary<Int, Int> = [:]
+    var before: Int[] = []
 
-    /// The places of the entries, bucketed by 'key': types of one key are
-    /// told apart by 'equals'.
-    var buckets: Dictionary<String, Int[]> = [:]
+    /// How many of the entries are none.
+    var removed: Int = 0
 
     /// The places of the entries that lowered to each SIL type, in the order
     /// they were added in, once one is asked for ('places(loweredTo:)').
@@ -38,35 +38,26 @@ final class LoweredTypes {
 
     init() { }
 
-    /// How the type is written, and which type parameter it is, or is of: a
-    /// program's functions each have a 'T', a 'T.Type' and a 'T[]' (#2254).
-    static fn key(_ type: TypeSymbol) -> String {
-        var inner = type
-        while inner.componentTypes.count == 1 {
-            inner = inner.componentTypes[0]
-        }
-
-        let written = type.toPlainString()
-        return inner is TypeParameterSymbol ? "\(written)\u{0}\(inner.serial)" : written
-    }
-
-    /// The place of the type's entry, if it has one.
-    fn find(_ type: TypeSymbol, _ key: String) -> Int? {
-        if let bucket = buckets[key] {
-            for at in bucket {
-                compared += 1
-                if let entry = entries[at], entry.type.equals(type) {
-                    return at
-                }
+    /// The place of the type's entry, or -1. Nothing is made to find it: it
+    /// is asked for nearly every expression that is lowered.
+    fn find(_ type: TypeSymbol) -> Int {
+        var at = last[type.structuralHash] ?? -1
+        while at >= 0 {
+            compared += 1
+            if let entry = entries[at], entry.type.equals(type) {
+                return at
             }
+
+            at = before[at]
         }
 
-        return none
+        return -1
     }
 
     /// Whether the type has been lowered, and what to.
     fn lookup(_ type: TypeSymbol) -> (found: Bool, silType: SilType?) {
-        if let at = find(type, LoweredTypes.key(type)), let entry = entries[at] {
+        let at = find(type)
+        if at >= 0, let entry = entries[at] {
             return (found: true, silType: entry.silType)
         }
 
@@ -74,8 +65,8 @@ final class LoweredTypes {
     }
 
     fn set(_ type: TypeSymbol, _ silType: SilType?) {
-        let key = LoweredTypes.key(type)
-        if let at = find(type, key), let entry = entries[at] {
+        var at = find(type)
+        if at >= 0, let entry = entries[at] {
             if byValue != none {
                 forgetValue(at)
                 noteValue(at, silType)
@@ -85,18 +76,17 @@ final class LoweredTypes {
             return
         }
 
-        var at = entries.count
-        if !free.isEmpty {
-            at = free.removeLast()
-            entries[at] = (type: type, silType: silType)
-        } else {
-            entries.append((type: type, silType: silType))
-        }
-
-        buckets[key, default: []].append(at)
+        at = entries.count
+        entries.append((type: type, silType: silType))
+        chain(at, type.structuralHash)
         if byValue != none {
             noteValue(at, silType)
         }
+    }
+
+    private fn chain(_ at: Int, _ hash: Int) {
+        before.append(last[hash] ?? -1)
+        last[hash] = at
     }
 
     private fn noteValue(_ at: Int, _ silType: SilType?) {
@@ -115,33 +105,51 @@ final class LoweredTypes {
     }
 
     fn remove(_ type: TypeSymbol) {
-        let key = LoweredTypes.key(type)
-        guard let at = find(type, key), var bucket = buckets[key] else {
+        let at = find(type)
+        if at < 0 {
             return
-        }
-
-        if let place = bucket.firstIndex(of: at) {
-            bucket.remove(at: place)
-            buckets[key] = bucket
         }
 
         if byValue != none {
             forgetValue(at)
         }
 
-        entries[at] = none
-        free.append(at)
-    }
-
-    /// Whether some type lowered to this one, as it is.
-    fn containsValue(_ silType: SilType) -> Bool {
-        for entry in entries {
-            if let lowered = entry?.silType, lowered === silType {
-                return true
+        let hash = type.structuralHash
+        if last[hash]! == at {
+            last[hash] = before[at] < 0 ? none : before[at]
+        } else {
+            var later = last[hash]!
+            while before[later] != at {
+                later = before[later]
             }
+
+            before[later] = before[at]
         }
 
-        return false
+        // The last one added is most often the one taken back.
+        if at == entries.count - 1 {
+            entries.removeLast()
+            before.removeLast()
+            return
+        }
+
+        entries[at] = none
+        removed += 1
+        if removed > 64 && removed > entries.count / 2 {
+            close()
+        }
+    }
+
+    /// The entries that are there moved together, in their order.
+    private fn close() {
+        entries = entries.filter({ $0 != none })
+        removed = 0
+        last = [:]
+        before = []
+        byValue = none
+        for (at, entry) in entries.enumerated() {
+            chain(at, entry!.type.structuralHash)
+        }
     }
 
     /// The first language type, in the order of the entries, lowered to one
@@ -324,19 +332,7 @@ extension SilGen {
                 return none
             }
 
-            let name = "Optional$\(SilGen.sanitize(wrapped.description))"
-            if let existing = silModule.findType(name) as? EnumType {
-                return existing
-            }
-
-            // An optional move-only value is move-only too: a copy of it,
-            // destroyed, would run the value's deinit.
-            let enumType = EnumType(name)
-            enumType.isNoncopyable = SilGen.isMoveOnly(wrapped)
-            let payload: SilType? = wrapped
-            enumType.cases.append((name: "Some", payload: payload))
-            enumType.cases.append((name: "None", payload: none))
-            return silModule.addType(enumType)
+            return silModule.optional(of: wrapped)
         }
 
         return none
@@ -654,11 +650,7 @@ extension SilGen {
 
         if let primitive = type as? NamedTypeSymbol, primitive.typeArguments.isEmpty,
             core.integers.contains(where: { $0 === primitive }) || core.floats.contains(where: { $0 === primitive }) {
-            for number in SilType.numbers {
-                if number.description == primitive.name {
-                    return number
-                }
-            }
+            return SilType.number(named: primitive.name)
         }
 
         if type.equals(core.char) {
@@ -800,18 +792,13 @@ extension SilGen {
                 return none
             }
 
-            let name = "Optional$\(SilGen.sanitize(wrapped.description))"
-            if let existing = silModule.findType(name) as? EnumType {
+            // One made here is taken back with the types around it, if one of
+            // those is not lowered after all ('begin').
+            if let existing = silModule.findType(EnumType.optionalName(wrapped)) as? EnumType {
                 return existing
             }
 
-            // 'Void?' — what 'try?' makes of a call that returns nothing —
-            // has nothing to carry: whether there was a value is all of it.
-            let made = EnumType(name)
-            made.isNoncopyable = SilGen.isMoveOnly(wrapped)
-            let enumType = begin(type, made)
-            enumType.cases.append((name: "Some", payload: wrapped == .unit ? none : wrapped))
-            enumType.cases.append((name: "None", payload: none))
+            let enumType = begin(type, EnumType.optional(of: wrapped))
             return SilGen.holdsItself(enumType) ? none : enumType
         }
 
@@ -948,8 +935,8 @@ extension SilGen {
 
     /// A struct, class, actor, union or enum.
     fn lowerNamed(_ named: NamedTypeSymbol) -> SilType? {
-        if named.isConstructed, let why = TypeBinder.unmetPredicates(named, named.typeArguments).first {
-            unmetInstance = unmetInstance ?? (type: named, why: why)
+        if named.isConstructed, let refusal = TypeBinder.refusal(of: named) {
+            unmetInstance = unmetInstance ?? (type: named, refusal: refusal)
             return none
         }
 
@@ -1058,7 +1045,7 @@ extension SilGen {
         if named.typeArguments.contains(where: { SilGen.mentionsArray($0) }) && named.typeArguments.allSatisfy({ lower($0) != none }) {
             for (classType, symbol) in classes {
                 if classType.name == className && symbol.originalDefinition === named.originalDefinition {
-                    if types.containsValue(classType) {
+                    if types.firstType(loweredTo: classType) != none {
                         types.set(named, classType)
                         return classType
                     }
@@ -1529,19 +1516,7 @@ extension SilGen {
 
     /// An existential's box, or none: what 'opaque_box_unwrapped' and
     /// 'box_unwrapped' give.
-    public fn optionalBoxRoot() -> EnumType {
-        let root = existentialBoxRoot()
-        let name = "Optional$\(SilGen.sanitize(root.description))"
-        if let existing = silModule.findType(name) as? EnumType {
-            return existing
-        }
-
-        let made = EnumType(name)
-        let payload: SilType? = root
-        made.cases.append((name: "Some", payload: payload))
-        made.cases.append((name: "None", payload: none))
-        return silModule.addType(made)
-    }
+    public fn optionalBoxRoot() -> EnumType => silModule.optional(of: existentialBoxRoot())
 
     /// The box an existential keeps a value of one type in: a subclass of
     /// 'existentialBoxRoot', so that which type it holds is the box's class

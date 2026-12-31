@@ -783,3 +783,106 @@ fn aWeakKeyDictionaryLosesAnEntryWhoseChangePanics() {
         expect(rows.all.count == 5 && rows.all[keys[at]]!.number == Int.max - 1)
     }
 }
+
+/// A key whose own '<' panics as it is asked for the 'left'th time; 0 is any
+/// number.
+struct Fused: Comparable {
+    static let left: Atomic<Int> = Atomic(0)
+
+    let key: Int
+    let name: String
+
+    init(_ key: Int) {
+        self.key = key
+        name = "key \(key)"
+    }
+
+    static operator < (a: Fused, b: Fused) -> Bool {
+        let asked = Fused.left.load()
+        if asked > 0 {
+            Fused.left.store(asked - 1)
+            if asked == 1 {
+                fatalError("burned")
+            }
+        }
+
+        return a.key < b.key
+    }
+
+    static operator == (a: Fused, b: Fused) -> Bool => a.key == b.key
+}
+
+// #3728: by the elements' own order, each was moved as it was compared.
+@test(leaks: "a caught panic leaks what its calls held")
+fn aQueueWhoseElementsPanicIsAsItWas() {
+    let expected = keys(100, "random").sorted()
+    for change in ["push", "pop", "pushPop", "replaceTop", "remove", "update", "push many", "retain"] {
+        for last in 1...5 {
+            var queue = PriorityQueue<Fused>()
+            for key in keys(100, "random") {
+                queue.push(Fused(key))
+            }
+
+            Fused.left.store(last)
+            expect(panicked {
+                switch change {
+                    case "push": queue.push(Fused(-1))
+                    case "pop": _ = queue.pop()
+                    case "pushPop": _ = queue.pushPop(Fused(1 << 40))
+                    case "replaceTop": _ = queue.replaceTop(Fused(1 << 40))
+                    case "remove":
+                        queue.remove(where: { $0.key == expected[0] })
+                    case "update":
+                        _ = queue.update(where: { $0.key == expected[0] }, to: Fused(1 << 40))
+                    case "push many":
+                        queue.push(contentsOf: keys(200, "random").map { Fused($0) })
+                    default:
+                        queue.retain(where: { $0.key != expected[0] })
+                }
+            })
+
+            Fused.left.store(0)
+            expect(queue.sortedElements().map { $0.name } == expected.map { "key \($0)" }, "\(change) panicked at \(last)")
+            expect(queue.drainSorted().map { $0.key } == expected, "\(change) panicked at \(last)")
+        }
+    }
+}
+
+// Whichever way they are compared, by a queue of numbers, of texts and of
+// what has an order of its own.
+@test
+fn aQueueOfAnyElementsGivesThemInOrder() {
+    fn check<T: Comparable>(_ made: (Int) -> T) {
+        var held: T[] = []
+        var queue = PriorityQueue<T>()
+        for (i, key) in keys(300, "random").enumerated() {
+            let value = made(key % 97)
+            switch i % 7 {
+                case 3:
+                    held.sort()
+                    held.append(value)
+                    held.sort()
+                    expect(queue.pushPop(value) == held.remove(at: 0))
+                case 5:
+                    held.sort()
+                    expect(queue.replaceTop(value) == held.remove(at: 0))
+                    held.append(value)
+                case 6:
+                    held.sort()
+                    expect(queue.pop() == held.remove(at: 0))
+                default:
+                    held.append(value)
+                    queue.push(value)
+            }
+        }
+
+        expect(queue.sortedElements() == held.sorted() && queue.drainSorted() == held.sorted())
+    }
+
+    check { $0 }
+    check { U8($0) }
+    check { F32($0) }
+    check { "\($0)" }
+    check { Fused($0) }
+    check { Prioritized("\($0)", priority: $0) }
+}

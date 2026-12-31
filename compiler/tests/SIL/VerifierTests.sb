@@ -976,6 +976,22 @@ fn anAccessEndNeedsAnAccessInProgress() throws(SilParseError) {
         """, "access_end ends an access that is not in progress")
 }
 
+/// An array put back where nothing holds it would stay out of its place where
+/// it was held (#6744).
+@test
+fn anArrayPutBackIsOneThatIsHeld() throws(SilParseError) {
+    try expectRejected("""
+        sil_class M.Box { xs: $[Int] }
+
+        sil @f : $(M.Box) -> () {
+        bb0(%0 : $M.Box):
+          %1 = ref_element_addr %0, #xs
+          builtin "access_put_back"(%1) : $()
+          return
+        }
+        """, "access_put_back ends an access that is not in progress")
+}
+
 @test
 fn pathsMustAgreeOnTheAccessesInProgress() throws(SilParseError) {
     try expectRejected(node + """
@@ -1573,4 +1589,74 @@ fn aBoxIsMadeOnlyOfATypeThatCanBeWrittenOut() throws(SilParseError) {
     expect(found.count == 2, found.joined(separator: "\n"))
     expect(found.contains("@f: a box is made of '(Int, Main.Mark)', and 'Int' has no describer"), found.joined(separator: "\n"))
     expect(found.contains("@f: a box is made of '(Int, Main.Mark)', and 'Main.Mark' has no describer"), found.joined(separator: "\n"))
+}
+
+/// Whatever is given the address of a slot, or of a part of what is in it,
+/// uses the slot, and none does once it is freed (#2354).
+@test(arguments: [
+    (use: "%4 = load_borrow %2\n  end_borrow %4", rejected: "'load_borrow'"),
+    (use: "%4 = load [trivial] %3", rejected: "'load'"),
+    (use: "%4 = function_ref @g : $(*(String, Int)) -> ()\n  apply %4(%2) : $()", rejected: "'apply'"),
+    (use: "%4 = function_ref @h : $(*Int) -> ()\n  apply %4(%3) : $()", rejected: "'apply'"),
+])
+fn nothingIsGivenTheAddressOfAFreedSlot(use: String, rejected: String) throws(SilParseError) {
+    let text = { (before: String, after: String) in
+        """
+        sil @g : $(*(String, Int)) -> () {
+        bb0(%0 : $*(String, Int)):
+          return
+        }
+        sil @h : $(*Int) -> () {
+        bb0(%0 : $*Int):
+          return
+        }
+        sil @f : $(@owned (String, Int)) -> () {
+        bb0(%0 : $(String, Int)):
+          %2 = alloc_stack $(String, Int)
+          store %0 to [init] %2
+          %3 = tuple_element_addr %2, 1
+          \(before)
+          destroy_addr %2
+          dealloc_stack %2
+          \(after)
+          return
+        }
+        """
+    }
+
+    try expectVerifies(text(use, ""))
+    try expectRejected(text("", use), "\(rejected) uses stack storage that is not live")
+}
+
+/// A call may write each place it is given, not the first alone (#2354).
+@test(arguments: ["%2", "%3"])
+fn aCallWritesEachSlotItIsGiven(borrowed: String) throws(SilParseError) {
+    let text = { (ends: Bool) in
+        """
+        sil @g : $(*String, *String) -> () {
+        bb0(%0 : $*String, %1 : $*String):
+          return
+        }
+        sil @f : $(@owned String, @owned String) -> () {
+        bb0(%0 : $String, %1 : $String):
+          %2 = alloc_stack $String
+          store %0 to [init] %2
+          %3 = alloc_stack $String
+          store %1 to [init] %3
+          %4 = load_borrow \(borrowed)
+          \(ends ? "end_borrow %4" : "")
+          %5 = function_ref @g : $(*String, *String) -> ()
+          apply %5(%2, %3) : $()
+          \(ends ? "" : "end_borrow %4")
+          destroy_addr %3
+          dealloc_stack %3
+          destroy_addr %2
+          dealloc_stack %2
+          return
+        }
+        """
+    }
+
+    try expectVerifies(text(true))
+    try expectRejected(text(false), "'apply' writes storage that %4 (load_borrow) borrows")
 }

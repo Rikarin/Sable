@@ -4,6 +4,7 @@ module ArraySortTests
 // with
 //     tools/stdlib-coverage.sh Sable.Core
 
+import Sable.Concurrency
 import Sable.Testing
 
 /// 'count' pseudo-random values below 'bound', the same each time.
@@ -692,4 +693,90 @@ fn theLeastAndTheGreatestAreNumbersWhereThereIsOne() async {
     }
 
     expect([F64.nan, .nan].min()!.isNaN && [F64.nan, .nan].max()!.isNaN)
+}
+
+@immutable
+final class Ranked {
+    let rank: Int
+
+    init(_ rank: Int) {
+        self.rank = rank
+    }
+
+    /// Whether its references are counted atomically, as those of an object
+    /// that other threads may reach are: a bit of its header's flags
+    /// (SABLE_SHARED, runtime/objects.c).
+    var isShared: Bool {
+        get {
+            let header = Unmanaged.passUnretained(self).toOpaque()
+            unsafe {
+                return (header.load(as: U32.self, byteOffset: 12) & 512) != 0
+            }
+        }
+    }
+}
+
+/// Each way an array puts its elements in another order, or makes room
+/// among them.
+@derive(CaseIterable)
+enum Reordering {
+    Sort
+    SortByKey
+    SortUnstable
+    Reverse
+    Swap
+    Rotate
+    Insert
+    Remove
+
+    fn run(_ values: inout Ranked[]) {
+        match self {
+            case .Sort         => values.sort(by: { a, b in a.rank < b.rank })
+            case .SortByKey    => values.sort(byKey: { $0.rank })
+            case .SortUnstable => values.sortUnstable(by: { a, b in a.rank < b.rank })
+            case .Reverse      => values.reverse()
+            case .Swap         => values.swapAt(1, values.count - 1)
+            case .Rotate => {
+                values.rotate(left: 1)
+                values.rotate(right: 1)
+                values.rotate(left: 7)
+            }
+            case .Insert => values.insert(values.removeLast(), at: 2)
+            case .Remove => {
+                let taken = values.remove(at: 1)
+                values.append(taken)
+            }
+        }
+    }
+}
+
+@test
+fn movingObjectsWithinAnArrayLeavesThemToTheirThread() {
+    for way in Reordering.cases() {
+        for count in [8, 40, 600] {
+            var values = scrambled(count, 200).map({ Ranked($0) })
+            let sum = values.map({ $0.rank }).sum()
+            way.run(&values)
+            expect(!values.contains(where: { $0.isShared }), "\(way) of \(count)")
+            expect(values.count == count && values.map({ $0.rank }).sum() == sum, "\(way) of \(count)")
+        }
+    }
+}
+
+@test
+fn whatIsPutIntoASharedArrayIsShared() {
+    for way in Reordering.cases() {
+        let held = Mutex(scrambled(40, 200).map({ Ranked($0) }))
+        let seen = Thread.spawn { held.withLock { $0.count } }.join()
+        expect(seen == 40)
+        held.withLock { values in
+            expect(values.allSatisfy({ $0.isShared }), "\(way)")
+            way.run(&values)
+            values.insert(Ranked(3), at: 5)
+            values[7] = Ranked(4)
+            values.append(Ranked(5))
+            way.run(&values)
+            expect(values.count == 42 && values.allSatisfy({ $0.isShared }), "\(way)")
+        }
+    }
 }

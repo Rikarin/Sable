@@ -20,6 +20,10 @@ import Sable.Collections
 /// around all of it; and so it is in a loop within, where it would be made
 /// more often, and over a wait of the task, whose frame puts it back.
 ///
+/// A stretch has a slot of its own, which lives as long. One that another slot
+/// begins or ends in cannot, as slots are freed in turn: it has the slot the
+/// value was in, which then stays, around all of them (#6741).
+///
 /// Run once the passes are done, which take the value to be the slot's alone,
 /// and before the arrays held within are looked at.
 struct SinkLends {
@@ -61,10 +65,12 @@ struct SinkLends {
 
     /// A stretch of a block that may reach the place: where it starts, and
     /// what comes after it, in the block or, of a call that may throw, in
-    /// each of the two it goes on to.
+    /// each of the two it goes on to. And whether each slot that begins or
+    /// ends in it does both.
     struct Stretch {
         let first: SilInstruction
         let after: SilInstruction[]
+        let isNested: Bool
     }
 
     fn sink(_ known: UsesOnce) {
@@ -88,7 +94,7 @@ struct SinkLends {
 
         // Each marked before anything goes: one may end where the value was put
         // back, or start where another ends.
-        var marked: (hold: BuiltinInst, ends: BuiltinInst[])[] = []
+        var marked: (hold: BuiltinInst, ends: BuiltinInst[], isNested: Bool)[] = []
         for stretch in stretches {
             var backs: BuiltinInst[] = []
             for next in stretch.after {
@@ -97,7 +103,7 @@ struct SinkLends {
                 backs.append(back)
             }
 
-            marked.append((hold: BuiltinInst(HeldStorage.holdWhole, .unit, [place]), ends: backs))
+            marked.append((hold: BuiltinInst(HeldStorage.holdWhole, .unit, [place]), ends: backs, isNested: stretch.isNested))
         }
 
         for (i, stretch) in stretches.enumerated() {
@@ -107,14 +113,18 @@ struct SinkLends {
         var gone = emptying(kept) ?? []
         gone.append(contentsOf: [store, held, kept])
         gone.append(contentsOf: ends)
-        gone.append(contentsOf: closing)
-        gone.append(slot)
+        let keepsSlot = stretches.contains(where: { !$0.isNested })
+        gone.append(contentsOf: closing.filter({ !keepsSlot || !($0 is DeallocStackInst) }))
+        if !keepsSlot {
+            gone.append(slot)
+        }
+
         for instruction in gone {
             SilEdit.remove(instruction.block!, instruction)
         }
 
-        for (hold, backs) in marked {
-            HeldStorage.lend(silModule, hold, backs)
+        for (hold, backs, isNested) in marked {
+            HeldStorage.lend(silModule, hold, backs, into: isNested ? none : slot)
             SilEdit.remove(hold.block!, hold)
             for marker in backs {
                 SilEdit.remove(marker.block!, marker)
@@ -415,8 +425,9 @@ struct SinkLends {
             }
         }
 
+        let isNested = SinkLends.isNested(instructions[first...last].toArray())
         if let call = throwing {
-            return after(call, borrowed).map { Stretch(first: instructions[first], after: $0) }
+            return after(call, borrowed).map { Stretch(first: instructions[first], after: $0, isNested: isNested) }
         }
 
         // No call that comes back is the last of its block.
@@ -424,7 +435,17 @@ struct SinkLends {
             return none
         }
 
-        return Stretch(first: instructions[first], after: instructions[last + 1] is UnreachableInst ? [] : [instructions[last + 1]])
+        return Stretch(first: instructions[first], after: instructions[last + 1] is UnreachableInst ? [] : [instructions[last + 1]], isNested: isNested)
+    }
+
+    /// Whether each stack slot that begins or ends in a run of instructions
+    /// does both there.
+    static fn isNested(_ run: SilInstruction[]) -> Bool {
+        let begun = run.filter({ $0 is AllocStackInst })
+        let ended = run.compactMap({ ($0 as? DeallocStackInst)?.address })
+        return begun.count == ended.count && ended.allSatisfy({ slot in
+            begun.contains(where: { $0 === slot })
+        })
     }
 
     static fn takenOut(_ instruction: SilInstruction) -> SilValue? {

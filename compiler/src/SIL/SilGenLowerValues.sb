@@ -65,22 +65,51 @@ extension FunctionLowering {
         }
 
         let known = sub(conversion.operand.type)
-        if known is TypeParameterSymbol || known is ExistentialTypeSymbol || known is OptionalTypeSymbol || known is MetatypeTypeSymbol || isOpaqueHere(known) {
-            return false
-        }
-
-        if !genericMetadata.isEmpty && (SilGen.mentions(known, metadataParameters()) || SilGen.mentions(wanted, metadataParameters())) {
-            return false
-        }
-
         let convertible = (core.isNumeric(known) || known.equals(core.char)) && (wanted.equals(core.char) || wanted.typeKind == .Enum)
         if !(wanted is ExistentialTypeSymbol) && (convertible || known.equals(core.char) && core.isNumeric(wanted)) && convertsAsWritten(conversion) {
             return false
         }
 
-        // An object is never a plain type's value ('box as? Name'), nor an
-        // array, a tuple or a closure (#2179).
-        return (!ClassBound.isClass(known) || FunctionLowering.isPlain(wanted) || FunctionLowering.isOwnTypeAlone(wanted)) && StructuralUnionTypeSymbol.of(known) == none
+        return settled(conversion.operand.type, wanted) != none
+    }
+
+    /// Whether a value of the type is one of the type asked for, where that
+    /// is known now, as 'is', 'as?' and 'let y as T' all have it; none where
+    /// the value has to be asked: an object its class, an existential or an
+    /// 'any Error' its box, a value only its metadata knows that, and an
+    /// optional or a union what it holds.
+    ///
+    /// A type its values alone tell, a struct's or an array's, is itself and
+    /// no other's (#1001, #1032, #2179), and what it conforms to is known. An
+    /// object is of no such type, and conforms where its class does.
+    fn settled(_ type: TypeSymbol, _ asked: TypeSymbol) -> Bool? {
+        let known = sub(type)
+        let wanted = castTarget(asked)
+        guard known is NamedTypeSymbol || FunctionLowering.isOwnTypeAlone(known), StructuralUnionTypeSymbol.of(known) == none, !isOpaqueHere(type), !(wanted is OptionalTypeSymbol),
+            StructuralUnionTypeSymbol.of(wanted) == none, !isOpaqueHere(wanted),
+            genericMetadata.isEmpty || !SilGen.mentions(known, metadataParameters()) && !SilGen.mentions(wanted, metadataParameters()) else {
+            return none
+        }
+
+        let isTold = FunctionLowering.isPlain(known) || FunctionLowering.isOwnTypeAlone(known)
+        if let existential = wanted as? ExistentialTypeSymbol {
+            let conforms = existential.metatypeOf == none && generator.isCast(known, existential.constraint)
+
+            // An object's class may conform where the one it is known by does
+            // not. And its 'any Error' is made for its own class, which may be
+            // one derived from this.
+            if !isTold && (!conforms || existential.equals(core.anyError) && ((known as? NamedTypeSymbol).map({ $0.typeKind == .Class && generator.isInherited($0) }) ?? false)) {
+                return none
+            }
+
+            return conforms
+        }
+
+        if isTold || FunctionLowering.isPlain(wanted) || FunctionLowering.isOwnTypeAlone(wanted) || wanted is MetatypeTypeSymbol {
+            return isSameHere(type, asked)
+        }
+
+        return none
     }
 
     /// Whether two types are one in this instance. An instance is made
@@ -248,16 +277,10 @@ extension FunctionLowering {
             return evaluates(test.operand) ? emit(IntegerLiteralInst(.bool, isSameHere(test.operand.type, test.testedType) ? 1 : 0)) : none
         }
 
-        // 'held is Name' of what a 'T?' holds, T this instance's known type,
-        // and 'box is Int' of an object: where the value's type or the one
-        // asked for is told by its values alone, whether it is that one,
-        // known now, as 'held as? Name' knows it.
-        let plainHere = sub(test.operand.type)
-        let askedHere = castTarget(test.testedType)
-        if !(askedHere is ExistentialTypeSymbol) && !(askedHere is OptionalTypeSymbol) && StructuralUnionTypeSymbol.of(askedHere) == none
-            && !isOpaqueHere(test.operand.type) && !isOpaqueHere(askedHere) && plainHere is NamedTypeSymbol && StructuralUnionTypeSymbol.of(plainHere) == none
-            && (FunctionLowering.isPlain(plainHere) || FunctionLowering.isPlain(askedHere)) {
-            return evaluates(test.operand) ? emit(IntegerLiteralInst(.bool, isSameHere(test.operand.type, test.testedType) ? 1 : 0)) : none
+        // 'box is Int' of an object, 'circle is Named', 'names is Int[]': known
+        // now, as 'as?' knows it.
+        if let answer = settled(test.operand.type, test.testedType) {
+            return evaluates(test.operand) ? emit(IntegerLiteralInst(.bool, answer ? 1 : 0)) : none
         }
 
         // 'shape is Square', 'shape is Named', 'error is any Named': whether
@@ -266,14 +289,7 @@ extension FunctionLowering {
             return existentialTest(test)
         }
 
-        // 'circle is Named' of a value whose type is known: whether the type
-        // conforms, which is known now. (The operand is still evaluated, for
-        // what it does.)
         let operandHere = sub(test.operand.type)
-        if let wanted = castTarget(test.testedType) as? ExistentialTypeSymbol, !(operandHere is ExistentialTypeSymbol), !(operandHere is TypeParameterSymbol),
-            !ClassBound.isClass(operandHere) {
-            return evaluates(test.operand) ? emit(IntegerLiteralInst(.bool, generator.isCast(operandHere, wanted.constraint) ? 1 : 0)) : none
-        }
 
         // 'animal is Named': asked of the conformance registry, which the
         // object's class's metadata, and its superclasses', carry.
@@ -313,15 +329,6 @@ extension FunctionLowering {
             let boxes = errorIs(error, errorKind(test.testedType, boxed))
             end(error)
             return boxes
-        }
-
-        // 'names is Int[]', 'pair is Name', 'name is Int[]': an array, a tuple
-        // or a closure is of its own type alone, which the one asked for is
-        // not (#1032).
-        // Two function types are one where they are held alike, as 'as?' has it.
-        if FunctionLowering.isOwnTypeAlone(operandHere) && !(askedHere is OptionalTypeSymbol) || ClassBound.isClass(operandHere) && FunctionLowering.isOwnTypeAlone(askedHere) {
-            let isOne = operandHere is FunctionTypeSymbol && askedHere is FunctionTypeSymbol && isSameHere(operandHere, askedHere)
-            return evaluates(test.operand) ? emit(IntegerLiteralInst(.bool, isOne ? 1 : 0)) : none
         }
 
         guard let target = lowerType(test.testedType) as? ClassType, let value = borrow(test.operand), SilType.isObjectReference(value.type) else {
@@ -444,13 +451,10 @@ extension FunctionLowering {
         }
 
         let compare = "cmp_eq_\(value.type)"
-        var cases: EnumCaseSymbol[] = []
+        let cases = to.originalDefinition.enumCases
         var mask: I128 = 0
-        for member in to.originalDefinition.members {
-            if let enumCase = member as? EnumCaseSymbol {
-                cases.append(enumCase)
-                mask = mask | FunctionLowering.caseValue(enumCase, raw)
-            }
+        for enumCase in cases {
+            mask = mask | FunctionLowering.caseValue(enumCase, raw)
         }
 
         let joined = function.addBlock()

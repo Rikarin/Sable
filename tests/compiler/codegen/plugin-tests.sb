@@ -1092,3 +1092,299 @@ fn main() {
 //@ run: build {file} --emit patch --emit llvm-ir
 //@ view: grep -o (?m)^define .*@"?sable_(?:print_string|actor_hop|string_concat)"?\(|^@"?sable\.plugin\.(?:import|name)\.sable_(?:print_string|actor_hop|string_concat|processor_known)"? =|^declare .*@"?sable_
 //@ check: clean
+//=== an-object-the-host-made-of-a-plugins-type-keeps-it-in-use
+//@ steps
+//@ view: stdout
+//@ timeout: 600
+// (#2490) A class, or an array, that generic code makes as it is given a
+// plugin's type holds that plugin's values: it is one of the plugin's objects.
+sable build plugin.sb --emit plugin --shared api.sb -o made.plugin | -
+sable build host.sb -O0 --shared api.sb --plugin-host -o host | -
+$ ./host
+sable build host.sb -O2 --shared api.sb --plugin-host -o host | -
+$ ./host
+//--- api.sb
+module Api
+
+public protocol Filter {
+    init()
+}
+
+public class Cell<T> {
+    let items: T[]
+
+    public init(_ items: T[]) { self.items = items }
+
+    deinit { print("a cell goes") }
+}
+//--- plugin.sb
+module Made
+
+import Api
+
+@reflectable(callable)
+public struct Upper: Filter {
+    let kept: Int[]
+
+    public init() { kept = [1, 2] }
+}
+//--- host.sb
+module Host
+
+import Api
+import Sable.Interop
+
+fn one<T: Filter>(_ type: T.Type) -> any Any => Cell([T()])
+
+fn two<T: Filter>(_ type: T.Type) -> any Any => Cell([Cell([T()])])
+
+fn array<T: Filter>(_ type: T.Type) -> any Any => [T()]
+
+struct Own: Filter {
+    init() { }
+}
+
+fn round(_ name: String, _ make: (any Filter.Type) -> any Any) throws {
+    let plugin = try PluginContext.load("./made.plugin")
+    let type = plugin.subtypes(of: (any Filter).self)[0] as! any Filter.Type
+    var kept: (any Any)? = make(type)
+    // Of the program's own, which is no reason to keep it.
+    var other: (any Any)? = make(Own.self as! any Filter.Type)
+    do {
+        try plugin.unload()
+        print("\(name): unloaded under \(kept != none)")
+    } catch .InUse(_, let types) {
+        print("\(name): \(types.split(", ").sorted())")
+    }
+
+    kept = none
+    try plugin.unload()
+    print("\(name): unloaded")
+    other = none
+}
+
+@main
+fn main() throws {
+    try round("a cell") { one($0) }
+    try round("a cell of cells") { two($0) }
+    try round("an array") { array($0) }
+}
+//=== a-plugin-whose-start-panics-is-loaded-again
+//@ steps
+//@ view: stdout
+//@ stderr: none
+//@ timeout: 600
+// (#2492) Where a global's initial value panics, the globals set before it
+// are destroyed and the plugin is let go; an object a frame held is leaked.
+sable build plugin.sb --emit plugin --shared api.sb -o made.plugin | -
+sable build stuck.sb --emit plugin --shared api.sb -o stuck.plugin | -
+sable build host.sb --shared api.sb --plugin-host -o host | -
+$ ./host
+//--- api.sb
+module Api
+
+public protocol Filter {
+    fn number() -> Int
+}
+//--- plugin.sb
+module Made
+
+import Api
+import Sable.IO
+
+@immutable
+class Kept {
+    let number: Int
+
+    init(_ number: Int) { self.number = number }
+
+    deinit { print("kept \(number) goes") }
+}
+
+let first: Kept = Kept(1)
+unsafe var starts: Int[] = []
+
+@reflectable(callable)
+public struct Upper: Filter {
+    public init() { }
+
+    public fn number() -> Int => first.number
+}
+
+fn started() -> Int {
+    unsafe {
+        starts.append(first.number)
+        print("start \(starts.count)")
+        if Environment.variable("FAILS") == "1" {
+            fatalError("no start")
+        }
+
+        return starts.count
+    }
+}
+
+let count: Int = started()
+//--- stuck.sb
+module Stuck
+
+import Api
+
+class Kept {
+    let number: Int
+
+    init(_ number: Int) { self.number = number }
+}
+
+@inline(never)
+fn check(_ kept: Kept) {
+    if kept.number == 1 {
+        fatalError("no start either")
+    }
+}
+
+fn started() -> Int {
+    let kept = Kept(1)
+    check(kept)
+    return kept.number
+}
+
+let count: Int = started()
+//--- host.sb
+module Host
+
+import Api
+import Sable.Diagnostics
+import Sable.IO
+import Sable.Interop
+
+fn load(_ path: String) -> PluginContext? {
+    do {
+        return try PluginContext.load(path)
+    } catch {
+        print("not loaded: \(error.description())")
+        return none
+    }
+}
+
+fn attempt(_ path: String) {
+    do {
+        if let plugin = try Task.catchingPanic({ load(path) }) {
+            print("loaded, of \(plugin.types.count) type")
+            try! plugin.unload()
+            print("unloaded")
+        }
+    } catch {
+        print("panicked: \(error.message)")
+    }
+}
+
+@main
+fn main() {
+    unsafe { Environment.set("FAILS", "1") }
+    attempt("./made.plugin")
+    attempt("./made.plugin")
+    unsafe { Environment.set("FAILS", "0") }
+    attempt("./made.plugin")
+    attempt("./stuck.plugin")
+    attempt("./stuck.plugin")
+}
+//=== a-value-of-the-hosts-a-plugin-cast-outlives-the-plugin
+//@ steps
+//@ view: stdout
+//@ timeout: 900
+// (#2492) The program's own code casts to no 'any Named'.
+sable build plugin.sb --emit plugin --shared api.sb -o made.plugin | -
+sable build host.sb -O0 --shared api.sb --plugin-host -o host | -
+$ ./host
+sable build host.sb -O2 --shared api.sb --plugin-host -o host | -
+$ ./host
+//--- api.sb
+module Api
+
+public protocol Named {
+    fn name() -> String
+}
+
+public protocol Filter {
+    fn named(_ value: any Any) -> (any Named)?
+}
+
+public class Own: Named {
+    let text: String
+
+    public init(_ text: String) { self.text = text }
+
+    public fn name() -> String => "own \(text)"
+}
+
+public struct Point {
+    public let x: Int
+
+    public init(_ x: Int) { self.x = x }
+}
+
+public struct Pair<T> {
+    public let x: T
+
+    public init(_ x: T) { self.x = x }
+}
+
+extension Int: Named {
+    public fn name() -> String => "int \(self)"
+}
+
+extension Point: Named {
+    public fn name() -> String => "point \(x)"
+}
+
+extension Pair: Named {
+    public fn name() -> String => "pair"
+}
+
+extension<T: Named> T[]: Named {
+    public fn name() -> String => "array of \(count)"
+}
+//--- plugin.sb
+module Made
+
+import Api
+
+@reflectable(callable)
+public struct Upper: Filter {
+    public init() { }
+
+    public fn named(_ value: any Any) -> (any Named)? => value as? any Named
+}
+//--- host.sb
+module Host
+
+import Api
+import Sable.Interop
+
+fn named(_ value: any Any, by plugin: PluginContext) throws -> (any Named)? {
+    let filter = try plugin.subtypes(of: (any Filter).self)[0].callable("init")!.call() as! any Filter
+    return filter.named(value)
+}
+
+fn round(_ value: any Any) throws {
+    let plugin = try PluginContext.load("./made.plugin")
+    let named = try named(value, by: plugin)
+    print(named?.name() ?? "nothing")
+    do {
+        try plugin.unload()
+        print("unloaded: \(named?.name() ?? "nothing")")
+    } catch .InUse(_, let types) {
+        print("in use: \(types)")
+    }
+}
+
+@main
+fn main() throws {
+    try round(Own("mine"))
+    try round(Point(4))
+    try round(5)
+    try round(Pair(6))
+    try round([1, 2])
+    try round([Pair("a")])
+    try round("no name")
+}

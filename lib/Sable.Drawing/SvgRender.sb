@@ -44,6 +44,10 @@ struct SvgRender {
     /// How many elements bounding boxes were found of.
     var measured: Int = 0
 
+    /// How many elements were searched for references that go in circles, of
+    /// this document and of those it is drawn in.
+    var searched: Int
+
     /// What measures the paths text is put along: as many curves, and
     /// halves of them, as elements may be drawn.
     var curveMeter: SvgCurveMeter
@@ -87,15 +91,18 @@ struct SvgRender {
     var deviceBox: RectF? = none
 
     /// A render of the document, with what another of it kept, where there
-    /// was one.
-    init(_ doc: SvgDocument, _ options: SvgRenderOptions, nesting: Int, kept: SvgKept = SvgKept()) {
+    /// was one; `searched` those of the documents it is drawn in.
+    init(_ doc: SvgDocument, _ options: SvgRenderOptions, nesting: Int, kept: SvgKept = SvgKept(), searched: Int = 0) {
         self.doc = doc
         self.options = options
         self.nesting = nesting
         curveMeter = SvgCurveMeter(limit: options.maxElementsDrawn)
         self.kept = kept
+        self.searched = searched
         if kept.cycles == none {
-            kept.cycles = findCycles()
+            var left = options.maxElementsDrawn - searched
+            kept.cycles = findCycles(&left)
+            self.searched = options.maxElementsDrawn - left
         }
     }
 
@@ -249,11 +256,21 @@ struct SvgRender {
         return (x ?? box.width / 2, y ?? box.height / 2)
     }
 
-    /// Whether `requiredExtensions` and `systemLanguage` allow the element.
+    /// Whether `requiredExtensions`, `requiredFeatures` and `systemLanguage`
+    /// allow the element. Of SVG 1.1's features only `#Extensibility`, by
+    /// which a file says that it needs a `<foreignObject>` drawn, is not had.
     fn passesConditions(_ index: Int) -> Bool {
         if let ext = prop(index, "requiredExtensions") {
             _ = ext
             return false
+        }
+
+        if let features = prop(index, "requiredFeatures") {
+            for feature in features.splitWhitespace() {
+                if feature.hasSuffix("#Extensibility") {
+                    return false
+                }
+            }
         }
 
         if let languages = prop(index, "systemLanguage") {
@@ -384,7 +401,7 @@ struct SvgRender {
             return
         }
 
-        drawn += 1
+        drawn += 1 + node.weight
         level += 1
         defer {
             level -= 1
@@ -426,16 +443,8 @@ struct SvgRender {
             case "g", "a" => children(&sink, index, style)
             case "svg"    => nestedSvg(&sink, index, style)
             case "switch" => {
-                for c in doc.nodes[index].children {
-                    let child = doc.nodes[c]
-                    if child.name == "" || isNeverRendered(child.name) || !isGraphic(child.name) {
-                        continue
-                    }
-
-                    if passesConditions(c) {
-                        element(&sink, c, style)
-                        break
-                    }
+                if let chosen = switchChild(index) {
+                    element(&sink, chosen, style)
                 }
             }
             case "use"   => use(&sink, index, style)
@@ -450,6 +459,9 @@ struct SvgRender {
         }
     }
 
+    /// The child of a `<switch>` that is drawn: the first that applies.
+    fn switchChild(_ index: Int) -> Int? => doc.nodes[index].children.first { isGraphic(doc.nodes[$0].name) && passesConditions($0) }
+
     mutating fn children<S: DrawingSink>(_ sink: inout S, _ index: Int, _ style: SvgStyle) {
         for c in doc.nodes[index].children {
             element(&sink, c, style)
@@ -459,8 +471,9 @@ struct SvgRender {
     /// Pushes the filter, clip, mask, opacity and blend mode of the element,
     /// which has the name, or draws it filtered; false where it is not to be
     /// drawn (any more). The opacity of a shape that is one fill or one stroke needs no layer: it
-    /// is put into the style, on that paint's own.
-    mutating fn effects<S: DrawingSink>(_ sink: inout S, _ index: Int, _ name: String, _ style: inout SvgStyle, _ pushed: inout U8[]) -> Bool {
+    /// is put into the style, on that paint's own. A `<symbol>` is given the
+    /// viewport it is drawn in, which its box is of.
+    mutating fn effects<S: DrawingSink>(_ sink: inout S, _ index: Int, _ name: String, _ style: inout SvgStyle, _ pushed: inout U8[], in rect: RectF? = none) -> Bool {
         let props = doc.nodes[index].props
         var opacity: F32 = 1
         if let v = props["opacity"] {
@@ -486,7 +499,7 @@ struct SvgRender {
 
         var bbox: RectF? = none
         if clip != none || mask != none || filter != none {
-            bbox = boundingBox(index, style)
+            bbox = rect == none ? boundingBox(index, style) : viewportBox(index, style, rect!)
         }
 
         if let (id, _) = clip {
@@ -519,7 +532,7 @@ struct SvgRender {
         }
 
         if let f = filter {
-            return filtered(&sink, index, style, f, bbox) == 0
+            return filtered(&sink, index, style, f, bbox, in: rect) == 0
         }
 
         return true
@@ -548,11 +561,33 @@ struct SvgRender {
             return
         }
 
-        let x = lengthX(index, "x", 0, style.fontSize)
-        let y = lengthY(index, "y", 0, style.fontSize)
+        viewportContent(&sink, index, index, style, nestedViewport(index, style), clipsOverflow(index))
+    }
+
+    /// Whether what is outside the element's viewport is left out.
+    fn clipsOverflow(_ index: Int) -> Bool {
+        let overflow = prop(index, "overflow") ?? "hidden"
+        return overflow != "visible" && overflow != "auto"
+    }
+
+    /// The viewport of a nested `<svg>`, in the user space it is in.
+    fn nestedViewport(_ index: Int, _ style: SvgStyle) -> RectF {
         let w = lengthX(index, "width", viewport.width, style.fontSize).maximum(0)
         let h = lengthY(index, "height", viewport.height, style.fontSize).maximum(0)
-        viewportContent(&sink, index, index, style, RectF(x: x, y: y, width: w, height: h), "visible" != (prop(index, "overflow") ?? "hidden") && "auto" != (prop(index, "overflow") ?? "hidden"))
+        return RectF(x: lengthX(index, "x", 0, style.fontSize), y: lengthY(index, "y", 0, style.fontSize), width: w, height: h)
+    }
+
+    /// What moves the user space of the viewport's content, whose view box is
+    /// the holder's, to the one the viewport is in, and the size percentages
+    /// are of in it.
+    fn viewportPlace(_ holder: Int, _ rect: RectF) -> (Matrix3x2, SizeF) {
+        if let text = prop(holder, "viewBox") {
+            if let box = parseViewBox(text) {
+                return (parseAspect(prop(holder, "preserveAspectRatio")).transform(from: box, to: rect), SizeF(width: box.width, height: box.height))
+            }
+        }
+
+        return (Matrix3x2(translation: Vector2(rect.x, rect.y)), SizeF(width: rect.width, height: rect.height))
     }
 
     /// Draws the children of `holder` (an `<svg>` or a `<symbol>`) in the
@@ -568,22 +603,9 @@ struct SvgRender {
             pushed.append(2)
         }
 
-        var size = SizeF(width: rect.width, height: rect.height)
-        if let text = prop(holder, "viewBox") {
-            if let box = parseViewBox(text) {
-                let aspect = parseAspect(prop(holder, "preserveAspectRatio"))
-                pushTransform(&sink, aspect.transform(from: box, to: rect))
-                pushed.append(1)
-                size = SizeF(width: box.width, height: box.height)
-            } else {
-                pushTransform(&sink, Matrix3x2(translation: Vector2(rect.x, rect.y)))
-                pushed.append(1)
-            }
-        } else {
-            pushTransform(&sink, Matrix3x2(translation: Vector2(rect.x, rect.y)))
-            pushed.append(1)
-        }
-
+        let (place, size) = viewportPlace(holder, rect)
+        pushTransform(&sink, place)
+        pushed.append(1)
         viewports.append(size)
         children(&sink, holder, style)
         viewports.removeLast()
@@ -597,22 +619,29 @@ struct SvgRender {
         return doc.ids[id]
     }
 
+    /// What the `<use>` draws: none where it refers to itself, to an element
+    /// it is in, or to nothing.
+    fn usedElement(_ index: Int) -> Int? {
+        guard let target = referenced(index) else { return none }
+        var at = index
+        while at >= 0 {
+            if at == target {
+                return none
+            }
+
+            at = doc.nodes[at].parent
+        }
+
+        return target
+    }
+
     /// A `<use>`: the element it refers to, moved by `x` and `y`, as a child
     /// of it; not where it refers to itself, to an element it is in, or to
     /// a `<use>` being drawn, nor deeper than `maxNesting`.
     mutating fn use<S: DrawingSink>(_ sink: inout S, _ index: Int, _ style: SvgStyle) {
-        guard let target = referenced(index) else { return }
+        guard let target = usedElement(index) else { return }
         if uses.count >= options.maxNesting || uses.contains(index) {
             return
-        }
-
-        var at = index
-        while at >= 0 {
-            if at == target {
-                return
-            }
-
-            at = doc.nodes[at].parent
         }
 
         let x = lengthX(index, "x", 0, style.fontSize)
@@ -625,9 +654,7 @@ struct SvgRender {
         ctms.append(Matrix3x2(translation: Vector2(x, y)) * ctm)
         var box: RectF? = none
         if isServer(style.fill) || isServer(style.stroke) {
-            if let b = boundingBox(target, style.child(doc.nodes[target], diagonal)) {
-                box = (transformOf(target) ?? Matrix3x2.identity).transform(b)
-            }
+            box = usedBox(index, target, style)
         }
 
         contexts.append(SvgPaintContext(fill: contextPaint(style.fill, true, style, box), stroke: contextPaint(style.stroke, false, style, box)))
@@ -638,15 +665,12 @@ struct SvgRender {
 
         let name = doc.nodes[target].name
         if name == "symbol" || name == "svg" {
-            if let display = prop(target, "display") {
-                if display.trimmed() == "none" {
-                    uses.removeLast()
-                    return
-                }
+            if isHidden(target) {
+                uses.removeLast()
+                return
             }
 
-            let w = optionalLength(index, "width", viewport.width, style.fontSize)
-            let h = optionalLength(index, "height", viewport.height, style.fontSize)
+            let (w, h) = usedSize(index, style)
             pushTransform(&sink, Matrix3x2(translation: Vector2(x, y)))
             usedViewport(&sink, target, style, w, h)
             popTransform(&sink)
@@ -664,27 +688,35 @@ struct SvgRender {
         uses.removeLast()
     }
 
+    /// Whether the element's `display` is `none`.
+    fn isHidden(_ index: Int) -> Bool => prop(index, "display")?.trimmed() == "none"
+
+    /// The width and the height a `<use>` gives the viewport it draws.
+    fn usedSize(_ index: Int, _ style: SvgStyle) -> (F32?, F32?) => (optionalLength(index, "width", viewport.width, style.fontSize), optionalLength(index, "height", viewport.height, style.fontSize))
+
+    /// The viewport a `<symbol>` or an `<svg>` is drawn in by a `<use>` of the
+    /// style, moved to the `<use>` element's place: of the size given, else of
+    /// its own, else of the viewport it is in.
+    fn usedRect(_ target: Int, _ style: SvgStyle, _ width: F32?, _ height: F32?) -> RectF {
+        let w = width ?? optionalLength(target, "width", viewport.width, style.fontSize) ?? viewport.width
+        let h = height ?? optionalLength(target, "height", viewport.height, style.fontSize) ?? viewport.height
+        let isSvg = doc.nodes[target].name == "svg"
+        return RectF(x: isSvg ? lengthX(target, "x", 0, style.fontSize) : 0, y: isSvg ? lengthY(target, "y", 0, style.fontSize) : 0, width: w.maximum(0), height: h.maximum(0))
+    }
+
     /// The content of a `<symbol>` or an `<svg>` as a `<use>` of the style
     /// draws it: in a viewport of the width and the height given, else of its
     /// own, else of the viewport it is in.
     mutating fn usedViewport<S: DrawingSink>(_ sink: inout S, _ target: Int, _ style: SvgStyle, _ width: F32?, _ height: F32?) {
         let name = doc.nodes[target].name
+        drawn += doc.nodes[target].weight
         var own = style.child(doc.nodes[target], diagonal)
-        let w = width ?? optionalLength(target, "width", viewport.width, style.fontSize) ?? viewport.width
-        let h = height ?? optionalLength(target, "height", viewport.height, style.fontSize) ?? viewport.height
-        var x: F32 = 0
-        var y: F32 = 0
-        if name == "svg" {
-            x = lengthX(target, "x", 0, style.fontSize)
-            y = lengthY(target, "y", 0, style.fontSize)
-        }
-
+        let rect = usedRect(target, style, width, height)
         var pushed: U8[] = []
         // A symbol's transform is SVG 2's, which resvg's suite (SVG
         // 1.1's) ignores; its opacity, clip, mask and filter are drawn.
-        if name != "symbol" || effects(&sink, target, name, &own, &pushed) {
-            let overflow = prop(target, "overflow") ?? "hidden"
-            viewportContent(&sink, target, target, own, RectF(x: x, y: y, width: w.maximum(0), height: h.maximum(0)), overflow != "visible" && overflow != "auto")
+        if name != "symbol" || effects(&sink, target, name, &own, &pushed, in: rect) {
+            viewportContent(&sink, target, target, own, rect, clipsOverflow(target))
         }
 
         popAll(&sink, pushed)
@@ -938,7 +970,7 @@ struct SvgRender {
         }
 
         for i in vertices {
-            let p = segments[i].kind == 3 ? subpathStart(segments, i) : segments[i].p
+            let p = segments[i].kind == 3 ? segments[i].start : segments[i].p
             var angle = fixed
             if orient == "auto" || orient == "auto-start-reverse" {
                 angle = vertexAngle(segments, i)
@@ -967,6 +999,7 @@ struct SvgRender {
             references += 1
             applying.append(marker)
             bases.append(uses.count)
+            drawn += doc.nodes[marker].weight
             children(&sink, marker, markerStyle)
             bases.removeLast()
             applying.removeLast()
@@ -1013,6 +1046,8 @@ struct SvgRender {
             return
         }
 
+        // Every shape that inherits the dashes resolves each of them.
+        drawn += style.dashArray.count / 128
         guard let stroke = strokeOf(style) else { return }
         paintArea(&sink, path, style.stroke, style.strokeOpacity, style, bbox, stroke)
     }
@@ -1184,6 +1219,26 @@ struct SvgRender {
         return at
     }
 
+    /// What a gradient or a pattern is made of, found once.
+    fn server(_ index: Int) -> SvgServer {
+        if let known = kept.servers[index] {
+            return known
+        }
+
+        var found = SvgServer(holder: serverChildren(index, doc.nodes[index].name == "pattern" ? none : "stop"), weight: 0)
+        var at = index
+        var hops = 0
+        while hops < 16 {
+            found.weight += doc.nodes[at].weight
+            guard let next = referenced(at) else { break }
+            at = next
+            hops += 1
+        }
+
+        kept.servers[index] = found
+        return found
+    }
+
     /// A coordinate of a server: a fraction of the box where its units are
     /// the bounding box's, else a length of the viewport.
     fn serverCoordinate(_ index: Int, _ name: String, _ fallback: String, _ boxUnits: Bool, _ axis: Int) -> F32 {
@@ -1199,12 +1254,11 @@ struct SvgRender {
 
     /// The gradient's paint for a shape of the bounding box: none where it
     /// paints nothing (no stops, or a box of no area in its units).
-    fn gradientPaint(_ index: Int, _ bbox: RectF, _ opacity: F32) -> Paint? {
-        var stops = gradientStops(index)
-        if opacity != 1 {
-            stops = stops.map { GradientStop($0.offset, $0.color.withAlpha($0.color.a * opacity)) }
-        }
-
+    mutating fn gradientPaint(_ index: Int, _ bbox: RectF, _ opacity: F32) -> Paint? {
+        let source = server(index)
+        let holder = source.holder
+        drawn += source.weight
+        let stops = opacity == 1 ? gradientStops(holder) : fadedStops(holder, opacity)
         if stops.isEmpty {
             return none
         }
@@ -1263,11 +1317,21 @@ struct SvgRender {
         return .Radial(RadialGradient(center: PointF(x: cx, y: cy), radius: r, focus: PointF(x: fx, y: fy), focalRadius: fr.maximum(0), stops: stops, spread: spread, transform: transform, interpolation: .Straight))
     }
 
-    /// The stops of the gradient, or of the one its `href` names where it has
-    /// none: read once, for whatever is painted with them.
-    fn gradientStops(_ index: Int) -> GradientStop[] {
-        let holder = kept.stopHolders[index] ?? serverChildren(index, "stop")
-        kept.stopHolders[index] = holder
+    /// The stops of the gradient with the opacity: shapes of the same one in a
+    /// row share them, which a canvas then prepares once.
+    fn fadedStops(_ holder: Int, _ opacity: F32) -> GradientStop[] {
+        if kept.fadedHolder != holder || kept.fadedOpacity != opacity {
+            kept.faded = gradientStops(holder).map { GradientStop($0.offset, $0.color.withAlpha($0.color.a * opacity)) }
+            kept.fadedHolder = holder
+            kept.fadedOpacity = opacity
+        }
+
+        return kept.faded
+    }
+
+    /// The stops of the gradient that has them: read once, for whatever is
+    /// painted with them.
+    fn gradientStops(_ holder: Int) -> GradientStop[] {
         if let found = kept.stops[holder] {
             return found
         }
@@ -1311,7 +1375,7 @@ struct SvgRender {
     /// resvg has it: the pattern has no content, no area in its own units,
     /// or is in the units of a bounding box the shape has none of.
     fn patternFallsBack(_ index: Int, _ bbox: RectF) -> Bool {
-        let holder = serverChildren(index, none)
+        let holder = server(index).holder
         if !doc.nodes[holder].children.contains(where: { doc.nodes[$0].name != "" }) {
             return true
         }
@@ -1333,6 +1397,8 @@ struct SvgRender {
         if references >= options.maxNesting || applying.contains(index) {
             return
         }
+
+        drawn += server(index).weight
 
         let boxUnits = (serverAttribute(index, "patternUnits") ?? "objectBoundingBox").trimmed() != "userSpaceOnUse"
         let contentBox = (serverAttribute(index, "patternContentUnits") ?? "userSpaceOnUse").trimmed() == "objectBoundingBox"
@@ -1381,7 +1447,7 @@ struct SvgRender {
             content = Matrix3x2(bbox.width, 0, 0, bbox.height, 0, 0)
         }
 
-        let holder = serverChildren(index, none)
+        let holder = server(index).holder
         let holderStyle = styleOf(holder)
         // As one tile's image repeated for a sink of pixels, and for one of
         // vectors past so many tiles, each of which it would be given.
@@ -1502,13 +1568,14 @@ struct SvgRender {
                 break
             }
 
-            drawn += 1
+            drawn += 1 + node.weight
             var target = c
             var shift = Matrix3x2.identity
             let style = styleOf(c)
             if node.name == "use" {
                 guard let t = referenced(c) else { continue }
                 target = t
+                drawn += doc.nodes[t].weight
                 shift = Matrix3x2(translation: Vector2(lengthX(c, "x", 0, style.fontSize), lengthY(c, "y", 0, style.fontSize)))
             }
 
@@ -1563,6 +1630,7 @@ struct SvgRender {
             return false
         }
 
+        drawn += doc.nodes[index].weight
         var t = transformOf(index) ?? Matrix3x2(0, 0, 0, 0, 0, 0)
         if (prop(index, "clipPathUnits") ?? "").trimmed() == "objectBoundingBox" {
             guard let box = bbox else { return false }
@@ -1650,6 +1718,7 @@ struct SvgRender {
             return false
         }
 
+        drawn += doc.nodes[index].weight
         let boxUnits = (prop(index, "maskUnits") ?? "objectBoundingBox").trimmed() != "userSpaceOnUse"
         let contentBox = (prop(index, "maskContentUnits") ?? "").trimmed() == "objectBoundingBox"
         var x = serverCoordinate(index, "x", "-10%", boxUnits, 0)
@@ -1734,6 +1803,7 @@ struct SvgRender {
             return known
         }
 
+        measured += doc.nodes[index].weight
         let cut = kept.cutBoxes
         level += 1
         defer {
@@ -1743,31 +1813,13 @@ struct SvgRender {
         var result: RectF? = none
         let node = doc.nodes[index]
         match node.name {
-            case "g", "a", "svg", "switch", "symbol", "clipPath", "mask", "pattern" => {
-                var box: RectF? = none
-                for c in node.children {
-                    let child = doc.nodes[c]
-                    if child.name == "" || isNeverRendered(child.name) {
-                        continue
-                    }
-
-                    if let display = child.props["display"] {
-                        if display.trimmed() == "none" {
-                            continue
-                        }
-                    }
-
-                    guard let t = transformOf(c) else { continue }
-                    if let b = boundingBox(c, style.child(child, diagonal)) {
-                        let moved = t.transform(b)
-                        box = box == none ? moved : box!.union(moved)
-                    }
-                }
-
-                result = box
+            case "g", "a" => { result = childrenBox(index, style) }
+            case "switch" => {
+                result = switchChild(index).flatMap { childBox($0, style) }
             }
+            case "svg" => { result = index == 0 ? childrenBox(index, style) : viewportBox(index, style, nestedViewport(index, style)) }
             case "use" => {
-                guard let target = referenced(index) else { return none }
+                guard let target = usedElement(index) else { return none }
                 if uses.count >= options.maxNesting || uses.contains(index) {
                     kept.cutBoxes += 1
                     return none
@@ -1775,19 +1827,11 @@ struct SvgRender {
 
                 uses.append(index)
                 let shift = Matrix3x2(translation: Vector2(lengthX(index, "x", 0, style.fontSize), lengthY(index, "y", 0, style.fontSize)))
-                let inner = transformOf(target) ?? Matrix3x2.identity
-                let b = boundingBox(target, style.child(doc.nodes[target], diagonal))
+                result = usedBox(index, target, style).map { shift.transform($0) }
                 uses.removeLast()
-                if let found = b {
-                    result = (inner * shift).transform(found)
-                }
             }
-            case "image" => {
-                let w = lengthX(index, "width", 0, style.fontSize)
-                let h = lengthY(index, "height", 0, style.fontSize)
-                result = RectF(x: lengthX(index, "x", 0, style.fontSize), y: lengthY(index, "y", 0, style.fontSize), width: w.maximum(0), height: h.maximum(0))
-            }
-            case "text" => { result = textBox(index, style) }
+            case "image" => { result = imageBox(index, style) }
+            case "text"  => { result = textBox(index, style) }
             case _ => {
                 guard let path = shapePath(index, style) else { return none }
                 result = path.bounds
@@ -1799,6 +1843,60 @@ struct SvgRender {
         }
 
         return result
+    }
+
+    /// The box of the element's children, in its user space.
+    mutating fn childrenBox(_ index: Int, _ style: SvgStyle) -> RectF? {
+        var box: RectF? = none
+        for c in doc.nodes[index].children {
+            if let found = childBox(c, style) {
+                box = box?.union(found) ?? found
+            }
+        }
+
+        return box
+    }
+
+    /// The box of an element in one of the style, in that one's user space:
+    /// none where it is not drawn.
+    mutating fn childBox(_ index: Int, _ style: SvgStyle) -> RectF? {
+        let name = doc.nodes[index].name
+        if name == "" || isNeverRendered(name) || isHidden(index) || !passesConditions(index) {
+            return none
+        }
+
+        guard let transform = transformOf(index) else { return none }
+        return boundingBox(index, style.child(doc.nodes[index], diagonal)).map { transform.transform($0) }
+    }
+
+    /// The box of what `viewportContent` draws in the viewport, in the user
+    /// space that is in, what it clips included.
+    mutating fn viewportBox(_ holder: Int, _ style: SvgStyle, _ rect: RectF) -> RectF? {
+        if !(rect.width > 0) || !(rect.height > 0) {
+            return none
+        }
+
+        let (place, size) = viewportPlace(holder, rect)
+        viewports.append(size)
+        let box = childrenBox(holder, style)
+        viewports.removeLast()
+        return box.map { place.transform($0) }
+    }
+
+    /// The box of what a `<use>` of the style draws, before its `x` and `y`
+    /// move it.
+    mutating fn usedBox(_ index: Int, _ target: Int, _ style: SvgStyle) -> RectF? {
+        let name = doc.nodes[target].name
+        if name != "symbol" && name != "svg" {
+            return childBox(target, style)
+        }
+
+        if isHidden(target) {
+            return none
+        }
+
+        let (width, height) = usedSize(index, style)
+        return viewportBox(target, style.child(doc.nodes[target], diagonal), usedRect(target, style, width, height))
     }
 
     // Functions of their own, so that the styles they copy take no stack while
@@ -1823,10 +1921,12 @@ struct SvgRender {
 /// the optimizer. A document's own elements nest 256 deep at first.
 let maximumSvgLevels: Int = 512
 
-/// Whether the element is one SVG draws (or groups what it draws).
+/// Whether the element is one that is drawn (or groups what is): a
+/// `<foreignObject>` is not, so that a `<switch>` takes what is for a renderer
+/// that has none.
 fn isGraphic(_ name: String) -> Bool => graphicElements.contains(name)
 
-let graphicElements = ["g", "a", "svg", "switch", "use", "image", "text", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "foreignObject"]
+let graphicElements = ["g", "a", "svg", "switch", "use", "image", "text", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon"]
 
 /// The elements that are an outline, filled and stroked.
 let basicShapes = ["path", "rect", "circle", "ellipse", "line", "polyline", "polygon"]
@@ -1844,10 +1944,16 @@ class SvgKept {
     var boxes: [Int: SvgFoundBox] = [:]
     var cutBoxes: Int = 0
 
-    /// The element whose `stop`s each gradient has, and the stops of each,
-    /// without the opacity of what is painted.
-    var stopHolders: [Int: Int] = [:]
+    /// What each gradient and pattern is made of, and the stops of each
+    /// element that has some, without the opacity of what is painted.
+    var servers: [Int: SvgServer] = [:]
     var stops: [Int: GradientStop[]] = [:]
+
+    /// The stops of `fadedHolder` with the opacity they were last painted
+    /// with, where that is not 1.
+    var faded: GradientStop[] = []
+    var fadedHolder: Int = -1
+    var fadedOpacity: F32 = 1
 
     /// What each `href` of an image gave, and which of them each element
     /// that has one names, which saves going through a long URL again.
@@ -1856,6 +1962,15 @@ class SvgKept {
     var imageOf: [Int: Int] = [:]
 
     init() { }
+}
+
+/// What a gradient or a pattern paints with: the element whose children (its
+/// `stop`s, or the pattern's content) it has, itself or one its `href` leads
+/// to, and the weight of all of those, whose attributes are read for each
+/// shape it paints.
+struct SvgServer {
+    var holder: Int
+    var weight: Int
 }
 
 /// The bounding box of an element, as found in the style and the viewport.
@@ -1899,9 +2014,11 @@ fn blendModeOf(_ name: String) -> BlendMode {
 }
 
 /// A segment of a path as markers see it: 0 a move, 1 a line, 2 a cubic
-/// (a quadratic raised to one), 3 a close; its control points and end.
+/// (a quadratic raised to one), 3 a close; its control points and end, and
+/// where the subpath of the segment before it starts.
 struct SvgSegment {
     var kind: Int
+    var start: PointF
     var c1: PointF = .zero
     var c2: PointF = .zero
     var p: PointF = .zero
@@ -1930,26 +2047,26 @@ fn markerSegments(_ path: Path2D) -> SvgSegment[] {
     for e in path.steps {
         match e {
             case .MoveTo(let p) => {
-                found.append(SvgSegment(kind: 0, p: p))
+                found.append(SvgSegment(kind: 0, start: start, p: p))
                 previous = p
                 start = p
             }
             case .LineTo(let p) => {
-                found.append(SvgSegment(kind: 1, p: p))
+                found.append(SvgSegment(kind: 1, start: start, p: p))
                 previous = p
             }
             case .QuadTo(let c, let p) => {
                 let c1 = PointF(x: (previous.x + 2 * c.x) / 3, y: (previous.y + 2 * c.y) / 3)
                 let c2 = PointF(x: (p.x + 2 * c.x) / 3, y: (p.y + 2 * c.y) / 3)
-                found.append(SvgSegment(kind: 2, c1: c1, c2: c2, p: p))
+                found.append(SvgSegment(kind: 2, start: start, c1: c1, c2: c2, p: p))
                 previous = p
             }
             case .CubicTo(let c1, let c2, let p) => {
-                found.append(SvgSegment(kind: 2, c1: c1, c2: c2, p: p))
+                found.append(SvgSegment(kind: 2, start: start, c1: c1, c2: c2, p: p))
                 previous = p
             }
             case .Close => {
-                found.append(SvgSegment(kind: 3))
+                found.append(SvgSegment(kind: 3, start: start))
                 previous = start
             }
         }
@@ -1958,24 +2075,10 @@ fn markerSegments(_ path: Path2D) -> SvgSegment[] {
     return found
 }
 
-/// Where the subpath of the segment before the index starts.
-fn subpathStart(_ segments: SvgSegment[], _ index: Int) -> PointF {
-    var i = index - 1
-    while i >= 0 {
-        if segments[i].kind == 0 {
-            return segments[i].p
-        }
-
-        i -= 1
-    }
-
-    return .zero
-}
-
 /// The vertex before the index.
 fn previousVertex(_ segments: SvgSegment[], _ index: Int) -> PointF {
     let s = segments[index - 1]
-    return s.kind == 3 ? subpathStart(segments, index) : s.p
+    return s.kind == 3 ? segments[index].start : s.p
 }
 
 /// Whether two coordinates are the same, to a few units in the last place.
@@ -2017,7 +2120,7 @@ fn vertexAngle(_ s: SvgSegment[], _ i: Int) -> F32 {
         }
 
         if b.kind == 3 {
-            let next = subpathStart(s, i)
+            let next = s[i].start
             if a.kind == 1 {
                 return lineAngle(a.p, next)
             }
@@ -2055,7 +2158,7 @@ fn vertexAngle(_ s: SvgSegment[], _ i: Int) -> F32 {
     }
 
     if b.kind == 3 {
-        let next = subpathStart(s, i)
+        let next = s[i].start
         return a.kind == 1 ? angleBetween(prev, a.p, a.p, next) : lineAngle(prev, next)
     }
 

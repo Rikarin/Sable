@@ -195,9 +195,16 @@ static bool plugins_tracked(void) {
 }
 
 // Into the sets, or out of them: apart, as hardly any program runs with it.
-// With no leak check, only a plugin's objects are kept in the leak set:
-// those whose metadata is in a plugin's image, which hold its code
-// (plugins.c).
+// With no leak check, only what may be a plugin's is kept in the leak set:
+// the objects whose metadata is in a plugin's image, which hold its code, and
+// those whose metadata was made as the program ran, perhaps of a plugin's
+// types (plugins.c).
+static void class_destroy(void *object);
+
+static bool made_at_run_time(const SableMetadata *type) {
+    return SABLE_AT(type->destroy) == class_destroy || SABLE_AT(type->destroy_element) == witnessed_element_destroy;
+}
+
 __attribute__((noinline)) static void track(SableObject *object, bool born) {
     void **frames = NULL;
     if (born && (births_checked || __atomic_load_n(&watch_births, __ATOMIC_RELAXED) > 0)) {
@@ -217,7 +224,7 @@ __attribute__((noinline)) static void track(SableObject *object, bool born) {
         }
 
         uint64_t serial = ++births;
-        if (tracking_all || plugin_owns(object->type)) {
+        if (tracking_all || plugin_owns(object->type) || made_at_run_time(object->type)) {
             set_insert(&leak_set, object, serial);
         }
 
@@ -364,6 +371,40 @@ static inline void object_gone_on(SableThread *thread, SableObject *object) {
 
 static void object_gone(SableObject *object) {
     object_gone_on(current_thread(), object);
+}
+
+// Some of the set's objects made in frames between the two addresses, at
+// most as many as asked for: how many. Under the set's lock.
+static int set_between(const ObjectSet *set, uintptr_t low, uintptr_t high, SableObject **found, int most) {
+    int count = 0;
+    for (size_t i = 0; i < set->capacity && count < most; i++) {
+        uintptr_t at = (uintptr_t)set->slots[i];
+        if (at > low && at < high) {
+            found[count++] = set->slots[i];
+        }
+    }
+
+    return count;
+}
+
+// A caught panic drops the frames between the two addresses (traps.c's
+// catch_trap): the objects made in them are gone, nothing having said so, and
+// no leak. A walk that still had one would read what later calls write there.
+static void frames_dropped(uintptr_t low, uintptr_t high) {
+    enum { AT_ONCE = 64 };
+    SableObject *found[AT_ONCE];
+    for (int count = 1; tracking && count > 0;) {
+        spin_lock(&tracked_lock);
+        count = set_between(&leak_set, low, high, found, AT_ONCE);
+        if (count == 0) {
+            count = set_between(&watch_set, low, high, found, AT_ONCE);
+        }
+
+        spin_unlock(&tracked_lock);
+        for (int i = 0; i < count; i++) {
+            object_gone(found[i]);
+        }
+    }
 }
 
 // The walk: the objects looked at sorted by address, with the number each
@@ -797,9 +838,92 @@ static int64_t find_cycle(int64_t start, const int64_t *first_edge, const int64_
     return length;
 }
 
-// The field by which an object holds the next, when its metadata names it.
+// How often a visitor comes to one object: what count_held is given.
+static _Thread_local const void *held_sought;
+static _Thread_local int64_t held_found;
+
+static void count_held(void *pointer) {
+    held_found += pointer == held_sought;
+}
+
+static int64_t times_held(SableObject *object, const SableObject *held) {
+    void (*saved)(void *) = visit_hook;
+    held_sought = held;
+    held_found = 0;
+    visit_hook = count_held;
+    SABLE_AT(object->type->visit)(object);
+    visit_hook = saved;
+    return held_found;
+}
+
+// Whether a field that is a value with references in it — a struct, a union,
+// a closure, an inline array — holds the next object strongly: whether the
+// object's visitor comes to it less often without what the field's bytes,
+// from 'offset' to 'end', have of it. A weak reference to it, or a number that
+// is its address, says nothing.
+static bool holds_within(const SableObject *object, int64_t bytes, int64_t offset, int64_t end, const SableObject *next) {
+    SableObject *without = NULL;
+    for (int64_t at = offset; at + (int64_t)sizeof(void *) <= end; at += (int64_t)sizeof(void *)) {
+        if (*(const void *const *)((const char *)object + at) != next) {
+            continue;
+        }
+
+        if (without == NULL) {
+            // One with a relative reference in it cannot be read elsewhere.
+            if ((object_flags(object) & SABLE_LINKED) != 0 || (without = malloc((size_t)bytes)) == NULL) {
+                return true;
+            }
+
+            memcpy(without, object, (size_t)bytes);
+        }
+
+        *(const void **)((char *)without + at) = NULL;
+    }
+
+    bool holds = without != NULL && times_held(without, next) < times_held((SableObject *)object, next);
+    free(without);
+    return holds;
+}
+
+// The field by which an object holds the next, or null where an array holds it
+// as an element. Its superclasses' fields are the class's own, at the same
+// offsets.
+static const SableField *field_holding(const SableObject *object, const SableObject *next) {
+    const SableTypeMetadata *type = object->type == NULL ? NULL : SABLE_AT(object->type->type);
+    if (type == NULL || SABLE_AT(object->type->visit) == NULL) {
+        return NULL;
+    }
+
+    const SableField *fields = type_fields(type);
+    for (int64_t i = 0; i < type->field_count; i++) {
+        const SableField *field = &fields[i];
+        if (field->kind == SABLE_FIELD_STRONG && *(const void *const *)((const char *)object + field->offset) == next) {
+            return field;
+        }
+
+        if (field->kind != SABLE_FIELD_AGGREGATE) {
+            continue;
+        }
+
+        // Its bytes end where another field's begin, or the object's do.
+        int64_t bytes = object_bytes(object), end = bytes;
+        for (int64_t j = 0; j < type->field_count; j++) {
+            if (fields[j].offset > field->offset && fields[j].offset < end) {
+                end = fields[j].offset;
+            }
+        }
+
+        if (holds_within(object, bytes, field->offset, end, next)) {
+            return field;
+        }
+    }
+
+    return NULL;
+}
+
+// Its name, when its metadata has it.
 static const char *step_field(const SableObject *object, const SableObject *next) {
-    const SableField *field = field_holding(object->type, object, next);
+    const SableField *field = field_holding(object, next);
     return field != NULL ? field_name(field) : NULL;
 }
 
@@ -974,7 +1098,8 @@ static void write_cycle(Buffer *out, const int64_t *path, int64_t length, bool h
             buffer_text(out, field);
             buffer_text(out, "]\n");
         } else {
-            buffer_text(out, "    to break it, make ");
+            const SableField *held = field_holding(holder, leaked[path[(suggested + 1) % length]]);
+            buffer_text(out, held->kind == SABLE_FIELD_STRONG ? "    to break it, make " : "    to break it, make the reference in ");
             buffer_step(out, holder, field);
             buffer_text(out, " weak or unowned\n");
         }

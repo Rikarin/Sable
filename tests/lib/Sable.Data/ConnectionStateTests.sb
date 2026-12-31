@@ -305,3 +305,60 @@ fn aScopeCanceledBeforeItCommitsRollsItsConnectionBack() async throws {
     _ = try await pool.execute("INSERT 2")
     expect(driver.openCount == 1)
 }
+
+// A driver whose connections note whether the task closing them was canceled.
+@immutable
+final class ClosingDriver: DataDriver {
+    let closings: Mutex<Bool[]> = Mutex([])
+
+    init() { }
+
+    var name: String => "closing"
+
+    async fn connect(_ settings: ConnectionString) throws -> any DriverConnection {
+        return ClosingConnection(self)
+    }
+}
+
+@immutable
+final class ClosingConnection: DriverConnection {
+    let driver: ClosingDriver
+
+    init(_ driver: ClosingDriver) {
+        self.driver = driver
+    }
+
+    var serverVersion: String => "closing 1"
+    async fn execute(_ statement: Statement) throws -> any DriverResult { throw DataError(.Other, "no statements") }
+    async fn prepare(_ sql: String) throws -> any DriverStatement { throw DataError(.Other, "no statements") }
+    async fn begin(_ options: TransactionOptions) throws { }
+    async fn commit() throws { }
+    async fn rollback() throws { }
+    fn cancel() { }
+    async fn ping() -> Bool { return true }
+
+    async fn close() {
+        let isCanceled = Task.isCanceled
+        driver.closings.withLock { $0.append(isCanceled) }
+    }
+}
+
+@test
+fn aConnectionIsClosedToTheEndInACanceledTask() async throws {
+    let driver = ClosingDriver()
+    let opened = Promise<Bool, Never>()
+    let gate = Promise<Bool, Never>()
+    let task = Task.spawn {
+        let connection = try! await Connection.open(driver, ConnectionString())
+        opened.succeed(true)
+        _ = await gate.value()
+        expect(Task.isCanceled)
+        await connection.close()
+    }
+
+    _ = await opened.value()
+    task.cancel()
+    gate.succeed(true)
+    await task.value
+    expect(driver.closings.withLock { $0 } == [false])
+}

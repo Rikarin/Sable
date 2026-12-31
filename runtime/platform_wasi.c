@@ -2082,13 +2082,13 @@ static intptr_t diagnostics_accept(intptr_t listener) {
     return DIAGNOSTICS_BROKEN;
 }
 
-static int64_t diagnostics_read(intptr_t connection, char *bytes, size_t size) {
-    (void)connection, (void)bytes, (void)size;
+static int64_t diagnostics_read(intptr_t connection, char *bytes, size_t size, int milliseconds) {
+    (void)connection, (void)bytes, (void)size, (void)milliseconds;
     return -1;
 }
 
-static bool diagnostics_write(intptr_t connection, const char *bytes, size_t size) {
-    (void)connection, (void)bytes, (void)size;
+static bool diagnostics_write(intptr_t connection, const char *bytes, size_t size, int milliseconds) {
+    (void)connection, (void)bytes, (void)size, (void)milliseconds;
     return false;
 }
 

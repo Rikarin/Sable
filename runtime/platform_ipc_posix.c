@@ -1527,7 +1527,25 @@ static intptr_t diagnostics_accept(intptr_t listener) {
     return connection;
 }
 
-static int64_t diagnostics_read(intptr_t connection, char *bytes, size_t size) {
+// Until the connection can be read from, or written to, for so long at most:
+// whether it can, or has failed, which the call after says.
+static bool diagnostics_ready(intptr_t connection, short events, int milliseconds) {
+    int64_t until = sable_time_monotonic() + (int64_t)milliseconds * 1000000;
+    for (;;) {
+        struct pollfd ready = { (int)connection, events, 0 };
+        int64_t left = until - sable_time_monotonic();
+        int found = poll(&ready, 1, left <= 0 ? 0 : (int)((left + 999999) / 1000000));
+        if (found >= 0 || errno != EINTR) {
+            return found > 0;
+        }
+    }
+}
+
+static int64_t diagnostics_read(intptr_t connection, char *bytes, size_t size, int milliseconds) {
+    if (!diagnostics_ready(connection, POLLIN, milliseconds)) {
+        return -1;
+    }
+
     ssize_t got;
     do {
         got = recv((int)connection, bytes, size, 0);
@@ -1535,15 +1553,18 @@ static int64_t diagnostics_read(intptr_t connection, char *bytes, size_t size) {
     return got;
 }
 
-static bool diagnostics_write(intptr_t connection, const char *bytes, size_t size) {
+static bool diagnostics_write(intptr_t connection, const char *bytes, size_t size, int milliseconds) {
+    int flags = MSG_DONTWAIT;
 #ifdef MSG_NOSIGNAL
-    int flags = MSG_NOSIGNAL;
-#else
-    int flags = 0;
+    flags |= MSG_NOSIGNAL;
 #endif
     while (size > 0) {
+        if (!diagnostics_ready(connection, POLLOUT, milliseconds)) {
+            return false;
+        }
+
         ssize_t sent = send((int)connection, bytes, size, flags);
-        if (sent < 0 && errno == EINTR) {
+        if (sent < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
             continue;
         }
 

@@ -5106,7 +5106,9 @@ a reference-counted runtime (#244):
   `counters uncounted`), `trace-start` (with a number, the threads' stacks as
   often as so many microseconds), `trace-take`, `trace-stop`, `heap`,
   `heap-retained` (and the objects that keep the most alive), `tasks` and
-  `threads` (every thread's stack). It is the standard runtime's (not the
+  `threads` (every thread's stack). A client that has not sent its command, or
+  takes nothing of its answer, for three seconds is hung up on, as the next
+  waits for it. It is the standard runtime's (not the
   minimal one's), and WASI has none: the program says so. `sable diag list`
   finds them by these names, with what the system says of each process
   (#4364). `sable diag counters <pid>` prints the counters (and `--refresh`): what is only counted while

@@ -892,3 +892,66 @@ found = [o for o in found if str(o["pid"]) in (silent, *pids)]
 print("as objects:", sorted(pids.index(str(o["pid"])) for o in found), found == sorted(found, key=lambda o: o["pid"]), all(list(o) == ["type", "pid", "name", "path", "started"] and o["type"] == "program" and os.path.basename(o["path"]).startswith("waits") for o in found))
 refused = ran("diag", "tasks", silent)
 print("instead of one that does not listen:", refused.returncode, [i for i, pid in enumerate(pids) if f"{pid} (waits" in refused.stderr])
+//=== a-client-that-says-nothing-or-takes-no-answer-is-hung-up-on
+//@ run: run
+//@ env: SABLE_DIAGNOSTICS=1
+//@ timeout: 120
+// #1870: the endpoint answers one connection at a time, and one client that sent
+// no command, or read nothing of its answer, kept every other from it.
+module P
+import Sable.Diagnostics
+import Sable.IO
+import Sable.IO.Ipc
+import Sable.Net
+import Sable.Process
+import Sable.Text
+
+#if os(windows)
+fn connected() async throws -> LocalStream {
+    return try await LocalStream.connect(name: "sable-diagnostics-\(Process.id())", access: .AnyUser, timeout: .seconds(60))
+}
+#else
+fn connected() async throws -> UnixStream {
+    return try await UnixStream.connect(Path.join(Environment.variable("TMPDIR") ?? "/tmp", "sable-diagnostics-\(Process.id()).sock"), timeout: .seconds(60))
+}
+#endif
+
+fn ask(_ command: String) async throws -> String {
+    let stream = try await connected()
+    try await stream.write((command + "\n").utf8Bytes())
+    return .fromUtf8Lossy(try await stream.readToEnd())
+}
+
+let events = EventSource("Test")
+
+@main
+fn main() async throws {
+    let silent = try await connected()
+    print((try await ask("counters")).hasPrefix("memory.allocations "))
+    print((try? await silent.readToEnd().count) ?? 0)
+
+    // Half of a command.
+    let slow = try await connected()
+    try await slow.write("count".utf8Bytes())
+    print((try await ask("counters")).hasPrefix("memory.allocations "))
+    print((try? await slow.readToEnd().count) ?? 0)
+
+    // More than a socket or a pipe holds for its reader.
+    print(try await ask("trace-start").trimmed())
+    let text = "x".repeated(100_000)
+    for _ in 0..<50 {
+        events.write("Long", [KeyValue("text", text)])
+    }
+
+    let deaf = try await connected()
+    try await deaf.write("trace-take\n".utf8Bytes())
+    print((try await ask("counters")).hasPrefix("memory.allocations "))
+
+    // And all of an answer as long, for one that reads it.
+    for _ in 0..<50 {
+        events.write("Long", [KeyValue("text", text)])
+    }
+
+    print(try await ask("trace-stop").lines().filter { $0.count > 100_000 && $0.hasSuffix("}") }.count)
+    deaf.close()
+}

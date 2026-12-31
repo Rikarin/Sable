@@ -225,15 +225,19 @@ static int64_t resident_memory(void);
 
 // The diagnostics endpoint (diagnostics.c): a local socket or named pipe,
 // named for the process, its name written to 'path'; -1 where there is none
-// (WASI). Accepted one connection at a time, read and written blocking, and
-// hung up; unlistened as the program ends.
+// (WASI). Accepted one connection at a time, read and written, and hung up;
+// unlistened as the program ends.
 static intptr_t diagnostics_listen(int64_t pid, char *path, size_t size);
 // The next client's connection; -1 where none can be had now, as while there are
 // no descriptors left, and DIAGNOSTICS_BROKEN where none ever will be.
 enum { DIAGNOSTICS_BROKEN = -2 };
 static intptr_t diagnostics_accept(intptr_t listener);
-static int64_t diagnostics_read(intptr_t connection, char *bytes, size_t size);
-static bool diagnostics_write(intptr_t connection, const char *bytes, size_t size);
+// What the client has sent, as much as there is; 0 at its end, and -1 where it
+// fails or nothing has come within so many milliseconds.
+static int64_t diagnostics_read(intptr_t connection, char *bytes, size_t size, int milliseconds);
+// All of the bytes; false where it fails or the client has taken nothing for so
+// many milliseconds. On Windows it has read them all once this returns.
+static bool diagnostics_write(intptr_t connection, const char *bytes, size_t size, int milliseconds);
 static void diagnostics_hang_up(intptr_t connection);
 static void diagnostics_unlisten(const char *path);
 

@@ -1532,3 +1532,86 @@ fn aCallAnInterceptorKeepsToItselfHasAnInternalError() async throws {
         body: HttpBody(bytes: GrpcFrame.encode(message: number(1)), contentType: "application/grpc")))
     expect(response.headers["grpc-status"] == "13")
 }
+
+/// A service of a scope, made the how many-eth, which says when it is
+/// disposed.
+final class Numbered: Disposable {
+    let number: Int
+    let over: Channel<Int>
+
+    init(_ number: Int, _ over: Channel<Int>) {
+        self.number = number
+        self.over = over
+    }
+
+    fn dispose() {
+        over.trySend(number)
+    }
+}
+
+/// Asks for the scope's before and after its call ends, whose canceling it
+/// does not notice: the numbers are what `after` is sent.
+async fn number(_ context: GrpcContext, _ reached: Oneshot<Bool>, _ answered: Oneshot<Bool>, _ after: Oneshot<Int[]>) throws {
+    let first = try context.request.service(Numbered.self).number
+    reached.send(true)
+    // On a task of its own, which nothing cancels.
+    _ = await Task.detached { await answered.receive() }.value
+    after.send([first, try context.request.service(Numbered.self).number])
+}
+
+/// A scope of services is one task's at a time: where a method runs on beside
+/// the middlewares, past its call's end or its response's head, it is the
+/// method's, and theirs is another.
+@test(timeout: .seconds(60), arguments: ["unary", "client's stream", "both ways", "both ways, unsent"])
+fn aMethodThatRunsOnSharesNoScopeWithTheMiddlewares(_ kind: String) async throws {
+    let gone = CancellationTokenSource()
+    let (reached, answered, after) = (Oneshot<Bool>(), Oneshot<Bool>(), Oneshot<Int[]>())
+    let over = Channel<Int>(capacity: 4)
+    let method: GrpcMethod = match kind {
+        case "unary" => .unary("/demo.Given/Run", { (request: Demo.Number, context: GrpcContext) throws in
+            try await number(context, reached, answered, after)
+            return request
+        })
+        case "client's stream" => .clientStreaming("/demo.Given/Run", { (_requests: GrpcRequests<Demo.Number>, context: GrpcContext) throws in
+            try await number(context, reached, answered, after)
+            return number(1)
+        })
+        default => .duplex("/demo.Given/Run", { (_requests: GrpcRequests<Demo.Number>, responses: GrpcResponseWriter<Demo.Number>, context: GrpcContext) throws in
+            if kind == "both ways" {
+                try await responses.send(number(1))
+            }
+
+            try await number(context, reached, answered, after)
+        })
+    }
+
+    let made = Atomic(0)
+    var services = ServiceCollection()
+    services.addScoped(Numbered.self) { _ in Numbered(made.add(1) + 1, over) }
+    let app = WebApplication(services: try services.build())
+    app.use { context, next in
+        context.cancellation = gone.token
+        let before = try context.service(Numbered.self).number
+        let response = try await next.run(context)
+        let later = try context.service(Numbered.self).number
+        let again = try context.service(Numbered.self).number
+        expect([before, later, again] == [1, 2, 2])
+        return response
+    }
+
+    app.mapGrpcService(Given(method: method))
+    let call = Task.detached {
+        let response = await app.handle(asked())
+        _ = try? await response.body.bytes()
+        return response.headers["grpc-status"] ?? response.body.trailers["grpc-status"]
+    }
+
+    _ = await reached.receive()
+    gone.cancel()
+    expect(await call.value == "1")
+    // The middlewares' ends with the request, the method's with the method.
+    expect(await over.receive() == 2)
+    answered.send(true)
+    expect(await after.receive() == [1, 1])
+    expect(await over.receive() == 1)
+}

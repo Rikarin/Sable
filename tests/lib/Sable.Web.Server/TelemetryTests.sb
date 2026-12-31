@@ -545,3 +545,30 @@ fn baggageThatIsNotCarriedIsNotTaken() async {
     await running.stop()
     listening.cancel()
 }
+
+// The same over the others: a bare 101 is a 500, and an upgrade, which is
+// HTTP/1.1's alone, resets its stream, so that its span has no status.
+@test(arguments: [HttpVersion.Http2, .Http3], [false, true], timeout: .seconds(60))
+fn aSwitchOfProtocolsOverOneThatHasNoneFailsItsSpan(_ version: HttpVersion, _ upgrades: Bool) async throws {
+    let exporter = InMemorySpanExporter()
+    let listening = Tracing.addListener(SimpleSpanProcessor(exporter))
+    let pki = TestPki()
+    let options = HttpServerOptions(endpoints: [ServerEndpoint(SocketAddress(.v4Loopback, port: 0), protocols: version == .Http3 ? .http3Only : .http2Only).tls(pki.serverOptions())])
+    let running = await start(options) { request in
+        upgrades ? request.upgrade { _ in } : HttpResponse(.switchingProtocols)
+    }
+
+    let connections = pki.trustingHandler()
+    var request = HttpRequest(.get, try Url.parse("https://localhost:\(running.port)/switches"))
+    request.version = version
+    request.versionPolicy = .Exact
+    let status = (try? await HttpClient(connections).send(request))?.status
+    expect(status == (upgrades ? none : .internalServerError))
+    connections.closeConnections()
+    await running.stop()
+    listening.cancel()
+    let spans = exporter.spans.filter { $0.tracer == "Sable.Web.Server" && attribute($0, "url.path") == .Text("/switches") }
+    require(spans.count == 1)
+    expect(attribute(spans[0], "http.response.status_code") == (upgrades ? none : .Integer(500)))
+    expect(attribute(spans[0], "error.type") == .Text(upgrades ? "stream_reset" : "500"))
+}

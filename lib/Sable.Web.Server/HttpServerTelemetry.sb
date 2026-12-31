@@ -96,15 +96,19 @@ final class HttpServerTelemetry {
         }
 
         var attributes = [
-            KeyValue("http.request.method", requests.method), KeyValue("url.scheme", requests.scheme), KeyValue("http.response.status_code", code),
+            KeyValue("http.request.method", requests.method), KeyValue("url.scheme", requests.scheme),
             KeyValue("network.protocol.version", HttpServerTelemetry.version(version)),
         ]
+        if code != HttpServerRecord.unanswered {
+            attributes.append(KeyValue("http.response.status_code", code))
+        }
+
         if let name = route {
             attributes.append(KeyValue("http.route", name))
         }
 
-        if code >= 500 {
-            attributes.append(KeyValue("error.type", "\(code)"))
+        if let failure = HttpServerRecord.failure(code) {
+            attributes.append(KeyValue("error.type", failure))
         }
 
         let series = duration.series(attributes)
@@ -263,9 +267,21 @@ struct HttpServerRecord {
         }
     }
 
+    // The code of a request that has no response: its stream is reset.
+    static let unanswered: Int = 0
+
+    // What the conventions' 'error.type' says of the code, none where it is
+    // no failure of the server's.
+    static fn failure(_ code: Int) -> String? {
+        return code == unanswered ? "stream_reset" : code >= 500 ? "\(code)" : none
+    }
+
     @inline(never)
     fn leave(_ request: HttpServerRequest, _ response: HttpResponse) {
-        let code = response.status.code
+        // An upgrade is HTTP/1.1's alone: over the others its stream is
+        // reset, and the client sent no 101.
+        let isReset = response.status == .switchingProtocols && request.version != .Http11
+        let code = isReset ? HttpServerRecord.unanswered : response.status.code
         if isCurrent {
             Tracing.pop()
         }
@@ -282,14 +298,17 @@ struct HttpServerRecord {
 
     // The span told what became of the request, and ended.
     fn finish(_ request: HttpServerRequest, _ code: Int) {
-        span.setAttribute(KeyValue("http.response.status_code", code))
+        if code != HttpServerRecord.unanswered {
+            span.setAttribute(KeyValue("http.response.status_code", code))
+        }
+
         if let route = request.route {
             span.updateName(requests.spanName + " " + route)
             span.setAttribute(KeyValue("http.route", route))
         }
 
-        if code >= 500 {
-            span.markFailed("\(code)")
+        if let failure = HttpServerRecord.failure(code) {
+            span.markFailed(failure)
         }
 
         span.end()

@@ -73,7 +73,24 @@ public final class RequestContext {
     public internal(set) var endpoint: Endpoint? = none
 
     /// The request's scope of services; none for an application of none.
-    public let services: ServiceScope?
+    /// Where a gRPC method runs on beside or past its call's response, the
+    /// request's scope is the method's alone from there on: a middleware that
+    /// asks after `next` is given another, begun as it asks, and so makes
+    /// what is scoped again.
+    public var services: ServiceScope? {
+        get {
+            if let parted = self.parted {
+                return parted.services()
+            }
+
+            return heldServices
+        }
+    }
+
+    private let heldServices: ServiceScope?
+
+    /// What takes the place of the scope that a gRPC method has kept.
+    private var parted: PartedServices? = none
 
     /// Fields added to whatever response the request gets. Of one made from
     /// an error, those set before that say how the content it takes the
@@ -112,8 +129,19 @@ public final class RequestContext {
 
     public init(_ request: HttpServerRequest, services: ServiceScope? = none) {
         heldRequest = request
-        self.services = services
+        heldServices = services
         cancellation = request.aborted
+    }
+
+    /// The scope of services left to what runs on beside the response, by
+    /// itself: whether there was one.
+    fn partWithServices() -> Bool {
+        guard let scope = heldServices, parted == none else {
+            return false
+        }
+
+        parted = PartedServices(of: scope.provider)
+        return true
     }
 
     /// Another context, of the copy of the request given, with all that was
@@ -306,10 +334,19 @@ public final class RequestContext {
     /// could not be made. Either is the application's fault, and answered
     /// 500.
     public fn service<T>(_ type: T.Type, key: (any Hashable & Sendable)? = none) throws(BindingError) -> T {
-        guard let scope = services else {
+        if let parted = self.parted {
+            return try RequestContext.service(type, key: key, of: parted.services())
+        }
+
+        // The `let` itself, not `services`, whose result is one more retain.
+        guard let scope = heldServices else {
             throw .NoService("the application has no services")
         }
 
+        return try RequestContext.service(type, key: key, of: scope)
+    }
+
+    private static fn service<T>(_ type: T.Type, key: (any Hashable & Sendable)?, of scope: ServiceScope) throws(BindingError) -> T {
         do {
             return try scope.resolve(type, key: key)
         } catch {

@@ -1045,7 +1045,9 @@ static void forget_template_instances(int64_t image) {
 
 const SableConformance *sable_type_conformance(const SableTypeMetadata *type, const SableProtocol *protocol);
 
-static const SableConformance *structural_conformance(const SableTypeMetadata *type, const SableProtocol *protocol) {
+// The record for such a type, or null when it does not conform. With 'tabled'
+// each type it asks something of must also have a table of it.
+static const SableConformance *structural_conformance(const SableTypeMetadata *type, const SableProtocol *protocol, bool tabled) {
     bool is_union = (type->flags & SABLE_TYPE_STRUCTURAL) != 0;
     if ((type->kind != SABLE_KIND_ARRAY && type->kind != SABLE_KIND_SLICE && type->kind != SABLE_KIND_OPTIONAL && !is_union) || type->argument_count < 1) {
         return NULL;
@@ -1069,7 +1071,9 @@ static const SableConformance *structural_conformance(const SableTypeMetadata *t
             for (int64_t k = 0; k < each->requirement_count && holds; k++) {
                 for (int64_t m = 0; m < (is_union ? type->argument_count : 1) && holds; m++) {
                     int asked = pattern != NULL && *pattern == '|' ? pattern[1 + k] - '0' : 0;
-                    holds = sable_type_conformance(pattern == NULL ? type_argument(type, m) : open[asked], sable_ref((const SableRef *)SABLE_REF(each->requirements) + k)) != NULL;
+                    const SableTypeMetadata *part = pattern == NULL ? type_argument(type, m) : open[asked];
+                    const SableProtocol *wanted = sable_ref((const SableRef *)SABLE_REF(each->requirements) + k);
+                    holds = tabled ? sable_witness_table(part, wanted) != NULL : sable_type_conformance(part, wanted) != NULL;
                 }
             }
 
@@ -1131,7 +1135,7 @@ const SableConformance *sable_type_conformance(const SableTypeMetadata *type, co
             }
         }
 
-        const SableConformance *shared = structural_conformance(type, protocol);
+        const SableConformance *shared = structural_conformance(type, protocol, false);
         if (shared != NULL) {
             return shared;
         }
@@ -1202,11 +1206,15 @@ const SableWitnessTable *sable_witness_table(const SableTypeMetadata *type, cons
         }
 
         registry_enter();
-        bool by_kind = !conforms && structural_conformance(type, protocol) != NULL;
+        bool by_kind = !conforms && structural_conformance(type, protocol, false) != NULL;
         conforms = conforms || by_kind || (linked_images && given_conformance(type, protocol) != NULL);
         const SableWitnessTable *table = registered_table(type, protocol);
         if (table == NULL && type->argument_count > 0 && type_name_of(type) != NULL) {
-            table = conforms ? template_table(type, protocol) : NULL;
+            // A template's entries need the tables of what the type is of. The
+            // program may have none for its own types where only a plugin asks
+            // for the protocol (S3692), and then has none for this one.
+            bool served = conforms && (!by_kind || !__atomic_load_n(&several_images, __ATOMIC_RELAXED) || structural_conformance(type, protocol, true) != NULL);
+            table = served ? template_table(type, protocol) : NULL;
             // A cast to an instance of a generic protocol asks by a name no
             // record has (SilGenCastTables.sb).
             if (table == NULL && (conforms || is_cast_name(protocol))) {

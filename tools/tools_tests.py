@@ -601,6 +601,54 @@ class WhatNamesTheCompiler(unittest.TestCase):
                     self.assertIn(says, said.read())
 
 
+class TheFilesOfACase(unittest.TestCase):
+    """#6017: 'files:' read and cut the whole repository to name its cases."""
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = scratch.name
+        for patch in (mock.patch.object(compiler_tests, "ROOT", self.root), mock.patch.object(compiler_tests, "read_text", side_effect=self.read)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.was_read = []
+        for name, holds in (("a.sb", b"0123456789" * 4), ("short.sb", "ab\u00e9".encode()), ("empty.sb", b""), ("bad.sb", b"\xff"),
+                            ("b.md", b"```sable\nlet a\n```\n```sable whole\nf()\n```\n"), ("none.md", b"text\n")):
+            with open(os.path.join(self.root, name), "wb") as f:
+                f.write(holds)
+        compiler_tests.file_text.cache_clear()
+        compiler_tests.file_blocks.cache_clear()
+
+    def read(self, path):
+        self.was_read.append(os.path.basename(path))
+        with open(path, encoding="utf-8", newline="") as f:
+            return f.read()
+
+    def cases(self, **directives):
+        return compiler_tests.files_cases("t.sb", compiler_tests.Case("t.sb", "t", {"run": "check", "files": "*.sb *.md", **directives}, []))
+
+    def test_the_cases_are_named_with_no_more_read_than_that_needs(self):
+        cases = self.cases(cuts="4")
+        self.assertEqual([case.name for case in cases], [
+            "a.sb", "b.md#0", "b.md#1", "bad.sb", "empty.sb", "short.sb", "a.sb@1/4", "a.sb@2/4", "a.sb@3/4",
+            *(f"b.md#{n}@{k}/4" for n in (0, 1) for k in (1, 2, 3)), "short.sb@2/4", "short.sb@3/4"])
+        self.assertNotIn("a.sb", self.was_read)
+        texts = {case.name: case.read() for case in cases if case.name != "bad.sb"}
+        self.assertEqual([texts[name] for name in ("a.sb@1/4", "a.sb", "b.md#1", "b.md#1@2/4", "short.sb@2/4", "short.sb@3/4", "empty.sb")],
+                         ["0123456789", "0123456789" * 4, "f()\n", "f(", "a", "ab", ""])
+        self.assertEqual([case.name for case in self.cases(files="b.md", blocks="whole")], ["b.md#top"])
+
+    def test_a_file_that_is_not_utf_8_fails_its_own_case(self):
+        with tempfile.TemporaryDirectory() as directory:
+            silent = os.path.join(directory, "silent.py")
+            open(silent, "w", encoding="utf-8").close()
+            for batch in ("0", "10"):
+                cases = self.cases(files="a.sb bad.sb short.sb", view="none", batch=batch)
+                results = [result for unit in compiler_tests.units(cases) for result in compiler_tests.run_unit(unit, [sys.executable, "-I", silent], False)]
+                self.assertEqual({result.case.name: result.failure and result.failure.split(":")[0] for result in results},
+                                 {"a.sb": None, "short.sb": None, "bad.sb": "bad.sb is not a UTF-8 text file"}, batch)
+
+
 class TheShardsWeights(unittest.TestCase):
     def test_a_record_that_cannot_be_read_writes_nothing(self):
         """#6012: it was passed over, and the weights written without it."""

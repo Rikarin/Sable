@@ -84,15 +84,14 @@ RECORDED = re.compile(r"^\s*(\d+(?:\.\d*)?)s?\s+(\S+)\s*$")
 # Reading a test file
 
 class Case:
-    def __init__(self, test, name, directives, files, text=None, repository_file=None):
+    def __init__(self, test, name, directives, files, read=None, repository_file=None):
         self.test = test              # the test file, relative to the root
         self.name = name              # the case's name; the file's for a lone case
         self.directives = directives  # key -> value (list for check, env)
         self.files = files            # [(relative path, text)], the main file first
-        self.text = text              # for 'files:', the text it runs on
+        self.read = read              # for 'files:', gives the text it runs on, as it is run
         self.repository_file = repository_file  # ...and the repository file that is, if one
         self.file_name = name         # for 'files:', the name without its case's
-        self.unreadable = None        # for 'files:', why the file could not be read
 
     @property
     def id(self):
@@ -249,34 +248,65 @@ def files_cases(test, case, prefix=""):
     cases = []
     for path in sorted(matched):
         try:
-            text = read_text(os.path.join(ROOT, path))
-        except (UnicodeDecodeError, OSError) as e:
-            # A file that is not UTF-8 fails its own case, not the whole run.
-            bad = Case(test, path, d, [], text="", repository_file=path)
-            bad.unreadable = f"{path} is not a UTF-8 text file: {e}"
-            cases.append(bad)
-            continue
-        if path.endswith(".md") and "blocks" in d:
-            for name, block in marked_blocks(text, d["blocks"]):
-                cases.append(Case(test, f"{path}#{name}", d, [], text=block))
-        elif path.endswith(".md"):
-            for n, block in enumerate(markdown_blocks(text)):
-                cases.append(Case(test, f"{path}#{n}", d, [], text=block))
+            blocks = file_blocks(path, d.get("blocks")) if path.endswith(".md") else None
+        except (UnicodeDecodeError, OSError):
+            blocks = None  # its own case fails, as it is run
+        if blocks is None:
+            cases.append(Case(test, path, d, [], read=functools.partial(file_text, path), repository_file=path))
         else:
-            cases.append(Case(test, path, d, [], text=text, repository_file=path))
+            cases.extend(Case(test, f"{path}#{name}", d, [], read=functools.partial(block_text, path, d.get("blocks"), name)) for name in blocks)
     if not cases:
         raise BadTest(f"{case.name}: 'files: {d['files']}' gives no case")
     cuts = int(d.get("cuts") or 0)
-    for each in [c for c in cases if c.unreadable is None]:
+    for each in list(cases):
         # As an editor sees the file being typed: its text cut short.
-        for k in range(1, cuts):
-            at = len(each.text) * k // cuts
-            if 0 < at < len(each.text):
-                cases.append(Case(test, f"{each.name}@{k}/{cuts}", d, [], text=each.text[:at]))
+        cases.extend(Case(test, f"{each.name}@{k}/{cuts}", d, [], read=functools.partial(cut_text, each.read, k, cuts)) for k in cut_places(each, cuts))
     for each in cases:
         each.file_name = each.name
         each.name = prefix + each.name
     return cases
+
+
+# What gives the text of a 'files:' case. Only its name is needed to select
+# it, so the repository's files are read as their cases are run, a few kept for
+# the cases that follow on the same one; but for a Markdown file, whose blocks
+# are cases each.
+
+@functools.lru_cache(maxsize=32)
+def file_text(path):
+    return read_text(os.path.join(ROOT, path))
+
+
+@functools.lru_cache(maxsize=32)
+def file_blocks(path, mark):
+    """The ```sable blocks of a Markdown file by the names of their cases:
+    their numbers, or with 'blocks: <mark>' their headings'."""
+    text = file_text(path)
+    return dict(marked_blocks(text, mark)) if mark is not None else {str(n): block for n, block in enumerate(markdown_blocks(text))}
+
+
+def block_text(path, mark, name):
+    return file_blocks(path, mark)[name]
+
+
+def cut_text(read, k, cuts):
+    text = read()
+    return text[:len(text) * k // cuts]
+
+
+def cut_places(case, cuts):
+    """Which of a case's cuts at k/cuts, k from 1, leave out some of its text
+    and not all: every one, but of a text shorter than the cuts are many. A
+    file of 4 bytes for each cut has a character for each."""
+    if cuts < 2:
+        return []
+    try:
+        if case.repository_file and os.path.getsize(os.path.join(ROOT, case.repository_file)) >= 4 * cuts:
+            return range(1, cuts)
+        length = len(case.read())
+    except (UnicodeDecodeError, OSError):
+        return []
+    return [k for k in range(1, cuts) if 0 < length * k // cuts < length]
 
 
 PACKAGE_MANIFESTS = ("package.sb", "workspace.sb")
@@ -349,7 +379,7 @@ def units(cases):
     for case in cases:
         d = case.directives
         size = int(d.get("batch") or 0)
-        if size and case.unreadable is None and (case.text is not None or len(case.files) == 1) and "stdin" not in d and takes_files(case):
+        if size and (case.read is not None or len(case.files) == 1) and "stdin" not in d and takes_files(case):
             alike = tuple(sorted((k, tuple(v) if isinstance(v, list) else v) for k, v in d.items()))
             group = batches.setdefault((case.test, alike), [[]])
             length = len(case_path(case)) + 3  # with its quotes and a space
@@ -384,13 +414,21 @@ def remove_tree(directory):
 def run_unit(unit, sable, keep):
     first = unit[0]
     d = first.directives
-    if first.unreadable is not None:
-        return [Result(first, failure=first.unreadable)]
     if "skip" in d:
         return [Result(c, skipped=d["skip"] or "skipped") for c in unit]
     lacking = missing(d.get("requires", []), sable[0])
     if lacking:
         return [Result(c, skipped=f"this machine lacks {lacking}") for c in unit]
+    texts, unreadable = {}, []
+    for case in unit:
+        try:
+            texts[case.id] = case.read() if case.read is not None else case.files[0][1]
+        except (UnicodeDecodeError, OSError) as e:
+            # A file that is not UTF-8 fails its own case, not the others run with it.
+            unreadable.append(Result(case, failure=f"{case.file_name} is not a UTF-8 text file: {e}"))
+    if unreadable:
+        rest = [c for c in unit if c.id in texts]
+        return unreadable + (run_unit(rest, sable, keep) if rest else [])
     if "agree" in d:
         # The same output from a second command (the interpreter, for a
         # program 'run' builds natively): each run on its own copy of the case.
@@ -400,7 +438,7 @@ def run_unit(unit, sable, keep):
                 own["run"] = run
                 # 'agree-env:' after 'env:', so that it wins.
                 own["env"] = own.get("env", []) + case.directives.get("agree-env", [])
-            return Case(case.test, case.name, own, case.files, case.text, case.repository_file)
+            return Case(case.test, case.name, own, case.files, case.read, case.repository_file)
         results = run_unit([alike(c, None) for c in unit], sable, keep)
         others = run_unit([alike(c, d["agree"]) for c in unit], sable, keep)
         for result, other in zip(results, others):
@@ -421,23 +459,23 @@ def run_unit(unit, sable, keep):
         inputs = []  # (case, the path given, its text)
         if "steps" in d:
             return [run_steps(first, sable, directory)]
-        if len(unit) > 1 or (first.text is not None and not first.repository_file):
+        if len(unit) > 1 or (first.read is not None and not first.repository_file):
             # A batch, a file cut short or a Markdown block: each file written
             # out under its case's name, relative to the directory, so that
             # thousands fit on a command line, and a case's output is the
             # same whatever else is run with it.
             cwd = directory
             for case in unit:
-                text = case.text if case.text is not None else case.files[0][1]
+                text = texts[case.id]
                 path = case_path(case)
                 full = os.path.join(directory, *path.split("/"))
                 os.makedirs(os.path.dirname(full), exist_ok=True)
                 with open(full, "w", encoding="utf-8", newline="") as f:
                     f.write(text)
                 inputs.append((case, path, text))
-        elif first.text is not None:
+        elif first.read is not None:
             cwd = ROOT
-            inputs.append((first, first.repository_file, first.text))
+            inputs.append((first, first.repository_file, texts[first.id]))
         else:
             cwd = directory
             # An editor's session ('stdin: lsp') is no file of the case's.
@@ -562,7 +600,7 @@ def case_path(case):
     """The path a case's main file is written at in its directory: `<name>.sb`;
     a repository file's path; a Markdown block's or a cut file's name, with
     `@k-n` for `@k/n`, and `.sb`."""
-    if case.text is None:
+    if case.read is None:
         return case.files[0][0]
     if case.repository_file:
         return case.repository_file
@@ -2492,7 +2530,7 @@ CHECKS = {"clean": check_clean, "roundtrip": check_roundtrip, "tiles": check_til
 
 def collect_claims(case, main, main_text):
     """[(file, line, code, fragment)], or None when the case makes no claim."""
-    files = [(main, main_text)] if case.text is not None else case.files
+    files = [(main, main_text)] if case.read is not None else case.files
     claims = []
     for path, text in files:
         for number, line in enumerate(text.split("\n"), 1):

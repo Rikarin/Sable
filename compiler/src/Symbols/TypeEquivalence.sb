@@ -43,6 +43,9 @@ public final class TypeEquivalence {
 
     var expanding: Int = 0
 
+    /// The representatives being read now, one inside another.
+    var reading: TypeSymbol[] = []
+
     /// The '~Copyable' parameters that are copyable here
     /// (ExtensionSymbol.copyableParameters).
     var copyable: TypeParameterSymbol[] = []
@@ -220,6 +223,32 @@ public final class TypeEquivalence {
         } else {
             setParent(b, a)
         }
+
+        // Of '(B.Item)?' and 'Int?' the parts are one too.
+        if !aAbstract && !bAbstract && TypeEquivalence.areOfOneShape(a, b) {
+            for (one, other) in zip(a.componentTypes, b.componentTypes) {
+                merge(one, other)
+            }
+        }
+    }
+
+    /// Whether two types are one only where their parts are, each the other's
+    /// in its place. A union's cases have none.
+    static fn areOfOneShape(_ a: TypeSymbol, _ b: TypeSymbol) -> Bool {
+        if a.componentTypes.count != b.componentTypes.count {
+            return false
+        }
+
+        if let one = a as? NamedTypeSymbol, let other = b as? NamedTypeSymbol {
+            return one.originalDefinition === other.originalDefinition
+        }
+
+        if let one = a as? ArrayTypeSymbol, let other = b as? ArrayTypeSymbol {
+            return one.arrayKind == other.arrayKind
+        }
+
+        return a is OptionalTypeSymbol && b is OptionalTypeSymbol || a is TupleTypeSymbol && b is TupleTypeSymbol || a is FunctionTypeSymbol && b is FunctionTypeSymbol
+            || a is ReferenceTypeSymbol && b is ReferenceTypeSymbol || a is MetatypeTypeSymbol && b is MetatypeTypeSymbol || a is ExistentialTypeSymbol && b is ExistentialTypeSymbol
     }
 
     /// Whether no use could make two types one: 'Int' and 'String', and
@@ -266,35 +295,7 @@ public final class TypeEquivalence {
             return true
         }
 
-        if let named = type as? NamedTypeSymbol {
-            return named.typeArguments.allSatisfy({ TypeEquivalence.mentionsNoAssociatedType($0) })
-        }
-
-        if let optional = type as? OptionalTypeSymbol {
-            return TypeEquivalence.mentionsNoAssociatedType(optional.underlyingType)
-        }
-
-        if let array = type as? ArrayTypeSymbol {
-            return TypeEquivalence.mentionsNoAssociatedType(array.elementType)
-        }
-
-        if let tuple = type as? TupleTypeSymbol {
-            return tuple.elementTypes.allSatisfy({ TypeEquivalence.mentionsNoAssociatedType($0) })
-        }
-
-        if let function = type as? FunctionTypeSymbol {
-            return function.parameterTypes.allSatisfy({ TypeEquivalence.mentionsNoAssociatedType($0) }) && TypeEquivalence.mentionsNoAssociatedType(function.returnType)
-        }
-
-        if let reference = type as? ReferenceTypeSymbol {
-            return TypeEquivalence.mentionsNoAssociatedType(reference.referencedType)
-        }
-
-        if let metatype = type as? MetatypeTypeSymbol {
-            return TypeEquivalence.mentionsNoAssociatedType(metatype.instanceType)
-        }
-
-        return true
+        return type.componentTypes.allSatisfy({ TypeEquivalence.mentionsNoAssociatedType($0) })
     }
 
     /// Reads in the requirements of the protocols a generic type is
@@ -393,7 +394,26 @@ public final class TypeEquivalence {
             expand(type)
         }
 
-        return find(rewrite(type))
+        let read = rewrite(type)
+        let found = find(read)
+
+        // What a requirement says a type is may itself hold what another
+        // settles: 'A.Item == B.Item[], B.Item == Int'. One that holds its
+        // own class, 'T == Box<T>', is read once.
+        if found.equals(read) || AssociatedTypes.isAbstract(found) || found.componentTypes.isEmpty {
+            return found
+        }
+
+        if reading.contains(where: { $0.equals(found) }) {
+            return read
+        }
+
+        reading.append(found)
+        defer {
+            reading.removeLast()
+        }
+
+        return canonical(found)
     }
 
     fn canonicalAll(_ types: TypeSymbol[]) -> TypeSymbol[] {
@@ -453,6 +473,18 @@ public final class TypeEquivalence {
 
         if let structural = type as? StructuralUnionTypeSymbol {
             return StructuralUnionTypeSymbol.create(canonicalAll(structural.cases))
+        }
+
+        if let composition = type as? CompositionTypeSymbol {
+            return CompositionTypeSymbol(canonicalAll(composition.parts))
+        }
+
+        if let existential = type as? ExistentialTypeSymbol {
+            return ExistentialTypeSymbol(canonical(existential.constraint))
+        }
+
+        if let opaque = type as? OpaqueTypeSymbol {
+            return opaque.mapped({ self.canonical($0) }, context: TypeSubstitution(opaque.context.map.mapValues({ self.canonical($0) })))
         }
 
         return type

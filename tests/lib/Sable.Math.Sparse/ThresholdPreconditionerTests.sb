@@ -4,6 +4,7 @@ module ThresholdPreconditionerTests
 // IC(0), ILU(0) and Jacobi where something is, and falling back to Jacobi
 // where they break down.
 
+import Sable.Math
 import Sable.Math.Sparse
 import Sable.Testing
 import SparseSupport
@@ -80,10 +81,8 @@ fn ictTakesFewerIterationsThanIC0() {
     assertClose(x, y, 1e-7)
 }
 
-@test
-fn ilutTakesFewerIterationsThanILU0() {
-    // A convection–diffusion operator: not symmetric.
-    let extent = 24
+// A convection–diffusion operator on a square grid: not symmetric.
+fn convectionDiffusion(_ extent: Int) -> SparseMatrix<F64> {
     let size = extent * extent
     var builder = SparseMatrixBuilder<F64>(rowCount: size, columnCount: size)
     for y in 0..<extent {
@@ -108,7 +107,13 @@ fn ilutTakesFewerIterationsThanILU0() {
         }
     }
 
-    let a = builder.build()
+    return builder.build()
+}
+
+@test
+fn ilutTakesFewerIterationsThanILU0() {
+    let a = convectionDiffusion(24)
+    let size = a.rowCount
     let right = exactRight(size)
     let tolerance = SolveTolerance(relative: 1e-10)
     var x = F64[](repeating: 0, count: size)
@@ -225,4 +230,54 @@ fn thresholdFactorsDropWhatIsSmall() {
     }
 
     expect(luTight * 10 < luLoose, "tight \(luTight), loose \(luLoose)")
+}
+
+// #4085: a power of two changes no digit of what is made, so the factor of
+// the scaled matrix keeps the same entries, and is that factor scaled: what
+// it gives is the first one's divided by the power, to the bit.
+@test(arguments: [PreconditionerKind.IncompleteLUThreshold, .IncompleteCholeskyThreshold])
+fn aScaledMatrixIsDroppedFromAlike(_ kind: PreconditionerKind) {
+    let a = kind == .IncompleteLUThreshold ? convectionDiffusion(24) : poisson(24)
+    let right = exactRight(a.rowCount)
+    let tolerance = SolveTolerance(relative: 1e-10)
+    let plain = Preconditioner(a, kind: kind)
+    let expected = applied(plain, right)
+    var x = F64[](repeating: 0, count: a.rowCount)
+    let first = Gmres(a, preconditioner: plain).solve(right, &x, iterations: 500, tolerance: tolerance)
+    var z = F64[](repeating: 0, count: a.rowCount)
+    let without = Gmres(a, preconditioner: Preconditioner(a, kind: .None)).solve(right, &z, iterations: 500, tolerance: tolerance)
+    expect(first.converged && first.iterations * 5 < without.iterations)
+    for power in [-900, -500, -10, -1, 1, 10, 20, 500, 900] {
+        let by = F64.exp2(F64(power))
+        let scaled = a.scaled(by: by)
+        let p = Preconditioner(scaled, kind: kind)
+        expect(!p.fellBack)
+        assertSameBits(applied(p, times(right, by)), expected)
+        if power.abs() > 20 {
+            continue
+        }
+
+        var y = F64[](repeating: 0, count: a.rowCount)
+        let again = Gmres(scaled, preconditioner: p).solve(right, &y, iterations: 500, tolerance: tolerance)
+        expect(again.converged && again.iterations == first.iterations, "times 2^\(power): \(again.iterations), not \(first.iterations)")
+    }
+}
+
+// Each row times a number of its own is dropped from alike too: the norm it
+// is measured by is its own.
+@test
+fn aRowScaledIsDroppedFromAlike() {
+    let a = convectionDiffusion(12)
+    var builder = SparseMatrixBuilder<F64>(rowCount: a.rowCount, columnCount: a.columnCount)
+    var right = exactRight(a.rowCount)
+    let expected = applied(Preconditioner(a, kind: .IncompleteLUThreshold), right)
+    for row in 0..<a.rowCount {
+        let by = F64.exp2(F64(row % 7 * 5 - 15))
+        right[row] *= by
+        for index in a.rowStart[row]..<a.rowStart[row + 1] {
+            builder.add(row, a.columnIndex[index], a.value[index] * by)
+        }
+    }
+
+    assertSameBits(applied(Preconditioner(builder.build(), kind: .IncompleteLUThreshold), right), expected)
 }

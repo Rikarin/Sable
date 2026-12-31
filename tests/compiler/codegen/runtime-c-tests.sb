@@ -67,3 +67,95 @@ int main(void) {
 //--- accept.steps
 $ clang -w -I{root} -I{root}/runtime accept.c -lm -ldl -pthread -o accepts | -
 $ ./accepts
+//=== a-threads-frames-are-its-own-on-linux
+//@ steps: frames.steps
+//@ requires: os:linux clang
+//@ timeout: 120
+// #1835: 'sable diag trace' samples the threads while 'sable diag dump' asks
+// for them. An answer is taken only of the thread asked, and one of two
+// threads that ask at once waits for the other.
+//--- frames.c
+#include "runtime/sable_runtime.c"
+
+// Each thread runs in a section of its own, which its frames are in.
+#define RUNS(name) __attribute__((noinline, section("code_" #name))) static void name(void)
+extern const char __start_code_first[], __stop_code_first[], __start_code_second[], __stop_code_second[];
+static int stops, running, unlike, of_first, of_second;
+
+RUNS(first) {
+    while (!__atomic_load_n(&stops, __ATOMIC_ACQUIRE)) { }
+}
+
+RUNS(second) {
+    while (!__atomic_load_n(&stops, __ATOMIC_ACQUIRE)) { }
+}
+
+static void *run(void *body) {
+    __atomic_fetch_add(&running, 1, __ATOMIC_ACQ_REL);
+    ((void (*)(void))body)();
+    return NULL;
+}
+
+static void told(void **frames, int count, bool waits) {
+    bool in_first = false, in_second = false;
+    for (int i = 0; i < count; i++) {
+        const char *at = (const char *)frames[i] - 1;
+        in_first = in_first || (at >= __start_code_first && at < __stop_code_first);
+        in_second = in_second || (at >= __start_code_second && at < __stop_code_second);
+    }
+
+    __atomic_fetch_add(&unlike, in_first && in_second, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&of_first, in_first, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&of_second, in_second, __ATOMIC_RELAXED);
+}
+
+static void *ask(void *unused) {
+    for (int i = 0; i < 50; i++) {
+        each_thread_frames(told);
+    }
+
+    return NULL;
+}
+
+// A thread the signal reaches once another is asked.
+static void *late(void *unused) {
+    raise(SIGURG);
+    return NULL;
+}
+
+int main(void) {
+    pthread_t threads[4];
+    pthread_create(&threads[0], NULL, run, (void *)first);
+    pthread_create(&threads[1], NULL, run, (void *)second);
+    while (__atomic_load_n(&running, __ATOMIC_ACQUIRE) < 2) {
+        sched_yield();
+    }
+
+    pthread_create(&threads[2], NULL, ask, NULL);
+    pthread_create(&threads[3], NULL, ask, NULL);
+    pthread_join(threads[2], NULL);
+    pthread_join(threads[3], NULL);
+    printf("of two threads: %d; of each: %s\n", unlike, of_first > 0 && of_second > 0 ? "some" : "WRONG");
+    __atomic_store_n(&stops, 1, __ATOMIC_RELEASE);
+    pthread_join(threads[0], NULL);
+    pthread_join(threads[1], NULL);
+
+    uintptr_t own = own_thread();
+    ask_thread(own);
+    pthread_create(&threads[0], NULL, late, NULL);
+    pthread_join(threads[0], NULL);
+    printf("another's answer: %s\n", told_state == own ? "not taken" : "WRONG");
+    raise(SIGURG);
+    printf("its own: %s\n", told_state == TOLD_ANSWERED ? "taken" : "WRONG");
+    ask_no_thread();
+
+    // One let be that is still at its answer has the place for it.
+    told_state = TOLD_ANSWERING;
+    ask_no_thread();
+    printf("one at its answer: %s\n", told_state == TOLD_ANSWERING && !ask_thread(own) ? "waited for" : "WRONG");
+    return 0;
+}
+
+//--- frames.steps
+$ clang -w -I{root} -I{root}/runtime frames.c -lm -ldl -pthread -o frames | -
+$ ./frames

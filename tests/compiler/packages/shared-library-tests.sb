@@ -945,13 +945,13 @@ else:
 //=== a-changed-line-of-a-package-compiles-the-parts-it-reaches
 //@ steps
 // (#6588) A library of a package on disk is made of parts, as a program is.
-// The first build compiles it whole, the second in parts, and after that a
-// changed body is the part of its file alone; nothing of the program is
+// It is in them from the first build on, so that a changed body is the part
+// of its file alone from the first change on; nothing of the program is
 // compiled again. The build cache has no entry of it.
 sable build --shared-libraries | -
 $ target/dev/app
 write libs/shapes/src/area.sb "module Shapes\n\npublic fn area(_ sides: Int) -> Int {\n    let factor = 3\n    return sides * factor\n}\n"
-sable build --shared-libraries | -
+sable -v build --shared-libraries --timings | grep lowered:.*|parts emitted.*|emitted:.*
 $ target/dev/app
 write libs/shapes/src/area.sb "module Shapes\n\npublic fn area(_ sides: Int) -> Int {\n    let factor = 4\n    return sides * factor\n}\n"
 sable -v build --shared-libraries --timings | grep lowered:.*|parts emitted.*|emitted:.*
@@ -1079,3 +1079,64 @@ module App
 fn main() {
     print("hello")
 }
+//=== a-librarys-cache-past-its-limit-keeps-what-it-is-linked-of
+//@ steps
+// (#6588) Filled with 120 MB used after the library's own parts, and the total
+// forgotten, as a day after it is: the build removes of them, not the parts
+// it links the library of, nor those the next build keeps.
+sable build --shared-libraries | -
+$ {python} -I kept.py fill target/dev/cache/shared/shapes
+write libs/shapes/src/area.sb "module Shapes\n\npublic fn area(_ side: Int) -> Int {\n    let factor = 3\n    return side * factor\n}\n"
+sable build --shared-libraries | -
+$ target/dev/app
+$ {python} -I kept.py left target/dev/cache/shared/shapes
+write libs/shapes/src/area.sb "module Shapes\n\npublic fn area(_ side: Int) -> Int {\n    let factor = 4\n    return side * factor\n}\n"
+sable -v build --shared-libraries --timings | grep not kept.*|kept none.*|parts emitted.*|emitted:.*
+$ target/dev/app
+//--- kept.py
+import os, sys, time
+
+# 'fill': objects of a cache no build made, sparse; 'left': those there still.
+command, cache = sys.argv[1:]
+parts = os.path.join(cache, "objects", "parts")
+names = [f"{i:064x}" for i in range(12)]
+if command == "fill":
+    for name in names:
+        for suffix, size in ((".o", 10 << 20), (".part", 0)):
+            path = os.path.join(parts, name + suffix)
+            with open(path, "wb") as f:
+                f.truncate(size)
+            later = time.time() + 6 * 3600
+            os.utime(path, (later, later))
+    os.remove(os.path.join(cache, "objects-used", "total"))
+else:
+    left = [name for name in names if os.path.exists(os.path.join(parts, name + ".o"))]
+    print(len(left) < 6)
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0", dependencies: [.path("shapes", "libs/shapes")] }
+//--- src/main.sb
+module App
+
+import Shapes
+
+@main
+fn main() {
+    print("\(area(3)) \(edge(4))")
+}
+//--- libs/shapes/package.sb
+import Sable.Build
+
+let manifest = Package { name: "shapes", version: "1.0.0" }
+//--- libs/shapes/src/area.sb
+module Shapes
+
+public fn area(_ side: Int) -> Int {
+    let factor = 2
+    return side * factor
+}
+//--- libs/shapes/src/edge.sb
+module Shapes
+
+public fn edge(_ side: Int) -> Int => area(side) + 1

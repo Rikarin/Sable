@@ -22,16 +22,32 @@ final class LoweredTypes {
     /// added takes its place.
     var free: Int[] = []
 
-    /// The places of the entries, bucketed by how the type is written:
-    /// types written alike are told apart by 'equals'.
+    /// The places of the entries, bucketed by 'key': types of one key are
+    /// told apart by 'equals'.
     var buckets: Dictionary<String, Int[]> = [:]
 
+    /// How many entries were compared with a type looked for.
+    var compared: Int = 0
+
     init() { }
+
+    /// How the type is written, and which type parameter it is, or is of: a
+    /// program's functions each have a 'T', a 'T.Type' and a 'T[]' (#2254).
+    static fn key(_ type: TypeSymbol) -> String {
+        var inner = type
+        while inner.componentTypes.count == 1 {
+            inner = inner.componentTypes[0]
+        }
+
+        let written = type.toPlainString()
+        return inner is TypeParameterSymbol ? "\(written)\u{0}\(inner.serial)" : written
+    }
 
     /// The place of the type's entry, if it has one.
     fn find(_ type: TypeSymbol, _ key: String) -> Int? {
         if let bucket = buckets[key] {
             for at in bucket {
+                compared += 1
                 if let entry = entries[at], entry.type.equals(type) {
                     return at
                 }
@@ -43,7 +59,7 @@ final class LoweredTypes {
 
     /// Whether the type has been lowered, and what to.
     fn lookup(_ type: TypeSymbol) -> (found: Bool, silType: SilType?) {
-        if let at = find(type, type.toPlainString()), let entry = entries[at] {
+        if let at = find(type, LoweredTypes.key(type)), let entry = entries[at] {
             return (found: true, silType: entry.silType)
         }
 
@@ -51,7 +67,7 @@ final class LoweredTypes {
     }
 
     fn set(_ type: TypeSymbol, _ silType: SilType?) {
-        let key = type.toPlainString()
+        let key = LoweredTypes.key(type)
         if let at = find(type, key), let entry = entries[at] {
             entries[at] = (type: entry.type, silType: silType)
             return
@@ -69,7 +85,7 @@ final class LoweredTypes {
     }
 
     fn remove(_ type: TypeSymbol) {
-        let key = type.toPlainString()
+        let key = LoweredTypes.key(type)
         guard let at = find(type, key), var bucket = buckets[key] else {
             return
         }
@@ -874,6 +890,22 @@ extension SilGen {
         if named.isConstructed, let why = TypeBinder.unmetPredicates(named, named.typeArguments).first {
             unmetInstance = unmetInstance ?? (type: named, why: why)
             return none
+        }
+
+        // Its name has its arguments', each laid out for it, and one may lead
+        // back here: 'Build<Elements>', where 'Elements' holds a closure that
+        // takes a component, and the component a 'Build<Elements>'. That one
+        // is entered by now: a second of the name would be the type with the
+        // fields and no vtable, as 'classes' and 'builtVTables' know a class
+        // by its name (#6370).
+        if named.isConstructed {
+            for argument in named.typeArguments {
+                _ = lower(argument)
+            }
+
+            if let made = types.lookup(named).silType {
+                return made
+            }
         }
 
         if !named.isGenericDefinition && named.typeKind == .Struct {
@@ -1802,6 +1834,11 @@ extension SilGen {
                 let of = metadataType(arrayType.elementType, slice.element)
                 return of == slice.element ? loweredType : SliceType(of)
             }
+
+            if let inline = loweredType as? FixedArrayType {
+                let of = metadataType(arrayType.elementType, inline.element)
+                return of == inline.element ? loweredType : FixedArrayType(of, inline.count, inline.isBounded)
+            }
         }
 
         // A tuple of one, each element said as its own metadata has it.
@@ -1810,6 +1847,12 @@ extension SilGen {
             if (0..<parts.count).contains(where: { parts[$0] != tuple.elements[$0] }) {
                 return FlagsType("(\(parts.map({ TypeMetadata.displayName($0) }).joined(separator: ", ")))", loweredType, parts)
             }
+        }
+
+        // A function of one, not in the generic convention, whose own
+        // parameters its type does not write.
+        if let functionType = type as? FunctionTypeSymbol, let thick = loweredType as? ThickFunctionType, !thick.writesResult {
+            return describedFunction(functionType, thick)
         }
 
         // An optional of one, and a union that may hold one (#1652).
@@ -1849,6 +1892,40 @@ extension SilGen {
         }
 
         return loweredType
+    }
+
+    /// A function's type with what it takes, gives and throws as their own
+    /// metadata has them (#2230).
+    fn describedFunction(_ type: FunctionTypeSymbol, _ thick: ThickFunctionType) -> SilType {
+        let signature = thick.signature
+        guard signature.parameters.count == type.parameterTypes.count else {
+            return thick
+        }
+
+        var isSame = true
+        fn described(_ part: TypeSymbol, _ lowered: SilType) -> SilType {
+            if let address = lowered as? AddressType {
+                let of = described(part, address.pointee)
+                return of == address.pointee ? lowered : .address(of)
+            }
+
+            let of = metadataType(part, lowered)
+            isSame = isSame && of == lowered
+            return of
+        }
+
+        var parameters: SilType[] = []
+        for (i, parameter) in signature.parameters.enumerated() {
+            parameters.append(described(type.parameterTypes[i], parameter))
+        }
+
+        let result = described(type.returnType, signature.result)
+        var thrown = signature.thrown
+        if let error = signature.thrown, let thrownType = type.thrownType {
+            thrown = described(thrownType, error)
+        }
+
+        return isSame ? thick : ThickFunctionType(FunctionType(parameters, result, thrown: thrown, owned: signature.owned, isAsync: signature.isAsync))
     }
 
     /// A type argument as an instance's name says it: the type it lowers

@@ -416,7 +416,7 @@ given another meaning is, and is said in the release's notes. The types:
 | `release` | `toolchain list --available` | `version`, `date` (ISO 8601, or null), `build` (whether there is one for `platform`), `platform`, `notes` (an address, or null), `installed` |
 | `target` | `target list` | `triple`; `host` (whether it is this machine's), `buildable`, and `missing` (`[{name, message}]`), what a build for it needs that is not here: `windowsSdk`, `linuxSysroot`, `macosSdk`, `msvcTools`, `wasiLibc`, `xcode`, `androidNdk`, `cCompiler`, `wasmLd`, `wasmBuiltins`; its sysroot: `release` (null where Sable makes none), `state` (`installed`, `another sysroot`, `provided`, `found`, `not installed`), `directory` (or null) |
 | `tool` | `tool list` | `name`, `package`, `version`, `path` |
-| `cachedPackage`, `buildEntry`, `cacheSummary` | `cache list` | a package fetched: `name`, `directory`, `bytes`, `lastUsed`; a build entry: `key`, `directory`, `package`, `kind`, `target`, `profile` (or null), `detail` (what tells it from another that is otherwise the same, or null), `bytes`, `lastUsed`, `current` (this compiler's); then `packages`, `packageBytes`, `buildEntries`, `buildBytes`, `unfinishedEntries`, `unfinishedBytes`, `brokenEntries`, `brokenBytes`, `compilerRecords`, `compilerRecordBytes`, `directory` |
+| `cachedPackage`, `buildEntry`, `cacheSummary` | `cache list` | a package fetched: `name`, `directory`, `bytes`, `lastUsed`; a build entry: `key`, `directory`, `package`, `kind`, `target`, `profile` (or null), `detail` (what tells it from another that is otherwise the same, or null), `bytes`, `lastUsed`, `current` (this compiler's); then `packages`, `packageBytes`, `buildEntries`, `buildBytes`, `unfinishedEntries`, `unfinishedBytes`, `brokenEntries`, `brokenBytes`, `compilerRecords`, `compilerRecordBytes`, `sources`, `sourceBytes`, `directory` |
 | `location` | `query` | `caller` (of `callers`: the function's qualified name), `file`, `line`, `column`, `endLine`, `endColumn`, `text` (the source line) |
 | `symbol` | `query symbols` | `kind` (`function`, `struct`…), `name` (qualified), the place as `location`'s, `text` (the declaration's head) |
 | `description` | `query type` | `file`, `line`, `column` (what was asked), `signature`, `in` (the type or module that has it), `documentation` |
@@ -447,6 +447,7 @@ given another meaning is, and is said in the release's notes. The types:
 | `sharedLibrary` | `libraries` | `library` (its file's name), `package`, `key`, `version` and `path` (null where not known, and not found), `others` (those of the package there are, of one not found) |
 | `searchResult` | `search` | `name`, `version`, `description` (or null) |
 | `packageVersion` | `search --versions` | `name`, `version`, `yanked` |
+| `registryToken` | `registry token --list` | `id`, `user`, `organizations`, `reserved`, `issued` (`yyyy-MM-dd`, or null where the file does not say) |
 | `symbolGraph` | `doc --json` | `formatVersion`, `modules`, `symbols`, `relationships` |
 | `dependency` | `outdated` | §5.2.7 |
 | `dump` | `diag analyze` | first: `pid`, `time` (ISO 8601) of the program dumped (each null where the file does not say), `heap` (whether it kept its objects); then what the dump holds, as `counters`, `thread`, `task`, `heap` and `retainer` |
@@ -1598,9 +1599,12 @@ let manifest = Package {
 - `targets:` are the library and the executables. With none, `src/lib.sb` is
   the library's root, `src/main.sb` an executable with the package's name,
   and each `src/bin/<name>.sb` and `src/bin/<name>/main.sb` one called
-  `<name>`. An executable's name is one file's name on every system: no
-  `/`, `\` or `:`, not `..`, no dot or space at its end, and no device's name
-  (#3082).
+  `<name>`. A file or folder whose name starts with `.` is no source and no
+  executable, in `src/` and wherever else a package's files are found
+  (#4572): an editor's `.#lib.sb` and macOS's `._lib.sb` are not compiled.
+  One that `targets:` names is what it says. An executable's name is one
+  file's name on every system: no `/`, `\` or `:`, not `..`, no dot or space
+  at its end, and no device's name (#3082).
 - An executable's program is its entry file and every other `.sb` file of
   the entry's folder and below (#1423): `.executable("app", path:
   "cli/main.sb")` is `cli/**/*.sb`, and `src/bin/app/main.sb` is
@@ -1820,6 +1824,19 @@ features, `optional` and `when`; a shared path dependency is relative to the
 workspace. A member that inherits cannot be published until it writes its
 settings out, since a consumer has no workspace to take them from.
 
+An entry of `members:` or `exclude:` is the path of a folder from the
+workspace's, `/` between its parts, or a pattern of them, as `Glob` of
+Sable.IO reads one (§5.2.2): `*` and `?` within a name, `[a-z]`, `[!a-z]`,
+`{lib,tool}`, and `**`, as a whole part, any number of folders
+(#4570). A name that starts with `.` is matched only by a part that starts
+with one (#4572). A folder with no `package.sb` that a pattern matches is
+passed over, and so is what is in `target/` and `vendor/` at the root, which
+sable writes, unless the entry starts with the folder's name. `exclude:`
+takes out the folders it names or matches and all in them. A member is in the
+workspace's folder (#4569): a command run in the member looks for the
+workspace only above it. So an absolute path, one with a `..` or a `\`, and
+a pattern whose `[` or `{` is not closed are errors at the entry.
+
 A package that is also its workspace's root has both files in one directory.
 
 A command works on the nearest directory, from where it is run up, with a
@@ -1834,10 +1851,10 @@ read while looking for a workspace above the package, and is taken not to
 list it, unless the `members` it writes as string literals do: then its
 errors fail the build, as an error in a workspace that lists the package
 (in its `workspace.sb` or the `package.sb` beside it) does,
-each followed by a note of why that file was read. `sable build`, `check`,
-`run`, `test`, `fmt`, `lint`, `bench` and the rest, the language server's
-packages and `sable new`'s search for a workspace to join all look this
-one way.
+each followed by a note of why that file was read; one of the package's own
+`package.sb` has no such note. `sable build`, `check`, `run`, `test`, `fmt`,
+`lint`, `bench` and the rest, the language server's packages and `sable new`'s
+search for a workspace to join all look this one way.
 
 Where the file system takes one letter case of a name for another, as on
 Windows and by default on macOS, `members`, `exclude` and the paths of
@@ -1939,9 +1956,10 @@ package here is another workspace's member. `sable workspace add <path>`
 makes the package in that directory, a path from where the command is run,
 a member of the nearest workspace from here up; one a member already, by a
 pattern too, is left as it is. It refuses a directory with no `package.sb`,
-one `exclude` takes out, a workspace, and a package with another member's
-name. `sable workspace remove <path>` takes the member's entry out and
-leaves its files; the directory may be gone already. One a pattern takes is
+one `exclude` takes out, one outside the workspace's folder, a workspace,
+and a package with another member's name. `sable workspace remove <path>`
+takes the member's entry out and leaves its files; the directory may be gone
+already. One a pattern takes is
 refused, with the `exclude` to write. Both edit the `members` list as
 `sable add` edits a dependency list (§5.2.7): the entry's own text, so the
 comments, the layout and the line ends stay; a list that is computed is not
@@ -3652,9 +3670,13 @@ apart from those) and so written once (#3067); the others' objects are linked
 as they were. In a dev build the functions of a part are emitted by
 name, so that a part's IR is the same whichever of its bodies were kept.
 
+An instance asked for anew belongs in the part of the file its generic function
+is in, which a part kept does not have, or which there was none of: that part is
+reached too, with what it reaches in its turn, and what is reached is lowered
+again (`KeptPlan.reachMissing`, #6725), three times at most.
+
 What lowering made is then compared with what was kept, and the unit is
-lowered whole, in parts, as before, if: a function lowered belongs in a
-part kept that does not have it (an instance asked for anew); a function
+lowered whole, in parts, as before, if: a function
 of the shared part kept is not the one kept; the shared part does not
 register with the runtime what the unit's code has it register (a witness
 table, a boxer, a describer: lowering a body makes them, and its SIL kept
@@ -3816,7 +3838,8 @@ times what the last build of each program built there used, together, or 64
 MB where that is less. Past it the least recently used go, until a quarter
 below, and so does, however little there is, what no build used for 14 days.
 What the last build of a program used, in those 14 days, stays, with the SIL
-its units' next compile takes bodies from. A build does not look at every
+its units' next compile takes bodies from; so do the parts a shared library is
+linked of, in a cache of its own (`cache/shared/<package>`). A build does not look at every
 file for it: it writes what it used, with the sizes, to
 `cache/objects-used/<program>`, and adds what it had not used the time
 before to the sum in `cache/objects-used/total`; only past the limit, or a
@@ -4681,8 +4704,12 @@ its last line (#1414), and the records kept for each compiler, those two and
 the identities (`compiler-identity/`, a file for each executable, and on
 Windows for each answer of the C compiler about itself, which is not started
 to ask again while it is the same file; `prune` removes them by age), which can be most of a cache where the compiler is
-developed (#2315); `sable cache clean` removes everything, the records
-too. Each is renamed out of the way before it is deleted, so that no build
+developed (#2315). The library's files written out for debuggers in
+`$SABLE_HOME/sources/`, a directory for each text a file has had, are listed
+there too: `prune` removes those that no build described in as long, except
+this compiler's own library's, which the units kept in the cache name, and a
+build that describes one again writes it again. `sable cache clean` removes
+everything, the records and those files too. Each is renamed out of the way before it is deleted, so that no build
 finds half of one. What cannot be removed, as a file another program has open
 on Windows, is named with the reason and not counted: a warning of `prune`,
 an error of `clean`, which then exits with 1 (#2313). `sable cache warm [--target <triple>]
@@ -4965,8 +4992,9 @@ code (`KeptParts`), where it reached nothing the library has for other images:
 the tables of its types, which are made of its declarations, and the bodies others
 copy. Where it did, and in `release`, the unit is checked and lowered whole. What the
 parts of an optimized one inline of each other is what a workspace's do.
-Like any unit, one is compiled whole the first time, and in its parts from the
-first change on, which so takes the longest.
+It is in its parts from the first time it is compiled, where a unit of the
+program's is whole or in groups then: it is one unit however large the package is, and
+its first change would else compile all of it once more.
 Of a library's parts in `dev`, the shared one has the records of the types and
 classes the package declares, and every other declares those it names
 (`ModuleFacts.tables`); a program's parts write each what they name, as the linker keeps
@@ -5186,15 +5214,19 @@ A program on shared libraries is built again faster after a change to it, as it 
 linked with nothing of theirs. A change to a package costs what it does in a static
 build and the package's library linked again, which in `dev` has all its debug information.
 A static build cuts a workspace's package into several units, 17 of Anbu, and a library is
-one, so more is read back of what the last build kept. In `dev`, of *window*'s program
-without the wait (#6588, `-j` of 24 on a machine with other work, processor time beside):
+one, so more is read back of what the last build kept. In `dev`, of Anbu's *hello*, built
+for Linux from Windows, the standard library's own build among it the first time (#6588,
+`-j` of 24 on a machine 80 to 99% busy with other work, processor time beside):
 
-| | static | shared | shared, compiled whole (before) |
-|---|---|---|---|
-| Anbu and the program | 131 s, 354 s | 153 s, 464 s | 192 s |
-| after a line of the program | 18.5 s, 45 s | 5.1 s, 7 s | 5.6 s |
-| after the first line of Anbu | 140 to 190 s, 394 to 527 s | 127 s, 281 s | 229 s |
-| after the next ones | 10 to 11 s, 12 s | 17.6 s, 21 s | 229 s |
+| | static | shared |
+|---|---|---|
+| all of it | 257 s, 604 s | 364 s, 1061 s |
+| after the first line of Anbu | 29 s, 16 s | 35 s, 23 s |
+| after the next ones | 5.5 to 6.6 s, 8 s | 18 to 19 s, 24 s |
+| after a line of the program | 22 s, 54 s | 6.5 s, 9 s |
+
+Of the 18 s, linking the library is 3.1 s; what is not in a static build is mostly the
+declarations, constants and keys of one unit of 20,000 bodies.
 
 ### Dependencies by name (#182, stage 9)
 
@@ -5647,8 +5679,8 @@ after it checks no library again.
 of a program checked without an error, each function lowered, the file it is
 of, what root inference found of it and which functions it calls
 (`BodiesRecord`, `CheckedBodies`). It is under a key that holds the compiler,
-the target and what every file of the program declares, as that of the lints
-does, and it has each file's text, with what `#embed` reads. What is said of a
+and the target, and it has what every file of the program declares, as that of
+the lints does, and each file's text, with what `#embed` reads. What is said of a
 function depends on its body, on those declarations and on what was found of
 the functions it calls. So after an edit inside bodies a check binds the bodies
 of the files edited and lowers their functions, and of the other files those
@@ -5657,13 +5689,34 @@ nothing else is. It has the lints of the other files as they were too.
 
 The program is checked whole where that does not tell: where a body edited
 declares a class that inherits, as whether a class is inherited from says how
-its methods are called; where no instance of a generic function is left, or
-none is asked for but by itself; where what is found changes many calls away;
+its methods are called; where no instance of a generic function is left; where one that only the
+compiler asks for, as what a value is boxed by does, is not asked for again;
+where what is found changes many calls away;
 and where anything is wrong on SIL, which is said as a check of the whole says
-it. A declaration changed has every body checked again. `--timings` says why, and counts the `bodies checked` and those `checked
+it. `--timings` says why, and counts the `bodies checked` and those `checked
 before`. A program of less than 200 KB keeps none, as a check of it costs no
 more than reading them; `SABLE_CHECK_BODIES=1` keeps them of any, and
 `SABLE_CHECK_BODIES=0` of none.
+
+**What an edited declaration reaches** (#4300). `target/check/<package>.names`
+has what each file declares, a checksum of each declaration with the names it is
+written with, and what each uses: every name written in it, and those of the
+types its expressions have (`DeclaredNames`). After an edit of a declaration the
+files that have none of the names it changes hold as after an edit inside
+bodies, of the bodies and of the lints both: the changed declarations' own, those
+of the declarations written with one, all the way, and of a type that comes to
+conform to a protocol or to inherit, the ones above it. A member is told by its
+name and its type's, or that of a type that inherits from or conforms to it; one
+that the language or the library may call unnamed, an initializer, an operator
+or what a protocol of the library asks for, by the type's alone. A name is not
+resolved, so a file may be checked for another declaration of the same name, and
+none is passed over. The program is checked whole after a change of what every
+file may see without a name: an operator of no type, a `comptime` block, a
+`public import`. The functions of the files that declare a type that changed are
+lowered again, the instances for such a type and those of types that stand in.
+Where the program writes a union with a type parameter in it, an edit inside the body of something
+generic reaches what calls it as an edited declaration does: which unions a call
+leads to is said of the call (S3150, S3151).
 
 **The lints of a file, kept** (#4300). `target/check/<package>.lints` has, of
 each linted file, what the lints that look at one file by itself said
@@ -5676,8 +5729,9 @@ holds (`Lint.holds`): `unused_private` and `unused_internal` keep, of each
 declaration, the file a use of it was found in, and look again for one whose
 use was in a file edited, and for one that had none; `unused_import` holds
 where no generated file beside the file is edited, and
-`union_without_payload` where it said nothing. A change of a declaration, of a
-lint's level or of the compiler runs every lint over every file.
+`union_without_payload` where it said nothing. After a change of a declaration
+they run over the files it reaches too; one of a lint's level or of the compiler
+runs every lint over every file.
 `--timings` counts the files linted and those whose lints were kept.
 
 Of a file that is linted again, `redundant_types` is not asked of each member
@@ -5789,7 +5843,13 @@ to keep packages, not to vouch for them, but for who the owners are the first
 time a package is used (below); the server checks besides that an
 archive's `package.sb`, evaluated, is the package and version its entry claims.
 `sable registry serve --root <dir>` is the reference server, and `sable
-registry token` issues its tokens (only their hashes are kept). It listens at
+registry token` issues its tokens (only their hashes are kept). With `--list` it
+prints those issued: each one's id, which is the first 8 digits of its hash (more
+where two begin alike), the day it was issued, its user and the organizations;
+with `--message-format json`, a `registryToken` object each (§5.1). `--revoke
+<id>` takes one back, and `--revoke --user <name>` every one of a user's: the
+server reads the tokens at each request, and answers 401 to it from the next one
+on. The server listens at
 the address of its `--listen` URL and no other, `http://127.0.0.1:8742/` where
 there is none: `http://[::1]:<port>/`, `localhost` for loopback, another
 address of the machine's, or every one it has for `[::]` alone, and every IPv4
@@ -6168,7 +6228,7 @@ builder must not let them happen:
 ### The builder
 
 `compiler/src/CodeGen/LlvmBuilder.sb`. The emitter says in calls what it
-wants, and `LlvmBuilderApi.sb` does it:
+wants:
 
 ```
 let sum = builder.binary(.Add, left, right, wraps: .NoSigned)

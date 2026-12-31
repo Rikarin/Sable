@@ -1,0 +1,701 @@
+module Main
+
+// Which files of a program a changed declaration reaches (#4300, docs/05
+// §5.4): 'target/check/<package>.names' beside what a check found of the
+// program's bodies (BodiesRecord) and its lints (LintsRecord). It has each
+// declaration's print and the names it is written with, and of each file every
+// name written in it and those of the types its expressions have, which it may
+// use without writing them. After an edit the declarations of the files edited
+// are compared with those kept: a file that has none of the names whose
+// declaration is another now binds and lints as it did.
+//
+// It says the same of a check that DeclarationFingerprints says of a build, a
+// file at a time and not a body, as a check binds a file at a time. A name is
+// not resolved, so a file may be reached by another declaration of the same
+// name; it is never passed over.
+
+import Compiler.CodeGen
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Syntax
+import Sable.Text
+
+/// What a part of a declaration is, for what goes by it.
+enum DeclaredKind {
+    Type
+    Extension
+    Other
+
+    /// The body of what is generic, which says of those that call it what
+    /// unions they lead to (S3150, S3151: UnionArguments).
+    Body
+}
+
+/// What other files go by of a declaration.
+struct DeclaredPart {
+    let kind: DeclaredKind
+
+    /// What it is used by: 'Type', a type with what it holds and what an
+    /// extension conforms it to; 'Type.member'; the name of a function, a
+    /// global or an alias; or 'everyone'.
+    let key: String
+
+    /// The checksum of all of it but the bodies nothing outside them depends
+    /// on (GeneratorFrontKey), with what is written around it.
+    let print: String
+
+    /// Of a type or an extension, what it inherits and conforms to; of an
+    /// alias, what it stands for.
+    let bases: String[]
+
+    /// The names it is written with.
+    let words: String[]
+
+    /// The key of what may matter to a file that writes no name of it: an
+    /// operator, a 'comptime' block.
+    static var everyone: String => "*"
+
+    /// What the members of a type that have no name of their own are called.
+    static var unnamed: Set<String> => Set([InterfaceFingerprint.initName, InterfaceFingerprint.subscriptName, InterfaceFingerprint.operatorName])
+
+    init(_ kind: DeclaredKind, _ key: String, _ print: String, bases: Set<String> = Set(), words: Set<String>) {
+        self.kind = kind
+        self.key = key
+        self.print = print
+        self.bases = InterfaceFingerprint.sorted(bases)
+        self.words = InterfaceFingerprint.sorted(words)
+    }
+
+    /// A line of the record, and what it says.
+    var line: String => "\(DeclaredPart.letter(kind))\t\(key)\t\(print)\t\(bases.joined(separator: " "))\t\(words.joined(separator: " "))\n"
+
+    static fn from(line: String) -> DeclaredPart? {
+        let fields = line.split(separator: '\t')
+        guard fields.count == 5, let kind = DeclaredPart.kind(of: fields[0]) else {
+            return none
+        }
+
+        return DeclaredPart(kind, fields[1], fields[2], bases: DeclaredPart.names(fields[3]), words: DeclaredPart.names(fields[4]))
+    }
+
+    static fn names(_ text: String) -> Set<String> => Set(text.split(separator: ' ').filter { !$0.isEmpty })
+
+    static fn letter(_ kind: DeclaredKind) -> String {
+        return match kind {
+            case .Type      => "t"
+            case .Extension => "x"
+            case .Other     => "p"
+            case .Body      => "b"
+        }
+    }
+
+    static fn kind(of letter: String) -> DeclaredKind? {
+        return match letter {
+            case "t" => .Type
+            case "x" => .Extension
+            case "p" => .Other
+            case "b" => .Body
+            default  => none
+        }
+    }
+
+    /// The type a member's key is of, and its name; none of any other.
+    var member: (owner: String, name: String)? => key.splitOnce(".").map { (owner: $0.0, name: $0.1) }
+
+    /// What a file declares; with 'bodies', those of what is generic too.
+    static fn of(_ tree: SourceFile, bodies: Bool = false) -> DeclaredPart[] {
+        var parts: DeclaredPart[] = []
+        let around = FileBodies.header(tree)
+        if !tree.header.handsOn.isEmpty {
+            // A 'public import' gives other files something to see.
+            parts.append(DeclaredPart(.Other, DeclaredPart.everyone, CacheKey.checksum(around), words: Set()))
+        }
+
+        for member in InterfaceFingerprint.members(tree.root) {
+            DeclaredPart.add(member, owner: "", around, isGeneric: bodies ? false : none, &parts)
+        }
+
+        return parts
+    }
+
+    /// 'isGeneric': whether what the node is in is generic, or an extension,
+    /// which may be of a type that is; none where bodies are not asked for.
+    private static fn add(_ node: SyntaxNode, owner: String, _ around: String, isGeneric: Bool?, _ parts: inout DeclaredPart[]) {
+        if ImportDeclarationSyntax.cast(node) != none || ModuleDeclarationSyntax.cast(node) != none {
+            return
+        }
+
+        let extended = ExtensionDeclarationSyntax.cast(node)
+        if extended != none || InterfaceFingerprint.isType(node) {
+            let members = InterfaceFingerprint.membersOf(node)
+            let name = extended.map({ InterfaceFingerprint.extendedName($0) ?? DeclaredPart.everyone }) ?? InterfaceFingerprint.declaredName(node)
+            let isProtocol = ProtocolDeclarationSyntax.cast(node) != none
+            var (bases, words) = (Set<String>(), Set<String>())
+            let head = TextBuilder()
+            head.append(around)
+            for child in node.children {
+                if let token = child.token {
+                    head.append("\(token.kind) \(token.text)\n")
+                } else if let inner = child.node, !InterfaceFingerprint.lists(inner, members) {
+                    DeclaredPart.write(inner, head)
+                    InterfaceFingerprint.namesWritten(inner, &words, bodies: true)
+                    if inner.kind == SableKind.BaseTypeList.raw {
+                        InterfaceFingerprint.namesWritten(inner, &bases, bodies: true)
+                    }
+                }
+            }
+
+            let within = head.build()
+            for member in members {
+                // What a type holds is a part of it, a protocol all it asks.
+                if extended == none && (isProtocol || InterfaceFingerprint.isHeld(member) || member.kind == SableKind.DeinitDeclaration.raw) {
+                    DeclaredPart.write(member, head)
+                    InterfaceFingerprint.namesWritten(member, &words, bodies: DeclaredPart.showsBody(member))
+                }
+
+                if isProtocol || extended != none || !InterfaceFingerprint.isHeld(member) || AliasDeclarationSyntax.cast(member) != none {
+                    DeclaredPart.add(member, owner: name, within, isGeneric: isGeneric.map { $0 || extended != none || isProtocol || DeclaredPart.hasParameters(node) }, &parts)
+                }
+            }
+
+            // An extension that conforms its type to nothing says nothing of it.
+            if extended == none || !bases.isEmpty {
+                parts.append(DeclaredPart(extended == none ? .Type : .Extension, name, CacheKey.checksum(head.build()), bases: bases, words: words))
+            }
+
+            return
+        }
+
+        if let within = isGeneric, within || node.descendantNodes().contains(where: { GenericParameterSyntax.cast($0) != none }) {
+            var named = Set<String>()
+            InterfaceFingerprint.namesWritten(node, &named, bodies: true)
+            let (names, type) = InterfaceFingerprint.makeupNames(node, owner)
+            for name in names {
+                parts.append(DeclaredPart(.Body, type.isEmpty || type == DeclaredPart.everyone ? name : "\(type).\(name)", CacheKey.checksum(node.text), words: named))
+            }
+        }
+
+        if DeinitDeclarationSyntax.cast(node) != none || DeclaredPart.isPrivate(node) {
+            return
+        }
+
+        let text = TextBuilder()
+        text.append(around)
+        DeclaredPart.write(node, text)
+        let print = CacheKey.checksum(text.build())
+        var words = Set<String>()
+        InterfaceFingerprint.namesWritten(node, &words, bodies: DeclaredPart.showsBody(node))
+        var (names, type) = InterfaceFingerprint.makeupNames(node, owner)
+        if let statement = TopLevelStatementSyntax.cast(node) {
+            // An entry file's code: what it declares, its own functions see.
+            names = []
+            for inner in statement.node.descendantNodes(descendInto: { $0.kind != SableKind.Block.raw }) {
+                if let binding = BindingPatternSyntax.cast(inner) {
+                    names.append(binding.identifier.name)
+                }
+            }
+        } else if names.isEmpty {
+            names = [DeclaredPart.everyone]
+            type = ""
+        }
+
+        let isAlias = AliasDeclarationSyntax.cast(node) != none || AssociatedTypeDeclarationSyntax.cast(node) != none
+        for name in names {
+            // An operator is found by its operands' types, and one of no type
+            // by any.
+            let isEveryones = type == DeclaredPart.everyone && DeclaredPart.unnamed.contains(name) || type.isEmpty && name == InterfaceFingerprint.operatorName
+            let key = isEveryones ? DeclaredPart.everyone : type.isEmpty || type == DeclaredPart.everyone || isAlias ? name : "\(type).\(name)"
+            parts.append(DeclaredPart(.Other, key, print, bases: isAlias ? words : Set(), words: words))
+        }
+    }
+
+    /// Whether a type has type parameters of its own.
+    private static fn hasParameters(_ node: SyntaxNode) -> Bool {
+        return node.childNodes.contains(where: { list in
+            GenericParameterSyntax.cast(list) != none || list.childNodes.contains(where: { GenericParameterSyntax.cast($0) != none })
+        })
+    }
+
+    /// Whether only the file that has a member or a function may use it
+    /// (spec/SYNTAX.md).
+    private static fn isPrivate(_ node: SyntaxNode) -> Bool {
+        let modifiers = FunctionDeclarationSyntax.cast(node)?.modifiers ?? FieldDeclarationSyntax.cast(node)?.modifiers ?? ConstDeclarationSyntax.cast(node)?.modifiers
+            ?? InitDeclarationSyntax.cast(node)?.modifiers ?? SubscriptDeclarationSyntax.cast(node)?.modifiers
+        return modifiers.map({ FingerprintWriter.hasModifier($0, SableKind.PrivateKeyword.raw) }) ?? false
+    }
+
+    /// Whether a body in the declaration says what it is.
+    private static fn showsBody(_ node: SyntaxNode) -> Bool {
+        if FingerprintWriter.isFunctionLike(node) && FileBodies.bodyName(node) != none && GeneratorFrontKey.bodyOf(node) == none {
+            return true
+        }
+
+        return node.childNodes.contains(where: { $0.kind != SableKind.Block.raw && DeclaredPart.showsBody($0) })
+    }
+
+    /// The tokens of a node, and how they are parsed, but for the bodies
+    /// nothing outside them depends on.
+    private static fn write(_ node: SyntaxNode, _ text: TextBuilder) {
+        let body = GeneratorFrontKey.bodyOf(node)
+        text.append("(\(node.kind)\n")
+        for child in node.children {
+            if let token = child.token {
+                text.append("\(token.kind) \(token.text)\n")
+            } else if let inner = child.node, !InterfaceFingerprint.same(inner, body) {
+                DeclaredPart.write(inner, text)
+            }
+        }
+
+        text.append(")\n")
+    }
+}
+
+/// The protocols of the standard library: what each inherits, and what it
+/// asks of a type, which the language or the library may call on a value with
+/// no name written: 'next' of a 'for', 'hash' of a set.
+struct LibraryProtocols {
+    var bases: Dictionary<String, String[]> = [:]
+    var requirements: Set<String> = Set()
+
+    init() { }
+
+    /// Those a compilation has declared from their interfaces.
+    init(_ compilation: Compilation, _ library: SourceFile[]) {
+        for tree in library {
+            for declared in compilation.interfaceDeclarations(tree) {
+                guard let type = declared as? NamedTypeSymbol, type.typeKind == .Protocol else {
+                    continue
+                }
+
+                bases[type.name] = type.baseTypes.map { $0.name }
+                for member in type.members {
+                    requirements.insert(member.name)
+                }
+            }
+        }
+    }
+}
+
+/// What each file uses, by its path: the names written in it and those of the
+/// types its bodies' expressions have.
+struct UsedNames: Sendable {
+    var files: Dictionary<String, String[]> = [:]
+
+    init() { }
+
+    /// Those of files whose bodies are bound.
+    init(_ compilation: Compilation, _ trees: SourceFile[]) {
+        for tree in trees where compilation.hasFileScope(tree) {
+            var names = Set<String>()
+            for token in tree.root.descendantTokens() {
+                if InterfaceFingerprint.isName(token) {
+                    names.insert(token.name)
+                }
+            }
+
+            var seen = Set<Int>()
+            for root in compilation.getSemanticModel(tree).getBoundRoots() {
+                DeclarationFingerprints.typeNames(root.node, &names, &seen)
+            }
+
+            files[tree.path] = InterfaceFingerprint.sorted(names)
+        }
+    }
+
+    mutating fn add(_ more: UsedNames) {
+        for (path, names) in more.files {
+            files[path] = names
+        }
+    }
+}
+
+/// What an edit of declarations reaches.
+struct ReachedFiles {
+    /// The files edited, and those that use what is declared otherwise.
+    var files: Set<String> = Set()
+
+    /// The files that declare or extend a type of which something is.
+    var declaring: Set<String> = Set()
+}
+
+/// The record of what a program's files declare and use.
+final class DeclaredNames {
+    /// Format version: bump when what is kept, or how it is keyed, changes
+    /// meaning.
+    static var version: String => "sable-names-1"
+
+    let path: String
+    let key: String
+
+    /// What the files declare (LintsRecord.front), as they are.
+    let front: String
+    let program: SourceFile[]
+    let texts: Dictionary<String, String>
+
+    /// The record's lines, once read: the front they are of, the protocols',
+    /// and of each file its text's hash, its declarations' lines and the names
+    /// it uses.
+    private var isRead: Bool = false
+    private var frontKept: String? = none
+    private var library: LibraryProtocols = LibraryProtocols()
+    private var files: Dictionary<String, KeptNames> = [:]
+
+    /// Whether the record has the bodies of what is generic.
+    private var hasBodies: Bool = false
+
+    /// What was found to be reached, without those bodies and by them.
+    private var found: Dictionary<Bool, ReachedFiles?> = [:]
+
+    struct KeptNames {
+        let hash: String
+        let uses: String
+        let parts: String[]
+    }
+
+    init(_ path: String, _ program: SourceFile[], _ front: String, _ settings: String) {
+        self.path = path
+        self.front = front
+        self.program = program
+        var texts: Dictionary<String, String> = [:]
+        for tree in program {
+            texts[tree.path] = IncrementalBuild.hash(tree.text)
+        }
+
+        self.texts = texts
+        let options = program.map({ "\($0.path)\n\($0.workspace ?? "")\n\(GeneratorFrontKey.optionsText($0.options))" }).joined(separator: "\n")
+        key = IncrementalBuild.hash("\(DeclaredNames.version)\n\(IncrementalBuild.toolchain)\n\(settings)\n\(options)")
+    }
+
+    /// What stands for the names of a file whose bodies were not bound.
+    private static var unknown: String => "?"
+
+    private fn read() {
+        if isRead {
+            return
+        }
+
+        isRead = true
+        guard File.exists(path), let text = try? File.read(path) else {
+            return
+        }
+
+        let lines = text.split(separator: '\n')
+        guard lines.count > 3, lines[0] == key, lines[lines.count - 2] == "end" else {
+            return
+        }
+
+        library.requirements = Set(lines[2].split(separator: ' '))
+        var at = 3
+        while at < lines.count - 2 {
+            let fields = lines[at].split(separator: '\t')
+            at += 1
+            if fields.count == 3 && fields[0] == "l" {
+                library.bases[fields[1]] = fields[2].split(separator: ' ').filter { !$0.isEmpty }
+                continue
+            }
+
+            guard fields.count == 4, fields[0] == "f" else {
+                files = [:]
+                return
+            }
+
+            let first = at
+            while !lines[at].hasPrefix("f\t") && at < lines.count - 2 {
+                at += 1
+            }
+
+            files[fields[1]] = KeptNames(hash: fields[2], uses: fields[3], parts: lines[first..<at].toArray())
+        }
+
+        hasBodies = lines[1].hasSuffix(DeclaredNames.withBodies)
+        frontKept = hasBodies ? String(lines[1].dropLast(DeclaredNames.withBodies.count)) : lines[1]
+    }
+
+    /// Follows the front of a record that has the bodies of what is generic.
+    private static var withBodies: String => " bodies"
+
+    /// Keeps what a check found: 'uses' of the files whose bodies it bound,
+    /// and of the others what was kept. 'bodies': whether an edit inside the
+    /// body of what is generic may reach what calls it.
+    fn write(_ uses: UsedNames, _ found: LibraryProtocols, bodies: Bool) {
+        read()
+        let text = TextBuilder()
+        let protocols = found.bases.isEmpty ? library : found
+        text.append("\(key)\n\(front)\(bodies ? DeclaredNames.withBodies : "")\n\(InterfaceFingerprint.sorted(protocols.requirements).joined(separator: " "))\n")
+        for name in protocols.bases.keys.sorted() {
+            text.append("l\t\(name)\t\(protocols.bases[name]!.joined(separator: " "))\n")
+        }
+
+        for tree in program {
+            let kept = files[tree.path]
+            // Of a file of a package known from another check, nothing is.
+            let used = uses.files[tree.path].map({ $0.joined(separator: " ") }) ?? (kept?.hash == texts[tree.path]! ? kept!.uses : DeclaredNames.unknown)
+            text.append("f\t\(tree.path)\t\(texts[tree.path]!)\t\(used)\n")
+            if let same = kept, same.hash == texts[tree.path]!, hasBodies == bodies {
+                for line in same.parts {
+                    text.append(line)
+                    text.append("\n")
+                }
+            } else {
+                for part in DeclaredPart.of(tree, bodies: bodies) {
+                    text.append(part.line)
+                }
+            }
+        }
+
+        text.append("end\n")
+        _ = try? Directory.create(Path.directory(path), recursive: true)
+        // A record that cannot be written is only slower.
+        try? File.replaceContents(path, text.build(), sync: false)
+    }
+
+    /// What is reached since a check of a program that declared 'before'
+    /// (LintsRecord.front); none where that is not known. 'throughBodies': by
+    /// the body of what is generic too.
+    fn reached(since before: String, throughBodies: Bool = false) -> ReachedFiles? {
+        read()
+        guard frontKept == before, files.count == program.count, hasBodies || !throughBodies else {
+            return none
+        }
+
+        if let known = found[throughBodies] {
+            return known
+        }
+
+        let looked = look(throughBodies)
+        found[throughBodies] = looked
+        return looked
+    }
+
+    private fn look(_ bodies: Bool) -> ReachedFiles? {
+        var reached = ReachedFiles()
+        var parts: (file: String, part: DeclaredPart)[] = []
+        var change = DeclaredChange(library)
+        for tree in program {
+            guard let kept = files[tree.path] else {
+                return none
+            }
+
+            var before: DeclaredPart[] = []
+            for line in kept.parts {
+                guard let part = DeclaredPart.from(line: line) else {
+                    return none
+                }
+
+                if bodies || part.kind != .Body {
+                    before.append(part)
+                }
+            }
+
+            if kept.hash == texts[tree.path]! {
+                parts.append(contentsOf: before.map { (file: tree.path, part: $0) })
+                continue
+            }
+
+            reached.files.insert(tree.path)
+            let now = DeclaredPart.of(tree, bodies: bodies)
+            parts.append(contentsOf: now.map { (file: tree.path, part: $0) })
+            change.compare(before, now)
+        }
+
+        if change.isEveryones {
+            return none
+        }
+
+        change.follow(parts.map { $0.part })
+        if change.isEveryones {
+            return none
+        }
+
+        for tree in program where !reached.files.contains(tree.path) {
+            let uses = files[tree.path]!.uses
+            if uses == DeclaredNames.unknown || change.reaches(Set(uses.split(separator: ' '))) {
+                reached.files.insert(tree.path)
+            }
+        }
+
+        let types = change.types
+        for (file, part) in parts {
+            if part.member != none || part.kind == .Type || part.kind == .Extension, types.contains(part.member?.owner ?? part.key) {
+                reached.declaring.insert(file)
+            }
+        }
+
+        return reached
+    }
+}
+
+/// The names whose declaration is another now, and those of what is made of
+/// it.
+struct DeclaredChange {
+    let library: LibraryProtocols
+
+    /// Types, functions, globals and aliases.
+    var names: Set<String> = Set()
+
+    /// Members, by their name, the types that have them.
+    var members: Dictionary<String, Set<String>> = [:]
+
+    /// The classes and protocols that another type inherits from or conforms
+    /// to than did, or one that does has another member that may be called for
+    /// theirs.
+    var heirs: Set<String> = Set()
+
+    /// The types that inherit from or conform to one, or that an alias of it
+    /// stands for, all the way down, and it.
+    private var under: Dictionary<String, Set<String>> = [:]
+
+    /// The types the program declares; an extension may be of others.
+    private var declared: Set<String> = Set()
+
+    /// Whether one matters to files that write no name of it.
+    var isEveryones: Bool => names.contains(DeclaredPart.everyone)
+
+    init(_ library: LibraryProtocols) {
+        self.library = library
+    }
+
+    /// The types of which something is another now.
+    var types: Set<String> {
+        get {
+            var all = names
+            for (_, owners) in members {
+                all.formUnion(owners)
+            }
+
+            return all
+        }
+    }
+
+    private mutating fn add(_ part: DeclaredPart) -> Bool {
+        if let (owner, name) = part.member {
+            if members[name]?.contains(owner) == true {
+                return false
+            }
+
+            members[name, default: Set<String>()].insert(owner)
+            return true
+        }
+
+        return names.insert(part.key)
+    }
+
+    /// What files declared before or declare now and not both, of a type or
+    /// an extension with the bases that are.
+    private var based: DeclaredPart[] = []
+    private var inherited: Set<String> = Set()
+
+    /// Adds what a file declares otherwise than before.
+    mutating fn compare(_ before: DeclaredPart[], _ now: DeclaredPart[]) {
+        for (these, others) in [(before, now), (now, before)] {
+            let same = Set(others.map { "\(DeclaredPart.letter($0.kind))\($0.key)\t\($0.print)" })
+            let bases = Set(others.flatMap { part in
+                part.bases.map { "\(part.key)\t\($0)" }
+            })
+
+            for part in these where !same.contains("\(DeclaredPart.letter(part.kind))\(part.key)\t\(part.print)") {
+                _ = add(part)
+                based.append(part)
+                inherited.formUnion(Set(part.bases.filter { !bases.contains("\(part.key)\t\($0)") }))
+            }
+        }
+    }
+
+    /// Adds what is made of those, all the way, of the 'parts' of the program.
+    mutating fn follow(_ parts: DeclaredPart[]) {
+        var more = true
+        while more {
+            more = false
+            for part in parts {
+                if let (owner, name) = part.member {
+                    if members[name]?.contains(owner) == true {
+                        continue
+                    }
+                } else if names.contains(part.key) {
+                    continue
+                }
+
+                if part.words.contains(where: { names.contains($0) || members[$0] != none }) {
+                    more = add(part) || more
+                }
+            }
+        }
+
+        var bases: Dictionary<String, Set<String>> = [:]
+        for (name, above) in library.bases {
+            bases[name, default: Set<String>()].formUnion(Set(above))
+        }
+
+        var programs: Dictionary<String, Set<String>> = [:]
+        for part in [parts, based].joined() where part.member == none {
+            if part.kind == .Type {
+                declared.insert(part.key)
+            }
+
+            if !part.bases.isEmpty {
+                bases[part.key, default: Set<String>()].formUnion(Set(part.bases))
+            }
+        }
+
+        for part in parts {
+            if let (owner, name) = part.member {
+                programs[owner, default: Set<String>()].insert(name)
+            }
+        }
+
+        for (name, above) in bases {
+            for base in DeclaredChange.all(above, bases) {
+                under[base, default: Set<String>()].insert(name)
+            }
+        }
+
+        heirs = DeclaredChange.all(inherited, bases)
+        for part in based {
+            guard let (own, name) = part.member else {
+                continue
+            }
+
+            for base in DeclaredChange.all(bases[own] ?? Set(), bases) where programs[base]?.contains(name) == true || library.requirements.contains(name) {
+                heirs.insert(base)
+            }
+        }
+    }
+
+    private static fn all(_ names: Set<String>, _ bases: Dictionary<String, Set<String>>) -> Set<String> {
+        var found = Set<String>()
+        var pending = names.toArray()
+        while let name = pending.popLast() {
+            if found.insert(name), let more = bases[name] {
+                pending.append(contentsOf: more)
+            }
+        }
+
+        return found
+    }
+
+    /// Whether a file that uses the names 'used' may bind or lint otherwise.
+    fn reaches(_ used: Set<String>) -> Bool {
+        if names.contains(where: { used.contains($0) }) || heirs.contains(where: { used.contains($0) }) {
+            return true
+        }
+
+        for (name, owners) in members {
+            let isImplicit = DeclaredPart.unnamed.contains(name) || library.requirements.contains(name)
+            if !isImplicit && !used.contains(name) {
+                continue
+            }
+
+            for owner in owners {
+                // One of the standard library's types may be used by no name
+                // of it: an array.
+                if !declared.contains(owner) || used.contains(owner) || under[owner]?.contains(where: { used.contains($0) }) == true {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+}

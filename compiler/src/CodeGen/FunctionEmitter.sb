@@ -1394,6 +1394,77 @@ extension FunctionEmitter {
         return builder.select(isNaN, builder.integer(.i16, 32704), narrowed, as: name)
     }
 
+    /// An integer as a double that 'doubleToBf16' rounds as it would the
+    /// integer: itself, where a double holds it, and otherwise one between
+    /// the same two doubles, the last bit of 53 set where anything was cut
+    /// off, for the rounding after it never to land on a tie it made.
+    fn integerToOddDouble(_ bits: Int, _ signed: Bool, _ value: LlvmValue) -> LlvmValue {
+        let builder = self.builder
+        if bits < 128 {
+            return builder.convert(signed ? .SignedToFloat : .UnsignedToFloat, bits == 64 ? oddInteger(signed, value) : value, to: .double)
+        }
+
+        // The highest 53 bits of its magnitude, then as far up as they were.
+        let isNegative = signed ? builder.compare(.SignedLess, value, builder.integer(.i128, 0)) : builder.boolean(false)
+        let magnitude = signed ? builder.select(isNegative, builder.binary(.Subtract, builder.integer(.i128, 0), value), value) : value
+        let zeros = builder.call("llvm.ctlz.i128", .i128, [magnitude, builder.boolean(false)])
+        let above = builder.binary(.Subtract, builder.integer(.i128, 75), zeros)
+        let cut = builder.select(builder.compare(.SignedGreater, above, builder.integer(.i128, 0)), above, builder.integer(.i128, 0))
+        let kept = builder.binary(.ShiftRightLogical, magnitude, cut)
+        let lost = builder.compare(.NotEqual, builder.binary(.ShiftLeft, kept, cut), magnitude)
+        let odd = builder.binary(.Or, builder.convert(.Truncate, kept, to: .i64), builder.convert(.ZeroExtend, lost, to: .i64))
+        let exponent = builder.binary(.Add, builder.convert(.Truncate, cut, to: .i64), builder.integer(.i64, 1023))
+        let scale = builder.convert(.Bits, builder.binary(.ShiftLeft, exponent, builder.integer(.i64, 52)), to: .double)
+        let real = builder.binary(.FloatMultiply, builder.convert(.UnsignedToFloat, odd, to: .double), scale)
+        return signed ? builder.select(isNegative, builder.binary(.FloatSubtract, builder.float(.double, 0.0), real), real) : real
+    }
+
+    /// A 64-bit integer, or each lane of a vector of them, as one a double
+    /// holds: itself up to 2^53 either way, and past that, where BF16's
+    /// ties are 2^45 apart, with its last 12 bits the middle of what they
+    /// can be unless they are all zero.
+    fn oddInteger(_ signed: Bool, _ value: LlvmValue) -> LlvmValue {
+        let builder = self.builder
+        let limit = 1 << 53
+        let isSmall = signed
+            ? builder.compare(.UnsignedLessOrEqual, builder.binary(.Add, value, every(value, limit)), every(value, 2 * limit))
+            : builder.compare(.UnsignedLessOrEqual, value, every(value, limit))
+        let isWhole = builder.compare(.Equal, builder.binary(.And, value, every(value, 4095)), every(value, 0))
+        let middle = builder.binary(.Or, builder.binary(.And, value, every(value, -4096)), every(value, 2048))
+        return builder.select(builder.binary(.Or, isSmall, isWhole), value, middle)
+    }
+
+    /// The integer as the value's type has it: in every lane of a vector's.
+    fn every(_ like: LlvmValue, _ value: Int) -> LlvmValue {
+        let type = builder.type(of: like)
+        return type.kind == .Vector ? everyLane(like, value) : builder.integer(type, value)
+    }
+
+    /// 'x * y + z' of doubles that BF16s widen to, or of each lane of
+    /// vectors of them, rounded to odd: the product is exact, what the sum
+    /// lost is worked out exactly (Knuth's two-sum), and the sum is the one
+    /// of the two doubles around the exact value whose last bit is set, for
+    /// the rounding to a BF16 never to land on a tie the sum made.
+    fn fusedToOdd(_ x: LlvmValue, _ y: LlvmValue, _ z: LlvmValue) -> LlvmValue {
+        let builder = self.builder
+        let product = builder.binary(.FloatMultiply, x, y)
+        let sum = builder.binary(.FloatAdd, product, z)
+        let added = builder.binary(.FloatSubtract, sum, product)
+        let lostOfProduct = builder.binary(.FloatSubtract, product, builder.binary(.FloatSubtract, sum, added))
+        let lost = builder.binary(.FloatAdd, lostOfProduct, builder.binary(.FloatSubtract, z, added))
+        let doubles = builder.type(of: sum)
+        let integers = doubles.kind == .Vector ? LlvmType.vector(doubles.count, .i64) : .i64
+        let zero = builder.zero(doubles)
+        let isAbove = builder.compareFloats(.Less, lost, zero)
+        let isInexact = builder.binary(.Or, isAbove, builder.compareFloats(.Greater, lost, zero))
+        let bits = builder.convert(.Bits, sum, to: integers)
+        let isNegative = builder.compare(.SignedLess, bits, every(bits, 0))
+        let isAway = builder.binary(.Xor, isAbove, isNegative)
+        let towardZero = builder.select(isAway, builder.binary(.Subtract, bits, every(bits, 1)), bits)
+        let odd = builder.binary(.Or, towardZero, every(bits, 1))
+        return builder.convert(.Bits, builder.select(isInexact, odd, bits), to: doubles)
+    }
+
     /// A BF16's intrinsic: on the double it widens to exactly, then narrowed
     /// once — as the interpreter computes it, and with nothing asked of the
     /// machine's bfloat support but the two conversions. Its next value up,
@@ -1442,7 +1513,7 @@ extension FunctionEmitter {
                 let x = widened(0)
                 let y = widened(1)
                 let z = widened(2)
-                narrow(builder.call("llvm.fma.f64", .double, [x, y, z]))
+                narrow(fusedToOdd(x, y, z))
                 return true
             }
 

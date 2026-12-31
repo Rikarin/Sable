@@ -4139,13 +4139,15 @@ extension SilInterpreter {
             case .Remainder => return Answer(SilInterpreter.realOf(x.remainder(dividingBy: y), type))
 
             // An F16's product is exact in a double and so is the sum, which
-            // is then rounded once; an F32's needs its own fused operation.
+            // is then rounded once; a BF16's sum is rounded to odd first; an
+            // F32's needs its own fused operation.
             case .Fma => {
                 if type == .f32 {
                     return Answer((operands[0]! as! F32).fusedMultiplyAdd(operands[1]! as! F32, operands[2]! as! F32))
                 }
 
-                return Answer(SilInterpreter.realOf(x.fusedMultiplyAdd(y, SilInterpreter.real(operands[2])), type))
+                let z = SilInterpreter.real(operands[2])
+                return Answer(SilInterpreter.realOf(type == .bf16 ? SilInterpreter.fusedToOdd(x, y, z) : x.fusedMultiplyAdd(y, z), type))
             }
 
             case .Scale => {
@@ -4671,6 +4673,45 @@ extension SilInterpreter {
         return BigInt(U128(whole))
     }
 
+    /// An integer as a double that rounds to a BF16 as the integer does:
+    /// itself, where a double holds it, and otherwise its highest 53 bits,
+    /// the last one set where anything was cut off
+    /// (FunctionEmitter.integerToOddDouble).
+    static fn oddDouble(_ value: BigInt) -> F64 {
+        let limit = BigInt(1) << 53
+        let magnitude = value < BigInt(0) ? -value : value
+        if magnitude <= limit {
+            return F64.converting(value)
+        }
+
+        var kept = magnitude
+        var cut = 0
+        while kept >= limit {
+            kept = kept >> 1
+            cut += 1
+        }
+
+        let odd = kept << cut == magnitude ? kept : kept | BigInt(1)
+        let real = F64.converting(odd).scaled(byPowerOfTwo: cut)
+        return value < BigInt(0) ? -real : real
+    }
+
+    /// 'x * y + z' of doubles that BF16s widen to, rounded to odd: the one of
+    /// the two doubles around it whose last bit is set, where it is neither
+    /// (FunctionEmitter.fusedToOdd).
+    static fn fusedToOdd(_ x: F64, _ y: F64, _ z: F64) -> F64 {
+        let product = x * y
+        let sum = product + z
+        let added = sum - product
+        let lost = (product - (sum - added)) + (z - added)
+        if !(lost < 0 || lost > 0) {
+            return sum
+        }
+
+        let bits = lost < 0 != sum < 0 ? sum.bits - 1 : sum.bits
+        return .fromBits(bits | 1)
+    }
+
     static fn convertNumber(_ value: AnyValue, _ from: SilType, _ to: SilType) throws(SilTrap) -> AnyValue {
         let fromInteger = SilType.integerInfo(from)
         let toInteger = SilType.integerInfo(to)
@@ -4687,14 +4728,15 @@ extension SilInterpreter {
 
         // An integer to a float rounds once, as the native conversion does:
         // to an F32 straight from the integer, to an F16 through the double,
-        // which is exact for every integer an F16 does not overflow on.
+        // which is exact for every integer an F16 does not overflow on, to a
+        // BF16 through one rounded to odd.
         if fromInteger != none {
             let wide = try SilInterpreter.big(value)
             if to == .f32 {
                 return F32.converting(wide)
             }
 
-            return SilInterpreter.realOf(F64.converting(wide), to)
+            return SilInterpreter.realOf(to == .bf16 ? SilInterpreter.oddDouble(wide) : F64.converting(wide), to)
         }
 
         let real = SilInterpreter.real(value)

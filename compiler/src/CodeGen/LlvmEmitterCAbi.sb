@@ -103,6 +103,9 @@ struct CTypes {
 
     /// How clang returns an '__int128' on Windows' x64: in xmm0.
     static let wideResult: CType = CType(.Direct, .vector(2, .i64))
+
+    /// Floats of a struct whose field is aligned to 16.
+    static let stackAligned: LlvmAttribute[] = [.StackAligned(16)]
     static let zeroExtended: LlvmAttribute[] = [.ZeroExtended]
     static let signExtended: LlvmAttribute[] = [.SignExtended]
 
@@ -154,17 +157,9 @@ extension LlvmEmitter {
             }
 
             if let structure = parameters[i] as? StructType {
-                let classes = LlvmEmitter.eightByteClasses(structure)
-                var wantedIntegers = 0
-                var wantedSse = 0
-                for c in classes {
-                    if c {
-                        wantedSse += 1
-                    } else {
-                        wantedIntegers += 1
-                    }
-                }
-
+                let parts = LlvmEmitter.eightBytes(structure)
+                let wantedSse = parts.count(where: { $0.isSse })
+                let wantedIntegers = parts.count - wantedSse
                 if wantedIntegers > integers || wantedSse > sse {
                     arguments[i] = onStack(structure)
                     continue
@@ -204,41 +199,49 @@ extension LlvmEmitter {
             return CType(.Direct, LlvmEmitter.llvmType(type), extensionOf(type))
         }
 
+        return inRegisters(structure, result: false) ?? (isWin64 || isArm64 ? CTypes.copy : onStack(structure))
+    }
+
+    /// How C passes a struct in registers, or, 'result', returns one so; none
+    /// for one that goes through memory.
+    fn inRegisters(_ structure: StructType, result: Bool) -> CType? {
         if LlvmEmitter.isPointer(structure) {
             return CTypes.pointer
         }
 
         let size = LlvmEmitter.size(structure)
         if isWin64 {
-            return size == 1 || size == 2 || size == 4 || size == 8 ? CType(.Direct, .integer(size * 8)) : CTypes.copy
+            return size == 1 || size == 2 || size == 4 || size == 8 ? CType(.Direct, .integer(size * 8)) : none
         }
 
         if isWasm {
-            if let scalar = LlvmEmitter.singleScalar(structure) {
-                return CType(.Direct, LlvmEmitter.llvmType(scalar))
-            }
-
-            return onStack(structure)
+            return LlvmEmitter.singleScalar(structure).map { CType(.Direct, LlvmEmitter.llvmType($0)) }
         }
 
-        if isArm64 {
-            if let (element, count) = LlvmEmitter.floatAggregate(structure) {
-                return CType(.Direct, .array(count, element))
-            }
-
-            // A struct aligned to 16 goes in an even pair of registers, as an
-            // i128: on Linux where a field is, not where the struct is only as
-            // a whole ('@align(16)' on it), which AAPCS64 does not look at
-            // and Apple's and Microsoft's do.
-            let whole = windows || target.platform == .MacOS || target.platform == .IOS
-            let align = whole ? LlvmEmitter.align(structure) : LlvmEmitter.naturalAlign(structure)
-            return size <= 16 && align == 16 ? CType(.Direct, .i128)
-                : size <= 8 ? CType(.Direct, .i64)
-                : size <= 16 ? CType(.Direct, CTypes.twoWords)
-                : CTypes.copy
+        if !isArm64 {
+            return size <= 16 && !LlvmEmitter.hasUnalignedFields(structure) ? CType(.Direct, LlvmEmitter.eightByteType(structure)) : none
         }
 
-        return size <= 16 && !LlvmEmitter.hasUnalignedFields(structure) ? CType(.Direct, LlvmEmitter.eightBytes(structure)) : onStack(structure)
+        // Where a field is aligned to 16, and not the struct only as a
+        // whole ('@align(16)' on it), an argument goes at a multiple of 16 on
+        // Linux: floats where they go on the stack, any other in an even
+        // pair of registers too, as an i128. Apple's and Microsoft's look
+        // at the whole struct's alignment for these, and at none for floats.
+        let whole = result || windows || target.platform == .MacOS || target.platform == .IOS
+
+        // A homogeneous floating-point aggregate goes in v0-v7, and comes
+        // back in v0-v3, whatever its size: three or four doubles, 24 or 32
+        // bytes, too.
+        if let (element, count) = LlvmEmitter.floatAggregate(structure) {
+            return CType(.Direct, .array(count, element), !whole && LlvmEmitter.naturalAlign(structure) == 16 ? CTypes.stackAligned : [])
+        }
+
+        if size > 16 {
+            return none
+        }
+
+        let align = whole ? LlvmEmitter.align(structure) : LlvmEmitter.naturalAlign(structure)
+        return CType(.Direct, align == 16 ? .i128 : size <= 8 ? .i64 : CTypes.twoWords)
     }
 
     /// A struct on the stack, its pointer 'byval'.
@@ -254,41 +257,7 @@ extension LlvmEmitter {
             return CType(.Direct, LlvmEmitter.llvmResultType(type), extensionOf(type))
         }
 
-        if LlvmEmitter.isPointer(structure) {
-            return CTypes.pointer
-        }
-
-        let size = LlvmEmitter.size(structure)
-        if isWin64 {
-            return size == 1 || size == 2 || size == 4 || size == 8 ? CType(.Direct, .integer(size * 8)) : none
-        }
-
-        if isWasm {
-            if let scalar = LlvmEmitter.singleScalar(structure) {
-                return CType(.Direct, LlvmEmitter.llvmType(scalar))
-            }
-
-            return none
-        }
-
-        // AAPCS64 returns a homogeneous floating-point aggregate in v0-v3
-        // whatever its size, as it passes one: three or four doubles, 24 or
-        // 32 bytes, come back in registers, not through memory.
-        if isArm64 {
-            if let (element, count) = LlvmEmitter.floatAggregate(structure) {
-                return CType(.Direct, .array(count, element))
-            }
-        }
-
-        if size > 16 || !isArm64 && LlvmEmitter.hasUnalignedFields(structure) {
-            return none
-        }
-
-        if isArm64 {
-            return CType(.Direct, size <= 8 ? .i64 : LlvmEmitter.align(structure) == 16 ? .i128 : CTypes.twoWords)
-        }
-
-        return CType(.Direct, LlvmEmitter.eightBytes(structure))
+        return inRegisters(structure, result: true)
     }
 
     /// The type of the C function of these parameters and this result.
@@ -443,11 +412,13 @@ extension LlvmEmitter {
         return none
     }
 
-    /// System V x86-64: whether each eightbyte of a struct of up to 16 bytes goes in an SSE register (true) or an integer one.
-    static fn eightByteClasses(_ structure: StructType) -> Bool[] {
+    /// System V x86-64: the eightbytes of a struct of up to 16 bytes, each
+    /// with the register class it goes in, an SSE register's or an integer
+    /// one's, and the LLVM type it goes there as.
+    static fn eightBytes(_ structure: StructType) -> (isSse: Bool, type: LlvmType)[] {
         let size = LlvmEmitter.size(structure)
         let scalars = LlvmEmitter.flatten(structure)
-        var classes: Bool[] = []
+        var parts: (isSse: Bool, type: LlvmType)[] = []
         var start = 0
         while start < size {
             let end = (start + 8).min(other: size)
@@ -467,49 +438,23 @@ extension LlvmEmitter {
                 break // padding alone, which an '@align' struct may end with: no class, not passed
             }
 
-            classes.append(!inside.isEmpty && inside.allSatisfy({ SilType.isFloat($0) }))
+            if !inside.isEmpty && inside.allSatisfy({ SilType.isFloat($0) }) {
+                let type: LlvmType = inside.count == 2 && inside[0] == .f32 ? .vector(2, .float) : inside[0] == .f32 && end - start <= 4 ? .float : .double
+                parts.append((isSse: true, type: type))
+            } else {
+                parts.append((isSse: false, type: .integer((end - start) * 8)))
+            }
+
             start += 8
         }
 
-        return classes
+        return parts
     }
 
-    /// System V x86-64: each eightbyte of a struct of up to 16 bytes, as the register class it goes in.
-    static fn eightBytes(_ structure: StructType) -> LlvmType {
-        let size = LlvmEmitter.size(structure)
-        let scalars = LlvmEmitter.flatten(structure)
-        var parts: LlvmType[] = []
-        var start = 0
-        while start < size {
-            let end = (start + 8).min(other: size)
-            var inside: SilType[] = []
-            var touches = false
-            for s in scalars {
-                if s.offset >= start && s.offset < end {
-                    inside.append(s.type)
-                }
-
-                if s.offset < end && s.offset + LlvmEmitter.size(s.type) > start {
-                    touches = true
-                }
-            }
-
-            if start > 0 && !touches {
-                break
-            }
-
-            if !inside.isEmpty && inside.allSatisfy({ SilType.isFloat($0) }) {
-                parts.append(inside.count == 2 && inside[0] == .f32 ? .vector(2, .float)
-                    : inside[0] == .f32 && end - start <= 4 ? .float
-                    : .double)
-            } else {
-                parts.append(.integer((end - start) * 8))
-            }
-
-            start += 8
-        }
-
-        return parts.count == 1 ? parts[0] : .structure(parts)
+    /// What System V x86-64 passes a struct of up to 16 bytes as: its eightbytes.
+    static fn eightByteType(_ structure: StructType) -> LlvmType {
+        let parts = LlvmEmitter.eightBytes(structure)
+        return parts.count == 1 ? parts[0].type : .structure(parts.map { $0.type })
     }
 
     /// The C functions the module calls: each declared by its C name, with a

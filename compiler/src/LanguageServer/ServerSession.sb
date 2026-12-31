@@ -112,26 +112,37 @@ final class ServerSession {
     /// module, the types it is in, its own.
     static fn declarations(_ document: LspDocument) -> (path: String, node: SyntaxNode, selection: TextSpan)[] {
         var found: (path: String, node: SyntaxNode, selection: TextSpan)[] = []
-        ServerSession.collect(LanguageServer.membersOfFile(document.file.root), LanguageServer.moduleOf(document) ?? "", &found)
+        let own = LanguageServer.moduleOf(document) ?? ""
+        var modules = [own, CoreLibrary.moduleName]
+        modules.append(contentsOf: Library.importsOf(document.file))
+        ServerSession.collect(LanguageServer.membersOfFile(document.file.root), own, modules, &found)
         return found
     }
 
-    static fn collect(_ members: SyntaxNode[], _ around: String, _ found: inout (path: String, node: SyntaxNode, selection: TextSpan)[]) {
+    /// The type an extension's members are of, as declarations are named:
+    /// 'Outer.Inner' of 'extension Outer.Inner', and 'Box' of 'extension
+    /// Shapes.Box<Int>' where 'Shapes' is one of the modules the file sees.
+    static fn extended(_ outlined: String, _ modules: String[]) -> String {
+        let written = String(outlined.dropFirst("extension ".count).split("<")[0])
+        let named = modules.filter { !$0.isEmpty && written.hasPrefix($0 + ".") }.max(by: { $0.count < $1.count })
+        return named.map { String(written.dropFirst($0.count + 1)) } ?? written
+    }
+
+    static fn collect(_ members: SyntaxNode[], _ around: String, _ modules: String[], _ found: inout (path: String, node: SyntaxNode, selection: TextSpan)[]) {
         for member in members {
             let (outlined, children) = LanguageServer.outlineOf(member)
             if outlined.isEmpty {
                 continue
             }
 
-            // 'extension Shapes.Box<Int>' holds members of 'Box'.
             let isExtension = ExtensionDeclarationSyntax.cast(member) != none
-            let name = isExtension ? DeclaredName(name: outlined, node: member, container: none, around: []).bareName : outlined
+            let name = isExtension ? ServerSession.extended(outlined, modules) : outlined
             let path = around.isEmpty ? name : "\(around).\(name)"
             if !isExtension {
                 found.append((path: path, node: member, selection: LanguageServer.selectionOf(member)))
             }
 
-            ServerSession.collect(children, path, &found)
+            ServerSession.collect(children, path, modules, &found)
         }
     }
 
@@ -141,17 +152,19 @@ final class ServerSession {
     /// as far as it needs to be, which overloads share. With 'modules', a
     /// module's name is one too, once for each package that has it.
     fn places(_ written: String, modules: Bool = false) throws(AskError) -> AskedPlace[] {
-        if let (path, from, to) = ServerSession.position(written) {
+        if let (path, from, to) = try ServerSession.position(written) {
             guard let document = snapshot.documents[LspWorkspace.keyOf(LspWorkspace.uriOf(path))] else {
                 throw AskError(File.exists(path) ? "'\(path)' is no source file of \(shown(root))" : "there is no file '\(path)'")
             }
 
-            let start = document.lines.offsetOf(from)
-            let back = document.lines.positionOf(start)
-            if back.line != from.line || back.character != from.character {
-                throw AskError("'\(path)' has no line \(from.line + 1), column \(from.character + 1)")
+            for end in [from, to] {
+                let back = document.lines.positionOf(document.lines.offsetOf(end))
+                if back.line != end.line || back.character != end.character {
+                    throw AskError("'\(path)' has no line \(end.line + 1), column \(end.character + 1)")
+                }
             }
 
+            let start = document.lines.offsetOf(from)
             return [AskedPlace(document: document, span: TextSpan(from: start, to: document.lines.offsetOf(to).max(other: start)))]
         }
 
@@ -203,26 +216,32 @@ final class ServerSession {
         return all
     }
 
-    /// 'a/b.sb:12:9' or 'a/b.sb:12:9-14:2'; none for a name.
-    static fn position(_ written: String) -> (path: String, from: LspPosition, to: LspPosition)? {
+    /// 'a/b.sb:12:9' or 'a/b.sb:12:9-14:2'; none for a name, and an error
+    /// for what is neither.
+    static fn position(_ written: String) throws(AskError) -> (path: String, from: LspPosition, to: LspPosition)? {
         guard let marker = written.lastIndex(of: ".sb:") else {
             return none
         }
 
         let path = String(written[written.startIndex..<marker]) + ".sb"
         let numbers = String(written.dropFirst(path.count + 1))
+        let wrong = AskError("'\(written)' is no place: it takes a line and a column, both from 1, '\(path):<line>:<column>', or two of them for a selection, '\(path):<line>:<column>-<line>:<column>'")
         let ends = numbers.split("-").map { String($0) }
         var places: LspPosition[] = []
         for end in ends {
             let parts = end.split(":").map { String($0).toInt() ?? 0 }
             if parts.count != 2 || parts[0] < 1 || parts[1] < 1 {
-                return none
+                throw wrong
             }
 
             places.append(LspPosition(parts[0] - 1, parts[1] - 1))
         }
 
-        return places.isEmpty || places.count > 2 ? none : (path: path, from: places[0], to: places[places.count - 1])
+        if places.isEmpty || places.count > 2 {
+            throw wrong
+        }
+
+        return (path: path, from: places[0], to: places[places.count - 1])
     }
 
     /// A place as a request's parameters.

@@ -1,10 +1,11 @@
 module Compiler.CodeGen
 
 // How the builder builds (docs/05 §5.8): the module made in memory through
-// LLVM's C API, of the library sable-llvm (LlvmLibrary.sb). LlvmModule,
-// LlvmInitializer, LlvmBuilder and LlvmDebugBuilder come here; what they keep
-// of a value (its kind and name) and of a block (its label) is theirs, so
-// that what the emitter asks of a value is answered without asking LLVM.
+// LLVM's C API, of the library sable-llvm (LlvmLibrary.sb), and what
+// LlvmModule, LlvmInitializer, LlvmBuilder and LlvmDebugBuilder share; what
+// they keep of a value (its kind and name) and of a block (its label) is
+// theirs, so that what the emitter asks of a value is answered without
+// asking LLVM.
 //
 // - A name is mangled as it is set ("sable." and SymbolNames.mangle).
 // - What is called by its name before it is declared is declared by the call,
@@ -21,7 +22,6 @@ module Compiler.CodeGen
 
 import Compiler.SIL
 import Sable.Collections
-import Sable.Crypto
 import Sable.Interop
 import Sable.IO
 import Sable.Process
@@ -95,7 +95,7 @@ public final class LlvmNative {
     /// The alias scopes' domain, once one is made.
     var domain: LlvmRef = .null
 
-    /// Attributes made, by what the text writes of them, and kinds by name.
+    /// Attributes made, by how LLVM prints them, and kinds by name.
     var attributes: Dictionary<String, LlvmRef> = [:]
     var kinds: Dictionary<String, CUnsignedInt> = [:]
 
@@ -351,7 +351,7 @@ public final class LlvmNative {
             case .Array   => return c.arrayType2(self.type(type.element), U64(type.count))
             case .Vector  => return c.vectorType(self.type(type.element), CUnsignedInt(type.count))
             case .Named => {
-                // Its body is made with it, though the text says it where 'define' is.
+                // Its body is made with it, whether or not 'define' has named it.
                 let name = LlvmNative.unquoted(String(type.spelling.dropFirst(1)))
                 let made = name.withCString { self.c.structCreateNamed(self.context, $0.pointer) }
                 types[type.spelling] = made
@@ -652,6 +652,7 @@ public final class LlvmNative {
             case .AllocationSize(let index)  => c.createEnumAttribute(context, kind("allocsize"), (U64(index) << 32) | 0xFFFFFFFF)
             case .NoCapture                  => c.createEnumAttribute(context, kind("captures"), 0)
             case .Aligned(let bytes)         => c.createEnumAttribute(context, kind("align"), U64(bytes))
+            case .StackAligned(let bytes)    => c.createEnumAttribute(context, kind("alignstack"), U64(bytes))
             case .Dereferenceable(let bytes) => c.createEnumAttribute(context, kind("dereferenceable"), U64(bytes))
             case .ResultPlace(let type)      => c.createTypeAttribute(context, kind("sret"), self.type(type))
             case .ByValue(let type)          => c.createTypeAttribute(context, kind("byval"), self.type(type))
@@ -832,8 +833,7 @@ public final class LlvmNative {
 
     /// LlvmModule.declare.
     fn declare(_ name: String, _ result: LlvmType, _ parameters: LlvmType[], _ variadic: Bool, _ attributes: LlvmAttributes, _ linkage: LlvmLinkage) {
-        // LLVM 23's lifetime markers take the slot alone; it reads the
-        // text's size before it as the same.
+        // LLVM 23's lifetime markers take the slot alone, with no size before it.
         if name.hasPrefix("llvm.lifetime.") && parameters.count == 2 {
             let given = LlvmAttributes(function: attributes.function, result: attributes.result, parameters: attributes.parameters.count == 2 ? [attributes.parameters[1]] : [])
             declare(name, result, [.pointer], variadic, given, linkage)
@@ -900,8 +900,7 @@ public final class LlvmNative {
     }
 
     /// The names the module refers to, as the unit's other units define them,
-    /// are all declared or defined; one that is not stops the compiler, as
-    /// clang would stop at the text.
+    /// are all declared or defined; one that is not stops the compiler.
     fn finish() {
         if !debugBuilder.isNull {
             c.disposeDiBuilder(debugBuilder)
@@ -1112,7 +1111,7 @@ extension LlvmBuilder {
         return all
     }
 
-    /// A value made, with what the text keeps of it.
+    /// A value made, with what is kept of it (LlvmText).
     fn made(_ known: LlvmText, _ built: LlvmRef) -> LlvmValue {
         values.append(known)
         nativeFunction.values.append(built)
@@ -1150,7 +1149,8 @@ extension LlvmBuilder {
         }
     }
 
-    fn startAgainNatively() {
+    /// Forgets the function that is complete, for another.
+    fn startAgain() {
         let f = self.f
         f.values.removeAll(keepingCapacity: true)
         f.values.append(native.nullPointer)
@@ -1170,97 +1170,6 @@ extension LlvmBuilder {
         c.setCurrentDebugLocation2(f.ir, .null)
     }
 
-    fn defineNatively(_ name: String, _ result: LlvmType, _ parameters: (type: LlvmType, name: String)[], _ attributes: LlvmAttributes, _ linkage: LlvmLinkage, _ subprogram: LlvmMetadata?) -> LlvmValue[] {
-        let n = native
-        if f.complete {
-            values.removeAll(keepingCapacity: true)
-            values.append(LlvmText(.pointer, .Written, text: "null"))
-            blocks.removeAll(keepingCapacity: true)
-            runs = 0
-            opened = -1
-            temporaries = 0
-            labels = 0
-            place = none
-            startAgainNatively()
-        }
-
-        let function = n.function(name, n.functionType(result, parameters.map { $0.type }))
-        n.mustNotDefineTwice(function, name)
-        f.function = function
-        f.name = name
-        n.link(function, linkage)
-        n.give(function, attributes, call: false)
-        if n.keepsSignatures {
-            n.signatures[n.key(name)] = LlvmSignature(result: result, parameters: parameters, attributes: attributes)
-        }
-
-        if let node = subprogram {
-            c.setSubprogram(function, n.nodes[node.handle])
-        }
-
-        var given: LlvmValue[] = []
-        for i in 0..<parameters.count {
-            let parameter = c.getParam(function, CUnsignedInt(i))
-            let named = parameters[i].name
-            named.withCString { self.c.setValueName2(parameter, $0.pointer, U64(named.utf8Count)) }
-            given.append(made(LlvmText(parameters[i].type, .Local, text: named), parameter))
-        }
-
-        return given
-    }
-
-    fn completeNatively(_ attributes: LlvmAttribute[], _ inComdat: Bool) {
-        let n = native
-        let f = self.f
-        for attribute in attributes {
-            n.add(f.function, .truncating(-1), attribute, false)
-        }
-
-        if inComdat {
-            n.ownComdat(f.function, f.name)
-        }
-
-        for block in f.ending {
-            c.moveBasicBlockAfter(block, c.getLastBasicBlock(f.function))
-        }
-
-        if !f.marker.isNull {
-            c.instructionEraseFromParent(f.marker)
-        }
-
-        var lifetimes = LlvmNativeLifetimes(n, f)
-        lifetimes.mark()
-        f.complete = true
-    }
-
-    /// Builds what empties a slot in a block of its own, at no place, to be
-    /// copied where the slot's life starts (LlvmNativeLifetimes).
-    fn atStartNatively(_ slot: LlvmValue, _ body: () -> ()) {
-        let n = native
-        let f = self.f
-        // In the function, as LLVM's builder asks a block's module for the
-        // data layout; the marking passes over it, and deletes it.
-        let scratch = c.createBasicBlockInContext(n.context, n.unnamed)
-        c.appendExistingBasicBlock(f.function, scratch)
-        let back = c.getInsertBlock(f.ir)
-        let building = f.building
-        c.positionBuilderAtEnd(f.ir, scratch)
-        c.setCurrentDebugLocation2(f.ir, .null)
-        f.building = f.ir
-        body()
-        f.building = building
-        if !back.isNull {
-            c.positionBuilderAtEnd(f.ir, back)
-        }
-
-        c.setCurrentDebugLocation2(f.ir, f.location)
-        if let earlier = f.cleared[nativeRef(slot).address] {
-            c.deleteBasicBlock(earlier)
-        }
-
-        f.cleared[nativeRef(slot).address] = scratch
-    }
-
     /// LLVM's block of a handle, made the first time it is asked for
     /// (LLVMCreateBasicBlockInContext).
     fn nativeBlock(_ block: LlvmBlock) -> LlvmRef {
@@ -1277,36 +1186,6 @@ extension LlvmBuilder {
         return f.blocks[block.handle]
     }
 
-    fn placeNatively(_ block: LlvmBlock) {
-        let f = self.f
-        let made = nativeBlock(block)
-        c.appendExistingBasicBlock(f.function, made)
-        f.last.append(made)
-        if runs != 1 {
-            return
-        }
-
-        // What stands for the entry's own code, before which the slots go,
-        // with what was built there before the entry was placed.
-        c.positionBuilderAtEnd(f.prelude, made)
-        if f.early.isNull {
-            f.marker = c.buildFreeze(f.prelude, c.getPoison(native.i1), native.unnamed)
-        } else {
-            var moved = c.getFirstInstruction(f.early)
-            while !moved.isNull {
-                let next = c.getNextInstruction(moved)
-                c.instructionRemoveFromParent(moved)
-                c.insertIntoBuilderWithName(f.prelude, moved, c.getValueName2(moved, native.words))
-                moved = next
-            }
-
-            c.deleteBasicBlock(f.early)
-            f.early = .null
-        }
-
-        c.positionBuilderBefore(f.prelude, f.marker)
-    }
-
     /// Where the function starts, though its entry is not placed yet: a
     /// block of its own, whose code goes to the entry when it is placed.
     fn nativeEntry() {
@@ -1321,92 +1200,6 @@ extension LlvmBuilder {
         c.positionBuilderAtEnd(f.prelude, f.early)
         f.marker = c.buildFreeze(f.prelude, c.getPoison(n.i1), n.unnamed)
         c.positionBuilderBefore(f.prelude, f.marker)
-    }
-
-    fn openNatively(_ run: Int) {
-        c.positionBuilderAtEnd(f.ir, f.last[run])
-    }
-
-    fn startNatively(_ block: LlvmBlock) {
-        let f = self.f
-        let made = nativeBlock(block)
-        if ending {
-            // In the function, as LLVM's builder asks a block's module for
-            // the data layout; moved to its end when it is complete.
-            c.appendExistingBasicBlock(f.function, made)
-            if f.writing < 0 {
-                f.ending.append(made)
-            } else {
-                f.nested[f.writing].append(made)
-            }
-        } else {
-            c.insertExistingBasicBlockAfterInsertBlock(f.ir, made)
-            if opened >= 0 {
-                f.last[opened] = made
-            }
-        }
-
-        c.positionBuilderAtEnd(f.ir, made)
-    }
-
-    fn hereNatively(_ block: LlvmBlock) {
-        let f = self.f
-        while f.blocks.count <= block.handle {
-            f.blocks.append(.null)
-        }
-
-        f.blocks[block.handle] = c.getInsertBlock(f.ir)
-    }
-
-    fn atEndNatively(_ block: LlvmBlock, _ placed: Bool, _ body: () -> ()) {
-        let f = self.f
-        let back = c.getInsertBlock(f.ir)
-        let location = f.location
-        let current = self.current
-        let writing = f.writing
-        let inside = ending
-        ending = true
-        if inside {
-            f.nested.append([])
-            f.writing = f.nested.count - 1
-        } else {
-            f.writing = -1
-        }
-
-        if !placed {
-            setLocation(.null)
-        }
-
-        let wasOpened = inOpened
-        start(block)
-        body()
-        inOpened = wasOpened
-        c.positionBuilderAtEnd(f.ir, back)
-        setLocation(location)
-        self.current = current
-        f.writing = writing
-        if inside {
-            return
-        }
-
-        ending = false
-        for blocks in f.nested {
-            f.ending.append(contentsOf: blocks)
-        }
-
-        f.nested.removeAll()
-    }
-
-    /// Builds what 'body' does where the function starts, at no place.
-    fn atEntryNatively<T>(_ body: () -> T) -> T {
-        let f = self.f
-        nativeEntry()
-
-        let building = f.building
-        f.building = f.prelude
-        let made = body()
-        f.building = building
-        return made
     }
 
     /// The place in the source of what is built from here (LLVMSetCurrentDebugLocation2).
@@ -1430,37 +1223,12 @@ extension LlvmBuilder {
 
     // ---- Constants -----------------------------------------------------------
 
-    fn writtenNatively(_ type: LlvmType, _ text: String, _ built: LlvmRef) -> LlvmValue => made(LlvmText(type, .Written, text: text), built)
+    fn written(_ type: LlvmType, _ text: String, _ built: LlvmRef) -> LlvmValue => made(LlvmText(type, .Written, text: text), built)
 
     /// A constant as an i64: an address's (LLVMConstPtrToInt).
     fn nativeNumber(_ value: LlvmValue) -> LlvmRef => values[value.handle].type.kind == .Pointer ? c.constPtrToInt(nativeRef(value), native.i64) : nativeRef(value)
 
     // ---- Instructions --------------------------------------------------------
-
-    fn binaryNatively(_ operation: LlvmBinary, _ left: LlvmValue, _ right: LlvmValue, _ wraps: LlvmWrap, _ reassociates: Bool, _ name: LlvmName) -> LlvmValue {
-        let c = self.c
-        let b = f.building
-        let l = nativeRef(left)
-        let r = nativeRef(right)
-        let code = LlvmBuilder.opcode(operation)
-        let made = nativeNamed(values[left.handle].type, name) { c.buildBinOp(b, code, l, r, $0) }
-        let instruction = nativeRef(made)
-        if c.isAInstruction(instruction).isNull {
-            return made
-        }
-
-        if reassociates {
-            c.setFastMathFlags(instruction, 1)
-        } else if wraps == .NoSigned || wraps == .Never {
-            c.setNsw(instruction, 1)
-        }
-
-        if !reassociates && (wraps == .NoUnsigned || wraps == .Never) {
-            c.setNuw(instruction, 1)
-        }
-
-        return made
-    }
 
     /// LLVMOpcode.
     static fn opcode(_ operation: LlvmBinary) -> CInt => match operation {
@@ -1569,11 +1337,10 @@ extension LlvmBuilder {
         native.attach(instruction, facts)
     }
 
-    /// A part of an aggregate, a step at a time (LLVMBuildExtractValue).
     /// A phi (LLVMBuildPhi). One whose values come later, first in a block
     /// placed and opened (not one started by name), has no place in the
     /// source (LLVMInstructionSetDebugLoc).
-    fn phiNatively(_ n: LlvmNative, _ type: LlvmType, _ name: LlvmName, later: Bool) -> LlvmValue {
+    fn newPhi(_ n: LlvmNative, _ type: LlvmType, _ name: LlvmName, later: Bool) -> LlvmValue {
         let (b, c, phiType) = (f.building, self.c, n.type(type))
         let first = later && inOpened && f.building.address == f.ir.address && onlyPhis(c.getInsertBlock(b))
         let made = nativeNamed(type, name) { c.buildPhi(b, phiType, $0) }
@@ -1609,22 +1376,6 @@ extension LlvmBuilder {
     /// its depth for what is taken out, 'i' for what is put back.
     fn nativeStep(_ final: String, _ kind: String, _ depth: Int, _ build: (RawPtr<CChar>) -> LlvmRef) -> LlvmRef => "\(final).\(kind)\(depth)".withCString { build($0.pointer) }
 
-    /// A part of a part, a step at a time (LLVMBuildExtractValue).
-    fn nativePart(_ aggregate: LlvmRef, _ path: Int[], _ type: LlvmType, _ name: LlvmName) -> LlvmValue {
-        let c = self.c
-        let b = f.building
-        let final = nativeName(name)
-        var at = aggregate
-        for i in 0..<path.count - 1 {
-            let (from, index) = (at, CUnsignedInt(path[i]))
-            at = nativeStep(final, "e", i + 1) { c.buildExtractValue(b, from, index, $0) }
-        }
-
-        let whole = at
-        let index = CUnsignedInt(path[path.count - 1])
-        return nativeNamed(type, name) { c.buildExtractValue(b, whole, index, $0) }
-    }
-
     /// The part at 'path[from]' of the aggregate, of depth 'from', with
     /// its part at the rest of the path replaced: each step taken out,
     /// replaced and put back (LLVMBuildExtractValue, LLVMBuildInsertValue).
@@ -1637,7 +1388,7 @@ extension LlvmBuilder {
         return nativeStep(final, "i", from + 1) { c.buildInsertValue(b, inner, replaced, next, $0) }
     }
 
-    fn callNatively(_ callee: LlvmRef, _ type: LlvmRef, _ result: LlvmType, _ arguments: LlvmValue[], _ tail: Bool, _ attributes: LlvmAttributes?, _ facts: LlvmFact[], _ name: LlvmName) -> LlvmValue {
+    fn calling(_ callee: LlvmRef, _ type: LlvmRef, _ result: LlvmType, _ arguments: LlvmValue[], _ tail: Bool, _ attributes: LlvmAttributes?, _ facts: LlvmFact[], _ name: LlvmName) -> LlvmValue {
         let n = native
         let c = self.c
         let b = f.building
@@ -1662,35 +1413,6 @@ extension LlvmBuilder {
 
         n.attach(call, facts)
         return made
-    }
-
-    fn declareVariableNatively(_ variable: LlvmMetadata, _ slot: LlvmValue, _ steps: LlvmDebugStep[], _ place: LlvmMetadata?) {
-        let n = native
-        var operations: U64[] = []
-        for step in steps {
-            match step {
-                case .Dereference => operations.append(0x06)
-                case .Offset(let bytes) => {
-                    operations.append(0x23)
-                    operations.append(U64(bytes))
-                }
-            }
-        }
-
-        unsafe {
-            for i in 0..<operations.count {
-                n.words.store(operations[i], at: i)
-            }
-        }
-
-        let builder = n.debugging()
-        let expression = c.diBuilderCreateExpression(builder, n.words, U64(operations.count))
-        // Where the function starts, after the slots made so far.
-        if f.building.address == f.prelude.address {
-            _ = c.diBuilderInsertDeclareRecordBefore(builder, nativeRef(slot), n.nodes[variable.handle], expression, n.node(of: place), f.marker)
-        } else {
-            _ = c.diBuilderInsertDeclareRecordAtEnd(builder, nativeRef(slot), n.nodes[variable.handle], expression, n.node(of: place), c.getInsertBlock(f.building))
-        }
     }
 }
 
@@ -1767,48 +1489,6 @@ extension LlvmInitializer {
         }
     }
 
-    /// Its parts are all there (LLVMConstStructInContext, LLVMConstNamedStruct,
-    /// LLVMConstArray2, LLVMConstVector).
-    fn nativeClose() {
-        let n = native
-        let c = n.c
-        let type = types.removeLast()
-        let count = counts.removeLast()
-        if count != (type.kind == .Array ? type.count : type.parts.count) {
-            fatalError("\(count) parts of a \(type.spelling)")
-        }
-
-        let parts = nativeParts.removeLast()
-        // An empty array is what LLVM reads the text's '[]' as: poison.
-        let made = match type.kind {
-            case .Array where parts.isEmpty => c.getPoison(n.type(type))
-            case .Array                     => c.constArray2(n.type(type.element), n.list(parts), U64(parts.count))
-            case .Vector                    => c.constVector(n.list(parts), CUnsignedInt(parts.count))
-            case .Named                     => c.constNamedStruct(n.type(type), n.list(parts), CUnsignedInt(parts.count))
-            default                         => c.constStructInContext(n.context, n.list(parts), CUnsignedInt(parts.count), type.kind == .Packed ? 1 : 0)
-        }
-
-        nativePut(made)
-    }
-
-    /// How far from this part a function or a variable is (LLVMConstSub,
-    /// LLVMConstPtrToInt, LLVMConstInBoundsGEP2).
-    fn nativeDistance(_ name: String) {
-        _ = nativeNext()
-        nativePut(distance(name))
-    }
-
-    /// What 'address' and 'function' give.
-    fn nativeAddress(_ name: String) {
-        _ = nativeNext()
-        let n = native
-        match n.placing(self.name, vtable: counts.count > 1) {
-            case .None => nativePut(n.global(name))
-            case .Data => nativePut(n.c.constIntToPtr(distance(name), n.pointer))
-            case .Code => nativePut(n.c.constIntToPtr(distance(n.reached(name)), n.pointer))
-        }
-    }
-
     /// How far a function or a variable is from the part begun last.
     fn distance(_ name: String) -> LlvmRef {
         let n = native
@@ -1820,132 +1500,6 @@ extension LlvmInitializer {
 
         let here = c.constInBoundsGep2(n.type(type!), nativeGlobal, n.list(indices), CUnsignedInt(indices.count))
         return c.constSub(c.constPtrToInt(n.global(name), n.i64), c.constPtrToInt(here, n.i64))
-    }
-
-    /// The text's bytes, and a NUL after them where it is 'terminated'
-    /// (LLVMConstStringInContext2).
-    fn nativeString(_ text: String, _ terminated: Bool) {
-        _ = nativeNext()
-        let n = native
-        let bytes = text.utf8Bytes()
-        let made = bytes.withPointer { n.c.constStringInContext2(n.context, $0.cast(to: CChar.self), U64(bytes.count), terminated ? 0 : 1) }
-        nativePut(made)
-    }
-}
-
-// ---- LlvmDebugBuilder over the API ---------------------------------------------
-
-extension LlvmDebugBuilder {
-    fn nativeFile(_ n: LlvmNative, _ name: String, _ directory: String, _ source: String?) -> LlvmMetadata {
-        guard let text = source else {
-            let made = name.withCString { file in
-                directory.withCString { folder in n.c.diBuilderCreateFile(n.debugging(), file.pointer, U64(name.utf8Count), folder.pointer, U64(directory.utf8Count)) }
-            }
-
-            return n.handle(made)
-        }
-
-        // The C API takes a source only with a checksum, which it always
-        // writes: the text's MD5 (LLVMChecksumKind's CSK_MD5, 0), as clang
-        // gives a C file's. An empty checksum makes a node LLVM's printer
-        // cannot print.
-        let checksum = "\(Insecure.Md5.hash(utf8: text))"
-        let made = name.withCString { file in
-            directory.withCString { folder in
-                checksum.withCString { sum in
-                    text.withCString { said in
-                        n.c.diBuilderCreateFileWithChecksum(n.debugging(), file.pointer, UInt(name.utf8Count), folder.pointer, UInt(directory.utf8Count), 0, sum.pointer, UInt(checksum.utf8Count), said.pointer, UInt(text.utf8Count))
-                    }
-                }
-            }
-        }
-
-        return n.handle(made)
-    }
-
-    fn nativeCompileUnit(_ n: LlvmNative, _ file: LlvmMetadata, _ producer: String, _ optimized: Bool) -> LlvmMetadata {
-        let made = producer.withCString { said in
-            n.c.diBuilderCreateCompileUnit(n.debugging(), 1, n.nodes[file.handle], said.pointer, U64(producer.utf8Count), optimized ? 1 : 0, n.unnamed, 0, 0, n.unnamed, 0, 1, 0, 1, 0, n.unnamed, 0, n.unnamed, 0)
-        }
-
-        return n.handle(made)
-    }
-
-    fn nativeFunction(_ n: LlvmNative, _ name: String, _ linkageName: String?, _ file: LlvmMetadata, _ line: Int, _ type: LlvmMetadata, _ scopeLine: Int, _ artificial: Bool, _ target: String?) -> LlvmMetadata {
-        let linked = linkageName ?? ""
-        let made = name.withCString { named in
-            linked.withCString { link in
-                if let forwarded = target {
-                    return forwarded.withCString { to in
-                        n.c.sableDIBuilderCreateTrampoline(n.debugging(), n.nodes[file.handle], named.pointer, U64(name.utf8Count), link.pointer, U64(linked.utf8Count), n.nodes[file.handle], CUnsignedInt(line), n.nodes[type.handle], 0, 1, CUnsignedInt(scopeLine), artificial ? 64 : 0, 0, to.pointer, U64(forwarded.utf8Count))
-                    }
-                }
-
-                return n.c.diBuilderCreateFunction(n.debugging(), n.nodes[file.handle], named.pointer, U64(name.utf8Count), link.pointer, U64(linked.utf8Count), n.nodes[file.handle], CUnsignedInt(line), n.nodes[type.handle], 0, 1, CUnsignedInt(scopeLine), artificial ? 64 : 0, 0)
-            }
-        }
-
-        return n.handle(made)
-    }
-
-    fn nativeGlobalVariable(_ n: LlvmNative, _ name: String, _ linkageName: String, _ scope: LlvmMetadata, _ file: LlvmMetadata, _ line: Int, _ type: LlvmMetadata, _ local: Bool) -> LlvmMetadata {
-        let builder = n.debugging()
-        let expression = n.c.diBuilderCreateExpression(builder, n.words, 0)
-        let made = name.withCString { named in
-            linkageName.withCString { linked in
-                n.c.diBuilderCreateGlobalVariableExpression(builder, n.nodes[scope.handle], named.pointer, U64(name.utf8Count), linked.pointer, U64(linkageName.utf8Count), n.nodes[file.handle], CUnsignedInt(line), n.nodes[type.handle], local ? 1 : 0, expression, .null, 0)
-            }
-        }
-
-        return n.handle(made)
-    }
-
-    fn nativeVariable(_ n: LlvmNative, _ name: String, _ argument: Int, _ scope: LlvmMetadata, _ file: LlvmMetadata, _ line: Int, _ type: LlvmMetadata, _ artificial: Bool) -> LlvmMetadata {
-        let builder = n.debugging()
-        let flags: CInt = artificial ? 64 : 0
-        let made = name.withCString { named in
-            if argument > 0 {
-                return n.c.diBuilderCreateParameterVariable(builder, n.nodes[scope.handle], named.pointer, U64(name.utf8Count), CUnsignedInt(argument), n.nodes[file.handle], CUnsignedInt(line), n.nodes[type.handle], 0, flags)
-            }
-
-            return n.c.diBuilderCreateAutoVariable(builder, n.nodes[scope.handle], named.pointer, U64(name.utf8Count), n.nodes[file.handle], CUnsignedInt(line), n.nodes[type.handle], 0, flags, 0)
-        }
-
-        return n.handle(made)
-    }
-
-    /// DW_ATE's numbers.
-    static fn encoding(_ encoding: LlvmDwarfEncoding) -> CUnsignedInt => match encoding {
-        case .Boolean      => 0x02
-        case .Float        => 0x04
-        case .Signed       => 0x05
-        case .SignedChar   => 0x06
-        case .Unsigned     => 0x07
-        case .UnsignedChar => 0x08
-        case .Utf          => 0x10
-    }
-
-    fn nativeNamed(_ n: LlvmNative, _ name: String, _ make: (RawPtr<CChar>, U64) -> LlvmRef) -> LlvmMetadata => n.handle(name.withCString { make($0.pointer, U64(name.utf8Count)) })
-
-    /// The node made as the reserved one, if there is one: what referred to
-    /// that refers to it (LLVMMetadataReplaceAllUsesWith).
-    fn nativeMade(_ n: LlvmNative, _ made: LlvmMetadata, _ reserved: LlvmMetadata?) -> LlvmMetadata {
-        guard let into = reserved else {
-            return made
-        }
-
-        n.c.metadataReplaceAllUsesWith(n.nodes[into.handle], n.nodes[made.handle])
-        n.nodes[into.handle] = n.nodes[made.handle]
-        return into
-    }
-
-    fn nativeList(_ n: LlvmNative, _ nodes: LlvmMetadata[]) -> LlvmRef[] => nodes.map { n.nodes[$0.handle] }
-
-    /// A flag of the module's: LLVMAddModuleFlag has no 'Max', so the node
-    /// is made as IR spells it (LLVMAddNamedMetadataOperand).
-    fn nativeFlag(_ n: LlvmNative, _ behavior: LlvmFlagBehavior, _ key: String, _ value: Int) {
-        let flag = n.node([n.constant(n.i32, behavior == .Warning ? 2 : 7), n.text(key), n.constant(n.i32, value)])
-        "llvm.module.flags".withCString { n.c.addNamedMetadataOperand(n.llvmModule, $0.pointer, n.c.metadataAsValue(n.context, flag)) }
     }
 }
 

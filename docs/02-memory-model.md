@@ -994,6 +994,9 @@ Consequences, all of them inherited from Goose:
   `memcpy`'d, written to disk, or sent over a socket as-is. For the same
   reason it is never `@noncopy`, nor holds a `@noncopy` value (S3058): its
   bytes copied would be a second one.
+- **A field is what the block has a form for** (S3084): a number, a `Bool`, a
+  `Char`, a `@flags` enum, another such struct, `T[]` or `T[..k]` of those, or
+  a relative reference to such a struct. `F32[2]` is written `F32[..2]`.
 
 ### Relative references
 

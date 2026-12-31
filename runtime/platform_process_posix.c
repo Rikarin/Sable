@@ -878,9 +878,12 @@ static void parent_wait(int64_t id) {
     pthread_sigmask(SIG_SETMASK, &all, NULL);
     // A child is given another parent the moment its own has ended. One that
     // is no child of it, started by a shell in between or having lost it
-    // already, asks whether there is such a process.
+    // already, asks whether there is such a process: one that has ended is
+    // still there for 'kill' until its own parent asks after it, so its mark
+    // is looked at too, where the system gives one.
     bool child = getppid() == (pid_t)id;
-    while (child ? getppid() == (pid_t)id : kill((pid_t)id, 0) == 0 || errno == EPERM) {
+    int64_t mark = child ? -2 : process_mark(id);
+    while (child ? getppid() == (pid_t)id : (kill((pid_t)id, 0) == 0 || errno == EPERM) && (mark == -2 || process_mark(id) == mark)) {
         struct timespec pause = { .tv_nsec = 250 * 1000 * 1000 };
         nanosleep(&pause, NULL);
     }

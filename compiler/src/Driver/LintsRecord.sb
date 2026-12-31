@@ -19,13 +19,17 @@ import Sable.Text
 struct LintsRecord {
     /// Format version: bump when what is kept, or how it is keyed, changes
     /// meaning.
-    static var version: String => "sable-lints-3"
+    static var version: String => "sable-lints-4"
 
     let path: String
 
     /// What everything kept depends on: the compiler, the levels, how the
-    /// files are parsed, and what every file of the program declares.
+    /// files are parsed.
     let key: String
+
+    /// What every file of the program declares, and which files an edit of
+    /// that reaches.
+    let names: DeclaredNames
 
     /// Each file's text, by its path, and those that are linted.
     let texts: Dictionary<String, String>
@@ -56,16 +60,12 @@ struct LintsRecord {
     }
 
     /// The record of the lints of 'program' under 'settings', at 'path';
-    /// 'front', what its files declare.
-    init(_ path: String, _ program: LintProgram, _ settings: String, front: String) {
+    /// 'names', what its files declare.
+    init(_ path: String, _ program: LintProgram, _ settings: String, _ names: DeclaredNames) {
         self.path = path
-        key = IncrementalBuild.hash("\(LintsRecord.version)\n\(IncrementalBuild.toolchain)\n\(settings)\n\(front)")
-        var texts: Dictionary<String, String> = [:]
-        for tree in program.files {
-            texts[tree.path] = IncrementalBuild.hash(tree.text)
-        }
-
-        self.texts = texts
+        self.names = names
+        key = IncrementalBuild.hash("\(LintsRecord.version)\n\(IncrementalBuild.toolchain)\n\(settings)\n\(names.key)")
+        texts = names.texts
         linted = Set(program.linted.map { $0.path })
         deriving = Set(program.files.filter({ BodiesRecord.derives($0) }).map { $0.path })
         elsewhere = IncrementalBuild.hash(program.elsewhere.map({ "\($0.path)\n\(IncrementalBuild.hash($0.text))" }).joined(separator: "\n"))
@@ -78,14 +78,25 @@ struct LintsRecord {
             return KeptLints(known)
         }
 
-        guard let fields = try? Json.decode(Dictionary<String, String[]>.self, from: text), fields[""] == [key] else {
+        guard let fields = try? Json.decode(Dictionary<String, String[]>.self, from: text), let of = fields[""], of.count == 2, of[0] == key else {
             return KeptLints(known)
+        }
+
+        // Where something is declared otherwise, the files that may use it
+        // are as if they were edited.
+        var reached = Set<String>()
+        if of[1] != names.front {
+            guard let found = names.reached(since: of[1]) else {
+                return KeptLints(known)
+            }
+
+            reached = found.files
         }
 
         // Each file as it read, and whether a class derives in it.
         let read = fields[LintsRecord.textsOf] ?? []
         let paths = (0..<read.count / 3).map { read[$0 * 3] }
-        var changed = Set<String>()
+        var changed = reached
         var isKnown = fields[LintsRecord.elsewhereOf] == [elsewhere]
         for (i, file) in paths.enumerated() where texts[file] != read[i * 3 + 1] {
             changed.insert(file)
@@ -108,6 +119,11 @@ struct LintsRecord {
             }
 
             if file.hasSuffix(LintsRecord.membersOf) {
+                // What is settled of a member goes by what is declared too.
+                if reached.contains(file.slice(from: 0, to: file.count - LintsRecord.membersOf.count)) {
+                    continue
+                }
+
                 var settled: Dictionary<String, String> = [:]
                 for i in 0..<written.count / 2 {
                     settled[written[i * 2]] = written[i * 2 + 1]
@@ -117,7 +133,7 @@ struct LintsRecord {
                 continue
             }
 
-            if linted.contains(file), let hash = texts[file], written.first == hash, let found = LintsRecord.lints(written) {
+            if linted.contains(file), !reached.contains(file), let hash = texts[file], written.first == hash, let found = LintsRecord.lints(written) {
                 known[file] = found
             }
         }
@@ -137,7 +153,7 @@ struct LintsRecord {
 
     /// Keeps what was read and what the run found besides.
     fn write(_ kept: KeptLints) {
-        var record = ["": [key]]
+        var record = ["": [key, names.front]]
         let paths = texts.keys.sorted()
         record[LintsRecord.elsewhereOf] = [elsewhere]
         record[LintsRecord.textsOf] = paths.flatMap { [$0, texts[$0]!, deriving.contains($0) ? "derives" : ""] }

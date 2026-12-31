@@ -324,7 +324,12 @@ extension Binder {
         let suppressed = diagnosticBag.suppressedErrors
         let result = bindExpression(syntax)
         if !isOpenCall(syntax) {
-            return result
+            // '[Call.made()]' waits as its element does (#6686).
+            guard diagnosticBag.count != reported || diagnosticBag.suppressedErrors != suppressed, holdsOpenCall(syntax) else {
+                return result
+            }
+
+            openCalls.insert(Binder.unparenthesized(syntax).node)
         }
 
         narrowed = known
@@ -336,7 +341,28 @@ extension Binder {
         diagnosticBag.takeBack(to: reported)
         diagnosticBag.suppressedErrors = suppressed
         speculated.insert(syntax.node)
-        return result
+        return TypeSubstitution.containsError(result.type) ? result : BoundError(syntax.node, [result])
+    }
+
+    /// Whether a literal of an array, a dictionary or a tuple holds, at any
+    /// depth, a generic call that waits for its place to say what it gives.
+    fn holdsOpenCall(_ syntax: ExpressionSyntax) -> Bool {
+        fn waits(_ part: ExpressionSyntax) -> Bool => isOpenCall(part) || holdsOpenCall(part)
+
+        let node = Binder.unparenthesized(syntax).node
+        if let array = ArrayExpressionSyntax.cast(node) {
+            return array.elements.contains(where: { waits($0) })
+        }
+
+        if let dictionary = DictionaryExpressionSyntax.cast(node) {
+            return dictionary.entries.contains(where: { waits($0.key) || waits($0.value) })
+        }
+
+        if let tuple = TupleExpressionSyntax.cast(node) {
+            return tuple.elements.contains(where: { waits($0.expression) })
+        }
+
+        return false
     }
 
     /// Whether an argument is a call of a generic function whose own

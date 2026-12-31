@@ -183,6 +183,14 @@ extension TypeBinder {
         return type.componentTypes.contains(where: { TypeBinder.mayBeRefused($0) })
     }
 
+    /// Whether a type given to a declaration may make a union of its that is
+    /// refused. An integer or a tuple, which most are given, is asked about
+    /// but of the standard library's, which writes no '@flags' enum and no
+    /// tuple with labels in a union.
+    private fn asks(_ given: TypeSymbol, of declaration: Symbol) -> Bool {
+        return TypeBinder.mayBeRefused(given) || TypeBinder.mayBeAlike(given) && !CoreLibrary.isStandardLibrary(Visibility.moduleOf(declaration)?.name)
+    }
+
     /// ... or may where another member is one of those: an integer beside a
     /// '@flags' enum, a tuple beside one with labels.
     static fn mayBeAlike(_ type: TypeSymbol) -> Bool {
@@ -226,10 +234,8 @@ extension TypeBinder {
     /// with one of them open, or of members kept alike, or one of a generic
     /// type it gives them to.
     public fn checkUnions(_ declaration: Symbol, _ given: TypeSubstitution, _ span: TextSpan, _ context: Symbol?, _ at: SyntaxNode? = none) {
-        // An integer or a tuple is given to most: only what a function or an
-        // alias writes itself is asked for one.
-        let follows = given.parameters.contains(where: { given.lookup($0).map({ TypeBinder.mayBeRefused($0) }) ?? false })
-        if !follows && (declaration is NamedTypeSymbol || compilation.isTakenFromInterface(declaration) || !given.parameters.contains(where: { given.lookup($0).map({ TypeBinder.mayBeAlike($0) }) ?? false })) {
+        let follows = given.parameters.contains(where: { given.lookup($0).map({ asks($0, of: declaration) }) ?? false })
+        if !follows {
             return
         }
 
@@ -273,7 +279,7 @@ extension TypeBinder {
         }
 
         for type in uses.types {
-            guard let made = given.apply(type) as? NamedTypeSymbol, made.typeArguments.contains(where: { TypeBinder.mayBeRefused($0) }) else {
+            guard let made = given.apply(type) as? NamedTypeSymbol, made.typeArguments.contains(where: { asks($0, of: made) }) else {
                 continue
             }
 
@@ -390,7 +396,7 @@ extension TypeBinder {
         }
 
         for each in next {
-            guard each.given.parameters.contains(where: { TypeBinder.mayBeRefused(each.given.lookup($0)!) }) else {
+            guard each.given.parameters.contains(where: { asks(each.given.lookup($0)!, of: each.declaration) }) else {
                 continue
             }
 
@@ -567,7 +573,9 @@ extension Binder {
     /// them, but for a member of an extension's. In a default value put in at
     /// a call, it is the call that gives them; a field's is the type's own.
     fn checkUnions(_ member: Symbol, _ given: TypeSubstitution, _ written: SyntaxNode) {
-        if diagnosticBag.isSuppressed || defaultsBeingBound.contains(where: { FieldDeclarationSyntax.cast($0.key) != none }) {
+        // The first is the declaration this binds itself, or its origin does.
+        let itself = (defaultOrigin ?? self).bindsDeclaredDefault ? 1 : 0
+        if diagnosticBag.isSuppressed || defaultsBeingBound.dropFirst(itself).contains(where: { FieldDeclarationSyntax.cast($0.key) != none }) {
             return
         }
 
@@ -589,7 +597,27 @@ extension Binder {
 /// a type parameter in it, for its symbols to say (LibrarySymbols): told by
 /// the names they write, so some that do not are among them, and cost a
 /// look at their source.
-enum UnionArguments {
+public enum UnionArguments {
+    /// Whether a file writes a union with a type parameter in it: without one
+    /// in the program, what the body of a generic function does says nothing of
+    /// what calls it.
+    public static fn areWritten(in file: SourceFile) -> Bool {
+        var before: U8 = 0
+        var isLone = false
+        for unit in file.text.utf8 {
+            // '|', and not '||'.
+            if isLone && unit != 124 {
+                let parameters = UnionArguments.parameters(file.root)
+                return UnionArguments.members(file.root).contains(where: { UnionArguments.writesUnion($0.node, parameters) })
+            }
+
+            isLone = unit == 124 && before != 124
+            before = unit
+        }
+
+        return false
+    }
+
     /// The members, by their declarations, of the files.
     static fn asking(_ compilation: Compilation, _ files: SourceFile[]) -> Set<SyntaxNode> {
         var names = Set<String>()

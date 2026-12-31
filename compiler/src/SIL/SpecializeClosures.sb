@@ -74,9 +74,13 @@ public final class SpecializeClosures: SilPass {
         }
     }
 
-    static fn runFunction(_ function: SilFunction, _ silModule: SilModule) {
+    /// Gives how many instructions were gone through for the uses of what
+    /// they take, of the function and of those it calls: what a test bounds
+    /// the pass's work by (#2346).
+    @discardable
+    static fn runFunction(_ function: SilFunction, _ silModule: SilModule) -> Int {
         if function.blocks.isEmpty || function.isUnspecialized {
-            return
+            return 0
         }
 
         var changed = false
@@ -89,12 +93,16 @@ public final class SpecializeClosures: SilPass {
             }
         }
 
+        let uses = UsesOnce(function)
+        let unboxing = BlockEdits(function)
         for closure in closures {
-            if SpecializeClosures.unboxConversion(function, silModule, closure) {
+            if SpecializeClosures.unboxConversion(uses, silModule, closure, unboxing) {
                 changed = true
             }
         }
 
+        var work = uses.isFound ? ClosureTracers.size(function) : 0
+        unboxing.make()
         let tracers = ClosureTracers()
         for call in SpecializeClosures.callsOf(function) {
             if SpecializeClosures.specializeCall(function, silModule, call, none, tracers, ClosureCopies()) {
@@ -102,9 +110,13 @@ public final class SpecializeClosures: SilPass {
             }
         }
 
+        work += tracers.work
+        BlockEdits(function, before: tracers.references).make()
         if changed {
             Simplify().run(function)
         }
+
+        return work
     }
 
     /// The function's 'apply's and 'try_apply's, in order.
@@ -135,14 +147,15 @@ public final class SpecializeClosures: SilPass {
 
     /// A conversion thunk's closure, whose box holds a closure with no
     /// context and is used for nothing else, made a closure of the thunk
-    /// specialized for that code, with no context.
-    static fn unboxConversion(_ function: SilFunction, _ silModule: SilModule, _ closure: PartialApplyInst) -> Bool {
+    /// specialized for that code, with no context. The uses are kept up to
+    /// date, and the blocks changed by 'edits' once every closure was seen.
+    static fn unboxConversion(_ found: UsesOnce, _ silModule: SilModule, _ closure: PartialApplyInst, _ edits: BlockEdits) -> Bool {
         guard let thunkRef = closure.function as? FunctionRefInst, let context = closure.context, let box = context as? AllocRefInst,
             thunkRef.function.hasPrefix("$convert$"), let thunk = silModule.find(thunkRef.function), !thunk.blocks.isEmpty else {
             return false
         }
 
-        let uses = Uses(function)
+        let uses = found.get()
         let held = uses.of(box)
         if held.count != 2 || !held.contains(where: { $0 === closure }) {
             return false
@@ -180,16 +193,14 @@ public final class SpecializeClosures: SilPass {
 
         let specialized = silModule.find(name)!
         let block = closure.block!
-        let at = SilEdit.indexOf(block.instructions, closure)
         let reference = SilEdit.placed(FunctionRefInst(specialized.name, specialized.type), block, closure.location)
         let replacement = SilEdit.placed(PartialApplyInst(reference, none, closure.thickType), block, closure.location)
-        block.instructions[at] = replacement
-        block.instructions.insert(reference, at: at)
-        Uses.replace(function, closure, replacement)
+        edits.before[closure] = [reference, replacement]
+        uses.move(closure, replacement)
         var gone = checks
-        gone.append(contentsOf: [store as SilInstruction, field, box, inner])
+        gone.append(contentsOf: [closure as SilInstruction, store, field, box, inner])
         for instruction in gone {
-            SilEdit.remove(instruction.block!, instruction)
+            edits.gone.insert(instruction)
         }
 
         return true
@@ -291,7 +302,8 @@ public final class SpecializeClosures: SilPass {
     /// sequence holds its filter's and its map's — a call of its copy for
     /// them.
     ///
-    /// 'tracers': what the calls of one function share, while it is unchanged.
+    /// 'tracers': what the calls of one function share, and the references to
+    /// the copies, for the caller to put before the calls once all are done.
     /// 'total': the copies made so far for the call this one is made for.
     static fn specializeCall(_ function: SilFunction, _ silModule: SilModule, _ call: SilInstruction, _ passed: Dictionary<SilValue, PartialApplyInst>?, _ tracers: ClosureTracers, _ total: ClosureCopies) -> Bool {
         guard let reference = call.operands[0] as? FunctionRefInst, let callee = silModule.find(reference.function), callee !== function, SpecializeClosures.copyable(callee) else {
@@ -426,17 +438,16 @@ public final class SpecializeClosures: SilPass {
                 }
 
                 if changed {
+                    BlockEdits(copy, before: inners.references).make()
                     Simplify().run(copy)
                 }
             }
         }
 
         let specialized = silModule.find(name)!
-        let callBlock = call.block!
-        let target = SilEdit.placed(FunctionRefInst(specialized.name, specialized.type), callBlock, call.location)
-        callBlock.instructions.insert(target, at: SilEdit.indexOf(callBlock.instructions, call))
+        let target = SilEdit.placed(FunctionRefInst(specialized.name, specialized.type), call.block!, call.location)
+        tracers.references[call] = [target]
         call.setOperand(0, target)
-        tracers.changed(function)
         return true
     }
 
@@ -755,10 +766,16 @@ public final class SpecializeClosures: SilPass {
 /// The tracers of the functions one function's calls look into — the
 /// function's own and its callees' — made once for all its calls, rather
 /// than once for each, each of which went through the whole function for
-/// its uses (#703). Only the function a call is in changes, once that call
-/// is specialized: its tracer is then made again.
+/// its uses (#703). A call specialized changes only which function it calls,
+/// which no tracer looks at.
 final class ClosureTracers {
     var tracers: Dictionary<SilFunction, ClosureTracer> = [:]
+
+    /// The reference each specialized call is given, not in its block yet.
+    var references: Dictionary<SilInstruction, SilInstruction[]> = [:]
+
+    /// How many instructions were gone through to make them.
+    var work: Int = 0
 
     init() { }
 
@@ -769,11 +786,55 @@ final class ClosureTracers {
 
         let made = ClosureTracer(function)
         tracers[function] = made
+        work += ClosureTracers.size(function)
         return made
     }
 
-    fn changed(_ function: SilFunction) {
-        tracers.remove(function)
+    static fn size(_ function: SilFunction) -> Int {
+        var count = 0
+        for block in function.blocks {
+            count += block.instructions.count
+        }
+
+        return count
+    }
+}
+
+/// Instructions to put in a function's blocks and to take out of them, all
+/// at once: a block of thousands is gone through once, not for each.
+final class BlockEdits {
+    let function: SilFunction
+
+    /// What goes before an instruction, in order.
+    var before: Dictionary<SilInstruction, SilInstruction[]>
+    var gone: Set<SilInstruction> = Set()
+
+    init(_ function: SilFunction, before: Dictionary<SilInstruction, SilInstruction[]> = [:]) {
+        self.function = function
+        self.before = before
+    }
+
+    fn make() {
+        if before.isEmpty && gone.isEmpty {
+            return
+        }
+
+        for block in function.blocks {
+            if !block.instructions.contains(where: { before[$0] != none || gone.contains($0) }) {
+                continue
+            }
+
+            var kept: SilInstruction[] = []
+            kept.reserveCapacity(block.instructions.count)
+            for instruction in block.instructions {
+                kept.append(contentsOf: (before[instruction] ?? []).filter { !gone.contains($0) })
+                if !gone.contains(instruction) {
+                    kept.append(instruction)
+                }
+            }
+
+            block.instructions = kept
+        }
     }
 }
 

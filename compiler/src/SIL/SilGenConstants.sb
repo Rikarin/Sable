@@ -904,7 +904,7 @@ extension SilGen {
                 return .Computed(value)
             }
 
-            return SilGen.isLiteral(value, type) && (writingGlobals || SilGen.elementsIn(value) <= SilGen.mostElements) ? .Computed(value) : none
+            return SilGen.isLiteral(value, type) && (writingGlobals || SilGen.elementsIn(value) + SilGen.inlineElementsIn(value, type) <= SilGen.mostElements) ? .Computed(value) : none
         }
 
         if let literal = fieldInitializer(field) as? BoundLiteral {
@@ -1082,6 +1082,32 @@ extension SilGen {
         }
     }
 
+    /// How many elements the inline arrays in an array's elements have, which
+    /// 'elementsIn' takes for the parts of a struct.
+    static fn inlineElementsIn(_ value: ComputedValue, _ type: SilType) -> Int {
+        var parts: ComputedValue[] = []
+        var element: SilType? = none
+        var count = 0
+        if case .Elements(let elements) = value {
+            parts = elements
+            element = (type as? ArrayType)?.element
+        } else if case .Parts(let elements) = value, let fixed = type as? FixedArrayType {
+            parts = elements
+            element = fixed.element
+            count = elements.count
+        }
+
+        guard let held = element, held is ArrayType || held is FixedArrayType else {
+            return count
+        }
+
+        for part in parts {
+            count += SilGen.inlineElementsIn(part, held)
+        }
+
+        return count
+    }
+
     /// Whether the field is a constant whose value lowering can write, if
     /// not wherever it is read.
     fn isWrittenConstant(_ field: FieldSymbol) -> Bool {
@@ -1110,6 +1136,16 @@ extension SilGen {
             case .Parts(let parts) => return parts.count == fixed.count && parts.allSatisfy({ SilGen.isLiteral($0, fixed.element) })
             default                => return false
         }
+    }
+
+    /// Whether lowering can write the value as an array's element: a literal,
+    /// or an inline array of them, 'T[k]', which the array's constant holds.
+    static fn isElement(_ value: ComputedValue, _ type: SilType) -> Bool {
+        if let fixed = type as? FixedArrayType, case .Parts(let parts) = value {
+            return !fixed.isBounded && parts.count == fixed.count && !parts.isEmpty && parts.allSatisfy({ SilGen.isElement($0, fixed.element) })
+        }
+
+        return SilGen.isLiteral(value, type)
     }
 
     /// Whether lowering can write the value as a literal of the type.
@@ -1158,7 +1194,7 @@ extension SilGen {
                     return false
                 }
 
-                return SilBuiltins.isConstantElement(arrayType.element) && elements.allSatisfy({ SilGen.isLiteral($0, arrayType.element) })
+                return SilBuiltins.isConstantElement(arrayType.element) && elements.allSatisfy({ SilGen.isElement($0, arrayType.element) })
             }
             case .Case(let index, let payload) => {
                 guard let enumType = type as? EnumType, index < enumType.cases.count else {

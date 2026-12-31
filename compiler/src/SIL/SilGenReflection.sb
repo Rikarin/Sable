@@ -359,6 +359,7 @@ extension SilGen {
             }
         }
 
+        tableWork += lowered.count + seen.compared
         return all
     }
 
@@ -1021,7 +1022,7 @@ extension SilGen {
             return s.text("<\(type.toPlainString())>")
         }
 
-        let describe = reflector("describe", type, laidOut: loweredType)
+        let describe = objectDescriber(type, loweredType) ?? reflector("describe", type, laidOut: loweredType)
 
         // An optional is no deeper than what it holds.
         var deeper = depth
@@ -1031,6 +1032,48 @@ extension SilGen {
 
         let callee = s.emit(FunctionRefInst(describe, SilGen.reflectorType("describe", loweredType, none)))
         return s.emit(ApplyInst(callee, .string, [value, deeper]))
+    }
+
+    /// The function that writes an object of a class others derive from as
+    /// the class it is: one of this very class by its own describer, and any
+    /// other by the one its metadata finds, as an 'any Any' that holds it is
+    /// written. None of any other type, whose values are all of it.
+    fn objectDescriber(_ type: TypeSymbol, _ loweredType: SilType) -> String? {
+        guard let named = type as? NamedTypeSymbol, named.typeKind == .Class, isInherited(named), loweredType is ClassType, !SilType.mentionsOpaque(loweredType) else {
+            return none
+        }
+
+        if let known = knownReflector("object", type, none) {
+            return known
+        }
+
+        let name = reflectorName("object", type, none)
+        let function = SilFunction(name, SilGen.reflectorType("describe", loweredType, none))
+        rememberReflector("object", type, none, name)
+        _ = silModule.add(function)
+        describeHeld()
+        describable(type, loweredType, named.originalDefinition.declarations.first ?? compilation.syntaxTrees[0].root)
+
+        let exact = reflector("describe", type, laidOut: loweredType)
+        let s = Synthesis(function)
+        let value = s.block.addArgument(loweredType)
+        let depth = s.block.addArgument(.int)
+        let metadata = s.emit(BuiltinInst("object_metadata", .metadata, [value]))
+        let own = function.addBlock()
+        let other = function.addBlock()
+        _ = s.emit(CondBranchInst(s.emit(BuiltinInst("metadata_equal", .bool, [metadata, s.emit(MetadataInst(loweredType))])), own, [], other, []))
+        s.block = own
+        let callee = s.emit(FunctionRefInst(exact, SilGen.reflectorType("describe", loweredType, none)))
+        _ = s.emit(ReturnInst(s.emit(ApplyInst(callee, .string, [value, depth]))))
+        s.block = other
+        let slot = s.slot(loweredType, s.emit(CopyValueInst(value)))
+        let held = s.emit(LoadBorrowInst(s.emit(BuiltinInst("opaque_cast", .address(SilGen.heldValue), [slot]))))
+        let text = s.emit(BuiltinInst("generic_debug_describe", .string, [held, metadata]))
+        _ = s.emit(EndBorrowInst(held))
+        _ = s.emit(DestroyAddrInst(slot))
+        _ = s.emit(DeallocStackInst(slot))
+        _ = s.emit(ReturnInst(text))
+        return name
     }
 
     /// A '@flags' enum's value as the name of the case it is exactly, or
@@ -1739,15 +1782,17 @@ extension SilGen {
         }
 
         let members = TypeSubstitution.forType(type)
+        let signatures = DeclarationText(read: { members.apply($0) })
         var methodRecords: Dictionary<String, () -> SilValue>[] = []
         for member in type.originalDefinition.members {
-            guard let method = member as? FunctionSymbol, method.functionKind == .Ordinary || method.functionKind == .Initializer || method.functionKind == .Operator else {
+            // Not what the compiler wrote, a conformance's '==' or the members of '@reflectable(callable)'.
+            guard let method = member as? FunctionSymbol, !method.isSynthesized, compilation.getDerivation(method) == none, method.functionKind == .Ordinary || method.functionKind == .Initializer || method.functionKind == .Operator else {
                 continue
             }
 
             var record: Dictionary<String, () -> SilValue> = [:]
             record["name"] = { s.text(method.functionKind == .Initializer ? "init" : method.name) }
-            record["signature"] = { s.text(SilGen.signature(method, members)) }
+            record["signature"] = { s.text(signatures.of(method)) }
             record["parameterNames"] = {
                 var names: String[] = []
                 for parameter in method.parameters {
@@ -1927,63 +1972,6 @@ extension SilGen {
         }
 
         return s.emit(IntegerLiteralInst(type, 0))
-    }
-
-    /// A member as it would be declared: 'static fn origin() -> Point',
-    /// 'init(x: Int, y: Int)'.
-    static fn signature(_ function: FunctionSymbol, _ members: TypeSubstitution) -> String {
-        var written: String[] = []
-        for parameter in function.parameters {
-            var label = ""
-            if let given = parameter.label, given != parameter.name {
-                label = given + " "
-            }
-
-            written.append("\(label)\(parameter.name): \(DeclarationText.modifier(parameter.modifier))\(members.apply(parameter.type).toPlainString())")
-        }
-
-        let parameters = written.joined(separator: ", ")
-        var generic = ""
-        if !function.typeParameters.isEmpty {
-            var names: String[] = []
-            for parameter in function.typeParameters {
-                names.append(parameter.name)
-            }
-
-            generic = "<\(names.joined(separator: ", "))>"
-        }
-
-        var head = "fn \(function.name)\(generic)"
-        if function.functionKind == .Initializer {
-            head = "init\(generic)"
-        } else if function.functionKind == .Operator {
-            head = "operator \(function.name)\(generic)"
-        }
-
-        var modifiers = ""
-        if function.isStatic && function.functionKind != .Operator {
-            modifiers += "static "
-        }
-
-        if function.isMutating {
-            modifiers += "mutating "
-        }
-
-        if function.isConsuming {
-            modifiers += "consuming "
-        }
-
-        if function.isAsync {
-            modifiers += "async "
-        }
-
-        let throwsText = function.thrownType == none ? "" : " throws"
-        var result = ""
-        if function.functionKind != .Initializer && function.returnType.toPlainString() != "Void" {
-            result = " -> \(members.apply(function.returnType).toPlainString())"
-        }
-
-        return "\(modifiers)\(head)(\(parameters))\(throwsText)\(result)"
     }
 }
 

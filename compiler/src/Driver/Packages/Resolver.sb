@@ -92,8 +92,6 @@ final class Term {
 
         return other.set.isSubset(of: set) ? .Subset : .Overlapping
     }
-
-    fn satisfies(_ other: Term) -> Bool => relation(other) == .Subset
 }
 
 enum SetRelation {
@@ -122,6 +120,12 @@ final class Incompatibility {
     /// For a derived incompatibility: the two it was derived from.
     let cause: Incompatibility?
     let otherCause: Incompatibility?
+
+    /// The level at which a term of it was first found not to hold, and the
+    /// stamp of that level (PartialSolution.contradicts): it says nothing
+    /// until that level is left.
+    var contradictedLevel: Int = -1
+    var contradictedStamp: Int = 0
 
     init(_ given: Term[], _ kind: IncompatibilityKind, _ conflict: Incompatibility? = none, _ other: Incompatibility? = none, root: String? = none) {
         serial = Incompatibility.made.add(1, ordering: .Relaxed) + 1
@@ -167,11 +171,38 @@ final class Assignment {
     }
 }
 
+/// What the assignments to one package say, in their order: each with all
+/// said up to it.
+final class PackageTerms {
+    var steps: (assignment: Assignment, all: Term)[] = []
+
+    /// The first step after which what is known has the relation to 'term',
+    /// which it keeps from there on; none where it has not.
+    fn first(_ relation: SetRelation, to term: Term) -> Assignment? {
+        var low = 0
+        var high = steps.count
+        while low < high {
+            let middle = (low + high) / 2
+            if steps[middle].all.relation(term) == relation {
+                high = middle
+            } else {
+                low = middle + 1
+            }
+        }
+
+        return low < steps.count ? steps[low].assignment : none
+    }
+}
+
 final class PartialSolution {
     var assignments: Assignment[] = []
     var decisions: Dictionary<String, Version> = [:]
-    var positiveTerms: Dictionary<String, Term> = [:]
-    var negativeTerms: Dictionary<String, Term> = [:]
+    var known: Dictionary<String, PackageTerms> = [:]
+
+    /// For each decision level a number of its own, another each time the
+    /// level is come to.
+    var stamps: Int[] = [0]
+    var levelsMade = 0
 
     init() { }
 
@@ -179,6 +210,9 @@ final class PartialSolution {
 
     fn decide(_ pkg: String, _ version: Version) {
         decisions[pkg] = version
+        stamps.removeLast(stamps.count - decisionLevel)
+        levelsMade += 1
+        stamps.append(levelsMade)
         assign(Assignment(Term(pkg, .exactly(version), true), decisionLevel, assignments.count, none))
     }
 
@@ -188,81 +222,61 @@ final class PartialSolution {
 
     fn assign(_ assignment: Assignment) {
         assignments.append(assignment)
-        register(assignment.term)
-    }
-
-    fn register(_ term: Term) {
-        let pkg = term.pkg
-        if let positive = positiveTerms[pkg] {
-            positiveTerms[pkg] = positive.intersect(term)
-            return
-        }
-
-        var combined = term
-        if let negative = negativeTerms[pkg] {
-            combined = negative.intersect(term)
-        }
-
-        if combined.positive {
-            negativeTerms.remove(pkg)
-            positiveTerms[pkg] = combined
+        let term = assignment.term
+        if let terms = known[term.pkg] {
+            terms.steps.append((assignment: assignment, all: terms.steps[terms.steps.count - 1].all.intersect(term)))
         } else {
-            negativeTerms[pkg] = combined
+            let terms = PackageTerms()
+            terms.steps.append((assignment: assignment, all: term))
+            known[term.pkg] = terms
         }
     }
 
     fn backtrack(_ level: Int) {
-        var removed: String[] = []
         while !assignments.isEmpty && assignments[assignments.count - 1].decisionLevel > level {
             let assignment = assignments.removeLast()
-            if !removed.contains(assignment.term.pkg) {
-                removed.append(assignment.term.pkg)
+            let pkg = assignment.term.pkg
+            let terms = known[pkg]!
+            terms.steps.removeLast()
+            if terms.steps.isEmpty {
+                known.remove(pkg)
             }
 
             if assignment.cause == none {
-                decisions.remove(assignment.term.pkg)
-            }
-        }
-
-        for pkg in removed {
-            positiveTerms.remove(pkg)
-            negativeTerms.remove(pkg)
-        }
-
-        for assignment in assignments {
-            if removed.contains(assignment.term.pkg) {
-                register(assignment.term)
+                decisions.remove(pkg)
             }
         }
     }
 
     fn relation(_ term: Term) -> SetRelation {
-        if let positive = positiveTerms[term.pkg] {
-            return positive.relation(term)
+        guard let terms = known[term.pkg] else {
+            return .Overlapping
         }
 
-        if let negative = negativeTerms[term.pkg] {
-            return negative.relation(term)
-        }
-
-        return .Overlapping
+        return terms.steps[terms.steps.count - 1].all.relation(term)
     }
 
     fn satisfies(_ term: Term) -> Bool => relation(term) == .Subset
 
+    /// Whether the incompatibility was found to have a term that does not
+    /// hold, and the level that it did not from is still there.
+    fn contradicts(_ incompatibility: Incompatibility) -> Bool {
+        let level = incompatibility.contradictedLevel
+        return level >= 0 && level <= decisionLevel && stamps[level] == incompatibility.contradictedStamp
+    }
+
+    /// Notes that the term, one of the incompatibility's, does not hold.
+    fn note(_ incompatibility: Incompatibility, contradictedBy term: Term) {
+        if let first = known[term.pkg]?.first(.Disjoint, to: term) {
+            incompatibility.contradictedLevel = first.decisionLevel
+            incompatibility.contradictedStamp = stamps[first.decisionLevel]
+        }
+    }
+
     /// The earliest assignment after which 'term' is satisfied.
     fn satisfier(_ term: Term) -> Assignment {
-        var accumulated: Term? = none
-        for assignment in assignments {
-            if assignment.term.pkg != term.pkg {
-                continue
-            }
-
-            let now = accumulated == none ? assignment.term : accumulated!.intersect(assignment.term)
-            accumulated = now
-            if now.satisfies(term) {
-                return assignment
-            }
+        if let found = known[term.pkg]?.first(.Subset, to: term) {
+            return found
         }
 
         fatalError("internal error: nothing satisfies \(term.pkg)")
@@ -271,8 +285,9 @@ final class PartialSolution {
     /// Packages that must be selected but have no version decided yet.
     fn undecided() -> Term[] {
         var terms: Term[] = []
-        for (pkg, term) in positiveTerms {
-            if decisions[pkg] == none {
+        for (pkg, steps) in known {
+            let term = steps.steps[steps.steps.count - 1].all
+            if term.positive && decisions[pkg] == none {
                 terms.append(term)
             }
         }
@@ -287,16 +302,116 @@ enum Propagation {
     Conflict
 }
 
+/// The versions of a package, asked of the source and sorted once.
+final class PackageVersions {
+    alias Dependency = (pkg: String, requirement: VersionRequirement)
+
+    /// Oldest first, and those of one precedence as the source has them.
+    let all: Version[]
+
+    /// How many pre-releases come before each, and before the end.
+    let preReleasesBefore: Int[]
+
+    /// What a version depends on, by its place.
+    var dependencies: Dictionary<Int, Dependency[]> = [:]
+
+    /// The runs of neighboring versions that depend on the same thing in the
+    /// same way, by what that is, with what was made of each.
+    var runs: Dictionary<String, (low: Int, high: Int, incompatibility: Incompatibility)[]> = [:]
+
+    init(_ versions: Version[]) {
+        all = versions.sorted(by: { $0 < $1 })
+        var before = [0]
+        for version in all {
+            before.append(before[before.count - 1] + (version.isPreRelease ? 1 : 0))
+        }
+
+        preReleasesBefore = before
+    }
+
+    /// The first place whose version is past what 'isBefore' says is, which
+    /// is so of the oldest ones alone.
+    fn first(from start: Int = 0, after isBefore: (Version) -> Bool) -> Int {
+        var low = start
+        var high = all.count
+        while low < high {
+            let middle = (low + high) / 2
+            if isBefore(all[middle]) {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        return low
+    }
+
+    /// The version's place; none where there is no such version.
+    fn place(of version: Version) -> Int? {
+        var i = first(after: { $0 < version })
+        while i < all.count && !(version < all[i]) {
+            if all[i] == version {
+                return i
+            }
+
+            i += 1
+        }
+
+        return none
+    }
+
+    /// The places of the versions in the set, a range for each part of it
+    /// that has any.
+    fn places(in set: VersionSet) -> Range<Int>[] {
+        var found: Range<Int>[] = []
+        var start = 0
+        for part in set.parts {
+            if let bound = part.lowerBound {
+                start = first(from: start, after: { $0 <= bound && !part.contains($0) })
+            }
+
+            let end = first(from: start, after: { part.contains($0) })
+            if start < end {
+                found.append(start..<end)
+            }
+
+            start = end
+        }
+
+        return found
+    }
+
+    /// The newest of the versions at the places that is a release, or that is
+    /// a pre-release; of those of one precedence the source's first.
+    fn newest(_ places: Range<Int>[], preRelease: Bool) -> Version? {
+        for range in places.reversed() {
+            var i = range.upperBound - 1
+            while i >= range.lowerBound {
+                if all[i].isPreRelease == preRelease {
+                    while i > range.lowerBound && !(all[i - 1] < all[i]) {
+                        i -= 1
+                    }
+
+                    return all[i]
+                }
+
+                i -= 1
+            }
+        }
+
+        return none
+    }
+}
+
 final class Resolver {
     let source: any PackageSource
     let root: String
     let rootVersion: Version
     let preferred: Dictionary<String, Version>
     var incompatibilities: Dictionary<String, Incompatibility[]> = [:]
-    var dependencyCache: Dictionary<String, (pkg: String, requirement: VersionRequirement)[]> = [:]
 
-    /// A package's versions, asked of the source once.
-    var versionCache: Dictionary<String, Version[]> = [:]
+    /// Each package's versions; the root's is its own alone.
+    var versionCache: Dictionary<String, PackageVersions> = [:]
 
     /// The packages, without a feature, whose pre-releases may be chosen: a
     /// version looked at has a requirement that names one.
@@ -376,8 +491,12 @@ final class Resolver {
         var pending = [root]
         while !pending.isEmpty {
             let pkg = pending.removeLast()
-            for version in pkg == root ? [rootVersion] : (try? versionsOf(pkg)) ?? [] {
-                for dependency in (try? dependenciesOf(pkg, version)) ?? [] {
+            guard let versions = try? versionsOf(pkg) else {
+                continue
+            }
+
+            for place in 0..<versions.all.count {
+                for dependency in (try? dependenciesOf(pkg, versions, place)) ?? [] {
                     let name = Resolver.named(dependency.pkg)
                     // A feature's own package at its version is no one's asking.
                     let isOwn = dependency.pkg != pkg && name == Resolver.named(pkg)
@@ -399,12 +518,12 @@ final class Resolver {
     /// versions of 'x', is 'x'.
     static fn named(_ pkg: String) -> String => GraphSource.split(pkg).name
 
-    fn versionsOf(_ pkg: String) throws(PackageError) -> Version[] {
+    fn versionsOf(_ pkg: String) throws(PackageError) -> PackageVersions {
         if let known = versionCache[pkg] {
             return known
         }
 
-        let versions = try source.versions(pkg)
+        let versions = PackageVersions(pkg == root ? [rootVersion] : try source.versions(pkg))
         versionCache[pkg] = versions
         return versions
     }
@@ -448,10 +567,15 @@ final class Resolver {
     }
 
     fn propagateOne(_ incompatibility: Incompatibility) -> (Propagation, String?) {
+        if solution.contradicts(incompatibility) {
+            return (.Nothing, none)
+        }
+
         var unsatisfied: Term? = none
         for term in incompatibility.terms {
             let relation = solution.relation(term)
             if relation == .Disjoint {
+                solution.note(incompatibility, contradictedBy: term)
                 return (.Nothing, none)
             }
 
@@ -575,9 +699,10 @@ final class Resolver {
 
         let pkg = best!.pkg
         let set = best!.set
-        let candidates = try self.candidates(pkg, set)
-        if candidates.isEmpty {
-            if try versionsOf(pkg).contains(where: { set.contains($0) }) {
+        let versions = try versionsOf(pkg)
+        let places = versions.places(in: set)
+        guard let newest = newest(pkg, versions, places) else {
+            if !places.isEmpty {
                 withheld.insert(Resolver.named(pkg))
             }
 
@@ -585,14 +710,17 @@ final class Resolver {
             return pkg
         }
 
-        var version = candidates[0]
-        if let wanted = preferred[Resolver.named(pkg)], candidates.contains(where: { $0 == wanted }) {
+        // The lock file's may be a pre-release whatever is asked for.
+        var version = newest
+        if pkg != root, let wanted = preferred[Resolver.named(pkg)], set.contains(wanted) && versions.place(of: wanted) != none {
             version = wanted
         }
 
         var conflict = false
-        for incompatibility in try dependencyIncompatibilities(pkg, version) {
-            addIncompatibility(incompatibility)
+        for (incompatibility, isNew) in try dependencyIncompatibilities(pkg, versions, version) {
+            if isNew {
+                addIncompatibility(incompatibility)
+            }
 
             // The package's own term holds of the version being chosen — but
             // not always: a package depending on itself merges its two terms
@@ -629,100 +757,69 @@ final class Resolver {
         return false
     }
 
-    /// The versions of a package in a set that may be chosen, best first:
-    /// newest release, then newest pre-release if allowed.
-    fn candidates(_ pkg: String, _ set: VersionSet) throws(PackageError) -> Version[] {
+    /// The version to choose of a package of those at the places: the newest
+    /// release, else the newest pre-release that may be chosen; none where
+    /// there is none.
+    fn newest(_ pkg: String, _ versions: PackageVersions, _ places: Range<Int>[]) -> Version? {
         if pkg == root {
-            return set.contains(rootVersion) ? [rootVersion] : []
+            return places.isEmpty ? none : rootVersion
         }
 
-        var releases: Version[] = []
-        var prereleases: Version[] = []
-        for version in try versionsOf(pkg) {
-            if !set.contains(version) {
-                continue
-            }
-
-            if !version.isPreRelease {
-                releases.append(version)
-            } else if prereleaseAllowed(pkg, version) {
-                prereleases.append(version)
-            }
+        if let release = versions.newest(places, preRelease: false) {
+            return release
         }
 
-        var result = Resolver.descending(releases)
-        result.append(contentsOf: Resolver.descending(prereleases))
-        return result
+        let name = Resolver.named(pkg)
+        if prereleasesAllowed.contains(name) {
+            return versions.newest(places, preRelease: true)
+        }
+
+        if let wanted = preferred[name], let place = versions.place(of: wanted), places.contains(where: { $0.contains(place) }) {
+            return wanted
+        }
+
+        return none
     }
 
-    /// Newest first, stably.
-    static fn descending(_ given: Version[]) -> Version[] {
-        var sorted: Version[] = []
-        for version in given {
-            var at = sorted.count
-            while at > 0 && sorted[at - 1] < version {
-                at -= 1
-            }
-
-            sorted.insert(version, at: at)
-        }
-
-        return sorted
-    }
-
-    /// Oldest first, stably.
-    static fn ascending(_ given: Version[]) -> Version[] {
-        var sorted: Version[] = []
-        for version in given {
-            var at = sorted.count
-            while at > 0 && sorted[at - 1] > version {
-                at -= 1
-            }
-
-            sorted.insert(version, at: at)
-        }
-
-        return sorted
-    }
-
-    /// How many candidates there are.
+    /// How many versions of a package in a set may be chosen.
     fn candidateCount(_ pkg: String, _ set: VersionSet) throws(PackageError) -> Int {
-        if pkg == root {
-            return set.contains(rootVersion) ? 1 : 0
+        let versions = try versionsOf(pkg)
+        let places = versions.places(in: set)
+        let isAnyAllowed = pkg == root || prereleasesAllowed.contains(Resolver.named(pkg))
+        var count = 0
+        for range in places {
+            count += range.count
+            if !isAnyAllowed {
+                count -= versions.preReleasesBefore[range.upperBound] - versions.preReleasesBefore[range.lowerBound]
+            }
         }
 
-        var count = 0
-        for version in try versionsOf(pkg) {
-            if set.contains(version) && (!version.isPreRelease || prereleaseAllowed(pkg, version)) {
-                count += 1
-            }
+        if !isAnyAllowed, let wanted = preferred[Resolver.named(pkg)], wanted.isPreRelease, let place = versions.place(of: wanted), places.contains(where: { $0.contains(place) }) {
+            count += 1
         }
 
         return count
     }
 
-    static fn versionKey(_ pkg: String, _ version: Version) -> String =>
-        "\(pkg) \(version.major).\(version.minor).\(version.patch)-\(version.preRelease.joined(separator: "."))"
-
-    fn dependenciesOf(_ pkg: String, _ version: Version) throws(PackageError) -> (pkg: String, requirement: VersionRequirement)[] {
-        let key = Resolver.versionKey(pkg, version)
-        if let known = dependencyCache[key] {
+    fn dependenciesOf(_ pkg: String, _ versions: PackageVersions, _ place: Int) throws(PackageError) -> PackageVersions.Dependency[] {
+        if let known = versions.dependencies[place] {
             return known
         }
 
-        let dependencies = try source.dependencies(pkg, version)
-        dependencyCache[key] = dependencies
+        let dependencies = try source.dependencies(pkg, versions.all[place])
+        versions.dependencies[place] = dependencies
         return dependencies
     }
 
     /// One incompatibility per dependency, each covering the run of
     /// neighboring versions that depend on the same thing in the same way,
-    /// so an explanation can say "image 0.6.x depends on …".
-    fn dependencyIncompatibilities(_ pkg: String, _ version: Version) throws(PackageError) -> Incompatibility[] {
-        let all = pkg == root ? [rootVersion] : Resolver.ascending(try versionsOf(pkg))
-        let index = all.firstIndex(where: { $0 == version }) ?? -1
-        var result: Incompatibility[] = []
-        for dependency in try dependenciesOf(pkg, version) {
+    /// so an explanation can say "image 0.6.x depends on …"; and whether it
+    /// is new, rather than made for another version of the run.
+    fn dependencyIncompatibilities(_ pkg: String, _ versions: PackageVersions, _ version: Version) throws(PackageError) -> (Incompatibility, isNew: Bool)[] {
+        let all = versions.all
+        let index = versions.place(of: version)!
+        var result: (Incompatibility, isNew: Bool)[] = []
+        for dependency in try dependenciesOf(pkg, versions, index) {
             if dependency.requirement.mentionsPreRelease {
                 let name = Resolver.named(dependency.pkg)
                 if prereleasesAllowed.insert(name) && withheld.contains(name) {
@@ -730,20 +827,28 @@ final class Resolver {
                 }
             }
 
+            let what = "\(dependency.pkg) \(dependency.requirement.text)"
+            if let run = versions.runs[what]?.first(where: { $0.low <= index && index <= $0.high }) {
+                result.append((run.incompatibility, isNew: false))
+                continue
+            }
+
             var low = index
-            while low > 0 && (try same(pkg, all[low - 1], dependency.pkg, dependency.requirement)) {
+            while low > 0 && (try same(pkg, versions, low - 1, dependency)) {
                 low -= 1
             }
 
             var high = index
-            while high < all.count - 1 && (try same(pkg, all[high + 1], dependency.pkg, dependency.requirement)) {
+            while high < all.count - 1 && (try same(pkg, versions, high + 1, dependency)) {
                 high += 1
             }
 
             let range = pkg == root ? .exactly(version) : VersionSet.between(
                 low == 0 ? none : Resolver.border(all[low - 1], all[low]), lowerInclusive: low != 0, high == all.count - 1 ? none : Resolver.border(all[high], all[high + 1]),
                 upperInclusive: false)
-            result.append(Incompatibility([Term(pkg, range, true), Term(dependency.pkg, dependency.requirement.versions, false)], .Dependency))
+            let made = Incompatibility([Term(pkg, range, true), Term(dependency.pkg, dependency.requirement.versions, false)], .Dependency)
+            versions.runs[what, default: []].append((low: low, high: high, incompatibility: made))
+            result.append((made, isNew: true))
         }
 
         return result
@@ -758,10 +863,16 @@ final class Resolver {
         return next.isPreRelease || last.release == next ? next : next.firstPreRelease
     }
 
+    /// How many parts of a set an explanation writes out, where there are more.
+    static let mostParts = 3
+
     /// A term's versions as they are explained: a range that begins at
-    /// 1.1.0-0 is '>=1.1.0' where nobody asked for a pre-release.
+    /// 1.1.0-0 is '>=1.1.0' where nobody asked for a pre-release, and of a
+    /// set of many parts the first are written.
     fn display(_ term: Term) -> String {
-        let text = "\(term.set)"
+        let parts = term.set.parts
+        let text = parts.count <= Resolver.mostParts + 1 ? "\(term.set)"
+            : "\(parts[..<Resolver.mostParts].map({ "\($0)" }).joined(separator: " or ")) or \(parts.count - Resolver.mostParts) more"
         if prereleasesAllowed.contains(Resolver.named(term.pkg)) {
             return text
         }
@@ -775,8 +886,8 @@ final class Resolver {
         }.joined(separator: " ")
     }
 
-    fn same(_ pkg: String, _ other: Version, _ dependency: String, _ requirement: VersionRequirement) throws(PackageError) -> Bool {
-        return (try dependenciesOf(pkg, other)).contains(where: { $0.pkg == dependency && $0.requirement.text == requirement.text })
+    fn same(_ pkg: String, _ versions: PackageVersions, _ other: Int, _ dependency: PackageVersions.Dependency) throws(PackageError) -> Bool {
+        return (try dependenciesOf(pkg, versions, other)).contains(where: { $0.pkg == dependency.pkg && $0.requirement.text == dependency.requirement.text })
     }
 
     // ---- The explanation of a failure ----
@@ -977,12 +1088,17 @@ final class FailureWriter {
         }
 
         // A number only where a later line refers back to it.
+        var referred = Set<Int>()
+        for line in lines {
+            referred.formUnion(Set(FailureWriter.references(line.message)))
+        }
+
         var shown: (message: String, number: Int?)[] = []
         var largest = 0
         var anything = false
-        for line in lines {
+        for line in shortened() {
             var number: Int? = none
-            if let n = line.number, lines.contains(where: { $0.message.contains("(\(n))") }) {
+            if let n = line.number, referred.contains(n) {
                 number = n
                 largest = anything ? largest.max(other: n) : n
                 anything = true
@@ -1002,17 +1118,10 @@ final class FailureWriter {
             var lead = ""
             if let n = line.number {
                 lead = "(\(n)) "
-                while lead.count < padding {
-                    lead += " "
-                }
-            } else {
-                for _ in 0..<padding {
-                    lead += " "
-                }
             }
 
             builder.append("  ")
-            builder.append(lead)
+            builder.append(lead.paddedEnd(toWidth: padding))
             builder.append(line.message)
             builder.append("\n")
         }
@@ -1032,6 +1141,68 @@ final class FailureWriter {
         return builder.build().trimmedEnd() + "\n"
     }
 
+    /// The most lines an explanation has, and how many of its beginning and
+    /// of its end are written of a longer one.
+    static let mostLines = 24
+    static let endLines = 8
+
+    /// The numbers of the lines a message refers to, each as '(3)'.
+    static fn references(_ message: String) -> Int[] {
+        var numbers: Int[] = []
+        for part in message.split("(").dropFirst(1) {
+            if let (inside, _) = part.splitOnce(")"), let number = inside.toInt() {
+                numbers.append(number)
+            }
+        }
+
+        return numbers
+    }
+
+    /// The lines, without the middle of an explanation that is long: two
+    /// packages whose versions come in pairs make a step of each. What a line
+    /// that is written refers to is written too.
+    fn shortened() -> (message: String, number: Int?)[] {
+        if lines.count <= FailureWriter.mostLines {
+            return lines
+        }
+
+        var places: Dictionary<Int, Int> = [:]
+        for (i, line) in lines.enumerated() {
+            if let number = line.number {
+                places[number] = i
+            }
+        }
+
+        var pending = Int[](0..<FailureWriter.endLines)
+        pending.append(contentsOf: (lines.count - FailureWriter.endLines)..<lines.count)
+        var kept = Set(pending)
+        while let i = pending.popLast(), kept.count < FailureWriter.mostLines {
+            for number in FailureWriter.references(lines[i].message) {
+                if let place = places[number], kept.insert(place) {
+                    pending.append(place)
+                }
+            }
+        }
+
+        var result: (message: String, number: Int?)[] = []
+        var left = 0
+        for (i, line) in lines.enumerated() {
+            if !kept.contains(i) {
+                left += line.message.isEmpty ? 0 : 1
+                continue
+            }
+
+            if left > 0 {
+                result.append((message: "... and \(left) more step\(left == 1 ? "" : "s") ...", number: none))
+                left = 0
+            }
+
+            result.append(line)
+        }
+
+        return result
+    }
+
     /// For each package of which no version matched, though a pre-release
     /// would have, had a requirement named it: how to ask for the newest.
     fn preReleaseHelp() -> String[] {
@@ -1039,11 +1210,11 @@ final class FailureWriter {
         for incompatibility in reached where incompatibility.kind == .NoVersions {
             let term = incompatibility.terms[0]
             // '^1.0.0' begins after 1.0.0-beta, which is on the way to it.
-            let left = ((try? resolver.versionsOf(term.pkg)) ?? []).filter {
+            let left = ((try? resolver.versionsOf(term.pkg))?.all ?? []).filter {
                 $0.isPreRelease && (term.set.contains($0) || term.set.contains(Version($0.major, $0.minor, $0.patch))) && !resolver.prereleaseAllowed(term.pkg, $0)
             }
 
-            guard let newest = Resolver.descending(left).first else {
+            guard let newest = left.last else {
                 continue
             }
 
@@ -1085,7 +1256,7 @@ final class FailureWriter {
         for group in groups {
             for a in group.sets {
                 for b in group.sets {
-                    if a.isDisjoint(with: b), let x = a.lowerBound, let y = b.lowerBound, FailureWriter.breaks(x, y) {
+                    if let x = a.lowerBound, let y = b.lowerBound, FailureWriter.breaks(x, y), a.isDisjoint(with: b) {
                         let below = y.major == 0 ? ", and below 1.0 one minor version" : ""
                         return "note: a dependency graph holds one major version of each package\(below), so \(group.key) \(a) and \(group.key) \(b) cannot both be used (docs/05 §5.3)"
                     }

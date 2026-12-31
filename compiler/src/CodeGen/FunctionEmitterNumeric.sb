@@ -859,15 +859,27 @@ extension FunctionEmitter {
         let toInteger = SilType.integerInfo(to)
 
         // A BF16 is converted as the double it widens to exactly, and
-        // to one through a double, rounded once from there (an integer
-        // past a double's 53 bits rounded twice, as the interpreter does):
-        // nothing is asked of the machine's bfloat but the conversions.
+        // to one through a double, rounded once from there: nothing is
+        // asked of the machine's bfloat but the conversions.
         if from == .bf16 && to != .bf16 {
-            return to == .f64 ? builder.convert(.FloatExtend, bf16ToFloat(value), to: .double, as: name) : convert(.f64, to, bf16ToDouble(value), as: name)
+            if to == .f64 {
+                return builder.convert(.FloatExtend, bf16ToFloat(value), to: .double, as: name)
+            }
+
+            return toInteger == none ? convert(.f64, to, bf16ToDouble(value), as: name) : convertFloat(.f64, to, bf16ToDouble(value), shown: from, as: name)
         }
 
         if to == .bf16 && from != .bf16 {
+            if let source = SilType.integerInfo(from) {
+                return doubleToBf16(integerToOddDouble(source.bits, source.signed, value), as: name)
+            }
+
             return doubleToBf16(from == .f64 ? value : convert(from, .f64, value, as: builder.name()), as: name)
+        }
+
+        // To a type that holds every value of the source's: nothing to check.
+        if let source = fromInteger, let target = toInteger, FunctionEmitter.holds(target, every: source) {
+            return wrap(from, to, value, as: name)
         }
 
         if let source = fromInteger, let target = toInteger {
@@ -920,8 +932,9 @@ extension FunctionEmitter {
         return builder.select(small, rounded, infinite, as: name)
     }
 
-    /// A float to an integer, trapping where it does not fit.
-    fn convertFloat(_ from: SilType, _ to: SilType, _ value: LlvmValue, as name: LlvmName) -> LlvmValue {
+    /// A float to an integer, trapping where it does not fit. 'shown': the
+    /// type the message names, where the value was widened from it.
+    fn convertFloat(_ from: SilType, _ to: SilType, _ value: LlvmValue, shown: SilType? = none, as name: LlvmName) -> LlvmValue {
         let builder = self.builder
         let fromType = LlvmEmitter.llvmType(from)
         let target = SilType.integerInfo(to)!
@@ -939,7 +952,7 @@ extension FunctionEmitter {
         let belowHigh = builder.compareFloats(.Less, value, builder.float(fromType, FunctionEmitter.floatBound(high + BigInt(1), from)))
         let inside = builder.binary(.And, aboveLow, belowHigh)
         let outside = builder.binary(.Xor, inside, builder.boolean(true))
-        trapIf(outside, "\(from.description) does not fit in \(to.description)")
+        trapIf(outside, "\((shown ?? from).description) does not fit in \(to.description)")
         return builder.convert(target.signed ? .FloatToSigned : .FloatToUnsigned, value, to: LlvmEmitter.llvmType(to), as: name)
     }
 
@@ -951,14 +964,17 @@ extension FunctionEmitter {
         let builder = self.builder
 
         // A BF16 is converted as the double it widens to exactly, and
-        // to one through a double, rounded once from there (an integer
-        // past a double's 53 bits rounded twice, as the interpreter does):
-        // nothing is asked of the machine's bfloat but the conversions.
+        // to one through a double, rounded once from there: nothing is
+        // asked of the machine's bfloat but the conversions.
         if from == .bf16 && to != .bf16 {
             return to == .f64 ? builder.convert(.FloatExtend, bf16ToFloat(value), to: .double, as: name) : wrap(.f64, to, bf16ToDouble(value), as: name)
         }
 
         if to == .bf16 && from != .bf16 {
+            if let source = SilType.integerInfo(from) {
+                return doubleToBf16(integerToOddDouble(source.bits, source.signed, value), as: name)
+            }
+
             return doubleToBf16(from == .f64 ? value : wrap(from, .f64, value, as: builder.name()), as: name)
         }
 
@@ -979,6 +995,10 @@ extension FunctionEmitter {
         let intrinsic = "llvm.\(target.signed ? "fptosi" : "fptoui").sat.i\(target.bits).f\(from == .f64 ? 64 : 32)"
         return builder.callIntrinsic(intrinsic, toType, [widenToFloat(from, value)], as: name)
     }
+
+    /// Whether an integer type holds every value of another.
+    static fn holds(_ type: (bits: Int, signed: Bool), every other: (bits: Int, signed: Bool)) -> Bool =>
+        type.signed == other.signed ? type.bits >= other.bits : type.signed && type.bits > other.bits
 
     static fn bounds(_ bits: Int, _ signed: Bool) -> (low: BigInt, high: BigInt) {
         let one = BigInt(1)

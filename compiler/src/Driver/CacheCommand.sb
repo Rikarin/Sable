@@ -5,7 +5,8 @@ module Main
 // cache's entries (BuildCache) — collecting what is no longer used, and
 // filling it ahead of a build, or a release's prebuilt entries ('warm
 // --output'). What is kept beside the entries for each compiler ('records') is
-// here too.
+// here too, and the library's files written out for debuggers
+// (LibrarySourceFiles).
 
 import Compiler.CodeGen
 import Compiler.Symbols
@@ -53,11 +54,11 @@ struct CacheCommand {
                 line.string("directory", fetched.directory)
                 line.number("bytes", fetched.bytes)
                 line.string("lastUsed", fetched.lastUsed.iso8601())
-                Lines.out(line.build())
+                Lines.json(line.build())
                 continue
             }
 
-            Lines.out("\(CacheCommand.padRight(Path.fileName(fetched.directory), 40)) \(CacheCommand.padLeft(CacheCommand.describe(fetched.bytes), 10))  used \(CacheCommand.date(fetched.lastUsed))")
+            Lines.out("\(Path.fileName(fetched.directory).paddedEnd(toWidth: 40)) \(CacheCommand.describe(fetched.bytes).paddedStart(toWidth: 10))  used \(CacheCommand.date(fetched.lastUsed))")
         }
 
         let cache = BuildCache.standard
@@ -83,7 +84,7 @@ struct CacheCommand {
                 line.number("bytes", entry.bytes)
                 line.string("lastUsed", entry.lastUsed.iso8601())
                 line.boolean("current", entry.current)
-                Lines.out(line.build())
+                Lines.json(line.build())
                 continue
             }
 
@@ -93,7 +94,7 @@ struct CacheCommand {
             }
 
             let what = "\(entry.packageName) \(entry.kind) for \(entry.target)\(said.isEmpty ? "" : " (\(said.joined(separator: ", ")))")"
-            Lines.out("\(Path.fileName(entry.directory))  \(CacheCommand.padRight(what, 60)) \(CacheCommand.padLeft(CacheCommand.describe(entry.bytes), 10))  used \(CacheCommand.date(entry.lastUsed))\(entry.current ? "" : "  (another compiler's)")")
+            Lines.out("\(Path.fileName(entry.directory))  \(what.paddedEnd(toWidth: 60)) \(CacheCommand.describe(entry.bytes).paddedStart(toWidth: 10))  used \(CacheCommand.date(entry.lastUsed))\(entry.current ? "" : "  (another compiler's)")")
         }
 
         var packageBytes = 0
@@ -118,6 +119,8 @@ struct CacheCommand {
         let brokenBytes = broken.reduce(0, { $0 + BuildCache.size($1) })
         let records = CacheCommand.records(cache.root)
         let recordBytes = records.reduce(0, { $0 + BuildCache.size($1) })
+        let sources = CacheCommand.sources()
+        let sourceBytes = sources.reduce(0, { $0 + BuildCache.size($1) })
         if json {
             let line = JsonLine()
             line.string("type", "cacheSummary")
@@ -131,13 +134,15 @@ struct CacheCommand {
             line.number("brokenBytes", brokenBytes)
             line.number("compilerRecords", records.count)
             line.number("compilerRecordBytes", recordBytes)
+            line.number("sources", sources.count)
+            line.number("sourceBytes", sourceBytes)
             line.string("directory", PackageEnvironment.cacheDirectory)
-            Lines.out(line.build())
+            Lines.json(line.build())
             return 0
         }
 
         var said = "\(packages.count) package(s), \(CacheCommand.describe(packageBytes)); \(entries.count) build entr\(entries.count == 1 ? "y" : "ies"), \(CacheCommand.describe(entryBytes))"
-        for (count, bytes, what) in [(unfinished.count, unfinishedBytes, "unfinished"), (broken.count, brokenBytes, "broken"), (records.count, recordBytes, "compiler record(s)")] where count > 0 {
+        for (count, bytes, what) in [(unfinished.count, unfinishedBytes, "unfinished"), (broken.count, brokenBytes, "broken"), (records.count, recordBytes, "compiler record(s)"), (sources.count, sourceBytes, "library source(s) for debuggers")] where count > 0 {
             said += "; \(count) \(what), \(CacheCommand.describe(bytes))"
         }
 
@@ -180,7 +185,7 @@ struct CacheCommand {
         var widths = [0, 0, 0]
         for sum in sums {
             for i in 0..<widths.count {
-                widths[i] = widths[i].max(other: EmbeddedFiles.utf16Count(sum.cells[i]))
+                widths[i] = widths[i].max(other: sum.cells[i].count)
             }
         }
 
@@ -188,11 +193,11 @@ struct CacheCommand {
         for sum in sums {
             var row = ""
             for i in 0..<widths.count {
-                row += CacheCommand.padRight(sum.cells[i], widths[i]) + "  "
+                row += sum.cells[i].paddedEnd(toWidth: widths[i]) + "  "
             }
 
-            let count = CacheCommand.padLeft("\(sum.count)", 4) + (sum.count == 1 ? " entry  " : " entries")
-            rows.append("\(row)\(count)  \(CacheCommand.padLeft(CacheCommand.describe(sum.bytes), 8))  used \(CacheCommand.date(sum.lastUsed))")
+            let count = "\(sum.count:4)\(sum.count == 1 ? " entry  " : " entries")"
+            rows.append("\(row)\(count)  \(CacheCommand.describe(sum.bytes).paddedStart(toWidth: 8))  used \(CacheCommand.date(sum.lastUsed))")
         }
 
         if others.count > 0 {
@@ -211,6 +216,14 @@ struct CacheCommand {
             GlobalOptions.status("    Removing \(path)")
         }
 
+        // One line for them all: a library has hundreds.
+        let sources = CacheCommand.removeSources(unusedFor: days)
+        if !sources.removed.isEmpty {
+            GlobalOptions.status("    Removing \(sources.removed.count) library source(s) in \(LibrarySourceFiles.kept)")
+        }
+
+        done.add(sources)
+
         // Left for the next prune: nothing is wrong with the cache.
         for (path, reason) in done.kept {
             Lines.error("warning: could not remove '\(path)': \(reason)")
@@ -225,6 +238,7 @@ struct CacheCommand {
         var done = cache.clean()
         done.add(CacheCommand.removeRecords(cache.root, unusedFor: none))
         done.add(CacheCommand.clear(but: done.kept.map({ $0.path })))
+        done.add(CacheCommand.removeSources(unusedFor: none))
         for (path, reason) in done.kept {
             Lines.fail("could not remove '\(path)': \(reason)")
         }
@@ -503,6 +517,35 @@ struct CacheCommand {
         return done
     }
 
+    /// The directories of the library's files written out for debuggers, a
+    /// file in each.
+    static fn sources() -> String[] =>
+        ((try? Directory.list(LibrarySourceFiles.kept)) ?? []).map { Path.join(LibrarySourceFiles.kept, $0) }.filter { Directory.exists($0) }
+
+    /// Removes the 'sources' that no build wrote or described in 'days' days,
+    /// but for those of this compiler's own library: the units kept in the
+    /// cache name them, and describe nothing again; or, 'days' none, every
+    /// one. In no days, all that is there, as of the entries.
+    static fn removeSources(unusedFor days: Int?) -> CacheRemoval {
+        var done = CacheRemoval()
+        let sources = CacheCommand.sources()
+        if sources.isEmpty {
+            return done
+        }
+
+        let now = UtcDateTime.now()
+        let cutoff = BuildCache.unusedSince(days ?? 0)
+        let own = (days ?? 0) == 0 ? Set<String>() : Set(Library.files.map { LibrarySourceFiles.name("lib/" + $0.path, $0.text) })
+        for directory in sources {
+            if days == none || AtomicDirectory.isAbandoned(directory, now) || LibrarySourceFiles.lastUsed(directory) < cutoff && !own.contains(Path.fileName(directory)) {
+                done.remove(directory)
+            }
+        }
+
+        CacheCommand.removeEmptied(LibrarySourceFiles.kept)
+        return done
+    }
+
     /// PackageCache.Describe: bytes as a person reads them, '12.3 MB'.
     static fn describe(_ bytes: Int) -> String {
         if bytes < 1024 {
@@ -518,28 +561,6 @@ struct CacheCommand {
     /// A time as the day it falls on here: 'yyyy-MM-dd'.
     static fn date(_ time: UtcDateTime) -> String {
         return time.local.format(pattern: "yyyy-MM-dd")
-    }
-
-    static fn padRight(_ text: String, _ width: Int) -> String {
-        var padded = text
-        var length = EmbeddedFiles.utf16Count(text)
-        while length < width {
-            padded += " "
-            length += 1
-        }
-
-        return padded
-    }
-
-    static fn padLeft(_ text: String, _ width: Int) -> String {
-        var padded = text
-        var length = EmbeddedFiles.utf16Count(text)
-        while length < width {
-            padded = " " + padded
-            length += 1
-        }
-
-        return padded
     }
 }
 

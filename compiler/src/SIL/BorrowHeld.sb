@@ -40,13 +40,20 @@ public final class BorrowHeld: SilFunctionPass {
     public var name: String => "borrow-held"
 
     public fn run(_ function: SilFunction) {
+        borrow(function)
+    }
+
+    /// Gives how many instructions were looked at for what may end a borrow.
+    @discardable
+    fn borrow(_ function: SilFunction) -> Int {
         if function.type.isAsync || !function.blocks.contains(where: { b in
             b.instructions.contains(where: { i in BorrowHeld.sourceOf(i) != none })
         }) {
-            return
+            return 0
         }
 
         let uses = Uses(function)
+        let writes = BlockWrites(uses)
         let switches = BlockSwitches(function)
         for block in function.blocks {
             var i = 0
@@ -65,7 +72,7 @@ public final class BorrowHeld: SilFunctionPass {
                         if destroys.insert(user) {
                             destroyList.append(user)
                         }
-                    } else if Uses.consumes(user, copy) {
+                    } else if writes.consumes(copy, by: user) {
                         only = false
                         break
                     }
@@ -88,7 +95,7 @@ public final class BorrowHeld: SilFunctionPass {
                         i += 1
                         continue
                     }
-                } else if !BorrowHeld.held(copy, i, source, field, destroys, function, switches) {
+                } else if !BorrowHeld.held(copy, source, field, destroys, function, switches, writes) {
                     i += 1
                     continue
                 }
@@ -97,22 +104,29 @@ public final class BorrowHeld: SilFunctionPass {
                     let borrow = SilEdit.placed(LoadBorrowInst(load.address), block, copy.location)
                     block.instructions[i] = borrow
                     uses.redirect(copy, borrow)
+                    writes.replaced(copy, borrow)
                     for destroy in destroyList {
                         let destroyBlock = destroy.block!
-                        let at = SilEdit.indexOf(destroyBlock.instructions, destroy)
-                        destroyBlock.instructions[at] = SilEdit.placed(EndBorrowInst(borrow), destroyBlock, destroy.location)
+                        let at = writes.index(destroy)
+                        let end = SilEdit.placed(EndBorrowInst(borrow), destroyBlock, destroy.location)
+                        destroyBlock.instructions[at] = end
+                        writes.ended(destroy, end)
                     }
                 } else if let view = copy as? BuiltinInst {
                     view.rename(view.name == "slice_of" ? "slice_of_borrowed" : "array_slice_borrowed")
                     for destroy in destroyList {
+                        writes.removed(destroy, from: destroy.block!)
                         SilEdit.remove(destroy.block!, destroy)
                     }
                 } else {
                     for destroy in destroyList {
+                        writes.removed(destroy, from: destroy.block!)
                         SilEdit.remove(destroy.block!, destroy)
                     }
 
                     uses.move(copy, source, without: destroys)
+                    writes.changedUses(of: source)
+                    writes.removed(copy, from: block)
                     SilEdit.remove(block, copy)
                     i -= 1
                 }
@@ -120,6 +134,8 @@ public final class BorrowHeld: SilFunctionPass {
                 i += 1
             }
         }
+
+        return writes.work
     }
 
     /// Whether all that is done with a slot is to store in it, read it and
@@ -137,14 +153,14 @@ public final class BorrowHeld: SilFunctionPass {
     /// the nearest. Only a load may look through: it becomes a borrow of
     /// its own, where a copy's value or a view stays one borrowed from what
     /// it was taken from, to last no longer than that.
-    static fn held(_ copy: SilInstruction, _ index: Int, _ source: SilValue, _ field: RefElementAddrInst?, _ destroys: Set<SilInstruction>, _ function: SilFunction, _ switches: BlockSwitches) -> Bool {
+    static fn held(_ copy: SilInstruction, _ source: SilValue, _ field: RefElementAddrInst?, _ destroys: Set<SilInstruction>, _ function: SilFunction, _ switches: BlockSwitches, _ writes: BlockWrites) -> Bool {
         for throughLets in [copy is LoadInst, false] {
             var fields: RefElementAddrInst[] = []
             if let own = field {
                 fields.append(own)
             }
 
-            if let keepers = BorrowHeld.keepers(source, function, switches, throughLets: throughLets, &fields), BorrowHeld.lives(copy, index, fields, destroys, keepers) {
+            if let keepers = BorrowHeld.keepers(source, function, switches, throughLets: throughLets, &fields), BorrowHeld.lives(copy, fields, destroys, keepers, writes) {
                 return true
             }
         }
@@ -292,43 +308,69 @@ public final class BorrowHeld: SilFunctionPass {
     /// Along every path from the copy to a destroy of it, what it is of
     /// stays, and no instruction writes one of the fields or takes it.
     static fn lives(_ copy: SilInstruction, _ index: Int, _ fields: RefElementAddrInst[], _ destroys: Set<SilInstruction>, _ keepers: SilValue[]) -> Bool {
-        fn ends(_ instruction: SilInstruction) -> Bool {
-            for keeper in keepers {
-                if let end = instruction as? EndBorrowInst {
-                    if end.borrowed === keeper {
-                        return true
-                    }
-                } else if SilEdit.holds(instruction.operands, keeper) && Uses.consumes(instruction, keeper) {
+        return BorrowHeld.lives(copy, index, destroys, ends: { instruction in BorrowHeld.ends(instruction, fields, keepers) })
+    }
+
+    /// Whether the instruction ends one of the keepers, or may write one of the
+    /// fields or take it.
+    static fn ends(_ instruction: SilInstruction, _ fields: RefElementAddrInst[], _ keepers: SilValue[]) -> Bool {
+        for keeper in keepers {
+            if let end = instruction as? EndBorrowInst {
+                if end.borrowed === keeper {
                     return true
                 }
+            } else if SilEdit.holds(instruction.operands, keeper) && Uses.consumes(instruction, keeper) {
+                return true
             }
-
-            if fields.isEmpty {
-                return false
-            }
-
-            if let load = instruction as? LoadInst, load.kind != .Take {
-                return false
-            }
-
-            if instruction is LoadBorrowInst || instruction is RefElementAddrInst || instruction is StructElementAddrInst || instruction is TupleElementAddrInst || instruction is EnumPayloadAddrInst {
-                return false
-            }
-
-            return instruction.operands.contains(where: { o in
-                if !(o.type is AddressType) {
-                    return false
-                }
-
-                if let other = BorrowHeld.letField(o) {
-                    return fields.contains(where: { f in f.fieldIndex == other.fieldIndex })
-                }
-
-                return false
-            })
         }
 
-        return BorrowHeld.lives(copy, index, destroys, ends: ends)
+        if fields.isEmpty || instruction is RefElementAddrInst || BorrowLoads.onlyReads(instruction) {
+            return false
+        }
+
+        return instruction.operands.contains(where: { o in
+            if !(o.type is AddressType) {
+                return false
+            }
+
+            if let other = BorrowHeld.letField(o) {
+                return fields.contains(where: { f in f.fieldIndex == other.fieldIndex })
+            }
+
+            return false
+        })
+    }
+
+    /// The same, looking in each block only at what 'writes' noted of it.
+    static fn lives(_ copy: SilInstruction, _ fields: RefElementAddrInst[], _ destroys: Set<SilInstruction>, _ keepers: SilValue[], _ writes: BlockWrites) -> Bool {
+        // The first destroy in each block, from its start; in the copy's, after the copy.
+        let own = writes.order(copy)
+        var seen = Set<SilBlock>()
+        var pending = [(block: copy.block!, after: own)]
+        while let next = pending.popLast() {
+            var before = Int.max
+            for destroy in destroys where destroy.block === next.block && writes.order(destroy) > next.after {
+                before = before.min(other: writes.order(destroy))
+            }
+
+            // Back round to the copy with the one before still alive: not one copy.
+            if next.after < own && next.block === copy.block && own < before {
+                return false
+            }
+
+            let lists = fields.isEmpty ? [] : [writes.of(next.block).letFields]
+            if writes.between(next.block, next.after, before, lists, ending: keepers).contains(where: { BorrowHeld.ends($0, fields, keepers) }) {
+                return false
+            }
+
+            if before == .max {
+                for successor in next.block.successors where seen.insert(successor) {
+                    pending.append((block: successor, after: -1))
+                }
+            }
+        }
+
+        return true
     }
 
     /// Along every path from the instruction to one of the destroys,

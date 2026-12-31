@@ -20,7 +20,7 @@ import Sable.Text
 /// start, which the program calls once it has read the plugin's manifest,
 /// rather than by the loader.
 ///
-/// Each runtime function the IR declares becomes a thunk of the same name
+/// Each runtime function the unit's code uses becomes a thunk of the same name
 /// and type, which loads the function's address from a slot and calls it
 /// (a tail call where the target allows: not where a large result comes
 /// back in memory, as at -O0 on Windows): the first call fills the slot.
@@ -76,7 +76,7 @@ extension LlvmEmitter {
     static var hotBind: String => "\"sable.hot.bind\""
 
     /// A plugin unit's module, once it is built, with the runtime reached
-    /// through the program: each runtime function it declares made a thunk,
+    /// through the program: each runtime function it uses made a thunk,
     /// each runtime variable code reads loaded from its slot where it is
     /// read (an address of it computed as a constant expression built again
     /// there as instructions), a thread-local one asked of the runtime
@@ -90,7 +90,10 @@ extension LlvmEmitter {
         let c = made.c
         let given = made.givenNames(startingWith: LlvmEmitter.symbolPrefix)
 
-        // What the unit has of the runtime's, and of the patch's globals, in the module's order.
+        // What the unit uses of the runtime's, and of the patch's globals, in
+        // the module's order. Every module declares all of the runtime, and
+        // what nothing uses goes (#2385).
+        var unused: LlvmRef[] = []
         var variables: (name: String, global: LlvmRef)[] = []
         var threadLocal: (name: String, global: LlvmRef)[] = []
         var globals: (name: String, global: LlvmRef)[] = []
@@ -98,7 +101,9 @@ extension LlvmEmitter {
         while !global.isNull {
             let name = made.name(of: global)
             if c.isDeclaration(global) != 0 && name.hasPrefix("sable_") {
-                if c.isThreadLocal(global) != 0 {
+                if c.getFirstUse(global).isNull {
+                    unused.append(global)
+                } else if c.isThreadLocal(global) != 0 {
                     threadLocal.append((name: name, global: global))
                 } else {
                     if !LlvmEmitter.pluginVariables.contains(name) {
@@ -109,19 +114,35 @@ extension LlvmEmitter {
                 }
             } else if patch != none, let named = given[name], named.hasPrefix("sable.global."), !(patch!.sessionEntry && LlvmEmitter.isOwnGlobal(named, patch!)),
                 !staticObjects.tableGlobals.contains(named.trimmingPrefix("sable.global.")) {
-                globals.append((name: named, global: global))
+                if c.getFirstUse(global).isNull {
+                    unused.append(global)
+                } else {
+                    globals.append((name: named, global: global))
+                }
             }
 
             global = c.getNextGlobal(global)
         }
 
+        for each in unused {
+            LlvmEmitter.drop(made, each)
+        }
+
         // The functions it declares of the runtime's, and a patch of other units'.
         var declared: (name: String, function: LlvmRef)[] = []
+        let threadLocalAsk = "sable_plugin_thread_local"
+        var uncalled: LlvmRef[] = []
         var function = c.getFirstFunction(made.llvmModule)
         while !function.isNull {
             if c.isDeclaration(function) != 0 {
                 let name = made.name(of: function)
-                if name.hasPrefix("sable_") {
+                if c.getFirstUse(function).isNull && (name.hasPrefix("sable_") || patch != none && given[name] != none) {
+                    if name != threadLocalAsk || threadLocal.isEmpty {
+                        uncalled.append(function)
+                    } else {
+                        declared.append((name: name, function: function))
+                    }
+                } else if name.hasPrefix("sable_") {
                     declared.append((name: name, function: function))
                 } else if patch != none, let named = given[name], !named.hasPrefix("sable.global.") {
                     declared.append((name: named, function: function))
@@ -131,7 +152,11 @@ extension LlvmEmitter {
             function = c.getNextFunction(function)
         }
 
-        let threadLocalAsk = "sable_plugin_thread_local"
+        for each in uncalled {
+            made.globals[made.name(of: each)] = none
+            c.deleteFunction(each)
+        }
+
         if !threadLocal.isEmpty && !declared.contains(where: { $0.name == threadLocalAsk }) {
             llvm.declare(threadLocalAsk, .pointer, [.pointer])
             declared.append((name: threadLocalAsk, function: made.global("\"\(threadLocalAsk)\"")))
@@ -147,12 +172,11 @@ extension LlvmEmitter {
             LlvmEmitter.pluginShared(llvm, LlvmEmitter.pluginSlot(name), windows)
         }
 
-        LlvmEmitter.pluginCopies(llvm, windows)
+        LlvmEmitter.pluginCopies(llvm, windows, of: variables.map { $0.name })
         var named: String[] = []
         var all = declared.map { $0.name }
         all.append(contentsOf: threadLocal.map { $0.name })
         all.append(contentsOf: globals.map { $0.name })
-        all.append(threadLocalAsk)
         for name in all {
             if !named.contains(name) {
                 named.append(name)
@@ -412,9 +436,9 @@ extension LlvmEmitter {
         }
     }
 
-    /// The same of each copy.
-    static fn pluginCopies(_ llvm: LlvmModule, _ windows: Bool) {
-        for (name, type) in LlvmEmitter.pluginCopies {
+    /// The same of each copy, or of those 'of' the variables named.
+    static fn pluginCopies(_ llvm: LlvmModule, _ windows: Bool, of names: String[]? = none) {
+        for (name, type) in LlvmEmitter.pluginCopies where names?.contains(name) ?? true {
             LlvmEmitter.pluginShared(llvm, LlvmEmitter.pluginCopy(name), windows, type)
         }
     }

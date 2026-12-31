@@ -1472,7 +1472,15 @@ public union Shape {
 
 let s = Shape.Circle(radius: 2.0)
 let t: Shape = .Rect(width: 3, height: 4)      // leading-dot inference
+let circles = [1.0, 2.0].map(Shape.Circle)     // a case as the function that makes it
 ```
+
+A case with values, named without them, is the function that makes it, of its
+values to the union: `Shape.Rect` is a `(F64, F64) -> Shape`, and with its
+labels written, `Shape.Rect(width:height:)`, as a function's are. So where a
+function type is wanted `.Circle` is a case of what that function gives, and
+`Int?.Some` or `.Some` the function that wraps a value. Named so where no
+function type is wanted, nor its labels written, it is S6002.
 
 ### Variant-sized unions
 
@@ -3546,7 +3554,8 @@ where nothing does.
 An argument whose type its parameter decides, a closure or an implicit member,
 fits only a parameter of its shape when overloads are chosen: `pick(.Fast)`
 is `pick(_: Mode)` and `pick { .Fast }` is `pick(_: () -> Mode)`, since a
-function type has no members to name with a dot, and a closure is no enum.
+function type has no members to name with a dot but the cases with values that
+it makes (§9), and a closure is no enum.
 Of overloads whose types could, an implicit member means the one whose type
 has a member of its name. The values a `match` or an `if` gives as an argument
 are typed by the parameter too, each of them, as those of a `let` with its type

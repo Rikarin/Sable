@@ -1,0 +1,131 @@
+module Compiler.SIL
+
+// Which of the types boxed so far may conform to which of the protocols cast
+// to so far. A program that casts to many protocols pays for the pairs that
+// conform, not for each pair (#2225).
+
+import Compiler.Symbols
+import Sable.Collections
+
+/// The types boxed in an existential and the protocols cast to
+/// ('as? any Q', 'is any Q'), each in the order it came in.
+///
+/// A declared type meets a protocol of the program's by inheriting from it,
+/// which is looked up. A protocol of the library's may be met by what a type
+/// is made of, and an array's or an optional's conformance is an extension's:
+/// those are asked one by one.
+final class CastPairs {
+    var targets: NamedTypeSymbol[] = []
+
+    /// The places of the protocols declared by the program, by declaration,
+    /// and of the library's.
+    var places: Dictionary<NamedTypeSymbol, Int[]> = [:]
+    var ofLibrary: Int[] = []
+
+    /// The types boxed, by what their metadata is of.
+    var boxed: (described: SilType, concrete: TypeSymbol)[] = []
+    var known: Set<SilType> = Set()
+
+    /// The places of the types that inherit from each declaration, and of
+    /// those that are no declared type.
+    var below: Dictionary<NamedTypeSymbol, Int[]> = [:]
+    var structural: Int[] = []
+
+    /// How many pairs were given to be asked.
+    var paired: Int = 0
+
+    init() { }
+
+    /// Adds a type, once; false where it was there.
+    fn box(_ described: SilType, _ concrete: TypeSymbol) -> Bool {
+        if !known.insert(described) {
+            return false
+        }
+
+        if concrete is NamedTypeSymbol {
+            for above in CastPairs.inherited(concrete) {
+                below[above, default: []].append(boxed.count)
+            }
+        } else {
+            structural.append(boxed.count)
+        }
+
+        boxed.append((described: described, concrete: concrete))
+        return true
+    }
+
+    /// Adds a protocol, once; false where it was there.
+    fn target(_ protocolType: NamedTypeSymbol) -> Bool {
+        let definition = protocolType.originalDefinition
+        if places[definition]?.contains(where: { targets[$0].equals(protocolType) }) ?? false {
+            return false
+        }
+
+        places[definition, default: []].append(targets.count)
+        if SilGen.isStandardLibraryMember(definition) {
+            ofLibrary.append(targets.count)
+        }
+
+        targets.append(protocolType)
+        return true
+    }
+
+    /// The protocols the type may conform to.
+    fn targets(of concrete: TypeSymbol) -> NamedTypeSymbol[] {
+        guard concrete is NamedTypeSymbol else {
+            paired += targets.count
+            return targets
+        }
+
+        var found = SortedSet<Int>()
+        for at in ofLibrary {
+            found.insert(at)
+        }
+
+        for above in CastPairs.inherited(concrete) {
+            for at in places[above] ?? [] {
+                found.insert(at)
+            }
+        }
+
+        paired += found.count
+        return found.map({ targets[$0] })
+    }
+
+    /// The types that may conform to the protocol.
+    fn boxed(as protocolType: NamedTypeSymbol) -> (described: SilType, concrete: TypeSymbol)[] {
+        let definition = protocolType.originalDefinition
+        if SilGen.isStandardLibraryMember(definition) {
+            paired += boxed.count
+            return boxed
+        }
+
+        var found = SortedSet<Int>()
+        for at in below[definition] ?? [] {
+            found.insert(at)
+        }
+
+        for at in structural {
+            found.insert(at)
+        }
+
+        paired += found.count
+        return found.map({ boxed[$0] })
+    }
+
+    /// The declarations a declared type inherits from or conforms to, itself among them.
+    static fn inherited(_ type: TypeSymbol) -> Set<NamedTypeSymbol> {
+        var found = Set<NamedTypeSymbol>()
+        if let named = type as? NamedTypeSymbol {
+            found.insert(named.originalDefinition)
+        }
+
+        for supertype in Conversions.supertypes(type) {
+            if let above = supertype as? NamedTypeSymbol {
+                found.insert(above.originalDefinition)
+            }
+        }
+
+        return found
+    }
+}

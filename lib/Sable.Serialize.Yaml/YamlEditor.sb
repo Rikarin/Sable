@@ -22,7 +22,9 @@ final class YamlEditor: YamlLayout {
         let kept = origin(document.first)
         collectNames(document.root)
         options = YamlPrintOptions(indent: indent(document.first, 0) ?? 2, indentSequences: indentsSequences(document.first) ?? true)
-        let done = !whole && document.root === document.first && !isChanged(document.first) ? try edit(document.first) : false
+        var done = !whole && document.root === document.first && !isChanged(document.first)
+        done = done && (try rootComment(kept))
+        done = done && (try edit(document.first))
         if !done {
             splices = []
             try replaceRoot(kept)
@@ -259,6 +261,30 @@ final class YamlEditor: YamlLayout {
         }
     }
 
+    // Where the comment lines right above the root start, not before the
+    // document's own text.
+    fn rootTop(_ kept: YamlOrigin) -> Int {
+        return commentStart(lineStart(kept.start), document.startsExplicitly ? document.content : document.start)
+    }
+
+    // The root's comment, where it is another than was read: in the place of
+    // that one, or above what is above a mapping's or a sequence's first entry,
+    // whose comment that is. False where the root is not first on its line.
+    fn rootComment(_ kept: YamlOrigin) throws(YamlError) -> Bool {
+        let comment = document.root.comment
+        if comment == kept.comment {
+            return true
+        }
+
+        if !isFirst(kept.start) {
+            return false
+        }
+
+        let top = rootTop(kept)
+        splice(top, kept.comment == none ? top : lineStart(kept.start), try commentLines(comment, 0))
+        return true
+    }
+
     fn valueOf(_ kept: YamlOrigin, _ i: Int) -> YamlNode {
         return kept.kind == .Sequence ? kept.items[i] : kept.entries[i].value
     }
@@ -302,17 +328,21 @@ final class YamlEditor: YamlLayout {
                 continue
             }
 
+            let placed = next
             let first = firstOf(kept, i)
-            if first.comment != origin(first).comment {
+            let old = origin(first).comment
+            let now = sequence ? node.items[placed] : first
+            // Another in its place that has none keeps the one there was.
+            let comment = now === first ? first.comment : now.comment ?? old
+            if comment != old {
                 if !isFirst(all[i]) {
                     return false
                 }
 
                 let line = lineStart(all[i])
-                splice(commentStart(line, bound), line, try commentLines(first.comment, at))
+                splice(commentStart(line, bound), line, try commentLines(comment, at))
             }
 
-            let placed = next
             while next + 1 < was.count && was[next + 1] < 0 {
                 next += 1
             }
@@ -508,36 +538,59 @@ final class YamlEditor: YamlLayout {
         let emitter = newEmitter()
         emitter.state = 2
         var from = document.content
+        let isSame = document.root === document.first
+        // Another root that has no comment keeps the one there was.
+        let comment = isSame ? document.root.comment : document.root.comment ?? kept.comment
+        var above: String[] = []
         if document.startsExplicitly && lineEnd(document.content) >= kept.start {
             emitter.afterMarker = true
             emitter.needsSpace = true
+            if let comment = comment {
+                above.append(comment)
+            }
         } else {
             from = lineStart(kept.start)
             from = from < document.content ? document.content : from
-            if document.root === document.first && document.root.count > 0 {
+            if comment != kept.comment {
+                if kept.comment != none {
+                    from = rootTop(kept)
+                }
+
+                if let comment = comment {
+                    above.append(comment)
+                }
+            }
+
+            if isSame && document.root.count > 0 && kept.items.count + kept.entries.count > 0 {
                 // The comment above its first entry is written with it.
                 let first = origin(firstOf(kept, 0))
-                if first.comment != none {
-                    from = commentStart(from, document.startsExplicitly ? document.content : document.start)
+                if first.comment != none && lineStart(first.start) == lineStart(kept.start) {
+                    from = rootTop(kept)
                 }
             }
         }
 
         // A block collection's, on the marker's line, stays there.
         let block = kept.kind != .Scalar && kept.kind != .Alias && kept.collectionStyle == .Block
-        if !block && document.root.trailingComment == none && !(document.root === document.first) {
-            if let comment = kept.trailingComment {
-                let root = document.root
+        if !block {
+            let root = document.root
+            if let comment = root.trailingComment ?? (isSame ? none : kept.trailingComment) {
                 if root.count > 0 && root.kind != .Alias && root.collectionStyle == .Block {
                     // It has no line of its own to go after: above it.
-                    if emitter.afterMarker {
-                        emitter.written.append(0x0A)
-                    }
-
-                    try emitter.comment(comment)
+                    above.append(comment)
                 } else {
                     try emitter.trailingComment(comment)
                 }
+            }
+        }
+
+        if !above.isEmpty {
+            if emitter.afterMarker {
+                emitter.written.append(0x0A)
+            }
+
+            for comment in above {
+                try emitter.comment(comment)
             }
         }
 

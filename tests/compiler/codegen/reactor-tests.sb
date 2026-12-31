@@ -692,3 +692,61 @@ fn main() async throws {
     _ = await task.value
     print("done \(TaskStatistics.current().waitingForIO)")
 }
+//=== what-the-reactor-refuses-has-the-systems-error
+//@ steps
+//@ requires: os:linux clang
+// #6333: ENOSPC is what epoll says where the user's watches are used up. Here
+// it is so for all but the reactor's own waker, which waits for reading alone.
+$ clang -shared -fPIC refuse.c -o refuse.so | -
+sable build refused.sb -o refused | -
+env LD_PRELOAD={case}/refuse.so
+$ ./refused
+//--- refuse.c
+#include <errno.h>
+#include <stddef.h>
+#include <sys/epoll.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+int epoll_ctl(int watcher, int operation, int descriptor, struct epoll_event *event) {
+    if (operation == EPOLL_CTL_ADD && event != NULL && (event->events & EPOLLOUT) != 0) {
+        errno = ENOSPC;
+        return -1;
+    }
+
+    return (int)syscall(SYS_epoll_ctl, watcher, operation, descriptor, event);
+}
+//--- refused.sb
+module Refused
+
+import Sable.IO
+import Sable.Net
+import Sable.Process
+
+fn said(_ what: String, _ attempt: () throws -> ()) {
+    do {
+        try attempt()
+        print("\(what): watched")
+    } catch {
+        print("\(what): \(error)")
+    }
+}
+
+@main
+fn main() {
+    said("a listener") {
+        _ = try TcpListener.bind(try SocketAddress.parse("127.0.0.1:0"))
+    }
+    said("a child") {
+        _ = try Command("cat").stdin(.Piped).stdout(.Piped).spawn()
+    }
+    said("a watcher") {
+        _ = try FileWatcher.watch(".")
+    }
+    said("a pipe") {
+        _ = try OsPipe.create()
+    }
+    said("the interfaces") {
+        _ = try NetworkChange.events()
+    }
+}

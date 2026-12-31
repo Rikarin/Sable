@@ -135,10 +135,13 @@ static bool pipe_watch(PlatformPipe pipe, void *key) {
     // watched for writing.
     struct kevent reading;
     EV_SET(&reading, (uintptr_t)pipe, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, key);
-    return kevent(reactor_fd, &reading, 1, NULL, 0, NULL) == 0;
-#else
-    return false;
+    if (kevent(reactor_fd, &reading, 1, NULL, 0, NULL) == 0) {
+        return true;
+    }
+
+    reactor_refusal = errno == EINVAL ? 0 : errno;
 #endif
+    return false;
 }
 
 static void pipe_unwatch(PlatformPipe pipe) {

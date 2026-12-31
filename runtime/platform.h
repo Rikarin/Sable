@@ -470,6 +470,10 @@ typedef struct ReactorEvent {
     int events; // REACTOR_*
 } ReactorEvent;
 
+// Why the last of the calls below, or pipe_watch, failed on this thread: the
+// system's own code, or 0 where it has nothing to watch what was given with.
+static _Thread_local int reactor_refusal;
+
 // The reactor made; false when the system will not make one.
 static bool reactor_open(void);
 // The socket watched for both directions from now on, reported with 'key'.

@@ -28,11 +28,25 @@ static char *ipc_c_name(const uint8_t *bytes, int64_t length) {
     return name;
 }
 
+// Why the reactor would not take what it was last given.
+static void ipc_refused(void) {
+    if (reactor_refusal == 0) {
+        socket_fail_as(NET_ERROR_UNSUPPORTED);
+    } else {
+        net_last_failure.code = reactor_refusal;
+#ifdef _WIN32
+        net_last_failure.kind = ipc_error_kind((DWORD)reactor_refusal);
+#else
+        net_last_failure.kind = socket_error_kind(reactor_refusal);
+#endif
+    }
+}
+
 // This program's end of a pipe watched as a source: its handle, or 0.
 static int64_t ipc_source(PlatformPipe pipe) {
     int64_t handle = io_source_open(pipe, SOURCE_PIPE, REACTOR_READABLE | REACTOR_WRITABLE);
     if (handle == 0) {
-        socket_fail_as(NET_ERROR_UNSUPPORTED);
+        ipc_refused();
     }
 
     return handle;
@@ -775,7 +789,7 @@ int64_t sable_net_changes_open(void) {
     if (watch->source == 0) {
         if (socket >= 0) {
             socket_close(socket);
-            socket_fail_as(NET_ERROR_UNSUPPORTED);
+            ipc_refused();
         }
 
         free(watch);

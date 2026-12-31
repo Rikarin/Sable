@@ -1978,10 +1978,11 @@ static void source_close(PlatformSocket socket, uint8_t kind) {
 }
 
 // The socket watched from now on: its handle, or 0 — the socket closed —
-// when the reactor will not take it. 'ready' is what it is taken to be
+// when the reactor will not take it, with why in reactor_refusal. 'ready' is what it is taken to be
 // ready for until the reactor says more: both, to be tried first; for a
 // connection still being made, not writing.
 static int64_t io_source_open(PlatformSocket socket, uint8_t kind, uint8_t ready) {
+    reactor_refusal = 0;
     if (!reactor_start()) {
         source_close(socket, kind);
         return 0;

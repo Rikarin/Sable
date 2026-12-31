@@ -293,15 +293,32 @@ int64_t sable_process_spawn(const SableString *program, const SableArray *argume
     mutex_init(&child->lock);
     child->references = 2;
     for (int i = 0; i < 3; i++) {
-        child->pipes[i] = pipes[i] == PIPE_NONE ? 0 : io_source_open(pipes[i], SOURCE_PIPE, REACTOR_READABLE | REACTOR_WRITABLE);
+        child->pipes[i] = 0;
     }
 
     bool watched = true;
     for (int i = 0; i < 3; i++) {
-        watched = watched && (pipes[i] == PIPE_NONE || child->pipes[i] != 0);
+        if (pipes[i] == PIPE_NONE) {
+            continue;
+        }
+
+        if (watched) {
+            child->pipes[i] = io_source_open(pipes[i], SOURCE_PIPE, REACTOR_READABLE | REACTOR_WRITABLE);
+            watched = child->pipes[i] != 0;
+        } else {
+            pipe_close(pipes[i]);
+        }
     }
 
-    if (!watched || !thread_start(child_main, child)) {
+    int refused = reactor_refusal;
+    if (watched && !thread_start(child_main, child)) {
+        char *why = NULL;
+        refused = thread_start_error(&why);
+        free(why);
+        watched = false;
+    }
+
+    if (!watched) {
         // Nothing to hear of it by: it is ended, as if it never began.
         process_signal(&child->process, 9);
         process_wait(&child->process);
@@ -313,7 +330,7 @@ int64_t sable_process_spawn(const SableString *program, const SableArray *argume
 
         mutex_destroy(&child->lock);
         free(child);
-        process_last_failure = (ProcessError){ PROCESS_ERROR_OTHER, 0 };
+        process_last_failure = (ProcessError){ refused == 0 ? PROCESS_ERROR_UNSUPPORTED : PROCESS_ERROR_OTHER, refused };
         return 0;
     }
 

@@ -2297,18 +2297,34 @@ static int reactor_waker = -1;
 
 static bool reactor_open(void) {
     reactor_fd = epoll_create1(EPOLL_CLOEXEC);
-    reactor_waker = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (reactor_fd < 0 || reactor_waker < 0) {
-        return false;
+    reactor_waker = reactor_fd < 0 ? -1 : eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    struct epoll_event event = { .events = EPOLLIN | EPOLLET, .data.ptr = NULL };
+    if (reactor_waker >= 0 && epoll_ctl(reactor_fd, EPOLL_CTL_ADD, reactor_waker, &event) == 0) {
+        return true;
     }
 
-    struct epoll_event event = { .events = EPOLLIN | EPOLLET, .data.ptr = NULL };
-    return epoll_ctl(reactor_fd, EPOLL_CTL_ADD, reactor_waker, &event) == 0;
+    // Asked for again by the next that needs it.
+    reactor_refusal = errno;
+    if (reactor_waker >= 0) {
+        close(reactor_waker);
+    }
+
+    if (reactor_fd >= 0) {
+        close(reactor_fd);
+    }
+
+    return false;
 }
 
 static bool reactor_add(PlatformSocket socket, void *key) {
     struct epoll_event event = { .events = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET, .data.ptr = key };
-    return epoll_ctl(reactor_fd, EPOLL_CTL_ADD, (int)socket, &event) == 0;
+    if (epoll_ctl(reactor_fd, EPOLL_CTL_ADD, (int)socket, &event) == 0) {
+        return true;
+    }
+
+    // EPERM is of a descriptor that has no readiness, a file's.
+    reactor_refusal = errno == EPERM ? 0 : errno;
+    return false;
 }
 
 static void reactor_remove(PlatformSocket socket) {
@@ -2358,20 +2374,34 @@ static void reactor_wake(void) {
 static bool reactor_open(void) {
     reactor_fd = kqueue();
     if (reactor_fd < 0) {
+        reactor_refusal = errno;
         return false;
     }
 
     fcntl(reactor_fd, F_SETFD, FD_CLOEXEC);
     struct kevent wake;
     EV_SET(&wake, 0, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
-    return kevent(reactor_fd, &wake, 1, NULL, 0, NULL) == 0;
+    if (kevent(reactor_fd, &wake, 1, NULL, 0, NULL) == 0) {
+        return true;
+    }
+
+    // Asked for again by the next that needs it.
+    reactor_refusal = errno;
+    close(reactor_fd);
+    return false;
 }
 
 static bool reactor_add(PlatformSocket socket, void *key) {
     struct kevent changes[2];
     EV_SET(&changes[0], (uintptr_t)socket, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, key);
     EV_SET(&changes[1], (uintptr_t)socket, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, key);
-    return kevent(reactor_fd, changes, 2, NULL, 0, NULL) == 0;
+    if (kevent(reactor_fd, changes, 2, NULL, 0, NULL) == 0) {
+        return true;
+    }
+
+    // EINVAL is of a descriptor of a kind that no filter knows.
+    reactor_refusal = errno == EINVAL ? 0 : errno;
+    return false;
 }
 
 static void reactor_remove(PlatformSocket socket) {

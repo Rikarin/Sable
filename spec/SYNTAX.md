@@ -135,6 +135,11 @@ internal fn c() { }  // visible within the module  — DEFAULT
 private fn d() { }   // visible within the enclosing declaration (and its extensions in-module)
 ```
 
+A workspace is the packages one `workspace.sb` has as its `members`. A package
+that no workspace has is one by itself, wherever a program takes it from: a
+dependency by `.path(...)` that is no member with the program sees none of its
+`package` declarations, and shows it none, as one from a registry does.
+
 One before `extension` is what each member that has none of its own is (§11).
 
 With `(set)` after it, a level is the one a property or a subscript is set at,

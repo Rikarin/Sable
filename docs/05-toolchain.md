@@ -1662,6 +1662,10 @@ let manifest = Package {
   as they do where it is built itself; any other package from git is, like a
   registry package, a workspace of its own. A published package cannot depend
   on git alone.
+- `.path(name, directory)` takes a package on this disk, from the manifest's
+  directory. One that is a member of the program's workspace sees the
+  `package` declarations of its other members; any other is of the workspace
+  that has it as a member, or, like a registry package, one of its own.
 - `isPublic: true` on one of the `dependencies:` hands it on: whoever depends on
   the package has its source generators, as if it had named it itself, as a
   `public import` hands on a module (docs/08 §8.2). On one of the

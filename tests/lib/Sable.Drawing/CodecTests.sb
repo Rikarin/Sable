@@ -561,7 +561,7 @@ fn layout(_ png: U8[]) -> (U8, U8, Bool) {
     ([0, 255], 1),
     ([0, 85, 170, 255], 2),
     ([0, 17, 34, 255], 4),
-    ([0, 17, 18], 8),
+    ([0, 17, 18, 19, 20], 8),
 ])
 fn grayIsWrittenAtTheFewestBitsItsValuesAllow(_ values: U8[], _ depth: U8) throws(ImageError) {
     let img = Image(width: 13, height: 3) { x, y in L8(value: values[(x + y) % values.count]) }
@@ -594,9 +594,9 @@ fn fewColorsAreWrittenThroughAPalette() throws(ImageError) {
 
 @test
 fn aPaletteIsNotWrittenWhereItIsLarger() throws(ImageError) {
-    // Of 257 colors, and of 1 pixel: as they are.
+    // Of 257 colors, and of 1 pixel: as RGB.
     let wide = Image(width: 257, height: 1) { x, y in Rgba8(r: U8(x % 256), g: U8(x / 256), b: 0, a: 255) }
-    expect(layout(Png.encode(wide)) == (8, 6, false))
+    expect(layout(Png.encode(wide)) == (8, 2, false))
     expect(try Png.decode(Png.encode(wide)) as Image<Rgba8> == wide)
     let one = Image(width: 1, height: 1, fill: Rgb8(r: 1, g: 2, b: 3))
     expect(layout(Png.encode(one)) == (8, 2, false))
@@ -609,7 +609,7 @@ fn imageInfoReadsHeadersAlone() throws(ImageError) {
     let rgba = Image(width: 7, height: 5) { x, y in Rgba8(r: U8(x * 30), g: U8(y * 40), b: U8(x * y), a: U8(x * 20)) }
     expect(try ImageInfo.read(Qoi.encode(rgba)) == ImageInfo(width: 7, height: 5, format: .Qoi, bitDepth: 8, hasAlpha: true))
     expect(try ImageInfo.read(Bmp.encode(rgba)) == ImageInfo(width: 7, height: 5, format: .Bmp, bitDepth: 8, hasAlpha: true))
-    expect(try ImageInfo.read(Png.encode(Image<Rgba16>(converting: rgba))) == ImageInfo(width: 7, height: 5, format: .Png, bitDepth: 16, hasAlpha: true, png: PngInfo(colorType: 6, interlaced: false)))
+    expect(try ImageInfo.read(Png.encode(Image<Rgba16>(converting: rgba))) == ImageInfo(width: 7, height: 5, format: .Png, bitDepth: 8, hasAlpha: true, png: PngInfo(colorType: 6, interlaced: false)))
     expect(try ImageInfo.read(bitmap(2, 1, 16, rows: [0, 0, 0, 0])).bitDepth == 5)
     expect(try ImageInfo.read(bitmap(1, 1, 16, compression: 3, masks: [0xF800, 0x07E0, 0x001F], rows: [0, 0, 0, 0])).bitDepth == 6)
     // A key, of gray or of color, is alpha.
@@ -745,7 +745,7 @@ fn filteredRow(_ filter: Int, _ row: U8[], _ above: U8[], _ bpp: Int) -> U8[] {
 @test(arguments: [1, 5, 16, 23])
 fn eachRowHasTheFilterThatSumsLeast(_ width: Int) throws(ImageError) {
     var state: U32 = 11
-    let img = Image<Rgba8>(width: width, height: 40) { x, y in
+    let img = Image(width: width, height: 40) { x, y in
         state = state &* 1103515245 &+ 12345
         // Rows of noise, of gradients either way and both, and flat ones, and
         // enough colors for no palette.
@@ -783,4 +783,86 @@ fn eachRowHasTheFilterThatSumsLeast(_ width: Int) throws(ImageError) {
     let stored = try! Zlib.decompress(Png.imageData(Png.encode(img, level: 0)))
     expect((0..<40).allSatisfy { stored[$0 * (width * 4 + 1)] == 0 })
     expect(try Image<Rgba8>.decode(Png.encode(img, level: 0)) == img)
+}
+
+/// A smooth channel, of many values and no palette.
+fn smooth(_ x: Int, _ y: Int) -> U8 => U8((x * x + 3 * y * y + 5 * x) / 97 & 255)
+
+@test
+fn theLayoutIsOfWhatThePixelsNeedNotOfTheirKind() throws(ImageError) {
+    let gray = Image(width: 90, height: 70) { x, y in L8(value: smooth(x, y)) }
+    let color = Image(width: 90, height: 70) { x, y in Rgb8(r: smooth(x, y), g: smooth(y, x), b: smooth(x + y, y)) }
+    // The same file for each kind that holds the picture.
+    let ofGray = Png.encode(gray)
+    expect(layout(ofGray) == (8, 0, false))
+    expect(Png.encode(Image<Rgba8>(converting: gray)) == ofGray)
+    expect(Png.encode(Image<Bgra8>(converting: gray)) == ofGray)
+    expect(Png.encode(Image<La8>(converting: gray)) == ofGray)
+    expect(Png.encode(Image<Rgba16>(converting: gray)) == ofGray)
+    expect(try Png.decode(ofGray) as Image<Rgba8> == Image<Rgba8>(converting: gray))
+    let ofColor = Png.encode(color)
+    expect(layout(ofColor) == (8, 2, false))
+    expect(Png.encode(Image<Rgba8>(converting: color)) == ofColor)
+    expect(Png.encode(Image<Rgba16>(converting: color)) == ofColor)
+    expect(try Png.decode(ofColor) as Image<Rgba16> == Image<Rgba16>(converting: color))
+    // A gray of a few levels, and of few values between them.
+    let levels = Image(width: 90, height: 70) { x, y in Rgba8(rgba8: L8(value: U8(x % 4 * 85)).rgba8) }
+    expect(layout(Png.encode(levels)) == (2, 0, false))
+    let few = Image(width: 90, height: 70) { x, y in L8(value: U8(x % 4 * 80)) }
+    expect(layout(Png.encode(few)) == (2, 3, false))
+    expect(try Png.decode(Png.encode(few)) as Image<L8> == few)
+    // One translucent pixel, the last, keeps alpha: gray with it, or RGB.
+    var veiled = Image<Rgba8>(converting: gray)
+    veiled[89, 69].a = 254
+    veiled[88, 69].a = 3
+    expect(layout(Png.encode(veiled)).1 == 3 || layout(Png.encode(veiled)) == (8, 4, false))
+    expect(try Png.decode(Png.encode(veiled)) as Image<Rgba8> == veiled)
+    let translucent = Image(width: 90, height: 70) { x, y in Rgba8(r: smooth(x, y), g: smooth(x, y), b: smooth(x, y), a: smooth(y, x)) }
+    expect(layout(Png.encode(translucent)) == (8, 4, false))
+    expect(try Png.decode(Png.encode(translucent)) as Image<Rgba8> == translucent)
+    var pane = Image<Rgba8>(converting: color)
+    pane[89, 69].a = 254
+    expect(layout(Png.encode(pane)) == (8, 6, false))
+    expect(try Png.decode(Png.encode(pane)) as Image<Rgba8> == pane)
+    // A color after 256 grays, in the last row.
+    var tinted = Image<Rgba8>(converting: gray)
+    tinted[89, 69].b ^= 1
+    expect(layout(Png.encode(tinted)).1 != 0)
+    expect(try Png.decode(Png.encode(tinted)) as Image<Rgba8> == tinted)
+}
+
+@test
+fn sixteenBitsAreWrittenOnlyWhereASampleNeedsThem() throws(ImageError) {
+    let gray = Image(width: 40, height: 40) { x, y in
+        let v = U16(x * 1000 + y)
+        return Rgba16(r: v, g: v, b: v, a: 65535)
+    }
+
+    expect(layout(Png.encode(gray)) == (16, 0, false))
+    expect(try Png.decode(Png.encode(gray)) as Image<Rgba16> == gray)
+    var veiled = gray
+    veiled[39, 39].a = 65534
+    expect(layout(Png.encode(veiled)) == (16, 4, false))
+    expect(try Png.decode(Png.encode(veiled)) as Image<Rgba16> == veiled)
+    var tinted = gray
+    tinted[39, 39].b = 9
+    expect(layout(Png.encode(tinted)) == (16, 2, false))
+    expect(try Png.decode(Png.encode(tinted)) as Image<Rgba16> == tinted)
+    // Every value of 8 bits, in kinds of pixels of more, comes back the same.
+    let bytes = Image(width: 256, height: 1) { x, _ in Rgba8(r: U8(x), g: U8(255 - x), b: 0, a: 255).rgbaF32 }
+    expect(layout(Png.encode(bytes)).0 == 8)
+    expect(try Png.decode(Png.encode(bytes)) as Image<RgbaF32> == bytes)
+}
+
+@test
+fn theFramesOfAnAnimationShareTheLayoutOfThemAll() throws(ImageError) {
+    let gray = Image(width: 30, height: 30) { x, y in L8(value: smooth(x, y)).rgba8 }
+    var colored = gray
+    colored[3, 3] = Rgba8(r: 1, g: 2, b: 3)
+    let still = Animation(frames: [AnimationFrame(image: gray, delay: 1), AnimationFrame(image: gray.flipped(.Horizontal), delay: 1)], loopCount: 0)
+    expect(layout(Png.encodeAnimation(still)).1 == 0)
+    expect(try Png.decodeAnimation(Png.encodeAnimation(still)) as Animation<Rgba8> == still)
+    let turns = Animation(frames: [AnimationFrame(image: gray, delay: 1), AnimationFrame(image: colored, delay: 1)], loopCount: 0)
+    expect(layout(Png.encodeAnimation(turns)).1 != 0)
+    expect(try Png.decodeAnimation(Png.encodeAnimation(turns)) as Animation<Rgba8> == turns)
 }

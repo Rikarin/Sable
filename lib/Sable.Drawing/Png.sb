@@ -167,12 +167,12 @@ public struct Png {
     }
 
     /// The image in PNG, compressed at a level from 0 to 9, in the smallest
-    /// layout that holds it exactly: gray for pixels of one channel, at 1, 2
-    /// or 4 bits where its values allow; a palette (PLTE, with tRNS for its
-    /// alphas) for pixels of more where there are 256 colors or fewer and
-    /// it is smaller; else gray and alpha for two channels, RGB for three
-    /// and RGBA for four. Pixels of more than 8 bits a channel are written at
-    /// 16. A premultiplied image is written straight.
+    /// layout that holds its pixels exactly, whatever their kind: gray where
+    /// all are gray, at 1, 2 or 4 bits where their values allow, and RGB
+    /// otherwise, each with alpha only where a pixel is not opaque; or a
+    /// palette (PLTE, with tRNS for its alphas) where there are 256 colors or
+    /// fewer and it is smaller. Samples are written at 16 bits where one of
+    /// them needs more than 8. A premultiplied image is written straight.
     ///
     /// ```sable
     /// let two = Image<Rgb8>(width: 64, height: 64) { x, y in (x + y) % 2 == 0 ? Rgb8(r: 255, g: 0, b: 0) : Rgb8(r: 0, g: 0, b: 255) }
@@ -303,6 +303,14 @@ fn delayFraction(_ seconds: F64) -> (U16, U16) {
     return thousandths <= 65535 ? (U16(thousandths), 1000) : (U16((seconds * 100).rounded().minimum(65535)), 100)
 }
 
+/// A color as one number.
+@inline(always)
+fn colorKey(_ c: Rgba8) -> U32 => U32(c.r) << 24 | U32(c.g) << 16 | U32(c.b) << 8 | U32(c.a)
+
+/// Whether a 16-bit sample is one of 8 bits widened.
+@inline(always)
+fn isByte(_ v: U16) -> Bool => (v >> 8) == (v & 0xFF)
+
 /// How a PNG's pixels are written: its color type, bits a sample, and
 /// palette, which every image written in it fits.
 struct PngLayout {
@@ -312,63 +320,92 @@ struct PngLayout {
     var palette: Rgba8[] = []
     var indices: [U32: U8] = [:]
 
-    /// The smallest layout that holds every pixel of the images exactly.
+    /// The smallest layout that holds every pixel of the images exactly,
+    /// whatever their kind of pixel.
     static fn choose<P: Pixel>(_ images: Image<P>[:]) -> PngLayout {
-        var layout = PngLayout()
-        let channels = P.channelCount
-        layout.channels = channels
-        layout.colorType = match channels {
-            case 1 => 0
-            case 2 => 4
-            case 3 => 2
-            case _ => 6
-        }
-
+        var isGray = true
+        var isOpaque = true
         if P.bitDepth > 8 {
-            layout.depth = 16
-            return layout
-        }
-
-        if channels == 1 {
-            // The fewest bits whose levels, 255 / (2^bits - 1) apart, are
-            // every value.
-            var depth = 1
-            for image in images {
+            // Whether each sample is one of 8 bits, times 257.
+            var isNarrow = true
+            scan: for image in images {
                 for y in 0..<image.height {
                     for p in image.row(y) {
-                        let v = Int(p.rgba8.r)
-                        while depth < 8 && v % (255 / ((1 << depth) - 1)) != 0 {
-                            depth *= 2
-                        }
+                        let c = p.rgba16
+                        isGray = isGray && c.r == c.g && c.g == c.b
+                        isOpaque = isOpaque && c.a == 65535
+                        isNarrow = isNarrow && isByte(c.r) && isByte(c.g) && isByte(c.b) && isByte(c.a)
+                    }
 
-                        if depth == 8 {
-                            return layout
-                        }
+                    if !isGray && !isOpaque && !isNarrow {
+                        break scan
                     }
                 }
             }
 
-            layout.depth = depth
-            return layout
+            if !isNarrow {
+                return PngLayout(isGray: isGray, isOpaque: isOpaque, depth: 16)
+            }
         }
 
+        // The colors, up to 256, until there are more.
         var colors: Rgba8[] = []
-        var seen: [U32: U8] = [:]
+        var seen: [U32: Bool] = [:]
+        var last: U32? = none
+        var isPalette = true
         var pixelCount = 0
         for image in images {
             pixelCount += image.width * image.height
             for y in 0..<image.height {
-                for p in image.row(y) {
-                    let c = p.rgba8
-                    let key = U32(c.r) << 24 | U32(c.g) << 16 | U32(c.b) << 8 | U32(c.a)
-                    if seen[key] == none {
-                        if colors.count == 256 {
-                            return layout
+                let row = image.row(y)
+                if isPalette {
+                    for p in row {
+                        let key = colorKey(p.rgba8)
+                        if key != last && seen[key] == none {
+                            if colors.count == 256 {
+                                isPalette = false
+                                break
+                            }
+
+                            seen[key] = true
+                            colors.append(p.rgba8)
                         }
 
-                        seen[key] = 0
-                        colors.append(c)
+                        last = key
                     }
+                }
+
+                if !isPalette && (isGray || isOpaque) {
+                    var different: U8 = 0
+                    var alpha: U8 = 255
+                    for p in row {
+                        let c = p.rgba8
+                        different |= (c.r ^ c.g) | (c.g ^ c.b)
+                        alpha &= c.a
+                    }
+
+                    isGray = isGray && different == 0
+                    isOpaque = isOpaque && alpha == 255
+                }
+            }
+        }
+
+        // Those of the rows before the 257th color, and of all where there is
+        // none.
+        isGray = isGray && colors.allSatisfy { $0.r == $0.g && $0.g == $0.b }
+        isOpaque = isOpaque && colors.allSatisfy { $0.a == 255 }
+        var layout = PngLayout(isGray: isGray, isOpaque: isOpaque, depth: 8)
+        if !isPalette {
+            return layout
+        }
+
+        if isGray && isOpaque {
+            // The fewest bits whose levels, 255 / (2^bits - 1) apart, are
+            // every value.
+            layout.depth = 1
+            for c in colors {
+                while layout.depth < 8 && Int(c.r) % (255 / ((1 << layout.depth) - 1)) != 0 {
+                    layout.depth *= 2
                 }
             }
         }
@@ -385,7 +422,7 @@ struct PngLayout {
         // PLTE and tRNS cost their bytes and two chunks; the pixels save
         // what they are smaller by.
         let cost = ordered.count * 3 + 12 + (translucent > 0 ? translucent + 12 : 0)
-        if pixelCount * channels - (pixelCount * bits + 7) / 8 <= cost {
+        if (pixelCount * layout.channels * layout.depth + 7) / 8 - (pixelCount * bits + 7) / 8 <= cost {
             return layout
         }
 
@@ -393,11 +430,18 @@ struct PngLayout {
         layout.depth = bits
         layout.channels = 1
         for (i, c) in ordered.enumerated() {
-            layout.indices[U32(c.r) << 24 | U32(c.g) << 16 | U32(c.b) << 8 | U32(c.a)] = U8(i)
+            layout.indices[colorKey(c)] = U8(i)
         }
 
         layout.palette = ordered
         return layout
+    }
+
+    /// A layout of no palette, of the samples a pixel needs.
+    init(isGray: Bool, isOpaque: Bool, depth: Int) {
+        channels = (isGray ? 1 : 3) + (isOpaque ? 0 : 1)
+        colorType = (isGray ? 0 : 2) + (isOpaque ? 0 : 4)
+        self.depth = depth
     }
 
     /// The signature, IHDR, and the palette's PLTE and tRNS.
@@ -493,7 +537,7 @@ struct PngLayout {
             var bit = 0
             for p in pixels {
                 let c = p.rgba8
-                let value = colorType == 3 ? indices[U32(c.r) << 24 | U32(c.g) << 16 | U32(c.b) << 8 | U32(c.a)]! : U8(Int(c.r) / scale)
+                let value = colorType == 3 ? indices[colorKey(c)]! : U8(Int(c.r) / scale)
                 row[bit >> 3] |= value << U8(8 - depth - (bit & 7))
                 bit += depth
             }
@@ -739,8 +783,8 @@ fn applyFilter(_ filter: U8, _ current: U8[:], _ left: U8[:], _ up: U8[:], _ cor
                 let pa = b.max(c) &- b.min(c)
                 let pb = a.max(c) &- a.min(c)
                 let pc = (pa.max(pb) &- pa.min(pb)).replacing(with: SIMD(repeating: 255), where: ~(b.lanesGreater(than: c) ^ a.lanesGreater(than: c)))
-                let near = SIMD<U8, 16>.select(pb.lanesLessOrEqual(to: pc), b, c)
-                let predicted = SIMD<U8, 16>.select(pa.lanesLessOrEqual(to: pb.min(pc)), a, near)
+                let near = SIMD.select(pb.lanesLessOrEqual(to: pc), b, c)
+                let predicted = SIMD.select(pa.lanesLessOrEqual(to: pb.min(pc)), a, near)
                 output.store(SIMD<U8, 16>.load(from: current, at: i) &- predicted, at: i)
                 i += 16
             }

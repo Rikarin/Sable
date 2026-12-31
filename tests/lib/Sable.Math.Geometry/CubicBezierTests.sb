@@ -177,14 +177,8 @@ fn aComponentThatTurnsNowhereKeepsTheEndsBounds() {
     expect(low == Vector3(0, 0, 5) && high == Vector3(3.5, 3, 5))
 }
 
-// Curves whose numbers are anywhere, each as likely. A gap (#6524): one that has two
-// near places between two of the samples `closestPoint` starts from may be
-// given the further, which is likelier with ends that all but meet.
 @test
 fn theClosestPointIsNoFurtherThanAnySample() {
-    let numbers = Gen { F32($0.draw(upTo: 2_000_000)) / 100_000 - 10 }
-    let points = numbers.array(count: 2...2).map { Vector2($0[0], $0[1]) }
-    let curves = points.array(count: 4...4).map { CubicBezier($0[0], $0[1], $0[2], $0[3]) }
     forAll(curves, points) { (c, q) in
         let nearest = c.closestPoint(to: q)
         expect(nearest.parameter >= 0 && nearest.parameter <= 1)
@@ -275,4 +269,73 @@ fn aStraightOrStillCurveHasItsEndsForBounds() {
     // A parabola, whose derivative has no square.
     let arch = CubicBezier(Vector2(0, 0), Vector2(1, 2), Vector2(2, 2), Vector2(3, 0))
     expect(nearEqual(arch.bounds.maximum.y, 1.5))
+}
+
+/// How much further than the nearest of so many places of the curve, each in
+/// F64, the point is that `closestPoint` gives.
+fn excess(_ c: CubicBezier<Vector2>, _ q: Vector2, samples: Int = 4000) -> F64 {
+    fn away(_ t: F64) -> F64 {
+        var squared = 0.0
+        for i in 0..<2 {
+            let (p0, p1, p2, p3) = (F64(c.start[i]), F64(c.control1[i]), F64(c.control2[i]), F64(c.end[i]))
+            let s = 1 - t
+            let offset = s * s * s * p0 + 3 * s * s * t * p1 + 3 * s * t * t * p2 + t * t * t * p3 - F64(q[i])
+            squared += offset * offset
+        }
+
+        return squared.squareRoot()
+    }
+
+    var best = F64.infinity
+    for k in 0...samples {
+        best = best.minimum(away(F64(k) / F64(samples)))
+    }
+
+    return away(F64(c.closestPoint(to: q).parameter)) - best
+}
+
+// #5786 and #6524: a sample was given that was not refined, and one of two
+// near places passed over.
+@test
+fn theClosestPointIsFoundWhereTheDistanceTurnsOften() {
+    let bent = CubicBezier(Vector2(0.9103854, 0.70089376), Vector2(0.50258625, 0.34093451), Vector2(0.09357476, 0.338462), Vector2(0.70835036, 0.50369483))
+    expect(excess(bent, Vector2(0.3975901, 0.39620978)) < 0.0000001)
+    let folded = CubicBezier(Vector2(-0.09751402, -0.546875), Vector2(0, 0), Vector2(0.453125, -10), Vector2(0.5628467, -0.3046875))
+    expect(excess(folded, Vector2(0, -0.63671875)) < 0.000001)
+}
+
+@test
+fn noSampleIsNearerThanTheClosestPoint() {
+    // Of loops, cusps and ends that all but meet, and points about them.
+    let near = scalars(-1, 1).array(count: 2...2).map { Vector2($0[0], $0[1]) }
+    let folds = near.array(count: 4...4).map { CubicBezier($0[0], $0[1] * 10, $0[2] * 10, $0[0] + $0[3] * 0.1) }
+    forAll(folds, near, cases: 1500) { (c, q) in
+        let more = excess(c, q, samples: 1000)
+        expect(more < 0.000005, "\(more) further, \(c:?) \(q:?)")
+    }
+}
+
+@test(arguments: [1e-37, 1e-20, 1e-10, 1, 1e10, 1e20, 1e37])
+fn theClosestPointGoesWithTheCurvesSize(_ size: F32) {
+    let numbers = scalars(-1, 1).array(count: 10...10)
+    forAll(numbers, cases: 200) { n in
+        let places = (0..<5).map { Vector2(n[2 * $0], n[2 * $0 + 1]) }
+        let sized = places.map { $0 * size }
+        let one = CubicBezier(places[0], places[1], places[2], places[3]).closestPoint(to: places[4])
+        let other = CubicBezier(sized[0], sized[1], sized[2], sized[3]).closestPoint(to: sized[4])
+        let (first, second) = ((one.point - places[4]).length, (other.point - sized[4]).length / size)
+        expect((first - second).abs() < 0.000001, "\(first) \(second)")
+    }
+}
+
+@test
+fn theClosestPointOfWhatIsNoCurveIsItsStart() {
+    let still = CubicBezier(Vector2.one, .one, .one, .one)
+    expect(still.closestPoint(to: .zero).point == .one)
+    let (parameter, point) = parabola.closestPoint(to: Vector2(.nan, 0))
+    expect(parameter == 0 && point == parabola.start)
+    // Of a point on the curve, that; at a double root too, where it stops.
+    expect(parabola.closestPoint(to: Vector2(1, 1)).parameter == 0.5)
+    let cusp = CubicBezier(Vector2(0, 0), Vector2(1, 1), Vector2(0, 1), Vector2(1, 0))
+    expect(nearEqual(cusp.closestPoint(to: cusp.point(at: 0.5)).parameter, 0.5, tolerance: 0.001))
 }

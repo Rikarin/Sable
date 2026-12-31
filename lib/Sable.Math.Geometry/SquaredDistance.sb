@@ -1,0 +1,235 @@
+module Sable.Math.Geometry
+
+// How far a point is from a cubic segment, squared, as a polynomial of the
+// segment's parameter, and where in 0...1 that is least: `closestPoint(to:)`.
+// All in F64, which has the products of a curve's F32s at any size.
+struct SquaredDistance {
+    // The square at 0.
+    let first: F64
+
+    // Half the derivative, which is (C(t) - q)·C'(t), in powers of t.
+    let powers: (F64, F64, F64, F64, F64, F64)
+
+    // The same in Bernstein's basis over 0...1.
+    let slopes: Quintic
+
+    init<Point: EuclideanVector>(_ piece: CubicBezier<Point>, from target: Point) {
+        // The sums over the components of a product of two of the powers of
+        // C(t) - q, which are d, c, b and a.
+        var (dd, cd, cc, bd, bc, bb) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        var (ad, ac, ab, aa) = (0.0, 0.0, 0.0, 0.0)
+        for i in 0..<Point.componentCount {
+            let start = F64(piece.start[i])
+            let one = F64(piece.control1[i]) - start
+            let two = F64(piece.control2[i]) - start
+            let d = start - F64(target[i])
+            let c = 3 * one
+            let b = 3 * (two - 2 * one)
+            let a = F64(piece.end[i]) - start - 3 * (two - one)
+            dd += d * d
+            cd += c * d
+            cc += c * c
+            bd += b * d
+            bc += b * c
+            bb += b * b
+            ad += a * d
+            ac += a * c
+            ab += a * b
+            aa += a * a
+        }
+
+        let (g0, g1, g2) = (cd, cc + 2 * bd, 3 * (bc + ad))
+        let (g3, g4, g5) = (2 * bb + 4 * ac, 5 * ab, 3 * aa)
+        first = dd
+        powers = (g0, g1, g2, g3, g4, g5)
+        slopes = Quintic(
+            g0,
+            g0 + 0.2 * g1,
+            g0 + 0.4 * g1 + 0.1 * g2,
+            g0 + 0.6 * g1 + 0.3 * g2 + 0.1 * g3,
+            g0 + 0.8 * g1 + 0.6 * g2 + 0.4 * g3 + 0.2 * g4,
+            g0 + g1 + g2 + g3 + g4 + g5
+        )
+    }
+
+    // The parameter where it is least, and what it is there.
+    fn least() -> (parameter: F32, squared: F64) {
+        var best: (parameter: F32, squared: F64) = (parameter: 0, squared: first)
+        consider(1, &best)
+        search(slopes, 0, 1, &best)
+        return best
+    }
+
+    // Takes the parameter where the square is less there.
+    fn consider(_ t: F32, _ best: inout (parameter: F32, squared: F64)) {
+        let squared = value(at: F64(t))
+        if squared < best.squared {
+            best = (parameter: t, squared: squared)
+        }
+    }
+
+    // Each place between the two parameters where the square is least of those
+    // about it: where the slope, whose Bernstein coefficients over them these
+    // are, goes from below 0 to above.
+    fn search(_ slope: Quintic, _ low: F64, _ width: F64, _ best: inout (parameter: F32, squared: F64)) {
+        let changes = slope.signChanges
+        if changes == 0 {
+            // It has no root here (Descartes' rule).
+            return
+        }
+
+        if changes == 1 {
+            // It has one.
+            if slope.risesFromBelow {
+                consider(F32(root(low, low + width, low + width * slope.crossing)), &best)
+            }
+
+            return
+        }
+
+        if width <= leastSearched {
+            // Two roots or more that are one to what is told apart here.
+            consider(F32(low + 0.5 * width), &best)
+            return
+        }
+
+        let half = 0.5 * width
+        let (left, right) = slope.halves
+        search(left, low, half, &best)
+        // The halves have the middle in common, which neither has between.
+        if right.b0 == 0 {
+            consider(F32(low + half), &best)
+        }
+
+        search(right, low + half, half, &best)
+    }
+
+    // The slope's only root between the two, where it rises, from a guess:
+    // by Newton's method, and by halves where that leaves what is left.
+    fn root(_ from: F64, _ to: F64, _ guess: F64) -> F64 {
+        var (low, high, t) = (from, to, guess)
+        for _ in 0..<64 {
+            let (value, rate) = slope(at: t)
+            if value < 0 {
+                low = t
+            } else {
+                high = t
+            }
+
+            let step = value / rate
+            var next = t - step
+            // Not so where the rate is 0 or below, or the step NaN.
+            if !(next >= low && next <= high) {
+                next = 0.5 * (low + high)
+            }
+
+            if (next - t).abs() <= leastStep {
+                return next
+            }
+
+            t = next
+        }
+
+        return t
+    }
+
+    // Half the derivative at the parameter, and the rate it changes at.
+    @inline(always)
+    fn slope(at t: F64) -> (value: F64, rate: F64) {
+        let (g0, g1, g2, g3, g4, g5) = powers
+        return (
+            value: g0 + t * (g1 + t * (g2 + t * (g3 + t * (g4 + t * g5)))),
+            rate: g1 + t * (2 * g2 + t * (3 * g3 + t * (4 * g4 + t * 5 * g5)))
+        )
+    }
+
+    fn value(at t: F64) -> F64 {
+        let (g0, g1, g2, g3, g4, g5) = powers
+        return first + 2 * t * (g0 + t * (g1 / 2 + t * (g2 / 3 + t * (g3 / 4 + t * (g4 / 5 + t * g5 / 6)))))
+    }
+}
+
+// The least width of parameters that is searched for roots apart, 2^-12: the
+// distance changes by less than F32 tells between two that are nearer.
+const leastSearched: F64 = 0.000244140625
+
+// A step of Newton's after which the root is as good as an F32 can say it.
+const leastStep: F64 = 0.000000001
+
+// A polynomial of degree five by its Bernstein coefficients.
+struct Quintic {
+    let b0: F64
+    let b1: F64
+    let b2: F64
+    let b3: F64
+    let b4: F64
+    let b5: F64
+
+    init(_ b0: F64, _ b1: F64, _ b2: F64, _ b3: F64, _ b4: F64, _ b5: F64) {
+        self.b0 = b0
+        self.b1 = b1
+        self.b2 = b2
+        self.b3 = b3
+        self.b4 = b4
+        self.b5 = b5
+    }
+
+    subscript(index: Int) -> F64 {
+        get {
+            switch index {
+                case 0: return b0
+                case 1: return b1
+                case 2: return b2
+                case 3: return b3
+                case 4: return b4
+                default: return b5
+            }
+        }
+    }
+
+    // How many times the coefficients change sign, those that are 0 left out:
+    // no fewer than it has roots between the ends, and more by an even number.
+    var signChanges: Int {
+        get {
+            var last = b0
+            var changes = 0
+            for i in 1..<6 {
+                let b = self[i]
+                changes += (b < 0 && last > 0) || (b > 0 && last < 0) ? 1 : 0
+                last = b == 0 ? last : b
+            }
+
+            return changes
+        }
+    }
+
+    // Whether it is below 0 first, of one that changes sign once.
+    var risesFromBelow: Bool => b0 < 0 || (b0 == 0 && (b1 < 0 || (b1 == 0 && (b2 < 0 || (b2 == 0 && (b3 < 0 || (b3 == 0 && b4 < 0)))))))
+
+    // Where, of 0...1, the coefficients go above 0, as if each were the value
+    // at its fifth: near the root.
+    var crossing: F64 {
+        get {
+            for i in 1..<6 {
+                let (last, b) = (self[i - 1], self[i])
+                if b > 0 && last <= 0 {
+                    return (F64(i - 1) - last / (b - last)) * 0.2
+                }
+            }
+
+            return 0.5
+        }
+    }
+
+    // The same polynomial over the first half and over the second.
+    var halves: (Quintic, Quintic) {
+        get {
+            let (c0, c1, c2, c3, c4) = ((b0 + b1) * 0.5, (b1 + b2) * 0.5, (b2 + b3) * 0.5, (b3 + b4) * 0.5, (b4 + b5) * 0.5)
+            let (d0, d1, d2, d3) = ((c0 + c1) * 0.5, (c1 + c2) * 0.5, (c2 + c3) * 0.5, (c3 + c4) * 0.5)
+            let (e0, e1, e2) = ((d0 + d1) * 0.5, (d1 + d2) * 0.5, (d2 + d3) * 0.5)
+            let (f0, f1) = ((e0 + e1) * 0.5, (e1 + e2) * 0.5)
+            let middle = (f0 + f1) * 0.5
+            return (Quintic(b0, c0, d0, e0, f0, middle), Quintic(middle, f1, e2, d3, c4, b5))
+        }
+    }
+}

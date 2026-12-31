@@ -695,6 +695,16 @@ public struct ConformanceChecker {
     /// reaches the override, and reads what it returns as the base's type.
     static fn checkOverrides(_ type: NamedTypeSymbol, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
         for member in type.members {
+            if let made = member as? FunctionSymbol, made.functionKind == .Initializer {
+                // One takes no slot of its own, so its symbol does not say it;
+                // of a type that is no class the word is refused itself.
+                if type.typeKind == .Class, let node = made.declarations.first, let written = InitDeclarationSyntax.cast(node), Symbol.hasModifier(written.modifiers, .OverrideKeyword) {
+                    ConformanceChecker.checkInitializerOverride(type, made, diagnostics)
+                }
+
+                continue
+            }
+
             // One that takes no slot replaces nothing: marked 'override', it
             // is refused where it is written (Compilation.checkDispatched).
             let takesSlot = ConformanceChecker.mayTakeSlot(member)
@@ -842,6 +852,33 @@ public struct ConformanceChecker {
             )
             ConformanceChecker.reportIsolatedOverride(type, function, overridden, diagnostics)
         }
+    }
+
+    /// An 'override init' is as one of the superclass's, its labels and types;
+    /// one the superclass inherits or is given is among them.
+    static fn checkInitializerOverride(_ type: NamedTypeSymbol, _ function: FunctionSymbol, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        guard let base = type.superclass else {
+            ConformanceChecker.report(diagnostics, .ERR_NothingToOverride, function, "'\(Binder.signature(function))' is marked 'override' but '\(type.name)' has no base class")
+            return
+        }
+
+        let seen = TypeSubstitution.forType(base)
+        let theirs = base.members(named: function.name).compactMap({ $0 as? FunctionSymbol }).filter({ $0.functionKind == .Initializer })
+        for other in theirs where ConformanceChecker.sameLabels(function, other) {
+            // The type parameters of one generic itself are not the other's.
+            if !(function.typeParameters.isEmpty && other.typeParameters.isEmpty) || ConformanceChecker.takesSame(function, as: other, seen) {
+                return
+            }
+        }
+
+        let has = theirs.map({ "'\(Binder.signature($0))'" }).joined(separator: ", ")
+        ConformanceChecker.report(
+            diagnostics,
+            .ERR_NothingToOverride,
+            function,
+            "'\(Binder.signature(function))' is marked 'override' but '\(base.name)' has no such initializer" + (has.isEmpty ? "" : ": it has \(has)"),
+            theirs.count == 1 ? theirs[0].declaredHere("the one it has") : none
+        )
     }
 
     /// An 'override' that is no 'const' of a member that is one: code run at

@@ -775,3 +775,7 @@ test("Vim highlights what begins with a '#' in an expression", { skip: !has("vim
   assert.deepEqual(vimGroups('let f = #file\nif #available(macos: "14", *) { }\n#if DEBUG\n', "file\\|available\\|if"), ["sableBuiltin", "sableConditional", "sableDirective"]);
   assert.equal(vimGroups("if #available(a) { }\n", "available")[0], "sableBuiltin");
 });
+
+test("Vim highlights a number whose prefix is a capital letter", { skip: !has("vim") && "vim is not installed" }, () => {
+  assert.deepEqual(vimGroups("0XFE\n0X1.8P3\n0B11\n0O17\n", ".$"), ["sableNumber", "sableNumber", "sableNumber", "sableNumber"]);
+});

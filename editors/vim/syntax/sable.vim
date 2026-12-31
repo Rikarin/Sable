@@ -62,10 +62,10 @@ syn match sableShebang   "\%^#!.*$"
 
 " Numbers: hex, binary, octal, decimal and floats, '_' between digits. A hex
 " float has its exponent: '0x1.8p3'.
-syn match sableNumber "\<0x\x[0-9A-Fa-f_]*\>"
-syn match sableNumber "\<0x\x[0-9A-Fa-f_]*\(\.\x[0-9A-Fa-f_]*\)\=[pP][+-]\=\d[0-9_]*\>"
-syn match sableNumber "\<0b[01][01_]*\>"
-syn match sableNumber "\<0o\o[0-7_]*\>"
+syn match sableNumber "\<0[xX]\x[0-9A-Fa-f_]*\>"
+syn match sableNumber "\<0[xX]\x[0-9A-Fa-f_]*\(\.\x[0-9A-Fa-f_]*\)\=[pP][+-]\=\d[0-9_]*\>"
+syn match sableNumber "\<0[bB][01][01_]*\>"
+syn match sableNumber "\<0[oO]\o[0-7_]*\>"
 syn match sableNumber "\<\d[0-9_]*\(\.\d[0-9_]*\)\=\([eE][+-]\=\d[0-9_]*\)\=\>"
 
 " Strings: escapes and \( interpolation \) in plain ones; raw ones

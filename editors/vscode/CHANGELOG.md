@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A hexadecimal float, `0x1.8p3`, is colored as one number, and `??=`, `&+=`, `&-=` and `&*=` as one operator.
 - `#file`, `#line`, `#column`, `#function`, `#module`, `#expression`, `#available` and `#embed` are colored, and
   so is a comment after `#if` and `#elseif`.
 - Names with letters outside ASCII, `let größe`, are colored whole.

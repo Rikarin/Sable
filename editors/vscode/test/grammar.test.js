@@ -151,6 +151,16 @@ const EXPECTATIONS = [
   ["#warning(\"late\")", "late", "string.quoted.double.sable"],
   ["let n = macro", "macro", undefined],
   ["typealias Pair = (Int, Int)", "typealias", "invalid.illegal.reserved.sable"],
+  // A hexadecimal float has its exponent, and is one number.
+  ["let a = 0x1.8p3 + 0x1p-1075", "0x1.8p3", "constant.numeric.hex.sable"],
+  ["let a = 0x1.8p3 + 0x1p-1075", "0x1p-1075", "constant.numeric.hex.sable"],
+  ["let a = 0xFF.byteSwapped + 0XfeP0", "0xFF", "constant.numeric.hex.sable"],
+  ["let a = 0xFF.byteSwapped + 0XfeP0", "0XfeP0", "constant.numeric.hex.sable"],
+  ["let a = 0B10 + 0O17", "0B10", "constant.numeric.binary.sable"],
+  ["let a = 0B10 + 0O17", "0O17", "constant.numeric.octal.sable"],
+  ...["&+=", "&-=", "&*=", "??=", "+=", "<<=", ">>=", "&=", "^="].map((op) => /** @type {[string, string, string]} */ ([`a ${op} 2`, op, "keyword.operator.assignment.compound.sable"])),
+  ["let v = a ?? b &+ c", "??", "keyword.operator.optional.sable"],
+  ["let v = a ?? b &+ c", "&+", "keyword.operator.arithmetic.sable"],
   // Directives and what begins with a '#' in an expression.
   ["#if DEBUG && os(linux) // only here", "// only here", "comment.line.double-slash.sable"],
   ["#if DEBUG && os(linux) // only here", "os", "support.function.directive.sable"],

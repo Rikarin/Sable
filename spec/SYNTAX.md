@@ -2477,8 +2477,9 @@ if let a = p, let b = q, a.id == b.id { }           // multiple + condition
 if case .Circle(let r) = shape { }                  // pattern condition
 
 // Where a value is wanted, an 'if' with an 'else' gives one: each
-// branch's last line, all of one type
+// branch's last line, all of one type, or 'none', which makes it an optional
 let size = if n > 3 { "big" } else { "small" }
+let kept = if n > 3 { n } else { none }             // an Int?
 
 guard let user = findUser(id) else { return .notFound }
 guard x > 0 else { throw .invalid("x must be positive") }

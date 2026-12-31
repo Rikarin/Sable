@@ -210,16 +210,7 @@ final class XsltCompiler {
 
     fn compile(_ document: XmlDocument, _ uri: String) throws(XsltError) {
         sheet.base = uri
-        guard let root = xsltRootElement(document) else {
-            throw XsltError("a stylesheet with no element")
-        }
-
-        if root.namespace != xsltNamespace || root.localName != "stylesheet" && root.localName != "transform" {
-            try simplified(root, document, uri)
-        } else {
-            _ = try readModule(document, uri)
-        }
-
+        try readModule(document, uri)
         for mode in 0..<sheet.rules.count {
             sheet.rules[mode].sort { x, y in
                 if x.template.precedence != y.template.precedence {
@@ -252,28 +243,8 @@ final class XsltCompiler {
         return number
     }
 
-    // A literal result element as the stylesheet (§2.3): a template for
-    // the root node.
-    fn simplified(_ root: XmlElement, _ document: XmlDocument, _ uri: String) throws(XsltError) {
-        if root.attribute("version", namespace: xsltNamespace) == none {
-            throw XsltError("\(root.name): a stylesheet is xsl:stylesheet, or an element with xsl:version")
-        }
-
-        sheet.modules[uri] = document
-        precedence += 1
-        let template = XsltTemplate()
-        template.precedence = precedence
-        template.importMin = precedence
-        template.position = templates.count
-        templates.append(template)
-        template.pattern = try pattern("/", root, "the stylesheet")
-        template.body = [try instruction(root, uri, false)]
-        try readBodies()
-        addRules(template)
-    }
-
-    // Reads the module and what it imports and includes; its precedence.
-    fn readModule(_ document: XmlDocument, _ uri: String) throws(XsltError) -> Int {
+    // Reads the module and what it imports and includes.
+    fn readModule(_ document: XmlDocument, _ uri: String) throws(XsltError) {
         if reading.contains(uri) && !uri.isEmpty {
             throw XsltError("the stylesheet \(uri) imports or includes itself")
         }
@@ -281,7 +252,7 @@ final class XsltCompiler {
         reading.append(uri)
         sheet.modules[uri] = document
         guard let root = xsltRootElement(document) else {
-            throw XsltError("\(uri): a stylesheet with no element")
+            throw XsltError("\(xsltModule(uri))a stylesheet with no element")
         }
 
         var tops: (XmlElement, String)[] = []
@@ -291,15 +262,7 @@ final class XsltCompiler {
         for (element, base) in imports {
             let href = try attributeValue(element, "href")
             let target = xsltResolve(href, base)
-            let imported = try read(target, "xsl:import")
-
-            if let top = xsltRootElement(imported) {
-                if top.namespace != xsltNamespace {
-                    throw XsltError("xsl:import: \(target) is no xsl:stylesheet")
-                }
-            }
-
-            _ = try readModule(imported, target)
+            try readModule(try read(target, "xsl:import"), target)
         }
 
         precedence += 1
@@ -310,7 +273,6 @@ final class XsltCompiler {
         }
 
         reading.removeLast()
-        return own
     }
 
     // The module at the URI, which that instruction names.
@@ -329,8 +291,18 @@ final class XsltCompiler {
     // The top-level elements of the module, those of what it includes in
     // their place, and its imports, which come first (§2.6.2).
     fn gather(_ root: XmlElement, _ uri: String, _ tops: inout (XmlElement, String)[], _ imports: inout (XmlElement, String)[]) throws(XsltError) {
-        if root.namespace != xsltNamespace || root.localName != "stylesheet" && root.localName != "transform" {
-            throw XsltError("\(uri): \(root.name) is no xsl:stylesheet")
+        if root.namespace != xsltNamespace {
+            // A literal result element as the stylesheet (§2.3).
+            if root.attribute("version", namespace: xsltNamespace) == none {
+                throw XsltError("\(xsltModule(uri))\(root.name): a stylesheet is xsl:stylesheet, or an element with xsl:version")
+            }
+
+            tops.append((root, uri))
+            return
+        }
+
+        if root.localName != "stylesheet" && root.localName != "transform" {
+            throw XsltError("\(xsltModule(uri))\(root.name) is no xsl:stylesheet")
         }
 
         if root.attribute("version") == none {
@@ -368,13 +340,7 @@ final class XsltCompiler {
 
                 sheet.modules[target] = included
                 reading.append(target)
-                if top.namespace != xsltNamespace {
-                    // A literal result element as the stylesheet included.
-                    tops.append((top, target))
-                } else {
-                    try gather(top, target, &tops, &imports)
-                }
-
+                try gather(top, target, &tops, &imports)
                 reading.removeLast()
             } else {
                 tops.append((element, uri))
@@ -382,22 +348,31 @@ final class XsltCompiler {
         }
     }
 
+    // A new template of a module of that import precedence, and of the least of
+    // what it imports.
+    fn template(_ precedence: Int, _ least: Int) -> XsltTemplate {
+        let made = XsltTemplate()
+        made.precedence = precedence
+        made.importMin = least
+        made.position = templates.count
+        templates.append(made)
+        return made
+    }
+
     fn topLevel(_ element: XmlElement, _ base: String, _ precedence: Int, _ least: Int) throws(XsltError) {
+        if element.parent == none {
+            // A module that is a literal result element: a template for the
+            // root node (§2.3).
+            let template = template(precedence, least)
+            template.pattern = try pattern("/", element, "the stylesheet")
+            template.body = [try instruction(element, base, false)]
+            addRules(template)
+            return
+        }
+
         if element.namespace != xsltNamespace {
             if element.namespace.isEmpty {
                 throw XsltError("\(element.name): a top-level element is in a namespace")
-            }
-
-            if element.parent?.namespace != xsltNamespace {
-                // An included module that is a literal result element.
-                let template = XsltTemplate()
-                template.precedence = precedence
-                template.importMin = least
-                template.position = templates.count
-                templates.append(template)
-                template.pattern = try pattern("/", element, "the stylesheet")
-                template.body = [try instruction(element, base, false)]
-                addRules(template)
             }
 
             return
@@ -407,11 +382,7 @@ final class XsltCompiler {
         try xsltCheck(element)
         match element.localName {
             case "template" => {
-                let template = XsltTemplate()
-                template.precedence = precedence
-                template.importMin = least
-                template.position = templates.count
-                templates.append(template)
+                let template = template(precedence, least)
                 let scope = xsltScope(element)
                 if let name = element.attribute("name") {
                     guard let expanded = xsltExpand(name, scope) else {
@@ -1276,6 +1247,12 @@ fn xsltDefaultPriority(_ steps: XPathStep[]) -> F64 {
         case .ProcessingInstruction(let target) => return target == none ? -0.5 : 0
         default                                 => return -0.5
     }
+}
+
+// What an error in the module at the URI begins with; nothing where the
+// stylesheet was given none.
+fn xsltModule(_ uri: String) -> String {
+    return uri.isEmpty ? "" : "\(uri): "
 }
 
 // The first element of the document.

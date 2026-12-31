@@ -267,7 +267,10 @@ copy it (S3204).
 ### `any P` — existentials
 
 The existential is always written with `any`: a protocol's name alone is what a
-value conforms to, not the type of one (S3068).
+value conforms to, not the type of one (S3068). The order of a composition's
+protocols makes no other type: `any A & B` and `any B & A` are one, as `A | B`
+and `B | A` are, so an array of one is passed for an array of the other, and a
+function of one is declared again by a function of the other (S2000).
 
 It is three words, and one more for each further protocol of `any A & B`: a
 counted box on the heap that holds the value, whatever its size, the metadata

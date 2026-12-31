@@ -53,6 +53,62 @@ public struct Jpeg {
         let image: Image<P> = decoder.output()
         return applyOrientation ? image.oriented(decoder.orientation) : image
     }
+
+    /// The samples of the bytes' components, as the file has them: of a CMYK
+    /// image four, not inverted back where the file has them inverted, as
+    /// Adobe's are. Chroma is upsampled as `decode` does it, and the EXIF
+    /// orientation is not applied.
+    ///
+    /// `transform` says whether the three components are YCbCr to make RGB,
+    /// or the first three of four YCCK to make CMYK; the components are as
+    /// they are where it is false, and a gray image is whatever it is. Where
+    /// it is `none` the file's markers say so, as `ImageInfo.read(_:).jpeg`
+    /// gives them. A PDF's image is converted as its Adobe marker says, and
+    /// without one as its `/ColorTransform` does, which is 1 for three
+    /// components and 0 for four where it is not given (ISO 32000-1, Table
+    /// 13):
+    ///
+    /// ```sable
+    /// let file = Jpeg.encode(Image(width: 8, height: 8, fill: Rgb8(r: 255, g: 255, b: 255)))
+    /// let colorTransform: Int? = 0 // Of the PDF's dictionary.
+    /// let jpeg = try! ImageInfo.read(file).jpeg!
+    /// let transform = jpeg.adobeTransform ?? colorTransform ?? (jpeg.components == 3 ? 1 : 0)
+    /// let samples = try! Jpeg.decodeSamples(file, transform: transform != 0)
+    /// assert(samples.components == 3)
+    /// assert(samples.bytes[0..<3] == [255, 128, 128]) // Y, Cb and Cr.
+    /// assert(try! Jpeg.decodeSamples(file).bytes[0..<3] == [255, 255, 255])
+    /// ```
+    ///
+    /// It throws what `decode` does; the limits count a byte a component.
+    public static fn decodeSamples(_ bytes: U8[:], transform: Bool? = none, limits: ImageLimits = ImageLimits()) throws(ImageError) -> JpegSamples {
+        var decoder = JpegDecoder()
+        try decoder.read(bytes, limits: limits, pixelSize: none, headersOnly: false)
+        return decoder.samples(transform: transform)
+    }
+}
+
+/// A JPEG's samples, a byte each, as `Jpeg.decodeSamples` gives them.
+///
+/// ```sable
+/// let file = Jpeg.encode(Image(width: 9, height: 5, fill: L8(value: 90)))
+/// let samples = try! Jpeg.decodeSamples(file)
+/// assert(samples.width == 9 && samples.height == 5 && samples.components == 1)
+/// assert(samples.bytes == U8[](repeating: 90, count: 45))
+/// ```
+@derive(Equatable, Debug)
+public struct JpegSamples {
+    /// How many pixels wide the image is.
+    public let width: Int
+
+    /// How many pixels high the image is.
+    public let height: Int
+
+    /// How many components it has: 1, 3 or 4.
+    public let components: Int
+
+    /// The rows from the top, each pixel's components together:
+    /// `width * height * components` bytes.
+    public let bytes: U8[]
 }
 
 /// A frame's component: its sampling, its tables, and where its samples are
@@ -247,8 +303,9 @@ struct JpegDecoder {
     var coefficientScans: U8[] = []
 
     /// The markers read, and the scans decoded unless only the headers are
-    /// wanted, which stops at the first scan.
-    mutating fn read(_ bytes: U8[:], limits: ImageLimits, pixelSize: Int, headersOnly: Bool) throws(ImageError) {
+    /// wanted, which stops at the first scan. The limits are of pixels of
+    /// `pixelSize` bytes, or of a byte a component where it is `none`.
+    mutating fn read(_ bytes: U8[:], limits: ImageLimits, pixelSize: Int?, headersOnly: Bool) throws(ImageError) {
         if bytes.count < 3 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
             throw bytes.count < 3 && isPrefix(bytes, of: [0xFF, 0xD8, 0xFF]) ? .Truncated : .UnknownFormat
         }
@@ -368,7 +425,7 @@ struct JpegDecoder {
     /// SOF0 to SOF15: the size, the components and their sampling; what is
     /// not baseline or extended sequential Huffman of 8 bits is noted, and
     /// refused at the scan.
-    mutating fn readFrame(_ s: U8[:], _ marker: Int, _ limits: ImageLimits, _ pixelSize: Int) throws(ImageError) {
+    mutating fn readFrame(_ s: U8[:], _ marker: Int, _ limits: ImageLimits, _ size: Int?) throws(ImageError) {
         if frameSeen {
             throw .Corrupt("a second frame header")
         }
@@ -385,6 +442,7 @@ struct JpegDecoder {
             throw .Corrupt("a frame header of \(s.count) bytes for \(n) components")
         }
 
+        let pixelSize = size ?? n
         progressive = marker == 0xC2
         frameMarker = marker
         if marker == 0xC6 {
@@ -1113,6 +1171,51 @@ struct JpegDecoder {
         }
 
         return Image(width: width, height: height, pixels: pixels)
+    }
+
+    /// The samples of the planes, each component upsampled to the image's
+    /// size and interleaved, YCbCr made RGB and YCCK CMYK where `transform`,
+    /// or else the markers, say so.
+    fn samples(transform: Bool?) -> JpegSamples {
+        let n = components.count
+        let kind = color
+        let converts = n > 1 && (transform ?? (kind == .YCbCr || kind == .Ycck))
+        let rowLength = mcusX * hMax * 8
+        let w = width
+        var rows = U8[](repeating: 0, count: rowLength * n)
+        var bytes = U8[](repeating: 0, count: w * height * n)
+        for y in 0..<height {
+            for c in 0..<n {
+                upsample(components[c], y, &rows[c * rowLength..<(c + 1) * rowLength])
+            }
+
+            let base = y * w * n
+            if converts {
+                for x in 0..<w {
+                    let (r, g, b) = jpegYcc(Int(rows[x]), Int(rows[rowLength + x]) - 128, Int(rows[2 * rowLength + x]) - 128)
+                    let at = base + x * n
+                    // YCCK's first three are the YCbCr of what C, M and Y
+                    // leave of white, and its K is as it is.
+                    bytes[at] = n == 4 ? 255 - r : r
+                    bytes[at + 1] = n == 4 ? 255 - g : g
+                    bytes[at + 2] = n == 4 ? 255 - b : b
+                    if n == 4 {
+                        bytes[at + 3] = rows[3 * rowLength + x]
+                    }
+                }
+            } else {
+                for c in 0..<n {
+                    let row = rows[c * rowLength..<c * rowLength + w]
+                    var at = base + c
+                    for v in row {
+                        bytes[at] = v
+                        at += n
+                    }
+                }
+            }
+        }
+
+        return JpegSamples(width: w, height: height, components: n, bytes: bytes)
     }
 
     /// The component's samples of the image's row `y`, at the image's

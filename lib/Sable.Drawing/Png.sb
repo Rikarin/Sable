@@ -438,25 +438,31 @@ struct PngLayout {
         let pixelBytes = (channels * depth + 7) / 8
         var raw: U8[] = []
         raw.reserveCapacity((rowBytes + 1) * source.height)
-        var previous = U8[](repeating: 0, count: rowBytes)
-        var row = U8[](repeating: 0, count: rowBytes)
+        // With a pixel of zeros before each, which is not packed into.
+        var previous = U8[](repeating: 0, count: pixelBytes + rowBytes)
+        var row = previous
         var trial = U8[](repeating: 0, count: rowBytes)
         var best = U8[](repeating: 0, count: rowBytes)
         for y in 0..<source.height {
-            pack(source.row(y), &row)
-            if depth < 8 || colorType == 3 {
+            pack(source.row(y), &row[pixelBytes..<pixelBytes + rowBytes])
+            if level == 0 || depth < 8 || colorType == 3 {
                 // Images of a palette, or of fewer bits than a byte, are
-                // best left unfiltered (PNG's third edition, §12.7).
+                // best left unfiltered (PNG's third edition, §12.7), and
+                // what is not compressed gains nothing.
                 raw.append(0)
-                raw.append(contentsOf: row)
+                raw.append(contentsOf: row[pixelBytes..<pixelBytes + rowBytes])
                 continue
             }
 
+            let current = row[pixelBytes..<pixelBytes + rowBytes]
+            let left = row[0..<rowBytes]
+            let up = previous[pixelBytes..<pixelBytes + rowBytes]
+            let corner = previous[0..<rowBytes]
             // The filter whose bytes, read as signed, sum least (§12.8).
             var bestFilter: U8 = 0
             var bestScore = Int.max
             for filter in (0 as U8)..<5 {
-                let score = applyFilter(filter, row, previous, pixelBytes, &trial)
+                let score = applyFilter(filter, current, left, up, corner, &trial)
                 if score < bestScore {
                     bestScore = score
                     bestFilter = filter
@@ -477,7 +483,7 @@ struct PngLayout {
     }
 
     /// The pixels as the bytes of a row in the layout.
-    fn pack<P: Pixel>(_ pixels: P[:], _ row: inout U8[]) {
+    fn pack<P: Pixel>(_ pixels: P[:], _ row: inout U8[:]) {
         if colorType == 3 || depth < 8 {
             for i in 0..<row.count {
                 row[i] = 0
@@ -696,22 +702,59 @@ fn unfilter(_ filter: U8, _ rows: inout U8[:], _ hasAbove: Bool, _ n: Int, _ bpp
 }
 
 /// The row filtered so into the output: the sum of its bytes' magnitudes,
-/// read as signed.
-fn applyFilter(_ filter: U8, _ row: U8[], _ above: U8[], _ bpp: Int, _ output: inout U8[]) -> Int {
-    var score = 0
-    for i in 0..<row.count {
-        let left = i >= bpp ? row[i - bpp] : 0
-        let corner = i >= bpp ? above[i - bpp] : 0
-        let value = match filter {
-            case 0 => row[i]
-            case 1 => row[i] &- left
-            case 2 => row[i] &- above[i]
-            case 3 => row[i] &- U8((Int(left) + Int(above[i])) >> 1)
-            case _ => row[i] &- paeth(left, above[i], corner)
+/// read as signed. The bytes a pixel to the left, in the row above and to
+/// the left in that are as many as the row's, so that a loop is checked once.
+fn applyFilter(_ filter: U8, _ current: U8[:], _ left: U8[:], _ up: U8[:], _ corner: U8[:], _ output: inout U8[]) -> Int {
+    let n = current.count
+    match filter {
+        case 0 => {
+            for i in 0..<n {
+                output[i] = current[i]
+            }
         }
+        case 1 => {
+            for i in 0..<n {
+                output[i] = current[i] &- left[i]
+            }
+        }
+        case 2 => {
+            for i in 0..<n {
+                output[i] = current[i] &- up[i]
+            }
+        }
+        case 3 => {
+            for i in 0..<n {
+                output[i] = current[i] &- U8((U16(left[i]) &+ U16(up[i])) >> 1)
+            }
+        }
+        case _ => {
+            // Sixteen bytes at a time, as `paeth` chooses. The distance of the
+            // corner is the sum of the other two where both are to the same
+            // side of it, and so no less than either: 255 will do.
+            var i = 0
+            while i + 16 <= n {
+                let a = SIMD<U8, 16>.load(from: left, at: i)
+                let b = SIMD<U8, 16>.load(from: up, at: i)
+                let c = SIMD<U8, 16>.load(from: corner, at: i)
+                let pa = b.max(c) &- b.min(c)
+                let pb = a.max(c) &- a.min(c)
+                let pc = (pa.max(pb) &- pa.min(pb)).replacing(with: SIMD(repeating: 255), where: ~(b.lanesGreater(than: c) ^ a.lanesGreater(than: c)))
+                let near = SIMD<U8, 16>.select(pb.lanesLessOrEqual(to: pc), b, c)
+                let predicted = SIMD<U8, 16>.select(pa.lanesLessOrEqual(to: pb.min(pc)), a, near)
+                output.store(SIMD<U8, 16>.load(from: current, at: i) &- predicted, at: i)
+                i += 16
+            }
 
-        output[i] = value
-        score += value < 128 ? Int(value) : 256 - Int(value)
+            while i < n {
+                output[i] = current[i] &- paeth(left[i], up[i], corner[i])
+                i += 1
+            }
+        }
+    }
+
+    var score = 0
+    for v in output {
+        score &+= Int(v < 128 ? v : 0 &- v)
     }
 
     return score

@@ -97,6 +97,7 @@ function document(file, text) {
     languageId: "sable",
     lineCount: lines.length,
     lineAt: (line) => ({ text: lines[line] }),
+    getText: () => text,
   };
 }
 
@@ -1100,6 +1101,19 @@ test("Run and Debug lenses sit over main, or over an @main function", async () =
   assert.deepEqual(marked.map((l) => l.range.start.line), [4, 4]);
 
   assert.deepEqual(lenses.provideCodeLenses(document("/x/lib.sb", "module Lib\n\nfn helper() {\n}\n")), []);
+
+  // The function a program starts in is the module's, wherever else the words are.
+  const line = (text) => lenses.provideCodeLenses(document("/x/a.sb", text)).map((l) => l.range.start.line);
+  assert.deepEqual(line("@main fn start() {\n    print(1)\n}"), [0, 0]);
+  assert.deepEqual(line("@main fn start() => print(1)\n\nfn helper() {\n}"), [0, 0]);
+  assert.deepEqual(line("/*\nfn main() {\n}\n*/"), []);
+  assert.deepEqual(line("class A {\n    fn main() {\n    }\n}"), []);
+  assert.deepEqual(line("fn main() { }\n\n@main\npublic async fn start() { }"), [3, 3], "an '@main' one wins");
+  assert.deepEqual(line("@main\nlet x = 1\nfn helper() { }\nfn `main`() { }"), [3, 3]);
+  assert.deepEqual(line("@mainly fn a() { }\nfn mainly() { }\n// fn main() { }"), []);
+  const strings = 'let a = """\n    { say """ twice \\(f("}", "{"))\n    fn main() { }\n    """\nlet b = #"{ "\\"#\nlet c = \'{\'\nlet d = "{ \\("\\("{")")"\nlet e = #"""#\nlet f = "\\\\"\n/* { /* { */ */ fn main() { }\n';
+  assert.deepEqual(line(strings), [9, 9], "past strings, characters and comments");
+  assert.deepEqual(line('let a = "{ never closed\nlet b = "\\(never(\nlet c = #"{ nor this\nfn main() { }\n'), [3, 3]);
 });
 
 test("the code lens follows its setting", async () => {

@@ -8,6 +8,7 @@ const path = require("path");
 const sable = require("./sable");
 const client = require("./client");
 const tasks = require("./tasks");
+const { entryPoint } = require("./entryPoint");
 
 /** @param {vscode.ExtensionContext} context */
 function register(context) {
@@ -207,7 +208,7 @@ async function newPackage() {
   }
 }
 
-/** "Run | Debug" over a program's entry point: `fn main` or an `@main` function. */
+/** "Run | Debug" over the function a file's program starts in (entryPoint.js). */
 /** @implements {vscode.CodeLensProvider} */
 class MainLens {
   /** @param {vscode.TextDocument} document */
@@ -216,30 +217,16 @@ class MainLens {
       return [];
     }
 
-    const lenses = [];
-    let marked = false;
-    for (let line = 0; line < document.lineCount; line++) {
-      const text = document.lineAt(line).text;
-      if (/^\s*@main\b/.test(text)) {
-        marked = true;
-        continue;
-      }
-
-      if (/^\s*(?:public\s+)?(?:async\s+)?fn\s+main\s*\(/.test(text) || (marked && /^\s*(?:public\s+)?(?:async\s+)?fn\s+\w+\s*\(/.test(text))) {
-        const range = new vscode.Range(line, 0, line, 0);
-        lenses.push(
-          new vscode.CodeLens(range, { title: "▶ Run", command: "sable.run", arguments: [document.uri] }),
-          new vscode.CodeLens(range, { title: "Debug", command: "sable.debug", arguments: [document.uri] }),
-        );
-        break;
-      }
-
-      if (text.trim() && !text.trim().startsWith("//") && !text.trim().startsWith("@")) {
-        marked = false;
-      }
+    const line = entryPoint(document.getText());
+    if (line === undefined) {
+      return [];
     }
 
-    return lenses;
+    const range = new vscode.Range(line, 0, line, 0);
+    return [
+      new vscode.CodeLens(range, { title: "▶ Run", command: "sable.run", arguments: [document.uri] }),
+      new vscode.CodeLens(range, { title: "Debug", command: "sable.debug", arguments: [document.uri] }),
+    ];
   }
 }
 

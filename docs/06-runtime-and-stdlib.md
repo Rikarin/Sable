@@ -8421,7 +8421,8 @@ base64 string, a `Duration` its whole nanoseconds and a `UtcDateTime` an ISO
 (`"2026-11-17"`), a `TimeOfDay` (`"09:05:03"`) and a `LocalDateTime`
 (`"2026-11-17T09:05:03"`) are ISO 8601's strings with no offset, an
 `OffsetDateTime` one with its offset, and a `ZonedDateTime` RFC 9557's, with
-its time zone after it.
+its time zone after it; a year that is not from 0 to 9999, which RFC 3339 has no
+form of, is refused in all of them, written and read.
 
 Bytes are a `U8[]`, wherever one is: a field, in an optional, an array or a
 dictionary. CBOR and MessagePack write its bytes, YAML `!!binary`, and JSON,

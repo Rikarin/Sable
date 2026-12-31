@@ -22,7 +22,16 @@ public final class YamlStream {
     /// The documents, which may be added to and taken from.
     public var documents: YamlDocument[]
 
-    // The text after the last one.
+    // How the text was read, by what, and how many documents it had.
+    let options: YamlOptions
+    let parser: YamlParser?
+    let count: Int
+
+    // Whether it starts with a byte order mark, which is the stream's and no
+    // document's: written first, whichever document is.
+    let hasMark: Bool
+
+    // The text after the last document.
     let tail: String
 
     // The line break the text has first.
@@ -31,8 +40,9 @@ public final class YamlStream {
     /// The text's documents.
     public init(_ text: String, _ options: YamlOptions = YamlOptions()) throws(YamlError) {
         let parser = YamlParser(text, options)
+        let hasMark = parser.isMark(0)
         var all: YamlDocument[] = []
-        var start = 0
+        var start = hasMark ? 3 : 0
         // One for all, which knows the line it is at.
         let composer = YamlComposer(parser, editable: true)
         while true {
@@ -51,52 +61,120 @@ public final class YamlStream {
                 }
             }
 
-            all.append(YamlDocument(parser, composer, root, start: start, end: end))
+            // One after '...' may start with a mark of its own.
+            let isMarked = !all.isEmpty && parser.isMark(start)
+            all.append(YamlDocument(parser, composer, root, start: isMarked ? start + 3 : start, end: end, isMarked: isMarked))
             composer.origins = []
             start = end
         }
 
         self.documents = all
+        self.options = options
+        self.count = all.count
+        self.hasMark = hasMark
         self.tail = parser.text(start, parser.count)
         self.lineBreak = parser.firstBreak()
+        self.parser = parser
     }
 
     /// A stream of no text, to add documents to.
     public init() {
         self.documents = []
+        self.options = YamlOptions()
+        self.parser = none
+        self.count = 0
+        self.hasMark = false
         self.tail = ""
         self.lineBreak = .Lf
     }
 
     /// The whole text, as its documents now are. One that was read from
-    /// another stream keeps the line breaks it had there.
+    /// another stream keeps the line breaks it had there. A byte order mark
+    /// that the text starts with stays there, whichever document is the
+    /// first. Nodes that no text reads back as, as those nested deeper than the
+    /// options allow, are an error.
+    ///
+    /// ```sable
+    /// let stream = try! YamlStream("\u{FEFF}a: 1\n")
+    /// stream.documents.insert(YamlDocument(.int(5)), at: 0)
+    /// assert(try! stream.text() == "\u{FEFF}5\n---\na: 1\n")
+    /// ```
     public fn text() throws(YamlError) -> String {
+        // Each document is read back in its place, and is in it still unless
+        // another has come or gone.
+        var isMoved = false
+        let text = try joined(&isMoved, apart: false)
+        if !isMoved {
+            return text
+        }
+
+        let roots = documents.map { $0.root }
+        if (try? yamlReads(text, options, roots)) == true {
+            return text
+        }
+
+        // A value that ends in blank lines would have those before the next
+        // document, and a mark may be in what is before one's '---': each ends
+        // where it is said to.
+        return try yamlChecked(try joined(&isMoved, apart: true), options, roots)
+    }
+
+    // The documents' texts, with what separates two that were not read one
+    // after the other; apart: with a '...' after each. And whether they are
+    // others than those read, or in another order: as many as were read, of
+    // this text and each after the one before it, are those.
+    fn joined(_ isMoved: inout Bool, apart: Bool) throws(YamlError) -> String {
+        isMoved = documents.count != count
+        var start = -1
         var parts: String[] = []
-        var previous: YamlDocument? = none
+        if hasMark {
+            parts.append("\u{FEFF}")
+        }
+
+        // Whether the document before ends with a '...'; none before the first.
+        var ended: Bool? = none
         for document in documents {
-            var text = try document.text()
+            isMoved = isMoved || document.start <= start || !(document.parser === parser)
+            start = document.start
+            var text = try document.text(options)
             if document.parser == none {
                 text = lineBreak.replaced(in: text)
             }
 
-            if let previous = previous {
-                // What separates two documents that were not read together.
-                if !previous.endsLine(parts[parts.count - 1]) {
+            if let wasEnded = ended {
+                if !yamlEndsLine(parts[parts.count - 1]) {
                     parts.append(lineBreak.text)
                 }
 
-                if document.hasDirectives && !previous.endsExplicitly {
+                var isEnded = wasEnded
+                if !isEnded && (apart || document.hasDirectives) {
                     parts.append("..." + lineBreak.text)
-                } else if !document.startsExplicitly && !previous.endsExplicitly {
+                    isEnded = true
+                } else if !isEnded && !document.startsExplicitly {
                     parts.append("---" + lineBreak.text)
+                }
+
+                if document.isMarked && isEnded {
+                    parts.append("\u{FEFF}")
                 }
             }
 
             parts.append(text)
-            previous = document
+            ended = document.endsExplicitly
+        }
+
+        if isMoved && !tail.isEmpty && ended == false {
+            // What is there was after a '...'.
+            parts.append((yamlEndsLine(parts[parts.count - 1]) ? "" : lineBreak.text) + "..." + lineBreak.text)
         }
 
         parts.append(tail)
         return parts.joined()
     }
+}
+
+// Whether what comes after the text is on a line of its own.
+fn yamlEndsLine(_ text: String) -> Bool {
+    let bytes = text.utf8
+    return bytes.isEmpty || bytes[bytes.count - 1] == 0x0A || bytes[bytes.count - 1] == 0x0D
 }

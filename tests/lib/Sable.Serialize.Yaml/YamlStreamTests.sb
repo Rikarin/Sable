@@ -553,3 +553,103 @@ fn aStreamOfYaml11IsWrittenForItsSchema() throws {
     assertEqual(try stream.text(), "n: 0755\n# h\non: \"no\" # c\n")
     expect((try Yaml.parse(try stream.text(), old)) == root)
 }
+
+// The stream's text, which is read back as its documents.
+fn read(_ stream: YamlStream) throws -> String {
+    let text = try stream.text()
+    let roots = try Yaml.parseAll(text)
+    expect(roots.count == stream.documents.count, text)
+    for i in 0..<roots.count {
+        expect(roots[i] == stream.documents[i].root, text)
+    }
+
+    return text
+}
+
+/// A byte order mark is the stream's, and is written before whatever is first
+/// (#5295).
+@test
+fn aByteOrderMarkStaysFirst() throws {
+    let text = "\u{FEFF}a: 1\n---\nb: 2\n"
+    let before = try YamlStream(text)
+    before.documents.insert(YamlDocument(.int(5)), at: 0)
+    assertEqual(try read(before), "\u{FEFF}5\n---\na: 1\n---\nb: 2\n")
+    let swapped = try YamlStream(text)
+    swapped.documents = [swapped.documents[1], swapped.documents[0]]
+    assertEqual(try read(swapped), "\u{FEFF}---\nb: 2\n---\na: 1\n")
+    let without = try YamlStream(text)
+    without.documents.remove(at: 0)
+    assertEqual(try read(without), "\u{FEFF}---\nb: 2\n")
+    without.documents.remove(at: 0)
+    assertEqual(try read(without), "\u{FEFF}")
+
+    // One before a later document goes with it, where it may be.
+    let later = try YamlStream("a\n...\n\u{FEFF}b: 1\n...\n# c\n\u{FEFF}%YAML 1.2\n--- d\n")
+    assertEqual(try later.text(), "a\n...\n\u{FEFF}b: 1\n...\n# c\n\u{FEFF}%YAML 1.2\n--- d\n")
+    let all = later.documents
+    later.documents = [all[1], all[0], all[2]]
+    assertEqual(try read(later), "b: 1\n...\na\n...\n# c\n\u{FEFF}%YAML 1.2\n--- d\n")
+    later.documents = [all[2], all[1]]
+    assertEqual(try read(later), "# c\n\u{FEFF}%YAML 1.2\n--- d\n---\nb: 1\n...\n")
+    let marked = try YamlStream("a\n...\n# c\n\u{FEFF}b: 1\n")
+    marked.documents = [YamlDocument(.int(1)), marked.documents[1]]
+    assertEqual(try read(marked), "1\n...\n# c\n\u{FEFF}b: 1\n")
+}
+
+/// The first line's column is counted after the mark.
+@test
+fn whatIsAfterAByteOrderMarkIsEditedWhereItIs() throws {
+    assertEqual(try edited("\u{FEFF}# top\na:   1 # c\nb: 2\n") { root in
+        expect(root.entries[0].key.comment == "top")
+        root["c"] = .int(3)
+        root["b"] = none
+    }, "\u{FEFF}# top\na:   1 # c\nc: 3\n")
+
+    assertEqual(try edited("\u{FEFF}a:   1 # c\nb: 2\n") { root in
+        root.insert(YamlEntry(.string("z"), .int(0)), at: 0)
+        root["c"] = .int(3)
+    }, "\u{FEFF}z: 0\na:   1 # c\nb: 2\nc: 3\n")
+
+    assertEqual(try edited("\u{FEFF}a: 1\nb:   2\n") { $0["a"] = none }, "\u{FEFF}b:   2\n")
+    assertEqual(try edited("\u{FEFF}%YAML 1.2\n---\na: 1\n") { $0["a"] = .int(2) }, "\u{FEFF}%YAML 1.2\n---\na: 2\n")
+}
+
+@test
+fn documentsMovedKeepTheirValues() throws {
+    // A block scalar that keeps the blank lines after it, before a document
+    // that starts with some, and before what is after the last.
+    let stream = try YamlStream("a\n...\n\n\n--- b\n...\n\n# end\n")
+    let kept = YamlDocument(.string("x\n\n", style: .Literal))
+    stream.documents = [kept, stream.documents[1]]
+    assertEqual(try stream.text(), "|+\n  x\n\n...\n\n\n--- b\n...\n\n# end\n")
+    stream.documents = [stream.documents[1], kept]
+    assertEqual(try stream.text(), "\n\n--- b\n...\n|+\n  x\n\n...\n\n# end\n")
+
+    // One that is written as '---' alone.
+    let empty = try YamlStream("a: 1\n")
+    empty.documents.append(YamlDocument(try Yaml.parse("")))
+    empty.documents.append(YamlDocument(try Yaml.parse("")))
+    assertEqual((try Yaml.parseAll(try empty.text())).count, 3)
+
+    // One from a stream whose last line has no break.
+    let other = try YamlStream("a\n...\n# end")
+    other.documents.append((try YamlStream("b")).documents[0])
+    assertEqual(try other.text(), "a\n...\nb\n...\n# end")
+
+    // One that this stream's options refuse.
+    let few = try YamlStream("a\n", YamlOptions(maxDepth: 1))
+    few.documents.append(YamlDocument(.sequence([.sequence([.int(1)])])))
+    expect(expectThrows(YamlError.self) { _ = try few.text() }?.kind == .TooDeep)
+}
+
+/// A stream's documents may all be another's, which are read back for the
+/// stream they are in.
+@test
+fn anotherStreamsDocumentsAreReadBack() throws {
+    for _ in 0..<20 {
+        let stream = try YamlStream("a: 1\n", YamlOptions(maxDepth: 2))
+        stream.documents = []
+        stream.documents = (try YamlStream("[[[[1]]]]\n")).documents
+        expectThrows { _ = try stream.text() }
+    }
+}

@@ -12,13 +12,15 @@ is worked out; what each run prints, and how it ends, but the time it says
 it took, must be the same as the first `-j 1` run's. Binding and lowering on
 threads (#861) are held to this: the same diagnostics, in the same order.
 
-With --timings, each run is `sable check --timings`, and the phases' wall
-and processor times are printed, their medians and spreads by -j; the
-timings themselves are left out of the comparison.
+With --timings, each run is `sable check --timings`, which only a package
+takes, and the phases' wall and processor times are printed, their medians
+and spreads by -j; the timings themselves are left out of the comparison.
 
 The `sable` is --sable, else tools/sable_executable.py's ($SABLE, else
 compiler/target's).
-Run from the repository's root. Exits 1 if any run differs.
+Run from the repository's root. Exits 1 if any run differs, or ended with
+neither 0 nor 1, as a check that was not made does; 2 on bad usage: a target
+that is not there, or, with --timings, is no package.
 """
 
 from __future__ import annotations
@@ -51,8 +53,12 @@ PEAK = re.compile(r"^\s*(?P<megabytes>[0-9]+) MB\s*$")
 FINISHED = re.compile(r"^\s*Finished checking in [0-9.]+s\s*$", re.MULTILINE)
 
 
+def is_package(target: pathlib.Path) -> bool:
+    return (target / "package.sb").is_file()
+
+
 def run(sable: str, target: pathlib.Path, jobs: int, timings: bool) -> tuple[int, str, str, float]:
-    if target.is_dir() and (target / "package.sb").exists():
+    if is_package(target):
         shutil.rmtree(target / "target" / "check", ignore_errors=True)
         command, cwd = [sable, "-j", str(jobs), "check"], target
     else:
@@ -85,6 +91,17 @@ def split_timings(text: str) -> tuple[str, dict[str, tuple[float, float]]]:
     return "".join(lines[:at]), phases
 
 
+def first_difference(expected: str, said: str) -> tuple[int, str, str] | None:
+    """The number of the first line that differs, and it in each of the two,
+    or None where they are the same."""
+    a, b = expected.split("\n"), said.split("\n")
+    for i in range(max(len(a), len(b))):
+        x, y = (repr(lines[i]) if i < len(lines) else "(no such line)" for lines in (a, b))
+        if x != y:
+            return i + 1, x, y
+    return None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("targets", nargs="+")
@@ -93,6 +110,15 @@ def main() -> int:
     parser.add_argument("--timings", action="store_true")
     parser.add_argument("--sable")
     options = parser.parse_args()
+    if options.jobs < 2:
+        parser.error("--jobs is 2 at least: one thread is what it is compared with")
+    if options.runs < 1:
+        parser.error("--runs is 1 at least")
+    for name in options.targets:
+        if not (ROOT / name).exists():
+            parser.error(f"no such file or directory: {name}")
+        if options.timings and not is_package(ROOT / name):
+            parser.error(f"{name} is no package, and `sable check --timings` takes no other target")
     sable = str(pathlib.Path(options.sable).resolve()) if options.sable else sable_executable.sable("Release")
     failed = False
     for name in options.targets:
@@ -110,16 +136,20 @@ def main() -> int:
                 for phase, seconds in {**timed_out, **timed_err}.items():
                     phases[jobs].setdefault(phase, []).append(seconds)
                 said = (code, out, err)
-                if expected is None:
+                if code not in (0, 1):
+                    failed = True
+                    print(f"{name}: -j {jobs} exit {code}, which is no end of a check:\n" + "\n".join(f"    {line}" for line in (out + err).splitlines()[:8]))
+                    expected = expected or said
+                elif expected is None:
                     expected = said
                     print(f"{name}: exit {code}, {len(out.splitlines()) + len(err.splitlines())} lines (-j 1, {wall:.1f} s)")
                 elif said != expected:
                     failed = True
                     print(f"{name}: -j {jobs} differs from -j 1 (exit {code} against {expected[0]})")
-                    for i, (a, b) in enumerate(zip((expected[1] + expected[2]).splitlines(), (out + err).splitlines())):
-                        if a != b:
-                            print(f"  line {i + 1}:\n    -j 1: {a}\n    -j {jobs}: {b}")
-                            break
+                    for stream, before, after in (("standard output", expected[1], out), ("standard error", expected[2], err)):
+                        difference = first_difference(before, after)
+                        if difference is not None:
+                            print(f"  line {difference[0]} of {stream}:\n    -j 1: {difference[1]}\n    -j {jobs}: {difference[2]}")
                 else:
                     print(f"{name}: -j {jobs} the same ({wall:.1f} s)")
         for jobs in (1, options.jobs):

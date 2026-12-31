@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests of the scripts that run the tests, with no `sable`: what
 tools/library-tests.py leaves out, how it stops what hangs, and what it makes
-of a unit with no tests; and what
+of a unit with no tests; what tools/check-jobs.py refuses and finds different; and what
 tools/conformance/drawing/run.py makes of a TIFF too large for its reader;
 what tools/affected-tests.py plans and runs; what
 tools/selfhost/baseline.py --hold compares, and what it takes no times of; which answers of a language server
@@ -60,6 +60,7 @@ commands = load("bench/commands.py")
 lsp_bench = load("lsp-bench.py")
 select = load("ci/select.py")
 compiler_tests = load("compiler-tests.py")
+check_jobs = load("check-jobs.py")
 compare = load("bench/compare.py")
 sizes = compare.sizes
 arc_overhead = load("bench/arc_overhead.py")
@@ -159,6 +160,58 @@ class AUnitWithNoTests(unittest.TestCase):
     def test_nor_does_one_whose_tests_are_named_as_left_out(self):
         with mock.patch.object(library_tests, "SKIPS", [("Sable.Core:doc", None, "a reason", ["aTest"])]):
             self.assertEqual(self.ran("0 passed; 0 failed; 1 filtered out")[0], 0)
+
+
+class ChecksHeldToOneThread(unittest.TestCase):
+    """tools/check-jobs.py with stand-ins for its runs of `sable check` (#6067)."""
+
+    def held(self, *arguments, runs=()):
+        """Its exit status and what it says, its runs after the first, warm, one
+        ending as `runs` say: (exit status, standard output, standard error)."""
+        runs = iter([(0, "", ""), *runs])
+        said = io.StringIO()
+        with (
+            mock.patch.object(check_jobs, "run", lambda *_: (*next(runs), 0.0)),
+            mock.patch.object(sys, "argv", ["check-jobs.py", "--sable", sys.executable, *arguments]),
+            contextlib.redirect_stdout(said), contextlib.redirect_stderr(said),
+        ):
+            try:
+                return check_jobs.main(), said.getvalue()
+            except SystemExit as end:
+                return end.code, said.getvalue()
+
+    def test_what_checks_nothing_is_bad_usage(self):
+        for arguments, why in (
+            (["examples/no-such-example.sb"], "no such file or directory: examples/no-such-example.sb"),
+            (["--runs", "0", "examples/01-hello.sb"], "--runs is 1 at least"),
+            (["--jobs", "1", "examples/01-hello.sb"], "--jobs is 2 at least"),
+            (["--timings", "examples/01-hello.sb"], "examples/01-hello.sb is no package"),
+        ):
+            with self.subTest(arguments):
+                status, said = self.held(*arguments, runs=[(0, "", "")] * 2)
+                self.assertEqual(status, 2)
+                self.assertIn(why, said)
+
+    def test_the_same_twice_passes(self):
+        for end in ((0, "", ""), (1, "", "error: one\n")):
+            self.assertEqual(self.held("lib", runs=[end, end])[0], 0)
+        self.assertEqual(self.held("--timings", "lib", runs=[(0, "", "")] * 2)[0], 0)
+
+    def test_an_end_that_is_no_checks_fails_though_both_are_the_same(self):
+        status, said = self.held("lib", runs=[(2, "", "usage: sable\n")] * 2)
+        self.assertEqual(status, 1)
+        self.assertIn("lib: -j 4 exit 2, which is no end of a check:\n    usage: sable\n", said)
+
+    def test_a_difference_shows_its_line_and_its_stream(self):
+        for one, four, shown in (
+            ((1, "", "a\nb\n"), (1, "", "a\nc\n"), "line 2 of standard error:\n    -j 1: 'b'\n    -j 4: 'c'\n"),
+            ((1, "", "a\nb"), (1, "", "a"), "line 2 of standard error:\n    -j 1: 'b'\n    -j 4: (no such line)\n"),
+            ((1, "a", ""), (1, "", "a"), "line 1 of standard output:\n    -j 1: 'a'\n    -j 4: ''\n  line 1 of standard error:"),
+            ((1, "", "a\n"), (1, "", "a"), "line 2 of standard error:\n    -j 1: ''\n    -j 4: (no such line)\n"),
+        ):
+            status, said = self.held("lib", runs=[one, four])
+            self.assertEqual(status, 1)
+            self.assertIn(shown, said)
 
 
 class ATiffTooLargeForTheReader(unittest.TestCase):

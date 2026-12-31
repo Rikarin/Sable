@@ -1163,3 +1163,102 @@ fn anAdvancesRegionsAreGoneThroughOnce() {
 
     expect(costs[1] < 4 * costs[0], "\(costs)")
 }
+
+/// The font with its cmap made of subtables of the platform, the encoding
+/// and the bytes.
+fn withCmap(_ subtables: (Int, Int, U8[])[:]) -> U8[] {
+    var cmap: U8[] = []
+    put16(&cmap, [0, subtables.count])
+    var at = 4 + 8 * subtables.count
+    for (platform, encoding, data) in subtables {
+        put16(&cmap, [platform, encoding])
+        put32(&cmap, at)
+        at += data.count
+    }
+
+    for (_, _, data) in subtables {
+        cmap.append(contentsOf: data)
+    }
+
+    return withTables(fontBytes(), [(0x636D6170, cmap)])
+}
+
+/// A cmap subtable of format 10 with a glyph for each code point from the
+/// first.
+fn arrayCmap(_ first: Int, _ glyphs: Int[:]) -> U8[] {
+    var bytes: U8[] = []
+    put16(&bytes, [10, 0])
+    for v in [20 + 2 * glyphs.count, 0, first, glyphs.count] {
+        put32(&bytes, v)
+    }
+
+    put16(&bytes, glyphs)
+    return bytes
+}
+
+/// A cmap subtable of format 12 or 13 of the groups.
+fn groupCmap(_ format: Int, _ groups: (Int, Int, Int)[:]) -> U8[] {
+    var bytes: U8[] = []
+    put16(&bytes, [format, 0])
+    for v in [16 + 12 * groups.count, 0, groups.count] {
+        put32(&bytes, v)
+    }
+
+    for (first, last, glyph) in groups {
+        put32(&bytes, first)
+        put32(&bytes, last)
+        put32(&bytes, glyph)
+    }
+
+    return bytes
+}
+
+@test
+fn aCmapOfFormat10HasAGlyphForEachOfItsCodePoints() {
+    let font = try! Font(withCmap([(3, 10, arrayCmap(0x1F600, [7, 0, 9]))]))
+    expect(font.glyph(for: '\u{1F600}') == GlyphID(7) && font.glyph(for: '\u{1F601}') == none && font.glyph(for: '\u{1F602}') == GlyphID(9))
+    expect(font.glyph(for: '\u{1F603}') == none && font.glyph(for: '\u{1F5FF}') == none && font.glyph(for: 'A') == none)
+    expect(font.characters.map { $0.0 } == ['\u{1F600}', '\u{1F602}'] && charactersAgree(font))
+}
+
+@test
+fn aCmapOfFormat13HasOneGlyphForEachOfItsGroups() {
+    let font = try! Font(withCmap([(3, 10, groupCmap(13, [(0x41, 0x5A, 7), (0x4E00, 0x9FFF, 9)]))]))
+    expect(font.glyph(for: 'A') == GlyphID(7) && font.glyph(for: 'Z') == GlyphID(7) && font.glyph(for: 'a') == none)
+    expect(font.glyph(for: '\u{4E00}') == GlyphID(9) && font.glyph(for: '\u{9FFF}') == GlyphID(9))
+    expect(font.characters.count == 26 + 0x5200 && charactersAgree(font))
+
+    // Every code point there is, as a font of last resort has it.
+    let last = try! Font(withCmap([(3, 10, groupCmap(13, [(0, 0xFFFFFFFF, 7), (0, 0xFFFFFFFF, 8)]))]))
+    expect(last.characters.count == 0x110000 - 0x800 && last.glyph(for: '\u{10FFFF}') == GlyphID(7))
+}
+
+@test
+fn aCmapSubtableThatIsNotReadIsPassedOverForTheNext() {
+    // Format 2 is for encodings of one and two bytes, 8 was never used.
+    var unread: U8[] = []
+    put16(&unread, [2, 8, 0, 0])
+    let font = try! Font(withCmap([(3, 10, unread), (3, 1, groupCmap(12, [(0x41, 0x41, 7)]))]))
+    expect(font.glyph(for: 'A') == GlyphID(7))
+
+    // With none left the font maps nothing, as one without a cmap does.
+    let shiftJis = try! Font(withCmap([(3, 2, groupCmap(12, [(0x41, 0x41, 7)]))]))
+    let unknown = try! Font(withCmap([(3, 10, unread)]))
+    for font in [shiftJis, unknown] {
+        expect(font.glyph(for: 'A') == none && font.characters.isEmpty)
+        expect(font.metrics == testFont().metrics && (try! font.outline(of: GlyphID(7))) == (try! testFont().outline(of: GlyphID(7))))
+        expect(OpenTypeShaper().shape("A", font: font, direction: none).map { $0.glyph } == [GlyphID.notdef])
+    }
+}
+
+@test
+fn aCmapOfFormat10Or13PastItsTableIsCorrupt() {
+    for (subtable, dropped) in [(arrayCmap(0x41, [7, 8]), 2), (arrayCmap(0x41, []), 4), (groupCmap(13, [(0x41, 0x41, 7)]), 4), (groupCmap(13, []), 2)] {
+        do {
+            _ = try Font(withCmap([(3, 10, subtable[0..<subtable.count - dropped].toArray())]))
+            expect(false, "a cmap cut short is read")
+        } catch {
+            expect(error.description().contains("cmap"), error.description())
+        }
+    }
+}

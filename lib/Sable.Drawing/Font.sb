@@ -184,7 +184,8 @@ public struct Font: Sendable {
 
     // The cmap subtable read: its offset, its format (-1 for a symbol
     // one that looks a character up again, whose format is then
-    // `symbolFormat`; -2 for none, of a font without cmap), where the cmap ends, and of the Mac's: none (0),
+    // `symbolFormat`; -2 for none, of a font without cmap or with none
+    // that is read), where the cmap ends, and of the Mac's: none (0),
     // Roman (1), Turkish (2), or a language of another encoding, of which
     // ASCII alone is read (3).
     var cmapAt: Int
@@ -936,7 +937,8 @@ fn fontFaceCount(_ bytes: U8[:]) throws(FontError) -> Int {
 /// repertoire, then the BMP's, then the Mac's Roman. Its offset, format,
 /// its Mac encoding (`Font.macEncoding`) by the subtable's language, and
 /// whether it is the symbol one; thrown unless its structure is in the
-/// table.
+/// table. One of a format that is not read is passed over for the next;
+/// where none is left the format is -2.
 fn chooseCmap(_ bytes: U8[:], _ offset: Int, _ length: Int) throws(FontError) -> (Int, Int, Int, Bool) {
     if length < 4 {
         throw .Corrupt("a cmap table too short")
@@ -970,19 +972,21 @@ fn chooseCmap(_ bytes: U8[:], _ offset: Int, _ length: Int) throws(FontError) ->
                 needed = at + 10 > end ? 10 : 10 + 2 * fontU16(bytes, at + 8)
             } else if format == 4 {
                 needed = at + 8 > end ? 8 : 16 + 8 * (fontU16(bytes, at + 6) / 2)
-            } else if format == 12 {
+            } else if format == 10 {
+                needed = at + 20 > end ? 20 : 20 + 2 * fontU32(bytes, at + 16)
+            } else if format == 12 || format == 13 {
                 if at + 16 > end {
                     needed = 16
                 } else {
                     let groups = fontU32(bytes, at + 12)
                     if groups > (end - at) / 12 {
-                        throw .Corrupt("cmap's format 12 groups past its end")
+                        throw .Corrupt("cmap's format \(format) groups past its end")
                     }
 
                     needed = 16 + 12 * groups
                 }
             } else {
-                throw .Unsupported("cmap format \(format)")
+                continue
             }
 
             if needed > end - at {
@@ -993,7 +997,7 @@ fn chooseCmap(_ bytes: U8[:], _ offset: Int, _ length: Int) throws(FontError) ->
             if platform == 1 {
                 // The language is the Mac's code plus one, 0 for any;
                 // Turkish is 17.
-                let language = format == 12 ? fontU32(bytes, at + 8) : fontU16(bytes, at + 4)
+                let language = format >= 10 ? fontU32(bytes, at + 8) : fontU16(bytes, at + 4)
                 mac = language == 0 || language == 1 ? 1 : (language == 18 ? 2 : 3)
             }
 
@@ -1001,7 +1005,7 @@ fn chooseCmap(_ bytes: U8[:], _ offset: Int, _ length: Int) throws(FontError) ->
         }
     }
 
-    throw .Unsupported("a cmap of no Unicode encoding")
+    return (0, -2, 0, false)
 }
 
 /// The cmap's subtable of variation sequences (Unicode's platform,
@@ -1039,7 +1043,7 @@ fn isVariationSelector(_ c: Int) -> Bool {
     return (c >= 0xFE00 && c <= 0xFE0F) || (c >= 0xE0100 && c <= 0xE01EF) || (c >= 0x180B && c <= 0x180D) || c == 0x180F
 }
 
-/// The glyph the cmap subtable at `at` of the format (0, 4, 6 or 12) has
+/// The glyph the cmap subtable at `at` of the format (0, 4, 6, 10, 12 or 13) has
 /// for the code point, in a cmap ending at `end`; 0 for none.
 @inline(always)
 fn cmapGlyph(_ bytes: U8[:], _ at: Int, _ format: Int, _ end: Int, _ c: Int) -> Int {
@@ -1049,15 +1053,24 @@ fn cmapGlyph(_ bytes: U8[:], _ at: Int, _ format: Int, _ end: Int, _ c: Int) -> 
         return cmap12(bytes, at, c)
     } else if format == 0 {
         return c < 256 ? Int(bytes[at + 6 + c]) : 0
+    } else if format == 13 {
+        return cmap12(bytes, at, c, each: 0)
     }
 
-    let first = fontU16(bytes, at + 6)
-    let count = fontU16(bytes, at + 8)
-    if c >= first && c - first < count {
-        return fontU16(bytes, at + 10 + 2 * (c - first))
-    }
+    return cmapArray(bytes, at, format, c)
+}
 
-    return 0
+/// Format 6's glyph of a code point, or format 10's, which is the same with
+/// 32 bits for the first one and how many there are.
+fn cmapArray(_ bytes: U8[:], _ at: Int, _ format: Int, _ c: Int) -> Int {
+    let (first, count, glyphs) = cmapArrayPlace(bytes, at, format)
+    return c >= first && c - first < count ? fontU16(bytes, glyphs + 2 * (c - first)) : 0
+}
+
+/// The first code point of the subtable of format 6 or 10, how many it has,
+/// and where their glyphs are.
+fn cmapArrayPlace(_ bytes: U8[:], _ at: Int, _ format: Int) -> (Int, Int, Int) {
+    return format == 6 ? (fontU16(bytes, at + 6), fontU16(bytes, at + 8), at + 10) : (fontU32(bytes, at + 12), fontU32(bytes, at + 16), at + 20)
 }
 
 /// The glyph a symbol cmap subtable (`Font.symbolRemap`, not 0) has for
@@ -1117,8 +1130,10 @@ fn cmap4(_ bytes: U8[:], _ at: Int, _ end: Int, _ c: Int) -> Int {
     return g == 0 ? 0 : (g &+ delta) & 0xFFFF
 }
 
-/// Format 12's glyph of a code point: of the group it is in.
-fn cmap12(_ bytes: U8[:], _ at: Int, _ c: Int) -> Int {
+/// Format 12's glyph of a code point: of the group it is in, whose first
+/// one's glyph is `each` glyphs before the next one's. Format 13 is the same
+/// with 0 between them.
+fn cmap12(_ bytes: U8[:], _ at: Int, _ c: Int, each: Int = 1) -> Int {
     let groups = fontU32(bytes, at + 12)
     var low = 0
     var high = groups
@@ -1141,7 +1156,7 @@ fn cmap12(_ bytes: U8[:], _ at: Int, _ c: Int) -> Int {
         return 0
     }
 
-    return fontU32(bytes, group + 8) + (c - start)
+    return fontU32(bytes, group + 8) + each * (c - start)
 }
 
 /// The code a symbol cmap (`Font.symbolRemap`, not 0) has the code point

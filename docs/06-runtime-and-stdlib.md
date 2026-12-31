@@ -1351,7 +1351,9 @@ mutating method called on an `any Any` in a variable changes it.
 A public instance property is two members of the same name: its getter
 (`CallableKind.Getter`, `var x: Int { get }`, called on a value) and,
 where its setter is public too, its setter (`.Setter`, `var x: Int { set }`,
-given `newValue`), mutating for a value, not for an object;
+given `newValue`), mutating for a value, not for an object. The getter of a
+value's `lazy` property is mutating too: the first read makes what the value
+then keeps.
 `callable("x")` finds the getter and `callable("x", kind: .Setter)` the
 setter. An actor's `var` is read on the actor, so its getter waits, and is
 not written from outside (refused); a property isolated to the main actor

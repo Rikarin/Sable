@@ -233,6 +233,11 @@ struct Working {
     let height: Int
     var values: F32[]
 
+    /// The highest of the colors' channels, straight and in the space: 1, but
+    /// where an F32 image has some above it. What the filters make is held to
+    /// it, as a kernel with negative lobes goes beyond what it is given.
+    var brightest: F32 = 1
+
     /// The image's pixels, premultiplied in the space.
     static fn of<P: Pixel>(_ image: Image<P>, _ space: WorkingSpace) -> Working {
         let w = image.width
@@ -240,6 +245,7 @@ struct Working {
         var values = F32[](repeating: 0, count: w * h * 4)
         let linear = space == .Linear
         let premultiplied = image.alphaMode == .Premultiplied
+        var brightest: F32 = 1
         if P.bitDepth == 8 {
             var table = F32[](repeating: 0, count: 256)
             for i in 0..<256 {
@@ -285,15 +291,20 @@ struct Working {
                     v[3] = q.a
                     values.store(v, at: at)
                     at = at &+ 4
+                    if P.bitDepth == 32 && q.a > 0 {
+                        let high = v[0].maximum(v[1]).maximum(v[2]) / q.a
+                        brightest = high > brightest ? high : brightest
+                    }
                 }
             }
         }
 
-        return Working(width: w, height: h, values: values)
+        return Working(width: w, height: h, values: values, brightest: brightest)
     }
 
     /// The image of the pixels, of the kind and the alpha mode: alpha
-    /// clamped to 0 to 1 and each color to its alpha.
+    /// clamped to 0 to 1 and each color to its alpha, or to its alpha times
+    /// the brightest.
     fn image<P: Pixel>(_ space: WorkingSpace, _ mode: AlphaMode) -> Image<P> {
         let linear = space == .Linear
         // sRGB's encoding at 4096 steps of linear light, read between
@@ -311,14 +322,15 @@ struct Working {
         all.reserveCapacity(width * height)
         let count = width * height
         let zero = SIMD<F32, 4>()
-        let one = SIMD<F32, 4>(repeating: 1)
+        let isFloat = P.bitDepth == 32
+        let most = SIMD<F32, 4>(repeating: isFloat ? brightest : 1)
         for i in 0..<count {
-            var v = SIMD<F32, 4>.load(from: values, at: i * 4).clamped(lower: zero, upper: one)
-            let a = v[3]
+            var v = SIMD<F32, 4>.load(from: values, at: i * 4).clamped(lower: zero, upper: most)
+            let a = isFloat ? v[3].minimum(1) : v[3]
             if linear || mode == .Straight {
                 if a > 0 {
                     let color = v / a
-                    v = color.minimum(one)
+                    v = color.minimum(most)
                     v[3] = a
                 } else {
                     v = zero
@@ -326,6 +338,11 @@ struct Working {
 
                 if linear {
                     for c in 0..<3 {
+                        if isFloat && !(v[c] <= 1) {
+                            v[c] = encodeSrgb(v[c])
+                            continue
+                        }
+
                         let t = v[c] * 4096
                         let j = Int(t)
                         let f = t - F32(j)
@@ -338,7 +355,7 @@ struct Working {
                     }
                 }
             } else {
-                v = v.minimum(SIMD(repeating: a))
+                v = v.minimum(SIMD(repeating: isFloat ? a * brightest : a))
                 v[3] = a
             }
 
@@ -374,7 +391,7 @@ struct Working {
             }
         }
 
-        return Working(width: m, height: height, values: result)
+        return Working(width: m, height: height, values: result, brightest: brightest)
     }
 
     /// Each column resampled by the weights, to a height of their count: a
@@ -395,7 +412,7 @@ struct Working {
             }
         }
 
-        return Working(width: width, height: m, values: result)
+        return Working(width: width, height: m, values: result, brightest: brightest)
     }
 }
 
@@ -410,8 +427,9 @@ fn addRow(_ result: inout F32[], _ to: Int, _ source: F32[], _ start: Int, _ n: 
 extension Image {
     /// The image resampled to the size with the filter, mixing in the space
     /// (linear light unless said): separable, its rows and then its columns,
-    /// each through a table of weights worked result once. Its alpha mode is
-    /// kept. A size of no pixels gives an empty image; an empty image has
+    /// each through a table of weights worked out once. Its alpha mode is
+    /// kept. What the filter makes is held to 0 to 1, for `RgbaF32` to 0 to
+    /// the brightest channel of the image where that is above 1. A size of no pixels gives an empty image; an empty image has
     /// nothing to give any other.
     ///
     /// ```sable

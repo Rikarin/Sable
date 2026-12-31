@@ -510,6 +510,76 @@ final class ModulePlace {
     var silModule: SilModule? => isGone ? none : held
 }
 
+/// What a module registers with the runtime for a type: a function made for
+/// it where the type is known, by which code that has only its metadata does
+/// something to a value of it. In the order SIL text has them.
+@derive(Hashable, CaseIterable)
+public enum SilRegistry {
+    /// For each type unspecialized code was given a box of: writes such a
+    /// value out as an interpolation would, given its box
+    /// ('generic_describe', #297).
+    Describer
+
+    /// The same for '"\(x:?)"': writes such a value out as 'Debug' describes
+    /// it ('generic_debug_describe').
+    DebugDescriber
+
+    /// For each error type unspecialized code may throw on as 'any Error':
+    /// boxes such a value as one, given where it is and its metadata
+    /// ('opaque_erase_error', #297).
+    ErrorEraser
+
+    /// For each type a call that opens a Type may erase a result of: copies
+    /// such a value into the box an existential keeps one of its type in,
+    /// given where it is and its metadata ('opaque_box', #297 stage 6).
+    Boxer
+
+    /// For each instance of a generic struct that holds closures of its type
+    /// parameters: converts them, in place, between the generic convention
+    /// code compiled once holds them in and the type's own
+    /// ('reconvene_known', 'reconvene_generic', #883).
+    Reconvener
+
+    /// For each existential generic code compiled once may cast to: puts a
+    /// box's value where it is told as that existential, if it is one
+    /// ('existential_cast').
+    Caster
+
+    /// For each type that asks for its members to be callable
+    /// ('@reflectable(callable)', docs/06 §6.3): gives their descriptors
+    /// ('callable_members').
+    Callable
+
+    /// The word its lines in SIL text begin with.
+    var word: String {
+        get {
+            match self {
+                case .Describer      => return "sil_describer"
+                case .DebugDescriber => return "sil_debug_describer"
+                case .ErrorEraser    => return "sil_error_eraser"
+                case .Boxer          => return "sil_boxer"
+                case .Reconvener     => return "sil_reconvener"
+                case .Caster         => return "sil_caster"
+                case .Callable       => return "sil_callable"
+            }
+        }
+    }
+
+    /// The registries a builtin of the name asks of a type not known.
+    static fn asked(by builtin: String) -> SilRegistry[] {
+        match builtin {
+            // The debug describers for the parts of a type made at run time (#719).
+            case "generic_describe"                                    => return [.Describer, .DebugDescriber]
+            case "generic_debug_describe"                              => return [.DebugDescriber]
+            case "opaque_erase_error", "box_error"                     => return [.ErrorEraser]
+            case "opaque_box", "opaque_box_unwrapped", "box_unwrapped" => return [.Boxer]
+            case "callable_members"                                    => return [.Callable]
+            case "existential_cast"                                    => return [.Caster]
+            default                                                    => return builtin.hasPrefix("reconvene_") ? [.Reconvener] : []
+        }
+    }
+}
+
 public final class SilModule {
     /// What its functions find it by.
     var place: ModulePlace? = none
@@ -716,12 +786,21 @@ public final class SilModule {
     public var recorded: SilType[] = []
     public var recordedShapes: NominalType[] = []
 
-    /// For each type unspecialized code was given a box of, by the type's
-    /// name: the function that writes such a value out as an interpolation
-    /// would, given its box ('generic_describe', #297). Natively, each is
-    /// registered with the runtime, with the type's metadata, as the
-    /// program starts.
-    public var describers: Dictionary<String, (type: SilType, function: String)> = [:]
+    /// By registry, the functions registered with the runtime as the program
+    /// starts, each with its type and by the type's name.
+    public var registries: Dictionary<String, (type: SilType, function: String)>[] = SilRegistry.cases().map({ _ in [:] })
+
+    public fn registered(_ registry: SilRegistry) -> Dictionary<String, (type: SilType, function: String)> => registries[registry as Int]
+
+    /// The function the registry has for the type, if it has one.
+    public fn registered(_ registry: SilRegistry, for type: SilType) -> String? => registries[registry as Int][type.description]?.function
+
+    public fn register(_ registry: SilRegistry, _ type: SilType, _ function: String) {
+        registries[registry as Int][type.description] = (type: type, function: function)
+    }
+
+    /// The names of all functions of all registries.
+    var registeredFunctions: String[] => registries.flatMap({ $0.values.map({ $0.function }) })
 
     /// Whether the program writes out what an existential holds, so that
     /// each type a box is made of has a describer (DescribeBoxes).
@@ -732,17 +811,6 @@ public final class SilModule {
     /// either; and the class of an object a cast boxes, of which only the
     /// classes the cast can find have one (SilGen.describeCast).
     var withoutDescriber: Set<SilType> = Set()
-
-    /// The same for '"\(x:?)"': the function that writes such a value out
-    /// as 'Debug' describes it ('generic_debug_describe').
-    public var debugDescribers: Dictionary<String, (type: SilType, function: String)> = [:]
-
-    /// For each error type unspecialized code may throw on as 'any Error',
-    /// by the type's name: the function that boxes such a value as one,
-    /// given where it is and its metadata ('opaque_erase_error', #297) —
-    /// made where the type is known, and registered with the runtime as
-    /// describers are.
-    public var errorErasers: Dictionary<String, (type: SilType, function: String)> = [:]
 
     /// Whether an 'any Error' is cast to an existential ('error as? any
     /// Named', #948), which then holds the error's own object: what an error
@@ -758,37 +826,9 @@ public final class SilModule {
     /// none does asks only for what its boxes hold.
     public var holdsOptionals: Bool = false
 
-    /// For each type a call that opens a Type may erase a result of, by the
-    /// type's name: the function that copies such a value into the box an
-    /// existential keeps one of its type in, given where it is and its
-    /// metadata ('opaque_box', #297 stage 6) — made where the type is
-    /// known, and registered with the runtime as describers are.
-    public var boxers: Dictionary<String, (type: SilType, function: String)> = [:]
-
-    /// For each instance of a generic struct that holds closures of its
-    /// type parameters, by the type's name: the function that converts
-    /// them, in place, between the generic convention code compiled once
-    /// holds them in and the type's own ('reconvene_known',
-    /// 'reconvene_generic', #883) — made where the type is known, and
-    /// registered with the runtime as boxers are.
-    public var reconveners: Dictionary<String, (type: SilType, function: String)> = [:]
-
     /// Of a check's module, the instances not lowered whose root summaries are
     /// those of one that is, by its name (SilGen.alike).
     public internal(set) var alike: Dictionary<String, String[]> = [:]
-
-    /// For each type that asks for its members to be callable
-    /// ('@reflectable(callable)', docs/06 §6.3), by its name: the function
-    /// that gives their descriptors ('callable_members'), registered with
-    /// the runtime as the image starts.
-    public var callables: Dictionary<String, (type: SilType, function: String)> = [:]
-
-    /// For each existential generic code compiled once may cast to, by the
-    /// type's name: the function that puts a box's value where it is told
-    /// as that existential, if it is one ('existential_cast') — made where
-    /// the type is known, and registered with the runtime as describers
-    /// are.
-    public var casters: Dictionary<String, (type: SilType, function: String)> = [:]
 
     /// For each generic class with a deinit whose initializer is compiled
     /// once, by its name: the function that runs the deinit of an object
@@ -824,8 +864,8 @@ public final class SilModule {
             made.insert(SilModule.registration(table))
         }
 
-        for functions in [describers, debugDescribers, errorErasers, boxers, reconveners, casters] {
-            for (_, each) in functions {
+        for registry in SilRegistry.cases() where registry != .Callable {
+            for (_, each) in registered(registry) {
                 made.insert(each.function)
             }
         }

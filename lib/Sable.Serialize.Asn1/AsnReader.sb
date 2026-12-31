@@ -9,7 +9,11 @@ import Sable.Math
 ///
 /// It is safe to read what anyone wrote: no length is believed before the
 /// bytes are there, AsnOptions bounds the nesting, and by DER and CER a
-/// value has its one encoding, or is an error.
+/// value has its one encoding, or is an error. Where a value of an
+/// indefinite length ends is looked for once, with those of all such values
+/// in it, so that finding them costs no more for being deeper. (Whether a
+/// SET OF is in order, which CER and DER ask, is a comparison of its values'
+/// bytes at every level of such sets.)
 ///
 /// Each `read` takes the tag a value of its type may have instead of the
 /// type's own, as `[0] IMPLICIT` gives it one.
@@ -31,6 +35,11 @@ public struct AsnReader {
     let end: Int
     let depth: Int
 
+    // Where values of indefinite lengths end, by where their contents start,
+    // in order: what the last look for the end of one found of those in it,
+    // for the readers of what is in it. Empty where there was none.
+    var ends: AsnEnd[]
+
     /// The rules the values must have been written by.
     public let rules: AsnEncodingRules
 
@@ -39,14 +48,15 @@ public struct AsnReader {
 
     /// A reader of the bytes.
     public init(_ bytes: U8[:], rules: AsnEncodingRules, options: AsnOptions = AsnOptions()) {
-        self.init(bytes, 0, bytes.count, 0, rules, options)
+        self.init(bytes, 0, bytes.count, 0, [], rules, options)
     }
 
-    init(_ bytes: U8[:], _ at: Int, _ end: Int, _ depth: Int, _ rules: AsnEncodingRules, _ options: AsnOptions) {
+    init(_ bytes: U8[:], _ at: Int, _ end: Int, _ depth: Int, _ ends: AsnEnd[], _ rules: AsnEncodingRules, _ options: AsnOptions) {
         self.bytes = bytes
         self.at = at
         self.end = end
         self.depth = depth
+        self.ends = ends
         self.rules = rules
         self.options = options
     }
@@ -84,14 +94,14 @@ public struct AsnReader {
     /// The next value whole, its tag and length with its contents, which is
     /// not read past. A view, with no copy, as all bytes read are.
     public fn peekEncoded() throws(AsnError) -> U8[:] {
-        let value = try element()
+        let value = try peekElement()
         return bytes[at..<value.end]
     }
 
     /// The next value's contents, which are not read past: of an indefinite
     /// length, without the end of them.
     public fn peekContents() throws(AsnError) -> U8[:] {
-        let value = try element()
+        let value = try peekElement()
         return bytes[value.contents..<value.contentsEnd]
     }
 
@@ -182,7 +192,7 @@ public struct AsnReader {
         }
 
         let value = try constructed(tag, -1)
-        let inner = try inside(value)
+        var inner = try inside(value)
         let tagged = try inner.element()
         if tagged.end < inner.end {
             throw .TrailingData(at: tagged.end)
@@ -317,48 +327,98 @@ public struct AsnReader {
         return (tag, next)
     }
 
-    // The next value.
-    fn element() throws(AsnError) -> AsnElement {
+    // The next value, whose ends are -1 if it is of an indefinite length.
+    fn head() throws(AsnError) -> AsnElement {
         let (tag, next) = try valueTag(at)
-        let head = try AsnLength.read(bytes, next, end, tag.isConstructed, rules)
-        if head.count >= 0 {
-            return AsnElement(tag: tag, contents: head.next, contentsEnd: head.next + head.count, end: head.next + head.count)
+        let length = try AsnLength.read(bytes, next, end, tag.isConstructed, rules)
+        let contentsEnd = length.count < 0 ? -1 : length.next + length.count
+        return AsnElement(tag: tag, contents: length.next, contentsEnd: contentsEnd, end: contentsEnd)
+    }
+
+    // The next value and where it ends, not read past. Only the end of an
+    // indefinite length needs a reader to look for it, which is a copy.
+    fn peekElement() throws(AsnError) -> AsnElement {
+        let value = try head()
+        if value.end >= 0 {
+            return value
         }
 
-        let contentsEnd = try endOfContents(head.next)
-        return AsnElement(tag: tag, contents: head.next, contentsEnd: contentsEnd, end: contentsEnd + 2)
+        var copy = self
+        return try copy.element()
+    }
+
+    // The next value, and where it ends.
+    mutating fn element() throws(AsnError) -> AsnElement {
+        var value = try head()
+        if value.end < 0 {
+            let start = value.contents
+            let kept = ends.partitionPoint(where: { each in each.start < start })
+            if kept < ends.count && ends[kept].start == start {
+                value.contentsEnd = ends[kept].end
+            } else {
+                var found: AsnEnd[] = []
+                value.contentsEnd = try endOfContents(start, &found)
+                ends = found
+            }
+
+            value.end = value.contentsEnd + 2
+        }
+
+        return value
+    }
+
+    // Whether the two zero bytes that end contents of an indefinite length
+    // are there.
+    fn endsContents(_ position: Int) throws(AsnError) -> Bool {
+        if position >= end {
+            throw .UnexpectedEnd(at: position)
+        }
+
+        if (bytes[position] & 0xDF) != 0 {
+            return false
+        }
+
+        if position + 1 >= end {
+            throw .UnexpectedEnd(at: position + 1)
+        }
+
+        if bytes[position] != 0 || bytes[position + 1] != 0 {
+            throw .Malformed(at: position, reason: "an end of contents that is not two zero bytes")
+        }
+
+        return true
     }
 
     // Where the end of the contents that start there is: past what is in
-    // them, whole values of definite lengths and, counted, of indefinite.
-    fn endOfContents(_ start: Int) throws(AsnError) -> Int {
+    // them, whole values of definite lengths and of indefinite, whose ends
+    // are put into 'found'.
+    fn endOfContents(_ start: Int, _ found: inout AsnEnd[]) throws(AsnError) -> Int {
         var position = start
-        var nested = 1
-        while true {
-            let (tag, next) = try decodeTag(bytes, position, end)
-            if tag.number == 0 && tag.tagClass == .Universal {
-                if tag.isConstructed || next >= end || bytes[next] != 0 {
-                    throw next >= end ? .UnexpectedEnd(at: next) : .Malformed(at: position, reason: "an end of contents that is not two zero bytes")
-                }
 
-                nested -= 1
-                if nested == 0 {
+        // Which of 'found' have not ended, the innermost last.
+        var open: Int[] = []
+        while true {
+            if try endsContents(position) {
+                if open.isEmpty {
                     return position
                 }
 
-                position = next + 1
+                found[open.removeLast()].end = position
+                position += 2
                 continue
             }
 
+            let (tag, next) = try decodeTag(bytes, position, end)
             let head = try AsnLength.read(bytes, next, end, tag.isConstructed, rules)
             if head.count >= 0 {
                 position = head.next + head.count
             } else {
-                nested += 1
-                if depth + nested > options.maximumDepth {
+                if depth + open.count + 2 > options.maximumDepth {
                     throw .TooDeep(at: position, limit: options.maximumDepth)
                 }
 
+                open.append(found.count)
+                found.append(AsnEnd(start: head.next, end: -1))
                 position = head.next
             }
         }
@@ -366,17 +426,20 @@ public struct AsnReader {
 
     // The next value, if it is of the tag, which may be one of ASN.1's own
     // only if it has that number: the type's.
-    fn expect(_ tag: AsnTag, _ own: Int) throws(AsnError) -> AsnElement {
+    mutating fn expect(_ tag: AsnTag, _ own: Int) throws(AsnError) -> AsnElement {
         try checkOwn(tag, own)
         let value = try element()
-        if !value.tag.matches(tag) {
-            throw .UnexpectedTag(at: at, expected: tag, found: value.tag)
-        }
-
+        try checkTag(value, tag)
         return value
     }
 
-    fn primitive(_ tag: AsnTag, _ own: Int) throws(AsnError) -> AsnElement {
+    fn checkTag(_ value: AsnElement, _ tag: AsnTag) throws(AsnError) {
+        if !value.tag.matches(tag) {
+            throw .UnexpectedTag(at: at, expected: tag, found: value.tag)
+        }
+    }
+
+    mutating fn primitive(_ tag: AsnTag, _ own: Int) throws(AsnError) -> AsnElement {
         let value = try expect(tag, own)
         if value.tag.isConstructed {
             throw .Malformed(at: at, reason: "the value is constructed and should be primitive")
@@ -385,7 +448,7 @@ public struct AsnReader {
         return value
     }
 
-    fn constructed(_ tag: AsnTag, _ own: Int) throws(AsnError) -> AsnElement {
+    mutating fn constructed(_ tag: AsnTag, _ own: Int) throws(AsnError) -> AsnElement {
         let value = try expect(tag, own)
         if !value.tag.isConstructed {
             throw .Malformed(at: at, reason: "the value is primitive and should be constructed")
@@ -400,11 +463,12 @@ public struct AsnReader {
             throw .TooDeep(at: at, limit: options.maximumDepth)
         }
 
-        return AsnReader(bytes, value.contents, value.contentsEnd, depth + 1, rules, options)
+        let isIndefinite = value.end != value.contentsEnd
+        return AsnReader(bytes, value.contents, value.contentsEnd, depth + 1, isIndefinite ? ends : [], rules, options)
     }
 
     // The next value, an integer in as few bytes as hold it.
-    fn integer(_ tag: AsnTag, _ own: Int) throws(AsnError) -> AsnElement {
+    mutating fn integer(_ tag: AsnTag, _ own: Int) throws(AsnError) -> AsnElement {
         let value = try primitive(tag, own)
         let count = value.contentsEnd - value.contents
         if count == 0 {
@@ -441,8 +505,14 @@ public struct AsnReader {
 struct AsnElement {
     let tag: AsnTag
     let contents: Int
-    let contentsEnd: Int
-    let end: Int
+    var contentsEnd: Int
+    var end: Int
+}
+
+// Where the contents of an indefinite length that start at 'start' end.
+struct AsnEnd {
+    let start: Int
+    var end: Int
 }
 
 // Throws unless the tag is one a value of the type with that number may have.

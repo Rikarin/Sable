@@ -983,3 +983,84 @@ fn anyBytesAreReadOrRefused() {
         _ = cer(whats[index], hex)
     }
 }
+
+// The ends of nested values of indefinite lengths are found once, with the
+// outermost's: each reader inside gets its own, past values of definite
+// lengths that hold others and beside values already read.
+@test
+fn nestedIndefiniteLengthsEndWhereTheyDo() throws {
+    // SEQUENCE { SEQUENCE { 1 } SEQUENCE(definite) { SEQUENCE { 2 } 3 } SET { 4, OCTET STRING in pieces } 5 }
+    let made = "3080 3080 020101 0000 300A 3080 020102 0000 020103 3180 020104 2480 040161 2480 040162 0000 0000 0000 020105 0000 01"
+    let bytes = try Hex.decode(made.replacing(" ", with: ""))
+    var reader = AsnReader(bytes, rules: .Ber)
+    var outer = try reader.readSequence()
+    var first = try outer.readSequence()
+    expect(try first.readInt() == 1)
+    try first.finish()
+    var definite = try outer.readSequence()
+    var second = try definite.readSequence()
+    expect(try second.readInt() == 2)
+    try second.finish()
+    expect(try definite.readInt() == 3)
+    try definite.finish()
+    expect(try outer.peekEncoded().count == 21)
+    var set = try outer.readSet()
+    expect(try set.readInt() == 4)
+    expect(try set.peekContents().count == 10)
+    expect(try set.readOctetString() == [0x61, 0x62])
+    try set.finish()
+    expect(try outer.readInt() == 5)
+    try outer.finish()
+    expect(reader.position == bytes.count - 1)
+}
+
+@test(arguments: [1, 2, 60, 126])
+fn valuesNestedDeepAreRead(_ depth: Int) throws {
+    var string: U8[] = []
+    var sequences: U8[] = []
+    for _ in 0..<depth {
+        string.append(contentsOf: [0x24, 0x80])
+        sequences.append(contentsOf: [0x30, 0x80])
+    }
+
+    for i in 0..<300 {
+        string.append(contentsOf: [0x04, 0x01, U8.truncating(i)])
+        sequences.append(contentsOf: [0x30, 0x80, 0, 0])
+    }
+
+    for _ in 0..<depth {
+        string.append(contentsOf: [0, 0])
+        sequences.append(contentsOf: [0, 0])
+    }
+
+    var reader = AsnReader(string, rules: .Ber)
+    expect(try reader.readOctetString() == U8[]((0..<300).map { U8.truncating($0) }))
+    try reader.finish()
+
+    reader = AsnReader(sequences, rules: .Ber)
+    for _ in 0..<depth {
+        reader = try reader.readSequence()
+    }
+
+    var count = 0
+    while !reader.isAtEnd {
+        try reader.readSequence().finish()
+        count += 1
+    }
+
+    expect(count == 300)
+}
+
+// A string in pieces is an error where its end is missing or is not two
+// zeros, and moves nothing.
+@test(arguments: [
+    ("2480 040161", AsnError.UnexpectedEnd(at: 5)),
+    ("2480 040161 00", AsnError.UnexpectedEnd(at: 6)),
+    ("2480 040161 0001", AsnError.Malformed(at: 5, reason: "an end of contents that is not two zero bytes")),
+    ("2480 2480 040161 0000", AsnError.UnexpectedEnd(at: 9)),
+])
+fn aStringInPiecesNeedsItsEnd(_ hex: String, _ error: AsnError) throws {
+    var reader = AsnReader(try Hex.decode(hex.replacing(" ", with: "")), rules: .Ber)
+    expectThrows(error) { _ = try reader.readOctetString() }
+    expect(reader.position == 0)
+}

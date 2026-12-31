@@ -685,3 +685,64 @@ fn aStreamsElementIsReadOnlyAtItsStart() async {
     expect(await expectThrows(XmlStreamError.self) { _ = try await XmlReader.streaming().element(from: from) }?.description().contains(reason) == true)
     expect(await expectThrows(XmlStreamError.self) { _ = try await XmlReader.streaming().elementText(from: from) }?.description().contains(reason) == true)
 }
+
+// The nodes of the bytes, whichever way they are given.
+fn everyWay(_ bytes: U8[]) -> String[] {
+    let read = whole(bytes)
+    for size in [1, 3, 1000] {
+        let cut = pieces(bytes, size)
+        expect(cut.last == read.last && (cut.count == read.count || read.count == 1), "\(size): \(cut) is not \(read)")
+    }
+
+    return read
+}
+
+// Only `<?xml` and white space start a declaration (XML 1.0 §2.8), and only
+// the word outside quotes, after white space and before '=', is its encoding
+// (§4.3.3).
+@test(arguments: [
+    ("<?xml-stylesheet href='a.xsl' title='encoding: \"x\"'?><a>é</a>", ["ProcessingInstruction 1:1 xml-stylesheet {} 'href='a.xsl' title='encoding: \"x\"''", "StartElement 1:54 a {} ''", "Text 1:57  {} 'é'", "EndElement 1:58 a {} ''"]),
+    ("<?xml-stylesheet encoding='iso-8859-1'?><a>é</a>", ["ProcessingInstruction 1:1 xml-stylesheet {} 'encoding='iso-8859-1''", "StartElement 1:41 a {} ''", "Text 1:44  {} 'é'", "EndElement 1:45 a {} ''"]),
+    ("<?xml version='1.0' encoding \t=\n 'utf8'?><a>é</a>", ["Declaration 1:1  {} '' utf8", "StartElement 2:10 a {} ''", "Text 2:13  {} 'é'", "EndElement 2:14 a {} ''"]),
+    ("<?xml version=' encoding=\"latin1\"'?><a/>", ["error line 1, column 35: the version  encoding=\"latin1\", where 1.0 is wanted"]),
+    ("<?xml version='1.0' xencoding='latin1'?><a>é</a>", ["error line 1, column 21: '?>' is wanted to end the declaration"]),
+])
+fn onlyADeclarationSaysTheEncoding(_ text: String, _ expected: String[]) {
+    assertEqual(everyWay(utf8(text)), expected)
+}
+
+// The bytes, the last of them bad, are read alike all at once and in pieces:
+// a name of UTF-8 with a mark or without, an error's place past the mark, and
+// UTF-16 with no mark, told by the zero beside the first '<'.
+@test
+fn anEncodingIsToldAlikeOfBytesAndOfPieces() {
+    assertEqual(everyWay([0xEF, 0xBB, 0xBF, 0x3C, 0x61, 0x3E, 0xFF, 0x3C, 0x2F, 0x61, 0x3E]).last, "error ill-formed UTF-8 at byte 6")
+    assertEqual(everyWay(utf8("\u{FEFF}<?xml version='1.0' encoding='utf8'?><a>é</a>")).count, 4)
+    let marked = utf16("<é>x</é>")
+    var little: U8[] = []
+    little.append(contentsOf: marked[2..<marked.count])
+    var big: U8[] = []
+    for i in 0..<little.count / 2 {
+        big.append(little[i * 2 + 1])
+        big.append(little[i * 2])
+    }
+
+    for bytes in [marked, little, big] {
+        assertEqual(everyWay(bytes), ["StartElement 1:1 é {} ''", "Text 1:4  {} 'x'", "EndElement 1:5 é {} ''"])
+    }
+
+    assertEqual((try! XmlReader(bytes: little)).encoding, "UTF-16LE")
+    assertEqual((try! XmlReader(bytes: big)).encoding, "UTF-16BE")
+}
+
+// What the declaration says must be what the bytes are.
+@test(arguments: [
+    ("UTF-16", "none"),
+    ("utf-16le", "none"),
+    ("UTF-16BE", "error line 1, column 40: the encoding UTF-16BE, where the text is UTF-16LE"),
+    ("latin1", "error line 1, column 38: the encoding latin1, where the text is UTF-16LE"),
+])
+fn aDeclarationsEncodingIsTheBytes(_ name: String, _ expected: String) {
+    let read = everyWay(utf16("<?xml version='1.0' encoding='\(name)'?><a/>"))
+    assertEqual(read.last!.hasPrefix("error") ? read.last! : "none", expected)
+}

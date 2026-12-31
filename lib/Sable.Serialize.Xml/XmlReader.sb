@@ -134,8 +134,8 @@ public final class XmlReader {
     var skippedDeclarations: Bool = false
     var sawParameterReference: Bool = false
 
-    // What the bytes' byte order mark or zeros say they are, if anything.
-    var detected: String = ""
+    // Whether it was given text, which is in no encoding, and not bytes.
+    var isText: Bool = true
 
     // The attribute list declarations, by the element's name's number.
     var declaredLists: [Int: XmlAttributeList] = [:]
@@ -254,7 +254,6 @@ public final class XmlReader {
         self.origin = origin
         self.at = origin
         self.placeOffset = origin
-        self.detected = "text"
     }
 
     // The document's bytes, none left: what a reader that has read it all
@@ -266,8 +265,9 @@ public final class XmlReader {
     }
 
     /// A reader of the bytes: UTF-8 or UTF-16, told apart by a byte order
-    /// mark or the zeros of the first '<', or US-ASCII or ISO-8859-1 as the
-    /// declaration says. UTF-8 is read where it is, not copied.
+    /// mark or the zero before or after the first '<', or US-ASCII or
+    /// ISO-8859-1 as the declaration says. UTF-8 is read where it is, not
+    /// copied.
     ///
     /// ```sable
     /// let utf16: U8[] = [0xFF, 0xFE, 0x3C, 0, 0x61, 0, 0x3E, 0, 0xE9, 0, 0x3C, 0, 0x2F, 0, 0x61, 0, 0x3E, 0]
@@ -277,17 +277,16 @@ public final class XmlReader {
     /// assert(reader.value == "é" && reader.encoding == "UTF-16LE")
     /// ```
     public init(bytes: U8[], _ options: XmlOptions = XmlOptions()) throws(XmlError) {
-        var encoding = ""
-        var origin = 0
-        let text = try xmlUtf8(bytes, &encoding, &origin)
+        var input = XmlInput()
+        let (text, origin) = try input.whole(bytes)
         self.options = options
         self.bytes = text
         self.origin = origin
         self.at = origin
         self.placeOffset = origin
-        self.encoding = encoding
-        let b0 = !bytes.isEmpty ? bytes[0] : 0
-        self.detected = encoding.hasPrefix("UTF-16") ? encoding : b0 == 0xEF ? "UTF-8" : ""
+        self.input = input
+        self.encoding = xmlFormName(input.form)
+        self.isText = false
     }
 
     /// A reader given the document's bytes as they come: by `append` and
@@ -311,7 +310,7 @@ public final class XmlReader {
     public static fn streaming(_ options: XmlOptions = XmlOptions()) -> XmlReader {
         let reader = XmlReader("", options)
         reader.isFinal = false
-        reader.detected = ""
+        reader.isText = false
         return reader
     }
 
@@ -348,8 +347,7 @@ public final class XmlReader {
     fn takeEncoding() {
         if !tookEncoding && input.isDecided {
             tookEncoding = true
-            encoding = input.encoding
-            detected = input.detected
+            encoding = xmlFormName(input.form)
         }
     }
 
@@ -1436,10 +1434,14 @@ public final class XmlReader {
                 throw fail("the encoding name '\(encoding)'")
             }
 
-            let lower = xmlLower(encoding)
-            let sixteen = lower.hasPrefix("utf-16") || lower == "iso-10646-ucs-2"
-            if detected.hasPrefix("UTF-16") && !sixteen || detected == "UTF-8" && lower != "utf-8" || detected == "" && sixteen {
-                throw fail("the encoding \(encoding), where the text is \(detected == "" ? "not UTF-16" : detected)")
+            // Text is in no encoding, whatever it says; bytes are in the one
+            // they were read in (§4.3.3).
+            if !isText {
+                let named = xmlForm(encoding)
+                let isUtf16 = input.form == xmlFormUtf16BigEndian || input.form == xmlFormUtf16LittleEndian
+                if named != input.form && !(named == xmlFormUtf16 && isUtf16) {
+                    throw fail("the encoding \(encoding), where the text is \(xmlFormName(input.form))")
+                }
             }
 
             self.encoding = encoding

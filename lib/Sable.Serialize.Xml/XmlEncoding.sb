@@ -2,67 +2,40 @@ module Sable.Serialize.Xml
 
 import Sable.IO
 
-// The bytes of a document as UTF-8 without a byte order mark, whichever
-// encoding they are in (Appendix F): told by a byte order mark, by the
-// zeros around the first '<', or by the declaration's encoding. UTF-8,
-// UTF-16, US-ASCII and ISO-8859-1 are read; another is an error.
-fn xmlUtf8(_ bytes: U8[], _ encoding: inout String, _ origin: inout Int) throws(XmlError) -> U8[] {
-    let count = bytes.count
-    let b0 = count > 0 ? Int(bytes[0]) : 256
-    let b1 = count > 1 ? Int(bytes[1]) : 256
-    let b2 = count > 2 ? Int(bytes[2]) : 256
-    let b3 = count > 3 ? Int(bytes[3]) : 256
-    let mark = try xmlMark(bytes[0..<count])
-    if mark == xmlMarkUtf16BigEndian || b0 == 0 && b1 == 0x3C && b2 == 0 && b3 == 0x3F {
-        encoding = "UTF-16BE"
-        return try xmlFromUtf16(bytes, bigEndian: true, skip: mark > 0 ? 2 : 0)
+// What a document's bytes are read as.
+const xmlFormUtf8 = 0
+const xmlFormUtf16BigEndian = 1
+const xmlFormUtf16LittleEndian = 2
+const xmlFormLatin1 = 3
+const xmlFormAscii = 4
+
+// UTF-16, whichever way round the bytes are: what a declaration may say of
+// both, and no document's form.
+const xmlFormUtf16 = 5
+
+// What an encoding's name stands for, whatever its letters' case; none if it
+// is not one that is read.
+fn xmlForm(_ name: String) -> Int? {
+    return match xmlLower(name) {
+        case "utf-8", "utf8"                      => xmlFormUtf8
+        case "utf-16be"                           => xmlFormUtf16BigEndian
+        case "utf-16le"                           => xmlFormUtf16LittleEndian
+        case "utf-16", "utf16", "iso-10646-ucs-2" => xmlFormUtf16
+        case "iso-8859-1", "latin1", "iso_8859-1" => xmlFormLatin1
+        case "us-ascii", "ascii"                  => xmlFormAscii
+        default                                   => none
     }
+}
 
-    if mark == xmlMarkUtf16LittleEndian || b0 == 0x3C && b1 == 0 && b2 == 0x3F && b3 == 0 {
-        encoding = "UTF-16LE"
-        return try xmlFromUtf16(bytes, bigEndian: false, skip: mark > 0 ? 2 : 0)
+// The name of a form, as the reader's `encoding` has it.
+fn xmlFormName(_ form: Int) -> String {
+    return match form {
+        case xmlFormUtf16BigEndian    => "UTF-16BE"
+        case xmlFormUtf16LittleEndian => "UTF-16LE"
+        case xmlFormLatin1            => "ISO-8859-1"
+        case xmlFormAscii             => "US-ASCII"
+        default                       => "UTF-8"
     }
-
-    if mark == xmlMarkUtf8 {
-        encoding = "UTF-8"
-        try xmlCheckUtf8(bytes[3..<count], 0)
-        origin = 3
-        return bytes
-    }
-
-    let declared = xmlLower(xmlDeclaredEncoding(bytes))
-    if declared == "iso-8859-1" || declared == "latin1" || declared == "iso_8859-1" {
-        encoding = "ISO-8859-1"
-        var written: U8[] = []
-        written.reserveCapacity(count)
-        for byte in bytes {
-            xmlAppend(Int(byte), to: &written)
-        }
-
-        return written
-    }
-
-    if declared == "us-ascii" || declared == "ascii" {
-        encoding = "US-ASCII"
-        var i = 0
-        while i < count {
-            if bytes[i] >= 0x80 {
-                throw XmlError { line: 0, column: 0, reason: "a byte of \(bytes[i]) in US-ASCII text, at \(i)" }
-            }
-
-            i += 1
-        }
-
-        return bytes
-    }
-
-    if declared != "" && declared != "utf-8" && declared != "utf8" {
-        throw XmlError { line: 0, column: 0, reason: "the encoding '\(declared)', which is not read: UTF-8, UTF-16, US-ASCII and ISO-8859-1 are" }
-    }
-
-    encoding = "UTF-8"
-    try xmlCheckUtf8(bytes[0..<count], 0)
-    return bytes
 }
 
 // An error unless the bytes are well-formed UTF-8; those before them are
@@ -74,87 +47,85 @@ fn xmlCheckUtf8(_ bytes: U8[:], _ before: Int) throws(XmlError) {
     }
 }
 
-// What `encoding="…"` of the declaration says, or "" (ASCII only).
-fn xmlDeclaredEncoding(_ bytes: U8[]) -> String {
-    if bytes.count < 6 || bytes[0] != 0x3C || bytes[1] != 0x3F || bytes[2] != 0x78 || bytes[3] != 0x6D || bytes[4] != 0x6C {
-        return ""
+// An error unless the bytes are ASCII, the same way.
+fn xmlCheckAscii(_ bytes: U8[:], _ before: Int) throws(XmlError) {
+    for i in 0..<bytes.count {
+        if bytes[i] >= 0x80 {
+            throw XmlError { line: 0, column: 0, reason: "a byte of \(bytes[i]) in US-ASCII text, at \(before + i)" }
+        }
+    }
+}
+
+// How many bytes a declaration that names an encoding may have.
+const xmlDeclarationMost = 512
+
+// Whether the bytes, those of ASCII each itself, may start with an XML
+// declaration: `<?xml` and white space, not an instruction whose target
+// starts with `xml` (§2.8). What is not there yet may be.
+fn xmlMayDeclare(_ bytes: U8[]) -> Bool {
+    let lead: U8[] = [0x3C, 0x3F, 0x78, 0x6D, 0x6C]
+    for i in 0..<bytes.count.min(lead.count) {
+        if bytes[i] != lead[i] {
+            return false
+        }
     }
 
-    var end = 5
-    while end + 1 < bytes.count && end < 512 && !(bytes[end] == 0x3F && bytes[end + 1] == 0x3E) {
-        end += 1
-    }
+    return bytes.count <= lead.count || xmlIsSpace(bytes[lead.count])
+}
 
-    var text: U8[] = []
-    var i = 0
+// What `encoding="…"` of the declaration the bytes start with says: the word
+// outside quotes, after white space and before '=' (§4.3.3). "" if it says
+// none, and none if the declaration is not all there.
+fn xmlDeclaredEncoding(_ bytes: U8[]) -> String? {
+    let word = "encoding"
+    let end = bytes.count.min(xmlDeclarationMost)
+    var quote: U8 = 0
+    var isEncoding = false
+    var name: U8[] = []
+    var i = 5
     while i < end {
-        text.append(bytes[i] < 0x80 ? bytes[i] : 0x20)
+        let b = bytes[i]
+        if quote != 0 {
+            if b == quote {
+                if isEncoding {
+                    return xmlString(name)
+                }
+
+                quote = 0
+            } else if isEncoding {
+                name.append(b < 0x80 ? b : 0x20)
+            }
+        } else if b == 0x22 || b == 0x27 {
+            quote = b
+        } else if b == 0x3F {
+            return ""
+        } else if b == 0x65 && xmlIsSpace(bytes[i - 1]) {
+            // The word, and '=' after it.
+            var next = i
+            for byte in word.utf8 {
+                if next < end && bytes[next] == byte {
+                    next += 1
+                }
+            }
+
+            let isWord = next == i + word.utf8Count
+            while next < end && xmlIsSpace(bytes[next]) {
+                next += 1
+            }
+
+            if isWord && next < end && bytes[next] == 0x3D {
+                isEncoding = true
+                i = next
+            }
+        }
+
         i += 1
     }
 
-    var word: U8[] = []
-    word.append(utf8: "encoding")
-    var at = 0
-    while at + word.count <= end && !xmlMatches(text, at, word) {
-        at += 1
-    }
-
-    if at + word.count > end {
-        return ""
-    }
-
-    at += word.count
-    var name: U8[] = []
-    var quote: U8 = 0
-    while at < end {
-        let b = text[at]
-        if quote == 0 {
-            if b == 0x22 || b == 0x27 {
-                quote = b
-            }
-        } else if b == quote {
-            break
-        } else {
-            name.append(b)
-        }
-
-        at += 1
-    }
-
-    return xmlString(name)
+    return none
 }
 
-fn xmlFromUtf16(_ bytes: U8[], bigEndian: Bool, skip: Int) throws(XmlError) -> U8[] {
-    if bytes.count % 2 != 0 {
-        throw XmlError { line: 0, column: 0, reason: "UTF-16 text of \(bytes.count) bytes" }
-    }
-
-    var written: U8[] = []
-    written.reserveCapacity(bytes.count)
-    var i = skip
-    while i < bytes.count {
-        let start = i
-        var code = xmlUnit(bytes, i, bigEndian)
-        i += 2
-        if code >= 0xD800 && code <= 0xDBFF && i < bytes.count {
-            let low = xmlUnit(bytes, i, bigEndian)
-            if low >= 0xDC00 && low <= 0xDFFF {
-                code = 0x10000 + (code - 0xD800) * 1024 + (low - 0xDC00)
-                i += 2
-            }
-        }
-
-        if code >= 0xD800 && code <= 0xDFFF {
-            throw XmlError { line: 0, column: 0, reason: "ill-formed UTF-16 at byte \(start)" }
-        }
-
-        xmlAppend(code, to: &written)
-    }
-
-    return written
-}
-
-fn xmlUnit(_ bytes: U8[], _ at: Int, _ bigEndian: Bool) -> Int {
+fn xmlUnit(_ bytes: U8[:], _ at: Int, _ bigEndian: Bool) -> Int {
     return bigEndian ? Int(bytes[at]) << 8 | Int(bytes[at + 1]) : Int(bytes[at + 1]) << 8 | Int(bytes[at])
 }
 
@@ -179,94 +150,63 @@ fn xmlUtf8Cut(_ bytes: U8[:]) -> Int {
     return count
 }
 
-// The bytes of a document as they come, made UTF-8 as xmlUtf8 makes them
-// once there are enough of them to tell their encoding: those not yet made
-// UTF-8 (a character cut short), the encoding, and how many bytes were made
-// UTF-8 before those.
+// The bytes of a document made UTF-8 without a byte order mark, whichever
+// encoding they are in (Appendix F): told by a byte order mark, by the zeros
+// around the first '<', or by the declaration's encoding, once there are
+// enough of them for that. UTF-8, UTF-16, US-ASCII and ISO-8859-1 are read;
+// another is an error. It holds the bytes not yet made UTF-8 (a character cut
+// short), the encoding, and how many bytes were made UTF-8 before those.
 struct XmlInput {
     var pending: U8[] = []
     var isDecided: Bool = false
-
-    // 0 UTF-8, 1 UTF-16BE, 2 UTF-16LE, 3 ISO-8859-1, 4 US-ASCII.
-    var form: Int = 0
-    var encoding: String = "UTF-8"
-    var detected: String = ""
+    var form: Int = xmlFormUtf8
     var seen: Int = 0
 
     init() { }
 
+    // The bytes, which are the whole document, as UTF-8, and where its text
+    // starts in them: the same bytes, not copied, if they are UTF-8 or ASCII.
+    mutating fn whole(_ bytes: U8[]) throws(XmlError) -> (U8[], Int) {
+        let skip = try decide(bytes, atEnd: true) ?? 0
+        let text = bytes[skip..<bytes.count]
+        seen = skip
+        if form == xmlFormUtf8 || form == xmlFormAscii {
+            try form == xmlFormUtf8 ? xmlCheckUtf8(text, skip) : xmlCheckAscii(text, skip)
+            return (bytes, skip)
+        }
+
+        var written: U8[] = []
+        written.reserveCapacity(bytes.count)
+        _ = try convert(text, atEnd: true, into: &written)
+        return (written, 0)
+    }
+
     // The chunk's bytes, as many as are whole characters, appended as UTF-8.
     mutating fn decode(_ chunk: U8[:], atEnd: Bool, into written: inout U8[]) throws(XmlError) {
-        if pending.isEmpty && isDecided && form == 0 {
-            let cut = atEnd ? chunk.count : xmlUtf8Cut(chunk)
-            try xmlCheckUtf8(chunk[0..<cut], seen)
-            written.append(contentsOf: chunk[0..<cut])
-            seen += cut
-            if cut < chunk.count {
-                pending.append(contentsOf: chunk[cut..<chunk.count])
+        if pending.isEmpty && isDecided && form == xmlFormUtf8 {
+            let used = try convert(chunk, atEnd: atEnd, into: &written)
+            seen += used
+            if used < chunk.count {
+                pending.append(contentsOf: chunk[used..<chunk.count])
             }
 
             return
         }
 
         pending.append(contentsOf: chunk)
-        if !isDecided && !(try decide(atEnd)) {
-            return
+        var skip = 0
+        if !isDecided {
+            guard let marked = try decide(pending, atEnd: atEnd) else {
+                return
+            }
+
+            skip = marked
+            seen = marked
         }
 
         let count = pending.count
-        var used = count
-        if form == 0 {
-            used = atEnd ? count : xmlUtf8Cut(pending[0..<count])
-            try xmlCheckUtf8(pending[0..<used], seen)
-            written.append(contentsOf: pending[0..<used])
-        } else if form <= 2 {
-            let big = form == 1
-            var i = 0
-            while i + 1 < count {
-                var code = xmlUnit(pending, i, big)
-                if code >= 0xD800 && code <= 0xDBFF {
-                    if i + 3 < count {
-                        let low = xmlUnit(pending, i + 2, big)
-                        if low >= 0xDC00 && low <= 0xDFFF {
-                            code = 0x10000 + (code - 0xD800) * 1024 + (low - 0xDC00)
-                            i += 2
-                        }
-                    } else if !atEnd {
-                        break
-                    }
-                }
-
-                if code >= 0xD800 && code <= 0xDFFF {
-                    throw XmlError { line: 0, column: 0, reason: "ill-formed UTF-16 at byte \(seen + i)" }
-                }
-
-                xmlAppend(code, to: &written)
-                i += 2
-            }
-
-            used = i
-            if atEnd && used < count {
-                throw XmlError { line: 0, column: 0, reason: "UTF-16 text of \(seen + count) bytes" }
-            }
-        } else if form == 3 {
-            for byte in pending {
-                xmlAppend(Int(byte), to: &written)
-            }
-        } else {
-            var i = 0
-            while i < count {
-                if pending[i] >= 0x80 {
-                    throw XmlError { line: 0, column: 0, reason: "a byte of \(pending[i]) in US-ASCII text, at \(seen + i)" }
-                }
-
-                i += 1
-            }
-
-            written.append(contentsOf: pending[0..<count])
-        }
-
-        seen += used
+        let used = skip + (try convert(pending[skip..<count], atEnd: atEnd, into: &written))
+        seen += used - skip
         if used == count {
             pending.removeAll(keepingCapacity: true)
         } else {
@@ -276,93 +216,123 @@ struct XmlInput {
         }
     }
 
-    // Whether there are enough bytes to tell their encoding as xmlUtf8
-    // does (four, and the declaration's end), and it told if there are.
-    mutating fn decide(_ atEnd: Bool) throws(XmlError) -> Bool {
-        let count = pending.count
-        if count < 4 && !atEnd {
-            return false
+    // The bytes, 'seen' of the document's before them, appended as UTF-8;
+    // how many were: not those of a character cut short, unless none come
+    // after them.
+    fn convert(_ bytes: U8[:], atEnd: Bool, into written: inout U8[]) throws(XmlError) -> Int {
+        let count = bytes.count
+        if form == xmlFormUtf8 {
+            let used = atEnd ? count : xmlUtf8Cut(bytes)
+            try xmlCheckUtf8(bytes[0..<used], seen)
+            written.append(contentsOf: bytes[0..<used])
+            return used
         }
 
-        let b0 = count > 0 ? Int(pending[0]) : 256
-        let b1 = count > 1 ? Int(pending[1]) : 256
-        let b2 = count > 2 ? Int(pending[2]) : 256
-        let b3 = count > 3 ? Int(pending[3]) : 256
-        var skip = 0
-        let mark = try xmlMark(pending[0..<count])
-        if mark == xmlMarkUtf16BigEndian || b0 == 0 && b1 == 0x3C && b2 == 0 && b3 == 0x3F {
-            form = 1
-            encoding = "UTF-16BE"
-            detected = encoding
-            skip = mark > 0 ? 2 : 0
-        } else if mark == xmlMarkUtf16LittleEndian || b0 == 0x3C && b1 == 0 && b2 == 0x3F && b3 == 0 {
-            form = 2
-            encoding = "UTF-16LE"
-            detected = encoding
-            skip = mark > 0 ? 2 : 0
-        } else if mark == xmlMarkUtf8 {
-            detected = "UTF-8"
-            skip = 3
-        } else {
-            if b0 == 0x3C && b1 == 0x3F && !atEnd && count < 512 {
-                var end = 2
-                while end + 1 < count && !(pending[end] == 0x3F && pending[end + 1] == 0x3E) {
-                    end += 1
-                }
+        if form == xmlFormAscii {
+            try xmlCheckAscii(bytes, seen)
+            written.append(contentsOf: bytes)
+            return count
+        }
 
-                if end + 1 >= count {
-                    return false
+        if form == xmlFormLatin1 {
+            for i in 0..<count {
+                xmlAppend(Int(bytes[i]), to: &written)
+            }
+
+            return count
+        }
+
+        let big = form == xmlFormUtf16BigEndian
+        var i = 0
+        while i + 1 < count {
+            let start = i
+            var code = xmlUnit(bytes, i, big)
+            if code >= 0xD800 && code <= 0xDBFF {
+                if i + 3 < count {
+                    let low = xmlUnit(bytes, i + 2, big)
+                    if low >= 0xDC00 && low <= 0xDFFF {
+                        code = 0x10000 + (code - 0xD800) * 1024 + (low - 0xDC00)
+                        i += 2
+                    }
+                } else if !atEnd {
+                    break
                 }
             }
 
-            let declared = xmlLower(xmlDeclaredEncoding(pending))
-            if declared == "iso-8859-1" || declared == "latin1" || declared == "iso_8859-1" {
-                form = 3
-                encoding = "ISO-8859-1"
-            } else if declared == "us-ascii" || declared == "ascii" {
-                form = 4
-                encoding = "US-ASCII"
-            } else if declared != "" && declared != "utf-8" && declared != "utf8" {
-                throw XmlError { line: 0, column: 0, reason: "the encoding '\(declared)', which is not read: UTF-8, UTF-16, US-ASCII and ISO-8859-1 are" }
+            if code >= 0xD800 && code <= 0xDFFF {
+                throw XmlError { line: 0, column: 0, reason: "ill-formed UTF-16 at byte \(seen + start)" }
+            }
+
+            xmlAppend(code, to: &written)
+            i += 2
+        }
+
+        if atEnd && i < count {
+            throw XmlError { line: 0, column: 0, reason: "UTF-16 text of \(seen + count) bytes" }
+        }
+
+        return i
+    }
+
+    // Tells the encoding by the document's first bytes, and how many of them
+    // are a byte order mark; none if there are not enough yet: four, and the
+    // declaration's end.
+    mutating fn decide(_ bytes: U8[], atEnd: Bool) throws(XmlError) -> Int? {
+        let count = bytes.count
+        if count < 4 && !atEnd {
+            return none
+        }
+
+        var skip = 0
+        if let marked = try xmlMark(bytes[0..<count]) {
+            form = marked
+            skip = marked == xmlFormUtf8 ? 3 : 2
+        } else if count >= 4 && bytes[0] == 0 && bytes[1] == 0x3C {
+            form = xmlFormUtf16BigEndian
+        } else if count >= 4 && bytes[0] == 0x3C && bytes[1] == 0 && (bytes[2] != 0 || bytes[3] != 0) {
+            form = xmlFormUtf16LittleEndian
+        } else if xmlMayDeclare(bytes) {
+            let found = xmlDeclaredEncoding(bytes)
+            if found == none && !atEnd && count < xmlDeclarationMost {
+                return none
+            }
+
+            let declared = found ?? ""
+            if !declared.isEmpty {
+                guard let named = xmlForm(declared) else {
+                    throw XmlError { line: 0, column: 0, reason: "the encoding '\(xmlLower(declared))', which is not read: UTF-8, UTF-16, US-ASCII and ISO-8859-1 are" }
+                }
+
+                // One of UTF-16, which has neither a mark nor zeros, is for
+                // the declaration's reader to refuse.
+                if named == xmlFormLatin1 || named == xmlFormAscii {
+                    form = named
+                }
             }
         }
 
         isDecided = true
-        if skip > 0 {
-            var rest: U8[] = []
-            rest.append(contentsOf: pending[skip..<count])
-            pending = rest
-            seen = skip
-        }
-
-        return true
+        return skip
     }
 }
 
-// What a byte order mark says (TextEncoding.detect): none, UTF-16 either
-// way round, UTF-8.
-const xmlMarkNone = 0
-const xmlMarkUtf16BigEndian = 1
-const xmlMarkUtf16LittleEndian = 2
-const xmlMarkUtf8 = 3
-
-/// Which byte order mark the bytes start with; UTF-32's, an encoding not
-/// read, is an error.
-fn xmlMark(_ bytes: U8[:]) throws(XmlError) -> Int {
+// The form that the byte order mark the bytes start with says (TextEncoding.detect),
+// or none; UTF-32's, an encoding not read, is an error.
+fn xmlMark(_ bytes: U8[:]) throws(XmlError) -> Int? {
     guard let mark = TextEncoding.detect(byteOrderMark: bytes) else {
-        return xmlMarkNone
+        return none
     }
 
     if mark.encoding == .Utf8 {
-        return xmlMarkUtf8
+        return xmlFormUtf8
     }
 
     if mark.encoding == .Utf16BigEndian {
-        return xmlMarkUtf16BigEndian
+        return xmlFormUtf16BigEndian
     }
 
     if mark.encoding == .Utf16LittleEndian {
-        return xmlMarkUtf16LittleEndian
+        return xmlFormUtf16LittleEndian
     }
 
     throw XmlError { line: 0, column: 0, reason: "a UTF-32 byte order mark: UTF-8, UTF-16, US-ASCII and ISO-8859-1 are read" }

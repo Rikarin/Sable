@@ -3232,7 +3232,9 @@ bound.
   32 bits and IEEE floats of 32 and 64, plain or WAVE_FORMAT_EXTENSIBLE,
   other chunks passed over, a `data` chunk longer than the file (as a
   recorder leaves it) cut to what is there. `samples()` gives the integers
-  exactly, `floats()` any of them as floats; `WavFile.encode` writes either.
+  exactly, `floats()` any of them as floats; `WavFile.encode` writes either,
+  samples of other bits (12, 20) in the high bits of whole bytes, the count
+  that is valid written and read back.
 - **FLAC.** `FlacFile(parsing:)` reads STREAMINFO and `decode()` every frame:
   constant, verbatim, fixed and LPC subframes, Rice and Rice2 partitions with
   escapes, the three stereo decorrelations, wasted bits, fixed and variable

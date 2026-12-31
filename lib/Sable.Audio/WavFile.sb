@@ -4,7 +4,9 @@ module Sable.Audio
 /// in place. Integer PCM of 8, 16, 24 or 32 bits and IEEE floats of 32 or
 /// 64, plain or as WAVE_FORMAT_EXTENSIBLE writes them; chunks other than
 /// `fmt ` and `data` are passed over. `samples()` gives the integers
-/// exactly, `floats()` any of them as floats; `encode` writes one.
+/// exactly, `floats()` any of them as floats; `encode` writes one. Samples of
+/// other bits, such as a FLAC file's of 12 or 20, are kept in the high bits of
+/// the whole bytes they take, the format saying how many bits count.
 ///
 /// ```sable
 /// let tone = SampleBuffer(samples: [0, 1000, -1000, 32767], channels: 2, sampleRate: 44100, bitsPerSample: 16)
@@ -24,6 +26,10 @@ public struct WavFile {
     /// The bits each sample takes in the file: 8, 16, 24 or 32 for
     /// integers, 32 or 64 for floats.
     public let bitsPerSample: Int
+
+    /// How many of those bits count, the high ones: fewer than all of them
+    /// where WAVE_FORMAT_EXTENSIBLE says so, as for samples of 12 or 20 bits.
+    public let validBitsPerSample: Int
 
     /// Whether the samples are IEEE floats rather than integers.
     public let isFloat: Bool
@@ -48,7 +54,7 @@ public struct WavFile {
             throw .Corrupt("a RIFF file that is not WAVE")
         }
 
-        var format: (tag: Int, channels: Int, rate: Int, align: Int, bits: Int)? = none
+        var format: (tag: Int, channels: Int, rate: Int, align: Int, bits: Int, valid: Int)? = none
         var at = 12
         while at + 8 <= bytes.count {
             let id = bytes.readU32(at: at, endian: .Big)
@@ -61,11 +67,13 @@ public struct WavFile {
                 }
 
                 var tag = Int(bytes.readU16(at: body, endian: .Little))
+                var valid = 0
                 if tag == 0xFFFE {
                     if size < 40 {
                         throw .Corrupt("an extensible fmt chunk of \(size) bytes")
                     }
 
+                    valid = Int(bytes.readU16(at: body + 18, endian: .Little))
                     // The subformat's GUID begins with the plain tag.
                     tag = Int(bytes.readU16(at: body + 24, endian: .Little))
                 }
@@ -76,6 +84,7 @@ public struct WavFile {
                     rate: Int(bytes.readU32(at: body + 4, endian: .Little)),
                     align: Int(bytes.readU16(at: body + 12, endian: .Little)),
                     bits: Int(bytes.readU16(at: body + 14, endian: .Little)),
+                    valid: valid,
                 )
             } else if id == 0x6461_7461 {
                 // "data"
@@ -89,6 +98,8 @@ public struct WavFile {
                 channels = f.channels
                 sampleRate = f.rate
                 bitsPerSample = bits
+                // A count that cannot be, 0 among them, says nothing.
+                validBitsPerSample = !float && f.valid > 0 && f.valid < bits ? f.valid : bits
                 isFloat = float
                 data = bytes[body..<body + whole]
                 return
@@ -126,13 +137,27 @@ public struct WavFile {
     /// How many frames there are.
     public var frameCount: Int => data.count / (channels * bitsPerSample / 8)
 
-    /// The integer samples, exactly; 8-bit samples, which a WAV keeps
-    /// unsigned, made signed. A float file has none: AudioError.Unsupported.
+    /// The integer samples, exactly, of `validBitsPerSample` bits; those of a
+    /// byte, which a WAV keeps unsigned, made signed. A float file has none:
+    /// AudioError.Unsupported.
     public fn samples() throws(AudioError) -> SampleBuffer {
         if isFloat {
             throw .Unsupported("a float WAV has no integer samples: floats() reads it")
         }
 
+        var target = stored()
+        let shift = I32(bitsPerSample - validBitsPerSample)
+        if shift > 0 {
+            for i in 0..<target.count {
+                target[i] >>= shift
+            }
+        }
+
+        return SampleBuffer(samples: target, channels: channels, sampleRate: sampleRate, bitsPerSample: validBitsPerSample)
+    }
+
+    /// The integers as they are stored, of `bitsPerSample` bits, signed.
+    fn stored() -> I32[] {
         let width = bitsPerSample / 8
         let count = data.count / width
         var target = I32[](repeating: 0, count: count)
@@ -156,7 +181,7 @@ public struct WavFile {
             }
         }
 
-        return SampleBuffer(samples: target, channels: channels, sampleRate: sampleRate, bitsPerSample: bitsPerSample)
+        return target
     }
 
     /// The samples as floats from -1 to 1: a float file's as they are
@@ -164,7 +189,7 @@ public struct WavFile {
     /// SampleBuffer.toFloats makes them.
     public fn floats() -> AudioBuffer {
         if !isFloat {
-            return try! samples().toFloats()
+            return SampleBuffer(samples: stored(), channels: channels, sampleRate: sampleRate, bitsPerSample: bitsPerSample).toFloats()
         }
 
         let width = bitsPerSample / 8
@@ -178,13 +203,25 @@ public struct WavFile {
     }
 
     /// A WAV file of the integer samples: PCM of 8, 16, 24 or 32 bits,
-    /// the buffer's bits rounded up to one of them (the samples kept as
-    /// they are, in the low bits), WAVE_FORMAT_EXTENSIBLE past two channels.
+    /// the buffer's bits rounded up to one of them and the samples moved up to
+    /// fill it, zeros below, so that they are as loud as they were. As
+    /// WAVE_FORMAT_EXTENSIBLE where the bits are fewer, which it says, and
+    /// past two channels.
+    ///
+    /// ```sable
+    /// let twelve = SampleBuffer(samples: [-2048, 2047, 5], channels: 1, sampleRate: 8000, bitsPerSample: 12)
+    /// let file = try! WavFile(parsing: WavFile.encode(twelve))
+    /// assert(file.bitsPerSample == 16 && file.validBitsPerSample == 12)
+    /// assert(try! file.samples() == twelve)
+    /// assert(file.floats() == twelve.toFloats())
+    /// ```
     public static fn encode(_ buffer: SampleBuffer) -> U8[] {
         let bits = (buffer.bitsPerSample + 7) / 8 * 8
         let width = bits / 8
-        var target = WavFile.header(tag: 1, channels: buffer.channels, rate: buffer.sampleRate, bits: bits, dataBytes: buffer.samples.count * width)
-        for sample in buffer.samples {
+        var target = WavFile.header(tag: 1, channels: buffer.channels, rate: buffer.sampleRate, bits: bits, valid: buffer.bitsPerSample, dataBytes: buffer.samples.count * width)
+        let shift = I32(bits - buffer.bitsPerSample)
+        for low in buffer.samples {
+            let sample = low << shift
             if width == 1 {
                 target.writeU8(U8(sample + 128))
             } else if width == 2 {
@@ -209,7 +246,7 @@ public struct WavFile {
 
     /// A WAV file of the floats, as 32-bit IEEE floats.
     public static fn encode(_ buffer: AudioBuffer) -> U8[] {
-        var target = WavFile.header(tag: 3, channels: buffer.channels, rate: buffer.sampleRate, bits: 32, dataBytes: buffer.samples.count * 4)
+        var target = WavFile.header(tag: 3, channels: buffer.channels, rate: buffer.sampleRate, bits: 32, valid: 32, dataBytes: buffer.samples.count * 4)
         for sample in buffer.samples {
             target.writeF32(sample)
         }
@@ -218,8 +255,8 @@ public struct WavFile {
     }
 
     // RIFF, fmt and the data chunk's header, for so many bytes of samples.
-    static fn header(tag: Int, channels: Int, rate: Int, bits: Int, dataBytes: Int) -> ByteBuffer {
-        let extensible = channels > 2
+    static fn header(tag: Int, channels: Int, rate: Int, bits: Int, valid: Int, dataBytes: Int) -> ByteBuffer {
+        let extensible = channels > 2 || valid < bits
         let fmtBytes = extensible ? 40 : 16
         var target = ByteBuffer()
         target.reserveCapacity(20 + fmtBytes + 8 + dataBytes)
@@ -235,7 +272,7 @@ public struct WavFile {
         target.writeU16(U16(bits))
         if extensible {
             target.writeU16(22)
-            target.writeU16(U16(bits))
+            target.writeU16(U16(valid))
             // No speaker given for any channel.
             target.writeU32(0)
             // KSDATAFORMAT_SUBTYPE_PCM or _IEEE_FLOAT.

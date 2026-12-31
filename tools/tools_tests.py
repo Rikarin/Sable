@@ -9,7 +9,8 @@ tools/lsp-bench.py takes no times of; what tools/ci/select.py runs a change
 on; how tools/compiler-tests.py sends a console event; how tools/spelling/ respells files and
 a branch's commits; what tools/conformance/grpc/run.py makes of a client that ends early; what
 tools/conformance/otel/run.py reads of a collector's log; what
-tools/conformance/http/run.py makes of a report with nothing in it;
+tools/conformance/http/run.py makes of a report with nothing in it; which events
+tools/conformance/clef/run.py takes for its own;
 what tools/conformance/compression/run.py makes of a compressor that fails, and
 of a file whose bytes no command says, and
 the conformance scripts of data that is not there;
@@ -801,6 +802,47 @@ class ATimeTheSystemMeasuresAsNothing(unittest.TestCase):
             runner.whole(benchmark)
         self.assertEqual(benchmark.whole, {"sable": None})
         self.assertEqual(len(list(benchmark.unmeasured())), 1)
+
+
+class EventsSeqHasAlready(unittest.TestCase):
+    """#6080: conformance/clef/run.py against a stand-in for Seq, which keeps
+    what every run sends, and a stand-in for events.sb."""
+
+    WANTED = [["Information", "one", "one", "one"], ["Error", "two", "two", "two"], ["Error", "two", "two", "two"]]
+
+    def setUp(self):
+        self.clef = load("conformance/clef/run.py")
+        self.stored = []
+
+    def run_once(self, changed=lambda events: events):
+        """The run's exit status and what it says, Seq given the events `changed` makes of those wanted."""
+        def sent(command, **_):
+            name, seq, url, *mark = command
+            self.assertEqual((name, seq, url), ("events", "seq", "http://127.0.0.1:1"))
+            self.stored += [{"Level": level, "RenderedMessage": message, "Run": "".join(mark)} for level, message, *_ in changed(self.WANTED)]
+            return subprocess.CompletedProcess(command, 0, "".join(json.dumps(want) + "\n" for want in self.WANTED).encode())
+
+        def opened(url):
+            asked = self.clef.urllib.parse.parse_qs(self.clef.urllib.parse.urlsplit(url).query)["filter"][0]
+            run = re.search(r'Run = "(\w+)"', asked)
+            return io.BytesIO(json.dumps([event for event in self.stored if run is None or event["Run"] == run[1]]).encode())
+
+        said = io.StringIO()
+        with mock.patch.object(self.clef.subprocess, "run", sent), mock.patch.object(self.clef.urllib.request, "urlopen", opened), \
+                mock.patch.object(self.clef.time, "sleep"), contextlib.redirect_stdout(said):
+            return self.clef.run_seq("http://127.0.0.1:1/", "events"), said.getvalue()
+
+    def test_a_wrong_event_fails_in_the_second_run_too(self):
+        self.assertEqual(self.run_once()[0], 0)
+        self.assertEqual(self.run_once()[0], 0)
+        status, said = self.run_once(lambda events: [["Warning", *events[0][1:]], *events[1:]])
+        self.assertEqual(status, 1)
+        self.assertIn("FAILED Information 'one': not among the 3 events Seq has of this run", said)
+        self.assertIn("FAILED Warning 'one': Seq has it, and it was not sent", said)
+
+    def test_as_many_must_come_back_as_were_sent(self):
+        self.assertEqual(self.run_once(lambda events: events[:2])[0], 1)
+        self.assertEqual(self.run_once(lambda events: [*events, events[0]])[0], 1)
 
 
 class AnHttpReportWithNothingInIt(unittest.TestCase):

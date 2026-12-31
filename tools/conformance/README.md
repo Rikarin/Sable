@@ -1072,5 +1072,7 @@ levels, an error and a trace. Datalust's clef-tool
 Datalust.ClefTool`) reads the file and writes each event's level and message
 as Serilog renders it from `@mt`; Seq (https://datalust.co/seq, its Docker
 image `datalust/seq`, whose terms are accepted to run it) is sent the events
-by `SeqSink` and asked for them back. Each must be of its level and message.
+by `SeqSink` and asked for them back, each with a property `Run` of that run's
+own, so that a Seq used before may be used again. Each must be of its level and
+message, and there must be no other.
 `.github/workflows/telemetry.yml` runs both nightly.

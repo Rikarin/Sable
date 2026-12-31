@@ -1454,8 +1454,9 @@ extension Binder {
     fn lookupMember(_ start: TypeSymbol, _ name: String, _ wanted: ((Symbol) -> Bool)? = none) -> MemberLookup? {
         // After 'where T == Int' a T has Int's members.
         let type = conversions.equivalence.canonical(start)
-        var visited: TypeSymbol[] = []
+        var visited = VisitedTypes()
         let found = lookupMemberCore(type, name, .empty, &visited, type, wanted)
+        compilation.typesCompared += visited.compared
 
         // One this file does not see hides none it does: a type's internal
         // field not what its protocol's extension gives everyone (#4788).
@@ -1465,7 +1466,7 @@ extension Binder {
         }
 
         let unmet = unmetRequirement
-        visited = []
+        visited = VisitedTypes()
         if let seen = lookupMemberCore(type, name, .empty, &visited, type, { (wanted?($0) ?? true) && self.isAccessible($0) }) {
             return seen
         }
@@ -1493,26 +1494,84 @@ extension Binder {
         return type.unmetFor(baseType, of: selfType, conversions.equivalence)
     }
 
-    /// Types are compared by 'equals' rather than hashed: they hash by
-    /// identity here, and constructions are made afresh.
-    static fn visit(_ type: TypeSymbol, _ visited: inout TypeSymbol[]) -> Bool {
-        for seen in visited {
-            if seen === type {
-                return false
+    /// The base types a type has in this file, but for the protocols that
+    /// have no member of the name.
+    fn basesWith(_ name: String, _ type: NamedTypeSymbol, _ visited: inout VisitedTypes) -> TypeSymbol[] {
+        var found: TypeSymbol[] = []
+        for base in basesHere(type) {
+            if let proto = base as? NamedTypeSymbol, proto.typeKind == .Protocol, !hasNamed(proto, name, &visited) {
+                continue
             }
+
+            found.append(base)
         }
 
-        visited.append(type)
-        return true
+        return found
     }
 
-    fn lookupMemberCore(_ type: TypeSymbol, _ name: String, _ outer: TypeSubstitution, _ visited: inout TypeSymbol[], _ selfType: TypeSymbol, _ wanted: ((Symbol) -> Bool)?) -> MemberLookup? {
+    /// Whether a protocol, or one it refines, has a member of the name at
+    /// all. Asked before what its 'Self' and associated types stand for is
+    /// worked out, which most lookups that reach it have no use for: a type
+    /// of a chain of protocols worked it out at every step of the chain, for
+    /// each name of its own (#2644).
+    fn hasNamed(_ proto: NamedTypeSymbol, _ name: String, _ visited: inout VisitedTypes) -> Bool {
+        if !proto.members(named: name).isEmpty {
+            return true
+        }
+
+        if proto.baseTypes.isEmpty {
+            return false
+        }
+
+        var seen = Set<Symbol>()
+        if leadsTo(name, proto, &seen, &visited) {
+            return true
+        }
+
+        visited.lacking.formUnion(seen)
+        return false
+    }
+
+    /// Whether a type 'hasNamed' comes to has the name, or leads to one that
+    /// has. Each on the way to it is noted: with the way gone again from
+    /// each of them, a chain took the square of its length.
+    fn leadsTo(_ name: String, _ type: TypeSymbol, _ seen: inout Set<Symbol>, _ visited: inout VisitedTypes) -> Bool {
+        guard let current = (type as? NamedTypeSymbol)?.originalDefinition else {
+            return true
+        }
+
+        if visited.having.contains(current) {
+            return true
+        }
+
+        if visited.lacking.contains(current) || !seen.insert(current) {
+            return false
+        }
+
         compilation.typesLookedIn += 1
-        if !Binder.visit(type, &visited) {
+        var found = !current.members(named: name).isEmpty
+        for base in current.baseTypes where !found {
+            found = leadsTo(name, base, &seen, &visited)
+        }
+
+        if found {
+            visited.having.insert(current)
+        }
+
+        return found
+    }
+
+    fn lookupMemberCore(_ type: TypeSymbol, _ name: String, _ outer: TypeSubstitution, _ visited: inout VisitedTypes, _ selfType: TypeSymbol, _ wanted: ((Symbol) -> Bool)?) -> MemberLookup? {
+        compilation.typesLookedIn += 1
+        if !visited.insert(type) {
             return none
         }
 
         if let named = type as? NamedTypeSymbol {
+            if named.typeKind == .Protocol && !hasNamed(named, name, &visited) {
+                return none
+            }
+
             let throughBefore = lookupThrough
             defer {
                 lookupThrough = throughBefore
@@ -1601,7 +1660,7 @@ extension Binder {
                     }
 
                     var bases: TypeSymbol[] = []
-                    for base in Binder.mostRefinedFirst(basesHere(named)) where withheld(named, base, selfType) == none {
+                    for base in Binder.mostRefinedFirst(basesWith(name, named, &visited)) where withheld(named, base, selfType) == none {
                         bases.append(Conversions.refined(base, by: named, substitution, of: selfType))
                     }
 
@@ -1610,7 +1669,7 @@ extension Binder {
             }
 
             // A base is read with this type's arguments first.
-            let given = Binder.mostRefinedFirst(basesHere(named))
+            let given = Binder.mostRefinedFirst(basesWith(name, named, &visited))
             let read = given.map { Conversions.refined($0, by: named, substitution, of: selfType) }
             var heldBack: String? = none
             for i in 0..<given.count {
@@ -1624,7 +1683,7 @@ extension Binder {
 
                 if let unvisited = before, let missing = withheld(named, given[i], selfType) {
                     heldBack = heldBack ?? missing
-                    visited = unvisited
+                    visited.goBack(to: unvisited)
                     continue
                 }
 
@@ -1724,7 +1783,7 @@ extension Binder {
 
     /// The members the first of the types held to has of the name, and the
     /// overloads those after it add.
-    fn lookupInParts(_ given: TypeSymbol[], _ name: String, _ outer: TypeSubstitution, _ visited: inout TypeSymbol[], _ selfType: TypeSymbol, _ wanted: ((Symbol) -> Bool)?) -> MemberLookup? {
+    fn lookupInParts(_ given: TypeSymbol[], _ name: String, _ outer: TypeSubstitution, _ visited: inout VisitedTypes, _ selfType: TypeSymbol, _ wanted: ((Symbol) -> Bool)?) -> MemberLookup? {
         let parts = Binder.mostRefinedFirst(given)
         for i in 0..<parts.count {
             if let found = lookupMemberCore(parts[i], name, outer, &visited, selfType, wanted) {
@@ -1777,7 +1836,7 @@ extension Binder {
         _ bases: TypeSymbol[],
         _ name: String,
         _ outer: TypeSubstitution,
-        _ visited: inout TypeSymbol[],
+        _ visited: inout VisitedTypes,
         _ selfType: TypeSymbol,
         _ wanted: ((Symbol) -> Bool)?,
         isConditional: (Int) -> Bool = { _ in false },

@@ -122,6 +122,13 @@ struct LanguageProjects {
     static fn membersOf(_ workspace: Workspace) throws(PackageError) -> LanguageProject[] {
         // Resolved as 'sable check' resolves, so the editor and the command agree.
         let graph = try PackageGraph.resolveCached(workspace, ResolveOptions())
+        // What the last builds had the build scripts write (docs/05 §5.6): a
+        // script is not run for the editor, as opening a folder runs none of
+        // its code.
+        for (name, pkg) in graph.packages where pkg.pkg.manifest.build != none {
+            graph.buildOutputs[name] = BuildScripts.last(workspace, pkg)
+        }
+
         // Held to the versions of the systems a build is (PackageBuilder.held).
         let manifest = workspace.rootManifest
         let minimumOs = { (os: String, arch: String) in MinimumOs.of(manifest, os, arch).version }
@@ -130,10 +137,11 @@ struct LanguageProjects {
             let own = graph.packages[member.name]!
             let attributes = PackageGenerators.attributesFor(graph, own)
             let testsAttributes = PackageGenerators.attributesFor(graph, own, forTests: true)
-            var dependencies: LanguageProjectFile[] = []
-            for pkg in LanguageProjects.dependencies(graph, member.name) {
+            let needed = LanguageProjects.dependencies(graph, member.name)
+            var dependencies = (graph.buildOutputs[member.name]?.sources ?? []).map { LanguageProjectFile($0, LanguageProjects.ordered(own.features), attributes) }
+            for pkg in needed {
                 let given = PackageGenerators.attributesFor(graph, pkg)
-                for path in pkg.pkg.librarySources() {
+                for path in graph.librarySources(pkg) {
                     dependencies.append(LanguageProjectFile(path, LanguageProjects.ordered(pkg.features), given))
                 }
             }
@@ -141,6 +149,7 @@ struct LanguageProjects {
             let name = member.name
             let project = LanguageProject(name, member.directory, LanguageProjects.ordered(own.features), dependencies)
             project.minimumOs = minimumOs
+            project.scripts = LanguageProjects.scripts(workspace, graph, [[own], needed].flatMap { $0 })
             // The standard library's modules each have their generators.
             project.isGeneratorProgram = member.manifest.modules.isEmpty ? false : none
             project.lints = LintConfiguration.fromTable(member.manifest.lints.levels.map({ ($0.name, $0.level) })).configuration
@@ -169,11 +178,12 @@ struct LanguageProjects {
             // editor has read with this one, as 'sable repl' in it reads an
             // entry (#1215).
             let withLibrary = { (label: String, path: String, others: String[]) in
-                let files = [others, member.librarySources()].flatMap({ $0 }).map { LanguageProjectFile($0, project.features, attributes) }
+                let files = [others, graph.librarySources(own)].flatMap({ $0 }).map { LanguageProjectFile($0, project.features, attributes) }
                 let library = Set(files.map { LspWorkspace.fullPath($0.path) })
                 let alone = LanguageProject("\(name) \(label)", path, project.features, [files, dependencies].flatMap { $0 })
                 alone.lints = project.lints
                 alone.package = project
+                alone.scripts = project.scripts
                 alone.minimumOs = minimumOs
                 alone.isGeneratorProgram = project.isGeneratorProgram
                 alone.generate = { trees, others, inputs in
@@ -297,7 +307,8 @@ struct LanguageProjects {
             let own = graph.packages[name]!
             let attributes = PackageGenerators.attributesFor(graph, own)
             let features = LanguageProjects.ordered(own.features)
-            let sources = own.pkg.librarySources()
+            let sources = graph.librarySources(own)
+            var needed = [own]
             var files = sources.map { LanguageProjectFile($0, features, attributes) }
             var seen = Set([name])
             for start in own.dependencies {
@@ -306,8 +317,9 @@ struct LanguageProjects {
                         continue
                     }
 
+                    needed.append(pkg)
                     let given = PackageGenerators.attributesFor(graph, pkg)
-                    for path in pkg.pkg.librarySources() {
+                    for path in graph.librarySources(pkg) {
                         files.append(LanguageProjectFile(path, LanguageProjects.ordered(pkg.features), given))
                     }
                 }
@@ -315,6 +327,7 @@ struct LanguageProjects {
 
             let project = LanguageProject(name, own.pkg.directory, features, files)
             project.minimumOs = { os, arch in MinimumOs.of(manifest, os, arch).version }
+            project.scripts = LanguageProjects.scripts(workspace, graph, needed)
             project.isDependency = true
             project.claims = Path.join(own.pkg.directory, "src")
             project.generatorAttributes = attributes
@@ -332,6 +345,13 @@ struct LanguageProjects {
         }
 
         return projects
+    }
+
+    /// The build scripts of some packages, and what each left.
+    static fn scripts(_ workspace: Workspace, _ graph: PackageGraph, _ packages: ResolvedPackage[]) -> ProjectScript[] {
+        return packages.filter { $0.pkg.manifest.build != none }.map { pkg in
+            ProjectScript(package: pkg.name, root: pkg.pkg.directory, builds: LspWorkspace.fullPath(workspace.targetDirectory), output: graph.buildOutputs[pkg.name], last: { BuildScripts.last(workspace, pkg) })
+        }
     }
 
     /// The names in ordinal order.

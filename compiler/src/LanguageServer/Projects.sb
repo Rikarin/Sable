@@ -50,6 +50,29 @@ final class LanguageProjectFile {
     fn at(_ path: String) -> LanguageProjectFile => LanguageProjectFile(path, features, generatorAttributes)
 }
 
+/// The build script of a package (docs/05 §5.6) that a project is compiled
+/// with, its own or a dependency's: the server runs none, and reads what the
+/// last build had it write.
+struct ProjectScript {
+    let package: String
+
+    /// The package's directory.
+    let root: String
+
+    /// The directory all that is built is in.
+    let builds: String
+
+    /// What it had left when the packages were read; none where no build
+    /// had run it.
+    let output: BuildScriptOutput?
+
+    /// What it has left by now.
+    let last: () -> BuildScriptOutput?
+
+    /// Whether a file is one it wrote.
+    fn wrote(_ path: String) -> Bool => output.map { SourcePath.isInside(path, $0.directory) } ?? false
+}
+
 /// A package as the server compiles it, which the driver works out from its
 /// manifest as 'sable check' does (LanguageProjects.sb): the files under
 /// 'directory' parsed with 'features' on, and its dependencies' library
@@ -94,6 +117,9 @@ final class LanguageProject {
     /// Which files its manifest says are its library's root and its
     /// executables', read wherever they are: under a 'bin/' at its root too.
     var programs: BinaryFolders? = none
+
+    /// The build scripts of the package and of those it depends on.
+    var scripts: ProjectScript[] = []
 
     /// The package this is a binary of, where it is one compiled apart: its
     /// directory is then the entry file's path.
@@ -153,6 +179,7 @@ final class LanguageProject {
         project.linted = linted
         project.apart = apart
         project.programs = programs
+        project.scripts = scripts
         project.package = package
         project.generatorAttributes = generatorAttributes
         project.outsideTests = outsideTests
@@ -257,6 +284,13 @@ final class ProjectLayout {
                 attributes.apply(to: &options)
                 outsideTests[root] = options
             }
+
+            // What its build script wrote is its, wherever it is built.
+            for script in project.scripts where project.package == none && LspWorkspace.fullPath(script.root) == LspWorkspace.fullPath(project.directory) {
+                if let output = script.output {
+                    entries.append((root: LspWorkspace.fullPath(output.directory) + LspWorkspace.separator, project: project, options: options))
+                }
+            }
         }
 
         // The deepest first, the order of those as deep kept (a stable sort).
@@ -333,6 +367,33 @@ final class ProjectLayout {
         return unsafe {
             scratchProjects.withLock({ $0[key] })
         }
+    }
+
+    /// The package whose build script wrote a file, if one did.
+    fn scriptPackage(_ path: String) -> String? {
+        for project in projects {
+            if let script = project.scripts.first(where: { $0.wrote(path) }) {
+                return script.package
+            }
+        }
+
+        return none
+    }
+
+    /// Whether a build script has left something else since the packages
+    /// were read, where one of the paths that changed is in the directory it
+    /// is built in, or has that in it.
+    fn hasScriptRun(_ changed: String[]) -> Bool {
+        var asked = Set<String>()
+        for project in projects {
+            for script in project.scripts where asked.insert(script.root) {
+                if changed.contains(where: { SourcePath.isInside($0, script.builds) || SourcePath.isInside(script.builds, $0) }) && script.last()?.fingerprint != script.output?.fingerprint {
+                    return true
+                }
+            }
+        }
+
+        return false
     }
 
     /// The project a compilation is of, by its key: a package's, a
@@ -462,6 +523,12 @@ final class DependencyTrees {
         for file in project.dependencies {
             var options = ProjectLayout.optionsWith(file.features, file.generatorAttributes, machine)
             let document = snapshot.documents[LspWorkspace.fullPath(file.path)]
+            // The project's own: what its build script wrote, opened.
+            if let known = document, snapshot.keyOf(known) == project.directory {
+                found.append(known.file)
+                continue
+            }
+
             // Its own package's project says whether it is a generator's.
             options.isGeneratorProgram = document?.file.options.isGeneratorProgram
             if let known = document, ProjectLayout.sameOptions(known.file.options, options) {

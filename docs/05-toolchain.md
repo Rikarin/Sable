@@ -6066,6 +6066,14 @@ libraries' source generators write (docs/08), and the standard library's
 (`@syntax`), is part of them, under `target/generated-for-build-scripts/`; the
 script may use its build-dependencies' generators itself, but not its own
 package's, which are compiled after it.
+
+The language server and the commands that ask it (`sable query`, `sable
+refactor`) run no script: they read the `.sb` files the last build's left, of
+whichever profile was built last, as part of the package. The server reads
+them again when a build has run the script. Until one has, a name that is not
+found says that the script may be what writes it. Such a file has no lints,
+and a rename that would change one is refused.
+
 A build script is for code that comes from outside the program, such as a
 schema file, a C header or a shader. Code that comes from the program's own
 declarations is written by a source generator (docs/08). A generator can read

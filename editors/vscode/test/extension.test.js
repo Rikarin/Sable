@@ -157,6 +157,31 @@ test("the language server is started as 'sable lsp' with the editor's settings",
   assert.ok(client.isRunning());
 });
 
+test("activation is done though the server does not start, and its message is not answered", async () => {
+  const { modules, recorded, vscode, languageclient } = load({ folders: [tree({})] });
+  languageclient.LanguageClient.prototype.start = async () => {
+    throw new Error("spawn sable ENOENT");
+  };
+  const chosen = [];
+  vscode.window.showErrorMessage = (text) => {
+    recorded.messages.push({ text });
+    return new Promise((resolve) => chosen.push(resolve));
+  };
+  await modules.extension.activate(context(os.tmpdir()));
+  await until(() => recorded.messages.length > 0);
+  assert.match(recorded.messages[0].text, /could not start '.* lsp'/);
+  assert.equal(modules.status.shown().state, "failed");
+  // Answered later, it does what was chosen.
+  chosen[0]("Open Settings");
+  await until(() => recorded.executed.some((e) => e.id === "workbench.action.openSettings"));
+
+  // Nor is a server waited for that never says it is there.
+  const slow = load({ folders: [tree({})] });
+  slow.languageclient.LanguageClient.prototype.start = () => new Promise(() => {});
+  await slow.modules.extension.activate(context(os.tmpdir()));
+  assert.ok(slow.recorded.commands.has("sable.restartServer"));
+});
+
 test("inlay hints and lints can be turned off, and the server turned off", async () => {
   const off = load({
     folders: [tree({})],

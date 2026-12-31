@@ -17,7 +17,7 @@ const logs = require("./logs");
 const packages = require("./packages");
 
 /** @param {vscode.ExtensionContext} context */
-async function activate(context) {
+function activate(context) {
   commands.register(context);
   tasks.register(context);
   testing.register(context);
@@ -40,7 +40,9 @@ async function activate(context) {
     }),
   );
 
-  await client.start(context);
+  // Not waited for: VS Code runs no command of the extension before this
+  // returns, and the server may be slow to start, or not start at all.
+  void client.start(context);
 }
 
 function deactivate() {

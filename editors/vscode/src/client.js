@@ -80,16 +80,24 @@ async function start(context) {
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     status.set("failed", `The language server did not start: ${message}`);
-    const choice = await vscode.window.showErrorMessage(
-      `Sable: could not start '${command} lsp'. Install sable, or set 'sable.path' to it.`,
-      "Open Settings",
-      "Show Output",
-    );
-    if (choice === "Open Settings") {
-      vscode.commands.executeCommand("workbench.action.openSettings", "sable.path");
-    } else if (choice === "Show Output") {
-      sable.channel().show();
-    }
+    void offerHelp(command);
+  }
+}
+
+/**
+ * Says that the server did not start, and does what is chosen of the message.
+ * @param {string} command
+ */
+async function offerHelp(command) {
+  const choice = await vscode.window.showErrorMessage(
+    `Sable: could not start '${command} lsp'. Install sable, or set 'sable.path' to it.`,
+    "Open Settings",
+    "Show Output",
+  );
+  if (choice === "Open Settings") {
+    vscode.commands.executeCommand("workbench.action.openSettings", "sable.path");
+  } else if (choice === "Show Output") {
+    sable.channel().show();
   }
 }
 

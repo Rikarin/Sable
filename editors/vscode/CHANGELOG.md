@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The extension's commands work while the language server starts, and where it did not start before
+  the message about it is closed.
 - `build`, `check`, `test` and `bench` tasks take variables (`${input:filter}`) in their `args` and
   `cwd`, and a relative `cwd` is from the workspace folder. Where `sable` cannot be started, a task
   says why as the commands do.

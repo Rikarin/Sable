@@ -783,7 +783,9 @@ of a generic type or of a `some P<T>` are neither input nor output, and take no
 parameter declared `in` or `out`. What is thrown is an output, and an `any
 P<T>` and an inherited `P<T>` use `T` as P's parameter varies: `protocol
 Counter<out T>: Producer<T>` is right, `protocol Pipe<out T>: Consumer<T>` is
-not. Use-site variance is not supported — it
+not. Only a protocol declares it: `out` or `in` on a type parameter of a
+struct, a class, a union, an alias or a function is an error (S3047), as those
+are invariant. Use-site variance is not supported — it
 complicates inference for a case that is rare in practice.
 
 ---

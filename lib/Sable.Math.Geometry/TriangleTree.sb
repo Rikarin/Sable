@@ -94,8 +94,7 @@ public struct TriangleTree {
 
         let (a, b, c) = triangle(Int(found.payload))
         let hit = shear.intersection(a, b, c)!
-        let normal = (b - a).cross(c - a)
-        return (triangle: Int(found.payload), distance: found.distance, barycentric: hit.barycentric, isBackface: normal.dot(ray.direction) > 0)
+        return (triangle: Int(found.payload), distance: found.distance, barycentric: hit.barycentric, isBackface: hit.isBackface)
     }
 
     /// Whether the ray meets any triangle within so far of its origin: what
@@ -235,9 +234,10 @@ struct RayShear {
         sz = 1 / d[z]
     }
 
-    // How far along the ray meets the triangle, and the corners' weights
-    // there; none where it misses or meets it behind the origin.
-    fn intersection(_ a: Vector3, _ b: Vector3, _ c: Vector3) -> (distance: F32, barycentric: Vector3)? {
+    // How far along the ray meets the triangle, the corners' weights there and
+    // whether it is the back that it meets; none where it misses or meets it
+    // behind the origin.
+    fn intersection(_ a: Vector3, _ b: Vector3, _ c: Vector3) -> (distance: F32, barycentric: Vector3, isBackface: Bool)? {
         let pa = a - origin
         let pb = b - origin
         let pc = c - origin
@@ -247,17 +247,41 @@ struct RayShear {
         let by = pb[ky] - sy * pb[kz]
         let cx = pc[kx] - sx * pc[kz]
         let cy = pc[ky] - sy * pc[kz]
-        var u = cx * by - cy * bx
-        var v = ax * cy - ay * cx
-        var w = bx * ay - by * ax
-        // Where one rounds to 0 its sign is that of the exact product's,
-        // which F64 has exactly for F32's.
+        let u = cx * by - cy * bx
+        let v = ax * cy - ay * cx
+        let w = bx * ay - by * ax
+        // Where one rounds to 0 its sign is that of the exact product's.
         if u == 0 || v == 0 || w == 0 {
-            u = F32(F64(cx) * F64(by) - F64(cy) * F64(bx))
-            v = F32(F64(ax) * F64(cy) - F64(ay) * F64(cx))
-            w = F32(F64(bx) * F64(ay) - F64(by) * F64(ax))
+            return wideIntersection((ax, ay, pa[kz]), (bx, by, pb[kz]), (cx, cy, pc[kz]))
         }
 
+        if (u < 0 || v < 0 || w < 0) && (u > 0 || v > 0 || w > 0) {
+            return none
+        }
+
+        let determinant = u + v + w
+        if unlikely(isOut(determinant, leastSquare, mostDeterminant)) {
+            return wideIntersection((ax, ay, pa[kz]), (bx, by, pb[kz]), (cx, cy, pc[kz]))
+        }
+
+        // The weights before the depths are multiplied by them: three lengths
+        // multiplied may be no F32.
+        let inverse = 1 / determinant
+        let weights = Vector3(u * inverse, v * inverse, w * inverse)
+        let t = sz * weights.dot(Vector3(pa[kz], pb[kz], pc[kz]))
+        return t >= 0 ? (distance: t, barycentric: weights, isBackface: determinant < 0) : none
+    }
+
+    // The same of the corners as they are sheared, in F64: which has the
+    // products of F32s exactly, of any size.
+    @inline(never)
+    fn wideIntersection(_ a: (F32, F32, F32), _ b: (F32, F32, F32), _ c: (F32, F32, F32)) -> (distance: F32, barycentric: Vector3, isBackface: Bool)? {
+        let (ax, ay, az) = (F64(a.0), F64(a.1), F64(a.2))
+        let (bx, by, bz) = (F64(b.0), F64(b.1), F64(b.2))
+        let (cx, cy, cz) = (F64(c.0), F64(c.1), F64(c.2))
+        let u = cx * by - cy * bx
+        let v = ax * cy - ay * cx
+        let w = bx * ay - by * ax
         if (u < 0 || v < 0 || w < 0) && (u > 0 || v > 0 || w > 0) {
             return none
         }
@@ -267,16 +291,13 @@ struct RayShear {
             return none
         }
 
-        let az = sz * pa[kz]
-        let bz = sz * pb[kz]
-        let cz = sz * pc[kz]
-        let t = (u * az + v * bz + w * cz) / determinant
+        let t = F64(sz) * ((u / determinant) * az + (v / determinant) * bz + (w / determinant) * cz)
         if !(t >= 0) {
             return none
         }
 
-        let inverse = 1 / determinant
-        return (distance: t, barycentric: Vector3(u * inverse, v * inverse, w * inverse))
+        let weights = Vector3(F32(u / determinant), F32(v / determinant), F32(w / determinant))
+        return (distance: F32(t), barycentric: weights, isBackface: determinant < 0)
     }
 }
 

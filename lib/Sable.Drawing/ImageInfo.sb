@@ -38,6 +38,11 @@ public struct ImageInfo {
     /// are as it is stored.
     public let orientation: ImageOrientation
 
+    /// How many pixels to a length it says it has, as a PNG's pHYs, a JPEG's
+    /// JFIF or else EXIF, a bitmap's header or a TIFF does: none where it
+    /// does not say, and for the other formats.
+    public let resolution: ImageResolution?
+
     /// Its ICC color profile, as it is stored (a PNG's decompressed):
     /// empty for none.
     public let iccProfile: U8[]
@@ -49,7 +54,7 @@ public struct ImageInfo {
     public let png: PngInfo?
 
     /// The fields as they are.
-    public init(width: Int, height: Int, format: ImageFormat, bitDepth: Int, hasAlpha: Bool, frameCount: Int = 1, orientation: ImageOrientation = .Normal, iccProfile: U8[] = [], jpeg: JpegInfo? = none, png: PngInfo? = none) {
+    public init(width: Int, height: Int, format: ImageFormat, bitDepth: Int, hasAlpha: Bool, frameCount: Int = 1, orientation: ImageOrientation = .Normal, resolution: ImageResolution? = none, iccProfile: U8[] = [], jpeg: JpegInfo? = none, png: PngInfo? = none) {
         self.width = width
         self.height = height
         self.format = format
@@ -57,6 +62,7 @@ public struct ImageInfo {
         self.hasAlpha = hasAlpha
         self.frameCount = frameCount
         self.orientation = orientation
+        self.resolution = resolution
         self.iccProfile = iccProfile
         self.jpeg = jpeg
         self.png = png
@@ -64,15 +70,16 @@ public struct ImageInfo {
 
     /// The headers of the image the bytes hold, in whichever format they
     /// start as. A PNG's chunks are each checked, and their CRCs, but its
-    /// data is not decompressed (its ICC profile is), nor a GIF's images; a JPEG's segments are
-    /// read up to its first scan, even where it is of a kind `decode` does
-    /// not read; a WebP's chunks are read, and its bitstreams' headers,
-    /// lossy ones' too; of an icon, its largest image's; of a TIFF, its
-    /// first page's IFD, and every IFD counted.
+    /// data is not decompressed (its ICC profile and its texts are), nor a
+    /// GIF's images; a JPEG's segments are read up to its first scan, even
+    /// where it is of a kind `decode` does not read; a WebP's chunks are
+    /// read, and its bitstreams' headers, lossy ones' too; of an icon, its
+    /// largest image's; of a TIFF, its first page's IFD, and every IFD
+    /// counted.
     ///
     /// ```sable
     /// let img = Image(width: 3, height: 2, fill: Rgb8(r: 1, g: 2, b: 3))
-    /// assert(try! .read(Bmp.encode(img)) == ImageInfo(width: 3, height: 2, format: .Bmp, bitDepth: 8, hasAlpha: false))
+    /// assert(try! .read(Tiff.encode(img)) == ImageInfo(width: 3, height: 2, format: .Tiff, bitDepth: 8, hasAlpha: false))
     /// assert(try! ImageInfo.read(Qoi.encode(img)).hasAlpha == false)
     /// ```
     public static fn read(_ bytes: U8[:]) throws(ImageError) -> ImageInfo {
@@ -85,8 +92,8 @@ public struct ImageInfo {
                 let header = try PngHeader.read(bytes, limits: .unlimited, pixelSize: 1)
                 let alpha = header.colorType == 4 || header.colorType == 6 || !header.key.isEmpty || header.palette.contains { $0.a != 255 }
                 let frames = header.animated && header.animationError == none ? header.frames.count : 1
-                let png = PngInfo(colorType: header.colorType, interlaced: header.interlaced, palette: header.palette, iccProfileName: header.iccName, renderingIntent: header.renderingIntent, gamma: header.gamma, chromaticities: header.chromaticities.isEmpty ? none : header.chromaticities)
-                return ImageInfo(width: header.width, height: header.height, format: .Png, bitDepth: header.depth, hasAlpha: alpha, frameCount: frames, iccProfile: header.iccProfile(bytes), png: png)
+                let png = PngInfo(colorType: header.colorType, interlaced: header.interlaced, palette: header.palette, iccProfileName: header.iccName, renderingIntent: header.renderingIntent, gamma: header.gamma, chromaticities: header.chromaticities.isEmpty ? none : header.chromaticities, texts: header.texts(bytes))
+                return ImageInfo(width: header.width, height: header.height, format: .Png, bitDepth: header.depth, hasAlpha: alpha, frameCount: frames, resolution: header.resolution, iccProfile: header.iccProfile(bytes), png: png)
             }
             case .Qoi => {
                 if bytes.count < 14 {
@@ -114,19 +121,19 @@ public struct ImageInfo {
                 }
 
                 let alpha = header.bitCount >= 16 && header.masks[3] != 0
-                return ImageInfo(width: header.width, height: header.height, format: .Bmp, bitDepth: depth, hasAlpha: alpha)
+                return ImageInfo(width: header.width, height: header.height, format: .Bmp, bitDepth: depth, hasAlpha: alpha, resolution: header.resolution)
             }
             case .Jpeg => {
                 var decoder = JpegDecoder()
                 try decoder.read(bytes, limits: .unlimited, pixelSize: 1, headersOnly: true)
-                return ImageInfo(width: decoder.width, height: decoder.height, format: .Jpeg, bitDepth: decoder.precision, hasAlpha: false, orientation: decoder.orientation, iccProfile: decoder.iccProfile, jpeg: decoder.info)
+                return ImageInfo(width: decoder.width, height: decoder.height, format: .Jpeg, bitDepth: decoder.precision, hasAlpha: false, orientation: decoder.orientation, resolution: decoder.resolution, iccProfile: decoder.iccProfile, jpeg: decoder.info)
             }
             case .Ico, .Cur => {
                 let entries = try Ico.entries(bytes)
                 let entry = entries[Ico.choose(entries, none)]
                 if entry.isPng {
                     let png = try read(bytes[entry.offset..<entry.offset + entry.size])
-                    return ImageInfo(width: png.width, height: png.height, format: format, bitDepth: png.bitDepth, hasAlpha: png.hasAlpha, frameCount: entries.count, iccProfile: png.iccProfile, png: png.png)
+                    return ImageInfo(width: png.width, height: png.height, format: format, bitDepth: png.bitDepth, hasAlpha: png.hasAlpha, frameCount: entries.count, resolution: png.resolution, iccProfile: png.iccProfile, png: png.png)
                 }
 
                 // A bitmap's AND mask is alpha.
@@ -136,7 +143,7 @@ public struct ImageInfo {
                 let file = try TiffFile.read(bytes, pages: .max)
                 let page = try TiffPage.read(bytes, file.endian, file.pages[0])
                 let layout = try page.check(bytes, file.endian)
-                return ImageInfo(width: page.width, height: page.height, format: .Tiff, bitDepth: layout.depth, hasAlpha: layout.alpha >= 0, frameCount: file.pages.count, orientation: exifOrientation(bytes) ?? .Normal, iccProfile: try page.profile(bytes, file.endian))
+                return ImageInfo(width: page.width, height: page.height, format: .Tiff, bitDepth: layout.depth, hasAlpha: layout.alpha >= 0, frameCount: file.pages.count, orientation: exifOrientation(bytes) ?? .Normal, resolution: exifResolution(bytes), iccProfile: try page.profile(bytes, file.endian))
             }
             case .WebP => {
                 let header = try WebPHeader.read(bytes)

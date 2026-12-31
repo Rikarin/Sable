@@ -285,6 +285,10 @@ struct JpegDecoder {
 
     var restartInterval: Int = 0
     var jfif: Bool = false
+
+    // What JFIF's APP0 says of the pixels' density, and what EXIF does.
+    var density: ImageResolution? = none
+    var exifDensity: ImageResolution? = none
     var adobe: Bool = false
     var adobeTransform: Int = -1
     var orientation: ImageOrientation = .Normal
@@ -392,7 +396,10 @@ struct JpegDecoder {
                 scans += 1
                 continue
             } else if marker == 0xE0 {
-                jfif = jfif || jpegStartsWith(segment, [0x4A, 0x46, 0x49, 0x46, 0])
+                if !jfif && jpegStartsWith(segment, [0x4A, 0x46, 0x49, 0x46, 0]) {
+                    jfif = true
+                    readDensity(segment)
+                }
             } else if marker == 0xE1 {
                 readExif(segment)
             } else if marker == 0xE2 {
@@ -620,8 +627,26 @@ struct JpegDecoder {
         }
     }
 
-    /// APP1: EXIF's orientation, of the first IFD; what is broken in it is
-    /// passed over, as it is not the image.
+    /// JFIF's APP0: the pixels to an inch or a centimeter, or how their
+    /// sides compare, which says nothing where they are square.
+    mutating fn readDensity(_ s: U8[:]) {
+        if s.count < 12 || s[7] > 2 {
+            return
+        }
+
+        let horizontal = F64(readU16BigEndian(s, 8))
+        let vertical = F64(readU16BigEndian(s, 10))
+        if horizontal > 0 && vertical > 0 && (s[7] != 0 || horizontal != vertical) {
+            density = ImageResolution(horizontal: horizontal, vertical: vertical, unit: s[7] == 0 ? .None : (s[7] == 1 ? .Inch : .Centimeter))
+        }
+    }
+
+    /// JFIF's density where it is one to a length, else EXIF's, which a
+    /// camera writes alone.
+    var resolution: ImageResolution? => (density?.unit ?? .None) == .None ? exifDensity ?? density : density
+
+    /// APP1: EXIF's orientation and resolution, of the first IFD; what is
+    /// broken in it is passed over, as it is not the image.
     mutating fn readExif(_ s: U8[:]) {
         if s.count < 14 || !jpegStartsWith(s, [0x45, 0x78, 0x69, 0x66, 0, 0]) {
             return
@@ -629,6 +654,10 @@ struct JpegDecoder {
 
         if let found = exifOrientation(s[6..<s.count]) {
             orientation = found
+        }
+
+        if let found = exifResolution(s[6..<s.count]) {
+            exifDensity = found
         }
     }
 

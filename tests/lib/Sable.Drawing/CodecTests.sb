@@ -608,7 +608,7 @@ fn aPaletteIsNotWrittenWhereItIsLarger() throws(ImageError) {
 fn imageInfoReadsHeadersAlone() throws(ImageError) {
     let rgba = Image(width: 7, height: 5) { x, y in Rgba8(r: U8(x * 30), g: U8(y * 40), b: U8(x * y), a: U8(x * 20)) }
     expect(try ImageInfo.read(Qoi.encode(rgba)) == ImageInfo(width: 7, height: 5, format: .Qoi, bitDepth: 8, hasAlpha: true))
-    expect(try ImageInfo.read(Bmp.encode(rgba)) == ImageInfo(width: 7, height: 5, format: .Bmp, bitDepth: 8, hasAlpha: true))
+    expect(try ImageInfo.read(Bmp.encode(rgba)) == ImageInfo(width: 7, height: 5, format: .Bmp, bitDepth: 8, hasAlpha: true, resolution: ImageResolution(horizontal: 2835, vertical: 2835, unit: .Meter)))
     expect(try ImageInfo.read(Png.encode(Image<Rgba16>(converting: rgba))) == ImageInfo(width: 7, height: 5, format: .Png, bitDepth: 8, hasAlpha: true, png: PngInfo(colorType: 6, interlaced: false)))
     expect(try ImageInfo.read(bitmap(2, 1, 16, rows: [0, 0, 0, 0])).bitDepth == 5)
     expect(try ImageInfo.read(bitmap(1, 1, 16, compression: 3, masks: [0xF800, 0x07E0, 0x001F], rows: [0, 0, 0, 0])).bitDepth == 6)
@@ -865,4 +865,165 @@ fn theFramesOfAnAnimationShareTheLayoutOfThemAll() throws(ImageError) {
     let turns = Animation(frames: [AnimationFrame(image: gray, delay: 1), AnimationFrame(image: colored, delay: 1)], loopCount: 0)
     expect(layout(Png.encodeAnimation(turns)).1 != 0)
     expect(try Png.decodeAnimation(Png.encodeAnimation(turns)) as Animation<Rgba8> == turns)
+}
+
+/// The start of an ICC profile of a color space, and some bytes more.
+fn profile(_ space: String) -> U8[] {
+    var bytes = (0..<400).map { U8($0 * 7 % 256) }
+    for (i, b) in latin1(space).enumerated() {
+        bytes[16 + i] = b
+    }
+
+    return bytes
+}
+
+@test
+fn aProfileAResolutionAndTextsAreWrittenAndRead() throws(ImageError) {
+    let img = Image(width: 40, height: 30) { x, y in Rgb8(r: smooth(x, y), g: smooth(y, x), b: 9) }
+    let long = "worth compressing; ".repeated(100)
+    let texts = ["Title": "Two words", "Author": "Zoë", "Comment": "日本 and\na line", "Description": long, "Long name": "日本" + long, "Empty": ""]
+    let bytes = Png.encode(img, iccProfile: profile("RGB "), resolution: ImageResolution(pixelsPerInch: 300), texts: texts)
+    let info = try ImageInfo.read(bytes)
+    expect(info.iccProfile == profile("RGB "))
+    expect(info.resolution == ImageResolution(horizontal: 11811, vertical: 11811, unit: .Meter))
+    expect(info.png?.texts == texts)
+    expect(try Png.decode(bytes) as Image<Rgb8> == img)
+    // Each in the chunk that holds it: Latin-1, UTF-8, compressed where long.
+    let kinds = ["iCCP", "pHYs", "tEXt", "zTXt", "iTXt"].map { kind in
+        (0..<bytes.count - 4).filter { bytes[$0..<$0 + 4] == latin1(kind) }.count
+    }
+
+    expect(kinds == [1, 1, 3, 1, 2])
+    expect(bytes.count < 4000)
+    // Of no unit, the sides of a pixel compared; and nothing where nothing is
+    // given.
+    let wide = ImageResolution(horizontal: 4, vertical: 3, unit: .None)
+    expect(try ImageInfo.read(Png.encode(img, resolution: wide)).resolution == wide)
+    let plain = try ImageInfo.read(Png.encode(img))
+    expect(plain.resolution == none && plain.iccProfile.isEmpty && plain.png!.texts.isEmpty)
+    // An animation's as well.
+    let twice = Animation(frames: [AnimationFrame(image: img, delay: 1), AnimationFrame(image: img.flipped(.Vertical), delay: 1)], loopCount: 0)
+    let moving = Png.encodeAnimation(twice, iccProfile: profile("RGB "), resolution: wide, texts: ["Title": "Turned"])
+    let read = try ImageInfo.read(moving)
+    expect(read.frameCount == 2 && read.iccProfile == profile("RGB ") && read.resolution == wide && read.png?.texts == ["Title": "Turned"])
+    expect(try Png.decodeAnimation(moving) as Animation<Rgb8> == twice)
+}
+
+@test
+fn aProfileIsWrittenWithSamplesOfItsColorSpace() throws(ImageError) {
+    // libpng passes over a profile of RGB in a PNG of gray, and the other way.
+    let gray = Image(width: 90, height: 70) { x, y in L8(value: smooth(x, y)) }
+    let two = Image(width: 90, height: 70) { x, y in L8(value: (x + y) % 2 == 0 ? 3 : 80) }
+    for img in [gray, two] {
+        let colored = Png.encode(img, iccProfile: profile("RGB "))
+        expect(layout(colored).1 == 2 || layout(colored).1 == 3)
+        expect(try Png.decode(colored) as Image<L8> == img)
+        let ofGray = Png.encode(img, iccProfile: profile("GRAY"))
+        expect(layout(ofGray).1 == 0)
+        expect(try Png.decode(ofGray) as Image<L8> == img)
+    }
+}
+
+/// The arrays one after another.
+fn joined<T>(_ parts: T[][]) -> T[] => parts.flatMap { $0 }
+
+/// A zTXt chunk of a text.
+fn ztxt(_ keyword: String, _ text: U8[]) -> U8[] {
+    var body = latin1(keyword)
+    body.append(contentsOf: [0, 0])
+    body.append(contentsOf: Zlib.compress(text, level: 1))
+    return chunk("zTXt", body)
+}
+
+@test
+fn aTextThatExpandsWithoutEndIsPassedOver() throws(ImageError) {
+    let most = U8[](repeating: 0x61, count: 8 << 20)
+    let bomb = ztxt("Bomb", U8[](repeating: 0x61, count: (8 << 20) + 1))
+    expect(bomb.count < 100_000)
+    var itxt = latin1("Other")
+    itxt.append(contentsOf: [0, 1, 0, 0, 0])
+    itxt.append(contentsOf: Zlib.compress(U8[](repeating: 0x61, count: 9 << 20), level: 1))
+    let texts = try ImageInfo.read(png([ihdr(1, 1), bomb, chunk("iTXt", itxt), ztxt("Large", most), ztxt("Title", latin1("small")), data([0, 0]), iend()])).png!.texts
+    expect(texts.count == 2 && texts["Large"]?.utf8.count == 8 << 20 && texts["Title"] == "small")
+    // Eight of them are all that is decompressed.
+    var chunks = [ihdr(1, 1)]
+    for i in 0..<8 {
+        chunks.append(ztxt("Bomb \(i)", U8[](repeating: 0x61, count: (8 << 20) + 1)))
+    }
+
+    chunks.append(contentsOf: [ztxt("Late", latin1("late")), chunk("tEXt", latin1("Plain\0plain")), data([0, 0]), iend()])
+    expect(try ImageInfo.read(png(chunks)).png!.texts == ["Plain": "plain"])
+}
+
+@test
+fn textsAreReadAsTheyAreAndBrokenOnesPassedOver() throws(ImageError) {
+    let good = [
+        chunk("tEXt", joined([latin1("Title"), [0, 0x63, 0x61, 0x66, 0xE9]])),
+        chunk("tEXt", latin1("Title\0again")),
+        chunk("iTXt", joined([latin1("Place\0\0\0de\0Ort\0"), "Zürich".utf8Bytes()])),
+        chunk("tEXt", latin1("Empty\0")),
+    ]
+    let broken = [
+        chunk("tEXt", latin1("no end")),
+        chunk("tEXt", latin1("\0no keyword")),
+        chunk("tEXt", joined([U8[](repeating: 0x61, count: 80), [0, 0x61]])),
+        chunk("zTXt", latin1("Cut\0")),
+        chunk("zTXt", joined([latin1("Method\0"), [1], Zlib.compress([0x61])])),
+        chunk("zTXt", latin1("Data\0\0abc")),
+        chunk("iTXt", latin1("Short\0\0")),
+        chunk("iTXt", latin1("Fields\0\0\0de\0")),
+        chunk("iTXt", joined([latin1("Flag\0"), [2, 0, 0, 0, 0x61]])),
+        chunk("iTXt", joined([latin1("Utf8\0\0\0\0\0"), [0xFF]])),
+        damaged(chunk("tEXt", latin1("Crc\0a"))),
+    ]
+    // Before the image data and after it.
+    let expected = ["Title": "café", "Place": "Zürich", "Empty": ""]
+    expect(try ImageInfo.read(png(joined([[ihdr(1, 1)], broken, good, [data([0, 0]), iend()]]))).png!.texts == expected)
+    expect(try ImageInfo.read(png(joined([[ihdr(1, 1), data([0, 0])], good, broken, [iend()]]))).png!.texts == expected)
+}
+
+@test
+fn resolutionsAreReadOfEachFormatThatHasOne() throws(ImageError) {
+    fn phys(_ x: Int, _ y: Int, _ unit: U8) -> U8[] => chunk("pHYs", joined([be32(x), be32(y), [unit]]))
+    fn ofPng(_ chunks: U8[][]) throws(ImageError) -> ImageResolution? => (try ImageInfo.read(png(joined([[ihdr(1, 1)], chunks, [iend()]])))).resolution
+    let screen = ImageResolution(horizontal: 3780, vertical: 3779, unit: .Meter)
+    expect(try ofPng([phys(3780, 3779, 1), phys(1, 1, 1), data([0, 0])]) == screen)
+    // Late, of a unit there is none of, of 0, or of the wrong length.
+    expect(try ofPng([phys(3780, 3780, 2), phys(0, 1, 1), chunk("pHYs", [1]), data([0, 0]), phys(1, 1, 1)]) == none)
+    // JFIF's density, in inches, centimeters and none; EXIF's where JFIF has
+    // no length.
+    var jpeg = Jpeg.encode(Image(width: 8, height: 8, fill: L8(value: 9)))
+    expect(try ImageInfo.read(jpeg).resolution == none)
+    require(jpeg[6..<11] == [0x4A, 0x46, 0x49, 0x46, 0])
+    for (unit, expected) in [(1, .Inch), (2, .Centimeter), (0, .None)] as (Int, ResolutionUnit)[] {
+        jpeg[13] = U8(unit)
+        jpeg[15] = 72
+        jpeg[17] = 96
+        expect(try ImageInfo.read(jpeg).resolution == ImageResolution(horizontal: 72, vertical: 96, unit: expected))
+    }
+
+    // XResolution 300/1, YResolution 599/2, and centimeters.
+    let ifd: U8[] = [0x4D, 0x4D, 0, 42, 0, 0, 0, 8, 0, 3, 1, 26, 0, 5, 0, 0, 0, 1, 0, 0, 0, 50, 1, 27, 0, 5, 0, 0, 0, 1, 0, 0, 0, 58, 1, 40, 0, 3, 0, 0, 0, 1, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 1, 44, 0, 0, 0, 1, 0, 0, 2, 87, 0, 0, 0, 2]
+    let exif = joined([latin1("Exif\0\0"), ifd])
+    let camera = ImageResolution(horizontal: 300, vertical: 299.5, unit: .Centimeter)
+    fn with(_ jpeg: U8[], _ segment: U8[]) -> U8[] => joined([jpeg[0..<20].toArray(), [0xFF, 0xE1, 0, U8(segment.count + 2)], segment, jpeg[20...].toArray()])
+    expect(try ImageInfo.read(with(jpeg, exif)).resolution == camera)
+    jpeg[13] = 1
+    expect(try ImageInfo.read(with(jpeg, exif)).resolution == ImageResolution(horizontal: 72, vertical: 96, unit: .Inch))
+    // Cut short anywhere, it is passed over.
+    jpeg[13] = 0
+    jpeg[17] = 72
+    for end in 0..<ifd.count {
+        expect(try ImageInfo.read(with(jpeg, exif[0..<6 + end].toArray())).resolution == none, "\(end) bytes")
+    }
+
+    // A bitmap says pixels a meter, or 0 for none.
+    var bitmap = Bmp.encode(Image(width: 1, height: 1, fill: L8(value: 9)))
+    bitmap[38] = 0x1B
+    expect(try ImageInfo.read(bitmap).resolution == ImageResolution(horizontal: 2835 + 8, vertical: 2835, unit: .Meter))
+    for i in 38..<46 {
+        bitmap[i] = 0
+    }
+
+    expect(try ImageInfo.read(bitmap).resolution == none)
 }

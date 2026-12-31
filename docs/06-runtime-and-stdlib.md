@@ -4862,8 +4862,10 @@ records to an OpenTelemetry collector, with no code of anyone else's:
 - **The library instruments itself** (`Instrumentation`), recording only
   where a listener or a reader is, and never inside
   `Instrumentation.suppressed`, which the exporter's own requests are: an
-  `HttpClient` request is a client span whose context (and the current
-  baggage) goes in the request's headers by the configured propagator, and
+  `HttpClient` request is a client span whose context goes in the request's
+  headers by the configured propagator, and the current baggage beside it
+  (`Instrumentation.carriesBaggage`; with `OTEL_PROPAGATORS` set, only where
+  it names `baggage`, and with `none` neither goes, nor is taken), and
   `http.client.request.duration` and `.active_requests`; an `HttpServer`
   request is a server span, the child of the context it carries, named for
   its route once a router has set `request.route` ("GET /orders/{id}"), and

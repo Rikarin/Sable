@@ -248,3 +248,32 @@ fn anErrorAMethodThrowsIsLoggedAndNotTold(_ detailed: Bool, _ streams: Bool) asy
     expect(record.fields.contains { $0.text == spans[0].context.traceId.hex })
     expect(spans[0].events.contains { $0.name == "exception" })
 }
+
+/// Where baggage is not carried, a call has none of its client's, nor a
+/// method of its call's.
+@test
+fn baggageThatIsNotCarriedStaysWithTheClient() async throws {
+    let heard: Mutex<(String, String)[]> = Mutex([])
+    let unary = GrpcMethod.unary("/traced.Bare/Unary", { (request: GrpcHealthCheckRequest, context: GrpcContext) throws in
+        heard.withLock { $0.append((Baggage.current["tenant"] ?? "-", context.metadata["baggage"] ?? "-")) }
+        return GrpcHealthCheckResponse(status: .Serving)
+    })
+
+    defer {
+        Instrumentation.setCarriesBaggage(true)
+    }
+
+    _ = try await serving([unary]) { channel in
+        for carries in [false, true] {
+            Instrumentation.setCarriesBaggage(carries)
+            try await Baggage().setting("tenant", "acme").withValue { () throws in
+                _ = try await Call.unary(channel, "/traced.Bare/Unary", GrpcHealthCheckRequest())
+            }
+        }
+    }
+
+    let all = heard.withLock { $0 }
+    require(all.count == 2)
+    expect(all[0].0 == "-" && all[0].1 == "-")
+    expect(all[1].0 == "acme" && all[1].1 == "tenant=acme")
+}

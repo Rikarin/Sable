@@ -65,7 +65,7 @@ final class LocalPackage {
 
         for folder in folders where Directory.exists(folder) {
             do {
-                for try _ in try Directory.glob(folder, "**/*.sb") { }
+                _ = try SourceFolders.inPackage(folder)
             } catch {
                 throw PackageError("\(name): cannot list its source files in '\(SourcePath.shown(folder, from: directory))': \(error.description())")
             }
@@ -163,13 +163,13 @@ final class LocalPackage {
             let binDirectory = Path.join(source, "bin")
             if LocalPackage.lists(source, "bin"), var names = try? Directory.list(binDirectory) {
                 names.sort()
-                for entry in names {
+                for entry in names where !entry.hasPrefix(".") {
                     let path = Path.join(binDirectory, entry)
                     if Directory.exists(path) {
                         if LocalPackage.lists(path, "main.sb") {
                             bins.append(BinTarget(name: entry, path: Path.join(path, "main.sb")))
                         }
-                    } else if entry.hasSuffix(".sb") {
+                    } else if SourceFolders.isPackageSource(entry) {
                         bins.append(BinTarget(name: Path.withoutExtension(entry), path: path))
                     }
                 }
@@ -206,7 +206,7 @@ final class LocalPackage {
         return parts[parts.count - 1]
     }
 
-    /// The library's files: every '.sb' under 'src/' but the binaries' files
+    /// The library's files: every '.sb' under 'src/' (SourceFolders.inPackage) but the binaries' files
     /// (BinaryFolders) and 'src/bin/', sorted, so a package of many files is
     /// compiled the same way every time.
     fn librarySources() -> String[] {
@@ -218,13 +218,7 @@ final class LocalPackage {
         let source = Path.join(directory, "src")
         var files: String[] = []
         if Directory.exists(source) {
-            do {
-                for try entry in try Directory.glob(source, "**/*.sb") {
-                    files.append(NativeBuild.fullPath("\(entry.path)"))
-                }
-            } catch {
-                files = []
-            }
+            files = (try? SourceFolders.inPackage(source)) ?? []
         }
 
         let library = libraryFile
@@ -584,7 +578,7 @@ final class Workspace {
             }
 
             if let written = missing {
-                let what = written.contains("*") ? "takes no folder with a \(ManifestFiles.packageFile)" : "has no \(ManifestFiles.packageFile)"
+                let what = MemberPattern.isPattern(written) ? "takes no folder with a \(ManifestFiles.packageFile)" : "has no \(ManifestFiles.packageFile)"
                 let said = "member \(SableManifestEditor.quote(written)) of \(ManifestFiles.workspaceFile) \(what)"
                 Workspace.warnOnce("warning: \(said)", of: root)
                 let file = Path.join(root, ManifestFiles.workspaceFile)
@@ -738,30 +732,33 @@ final class Workspace {
         return (line: 0, column: 0)
     }
 
-    /// The member directories a manifest's 'members' names: globs with '*' in
-    /// any segment, less the exclusions, in the order found.
+    /// The member directories a manifest's 'members' names (MemberPattern),
+    /// less the exclusions, in the order found.
     static fn memberDirectories(_ root: String, _ workspace: WorkspaceSpec) -> String[] =>
         Workspace.memberEntries(root, workspace).filter { $0.missing == none }.map { $0.directory }
 
     /// The member directories, each once, and in its place each entry that
     /// takes no directory with a manifest, as it is written ('missing').
     static fn memberEntries(_ root: String, _ workspace: WorkspaceSpec) -> (directory: String, missing: String?)[] {
+        let exclude = MemberPattern.all(workspace.exclude, in: root)
         var entries: (directory: String, missing: String?)[] = []
-        for member in workspace.members {
+        var taken = Set<String>()
+        var missing = Set<String>()
+        for member in MemberPattern.all(workspace.members, in: root) {
             var found = false
-            for directory in Workspace.expand(root, member) {
-                let excluded = Workspace.isExcluded(root, workspace, directory)
+            for directory in member.folders(in: root) {
+                let excluded = Workspace.isExcluded(root, exclude, directory)
                 found = found || excluded
                 if !excluded && ManifestFiles.exists(directory) {
                     found = true
-                    if !entries.contains(where: { $0.missing == none && $0.directory == directory }) {
+                    if taken.insert(directory) {
                         entries.append((directory: directory, missing: none))
                     }
                 }
             }
 
-            if !found && !entries.contains(where: { $0.missing == member }) {
-                entries.append((directory: NativeBuild.fullPath(Path.join(root, member)), missing: member))
+            if !found && missing.insert(member.written) {
+                entries.append((directory: NativeBuild.fullPath(Path.join(root, member.written)), missing: member.written))
             }
         }
 
@@ -774,87 +771,13 @@ final class Workspace {
 
     /// Whether the directory is, or is inside, one the workspace's
     /// 'exclude' names.
-    static fn isExcluded(_ root: String, _ workspace: WorkspaceSpec, _ directory: String) -> Bool {
-        for pattern in workspace.exclude {
-            for excluded in Workspace.expand(root, pattern) {
-                if SourcePath.isInside(directory, excluded) {
-                    return true
-                }
-            }
-        }
-
-        return false
-    }
-
-    static fn expand(_ root: String, _ pattern: String) -> String[] {
-        var current = [NativeBuild.fullPath(root)]
-        for segment in pattern.split(separator: '/') {
-            if segment.isEmpty {
-                continue
-            }
-
-            var next: String[] = []
-            if segment.contains("*") {
-                for directory in current {
-                    if !Directory.exists(directory) {
-                        continue
-                    }
-
-                    var found: String[] = []
-                    if let names = try? Directory.list(directory) {
-                        for name in names {
-                            let path = Path.join(directory, name)
-                            if Directory.exists(path) && Workspace.wildcard(segment, name) {
-                                found.append(path)
-                            }
-                        }
-                    }
-
-                    next.append(contentsOf: found)
-                }
-
-                next.sort()
-            } else {
-                for directory in current {
-                    next.append(LocalPackage.asListed(Path.join(directory, segment), beside: directory))
-                }
-            }
-
-            current = next
-        }
-
-        return current
-    }
-
-    /// Whether a name matches a pattern of '*' (any run) and '?' (one), as
-    /// Directory.GetDirectories matches one.
-    static fn wildcard(_ pattern: String, _ name: String) -> Bool {
-        return Workspace.wildcardAt(Toml.charsOf(pattern), 0, Toml.charsOf(name), 0)
-    }
-
-    static fn wildcardAt(_ pattern: Char[], _ p: Int, _ name: Char[], _ n: Int) -> Bool {
-        if p == pattern.count {
-            return n == name.count
-        }
-
-        if pattern[p] == '*' {
-            var i = n
-            while i <= name.count {
-                if Workspace.wildcardAt(pattern, p + 1, name, i) {
-                    return true
-                }
-
-                i += 1
-            }
-
+    static fn isExcluded(_ root: String, _ exclude: MemberPattern[], _ directory: String) -> Bool {
+        if exclude.isEmpty {
             return false
         }
 
-        if n < name.count && (pattern[p] == '?' || pattern[p] == name[n]) {
-            return Workspace.wildcardAt(pattern, p + 1, name, n + 1)
-        }
-
-        return false
+        let path = SourcePath.shown(directory, from: root)
+        return exclude.contains(where: { $0.covers(path) })
     }
 
     /// Every package on disk the workspace uses: its members and,

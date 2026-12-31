@@ -1598,9 +1598,12 @@ let manifest = Package {
 - `targets:` are the library and the executables. With none, `src/lib.sb` is
   the library's root, `src/main.sb` an executable with the package's name,
   and each `src/bin/<name>.sb` and `src/bin/<name>/main.sb` one called
-  `<name>`. An executable's name is one file's name on every system: no
-  `/`, `\` or `:`, not `..`, no dot or space at its end, and no device's name
-  (#3082).
+  `<name>`. A file or folder whose name starts with `.` is no source and no
+  executable, in `src/` and wherever else a package's files are found
+  (#4572): an editor's `.#lib.sb` and macOS's `._lib.sb` are not compiled.
+  One that `targets:` names is what it says. An executable's name is one
+  file's name on every system: no `/`, `\` or `:`, not `..`, no dot or space
+  at its end, and no device's name (#3082).
 - An executable's program is its entry file and every other `.sb` file of
   the entry's folder and below (#1423): `.executable("app", path:
   "cli/main.sb")` is `cli/**/*.sb`, and `src/bin/app/main.sb` is
@@ -1820,6 +1823,19 @@ features, `optional` and `when`; a shared path dependency is relative to the
 workspace. A member that inherits cannot be published until it writes its
 settings out, since a consumer has no workspace to take them from.
 
+An entry of `members:` or `exclude:` is the path of a folder from the
+workspace's, `/` between its parts, or a pattern of them, as `Glob` of
+Sable.IO reads one (§5.2.2): `*` and `?` within a name, `[a-z]`, `[!a-z]`,
+`{lib,tool}`, and `**`, as a whole part, any number of folders
+(#4570). A name that starts with `.` is matched only by a part that starts
+with one (#4572). A folder with no `package.sb` that a pattern matches is
+passed over, and so is what is in `target/` and `vendor/` at the root, which
+sable writes, unless the entry starts with the folder's name. `exclude:`
+takes out the folders it names or matches and all in them. A member is in the
+workspace's folder (#4569): a command run in the member looks for the
+workspace only above it. So an absolute path, one with a `..` or a `\`, and
+a pattern whose `[` or `{` is not closed are errors at the entry.
+
 A package that is also its workspace's root has both files in one directory.
 
 A command works on the nearest directory, from where it is run up, with a
@@ -1939,9 +1955,10 @@ package here is another workspace's member. `sable workspace add <path>`
 makes the package in that directory, a path from where the command is run,
 a member of the nearest workspace from here up; one a member already, by a
 pattern too, is left as it is. It refuses a directory with no `package.sb`,
-one `exclude` takes out, a workspace, and a package with another member's
-name. `sable workspace remove <path>` takes the member's entry out and
-leaves its files; the directory may be gone already. One a pattern takes is
+one `exclude` takes out, one outside the workspace's folder, a workspace,
+and a package with another member's name. `sable workspace remove <path>`
+takes the member's entry out and leaves its files; the directory may be gone
+already. One a pattern takes is
 refused, with the `exclude` to write. Both edit the `members` list as
 `sable add` edits a dependency list (§5.2.7): the entry's own text, so the
 comments, the layout and the line ends stay; a list that is computed is not

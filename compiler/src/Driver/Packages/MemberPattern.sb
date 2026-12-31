@@ -1,0 +1,108 @@
+module Main
+
+// An entry of a workspace's 'members' or 'exclude' (docs/05 §5.2.3): a path
+// from the workspace's folder, or a pattern of them. A pattern is one of
+// Sable.IO's (Glob), as those of a package's files are (FileGlob); a name
+// that begins with '.' is matched only by a part that begins with one.
+
+import Compiler.CodeGen
+import Compiler.Syntax
+import Sable.IO
+
+struct MemberPattern {
+    /// As it was written.
+    let written: String
+    private let glob: Glob
+
+    /// The entry of the 'workspace.sb' in 'root'; an error for one that
+    /// 'problem' says is none.
+    init(_ written: String, in root: String) throws(PackageError) {
+        self.written = written
+        if let problem = MemberPattern.problem(written) {
+            throw PackageError(problem)
+        }
+
+        do {
+            glob = try Glob(written, caseSensitive: !MemberPattern.ignoresCase(root), matchesHidden: false)
+        } catch {
+            throw PackageError("'\(written)': \(FileGlob.unreadable)")
+        }
+    }
+
+    /// The entries that are such; one that is not is an error of the
+    /// 'workspace.sb', which its reader says.
+    static fn all(_ entries: String[], in root: String) -> MemberPattern[] => entries.compactMap { try? MemberPattern($0, in: root) }
+
+    /// Whether an entry stands for whatever folders there are, rather than
+    /// for the one it names.
+    static fn isPattern(_ written: String) -> Bool => written.contains(where: { "*?[{".contains($0) })
+
+    /// Why an entry is not one; none when it is.
+    static fn problem(_ written: String) -> String? {
+        if FileGlob.isRooted(written) {
+            return "'\(written)': a member is written by its path from the workspace's folder"
+        }
+
+        if written.split(separator: '/').contains("..") {
+            return "'\(written)': a member is in the workspace's folder, as a command run in it looks for the workspace only above it"
+        }
+
+        return FileGlob.problem(written).map { "'\(written)': \($0)" }
+    }
+
+    /// Whether the file system of a workspace takes one letter case of a name
+    /// for another.
+    private static fn ignoresCase(_ root: String) -> Bool => File.exists(Path.join(root, ManifestFiles.workspaceFile.uppercased()))
+
+    /// Whether it names the folder, whose path is from the workspace's, or
+    /// matches it.
+    fn matches(_ path: String) -> Bool => glob.matches(path)
+
+    /// Whether it matches the folder or one that it is in.
+    fn covers(_ path: String) -> Bool {
+        var folder = FilePath(path)
+        while !glob.matches(folder) {
+            guard let above = folder.parent, above != folder else {
+                return false
+            }
+
+            folder = above
+        }
+
+        return true
+    }
+
+    /// The folders it matches, by their full paths, in order; the one it
+    /// names, whether it is there or not.
+    fn folders(in root: String) -> String[] {
+        if !MemberPattern.isPattern(written) {
+            return [LocalPackage.asListed(root, written)]
+        }
+
+        var options = WalkOptions()
+        options.followLinks = true
+        options.skipUnreadable = true
+        let first = written.split(separator: '/').first(where: { !$0.isEmpty && $0 != "." })
+        var found: String[] = []
+        guard var walk = try? Directory.walk(root, options: options).makeIterator() else {
+            return []
+        }
+
+        // A folder that cannot be read has no members.
+        while let entry = try? walk.next() {
+            let path = SourcePath.shown("\(entry.path)", from: root)
+            // What builds and 'sable vendor' write there is no member, unless
+            // the entry names the folder.
+            if !glob.mayMatch(inside: path) || entry.depth == 1 && ["target", "vendor"].contains(entry.name) && first != entry.name {
+                walk.skipDescendants()
+            }
+
+            if glob.matches(path) && Directory.exists("\(entry.path)") {
+                found.append(NativeBuild.fullPath("\(entry.path)"))
+            }
+        }
+
+        found.sort()
+        return found
+    }
+}

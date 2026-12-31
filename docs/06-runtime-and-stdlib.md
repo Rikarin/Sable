@@ -4243,13 +4243,16 @@ A `Tensor` owns its elements and is a value, copied on write.
   `t.withMutableView([...]) { ... }` or an array's
   `withTensorView(shape:) { ... }`, which give the view the elements and
   take them back, so nothing else reaches them while it writes (§2.3's
-  exclusivity) and nothing is copied.
+  exclusivity) and nothing is copied. The view is `@noncopy`: `a = b` of two
+  does not compile, and `a.assign(b.view)` copies the elements.
 - **NumPy's rules.** Broadcasting (shapes aligned at their last dimensions,
   each pair equal or one of them 1), basic indexing (`.At` drops the
   dimension, a negative place counts from the end, a slice's bounds are
   held to the dimension, `.NewAxis`), reductions along an axis with or
   without `keepingDimension`, `argmax` the first greatest, and `matmul`'s
-  vectors and stacks. `tools/conformance/tensors/numpy_cases.py` writes
+  vectors and stacks. A NaN is passed over by `min`, `max`, `argmin` and
+  `argmax`, of the whole and along an axis, unless there is nothing else:
+  NumPy's `nanmin` and `nanmax`, as an array's `min()` does. `tools/conformance/tensors/numpy_cases.py` writes
   `tests/lib/Sable.Math.Tensors/NumpyTests.sb` from what NumPy makes of each
   case; its output must be the file in the repository.
 - **matmul.** F32 and F64 matrices go by a kernel of vectors: a tile of four

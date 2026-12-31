@@ -13,6 +13,21 @@ const oniguruma = require("vscode-oniguruma");
 
 const root = path.join(__dirname, "..");
 
+/**
+ * As much of Markdown as holds a block of code: quotes, lists and text. Its
+ * rules are those of VS Code's own grammar, whose scopes these are.
+ */
+const MARKDOWN = {
+  scopeName: "text.html.markdown",
+  patterns: [{ include: "#block" }],
+  repository: {
+    block: { patterns: [{ include: "#quote" }, { include: "#list" }, { include: "#paragraph" }] },
+    quote: { name: "markup.quote.markdown", begin: "(^|\\G)[ ]{0,3}(>) ?", while: "(^|\\G)\\s*(>) ?", patterns: [{ include: "#block" }] },
+    list: { name: "markup.list.unnumbered.markdown", begin: "(^|\\G)([ ]{0,3})([*+-])([ \\t])", while: "((^|\\G)([ ]{2,4}|\\t))|(^[ \\t]*$)", patterns: [{ include: "#block" }] },
+    paragraph: { name: "meta.paragraph.markdown", match: "(?:^|\\G)[ ]{0,3}(?=[^ \\t\\n`~]).*$" },
+  },
+};
+
 async function load() {
   const wasm = fs.readFileSync(require.resolve("vscode-oniguruma/release/onig.wasm")).buffer;
   await oniguruma.loadWASM(wasm);
@@ -21,8 +36,13 @@ async function load() {
       createOnigScanner: (sources) => new oniguruma.OnigScanner(sources),
       createOnigString: (text) => new oniguruma.OnigString(text),
     }),
+    getInjections: (/** @type {string} */ scope) => (scope === MARKDOWN.scopeName ? ["markdown.sable.codeblock"] : undefined),
     loadGrammar: async (scope) => {
-      const file = { "source.sable": "sable.tmLanguage.json" }[scope];
+      if (scope === MARKDOWN.scopeName) {
+        return textmate.parseRawGrammar(JSON.stringify(MARKDOWN), "markdown.json");
+      }
+
+      const file = { "source.sable": "sable.tmLanguage.json", "markdown.sable.codeblock": "sable.markdown.tmLanguage.json" }[scope];
       if (!file) {
         return null;
       }
@@ -33,8 +53,9 @@ async function load() {
   });
 
   const grammar = await registry.loadGrammar("source.sable");
-  assert.ok(grammar, "the grammar loads");
-  return grammar;
+  const markdown = await registry.loadGrammar(MARKDOWN.scopeName);
+  assert.ok(grammar && markdown, "the grammars load");
+  return { grammar, markdown };
 }
 
 /**
@@ -242,28 +263,51 @@ const TEXTS = [
   ["/// ```text\n/// let a\n/// ```\nlet next = 1", [[1, " let a", "comment.line.documentation.sable"], [3, "let", "storage.type.sable"]]],
 ];
 
+const TEXT = "meta.paragraph.markdown";
+const FENCED = "meta.embedded.block.sable";
+
+/** Sable in Markdown, as TEXTS has it: a block is code to its closing fence, and no further. @type {typeof TEXTS} */
+const MARKDOWN_TEXTS = [
+  ["A let.\n\n```sable\nlet a = 1\n```\n\nThe let.", [[0, "A let.", TEXT], [2, "sable", "fenced_code.block.language.markdown"], [3, "let", "storage.type.sable"], [3, "let", FENCED], [4, "```", "punctuation.definition.markdown", FENCED], [6, "The let.", TEXT, FENCED]]],
+  ["- one\n\n  ```sable\n  let a = 1\n  ```\n\n  The let.", [[3, "let", "storage.type.sable"], [6, "The let.", TEXT, FENCED]]],
+  ['> ```sable\n> #if DEBUG\n> let a = """\n>     text\n>     """\n> let b = 1\n> ```\n> The let.', [[1, "#if", "keyword.control.directive.conditional.sable"], [2, "let", "storage.type.sable"], [3, "    text", "string.quoted.triple.sable"], [5, "let", "storage.type.sable"], [7, "The let.", TEXT, FENCED]]],
+  ["~~~~sb\nlet a = 1\n~~~~\nThe let.", [[1, "let", "storage.type.sable"], [3, "The let.", TEXT, FENCED]]],
+  ["```sable ignore\nlet a = 1\n```\nThe let.", [[0, " ignore", "fenced_code.block.language.attributes.markdown"], [1, "let", "storage.type.sable"], [3, "The let.", TEXT, FENCED]]],
+  ["```sable\n/* let\n```\nThe let.", [[1, " let", "comment.block.sable"], [3, "The let.", TEXT, "comment.block.sable"]]],
+  ['```sable\nlet a = """\n    let\n```\nThe let.', [[2, "    let", "string.quoted.triple.sable"], [4, "The let.", TEXT, "string.quoted.triple.sable"]]],
+  ["```swift\nlet a = 1\n```", [[1, "let a = 1", TEXT]]],
+];
+
 async function main() {
-  const grammar = await load();
+  const { grammar, markdown } = await load();
   let failures = 0;
+  const fail = (/** @type {string[]} */ ...lines) => {
+    failures++;
+    console.error(lines.join("\n"));
+  };
+
   for (const [line, text, scope] of EXPECTATIONS) {
     const { tokens } = tokenize(grammar, line);
     // A name without a scope of its own is one token with the space beside it.
     const token = tokens.find((t) => (scope ? t.text : t.text.trim()) === text);
     if (!token || !(scope ? token.scopes.includes(scope) : token.scopes.length === 1)) {
-      failures++;
-      console.error(`FAIL  ${JSON.stringify(line)}\n      ${JSON.stringify(text)} should be ${scope ?? "without a scope"}; it is ${token ? token.scopes.join(" ") : "not a token"}`);
-      console.error(`      tokens: ${tokens.map((t) => JSON.stringify(t.text)).join(" ")}`);
+      fail(
+        `FAIL  ${JSON.stringify(line)}\n      ${JSON.stringify(text)} should be ${scope ?? "without a scope"}; it is ${token ? token.scopes.join(" ") : "not a token"}`,
+        `      tokens: ${tokens.map((t) => JSON.stringify(t.text)).join(" ")}`,
+      );
     }
   }
 
-  for (const [lines, checks] of TEXTS) {
-    const { tokens } = tokenize(grammar, lines);
+  const texts = [...TEXTS.map((text) => ({ of: grammar, text })), ...MARKDOWN_TEXTS.map((text) => ({ of: markdown, text }))];
+  for (const { of, text: [lines, checks] } of texts) {
+    const { tokens } = tokenize(of, lines);
     for (const [line, text, scope, not] of checks) {
       const token = tokens.find((t) => t.line === line && (scope ? t.text : t.text.trim()) === text);
       if (!token || !(scope ? token.scopes.includes(scope) : token.scopes.length === 1) || (not && token.scopes.includes(not))) {
-        failures++;
-        console.error(`FAIL  ${JSON.stringify(lines)}\n      ${JSON.stringify(text)} on line ${line + 1} should be ${scope ?? "without a scope"}${not ? `, not ${not}` : ""}; it is ${token ? token.scopes.join(" ") : "not a token"}`);
-        console.error(`      tokens: ${tokens.filter((t) => t.line === line).map((t) => JSON.stringify(t.text)).join(" ")}`);
+        fail(
+          `FAIL  ${JSON.stringify(lines)}\n      ${JSON.stringify(text)} on line ${line + 1} should be ${scope ?? "without a scope"}${not ? `, not ${not}` : ""}; it is ${token ? token.scopes.join(" ") : "not a token"}`,
+          `      tokens: ${tokens.filter((t) => t.line === line).map((t) => JSON.stringify(t.text)).join(" ")}`,
+        );
       }
     }
   }
@@ -273,8 +317,7 @@ async function main() {
     const { tokens } = tokenize(grammar, 'let page = """\n    <p>\\(title)</p>\n    """\nlet after = 1');
     const after = tokens.find((t) => t.text === "after");
     if (!after?.scopes.includes("variable.other.declaration.sable")) {
-      failures++;
-      console.error("FAIL  a multi-line string swallows what follows it");
+      fail("FAIL  a multi-line string swallows what follows it");
     }
   }
 
@@ -286,12 +329,11 @@ async function main() {
     const { stack } = tokenize(grammar, fs.readFileSync(file, "utf8"));
     files++;
     if (stack.depth > 1 && !/negative|corpus|fuzz|tests[\\/]compiler[\\/]/.test(file)) {
-      failures++;
-      console.error(`FAIL  ${path.relative(repository, file)} ends inside a construct (depth ${stack.depth})`);
+      fail(`FAIL  ${path.relative(repository, file)} ends inside a construct (depth ${stack.depth})`);
     }
   }
 
-  console.log(`${EXPECTATIONS.length + TEXTS.length + 1} expectations, ${files} files tokenized, ${failures} failures`);
+  console.log(`${EXPECTATIONS.length + TEXTS.length + MARKDOWN_TEXTS.length + 1} expectations, ${files} files tokenized, ${failures} failures`);
   process.exitCode = failures === 0 ? 0 : 1;
 }
 

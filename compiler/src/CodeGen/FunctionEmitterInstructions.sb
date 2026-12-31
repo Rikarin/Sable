@@ -1415,6 +1415,19 @@ extension FunctionEmitter {
             return builder.structure(parts)
         }
 
+        if SilBuiltins.isInlineLiteral(value) {
+            var elements: LlvmValue[] = []
+            for operand in (value as! BuiltinInst).operands {
+                guard let element = constant(operand) else {
+                    return none
+                }
+
+                elements.append(element)
+            }
+
+            return builder.array(LlvmEmitter.llvmType((value.type as! FixedArrayType).element), elements)
+        }
+
         return none
     }
 
@@ -1426,13 +1439,22 @@ extension FunctionEmitter {
             return true
         }
 
-        return (value is StructInst || value is TupleInst) && (value as! SilInstruction).operands.contains(where: { FunctionEmitter.holdsEnum($0) })
+        return (value is StructInst || value is TupleInst || SilBuiltins.isInlineLiteral(value)) && (value as! SilInstruction).operands.contains(where: { FunctionEmitter.holdsEnum($0) })
     }
 
     /// Whether the constant, at this offset in memory, has an address in it
     /// that is not aligned as one is: a String or an array in a '@packed'
     /// struct.
     static fn holdsUnalignedAddress(_ value: SilValue, at offset: Int) -> Bool {
+        if SilBuiltins.isInlineLiteral(value) {
+            let stride = TypeLayout.stride((value.type as! FixedArrayType).element)
+            for (i, element) in (value as! BuiltinInst).operands.enumerated() where FunctionEmitter.holdsUnalignedAddress(element, at: offset + i * stride) {
+                return true
+            }
+
+            return false
+        }
+
         if value is StringLiteralInst || value is BuiltinInst || value is BytesLiteralInst {
             return offset % LlvmEmitter.pointerBytes != 0
         }
@@ -1463,6 +1485,10 @@ extension FunctionEmitter {
     /// A constant as the bytes it takes in memory: a structure of its parts
     /// where they are, zeros between them, and as long as the type.
     fn constantInMemory(_ value: SilValue) -> LlvmValue? {
+        if SilBuiltins.isInlineLiteral(value) {
+            return inlineArrayInMemory(value as! BuiltinInst)
+        }
+
         if let array = value as? BuiltinInst {
             return array.operands.isEmpty ? builder.null() : constantArray(array)
         }
@@ -1522,6 +1548,22 @@ extension FunctionEmitter {
         }
 
         return laidOut(parts, size)
+    }
+
+    /// An inline array of constants as the bytes it takes in memory.
+    fn inlineArrayInMemory(_ literal: BuiltinInst) -> LlvmValue? {
+        let element = (literal.type as! FixedArrayType).element
+        let stride = TypeLayout.stride(element)
+        var parts: (value: LlvmValue, offset: Int, size: Int)[] = []
+        for (i, operand) in literal.operands.enumerated() {
+            guard let part = constantInMemory(operand) else {
+                return none
+            }
+
+            parts.append((value: part, offset: i * stride, size: LlvmEmitter.size(element)))
+        }
+
+        return laidOut(parts, LlvmEmitter.size(literal.type))
     }
 
     /// A structure of the parts, each at its offset, 'size' bytes long.

@@ -58,7 +58,12 @@ function tokenize(grammar, text) {
   return { tokens, stack };
 }
 
-/** [line of source, token text, a scope the token must have] */
+const LABEL = "variable.parameter.label.sable";
+
+/**
+ * A line of source, a token's text, and a scope the token must have: undefined for none but the language's.
+ * @type {[line: string, text: string, scope: string | undefined][]}
+ */
 const EXPECTATIONS = [
   ["module Examples.Service", "module", "keyword.other.import.sable"],
   ["module Examples.Service", "Examples.Service", "entity.name.namespace.sable"],
@@ -112,6 +117,34 @@ const EXPECTATIONS = [
   ["fn yield() {}", "yield", "entity.name.function.sable"],
   ["let trait = 1", "trait", "variable.other.declaration.sable"],
   ["impl Foo {}", "impl", "invalid.illegal.reserved.sable"],
+  // A keyword is a name as a label, after a '.' and in backticks; a label has one scope, a keyword or not.
+  ["stride(from: 0, in: 3, for: x, as: y)", "from", LABEL],
+  ["stride(from: 0, in: 3, for: x, as: y)", "in", LABEL],
+  ["stride(from: 0, in: 3, for: x, as: y)", "for", LABEL],
+  ["stride(from: 0, in: 3, for: x, as: y)", "as", LABEL],
+  ["fn first(where test: Test, _ n: Int, to end: Int)", "where", LABEL],
+  ["fn first(where test: Test, _ n: Int, to end: Int)", "to", LABEL],
+  ["fn both<K: Hash, V: Hash>()", "V", "entity.name.type.sable"],
+  ["    in: 3,", "in", undefined],
+  ["let v = cache.get(key)", "get", "entity.name.function.call.sable"],
+  ["let v = cache.get(key)", ".", "punctuation.accessor.sable"],
+  ["print(x.default, `class`, prefix + 1)", "default", undefined],
+  ["print(x.default, `class`, prefix + 1)", "`class`", "variable.other.quoted.sable"],
+  ["let y = x?.in", "in", undefined],
+  // And is a keyword where it is one.
+  ["for x in xs {", "in", "keyword.control.loop.sable"],
+  ["for x in 0...in", "in", "keyword.control.loop.sable"],
+  ["    case .a: f()", "case", "keyword.control.conditional.sable"],
+  ["    case .a: f()", "a", undefined],
+  ["    default: f()", "default", "keyword.control.conditional.sable"],
+  ["if let a: Int = b, let c: Int = d {", "let", "storage.type.sable"],
+  ["let a = [1: x, 2: self]", "self", "variable.language.sable"],
+  ["let a = [true: 1, false: 2]", "false", "constant.language.boolean.sable"],
+  ["let s = Shape.none", "none", "constant.language.none.sable"],
+  ["let s = Shape.init(1)", "init", "storage.type.sable"],
+  ["    set(value) { x = value }", "set", "storage.type.accessor.sable"],
+  ["    set { x = newValue }", "set", "storage.type.accessor.sable"],
+  ["    let s = \"\\(x:08x)\"", "x", "meta.embedded.interpolation.sable"],
 ];
 
 async function main() {
@@ -119,10 +152,11 @@ async function main() {
   let failures = 0;
   for (const [line, text, scope] of EXPECTATIONS) {
     const { tokens } = tokenize(grammar, line);
-    const token = tokens.find((t) => t.text === text);
-    if (!token || !token.scopes.includes(scope)) {
+    // A name without a scope of its own is one token with the space beside it.
+    const token = tokens.find((t) => (scope ? t.text : t.text.trim()) === text);
+    if (!token || !(scope ? token.scopes.includes(scope) : token.scopes.length === 1)) {
       failures++;
-      console.error(`FAIL  ${JSON.stringify(line)}\n      ${JSON.stringify(text)} should be ${scope}; it is ${token ? token.scopes.join(" ") : "not a token"}`);
+      console.error(`FAIL  ${JSON.stringify(line)}\n      ${JSON.stringify(text)} should be ${scope ?? "without a scope"}; it is ${token ? token.scopes.join(" ") : "not a token"}`);
       console.error(`      tokens: ${tokens.map((t) => JSON.stringify(t.text)).join(" ")}`);
     }
   }

@@ -189,6 +189,24 @@ let d = ""
   assert.equal(vimGroups(text, 'let"#')[8], "sableRawString");
 });
 
+test("Vim highlights a keyword as a name in a label, after a '.' and in backticks", { skip: !has("vim") && "vim is not installed" }, () => {
+  const text = `stride(from: 0, in: 3)
+fn first(in place: Int)
+let v = x.in + y?.in
+let v = \`in\`
+for x in xs {
+for x in 0...in
+let s = "\\(f(1, in: 2))"
+let s = [in: 1]
+`;
+  // The first ' in' or the name's own, by line.
+  assert.deepEqual(vimGroups(text, "\\<in\\>"), ["sableLabelName", "sableLabelName", "sableMember", "sableQuoted", "sableRepeat", "sableRepeat", "sableLabelName", "sableRepeat"]);
+  assert.equal(vimGroups(text, "from")[0], "sableLabelName");
+
+  const accessors = "cache.get(key)\nget(key)\nget => 1\nset(value) {\nlet s = Shape.none\n";
+  assert.deepEqual(vimGroups(accessors, "get\\|set\\|none"), ["sableMember", "", "sableAccessor", "sableAccessor", "sableNone"]);
+});
+
 test("Vim ends a block comment at its '*/', after a '//' in it and after the comments in it", { skip: !has("vim") && "vim is not installed" }, () => {
   const text = `/* see http://example.com/x */
 let a = 1

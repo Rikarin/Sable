@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A keyword used as a name is not highlighted as a keyword: a label (`in:`, `for:`), a member
+  (`cache.get(k)`, `x.default`), a name in backticks. Every label has the same color.
 - The `docatch` snippet binds the error (`catch let error`), and `test` has an `expect`.
 - The Sable Packages view shows a workspace whose root is a package too once, with all its members.
 - Restarting the language server while it starts leaves no second one running.

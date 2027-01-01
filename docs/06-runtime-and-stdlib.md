@@ -4754,7 +4754,9 @@ place.
   `Null`; `processGroup` in a group (`setpgid`, `CREATE_NEW_PROCESS_GROUP`),
   which `Child.signalGroup` signals (`kill(-group)`; on Windows its job
   ended, or for `.Interrupt` and `.Quit` the group sent Ctrl+Break, from the
-  child's console where this program has none, `sable_process_signal_group`); `noWindow` with
+  child's console where this program has none, `sable_process_signal_group`);
+  the two together, where the group is another to join, are refused
+  (`ProcessError.Conflict`), as a session's leader joins none; `noWindow` with
   `CREATE_NO_WINDOW`; `userId`, `groupId` (POSIX; a user root gives a
   program without a group brings the one the user database has for it, and
   one that is not there is refused, `ProcessError.NoUser`), `user(_:password:)`

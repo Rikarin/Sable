@@ -813,7 +813,7 @@ static void ask_no_thread(void) {
 // handler's own frame and the one the system calls a handler by, unless it
 // follows those by itself. (A frame is an address after a call: name_frame
 // looks a byte back.)
-static void tell_thread(void (*told)(void **frames, int count, bool waits), bool waits) {
+static void tell_thread(void (*told)(void **frames, int count, bool waits, uintptr_t thread), bool waits, uintptr_t thread) {
     for (int tries = 0; tries < TELL_TRIES; tries++) {
         if (__atomic_load_n(&told_state, __ATOMIC_ACQUIRE) == TOLD_ANSWERED) {
             void **frames = told_frames + 2;
@@ -834,7 +834,7 @@ static void tell_thread(void (*told)(void **frames, int count, bool waits), bool
             }
 
             if (count > 0) {
-                told(frames, count, waits);
+                told(frames, count, waits, thread);
             }
 
             break;
@@ -892,7 +892,7 @@ static bool thread_waits(const char *id) {
 
 // One caller at a time, as there is one place for an answer: a trace's thread
 // and the one that answers "threads" may both be here.
-static void each_thread_frames(void (*told)(void **frames, int count, bool waits)) {
+static void each_thread_frames(void (*told)(void **frames, int count, bool waits, uintptr_t thread)) {
     static pthread_mutex_t asking = PTHREAD_MUTEX_INITIALIZER;
     struct sigaction action, before;
     memset(&action, 0, sizeof action);
@@ -924,7 +924,7 @@ static void each_thread_frames(void (*told)(void **frames, int count, bool waits
                         && (state.run_state == TH_STATE_WAITING || state.run_state == TH_STATE_UNINTERRUPTIBLE));
                 asking_on = asking_on && ask_thread((uintptr_t)thread);
                 if (asking_on && pthread_kill(thread, SIGURG) == 0) {
-                    tell_thread(told, waits);
+                    tell_thread(told, waits, (uintptr_t)thread);
                 }
             }
 
@@ -944,7 +944,7 @@ static void each_thread_frames(void (*told)(void **frames, int count, bool waits
                 bool waits = is_tool_thread((uintptr_t)id) || thread_waits(entry->d_name);
                 asking_on = asking_on && ask_thread((uintptr_t)id);
                 if (asking_on && syscall(SYS_tgkill, (long)getpid(), id, (long)SIGURG) == 0) {
-                    tell_thread(told, waits);
+                    tell_thread(told, waits, (uintptr_t)id);
                 }
             }
         }

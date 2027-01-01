@@ -2471,7 +2471,9 @@ static void blocking_main(void *argument) {
             }
 
             blocking_idle++;
+            thread_rests(true);
             condition_wait(&blocking_condition, &blocking_lock, -1);
+            thread_rests(false);
             blocking_idle--;
         }
 
@@ -3722,7 +3724,9 @@ static void worker_main(void *argument) {
                 cache_flush(current_thread());
             }
 
+            thread_rests(true);
             searches = park(self, watches);
+            thread_rests(false);
             self->since = sable_time_monotonic();
             if (watches) {
                 count_executor(&worker_watches);

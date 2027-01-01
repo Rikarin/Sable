@@ -172,8 +172,15 @@ static bool copy_if_mapped(void *to, const void *from, size_t size);
 // at another (WASI). 'told' is not called with a thread stopped. 'waits' says
 // that the thread was blocked in the system rather than running, or serves a
 // tool (serves_tool): false on Windows, which says it by no cheap way, where
-// the name of the call it is in does.
-static void each_thread_frames(void (*told)(void **frames, int count, bool waits));
+// the name of the call it is in does. 'thread' is its own_thread.
+static void each_thread_frames(void (*told)(void **frames, int count, bool waits, uintptr_t thread));
+
+// The system's name for the calling thread, never 0: its id on Linux and
+// Windows, the pthread_t on macOS.
+static uintptr_t own_thread(void);
+
+// The calling thread waits for work, or no longer does (threads.c).
+static void thread_rests(bool rests);
 
 // The calling thread is one that serves a tool that looks at the program, and
 // is none of the program's: from now on, or, not 'serves', until now.

@@ -15,6 +15,7 @@ static bool parent_with_tree;
 
 static void parent_main(void *argument) {
     (void)argument;
+    thread_rests(true);
     parent_wait(parent_awaited);
     terminal_restore();
     process_end_killed(parent_with_tree);

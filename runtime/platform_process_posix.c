@@ -1925,6 +1925,7 @@ static void on_signal(int number) {
 
 static void signal_thread(void *argument) {
     (void)argument;
+    thread_rests(true);
     for (;;) {
         char bytes[64];
         ssize_t got = read(signal_pipe[0], bytes, sizeof bytes);

@@ -526,6 +526,10 @@ static int copied_frames(StoppedThread *stopped, void **frames, int capacity) {
     return count;
 }
 
+static uintptr_t own_thread(void) {
+    return GetCurrentThreadId();
+}
+
 // The threads that serve a tool: the endpoint's, and what a trace starts.
 static LONG tool_threads[4];
 
@@ -552,7 +556,7 @@ static bool is_tool_thread(DWORD thread) {
 // One caller at a time: a trace's thread and the one that answers "threads"
 // may both be here, and each stop the other in the same moment, with nobody
 // left to let either go on.
-static void each_thread_frames(void (*told)(void **frames, int count, bool waits)) {
+static void each_thread_frames(void (*told)(void **frames, int count, bool waits, uintptr_t thread)) {
     static SRWLOCK stopping = SRWLOCK_INIT;
     HANDLE threads = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (threads == INVALID_HANDLE_VALUE) {
@@ -579,7 +583,7 @@ static void each_thread_frames(void (*told)(void **frames, int count, bool waits
             int count = copy_stopped(thread, stopped) ? copied_frames(stopped, frames, BACKTRACE_DEPTH) : 0;
             CloseHandle(thread);
             if (count > 0) {
-                told(frames, count, is_tool_thread(entry.th32ThreadID));
+                told(frames, count, is_tool_thread(entry.th32ThreadID), entry.th32ThreadID);
             }
         }
     }

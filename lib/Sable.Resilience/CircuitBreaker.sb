@@ -107,6 +107,11 @@ public struct CircuitBreakerOptions<T>: Sendable {
 /// breaker, or several: those of every pipeline built with them, each for as
 /// long as its pipeline is there.
 ///
+/// What it does is reported as what the breakers do themselves is
+/// (`ResilienceEvent`), for each breaker whose state it changes:
+/// `OnCircuitOpened`, whose `duration` is none as no break ends it, and
+/// `OnCircuitClosed`.
+///
 /// ```sable
 /// let control = CircuitBreakerControl()
 /// let pipeline = ResiliencePipelineBuilder<Int>(clock: TestClock())
@@ -147,19 +152,43 @@ public final class CircuitBreakerControl: Sendable {
 
     /// Opens its breakers until `close()`: every call refused with
     /// `CircuitBreakerError.Isolated`. A breaker built after is isolated as
-    /// well.
+    /// well. Each is reported as an `OnCircuitOpened` with no `duration`, but
+    /// where they were isolated already.
     public fn isolate() {
-        isolated.store(true)
+        if isolated.exchange(true) {
+            return
+        }
+
+        for breaker in breakers.withLock({ $0 }) {
+            breaker.telemetry.report("CircuitBreaker", "OnCircuitOpened")
+        }
     }
 
     /// Closes its breakers, isolated or open, their counts begun again. A
     /// call that began before, the one a half-open breaker lets try too, is
-    /// not counted once it ends.
+    /// not counted once it ends. Each that was not closed is reported as an
+    /// `OnCircuitClosed`.
+    ///
+    /// ```sable
+    /// let control = CircuitBreakerControl()
+    /// let events = Mutex<String[]>([])
+    /// let pipeline = ResiliencePipelineBuilder<Int>(clock: TestClock())
+    ///     .addCircuitBreaker(CircuitBreakerOptions<Int>(control: control))
+    ///     .onEvent { event in events.withLock { $0.append(event.name) } }
+    ///     .build()
+    /// control.isolate()
+    /// control.close()
+    /// control.close()
+    /// assert(try! await pipeline.execute { 1 } == 1)
+    /// assert(events.withLock { $0 } == ["OnCircuitOpened", "OnCircuitClosed"])
+    /// ```
     public fn close() {
-        isolated.store(false)
-        let all = breakers.withLock { $0 }
-        for breaker in all {
-            breaker.reset()
+        let wasIsolated = isolated.exchange(false)
+        for breaker in breakers.withLock({ $0 }) {
+            let wasOpen = breaker.reset()
+            if wasOpen || wasIsolated {
+                breaker.telemetry.report("CircuitBreaker", "OnCircuitClosed")
+            }
         }
     }
 
@@ -177,15 +206,18 @@ public final class CircuitBreakerControl: Sendable {
     }
 }
 
-// A breaker as its control sees it: its state and clock, and not its
-// options, which hold the control, so that the two do not keep each other.
+// A breaker as its control sees it: its state, its clock and where its
+// pipeline's events go, and not its options, which hold the control, so that
+// the two do not keep each other.
 @immutable
 final class BreakerCircuit: Sendable {
     let state: Mutex<BreakerState>
     let clock: ElapsedClock
+    let telemetry: Telemetry
 
-    init(_ clock: ElapsedClock) {
+    init(_ clock: ElapsedClock, _ telemetry: Telemetry) {
         self.clock = clock
+        self.telemetry = telemetry
         state = Mutex(BreakerState())
     }
 
@@ -203,8 +235,13 @@ final class BreakerCircuit: Sendable {
         }
     }
 
-    fn reset() {
-        state.withLock { $0 = $0.next(.Closed) }
+    // Closed, its counts begun again: whether it was not closed before.
+    fn reset() -> Bool {
+        return state.withLock { (s: inout BreakerState) in
+            let wasOpen = s.circuit != .Closed
+            s = s.next(.Closed)
+            return wasOpen
+        }
     }
 }
 
@@ -283,9 +320,9 @@ final class CircuitBreakerStrategy<T> {
     let options: CircuitBreakerOptions<T>
     let circuit: BreakerCircuit
 
-    init(_ options: CircuitBreakerOptions<T>, _ clock: ElapsedClock) {
+    init(_ options: CircuitBreakerOptions<T>, _ clock: ElapsedClock, _ telemetry: Telemetry) {
         self.options = options
-        circuit = BreakerCircuit(clock)
+        circuit = BreakerCircuit(clock, telemetry)
         if let control = options.control {
             control.attach(circuit)
         }

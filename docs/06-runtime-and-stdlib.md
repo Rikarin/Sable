@@ -6648,7 +6648,9 @@ Microsoft.Extensions.Http.Resilience's handler (issue #86).
   span as span events, and to its meter as `resilience.strategy.events`
   and `resilience.pipeline.duration`. One that an error caused has it
   (`event.error`; the span's event its type, as `error.type`), and
-  `RetryOptions`'s `onRetry` is given the whole outcome, a value too.
+  `RetryOptions`'s `onRetry` is given the whole outcome, a value too. A
+  circuit that a `CircuitBreakerControl` isolates or closes is reported as
+  well, an `OnCircuitOpened` of one having no `duration`.
 - **The strategies' errors** are the library's where it has one:
   `TimeoutError` (Sable.Concurrency) for a timeout; `CircuitBreakerError`
   and `RateLimiterRejectedError` are this module's.

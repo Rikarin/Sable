@@ -1457,8 +1457,8 @@ Written so far (`tests/compiler/codegen/library-tests.sb`):
   `String`, `Char` and `Bool` conform in extensions. `!=`, `>`, `<=` and `>=`
   are derived from `==` and `<`, so generic code compares through
   `T: Comparable` and user types conform with one operator.
-- `Sable.Math`: generic `max`/`min`/`clamp`, `gcd`, `lcm`, `power`,
-  `isPrime`, `squareRoot`, `floor`/`ceiling`/`round`, and `Random`.
+- `Sable.Math`: generic `max`/`min`, `gcd`, `lcm`, `power`, `isPrime`, and
+  `Random`.
 - `Sable.Text`: `repeating`, `joined`, `reversed`, `hasPrefix`/`hasSuffix`,
   `find`, `contains`, `replacing`, `splitting`, padding, case mapping, and
   `TextBuilder`. Formatting and parsing (`text-library-tests.sb`): integers

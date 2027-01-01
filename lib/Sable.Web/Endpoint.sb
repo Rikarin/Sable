@@ -163,6 +163,49 @@ struct EndpointRequirements {
     }
 }
 
+/// What an endpoint's requests go by: what its groups say and what it says
+/// itself, put together once. None of it is one request's.
+final class EndpointPlan {
+    /// How often any endpoint's or group's conventions had changed when this
+    /// was made: one of another number may be of what is so no more.
+    let changes: Int
+    let metadata: Dictionary<String, String>
+
+    /// What its groups require, the outermost first, then what it does.
+    let authorization: AuthorizeData[]
+    let requirements: EndpointRequirements
+
+    /// The filters, each about the rest, the last about the handler.
+    let run: RequestDelegate
+
+    static let changed: Atomic<Int> = Atomic(0)
+
+    /// Says that an endpoint or a group says something else, once it does.
+    static fn change() {
+        EndpointPlan.changed.add(1)
+    }
+
+    init(
+        changes: Int, metadata: Dictionary<String, String>, authorization: AuthorizeData[], requirements: EndpointRequirements, _ filters: (any EndpointFilter)[:],
+        _ body: @escaping RequestDelegate
+    ) {
+        self.changes = changes
+        self.metadata = metadata
+        self.authorization = authorization
+        self.requirements = requirements
+        var rest = body
+        var i = filters.count - 1
+        while i >= 0 {
+            let filter = filters[i]
+            let next = Next(rest)
+            rest = { context in try await filter.invoke(context, next: next) }
+            i -= 1
+        }
+
+        run = rest
+    }
+}
+
 struct EndpointSettings {
     var name: String? = none
     var metadata: Dictionary<String, String> = Dictionary()
@@ -195,11 +238,14 @@ public final class Endpoint: EndpointConventions {
     /// The methods it answers; none answers every one.
     public let methods: HttpMethod[]
     let body: @Sendable RequestDelegate
-    let settings: Mutex<EndpointSettings> = Mutex(EndpointSettings())
+    private let settings: Mutex<EndpointSettings> = Mutex(EndpointSettings())
 
     /// The settings of the groups it is in, the outermost first: theirs,
     /// not the groups, which hold what holds the endpoint.
-    let groups: Mutex<Mutex<GroupSettings>[]> = Mutex([])
+    private let groups: Mutex<Mutex<GroupSettings>[]> = Mutex([])
+
+    /// What they and its own came to when it was last asked.
+    let held: Mutex<EndpointPlan?> = Mutex(none)
 
     public init(_ template: RouteTemplate, methods: HttpMethod[:], _ body: @escaping @Sendable RequestDelegate) {
         self.template = template
@@ -212,50 +258,86 @@ public final class Endpoint: EndpointConventions {
 
     /// What is said of it, for middleware to read (`context.endpoint`): its
     /// groups' metadata, and its own over theirs.
-    public var metadata: Dictionary<String, String> {
-        get {
-            var all = Dictionary<String, String>()
-            for group in groups.withLock({ $0 }) {
-                for (key, value) in group.withLock({ $0.metadata }) {
-                    all[key] = value
-                }
-            }
+    public var metadata: Dictionary<String, String> => plan().metadata
 
-            for (key, value) in settings.withLock({ $0.metadata }) {
-                all[key] = value
+    /// What its groups and it say, put together again once any of them says
+    /// something else.
+    fn plan() -> EndpointPlan {
+        // Before what it is made of is read: what changes meanwhile is then
+        // newer than it.
+        let changes = EndpointPlan.changed.load()
+        if let made = held.withLock({ plan in
+            unsafe {
+                plan
             }
-
-            return all
+        }), made.changes == changes {
+            return made
         }
+
+        var metadata = Dictionary<String, String>()
+        var authorization: AuthorizeData[] = []
+        var filters: (any EndpointFilter)[] = []
+        var requirements = EndpointRequirements()
+        for said in groupsSaid {
+            for (key, value) in said.metadata {
+                metadata[key] = value
+            }
+
+            requirements = requirements.adding(said.requirements, said.authorization)
+            authorization.append(contentsOf: said.authorization)
+            filters.append(contentsOf: said.filters)
+        }
+
+        let own = said
+        for (key, value) in own.metadata {
+            metadata[key] = value
+        }
+
+        requirements = requirements.adding(own.requirements, own.authorization)
+        authorization.append(contentsOf: own.authorization)
+        filters.append(contentsOf: own.filters)
+        let made = EndpointPlan(changes: changes, metadata: metadata, authorization: authorization, requirements: requirements, filters, body)
+        held.withLock { plan in
+            unsafe {
+                plan = made
+            }
+        }
+
+        return made
     }
 
-    /// What its metadata has under the key, no other of it copied.
-    fn metadata(of key: String) -> String? {
-        if let own = settings.withLock({ $0.metadata[key] }) {
-            return own
-        }
+    /// Put in the group of the settings, inside those it is in.
+    fn join(_ group: Mutex<GroupSettings>) {
+        groups.withLock { $0.append(group) }
+        EndpointPlan.change()
+    }
 
-        var found: String? = none
-        for group in groups.withLock({ $0 }) {
-            if let value = group.withLock({ $0.metadata[key] }) {
-                found = value
-            }
-        }
+    /// What its groups say, the outermost first.
+    var groupsSaid: GroupSettings[] => groups.withLock({ $0 }).map { group in
+        group.withLock { $0 }
+    }
 
-        return found
+    /// What it says itself.
+    var said: EndpointSettings => settings.withLock { $0 }
+
+    /// Changes what it says: the one way there is, as what its requests go by
+    /// was put together of that.
+    fn say(_ body: (inout EndpointSettings) -> Void) {
+        settings.withLock(body)
+        EndpointPlan.change()
     }
 
     /// Named, for URLs.
     @discardable
     public fn named(_ name: String) -> Endpoint {
-        settings.withLock { $0.name = name }
+        say { $0.name = name }
         return self
     }
 
     /// With the metadata.
     @discardable
     public fn with(_ key: String, _ value: String) -> Endpoint {
-        settings.withLock {
+        say {
             $0.metadata[key] = value
             $0.requirements.note(key, value)
         }
@@ -266,7 +348,7 @@ public final class Endpoint: EndpointConventions {
     /// With the filter, run after those added before it.
     @discardable
     public fn filter(_ filter: any EndpointFilter) -> Endpoint {
-        settings.withLock { $0.filters.append(filter) }
+        say { $0.filters.append(filter) }
         return self
     }
 
@@ -294,32 +376,10 @@ public final class Endpoint: EndpointConventions {
     /// middleware, once no filter took what was thrown: only an error of
     /// the handler's goes on to them.
     fn run(_ context: RequestContext) async throws -> HttpResponse {
-        var filters: (any EndpointFilter)[] = []
-        var requirements = EndpointRequirements()
-        for group in groups.withLock({ $0 }) {
-            let before = requirements
-            let said = group.withLock { (filters: $0.filters, requirements: before.adding($0.requirements, $0.authorization)) }
-            filters.append(contentsOf: said.filters)
-            requirements = said.requirements
-        }
-
-        // A closure that changed the locals would put them on the heap.
-        let before = requirements
-        let said = settings.withLock { (filters: $0.filters, requirements: before.adding($0.requirements, $0.authorization)) }
-        filters.append(contentsOf: said.filters)
-        requirements = said.requirements
-        try requirements.check(context)
-        var next = body
-        var i = filters.count - 1
-        while i >= 0 {
-            let filter = filters[i]
-            let inner = next
-            next = { context in try await filter.invoke(context, next: Next(inner)) }
-            i -= 1
-        }
-
+        let plan = self.plan()
+        try plan.requirements.check(context)
         do {
-            return try await next(context)
+            return try await plan.run(context)
         } catch {
             guard let refused = AppCore.refusal(error, context) else {
                 throw error

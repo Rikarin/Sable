@@ -1,0 +1,57 @@
+module WebPipelineBench
+
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Time
+import Sable.Web
+import Sable.Web.Server
+
+// What an application's pipeline costs a request that it has nothing to do
+// for, answered in process (`WebApplication.handle`, no server): GET
+// /api/v1/things/{id}. "routes" has the endpoint alone; "filters" has it in
+// two groups of two filters that only go on; "middleware" puts CORS, rate
+// limiting, a time limit and an output cache before it, each of which asks
+// what the endpoint and its two groups say and has nothing to do. What it
+// comes to is the bytes of the bodies.
+
+fn application(_ mode: String) -> WebApplication {
+    let app = WebApplication()
+    if mode == "routes" {
+        app.get("/api/v1/things/{id}") { (id: RouteValue<String>) in id.value }
+        return app
+    }
+
+    let outer = app.group("/api").with("area", "api")
+    let inner = outer.group("/v1").with("version", "1")
+    if mode == "filters" {
+        for group in [outer, inner] {
+            for _ in 0..<2 {
+                group.filter { context, next in try await next.run(context) }
+            }
+        }
+    } else {
+        app.use(try! CorsMiddleware())
+        app.use(RateLimitingMiddleware(RateLimiterOptions()))
+        app.use(RequestTimeoutMiddleware(RequestTimeoutOptions()))
+        app.use(OutputCacheMiddleware())
+    }
+
+    inner.get("/things/{id}") { (id: RouteValue<String>) in id.value }.with("owner", "things").with("audience", "all")
+    return app
+}
+
+fn run(_ app: WebApplication, _ requests: Int) async -> String {
+    var total = 0
+    for i in 0..<requests {
+        let response = await app.handle(HttpServerRequest(.get, "/api/v1/things/\(i % 16)"))
+        total += (try! await response.body.bytes()).count
+    }
+
+    return "\(total)"
+}
+
+@bench(arguments: [("routes", 1024), ("filters", 1024), ("middleware", 1024)])
+fn measure(_ b: Bencher, _ mode: String, _ requests: Int) async {
+    let app = application(mode)
+    b.check(await b.iterateAsync { await run(app, requests) })
+}

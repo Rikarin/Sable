@@ -602,3 +602,55 @@ async fn whatIsAddedAfterARequestCounts() throws {
 
     expect((await app.handle(HttpServerRequest(.get, "/a"))).headers.values(for: "X-Order") == ["inner", "outer"])
 }
+
+@test
+async fn whatAnEndpointsGroupsSayTakesNoObjectOfARequest() throws {
+    fn application(_ isHeld: Bool) throws -> WebApplication {
+        let app = WebApplication()
+        app.use(try CorsMiddleware())
+        app.use(RateLimitingMiddleware(RateLimiterOptions()))
+        app.use(OutputCacheMiddleware())
+        let inner = app.group("/a").group("/b")
+        let endpoint = inner.get("/c") { () in "x" }
+        if isHeld {
+            inner.with("area", "b").filter { context, next in try await next.run(context) }
+            endpoint.with("owner", "c").filter { context, next in try await next.run(context) }
+        }
+
+        return app
+    }
+
+    let least = await fewestObjects(try application(false), "/a/b/c")
+    expect(await fewestObjects(try application(true), "/a/b/c") == least)
+}
+
+fn marked(_ response: HttpResponse, _ name: String) -> HttpResponse {
+    var marked = response
+    marked.headers.set("X-Filters", (response.headers["X-Filters"] ?? "") + " " + name)
+    return marked
+}
+
+@test
+async fn whatAnEndpointOrItsGroupSaysAfterARequestCounts() throws {
+    let app = WebApplication()
+    let outer = app.group("/a")
+    let endpoint = outer.group("/b").get("/c") { (context: RequestContext) in context.endpointMetadata("area") ?? "none" }
+    async fn answer() throws -> String {
+        let response = await app.handle(HttpServerRequest(.get, "/a/b/c"))
+        return "\(response.status.code) " + (response.status == .ok ? try await response.body.text() : "") + (response.headers["X-Filters"] ?? "")
+    }
+
+    expect(try await answer() == "200 none")
+    outer.with("area", "outer")
+    expect(try await answer() == "200 outer")
+    endpoint.with("area", "own")
+    expect(try await answer() == "200 own")
+    endpoint.filter { context, next in marked(try await next.run(context), "inner") }
+    outer.filter { context, next in marked(try await next.run(context), "outer") }
+    expect(try await answer() == "200 own inner outer")
+    // What holds a request back, above all.
+    outer.requireAuthorization()
+    expect(try await answer() == "500 ")
+    endpoint.allowAnonymous()
+    expect(try await answer() == "200 own inner outer")
+}

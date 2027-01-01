@@ -2889,9 +2889,12 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
   that counts has an `Atomic` or a `Mutex`, not a `var`. A protocol that needs a mock but not in the code
   it is declared in can be refined in the tests: `@mockable protocol
   TestGateway: Gateway { }` makes a `MockTestGateway` that is a `Gateway`.
+  The mock of a protocol in a type is in that type too, `Checkout.MockStore`
+  of `Checkout.Store`. `Self` in a requirement is the mock.
   What cannot be mocked — a static or generic member, an `inout` or
-  variadic parameter, a closure that does not escape, an associated type —
-  is an error at the attribute.
+  variadic parameter, a closure that does not escape, an associated type,
+  a protocol `private` to its file, which the mock's file cannot name —
+  is an error at the declaration.
 - A `Fixture` is what tests are run with: `setUp` and `tearDown`, which may wait
   and throw, and how long one lives — `.PerTest`, unless it says `.PerSuite`,
   `.PerCollection` or `.PerPackage`. A `@suite`'s initializer asks for the

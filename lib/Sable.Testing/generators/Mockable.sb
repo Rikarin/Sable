@@ -19,8 +19,21 @@ fn mockable(_ declaration: Declaration, into output: inout Output) {
         return
     }
 
-    var types = TypeWriter(in: declaration.moduleName)
-    types.add("Sable.Testing")
+    // What is in a generic type has its parameters.
+    if let type = declaration.type, !type.arguments.isEmpty {
+        output.error("'\(name)' cannot be mocked: '\(declaration.container)', which it is in, is generic", at: declaration.location)
+        return
+    }
+
+    if declaration.isPrivate {
+        output.error("'\(name)' cannot be mocked: it is private to its file, and its mock is written in another", at: declaration.location)
+        return
+    }
+
+    let mock = "Mock" + declaration.name
+
+    var types = MockTypes(in: declaration.moduleName, mock: declaration.container.isEmpty ? mock : "\(declaration.container).\(mock)")
+    types.writer.add("Sable.Testing")
     var members: MockedMember[] = []
     var wrong = false
     for property in declaration.properties {
@@ -78,7 +91,6 @@ fn mockable(_ declaration: Declaration, into output: inout Output) {
         }
     }
 
-    let mock = "Mock" + declaration.name
     let access = declaration.isPublic ? "public " : declaration.isPackage ? "package " : ""
     let body = TextBuilder()
     body.appendLine("/// A mock of '\(name)', which '@mockable' wrote: what each call answers")
@@ -125,7 +137,47 @@ fn mockable(_ declaration: Declaration, into output: inout Output) {
     body.appendLine("    }")
     body.appendLine("}")
     let file = declaration.moduleName.replacing(".", with: "_") + "_" + name.replacing(".", with: "_")
-    output.add(file: "\(file).mockable.sb", types.importLines() + "\n" + body.build())
+    let code = declaration.container.isEmpty ? body.build() : nested(body.build(), in: declaration.container)
+    output.add(file: "\(file).mockable.sb", types.writer.importLines() + "\n" + code)
+}
+
+// The mock of a protocol in a type is in that type too: two of one name have
+// one each.
+fn nested(_ code: String, in container: String) -> String {
+    let lines = code.lines().map({ $0.isEmpty ? "\n" : "    \($0)\n" }).joined(separator: "")
+    return "extension \(container) {\n\(lines)}\n"
+}
+
+/// The types of a protocol's requirements, as its mock writes them: `Self`,
+/// which is the mock, by its name, as it is another type in `Calls`.
+struct MockTypes {
+    var writer: TypeWriter
+    let mock: TypeRef
+
+    init(in moduleName: String, mock: String) {
+        writer = TypeWriter(in: moduleName)
+        self.mock = TypeRef { kind: "class", name: mock, moduleName: moduleName, text: mock, isFinal: true }
+    }
+
+    mutating fn source(_ type: TypeRef) -> String => writer.source(mocked(type))
+
+    mutating fn source(of parameter: Parameter) -> String {
+        var written = parameter
+        written.resolved = mocked(parameter.resolved)
+        return writer.source(of: written)
+    }
+
+    fn mocked(_ type: TypeRef) -> TypeRef {
+        // A member has no generic parameters of its own (`problem`), nor its protocol.
+        if type.kind == "parameter" {
+            return mock
+        }
+
+        var made = type
+        made.arguments = type.arguments.map { mocked($0) }
+        made.thrown = type.thrown.map { mocked($0) }
+        return made
+    }
 }
 
 /// The name, or with as many `_` after it as it takes to be none of those
@@ -227,7 +279,7 @@ struct MockedMember {
     var storedSet: String = ""
     var setter: String = ""
 
-    init(_ member: Member, isProperty: Bool, _ writer: inout TypeWriter) {
+    init(_ member: Member, isProperty: Bool, _ writer: inout MockTypes) {
         name = member.name
         self.isProperty = isProperty
         isSettable = isProperty && member.isSettable

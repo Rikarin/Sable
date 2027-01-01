@@ -230,6 +230,7 @@ not the compiler's symbols:
 | `moduleName` | The module of the file it is in: `Main` for a script, a file with statements and no `module` line |
 | `isPublic`, `isStatic` | Its modifiers |
 | `isPackage` | Whether every module of its package sees it: it and each type it is in is `public` or `package`. A `Member` has it too |
+| `isPrivate` | Whether only its own file sees it, so that no generated file can name it: it or a type it is in is `private` |
 | `typeParameters` | Its generic parameters' names, in order |
 | `conformances` | Its base list, each as written |
 | `allConformances` | Every protocol it conforms to, by name, its base list's and those declared elsewhere: `"Source"` for `Source<Int>`, whose arguments `supertypes` has |

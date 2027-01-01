@@ -5171,7 +5171,8 @@ records to an OpenTelemetry collector, with no code of anyone else's:
   the values bound to it never. Begin, commit and rollback are not recorded.
   A `DataSource`'s pool is `db.client.connection.count`, `.limit` and
   `.pending_requests`.
-- **Resource detectors** read the process, the host, the container's id
+- **Resource detectors** read the process (whose `service.instance.id` is a
+  random UUID, made once a process, unless it is given one), the host, the container's id
   (its cgroup, or under cgroup v2 its mounts), Kubernetes' downward API and its service account's namespace,
   and, from their environment variables and files, AWS Lambda, ECS and
   Elastic Beanstalk, Azure App Service, Functions and Container Apps, Google

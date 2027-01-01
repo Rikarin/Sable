@@ -1,0 +1,151 @@
+module Sable.Math.Geometry
+
+import Sable.Math
+
+// The triangles of each node of a TriangleTree as one dipole, which is what
+// they look like from far off: how `windingNumber(at:)` asks a few hundred
+// things of a mesh of any size (Barill, Dickson, Schmidt, Levin and Jacobson,
+// "Fast Winding Numbers for Soups and Clouds").
+struct WindingDipoles: Sendable {
+    // One a node of the tree, of its index; none of a mesh of few triangles,
+    // which is summed.
+    var nodes: WindingDipole[] = []
+
+    // The areas are in squares of this, a power of two of about the mesh's
+    // size: those of a mesh of any size are F32s then.
+    var unit: F64 = 1
+
+    // Made again from the tree, which was built or refitted.
+    mutating fn refit(_ tree: BoundingVolumeHierarchy<I32>, _ vertices: Vector3[:], _ indices: Int[:]) {
+        if tree.count < leastDipoleTriangles {
+            return
+        }
+
+        let extent = (Vector3D(tree.bounds.maximum) - Vector3D(tree.bounds.minimum)).maxComponent
+        unit = extent > 0 && extent.isFinite ? F64.one.scaled(byPowerOfTwo: extent.exponent) : 1
+        if nodes.isEmpty {
+            nodes = WindingDipole[](repeating: WindingDipole(), count: tree.nodes.count)
+        }
+
+        let scale = 1 / (unit * unit)
+        // A child is after its parent, so from the end up.
+        for i in (0..<nodes.count).reversed() {
+            let node = tree.nodes[i]
+            if node.isLeaf {
+                nodes[i] = WindingDipole(of: node, tree, vertices, indices, scale)
+            } else {
+                nodes[i] = WindingDipole(nodes[Int(node.first)], nodes[Int(node.first) + 1], in: node.bounds)
+            }
+        }
+    }
+}
+
+// A mesh of fewer triangles than this is summed: its dipoles would save little.
+const leastDipoleTriangles = 32
+
+// How many times its radius away a node is taken for its dipole.
+const dipoleReach: F64 = 4
+
+// Of some triangles, the sum of their area vectors, each half the cross of two
+// edges, and the middle of their areas, from which none of them has a point
+// further than the radius.
+struct WindingDipole: Sendable {
+    var normal: Vector3 = .zero
+    var area: F32 = 0
+    var center: Vector3 = .zero
+    var radius: F32 = 0
+
+    init() { }
+
+    // Of those of a leaf.
+    init(of leaf: BvhNode, _ tree: BoundingVolumeHierarchy<I32>, _ vertices: Vector3[:], _ indices: Int[:], _ scale: F64) {
+        var normals = Vector3D.zero
+        var middle = Vector3D.zero
+        var all: F64 = 0
+        for k in Int(leaf.first)..<Int(leaf.first + leaf.count) {
+            let corner = 3 * Int(tree.payloads[k])
+            let a = Vector3D(vertices[indices[corner]])
+            let b = Vector3D(vertices[indices[corner + 1]])
+            let c = Vector3D(vertices[indices[corner + 2]])
+            let cross = (b - a).cross(c - a) * (0.5 * scale)
+            let size = cross.lengthSquared.squareRoot()
+            normals = normals + cross
+            middle = middle + (a + b + c) * size
+            all += size
+        }
+
+        normal = normals.toF32
+        area = F32(all)
+        // Of no area, any point does as well.
+        center = all > 0 ? (middle / (3 * all)).toF32 : leaf.bounds.center
+        radius = reach(from: center, to: leaf.bounds)
+    }
+
+    // Of the triangles of both, which are in the box.
+    init(_ left: WindingDipole, _ right: WindingDipole, in box: BoundingBox) {
+        normal = left.normal + right.normal
+        area = left.area + right.area
+        let (a, b) = (Vector3D(left.center), Vector3D(right.center))
+        let share = area > 0 ? F64(right.area) / F64(area) : 0.5
+        center = (a + (b - a) * share).toF32
+        radius = reach(from: center, to: box)
+    }
+}
+
+// How far the box's furthest corner is from the point, and no less: what a
+// few roundings took is put back.
+fn reach(from point: Vector3, to box: BoundingBox) -> F32 {
+    let from = Vector3D(point)
+    let corner = (from - Vector3D(box.minimum)).max(Vector3D(box.maximum) - from)
+    return F32(corner.lengthSquared.squareRoot() * 1.0000002)
+}
+
+extension TriangleTree {
+    // The winding number times 4π, the nodes far from the point as dipoles.
+    fn quickWinding(at point: Vector3) -> F64 {
+        let from = Vector3D(point)
+        let square = dipoles.unit * dipoles.unit
+        var total: F64 = 0
+        var stack: I32[..bvhMaxDepth] = []
+        stack.append(0)
+        while !stack.isEmpty {
+            let at = Int(stack.removeLast())
+            let dipole = dipoles.nodes[at]
+            let away = Vector3D(dipole.center) - from
+            let squared = away.lengthSquared
+            let reach = dipoleReach * F64(dipole.radius)
+            // Not where either is infinite or NaN: that is summed.
+            if squared > reach * reach && squared < F64.infinity {
+                total += Vector3D(dipole.normal).dot(away) * square / (squared * squared.squareRoot())
+                continue
+            }
+
+            let node = tree.nodes[at]
+            if node.isLeaf {
+                for k in Int(node.first)..<Int(node.first + node.count) {
+                    total += triangleAngle(Int(tree.payloads[k]), from: point)
+                }
+            } else {
+                stack.append(node.first + 1)
+                stack.append(node.first)
+            }
+        }
+
+        return total
+    }
+
+    // The same, each triangle asked.
+    fn exactWinding(at point: Vector3) -> F64 {
+        var total: F64 = 0
+        for i in 0..<triangleCount {
+            total += triangleAngle(i, from: point)
+        }
+
+        return total
+    }
+
+    fn triangleAngle(_ index: Int, from point: Vector3) -> F64 {
+        let (a, b, c) = triangle(index)
+        return solidAngle(a - point, b - point, c - point)
+    }
+}

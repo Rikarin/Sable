@@ -13,14 +13,15 @@ import Sable.Concurrency
 /// what may meet the query, for the visitor to test as only it can. The
 /// visitor can stop it: `visit` stops where the visitor gives false; `cast`
 /// and `nearest` shrink their bound to what the visitor found, and pass no
-/// box beyond it. None of them allocates.
+/// box beyond it. None of them allocates, and an error a visitor throws ends
+/// the query and is thrown by it.
 ///
 /// ```sable
 /// let boxes = [BoundingBox(.zero, .one), BoundingBox(Vector3(5, 0, 0), Vector3(6, 1, 1))]
 /// let tree = BoundingVolumeHierarchy([0, 1], bounds: boxes, leafSize: 1)
 /// let query = BoundingBox(Vector3(4, 0, 0), Vector3(7, 1, 1))
 /// var seen: Int[] = []
-/// _ = tree.visit(overlapping: query) { item in
+/// tree.visit(overlapping: query) { item in
 ///     if boxes[item].intersects(query) {
 ///         seen.append(item)
 ///     }
@@ -59,13 +60,23 @@ public struct BoundingVolumeHierarchy<Payload> {
     /// assert(parallel.nodeCount == serial.nodeCount && parallel.depth == serial.depth)
     /// ```
     public init(_ payloads: Payload[], bounds: BoundingBox[:], leafSize: Int = 4, degree: Int = 1) {
-        precondition(leafSize >= 1, "a leaf holds a thing at least")
         precondition(bounds.count == payloads.count, "a thing has a box")
-        self.leafSize = leafSize
-        let count = payloads.count
-        // The boxes, their middles and their things' numbers, reordered together.
         var boxes: BoundingBox[] = []
-        boxes.reserveCapacity(count)
+        boxes.reserveCapacity(bounds.count)
+        for box in bounds {
+            boxes.append(box)
+        }
+
+        self.init(reordering: &boxes, leafSize: leafSize, degree: degree) { payloads[$0] }
+    }
+
+    // The same, whose boxes the build may put in an order of its own, and
+    // whose things are made from their boxes' indices.
+    init(reordering boxes: inout BoundingBox[], leafSize: Int, degree: Int, _ payload: (Int) -> Payload) {
+        precondition(leafSize >= 1, "a leaf holds a thing at least")
+        self.leafSize = leafSize
+        let count = boxes.count
+        // The boxes' middles and their things' numbers, reordered with them.
         var centroids: Vector3[] = []
         centroids.reserveCapacity(count)
         var order: Int[] = []
@@ -73,8 +84,7 @@ public struct BoundingVolumeHierarchy<Payload> {
         var all = BoundingBox.empty
         var middles = BoundingBox.empty
         for i in 0..<count {
-            let box = bounds[i]
-            boxes.append(box)
+            let box = boxes[i]
             centroids.append(box.center)
             order.append(i)
             all = grown(all, box)
@@ -92,7 +102,7 @@ public struct BoundingVolumeHierarchy<Payload> {
         var ordered: Payload[] = []
         ordered.reserveCapacity(count)
         for i in 0..<count {
-            ordered.append(payloads[order[i]])
+            ordered.append(payload(order[i]))
         }
 
         self.payloads = ordered
@@ -133,7 +143,10 @@ public struct BoundingVolumeHierarchy<Payload> {
     /// The boxes made again from where the things are now, the tree's shape
     /// kept: for things that move a little. Things that move far make a tree
     /// that answers more slowly, and want it built again.
-    public mutating fn refit(bounds: (Payload) -> BoundingBox) {
+    ///
+    /// Where the closure throws, some boxes are the new ones and the rest the
+    /// old: no thing is lost, but a query may miss one until a whole refit.
+    public mutating fn refit(bounds: (Payload) throws -> BoundingBox) rethrows {
         // A child is always after its parent, so from the end up.
         var i = nodes.count - 1
         while i >= 0 {
@@ -141,7 +154,7 @@ public struct BoundingVolumeHierarchy<Payload> {
             var box = BoundingBox.empty
             if node.isLeaf {
                 for k in Int(node.first)..<Int(node.first + node.count) {
-                    box = box.merged(with: bounds(payloads[k]))
+                    box = box.merged(with: try bounds(payloads[k]))
                 }
             } else {
                 box = nodes[Int(node.first)].bounds.merged(with: nodes[Int(node.first) + 1].bounds)
@@ -163,7 +176,8 @@ public struct BoundingVolumeHierarchy<Payload> {
     /// let finished = tree.visit(where: { _ in true }) { first = $0; return false }
     /// assert(!finished && first != 0)
     /// ```
-    public fn visit(where test: (BoundingBox) -> Bool, _ visitor: (Payload) -> Bool) -> Bool {
+    @discardable
+    public fn visit(where test: (BoundingBox) throws -> Bool, _ visitor: (Payload) throws -> Bool) rethrows -> Bool {
         if payloads.isEmpty {
             return true
         }
@@ -172,13 +186,13 @@ public struct BoundingVolumeHierarchy<Payload> {
         stack.append(0)
         while !stack.isEmpty {
             let node = nodes[Int(stack.removeLast())]
-            if !test(node.bounds) {
+            if !(try test(node.bounds)) {
                 continue
             }
 
             if node.isLeaf {
                 for k in Int(node.first)..<Int(node.first + node.count) {
-                    if !visitor(payloads[k]) {
+                    if !(try visitor(payloads[k])) {
                         return false
                     }
                 }
@@ -192,19 +206,22 @@ public struct BoundingVolumeHierarchy<Payload> {
     }
 
     /// Each thing whose box meets the box; false where the visitor stopped.
-    public fn visit(overlapping box: BoundingBox, _ visitor: (Payload) -> Bool) -> Bool {
-        return box.isEmpty || visit(where: { $0.overlaps(box) }, visitor)
+    @discardable
+    public fn visit(overlapping box: BoundingBox, _ visitor: (Payload) throws -> Bool) rethrows -> Bool {
+        return box.isEmpty || try visit(where: { $0.overlaps(box) }, visitor)
     }
 
     /// Each thing whose box meets the sphere; false where the visitor stopped.
-    public fn visit(overlapping sphere: BoundingSphere, _ visitor: (Payload) -> Bool) -> Bool {
-        return visit(where: { $0.intersects(sphere) }, visitor)
+    @discardable
+    public fn visit(overlapping sphere: BoundingSphere, _ visitor: (Payload) throws -> Bool) rethrows -> Bool {
+        return try visit(where: { $0.intersects(sphere) }, visitor)
     }
 
     /// Each thing whose box is not wholly outside the frustum: what a camera
     /// may see. False where the visitor stopped.
-    public fn visit(inside frustum: BoundingFrustum, _ visitor: (Payload) -> Bool) -> Bool {
-        return visit(where: { frustum.intersects($0) }, visitor)
+    @discardable
+    public fn visit(inside frustum: BoundingFrustum, _ visitor: (Payload) throws -> Bool) rethrows -> Bool {
+        return try visit(where: { frustum.intersects($0) }, visitor)
     }
 
     /// The nearest thing along the ray, within so far of its origin: the
@@ -213,7 +230,7 @@ public struct BoundingVolumeHierarchy<Payload> {
     /// meets the thing, if it does within it. None where nothing is met.
     ///
     /// An any-hit query is a visitor that gives 0 for a hit: nothing is nearer.
-    public fn cast(_ ray: Ray, within limit: F32 = F32.infinity, _ visitor: (Payload, F32) -> F32?) -> (payload: Payload, distance: F32)? {
+    public fn cast(_ ray: Ray, within limit: F32 = F32.infinity, _ visitor: (Payload, F32) throws -> F32?) rethrows -> (payload: Payload, distance: F32)? {
         if payloads.isEmpty {
             return none
         }
@@ -239,7 +256,7 @@ public struct BoundingVolumeHierarchy<Payload> {
             let node = nodes[Int(at)]
             if node.isLeaf {
                 for k in Int(node.first)..<Int(node.first + node.count) {
-                    if let distance = visitor(payloads[k], nearest), distance <= nearest {
+                    if let distance = try visitor(payloads[k], nearest), distance <= nearest {
                         nearest = distance
                         found = payloads[k]
                         if !(nearest > 0) {
@@ -281,7 +298,7 @@ public struct BoundingVolumeHierarchy<Payload> {
     /// visitor is given each whose box is nearer than the nearest yet,
     /// nearer boxes first, and that squared distance, and says how far the
     /// thing is, squared. None where nothing is within the bound.
-    public fn nearest(to point: Vector3, within limit: F32 = F32.infinity, _ visitor: (Payload, F32) -> F32?) -> (payload: Payload, distanceSquared: F32)? {
+    public fn nearest(to point: Vector3, within limit: F32 = F32.infinity, _ visitor: (Payload, F32) throws -> F32?) rethrows -> (payload: Payload, distanceSquared: F32)? {
         if payloads.isEmpty {
             return none
         }
@@ -299,7 +316,7 @@ public struct BoundingVolumeHierarchy<Payload> {
             let node = nodes[Int(at)]
             if node.isLeaf {
                 for k in Int(node.first)..<Int(node.first + node.count) {
-                    if let distance = visitor(payloads[k], best), distance <= best {
+                    if let distance = try visitor(payloads[k], best), distance <= best {
                         best = distance
                         found = payloads[k]
                         if !(best > 0) {
@@ -494,21 +511,31 @@ fn splitBvh(_ nodes: inout BvhNode[], _ order: inout Int[], _ boxes: inout Bound
 
             let base = axis * bvhBins
             var right = BoundingBox.empty
+            var rightArea: F32 = 0
             var b = bvhBins - 1
             while b > 0 {
-                right = grown(right, binBoxes[base + b])
-                rightAreas[b] = right.filledSurfaceArea
+                if binCounts[base + b] > 0 {
+                    right = grown(right, binBoxes[base + b])
+                    rightArea = right.filledSurfaceArea
+                }
+
+                rightAreas[b] = rightArea
                 b -= 1
             }
 
             var left = BoundingBox.empty
             var leftCount = 0
             for split in 1..<bvhBins {
+                // After an empty bin the split is the one before it.
+                if binCounts[base + split - 1] == 0 {
+                    continue
+                }
+
                 left = grown(left, binBoxes[base + split - 1])
                 leftCount += binCounts[base + split - 1]
                 let rightCount = count - leftCount
-                if leftCount == 0 || rightCount == 0 {
-                    continue
+                if rightCount == 0 {
+                    break
                 }
 
                 let cost = left.filledSurfaceArea * F32(leftCount) + rightAreas[split] * F32(rightCount)

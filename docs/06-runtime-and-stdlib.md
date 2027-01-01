@@ -1838,7 +1838,8 @@ Sable.Math.Geometry Vector2, Vector3, Vector4, Matrix3x2, Matrix3x3, Matrix4x4,
                     HermiteSpline, BSpline; ArcLengthTable, to go along one
                     at an even speed); BoundingVolumeHierarchy (which boxes
                     a ray, box, sphere or frustum meets, and the nearest)
-                    and TriangleTree, a mesh in one; DelaunayTriangulation
+                    and TriangleTree, a mesh in one, which also says whether
+                    a point is inside; DelaunayTriangulation
                     and DelaunayTetrahedralization, by exact predicates
                     (below)
 Sable.Math.Sparse   SparseMatrix<T> (CSR; F32, F64, Complex),

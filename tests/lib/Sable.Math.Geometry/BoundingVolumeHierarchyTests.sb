@@ -29,7 +29,7 @@ fn tree(_ scene: BoundingBox[], leafSize: Int = 4) -> BoundingVolumeHierarchy<In
 // The numbers of the boxes the test passes, asked of the tree, sorted.
 fn found(_ hierarchy: BoundingVolumeHierarchy<Int>, _ scene: BoundingBox[], _ query: BoundingBox) -> Int[] {
     var seen: Int[] = []
-    _ = hierarchy.visit(overlapping: query) { i in
+    hierarchy.visit(overlapping: query) { i in
         if scene[i].intersects(query) {
             seen.append(i)
         }
@@ -74,7 +74,7 @@ fn overlapsAgreeWithAskingEachBox() {
         expect(found(hierarchy, scene, query) == brute(scene, query))
         let sphere = BoundingSphere(query.center, query.extent.length)
         var seen: Int[] = []
-        _ = hierarchy.visit(overlapping: sphere) { i in
+        hierarchy.visit(overlapping: sphere) { i in
             if scene[i].intersects(sphere) {
                 seen.append(i)
             }
@@ -100,7 +100,7 @@ fn aFrustumSeesWhatItsBoxesDo() {
     forAll(scenes) { scene in
         let hierarchy = tree(scene)
         var seen: Int[] = []
-        _ = hierarchy.visit(inside: camera) { i in
+        hierarchy.visit(inside: camera) { i in
             if camera.intersects(scene[i]) {
                 seen.append(i)
             }
@@ -307,7 +307,7 @@ fn askingAllocatesNothing() {
     let ray = Ray(Vector3(-1, 0.5, 0.5), Vector3(1, 0.3, 0.2))
     var total = 0
     assertNoAllocations {
-        _ = hierarchy.visit(overlapping: BoundingBox(.zero, Vector3(4, 4, 4))) { _ in
+        hierarchy.visit(overlapping: BoundingBox(.zero, Vector3(4, 4, 4))) { _ in
             total += 1
             return true
         }
@@ -376,4 +376,59 @@ fn aTreeOfHugeBoxesFindsWhatIsInThem() {
         // The things of a leaf are given together.
         expect(found.contains(i) && found.count < 30, "\(found) for \(i)")
     }
+}
+
+struct Stop: Error { }
+
+// #5808.
+@test
+fn anErrorComesOutOfEachQuery() {
+    let scene = crowd(40)
+    var hierarchy = tree(scene)
+    let all = hierarchy.bounds
+    let camera = BoundingFrustum(Matrix4x4.lookAt(eye: all.maximum + Vector3(0, 0, 50), target: all.center, up: .up) * .perspectiveFieldOfView(2, aspectRatio: 1, near: 1, far: 1000))
+    expectThrows(Stop.self) { try hierarchy.visit(where: { _ in
+        throw Stop()
+    }) { _ in true } }
+
+    expectThrows(Stop.self) { try hierarchy.visit(where: { _ in true }) { _ in
+        throw Stop()
+    } }
+
+    expectThrows(Stop.self) { try hierarchy.visit(overlapping: all) { _ in
+        throw Stop()
+    } }
+
+    expectThrows(Stop.self) { try hierarchy.visit(overlapping: BoundingSphere(all.center, 1000)) { _ in
+        throw Stop()
+    } }
+
+    expectThrows(Stop.self) { try hierarchy.visit(inside: camera) { _ in
+        throw Stop()
+    } }
+
+    expectThrows(Stop.self) { _ = try hierarchy.cast(Ray(scene[0].center, .up)) { (_, _) in
+        throw Stop()
+    } }
+
+    expectThrows(Stop.self) { _ = try hierarchy.nearest(to: .zero) { (_, _) in
+        throw Stop()
+    } }
+
+    var asked = 0
+    expectThrows(Stop.self) {
+        try hierarchy.refit { item in
+            asked += 1
+            if asked == 20 {
+                throw Stop()
+            }
+
+            return scene[item].expanded(by: 1)
+        }
+    }
+
+    // It holds what it held, and is whole again once refitted.
+    expect(asked == 20 && hierarchy.payloads.sorted() == Int[](0..<40))
+    hierarchy.refit { scene[$0] }
+    expect(hierarchy.bounds == all && found(hierarchy, scene, scene[7]) == brute(scene, scene[7]))
 }

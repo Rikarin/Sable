@@ -90,7 +90,7 @@ struct FluentParser {
             if c == '\n' {
                 at += 1
             } else if c == '#' {
-                skipLine()
+                try comment()
             } else if c == ' ' || c == '\t' {
                 // A line of blanks alone is a blank line; anything after an
                 // indentation outside a pattern is not where it can be.
@@ -107,7 +107,18 @@ struct FluentParser {
         return entries
     }
 
-    mutating fn skipLine() {
+    // A comment, a group's or the file's: one to three '#', and then a blank
+    // or the line's end.
+    mutating fn comment() throws(LocalizationError) {
+        let start = at
+        while current == '#' && at < start + 3 {
+            at += 1
+        }
+
+        if let c = current, c != ' ' && c != '\n' {
+            throw error("a comment begins with '#', '##' or '###' and a blank", at: at)
+        }
+
         skip(to: fluentLineEnd)
         if at < bytes.count {
             at += 1
@@ -261,15 +272,24 @@ struct FluentParser {
         try nest()
         try expect('{')
         skipBlank()
+        let start = at
         let expression = try inlineExpression()
         skipBlank()
         if current == '-' && char(at + 1) == '>' {
             at += 2
+            if char(start) == '{' {
+                throw error("a placeable in braces of its own cannot be chosen by", at: start)
+            }
+
             let selected = try select(expression)
             skipBlank()
             try expect('}')
             depth -= 1
             return selected
+        }
+
+        if case .Term(let id, .Some(let attribute), _) = expression {
+            throw error("a term's attribute can be chosen by, not written: '-\(id).\(attribute)'", at: start)
         }
 
         try expect('}')
@@ -372,17 +392,18 @@ struct FluentParser {
             let value = try inlineExpression()
             skipBlank()
             if current == ':' {
-                guard case .Message(let name, none) = value else {
+                guard case .Message(let name, none) = value, char(start) != '{' else {
                     throw error("an argument's name is an identifier", at: start)
                 }
 
                 at += 1
                 skipBlank()
+                let isBraced = current == '{'
                 let literal = try inlineExpression()
                 match literal {
-                    case .Literal(_) => { }
-                    case .Number(_)  => { }
-                    case _           => throw error("a named argument's value is a literal", at: start)
+                    case .Literal(_) where !isBraced => { }
+                    case .Number(_) where !isBraced  => { }
+                    case _                           => throw error("a named argument's value is a literal", at: start)
                 }
 
                 for argument in named {

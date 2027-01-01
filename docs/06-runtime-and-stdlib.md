@@ -7404,7 +7404,7 @@ the usage and a pointer to `--help` to the standard error with 2.
   `requires`. The error names both, as they were given on the command line;
   defaults and the environment do not count.
 - **Errors.** An unknown option or command suggests the nearest by edits,
-  within a third of its length.
+  aliases too, within a third of its length.
 - **Response files.** With `responseFiles()`, `@path` is the file's words,
   split at spaces outside quotes, `#` lines left out, as .NET reads them.
 - **Progress.** `ProgressBar` is indicatif's (#711): a line redrawn in

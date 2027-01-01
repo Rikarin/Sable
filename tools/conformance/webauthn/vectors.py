@@ -10,10 +10,10 @@ and the credential's id) and authentication (its challenge, client data,
 authenticator data and signature) are kept, in hexadecimal; the keys and the
 inputs they were derived from are not. WebAuthnTests checks them."""
 
+import argparse
 import html
 import pathlib
 import re
-import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 OUT = ROOT / "tests" / "lib" / "Sable.Security" / "WebAuthnVectors.sb"
@@ -51,9 +51,9 @@ def sections(text):
 
 
 def main():
-    if len(sys.argv) != 2:
-        sys.exit(__doc__)
-    found = sections(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+    arguments = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    arguments.add_argument("specification", type=pathlib.Path, help="the specification's text")
+    found = sections(arguments.parse_args().specification.read_text(encoding="utf-8"))
     root = found.pop("attestation-root-cert")["reg.attestation_ca_cert"]
     lines = [
         "module WebAuthnTests",

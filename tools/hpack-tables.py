@@ -15,16 +15,17 @@ of the static table and 257 codes, the last EOS's, of 30 bits.
   bit; hpackHuffmanLengths: its length in bits. Symbol 256 is EOS.
 """
 
+import argparse
 import os
 import re
 import sys
 
 
 def main():
-    if len(sys.argv) != 2:
-        sys.exit(__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("rfc", metavar="<rfc7541.txt>", help="the RFC's text")
 
-    with open(sys.argv[1], encoding="utf-8") as f:
+    with open(parser.parse_args().rfc, encoding="utf-8") as f:
         text = f.read()
 
     static = []

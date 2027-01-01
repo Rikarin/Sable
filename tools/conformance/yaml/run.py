@@ -16,7 +16,7 @@ import re
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from common import Tally, ask, build
+from common import Tally, ask, build, parser
 
 
 def plain(events):
@@ -65,7 +65,9 @@ def values(text):
 
 
 def main():
-    data = pathlib.Path(sys.argv[1]).resolve()
+    arguments = parser(__doc__)
+    arguments.add_argument("suite", type=pathlib.Path, help="the yaml-test-suite's data branch")
+    data = arguments.parse_args().suite.resolve()
     cases = sorted(path.parent for path in data.rglob("in.yaml") if not {"name", "tags"} & set(path.relative_to(data).parts))
     asked = []
     for case in cases:

@@ -57,7 +57,6 @@ def remotes_of(data):
 
 def main():
     # A case's name may have a character the system's encoding does not.
-    sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser()
     parser.add_argument("data", type=pathlib.Path)
     parser.add_argument("--optional", action="store_true")

@@ -30,6 +30,7 @@ writes instead the lossy WebP that benchmarks/library/webp-decode-lossy
 decodes, of BENCH_WIDTH by BENCH_HEIGHT, as base64 between the markers of
 its program and its .NET port."""
 
+import argparse
 import pathlib
 import re
 import shutil
@@ -219,7 +220,9 @@ def bench():
 
 
 def main():
-    if "--bench" in sys.argv:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--bench", action="store_true", help="write the benchmark's WebP alone")
+    if parser.parse_args().bench:
         bench()
         return
     for tool in ["cwebp", "dwebp", "img2webp", "webpmux"]:

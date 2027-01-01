@@ -30,10 +30,27 @@ tools/bench/sizes.py reads of a program's file, and which growth it fails; and
 which files tools/fetching.py takes, and that each script's download has a
 time limit.
 
+And what the table generators and the conformance scripts do with a wrong
+argument, a missing file and malformed data; which lists of tools/ci/select.py
+ci.yml has too; what the shell scripts (sable-executable.sh, generate.sh of
+examples/vulkan, concurrency.sh, apk.sh, install.sh) and install.ps1 do, with
+stand-ins for what they run; what tools/release/notes.py,
+tools/incremental/genworkspace.py and tools/startup/spawn.c make of what they
+are given.
+
     python -I tools/tools_tests.py
 """
 
+import sys
+
+# The scripts are written for the Python CONTRIBUTING.md asks for: on an older
+# one some of these tests fail for what it lacks, not for what a script does.
+OLDEST = (3, 12)
+if sys.version_info < OLDEST:
+    sys.exit(f"tools/tools_tests.py: Python {'.'.join(map(str, OLDEST))} or later is needed (CONTRIBUTING.md), and this is {sys.version.split()[0]}")
+
 import ast
+import concurrent.futures
 import contextlib
 import gzip
 import hashlib
@@ -49,12 +66,13 @@ import socket
 import shutil
 import struct
 import subprocess
-import sys
+import tarfile
 import tempfile
 import threading
 import time
 import types
 import unittest
+import zlib
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -581,10 +599,70 @@ class WhichSystemsAChangeRunsOn(unittest.TestCase):
         plan.jobs = dict.fromkeys(select.JOBS, "a change")
         for system, runners, ios, cross in (("windows", {"ubuntu-24.04", "windows-2025"}, "false", "true"), ("macos", {"ubuntu-24.04"}, "true", "false")):
             plan.platforms = {system: "a change"}
+            plan.cross_built = None
             outputs = select.matrices(plan, [])
             self.assertEqual({entry["os"] for entry in json.loads(outputs["compiler-matrix"])["include"]}, runners)
             self.assertEqual(outputs["compiler-matrix-macos"] != "", system == "macos")
             self.assertEqual((outputs["macos"], outputs["ios"], outputs["cross"]), ("true" if system == "macos" else "false", ios, cross))
+
+
+class WhichJobsAChangeRuns(unittest.TestCase):
+    """#6034: two lists of select.py had not what the jobs of ci.yml run."""
+
+    WORKFLOW = pathlib.Path(HERE).parent / ".github" / "workflows" / "ci.yml"
+
+    def outputs(self, file, module=None):
+        lib = {"tests": [{"name": f"tests/lib/{module}", "kind": "program", "reason": file}] if module else [], "everything": None}
+        modules = ["Sable.Math.Tensors", "Sable.Text"]
+        return select.matrices(select.choose([file], lib, {"tests": [], "reached": []}, modules), modules)
+
+    def test_the_modules_run_at_each_width_are_the_workflows(self):
+        modules = re.findall(r'(?m)^ +modules="(Sable\.[^"]+)"$', self.WORKFLOW.read_text(encoding="utf-8"))
+        self.assertEqual(len(modules), 1)
+        self.assertEqual(set(modules[0].split()), select.VECTOR_MODULES)
+        self.assertEqual(self.outputs("lib/Sable.Math.Tensors/Tensor.sb", "Sable.Math.Tensors")["vectorized"], "true")
+
+    def test_what_the_cross_builds_are_made_with_runs_them(self):
+        for file in (*select.CROSS_EXAMPLES, *select.SYSROOTS):
+            self.assertTrue((select.ROOT / file).is_file(), file)
+            self.assertEqual(self.outputs(file)["cross"], "true", file)
+        self.assertEqual(self.outputs("examples/03-nothing.sb")["cross"], "false")
+
+    def test_what_is_formatted_is_checked_the_same_in_each_place(self):
+        # #6035: ci.yml left out tests/lib.
+        agents = (select.ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        said = re.search(r"fmt --check (.+)", agents)[1]
+        self.assertIn(f"fmt --check {said}'", self.WORKFLOW.read_text(encoding="utf-8"))
+        with mock.patch.object(affected_tests, "run_gently", side_effect=lambda command, _: steps.append(command) or 0), \
+                mock.patch.object(affected_tests, "SABLE", pathlib.Path(sys.executable)), contextlib.redirect_stdout(io.StringIO()):
+            steps = []
+            plan = affected_tests.Plan()
+            plan.fmt = True
+            affected_tests.run(plan, [])
+        self.assertEqual(" ".join(steps[0][3:]), said)
+        repository = (select.ROOT / "tests/compiler/syntax/formatter-repository.sb").read_text(encoding="utf-8")
+        self.assertIn("{root}/tests/lib ", repository)
+
+
+class AStepOfAffectedTests(unittest.TestCase):
+    """#6065: each step was started by `nice`, which Windows has not."""
+
+    def test_it_runs_at_a_lower_priority_with_nice_or_without(self):
+        with mock.patch.dict(os.environ, {"PATH": ""}):
+            self.assertEqual(affected_tests.run_gently([sys.executable, "-I", "-c", "raise SystemExit(3)"], dict(os.environ)), 3)
+        if os.name != "nt":
+            self.assertEqual(affected_tests.run_gently([sys.executable, "-I", "-c", "raise SystemExit(4)"], dict(os.environ)), 4)
+
+    def test_one_that_cannot_start_fails_and_the_rest_run(self):
+        plan = affected_tests.Plan()
+        plan.coverage, plan.fmt = {"Sable.Text"}, True
+        said = io.StringIO()
+        with mock.patch.object(affected_tests, "find_bash", lambda: None), mock.patch.object(affected_tests, "run_gently", side_effect=FileNotFoundError("none")), \
+                mock.patch.object(affected_tests, "SABLE", pathlib.Path(sys.executable)), contextlib.redirect_stdout(said):
+            self.assertEqual(affected_tests.run(plan, []), 1)
+        self.assertIn("there is no bash to run tools/stdlib-coverage.sh with", said.getvalue())
+        self.assertIn("FAILED coverage", said.getvalue())
+        self.assertIn("FAILED formatting", said.getvalue())
 
 
 class ABackgroundProgramsReader(unittest.TestCase):
@@ -672,6 +750,19 @@ class WhatNamesTheCompiler(unittest.TestCase):
                     said.seek(0)
                     self.assertIn(says, said.read())
 
+    def test_a_skip_fails_the_run_where_it_is_denied(self):
+        test = self.home / "two.sb"
+        ran = "//=== one\n//" + "@ run: check\n//" + "@ view: none\n"
+        for more, options, status in (("", ["--deny-skips"], 0), ("//=== two\n//" + "@ run: check\n//" + "@ requires: env:SABLE_NOT_SET\n", [], 0),
+                                      ("//=== two\n//" + "@ run: check\n//" + "@ requires: env:SABLE_NOT_SET\n", ["--deny-skips"], 1)):
+            test.write_text(ran + more, encoding="utf-8")
+            said, refused = io.TextIOWrapper(io.BytesIO(), encoding="utf-8"), io.StringIO()
+            with contextlib.redirect_stdout(said), contextlib.redirect_stderr(refused):
+                self.assertEqual(compiler_tests.main(["--sable", str(self.home / "sable"), *options, str(test)]), status)
+            said.seek(0)
+            self.assertIn(f"1 passed, 0 failed, {1 if more else 0} skipped", said.read())
+            self.assertEqual("--deny-skips" in refused.getvalue(), status == 1)
+
 
 class TheFilesOfACase(unittest.TestCase):
     """#6017: 'files:' read and cut the whole repository to name its cases."""
@@ -736,6 +827,30 @@ class TheShardsWeights(unittest.TestCase):
                 self.assertEqual(compiler_tests.weigh([record], out, ""), 0)
             with open(out, encoding="utf-8") as f:
                 self.assertEqual(f.read(), "2 tests/compiler/a.sb\n")
+
+    def test_what_they_do_not_weigh_is_told(self):
+        """#6014: a file with none weighed the median, and nothing said so."""
+        with tempfile.TemporaryDirectory() as directory:
+            weights = os.path.join(directory, "weights.txt")
+            with open(weights, "w", encoding="utf-8") as f:
+                f.writelines(f"{n} {n}.sb\n" for n in range(1, 11))
+            there = [f"{n}.sb" for n in range(1, 11)]
+            told = lambda names, every, warning=True: compiler_tests.weights_told(names, every, weights, "--weigh", warning)
+            self.assertEqual(told(there, there), [])
+            # One in eleven is no warning, two in twelve are.
+            line, = told([*there, "new.sb"], [*there, "new.sb"])
+            self.assertRegex(line, r"^1 of 11 have no weight in .*weights.txt and count as the median: new.sb; --weigh renews it$")
+            line, = told([*there, "a.sb", "b.sb"], [*there, "a.sb", "b.sb"])
+            self.assertRegex(line, "^::warning::2 of 12 ")
+            self.assertRegex(told([*there, "a.sb", "b.sb"], [*there, "a.sb", "b.sb"], False)[0], "^2 of 12 ")
+            line, = told(there[:3], there[:-1])
+            self.assertRegex(line, "^::warning::1 lines of .*weights.txt are of nothing there is: 10.sb;")
+
+    def test_none_is_of_what_is_gone(self):
+        tests = set(compiler_tests.test_files(compiler_tests.DEFAULT_PATHS))
+        self.assertLessEqual(set(compiler_tests.read_weights([compiler_tests.WEIGHTS])), tests)
+        units = {f"{module}:{mode}" for module in library_tests.modules() for mode in library_tests.MODES}
+        self.assertLessEqual(set(compiler_tests.read_weights([library_tests.WEIGHTS])), units)
 
 
 class AProgramAndWhatItStarted(unittest.TestCase):
@@ -984,6 +1099,10 @@ while True:
         length = int(line.split(b":")[1])
     message = json.loads(sys.stdin.buffer.read(length))
     method = message["method"]
+    if method == answers.get("ends at"):
+        sys.exit(34)
+    if method == answers.get("garbles"):
+        print("Content-Length: 1\\n\\n{", flush=True)
     if method == "exit":
         break
     if method == "textDocument/didOpen":
@@ -1009,11 +1128,42 @@ class ALanguageServerThatAnswersWrongly(unittest.TestCase):
 
             begin = subprocess.Popen
             told = io.StringIO()
-            arguments = ["lsp-bench.py", "--files", "2", "--sites", "1", "--asks", "2", "--pause", "0", "--server", "it"]
-            with mock.patch.object(sys, "argv", arguments), mock.patch.object(lsp_bench.time, "sleep"), \
+            arguments = ["--files", "2", "--sites", "1", "--asks", "2", "--pause", "0", "--server", "it"]
+            with mock.patch.object(tempfile, "tempdir", folder), mock.patch.object(lsp_bench.time, "sleep"), \
                     mock.patch.object(lsp_bench.subprocess, "Popen", lambda _, **given: begin([sys.executable, "-I", script, json.dumps(answers)], **given)), \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(told):
-                return lsp_bench.main(), told.getvalue()
+                try:
+                    status = lsp_bench.main(arguments)
+                finally:
+                    # However it ends, its project is gone (#6020).
+                    self.assertEqual(os.listdir(os.path.join(folder, "sable-lsp-bench")), [])
+                return status, told.getvalue()
+
+    def test_one_that_ends_fails_the_run_at_once(self):
+        """#6019: the run waited five minutes for a server that had crashed."""
+        for method in ("initialize", "textDocument/didOpen", "textDocument/hover"):
+            started = time.monotonic()
+            with self.assertRaisesRegex(RuntimeError, "the server ended with exit code 34"):
+                self.measured({**self.RIGHT, "ends at": method})
+            self.assertLess(time.monotonic() - started, 60)
+
+    def test_one_that_says_no_message_fails_it_too(self):
+        with self.assertRaisesRegex(RuntimeError, "the server's output could not be read"):
+            self.measured({**self.RIGHT, "garbles": "textDocument/hover"})
+
+    def test_each_latency_it_reports_is_recorded(self):
+        """#6018: the name of one had a space, and was passed over."""
+        said = io.StringIO()
+        with mock.patch.object(lsp_bench.sys, "stdout", said):
+            print("first diagnostics: 12 ms after start (0 in the open file)")
+            for name in baseline.LSP_REPORTS:
+                lsp_bench.report(name, [1.0, 2.0])
+        self.assertLessEqual({("lsp-after-dot-p50", 1.0, 0.0), ("lsp-after-dot-p95", 2.0, 0.0), ("lsp-hover-p50", 1.0, 0.0), ("lsp-first-diagnostics", 12.0, 0.0)},
+                             set(baseline.lsp_results(said.getvalue())))
+        source = pathlib.Path(HERE, "lsp-bench.py").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r'^    report\("(.*)", ', source, re.M), list(baseline.LSP_REPORTS))
+        with self.assertRaisesRegex(SystemExit, "has no line of after-dot$"):
+            baseline.lsp_results(re.sub("after-dot", "after '.'", said.getvalue()))
 
     def test_right_answers_are_measured(self):
         self.assertNotEqual(self.measured(self.RIGHT)[0], 2)
@@ -1675,9 +1825,9 @@ class DataThatIsNotThere(unittest.TestCase):
                     f"<test-case id='{name}'><file-path>f</file-path><scenario operation='standard'><output-file compare='manual'>o</output-file></scenario></test-case>"
                     for name in ("sort_sort08", "other")) + "</test-catalog></s>", encoding="utf-8")
             for path, *arguments in (
-                ("ciphers/run.py", empty), ("crypto/run.py", nowhere), ("csv/run.py", nowhere), ("yaml/run.py", nowhere), ("protobuf/run.py", empty),
-                ("publickey/run.py", empty), ("pqc/run.py", empty), ("json/run.py", nowhere), ("jsonschema/run.py", nowhere),
-                ("drawing/font.py", "check"), ("drawing/font.py", "subsets"), ("drawing/svg.py", nowhere), ("drawing/shape.py", nowhere),
+                ("ciphers/run.py", empty), ("crypto/run.py", nowhere), ("csv/run.py", nowhere), ("yaml/run.py", nowhere),
+                ("publickey/run.py", empty), ("json/run.py", nowhere), ("jsonschema/run.py", nowhere),
+                ("drawing/svg.py", nowhere), ("drawing/shape.py", nowhere),
                 ("websocket/report.py", empty), ("xml/run.py", empty), ("xml/xslt-run.py", empty, "--only", "misspelled"),
             ):
                 with self.subTest(script=path):
@@ -1690,6 +1840,20 @@ class DataThatIsNotThere(unittest.TestCase):
             self.assertEqual(self.run_script("xml/xslt-run.py", empty)[0], 0)
             code, _ = self.run_script("drawing/run.py", "--webp", nowhere)
             self.assertEqual(code, f"no WebP in {nowhere}")
+
+    def test_a_file_the_script_needs_is_named(self):
+        with tempfile.TemporaryDirectory() as directory:
+            there = pathlib.Path(directory, "objectivec", "Tests", "golden_message")
+            there.parent.mkdir(parents=True)
+            there.write_bytes(b"")
+            said, _ = self.run_script("protobuf/run.py", directory)
+            self.assertIn("1 files of the suite are not there", said)
+            self.assertIn("golden_packed_fields_message", said)
+            with mock.patch.dict(sys.modules):
+                said, _ = self.run_script("pqc/run.py", directory, "--only", "slhdsa")
+                self.assertEqual(re.findall(r"[\w-]+(?=\.json)", said), ["SLH-DSA-keyGen-FIPS205", "SLH-DSA-sigGen-FIPS205", "SLH-DSA-sigVer-FIPS205"])
+                said, _ = self.run_script("pqc/run.py", directory)
+            self.assertIn("29 files of the suite are not there", said)
 
     # A silent frame of Layer III, MPEG-1, 128 kbit/s at 44100 Hz.
     FRAME = b"\xff\xfb\x90\x00" + bytes(413)
@@ -1935,6 +2099,8 @@ class AProgramThatGrows(unittest.TestCase):
                 mock.patch.object(sizes, "links_here", return_value=True),
                 mock.patch.object(compare, "two_sides", return_value={"base": ("base", {}), "branch": ("branch", {})}),
                 mock.patch.object(compare, "since_base", return_value=("base", list(changed), None)),
+                # "base" is no commit: git is asked for it where the directory is one of the repository's.
+                mock.patch.object(compare, "allowed_at", return_value={}),
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()),
             ):
                 code = compare.sizes_over_base(arguments, [name])
@@ -2103,6 +2269,55 @@ class ABranchHeldToItsBase(unittest.TestCase):
                 self.assertEqual(compare.allowed_at(file, "HEAD"), {("library/map", "retains"): "Why «»"})
                 self.assertEqual(compare.allowed_at(file, "HEAD~1"), {})
                 self.assertEqual(compare.allowed_at(pathlib.Path(HERE, "tools_tests.py"), "HEAD"), {})
+
+
+class WhatTheDrawingScriptsRead(unittest.TestCase):
+    """The readers that tools/conformance/drawing/ holds Sable to."""
+
+    def test_a_first_pixel_may_be_white_space(self):
+        netpbm = load("conformance/drawing/run.py").netpbm
+        for first in (9, 10, 11, 12, 13, 31, 32):
+            pixels = bytes([first, first, 2, 3, 4, 5])
+            self.assertEqual(netpbm(b"P6\n2 1\n255\n" + pixels), (2, 1, pixels))
+        self.assertEqual(netpbm(b"P5 2 1 255 \x20\x0a"), (2, 1, b"\x20" * 3 + b"\x0a" * 3))
+
+    def test_a_tiffs_bits_are_turned_as_they_are_stored_and_the_predictor_is_lzws_and_deflates(self):
+        page = load("conformance/drawing/run.py").tiff_page
+        rows, sums = bytes(range(10, 90, 10)), bytes([10, 10, 10, 10, 50, 10, 10, 10])
+        turned = lambda data: bytes(int(f"{b:08b}"[::-1], 2) for b in data)  # noqa: E731
+        packed, deflated = b"\x07" + rows, zlib.compress(rows)
+        for compression, order, predictor, stored in ((1, 2, 1, turned(rows)), (8, 2, 1, turned(deflated)), (32773, 2, 1, turned(packed)), (32773, 1, 2, packed), (1, 1, 2, rows),
+                                                      (32773, 1, 3, packed), (8, 1, 2, zlib.compress(sums)), (8, 2, 2, turned(zlib.compress(sums)))):
+            tags = {256: [4], 257: [2], 258: [8], 259: [compression], 262: [1], 266: [order], 273: [0], 279: [len(stored)], 317: [predictor]}
+            self.assertEqual(page(stored, "<", tags)[-1][::8], rows, (compression, order, predictor))
+
+    def test_the_macs_font_names_are_in_mac_roman(self):
+        font = load("conformance/drawing/font.py")
+
+        class Font:
+            def __init__(self, table):
+                self.tables = {"name": (0, len(table))}
+                self.table = lambda *_: table
+
+        raw = "Café".encode("mac_roman")
+        made = Font(struct.pack(">HHH6H", 0, 1, 18, 1, 0, 0, 1, len(raw), 0) + raw)
+        self.assertEqual(font.Font.read_names(made)["family"], "Café")
+        made.names = {"family": "Café", "style": "Ünï Tëst"}
+        name = font.names_of(made, "Aé")
+        self.assertIn("Ünï Tëst".encode("mac_roman"), name)
+        self.assertIn("Ünï Tëst".encode("utf-16-be"), name)
+
+    def test_color_fonts_and_malayalam_are_asked_for(self):
+        asked = []
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            for name in ("text/color-font/colrv0", "text/font-family/noto-sans-malayalam-1", "structure/svg/no-size"):
+                case = root / "tests" / f"{name}.svg"
+                case.parent.mkdir(parents=True, exist_ok=True)
+                case.write_text("<svg/>", encoding="utf-8")
+                case.with_suffix(".png").write_bytes(b"")
+            code, said = DataThatIsNotThere.run_script(self, "drawing/svg.py", root, answer=lambda line: asked.append(line) or "400 1 9")
+        self.assertEqual([pathlib.Path(line.split("\t")[1]).stem for line in asked], ["colrv0", "noto-sans-malayalam-1"])
 
 
 class WhereOpenSslRuns(unittest.TestCase):
@@ -2463,6 +2678,708 @@ class AFileThatIsFetched(unittest.TestCase):
                         and not any(k.arg == "timeout" for k in call.keywords):
                     unlimited.append(f"{path.relative_to(HERE).as_posix()}:{call.lineno}")
         self.assertEqual(unlimited, [])
+
+
+
+class AGeneratorsFile(unittest.TestCase):
+    """The scripts of tools/ that write tables and fixtures."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = pathlib.Path(directory.name)
+
+    def write(self, name, text):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8", newline="\n")
+        return path
+
+    def test_its_lines_end_in_lf_on_every_system(self):
+        found = []
+        for path in sorted(pathlib.Path(HERE).rglob("*.py")):
+            if path.name.endswith("tests.py"):
+                continue
+            for call in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(call, ast.Call) and "newline" not in {keyword.arg for keyword in call.keywords}:
+                    opens = ast.unparse(call.func) == "open" and any(ast.unparse(a) in ("'w'", "'a'") for a in call.args[1:])
+                    if opens or isinstance(call.func, ast.Attribute) and call.func.attr == "write_text":
+                        found.append(f"{path.relative_to(HERE).as_posix()}:{call.lineno}")
+        self.assertEqual(found, [], "these write text with no newline=\"\\n\"")
+
+    def test_a_check_sees_lines_that_end_in_cr_lf(self):
+        script = load("float-tables.py")
+        committed = pathlib.Path(HERE).parent / "lib/Sable.Core/PowersOfTen.sb"
+        copy = self.root / "lib/Sable.Core/PowersOfTen.sb"
+        copy.parent.mkdir(parents=True)
+        with mock.patch.object(script, "__file__", str(self.root / "tools" / "float-tables.py")):
+            copy.write_bytes(committed.read_bytes())
+            script.main(["--check"])
+            copy.write_bytes(committed.read_bytes().replace(b"\n", b"\r\n"))
+            with self.assertRaisesRegex(SystemExit, "is not what tools/float-tables.py writes"):
+                script.main(["--check"])
+            script.main([])
+            self.assertEqual(copy.read_bytes(), committed.read_bytes())
+
+    def test_the_files_of_the_unicode_blocks_are_those_committed(self):
+        script = load("web-encoding-tables.py")
+        root = pathlib.Path(HERE).parent
+        ranges, test = ((root / name).read_text(encoding="utf-8") for name in ("lib/Sable.Text/UnicodeRange+Blocks.sb", "tests/lib/Sable.Text/UnicodeBlocks.sb"))
+        blocks = re.findall(r"/// U\+(\w+) to U\+(\w+): (.*)\.\n", ranges)
+        text = f"# Blocks-{script.ucd.VERSION}.txt\n\n" + "".join(f"{first}..{last}; {name}\n" for first, last, name in blocks)
+        text += "D800..DB7F; High Surrogates\n10000..1007F; Linear B Syllabary\n"
+        self.assertEqual(script.blocks(self.write("Blocks.txt", text)), (ranges, test))
+
+    def test_a_file_of_another_version_of_unicode_is_named(self):
+        ucd = load("ucd.py")
+        for name, head in (("Scripts.txt", "# Scripts-{}.txt\n# Date: 2024\n"), ("IdnaMappingTable.txt", "# IdnaMappingTable.txt\n# Date: 2024\n# Version: {}\n"),
+                           ("emoji-data.txt", "# emoji-data.txt\n# Used with Emoji Version {} and subsequent minor revisions\n")):
+            path = self.write(name, head.format("16.0" if name.startswith("emoji") else "16.0.0") + "\n0041 ; a # A\n")
+            self.assertEqual(list(ucd.data_lines(path)), [["0041", "a"]])
+            self.write(name, head.format("15.1.0") + "\n0041 ; a\n")
+            with self.assertRaisesRegex(SystemExit, rf"{re.escape(name)} is of Unicode 15\.1\.0, and 16\.0\.0's is wanted"):
+                ucd.read(path)
+        with self.assertRaisesRegex(SystemExit, "IdnaMappingTable.txt does not say which version"):
+            ucd.read(self.write("IdnaMappingTable.txt", "0000..10FFFF ; valid # Version: 16.0.0\n"))
+        self.assertEqual(ucd.read(self.write("UnicodeData.txt", "0041;A\n")), "0041;A\n")
+
+    def test_a_missing_data_file_leaves_the_shaping_tables_whole(self):
+        script = load("shaping-tables.py")
+        output = self.write("ShapingTables.sb", "the tables\n")
+        self.write("IndicShapingInvalidCluster.txt", "").unlink()
+        with mock.patch.object(script, "OUTPUT", output), mock.patch.object(script, "general_categories", lambda directory: [0] * 0x110000), \
+                mock.patch.object(script, "indic_properties", lambda directory: {}), mock.patch.object(script, "use_properties", lambda directory: {}), \
+                mock.patch.object(script, "right_to_left_scripts", lambda directory: ""):
+            with self.assertRaisesRegex(SystemExit, "IndicShapingInvalidCluster.txt: no such file"):
+                script.main([str(self.root)])
+            self.assertEqual(output.read_text(encoding="utf-8"), "the tables\n")
+            self.write("IndicShapingInvalidCluster.txt", "0905 0946 ;\n")
+            with contextlib.redirect_stdout(io.StringIO()):
+                script.main([str(self.root)])
+            self.assertTrue(output.read_text(encoding="utf-8").endswith("let vowelConstraints: Int[] = [\n    2, 0x905, 0x946,\n]\n"))
+
+    def icu(self, directory, version, *endings):
+        for name in ("libicudata", "libicuuc", "libicui18n"):
+            for ending in endings:
+                self.write(f"{directory}/{name}{ending.format(version)}", "")
+
+    def test_icu_is_found_as_homebrew_and_distributions_lay_it_out(self):
+        script = load("locale-tables.py")
+        for root, version in (("arm", 77), ("intel", 78), ("intel", 9)):
+            self.write(f"{root}/icu4c@{version}/LICENSE", "")
+        homebrew = tuple((self.root / root).as_posix() for root in ("arm", "intel"))
+        self.assertEqual(pathlib.Path(script.icu_prefix(homebrew)), self.root / "intel/icu4c@78")
+        with self.assertRaisesRegex(SystemExit, "no ICU found: .*nowhere/icu4c@<version> were looked for"):
+            script.icu_prefix(("nowhere",))
+        self.icu("brew/lib", 78, ".{}.dylib", ".{}.1.dylib", ".dylib")
+        self.icu("debian/lib/i386-linux-gnu", 74, ".so.{}")
+        self.icu("debian/lib/x86_64-linux-gnu", 74, ".so.{}", ".so.{}.2", ".so")
+        self.icu("fedora/lib64", 76, ".so.{}", ".so.{}.1")
+        for prefix, directory, version in (("brew", "lib", "78"), ("debian", "lib/x86_64-linux-gnu", "74"), ("fedora", "lib64", "76")):
+            paths, found = script.icu_libraries((self.root / prefix).as_posix(), "x86_64")
+            self.assertEqual(found, version)
+            self.assertEqual([pathlib.Path(path).name.split(".")[0] for path in paths], ["libicudata", "libicuuc", "libicui18n"])
+            self.assertTrue(all(pathlib.Path(path).parent == self.root / prefix / directory and f".{version}" in path for path in paths), paths)
+        with self.assertRaisesRegex(SystemExit, "no ICU in .*arm: .*were looked for in .*arm/lib, .*arm/lib64"):
+            script.icu_libraries((self.root / "arm").as_posix())
+        self.write("fedora/share/licenses/libicu/LICENSE", "")
+        self.assertEqual(pathlib.Path(script.icu_license((self.root / "fedora").as_posix())), self.root / "fedora/share/licenses/libicu/LICENSE")
+        with self.assertRaisesRegex(SystemExit, "pass --license <file>"):
+            script.icu_license((self.root / "debian").as_posix())
+
+
+class ScriptsThatTakeNoOptionTheyDoNotKnow(unittest.TestCase):
+    """A misspelled option started the work, or was a file's name."""
+
+    SCRIPTS = ["arabic-pua-tables.py", "brotli-dictionary.py", "float-tables.py", "hpack-tables.py", "hyphenation-patterns.py", "idna-tables.py", "language-tag-tables.py",
+               "locale-tables.py", "lsp-bench.py", "otlp-protos.py", "parent-locales.py", "qpack-tables.py", "shaping-tables.py", "unicode-tables.py", "web-encoding-tables.py", "ziggurat-tables.py",
+               *(f"conformance/{name}.py" for name in (
+                   "audio/opus_excerpts", "audio/run", "clef/run", "compression/run", "compression/throughput", "drawing/canvas", "drawing/font", "drawing/ico-fixtures",
+                   "drawing/jpeg-fixtures", "drawing/process", "drawing/run", "drawing/shape", "drawing/svg", "drawing/tiff-fixtures", "drawing/webp-fixtures",
+                   "grpc/run", "hashing/run", "http/run", "jose/run", "json/fetch", "net/run", "openapi/fetch", "openapi/run", "otel/run", "pkcs12/make", "pqc/fetch",
+                   "quic/run", "semver/run", "sparse/fetch", "sparse/run", "text/codepages",
+                   "text/html", "text/run", "text/scripts", "text/vertical", "text/width", "time/fetch", "time/run", "webauthn/vectors", "xml/run", "xml/xslt-fetch", "yaml/run"))]
+    # Those that take no argument, or none they must be given.
+    NEEDLESS = {"text/width", "drawing/canvas", "drawing/ico-fixtures", "drawing/jpeg-fixtures", "drawing/process", "drawing/tiff-fixtures", "drawing/webp-fixtures"}
+
+    def said(self, script, *arguments):
+        done = subprocess.run([sys.executable, "-I", "-X", "utf8", os.path.join(HERE, script), *arguments], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", timeout=120)
+        return done.returncode, done.stdout, done.stderr
+
+    def test_each_says_its_usage(self):
+        # None of them may come to its work: each has a parser, which is asked first.
+        for script in self.SCRIPTS:
+            self.assertRegex(pathlib.Path(HERE, script).read_text(encoding="utf-8"), r"argparse\.ArgumentParser\(|\bparser\(__doc__\)", script)
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            for script, (status, out, said) in zip(self.SCRIPTS, pool.map(lambda script: self.said(script, "--nonsense"), self.SCRIPTS)):
+                self.assertEqual((status, out), (2, ""), script)
+                self.assertRegex(said, r"(?s)^usage: .*\berror: ", script)
+            for script, (status, out, said) in zip(self.SCRIPTS, pool.map(lambda script: self.said(script, "--help"), self.SCRIPTS)):
+                self.assertEqual((status, said), (0, ""), script)
+                self.assertTrue(out.startswith("usage: "), script)
+
+    def test_one_told_no_data_says_its_usage(self):
+        needy = [script for script in self.SCRIPTS if script.startswith("conformance/") and script.removeprefix("conformance/").removesuffix(".py") not in self.NEEDLESS]
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            for script, (status, out, said) in zip(needy, pool.map(self.said, needy)):
+                self.assertEqual((status, out), (2, ""), script)
+                self.assertRegex(said, r"(?s)^usage: .*\berror: ", script)
+
+    def test_an_option_without_its_value_says_the_usage(self):
+        for script, *arguments in (("drawing/run", "--gif"), ("audio/run", "--vorbis", "one"), ("drawing/svg", "tests", "--only"), ("drawing/shape", "data", "--pick"), ("drawing/shape", "data", "--pick", "out"),
+                                  ("grpc/run", "self", "--tls"), ("http/run", "redbot", "--host"), ("time/run", "data", "--table"), ("time/run", "--links")):
+            status, _, said = self.said(f"conformance/{script}.py", *arguments)
+            self.assertEqual(status, 2, script)
+            self.assertIn("error: ", said)
+
+    def test_the_oldest_python_is_the_one_contributing_asks_for(self):
+        text = pathlib.Path(HERE, "..", "CONTRIBUTING.md").read_text(encoding="utf-8")
+        self.assertIn(f"Python {'.'.join(map(str, OLDEST))} or later", text)
+
+    def test_what_does_not_go_together_says_the_usage(self):
+        for script, *arguments in (("grpc/run", "self", "program"), ("grpc/run", "server"), ("grpc/run", "both"), ("http/run", "redbot"), ("http/run", "h2spec"),
+                                  ("http/run", "redbot", "--host", "name"), ("quic/run", "self", "no-such-case"), ("semver/run", "fetch"), ("semver/run", "get", "data"),
+                                  ("time/run", "data", "--links", "a"), ("time/run", "data", "--table", "a", "--links", "b"), ("clef/run", "seq"), ("pkcs12/make", "openssl")):
+            status, out, said = self.said(f"conformance/{script}.py", *arguments)
+            self.assertEqual((status, out), (2, ""), (script, arguments))
+            self.assertRegex(said, r"(?s)^usage: .*\berror: ", script)
+        for script in ("hpack-tables.py", "qpack-tables.py", "otlp-protos.py"):
+            self.assertEqual(self.said(script)[:2], (2, ""), script)
+
+    def test_what_they_are_told_reaches_their_work(self):
+        def run(path, *arguments, **stands):
+            script = load(path)
+            with contextlib.ExitStack() as held, contextlib.redirect_stdout(io.StringIO()):
+                held.enter_context(mock.patch.object(sys, "argv", [path, *arguments]))
+                held.enter_context(mock.patch.object(common, "build", lambda program: program))
+                for name, stand in stands.items():
+                    held.enter_context(mock.patch.object(script, name, stand))
+                return script.main()
+
+        asked = []
+        note = lambda name: lambda *given, **more: asked.append((name, *given, *more.values()))  # noqa: E731
+        run("conformance/semver/run.py", "fetch", "data", fetch=note("fetch"), run=note("run"))
+        run("conformance/time/run.py", "data", "--table", "tz", write_table=note("table"), add_links=note("links"))
+        run("conformance/time/run.py", "--links", "tz", write_table=note("table"), add_links=note("links"))
+        self.assertEqual(asked, [("fetch", pathlib.Path("data")), ("table", pathlib.Path("data"), "tz"), ("links", "tz")])
+
+        asked = []
+        serving = lambda ports, everywhere=False: contextlib.nullcontext(asked.append(everywhere) or "asset")  # noqa: E731
+        for arguments in (["docker", "run", "--rm", "--host", "x"], ["--host", "name", "redbot", "-o", "har"]):
+            run("conformance/http/run.py", "redbot", *arguments, serving=serving, redbot=lambda command, host, port, asset: asked.append((command, host, asset)))
+        run("conformance/http/run.py", "h2spec", "path", serving=serving, h2spec=lambda path, ports: asked.append(path))
+        self.assertEqual(asked, [False, (["docker", "run", "--rm", "--host", "x"], "127.0.0.1", "asset"), True, (["redbot", "-o", "har"], "name", "asset"), False, "path"])
+
+    def test_one_imported_does_nothing(self):
+        with mock.patch.dict(sys.modules):
+            for script in self.SCRIPTS:
+                load(script)
+
+    def test_a_plan_of_no_shards_is_bad_usage(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            for count in ("0", "-1"):
+                self.assertEqual(library_tests.main(["--plan", count]), 2)
+
+    def test_a_number_that_makes_no_run_is_refused(self):
+        for arguments in (["--files", "0"], ["--sites", "-1"], ["--asks", "none"], ["--pause", "-1"], ["--fils", "60"]):
+            said = io.StringIO()
+            with contextlib.redirect_stderr(said), self.assertRaises(SystemExit) as ended, mock.patch.object(lsp_bench, "generate", side_effect=AssertionError):
+                lsp_bench.main(arguments)
+            self.assertEqual(ended.exception.code, 2)
+
+
+class AConformanceScriptsReason(unittest.TestCase):
+    """What a conformance script ends with where something is wrong, which was
+    a traceback, half a reason or none."""
+
+    run_script = DataThatIsNotThere.run_script
+
+    def test_what_fails_is_said_whatever_the_code_page(self):
+        code = (f"import sys; sys.path.insert(0, {os.path.join(HERE, 'conformance')!r}); sys.stdout.reconfigure(encoding='ascii'); import common; "
+                "tally = common.Tally(); tally.check('one', False, '\\u263a'); tally.finish()")
+        done = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, timeout=120)
+        self.assertIn("FAIL one: \u263a", done.stdout.decode("utf-8"))
+        self.assertIn("1 failed", done.stdout.decode("utf-8"), done.stderr)
+
+    def test_a_server_that_ends_by_itself_is_quoted(self):
+        for stays, expected in (("", "the server ended with 3 by itself: the port is in use"), ("import time; time.sleep(600)", "")):
+            code = f"import sys; print('one', flush=True); print('the port is in use', file=sys.stderr, flush=True); {stays or 'sys.exit(3)'}"
+            said, server = io.StringIO(), []
+            start = common.process_tree.Program
+
+            def program(*arguments, **options):
+                server.append(start(*arguments, **options))
+                return server[0]
+
+            with contextlib.redirect_stderr(said), mock.patch.object(common.process_tree, "Program", program):
+                with common.serving([sys.executable, "-I", "-c", code], [], says_line=True, tells=True) as line:
+                    self.assertEqual(line, "one")
+                    if not stays:
+                        server[0].wait(timeout=60)
+            self.assertEqual(said.getvalue().strip(), expected)
+
+    def test_why_the_events_were_not_sent_is_one_line(self):
+        clef = load("conformance/clef/run.py")
+        code = "import sys; print('[1]'); print('Seq took 0 of 8', file=sys.stderr); sys.exit(1)"
+        with self.assertRaises(SystemExit) as end:
+            clef.written(sys.executable, "-I", "-c", code)
+        self.assertEqual(end.exception.code, "events.sb ended with 1: Seq took 0 of 8")
+        self.assertEqual(clef.written(sys.executable, "-I", "-c", "print('[1]')"), [[1]])
+
+    def test_a_codec_or_a_level_there_is_none_of_is_bad_usage(self):
+        for given, why in (("snappy:1", "no codec 'snappy'; there are lz4, gzip, zstd, brotli, xz, bzip2"), ("gzip:0", "gzip has no level 0"), ("zstd:0", "zstd has no level 0"), ("xz:six", "levels are numbers")):
+            code, said = self.run_script("compression/throughput.py", "--codec", given, "corpus")
+            self.assertEqual(code, 2)
+            self.assertIn(why, said)
+        throughput, run = load("conformance/compression/throughput.py"), load("conformance/compression/run.py")
+        self.assertIs(throughput.WRITERS, run.WRITERS)
+        self.assertEqual(throughput.WRITERS["zstd"](-5), ["zstd", "-cq", "--fast=5"])
+        self.assertTrue(throughput.has("zstd", -5))
+
+    def test_each_case_named_to_pick_has_passed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            (root / "in-house" / "tests").mkdir(parents=True)
+            (root / "in-house" / "tests" / "a.tests").write_text("../fonts/none.ttf;;U+0061;[a]\n", encoding="utf-8")
+            out = root / "cases.txt"
+            out.write_text("as it was", encoding="utf-8")
+            code, said = self.run_script("drawing/shape.py", root, "--pick", out, "a.tests:1", "a.tests:3")
+            self.assertEqual(code, 1)
+            self.assertIn("--pick a.tests:1: skipped\n--pick a.tests:3: not found\n", said)
+            self.assertEqual(out.read_text(encoding="utf-8"), "as it was")
+
+            (root / "tests" / "shapes" / "rect").mkdir(parents=True)
+            for name in ("good", "bad", "bare"):
+                (root / "tests" / "shapes" / "rect" / f"{name}.svg").write_text("<svg/>", encoding="utf-8")
+                if name != "bare":
+                    (root / "tests" / "shapes" / "rect" / f"{name}.png").write_bytes(b"")
+            names = [f"shapes/rect/{name}" for name in ("good", "bad", "bare", "none")]
+            answer = lambda line: "400 1 9" if "good" in line else "400 90 9"  # noqa: E731
+            code, said = self.run_script("drawing/svg.py", root, "--pick", root / "picked", *names, answer=answer)
+            self.assertEqual(code, 1)
+            self.assertIn("--pick shapes/rect/bad: failed\n--pick shapes/rect/bare: skipped\n--pick shapes/rect/none: not found\n", said)
+            self.assertEqual(sorted(path.name for path in (root / "picked").iterdir()), ["shapes--rect--good.png", "shapes--rect--good.svg"])
+            (root / "tests" / "shapes" / "rect" / "bad.svg").unlink()
+            self.assertEqual(self.run_script("drawing/svg.py", root, "--pick", root / "picked", names[0], answer=answer)[0], 0)
+
+
+class AWidthWithAReason(unittest.TestCase):
+    """#6108: text/width.py excused a wrong width of a character its reasons
+    do not name."""
+
+    def test_only_the_characters_named_are_excused(self):
+        reason = load("conformance/text/width.py").reason
+        for code, ours, theirs in ((0x5D0, 2, 1), (0x903, 0, 1), (0x915, 2, 1), (0x5D0, 7, -1), (0x5D0, 2, -1), (0x378, 3, -1), (0x41, 0, -1), (0x4E00, 1, -1)):
+            self.assertIsNone(reason(code, ours, theirs), f"U+{code:04X} {ours} {theirs}")
+        for code, ours, theirs in ((0x2630, 2, 1), (0x4DC0, 2, 1), (0x1D360, 2, 1), (0x9BE, 0, 1), (0x903, 1, 0), (0x5D0, 1, -1), (0x378, 1, -1), (0x378, 2, -1), (0, 0, -1)):
+            self.assertIsNotNone(reason(code, ours, theirs), f"U+{code:04X} {ours} {theirs}")
+
+
+class AFontOrACanvasThatIsNotAsItShouldBe(unittest.TestCase):
+    FONT = pathlib.Path(HERE).parent / "tests" / "lib" / "Sable.Drawing" / "fonts" / "SableTestOps.otf"
+    run_script = DataThatIsNotThere.run_script
+
+    def test_an_offset_out_of_the_table_refuses_the_font(self):
+        font = load("conformance/drawing/font.py")
+        data = bytearray(self.FONT.read_bytes())
+        at, length = font.Font(bytes(data)).tables["CFF "][:2]
+        cff = font.cff if hasattr(font, "cff") else sys.modules["cff"]
+        table = bytes(data[at:at + length])
+        # The charset's operator is 15, after an offset of 28 and two bytes.
+        operand = next(k for k in range(len(table)) if table[k] in (28, 29) and table[k + (3 if table[k] == 28 else 5)] == 15)
+        glyphs = font.Font(bytes(data)).glyph_count
+        for offset in (773, 30000, -5):
+            size, form = (2, ">h") if table[operand] == 28 else (4, ">i")
+            bad = bytearray(table)
+            struct.pack_into(form, bad, operand + 1, offset)
+            with self.assertRaises(cff.Bad):
+                cff.Cff(bytes(bad), glyphs)
+            data[at:at + length] = bad
+            with tempfile.TemporaryDirectory() as directory:
+                path = pathlib.Path(directory, "bad.otf")
+                path.write_bytes(data)
+                code, said = self.run_script("drawing/font.py", "check", path, path, answer=lambda line: "error refused")
+            self.assertEqual(code, 0, said)
+            self.assertRegex(said, r"refused +2 passed")
+        with self.assertRaises(cff.Bad):
+            cff.read_index(table, -5)
+        with self.assertRaises(cff.Bad):
+            cff.read_index(table, len(table) - 1)
+
+    def test_a_malformed_glyph_is_malformed_in_the_subset(self):
+        def subset(line):
+            _, path, out, *_ = line.split("\t")
+            data = pathlib.Path(path).read_bytes()
+            pathlib.Path(out).write_bytes(data)
+            pathlib.Path(out + ".map").write_text(" ".join(map(str, range(count))), encoding="utf-8")
+            return "ok"
+
+        font = load("conformance/drawing/font.py")
+        read = font.Font(self.FONT.read_bytes())
+        count = read.glyph_count
+        self.assertIn("error", [font.outline_text(read, glyph) for glyph in range(count)])
+        _, said = self.run_script("drawing/font.py", "subsets", self.FONT, answer=subset)
+        # The font's own checksums are not what a whole font's are.
+        self.assertRegex(said, rf"glyph +{3 * count} passed +0 failed")
+
+    def test_a_scene_there_is_none_of_is_named(self):
+        for arguments, why in ((["rect-nope"], "no scene 'rect-nope'"), (["--resvg", "rect-nope"], "no scene 'rect-nope'"), (["--chekc"], "--chekc")):
+            code, said = self.run_script("drawing/canvas.py", *arguments)
+            self.assertEqual(code, 2)
+            self.assertIn(why, said)
+
+    def test_an_image_of_another_size_fails(self):
+        canvas = load("conformance/drawing/canvas.py")
+        white = (255, 255, 255, 255)
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()) as said:
+            golden = pathlib.Path(directory)
+            (golden / "resvg").mkdir()
+            scene = {"name": "one", "width": 4, "height": 2, "background": white, "fills": []}
+
+            def run(*arguments, sizes=((4, 2), (4, 2)), made=(4, 2)):
+                for path, (width, height) in zip((golden / "one.png", golden / "resvg" / "one.png"), sizes):
+                    canvas.write_png(path, width, height, [white] * (width * height))
+                said.truncate(said.seek(0))
+                with (mock.patch.object(canvas, "GOLDEN", golden), mock.patch.object(canvas, "ROOT", golden), mock.patch.object(canvas, "scenes", lambda: [scene]), mock.patch.object(canvas, "text_scenes", lambda: []),
+                      mock.patch.object(canvas, "color_scenes", lambda: []), mock.patch.object(canvas, "render", lambda scene: [white] * 8),
+                      mock.patch.object(canvas, "resvg", lambda scene, scratch: (*made, [white] * (made[0] * made[1])))):
+                    return canvas.main(list(arguments)), said.getvalue()
+
+            self.assertEqual(run("--check"), (0, "one: same\n"))
+            self.assertEqual(run("--resvg", "--check")[0], 0)
+            code, text = run("--check", sizes=((2, 4), (4, 2)))
+            self.assertEqual((code, text), (1, "one: 2 by 4 with 8 pixels, where the scene is 4 by 2\n"))
+            self.assertEqual(run("--resvg", "--check", sizes=((8, 2), (4, 2)))[0], 1)
+            self.assertEqual(run("--resvg", "--check", sizes=((4, 2), (8, 2)))[0], 1)
+            code, text = run("--resvg", made=(5, 2))
+            self.assertEqual((code, text), (1, "one: resvg's render is 5 by 2, where the scene is 4 by 2\n"))
+
+
+@unittest.skipUnless(BASH, "no bash")
+class TheShellScriptsOfTools(unittest.TestCase):
+    """The shell scripts, with stand-ins for what they run."""
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = pathlib.Path(scratch.name).resolve()
+        self.tools = self.root / "tools"
+        self.tools.mkdir()
+
+    def script(self, path, text):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\n" + text, encoding="utf-8", newline="\n")
+        path.chmod(0o755)
+        return path
+
+    def run_shell(self, *command, cwd=None, given=None, **environment):
+        with_tools = str(self.tools) + os.pathsep + os.environ["PATH"]
+        left = {name: value for name, value in os.environ.items() if name not in ("SABLE", "SABLE_VERSION", "SABLE_REPOSITORY", "REQUIRE")}
+        return subprocess.run([BASH, *map(str, command)], cwd=cwd or self.root, env={**left, "PATH": with_tools, **environment}, input=given,
+                              stdin=None if given is not None else subprocess.DEVNULL, capture_output=True, encoding="utf-8", timeout=120)
+
+    # sable-executable.sh (#6031).
+
+    def helper(self, *options, cwd=None, **environment):
+        code = f'root=$1; . "$root/sable-executable.sh"; sable_executable {" ".join(options)}'
+        return self.run_shell("-c", code, "sh", pathlib.Path(HERE).as_posix(), cwd=cwd, **environment)
+
+    def test_a_relative_sable_is_made_absolute(self):
+        self.script(self.root / "bin" / "sable", "echo ran\n")
+        done = self.helper(SABLE="bin/sable")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertRegex(done.stdout, r"^(/|[A-Za-z]:).*/bin/sable\n$")
+        self.assertEqual(self.run_shell("-c", f"cd / && '{done.stdout.strip()}'").stdout, "ran\n")
+        self.script(self.tools / "sable-here", "echo ran\n")
+        self.assertRegex(self.helper(SABLE="sable-here").stdout, r"^(/|[A-Za-z]:).*/tools/sable-here\n$")
+
+    def test_a_sable_that_is_not_there_is_named_by_both(self):
+        for given in ("nosuch", "bin/nosuch"):
+            done = self.helper(SABLE=given)
+            self.assertEqual((done.returncode, done.stdout), (1, ""))
+            with mock.patch.dict(os.environ, {"SABLE": given}), self.assertRaises(SystemExit) as end:
+                compiler_tests.sable_executable.sable()
+            self.assertEqual(done.stderr.strip(), end.exception.code)
+            self.assertIn(f"SABLE is '{given}'", end.exception.code)
+        # Where it may be missing, it is where it would be.
+        self.assertRegex(self.helper("Debug", "--missing-ok", SABLE="bin/nosuch").stdout, r"^(/|[A-Za-z]:).*/bin/nosuch\n$")
+
+    def test_the_vulkan_binding_finds_a_relative_sable(self):
+        for name in ("tools/sable-executable.sh", "examples/vulkan/generate.sh"):
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(pathlib.Path(HERE).parent / name, self.root / name)
+        (self.root / "include" / "vulkan").mkdir(parents=True)
+        (self.root / "include" / "vulkan" / "vulkan_core.h").write_text("", encoding="utf-8")
+        self.script(self.root / "bin" / "sable", 'echo "$1" "$(basename "$PWD")"\n')
+        done = self.run_shell("examples/vulkan/generate.sh", SABLE="bin/sable", VULKAN_INCLUDE=(self.root / "include").as_posix())
+        self.assertEqual((done.returncode, done.stdout), (0, "bindgen vulkan\nfmt vulkan\n"), done.stderr)
+
+    # concurrency.sh (#6051).
+
+    def test_only_a_port_there_is_can_be_required(self):
+        self.script(self.root / "sable", "echo measured\n")
+        for given, arguments, why in (("golang", [], "REQUIRE names 'golang'"), ("dotnet, goo", [], "REQUIRE names 'goo'"), ("go", ["PingPong"], "REQUIRE is for the ports")):
+            done = self.run_shell(pathlib.Path(HERE, "bench", "concurrency.sh").as_posix(), *arguments, SABLE="./sable", REQUIRE=given)
+            self.assertEqual((done.returncode, done.stdout), (2, ""))
+            self.assertIn(why, done.stderr)
+        done = self.run_shell(pathlib.Path(HERE, "bench", "concurrency.sh").as_posix(), "PingPong", SABLE="./sable")
+        self.assertEqual((done.returncode, done.stdout), (0, "measured\n"), done.stderr)
+
+    # linux/test.sh (#6171, #6172): its container's script is run here, each command of it a stand-in.
+
+    def linux_tests(self, *arguments, apt="exit 0"):
+        self.script(self.tools / "docker", 'while [ "$1" != sh ]; do shift; done\nshift 2\nscript=$1\nshift\nexec sh -c "$script" "$@"\n')
+        self.script(self.tools / "apt-get", f'echo "apt-get $*" >> asked\necho "no package $3"\n{apt}\n')
+        self.script(self.tools / "python3", 'for each; do echo "[$each]"; done >> "asked"\n')
+        for name in ("mkdir", "find", "clang", "cp"):
+            self.script(self.tools / name, ":\n")
+        # The container's own folders are not here.
+        text = pathlib.Path(HERE, "linux", "test.sh").read_text(encoding="utf-8")
+        for path, here in (("cd /work", "cd ."), ("/tmp/said", "said"), ("/source/", "none/")):
+            self.assertIn(path, text)
+            text = text.replace(path, here)
+        (self.root / "asked").write_text("", encoding="utf-8")
+        script = self.script(self.root / "linux" / "test.sh", text)
+        done = self.run_shell(script.as_posix(), *arguments)
+        return done, (self.root / "asked").read_text(encoding="utf-8").splitlines()
+
+    def test_the_containers_tests_get_each_argument_as_it_was_written(self):
+        given = ["--filter", "a b", "arc-tests.sb::(x)", "it's $HOME; \"q\" *", ""]
+        done, asked = self.linux_tests(*given)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        start = asked.index("[tools/compiler-tests.py]")
+        self.assertEqual(asked[start:start + 3 + len(given)], ["[tools/compiler-tests.py]", "[--sable]", "[/work/target/stages/stage1/sable]", *(f"[{each}]" for each in given)])
+        done, asked = self.linux_tests()
+        start = asked.index("[tools/compiler-tests.py]")
+        self.assertEqual(asked[start + 3:start + 5], ["[-I]", "[tools/library-tests.py]"])
+
+    def test_the_container_has_what_cis_linux_job_tests_with(self):
+        _, asked = self.linux_tests()
+        installed = next(line for line in asked if line.startswith("apt-get install")).split()
+        workflow = pathlib.Path(HERE).parent.joinpath(".github", "workflows", "ci.yml").read_text(encoding="utf-8")
+        wanted, = re.findall(r"apt-get install -y -qq (clang.*\bgdb\b.*)", workflow)
+        self.assertLessEqual({*wanted.split(), "git"}, set(installed))
+        done, _ = self.linux_tests(apt='[ "$1" = update ] || exit 100')
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("no package -qq\ntest.sh: \"apt-get install", done.stderr)
+
+    # android/apk.sh (#6049, #6050).
+
+    def app(self, source, log):
+        """apk.sh with a stand-in of the SDK, whose device's log is `log`: what it did, and the manifest."""
+        sdk, out = self.root / "sdk", self.root / "out"
+        shutil.rmtree(out, ignore_errors=True)
+        out.mkdir()
+        (out / "debug.keystore").write_text("", encoding="utf-8")
+        (out / "stage").mkdir()
+        (self.root / "log").write_text(log, encoding="utf-8", newline="\n")
+        host = self.run_shell("-c", "echo $(uname -s | tr A-Z a-z)-x86_64").stdout.strip()
+        self.script(sdk / "ndk" / "1" / "toolchains" / "llvm" / "prebuilt" / host / "bin" / "clang", ":\n")
+        for name in ("aapt2", "zipalign", "apksigner"):
+            self.script(sdk / "build-tools" / "1" / name, ":\n")
+        (sdk / "platforms" / "android-35").mkdir(parents=True, exist_ok=True)
+        self.script(self.tools / "zip", ":\n")
+        self.script(self.tools / "sleep", ":\n")
+        self.script(self.root / "sable", ":\n")
+        # The tag asked for is the last argument, `<tag>:I`.
+        self.script(sdk / "platform-tools" / "adb", f"""
+case "$*" in
+    "logcat -d -s "*) tag=${{4%:I}}; grep " I $tag *: " '{(self.root / "log").as_posix()}' || true ;;
+    "shell getprop ro.product.cpu.abi") echo x86_64 ;;
+    "shell getprop ro.build.version.sdk") echo 35 ;;
+esac
+""")
+        done = self.run_shell(pathlib.Path(HERE, "android", "apk.sh").as_posix(), source, out.as_posix(), ANDROID_HOME=sdk.as_posix(), ANDROID_NDK_HOME="", SABLE="./sable")
+        manifest = (out / "AndroidManifest.xml")
+        return done, manifest.read_text(encoding="utf-8") if manifest.exists() else ""
+
+    def test_an_apps_status_is_not_what_it_prints(self):
+        printed = "01-01 12:00:00.000  10  11 I sable   : exit status 3\n01-01 12:00:00.001  10  11 I sable   : the last line\n"
+        done, manifest = self.app("hello.sb", printed + "01-01 12:00:00.002  10  12 I sable.exit: 7\n")
+        self.assertEqual(done.returncode, 7, done.stderr)
+        self.assertTrue(done.stdout.endswith("hello.apk\nexit status 3\nthe last line\n"), done.stdout)
+        self.assertIn('package="dev.sable.hello"', manifest)
+        done, _ = self.app("hello.sb", printed)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("dev.sable.hello did not finish", done.stderr)
+
+    def test_an_apps_package_is_a_name_android_takes(self):
+        for source, name in (("examples/01-hello.sb", "app_01_hello"), ("Hello.sb", "hello"), ("_x.sb", "app__x"), ("a.b.sb", "a_b")):
+            done, manifest = self.app(source, "01-01 12:00:00.002  10  12 I sable.exit: 0\n")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn(f'package="dev.sable.{name}"', manifest)
+            self.assertRegex(name, r"^[a-z][a-z0-9_]*$")
+
+    # release/install.sh (#6089, #6092, #6093).
+
+    INSTALL = pathlib.Path(HERE, "release", "install.sh")
+
+    def install(self, *arguments, text=None, **environment):
+        self.script(self.tools / "uname", "case $1 in -s) echo Linux ;; *) echo x86_64 ;; esac\n")
+        command = ["-s", "--", *arguments] if text is not None else [self.INSTALL.as_posix(), *arguments]
+        return self.run_shell(*command, given=text, **{"SABLE_HOME": (self.root / "home").as_posix(), **environment})
+
+    def archive(self, version):
+        name = f"sable-{version}-linux-x64"
+        with tarfile.open(self.root / f"{name}.tar.gz", "w:gz") as tar:
+            content = f"#!/bin/sh\necho sable {version}\n".encode()
+            entry = tarfile.TarInfo(f"{name}/sable")
+            entry.size, entry.mode = len(content), 0o755
+            tar.addfile(entry, io.BytesIO(content))
+        return f"{name}.tar.gz"
+
+    def test_a_directory_with_no_sable_is_replaced(self):
+        toolchain = self.root / "home" / "toolchains" / "1.0.0"
+        (toolchain / "cache").mkdir(parents=True)
+        done = self.install("--archive", self.archive("1.0.0"), "--no-link")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual([path.name for path in toolchain.iterdir()], ["sable"])
+        self.assertEqual([path.name for path in toolchain.parent.iterdir()], ["1.0.0"])
+        self.assertIn("already installed", self.install("--archive", self.archive("1.0.0"), "--no-link").stderr)
+        done = self.install("--archive", self.archive(".."), "--no-link")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("'..' is no version", done.stderr)
+        self.assertTrue((toolchain / "sable").exists())
+
+    def test_a_version_is_named_with_a_v_or_without(self):
+        self.script(self.tools / "curl", 'for last; do :; done; echo "asked $last" >&2; echo "404 $last"; exit 22\n')
+        for arguments, environment in ((["--version", "v1.0.0"], {}), (["--version", "1.0.0"], {}), ([], {"SABLE_VERSION": "v1.0.0"}), ([], {"SABLE_VERSION": "1.0.0"})):
+            done = self.install(*arguments, "--no-link", **environment)
+            self.assertEqual(done.returncode, 1)
+            self.assertIn("no sable-1.0.0-linux-x64.tar.gz in release v1.0.0 of Rikarin/Sable", done.stderr)
+
+    def test_through_a_pipe_it_is_all_there_or_does_nothing(self):
+        text = self.INSTALL.read_text(encoding="utf-8")
+        help = self.install("--help")
+        self.assertEqual((help.returncode, help.stderr), (0, ""))
+        for name in ("SABLE_HOME", "SABLE_VERSION", "SABLE_REPOSITORY", "--archive"):
+            self.assertRegex(help.stdout, rf"(?m)^    {name} ")
+        self.assertEqual(self.install("--help", text=text).stdout, help.stdout)
+        # Each line it may be cut after: nothing is run, or the shell says it is cut.
+        archive = self.archive("1.0.0")
+        lines = text.splitlines(keepends=True)
+        self.assertEqual(lines[-1], 'main "$@"\n')
+        for cut in (len(lines) - 1, len(lines) - 2, len(lines) - 40, len(lines) // 2):
+            self.install("--archive", archive, "--no-link", text="".join(lines[:cut]))
+            self.assertFalse((self.root / "home").exists(), cut)
+        self.assertEqual(self.install("--archive", archive, "--no-link", text=text).returncode, 0)
+        self.assertTrue((self.root / "home" / "toolchains" / "1.0.0" / "sable").exists())
+
+
+@unittest.skipUnless(os.name == "nt" and os.environ.get("PROCESSOR_ARCHITECTURE") == "AMD64", "install.ps1 is for Windows on x64")
+class TheWindowsInstallScript(unittest.TestCase):
+    def test_a_directory_with_no_sable_is_replaced(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            (root / "home" / "toolchains" / "3.0.0" / "cache").mkdir(parents=True)
+            with tarfile.open(root / "sable-3.0.0-win-x64.tar.gz", "w:gz") as tar:
+                entry = tarfile.TarInfo("sable-3.0.0-win-x64/sable.exe")
+                entry.size = 1
+                tar.addfile(entry, io.BytesIO(b"x"))
+            done = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", os.path.join(HERE, "release", "install.ps1"), "-Archive", str(root / "sable-3.0.0-win-x64.tar.gz"), "-NoLink"],
+                                  env={**os.environ, "SABLE_HOME": str(root / "home")}, stdin=subprocess.DEVNULL, capture_output=True, timeout=300)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual([str(path.relative_to(root / "home")) for path in (root / "home").rglob("*") if path.is_file()], [os.path.join("toolchains", "3.0.0", "sable.exe")])
+
+
+class TheIssuesACommitNames(unittest.TestCase):
+    """#6091: what release/notes.py reads of a commit's message."""
+
+    def test_each_is_read(self):
+        issues_of = load("release/notes.py").issues_of
+        for message, fixes, parts in (
+            ("Fixes #1, #2 and #3", ["#1", "#2", "#3"], []), ("Fixes #1, #2, and #3", ["#1", "#2", "#3"], []), ("Fixes: #4", ["#4"], []),
+            ("Part of: #5, and #6.\nFixes #7\nFixes #8", ["#7", "#8"], ["#5", "#6"]), ("Fixes the case of #9", [], []), ("Fixes #1 and the rest, #2", ["#1"], []),
+        ):
+            self.assertEqual(issues_of(message), (fixes, parts), message)
+
+
+class TheTagsOfAReleasesImage(unittest.TestCase):
+    """#6276: `latest` is the highest version released, whenever it was tagged."""
+
+    def test_an_older_line_leaves_latest_as_it_is(self):
+        tags = load("release/image_tags.py").tags
+        released = ["v0.25.0", "v0.24.1", "v0.9.3", "v1.0.0-rc.1", "nightly"]
+        for version, latest in (("0.24.1", False), ("0.25.0", True), ("0.25.1", True), ("0.100.0", True), ("0.9.3", False), ("1.0.0-rc.1", False), ("1.0.0", True)):
+            self.assertEqual(tags("ghcr.io/o/sable", version, released), [f"ghcr.io/o/sable:{version}", *(["ghcr.io/o/sable:latest"] if latest else [])])
+        self.assertEqual(tags("i", "0.1.0", []), ["i:0.1.0", "i:latest"])
+
+    def test_the_image_waits_for_the_release(self):
+        workflow = pathlib.Path(HERE).parent.joinpath(".github", "workflows", "release.yml").read_text(encoding="utf-8")
+        job = re.search(r"(?ms)^  image:\n.*?(?=^  \S|\Z)", workflow)[0]
+        needs = re.search(r"needs: \[(.*)\]", job)[1].split(", ")
+        self.assertIn("publish", needs)
+        self.assertNotIn(":latest\n", job)
+
+
+class AGeneratedWorkspace(unittest.TestCase):
+    """#6113, #6114: incremental/genworkspace.py."""
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = pathlib.Path(scratch.name)
+        self.script = load("incremental/genworkspace.py")
+
+    def files(self, name, *options):
+        self.script.main([str(self.root / name), *options])
+        return {path.relative_to(self.root / name).as_posix(): path.read_bytes() for path in (self.root / name).rglob("*") if path.is_file()}
+
+    def refused(self, *arguments):
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said), self.assertRaises(SystemExit) as end:
+            self.script.main([str(argument) for argument in arguments])
+        self.assertEqual(end.exception.code, 2)
+        return said.getvalue()
+
+    def test_the_same_options_give_the_same_workspace(self):
+        (self.root / "b").mkdir()
+        made = self.files("a", "--packages", "3", "--units", "2")
+        self.assertEqual(made, self.files("b", "--packages", "3", "--units", "2"))
+        self.assertIn("is not empty", self.refused(self.root / "a", "--packages", "3", "--units", "1"))
+        self.assertEqual(made, {path.relative_to(self.root / "a").as_posix(): path.read_bytes() for path in (self.root / "a").rglob("*") if path.is_file()})
+
+    def test_a_count_that_makes_no_sense_is_refused(self):
+        for option, least in (("--packages", 1), ("--units", 1), ("--files", 1), ("--deps", 0)):
+            for value in (str(least - 1), "x"):
+                self.assertIn(f"is not a count of {least} or more", self.refused(self.root / "c", f"{option}={value}"))
+        self.assertFalse((self.root / "c").exists())
+
+    def test_no_dependencies_are_none(self):
+        manifests = [text for name, text in self.files("d", "--packages", "3", "--units", "1", "--deps", "0").items() if re.fullmatch(r"pkg\d/package\.sb", name)]
+        self.assertEqual(len(manifests), 3)
+        for text in manifests:
+            self.assertIn(b"dependencies: []", text)
+        self.assertIn(b'"../pkg1"', self.files("e", "--packages", "3", "--units", "1", "--deps", "1")["pkg2/package.sb"])
+
+
+class TheCheckOfAPort(unittest.TestCase):
+    def test_its_escapes_are_undone_in_one_pass(self):
+        # As support/dotnet/Program.cs writes it (#6053).
+        for text in ("a\\nb", "a\nb\tc", "\\", "\\\\t\t", "C:\\new\\table\n"):
+            written = text.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t")
+            self.assertEqual(compare.unescaped(written), text)
+
+
+@unittest.skipUnless(os.name == "posix" and shutil.which(os.environ.get("CC", "cc")), "no C compiler, or no posix_spawn")
+class TheTimeAProgramTakesToStart(unittest.TestCase):
+    """#6095: startup/spawn.c timed a program that fails."""
+
+    def test_one_that_fails_is_not_timed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            spawn = os.path.join(directory, "spawn")
+            subprocess.run([os.environ.get("CC", "cc"), "-Wall", "-Wextra", "-Werror", os.path.join(HERE, "startup", "spawn.c"), "-o", spawn], check=True)
+            for name, text in (("three", "exit 3"), ("killed", "kill -9 $$")):
+                with open(os.path.join(directory, name), "w", encoding="utf-8") as file:
+                    file.write(f"#!/bin/sh\n{text}\n")
+                os.chmod(file.name, 0o755)
+            for program, why in (("three", "exited with 3 in run 1"), ("killed", "was ended by signal 9"), ("none", "No such file")):
+                done = subprocess.run([spawn, os.path.join(directory, program)], capture_output=True, encoding="utf-8", timeout=120)
+                self.assertEqual((done.returncode, done.stdout), (1, ""))
+                self.assertIn(why, done.stderr)
+            done = subprocess.run([spawn, shutil.which("true")], capture_output=True, encoding="utf-8", timeout=120)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("median", done.stdout)
 
 
 if __name__ == "__main__":

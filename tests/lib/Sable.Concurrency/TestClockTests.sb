@@ -377,3 +377,36 @@ fn bodiesAreMeasuredOnTheClock() async {
     await clock.advance(by: .hours(2))
     assertEqual(await job.value, .hours(1))
 }
+
+// Many sleepers, begun in no order of their deadlines, many of one deadline,
+// and some canceled from among the others (#4683): each wakes in its turn, at
+// its time.
+@test
+fn manySleepersWakeInTheOrderOfTheirDeadlines() async {
+    let clock = TestClock()
+    let woken = Mutex<(Int, Int)[]>([])
+    var sleepers: Task<Void>[] = []
+    for i in 0..<600 {
+        let after = (i * 7919) % 101 + 1
+        sleepers.append(Task.spawn {
+            if (try? await clock.sleep(until: Instant.origin + Duration.seconds(after))) != none {
+                woken.withLock { $0.append((after, i)) }
+            }
+        })
+
+        // In this order asleep, as those of one deadline wake.
+        try! await clock.waitForSleepers(i + 1)
+    }
+
+    for i in 0..<600 where i % 3 == 1 {
+        sleepers[i].cancel()
+        await sleepers[i].value
+    }
+
+    await clock.advance(by: .seconds(50))
+    assertEqual(woken.withLock { $0.count }, (0..<600).count { $0 % 3 != 1 && ($0 * 7919) % 101 < 50 })
+    await clock.advance(by: .seconds(51))
+    let expected = (0..<600).filter { $0 % 3 != 1 }.map { (($0 * 7919) % 101 + 1, $0) }.toArray().sorted(by: { $0.0 < $1.0 || $0.0 == $1.0 && $0.1 < $1.1 })
+    let seen = woken.withLock { $0 }
+    assertEqual(seen.map { $0.1 }.toArray(), expected.map { $0.1 }.toArray())
+}

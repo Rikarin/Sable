@@ -28,8 +28,8 @@ prints what metadata it loaded. Its options:
 | `--listen <address:port>` | Where to listen instead, `0.0.0.0:3000` for another machine. |
 | `--metadata <path>` | A metadata statement's JSON file, or a directory whose `.json` files (and those under it) are each one. Repeatable. |
 | `--mds <url or file>` | A Metadata Service BLOB, fetched (with the revocation lists its certificates name) or read. Repeatable. |
-| `--mds-root <file>` | The Metadata Service's root certificate, PEM or DER; needed with `--mds`. |
-| `--tls-certificate <pem>`, `--tls-key <pem>` | Serve HTTPS, for an `https://` origin. |
+| `--mds-root <file>` | The Metadata Service's root certificate, PEM or DER; needed with `--mds`, and refused without. |
+| `--tls-certificate <pem>`, `--tls-key <pem>` | Serve HTTPS, for an `https://` origin: both, or neither. An `https://` origin without them wants `--listen`, where the proxy that does its TLS reaches the server. |
 
 Without `--metadata` or `--mds` attestations are checked, but not held to
 any statement: the Metadata tests then fail where they expect a refusal.

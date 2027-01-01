@@ -378,3 +378,45 @@ fn aStreamsHandlerOrBehaviorThatIsNotSendableIsNoSingleton() {
         }
     }
 }
+
+// #5872: one that cannot be made counts as one that threw.
+fn publishWithOneNotMade(_ trace: Trace, _ publishing: PublishStrategy, boxed: Bool) async throws -> String {
+    var services = services(trace, publishing: publishing)
+    services.addNoting("a")
+    services.addNotificationHandler(Noting.self) { _scope in
+        throw Refused.Once
+    }
+
+    services.addNoting("b", failure: .Twice)
+    services.addNotificationHandler(Auditing.self)
+    let provider = try services.build()
+    return try await provider.withAsyncScope { scope in
+        let mediator = try scope.resolve(Mediator.self)
+        let held: any Notification = Shipped(order: 5)
+        let error = await expectThrows(ServiceError.self) {
+            if boxed {
+                try await mediator.publish(held)
+            } else {
+                try await mediator.publish(Shipped(order: 5))
+            }
+        }
+
+        return error?.description() ?? "none"
+    }
+}
+
+@test(arguments: [false, true])
+fn oneByOneAHandlerThatCannotBeMadeStopsTheRest(_ boxed: Bool) async throws {
+    let trace = Trace()
+    let said = try await publishWithOneNotMade(trace, .Sequential, boxed: boxed)
+    expect(said.contains("could not be made"), said)
+    expect(trace.all == ["a 5"])
+}
+
+@test(arguments: [false, true])
+fn allAtOnceAHandlerThatCannotBeMadeStopsNoOther(_ boxed: Bool) async throws {
+    let trace = Trace()
+    let said = try await publishWithOneNotMade(trace, .Concurrent, boxed: boxed)
+    expect(said.contains("could not be made"), said)
+    expect(trace.all.sorted() == ["a 5", "audit 5", "b 5"])
+}

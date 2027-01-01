@@ -609,7 +609,7 @@ function program(exports = {}) {
             },
             ...exports,
         },
-    }, { flush: () => written.push("flushed") });
+    }, { flush: () => written.push("flushed"), end() {} });
     return { made, settled, written };
 }
 
@@ -660,6 +660,21 @@ const calling = call => {
     } });
     within.made.main();
     console.log("run within main:", await ended(within.made));
+}
+
+// 'idle' is for the tasks 'main' left, an exit of one of them too.
+{
+    let waiting = 1;
+    const { made } = program({ main: () => 7, sable_run: () => waiting });
+    const idle = () => Promise.race([made.idle.then(status => `idle with ${status}`), turn().then(() => "not idle")]);
+    made.main();
+    console.log("a task waits:", await ended(made), await idle());
+    waiting = 0;
+    made.run();
+    console.log("none does:", await idle());
+    const exiting = program({ main: () => 7, sable_run: () => { throw new Exit(4); } });
+    exiting.made.main();
+    console.log("one exits:", await ended(exiting.made), await exiting.made.idle);
 }
 
 // An exit and a trap in an export, and what is called after.
@@ -809,3 +824,87 @@ export default program => ({
         },
     },
 });
+//=== the-runner-writes-the-bytes-and-ends-with-the-program-whatever-the-page-has-open
+//@ steps
+//@ requires: node
+// The runner alone (runtime/browser/run.mjs), over a module made here of a
+// 'main' that calls the page, writes bytes and returns, or exits: its output
+// is every byte as it was written (#2040), and its process ends though the
+// page keeps a timer for ever (#2039). To a page that wants text, what is left
+// of a character as the program ends is U+FFFD.
+$ node runner.mjs {root}
+//--- keeps.mjs
+export default { env: { start() { setInterval(() => {}, 1000); } } };
+//--- runner.mjs
+import { spawnSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const leb = n => n < 128 ? [n] : [n % 128 + 128, ...leb(Math.floor(n / 128))];
+const text = s => [...leb(s.length), ...Buffer.from(s)];
+const section = (id, items) => {
+    const all = [...leb(items.length), ...items.flat()];
+    return [id, ...leb(all.length), ...all];
+};
+const i32 = n => [0x41, n];
+const call = n => [0x10, n];
+
+// 'main' calls env.start and writes 'bytes' at once, then exits with 5 if 'exits', and returns 3.
+function made(bytes, exits) {
+    const main = [0, ...call(0), ...i32(1), ...i32(0), ...i32(1), ...i32(8), ...call(1), 0x1a, ...(exits ? [...i32(5), ...call(2)] : []), ...i32(3), 0x0b];
+    const data = [16, 0, 0, 0, bytes.length % 256, bytes.length >> 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, ...bytes];
+    return new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+        ...section(1, [[0x60, 0, 0], [0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f], [0x60, 0, 1, 0x7f], [0x60, 1, 0x7f, 0]]),
+        ...section(2, [[...text("env"), ...text("start"), 0, 0], [...text("wasi_snapshot_preview1"), ...text("fd_write"), 0, 1],
+            [...text("wasi_snapshot_preview1"), ...text("proc_exit"), 0, 3], [...text("env"), ...text("sable_run"), 0, 2]]),
+        ...section(3, [[0], [2]]),
+        ...section(5, [[0, 1]]),
+        ...section(7, [[...text("memory"), 2, 0], [...text("_initialize"), 0, 4], [...text("main"), 0, 5], [...text("sable_run"), 0, 3]]),
+        ...section(10, [[2, 0, 0x0b], [...leb(main.length), ...main]]),
+        ...section(11, [[0, ...i32(0), 0x0b, ...leb(data.length), ...data]]),
+    ]);
+}
+
+// 'sable_run' is the page's here, and says that no task is left.
+writeFileSync("none.mjs", "export default { env: { sable_run: () => 0 } };\n");
+const every = Array.from({ length: 256 }, (_, i) => i);
+for (const [name, bytes, exits] of [["returns", every, false], ["exits", every, true], ["long", Array(60000).fill(0xe2), false]]) {
+    writeFileSync("program.wasm", made(bytes, exits));
+    const ran = spawnSync(process.execPath, [`${process.argv[2]}/runtime/browser/run.mjs`, "--imports", "none.mjs", "--imports", "keeps.mjs", "program.wasm"], { timeout: 60000 });
+    console.log(`${name}: ${ran.stdout.length} bytes, ${Buffer.from(bytes).equals(ran.stdout) ? "as written" : ran.stdout.toString("hex").slice(0, 80)}, ${ran.signal ?? ran.status}${ran.stderr}`);
+}
+
+const { load } = await import(pathToFileURL(`${process.argv[2]}/runtime/browser/sable.mjs`).href);
+const shown = [];
+const program = await load(new WebAssembly.Module(made([0x61, 0xe2, 0x82], false)), { imports: { env: { start() {}, sable_run: () => 0 } }, stdout: given => shown.push(given) });
+program.main();
+console.log(JSON.stringify(shown.join("")), await program.idle);
+//=== a-program-writes-any-bytes-and-ends-though-the-page-keeps-a-timer
+//@ steps
+//@ requires: node env:SABLE_WASI_TESTS
+// The same of a program: every byte there is (#2040), written by a task main
+// leaves, which the page's timer does not keep from being the last (#2039).
+sable build bytes.sb --target wasm32-browser -o program.wasm | -
+$ node check.mjs {root}
+//--- bytes.sb
+module Main
+
+import Sable.IO
+
+fn main() -> Int {
+    _ = Task.spawn {
+        _ = try? await JavaScript.call("page.start")
+        let every = (0..<256).map { U8($0) }
+        try? Console.standardOutput.write(every)
+    }
+    return 3
+}
+//--- page.mjs
+export default { page: { start: () => { setInterval(() => {}, 1000); return Promise.resolve(); } } };
+//--- check.mjs
+import { spawnSync } from "node:child_process";
+
+const ran = spawnSync(process.execPath, [`${process.argv[2]}/runtime/browser/run.mjs`, "--imports", "page.mjs", "program.wasm"], { timeout: 60000 });
+const every = Buffer.from(Array.from({ length: 256 }, (_, i) => i));
+console.log(`${every.equals(ran.stdout) ? "every byte" : ran.stdout.toString("hex")} ${ran.signal ?? ran.status}${ran.stderr}`);

@@ -592,7 +592,9 @@ public fn mode<T: Measurable>(_ values: T[:]) -> T[] {
 /// the greatest of them, or over the range given. NaN, infinities and
 /// values outside the range are not counted. A run of equal values has a
 /// range of width 1 around it, as NumPy makes it, or, where the values are
-/// so large that such bins would have no width, one just wide enough.
+/// so large that such bins would have no width, one just wide enough; and so
+/// have values so close together that there are fewer floats between them
+/// than bins. Every bin has a width.
 ///
 /// ```sable
 /// let h = histogram([1.0, 2.0, 2.0, 3.0, 4.0], bins: 3)
@@ -625,7 +627,8 @@ public fn histogram<T: Measurable>(_ values: T[:], bins: Int) -> Histogram {
 
 /// The values counted into 'bins' bins of equal width over the range, whose
 /// ends are finite. NaN, infinities and values outside the range are not
-/// counted.
+/// counted. A range too narrow for so many bins is made wider, as that of
+/// equal values is.
 public fn histogram<T: Measurable>(_ values: T[:], bins: Int, range: ClosedRange<F64>) -> Histogram {
     return counted(values, bins, range.lowerBound, range.upperBound)
 }
@@ -635,30 +638,20 @@ fn counted<T: Measurable>(_ values: T[:], _ bins: Int, _ from: F64, _ to: F64) -
     precondition(from.isFinite && to.isFinite, "a histogram over the range \(from)...\(to), which is not finite")
     var low = from
     var high = to
-    if low == high {
+    var edges = edgesOf(bins, low, high)
+    if (0..<bins).contains(where: { edges[$0] >= edges[$0 + 1] }) {
         // Half a unit each way, or as far as gives each bin four of the
         // values an F64 can be there.
-        let step = 2.0 * F64(bins) * low.ulp
+        let step = 2.0 * F64(bins) * low.abs().maximum(high.abs()).ulp
         let half = step > 0.5 ? step : 0.5
         low = (low - half).isFinite ? low - half : -F64.greatestFiniteMagnitude
         high = (high + half).isFinite ? high + half : .greatestFiniteMagnitude
+        edges = edgesOf(bins, low, high)
     }
 
-    // Halved where the width is more than an F64 holds.
-    let scale = (high - low).isFinite ? 1.0 : 0.5
-    let start = low * scale
-    let width = high * scale - start
-
-    var edges: F64[] = []
-    var i = 0
-    while i <= bins {
-        // Each edge from the ends, so the last is the range's end exactly.
-        edges.append(i == bins ? high : (start + width * (F64(i) / F64(bins))) / scale)
-        i += 1
-    }
-
+    let (start, width, scale) = measuredRange(low, high)
     var counts: Int[] = []
-    i = 0
+    var i = 0
     while i < bins {
         counts.append(0)
         i += 1
@@ -672,10 +665,12 @@ fn counted<T: Measurable>(_ values: T[:], _ bins: Int, _ from: F64, _ to: F64) -
 
         var bin = Int(((x * scale - start) / width * F64(bins)).rounded(.Down))
         bin = bin >= bins ? bins - 1 : bin
-        // Rounding may put a value on an edge into the next bin or the last.
-        if bin > 0 && x < edges[bin] {
+        // Rounding may put a value near an edge into the next bin or the last.
+        while bin > 0 && x < edges[bin] {
             bin -= 1
-        } else if bin < bins - 1 && x >= edges[bin + 1] {
+        }
+
+        while bin < bins - 1 && x >= edges[bin + 1] {
             bin += 1
         }
 
@@ -683,4 +678,26 @@ fn counted<T: Measurable>(_ values: T[:], _ bins: Int, _ from: F64, _ to: F64) -
     }
 
     return Histogram { edges: edges, counts: counts }
+}
+
+// The range's start and its width, both times the scale: a half where the
+// width is more than an F64 holds, else 1.
+fn measuredRange(_ low: F64, _ high: F64) -> (start: F64, width: F64, scale: F64) {
+    let scale = (high - low).isFinite ? 1.0 : 0.5
+    return (start: low * scale, width: high * scale - low * scale, scale: scale)
+}
+
+// The edges of bins of equal width over the range: some are the same where
+// there are fewer floats in it than bins.
+fn edgesOf(_ bins: Int, _ low: F64, _ high: F64) -> F64[] {
+    let (start, width, scale) = measuredRange(low, high)
+    var edges: F64[] = []
+    edges.reserveCapacity(bins + 1)
+    for i in 0..<bins {
+        // Each edge from the ends, so the last is the range's end exactly.
+        edges.append((start + width * (F64(i) / F64(bins))) / scale)
+    }
+
+    edges.append(high)
+    return edges
 }

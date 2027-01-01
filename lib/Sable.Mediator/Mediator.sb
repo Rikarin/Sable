@@ -137,9 +137,13 @@ public final class Mediator {
                 }
             }
             case .Concurrent => {
-                var handlers: BoundHandler<N>[] = []
+                var handlers: Outcome<BoundHandler<N>, any Error>[] = []
                 for handling in handlings {
-                    handlers.append(try scope.give(NotificationHandling<N>.self, handling).bind(scope))
+                    do {
+                        handlers.append(.Ok(try scope.give(NotificationHandling<N>.self, handling).bind(scope)))
+                    } catch {
+                        handlers.append(.Err(error))
+                    }
                 }
 
                 try await Mediator.all(handlers, notification)
@@ -161,9 +165,13 @@ public final class Mediator {
                 }
             }
             case .Concurrent => {
-                var handlers: BoundHandler<any Notification>[] = []
+                var handlers: Outcome<BoundHandler<any Notification>, any Error>[] = []
                 for handling in handlings {
-                    handlers.append(try handling.bind(scope))
+                    do {
+                        handlers.append(.Ok(try handling.bind(scope)))
+                    } catch {
+                        handlers.append(.Err(error))
+                    }
                 }
 
                 try await Mediator.all(handlers, notification)
@@ -172,10 +180,16 @@ public final class Mediator {
     }
 
     // Each handler in a task of its own; the first error, in their order,
-    // once all have finished.
-    static async fn all<N: Notification>(_ handlers: BoundHandler<N>[], _ notification: N) throws {
+    // once all have finished. One that could not be made threw that.
+    static async fn all<N: Notification>(_ handlers: Outcome<BoundHandler<N>, any Error>[], _ notification: N) throws {
         let failed = await withTaskGroup(of: HandlerOutcome.self) { group in
-            for (index, each) in handlers.enumerated() {
+            var first: HandlerOutcome? = none
+            for (index, made) in handlers.enumerated() {
+                guard let each = made.ok else {
+                    first = first ?? HandlerOutcome { index: index, error: made.error }
+                    continue
+                }
+
                 group.spawn {
                     do {
                         try await each.call(notification)
@@ -186,7 +200,6 @@ public final class Mediator {
                 }
             }
 
-            var first: HandlerOutcome? = none
             for await outcome in group {
                 if outcome.error != none && (first == none || outcome.index < first!.index) {
                     first = outcome

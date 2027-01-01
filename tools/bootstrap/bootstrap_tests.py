@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
 """Tests of bootstrap.py: its comparison of two programs, which differences
 in the branch islands of Apple's linker are none (islands_alone, #1133); and
-fetch-llvm's pin, names, destination and unpacking (#926), with no network.
+fetch-llvm's pin, names, destination and unpacking (#926), two fetches at once
+(#6038) and a download cut short (#6037), from loopback alone.
 
     python -I tools/bootstrap/bootstrap_tests.py
 """
 
+import contextlib
+import hashlib
+import http.server
 import importlib.util
 import io
 import os
 import struct
 import tarfile
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -201,6 +206,141 @@ class FetchLlvm(unittest.TestCase):
                 file.write("0" * 64 + "\n")
             with self.assertRaisesRegex(AssertionError, "downloaded"):
                 bootstrap.fetch_llvm(directory)
+
+
+class TwoFetchesAtOnce(unittest.TestCase):
+    """#6038: the slower of two fetches replaced what the other had put there,
+    with a compiler running from it."""
+
+    def twice(self, fetch, name, entries):
+        """Fetches where another fetch finishes while this one downloads."""
+        with tempfile.TemporaryDirectory() as directory:
+            pin = os.path.join(directory, "release.txt")
+            with open(pin, "w", encoding="utf-8") as file:
+                file.write(f"version 1\nsha256 {'a' * 64} {name}\n")
+            into, asked = os.path.join(directory, "into"), []
+
+            def downloads(base, archive, temporary, expected, pinned_in):
+                asked.append(archive)
+                content = b"first"
+                if len(asked) == 1:
+                    there.append(fetch(into, pin))
+                    # As a running compiler has it.
+                    opened.enter_context(open(there[0], "rb"))
+                    content = b"late"
+                tarball(os.path.join(temporary, archive), [(path, content if data is ... else data) for path, data in entries])
+
+            there = []
+            with contextlib.ExitStack() as opened, mock.patch.object(bootstrap, "rid", lambda what="sable": "linux-x64"), \
+                    mock.patch.object(bootstrap, "check_downloads", downloads), mock.patch.object(bootstrap, "say"):
+                self.assertEqual(fetch(into, pin), there[0])
+                with open(there[0], "rb") as file:
+                    self.assertEqual(file.read(), b"first")
+            with open(os.path.join(os.path.dirname(there[0]), ".checked"), encoding="utf-8") as file:
+                self.assertEqual(file.read(), "a" * 64 + "\n")
+            # And is there for the next, which downloads nothing.
+            with mock.patch.object(bootstrap, "rid", lambda what="sable": "linux-x64"), mock.patch.object(bootstrap, "say"), \
+                    mock.patch.object(bootstrap, "check_downloads", side_effect=AssertionError("downloaded")):
+                fetch(into, pin)
+
+    def test_the_library_of_the_first_stays(self):
+        self.twice(bootstrap.fetch_llvm, "sable-llvm-1-linux-x64.tar.xz",
+                   [(f"sable-llvm-1-linux-x64/{bootstrap.llvm_library()}", ...), ("sable-llvm-1-linux-x64/licenses/LLVM.txt", b"license")])
+
+    def test_the_compiler_of_the_first_stays(self):
+        self.twice(bootstrap.fetch, "sable-1-linux-x64.tar.gz", [(f"sable-1-linux-x64/sable{bootstrap.EXE}", ...)])
+
+    def test_a_library_that_cannot_be_replaced_stays_as_it_was(self):
+        library, replace = bootstrap.llvm_library(), os.replace
+
+        def refused(source, target):
+            if os.path.basename(target) == library:
+                raise PermissionError("in use")
+            replace(source, target)
+
+        with tempfile.TemporaryDirectory() as directory:
+            unpacked, into = os.path.join(directory, "unpacked"), os.path.join(directory, "into")
+            for path, content in ((os.path.join(unpacked, library), "new"), (os.path.join(into, library), "old"), (os.path.join(into, ".checked"), "old sum\n")):
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8", newline="\n") as file:
+                    file.write(content)
+            with mock.patch.object(os, "replace", refused), self.assertRaises(PermissionError):
+                bootstrap.install_llvm(unpacked, into, "a.tar.xz")
+            self.assertEqual(sorted(os.listdir(into)), sorted([library, ".checked"]))
+            for name, content in ((library, "old"), (".checked", "old sum\n")):
+                with open(os.path.join(into, name), encoding="utf-8") as file:
+                    self.assertEqual(file.read(), content)
+
+
+class ADownloadCutShort(unittest.TestCase):
+    """#6037: what came of a download that ended early was taken for the whole."""
+
+    WHOLE = bytes(range(256)) * 400
+
+    @contextlib.contextmanager
+    def server(self, answers):
+        """A server of the answers, one a request, the last again and again:
+        each how it is sent ("length" or "chunked") and how much of it."""
+        asked = []
+        whole = self.WHOLE
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                how, count = answers[min(len(asked), len(answers) - 1)]
+                asked.append(self.path)
+                self.send_response(200)
+                if how == "chunked":
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    self.wfile.write(b"%x\r\n" % len(whole) + whole[:count] + (b"\r\n0\r\n\r\n" if count == len(whole) else b""))
+                else:
+                    self.send_header("Content-Length", str(len(whole)))
+                    self.end_headers()
+                    self.wfile.write(whole[:count])
+                self.close_connection = True
+
+            def log_message(self, *_):
+                pass
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                yield f"http://127.0.0.1:{server.server_address[1]}/file", asked
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_it_is_tried_again(self):
+        for how in ("length", "chunked"):
+            with self.subTest(how), tempfile.TemporaryDirectory() as directory, mock.patch.object(bootstrap.time, "sleep"), \
+                    self.server([(how, 1000), (how, len(self.WHOLE))]) as (url, asked):
+                path = os.path.join(directory, "file")
+                bootstrap.download(url, path)
+                self.assertEqual(len(asked), 2)
+                with open(path, "rb") as file:
+                    self.assertEqual(file.read(), self.WHOLE)
+
+    def test_one_always_cut_fails(self):
+        for how in ("length", "chunked"):
+            said = io.StringIO()
+            with self.subTest(how), tempfile.TemporaryDirectory() as directory, mock.patch.object(bootstrap.time, "sleep"), \
+                    self.server([(how, 1000)]) as (url, asked), mock.patch("sys.stderr", said), self.assertRaises(SystemExit):
+                bootstrap.download(url, os.path.join(directory, "file"))
+            self.assertEqual(len(asked), 3)
+            self.assertIn("could not download", said.getvalue())
+
+    def test_an_archive_that_is_not_listed_is_said_to_be(self):
+        def download(url, path):
+            with open(path, "wb") as file:
+                file.write(b"x")
+
+        said = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(bootstrap, "download", download), mock.patch("sys.stderr", said), self.assertRaises(SystemExit):
+            bootstrap.check_downloads("http://127.0.0.1", "a.tar.gz", directory, hashlib.sha256(b"x").hexdigest(), "release.txt")
+        self.assertIn("SHA256SUMS does not list a.tar.gz", said.getvalue())
 
 
 if __name__ == "__main__":

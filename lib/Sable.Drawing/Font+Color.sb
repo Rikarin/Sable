@@ -122,9 +122,9 @@ public struct GlyphBitmap: Sendable {
         self.height = height
     }
 
-    /// The image the bytes hold.
+    /// The image the bytes hold, as it is stored: a glyph's is not turned.
     public fn decode() throws(ImageError) -> Image<Rgba8> {
-        return try .decode(data)
+        return try .decode(data, applyOrientation: false)
     }
 }
 
@@ -164,6 +164,26 @@ public struct SvgGlyphDocument: Sendable {
 
 /// The id a glyph's element has in its SVG document.
 fn svgElementID(_ glyph: GlyphID) -> String => "glyph\(glyph.value)"
+
+/// What a color palette of a font is called, and whether it is made for a
+/// light or a dark background, or both (`Font.paletteInfo`).
+///
+/// ```sable
+/// let info = PaletteInfo(name: "Night", isForDarkBackground: true)
+/// assert(!info.isForLightBackground)
+/// ```
+@derive(Equatable, Debug)
+public struct PaletteInfo: Sendable {
+    public var name: String?
+    public var isForLightBackground: Bool
+    public var isForDarkBackground: Bool
+
+    public init(name: String? = none, isForLightBackground: Bool = false, isForDarkBackground: Bool = false) {
+        self.name = name
+        self.isForLightBackground = isForLightBackground
+        self.isForDarkBackground = isForDarkBackground
+    }
+}
 
 extension Font {
     /// Whether the font has color glyphs, of any of COLR, CBDT, sbix and
@@ -231,6 +251,46 @@ extension Font {
         }
 
         return colors
+    }
+
+    /// What the font says of the palette (CPAL version 1): none for a
+    /// palette the font has not; of no name and made for neither background
+    /// where the font does not say.
+    ///
+    /// ```sable
+    /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/chromacheck-colr.ttf")
+    /// let dark = (0..<font.paletteCount).first { font.paletteInfo($0)!.isForDarkBackground } ?? 0
+    /// assert(dark == 0 && font.paletteInfo(1) == none)
+    /// ```
+    public fn paletteInfo(_ index: Int) -> PaletteInfo? {
+        if index < 0 || index >= paletteCount {
+            return none
+        }
+
+        let at = colorTables.paletteArray(bytes, 0, of: paletteCount, size: 4)
+        let type = at == 0 ? 0 : fontU32(bytes, at + 4 * index)
+        return PaletteInfo(name: paletteLabel(1, index, of: paletteCount), isForLightBackground: (type & 1) != 0, isForDarkBackground: (type & 2) != 0)
+    }
+
+    /// The name of the palettes' entry ("Outline", "Skin"): none where the
+    /// font gives none.
+    ///
+    /// ```sable
+    /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/chromacheck-colr.ttf")
+    /// assert(font.paletteEntryName(0) == none)
+    /// ```
+    public fn paletteEntryName(_ entry: Int) -> String? => paletteLabel(2, entry, of: colorTables.paletteEntries)
+
+    /// The name whose ID is at `index` of CPAL's array `which`, of `count`.
+    fn paletteLabel(_ which: Int, _ index: Int, of count: Int) -> String? {
+        let at = index < 0 || index >= count ? 0 : colorTables.paletteArray(bytes, which, of: count, size: 2)
+        let id = at == 0 ? 0xFFFF : fontU16(bytes, at + 2 * index)
+        if id == 0xFFFF {
+            return none
+        }
+
+        var texts = NameTexts(bytes, findTable("name"))
+        return texts.text(bytes, id)
     }
 
     /// The glyph's COLR version 0 layers, bottom first, each in its color
@@ -457,6 +517,7 @@ struct ColorTables: Sendable {
 
     // CPAL: its palettes' first records and the color records (BGRA).
     var cpalAt = 0
+    var cpalEnd = 0
     var paletteEntries = 0
     var paletteCount = 0
     var colorRecordsAt = 0
@@ -506,6 +567,7 @@ struct ColorTables: Sendable {
             }
 
             cpalAt = o
+            cpalEnd = o + cpal.length
             colorRecordsAt = o + recordsAt
         }
 
@@ -694,6 +756,19 @@ struct ColorTables: Sendable {
         }
 
         return none
+    }
+
+    /// Where CPAL version 1's array is, of `count` values of `size` bytes:
+    /// the palettes' types (0) or labels (1), or the entries' labels (2). 0
+    /// where there is none, or not all of it is in the table.
+    fn paletteArray(_ bytes: U8[:], _ which: Int, of count: Int, size: Int) -> Int {
+        let header = cpalAt + 12 + 2 * paletteCount
+        if cpalAt == 0 || fontU16(bytes, cpalAt) == 0 || header + 12 > cpalEnd {
+            return 0
+        }
+
+        let offset = fontU32(bytes, header + 4 * which)
+        return offset == 0 || cpalAt + offset + count * size > cpalEnd ? 0 : cpalAt + offset
     }
 
     /// The color of the palette's entry, `foreground` for 0xFFFF: of the
@@ -1146,17 +1221,29 @@ struct PaintReader {
         return (stops, extend == 1 ? .Repeat : (extend == 2 ? .Reflect : .Pad))
     }
 
-    /// The offsets made to run from 0 to 1, and where 0 and 1 were: none
-    /// for no stops, or all at one offset.
-    fn normalized(_ stops: inout GradientStop[]) -> (F32, F32)? {
+    /// The offsets made to run from 0 to 1, and where 0 and 1 were. Stops
+    /// that are all at one offset are the first's color before it and the
+    /// last's from it, and a line of one stop is that stop's color
+    /// everywhere: what was an offset before and after is then 0 and 1.
+    /// None for a line that paints nothing, as the specification has it: one
+    /// of no stops, and one of several at one offset that is repeated or
+    /// reflected, which has no length to repeat.
+    fn normalized(_ stops: inout GradientStop[], _ spread: Spread) -> (F32, F32)? {
         if stops.isEmpty {
             return none
         }
 
         let low = stops[0].offset
         let high = stops[stops.count - 1].offset
-        if high - low < 1.0 / 16384 {
-            return none
+        if low == high {
+            if stops.count > 1 && spread != .Pad {
+                return none
+            }
+
+            let first = stops[0].color
+            let last = stops[stops.count - 1].color
+            stops = [GradientStop(0, first), GradientStop(0.5, first), GradientStop(0.5, last), GradientStop(1, last)]
+            return (low - 1, low + 1)
         }
 
         for k in 0..<stops.count {
@@ -1164,12 +1251,6 @@ struct PaintReader {
         }
 
         return (low, high)
-    }
-
-    /// The solid color of a color line with no length: its last stop's,
-    /// transparent for none.
-    fn degenerate(_ stops: GradientStop[]) -> Paint {
-        return .Solid(stops.isEmpty ? .transparent : stops[stops.count - 1].color)
     }
 
     /// The linear gradient from p0 towards p1, its colors constant along
@@ -1183,7 +1264,7 @@ struct PaintReader {
         }
 
         var stops = line
-        guard let range = normalized(&stops) else { return degenerate(line) }
+        guard let range = normalized(&stops, spread) else { return .Solid(.transparent) }
         let low = range.0
         let high = range.1
         let nx = p2.y - p0.y
@@ -1196,10 +1277,15 @@ struct PaintReader {
         return .Linear(LinearGradient(from: from, to: to, stops: stops, spread: spread))
     }
 
-    /// The two-point conical gradient from the circle (c0, r0) to (c1, r1).
+    /// The two-point conical gradient from the circle (c0, r0) to (c1, r1),
+    /// which paints nothing where they are one.
     fn radial(_ line: GradientStop[], _ spread: Spread, _ c0: PointF, _ r0: F32, _ c1: PointF, _ r1: F32) -> Paint {
+        if c0 == c1 && r0 == r1 {
+            return .Solid(.transparent)
+        }
+
         var stops = line
-        guard let range = normalized(&stops) else { return degenerate(line) }
+        guard let range = normalized(&stops, spread) else { return .Solid(.transparent) }
         let low = range.0
         let high = range.1
         let dx = c1.x - c0.x
@@ -1217,11 +1303,12 @@ struct PaintReader {
     /// within the turn has the angles up to where it does and repeats them.
     mutating fn sweep(_ line: GradientStop[], _ spread: Spread, _ center: PointF, _ start: F32, _ end: F32) throws(FontError) -> Paint {
         var stops = line
-        guard let range = normalized(&stops) else {
-            // Every stop at one angle: the first's color before it and the
-            // last's from it, whatever the extend mode, as there is no
-            // length to repeat.
-            return line.isEmpty ? .Solid(.transparent) : step(line, center, start + line[0].offset * (end - start))
+        guard let range = normalized(&stops, spread) else { return .Solid(.transparent) }
+        if line[0].offset == line[line.count - 1].offset && (spread == .Pad || start != end) {
+            // Counter-clockwise the line runs on with the angle, else back.
+            let (before, after) = (line[0].color, line[line.count - 1].color)
+            let angle = start + line[0].offset * (end - start)
+            return end < start ? step(after, before, center, angle) : step(before, after, center, angle)
         }
 
         let a0 = start + range.0 * (end - start)
@@ -1233,7 +1320,7 @@ struct PaintReader {
                 return .Solid(.transparent)
             }
 
-            return step(stops, center, a0)
+            return step(stops[0].color, stops[stops.count - 1].color, center, a0)
         }
 
         // The angle from which the colors are those from 0 on again: a
@@ -1284,12 +1371,10 @@ struct PaintReader {
         return .Conic(ConicGradient(center: center, startAngle: 0, endAngle: turn / 180 * F32.pi, stops: all, spread: again < 360 ? .Repeat : .Pad))
     }
 
-    /// A sweep of the first stop's color before the angle, in degrees, and
-    /// the last's from it.
-    fn step(_ stops: GradientStop[], _ center: PointF, _ angle: F32) -> Paint {
+    /// A sweep of the first color before the angle, in degrees, and the
+    /// last from it.
+    fn step(_ first: Color, _ last: Color, _ center: PointF, _ angle: F32) -> Paint {
         let at = angle <= 0 ? F32(0) : (angle >= 360 ? F32(1) : angle / 360)
-        let first = stops[0].color
-        let last = stops[stops.count - 1].color
         return .Conic(ConicGradient(center: center, startAngle: 0, endAngle: 2 * F32.pi, stops: [GradientStop(0, first), GradientStop(at, first), GradientStop(at, last), GradientStop(1, last)], spread: .Pad))
     }
 
@@ -1301,7 +1386,8 @@ struct PaintReader {
         var s = t
         var beyond = above
         match spread {
-            case .Pad => { }
+            // COLR has no spread of nothing.
+            case .Pad, .None => { }
             case .Repeat => {
                 s = t - t.floor()
                 if s == 0 && !beyond {

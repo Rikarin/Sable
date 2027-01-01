@@ -446,8 +446,9 @@ async fn barsMoveFromManyTasks() {
 async fn barsLeftDrawnAreErasedAsTheProgramEnds() throws {
     if let asked = Runtime.environment("SABLE_TEST_PROGRESS_END") {
         let group = ProgressGroup(target: .standardError(force: true), clock: TestClock())
-        for i in 0..<(asked.hasSuffix("2") ? 2 : 1) {
-            group.add(total: 3, label: "Bar \(i)").advance()
+        let bars = (0..<(asked.hasSuffix("2") ? 2 : 1)).map { group.add(total: 3, label: "Bar \($0)") }
+        for bar in bars {
+            bar.advance()
         }
 
         // Drawn now, every bar: the clock has not moved since the first.
@@ -564,4 +565,134 @@ fn aBarFinishedOrClearedInsideSuspendIsSoAsItEnds() {
     cleared.suspend { cleared.clear() }
     cleared.advance()
     expect(sink.take() == "\r\(escape)[J")
+}
+
+// ---- What a bar says -----------------------------------------------------------
+
+@test
+fn aControlCharacterIsDrawnAsASpace() {
+    let sink = Sink()
+    let bar = ProgressBar(total: 8, label: "L\n", target: sink.target(), clock: TestClock())
+    bar.setMessage("a\nb\tc\u{1B}[31mred\u{9B}x\r")
+    expect(bar.message == "a\nb\tc\u{1B}[31mred\u{9B}x\r")
+    expect(bar.line(width: 59) == "          L  [>                   ] 0/8 a b c [31m...  0:00")
+    expect(bar.line(width: 79) == "          L  [>                   ] 0/8 a b c [31mred x   0:00")
+    expect(!sink.take().contains("\n"))
+}
+
+// ---- Bars finished, and bars dropped -------------------------------------------
+
+@test
+fn aFinishedOrClearedBarIsNotMoved() {
+    let sink = Sink()
+    let group = ProgressGroup(target: sink.target(), clock: TestClock())
+    let finished = group.add(total: 5, label: "done", message: "ok")
+    let cleared = group.add(total: 5, message: "gone")
+    finished.advance()
+    cleared.advance(by: 2)
+    finished.finish()
+    cleared.clear()
+    _ = sink.take()
+    for bar in [finished, cleared] {
+        bar.advance(by: 4)
+        bar.setPosition(3)
+        bar.setTotal(none)
+        bar.setMessage("more")
+    }
+
+    expect(finished.position == 1 && finished.total == 5 && finished.message == "ok")
+    expect(cleared.position == 2 && cleared.total == 5 && cleared.message == "gone" && cleared.isFinished)
+    expect(cleared.line(width: 59).contains("2/5 gone"))
+    cleared.clear()
+    cleared.finish()
+    _ = sink.take()
+    group.println("line")
+    expect(sink.take() == "\r\(escape)[Jline\n\r        done [====>               ] 1/5 ok  0:00\(escape)[J")
+    // One finished can still be erased.
+    finished.clear()
+    expect(sink.take() == "\r\(escape)[J")
+}
+
+@test
+fn aBarDroppedIsTakenOutOfItsGroup() {
+    let sink = Sink()
+    let group = ProgressGroup(target: sink.target(), clock: TestClock())
+    let other = group.add(total: 5, label: "other")
+    do {
+        let dropped = group.add(total: 3, label: "dropped")
+        dropped.advance()
+        expect(sink.take().contains("dropped"))
+    }
+
+    expect(sink.take() == "\(escape)[1A\r       other [>                   ] 0/5  0:00\(escape)[J")
+    do {
+        let finished = group.add(total: 3, label: "finished")
+        finished.finish()
+    }
+
+    _ = sink.take()
+    group.println("line")
+    expect(sink.take().hasSuffix("line\n\r       other [>                   ] 0/5  0:00\(escape)[K\n    finished [>                   ] 0/3  0:00\(escape)[J"))
+    expect(other.position == 0)
+}
+
+// ---- More bars than rows -------------------------------------------------------
+
+fn tall(_ rows: Int?, _ sink: Sink) -> ProgressGroup {
+    let target = ProgressTarget(unicode: false, columns: { 60 }, rows: { rows }, write: { more in
+        sink.text.withLock { $0 += more }
+    })
+
+    return ProgressGroup(target: target, clock: TestClock())
+}
+
+// The labels drawn, a line each, of what a line printed redraws.
+fn drawnLabels(_ group: ProgressGroup, _ sink: Sink) -> String[] {
+    _ = sink.take()
+    group.println("line")
+    let text = sink.take()
+    return text[text.firstRange(of: "line\n")!.upperBound...].replacing("\(escape)[K", with: "").replacing("\(escape)[J", with: "").trimmed().split(separator: '\n').map { $0.splitOnce(" [")?.0 ?? $0 }.map { $0.trimmed().toString() }
+}
+
+@test(arguments: [
+    (5, ["b1", "b2", "b3", "b4", "... and 6 more"]),
+    (10, ["b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8", "b9"]),
+    (9, ["b1", "b2", "b3", "b4", "b6", "b7", "b8", "b9", "... and 2 more"]),
+    (2, ["b1", "... and 9 more"]),
+    (1, ["b1"]),
+    (0, ["b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8", "b9"]),
+])
+fn noMoreLinesAreDrawnThanTheTargetHasRows(_ rows: Int, _ labels: String[]) {
+    let sink = Sink()
+    let group = tall(rows, sink)
+    let bars = (0..<10).map { group.add(total: 3, label: "b\($0)") }
+    bars[0].finish()
+    bars[5].finish()
+    expect(drawnLabels(group, sink) == labels)
+    // The cursor goes back over what was drawn, and no further.
+    group.println("line")
+    expect(sink.take().hasPrefix(labels.count > 1 ? "\(escape)[\(labels.count - 1)A\r\(escape)[J" : "\r\(escape)[J"))
+    expect(bars[9].position == 0)
+}
+
+@test
+fn finishedBarsFillTheRowsTheRunningLeave() {
+    let sink = Sink()
+    let group = tall(4, sink)
+    let bars = (0..<5).map { group.add(total: 3, label: "b\($0)") }
+    for k in [0, 1, 2, 4] {
+        bars[k].finish()
+    }
+
+    expect(drawnLabels(group, sink) == ["b3", "b0", "b1", "... and 2 more"])
+    bars[1].clear()
+    expect(drawnLabels(group, sink) == ["b0", "b2", "b3", "b4"])
+}
+
+@test
+fn aTargetSaysItsRows() {
+    expect(ProgressTarget(write: { _ in }).rows == none)
+    expect(ProgressTarget(rows: { 24 }, write: { _ in }).rows == 24)
+    expect(ProgressTarget(rows: { 0 }, write: { _ in }).rows == none)
+    expect(ProgressTarget.hidden.rows == none && ProgressTarget.hidden.columns == 80)
 }

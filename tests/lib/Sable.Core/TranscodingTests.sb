@@ -4,6 +4,7 @@ module TranscodingTests
 // units are well-formed.
 
 import Sable.Testing
+import Sable.Text
 
 @test
 fn unitsAndBytesAreEachOther() {
@@ -72,4 +73,41 @@ fn nothingIsNothing() {
 fn withoutRoomItTraps() {
     var bytes = U8[](repeating: 0, count: 18)
     _ = bytes.writeUtf8(of: [0x68], at: 0)
+}
+
+// The text of units is of the room it takes, whose bytes are counted sixteen
+// units at a time where none is a surrogate; one without its other half is
+// U+FFFD, and the last of a text that is in two chunks is put with its half.
+@test
+fn aTextIsMadeOfUnitsInOneAllocation() {
+    let unit = Gen.element(of: [0x41, 0x7F, 0x80, 0x7FF, 0x800, 0x20AC, 0xFFFF, 0xD83D, 0xDE00, 0xD800, 0xDFFF])
+    let run = Gen.element(of: [1, 2, 17, 40])
+    forAll(unit.array(count: 0...24), run, cases: 300) { codes, times in
+        var units: U16[] = []
+        for code in codes {
+            units.append(repeating: U16(code), count: code >= 0xD800 && code < 0xE000 ? 1 : times)
+        }
+
+        var wanted = ""
+        var i = 0
+        while i < units.count {
+            let first = Int(units[i])
+            let second = i + 1 < units.count ? Int(units[i + 1]) : 0
+            i += 1
+            if first >= 0xD800 && first < 0xDC00 && second >= 0xDC00 && second < 0xE000 {
+                wanted += "\(Char.fromCodePoint(0x10000 + (first - 0xD800) * 1024 + second - 0xDC00)!)"
+                i += 1
+            } else {
+                wanted += "\(Char.fromCodePoint(first) ?? '\u{FFFD}')"
+            }
+        }
+
+        var text = ""
+        let count = allocations { text = .fromUtf16Lossy(units) }
+        assertEqual(text, wanted)
+        expect(count <= 1)
+        var decoder = Utf16Decoder()
+        let middle = units.count / 2
+        assertEqual(decoder.decode(units[0..<middle]) + decoder.decode(units[middle...]) + decoder.finish(), wanted)
+    }
 }

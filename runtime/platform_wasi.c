@@ -77,8 +77,13 @@ static bool copy_if_mapped(void *to, const void *from, size_t size) {
     return true;
 }
 
-static void each_thread_frames(void (*told)(void **frames, int count, bool waits)) {
+static void each_thread_frames(void (*told)(void **frames, int count, bool waits, uintptr_t thread)) {
     (void)told;
+}
+
+// No thread is told of by it.
+static uintptr_t own_thread(void) {
+    return 1;
 }
 
 __attribute__((unused)) static void serves_tool(bool serves) {
@@ -398,6 +403,12 @@ static int thread_priority(void) {
 }
 
 static bool thread_set_affinity(const int32_t *processors, int32_t count) {
+    (void)processors;
+    (void)count;
+    return false;
+}
+
+static bool thread_affinity_possible(const int32_t *processors, int32_t count) {
     (void)processors;
     (void)count;
     return false;

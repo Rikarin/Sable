@@ -63,6 +63,8 @@ typedef struct SableThread {
     struct SableObject **release_deferred;
     int64_t release_base; // how many were put off outside it
     struct CoverageCounts *coverage; // of the blocks it ran, in a coverage build (coverage.c)
+    uintptr_t system;         // its own_thread, once it has rested
+    bool rests;               // one of the runtime's own, it waits for work (thread_rests)
 } SableThread;
 
 static SableThread *all_threads;
@@ -322,6 +324,29 @@ int64_t sable_thread_states(void) {
 static inline SableThread *current_thread(void) {
     SableThread *thread = this_thread_get();
     return thread != NULL ? thread : make_thread();
+}
+
+// The calling thread, one of the runtime's own, waits for work from now on, or no longer does: in none of the program's code meanwhile, which its
+// frames do not say where they have no names (watchdog.c).
+static void thread_rests(bool rests) {
+    SableThread *thread = current_thread();
+    if (thread->system == 0) {
+        thread->system = own_thread();
+    }
+
+    __atomic_store_n(&thread->rests, rests, __ATOMIC_RELEASE);
+}
+
+// Whether the thread, by its own_thread, does.
+static bool thread_is_resting(uintptr_t system) {
+    spin_lock(&threads_lock);
+    SableThread *thread = all_threads;
+    spin_unlock(&threads_lock);
+    while (thread != NULL && !(__atomic_load_n(&thread->rests, __ATOMIC_ACQUIRE) && thread->system == system)) {
+        thread = thread->next;
+    }
+
+    return thread != NULL;
 }
 
 // ---- Globals set up on first use ------------------------------------------------

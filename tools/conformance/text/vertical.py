@@ -16,7 +16,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from common import Tally, build
+from common import Tally, build, parser
 
 SHA256 = "24ac1474554eb55c85ace5c16d551535a8c52cdc2f4c13cf68c3839214339bbe"
 
@@ -36,9 +36,9 @@ def expected(path):
 
 
 def main():
-    if len(sys.argv) < 2:
-        sys.exit(__doc__)
-    path = pathlib.Path(sys.argv[1]) / "VerticalOrientation.txt"
+    arguments = parser(__doc__)
+    arguments.add_argument("data", type=pathlib.Path, help="where VerticalOrientation.txt is")
+    path = arguments.parse_args().data / "VerticalOrientation.txt"
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     if digest != SHA256:
         sys.exit(f"{path}: SHA-256 {digest}, not Unicode 16.0.0's {SHA256}")

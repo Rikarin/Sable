@@ -39,6 +39,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+import common  # noqa: E402
 
 # The commit of node-semver's v7.8.6.
 COMMIT = "b37b033b585ad5e575afeccadb426ea41bc6cea4"
@@ -340,7 +341,6 @@ def plain(text):
 
 
 def fetch(data):
-    import common  # noqa: F401, finds tools/
     import fetching
 
     for file, digest in FILES.items():
@@ -511,10 +511,11 @@ def probes(text):
 
 
 def main():
-    if len(sys.argv) != 3 or sys.argv[1] not in ("fetch", "run"):
-        sys.exit(__doc__)
-    data = pathlib.Path(sys.argv[2])
-    {"fetch": fetch, "run": run}[sys.argv[1]](data)
+    parser = common.parser(__doc__)
+    parser.add_argument("command", choices=["fetch", "run"])
+    parser.add_argument("data", type=pathlib.Path)
+    options = parser.parse_args()
+    {"fetch": fetch, "run": run}[options.command](options.data)
 
 
 if __name__ == "__main__":

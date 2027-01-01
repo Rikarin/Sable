@@ -17,7 +17,8 @@ public struct CharSet: Pattern {
     var high: U64
 
     // The rest, as inclusive ranges of code points: first, last, first, last…,
-    // in order, none of them touching the next.
+    // in order, none of them touching the next and none holding a surrogate,
+    // so that two sets of the same characters have the same ranges.
     var ranges: Int[]
 
     /// The set of the string's characters.
@@ -52,22 +53,23 @@ public struct CharSet: Pattern {
         return result
     }
 
+    // The sets below are their words and ranges written out, so that naming
+    // one makes nothing.
+
     /// The ASCII digits, '0' to '9'.
-    public static var asciiDigits: CharSet => .range('0', '9')
+    public static var asciiDigits: CharSet => CharSet { low: 0x03FF_0000_0000_0000, high: 0, ranges: [] }
 
     /// The ASCII letters, 'a' to 'z' and 'A' to 'Z'.
-    public static var asciiLetters: CharSet => CharSet.range('a', 'z').union(.range('A', 'Z'))
+    public static var asciiLetters: CharSet => CharSet { low: 0, high: 0x07FF_FFFE_07FF_FFFE, ranges: [] }
 
     /// The ASCII letters and digits.
-    public static var asciiAlphanumerics: CharSet => CharSet.asciiLetters.union(.asciiDigits)
+    public static var asciiAlphanumerics: CharSet => CharSet { low: 0x03FF_0000_0000_0000, high: 0x07FF_FFFE_07FF_FFFE, ranges: [] }
 
     /// Unicode's White_Space characters, as `Char.isWhitespace` has them.
-    public static var whitespace: CharSet {
-        get {
-            var result = CharSet("\t\n\u{0B}\u{0C}\r \u{85}\u{A0}\u{1680}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}")
-            result.insert(from: '\u{2000}', through: '\u{200A}')
-            return result
-        }
+    public static let whitespace: CharSet = CharSet {
+        low: 0x1_0000_3E00,
+        high: 0,
+        ranges: [0x85, 0x85, 0xA0, 0xA0, 0x1680, 0x1680, 0x2000, 0x200A, 0x2028, 0x2029, 0x202F, 0x202F, 0x205F, 0x205F, 0x3000, 0x3000]
     }
 
     /// Whether the set has no characters.
@@ -108,8 +110,20 @@ public struct CharSet: Pattern {
 
     /// Adds the characters from 'first' to 'last', both included.
     public mutating fn insert(from first: Char, through last: Char) {
-        var code = first.codePoint
+        let code = first.codePoint
         let end = last.codePoint
+        if code < 0xD800 && end > 0xDFFF {
+            // The surrogates between them are no characters.
+            self.insert(code, 0xD7FF)
+            self.insert(0xE000, end)
+        } else {
+            self.insert(code, end)
+        }
+    }
+
+    // Adds the code points from 'first' to 'end', none of them a surrogate.
+    mutating fn insert(_ first: Int, _ end: Int) {
+        var code = first
         while code <= end && code < 128 {
             self.insertAscii(code)
             code = code + 1
@@ -192,6 +206,124 @@ public struct CharSet: Pattern {
         return result
     }
 
+    /// Takes the character out of the set, if it is there.
+    ///
+    /// ```sable
+    /// var inLine = CharSet.whitespace
+    /// inLine.remove('\n')
+    /// assert(inLine.contains(' ') && !inLine.contains('\n'))
+    /// ```
+    public mutating fn remove(_ character: Char) {
+        let code = character.codePoint
+        if code < 64 {
+            low = low & ~(1 << U64(code))
+            return
+        }
+
+        if code < 128 {
+            high = high & ~(1 << U64(code - 64))
+            return
+        }
+
+        let place = self.firstEnding(at: code)
+        if place == ranges.count || ranges[place] > code {
+            return
+        }
+
+        let first = ranges[place]
+        let last = ranges[place + 1]
+        if first == last {
+            ranges.replaceSubrange(place..<place + 2, with: [])
+        } else if code == first {
+            ranges[place] = code + 1
+        } else if code == last {
+            ranges[place + 1] = code - 1
+        } else {
+            ranges.replaceSubrange(place..<place + 2, with: [first, code - 1, code + 1, last])
+        }
+    }
+
+    /// Every character that is not in the set.
+    ///
+    /// ```sable
+    /// let text = "12:30"
+    /// assert(text.firstIndex(of: CharSet.asciiDigits.inverted)!.utf8Offset == 2)
+    /// ```
+    public var inverted: CharSet {
+        get {
+            var result = CharSet { low: ~low, high: ~high, ranges: [] }
+            result.ranges.reserveCapacity(ranges.count + 4)
+            var next = 0x80
+            var i = 0
+            while i < ranges.count {
+                result.appendScalars(next, ranges[i] - 1)
+                next = ranges[i + 1] + 1
+                i += 2
+            }
+
+            result.appendScalars(next, 0x10FFFF)
+            return result
+        }
+    }
+
+    // Adds those of the code points from 'first' to 'last', all past the last
+    // range, that are no surrogates: none, one range or two.
+    mutating fn appendScalars(_ first: Int, _ last: Int) {
+        let below = last < 0xD800 ? last : 0xD7FF
+        if first <= below {
+            self.append(first, below)
+        }
+
+        let above = first > 0xDFFF ? first : 0xE000
+        if above <= last {
+            self.append(above, last)
+        }
+    }
+
+    /// The characters of this set that are not in the other.
+    ///
+    /// ```sable
+    /// let breaks = CharSet("\r\n\u{85}\u{2028}\u{2029}")
+    /// let inLine = CharSet.whitespace.subtracting(breaks)
+    /// assert(inLine.contains('\t') && !inLine.contains('\n'))
+    /// ```
+    public fn subtracting(_ other: CharSet) -> CharSet {
+        if ranges.isEmpty || other.ranges.isEmpty {
+            return CharSet { low: low & ~other.low, high: high & ~other.high, ranges: ranges }
+        }
+
+        return self.intersection(other.inverted)
+    }
+
+    /// The characters that are in both sets.
+    ///
+    /// ```sable
+    /// assert(CharSet("a1é").intersection(.asciiDigits) == CharSet("1"))
+    /// ```
+    public fn intersection(_ other: CharSet) -> CharSet {
+        var result = CharSet { low: low & other.low, high: high & other.high, ranges: [] }
+        var i = 0
+        var j = 0
+        while i < ranges.count && j < other.ranges.count {
+            let first = ranges[i] > other.ranges[j] ? ranges[i] : other.ranges[j]
+            let end = ranges[i + 1]
+            let otherEnd = other.ranges[j + 1]
+            let last = end < otherEnd ? end : otherEnd
+            if first <= last {
+                result.append(first, last)
+            }
+
+            // The range that ends first meets none of the other's after it.
+            if end < otherEnd {
+                i += 2
+            } else {
+                j += 2
+            }
+        }
+
+        return result
+    }
+
     fn hasAscii(_ code: Int) -> Bool {
         if code < 64 {
             return ((low >> U64(code)) & 1) == 1
@@ -240,5 +372,60 @@ public struct CharSet: Pattern {
 
     public fn matchStart(in text: Substring, endingAt end: String.Index) -> String.Index? {
         return CharPredicate { test: { c in self.contains(c) } }.matchStart(in: text, endingAt: end)
+    }
+}
+
+/// Two sets are equal when they have the same characters, however each was
+/// made.
+///
+/// ```sable
+/// assert(CharSet("ab") == CharSet("ba"))
+/// assert(CharSet.range('0', '9') == .asciiDigits)
+/// ```
+extension CharSet: Equatable, Hashable {
+    public operator == (lhs: CharSet, rhs: CharSet) -> Bool {
+        return lhs.low == rhs.low && lhs.high == rhs.high && lhs.ranges == rhs.ranges
+    }
+
+    public fn hash(into hasher: inout Hasher) {
+        hasher.combine(low)
+        hasher.combine(high)
+        hasher.combine(ranges)
+    }
+}
+
+extension CharSet: Debug {
+    /// The characters in order, those that follow one another as a range:
+    /// "CharSet('0'...'9', '_')".
+    ///
+    /// ```sable
+    /// assert("\(CharSet("cab_"):?)" == "CharSet('_', 'a'...'c')")
+    /// ```
+    public fn debugDescription() -> String {
+        // ASCII's as ranges too, so that one across its end is one.
+        var all = CharSet { low: 0, high: 0, ranges: [] }
+        for code in 0..<128 {
+            if self.hasAscii(code) {
+                all.append(code, code)
+            }
+        }
+
+        var i = 0
+        while i < ranges.count {
+            all.append(ranges[i], ranges[i + 1])
+            i += 2
+        }
+
+        var text = "CharSet("
+        i = 0
+        while i < all.ranges.count {
+            let first = Char.fromCodePoint(all.ranges[i])!
+            let last = Char.fromCodePoint(all.ranges[i + 1])!
+            text += i > 0 ? ", " : ""
+            text += first == last ? "\(first:?)" : "\(first:?)...\(last:?)"
+            i += 2
+        }
+
+        return text + ")"
     }
 }

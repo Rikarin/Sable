@@ -97,17 +97,22 @@ struct ContainerWriter {
 
     // ---- What makes them ------------------------------------------------
 
-    // The call that gives one.
-    fn giving(_ at: Int, _ place: Place) -> String {
+    // The call that gives one: AnyKey's is told the key asked for, as written.
+    fn giving(_ at: Int, _ place: Place, _ key: String) -> String {
         let registration = graph.registrations[at]
         let holder = place == .Build || place == .Scope && registration.isSingleton ? "provider" : "self"
-        return "\(holder).get_\(registration.name)()"
+        return "\(holder).get_\(registration.name)(\(registration.isOfAnyKey ? key : ""))"
     }
 
-    fn list(_ all: Int[], _ place: Place) -> String {
+    // The parameter of a function that gives one.
+    fn taking(_ registration: Registration, _ name: String) -> String {
+        return registration.isOfAnyKey ? "_ \(name): any Hashable & Sendable" : ""
+    }
+
+    fn list(_ all: Int[], _ place: Place, _ key: String) -> String {
         var given: String[] = []
         for each in all {
-            given.append(giving(each, place))
+            given.append(giving(each, place, key))
         }
 
         return "[" + given.joined(separator: ", ") + "]"
@@ -115,9 +120,10 @@ struct ContainerWriter {
 
     // One that is '@Sendable', as a Lazy's is, holds no scope, which is used
     // by one task at a time: it gives what the provider does.
-    fn closure(_ at: Int, _ place: Place, shared: Bool) -> String {
+    fn closure(_ need: Need, _ place: Place, shared: Bool) -> String {
+        let at = need.targets[0]
         if place == .Scope && !shared {
-            return "{ \(giving(at, place)) }"
+            return "{ \(giving(at, place, need.key)) }"
         }
 
         let registration = graph.registrations[at]
@@ -127,7 +133,7 @@ struct ContainerWriter {
             case .Scope    => ("owner = self.provider", "owner")
         }
 
-        return "[weak \(held)] { guard let provider = \(name) else { fatalError(\(quoted(registration.title + " was asked for after its provider had gone"))) } return provider.get_\(registration.name)() }"
+        return "[weak \(held)] { guard let provider = \(name) else { fatalError(\(quoted(registration.title + " was asked for after its provider had gone"))) } return \(giving(at, .Build, need.key)) }"
     }
 
     mutating fn arguments(_ needs: Need[], _ place: Place) -> String {
@@ -141,22 +147,22 @@ struct ContainerWriter {
             var value = ""
             match need.kind {
                 case .One => {
-                    value = giving(need.targets[0], place)
+                    value = giving(need.targets[0], place, need.key)
                 }
                 case .Optional => {
-                    value = need.targets.isEmpty ? "none" : giving(need.targets[0], place)
+                    value = need.targets.isEmpty ? "none" : giving(need.targets[0], place, need.key)
                 }
                 case .All => {
-                    value = list(need.targets, place)
+                    value = list(need.targets, place, need.key)
                 }
                 case .Factory => {
-                    value = closure(need.targets[0], place, shared: false)
+                    value = closure(need, place, shared: false)
                 }
                 case .SharedFactory => {
-                    value = closure(need.targets[0], place, shared: true)
+                    value = closure(need, place, shared: true)
                 }
                 case .Lazy, .SharedLazy => {
-                    value = "\(types.source(need.type))(\(closure(need.targets[0], place, shared: need.isShared)))"
+                    value = "\(types.source(need.type))(\(closure(need, place, shared: need.isShared)))"
                 }
                 case .Scope => {
                     continue
@@ -323,7 +329,8 @@ struct ContainerWriter {
         for registration in graph.registrations {
             if registration.isSingleton {
                 let type = types.source(registration.service)
-                text.appendLine("    let cell_\(registration.name): SingletonCell<\(type)> = SingletonCell()")
+                let cell = registration.isOfAnyKey ? "SingletonCells" : "SingletonCell"
+                text.appendLine("    let cell_\(registration.name): \(cell)<\(type)> = \(cell)()")
             }
         }
 
@@ -396,8 +403,11 @@ struct ContainerWriter {
     mutating fn writeSingleton(_ registration: Registration) {
         let type = types.source(registration.service)
         text.appendLine()
-        text.appendLine("    fn get_\(registration.name)() -> \(type) {")
-        if registration.isEager {
+        text.appendLine("    fn get_\(registration.name)(\(taking(registration, "key"))) -> \(type) {")
+        if registration.isOfAnyKey {
+            let making = making(registration, .Provider)
+            text.appendLine("        return cell_\(registration.name).getOrInit(key) { \(registration.disposal == "no" ? making : "made.noted(\(making))") }")
+        } else if registration.isEager {
             text.appendLine("        guard let value = cell_\(registration.name).get() else {")
             text.appendLine("            fatalError(\(quoted(registration.title + " was asked for before the container had made it, by what is made earlier")))")
             text.appendLine("        }")
@@ -416,7 +426,7 @@ struct ContainerWriter {
     mutating fn writeTransient(_ registration: Registration, _ inScope: Bool) {
         let type = types.source(registration.service)
         text.appendLine()
-        text.appendLine("    fn get_\(registration.name)() -> \(type) {")
+        text.appendLine("    fn get_\(registration.name)(\(taking(registration, "_key"))) -> \(type) {")
         let making = making(registration, inScope ? .Scope : .Provider)
         if registration.disposal == "no" {
             text.appendLine("        return \(making)")
@@ -437,7 +447,7 @@ struct ContainerWriter {
             let registration = graph.registrations[at]
             text.appendLine()
             text.appendLine("    \(isShown(at) ? access : "")fn \(isShown(at) ? "provide" : "resolve")(_ _type: \(types.name(registration.service)).Type) -> \(types.source(registration.service)) {")
-            text.appendLine("        return \(giving(at, place))")
+            text.appendLine("        return \(giving(at, place, ""))")
             text.appendLine("    }")
         }
 
@@ -456,14 +466,16 @@ struct ContainerWriter {
                 text.appendLine()
                 text.appendLine("    /// Every registration of it, in order.")
                 text.appendLine("    \(shown)fn resolveAll(_ _type: \(types.name(registration.service)).Type) -> \(types.name(registration.service))[] {")
-                text.appendLine("        return \(list(all, place))")
+                text.appendLine("        return \(list(all, place, ""))")
                 text.appendLine("    }")
             }
 
             if !registration.key.isEmpty && !keyed.contains(service) {
                 keyed.append(service)
                 text.appendLine()
-                text.appendLine("    /// The one registered with this key, the last of several; none, if there is none.\(inScope ? "" : " One that")")
+                let any = graph.byService[Graph.slot(registration.service, "AnyKey()")]?.last
+                let otherwise = any == none ? "none, if there is none" : "AnyKey's, if there is none"
+                text.appendLine("    /// The one registered with this key, the last of several; \(otherwise).\(inScope ? "" : " One that")")
                 if !inScope {
                     text.appendLine("    /// only a scope gives is a trap.")
                 }
@@ -472,26 +484,31 @@ struct ContainerWriter {
                 var keys: String[] = []
                 for i in (0..<graph.registrations.count).reversed() {
                     let each = graph.registrations[i]
-                    if each.key.isEmpty || each.service.identity != service || keys.contains(each.key) {
+                    if each.key.isEmpty || each.isOfAnyKey || each.service.identity != service || keys.contains(each.key) {
                         continue
                     }
 
                     keys.append(each.key)
                     text.appendLine("        if ServiceKey(_type, key: key) == ServiceKey(_type, key: \(each.key)) {")
-                    if inScope || !isScoped(i) {
-                        text.appendLine("            return \(giving(i, place))")
-                    } else {
-                        let why = each.isScoped ? "is scoped" : "is made of what is scoped"
-                        text.appendLine("            fatalError(\(quoted(each.title + " " + why + ": ask a scope for it, not the provider")))")
-                    }
-
+                    text.appendLine("            " + found(i, inScope))
                     text.appendLine("        }")
                 }
 
-                text.appendLine("        return none")
+                text.appendLine("        " + (any.map { found($0, inScope) } ?? "return none"))
                 text.appendLine("    }")
             }
         }
+    }
+
+    // What 'find' does of the one that answers.
+    fn found(_ at: Int, _ inScope: Bool) -> String {
+        if inScope || !isScoped(at) {
+            return "return \(giving(at, inScope ? .Scope : .Provider, "key"))"
+        }
+
+        let registration = graph.registrations[at]
+        let why = registration.isScoped ? "is scoped" : "is made of what is scoped"
+        return "fatalError(\(quoted(registration.title + " " + why + ": ask a scope for it, not the provider")))"
     }
 
     // ---- The scope ------------------------------------------------------
@@ -509,7 +526,10 @@ struct ContainerWriter {
 
         text.appendLine("    var isEnded: Bool = false")
         for registration in graph.registrations {
-            if registration.isScoped {
+            if registration.isScoped && registration.isOfAnyKey {
+                text.appendLine("    var held_\(registration.name): [ServiceKey: \(types.name(registration.service))] = [:]")
+                text.appendLine("    var keys_\(registration.name): ServiceKey[] = []")
+            } else if registration.isScoped {
                 text.appendLine("    var held_\(registration.name): \(types.name(registration.service))? = none")
             }
         }
@@ -543,7 +563,8 @@ struct ContainerWriter {
             for at in 0..<graph.registrations.count {
                 if let slot = slots[at] {
                     text.appendLine("                case \(slot) => {")
-                    text.appendLine("                    held_\(graph.registrations[at].name) = none")
+                    let name = graph.registrations[at].name
+                    text.appendLine("                    held_\(name)" + (graph.registrations[at].isOfAnyKey ? ".remove(keys_\(name).removeLast())" : " = none"))
                     text.appendLine("                }")
                 }
             }
@@ -569,16 +590,25 @@ struct ContainerWriter {
 
     mutating fn writeScoped(_ registration: Registration, _ slot: Int) {
         let type = types.source(registration.service)
+        let held = "held_\(registration.name)" + (registration.isOfAnyKey ? "[service]" : "")
         text.appendLine()
-        text.appendLine("    fn get_\(registration.name)() -> \(type) {")
-        text.appendLine("        if let value = held_\(registration.name) {")
+        text.appendLine("    fn get_\(registration.name)(\(taking(registration, "key"))) -> \(type) {")
+        if registration.isOfAnyKey {
+            text.appendLine("        let service = ServiceKey(\(types.name(registration.service)).self, key: key)")
+        }
+
+        text.appendLine("        if let value = \(held) {")
         text.appendLine("            return value")
         text.appendLine("        }")
         text.appendLine("        if isEnded {")
         text.appendLine("            fatalError(\(quoted(registration.title + " was asked for after its scope had ended")))")
         text.appendLine("        }")
         text.appendLine("        let value: \(type) = \(making(registration, .Scope))")
-        text.appendLine("        held_\(registration.name) = value")
+        text.appendLine("        \(held) = value")
+        if registration.isOfAnyKey {
+            text.appendLine("        keys_\(registration.name).append(service)")
+        }
+
         text.appendLine("        order.append(\(slot))")
         if registration.disposal != "no" {
             text.appendLine("        made.note(value)")

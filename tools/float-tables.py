@@ -13,6 +13,7 @@ for the r that is floor(log2(10^k)) - 127. It is exact for k from 0 to 55, where
 5^k fits in 128 bits. Integer arithmetic throughout.
 """
 
+import argparse
 import sys
 from pathlib import Path
 
@@ -51,11 +52,15 @@ def generate_sable():
     return "\n".join([*lines, "]", ""])
 
 
-def main():
+def main(arguments=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--check", action="store_true", help="write nothing, and fail where the file is not what would be written")
+    options = parser.parse_args(arguments)
     root = Path(__file__).resolve().parent.parent
     for path, text in [(root / "lib/Sable.Core/PowersOfTen.sb", generate_sable())]:
-        if sys.argv[1:] == ["--check"]:
-            if path.read_text(encoding="utf-8") != text:
+        if options.check:
+            # Its bytes: a line that ends in CR LF is another.
+            if path.read_bytes() != text.encode("utf-8"):
                 sys.exit(f"{path} is not what tools/float-tables.py writes")
         else:
             path.write_text(text, newline="\n", encoding="utf-8")

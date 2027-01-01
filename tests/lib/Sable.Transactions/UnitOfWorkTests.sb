@@ -134,7 +134,7 @@ fn aRollbackFromAnotherTaskWhileAChangeIsMadeUndoesItAndMakesNoMore() async {
 }
 
 // Told so before the unit is: the change made is the last, and undone with
-// the rest.
+// the rest, before the work in the transaction ends (#5995).
 @test
 fn aRollbackStillGoingOnStopsTheChanges() async {
     let journal = Journal()
@@ -150,35 +150,17 @@ fn aRollbackStillGoingOnStopsTheChanges() async {
         rolling.store(true)
     })
 
-    let thrown = await expectThrows(TransactionError.self) { try await transaction.run { try await unit.commit() } }
-    expect(thrown != none && rolling.load())
+    let making = Task.spawn {
+        await expectThrows(TransactionError.self) { try await transaction.run { try await unit.commit() } }
+        journal.add("thrown")
+    }
+
+    await Task.settle()
+    expect(rolling.load())
     assertEqual(journal.text, "+1 +2")
     gate.succeed(true)
-    await Task.settle()
-    assertEqual(journal.text, "+1 +2 -2 -1")
-}
-
-// A resource whose rollback waits at a gate.
-@immutable
-final class Held: TransactionResource {
-    let reached: Promise<Bool, Never>
-    let gate: Promise<Bool, Never>
-
-    init(_ reached: Promise<Bool, Never>, _ gate: Promise<Bool, Never>) {
-        self.reached = reached
-        self.gate = gate
-    }
-
-    fn prepare() async throws -> PrepareVote {
-        return .Prepared
-    }
-
-    fn commit() async { }
-
-    fn rollback() async {
-        reached.succeed(true)
-        _ = await gate.value()
-    }
+    await making.value
+    assertEqual(journal.text, "+1 +2 -2 -1 thrown")
 }
 
 // The task's cancellation is what rolls the unit back, and does not reach
@@ -250,4 +232,59 @@ fn theUnitsOfATransactionAreUndoneTheLastFirst(_ how: String) async {
     }
 
     assertEqual(journal.text, "+directory +file +text -text -file -directory")
+}
+
+// #5996: committed by another task while a unit in it makes its changes, the
+// transaction rolls back, and the unit undoes what it made.
+@test
+fn aTransactionCommittedWhileAUnitIsAtWorkRollsBack() async {
+    let journal = Journal()
+    let reached = Promise<Bool, Never>()
+    let gate = Promise<Bool, Never>()
+    let unit = threeChanges(journal, meanwhile: {
+        reached.succeed(true)
+        _ = await gate.value()
+    })
+
+    let transaction = Transaction()
+    let making = Task.spawn {
+        await expectThrows(TransactionError.self) { try await transaction.run { try await unit.commit() } }
+    }
+
+    _ = await reached.value()
+    let refused = await expectThrows(TransactionError.self) { try await transaction.commit() }
+    let why = "the transaction was rolled back: a unit of work has not made all its changes"
+    assertEqual(refused?.description(), why)
+    assertEqual(transaction.status, .Aborted)
+    assertEqual(journal.text, "+1 -1")
+    gate.succeed(true)
+    assertEqual((await making.value)?.description(), why)
+    assertEqual(journal.text, "+1 -1 +2 -2")
+}
+
+// A unit that a volatile resource commits as it prepares has made its
+// changes by the time it is asked.
+@immutable
+final class Writing: TransactionResource {
+    let unit: UnitOfWork
+
+    init(_ unit: UnitOfWork) {
+        self.unit = unit
+    }
+
+    fn prepare() async throws -> PrepareVote {
+        try await unit.commit()
+        return .Prepared
+    }
+
+    fn commit() async { }
+
+    fn rollback() async { }
+}
+
+@test
+fn aUnitCommittedAsAResourcePreparesIsKept() async throws {
+    let journal = Journal()
+    try await Transaction.scope { try Transaction.current!.enlist(Writing(work(["orders", "stock"], journal))) }
+    assertEqual(journal.text, "+orders +stock")
 }

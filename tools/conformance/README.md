@@ -29,7 +29,7 @@ python3 -I tools/conformance/xml/xslt-run.py data/xslt [--only id-prefix] [--sho
 python3 -I tools/conformance/json/fetch.py data/JSONTestSuite
 python3 -I tools/conformance/json/run.py data/JSONTestSuite
 python3 -I tools/conformance/jsonpath/run.py data/jsonpath-compliance-test-suite
-python3 -I -X utf8 tools/conformance/jsonschema/run.py data/JSON-Schema-Test-Suite [--optional]
+python3 -I tools/conformance/jsonschema/run.py data/JSON-Schema-Test-Suite [--optional]
 python3 -I tools/conformance/compression/run.py data/compression [corpus file ...]
 python3 -I tools/conformance/compression/throughput.py [--rounds N] [--codec lz4:1,9] corpus file ...
 python3 -I tools/conformance/drawing/run.py data/pngsuite data/apng --gif data/gif --jpeg data/libjpeg-turbo --webp data/libwebp-test-data --tiff data/libtiff/test/images
@@ -472,17 +472,15 @@ which renders each case with `SvgDocument` as resvg's harness does (300
 pixels wide, a root font size of 12, the suite's fonts by family) and
 compares it with resvg's, premultiplied, with DrawingSupport's tolerance (3
 in a channel, 64 on an edge). A case passes where no more than a 400th of
-its pixels are further off. Skipped are color fonts (`text/color-font`,
-#561, which the issue leaves to that one); Malayalam
-(`text/font-family/noto-sans-malayalam-1`, which needs the Indic shaper,
-#559); the six cases resvg's own harness does not run (an invalid size or
+its pixels are further off. Skipped are the five cases resvg's own harness does not run (an invalid size or
 encoding, and a radial gradient whose rounding differs by machine); the two
 where resvg reads a CSS 4 color of mixed numbers and percentages as no
 color; and the cases whose title marks them undefined, "(UB)". The script
 lists each with its reason.
 
-With resvg 0.50.0's suite, all 1707 of the cases in scope pass (73 are
-skipped):
+With resvg 0.50.0's suite, all 1707 of the cases run passed (73 were
+skipped, those of `text/color-font` and the Malayalam one of
+`text/font-family` among them, which are run since and have no result here):
 
 | area | passed | failed | skipped |
 |---|---|---|---|

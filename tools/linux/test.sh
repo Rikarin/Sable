@@ -9,6 +9,9 @@
 #
 #     tools/linux/test.sh [extra tools/compiler-tests.py arguments]
 #
+# The image is Ubuntu 24.04's, or $SABLE_LINUX_IMAGE, which must have the same
+# packages.
+#
 # The repository is copied into the container rather than built in place, so
 # that the host's target/ directories are left alone. On an arm64 host the
 # x64 container runs under emulation, which is slow but faithful.
@@ -23,8 +26,17 @@ docker run --rm --platform linux/amd64 \
     sh -c '
         set -eu
         export DEBIAN_FRONTEND=noninteractive
-        apt-get update -qq >/dev/null
-        apt-get install -y -qq clang lldb python3 ca-certificates >/dev/null 2>&1
+        # What apt says is shown where it fails.
+        quietly() {
+            "$@" >/tmp/said 2>&1 || {
+                cat /tmp/said >&2
+                echo "test.sh: \"$*\" failed" >&2
+                exit 1
+            }
+        }
+        quietly apt-get update -qq
+        # What the Linux job of ci.yml installs, and what its runner has.
+        quietly apt-get install -y -qq clang libclang-rt-18-dev lldb gdb git python3 ca-certificates
         # The repository without its history or local tool state (worktrees
         # under .claude can be many times the size of the tree itself).
         # (tar cannot extract under emulation, so each entry is copied.)
@@ -43,7 +55,7 @@ docker run --rm --platform linux/amd64 \
         python3 -I tools/bootstrap/bootstrap.py stages --stages 1
         sable=/work/target/stages/stage1/sable
         status=0
-        python3 -I tools/compiler-tests.py --sable "$sable" '"$*"' || status=1
+        python3 -I tools/compiler-tests.py --sable "$sable" "$@" || status=1
         python3 -I tools/library-tests.py --sable "$sable" || status=1
         exit $status
-    '
+    ' sh "$@"

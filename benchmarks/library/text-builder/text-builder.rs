@@ -6,6 +6,19 @@ mod bench;
 use std::fmt::Write;
 
 fn main() {
+    if bench::case() == "reserved" {
+        let line = "x".repeat(300);
+        bench::run(|| {
+            let mut builder = String::with_capacity(400000);
+            for _ in 0..1000 {
+                builder.push_str(std::hint::black_box(&line));
+                builder.push('\n');
+            }
+            std::hint::black_box(&builder).len().to_string()
+        });
+        return;
+    }
+
     bench::run(|| {
         let mut builder = String::new();
         for i in 0..1000000 {

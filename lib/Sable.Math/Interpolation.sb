@@ -21,7 +21,21 @@ public fn saturate<T: FloatingPoint>(_ value: T) -> T => clamp(value, T.zero, T.
 /// assert(inverseLerp(5.0, from: 10.0, to: 20.0) == -0.5)
 /// ```
 public fn inverseLerp<T: FloatingPoint>(_ value: T, from: T, to: T) -> T {
-    return from == to ? T.zero : (value - from) / (to - from)
+    if from == to {
+        return value.isNaN ? value : T.zero
+    }
+
+    let past = value - from
+    let width = to - from
+    return past.isFinite && width.isFinite ? past / width : farInverseLerp(value, from, to)
+}
+
+/// inverseLerp where a difference is past the greatest number, or a number
+/// infinite or NaN: of halves, which no difference of finite ones is then.
+@inline(never)
+fn farInverseLerp<T: FloatingPoint>(_ value: T, _ from: T, _ to: T) -> T {
+    let start = from.scaled(byPowerOfTwo: -1)
+    return (value.scaled(byPowerOfTwo: -1) - start) / (to.scaled(byPowerOfTwo: -1) - start)
 }
 
 /// The value where it is as far between one pair of numbers as it was between
@@ -33,6 +47,11 @@ public fn inverseLerp<T: FloatingPoint>(_ value: T, from: T, to: T) -> T {
 /// assert(remap(0.25, from: (0.0, 1.0), to: (4.0, 0.0)) == 3.0)
 /// ```
 public fn remap<T: FloatingPoint>(_ value: T, from: (T, T), to: (T, T)) -> T {
+    // lerp gives an end as it is, whatever the other one is.
+    if to.0.isNaN || to.1.isNaN {
+        return T.nan
+    }
+
     return to.0.lerp(to: to.1, by: inverseLerp(value, from: from.0, to: from.1))
 }
 
@@ -50,7 +69,7 @@ public fn smoothStep<T: FloatingPoint>(_ value: T, from: T = T.zero, to: T = T.o
 
 /// How far along the way between two numbers the value is, held within 0...1
 /// and eased so that it starts and ends with neither speed nor acceleration:
-/// 6t⁵ - 15t⁴ + 10t³.
+/// 6t⁵ - 15t⁴ + 10t³, never below 0 or above 1.
 ///
 /// ```sable
 /// assert(smootherStep(0.25) == 0.103515625)
@@ -58,7 +77,13 @@ public fn smoothStep<T: FloatingPoint>(_ value: T, from: T = T.zero, to: T = T.o
 /// ```
 public fn smootherStep<T: FloatingPoint>(_ value: T, from: T = T.zero, to: T = T.one) -> T {
     let t = saturate(inverseLerp(value, from: from, to: to))
-    return t * t * t * (t * (t * T.converting(6) - T.converting(15)) + T.converting(10))
+    // The upper half is the lower one turned about its middle: 1 - t is exact
+    // there, and the polynomial near 1 a difference of numbers about 10, whose
+    // roundings would take it past 1.
+    let upper = t + t > T.one
+    let near = upper ? T.one - t : t
+    let eased = near * near * near * (near * (near * T.converting(6) - T.converting(15)) + T.converting(10))
+    return upper ? T.one - eased : eased
 }
 
 /// The number wrapped into [0, length), as a clock's hand or a tiled texture's
@@ -72,7 +97,7 @@ public fn smootherStep<T: FloatingPoint>(_ value: T, from: T = T.zero, to: T = T
 /// ```
 public fn wrap<T: FloatingPoint>(_ value: T, length: T) -> T {
     if length <= T.zero {
-        return T.zero
+        return value.isNaN ? value : T.zero
     }
 
     let remainder = value.truncatingRemainder(dividingBy: length)
@@ -82,7 +107,8 @@ public fn wrap<T: FloatingPoint>(_ value: T, length: T) -> T {
 }
 
 /// The number going forth to the length and back to zero, over and over: in
-/// 0...length. Zero where the length is not above zero, and NaN for an infinity.
+/// 0...length, where a number is itself. Zero where the length is not above
+/// zero, and NaN for an infinity.
 ///
 /// ```sable
 /// assert(pingPong(3.0, length: 5.0) == 3.0)
@@ -90,7 +116,25 @@ public fn wrap<T: FloatingPoint>(_ value: T, length: T) -> T {
 /// assert(pingPong(-1.0, length: 5.0) == 1.0)
 /// ```
 public fn pingPong<T: FloatingPoint>(_ value: T, length: T) -> T {
-    return length <= T.zero ? T.zero : length - (wrap(value, length: length + length) - length).abs()
+    if length <= T.zero {
+        return value.isNaN ? value : T.zero
+    }
+
+    // The same for a number and its negative, so the sign needs no rounding.
+    let size = value.abs()
+    if !value.isFinite || length.isNaN {
+        return T.nan
+    }
+
+    if size <= length {
+        return size
+    }
+
+    // A length whose double is past the greatest number is past half of every
+    // one. On the way back the distance past the length is exact.
+    let twice = length + length
+    let past = twice.isFinite ? size.truncatingRemainder(dividingBy: twice) : size
+    return past <= length ? past : length + (length - past)
 }
 
 /// The angle in radians, wrapped into (-π, π].
@@ -125,8 +169,9 @@ public fn deltaAngle<T: FloatingPoint>(from: T, to: T) -> T => wrapAngle(to - fr
 public fn moveTowards<T: FloatingPoint>(_ value: T, target: T, by step: T) -> T {
     let distance = target - value
     if value == target || distance.abs() <= step {
-        return target
+        return step.isNaN ? step : target
     }
 
-    return distance < T.zero ? value - step : value + step
+    // Neither below nor above, the distance is NaN, as one of the two is.
+    return distance < T.zero ? value - step : distance > T.zero ? value + step : distance
 }

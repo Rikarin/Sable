@@ -84,7 +84,7 @@ import lldb
 
 CATEGORY = "sable"
 
-# How much of a string is read, at most.
+# How much of a string is shown, at most, in bytes.
 STRING_LIMIT = 1024
 
 # What a sane record has, at most: a type's name in bytes, its fields or
@@ -93,7 +93,7 @@ NAME_LIMIT = 2048
 FIELD_LIMIT = 1024
 SIZE_LIMIT = 1 << 32
 
-# How many of a dictionary's entries are looked at, and how deep a summary goes.
+# How many entries of a dictionary with weak keys are looked at, and how deep a summary goes.
 ENTRY_LIMIT = 4096
 ARGUMENT_LIMIT = 256
 DEPTH_LIMIT = 12
@@ -744,7 +744,7 @@ def _quote(text):
 # ---------------------------------------------------------------------------
 
 def string_text(valobj):
-    """The text of a String value, or None if it cannot be read."""
+    """The text of a String value, as much of it as is shown, and whether that is all; or None if it cannot be read."""
     address = _raw(valobj).GetValueAsUnsigned(0)
     if address == 0:
         return None
@@ -752,19 +752,24 @@ def string_text(valobj):
     if _metadata_name(process, address) != "String":
         return None
     length = _word(process, address + 16)
-    data = _read(process, address + 32, min(length, STRING_LIMIT)) if length <= 1 << 32 else None
+    # A byte more, which says whether the limit is in the middle of a character.
+    data = _read(process, address + 32, min(length, STRING_LIMIT + 1)) if length <= 1 << 32 else None
     if data is None:
         return None
-    text = data.decode("utf-8", "replace")
-    return text + ("..." if length > STRING_LIMIT else "")
+    end = len(data)
+    if length > STRING_LIMIT:
+        end = next((at for at in range(STRING_LIMIT, STRING_LIMIT - 4, -1) if data[at] & 0xC0 != 0x80), STRING_LIMIT)
+    return data[:end].decode("utf-8", "replace"), end == length
 
 
 def string_summary(valobj, internal_dict):
-    text = string_text(valobj)
-    if text is None:
+    found = string_text(valobj)
+    if found is None:
         address = _raw(valobj).GetValueAsUnsigned(0)
         return "<null>" if address == 0 else "<invalid string at 0x%x>" % address
-    return _quote(text)
+    text, whole = found
+    # The dots after the quotes are no text of the string's.
+    return _quote(text) + ("" if whole else "...")
 
 
 # From a PDB a scalar's type is C's: CodeView keeps no typedef of a
@@ -1501,39 +1506,80 @@ class InlineValueProvider(InlineArrayProvider):
 # Dictionaries
 # ---------------------------------------------------------------------------
 
-def _dictionary_entries(value):
-    """A dictionary's values, in the order their keys were added, each named by its key."""
-    return [held.Clone("[%s]" % _describe(key)) for key, held in _dictionary_pairs(value)[0]]
+class Items(object):
+    """What is in a collection, by number: each its key, None where it has none, and its value, made when it is asked for."""
+
+    def __init__(self, count, value, key=None):
+        self.count = count
+        self.value = value
+        self.key = key or (lambda index: None)
+
+    def name(self, index):
+        """What a debugger shows an item as: its key, or its number."""
+        key = self.key(index)
+        return "[%s]" % (index if key is None else _describe(key))
 
 
-class DictionaryProvider(object):
-    """A dictionary's values as children, each named by its key: ["ann"] = 31."""
+def _dictionary_items(value):
+    """A dictionary's entries, in the order their keys were added."""
+    raw = _raw(value)
+    entries = _list_elements(raw.GetChildMemberWithName("entries"))
+    count, places = entries.count, None
+    if count != raw.GetChildMemberWithName("tally").GetValueAsSigned(0) & 0xFFFFFFFF:
+        # Some are holes: those whose hash, after the table's slots, is not negative.
+        table = _list_elements(raw.GetChildMemberWithName("table"))
+        base = table.count & (table.count << 1)
+        size = {4: "i", 8: "q"}.get(table.stride)
+        count = min(count, max(table.count - base, 0))
+        data = _read(raw.GetProcess(), table.base + base * table.stride, count * table.stride) if size is not None else None
+        places = [i for i, hash in enumerate(struct.unpack("<%d%s" % (count, size), data)) if hash < 0] if data is not None else []
+        count = len(places)
+
+    def part(name):
+        def at(index):
+            entry = entries.child("entry", index if places is None else places[index])
+            return _or_unit(raw, entry.GetChildMemberWithName(name)) if entry is not None else None
+        return at
+    return Items(count, part("value"), part("key"))
+
+
+class ItemsProvider(object):
+    """What is in a collection as children, each named by its key, ["ann"] = 31, or by its number."""
 
     def get_type_name(self):
         return _type_name(self.valobj)
 
     def __init__(self, valobj, internal_dict):
         self.valobj = valobj
-        self.children = []
+        self.items = Items(0, None)
 
     def update(self):
-        self.children = _dictionary_entries(self.valobj)
+        self.items = _collection(self.valobj).items()
         return False
 
     def num_children(self, max_children=None):
-        return len(self.children)
+        return self.items.count
 
     def has_children(self):
         return True
 
     def get_child_index(self, name):
-        for i, child in enumerate(self.children):
-            if child.GetName() == name:
+        for i in range(self.items.count):
+            if self.items.name(i) == name:
                 return i
         return -1
 
     def get_child_at_index(self, index):
-        return self.children[index] if 0 <= index < len(self.children) else None
+        value = self.items.value(index) if 0 <= index < self.items.count else None
+        return value.Clone(self.items.name(index)) if value is not None and value.IsValid() else None
+
+
+class DictionaryProvider(ItemsProvider):
+    """A dictionary's values."""
+
+    def update(self):
+        self.items = _dictionary_items(self.valobj)
+        return False
 
 
 def dictionary_summary(valobj, internal_dict):
@@ -1547,21 +1593,17 @@ def dictionary_summary(valobj, internal_dict):
 # ---------------------------------------------------------------------------
 
 class Collection(object):
-    """What a collection holds: how many, and each with its key, None where it has none; what it is subscripted by, "index", "key" or None; its fields; and a marker, where it cannot be read."""
+    """What a collection holds: how many; what makes its Items; what it is subscripted by, "index", "key" or None; its fields; and a marker, where it cannot be read."""
 
     def __init__(self, fields, count, items, by=None, marker=None):
         self.fields = fields
         self.count = 0 if marker else count
-        self.items = (lambda: []) if marker else items
+        self.items = (lambda: Items(0, None)) if marker else items
         self.by = by
         self.marker = marker
 
     def summary(self):
         return self.marker or "count = %d" % self.count
-
-    def children(self):
-        """The values, each named by its key, or by its number."""
-        return [value.Clone("[%s]" % (i if key is None else _describe(key))) for i, (key, value) in enumerate(self.items()) if value is not None and value.IsValid()]
 
 
 def _collection(valobj):
@@ -1571,23 +1613,22 @@ def _collection(valobj):
     return read(_raw(valobj)) if read is not None else None
 
 
-def _run(elements, start, count):
-    """Some of a buffer's elements, with no keys."""
-    return [(None, elements.child("value", start + i)) for i in range(min(count, ENTRY_LIMIT))]
-
-
 def _of_dictionary(fields, map, by=None, keys_only=False):
     """A collection that is a dictionary inside."""
     map = _raw(map)
     marker = _list_elements(map.GetChildMemberWithName("entries")).marker
     count = map.GetChildMemberWithName("tally").GetValueAsSigned(0) & 0xFFFFFFFF
-    return Collection(fields, count, lambda: [(None, key) if keys_only else (key, value) for key, value in _dictionary_pairs(map)[0]], by, marker)
+
+    def items():
+        found = _dictionary_items(map)
+        return Items(found.count, found.key) if keys_only else found
+    return Collection(fields, count, items, by, marker)
 
 
 def _of_list(fields, name, by=None):
     """A collection that is an array inside, in its order."""
     elements = _list_elements(fields.GetChildMemberWithName(name))
-    return Collection(fields, elements.count, lambda: _run(elements, 0, elements.count), by, elements.marker)
+    return Collection(fields, elements.count, lambda: Items(elements.count, lambda i: elements.child("value", i)), by, elements.marker)
 
 
 def _deque(fields):
@@ -1598,7 +1639,7 @@ def _deque(fields):
     marker = slots.marker
     if marker is None and (used > room or room & (room - 1)):
         marker = "<invalid deque: head = %d, tail = %d, %d slots>" % (head, tail, room)
-    return Collection(fields, used, lambda: [(None, slots.child("value", (head + i) & (room - 1))) for i in range(min(used, ENTRY_LIMIT))], "index", marker)
+    return Collection(fields, used, lambda: Items(used, lambda i: slots.child("value", (head + i) & (room - 1))), "index", marker)
 
 
 def _small_vec(fields):
@@ -1607,7 +1648,7 @@ def _small_vec(fields):
     inline = fields.GetChildMemberWithName("inline")
     count, elements = inline.GetChildMemberWithName("count").GetValueAsSigned(0), inline.GetChildMemberWithName("elements")
     marker = None if 0 <= count <= elements.GetNumChildren() else "<invalid count: %d>" % count
-    return Collection(fields, count, lambda: [(None, _provided(elements.GetChildAtIndex(i))) for i in range(count)], "index", marker)
+    return Collection(fields, count, lambda: Items(count, lambda i: _provided(elements.GetChildAtIndex(i))), "index", marker)
 
 
 def _bit_set(fields):
@@ -1618,28 +1659,32 @@ def _bit_set(fields):
         found = []
         data = _read(fields.GetProcess(), words.base, 8 * words.count) or b""
         for i, word in enumerate(struct.unpack("<%dQ" % (len(data) // 8), data)):
-            while word != 0 and len(found) < ENTRY_LIMIT:
+            while word != 0:
                 bit = word & -word
-                number = lldb.SBData.CreateDataFromUInt64Array(target.GetByteOrder(), target.GetAddressByteSize(), [64 * i + bit.bit_length() - 1])
-                found.append((None, fields.CreateValueFromData("value", number, members.GetType())))
+                found.append(64 * i + bit.bit_length() - 1)
                 word ^= bit
-        return found
+
+        def member(index):
+            number = lldb.SBData.CreateDataFromUInt64Array(target.GetByteOrder(), target.GetAddressByteSize(), [found[index]])
+            return fields.CreateValueFromData("value", number, members.GetType())
+        return Items(len(found), member)
     return Collection(fields, members.GetValueAsSigned(0), items, None, words.marker)
 
 
 def _frozen_dictionary(fields):
     keys, held = _list_elements(fields.GetChildMemberWithName("table").GetChildMemberWithName("keys")), _list_elements(fields.GetChildMemberWithName("held"))
     marker = keys.marker or held.marker or ("<invalid dictionary: %d keys, %d values>" % (keys.count, held.count) if keys.count != held.count else None)
-    return Collection(fields, keys.count, lambda: [(keys.child("key", i), _or_unit(fields, held.child("value", i))) for i in range(min(keys.count, ENTRY_LIMIT))], "key", marker)
+    return Collection(fields, keys.count, lambda: Items(keys.count, lambda i: _or_unit(fields, held.child("value", i)), lambda i: keys.child("key", i)), "key", marker)
 
 
 def _weak_dictionary(fields):
     """The entries whose keys are there still."""
     map = _raw(fields.GetChildMemberWithName("map"))
-    entries = [entry for _, entry in _dictionary_pairs(map)[0]]
+    found = _dictionary_items(map)
+    entries = [found.value(i) for i in range(min(found.count, ENTRY_LIMIT))]
     alive = [e for e in entries if weak_summary(e.GetChildMemberWithName("key"), None) != "none"]
     marker = _list_elements(map.GetChildMemberWithName("entries")).marker
-    return Collection(fields, len(alive), lambda: [(_provided(_raw(e).GetChildMemberWithName("key")), _or_unit(fields, _provided(_raw(e).GetChildMemberWithName("value")))) for e in alive], None, marker)
+    return Collection(fields, len(alive), lambda: Items(len(alive), lambda i: _or_unit(fields, _provided(_raw(alive[i]).GetChildMemberWithName("value"))), lambda i: _provided(_raw(alive[i]).GetChildMemberWithName("key"))), None, marker)
 
 
 def _sorted(fields, keyed):
@@ -1664,21 +1709,20 @@ def _sorted(fields, keyed):
         seen = set()
 
         def walk(node):
-            if not 0 <= node < len(held) or node in seen or not 0 <= held[node] <= room or not below or len(found) >= ENTRY_LIMIT:
+            if not 0 <= node < len(held) or node in seen or not 0 <= held[node] <= room or not below:
                 return
             seen.add(node)
             leaf = below[node * branches] < 0
             for i in range(held[node]):
                 if not leaf:
                     walk(below[node * branches + i])
-                at = node * room + i
-                if len(found) < ENTRY_LIMIT:
-                    key = keys.child("value", at)
-                    found.append((key, _or_unit(fields, values.child("value", at))) if keyed else (None, key))
+                found.append(node * room + i)
             if not leaf:
                 walk(below[node * branches + held[node]])
         walk(root)
-        return found
+        if not keyed:
+            return Items(len(found), lambda i: keys.child("value", found[i]))
+        return Items(len(found), lambda i: _or_unit(fields, values.child("value", found[i])), lambda i: keys.child("key", found[i]))
     count = sizes.child("size", root).GetValueAsSigned(0) if marker is None and root >= 0 else 0
     return Collection(fields, count, items, "key" if keyed else None, marker)
 
@@ -1700,14 +1744,6 @@ _COLLECTIONS = {
     "FrozenDictionary": _frozen_dictionary,
     "WeakKeyDictionary": _weak_dictionary,
 }
-
-
-class CollectionProvider(DictionaryProvider):
-    """A collection's values as children: a Set's, a SortedDictionary's."""
-
-    def update(self):
-        self.children = _collection(self.valobj).children()
-        return False
 
 
 def collection_summary(valobj, internal_dict):
@@ -2260,7 +2296,7 @@ def _register(debugger, module):
     synthetics = [
         ("\\$list$", "ListProvider"),
         (DICTIONARY, "DictionaryProvider"),
-        (STRUCT_COLLECTIONS, "CollectionProvider"),
+        (STRUCT_COLLECTIONS, "ItemsProvider"),
         ("\\$slice$", "SliceProvider"),
         ("\\$bounded$", "BoundedProvider"),
         ("\\$mask$", "MaskProvider"),
@@ -2383,7 +2419,7 @@ def break_command(debugger, command, result, internal_dict):
         _break(debugger, command, result)
         return
     try:
-        _parsed(match.group(2))
+        _shallow(lambda: _parsed(match.group(2)))
     except SableExpressionError as error:
         result.SetError("error: no breakpoint is set, as its condition cannot be read, '%s': %s" % (match.group(2), error))
         return
@@ -2429,12 +2465,13 @@ def _break(debugger, command, result):
 # ('line.from.x', 'pair.0', a class's, a union case's), subscripts of a list,
 # a slice, an inline array or a dictionary ('numbers[1]', 'ages["ann"]'),
 # '.count' and '.isEmpty' of those and of a string, optionals ('a?.b', 'a!',
-# 'a ?? b', 'a == none'), literals, and arithmetic and comparison as Sable
+# 'a?[i]', 'a ?? b', 'a == none'), literals, and arithmetic and comparison as Sable
 # does them: both sides of one type, a literal taking the other side's, a
 # result out of its type's range an error, as it would trap, '/' and '%'
 # truncating toward zero. What it cannot read (a call, a cast, lldb's own
-# '/x' or options) goes to lldb's 'dwim-print', as C. 'sable-expr' is the
-# same command by its own name.
+# '/x' or options, which end with a '--'), and what names a result or a
+# register of lldb's ('$0', '$rip'), goes to lldb's 'dwim-print', as C.
+# 'sable-expr' is the same command by its own name.
 #
 # 'sable-eval' reads the same expressions for a program, such as an editor's
 # debugger: it answers in JSON, and hands nothing on. Neither runs any code
@@ -2446,11 +2483,13 @@ class SableExpressionError(Exception):
 
 
 _TOKEN = re.compile(r"""\s*(?:
-    (?P<number>0[xX][0-9a-fA-F_]+|0[bB][01_]+|[0-9][0-9_]*(?:\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9]+)?)
+    (?P<number>0[xX][0-9a-fA-F][0-9a-fA-F_]*(?:(?:\.[0-9a-fA-F][0-9a-fA-F_]*)?[pP][+-]?[0-9][0-9_]*)?
+        |0[bB][01][01_]*|0[oO][0-7][0-7_]*|[0-9][0-9_]*(?:\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9][0-9_]*)?)
   | (?P<string>"(?:[^"\\]|\\.)*")
+  | (?P<raw>(?P<hashes>\#+)"(?!""(?!(?P=hashes)))(?:(?!"(?P=hashes)).)*"(?P=hashes))
   | (?P<char>'(?:[^'\\]|\\u\{[0-9a-fA-F]+\}|\\.)')
   | (?P<name>[^\W\d]\w*|\$\w+)
-  | (?P<op>===|!==|==|!=|<=|>=|&&|\|\||<<|>>|&\+|&-|&\*|\?\?|\?\.|[-+*/%<>!()\[\].,&|^~])
+  | (?P<op>===|!==|==|!=|<=|>=|&&|\|\||<<|>>|&\+|&-|&\*|\?\?|\?\.|\?\[|[-+*/%<>!()\[\].,&|^~])
 )""", re.VERBOSE)
 
 # Loosest first (spec/SYNTAX.md, "Expressions and operators").
@@ -2527,8 +2566,26 @@ def _unescaped(text):
     return re.sub(r"(?s)\\(?:u\{([0-9a-fA-F]{1,8})\}|(.))", one, text)
 
 
+def _number(text):
+    """What a number literal's text stands for: an int, or a float."""
+    digits = text.replace("_", "").lower()
+    base = {"0x": 16, "0b": 2, "0o": 8}.get(digits[:2], 10)
+    if base == 16 and "p" in digits or base == 10 and re.search("[.e]", digits):
+        try:
+            value = float.fromhex(digits) if base == 16 else float(digits)
+        except OverflowError:
+            value = float("inf")
+        if math.isinf(value):
+            raise SableExpressionError("%s is too large for an F64" % text)
+        return value
+    # Python refuses a decimal one of some thousand digits, which is none of Sable's either.
+    if base == 10 and len(digits.lstrip("0")) > 39 or int(digits, 0 if base != 10 else 10) >> 128:
+        raise SableExpressionError("%s is too large for an integer" % (text if len(text) <= 50 else text[:50] + "..."))
+    return int(digits, 0 if base != 10 else 10)
+
+
 class _Parser(object):
-    """Expressions as trees: ('name', n), ('literal', v), ('member', e, n), ('chain', e, n), ('force', e), ('index', e, i), ('unary', op, e), ('binary', op, a, b)."""
+    """Expressions as trees: ('name', n), ('literal', v), ('member', e, n), ('chain', e, n), ('force', e), ('index', e, i), ('chainindex', e, i), ('unary', op, e), ('binary', op, a, b)."""
 
     def __init__(self, text):
         self.tokens = _tokens(text)
@@ -2556,7 +2613,8 @@ class _Parser(object):
         left = self.binary(level + 1)
         while self.peek()[0] == "op" and self.peek()[1] in _BINARY[level]:
             op = self.take()[1]
-            left = ("binary", op, left, self.binary(level + 1))
+            # 'a ?? b ?? c' is 'a ?? (b ?? c)'; every other groups from the left.
+            left = ("binary", op, left, self.binary(level if op == "??" else level + 1))
         return left
 
     def unary(self):
@@ -2566,7 +2624,7 @@ class _Parser(object):
 
     def postfix(self):
         tree = self.primary()
-        while self.peek()[0] == "op" and self.peek()[1] in (".", "[", "!", "?."):
+        while self.peek()[0] == "op" and self.peek()[1] in (".", "[", "!", "?.", "?["):
             op = self.take()[1]
             if op in (".", "?."):
                 kind, text = self.take()
@@ -2581,21 +2639,19 @@ class _Parser(object):
             elif op == "!":
                 tree = ("force", tree)
             else:
-                tree = ("index", tree, self.binary(0))
+                tree = ("index" if op == "[" else "chainindex", tree, self.binary(0))
                 self.take("]")
         return tree
 
     def primary(self):
         kind, text = self.take()
         if kind == "number":
-            digits = text.replace("_", "")
-            if digits[:2] in ("0x", "0X"):
-                return ("literal", _Number(int(digits, 16)))
-            if digits[:2] in ("0b", "0B"):
-                return ("literal", _Number(int(digits[2:], 2)))
-            return ("literal", _Number(float(digits) if "." in digits or "e" in digits or "E" in digits else int(digits)))
+            return ("literal", _Number(_number(text)))
         if kind == "string":
             return ("literal", _unescaped(text[1:-1]))
+        if kind == "raw":
+            hashes = text.index('"')
+            return ("literal", text[hashes + 1:-hashes - 1])
         if kind == "char":
             return ("literal", _Char(_unescaped(text[1:-1])))
         if kind == "name":
@@ -2795,7 +2851,7 @@ def _child(value, name, shown):
         raise SableExpressionError("%s, a String, has no '%s' that can be read here" % (shown, name))
     if not isinstance(value, lldb.SBValue):
         raise SableExpressionError("%s has no field '%s'" % (shown, name))
-    if re.match(r"^\$\d+$", name):
+    if re.match(r"^\$\d{1,9}$", name):
         # The child of that number, for one no field's name reaches.
         index = int(name[1:])
         if index >= value.GetNumChildren():
@@ -2820,30 +2876,12 @@ def _child(value, name, shown):
     raise SableExpressionError("%s has no field '%s' (only what is stored can be read, not computed)" % (shown, name))
 
 
-def _dictionary_pairs(value):
-    """A dictionary's entries, each its key and its value; and whether they are all of them."""
-    raw = _raw(value)
-    elements = _list_elements(raw.GetChildMemberWithName("entries"))
-    table = _list_elements(raw.GetChildMemberWithName("table"))
-    base = table.count & (table.count << 1)
-    pairs = []
-    for i in range(min(elements.count, ENTRY_LIMIT)):
-        hash = table.child("[%d]" % (base + i), base + i)
-        entry = elements.child("[%d]" % i, i)
-        if hash is not None and entry is not None and hash.GetValueAsSigned(0) < 0:
-            pairs.append(tuple(_or_unit(raw, entry.GetChildMemberWithName(name)) for name in ("key", "value")))
-    return pairs, elements.count <= ENTRY_LIMIT
-
-
-def _keyed_pairs(value):
-    """The entries of what is subscripted by a key, and whether they are all of them; None for any other value."""
+def _keyed_items(value):
+    """The entries of what is subscripted by a key; None for any other value."""
     if re.match(DICTIONARY, _canonical_name(value)):
-        return _dictionary_pairs(value)
+        return _dictionary_items(value)
     collection = _collection(value)
-    if collection is None or collection.by != "key":
-        return None
-    pairs = collection.items()
-    return pairs, len(pairs) == collection.count
+    return collection.items() if collection is not None and collection.by == "key" else None
 
 
 def _is_indexed(value):
@@ -2862,15 +2900,13 @@ def _subscript(value, index, shown):
     count = _sequence(value, shown)
     if count is None:
         raise SableExpressionError("%s cannot be subscripted here" % shown)
-    keyed = _keyed_pairs(value)
+    keyed = _keyed_items(value)
     if keyed is not None:
         held = re.match(r"^[\w.]+<(.*)>$", _type_name(value))
-        pairs, all_of_them = keyed
-        for key, found in pairs:
-            if _operate("==", _scalar(key, "a key"), index, "a key of %s == the subscript" % shown):
+        for i in range(keyed.count):
+            if _operate("==", _scalar(keyed.key(i), "a key"), index, "a key of %s == the subscript" % shown):
+                found = keyed.value(i)
                 return _Optional(_type_of(found) + "?", found)
-        if not all_of_them:
-            raise SableExpressionError("the key is not among the first %d of %s, the ones that are looked at" % (ENTRY_LIMIT, shown))
         return _Optional(_last_argument(held.group(1)) + "?" if held else "none", None)
     if not _is_indexed(value):
         raise SableExpressionError("%s cannot be subscripted here" % shown)
@@ -3019,8 +3055,8 @@ def _text(tree):
         return "%s%s%s" % (_operand(tree[1]), "." if kind == "member" else "?.", tree[2])
     if kind == "force":
         return "%s!" % _operand(tree[1])
-    if kind == "index":
-        return "%s[%s]" % (_operand(tree[1]), _text(tree[2]))
+    if kind in ("index", "chainindex"):
+        return "%s%s%s]" % (_operand(tree[1]), "[" if kind == "index" else "?[", _text(tree[2]))
     if kind == "unary":
         return "%s%s" % (tree[1], _operand(tree[2]) if tree[2][0] == "binary" else _text(tree[2]))
     return "%s %s %s" % tuple(_operand(t) if isinstance(t, tuple) and t[0] == "binary" else _text(t) if isinstance(t, tuple) else t for t in (tree[2], tree[1], tree[3]))
@@ -3040,7 +3076,18 @@ def _shown_literal(value):
         return "'\"'" if value.value == '"' else "'\\''" if value.value == "'" else "'%s'" % _quote(value.value)[1:-1]
     if isinstance(value, str):
         return _quote(value)
-    return repr(value.value) if isinstance(value.value, float) else str(value.value)
+    return _shown_float(value) if isinstance(value.value, float) else str(value.value)
+
+
+def _shown_float(number):
+    """A float as Sable writes it: with the fewest digits that are it in its type, '0.1' for the F32 nearest to that."""
+    value = number.value
+    if number.type not in (None, "F64") and math.isfinite(value):
+        for digits in range(9):
+            shorter = float("%.*e" % (digits, value))
+            if _fitted(shorter, number.type, "").value == value:
+                return repr(shorter)
+    return repr(value)
 
 
 class _FrameScope(object):
@@ -3115,9 +3162,7 @@ class _FrameScope(object):
         if not at.IsValid() or at.GetLine() == 0:
             return
         if not declared.IsValid() or declared.GetLine() == 0:
-            line = self._declared_in_a_pdb(name)
-            if line >= at.GetLine():
-                raise SableExpressionError("'%s' has no value yet: it is declared on line %d" % (name, line))
+            self._check_line(name, self._declared_in_a_pdb(name), at)
             return
         if declared.GetFileSpec().GetFilename() != at.GetFileSpec().GetFilename():
             return
@@ -3126,8 +3171,43 @@ class _FrameScope(object):
         function = self.frame.GetFunction()
         if function.IsValid() and declared.GetLine() == function.GetStartAddress().GetLineEntry().GetLine():
             return
-        if declared.GetLine() >= at.GetLine():
-            raise SableExpressionError("'%s' has no value yet: it is declared on line %d" % (name, declared.GetLine()))
+        self._check_line(name, declared.GetLine(), at)
+
+    def _check_line(self, name, line, at):
+        """An error for a local declared on a line that the frame, which is at 'at', is not past, or not known to be."""
+        if line < at.GetLine():
+            return
+        # A breakpoint and a step stop where the line's code begins; the call a caller's frame is in is further on.
+        if line > at.GetLine() or self.frame.GetFrameID() == 0 and self.frame.GetPCAddress() == at.GetStartAddress():
+            raise SableExpressionError("'%s' has no value yet: it is declared on line %d" % (name, line))
+        if not self._is_past_declaration(name, at):
+            raise SableExpressionError("'%s' may have no value yet: it is declared on line %d, which the frame is at" % (name, line))
+
+    def _is_past_declaration(self, name, at):
+        """Whether the code the frame is at, on the line that declares a local, comes after that has its value.
+
+        No debugger says what in a line a local is declared by: its text does.
+        What a 'for' or an 'if let' declares has its value in the body, what a
+        statement does after the statement. DWARF has the frame's column; where
+        there is none, a call on such a line is taken to be the body's.
+        """
+        try:
+            with open(at.GetFileSpec().fullpath, encoding="utf-8") as file:
+                text = next(text for number, text in enumerate(file, 1) if number == at.GetLine())
+        except (OSError, TypeError, ValueError, StopIteration):
+            return False
+        # What a literal or a comment says is no code.
+        text = re.sub(r'"(?:[^"\\\n]|\\.)*"|//.*', lambda quoted: ("x" if quoted.group()[0] == '"' else " ") * len(quoted.group()), text.rstrip("\n"))
+        declared = re.search(r"\b(for|let|var)\b(?:(?!\b(?:let|var|in)\b)[^=;{])*?\b%s\b" % re.escape(name), text)
+        if declared is None:
+            return False
+        before = text[:declared.start()].rstrip()
+        bound = declared.group(1) == "for" or re.search(r"(\b(if|while|case|catch)|[,(])$", before) is not None and re.search(r"\bguard\b", before) is None
+        body = re.search(r"(\{|=>)\s*(?=[^\s}])" if bound else r";\s*(?=[^\s}])", text[declared.end():])
+        if body is None:
+            return False
+        column = at.GetColumn()
+        return column > declared.end() + body.start() if column else bound
 
     def _declared_in_a_pdb(self, name):
         """The line a local is declared on, which a PDB's own record of it has no place for: the compiler keeps each function's, 'total@12', with the types. 0 where it is not known."""
@@ -3192,15 +3272,12 @@ def evaluate(scope, tree):
         if value is not None:
             return value
         return _child(evaluate(scope, tree[1]), tree[2], _operand(tree[1]))
-    if kind == "chain":
-        base = evaluate(scope, tree[1])
-        held = _held(base, _operand(tree[1]))
-        if held is None:
+    if kind in ("chain", "chainindex"):
+        held = _held(evaluate(scope, tree[1]), _operand(tree[1]))
+        if held is None or isinstance(held, _None):
             return _None()
-        found = _child(held, tree[2], _operand(tree[1]))
-        if isinstance(found, _Optional) or isinstance(found, lldb.SBValue) and _is_optional(_known(found, _text(tree))):
-            return found
-        return _Optional(_type_of(found) + "?", found)
+        found = _child(held, tree[2], _operand(tree[1])) if kind == "chain" else _subscript(held, _scalar(evaluate(scope, tree[2]), _text(tree[2])), _operand(tree[1]))
+        return found if _is_an_optional(found, _text(tree)) else _Optional(_type_of(found) + "?", found)
     if kind == "force":
         base = evaluate(scope, tree[1])
         held = _held(base, _operand(tree[1]))
@@ -3239,11 +3316,22 @@ def evaluate(scope, tree):
         return value
     if op == "??":
         base = evaluate(scope, tree[2])
-        if not isinstance(base, (_None, _Optional)) and not (isinstance(base, lldb.SBValue) and _is_optional(_known(base, _text(tree[2])))):
+        if not _is_an_optional(base, _text(tree[2])):
             raise SableExpressionError("'??' takes an optional: %s" % _text(tree))
         held = None if isinstance(base, _None) else _held(base, _text(tree[2]))
-        return held if held is not None else evaluate(scope, tree[3])
+        if held is None:
+            return evaluate(scope, tree[3])
+        try:
+            # With an optional on the right, it is one.
+            return base if _is_an_optional(evaluate(scope, tree[3]), _text(tree[3])) else held
+        except SableExpressionError:
+            return held
     return _operate(op, _scalar(evaluate(scope, tree[2]), _text(tree[2])), _scalar(evaluate(scope, tree[3]), _text(tree[3])), _text(tree))
+
+
+def _is_an_optional(value, shown):
+    """Whether what an expression came to is an optional: one of the program's, or one made here."""
+    return isinstance(value, (_None, _Optional)) or isinstance(value, lldb.SBValue) and _is_optional(_known(value, shown))
 
 
 def _result(scope, tree):
@@ -3293,11 +3381,28 @@ def _shown(value, text):
 
 
 def _parsed(text):
-    """An expression's tree, however deep it nests."""
+    """An expression's tree."""
+    return _Parser(text).parse()
+
+
+def _shallow(work):
+    """What the work on an expression comes to; an error for one that nests too deep to read, evaluate or write, as a sum of some thousand terms does."""
     try:
-        return _Parser(text).parse()
+        return work()
     except RecursionError:
         raise SableExpressionError("the expression nests too deep")
+
+
+def _names(tree):
+    """The names an expression reads that are no field's."""
+    left, names = [tree], []
+    while left:
+        tree = left.pop()
+        if tree[0] == "name":
+            names.append(tree[1])
+        elif tree[0] != "literal":
+            left += [part for part in tree[1:] if isinstance(part, tuple)]
+    return names
 
 
 def expression_command(debugger, command, result, internal_dict):
@@ -3305,18 +3410,21 @@ def expression_command(debugger, command, result, internal_dict):
     text = command.strip()
     frame = debugger.GetSelectedTarget().GetProcess().GetSelectedThread().GetSelectedFrame()
     tree = None
-    if text and not text.startswith(("/", "-")) and frame.IsValid():
+    # lldb's own options end with a '--': '-f x -- value', where '-value' is an expression.
+    if text and not text.startswith("/") and not re.match(r"-.*\s--(\s|$)", text, re.DOTALL) and frame.IsValid():
         try:
-            tree = _parsed(text)
+            tree = _shallow(lambda: _parsed(text))
         except SableExpressionError:
             tree = None
-    if tree is None:
+    # A result of lldb's, '$0', or a register, '$rip'.
+    if tree is None or any(name.startswith("$") and not frame.FindVariable(name).IsValid() for name in _names(tree)):
         interpreter = debugger.GetCommandInterpreter()
         forwarded = "dwim-print" if interpreter.CommandExists("dwim-print") else "expression --"
-        interpreter.HandleCommand("%s %s" % (forwarded, command), result)
+        # A format is part of lldb's command: 'dwim-print/x value'.
+        interpreter.HandleCommand("%s%s%s" % (forwarded, "" if text.startswith("/") else " ", text), result)
         return
     try:
-        result.AppendMessage(_shown(_result(_FrameScope(frame), tree), text))
+        result.AppendMessage(_shallow(lambda: _shown(_result(_FrameScope(frame), tree), text)))
         result.SetStatus(lldb.eReturnStatusSuccessFinishResult)
     except SableExpressionError as error:
         result.SetError("error: %s" % error)
@@ -3356,18 +3464,14 @@ def _json_children(value, tree, start, count):
     value, children = held, []
     if value is None or not isinstance(value, lldb.SBValue):
         return children
-    keys = None
-    keyed = _keyed_pairs(value)
-    if keyed is not None:
-        keys = [key for key, _ in keyed[0]]
-    first = {}
+    keyed, first = _keyed_items(value), {}
     for i in range(start, min(_count_of(value), start + count)):
         child = value.GetChildAtIndex(i)
         name = child.GetName() or "$%d" % i
         numbered = ("member", tree, "$%d" % i)
         path = numbered
-        if keys is not None:
-            key = _scalar(keys[i], "a key") if i < len(keys) else None
+        if keyed is not None:
+            key = _scalar(keyed.key(i), "a key") if i < keyed.count else None
             if isinstance(key, (_Number, _Char, str)):
                 path = ("force", ("index", tree, ("literal", key)))
         elif re.match(r"^\[\d+\]$", name):
@@ -3382,11 +3486,20 @@ def _options(command, flags):
     """A command's options, '--start 5', before what they are of: a number for each of the flags, and the rest."""
     values, rest = dict(flags), command.strip()
     while True:
-        match = re.match(r"^--([a-z]+)[ =](\d+)(?:\s+|$)", rest)
+        match = re.match(r"^--([a-z]+)[ =]([0-9]{1,9})(?:\s+|$)", rest)
         if match is None or match.group(1) not in values:
             return values, rest
         values[match.group(1)] = int(match.group(2))
         rest = rest[match.end():]
+
+
+def _evaluated(scope, text, start, count):
+    """What 'sable-eval' answers for an expression that has a value."""
+    tree = _parsed(text)
+    value = _result(scope, tree)
+    answer = _json_value(value, text)
+    answer["children"] = _json_children(value, tree, start, count)
+    return answer
 
 
 def eval_command(debugger, command, exe_ctx, result, internal_dict):
@@ -3407,10 +3520,7 @@ def eval_command(debugger, command, exe_ctx, result, internal_dict):
         if not frame.IsValid():
             raise SableExpressionError("the program is not stopped in a frame")
         scope = _FrameScope(frame) if options["call"] < 0 else _call_scope(frame, options["call"])
-        tree = _parsed(text)
-        value = _result(scope, tree)
-        answer = _json_value(value, text)
-        answer["children"] = _json_children(value, tree, options["start"], options["count"])
+        answer = _shallow(lambda: _evaluated(scope, text, options["start"], options["count"]))
     except SableExpressionError as error:
         answer = {"expression": text, "error": str(error)}
     result.AppendMessage(json.dumps(answer))
@@ -3444,13 +3554,13 @@ def _condition_holds(place, frame, stream):
     condition = place.GetCondition() or ""
     text = condition[len(SABLE_CONDITION):] if condition.startswith(SABLE_CONDITION) else condition
     try:
-        tree = _parsed(text)
+        tree = _shallow(lambda: _parsed(text))
     except SableExpressionError as error:
         if text != condition:
             stream.Print("stopped at a condition that cannot be read, '%s': %s\n" % (text, error))
         return True
     try:
-        value = _scalar(_result(_FrameScope(frame), tree), text)
+        value = _shallow(lambda: _scalar(_result(_FrameScope(frame), tree), text))
         if not isinstance(value, bool):
             raise SableExpressionError("it is no Bool")
     except SableExpressionError as error:

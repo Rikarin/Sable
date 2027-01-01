@@ -116,7 +116,7 @@ fn valuesAreReadAsTheirTypes() {
     let parser = ArgumentParser("serve").option("port")
     expect(try! parser.parse(["--port", "80"]).value("port", as: Int.self) == 80)
     expect(try! parser.parse([]).value("port", as: Int.self) == none)
-    expectThrows(ArgumentParseError.InvalidValue(option: "port", value: "x", reason: "not a digit at 0")) {
+    expectThrows(ArgumentParseError.InvalidValue(option: "--port", value: "x", reason: "not a digit at 0")) {
         _ = try parser.parse(["--port", "x"]).value("port", as: Int.self)
     }
 }
@@ -446,7 +446,7 @@ fn parseOrExitEndsTheProgramWithTheStatus() {
     let failed = expectExit(2) {
         _ = parser.parseOrExit([], environment: [:])
     }
-    expect(failed?.errors == "error: '<site>' is required\n\nUsage: ssg [options] <site>\n\nFor more information, try '--help'.\n")
+    expect(failed?.errors == "error: '<site>' is required\n\nUsage: ssg [options] <site>\n\nFor more information, try 'ssg --help'.\n")
     let shown = expectExit(0) {
         _ = parser.parseOrExit(["--version"], environment: [:])
     }
@@ -530,7 +530,7 @@ fn aCommandsHelpMayBeWrittenOut() {
     expectThrows(ArgumentParseError.HelpRequested(text: "usage: cc fmt [paths...]")) {
         _ = try driver().parse(["fmt", "-h"])
     }
-    expectThrows(ArgumentParseError.HelpRequested(text: "Usage: cc tool [options]\n\nOptions:\n  -h, --help         Show this help\n\nGlobal options:\n  -v, --verbose\n  -j, --jobs <jobs>\n")) {
+    expectThrows(ArgumentParseError.HelpRequested(text: "Usage: cc tool [options]\n\nOptions:\n  -h, --help         Show this help\n\nGlobal options:\n  -v, --verbose\n  -j, --jobs <jobs>\n  -V, --version      Show the version\n")) {
         _ = try driver().parse(["tool", "x", "--help"])
     }
     expect(driven(["fmt", "--check"]) == "fmt check")
@@ -915,4 +915,166 @@ fn aSubcommandsUsageHasWhatItsParentsRequire() {
               --dir <dir>
 
         """)
+}
+
+// ---- What a command takes ----------------------------------------------------
+
+@test
+fn aSubcommandGivesItsOwnVersionOrItsParents() {
+    let tool = ArgumentParser("tool").version("1", short: 'V')
+        .subcommand(ArgumentParser("go").version("2").subcommand(ArgumentParser("far")))
+        .subcommand(ArgumentParser("stop"))
+        .subcommand(ArgumentParser("watch").flag("vv", short: 'V'))
+    for (arguments, version) in [(["--version"], "1\n"), (["-V"], "1\n"), (["go", "--version"], "2\n"), (["go", "-V"], "2\n"), (["go", "far", "--version"], "2\n"), (["stop", "-V"], "1\n"), (["watch", "--version"], "1\n")] {
+        expectThrows(ArgumentParseError.VersionRequested(text: version)) { _ = try tool.parse(arguments) }
+    }
+
+    expect(helped(tool, ["go"]).contains("Options:\n  -h, --help     Show this help\n  -V, --version  Show the version\n"))
+    expect(helped(tool, ["stop"]).contains("Global options:\n  -V, --version  Show the version\n"))
+    expect(helped(tool, ["watch"]).contains("Global options:\n      --version  Show the version\n"))
+    expect(tool.subcommands[0].switches() == ["--help", "-h", "--version"])
+    expect(tool.subcommands[1].switches() == ["--help", "-h"])
+    // None of its parents has one.
+    let plain = ArgumentParser("tool").subcommand(ArgumentParser("go").version("2"))
+    expectThrows(ArgumentParseError.UnknownOption(option: "--version", suggestion: none)) { _ = try plain.parse(["--version", "go"]) }
+    expectThrows(ArgumentParseError.VersionRequested(text: "2\n")) { _ = try plain.parse(["go", "--version"]) }
+}
+
+@test
+fn aLetterIsListedOnceForWhatItGives() throws {
+    let ping = ArgumentParser("ping").option("host", short: 'h', help: "The host").version("1", short: 'V').flag("vv", short: 'V')
+    assertEqual(ping.help(), """
+        Usage: ping [options]
+
+        Options:
+          -h, --host <host>  The host
+          -V, --vv
+              --help         Show this help
+              --version      Show the version
+
+        """)
+    expect(ping.switches() == ["--host", "-h", "--vv", "-V", "--help", "--version"])
+    expect(try ping.parse(["-h", "x"]).value("host") == "x")
+    expect(ping.completionScript(for: .Bash).contains("words='--host -h --vv -V --help --version'"))
+    expect(ping.completionScript(for: .Zsh).contains("'-V' '--help:Show this help' '--version:Show the version')"))
+    expect(ping.completionScript(for: .Fish).contains("-l 'help' -d 'Show this help'"))
+    expect(ping.completionScript(for: .PowerShell).contains("'-V', '-V', '--help', 'Show this help', '--version', 'Show the version' }"))
+    // Each of the help's names may be an option's, or both.
+    let own = ArgumentParser("own").option("help").version("1", short: 'h')
+    expect(own.switches() == ["--help", "-h", "--version"])
+    expect(own.completionScript(for: .Fish).contains("is own' -s 'h' -d 'Show this help'"))
+    let all = ArgumentParser("all").option("help", short: 'h')
+    expect(all.switches() == ["--help", "-h"] && !all.help().contains("Show this help"))
+}
+
+@test
+fn whatAnAliasHidesIsNeitherNeededNorFilledInNorShown() throws {
+    let sub = ArgumentParser("sub").option("directory", aliases: ["dir", "level"])
+    let tool = ArgumentParser("tool")
+        .option("dir", isRequired: true)
+        .option("level", environment: "TOOL_LEVEL", defaultValue: "1")
+        .option("other", aliases: ["directory", "rest"])
+        .subcommand(sub)
+    let parsed = try tool.parse(["sub", "--dir", "x"], environment: ["TOOL_LEVEL": "2"])
+    expect(parsed.value("directory") == "x" && !parsed.contains("dir") && !parsed.contains("level"))
+    expect(try tool.parse(["--dir", "y", "sub"]).value("dir") == "y")
+    // What is left of an option: its name, and the alias no nearer one has.
+    assertEqual(helped(tool, ["sub"]), """
+        Usage: tool sub [options]
+
+        Options:
+              --directory <directory>  [aliases: --dir, --level]
+          -h, --help                   Show this help
+
+        Global options:
+              --other <other>          [aliases: --rest]
+
+        """)
+    expect(tool.completionScript(for: .Bash).contains("'tool sub') words='--directory --other --help -h' ;;"))
+    expectThrows(ArgumentParseError.MissingCommand(command: "tool")) { _ = try tool.parse([]) }
+}
+
+@test
+fn aDefaultMakesAnOptionOptional() throws {
+    let parser = ArgumentParser("t").option("x", defaultValue: "3", isRequired: true).option("y", isRequired: true)
+    expect(parser.usage() == "Usage: t [options] --y <y>")
+    expect(try parser.parse(["--y", "1"]).value("x") == "3")
+}
+
+@test(arguments: [
+    ("--verison", "--version"),
+    ("--pain", "--paint"),
+    ("--colr", "--color"),
+    ("--hlep", "--help"),
+    ("--secre", none),
+])
+fn aNameNearAnyThatIsTakenIsSuggested(_ given: String, _ suggestion: String?) {
+    let parser = ArgumentParser("t").version("1.0").option("color", aliases: ["paint"]).flag("hidden", aliases: ["secret"], isHidden: true)
+        .subcommand(ArgumentParser("remove", about: "Removes").aliases(["delete"])).subcommand(ArgumentParser("x").aliases(["secret"]).hidden())
+    expectThrows(ArgumentParseError.UnknownOption(option: given, suggestion: suggestion)) { _ = try parser.parse([given]) }
+    expectThrows(ArgumentParseError.UnknownCommand(command: "delte", suggestion: "delete")) { _ = try parser.parse(["delte"]) }
+    expectThrows(ArgumentParseError.UnknownCommand(command: "secre", suggestion: none)) { _ = try parser.parse(["secre"]) }
+}
+
+// ---- Response files ----------------------------------------------------------
+
+@test
+fn anArgumentMayStartWithAnAt() throws {
+    let run = ArgumentParser("run").responseFiles().argument("file").passThrough("arguments")
+    let parsed = try run.parse(["@@user", "--", "@user", "@@two"])
+    expect(parsed.value("file") == "@user" && parsed.values("arguments") == ["@user", "@@two"])
+    let temp = try Temp.directory()
+    let path = Path.join("\(temp.path)", "args.rsp")
+    try File.write(path, "'@@in a file' -- @kept\n")
+    let read = try run.parse(["@" + path, "@after"])
+    expect(read.value("file") == "@in a file" && read.values("arguments") == ["@kept", "@after"])
+    // Without response files an '@' is an argument's first letter.
+    expect(try ArgumentParser("run").argument("file").parse(["@@user"]).value("file") == "@@user")
+}
+
+// ---- Values that cannot be read ----------------------------------------------
+
+@test
+fn aBadValueIsSaidOfWhatItWasGivenTo() throws {
+    let parser = ArgumentParser("t").option("port", short: 'p', environment: "PORT").option("each", environment: "EACH", repeats: true).argument("n", isRequired: false)
+        .argument("more", isRequired: false, repeats: true).passThrough("rest")
+    let said = { (arguments: String[], environment: [String: String], name: String) in
+        do {
+            _ = try (try parser.parse(arguments, environment: environment)).values(name, as: Int.self)
+            return "read"
+        } catch {
+            return error.description()
+        }
+    }
+
+    expect(said(["-p", "z"], [:], "port") == "'z' is not a value of '--port': not a digit at 0")
+    expect(said(["z"], [:], "n") == "'z' is not a value of '<n>': not a digit at 0")
+    expect(said(["1", "2", "z"], [:], "more") == "'z' is not a value of '<more>': not a digit at 0")
+    expect(said(["--", "z"], [:], "rest") == "'z' is not a value of '<rest>': not a digit at 0")
+    expect(said([], ["PORT": "z"], "port") == "'z' is not a value of 'PORT' (--port): not a digit at 0")
+    expect(said([], ["EACH": "z"], "each") == "'z' is not a value of 'EACH' (--each): not a digit at 0")
+    expect(said(["-p", "y"], ["PORT": "z"], "port") == "'y' is not a value of '--port': not a digit at 0")
+    expectThrows(ArgumentParseError.InvalidValue(option: "<n>", value: "z", reason: "not a digit at 0")) {
+        _ = try parser.parse(["z"]).value("n", as: Int.self)
+    }
+}
+
+@test
+fn aBadValueOfAVariableNamesTheVariable() {
+    let parser = ArgumentParser("t").option("level", choices: ["0"], environment: "LEVEL").flag("trace", environment: "TRACE")
+    let refused = expectThrows(ArgumentParseError.self) { _ = try parser.parse([], environment: ["LEVEL": "9"]) }
+    expect(refused == .InvalidVariable(variable: "LEVEL", option: "--level", value: "9", reason: "it is one of 0"))
+    expect(refused!.description() == "'9' is not a value of 'LEVEL' (--level): it is one of 0")
+    expect(refused!.exitCode == 2)
+    expectThrows(ArgumentParseError.InvalidVariable(variable: "TRACE", option: "--trace", value: "maybe", reason: "it is one of 1, true, yes, on, y, 0, false, no, off, n")) {
+        _ = try parser.parse([], environment: ["TRACE": "maybe"])
+    }
+}
+
+@test(arguments: [("1", true), ("true", true), ("YES", true), ("on", true), ("y", true), ("0", false), ("False", false), ("no", false), ("off", false), ("n", false), ("", false)])
+fn aFlagsVariableIsOnOrOff(_ value: String, _ isOn: Bool) throws {
+    let parser = ArgumentParser("t").flag("trace", environment: "TRACE").flag("wrap", environment: "WRAP", isInvertible: true)
+    let parsed = try parser.parse([], environment: ["TRACE": value, "WRAP": value])
+    expect(parsed.flag("trace") == isOn && parsed.contains("trace") == isOn)
+    expect(parsed.flag("wrap") == isOn && parsed.contains("wrap"))
 }

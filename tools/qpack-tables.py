@@ -14,16 +14,17 @@ or a '/', where the RFC broke a word.
   at position 0.
 """
 
+import argparse
 import os
 import re
 import sys
 
 
 def main():
-    if len(sys.argv) != 2:
-        sys.exit(__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("rfc", metavar="<rfc9204.txt>", help="the RFC's text")
 
-    with open(sys.argv[1], encoding="utf-8") as f:
+    with open(parser.parse_args().rfc, encoding="utf-8") as f:
         text = f.read()
 
     appendix = text[text.rindex("Appendix A.  Static Table"):]

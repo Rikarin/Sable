@@ -137,3 +137,107 @@ fn lerpIsTheFloatsOwnMethod() {
     assertEqual((10 as F32).lerp(to: 20, by: -0.5), 5)
     assertEqual((10.0).lerp(to: 20.0, by: 1.0), 20.0)
 }
+
+/// Whether both easings of each number from 0 to 1 are within 0...1, and the
+/// smoother one within two units in the last place of 1 of an F64's.
+fn easesWithinZeroAndOne<T: BinaryFloatingPoint>(_ values: T[]) -> Bool {
+    return values.allSatisfy({ x in
+        let t = x.wideValue
+        let exact = t * t * t * (t * (t * 6 - 15) + 10)
+        let (smooth, smoother) = (smoothStep(x).wideValue, smootherStep(x).wideValue)
+        return smooth >= 0 && smooth <= 1 && smoother >= 0 && smoother <= 1 && (smoother - exact).abs() <= 2 * T.epsilon.wideValue
+    })
+}
+
+@test
+fn easingNeverLeavesZeroToOne() {
+    // Every F16 and BF16 from 0 to 1, and the F32s and F64s just below 1.
+    expect(easesWithinZeroAndOne((0...(1 as F16).bits).map({ F16.fromBits($0) })))
+    expect(easesWithinZeroAndOne((0...(1 as BF16).bits).map({ BF16.fromBits($0) })))
+    expect(easesWithinZeroAndOne((0...200000 as U32).map({ F32.fromBits((1 as F32).bits - $0) })))
+    // Spread out to 0.97, as what an F64 rounds away is below the test's own.
+    for i in 0...100000 as U64 {
+        let x = F64.fromBits((1.0).bits - i * 2703685417)
+        expect(smoothStep(x) <= 1 && smootherStep(x) <= 1, "\(x)")
+    }
+
+    assertEqual(smootherStep(0.9975 as F32), F32(smootherStep(F64(0.9975 as F32))))
+}
+
+@test
+fn endsFurtherApartThanTheTypeHoldsHaveAWayBetweenThem() {
+    assertEqual(inverseLerp(0 as F16, from: -40000, to: 40000), 0.5)
+    assertEqual(inverseLerp(20000 as F16, from: 40000, to: -40000), 0.25)
+    assertEqual(remap(20000 as F16, from: (-40000, 40000), to: (0, 100)), 75)
+    assertEqual(smoothStep(0 as F16, from: -40000, to: 40000), 0.5)
+    assertEqual(smootherStep(-20000 as F16, from: -40000, to: 40000), 0.1035)
+    assertEqual(inverseLerp(0.0, from: -1e308, to: 1e308), 0.5)
+    assertEqual(inverseLerp(1e308, from: -1e308, to: 1e308), 1.0)
+    assertEqual(remap(5e307, from: (-1e308, 1e308), to: (0.0, 100.0)), 75.0)
+    assertEqual(smoothStep(-5e307, from: -1e308, to: 1e308), 0.15625)
+    assertEqual(smootherStep(5e307, from: -1e308, to: 1e308), 0.896484375)
+    // The value further from the ends than they are from each other.
+    assertEqual(inverseLerp(-60000 as F16, from: 20000, to: 40000), -4)
+    // An infinity is as far as it was.
+    assertEqual(inverseLerp(F64.infinity, from: 0.0, to: 2.0), .infinity)
+    assertEqual(inverseLerp(1.0, from: 0.0, to: .infinity), 0.0)
+    expect(inverseLerp(1.0, from: -F64.infinity, to: 3.0).isNaN)
+}
+
+/// Whether the function gives NaN for a NaN in each place of the arguments,
+/// and a number for none.
+fn passesNaNOn(_ arguments: F64[], _ f: (F64[]) -> F64) -> Bool {
+    let places = 0..<arguments.count
+    return !f(arguments).isNaN && places.allSatisfy({ place in
+        var given = arguments
+        given[place] = .nan
+        return f(given).isNaN
+    })
+}
+
+@test
+fn aNaNAnywhereGivesANaN() {
+    expect(passesNaNOn([0.5], { saturate($0[0]) }))
+    for ends in [[1.0, 3.0, 5.0], [3.0, 3.0, 3.0], [5.0, 3.0, 5.0], [7.0, 5.0, 3.0], [1e308, -1e308, 1e308]] {
+        expect(passesNaNOn(ends, { inverseLerp($0[0], from: $0[1], to: $0[2]) }), "inverseLerp \(ends)")
+        expect(passesNaNOn(ends, { smoothStep($0[0], from: $0[1], to: $0[2]) }), "smoothStep \(ends)")
+        expect(passesNaNOn(ends, { smootherStep($0[0], from: $0[1], to: $0[2]) }), "smootherStep \(ends)")
+        expect(passesNaNOn([ends[0], ends[1], ends[2], 2.0, 9.0], { remap($0[0], from: ($0[1], $0[2]), to: ($0[3], $0[4])) }), "remap \(ends)")
+    }
+
+    for length in [0.0, -1.0, 2.0] {
+        for value in [0.0, 1.0, 5.0, -3.0] {
+            expect(passesNaNOn([value, length], { wrap($0[0], length: $0[1]) }), "wrap \(value) \(length)")
+            expect(passesNaNOn([value, length], { pingPong($0[0], length: $0[1]) }), "pingPong \(value) \(length)")
+        }
+    }
+
+    expect(passesNaNOn([1.0], { wrapAngle($0[0]) }))
+    expect(passesNaNOn([1.0, 2.0], { deltaAngle(from: $0[0], to: $0[1]) }))
+    for step in [[1.0, 5.0, 1.0], [5.0, 1.0, 1.0], [1.0, 1.0, 1.0], [1.0, 1.5, 1.0], [1.0, 1.0, 0.0], [1.0, 5.0, -1.0], [F64.infinity, .infinity, 1.0]] {
+        expect(passesNaNOn(step, { moveTowards($0[0], target: $0[1], by: $0[2]) }), "moveTowards \(step)")
+    }
+}
+
+/// Whether numbers from 0 to the length, and their negatives, come back as
+/// they are, and those on the way back from it as far short of it.
+fn pingPongKeepsNumbersWithin<T: BinaryFloatingPoint>(_ length: T, _ values: T[]) -> Bool {
+    return values.allSatisfy({ value in
+        let back = length + length
+        return pingPong(value, length: length) == value && pingPong(-value, length: length) == value && (!back.isFinite || pingPong(back - value, length: length) == back - (back - value))
+    })
+}
+
+@test
+fn pingPongGivesANumberWithinTheLengthAsItIs() {
+    expect(pingPongKeepsNumbersWithin(1000.0, [0.1, 1e-20, 5e-324, 999.9999999999999, 1000.0, 0.0]))
+    expect(pingPongKeepsNumbersWithin(1000 as F32, [0.1, 1e-20, 1e-45, 999.99994, 1000, 0]))
+    expect(pingPongKeepsNumbersWithin(3 as F16, [0.1, 1e-7, 2.998, 3, 0]))
+    expect(pingPongKeepsNumbersWithin(40000 as F16, [1, 0.1, 30000, 40000]))
+    expect(pingPongKeepsNumbersWithin(1.7e308, [1.0, 1.5e308]))
+    assertEqual(pingPong(60000 as F16, length: 40000), 20000)
+    assertEqual(pingPong(-60000 as F16, length: 40000), 20000)
+    assertEqual(pingPong(-3.0, length: .infinity), 3.0)
+    assertEqual(pingPong(1e-20, length: 1.0), 1e-20)
+    expect(pingPong(F64.infinity, length: 1.0).isNaN && pingPong(-F64.infinity, length: .infinity).isNaN)
+}

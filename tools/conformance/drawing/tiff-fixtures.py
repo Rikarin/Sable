@@ -8,6 +8,7 @@ of the other compressions and layouts.
 
 It needs tiffcp on PATH (libtiff 4.7.2, Homebrew, macOS, when it was run)."""
 
+import argparse
 import pathlib
 import struct
 import subprocess
@@ -75,6 +76,7 @@ def write(path, bits, photometric, samples, extra=None, color_map=None):
 
 
 def main():
+    argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter).parse_args()
     with tempfile.TemporaryDirectory() as directory:
         scratch = pathlib.Path(directory)
         bases = {

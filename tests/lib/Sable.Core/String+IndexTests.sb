@@ -91,7 +91,7 @@ fn indexedPairsEachScalarWithItsIndex() {
     }
 
     assertEqual(seen, "0a1é3!")
-    assertEqual("".indexed().count, 0)
+    expect("".indexed().first(where: { _ in true }) == none)
 }
 
 // The bytes of "aé": inside é there is none, nor past either end.
@@ -185,4 +185,84 @@ fn readingBeforeTheStartTraps() {
 fn steppingBackFromPastTheEndTraps() {
     let text = "ab"
     _ = text.index(before: String.Index(utf8Offset: 3))
+}
+
+// #4583: what stepping one scalar at a time comes to, of text that is ASCII
+// (whose bytes are its scalars), text that is not, and pieces of both.
+@test
+fn positionsAreThoseThatSteppingComesTo() {
+    for text in ["plain text", "x", "", "aé€😀 mixed", "éé"] {
+        for from in 0...text.count {
+            let piece = text[text.index(atScalar: from)...]
+            var indices = [piece.startIndex]
+            while indices[indices.count - 1] < piece.endIndex {
+                indices.append(piece.index(after: indices[indices.count - 1]))
+            }
+
+            let last = indices.count - 1
+            assertEqual(last, piece.count)
+            for i in 0...last {
+                assertEqual(piece.index(atScalar: i), indices[i])
+                for j in 0...last {
+                    assertEqual(piece.index(indices[i], offsetBy: j - i), indices[j])
+                    assertEqual(text.index(indices[i], offsetBy: j - i), indices[j])
+                    assertEqual(piece.distance(from: indices[i], to: indices[j]), j - i)
+                    assertEqual(text.distance(from: indices[i], to: indices[j]), j - i)
+                }
+
+                expect(piece.prefix(i) == piece[..<indices[i]] && piece.dropFirst(i) == piece[indices[i]...])
+                expect(piece.suffix(i) == piece[indices[last - i]...] && piece.dropLast(i) == piece[..<indices[last - i]])
+            }
+
+            for n in [-1, Int.min, Int.max, last + 1] {
+                let whole = n > 0
+                expect(piece.prefix(n).count == (whole ? last : 0) && piece.dropFirst(n).count == (whole ? 0 : last))
+                expect(piece.suffix(n).count == (whole ? last : 0) && piece.dropLast(n).count == (whole ? 0 : last))
+            }
+        }
+    }
+}
+
+@test
+fn steppingFarPastEitherEndTraps() {
+    for text in ["abcdef", "abcdéf"] {
+        let piece = text[text.index(atScalar: 1)..<text.index(atScalar: 4)]
+        for n in [4, 7, Int.max - 3] {
+            expectPanic("string index out of range") { _ = piece.index(atScalar: n) }
+            expectPanic("string index out of range") { _ = text.index(atScalar: n + 3) }
+            expectPanic("string index out of range") { _ = piece.index(piece.endIndex, offsetBy: -n) }
+            expectPanic("string index out of range") { _ = text.index(text.endIndex, offsetBy: -n - 3) }
+        }
+
+        expectPanic("string index out of range") { _ = text.index(text.endIndex, offsetBy: .min) }
+        expectPanic("string index out of range") { _ = piece.index(text.startIndex, offsetBy: 1) }
+        expectPanic("string index out of range") { _ = text.index(String.Index(utf8Offset: -1), offsetBy: 1) }
+        expectPanic("string index out of range") { _ = text.index(String.Index(utf8Offset: 9), offsetBy: -1) }
+        expectPanic("string index out of range") { _ = text.distance(from: text.startIndex, to: String.Index(utf8Offset: 9)) }
+        expectPanic("string index out of range") { _ = text.distance(from: String.Index(utf8Offset: -1), to: text.endIndex) }
+    }
+
+    expectPanic("string index not on a character boundary") { _ = "éa".distance(from: String.Index(utf8Offset: 1), to: String.Index(utf8Offset: 3)) }
+}
+
+// #4606: each pair is made as it is read.
+@test
+fn indexedScalarsAreReadWithoutAnArray() {
+    let text = "aé€😀 and plain".repeated(20)
+    let piece = text[text.index(atScalar: 3)...]
+    var sum = 0
+    assertNoAllocations {
+        for (index, character) in piece.indexed() {
+            sum += index.utf8Offset * character.codePoint
+        }
+    }
+
+    var wanted = 0
+    var index = piece.startIndex
+    while index < piece.endIndex {
+        wanted += index.utf8Offset * piece[index].codePoint
+        index = piece.index(after: index)
+    }
+
+    assertEqual(sum, wanted)
 }

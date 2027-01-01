@@ -16,7 +16,8 @@ import Sable.Concurrency
 /// back after, the changes made are undone, the last first. Rolled back
 /// while a change is being made (a scope's timeout, `rollback()` from
 /// another task), that change is undone as it comes back, and those after
-/// it are not made.
+/// it are not made. A transaction that another task commits meanwhile is
+/// rolled back so, as its changes are not all made.
 ///
 /// ```sable
 /// let saved = Mutex<String[]>([])
@@ -90,6 +91,10 @@ public final class UnitOfWork: Sendable {
                     try transaction.checkActive()
                 }
             }
+
+            if !made.finish() {
+                try transaction.checkActive()
+            }
         }
     }
 }
@@ -108,13 +113,24 @@ final class Change: Sendable {
 
 // The undoing of the changes a unit of work has made, in its transaction:
 // run, the last first, if it rolls back; dropped if it commits. Once it
-// has rolled back it takes no more, as nothing would undo them: none.
+// has rolled back it takes no more, as nothing would undo them: none. It
+// does not prepare before the unit has made its last.
 @immutable
 final class UndoLog: TransactionResource {
     let made: Mutex<Change[]?>
+    let isWhole: Atomic<Bool>
 
     init() {
         made = Mutex([])
+        isWhole = Atomic(false)
+    }
+
+    // The last change is made; false once rolled back.
+    fn finish() -> Bool {
+        return made.withLock { (m: inout Change[]?) in
+            isWhole.store(true)
+            return m != none
+        }
     }
 
     // The change kept, to be undone; false once rolled back, when it is the
@@ -131,6 +147,10 @@ final class UndoLog: TransactionResource {
     }
 
     fn prepare() async throws -> PrepareVote {
+        if !isWhole.load() {
+            throw TransactionError.InvalidOperation("a unit of work has not made all its changes")
+        }
+
         return .Prepared
     }
 

@@ -10,7 +10,9 @@ module Sable.Math
 /// primes, whose stages take p² products a group (so a count that is a large
 /// prime takes n² time). The roots of unity are worked out once, in F64, and
 /// rounded to the float. An element's error is about the float's epsilon
-/// times the largest element times log n.
+/// times the largest element times log n. An unscaled sum past the float's
+/// greatest number, 65504 for an F16, is infinite, and what it was added to
+/// infinite or NaN; the scaled inverse is right wherever its own numbers fit.
 ///
 /// ```sable
 /// let plan = FourierTransform<F64>(count: 4)
@@ -81,7 +83,7 @@ public struct FourierTransform<T: BinaryFloatingPoint & ElementaryFunctions> {
     /// least as many.
     public fn forward(_ x: Complex<T>[:], into destination: inout Complex<T>[]) {
         check(x.count, destination.count)
-        stage(x, 0, 1, &destination, 0, count, 0, inverse: false)
+        stage(x, 0, 1, &destination, 0, count, 0, inverse: false, shrinks: false)
     }
 
     /// Writes the inverse transform of x to the destination: xⱼ = (1/n) Σ Xₖ
@@ -98,13 +100,53 @@ public struct FourierTransform<T: BinaryFloatingPoint & ElementaryFunctions> {
     /// ```
     public fn inverse(_ x: Complex<T>[:], into destination: inout Complex<T>[], scaled: Bool = true) {
         check(x.count, destination.count)
-        stage(x, 0, 1, &destination, 0, count, 0, inverse: true)
+        let scale = T.rounding(wideValue: 1.0 / F64(count))
+        // 1/n is subnormal in an F16 past 16384 numbers, and has few digits.
+        if scaled && !scale.isNormal {
+            inverseInSteps(x, &destination)
+            return
+        }
+
+        stage(x, 0, 1, &destination, 0, count, 0, inverse: true, shrinks: false)
         if scaled {
-            let scale = T.one / T.rounding(wideValue: F64(count))
+            var fits = true
             for i in 0..<count {
-                destination[i] = Complex(destination[i].real * scale, destination[i].imaginary * scale)
+                let sum = destination[i]
+                fits = fits && sum.isFinite
+                destination[i] = Complex(sum.real * scale, sum.imaginary * scale)
+            }
+
+            // A sum past the greatest number may have had a mean that is not.
+            if !fits && (0..<count).allSatisfy({ x[$0].isFinite }) {
+                inverseInSteps(x, &destination)
             }
         }
+    }
+
+    /// The scaled inverse, scaled down before each stage by a power of two
+    /// that leaves its sums no greater than their inputs, and by what is left
+    /// of the count at the end: no sum overflows on the way.
+    @inline(never)
+    fn inverseInSteps(_ x: Complex<T>[:], _ destination: inout Complex<T>[]) {
+        stage(x, 0, 1, &destination, 0, count, 0, inverse: true, shrinks: true)
+        var rest = 1.0 / F64(count)
+        for level in 0..<radices.count {
+            rest = rest / shrinkage(level).wideValue
+        }
+
+        let scale = T.rounding(wideValue: rest)
+        for i in 0..<count {
+            destination[i] = Complex(destination[i].real * scale, destination[i].imaginary * scale)
+        }
+    }
+
+    /// What a stage of inverseInSteps multiplies its inputs by: the greatest
+    /// power of two that is at most one over its radix, and a half more at
+    /// the innermost one, as a part of a number turned is up to √2 times the
+    /// greater of its parts.
+    fn shrinkage(_ level: Int) -> T {
+        let bits = Int.bitWidth - (radices[level] - 1).leadingZeroCount
+        return T.one.scaled(byPowerOfTwo: 0 - bits - (level == radices.count - 1 ? 1 : 0))
     }
 
     fn check(_ given: Int, _ room: Int) {
@@ -119,8 +161,9 @@ public struct FourierTransform<T: BinaryFloatingPoint & ElementaryFunctions> {
 
     /// The transform of the n numbers of x from 'from', every 'stride'th, to
     /// the destination from 'to': the radix's transforms of n/p numbers each,
-    /// then p-point transforms across them.
-    fn stage(_ x: Complex<T>[:], _ from: Int, _ stride: Int, _ destination: inout Complex<T>[], _ to: Int, _ n: Int, _ level: Int, inverse: Bool) {
+    /// then p-point transforms across them, the inputs of each scaled down
+    /// first if it 'shrinks' (inverseInSteps).
+    fn stage(_ x: Complex<T>[:], _ from: Int, _ stride: Int, _ destination: inout Complex<T>[], _ to: Int, _ n: Int, _ level: Int, inverse: Bool, shrinks: Bool) {
         if n == 1 {
             destination[to] = x[from]
             return
@@ -129,7 +172,14 @@ public struct FourierTransform<T: BinaryFloatingPoint & ElementaryFunctions> {
         let p = radices[level]
         let m = n / p
         for r in 0..<p {
-            stage(x, from + r * stride, stride * p, &destination, to + r * m, m, level + 1, inverse: inverse)
+            stage(x, from + r * stride, stride * p, &destination, to + r * m, m, level + 1, inverse: inverse, shrinks: shrinks)
+        }
+
+        if shrinks {
+            let share = shrinkage(level)
+            for i in to..<to + n {
+                destination[i] = Complex(destination[i].real * share, destination[i].imaginary * share)
+            }
         }
 
         // A twiddle e^(∓2πi e/n) is the (e · count/n)'th root.

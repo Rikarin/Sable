@@ -51,6 +51,10 @@ public final class Transaction: Sendable {
     // what the default of `commitSinglePhase` prepares under.
     static let finishing: TaskLocal<Transaction?> = TaskLocal(none)
 
+    // The transactions a resource of which is told to roll back where this is
+    // read: what it does then does not wait for the others to be told.
+    static let rollingBack: TaskLocal<Int[]> = TaskLocal([])
+
     /// A transaction that commits when `commit()` is called: .NET's
     /// `CommittableTransaction`.
     ///
@@ -124,7 +128,8 @@ public final class Transaction: Sendable {
 
     /// Rolls the transaction back now, every resource enlisted told so,
     /// unless it has ended or is committing: .NET's `Transaction.Rollback`.
-    /// The scope that made it then throws `TransactionError.Aborted` with
+    /// Where another task is telling them already, it returns once they have
+    /// been told, unless it is called as one of them rolls back. The scope that made it then throws `TransactionError.Aborted` with
     /// the cause, once the resources have been told. While the resources are
     /// being asked to prepare, the one asked is canceled, no other is, and
     /// it is the task that commits that tells them, after this returns.
@@ -137,9 +142,11 @@ public final class Transaction: Sendable {
     /// ```
     public fn rollback(cause: (any Error)? = none) async {
         var asked: Promise<Answer, Never>? = none
+        var telling = false
         let taken = state.withLock { (s: inout TransactionState) -> Enlistment[]? in
             if s.phase != .Running {
                 asked = s.refuse(cause)
+                telling = s.telling
                 return none
             }
 
@@ -154,14 +161,34 @@ public final class Transaction: Sendable {
 
         guard let enlisted = taken else {
             asked?.succeed(.Abandoned)
+            if telling {
+                await settled()
+            }
+
             return
         }
 
-        for enlistment in enlisted.reversed() {
-            await enlistment.rollback()
+        await asRollingBack {
+            for enlistment in enlisted.reversed() {
+                await enlistment.rollback()
+            }
         }
 
+        told { _ in }
+    }
+
+    // The resources told to roll back, which may ask this transaction to.
+    fn asRollingBack(_ body: async () -> Void) async {
+        var ids = Transaction.rollingBack.value
+        ids.append(id)
+        await Transaction.rollingBack.withValue(ids, body)
+    }
+
+    // They have been told, if they were to be: the state after it, and those
+    // that wait for it let go on.
+    fn told(_ change: (inout TransactionState) -> Void) {
         let waiting = state.withLock { (s: inout TransactionState) in
+            change(&s)
             let all = s.waiting
             s.telling = false
             s.waiting = []
@@ -174,10 +201,15 @@ public final class Transaction: Sendable {
     }
 
     // Returns once the resources have been told of a rollback another task
-    // (a scope's timeout, a `rollback()`) is making, if one is.
+    // (a scope's timeout, a `rollback()`, a commit) is making, if one is, and
+    // this is not called by one of them as it is told.
     fn settled() async {
+        if Transaction.rollingBack.value.contains(id) {
+            return
+        }
+
         let gate = state.withLock { (s: inout TransactionState) -> Promise<Bool, Never>? in
-            if !s.telling {
+            if !s.telling && !(s.phase == .Preparing && s.status == .Aborted) {
                 return none
             }
 
@@ -195,7 +227,9 @@ public final class Transaction: Sendable {
     /// prepared, then committed. Throws `TransactionError.Aborted` where it
     /// rolled back instead (or had), with what made it, `InDoubt` where its
     /// outcome is not known, and `InvalidOperation` for a scope's own
-    /// transaction, which its scope commits, or one already ended.
+    /// transaction, which its scope commits, or one already ended. Where a
+    /// rollback goes on in another task, it throws once every resource has been
+    /// told of it, and so does `run`.
     public fn commit() async throws(TransactionError) {
         if !committable {
             throw .InvalidOperation("a scope's transaction is committed by its scope")
@@ -221,6 +255,10 @@ public final class Transaction: Sendable {
             if let outer = ambient.value {
                 return try await join(outer, isolation: isolation, timer: timer, body)
             }
+        }
+
+        if let late = timer?.noTime {
+            throw late
         }
 
         let transaction = Transaction(isolation ?? .ReadCommitted, committable: false)
@@ -251,7 +289,18 @@ public final class Transaction: Sendable {
             }
         }
 
-        try transaction.checkActive()
+        do {
+            try transaction.checkActive()
+        } catch {
+            await transaction.settled()
+            throw error
+        }
+
+        if let late = timer?.noTime {
+            await transaction.rollback(cause: late.cause)
+            throw late
+        }
+
         let watch = timer?.watch(transaction)
         defer {
             watch?.cancel()
@@ -260,6 +309,7 @@ public final class Transaction: Sendable {
         let result = try await transaction.within(body)
         watch?.cancel()
         await transaction.expire(timer)
+        await transaction.settled()
         return result
     }
 
@@ -286,19 +336,24 @@ public final class Transaction: Sendable {
 
     // Phase one and two, or the outcome it had.
     fn complete(_ timer: (any ScopeTimer)?) async throws(TransactionError) {
-        try state.withLock { (s: inout TransactionState) throws(TransactionError) in
-            try s.checkActive()
-            if s.phase != .Running {
-                throw .InvalidOperation("the transaction is ending")
-            }
+        do {
+            try state.withLock { (s: inout TransactionState) throws(TransactionError) in
+                try s.checkActive()
+                if s.phase != .Running {
+                    throw .InvalidOperation("the transaction is ending")
+                }
 
-            s.phase = .Preparing
-            s.isOpen = true
-            s.timer = timer
+                s.phase = .Preparing
+                s.isOpen = true
+                s.timer = timer
+            }
+        } catch {
+            await settled()
+            throw error
         }
 
         let outcome = await finish()
-        state.withLock { (s: inout TransactionState) in
+        told { (s: inout TransactionState) in
             s.phase = .Ended
             s.timer = none
             s.status = outcome.status
@@ -323,8 +378,7 @@ public final class Transaction: Sendable {
 
         let enlisted = close()
         if let failed = failed {
-            await votes.rollBack(enlisted)
-            return failed
+            return await rollBack(enlisted, votes, failed)
         }
 
         let durables = enlisted.filter { $0.durability == .Durable }.toArray()
@@ -334,13 +388,11 @@ public final class Transaction: Sendable {
 
         let preparedVolatiles = votes.prepared.count
         if let failed = await votes.prepare(durables, self) {
-            await votes.rollBack(enlisted)
-            return failed
+            return await rollBack(enlisted, votes, failed)
         }
 
         if !decide(finally: true) {
-            await votes.rollBack(enlisted)
-            return refusal
+            return await rollBack(enlisted, votes, refusal)
         }
 
         // The durable ones first, then those that keep what they hold.
@@ -353,6 +405,19 @@ public final class Transaction: Sendable {
         }
 
         return Outcome(.Committed, none)
+    }
+
+    // The resources told that the transaction rolls back as it ends, for what
+    // came of it: aborted from now on, for who asks meanwhile.
+    fn rollBack(_ enlisted: Enlistment[], _ votes: Votes, _ outcome: Outcome) async -> Outcome {
+        state.withLock { (s: inout TransactionState) in
+            s.telling = true
+            s.status = .Aborted
+            s.cause = outcome.cause
+        }
+
+        await asRollingBack { await votes.rollBack(enlisted) }
+        return outcome
     }
 
     // The next volatile resource not asked to prepare yet, the search going
@@ -388,8 +453,7 @@ public final class Transaction: Sendable {
     // it prepares first (`commitSinglePhase`'s default).
     fn singlePhase(_ last: Enlistment, _ enlisted: Enlistment[], _ votes: Votes) async -> Outcome {
         if !decide(finally: false) {
-            await votes.rollBack(enlisted)
-            return refusal
+            return await rollBack(enlisted, votes, refusal)
         }
 
         do {
@@ -405,11 +469,7 @@ public final class Transaction: Sendable {
                 }
             }
 
-            for enlistment in votes.prepared.reversed() {
-                await enlistment.rollback()
-            }
-
-            return status == .Aborted ? refusal : Outcome(.Aborted, error)
+            return await rollBack(votes.prepared, votes, status == .Aborted ? refusal : Outcome(.Aborted, error))
         }
 
         for enlistment in votes.prepared {
@@ -520,7 +580,10 @@ extension Transaction {
     /// ended by then, at once, its resources told so, whatever the work
     /// does meanwhile; the scope that made it throws
     /// `TransactionError.Aborted` of a `TimeoutError`. The time is the
-    /// monotonic clock's.
+    /// monotonic clock's. Given none, zero or less as what is left of a
+    /// request's may be, the scope throws that without running the work, and
+    /// rolls back the transaction it would have joined. A `Suppress` scope
+    /// has no transaction, and so no timeout.
     ///
     /// The time runs until the last resource has voted to commit. One that
     /// is preparing then is canceled, no other is asked, and the scope tells
@@ -751,6 +814,9 @@ protocol ScopeTimer: Sendable {
 }
 
 extension ScopeTimer {
+    // What a scope given no time throws instead of running its work.
+    var noTime: TransactionError? => timeout > Duration.zero ? none : .Aborted(TimeoutError(timeout))
+
     fn watch(_ transaction: Transaction) -> Task<Void> {
         let timer = self
         return Task.detached {
@@ -772,7 +838,6 @@ final class ClockTimer<C: Clock>: ScopeTimer {
     let timeout: Duration
 
     init(_ clock: C, _ timeout: Duration) {
-        precondition(timeout > Duration.zero, "a transaction timeout of \(timeout)")
         self.clock = clock
         self.timeout = timeout
         deadline = clock.now().saturatingAdding(timeout)

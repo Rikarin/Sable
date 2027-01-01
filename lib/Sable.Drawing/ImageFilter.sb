@@ -5,8 +5,8 @@ import Sable.Math
 extension Image {
     /// The image blurred by a box: each pixel the mean of the square of
     /// side 2 × radius + 1 around it, past the edges the edge pixel taken
-    /// again. Separable: its rows and then its columns. Radius 0 gives the
-    /// image back; its alpha mode is kept, and so are the colors above 1 of an
+    /// again. Separable: its rows and then its columns. It takes about as
+    /// long whatever the radius. Radius 0 gives the image back; its alpha mode is kept, and so are the colors above 1 of an
     /// `RgbaF32` image.
     ///
     /// ```sable
@@ -17,6 +17,14 @@ extension Image {
     /// ```
     public fn boxBlurred(radius: Int, space: WorkingSpace = .Linear) -> Image<P> {
         precondition(radius >= 0, "a box blur of radius \(radius)")
+        if radius == 0 || width == 0 || height == 0 {
+            return self
+        }
+
+        if let blurred = boxed(radius, space) {
+            return blurred
+        }
+
         let n = 2 * radius + 1
         return convolved(F64[](repeating: 1 / F64(n), count: n), space)
     }
@@ -55,12 +63,114 @@ extension Image {
         return resampled(.convolving(width, kernel: kernel), .convolving(height, kernel: kernel), space, sharpening: amount)
     }
 
+    /// The box blur by running sums: a pixel's window is the one before's,
+    /// with a pixel more at one end and one less at the other. The sums are in
+    /// F64, which holds them as good as exactly where no value is above 2^20;
+    /// none where one is, or is not finite, as it would stay in the sums after
+    /// it left the window.
+    fn boxed(_ radius: Int, _ space: WorkingSpace) -> Image<P>? {
+        let n = width * 4
+        let reader = RowReader(self, space)
+        let writer = RowWriter(space, alphaMode, reader.brightest(self))
+        let share = 1 / (2 * F64(radius) + 1)
+        // Row r, blurred across, is at r modulo the slots, which hold a
+        // window and the row after it.
+        let slots = radius >= height ? height : height.min(2 * radius + 2)
+        var held = F32[](repeating: 0, count: slots * n)
+        var source = F32[](repeating: 0, count: n)
+        var sums = F64[](repeating: 0, count: n)
+        var mean = F32[](repeating: 0, count: n)
+        var next = 0
+        var all: P[] = []
+        all.reserveCapacity(width * height)
+        for y in 0..<height {
+            let last = (radius >= height ? height - 1 : y + radius).min(height - 1)
+            while next <= last {
+                reader.read(self.row(next), &source, 0)
+                if P.bitDepth == 32 && !isSummable(source) {
+                    return none
+                }
+
+                boxAcross(source, width, radius, share, &held, next % slots * n)
+                next += 1
+            }
+
+            if y == 0 {
+                // The first row for each above it, and the last one for each
+                // below it.
+                addRow(&sums, held, 0, n, F64(radius) + 1)
+                for r in 1..<last + 1 {
+                    addRow(&sums, held, r % slots * n, n, 1)
+                }
+
+                if last < radius {
+                    addRow(&sums, held, last % slots * n, n, F64(radius - last))
+                }
+            } else {
+                let gone = y - 1 > radius ? y - 1 - radius : 0
+                moveWindow(&sums, held, last % slots * n, gone % slots * n, n)
+            }
+
+            for j in 0..<n {
+                mean[j] = F32(sums[j] * share)
+            }
+
+            writer.write(mean, 0, width, &all)
+        }
+
+        return Image(width: width, height: height, pixels: all, alphaMode: alphaMode)
+    }
+
     fn convolved(_ kernel: F64[], _ space: WorkingSpace) -> Image<P> {
         if kernel.count == 1 || width == 0 || height == 0 {
             return self
         }
 
         return resampled(.convolving(width, kernel: kernel), .convolving(height, kernel: kernel), space)
+    }
+}
+
+/// Whether running sums of the values stay right.
+fn isSummable(_ values: F32[]) -> Bool {
+    for v in values {
+        if !(v.abs() <= 1_048_576) {
+            return false
+        }
+    }
+
+    return true
+}
+
+/// The row of `width` pixels of four values, each the mean of its window, as
+/// `share` of the sum, written from `start` on.
+fn boxAcross(_ row: F32[], _ width: Int, _ radius: Int, _ share: F64, _ result: inout F32[], _ start: Int) {
+    let first = SIMD<F64, 4>.converting(SIMD<F32, 4>.load(from: row, at: 0))
+    let end = SIMD<F64, 4>.converting(SIMD<F32, 4>.load(from: row, at: (width - 1) * 4))
+    let inside = radius.min(width - 1)
+    var sum = first * (F64(radius) + 1) + end * F64(radius - inside)
+    for x in 1..<inside + 1 {
+        sum = sum + SIMD.converting(SIMD<F32, 4>.load(from: row, at: x * 4))
+    }
+
+    for x in 0..<width {
+        result.store(SIMD<F32, 4>.converting(sum * share), at: start + x * 4)
+        let come = x + 1 < width - radius ? SIMD<F64, 4>.converting(SIMD<F32, 4>.load(from: row, at: (x + 1 + radius) * 4)) : end
+        let gone = x > radius ? SIMD<F64, 4>.converting(SIMD<F32, 4>.load(from: row, at: (x - radius) * 4)) : first
+        sum = sum + (come - gone)
+    }
+}
+
+/// sums[j] += w * row[start + j] for j below n.
+fn addRow(_ sums: inout F64[], _ row: F32[], _ start: Int, _ n: Int, _ w: F64) {
+    for j in 0..<n {
+        sums[j] += w * F64(row[start + j])
+    }
+}
+
+/// sums[j] += rows[come + j] - rows[gone + j] for j below n.
+fn moveWindow(_ sums: inout F64[], _ rows: F32[], _ come: Int, _ gone: Int, _ n: Int) {
+    for j in 0..<n {
+        sums[j] += F64(rows[come + j]) - F64(rows[gone + j])
     }
 }
 

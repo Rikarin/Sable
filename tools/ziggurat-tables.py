@@ -18,6 +18,7 @@ arithmetic, and the tables are, each entry rounded once to the nearest F64:
 standard library is all it uses.
 """
 
+import argparse
 import sys
 from decimal import Decimal, getcontext
 from pathlib import Path
@@ -132,11 +133,15 @@ def generate():
     return "\n".join(parts)
 
 
-def main():
+def main(arguments=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--check", action="store_true", help="write nothing, and fail where the file is not what would be written")
+    options = parser.parse_args(arguments)
     path = Path(__file__).resolve().parent.parent / "lib/Sable.Math/ZigguratTables.sb"
     text = generate()
-    if sys.argv[1:] == ["--check"]:
-        if path.read_text(encoding="utf-8") != text:
+    if options.check:
+        # Its bytes: a line that ends in CR LF is another.
+        if path.read_bytes() != text.encode("utf-8"):
             sys.exit(f"{path} is not what tools/ziggurat-tables.py writes")
     else:
         path.write_text(text, encoding="utf-8", newline="\n")

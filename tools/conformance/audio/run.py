@@ -44,7 +44,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from common import Tally, ask, build
+from common import Tally, ask, build, parser
 
 
 def stream_info(path):
@@ -220,32 +220,24 @@ def vorbis(program, tally, files, references):
 
 
 def main():
-    arguments = sys.argv[1:]
-    opus_data = mp3_data = vorbis_data = None
-    if "--opus" in arguments:
-        at = arguments.index("--opus")
-        opus_data = pathlib.Path(arguments[at + 1])
-        del arguments[at:at + 2]
-    if "--mp3" in arguments:
-        at = arguments.index("--mp3")
-        mp3_data = pathlib.Path(arguments[at + 1])
-        del arguments[at:at + 2]
-    if "--vorbis" in arguments:
-        at = arguments.index("--vorbis")
-        vorbis_data = (pathlib.Path(arguments[at + 1]), pathlib.Path(arguments[at + 2]))
-        del arguments[at:at + 3]
-    if not arguments and opus_data is None and mp3_data is None and vorbis_data is None:
-        sys.exit(__doc__)
+    arguments = parser(__doc__)
+    arguments.add_argument("flac", nargs="?", type=pathlib.Path, help="the FLAC testbench's subset/ directory")
+    arguments.add_argument("--opus", metavar="<vectors>", type=pathlib.Path, help="the Opus test vectors")
+    arguments.add_argument("--mp3", metavar="<compliance>", type=pathlib.Path, help="ISO/IEC 11172-4's streams")
+    arguments.add_argument("--vorbis", nargs=2, metavar=("<files>", "<references>"), type=pathlib.Path, help="Xiph's test files and their WAV files")
+    options = arguments.parse_args()
+    if options.flac is options.opus is options.mp3 is options.vorbis is None:
+        arguments.error("no suite is named")
     program = build(pathlib.Path(__file__).with_name("answer.sb"))
     tally = Tally()
-    if arguments:
-        flac(program, tally, pathlib.Path(arguments[0]))
-    if opus_data is not None:
-        opus(program, tally, opus_data)
-    if mp3_data is not None:
-        mp3(program, tally, mp3_data)
-    if vorbis_data is not None:
-        vorbis(program, tally, *vorbis_data)
+    if options.flac is not None:
+        flac(program, tally, options.flac)
+    if options.opus is not None:
+        opus(program, tally, options.opus)
+    if options.mp3 is not None:
+        mp3(program, tally, options.mp3)
+    if options.vorbis is not None:
+        vorbis(program, tally, *options.vorbis)
     tally.finish()
 
 

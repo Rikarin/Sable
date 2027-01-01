@@ -61,7 +61,8 @@ import Sable.Time
 /// ```
 @immutable
 public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
-    /// The most the entries' sizes may come to together; none, for no limit.
+    /// The most the entries' sizes may come to together; none, for no limit,
+    /// as `Int.max` is too.
     public let capacity: Int?
 
     /// Which entry goes for another where it is full.
@@ -135,13 +136,15 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
             parts *= 2
         }
 
+        // `Int.max` is no limit: no sum of sizes that an Int holds is more.
+        let limit = capacity == .max ? none : capacity
         unsafe {
             locks = .allocate(count: parts)
             heads = NativeMemory.allocate(byteCount: parts * partBytes + 128, alignment: 128).address
             RawPtr<Int>(address: heads).initialize(repeating: 0, count: (parts * partBytes + 128) / 8)
             for i in 0..<parts {
-                let share = capacity.map { $0 / parts + (i < $0 % parts ? 1 : 0) }
-                let store = CacheStore<Key, Value>(share: share, of: capacity, common: heads + parts * partBytes, eviction: eviction, head: heads + i * partBytes)
+                let share = limit.map { $0 / parts + (i < $0 % parts ? 1 : 0) }
+                let store = CacheStore<Key, Value>(share: share, of: limit, common: heads + parts * partBytes, eviction: eviction, head: heads + i * partBytes)
                 store.records = onEvicted != none || meter != none
                 Runtime.share(store)
                 let lock = Runtime.lockNew()
@@ -337,16 +340,17 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
             return 0
         }
 
-        var got = CacheStore<Key, Value>.take(lacking + share, heads + (mask + 1) * partBytes)
-        for each in [(lacking + share - got + mask - 1) / mask, .max] {
-            for k in 1...mask where got < lacking + share {
-                let most = lacking + share - got
+        let wantedInAll = lacking.saturatingAdd(share)
+        var got = CacheStore<Key, Value>.take(wantedInAll, heads + (mask + 1) * partBytes)
+        for each in [MemoryCache.each(wantedInAll - got, of: mask), .max] {
+            for k in 1...mask where got < wantedInAll {
+                let most = wantedInAll - got
                 got += withShard(own ^ k) { held in held.lend(each < most ? each : most) }
             }
         }
 
         while got < lacking {
-            let each = (lacking - got + mask - 1) / mask
+            let each = MemoryCache.each(lacking - got, of: mask)
             let before = got
             for k in 1...mask where got < lacking {
                 let (given, left) = withShard(own ^ k) { held in
@@ -364,6 +368,11 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
         }
 
         return got
+    }
+
+    // What each of so many gives, that all give no less than so much.
+    static fn each(_ room: Int, of parts: Int) -> Int {
+        return room / parts + (room % parts == 0 ? 0 : 1)
     }
 
     // The tokens told to expire the setting of the key: each one's handler
@@ -560,7 +569,8 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
     /// The entries' sizes, together: counted part by part, so that while
     /// others write it may be off what they came to at any moment, and more
     /// than the capacity, which they never came to: an entry that went from
-    /// one part after it was counted there, for a large one in another.
+    /// one part after it was counted there, for a large one in another. Of a
+    /// cache without a capacity it is `Int.max` where they come to more.
     public var size: Int => statistics.size
 
     /// What it has done so far, and holds now.
@@ -571,7 +581,7 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
                 let part = withShard(i) { held in held.statistics }
                 all.evictions += part.evictions
                 all.count += part.count
-                all.size += part.size
+                all.size = all.size.saturatingAdd(part.size)
                 let lines = heads + i * partBytes + headBytes
                 for stripe in 0..<stripes {
                     all.hits += Int.atomicLoad(lines + stripe * lineBytes + lineHits * 8, relaxed)

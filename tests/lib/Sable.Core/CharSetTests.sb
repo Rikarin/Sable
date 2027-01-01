@@ -162,3 +162,100 @@ fn aSetOfManyWideCharactersHasEachOfThem() {
     assertEqual("ab→中\(last)".firstIndex(of: set)!.utf8Offset, 5)
     assertEqual("\u{4E01}\u{4E02}\(last)".firstIndex(of: set)!.utf8Offset, 6)
 }
+
+// #4511: what a loop names for each character is made once at most.
+@test
+fn namingAStandardSetMakesNothing() {
+    _ = blackBox(CharSet.whitespace.contains('a'))
+    let made = allocations(during: {
+        for _ in 0..<100 {
+            _ = blackBox(CharSet.whitespace.contains(blackBox('\u{2003}')))
+            _ = blackBox(CharSet.asciiDigits.contains(blackBox('x')))
+            _ = blackBox(CharSet.asciiLetters.contains(blackBox('x')))
+            _ = blackBox(CharSet.asciiAlphanumerics.contains(blackBox('x')))
+        }
+    })
+
+    expect(made == 0, "\(made) allocations")
+    for code in 0..<0x80 {
+        let c = Char.fromCodePoint(code)!
+        expect(CharSet.asciiDigits.contains(c) == c.isAsciiDigit, "\(code)")
+        expect(CharSet.asciiLetters.contains(c) == (c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'), "\(code)")
+    }
+
+    assertEqual(CharSet.asciiAlphanumerics, CharSet.asciiLetters.union(.asciiDigits))
+    assertEqual(CharSet.whitespace, CharSet("\t\n\u{0B}\u{0C}\r \u{85}\u{A0}\u{1680}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}").union(.range('\u{2000}', '\u{200A}')))
+}
+
+// The places where a set changes its form: ASCII's halves and end, the
+// surrogates, and the last scalar.
+let edges: Int[] = [0, 1, 0x3E, 0x3F, 0x40, 0x41, 0x7E, 0x7F, 0x80, 0x81, 0xFF, 0x100, 0xD7FE, 0xD7FF, 0xE000, 0xE001, 0xFFFF, 0x10000, 0x10FFFE, 0x10FFFF]
+
+fn edgeSet(_ bounds: Int[]) -> CharSet {
+    var set = CharSet("")
+    var i = 0
+    while i + 1 < bounds.count {
+        let a = edges[bounds[i]]
+        let b = edges[bounds[i + 1]]
+        set.insert(from: Char.fromCodePoint(a < b ? a : b)!, through: Char.fromCodePoint(a < b ? b : a)!)
+        i += 2
+    }
+
+    return set
+}
+
+@test
+fn setsAreInvertedSubtractedAndIntersectedCharacterByCharacter() {
+    let bounds = Gen.number(in: 0...edges.count - 1).array(count: 0...8)
+    forAll(bounds, bounds, cases: 500) { first, second in
+        let left = edgeSet(first)
+        let right = edgeSet(second)
+        let inverted = left.inverted
+        let less = left.subtracting(right)
+        let both = left.intersection(right)
+        for code in edges {
+            let c = Char.fromCodePoint(code)!
+            expect(inverted.contains(c) == !left.contains(c), "inverted: \(code)")
+            expect(less.contains(c) == (left.contains(c) && !right.contains(c)), "subtracting: \(code)")
+            expect(both.contains(c) == (left.contains(c) && right.contains(c)), "intersection: \(code)")
+        }
+
+        // The same characters make equal sets, whichever way they came together.
+        assertEqual(inverted.inverted, left)
+        assertEqual(less.union(both), left)
+        assertEqual(both, right.intersection(left))
+        assertEqual(left.union(right).inverted, inverted.intersection(right.inverted))
+        assertEqual(less.union(both).hashValue, left.hashValue)
+        expect((left == right) == (left.subtracting(right).isEmpty && right.subtracting(left).isEmpty))
+
+        var fewer = left
+        for code in second {
+            fewer.remove(Char.fromCodePoint(edges[code])!)
+        }
+
+        for (i, code) in edges.enumerated() {
+            let c = Char.fromCodePoint(code)!
+            expect(fewer.contains(c) == (left.contains(c) && !second.contains(i)), "remove: \(code)")
+        }
+    }
+}
+
+@test
+fn setsOfTheSameCharactersAreEqual() {
+    assertEqual(CharSet("ab→é"), CharSet("é→ba"))
+    expect(CharSet("ab") != CharSet("abc") && CharSet("aé") != CharSet("a"))
+    // One range across the surrogates, or its two ends apart.
+    var apart = CharSet.range('\u{E000}', '\u{F000}')
+    apart.insert(from: '\u{D000}', through: '\u{D7FF}')
+    assertEqual(CharSet.range('\u{D000}', '\u{F000}'), apart)
+    assertEqual(CharSet("").inverted.inverted, CharSet(""))
+    assertEqual(CharSet("").inverted, CharSet.range('\u{0}', '\u{10FFFF}'))
+    assertEqual(CharSet.range('a', 'c').inverted.inverted, CharSet("cab"))
+}
+
+@test
+fn aSetIsWrittenAsItsRanges() {
+    assertEqual("\(CharSet("_9012345678x"):?)", "CharSet('0'...'9', '_', 'x')")
+    assertEqual("\(CharSet.range('x', 'é'):?)", "CharSet('x'...'é')")
+    assertEqual(CharSet("").debugDescription(), "CharSet()")
+}

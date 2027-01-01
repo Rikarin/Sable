@@ -72,6 +72,7 @@ import configparser
 import lzma
 import math
 import pathlib
+import re
 import shutil
 import struct
 import subprocess
@@ -80,7 +81,7 @@ import tempfile
 import zlib
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from common import Tally, ask, build
+from common import Tally, ask, build, parser
 
 ADAM7 = [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)]
 CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
@@ -606,8 +607,10 @@ def encodings(program, data, tally, scratch):
 
 def netpbm(data):
     """A PPM's or a PGM's width, height and pixels as 8-bit RGB."""
-    magic, width, height, _, pixels = data.split(maxsplit=4)
-    width, height = int(width), int(height)
+    # Exactly one white space character ends the header: the next may be a pixel's.
+    header = re.match(rb"(P[56])\s+(\d+)\s+(\d+)\s+\d+\s", data)
+    magic, width, height = header[1], int(header[2]), int(header[3])
+    pixels = data[header.end():]
     if magic == b"P5":
         pixels = bytes(v for g in pixels[:width * height] for v in (g, g, g))
     return width, height, pixels[:width * height * 3]
@@ -1005,7 +1008,9 @@ def tiff_page(data, order, tags):
         return tags.get(tag, [default])[0]
     width, height = one(256), one(257)
     compression, photometric = one(259, 1), one(262)
-    samples, planar, predictor = one(277, 1), one(284, 1), one(317, 1)
+    samples, planar = one(277, 1), one(284, 1)
+    # LZW's and Deflate's alone: of other data the tag says nothing.
+    predictor = one(317, 1) if compression in (5, 8, 32946) else 1
     bits = tags.get(258, [1])
     depth = bits[0]
     if compression not in TIFF_COMPRESSIONS:
@@ -1037,6 +1042,9 @@ def tiff_page(data, order, tags):
         for c in range(across * down):
             i = plane * across * down + c
             chunk = data[offsets[i]:offsets[i] + counts[i]]
+            if one(266, 1) == 2:
+                # Of the bytes as they are stored, before they are unpacked.
+                chunk = bytes(int(f"{b:08b}"[::-1], 2) for b in chunk)
             cx, cy = c % across * cw, c // across * ch
             rows = ch if tiled else min(ch, height - cy)
             expected = rows * chunk_row
@@ -1051,8 +1059,6 @@ def tiff_page(data, order, tags):
             if len(made) < expected:
                 raise TiffRefused(False, "truncated")
             made = bytearray(made)
-            if one(266, 1) == 2:
-                made = bytearray(int(f"{b:08b}"[::-1], 2) for b in made)
             if predictor == 2:
                 step = per if depth == 8 else per * 2
                 for r in range(rows):
@@ -1251,51 +1257,35 @@ def tiff_libtiff(path, reply, scratch, tally):
 
 
 def main():
-    arguments = sys.argv[1:]
-    gifs = None
-    if "--gif" in arguments:
-        at = arguments.index("--gif")
-        gifs = pathlib.Path(arguments[at + 1])
-        del arguments[at:at + 2]
-    jpeg_data = None
-    if "--jpeg" in arguments:
-        at = arguments.index("--jpeg")
-        jpeg_data = pathlib.Path(arguments[at + 1])
-        del arguments[at:at + 2]
-    webp_data = None
-    if "--webp" in arguments:
-        at = arguments.index("--webp")
-        webp_data = pathlib.Path(arguments[at + 1])
-        del arguments[at:at + 2]
-    tiff_data = None
-    if "--tiff" in arguments:
-        at = arguments.index("--tiff")
-        tiff_data = pathlib.Path(arguments[at + 1])
-        del arguments[at:at + 2]
-    sys.argv[1:] = arguments
-    data = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else None
+    arguments = parser(__doc__)
+    arguments.add_argument("data", nargs="?", type=pathlib.Path, help="PngSuite")
+    arguments.add_argument("apng", nargs="?", type=pathlib.Path, help="the APNG tests' images")
+    for name, what in (("gif", "the GIF suite's test-suite directory"), ("jpeg", "libjpeg-turbo's testimages/"), ("webp", "libwebp's test data"), ("tiff", "libtiff's test/images")):
+        arguments.add_argument(f"--{name}", metavar=f"<{name}>", type=pathlib.Path, help=what)
+    options = arguments.parse_args()
+    data, jpeg_data = options.data, options.jpeg
+    if data is options.gif is jpeg_data is options.webp is options.tiff is None:
+        arguments.error("no suite is named")
     images = sorted(data.glob("*.png")) if data is not None else []
     if data is not None and not images:
         sys.exit(f"no PNG in {data}")
-    if data is None and gifs is None and jpeg_data is None and webp_data is None and tiff_data is None:
-        sys.exit(__doc__)
     program = build(pathlib.Path(__file__).with_name("answer.sb"))
     tally = Tally()
     with tempfile.TemporaryDirectory(prefix="sable-drawing-") as directory:
         scratch = pathlib.Path(directory)
-        if gifs:
-            gif(program, gifs, tally, scratch)
-        if len(sys.argv) > 2:
-            apng(program, pathlib.Path(sys.argv[2]), tally, scratch)
+        if options.gif is not None:
+            gif(program, options.gif, tally, scratch)
+        if options.apng is not None:
+            apng(program, options.apng, tally, scratch)
         if jpeg_data is not None:
             jpeg(program, jpeg_data, tally, scratch)
             fixtures = pathlib.Path(__file__).resolve().parents[3] / "tests" / "lib" / "Sable.Drawing" / "images"
             jpeg_info(program, sorted(jpeg_data.glob("*.jpg")) + sorted(fixtures.glob("jpeg-*.jpg")), tally)
             webp_lossy(program, jpeg_data, tally, scratch)
-        if webp_data is not None:
-            webp(program, webp_data, tally, scratch)
-        if tiff_data is not None:
-            tiff(program, tiff_data, tally, scratch)
+        if options.webp is not None:
+            webp(program, options.webp, tally, scratch)
+        if options.tiff is not None:
+            tiff(program, options.tiff, tally, scratch)
         if images:
             png_info(program, images, tally, scratch)
         requests = [f"decode\t{path}\t{scratch / (path.stem + '.rgba')}" for path in images]

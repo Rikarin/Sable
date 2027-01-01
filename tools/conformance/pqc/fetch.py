@@ -11,6 +11,7 @@ testvectors_v1/<name>.json, as <data>/wycheproof/<name>.json), each at a
 fixed commit and checked against its SHA-256. Nothing is run; a file already
 there is not fetched again."""
 
+import argparse
 import pathlib
 import sys
 
@@ -61,12 +62,13 @@ def url(name):
 
 
 def main():
-    if len(sys.argv) != 2:
-        sys.exit(__doc__)
-    data = pathlib.Path(sys.argv[1])
+    arguments = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    arguments.add_argument("data", type=pathlib.Path, help="the directory the files go into")
+    data = arguments.parse_args().data
     for name, digest in FILES.items():
         fetching.fetch(url(name), digest, data / f"{name}.json")
         print(f"{name}: ok")
 
 
-main()
+if __name__ == "__main__":
+    main()

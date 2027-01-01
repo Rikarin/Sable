@@ -69,7 +69,7 @@ the copies the `sable` was built with: SABLE_LIBRARY_SOURCE is set to the
 checkout, unless it is set already. The plan is a floor, not a ceiling: AGENTS.md still
 asks for every test whose expected text a change alters (grep tests/ for the
 old text), and CI runs the rest. A file nothing maps is listed, a Markdown file
-too, so it is seen rather than skipped. Runs under `nice`, one after another; exits 1 if
+too, so it is seen rather than skipped. Runs at a lower priority, one after another; exits 1 if
 anything fails.
 """
 
@@ -79,6 +79,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from collections import defaultdict
@@ -633,13 +634,36 @@ def show(plan: Plan, modes: list[str]) -> None:
             print(f"  {line}")
 
 
+def find_bash() -> str | None:
+    """The bash that runs this system's own programs: on Windows not WSL's,
+    which is bash.exe on every PATH, but Git's, beside its git where it is
+    not on the PATH."""
+    found = shutil.which("bash")
+    if os.name != "nt" or found and not re.search(r"(?i)[\\/](system32|windowsapps)[\\/]", found):
+        return found
+    git = shutil.which("git")
+    beside = Path(git).parents[1] / "bin" / "bash.exe" if git else None
+    return str(beside) if beside and beside.is_file() else None
+
+
+def run_gently(cmd: list[str], env: dict[str, str]) -> int:
+    """Runs the command at a lower priority; its exit code."""
+    if os.name == "nt":
+        return subprocess.run(cmd, cwd=ROOT, env=env, creationflags=subprocess.BELOW_NORMAL_PRIORITY_CLASS).returncode
+    return subprocess.run([*(["nice"] if shutil.which("nice") else []), *cmd], cwd=ROOT, env=env).returncode
+
+
 def run(plan: Plan, modes: list[str]) -> int:
     results: list[tuple[str, bool]] = []
 
     def step(label: str, cmd: list[str], env: dict[str, str] | None = None) -> bool:
         print(f"\n==> {label}", flush=True)
         full_env = {**os.environ, **(env or {})}
-        ok = subprocess.run(["nice", *cmd], cwd=ROOT, env=full_env).returncode == 0
+        try:
+            ok = run_gently(cmd, full_env) == 0
+        except OSError as error:
+            print(f"{cmd[0]} could not be run: {error}")
+            ok = False
         results.append((label, ok))
         return ok
 
@@ -663,7 +687,11 @@ def run(plan: Plan, modes: list[str]) -> int:
     for module in sorted(plan.docs):
         step(f"{module} doc examples", [str(SABLE), "test", "--doc", f"lib/{module}"])
     if plan.coverage:
-        step("coverage", ["tools/stdlib-coverage.sh", *sorted(plan.coverage)], {"SABLE": str(SABLE)})
+        if bash := find_bash():
+            step("coverage", [bash, "tools/stdlib-coverage.sh", *sorted(plan.coverage)], {"SABLE": str(SABLE)})
+        else:
+            print("\n==> coverage\nthere is no bash to run tools/stdlib-coverage.sh with", flush=True)
+            results.append(("coverage (there is no bash)", False))
     if plan.generated:
         step("the syntax's generated files", [str(SABLE), "run", "tools/syntax/generate.sb", "--", "--check"])
     if plan.fmt:

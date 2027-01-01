@@ -41,11 +41,14 @@ The differences, as a reason each (REASONS):
 - A mark Unicode 16 made spacing (U+1171E AHOM CONSONANT SIGN MEDIAL RA):
   Sable 1, an older Unicode's 0.
 - A code point that is not assigned or not printable in the C library's
-  Unicode, older than Sable's (Cn, Co, Cs to Python, or -1 from wcwidth()
-  of a letter Unicode has added since): Sable gives its block's width.
-- A symbol Unicode 16 made wide (East_Asian_Width W, where it was N:
-  the trigrams and hexagrams U+2630, U+4DC0 on, Tai Xuan Jing's, the
-  counting rod numerals): Sable 2, an older Unicode's 1.
+  Unicode, older than Sable's. Where Python does not know it either (Cn, or
+  Co), Sable gives its block's width, 0 to 2; where wcwidth() says -1 of a
+  character Python has, Sable gives what its category and East_Asian_Width
+  there make it.
+- A symbol Unicode 16 made wide (East_Asian_Width W, where it was N), those
+  of UNICODE_16_WIDE: Sable 2, an older Unicode's 1.
+
+A width that is none of 0, 1 and 2 fails, whatever wcwidth() says.
 
 Run on macOS 27 (wcwidth() of an older Unicode, Python's unicodedata of
 15.1): 285977 scalars the same, none different without a reason; 825345
@@ -63,7 +66,7 @@ import ctypes
 import ctypes.util
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from common import Tally, build
+from common import Tally, build, parser
 
 
 # Marks Unicode 16 made spacing (Mc, Grapheme_Cluster_Break SpacingMark),
@@ -73,12 +76,37 @@ UNICODE_16_SPACING = {0x1171E}
 # A mark Unicode 14 made spacing, with Other_Grapheme_Extend.
 UNICODE_14_SPACING = {0x1734}
 
+# The spacing marks (Mc) with Other_Grapheme_Extend, of Unicode 16's
+# PropList.txt, which Python's unicodedata has not.
+EXTENDING = {
+    0x09BE, 0x09D7, 0x0B3E, 0x0B57, 0x0BBE, 0x0BD7, 0x0CC0, 0x0CC2, 0x0CC7, 0x0CC8, 0x0CCA, 0x0CCB, 0x0CD5, 0x0CD6,
+    0x0D3E, 0x0D57, 0x0DCF, 0x0DDF, 0x1715, 0x1734, 0x1B35, 0x1B3B, 0x1B3D, 0x1B43, 0x1B44, 0x1BAA, 0x1BF2, 0x1BF3,
+    0x302E, 0x302F, 0xA953, 0xA9C0, 0x111C0, 0x11235, 0x1133E, 0x1134D, 0x11357, 0x113B8, 0x113C2, 0x113C5, 0x113C7,
+    0x113C8, 0x113C9, 0x113CF, 0x114B0, 0x114BD, 0x115AF, 0x116B6, 0x11930, 0x1193D, 0x11F41, 0x16FF0, 0x16FF1,
+    0x1D165, 0x1D166, *range(0x1D16D, 0x1D173),
+}
+
+# What Unicode 16 made wide: the trigrams, the monograms and digrams of the
+# Yijing, its hexagrams, Tai Xuan Jing's symbols and the counting rods.
+UNICODE_16_WIDE = [range(0x2630, 0x2638), range(0x268A, 0x2690), range(0x4DC0, 0x4E00), range(0x1D300, 0x1D357), range(0x1D360, 0x1D377)]
+
 # Ambiguous scalars glibc's own script (utf8_gen.py) makes wide.
 GLIBC_WIDE = range(0x3248, 0x3250)
 
 
+def known(code, category):
+    """The width of a character Python's unicodedata has."""
+    if code in UNICODE_16_SPACING:
+        return 1
+    if category in ("Mn", "Me", "Zl", "Zp") or code in EXTENDING:
+        return 0
+    return 2 if unicodedata.east_asian_width(chr(code)) in "WF" or any(code in each for each in UNICODE_16_WIDE) else 1
+
+
 def reason(code, ours, theirs):
     """Why Sable and wcwidth() differ on the scalar, or None."""
+    if ours not in (0, 1, 2):
+        return None
     category = unicodedata.category(chr(code))
     if category == "Cc":
         return "control: 0 for wcwidth()'s -1" if ours == 0 and theirs == -1 else None
@@ -87,7 +115,7 @@ def reason(code, ours, theirs):
             return "prepended concatenation mark (Cf, drawn): 1 for 0"
         if ours == 0:
             return "format character (Cf, Grapheme_Cluster_Break Control): 0"
-    if category == "Mc" and ours == 0:
+    if category == "Mc" and code in EXTENDING and ours == 0:
         return "spacing mark that extends a cluster (Other_Grapheme_Extend): 0"
     if category == "Mc" and ours == 1 and theirs == 0:
         return "spacing mark (Mc): 1, for the column it takes"
@@ -99,15 +127,17 @@ def reason(code, ours, theirs):
         return "a mark Unicode 14 made a spacing one that extends a cluster: 0"
     if code in GLIBC_WIDE and ours == 1 and theirs == 2:
         return "ambiguous, which glibc makes wide (U+3248 to U+324F): 1"
-    if category in ("Cn", "Co") or theirs == -1:
+    if category in ("Cn", "Co") or theirs == -1 and ours == known(code, category):
         return "not assigned, or not printable, in the C library's Unicode"
-    if ours == 2 and theirs == 1 and unicodedata.east_asian_width(chr(code)) == "N":
+    if ours == 2 and theirs == 1 and any(code in each for each in UNICODE_16_WIDE):
         return "made wide by Unicode 16 (trigrams, hexagrams, counting rods)"
     return None
 
 
 def main():
-    name = sys.argv[1] if len(sys.argv) > 1 else "en_US.UTF-8"
+    arguments = parser(__doc__)
+    arguments.add_argument("locale", nargs="?", default="en_US.UTF-8", help="a UTF-8 locale of the C library's")
+    name = arguments.parse_args().locale
     try:
         locale.setlocale(locale.LC_CTYPE, name)
     except locale.Error:

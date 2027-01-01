@@ -5,6 +5,7 @@ module HostTests
 
 import Sable.Concurrency
 import Sable.Configuration
+import Sable.DependencyInjection
 import Sable.Diagnostics
 import Sable.Hosting
 import Sable.IO
@@ -427,7 +428,7 @@ fn aTimeOfDurationMaxIsNever() async throws {
     builder.options.startupTimeout = .max
     builder.options.shutdownTimeout = .max
     builder.services.add("a", Recorded("a", record))
-    builder.services.addRecurring(every: .max) { _cancellation in record.add("due") }
+    builder.services.addRecurring(every: .max) { _context, _cancellation in record.add("due") }
     builder.services.addHealthChecks(checks, publishers: [ClosureHealthCheckPublisher { _report in record.add("published") }], options: HealthCheckPublishing(delay: .max, period: .max))
     builder.services.addWorker("sleeper") { context, cancellation in
         try await context.sleep(for: .max, cancellation: cancellation)
@@ -574,4 +575,137 @@ fn aReloadAfterAFilesChangeThatFailsIsLogged() async {
     expect(host.configuration.refusal != none && host.configuration.value("level") == "Info")
     host.lifetime.requestStop()
     assertEqual(await running.value, "")
+}
+
+// #5792: the one still starting, and the one whose run does not end.
+@test
+fn everyServiceNotEndedInTimeIsNamedTheOneStartingToo() async {
+    let log = InMemoryLogSink()
+    let record = Record()
+    let clock = FakeHostClock()
+    let builder = quietBuilder(clock)
+    builder.logging.minimumLevel = .Error
+    builder.logging.sinks = [log]
+    builder.services.add("running", Recorded("running", record, failing: "run stuck"))
+    builder.services.add("starting", Recorded("starting", record, failing: "stuck start"))
+    let host = try! await builder.build()
+    let running = Task.spawn { await outcome(host) }
+    await record.awaitLine("run-running")
+    await record.awaitLine("start-starting")
+    host.lifetime.requestStop()
+    await clock.pass(.seconds(30))
+    assertEqual(await running.value, "not stopped in time: starting, running")
+    let lines = log.records.map { "\($0.message): \($0.fields.map { $0.text }.joined(separator: " "))" }.toArray()
+    assertEqual(lines, ["not stopped in time: starting, running"])
+}
+
+// A handler of the end that does not end, and one after it.
+fn addEndless(_ host: Host, _ record: Record) {
+    host.lifetime.onStopped {
+        record.add("endless")
+        await forever()
+        record.add("let-go")
+    }
+
+    host.lifetime.onStopped { record.add("next") }
+}
+
+// #5761
+@test
+fn aHandlerOfTheEndHasWhatIsLeftOfTheShutdownTimeout() async {
+    let record = Record()
+    let clock = FakeHostClock()
+    let host = try! await quietBuilder(clock).build()
+    addEndless(host, record)
+    let running = Task.spawn { await outcome(host) }
+    _ = await host.lifetime.started.cancellationRequested()
+    host.lifetime.requestStop()
+    await record.awaitLine("endless")
+    await clock.awaitSleep(.seconds(30))
+    await clock.awaitSleep(.seconds(5))
+    clock.advance(.seconds(5))
+    await Task.settle()
+    clock.advance(.milliseconds(24_999))
+    await Task.settle()
+    expect(record.count("next") == 0 && !host.lifetime.stopped.isCancellationRequested)
+    clock.advance(.milliseconds(1))
+    assertEqual(await running.value, "not stopped in time: a handler of onStopped")
+    expect(record.count("next") == 1 && host.lifetime.stopped.isCancellationRequested)
+    await record.awaitLine("let-go")
+}
+
+// The services used the timeout up: there is a while left for the log.
+@test
+fn aHandlerOfTheEndHasAWhilePastTheShutdownTimeout() async {
+    let record = Record()
+    let clock = FakeHostClock()
+    let builder = quietBuilder(clock)
+    builder.options.cleanupTimeout = .seconds(2)
+    builder.services.add("stuck", Recorded("stuck", record, failing: "run stuck"))
+    let host = try! await builder.build()
+    addEndless(host, record)
+    let running = Task.spawn { await outcome(host) }
+    await record.awaitLine("run-stuck")
+    host.lifetime.requestStop()
+    await clock.pass(.seconds(30))
+    await record.awaitLine("endless")
+    await clock.awaitSleep(.seconds(2))
+    clock.advance(.milliseconds(1_999))
+    await Task.settle()
+    expect(record.count("next") == 0)
+    clock.advance(.milliseconds(1))
+    assertEqual(await running.value, "not stopped in time: stuck, a handler of onStopped")
+    expect(record.count("next") == 1)
+}
+
+/// What a container disposes only once its task is canceled.
+@immutable
+final class Endless: AsyncDisposable {
+    let record: Record
+
+    init(_ record: Record) {
+        self.record = record
+    }
+
+    async fn disposeAsync() {
+        record.add("disposing")
+        await forever()
+    }
+}
+
+@test
+fn aContainerWhoseDisposalDoesNotEndIsLetGo() async {
+    let record = Record()
+    let clock = FakeHostClock()
+    let builder = quietBuilder(clock)
+    builder.options.shutdownTimeout = .seconds(1)
+    builder.container.addSingleton(Endless.self) { _services in Endless(record) }
+    builder.services.add("user") { context in
+        _ = try context.container.resolve(Endless.self)
+        return Recorded("user", record)
+    }
+
+    let host = try! await builder.build()
+    host.lifetime.onStopped { record.add("next") }
+    let running = Task.spawn { await outcome(host) }
+    await record.awaitLine("run-user")
+    host.lifetime.requestStop()
+    await record.awaitLine("disposing")
+    await clock.awaitSleep(.seconds(1))
+    await clock.pass(.seconds(5))
+    assertEqual(await running.value, "not stopped in time: the container")
+    expect(record.count("stop-user") == 1 && record.count("next") == 1)
+}
+
+/// A program resolves from a host it built, before it runs it (#4074).
+@test
+fn aHostBuiltGivesItsContainer() async throws {
+    let builder = quietBuilder(FakeHostClock())
+    builder.container.addSingleton(String.self, value: "migrated")
+    let host = try await builder.build()
+    assertEqual(try host.container.resolve(String.self), "migrated")
+    expect(try host.container.resolve(ApplicationLifetime.self) === host.lifetime)
+    host.lifetime.requestStop()
+    try await host.run()
+    expect(host.container.isDisposed)
 }

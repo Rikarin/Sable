@@ -10,7 +10,7 @@ same for shell scripts):
     subprocess.run([sable_executable.sable("Release"), "build", ...])
 
 The result is the executable's absolute path, as a string. With no
-compiler to be found the script stops, saying how to get one.
+compiler to be found, or none that $SABLE names, the script stops, saying so.
 
 `command(value)` is what a script's `--sable` names: a path or a command on
 PATH, as $SABLE, else a command with arguments.
@@ -55,8 +55,11 @@ def sable(configuration="Debug", missing_ok=False):
     whichever of the two is built (Release first). With `missing_ok`, a
     compiler not built yet is where it would be, rather than the script's
     end."""
-    if os.environ.get("SABLE"):
-        return _given(os.environ["SABLE"])
+    if given := os.environ.get("SABLE"):
+        path = _given(given)
+        if not missing_ok and not os.path.isfile(path):
+            sys.exit(f"SABLE is '{given}', which is neither a file to run nor a command on PATH")
+        return path
 
     profiles = ["release", "dev"] if configuration in (None, "Release") else ["dev", "release"]
     built = [ROOT / "compiler" / "target" / profile / f"sable{EXE}" for profile in profiles]

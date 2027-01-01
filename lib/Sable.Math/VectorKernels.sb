@@ -69,19 +69,29 @@ public struct TensorPrimitives {
     @vectorized
     public static fn dot(_ x: F64[:], _ y: F64[:]) -> F64 => dotOf(x, y, SIMD<F64, f64Fold>())
 
-    /// The Euclidean norm, √(Σ xᵢ²): the length of the vector the elements are.
+    /// The Euclidean norm, √(Σ xᵢ²): the length of the vector the elements
+    /// are, wherever it fits the type, though its square does not.
     ///
     /// ```sable
     /// assert(TensorPrimitives.norm([3.0, 4.0] as F64[:]) == 5.0)
+    /// assert(TensorPrimitives.norm([3e20, 4e20] as F32[:]) == 5e20)
     /// ```
-    public static fn norm(_ x: F32[:]) -> F32 => dot(x, x).squareRoot()
+    public static fn norm(_ x: F32[:]) -> F32 {
+        let squares = dot(x, x)
+        return keepsItsDigits(squares) ? squares.squareRoot() : farNorm(x, squares)
+    }
 
-    /// The Euclidean norm, √(Σ xᵢ²): the length of the vector the elements are.
-    public static fn norm(_ x: F64[:]) -> F64 => dot(x, x).squareRoot()
+    /// The Euclidean norm, √(Σ xᵢ²): the length of the vector the elements
+    /// are, wherever it fits the type, though its square does not.
+    public static fn norm(_ x: F64[:]) -> F64 {
+        let squares = dot(x, x)
+        return keepsItsDigits(squares) ? squares.squareRoot() : farNorm(x, squares)
+    }
 
     /// The cosine of the angle between two vectors, x·y / (|x| |y|): 1 for
-    /// the same direction, 0 at right angles, -1 opposite; NaN if either is
-    /// all zeros. Traps unless the two are the same length.
+    /// the same direction, 0 at right angles, -1 opposite, of vectors of any
+    /// lengths; NaN if either is all zeros, or has an infinity or a NaN. Traps
+    /// unless the two are the same length.
     ///
     /// ```sable
     /// let x: F64[] = [1, 0]
@@ -277,7 +287,86 @@ fn cosineOf<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ x: T[:], _ y: T[:], _
         i += 1
     }
 
+    if !keepsItsDigits(xSquared) || !keepsItsDigits(ySquared) {
+        return farCosine(x, y, xSquared, ySquared)
+    }
+
     return dot / (xSquared.squareRoot() * ySquared.squareRoot())
+}
+
+// ---- Sums of squares past what the type holds ----
+
+/// Whether a sum of squares, or a mean of them, is a number that lost nothing
+/// on the way: one that overflowed is infinite, and below the least normal
+/// number the squares have lost digits, or all of them.
+@inline(always)
+fn keepsItsDigits<T: BinaryFloatingPoint>(_ squares: T) -> Bool {
+    return squares >= T.leastNormalMagnitude && squares <= T.greatestFiniteMagnitude
+}
+
+/// What the elements of a vector whose sum of squares does not keep its
+/// digits are multiplied by, as F64s, for one that does: 1 for an F32's, whose
+/// squares an F64 holds; else 2^600 or 2^-600, a power of two, which brings
+/// the square of the least or of the greatest F64 well within the range, and
+/// of elements too small beside that one to matter loses what is lost anyway.
+fn farScale<T: BinaryFloatingPoint>(_ squares: T) -> F64 {
+    if keepsItsDigits(squares) || T.greatestFiniteMagnitude.wideValue < 1e100 {
+        return 1.0
+    }
+
+    return (1.0).scaled(byPowerOfTwo: squares < T.one ? 600 : -600)
+}
+
+/// The sum in F64 of the products of the elements, each times its vector's
+/// scale, or of the squares of their differences times the first scale.
+fn farFold<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ xScale: F64, _ y: T[:], _ yScale: F64, differences: Bool) -> F64 {
+    let count = x.count
+    var lanes = SIMD<F64, 16>()
+    var i = 0
+    while i < count {
+        var (a, b) = (SIMD<F64, 16>(), SIMD<F64, 16>())
+        if i + 16 <= count {
+            a = .converting(SIMD<T, 16>.load(from: x, at: i))
+            b = .converting(SIMD<T, 16>.load(from: y, at: i))
+        } else {
+            for j in i..<count {
+                a[j - i] = x[j].wideValue
+                b[j - i] = y[j].wideValue
+            }
+        }
+
+        // The difference first: equal elements may be past the range scaled.
+        let d = (a - b) * xScale
+        lanes = lanes + (differences ? d * d : a * xScale * (b * yScale))
+        i += 16
+    }
+
+    return lanes.reduceAdd()
+}
+
+/// The norm of a vector whose sum of squares does not keep its digits.
+@inline(never)
+fn farNorm<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ squares: T) -> T {
+    let scale = farScale(squares)
+    return T.rounding(wideValue: farFold(x, scale, x, scale, differences: false).squareRoot() / scale)
+}
+
+/// The distance of vectors whose sum of squared differences does not keep its
+/// digits.
+@inline(never)
+fn farDistance<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ y: T[:], _ squares: T) -> T {
+    let scale = farScale(squares)
+    return T.rounding(wideValue: farFold(x, scale, y, scale, differences: true).squareRoot() / scale)
+}
+
+/// The cosine similarity of vectors one of whose sums of squares does not
+/// keep its digits.
+@inline(never)
+fn farCosine<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ y: T[:], _ xSquared: T, _ ySquared: T) -> T {
+    let (xScale, yScale) = (farScale(xSquared), farScale(ySquared))
+    let xLength = farFold(x, xScale, x, xScale, differences: false).squareRoot()
+    let yLength = farFold(y, yScale, y, yScale, differences: false).squareRoot()
+    return T.rounding(wideValue: farFold(x, xScale, y, yScale, differences: false) / (xLength * yLength))
 }
 
 @inline(always)

@@ -166,6 +166,12 @@ param(
             }
         }
 
+        # A letter or digit at both ends: Windows leaves the dots at the end of a
+        # name out, so that "..." would be the directory of them all.
+        if ($Version -notmatch "^[0-9A-Za-z]([0-9A-Za-z.+_-]*[0-9A-Za-z])?$") {
+            Fail "'$Version' is no version"
+        }
+
         $toolchains = Join-Path $sableHome "toolchains"
         $target = Join-Path $toolchains $Version
         if (Test-Path -LiteralPath (Join-Path $target "sable.exe")) {
@@ -195,6 +201,11 @@ param(
             }
 
             Move-Item -LiteralPath $unpacked -Destination $staging
+            if (Test-Path -LiteralPath $target) {
+                # What an uninstall cut short left there: a move would go into it.
+                Remove-Item -Recurse -Force -LiteralPath $target
+            }
+
             Move-Item -LiteralPath $staging -Destination $target
             Say "Installed sable $Version in $target"
         }

@@ -34,6 +34,8 @@ Options:
     --nightly <skip|only>
                       leave out the cases marked '//@ nightly', or run only
                       them (default: every case)
+    --deny-skips      a case that is skipped fails the run: for a job whose
+                      machine is made to have what its cases require
     --list            name the cases selected, rather than run them
     --weigh <record>...
                       write tools/ci/compiler-test-weights.txt from the
@@ -42,7 +44,7 @@ Options:
 The paths are test files or directories (every .sb file under one); the
 default is tests/compiler. Run from the repository root. The last lines say
 why cases were skipped, how many for each reason, and the counts. Exits 0 when every
-case passed, 1 when one failed, 2 on bad usage: a path or a --filter that
+case passed, 1 when one failed (or was skipped, with --deny-skips), 2 on bad usage: a path or a --filter that
 gives no case is one (with --shard or --nightly, which may leave none, it is
 not).
 """
@@ -2728,6 +2730,33 @@ def shard_plan(tests, count, weights=WEIGHTS):
     return plan, totals
 
 
+# How much of what is split may weigh the median before CI warns of it.
+UNWEIGHED = 0.1
+
+
+def weights_told(names, every, weights, renew, warning):
+    """What is out of date in the weights, a line for each: how many of the
+    names split have none, and which lines are of none there is. GitHub shows
+    a line as a warning where it is asked to, and more than a tenth has no
+    weight or a line is of nothing."""
+    listed = read_weights([weights])
+    unweighed = [name for name in names if name not in listed]
+    gone = sorted(set(listed) - set(every))
+    told = []
+    if unweighed:
+        text = f"{len(unweighed)} of {len(names)} have no weight in {relative_to_root(weights)} and count as the median: {', '.join(unweighed[:5])}"
+        told.append((text + (", ..." if len(unweighed) > 5 else ""), len(unweighed) > UNWEIGHED * len(names)))
+    if gone:
+        told.append((f"{len(gone)} lines of {relative_to_root(weights)} are of nothing there is: {', '.join(gone[:5])}" + (", ..." if len(gone) > 5 else ""), True))
+    return [f"::warning::{text}; {renew} renews it" if late and warning else f"{text}; {renew} renews it" for text, late in told]
+
+
+def say_weights(names, every, weights, renew, shard):
+    # Each shard has the same to say: the first one's line is the warning.
+    for line in weights_told(names, every, weights, renew, shard == 1 and os.environ.get("GITHUB_ACTIONS") == "true"):
+        print(line, flush=True)
+
+
 WEIGHTS_HEADER = (
     "# Seconds each test file's cases took in CI (their runs added up), the\n"
     "# most of any OS, by which tools/compiler-tests.py --shard balances the\n"
@@ -2781,7 +2810,7 @@ def main(argv):
     # 'env: SABLE_VERIFY_PASSES='.
     os.environ.setdefault("SABLE_VERIFY_PASSES", "once")
     sable, jobs, filters, bless, keep, verbose, paths = default_sable(), os.cpu_count() or 4, [], False, False, False, []
-    times, record, shard, nightly, listing, weighing = False, None, None, None, False, None
+    times, record, shard, nightly, listing, weighing, deny_skips = False, None, None, None, False, None, False
     i = 0
     try:
         while i < len(argv):
@@ -2814,6 +2843,8 @@ def main(argv):
                 nightly, i = argv[i + 1], i + 1
                 if nightly not in ("skip", "only"):
                     raise ValueError
+            elif a == "--deny-skips":
+                deny_skips = True
             elif a == "--list":
                 listing = True
             elif a == "--weigh":
@@ -2841,6 +2872,10 @@ def main(argv):
     try:
         tests = test_files(paths or DEFAULT_PATHS)
         if shard is not None:
+            if not listing:
+                # A file from outside the repository is none that is weighed.
+                every = test_files(DEFAULT_PATHS)
+                say_weights([test for test in tests if test in every], every, WEIGHTS, "tools/compiler-tests.py --weigh", shard[0])
             plan, _ = shard_plan(tests, shard[1])
             tests = [test for test in tests if plan[test] == shard[0]]
     except BadTest as e:
@@ -2963,6 +2998,9 @@ def main(argv):
     if bless:
         summary += f", {blessed} expected outputs written"
     print(summary)
+    if deny_skips and skipped:
+        print("compiler-tests: no case may be skipped here (--deny-skips)", file=sys.stderr)
+        return 1
     return 1 if failed else 0
 
 

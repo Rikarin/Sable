@@ -17,13 +17,13 @@ module Sable.Globalization
 public struct PluralRules {
     /// Whose rules they are.
     public let locale: Locale
-    let rules: PluralRule[]
+    let tables: PluralTables
 
     /// The locale's rules for how many there are, or (`ordinal`) for which
     /// one of them it is.
     public init(_ locale: Locale, ordinal: Bool = false) {
         self.locale = locale
-        self.rules = pluralRules(locale.data, ordinal ? "ordinals" : "plurals")
+        self.tables = pluralTables(locale, ordinal: ordinal)
     }
 
     /// The categories the language has, `Other` last.
@@ -35,7 +35,7 @@ public struct PluralRules {
     public var categories: PluralCategory[] {
         get {
             var all: PluralCategory[] = []
-            for rule in rules {
+            for rule in tables.rules {
                 all.append(rule.category)
             }
 
@@ -54,11 +54,49 @@ public struct PluralRules {
     /// assert(english.category(1, format: oneDecimal) == .Other)
     /// ```
     public fn category<T: LocalizableNumber>(_ value: T, format: NumberFormat = .decimal) -> PluralCategory {
-        guard let operands = NumberFormatter(format, locale: locale).operands(value) else {
+        guard let operands = format.isUsual ? tables.usual.operands(value) : NumberFormatter(format, locale: locale).operands(value) else {
             return .Other
         }
 
-        return pluralCategory(rules, operands)
+        return pluralCategory(tables.rules, operands)
+    }
+}
+
+/// What the rules of a locale are, read. Never changed once made, and made once
+/// for each record (`pluralTablesOfRecords`), on any task.
+@immutable
+final class PluralTables {
+    let rules: PluralRule[]
+
+    /// How the usual format, `NumberFormat.decimal`, writes its numbers.
+    let usual: NumberFormatter
+
+    init(_ locale: Locale, ordinal: Bool) {
+        self.rules = pluralRules(locale.data, ordinal ? "ordinals" : "plurals")
+        self.usual = NumberFormatter(.decimal, locale: locale)
+    }
+}
+
+// The object made immortal, as an '@immortal' global is: never counted again.
+@builtin("make_immortal")
+fn makeImmortal(_ tables: PluralTables)
+
+/// Each record's rules for how many there are, then for which one it is, with
+/// its numbers in the record's own numbering system; kept, and immortal, so
+/// that a copy of them counts nothing.
+static let pluralTablesOfRecords: OnceSlots<PluralTables> = OnceSlots(count: (localeRecordCount + 1) * 2)
+
+/// The locale's rules; made for it alone where its tag asks for a numbering
+/// system, which may have patterns of its own.
+fn pluralTables(_ locale: Locale, ordinal: Bool) -> PluralTables {
+    if locale.keywords["nu"] != none {
+        return PluralTables(locale, ordinal: ordinal)
+    }
+
+    return pluralTablesOfRecords.getOrInit(locale.data.place * 2 + (ordinal ? 1 : 0)) {
+        let made = PluralTables(locale, ordinal: ordinal)
+        makeImmortal(made)
+        return made
     }
 }
 
@@ -100,6 +138,15 @@ struct PluralOperands {
 
     /// The power of ten a compact number is written with, 6 for "1.2M".
     let power: Int
+
+    init(i: Int, f: Int, v: Int, t: Int, w: Int) {
+        self.i = i
+        self.f = f
+        self.v = v
+        self.t = t
+        self.w = w
+        self.power = 0
+    }
 
     init(_ parts: NumberParts, power: Int = 0) {
         let trimmed = parts.fraction.trimmedEnd(where: { $0 == '0' })

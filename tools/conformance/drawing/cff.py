@@ -18,7 +18,7 @@ class Bad(Exception):
 
 def read_index(data, at):
     """The INDEX at `at`: its items as (start, end), and where it ends."""
-    if at + 2 > len(data):
+    if at < 0 or at + 2 > len(data):
         raise Bad("INDEX cut")
     count = struct.unpack_from(">H", data, at)[0]
     if count == 0:
@@ -156,6 +156,13 @@ class Private:
 class Cff:
     def __init__(self, data, glyphs):
         self.data = data
+        try:
+            self.read(data, glyphs)
+        except (IndexError, TypeError, OverflowError, struct.error) as why:
+            # An offset past the table's end, or an operator without its operands.
+            raise Bad(f"CFF cut: {why}") from None
+
+    def read(self, data, glyphs):
         if len(data) < 4:
             raise Bad("CFF header cut")
         if data[0] != 1:
@@ -190,6 +197,8 @@ class Cff:
 
     def read_select(self, at, glyphs, fonts):
         data = self.data
+        if at < 0:
+            raise Bad("FDSelect offset")
         fmt = data[at]
         if fmt == 0:
             out = list(data[at + 1:at + 1 + glyphs])
@@ -213,6 +222,8 @@ class Cff:
 
     def read_charset(self, at, glyphs):
         """Each glyph's string (or CID): ISOAdobe's for 0."""
+        if at < 0:
+            raise Bad("charset offset")
         if at == 0:
             return list(range(glyphs))
         if at <= 2:

@@ -151,22 +151,20 @@ fn mulAddSmall(_ a: U64[:], _ factor: U64, _ addend: U64) -> U64[] {
 
 /// work[x..<x + count] divided in place by a one-limb divisor: the remainder.
 fn divideSmallAt(_ work: inout U64[], _ x: Int, _ count: Int, _ divisor: U64) -> U64 {
-    let d = U128(divisor)
-    var remainder: U128 = 0
-    var i = count - 1
-    while i >= 0 {
-        let current = (remainder << 64) | U128(work[x + i])
-        let q = current / d
-        work[x + i] = q unchecked as U64
-        remainder = current &- q &* d
-        i = i - 1
+    if count == 1 {
+        let limb = work[x]
+        work[x] = limb / divisor
+        return limb % divisor
     }
 
-    return remainder unchecked as U64
+    let up = divisor.leadingZeroCount
+    let top = divisor << U64(up)
+    return divideSmallAt(&work, x, count, top, up: up, inverse: inverseLimb(top))
 }
 
 /// The inverse of a divisor whose top bit is set, by which `divideWide`
-/// divides: ⌊(2¹²⁸ - 1) / divisor⌋ - 2⁶⁴.
+/// divides: ⌊(2¹²⁸ - 1) / divisor⌋ - 2⁶⁴. One division of 128 bits, which
+/// takes as long as a few of `divideWide`'s.
 fn inverseLimb(_ divisor: U64) -> U64 {
     return ((U128(~divisor) << 64 | U128(U64.max)) / U128(divisor)) unchecked as U64
 }
@@ -708,14 +706,17 @@ fn halveAt(_ work: inout U64[], _ x: Int, _ count: Int) {
 /// The magnitude at x, of 'count' limbs and a multiple of three, divided by
 /// it in place.
 fn divideByThreeAt(_ work: inout U64[], _ x: Int, _ count: Int) {
-    var remainder: U128 = 0
-    var i = count - 1
-    while i >= 0 {
-        let current = (remainder << 64) | U128(work[x + i])
-        let q = current / 3
-        work[x + i] = q unchecked as U64
-        remainder = current &- q &* 3
-        i = i - 1
+    // From the low limb up: a limb of the quotient is the limb left times the
+    // inverse of 3 modulo 2⁶⁴, and what three times it is past a limb is taken
+    // from the next.
+    var carry: U64 = 0
+    for i in x..<x + count {
+        let limb = work[i]
+        let left = limb &- carry
+        let quotient = left &* 0xAAAAAAAAAAAAAAAB
+        work[i] = quotient
+        carry = limb < carry ? 1 : 0
+        carry = carry &+ (quotient > 0x5555555555555555 ? 1 : 0) &+ (quotient > 0xAAAAAAAAAAAAAAAA ? 1 : 0)
     }
 }
 
@@ -1003,21 +1004,31 @@ fn divide3n2nAt(_ work: inout U64[], _ q: Int, _ a: Int, _ d: Int, _ h: Int, _ s
 /// and the top two of the divisor, at most one too large, and put right
 /// when it is. The dividend's top n limbs are less than the divisor.
 fn knuthAt(_ work: inout U64[], _ q: Int, _ a: Int, _ d: Int, _ n: Int, _ count: Int) {
-    let top = U128(work[d + n - 1])
+    let top = work[d + n - 1]
+    let inverse = inverseLimb(top)
     let next = U128(work[d + n - 2])
-    let base: U128 = 18446744073709551616
     var j = count - 1
     while j >= 0 {
-        let numerator = (U128(work[a + j + n]) << 64) | U128(work[a + j + n - 1])
-        var estimate = numerator / top
-        if estimate >= base {
-            estimate = base - 1
+        let high = work[a + j + n]
+        let low = work[a + j + n - 1]
+        let under = work[a + j + n - 2]
+        var estimate: U128 = 0
+        // The dividend's top two limbs less the estimate times the divisor's
+        // top one; past a limb, the estimate is no longer too large.
+        var rest: U128 = 0
+        if high < top {
+            let (quotient, remainder) = divideWide(high, low, top, inverse)
+            estimate = U128(quotient)
+            rest = U128(remainder)
+        } else {
+            // They are equal, and the quotient would be past a limb.
+            estimate = U128(U64.max)
+            rest = U128(low) &+ U128(top)
         }
 
-        var rest = numerator &- estimate &* top
-        while rest < base && estimate &* next > ((rest << 64) | U128(work[a + j + n - 2])) {
+        while rest >> 64 == 0 && estimate &* next > ((rest << 64) | U128(under)) {
             estimate = estimate - 1
-            rest = rest + top
+            rest = rest + U128(top)
         }
 
         if estimate == 0 {

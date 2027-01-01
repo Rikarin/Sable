@@ -24,7 +24,10 @@ import Sable.Time
 /// there, with status 130. While it runs, its configuration is reloaded as
 /// the files it is read from change (`HostOptions.reloadOnChange`).
 ///
-/// Its container is disposed as it stops. A host that is never run is to be
+/// Its container is disposed once they have stopped, and then the handlers of
+/// `ApplicationLifetime.onStopped` are run. Each has what is left of the
+/// shutdown timeout, `HostOptions.cleanupTimeout` at least, and is let go as a
+/// service is once that runs out. A host that is never run is to be
 /// disposed instead (`disposeAsync`): what its container has made may have to
 /// be waited for, which cannot be done as the host goes.
 ///
@@ -76,6 +79,18 @@ public final class Host: AsyncDisposable {
     /// How it logs.
     public var logging: HostLogging => context.logging
 
+    /// What the container gives: for what is done between `build` and `run`, as
+    /// a database's migrations are. It is disposed as the host stops.
+    ///
+    /// ```sable
+    /// let builder = ApplicationBuilder()
+    /// builder.container.addSingleton(Int.self, value: 8080)
+    /// let host = try! await builder.build()
+    /// assert(try! host.container.resolve(Int.self) == 8080)
+    /// await host.disposeAsync()
+    /// ```
+    public var container: ServiceProvider => context.container
+
     /// Runs the host until it has stopped, throwing what went wrong first,
     /// if anything did. A host is run once: a second time traps, and so does
     /// one that was disposed.
@@ -102,7 +117,7 @@ public final class Host: AsyncDisposable {
     /// ```sable
     /// let host = try! await ApplicationBuilder().build()
     /// await host.disposeAsync()
-    /// assert(host.context.container.isDisposed)
+    /// assert(host.container.isDisposed)
     /// ```
     public async fn disposeAsync() {
         if !begun.exchange(true) {
@@ -197,18 +212,44 @@ public final class Host: AsyncDisposable {
         await enter(Host.stopping, Systemd.stopping)
 
         let late = await stop(started, current, deadline, failure)
-        timer.cancel()
-        _ = await timer.value
-        if !late.isEmpty {
-            failure.set(.ShutdownTimedOut(services: late))
-            log(.Error, "not stopped in time", [field("services", late.joined(separator: ", "))])
+        failure.add(late: late)
+        if !failure.late.isEmpty {
+            log(.Error, "not stopped in time", [field("services", failure.late.joined(separator: ", "))])
         }
 
-        await context.container.disposeAsync()
+        let container = context.container
+        await cleanUp("the container", deadline.token, failure) { await container.disposeAsync() }
         log(.Info, "stopped", [])
-        await lifetime.finish()
+        for finisher in lifetime.finishers {
+            await cleanUp("a handler of onStopped", deadline.token, failure, finisher.run)
+        }
+
+        timer.cancel()
+        _ = await timer.value
         lifetime.stoppedSource.cancel()
         return failure.value
+    }
+
+    // What is done once the services have stopped, waited for until the
+    // deadline, or for as long as the options give it where that is later.
+    fn cleanUp(_ what: String, _ deadline: CancellationToken, _ failure: FirstFailure, _ body: @escaping @Sendable async () -> Void) async {
+        let step = ServiceStep()
+        step.begin(body)
+        let clock = context.clock
+        let least = options.cleanupTimeout
+        let limit = Task.detached {
+            try? await clock.sleep(for: least)
+            if await deadline.cancellationRequested() {
+                step.abandon()
+            }
+        }
+
+        let end = await step.end()
+        limit.cancel()
+        if case .Abandoned = end {
+            failure.add(late: [what])
+            log(.Error, "not stopped in time", [field("services", what)])
+        }
     }
 
     // Whether the service started, its run then begun.
@@ -252,7 +293,8 @@ public final class Host: AsyncDisposable {
                     failure.set(.StartTimedOut(service: one.name))
                     log(.Error, "a service did not start in time", [field("service", one.name)])
                 } else {
-                    failure.set(.ShutdownTimedOut(services: [one.name]))
+                    // Logged with the others that do not stop in time.
+                    failure.add(late: [one.name])
                 }
 
                 return false
@@ -501,21 +543,42 @@ public final class Host: AsyncDisposable {
     }
 }
 
-// What went wrong first.
+// What went wrong first, and what had not ended in time.
 @immutable
 final class FirstFailure {
-    let held: Mutex<HostError?>
+    let held: Mutex<(first: HostError?, late: String[])>
 
     init() {
-        held = Mutex(none)
+        held = Mutex((first: none, late: []))
     }
 
-    var value: HostError? => held.withLock { (error: inout HostError?) in error }
+    var value: HostError? => held.withLock { (all: inout (first: HostError?, late: String[])) in all.first }
+
+    var late: String[] => held.withLock { (all: inout (first: HostError?, late: String[])) in all.late }
 
     fn set(_ error: HostError) {
-        held.withLock { (first: inout HostError?) in
-            if first == none {
-                first = error
+        held.withLock { (all: inout (first: HostError?, late: String[])) in
+            if all.first == none {
+                all.first = error
+            }
+        }
+    }
+
+    // More that did not end in time: the error of those before names them too.
+    fn add(late names: String[]) {
+        if names.isEmpty {
+            return
+        }
+
+        held.withLock { (all: inout (first: HostError?, late: String[])) in
+            all.late.append(contentsOf: names)
+            var isLate = all.first == none
+            if case .Some(.ShutdownTimedOut(_)) = all.first {
+                isLate = true
+            }
+
+            if isLate {
+                all.first = .ShutdownTimedOut(services: all.late)
             }
         }
     }

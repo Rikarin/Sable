@@ -598,3 +598,76 @@ fn aValueWrittenMayUseTheBuilder(_ start: String) {
     builder.write("\(nests)|\(clears)|")
     expect(countsItsText(builder) && builder.build() == "N\u{E9}|")
 }
+
+// #4750: room asked for is used by texts of any length, and kept.
+@test(arguments: [1, 250, 300, 5000, 70_000])
+fn aBuilderWithRoomAllocatesNothingBeforeItIsBuilt(_ length: Int) {
+    let line = "é" + "x".repeated(length)
+    let lines = 400_000 / (length + 3)
+    let builder = TextBuilder(capacity: 400_000)
+    let room = builder.capacity
+    assertNoAllocations {
+        for _ in 0..<lines {
+            builder.append(line)
+            builder.append('\n')
+        }
+    }
+
+    expect(builder.capacity == room && builder.utf8Count == lines * (length + 3))
+    expect(builder.build() == (line + "\n").repeated(lines))
+}
+
+@test
+fn aBuildersRoomDoesNotFallAsTextIsAppended() {
+    forAll(Gen.number(in: 0...100_000), Gen.element(of: [0, 1, 7, 200, 256, 257, 1000, 9000, 66_000, 140_000]).array(count: 1...30), cases: 40) { room, lengths in
+        let builder = TextBuilder(capacity: room)
+        var expected = ""
+        var last = builder.capacity
+        expect(last >= room)
+        for (i, length) in lengths.enumerated() {
+            let text = (i % 3 == 0 ? "é" : "e").repeated(length)
+            if i % 2 == 0 {
+                builder.append(text)
+            } else {
+                builder.append(("-" + text)[String.Index(utf8Offset: 1)...])
+            }
+
+            expected += text
+            expect(builder.capacity >= last && builder.capacity >= builder.utf8Count, "\(last) \(builder.capacity)")
+            last = builder.capacity
+        }
+
+        expect(builder.build() == expected && builder.count == expected.count)
+    }
+}
+
+// A large buffer of text past ASCII, read and changed anywhere.
+@test
+fn aLargeBufferIsReadAndChangedAnywhere() {
+    let builder = TextBuilder(capacity: 1_000_000)
+    builder.append("aé日😀".repeated(50_000))
+    var right = true
+    for i in 0..<builder.count {
+        right = right && builder[i] == ["a", "é", "日", "😀"][i % 4].first!
+    }
+
+    expect(right)
+    var model = builder.build()
+    builder.append("end")
+    model += "end"
+    forAll(Gen.number(in: 0...200_003), Gen.number(in: 0...9), Gen.element(of: ["", "x", "日本"] as String[]), cases: 60) { at, gone, text in
+        let start = at < builder.count ? at : builder.count
+        let end = start + gone < builder.count ? start + gone : builder.count
+        builder.replace(start..<end, with: text)
+        model = model.slice(from: 0, to: start) + text + model.slice(from: end, to: model.count)
+        if start < model.count {
+            expect(builder[start] == model.slice(from: start, to: start + 1).first!)
+        }
+
+        expect(builder.count == model.count && builder.utf8Count == model.utf8Count)
+        builder.append("é")
+        model += "é"
+    }
+
+    expect(builder.build() == model)
+}

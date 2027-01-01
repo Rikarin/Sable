@@ -159,11 +159,11 @@ def compare(name, want, got):
 
 
 def main():
-    args = [a for a in sys.argv[1:] if a != "--bless"]
-    bless = "--bless" in sys.argv
-    if len(args) != 1:
-        sys.exit(__doc__)
-    collector = args[0]
+    parser = common.parser(__doc__)
+    parser.add_argument("collector", help="the path of otelcol-contrib")
+    parser.add_argument("--bless", action="store_true")
+    options = parser.parse_args()
+    collector, bless = options.collector, options.bless
     sample = common.build(HERE / "sample.sb")
     failed = 0
     debug_dir = HERE / "debug"
@@ -171,7 +171,7 @@ def main():
         with tempfile.TemporaryDirectory(prefix="sable-otel-") as out:
             grpc, http = common.free_ports(2)
             config = pathlib.Path(out) / "config.yaml"
-            config.write_text(CONFIG.format(grpc=grpc, http=http, out=pathlib.Path(out).as_posix()), encoding="utf-8")
+            config.write_text(CONFIG.format(grpc=grpc, http=http, out=pathlib.Path(out).as_posix()), encoding="utf-8", newline="\n")
             log_path = pathlib.Path(out) / "collector.log"
             with open(log_path, "wb") as log:
                 with common.serving([collector, f"--config={config}"], [grpc, http], "the collector", stdout=log, stderr=subprocess.STDOUT):

@@ -10,6 +10,7 @@ catalog and the Lotus (Xalan) and Microsoft cases, is taken out into
 <data>/TESTS; nothing in it is run. An archive already there is not
 fetched again."""
 
+import argparse
 import pathlib
 import sys
 import zipfile
@@ -22,9 +23,9 @@ DIGEST = "66750e63994c3a07252d8a6555e82e5ce5127d1942005bcc8314c7d736bd7bd5"
 
 
 def main():
-    if len(sys.argv) != 2:
-        sys.exit(__doc__)
-    data = pathlib.Path(sys.argv[1]).resolve()
+    arguments = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    arguments.add_argument("data", type=pathlib.Path, help="the directory the files go into")
+    data = arguments.parse_args().data.resolve()
     archive = data / "XSLT-testsuite-04.ZIP"
     fetching.fetch(SOURCE, DIGEST, archive, timeout=300)
     count = 0
@@ -42,4 +43,5 @@ def main():
     print(f"{count} files in {data / 'TESTS'}")
 
 
-main()
+if __name__ == "__main__":
+    main()

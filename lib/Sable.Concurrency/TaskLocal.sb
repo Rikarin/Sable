@@ -29,8 +29,16 @@ public final class TaskLocal<Value: Sendable> {
     /// A task-local whose value is this where none is bound.
     public init(_ initial: Value) {
         self.initial = initial
-        key = Runtime.taskLocalKey()
-        TaskLocals.readers.withLock { $0.append(TaskLocalReader<Value>(key)) }
+        // Its key is the greatest as it is added, so they stay in order.
+        key = TaskLocals.readers.withLock {
+            let key = Runtime.taskLocalKey()
+            $0.add(key, TaskLocalReader<Value>(key))
+            return key
+        }
+    }
+
+    deinit {
+        TaskLocals.readers.withLock { $0.remove(key) }
     }
 
     /// The value bound where this is called, the innermost, or the initial
@@ -119,9 +127,8 @@ final class TaskLocalCell<Value> {
 public struct TaskLocals: Sendable {
     let bindings: (any TaskLocalBinding)[]
 
-    // A reader of each task-local made, by its key alone: none holds the
-    // task-local itself.
-    static let readers: Mutex<(any TaskLocalKeyReader)[]> = Mutex([])
+    // A reader of each task-local there is.
+    static let readers: Mutex<TaskLocalReaders> = Mutex(TaskLocalReaders())
 
     init(_ bindings: (any TaskLocalBinding)[]) {
         self.bindings = bindings
@@ -129,12 +136,20 @@ public struct TaskLocals: Sendable {
 
     /// The values bound where this is called, of every task-local bound.
     public static fn capture() -> TaskLocals {
-        let readers = TaskLocals.readers.withLock { $0 }
+        // The bindings where this is, from the innermost, -1: as few as they
+        // are, however many task-locals there are.
         var bindings: (any TaskLocalBinding)[] = []
-        for reader in readers {
-            if let binding = reader.read() {
+        var at = -1
+        var key = Runtime.taskLocalFind(at)
+        while key != 0 {
+            // One bound further in is what is seen; and what none can ask for
+            // any more, as its task-local has gone, is left out.
+            if !bindings.contains(where: { $0.key == key }), let reader = TaskLocals.readers.withLock({ $0.find(key) }), let binding = reader.read() {
                 bindings.append(binding)
             }
+
+            at -= 1
+            key = Runtime.taskLocalFind(at)
         }
 
         return TaskLocals(bindings)
@@ -203,6 +218,56 @@ public struct TaskLocals: Sendable {
     }
 }
 
+// The readers in the order of their keys: none holds its task-local, whose
+// going takes it out. Its place stays, empty, until half of them are, so that
+// the going of one does not move the others. (A `Dictionary` is 19 KB more of
+// code, in each program that has a task-local.)
+struct TaskLocalReaders {
+    var places: (key: Int, reader: (any TaskLocalKeyReader)?)[] = []
+    var empty: Int = 0
+
+    mutating fn add(_ key: Int, _ reader: any TaskLocalKeyReader) {
+        places.append((key, reader))
+    }
+
+    mutating fn remove(_ key: Int) {
+        let place = place(key)
+        // As a program ends, the readers may go before a global task-local.
+        if place == places.count || places[place].key != key {
+            return
+        }
+
+        places[place].reader = none
+        empty += 1
+        if empty * 2 <= places.count {
+            return
+        }
+
+        var kept = 0
+        for i in 0..<places.count where places[i].reader != none {
+            places.swapAt(kept, i)
+            kept += 1
+        }
+
+        while places.count > kept {
+            places.removeLast()
+        }
+
+        empty = 0
+    }
+
+    // The reader of the key's task-local: none where it has gone.
+    fn find(_ key: Int) -> (any TaskLocalKeyReader)? {
+        let place = place(key)
+        return place < places.count && places[place].key == key ? places[place].reader : none
+    }
+
+    // Where the key is, or would be.
+    fn place(_ key: Int) -> Int {
+        return places.partitionPoint { $0.key < key }
+    }
+}
+
 // What reads a task-local's value where it is bound, by its key.
 protocol TaskLocalKeyReader: Sendable {
     fn read() -> (any TaskLocalBinding)?
@@ -230,6 +295,8 @@ final class TaskLocalReader<Value: Sendable>: TaskLocalKeyReader {
 
 // A task-local's value, taken, to bind again.
 protocol TaskLocalBinding: Sendable {
+    var key: Int { get }
+
     fn bind()
 }
 

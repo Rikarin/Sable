@@ -6,9 +6,9 @@ tools. For using Sable, start with the [README](README.md).
 ## Building and testing
 
 The compiler is written in Sable, in [compiler/](compiler/) (#496), and is
-built by a released `sable`. You need Python 3, and `clang` (`$CC` if set)
-once `runtime/` differs from the release's and for the tests with C sources;
-the debugger tests need `lldb`. No .NET.
+built by a released `sable`. You need Python 3.12 or later, and `clang` (`$CC`
+if set) once `runtime/` differs from the release's and for the tests with C
+sources; the debugger tests need `lldb`. No .NET.
 
 ```bash
 python -I tools/bootstrap/bootstrap.py fetch             # the release tools/bootstrap/release.txt pins, into target/bootstrap/
@@ -155,7 +155,8 @@ build cache prewarmed and the LLVM library `tools/llvm/release.txt` pins
 beside `sable`), installs each package with `tools/release/install.sh`
 (`install.ps1` on Windows) and builds a program with it, and puts the
 archives, `SHA256SUMS`, `install.sh` and `install.ps1` on the GitHub release
-and the Linux archives as `ghcr.io/rikarin/sable:<version>` and `:latest`.
+and the Linux archives as `ghcr.io/rikarin/sable:<version>`,
+and as `:latest` where no higher version is released.
 The tag must match the version, or nothing is published. Dispatched on a
 branch (`gh workflow run release.yml --ref <branch>`), it does everything but
 publish.
@@ -276,6 +277,9 @@ and with `agree: interpret` in the interpreter too. What keeps it quicker:
   which `--weigh` writes again from the times the shards upload), and the
   library's tests the same way (`tools/library-tests.py --shard`,
   [tools/ci/library-test-weights.txt](tools/ci/library-test-weights.txt)).
+  What has no weight counts as the median; a shard says how many that is,
+  and CI shows a warning where it is more than a tenth, or a line is of
+  what is gone.
 
 New diagnostics get a code in `compiler/src/Syntax/ErrorCodes.txt` and a page
 under `docs/diagnostics/`.

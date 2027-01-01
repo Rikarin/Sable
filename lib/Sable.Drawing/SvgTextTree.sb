@@ -8,6 +8,25 @@ import Sable.Text
 // characters' positions and rotations, and the chunks and spans the text is
 // laid out by.
 
+/// What a text's style asks of its font: the features that `font-variant` and
+/// its groups turn on and off, those of `font-feature-settings`, and the
+/// value of `font-variation-settings`.
+final class SvgTextFontSettings: Equatable {
+    let variants: [Feature: Int]
+    let features: [Feature: Int]
+    let variations: String
+
+    init(_ variants: [Feature: Int], _ features: [Feature: Int], _ variations: String) {
+        self.variants = variants
+        self.features = features
+        self.variations = variations
+    }
+
+    public operator == (a: SvgTextFontSettings, b: SvgTextFontSettings) -> Bool {
+        return a === b || (a.variants == b.variants && a.features == b.features && a.variations == b.variations)
+    }
+}
+
 /// The inherited properties that text alone reads, as `SvgStyle` hands them
 /// down: through a `<use>` too, whose text takes them from it.
 @derive(Equatable)
@@ -17,14 +36,17 @@ struct SvgTextStyle {
     /// Whether `direction` is `rtl`.
     var isRightToLeft: Bool = false
     var optimizesSpeed: Bool = false
-    var smallCaps: Bool = false
 
     /// Whether `kerning` and `font-kerning` leave pairs kerned.
     var kerning: Bool = true
     var fontKerning: Bool = true
-    var dominantBaseline: String = "auto"
     var opticalSizing: Bool = true
-    var variationSettings: String = "normal"
+
+    /// None where no property sets any: every element has a style, and few
+    /// set these.
+    var fontSettings: SvgTextFontSettings? = none
+
+    var dominantBaseline: String = "auto"
     var fontStyle: String = "normal"
 
     /// Whether the element or one it is in asks for an underline, an
@@ -52,10 +74,7 @@ struct SvgTextStyle {
             optimizesSpeed = v == "optimizeSpeed"
         }
 
-        if let v = own("font-variant") {
-            smallCaps = v == "small-caps"
-        }
-
+        applyFontSettings(props)
         if let v = own("kerning") {
             kerning = SvgLength.parse(v)?.value != 0
         }
@@ -74,10 +93,6 @@ struct SvgTextStyle {
             opticalSizing = v != "none"
         }
 
-        if let v = own("font-variation-settings") {
-            variationSettings = v
-        }
-
         if let v = own("font-style") {
             fontStyle = v
         }
@@ -89,12 +104,57 @@ struct SvgTextStyle {
         }
     }
 
+    /// Takes what an element's own properties ask of the font.
+    mutating fn applyFontSettings(_ props: [String: String]) {
+        let inherited = fontSettings?.variants ?? [:]
+        var variants = inherited
+        var features = fontSettings?.features ?? [:]
+        var variations = fontSettings?.variations ?? "normal"
+        var isSet = false
+        if let v = props["font-variant"]?.trimmed() {
+            if v != "inherit" {
+                variants = variantFeatures(v, -1) ?? variants
+                isSet = true
+            }
+        }
+
+        for (group, name) in svgVariantProperties.enumerated() {
+            guard let value = props[name]?.trimmed() else { continue }
+            guard let own = value == "inherit" ? inherited : variantFeatures(value, group) else { continue }
+            for tag in svgVariantFeatures[group] {
+                variants[Feature(tag)] = own[Feature(tag)]
+            }
+
+            isSet = true
+        }
+
+        if let v = props["font-feature-settings"]?.trimmed() {
+            if v != "inherit" {
+                features = fontFeatureSettings(v)
+                isSet = true
+            }
+        }
+
+        if let v = props["font-variation-settings"]?.trimmed() {
+            if v != "inherit" {
+                variations = v
+                isSet = true
+            }
+        }
+
+        if isSet {
+            let isNormal = variants.isEmpty && features.isEmpty && variations == "normal"
+            fontSettings = isNormal ? none : SvgTextFontSettings(variants, features, variations)
+        }
+    }
+
     /// Whether a property is one of those `apply` takes.
     static fn reads(_ name: String) -> Bool {
         match name {
-            case "writing-mode", "direction", "text-rendering", "text-decoration", "font-variant", "kerning"         => return true
-            case "font-kerning", "dominant-baseline", "font-optical-sizing", "font-variation-settings", "font-style" => return true
-            case _                                                                                                   => return false
+            case "writing-mode", "direction", "text-rendering", "text-decoration", "font-variant", "kerning"                             => return true
+            case "font-variant-caps", "font-variant-ligatures", "font-variant-numeric", "font-variant-position", "font-feature-settings" => return true
+            case "font-kerning", "dominant-baseline", "font-optical-sizing", "font-variation-settings", "font-style"                     => return true
+            case _                                                                                                                       => return false
         }
     }
 }
@@ -115,7 +175,7 @@ struct SvgTextItem {
 
     /// Whether a text, and its scalars.
     var isText: Bool = false
-    var scalars: Int[] = []
+    var scalars: Char[] = []
 
     /// How deep in the `<text>` the element is (0 for its own text), and
     /// the index after its items.
@@ -165,8 +225,8 @@ struct SvgTextSpanStyle {
     /// The font, among the layout's, or -1 for none.
     var font: Int = -1
 
-    var smallCaps: Bool = false
-    var kerning: Bool = true
+    /// What is asked of the font's features, over the shaper's defaults.
+    var features: [Feature: Int] = [:]
 
     /// The values of a variable font's axes, later over earlier.
     var variations: (String, F32)[] = []
@@ -358,18 +418,14 @@ extension SvgRender {
     /// The text's scalars, line breaks and tabs as spaces, and (unless
     /// white space is preserved) a space after a space left out; all of
     /// them counted as laid out.
-    mutating fn collapsed(_ text: String, _ preserve: Bool) -> Int[] {
-        var found: Int[] = []
-        var previous = 0x30
+    mutating fn collapsed(_ text: String, _ preserve: Bool) -> Char[] {
+        var found: Char[] = []
+        var previous = '0'
         var read = 0
         for s in text.scalars {
             read += 1
-            var c = s.codePoint
-            if c == 0x0D || c == 0x0A || c == 0x09 {
-                c = 0x20
-            }
-
-            if !preserve && c == 0x20 && c == previous {
+            let c = s == '\r' || s == '\n' || s == '\t' ? ' ' : s
+            if !preserve && c == ' ' && c == previous {
                 continue
             }
 
@@ -399,15 +455,15 @@ extension SvgRender {
             }
 
             if items[k].scalars.count == 1 {
-                if items[k].scalars[0] == 0x20 {
+                if items[k].scalars[0] == ' ' {
                     items[k].scalars = []
                 }
             } else if items[k].scalars.count > 1 {
-                if items[k].scalars[0] == 0x20 {
+                if items[k].scalars[0] == ' ' {
                     items[k].scalars.remove(at: 0)
                 }
 
-                if items[k].scalars[items[k].scalars.count - 1] == 0x20 {
+                if items[k].scalars[items[k].scalars.count - 1] == ' ' {
                     items[k].scalars.removeLast()
                 }
             }
@@ -435,10 +491,10 @@ extension SvgRender {
             let c3 = items[b].scalars.first
             let c4 = items[b].scalars.last
             if items[a].depth < items[b].depth {
-                if c3 == 0x20 && !spaceB {
+                if c3 == ' ' && !spaceB {
                     items[b].scalars.remove(at: 0)
                 }
-            } else if c2 == 0x20 && c2 == c3 {
+            } else if c2 == ' ' && c2 == c3 {
                 if !spaceA && !spaceB {
                     items[a].scalars.removeLast()
                 } else if spaceA && !spaceB {
@@ -448,19 +504,19 @@ extension SvgRender {
 
             let isFirst = i == 0
             let isLast = i == last - 1
-            if isFirst && c1 == 0x20 && !spaceA && !items[a].scalars.isEmpty {
+            if isFirst && c1 == ' ' && !spaceA && !items[a].scalars.isEmpty {
                 items[a].scalars.remove(at: 0)
-            } else if isLast && c4 == 0x20 && !items[b].scalars.isEmpty && !spaceB {
+            } else if isLast && c4 == ' ' && !items[b].scalars.isEmpty && !spaceB {
                 items[b].scalars.removeLast()
             }
 
-            if isLast && c2 == 0x20 && !spaceA && !items[a].scalars.isEmpty && items[b].scalars.isEmpty && items[a].scalars.last == 0x20 {
+            if isLast && c2 == ' ' && !spaceA && !items[a].scalars.isEmpty && items[b].scalars.isEmpty && items[a].scalars.last == ' ' {
                 items[a].scalars.removeLast()
             }
 
             var blank = true
             for c in items[a].scalars {
-                if c != 0x20 {
+                if c != ' ' {
                     blank = false
                     break
                 }
@@ -637,9 +693,7 @@ extension SvgRender {
             let span = textSpan(items, k, styles, &fonts)
             var isNewSpan = true
             for c in item.scalars {
-                var bytes: U8[] = []
-                appendUtf8(c, &bytes)
-                let length = bytes.count
+                let length = c.utf8Length
                 let p = state.chars < positions.count ? positions[state.chars] : SvgCharPosition()
                 let isNewChunk = p.x != none || p.y != none || state.split || state.chunks.isEmpty
                 state.split = false
@@ -651,21 +705,19 @@ extension SvgRender {
                     s.start = 0
                     s.end = length
                     s.character = state.chars
-                    state.chunks.append(SvgTextChunk(x: p.x, y: p.y, anchor: anchor, spans: [s], flow: state.flow, bytes: bytes))
+                    state.chunks.append(SvgTextChunk(x: p.x, y: p.y, anchor: anchor, spans: [s], flow: state.flow, bytes: []))
                 } else if isNewSpan {
                     var s = span
                     s.start = state.chunkBytes
                     s.end = state.chunkBytes + length
                     s.character = state.chars
-                    let last = state.chunks.count - 1
-                    state.chunks[last].bytes.append(contentsOf: bytes)
-                    state.chunks[last].spans.append(s)
+                    state.chunks[state.chunks.count - 1].spans.append(s)
                 } else {
                     let last = state.chunks.count - 1
-                    state.chunks[last].bytes.append(contentsOf: bytes)
                     state.chunks[last].spans[state.chunks[last].spans.count - 1].end += length
                 }
 
+                c.encodeUtf8(into: &state.chunks[state.chunks.count - 1].bytes)
                 isNewSpan = false
                 state.chars += 1
                 state.chunkBytes += length
@@ -742,7 +794,7 @@ extension SvgRender {
         }
 
         var set: String[] = []
-        for (tag, value) in fontVariationSettings(style.text.variationSettings) {
+        for (tag, value) in fontVariationSettings(style.text.fontSettings?.variations ?? "normal") {
             list.append((tag, value))
             set.append(tag)
         }
@@ -767,14 +819,35 @@ extension SvgRender {
         return list
     }
 
+    /// What the element's style asks of its font's features, in the order of
+    /// CSS Fonts 4 7.2, a later property over an earlier.
+    fn fontFeatures(_ style: SvgStyle) -> [Feature: Int] {
+        var features = style.text.fontSettings?.variants ?? [:]
+        if !style.text.kerning || !style.text.fontKerning {
+            features[Feature("kern")] = 0
+        }
+
+        // Spaced letters are not joined where they need not be (CSS Text 3
+        // 8.2), as browsers have it.
+        if !nearZero(style.letterSpacing) {
+            features[Feature("liga")] = 0
+            features[Feature("clig")] = 0
+        }
+
+        for (feature, value) in style.text.fontSettings?.features ?? [:] {
+            features[feature] = value
+        }
+
+        return features
+    }
+
     /// The span of a text item: its style and what the layout
     /// takes from its attributes.
     fn textSpan(_ items: SvgTextItem[], _ item: Int, _ styles: SvgStyle[], _ fonts: inout SvgTextFonts) -> SvgTextSpanStyle {
         let element = items[item].element
         let style = styles[items[item].style]
         var span = SvgTextSpanStyle(start: 0, end: 0, item: item, style: style)
-        span.smallCaps = style.text.smallCaps
-        span.kerning = style.text.kerning && style.text.fontKerning
+        span.features = fontFeatures(style)
         let query = SvgFontQuery(families: style.fontFamilies, weight: style.fontWeight, italic: style.italic, stretch: style.fontStretch)
         span.variations = fontVariations(style)
         span.font = fonts.face(query, kept.options, span.variations)
@@ -839,17 +912,121 @@ extension SvgRender {
     }
 }
 
-/// The axes and values of a `font-variation-settings`: a comma-separated
-/// list of a quoted four-letter tag and a number each, as resvg reads it
-/// (an item in error is left out); none for `normal`.
+/// The properties `font-variant` sets, and the features each gives a value.
+let svgVariantProperties = ["font-variant-ligatures", "font-variant-caps", "font-variant-numeric", "font-variant-position"]
+
+let svgVariantFeatures: String[][] = [
+    ["liga", "clig", "dlig", "hlig", "calt"], ["smcp", "c2sc", "pcap", "c2pc", "unic", "titl"],
+    ["lnum", "onum", "pnum", "tnum", "frac", "afrc", "ordn", "zero"], ["subs", "sups"],
+]
+
+/// Which of `svgVariantProperties` the property is; -1 for `font-variant`.
+fn variantGroup(_ name: String) -> Int => svgVariantProperties.firstIndex(of: name) ?? -1
+
+/// The features the value of a `font-variant`, or of one of its groups, turns
+/// on and off: none for one that is in error, or of a keyword not known.
+/// (`font-variant`'s alternates and East Asian forms are not.)
 ///
 /// ```sable
-/// let list = fontVariationSettings("'wght' 700, \"wdth\" 75, 'bad' 1, 'opsz' x")
-/// assert(list.count == 2 && list[0].0 == "wght" && list[0].1 == 700 && list[1].0 == "wdth")
-/// assert(fontVariationSettings("normal").isEmpty)
+/// assert(variantFeatures("small-caps tabular-nums", -1)! == [Feature("smcp"): 1, Feature("tnum"): 1])
+/// assert(variantFeatures("none", 0)![Feature("liga")] == 0 && variantFeatures("normal", 1)!.isEmpty)
+/// assert(variantFeatures("small-caps unicase", 1) == none && variantFeatures("small-caps", 2) == none)
 /// ```
-fn fontVariationSettings(_ text: String) -> (String, F32)[] {
-    var found: (String, F32)[] = []
+fn variantFeatures(_ text: String, _ group: Int) -> [Feature: Int]? {
+    var found: [Feature: Int] = [:]
+    let words = text.lowercased().splitWhitespace()
+    if words.count == 1 && words[0] == "normal" {
+        return found
+    }
+
+    if words.count == 1 && words[0] == "none" && group <= 0 {
+        for tag in svgVariantFeatures[0] {
+            found[Feature(tag)] = 0
+        }
+
+        return found
+    }
+
+    // What has been chosen of: one keyword of each choice may be given.
+    var chosen: Int[] = []
+    for word in words {
+        let (own, choice, tags) = variantKeyword(String(word))
+        if own < 0 || (group >= 0 && own != group) || chosen.contains(own * 8 + choice) {
+            return none
+        }
+
+        chosen.append(own * 8 + choice)
+        let isOff = own == 0 && word.hasPrefix("no-")
+        for tag in tags {
+            found[Feature(tag)] = isOff ? 0 : 1
+        }
+    }
+
+    return chosen.isEmpty ? none : found
+}
+
+/// The group a `font-variant`'s keyword is of (-1 for one not known), which
+/// of the group's choices it makes, and the features it is for (CSS Fonts 4
+/// 6.4 to 6.7).
+fn variantKeyword(_ word: String) -> (Int, Int, String[]) {
+    return match word {
+        case "common-ligatures", "no-common-ligatures"               => (0, 0, ["liga", "clig"])
+        case "discretionary-ligatures", "no-discretionary-ligatures" => (0, 1, ["dlig"])
+        case "historical-ligatures", "no-historical-ligatures"       => (0, 2, ["hlig"])
+        case "contextual", "no-contextual"                           => (0, 3, ["calt"])
+        case "small-caps"                                            => (1, 0, ["smcp"])
+        case "all-small-caps"                                        => (1, 0, ["c2sc", "smcp"])
+        case "petite-caps"                                           => (1, 0, ["pcap"])
+        case "all-petite-caps"                                       => (1, 0, ["c2pc", "pcap"])
+        case "unicase"                                               => (1, 0, ["unic"])
+        case "titling-caps"                                          => (1, 0, ["titl"])
+        case "lining-nums"                                           => (2, 0, ["lnum"])
+        case "oldstyle-nums"                                         => (2, 0, ["onum"])
+        case "proportional-nums"                                     => (2, 1, ["pnum"])
+        case "tabular-nums"                                          => (2, 1, ["tnum"])
+        case "diagonal-fractions"                                    => (2, 2, ["frac"])
+        case "stacked-fractions"                                     => (2, 2, ["afrc"])
+        case "ordinal"                                               => (2, 3, ["ordn"])
+        case "slashed-zero"                                          => (2, 4, ["zero"])
+        case "sub"                                                   => (3, 0, ["subs"])
+        case "super"                                                 => (3, 0, ["sups"])
+        case _                                                       => (-1, 0, [])
+    }
+}
+
+/// The features and values of a `font-feature-settings`: a comma-separated
+/// list of a quoted four-letter tag and `on`, `off` or a whole number not
+/// below 0 each, 1 where nothing is given, a later one over an earlier (an
+/// item in error is left out); none for `normal`. No more than the first 256
+/// are taken, which are more than OpenType has, as each run of the text that
+/// inherits them goes through them.
+///
+/// ```sable
+/// let set = fontFeatureSettings("'liga' 0, \"ss01\", 'salt' 3, 'kern' off, 'bad' 1, 'tnum' -1")
+/// assert(set == [Feature("liga"): 0, Feature("ss01"): 1, Feature("salt"): 3, Feature("kern"): 0])
+/// assert(fontFeatureSettings("normal").isEmpty)
+/// ```
+fn fontFeatureSettings(_ text: String) -> [Feature: Int] {
+    var found: [Feature: Int] = [:]
+    for (tag, rest) in quotedTags(text) {
+        let word = rest.lowercased()
+        var value = word == "" || word == "on" ? 1 : (word == "off" ? 0 : -1)
+        if value < 0 && word.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) {
+            value = (try? Int.parse(word)) ?? -1
+        }
+
+        if value >= 0 && found.count < 256 {
+            found[Feature(tag)] = value
+        }
+    }
+
+    return found
+}
+
+/// The items of a comma-separated list of a quoted four-letter tag, each
+/// with what follows it; none for `normal`.
+fn quotedTags(_ text: String) -> (String, String)[] {
+    var found: (String, String)[] = []
     let t = text.trimmed()
     if t.isEmpty || t.lowercased() == "normal" {
         return found
@@ -861,8 +1038,24 @@ fn fontVariationSettings(_ text: String) -> (String, F32)[] {
             continue
         }
 
-        let tag = String.fromUtf8Lossy(item[1..<5])
-        let number = String.fromUtf8Lossy(item[6..<item.count]).trimmed()
+        found.append((.fromUtf8Lossy(item[1..<5]), String.fromUtf8Lossy(item[6..<item.count]).trimmed()))
+    }
+
+    return found
+}
+
+/// The axes and values of a `font-variation-settings`: a comma-separated
+/// list of a quoted four-letter tag and a number each, as resvg reads it
+/// (an item in error is left out); none for `normal`.
+///
+/// ```sable
+/// let list = fontVariationSettings("'wght' 700, \"wdth\" 75, 'bad' 1, 'opsz' x")
+/// assert(list.count == 2 && list[0].0 == "wght" && list[0].1 == 700 && list[1].0 == "wdth")
+/// assert(fontVariationSettings("normal").isEmpty)
+/// ```
+fn fontVariationSettings(_ text: String) -> (String, F32)[] {
+    var found: (String, F32)[] = []
+    for (tag, number) in quotedTags(text) {
         guard let value = try? F32.parse(number) else { continue }
         found.append((tag, finite(value)))
     }

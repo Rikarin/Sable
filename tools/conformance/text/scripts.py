@@ -16,7 +16,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from common import Tally, build
+from common import Tally, build, parser
 
 
 def data_lines(path):
@@ -52,9 +52,9 @@ def expected(data):
 
 
 def main():
-    if len(sys.argv) < 2:
-        sys.exit(__doc__)
-    wanted = expected(pathlib.Path(sys.argv[1]))
+    arguments = parser(__doc__)
+    arguments.add_argument("data", type=pathlib.Path, help="where the database's files are")
+    wanted = expected(arguments.parse_args().data)
     program = build(pathlib.Path(__file__).with_name("scripts.sb"))
     lines = subprocess.run([str(program)], stdout=subprocess.PIPE, check=True).stdout.decode().split("\n")[:-1]
     starts = []

@@ -185,7 +185,8 @@ static int64_t trace_taken;            // when what was kept was last taken: 0 f
 
 static int64_t trace_round;            // when the samples being taken were, in microseconds
 
-static void sample_told(void **frames, int count, bool waits) {
+static void sample_told(void **frames, int count, bool waits, uintptr_t thread) {
+    (void)thread;
     char text[40];
     Buffer line = { 0 };
     snprintf(text, sizeof text, "%s\t%lld", waits ? "waiting" : "sample", (long long)trace_round);
@@ -410,7 +411,8 @@ static void samples_write(Buffer *out, Buffer taken) {
 static Buffer *threads_out;
 static int threads_told;
 
-static void thread_told(void **frames, int count, bool waits) {
+static void thread_told(void **frames, int count, bool waits, uintptr_t thread) {
+    (void)thread;
     char line[48];
     snprintf(line, sizeof line, "thread\t%d%s\n", threads_told++, waits ? "\twaiting" : "");
     buffer_text(threads_out, line);

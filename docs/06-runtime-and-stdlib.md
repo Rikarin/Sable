@@ -1805,8 +1805,8 @@ Sable.Math          the elementary functions (sin, exp, pow, gamma, …),
                     BigInt (an I64 inline, limbs past it; schoolbook,
                     Karatsuba and Toom-3 products, Burnikel–Ziegler
                     division, text in any radix by halves; pow, powMod,
-                    gcd, isqrt, modInverse, log, two's-complement bits,
-                    bytes into a buffer),
+                    isqrt, gcd and modInverse by Lehmer's steps, log,
+                    two's-complement bits, bytes into a buffer),
                     statistics generic over every number type (mean,
                     median, mode, quantiles, variance, covariance,
                     correlation, histogram; compensated and two-pass;
@@ -4754,7 +4754,9 @@ place.
   `Null`; `processGroup` in a group (`setpgid`, `CREATE_NEW_PROCESS_GROUP`),
   which `Child.signalGroup` signals (`kill(-group)`; on Windows its job
   ended, or for `.Interrupt` and `.Quit` the group sent Ctrl+Break, from the
-  child's console where this program has none, `sable_process_signal_group`); `noWindow` with
+  child's console where this program has none, `sable_process_signal_group`);
+  the two together, where the group is another to join, are refused
+  (`ProcessError.Conflict`), as a session's leader joins none; `noWindow` with
   `CREATE_NO_WINDOW`; `userId`, `groupId` (POSIX; a user root gives a
   program without a group brings the one the user database has for it, and
   one that is not there is refused, `ProcessError.NoUser`), `user(_:password:)`
@@ -5464,7 +5466,9 @@ that commits across every resource enlisted in it, or across none.
   each prepares in a child task, and at the deadline the one asked is
   canceled, no other is asked, those there are are told to roll back, and
   the scope throws without waiting for that one, which is told so once it
-  answers (#4180). `rollback()` from another task does the same. The decision
+  answers (#4180). `rollback()` from another task does the same, and whoever
+  ends the transaction meanwhile waits until they have been told. A scope
+  given no time at all throws without running its work. The decision
   to commit, or asking the only resource for a single phase of its own, a
   database's COMMIT, is where the timeout stops: nothing can say after it
   that the work was undone. The cause is the library's `TimeoutError`.
@@ -5480,6 +5484,7 @@ that commits across every resource enlisted in it, or across none.
   `commit()`; where one throws, or the transaction rolls back after, those
   made are undone, the last first; one being made as the transaction rolls
   back (its timeout, say) is undone as it comes back, and no more are made.
+  A transaction does not commit while a unit in it still makes its changes.
   A change made through an enlisted
   resource needs no undo; one made where there is no transaction (a file,
   a service) does.
@@ -5731,7 +5736,8 @@ provider.withScope { scope in
   error of `@container` and of `build` (#2989).
 - **`@container`** (the same) is a Sendable struct or class. It has the
   package's `@injectable` types, the fragments it includes, and its own
-  functions marked `@singleton`, `@scoped` or `@transient`. Files compiled
+  functions marked `@singleton`, `@scoped` or `@transient`, which take no
+  argument: a key is `@keyed(key)`'s beside them (S3232). Files compiled
   with no manifest are no package: there it has the types of the files in
   its own file's directory and under it, so that directories checked or
   tested together (`sable check tests/lib`) find what each alone does
@@ -5793,7 +5799,9 @@ provider.withScope { scope in
   and `@container` write a key as the attribute writes it
   (`@keyed(Region.West)`), and a container
   compares keys by that text: a key is written as it is named where the
-  container is. A service is kept as an `any Any` and given as the type
+  container is. Its `@keyed(AnyKey())` answers as the collection's does, one
+  singleton for each key, and as its `resolve` never throws or waits, what
+  makes it may do neither (S3232). A service is kept as an `any Any` and given as the type
   asked for, so one that only the running program knows is a service like
   any other: `resolve(type)`.
 - **Open generics.** `addScoped(open: Repository.self, SqlRepository.self)`
@@ -5920,6 +5928,7 @@ let id = try await scope.resolve(Mediator.self).send(PlaceOrder { item: "tea" })
   stopping the rest (MediatR's `ForeachAwaitPublisher`), or `.Concurrent`,
   each in a child task and the first error of their order thrown once all
   have finished (`TaskWhenAllPublisher`). A handler is Sendable for that.
+  One that the scope cannot make counts as one that threw.
   `publish` of an `any Notification` tells the handlers of the type of what
   it holds, so a list of events is published one by one, and then those of
   `any Notification` itself.
@@ -6824,6 +6833,7 @@ swift-service-lifecycle's ordering: `ApplicationBuilder` (`services`,
   and `Logger.Of<T>` for every T, made with that one. The host disposes the
   container once its services have stopped, `build` if a service's closure
   throws, and `Host.disposeAsync` where the host is not run after all.
+  Between `build` and `run` a program resolves from `Host.container`.
 - **Seams.** `configuration` is a `ConfigurationBuilder` (below), loaded as
   the host is built, with .NET's sources: `appsettings.toml` and
   `appsettings.<environment>.toml` if they are there, the environment's
@@ -6852,6 +6862,9 @@ swift-service-lifecycle's ordering: `ApplicationBuilder` (`services`,
   Past the deadline each service left is told at once, and its `stop` begun
   as its `run` has ended, with a canceled token, as .NET calls every
   `StopAsync`; the host waits for neither, and names the service as late.
+  The container's disposal and the handlers of `onStopped`, which write out
+  a log's last lines, are such steps too: each has what is left of the
+  timeout, or `cleanupTimeout` where the services left less.
   A service given up on runs on, and a program's end waits for its tasks:
   `runToExit` ends the process all the same, and is how a daemon's main
   ends.
@@ -6878,7 +6891,9 @@ swift-service-lifecycle's ordering: `ApplicationBuilder` (`services`,
   not by trying times. Missed times are not made up for. A clock set back
   by up to an hour loses a job no run and gives it none twice: it waits for
   the same time again; one set back further starts it anew. A run that falls due during another is
-  skipped, queued or run beside it (`OverlapPolicy`).
+  skipped, queued or run beside it (`OverlapPolicy`). A job's closure is given
+  the `HostContext`, as a worker's is, and a run that needs scoped services
+  has a scope of its own by `context.container.withAsyncScope`.
 - **Service managers.** `Systemd.notify` sends a datagram to NOTIFY_SOCKET
   (`process_notify`; a path, or an abstract name on Linux; not vsock), and
   `useSystemd` sends READY, RELOADING, STOPPING and the watchdog's. A reload
@@ -7375,12 +7390,16 @@ clap's parsing, built as a value: `ArgumentParser("tool")` with
 more said. `parse` gives `ParsedArguments` (values by name, typed through
 `Parsable`, flags counted) or an `ArgumentParseError`; `parseOrExit` is the
 program's: help and the version to the standard output with 0, a mistake,
-the usage and a pointer to `--help` to the standard error with 2.
+the usage of the command it was made in and a pointer to that one's
+`--help` (`git commit --help`) to the standard error with 2.
 
 - **Syntax.** `--name value`, `--name=value`, `-n value`, `-nvalue`,
   flags bundled (`-vq`, `-vv` counted), `--` ending the options, and a
   negative number taken as a value. A subcommand's options are added to
-  its parents'. An option that `repeats` keeps each occurrence's value;
+  its parents', and hide those of theirs whose name one of them has, as its
+  name or an alias: such a one is then neither required, filled in nor
+  shown. `--version` gives the version of the innermost command that has one.
+  An option that `repeats` keeps each occurrence's value;
   one that `takesSeveral` takes every value after one occurrence, up to the
   next option or `--` (`-D A B`, clap's `num_args(1..)`), and its help
   writes it `<define>...`. A subcommand's help lists its parents' options
@@ -7393,7 +7412,8 @@ the usage and a pointer to `--help` to the standard error with 2.
   the provider unless a switch of its mappings is written so.
 - **Fallbacks.** An option not given is its environment variable's value,
   then its default; `isRequired` makes it an error to have neither.
-  `choices` limits its values.
+  `choices` limits its values. A flag's variable is on (`1`, `true`, `yes`,
+  `on`, `y`), off (`0`, `false`, `no`, `off`, `n`, empty) or an error.
 - **What goes together.** `alone("list", with: ["json"])` refuses anything
   of the command's beside an option but those named, `excluding(["lib",
   "bin"])` two of a set (or, `with:` another, one of each), and `requiring("lcov", oneOf: ["coverage"])` an
@@ -7401,9 +7421,12 @@ the usage and a pointer to `--help` to the standard error with 2.
   `requires`. The error names both, as they were given on the command line;
   defaults and the environment do not count.
 - **Errors.** An unknown option or command suggests the nearest by edits,
-  within a third of its length.
+  aliases too, within a third of its length. A value that cannot be read is
+  said to be of `--port`, `<file>` or, from the environment,
+  `PORT (--port)`, whether the parser or a typed `value(_:as:)` finds it.
 - **Response files.** With `responseFiles()`, `@path` is the file's words,
-  split at spaces outside quotes, `#` lines left out, as .NET reads them.
+  split at spaces outside quotes, `#` lines left out, as .NET reads them;
+  `@@user` is the argument `@user`, and what follows `--` is taken as it is.
 - **Progress.** `ProgressBar` is indicatif's (#711): a line redrawn in
   place at most ten times a second (a `Clock`'s time, `TestClock` in a
   test), its label, a bar of block characters where the locale is UTF-8
@@ -7414,29 +7437,37 @@ the usage and a pointer to `--help` to the standard error with 2.
   move, read and print above them itself. They draw on a
   `ProgressTarget`: `standardError()` is the terminal's (a Windows
   console's escape sequences turned on), or `hidden`, which writes
-  nothing, outside a terminal, with `TERM=dumb` or in CI. A bar dropped
-  while drawn is erased, and one left on standard error by an exit, a panic
+  nothing, outside a terminal, with `TERM=dumb` or in CI.
+  A group draws no more lines than the target has rows, the running bars
+  first, then `... and 17 more`.
+  A control character in a label or a message is drawn as a space.
+  A finished bar moves no more. One dropped before it is finished is erased,
+  in a group too, and one left on standard error by an exit, a panic
   or Ctrl-C is erased by the runtime as it undoes raw mode
   (`Console.statusLines`).
 - **Completions.** `completionScript(for:)` writes a bash, zsh, fish or
   PowerShell script (`CompletionShell`, `Parsable` for a `completions
   <shell>` argument) that completes each level's subcommands, options,
-  choices and file names; what is hidden is not completed.
+  choices and file names; what is hidden is not completed, and an alias is
+  not offered, but the value after one is completed.
 - **Commands.** An option, a flag or a subcommand has `aliases`; one
   `isHidden` (`hidden()`) is taken but neither shown, completed nor
   suggested. `action(_:)` is what a command does, and `run()` parses and
   does the action of the command given, or its nearest parent's, giving
-  the status. Help written by `parseOrExit` or `run` to a terminal is
+  the status; an `ArgumentParseError` the action throws is answered as the
+  parser's own. Help written by `parseOrExit` or `run` to a terminal is
   styled as clap's (headings bold and underlined, names bold).
 - **Derived.** `@commandLine` on a struct (a library generator, docs/08,
   so the library's interface is kept: what it writes is source in the
   program) writes its conformance to `ParsableCommand`: `parser()`, an
   option, a flag or an argument for each stored field, named in kebab
-  case, and `init(parsed:)`, which reads them back, so `Serve.parse(args)`
+  case (`outputURL` is `--output-url`), and `init(parsed:)`, which reads
+  them back, so `Serve.parse(args)`
   is a `Serve`. A field's type says what it is: a `Bool` a flag, an
   optional one that may be missing, an array one that repeats, one with a
   value where it is declared keeps it (a `Bool` with one is turned off by
-  `--no-name`, `flag`'s `isInvertible:`), any other is required; `@option`,
+  `--no-name`, `flag`'s `isInvertible:`), any other is required, as an
+  argument after an array must be; `@option`,
   `@flag` (on an `Int`, counted) and `@argument` take `ArgumentParser`'s
   own arguments and `name:`. `subcommands: [Check.self]` adds each one's
   parser; what was parsed is read into the subcommand's type with its own

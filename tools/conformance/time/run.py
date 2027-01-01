@@ -29,7 +29,7 @@ import sys
 import xml.etree.ElementTree as ElementTree
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from common import Tally, ask, build
+from common import Tally, ask, build, parser
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 
@@ -134,15 +134,20 @@ fn ianaAliasTable() -> String {{
 
 
 def main():
-    arguments = sys.argv[1:]
-    if len(arguments) == 2 and arguments[0] == "--links":
-        add_links(arguments[1])
+    options = parser(__doc__)
+    options.add_argument("data", nargs="?", type=pathlib.Path, help="the directory fetch.py filled")
+    writes = options.add_mutually_exclusive_group()
+    writes.add_argument("--table", metavar="<tzdata.zi>")
+    writes.add_argument("--links", metavar="<tzdata.zi>")
+    given = options.parse_args()
+    data = given.data
+    if (data is None) != (given.links is not None):
+        options.error("--links takes no data" if data else "the data's directory is not given")
+    if given.links is not None:
+        add_links(given.links)
         return
-    if len(arguments) not in (1, 3) or arguments[0].startswith("-") or arguments[1:2] not in ([], ["--table"]):
-        sys.exit(__doc__)
-    data = pathlib.Path(arguments[0])
-    if len(arguments) == 3:
-        write_table(data, arguments[2])
+    if given.table is not None:
+        write_table(data, given.table)
         return
     names = preferred_names(data)
     aliases = {}

@@ -809,13 +809,27 @@ static void process_wait(const PlatformProcess *process) {
 #if defined(__APPLE__)
     // macOS's waitid is not to be relied on to leave a child unreaped; its
     // kqueue says when one has ended, and that one already has (ESRCH).
-    int queue;
-    while ((queue = kqueue()) < 0) {
+    while (true) {
+        int queue = kqueue();
+        if (queue >= 0) {
+            fcntl(queue, F_SETFD, FD_CLOEXEC);
+            struct kevent ended, reported = { 0 };
+            EV_SET(&ended, (uintptr_t)process->id, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+            int told;
+            while ((told = kevent(queue, &ended, 1, &reported, 1, NULL)) < 0 && errno == EINTR) {
+            }
+
+            close(queue);
+            if (told > 0 && ((reported.flags & EV_ERROR) == 0 || reported.data == ESRCH)) {
+                return;
+            }
+        }
+
 #if !SABLE_IOS
-        // The program may open no more descriptors: asked now and then
-        // instead. To return would have the child reaped, under its lock,
-        // before it has ended, and no signal could end it (#3066). One that
-        // has ended is not found, or is a zombie.
+        // The program may open no more descriptors, or the system watch no
+        // more: asked now and then instead. To return would have the child
+        // reaped, under its lock, before it has ended, and no signal could
+        // end it (#3066). One that has ended is not found, or is a zombie.
         struct proc_bsdshortinfo info;
         if (proc_pidinfo((int)process->id, PROC_PIDT_SHORTBSDINFO, 0, &info, sizeof info) != (int)sizeof info || info.pbsi_status == SZOMB) {
             return;
@@ -825,14 +839,6 @@ static void process_wait(const PlatformProcess *process) {
         struct timespec pause = { 0, 10 * 1000 * 1000 };
         nanosleep(&pause, NULL);
     }
-
-    fcntl(queue, F_SETFD, FD_CLOEXEC);
-    struct kevent ended, reported;
-    EV_SET(&ended, (uintptr_t)process->id, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
-    while (kevent(queue, &ended, 1, &reported, 1, NULL) < 0 && errno == EINTR) {
-    }
-
-    close(queue);
 #else
     siginfo_t info;
     while (waitid(P_PID, (id_t)process->id, &info, WEXITED | WNOWAIT) < 0 && errno == EINTR) {
@@ -922,19 +928,55 @@ static int process_signal_id(int64_t id, int signal) {
     return signal_answer(kill((pid_t)id, signal));
 }
 
-// The name of the user of the identifier, into 'name': NULL where the user
-// database has none.
-static const char *process_user(uid_t user, char *name, size_t size) {
-    Account account = user_account(user);
-    free(account.home);
-    if (account.name == NULL) {
-        return NULL;
+#if !SABLE_IOS
+
+// The users a listing has asked the user database for: it may be a service
+// elsewhere, and nearly every process is one of a few users'.
+typedef struct ProcessUsers {
+    int64_t count, capacity;
+    struct {
+        uid_t id;
+        char *name; // NULL for one that has none
+    } *known;
+} ProcessUsers;
+
+// The name of the user of the identifier, which 'users' keeps: NULL where the
+// user database has none.
+static const char *process_user(uid_t user, ProcessUsers *users) {
+    for (int64_t i = 0; i < users->count; i++) {
+        if (users->known[i].id == user) {
+            return users->known[i].name;
+        }
     }
 
-    snprintf(name, size, "%s", account.name);
-    free(account.name);
-    return name;
+    if (users->count == users->capacity) {
+        int64_t capacity = users->capacity == 0 ? 16 : users->capacity * 2;
+        void *known = realloc(users->known, (size_t)capacity * sizeof *users->known);
+        if (known == NULL) {
+            sable_trap("out of memory");
+        }
+
+        users->known = known;
+        users->capacity = capacity;
+    }
+
+    Account account = user_account(user);
+    free(account.home);
+    users->known[users->count].id = user;
+    users->known[users->count].name = account.name;
+    users->count++;
+    return account.name;
 }
+
+static void process_users_free(ProcessUsers *users) {
+    for (int64_t i = 0; i < users->count; i++) {
+        free(users->known[i].name);
+    }
+
+    free(users->known);
+}
+
+#endif
 
 #if SABLE_IOS
 
@@ -964,7 +1006,7 @@ static int64_t apple_mark(const struct proc_bsdinfo *bsd) {
 
 // What libproc and sysctl say of the process: false for one that is no more,
 // or has ended and is not yet reaped.
-static bool process_record_apple(pid_t pid, ProcessFound *found, void *context, const mach_timebase_info_data_t *timebase) {
+static bool process_record_apple(pid_t pid, ProcessFound *found, void *context, const mach_timebase_info_data_t *timebase, ProcessUsers *users) {
     ProcessRecord record = { .id = pid, .parent = -1, .started = -1, .started_nanosecond = -1, .mark = -1, .processor = -1,
         .resident = -1, .private_bytes = -1, .threads = -1, .priority = INT64_MIN };
     char name[2 * MAXCOMLEN + 1];
@@ -1016,8 +1058,7 @@ static bool process_record_apple(pid_t pid, ProcessFound *found, void *context, 
         record.path = path;
     }
 
-    char who[256];
-    record.user = process_user(user, who, sizeof who);
+    record.user = process_user(user, users);
     // Its arguments as exec gave them: their count, the executable's path,
     // NULs, and the arguments, each with a NUL after it, then its variables.
     int most = 0;
@@ -1060,8 +1101,11 @@ static int64_t processes_list(int64_t id, ProcessFound *found, void *context) {
         timebase.numer = timebase.denom = 1;
     }
 
+    ProcessUsers users = { 0 };
     if (id >= 0) {
-        return id <= INT32_MAX && process_record_apple((pid_t)id, found, context, &timebase) ? 1 : 0;
+        bool told = id <= INT32_MAX && process_record_apple((pid_t)id, found, context, &timebase, &users);
+        process_users_free(&users);
+        return told ? 1 : 0;
     }
 
     // Room for more than there are, or as many as there was room for.
@@ -1084,9 +1128,10 @@ static int64_t processes_list(int64_t id, ProcessFound *found, void *context) {
 
     int64_t told = 0;
     for (int i = 0; i < count; i++) {
-        told += process_record_apple(pids[i], found, context, &timebase) ? 1 : 0;
+        told += process_record_apple(pids[i], found, context, &timebase, &users) ? 1 : 0;
     }
 
+    process_users_free(&users);
     free(pids);
     return count < 0 ? -1 : told;
 }
@@ -1208,7 +1253,7 @@ static bool proc_wanting(int code) {
 // more, or a zombie, and -1, with errno, where this program could not ask
 // (proc_wanting). 'boot' is when the system started, in seconds since 1970: the
 // clock now less the time since, so another after the clock is set.
-static int process_record_linux(int64_t id, ProcessFound *found, void *context, int64_t boot) {
+static int process_record_linux(int64_t id, ProcessFound *found, void *context, int64_t boot, ProcessUsers *users) {
     size_t length;
     char *fields = proc_file(id, "stat", &length);
     if (fields == NULL) {
@@ -1259,7 +1304,6 @@ static int process_record_linux(int64_t id, ProcessFound *found, void *context, 
         return -1;
     }
 
-    char who[256];
     int64_t group = status == NULL ? -1 : proc_status_number(status, "Tgid:");
     if (group >= 0 && group != id) {
         // A thread's, which /proc has too, though it lists only processes.
@@ -1273,7 +1317,7 @@ static int process_record_linux(int64_t id, ProcessFound *found, void *context, 
         int64_t anonymous = proc_status_number(status, "RssAnon:");
         record.private_bytes = anonymous < 0 ? -1 : anonymous * 1024;
         int64_t user = proc_status_number(status, "Uid:");
-        record.user = user < 0 ? NULL : process_user((uid_t)user, who, sizeof who);
+        record.user = user < 0 ? NULL : process_user((uid_t)user, users);
     }
 
     char exe[64], path[PATH_MAX + 1];
@@ -1333,9 +1377,12 @@ static int64_t processes_list(int64_t id, ProcessFound *found, void *context) {
     }
 
     free(stat);
+    ProcessUsers users = { 0 };
     if (id >= 0) {
-        int told = process_record_linux(id, found, context, boot);
-        return told < 0 ? -1 - (int64_t)errno : told;
+        int one = process_record_linux(id, found, context, boot, &users);
+        int64_t told = one < 0 ? -1 - (int64_t)errno : one;
+        process_users_free(&users);
+        return told;
     }
 
     DIR *processes = opendir("/proc");
@@ -1349,11 +1396,12 @@ static int64_t processes_list(int64_t id, ProcessFound *found, void *context) {
         char *end;
         long long each = strtoll(entry->d_name, &end, 10);
         if (each > 0 && *end == '\0') {
-            int one = process_record_linux(each, found, context, boot);
+            int one = process_record_linux(each, found, context, boot, &users);
             told = one < 0 ? -1 - (int64_t)errno : told + one;
         }
     }
 
+    process_users_free(&users);
     closedir(processes);
     return told;
 }
@@ -1877,6 +1925,7 @@ static void on_signal(int number) {
 
 static void signal_thread(void *argument) {
     (void)argument;
+    thread_rests(true);
     for (;;) {
         char bytes[64];
         ssize_t got = read(signal_pipe[0], bytes, sizeof bytes);

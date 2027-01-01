@@ -27,6 +27,7 @@ Sable.Diagnostics.OpenTelemetry's tests.
 The downloaded files are data: the generator reads them, nothing runs them.
 """
 
+import argparse
 import pathlib
 import re
 import subprocess
@@ -136,9 +137,9 @@ def body(path: pathlib.Path) -> str:
 
 
 def main() -> None:
-    if len(sys.argv) != 2:
-        sys.exit(__doc__)
-    scratch = pathlib.Path(sys.argv[1]).resolve()
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("scratch", type=pathlib.Path, help="the directory the files go to")
+    scratch = parser.parse_args().scratch.resolve()
     protos = scratch / "protos"
     for name, digest in FILES.items():
         url = f"https://raw.githubusercontent.com/open-telemetry/opentelemetry-proto/{OTLP_COMMIT}/opentelemetry/proto/{name}"
@@ -146,11 +147,11 @@ def main() -> None:
     jaeger = protos / "jaeger" / "api_v2" / "sampling.proto"
     jaeger.parent.mkdir(parents=True, exist_ok=True)
     url = f"https://raw.githubusercontent.com/jaegertracing/jaeger-idl/{JAEGER_IDL_COMMIT}/proto/api_v2/sampling.proto"
-    jaeger.write_text(jaeger_sampling(fetching.fetched(url, JAEGER_IDL_DIGEST).decode("utf-8")), encoding="utf-8")
-    (protos / "otlp.proto").write_text(ROOT_PROTO, encoding="utf-8")
-    (scratch / "package.sb").write_text(MANIFEST, encoding="utf-8")
+    jaeger.write_text(jaeger_sampling(fetching.fetched(url, JAEGER_IDL_DIGEST).decode("utf-8")), encoding="utf-8", newline="\n")
+    (protos / "otlp.proto").write_text(ROOT_PROTO, encoding="utf-8", newline="\n")
+    (scratch / "package.sb").write_text(MANIFEST, encoding="utf-8", newline="\n")
     (scratch / "src").mkdir(exist_ok=True)
-    (scratch / "src" / "main.sb").write_text(MAIN, encoding="utf-8")
+    (scratch / "src" / "main.sb").write_text(MAIN, encoding="utf-8", newline="\n")
     subprocess.run([str(SABLE), "check"], cwd=scratch, check=True)
 
     generated = scratch / "target" / "generated" / "otlpproto" / "protobuf"

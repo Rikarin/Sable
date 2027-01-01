@@ -23,7 +23,7 @@ import pathlib
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from common import ROOT, Tally, ask, build
+from common import ROOT, Tally, ask, build, parser
 
 # A scalar of each Bidi_Class, for BidiTest.txt: none is a bracket.
 SCALARS = {
@@ -96,7 +96,7 @@ def subset(bidi, character):
                     kept.append(current[name])
                     written[name] = current[name]
             kept.append(line)
-    (out / "BidiTest.txt").write_text("\n".join(kept) + "\n", encoding="utf-8")
+    (out / "BidiTest.txt").write_text("\n".join(kept) + "\n", encoding="utf-8", newline="\n")
     kept = [note] + header(character)
     generated = False
     data = 0
@@ -111,17 +111,19 @@ def subset(bidi, character):
         data += 1
         if not generated or data % 60 == 1:
             kept.append(line)
-    (out / "BidiCharacterTest.txt").write_text("\n".join(kept) + "\n", encoding="utf-8")
+    (out / "BidiCharacterTest.txt").write_text("\n".join(kept) + "\n", encoding="utf-8", newline="\n")
     print(f"wrote {out}/BidiTest.txt and BidiCharacterTest.txt")
 
 
 def main():
-    if len(sys.argv) < 2:
-        sys.exit(__doc__)
-    data = pathlib.Path(sys.argv[1])
+    arguments = parser(__doc__)
+    arguments.add_argument("data", type=pathlib.Path, help="where BidiTest.txt and BidiCharacterTest.txt are")
+    arguments.add_argument("--subset", action="store_true", help="write the committed subset")
+    options = arguments.parse_args()
+    data = options.data
     bidi = (data / "BidiTest.txt").read_text(encoding="utf-8").split("\n")
     character = (data / "BidiCharacterTest.txt").read_text(encoding="utf-8").split("\n")
-    if "--subset" in sys.argv:
+    if options.subset:
         subset(bidi, character)
         return
     program = build(pathlib.Path(__file__).with_name("answer.sb"))

@@ -481,8 +481,8 @@ fn brokenProgressiveScansAreTypedErrors() {
         expectThrows(ImageError.Corrupt("a progressive scan of coefficients \(why)")) { _ = try Jpeg.decode(progressiveOf([dc, bad])) as Image<L8> }
     }
 
-    // An AC scan of AC table 1, which there is not.
-    let undefined = ProgressiveScan(tables: 0x01, band: [1, 63, 0], bits: [(eob, 4), (eob, 4)])
+    // An AC scan of AC table 2, which there is not.
+    let undefined = ProgressiveScan(tables: 0x02, band: [1, 63, 0], bits: [(eob, 4), (eob, 4)])
     expectThrows(ImageError.Corrupt("a scan of Huffman tables not defined")) { _ = try Jpeg.decode(progressiveOf([dc, undefined])) as Image<L8> }
     // A run past the band's end, first and refined.
     let past = ProgressiveScan(band: [1, 3, 0], bits: [(five1, 4), (1, 1)])
@@ -633,7 +633,7 @@ fn brokenTablesAndScansAreTypedErrors() {
     unknown[sos + 5] = 9
     expectThrows(ImageError.Corrupt("a scan of component 9")) { _ = try Jpeg.decode(unknown) as Image<L8> }
     var tables = good
-    tables[sos + 6] = 0x11
+    tables[sos + 6] = 0x22
     expectThrows(ImageError.Corrupt("a scan of Huffman tables not defined")) { _ = try Jpeg.decode(tables) as Image<L8> }
     var spectral = good
     spectral[sos + 8] = 5
@@ -1102,4 +1102,46 @@ fn turningMakesOneImage(_ orientation: ImageOrientation) {
     }
 
     expect(Image<L8>(width: 0, height: 3, pixels: []).oriented(orientation).pixelCount == 0)
+}
+
+/// The JPEG without its DHT segments, which come before its scan; with the
+/// scan's tables 0 and 1 named `place` and up.
+fn withoutHuffman(_ bytes: U8[], from place: Int = 0) -> U8[] {
+    var bare = bytes[0..<2].toArray()
+    var at = 2
+    while true {
+        let marker = bytes[at + 1]
+        let end = at + 2 + Int(bytes.readU16(at: at + 2, endian: .Big))
+        if marker == 0xDA {
+            break
+        }
+
+        if marker != 0xC4 {
+            bare.append(contentsOf: bytes[at..<end])
+        }
+
+        at = end
+    }
+
+    let scan = bare.count
+    bare.append(contentsOf: bytes[at..<bytes.count])
+    for c in 0..<Int(bare[scan + 4]) {
+        bare[scan + 6 + 2 * c] = bare[scan + 6 + 2 * c] + U8(place * 0x11)
+    }
+
+    return bare
+}
+
+@test
+fn aJpegWithoutHuffmanTablesIsOfTheStandards() throws(ImageError) {
+    let color = Jpeg.encode(Image(width: 40, height: 24) { x, y in Rgb8(r: U8(x * 6), g: U8(y * 10), b: U8((x * y) & 255)) }, quality: 90)
+    let gray = Jpeg.encode(Image(width: 17, height: 9) { x, y in L8(value: U8(x * y)) })
+    for bytes in [color, gray] {
+        let bare = withoutHuffman(bytes)
+        expect(bare.count < bytes.count)
+        expect((try Jpeg.decode(bare) as Image<Rgb8>) == (try Jpeg.decode(bytes) as Image<Rgb8>))
+        expect((try ImageInfo.read(bare)).jpeg!.decodable)
+        // Tables 2 and 3 have no standard.
+        expectThrows(ImageError.Corrupt("a scan of Huffman tables not defined")) { _ = try Jpeg.decode(withoutHuffman(bytes, from: 2)) as Image<Rgb8> }
+    }
 }

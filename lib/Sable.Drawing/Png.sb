@@ -9,7 +9,7 @@ import Sable.Text
 /// or a color key's transparency (tRNS), and Adam7 interlacing. An APNG reads as its default image with `decode`, and
 /// as its frames with `decodeAnimation`. `ImageInfo.read` gives its color
 /// chunks (iCCP's profile, sRGB, gAMA, cHRM), its resolution (pHYs), its
-/// texts and its layout (`PngInfo`), and `imageData` its compressed rows as
+/// orientation (eXIf), its texts and its layout (`PngInfo`), and `imageData` its compressed rows as
 /// they are. It writes the smallest layout that holds the pixels exactly,
 /// each row with the filter that suits it best.
 ///
@@ -35,11 +35,20 @@ import Sable.Text
 public struct Png {
     /// The image the bytes hold, each pixel converted to the kind asked for:
     /// 16-bit samples through `init(rgba16:)`, the others through
-    /// `init(rgba8:)`. Throws `.TooLarge` where it, or the data it says it
-    /// decompresses to, is larger than the limits, before decompressing.
-    public static fn decode<P: Pixel>(_ bytes: U8[:], limits: ImageLimits = ImageLimits()) throws(ImageError) -> Image<P> {
+    /// `init(rgba8:)`, and turned as its EXIF orientation (eXIf) says unless
+    /// `applyOrientation` is false. Throws `.TooLarge` where it, or the data
+    /// it says it decompresses to, is larger than the limits, before
+    /// decompressing.
+    public static fn decode<P: Pixel>(_ bytes: U8[:], limits: ImageLimits = ImageLimits(), applyOrientation: Bool = true) throws(ImageError) -> Image<P> {
         let header = try PngHeader.read(bytes, limits: limits, pixelSize: MemoryLayout<P>.stride)
-        return try decodeImage(bytes, header, header.data, limits)
+        let image: Image<P> = try decodeImage(bytes, header, header.data, limits)
+        if let orientation = header.orientation {
+            if applyOrientation && orientation != .Normal {
+                return image.oriented(orientation)
+            }
+        }
+
+        return image
     }
 
     /// The frames of an APNG (PNG's third edition, §4.9 and §11.3.6), each
@@ -47,6 +56,7 @@ public struct Png {
     /// say: a PNG that is not animated is one frame. An animation that breaks
     /// the rules is `.Corrupt`, though `decode` still reads its default
     /// image. The limits bound every frame together, as they are all held.
+    /// The frames are as they are stored, whatever an EXIF orientation says.
     ///
     /// ```sable
     /// let still = Png.encode(Image(width: 2, height: 2, fill: L8(value: 9)))
@@ -939,6 +949,9 @@ struct PngHeader {
     // pHYs's, the first before IDAT.
     var resolution: ImageResolution? = none
 
+    // How eXIf says it is turned to be shown, the first that says so.
+    var orientation: ImageOrientation? = none
+
     // Where the data of the texts' chunks are, and which chunk each is by
     // its name's first letter.
     var textData: (kind: U8, range: Range<Int>)[] = []
@@ -1067,6 +1080,7 @@ struct PngHeader {
                         }
                     }
                 }
+                case "eXIf"                 => header.orientation = header.orientation ?? exifOrientation(data)
                 case "tEXt", "zTXt", "iTXt" => header.textData.append((kind: kind[0], range: at - 4 - length..<at - 4))
                 case "IDAT" => {
                     if dataEnded {

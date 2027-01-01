@@ -115,39 +115,97 @@ struct CollationString {
     let elements: Int[]
 }
 
-/// The root's contractions that start with the code point.
-fn rootContractions(_ code: Int) -> CollationString[] {
-    var found: CollationString[] = []
-    var low = 0
-    var high = collationContractionCount
-    while low < high {
-        let middle = (low + high) / 2
-        if collationNumber(collationContractions, collationRecord(middle, 18), 4) < code {
-            low = middle + 1
-        } else {
-            high = middle
+/// How the strings of a collation and the root's contractions have a code
+/// point in them.
+const collationStarts = 1 // first
+const collationGoesFrom = 2 // before another
+const collationGoesInto = 4 // after another
+
+/// The strings a collation has elements for: its own, and the root's
+/// contractions, which are matched where they lie in the table; and which code
+/// points they are of, so that none is looked for where there can be none.
+struct CollationStrings {
+    /// The collation's own, by their first code points.
+    let tailored: [Int: CollationString[]]
+
+    /// The code points of each of the root's contractions, in the order of the
+    /// table: 21 bits for each, the first the highest, and 0 for the third of
+    /// one of two.
+    var root: Int[] = []
+
+    /// What is said of the code points, 128 to a page; the page of each, of
+    /// which the first says nothing.
+    var pages: U8[] = []
+    var roles: U8[] = []
+
+    init(_ tailored: [Int: CollationString[]]) {
+        self.tailored = tailored
+        roles.append(repeating: 0, count: 128)
+        root.reserveCapacity(collationContractionCount)
+        for record in 0..<collationContractionCount {
+            let at = collationRecord(record, 18)
+            let first = collationNumber(collationContractions, at, 4)
+            let second = collationNumber(collationContractions, at + 4, 4)
+            let third = collationNumber(collationContractions, at + 8, 4)
+            root.append(first << 42 | second << 21 | third)
+            add(first, collationStarts | collationGoesFrom)
+            add(second, collationGoesInto | (third != 0 ? collationGoesFrom : 0))
+            if third != 0 {
+                add(third, collationGoesInto)
+            }
+        }
+
+        for (_, strings) in tailored {
+            for s in strings {
+                for i in 0..<s.codes.count {
+                    add(s.codes[i], (i == 0 ? collationStarts : collationGoesInto) | (i + 1 < s.codes.count ? collationGoesFrom : 0))
+                }
+            }
         }
     }
 
-    while low < collationContractionCount {
-        let at = collationRecord(low, 18)
-        if collationNumber(collationContractions, at, 4) != code {
-            break
+    mutating fn add(_ code: Int, _ role: Int) {
+        let page = code >> 7
+        if page >= pages.count {
+            pages.append(repeating: 0, count: page + 1 - pages.count)
         }
 
-        var codes = [code, collationNumber(collationContractions, at + 4, 4)]
-        let third = collationNumber(collationContractions, at + 8, 4)
-        if third != 0 {
-            codes.append(third)
+        if pages[page] == 0 {
+            pages[page] = U8(roles.count >> 7)
+            roles.append(repeating: 0, count: 128)
         }
 
-        var elements: Int[] = []
-        addPooled(collationNumber(collationContractions, at + 12, 4), collationNumber(collationContractions, at + 16, 2), into: &elements)
-        found.append(CollationString { codes: codes, elements: elements })
-        low += 1
+        let at = Int(pages[page]) << 7 | (code & 127)
+        roles[at] = roles[at] | U8(role)
     }
 
-    return found
+    /// Where the root's contractions that start with the code point are, as the
+    /// first and the one after the last.
+    fn contractions(_ code: Int) -> (Int, Int) {
+        var low = 0
+        var high = root.count
+        while low < high {
+            let middle = (low + high) / 2
+            if root[middle] >> 42 < code {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        var end = low
+        while end < root.count && root[end] >> 42 == code {
+            end += 1
+        }
+
+        return (low, end)
+    }
+
+    /// What the strings have the code point as.
+    fn role(_ code: Int) -> Int {
+        let page = code >> 7
+        return page < pages.count ? Int(roles[Int(pages[page]) << 7 | (code & 127)]) : 0
+    }
 }
 
 /// A collation's own strings, by their first code points.
@@ -210,8 +268,8 @@ fn collationMoves(_ table: String) -> CollationMove[] {
 /// which every collator of the collation shares, on any task.
 @immutable
 final class CollationTables {
-    /// The collation's own strings, by their first code points.
-    let tailored: [Int: CollationString[]]
+    /// The strings that have elements of their own.
+    let strings: CollationStrings
 
     /// The runs of primaries in the locale's order of scripts.
     let moves: CollationMove[]
@@ -220,11 +278,11 @@ final class CollationTables {
     let common: CollationCommon
 
     init(_ name: String, numeric: Bool, places: Bool) {
-        let tailored = tailoredStrings(collationTailoring(name) ?? "")
+        let strings = CollationStrings(tailoredStrings(collationTailoring(name) ?? ""))
         let moves = collationMoves(collationReorder(name) ?? "")
-        self.tailored = tailored
+        self.strings = strings
         self.moves = moves
-        self.common = CollationCommon(tailored, places ? moves : [], numeric: numeric)
+        self.common = CollationCommon(strings, places ? moves : [], numeric: numeric)
     }
 }
 

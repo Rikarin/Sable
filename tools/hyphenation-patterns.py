@@ -50,11 +50,14 @@ The tables of a language <L> (its tag without '-', 'EnUs'):
   scalars.
 """
 
+import argparse
 import hashlib
 import os
+import pathlib
 import sys
 
-OUTPUT = "lib/Sable.Text/HyphenationPatterns.sb"
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+OUTPUT = ROOT / "lib/Sable.Text/HyphenationPatterns.sb"
 DIGITS = "".join(chr(0x30 + i) for i in range(32))  # '0'..'O'
 
 # tag, name in the tables, hyph-utf8's file name, the least letters before
@@ -180,8 +183,10 @@ def language_tables(directory, tag, name, stem, before, after, digests):
     ])
 
 
-def main():
-    directory = sys.argv[1] if len(sys.argv) > 1 else "tools/hyphenation"
+def main(arguments=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("directory", nargs="?", default=ROOT / "tools/hyphenation", help="where hyph-utf8's files are")
+    directory = parser.parse_args(arguments).directory
     parts = [language_tables(directory, *language) for language in LANGUAGES]
     header = (
         "module Sable.Text\n\n"

@@ -543,6 +543,10 @@ class Drawer:
             stops, extend = self.line(at + u24(d, at + 1), f % 2 == 1)
             if not stops:
                 return
+            # Stops all at one offset have no length to repeat or reflect:
+            # nothing is painted.
+            if len(stops) > 1 and extend != 0 and stops[0][0] == stops[-1][0]:
+                return
             line = color_line(stops, extend)
             if f in (4, 5):
                 p = linear(line, point(at + 4), point(at + 8), point(at + 12))

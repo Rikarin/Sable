@@ -26,6 +26,7 @@ project before the first edit, a completion that lacks the name being typed,
 or a hover or references that found nothing. It says which.
 """
 
+import argparse
 import json
 import math
 import os
@@ -44,12 +45,19 @@ sys.path.append(str(ROOT / "tools"))
 import sable_executable  # noqa: E402
 
 
-def argument(name, fallback):
-    if name in sys.argv:
-        index = sys.argv.index(name)
-        if index + 1 < len(sys.argv):
-            return sys.argv[index + 1]
-    return fallback
+def count(text):
+    """A number of files, places or questions: one at least."""
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"{text} is less than 1")
+    return value
+
+
+def seconds(text):
+    value = float(text)
+    if not 0 <= value < math.inf:
+        raise argparse.ArgumentTypeError(f"{text} is no time to wait")
+    return value
 
 
 class Random:
@@ -225,6 +233,8 @@ def says(hover, name):
 
 
 def report(name, samples):
+    """A line of the report; the name, which tools/selfhost/baseline.py records
+    it by, has no space."""
     if samples:
         print(f"  {name:<10} n={len(samples):4}  p50 {percentile(samples, 50):6.1f} ms  p95 {percentile(samples, 95):6.1f} ms"
               f"  p99 {percentile(samples, 99):6.1f} ms  max {max(samples):6.1f} ms")
@@ -240,26 +250,41 @@ class Client:
     """Just enough of an editor: framed JSON-RPC, requests by id, diagnostics noticed."""
 
     def __init__(self, process):
+        self.process = process
         self.input = process.stdout
         self.output = process.stdin
         self.waiting = {}
         self.diagnostics = {}
         # How many times the server has published diagnostics: each is a compilation it rebuilt.
         self.published = 0
+        # Why no more is read, once nothing is: nobody waits for an answer then.
+        self.ended = None
         self.lock = threading.Lock()
         self.next = 0
         threading.Thread(target=self.read, daemon=True).start()
 
     def read(self):
+        try:
+            self.read_messages()
+            try:
+                why = f"the server ended with exit code {self.process.wait(5)}"
+            except subprocess.TimeoutExpired:
+                why = "the server closed its output"
+        except Exception as error:
+            why = f"the server's output could not be read: {error!r}"
+        with self.lock:
+            self.ended = why
+            for slot in self.waiting.values():
+                slot["error"] = why
+                slot["done"].set()
+
+    def read_messages(self):
+        """Takes the server's messages until its output closes."""
         while True:
             length = 0
             while True:
                 line = self.input.readline()
                 if not line:
-                    with self.lock:
-                        for slot in self.waiting.values():
-                            slot["error"] = "the server closed its output"
-                            slot["done"].set()
                     return
                 line = line.decode("ascii").rstrip("\r\n")
                 if not line:
@@ -272,7 +297,7 @@ class Client:
             while len(body) < length:
                 part = self.input.read(length - len(body))
                 if not part:
-                    break
+                    return
                 body += part
             message = json.loads(body)
             if "id" in message and "method" not in message:
@@ -292,13 +317,22 @@ class Client:
 
     def write(self, message):
         body = json.dumps(message, separators=(",", ":")).encode("utf-8")
-        with self.lock:
-            self.output.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
-            self.output.flush()
+        try:
+            with self.lock:
+                self.output.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+                self.output.flush()
+        except OSError as error:
+            # Its input is closed: what reads its output says why, in a moment.
+            deadline = time.monotonic() + 10
+            while self.ended is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            raise RuntimeError(f"{message['method']}: {self.ended or error}") from error
 
     def request(self, method, parameters):
         slot = {"done": threading.Event(), "result": None, "error": None}
         with self.lock:
+            if self.ended is not None:
+                raise RuntimeError(f"{method}: {self.ended}")
             self.next += 1
             id = self.next
             self.waiting[id] = slot
@@ -318,6 +352,8 @@ class Client:
             with self.lock:
                 if uri in self.diagnostics:
                     return self.diagnostics[uri]
+                if self.ended is not None:
+                    raise RuntimeError(f"no diagnostics for {uri}: {self.ended}")
             time.sleep(0.02)
         with self.lock:
             published = sorted(self.diagnostics)[:5]
@@ -341,20 +377,38 @@ def insert(client, uri, version, text, at, typed):
     return text[:at] + typed + text[at:]
 
 
-def main():
-    files = int(argument("--files", 180))
-    sites = int(argument("--sites", 24))
-    asks = int(argument("--asks", 40))
-    pause = float(argument("--pause", 1.5))
-    seed = int(argument("--seed", 1))
-    keep = "--keep" in sys.argv
-    server_path = argument("--server", None) or sable_executable.sable("Release")
+def main(arguments=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--files", type=count, default=180, help="how many files the project has, of about a thousand lines each")
+    parser.add_argument("--sites", type=count, default=24, help="how many statements are typed")
+    parser.add_argument("--asks", type=count, default=40, help="how many hovers, and how many references, are asked for")
+    parser.add_argument("--pause", type=seconds, default=1.5, help="the seconds after each of these")
+    parser.add_argument("--seed", type=int, default=1, help="of the pauses between the keys")
+    parser.add_argument("--keep", action="store_true", help="leave the project, which is else removed however the run ends")
+    parser.add_argument("--server", metavar="<sable>", help="the compiler whose server is measured")
+    options = parser.parse_args(arguments)
+    server_path = options.server or sable_executable.sable("Release")
 
     root = pathlib.Path(tempfile.gettempdir()) / "sable-lsp-bench" / uuid.uuid4().hex
-    lines = generate(root, files)
-    print(f"project: {files} files, {lines:,} lines, in {root}", flush=True)
+    server = None
+    try:
+        lines = generate(root, options.files)
+        print(f"project: {options.files} files, {lines:,} lines, in {root}", flush=True)
+        server = subprocess.Popen([server_path, "lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+        return measure(server, root, options)
+    finally:
+        if server is not None:
+            server.kill()
+            server.wait()
+        if not options.keep:
+            shutil.rmtree(root, ignore_errors=True)
+            if root.exists():
+                print(f"lsp-bench: could not remove all of {root}", file=sys.stderr, flush=True)
 
-    server = subprocess.Popen([server_path, "lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+
+def measure(server, root, options):
+    """Measures the server, and the exit code."""
+    files, sites, asks, pause = options.files, options.sites, options.asks, options.pause
     threading.Thread(target=forward, args=(server.stderr,), daemon=True).start()
 
     client = Client(server)
@@ -372,7 +426,7 @@ def main():
     print(f"first diagnostics: {(time.perf_counter() - started) * 1000:.0f} ms after start ({first} in the open file)", flush=True)
 
     # Statements typed into function bodies: a member access, a call, locals.
-    random = Random(seed)
+    random = Random(options.seed)
     version = 1
     every, after_dot = [], []
     empty = missing = 0
@@ -425,7 +479,7 @@ def main():
     print(f"completion, {len(every)} requests after a warm-up site ({empty} empty, {missing} missing the name being typed),")
     print(f"while the server rebuilt its compilation {client.published - published_before} times in the background:")
     report("all", every)
-    report("after '.'", after_dot)
+    report("after-dot", after_dot)
 
     # A hover right after an edit, in the member after the edited one: like a
     # completion, it is answered from the newest compilation there is.
@@ -482,10 +536,7 @@ def main():
     try:
         server.wait(WAIT)
     except subprocess.TimeoutExpired:
-        server.kill()
         raise RuntimeError(f"the server did not exit in {WAIT} s after 'exit'")
-    if not keep:
-        shutil.rmtree(root)
 
     if wrong:
         print("lsp-bench: the server's answers are wrong, so its times say nothing: " + "; ".join(wrong), file=sys.stderr, flush=True)

@@ -4,9 +4,11 @@
 //     node run.mjs [--env NAME=value]... [--imports page.mjs]... program.wasm [argument]...
 //
 // The module is loaded with the loader a page imports (sable.mjs, beside
-// this file), its output is this process's, and the process exits with what
-// its `main` returns, once it has: an async `main` that waits for the page
-// returns to it first, and finishes as the page settles its calls. The
+// this file), its output is this process's, byte for byte, and the process
+// exits with what its `main` returns, once it has and none of the tasks it
+// left waits, whatever the page still has open (a timer, a connection): an
+// async `main` that waits for the page returns to it first, and finishes as
+// the page settles its calls. The
 // functions it imports from JavaScript are what the `--imports` modules
 // give, as a page would (`sable run --imports`, `sable test --imports`, a
 // package's `tests/**/*.imports.mjs`): each
@@ -74,14 +76,24 @@ const program = await load(module, {
     imports,
     args,
     env,
-    stdout: text => process.stdout.write(text),
-    stderr: text => process.stderr.write(text),
+    bytes: true,
+    stdout: bytes => process.stdout.write(bytes),
+    stderr: bytes => process.stderr.write(bytes),
 });
 // Its status once its main has finished: at once, or, for an async main
 // that waits for the page, once the page has settled what it waits for.
 // One the page never settles leaves nothing to run, and Node to end.
 program.ended.then(status => {
     process.exitCode = status;
+}, () => {}); // `idle` tells the error
+// Over, or with nothing left to do: the process ends, once what was written
+// is, which a pipe may take later.
+program.idle.then(async status => {
+    for (const stream of [process.stdout, process.stderr]) {
+        await new Promise(written => stream.write("", written));
+    }
+
+    process.exit(status);
 });
 process.on("exit", () => {
     if (!program.finished) {

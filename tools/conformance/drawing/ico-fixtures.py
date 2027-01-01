@@ -7,6 +7,7 @@ IcoTests reads and compares with the PNG.
 
 It needs macOS's sips (macOS 27.2, when it was run)."""
 
+import argparse
 import pathlib
 import struct
 import subprocess
@@ -23,6 +24,7 @@ def chunk(kind, data):
 
 
 def main():
+    argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter).parse_args()
     rows = b""
     for y in range(SIZE):
         rows += b"\0" + b"".join(bytes([x * 8, y * 8, (x * y) & 255, 255 if (x + y) % 5 else 0]) for x in range(SIZE))

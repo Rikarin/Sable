@@ -25,6 +25,7 @@ tools/locale-tables.py's localeParents is another thing: where the data of
 a locale with no record of its own is, which ICU's aliases decide too.
 """
 
+import argparse
 import os
 import pathlib
 import re
@@ -95,12 +96,10 @@ def notice(path):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--from", dest="directory", metavar="<directory>", help="where the CLDR's files are, which are downloaded otherwise")
+    directory = parser.parse_args().directory
     version = cldr_version()
-    directory = None
-    if len(sys.argv) == 3 and sys.argv[1] == "--from":
-        directory = sys.argv[2]
-    elif len(sys.argv) != 1:
-        sys.exit(__doc__)
     if directory is None:
         directory = tempfile.mkdtemp(prefix="cldr-")
         fetch(version, directory)

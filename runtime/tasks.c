@@ -2471,7 +2471,9 @@ static void blocking_main(void *argument) {
             }
 
             blocking_idle++;
+            thread_rests(true);
             condition_wait(&blocking_condition, &blocking_lock, -1);
+            thread_rests(false);
             blocking_idle--;
         }
 
@@ -2874,8 +2876,19 @@ void sable_task_local_pop(void) {
     task_locals_release(value);
 }
 
-// Where the value the key is bound to is, or 0.
+// Where the value the key is bound to is, or 0. Below 0, which no key is, it
+// counts the bindings from the innermost, -1: the key of that one, or 0 past
+// the last, by which 'TaskLocals.capture' goes through what is bound.
 int64_t sable_task_local_find(int64_t key) {
+    if (key < 0) {
+        TaskLocalValue *value = current_task->locals;
+        while (value != NULL && ++key < 0) {
+            value = value->outer;
+        }
+
+        return value != NULL ? value->key : 0;
+    }
+
     for (TaskLocalValue *value = current_task->locals; value != NULL; value = value->outer) {
         if (value->key == key) {
             return value->cell;
@@ -3711,7 +3724,9 @@ static void worker_main(void *argument) {
                 cache_flush(current_thread());
             }
 
+            thread_rests(true);
             searches = park(self, watches);
+            thread_rests(false);
             self->since = sable_time_monotonic();
             if (watches) {
                 count_executor(&worker_watches);
@@ -5444,7 +5459,8 @@ int64_t sable_task_statistic(int64_t which) {
             for (int i = 0; i < ALIVE_LISTS; i++) {
                 spin_lock(&alive_lists[i].lock);
                 for (SableTask *task = alive_lists[i].head; task != NULL; task = task->next_alive) {
-                    alive++;
+                    // One that has ended is there until nothing can reach it.
+                    alive += !__atomic_load_n(&task->done, __ATOMIC_ACQUIRE);
                 }
 
                 spin_unlock(&alive_lists[i].lock);

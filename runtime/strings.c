@@ -530,13 +530,35 @@ bool sable_string_equal(const SableString *a, const SableString *b) {
     return a->length == b->length && same_bytes(a->bytes, b->bytes, a->length);
 }
 
+// The string itself, retained, where what is asked for is the whole of it: a
+// string never changes, so nothing is copied. One in a frame (a number's
+// text, SABLE_STACK) goes with the frame, and is copied for who keeps it.
+static SableString *whole_string(const SableString *s) {
+    if (object_flags(&s->header) & SABLE_STACK) {
+        return make_counted(s->bytes, s->length, s->count);
+    }
+
+    sable_retain((SableString *)s);
+    return (SableString *)s;
+}
+
 // The pieces end to end, in one allocation: an interpolation, or 'a + b + c',
-// rather than a string for every '+'.
+// rather than a string for every '+'. Where all but one are empty, that one.
 SableString *sable_string_concat_many(int64_t n, SableString *const *pieces) {
-    int64_t length = 0, count = 0;
+    int64_t length = 0, count = 0, filled = 0;
     for (int64_t i = 0; i < n; i++) {
         length += pieces[i]->length;
         count += pieces[i]->count;
+        filled += pieces[i]->length != 0;
+    }
+
+    if (__builtin_expect(filled == 1, 0)) {
+        int64_t i = 0;
+        while (pieces[i]->length == 0) {
+            i++;
+        }
+
+        return whole_string(pieces[i]);
     }
 
     SableString *s = new_string(length, count);
@@ -544,6 +566,36 @@ SableString *sable_string_concat_many(int64_t n, SableString *const *pieces) {
     for (int64_t i = 0; i < n; i++) {
         copy_bytes_to(end, pieces[i]->bytes, pieces[i]->length);
         end += pieces[i]->length;
+    }
+
+    return s;
+}
+
+// The same of parts of strings, each from a byte up to another, at character
+// boundaries: an interpolation with a Substring in it. A part up to -1 is the
+// whole string, whose characters need no counting.
+SableString *sable_string_concat_ranges(int64_t n, SableString *const *pieces, const int64_t *ranges) {
+    int64_t length = 0, count = 0, filled = 0, last = 0;
+    for (int64_t i = 0; i < n; i++) {
+        int64_t from = ranges[2 * i], to = ranges[2 * i + 1];
+        int64_t size = to < 0 ? pieces[i]->length : to - from;
+        length += size;
+        count += size == pieces[i]->length ? pieces[i]->count : count_scalars(pieces[i]->bytes + from, size);
+        filled += size != 0;
+        last = size != 0 ? i : last;
+    }
+
+    if (__builtin_expect(filled == 1, 0) && length == pieces[last]->length) {
+        return whole_string(pieces[last]);
+    }
+
+    SableString *s = new_string(length, count);
+    char *end = s->bytes;
+    for (int64_t i = 0; i < n; i++) {
+        int64_t from = ranges[2 * i], to = ranges[2 * i + 1];
+        int64_t size = to < 0 ? pieces[i]->length : to - from;
+        copy_bytes_to(end, pieces[i]->bytes + from, size);
+        end += size;
     }
 
     return s;
@@ -599,10 +651,16 @@ int64_t sable_string_compare(const SableString *a, const SableString *b) {
     return a->length < b->length ? -1 : a->length > b->length ? 1 : 0;
 }
 
+// The one where the other is empty, and nothing is made.
+//
 // Kept in C (#871): a string made at its size, and two copies that LLVM sees
 // the code of where '+' is inlined; the compiler's own lowering of '+' and of
 // an interpolation calls it and sable_string_concat_many.
 SableString *sable_string_concat(const SableString *a, const SableString *b) {
+    if (__builtin_expect((a->length == 0) | (b->length == 0), 0)) {
+        return whole_string(b->length == 0 ? a : b);
+    }
+
     SableString *s = new_string(a->length + b->length, a->count + b->count);
     copy_bytes_to(s->bytes, a->bytes, a->length);
     copy_bytes_to(s->bytes + a->length, b->bytes, b->length);
@@ -762,14 +820,18 @@ SableString *sable_string_slice(const SableString *s, int64_t from, int64_t to) 
         trap_here("string slice out of range");
     }
 
-    // Of an ASCII string, scalars are bytes: nothing to count.
+    if (to - from == s->count) {
+        return whole_string(s);
+    }
+
+    // Of an ASCII string, scalars are bytes.
     if (s->count == s->length) {
         return make_counted(s->bytes + from, to - from, to - from);
     }
 
     int64_t start = offset_of(s, from);
     int64_t end = offset_of(s, to);
-    return make_string(s->bytes + start, end - start);
+    return make_counted(s->bytes + start, end - start, to - from);
 }
 
 // A cursor over a string's scalars is a byte offset: the next scalar starts
@@ -805,7 +867,8 @@ static bool is_boundary(const SableString *s, int64_t offset) {
     return offset >= 0 && offset <= s->length && (offset == s->length || !is_continuation(s->bytes[offset]));
 }
 
-// The bytes from one index up to another, as a string of their own.
+// The bytes from one index up to another, as a string of their own; the string
+// itself where they are all of it.
 //
 // Kept in C (#871): a string made of bytes, as make_string makes every other,
 // after two checks; the checks in Sable would be the same, and the making a
@@ -817,6 +880,10 @@ SableString *sable_string_utf8_slice(const SableString *s, int64_t from, int64_t
 
     if (!is_boundary(s, from) || !is_boundary(s, to)) {
         trap_here("string index not on a character boundary");
+    }
+
+    if (to - from == s->length) {
+        return whole_string(s);
     }
 
     return s->count == s->length ? make_counted(s->bytes + from, to - from, to - from) : make_string(s->bytes + from, to - from);

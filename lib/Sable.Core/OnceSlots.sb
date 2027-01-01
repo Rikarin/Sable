@@ -24,8 +24,9 @@ public final class OnceSlots<Value> {
     // walk and the leak report follow, written in place once.
     let values: Value?[]
 
-    // Each place's state, an Int at 'states' on: 0 nothing yet, 1 being
-    // made, 2 made.
+    // Each place's state, an Int at 'states' on: 0 nothing yet, 2 made, and
+    // else being made: 3 more than the index of the thread that makes it,
+    // which alone can find its own there, as OnceCell's.
     let states: Int
 
     /// Places for that many values, none made.
@@ -59,13 +60,15 @@ public final class OnceSlots<Value> {
     }
 
     /// The value of a place: made by 'make' if no task has made it yet,
-    /// which this one then does, and every other waits for.
+    /// which this one then does, and every other waits for. Traps where
+    /// 'make' asks for the same place, which would wait for itself for ever.
     @inline(always)
     public fn getOrInit(_ index: Int, _ make: () -> Value) -> Value {
         precondition(index >= 0 && index < values.count, "a place of the slots")
         let state = states + index * 8
         if .atomicLoad(state, 1) != 2 {
-            let (_, claimed) = Int.atomicCompareExchange(state, 0, 1, 1)
+            let own = Runtime.threadIndex() + 3
+            let (found, claimed) = Int.atomicCompareExchange(state, 0, own, 1)
             if claimed {
                 let value = make()
                 unsafe {
@@ -77,6 +80,10 @@ public final class OnceSlots<Value> {
                 return value
             }
 
+            if found == own {
+                askedForItself()
+            }
+
             while .atomicLoad(state, 1) != 2 {
                 Runtime.sleep(nanoseconds: 1000)
             }
@@ -84,4 +91,9 @@ public final class OnceSlots<Value> {
 
         return values[index]!
     }
+}
+
+@inline(never)
+fn askedForItself() -> Never {
+    fatalError("a value made once, at a place of some slots, was asked for by what makes it")
 }

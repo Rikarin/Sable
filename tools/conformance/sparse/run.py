@@ -21,7 +21,7 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from common import Tally, ask, build
+from common import Tally, ask, build, parser
 from matrices import MATRICES
 
 DIRECT = {"cholesky", "ldlt", "lu"}
@@ -39,9 +39,9 @@ def passes(solver, residual, difference, converged, limit):
 
 
 def main():
-    if len(sys.argv) != 2:
-        sys.exit(__doc__)
-    data = pathlib.Path(sys.argv[1])
+    arguments = parser(__doc__)
+    arguments.add_argument("data", type=pathlib.Path, help="what fetch.py made")
+    data = arguments.parse_args().data
     requests = []
     for path, (_, kind, solvers, *limit) in MATRICES.items():
         file = data / (path.replace("/", "_") + ".mtx")
@@ -62,4 +62,5 @@ def main():
     tally.finish()
 
 
-main()
+if __name__ == "__main__":
+    main()

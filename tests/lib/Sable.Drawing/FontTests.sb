@@ -865,8 +865,8 @@ fn aCompositesComponentsMoveByTheirDeltas() {
 fn phantomFont() -> Font {
     var glyf: U8[] = []
     put16(&glyf, [1, 0, 0, 500, 700, 3, 0, 0x0101, 0x0101, 0, 500, 0, 0xFFFF - 499, 0, 0, 700, 0])
-    put16(&glyf, [0xFFFF, 0, 0, 0, 0, 0x202, 1, 0])
-    put16(&glyf, [0xFFFF, 0, 0, 0, 0, 2, 1, 0])
+    put16(&glyf, [0xFFFF, 0, 0, 500, 700, 0x202, 1, 0])
+    put16(&glyf, [0xFFFF, 0, 0, 500, 700, 2, 1, 0])
     var loca: U8[] = []
     put16(&loca, [0, 0, 17, 25, 33, 33])
     // The deltas along x and y of all points, or of the second alone.
@@ -1280,4 +1280,176 @@ fn metricsOfZeroInHheaAreThoseOfOs2() {
     writeWords(&bytes, tableOffset(bytes, "hhea") + 4, [0, -300, 0])
     let own = try! Font(bytes).metrics
     expect(own.ascender == 0 && own.descender == -300 && own.lineGap == 0)
+}
+
+@test(arguments: [100, 400, 650, 900] as F32[], [50, 100, 137, 200] as F32[])
+fn aVariedFontsLeftSideBearingFollowsItsOutlinesEdge(_ weight: F32, _ width: F32) {
+    // SableTestVar's HVAR has advances alone.
+    let plain = variableFont()
+    let font = plain.varied([("wght", weight), ("wdth", width)])
+    for c in ['I', 'L'] {
+        let glyph = font.glyph(for: c)!
+        expect(font.leftSideBearing(of: glyph) == plain.leftSideBearing(of: glyph) + Int(bar(font, c).x.rounded() - bar(plain, c).x), "\(c) of \(weight), \(width)")
+    }
+}
+
+@test(arguments: [(400, 0), (650, 20), (900, 40), (100, 0)])
+fn withoutVvarTopSideBearingsFollowGvar(_ weight: Int, _ up: Int) {
+    // The phantom point of 1's top moves up and its outline does not; 2 has
+    // the metrics of 1.
+    let font = phantomFont().varied([("wght", F32(weight))])
+    expect([1, 2, 3, 4].map { font.topSideBearing(of: GlyphID(U16($0))) } == [up, up, 0, 0])
+    expect([1, 2, 3, 4].map { font.leftSideBearing(of: GlyphID(U16($0))) } == [0, 0, 0, 0])
+}
+
+/// An HVAR or VVAR of one region, the first axis's upper half, whose item
+/// has the delta, mapped for the bearings and not for the advances.
+fn bearingVariations(_ axes: Int, _ delta: Int) -> U8[] {
+    var table: U8[] = []
+    put16(&table, [1, 0])
+    for v in [24, 0, 24 + 16 + 6 * axes + 10, 0, 0] {
+        put32(&table, v)
+    }
+
+    put16(&table, [1])
+    put32(&table, 12)
+    put16(&table, [1])
+    put32(&table, 16 + 6 * axes)
+    put16(&table, [axes, 1, 0, 16384, 16384])
+    put16(&table, Int[](repeating: 0, count: 3 * (axes - 1)))
+    put16(&table, [1, 1, 1, 0, delta & 0xFFFF])
+    // One entry of a byte, for every glyph.
+    put16(&table, [0, 1, 0])
+    return table
+}
+
+@test
+fn hvarAndVvarVaryTheBearingsTheyMap() {
+    let vhea = [1, 0, 500, 0xFE0C, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    var heads: U8[] = []
+    put16(&heads, vhea)
+    var metrics: U8[] = []
+    put16(&metrics, [1000, 7])
+    put16(&metrics, Int[](repeating: 7, count: variableFont().glyphCount - 1))
+    let font = try! Font(withTables(try! File.readBytes(drawingData("fonts/SableTestVar.ttf")), [(0x4856_4152, bearingVariations(2, -30)), (0x5656_4152, bearingVariations(2, 12)), (0x7668_6561, heads), (0x766D_7478, metrics)]))
+    let bold = font.varied([("wght", 900)])
+    for c in ['I', 'L'] {
+        let glyph = font.glyph(for: c)!
+        expect(bold.leftSideBearing(of: glyph) == font.leftSideBearing(of: glyph) - 30)
+        expect(font.topSideBearing(of: glyph) == 7 && bold.topSideBearing(of: glyph) == 19)
+    }
+}
+
+/// A `name` table of Windows' US English names.
+fn nameTable(_ names: (Int, String)[]) -> U8[] {
+    var table: U8[] = []
+    put16(&table, [0, names.count, 6 + 12 * names.count])
+    var text: U8[] = []
+    for (id, name) in names {
+        put16(&table, [3, 1, 0x409, id, 2 * name.count, text.count])
+        put16(&text, name.scalars.map { $0.codePoint })
+    }
+
+    table.append(contentsOf: text)
+    return table
+}
+
+/// A variable font whose fvar has instances of `size` bytes, `count` of them
+/// said to be there, each of a name, wght, wdth and a PostScript name.
+fn namedDesigns(_ instances: (Int, Int, Int, Int)[], count: Int? = none, size: Int = 14) -> Font {
+    let bytes = try! File.readBytes(fontDirectory + "SableTestVar.ttf")
+    var fvar: U8[] = []
+    put16(&fvar, [1, 0, 16, 2, 2, 20, count ?? instances.count, size])
+    put16(&fvar, [0x7767, 0x6874, 100, 0, 400, 0, 900, 0, 0, 300])
+    put16(&fvar, [0x7764, 0x7468, 50, 0, 100, 0, 200, 0, 1, 999])
+    for (name, wght, wdth, postScript) in instances {
+        put16(&fvar, [name, 0, wght, 0, wdth, 0x8000])
+        if size >= 14 {
+            put16(&fvar, [postScript])
+        }
+    }
+
+    return try! Font(withTables(bytes, [(0x6676_6172, fvar), (0x6E61_6D65, nameTable([(1, "Named"), (300, "Weight"), (301, "Bold Wide"), (302, "Named-BoldWide")]))]))
+}
+
+@test
+fn aVariableFontsNamedDesignsAreRead() {
+    let font = namedDesigns([(301, 900, 199, 302), (999, 100, 50, 0xFFFF)])
+    expect(font.axes == [FontAxis(tag: "wght", minimum: 100, defaultValue: 400, maximum: 900, name: "Weight"), FontAxis(tag: "wdth", minimum: 50, defaultValue: 100, maximum: 200, isHidden: true)])
+    let designs = font.instances
+    require(designs.count == 2)
+    expect(designs[0].debugDescription() == "FontInstance(name: \"Bold Wide\", postScriptName: \"Named-BoldWide\", coordinates: [(\"wght\", 900.0), (\"wdth\", 199.5)])", designs[0].debugDescription())
+    expect(designs[1].name == "" && designs[1].postScriptName == none && designs[1] != designs[0])
+    let bold = font.varied(designs[0].coordinates)
+    expect(bold.axisValues.map { $0.1 } == [900, 199.5])
+    expect(bold.advance(of: bold.glyph(for: 'I')!) == font.varied([("wght", 900), ("wdth", 199.5)]).advance(of: font.glyph(for: 'I')!))
+    // Without PostScript names the records are shorter.
+    let short = namedDesigns([(301, 900, 199, 302)], size: 12).instances
+    expect(short.count == 1 && short[0].name == "Bold Wide" && short[0].postScriptName == none)
+}
+
+@test
+fn malformedNamedDesignsAreNone() {
+    expect(testFont().instances.isEmpty)
+    expect(namedDesigns([]).instances.isEmpty)
+    // More than the table holds, or too short for two axes.
+    for font in [namedDesigns([(301, 900, 200, 302)], count: 2), namedDesigns([(301, 900, 200, 302)], count: 65535), namedDesigns([(301, 900, 200, 302)], size: 11), namedDesigns([(301, 900, 200, 302)], size: 0)] {
+        expect(font.instances.isEmpty && font.axes.count == 2)
+    }
+}
+
+@test
+fn measuringIsTheAdvanceOfTheTextAsDrawn() {
+    let font = testFont()
+    for text in ["", "A", "AVAVA To", "office"] {
+        let run = GlyphRun(text: text, glyphs: OpenTypeShaper().shape(text, font: font), font: font, size: 14, origin: .zero)
+        expect(font.measure(text, size: 14) == SizeF(width: run.advance, height: F32(font.metrics.lineHeight) * 14 / F32(font.metrics.unitsPerEm)), text)
+    }
+
+    expect(font.measure("", size: 14).width == 0 && font.measure("A", size: 28).width == 2 * font.measure("A", size: 14).width)
+    for size in [0, -3, F32.nan] {
+        expect(font.measure("A", size: size) == .zero)
+    }
+}
+
+/// A font of two palettes of three colors, CPAL of the version, its arrays
+/// at the offsets given: of types, labels and entries' labels.
+fn labeled(_ version: Int, _ types: Int, _ labels: Int, _ entries: Int) -> Font {
+    var cpal: U8[] = []
+    put16(&cpal, [version, 3, 2, 3, 0, 28, 0, 0])
+    for offset in [types, labels, entries] {
+        put32(&cpal, offset)
+    }
+
+    for k in 0..<3 {
+        put32(&cpal, k)
+    }
+
+    // At 40, 48 and 52.
+    put32(&cpal, 1)
+    put32(&cpal, 6)
+    put16(&cpal, [400, 0xFFFF, 0xFFFF, 401, 999])
+    var names: U8[] = []
+    put16(&names, [0, 2, 30, 1, 0, 0, 400, 3, 0, 3, 1, 0x409, 401, 4, 4])
+    names.append(contentsOf: [0x44, 0x61, 0x79, 0])
+    put16(&names, [0x53, 0x6B])
+    return try! Font(withTables(try! File.readBytes(fontDirectory + "chromacheck-colr.ttf"), [(0x4350_414C, cpal), (0x6E61_6D65, names)]))
+}
+
+@test
+fn palettesSayWhatTheyAreFor() {
+    let font = labeled(1, 40, 48, 52)
+    expect(font.paletteInfo(0) == PaletteInfo(name: "Day", isForLightBackground: true))
+    expect(font.paletteInfo(1) == PaletteInfo(isForDarkBackground: true))
+    expect(font.paletteInfo(2) == none && font.paletteInfo(-1) == none)
+    expect([-1, 0, 1, 2, 3].map { font.paletteEntryName($0) } == [none, none, "Sk", none, none])
+}
+
+@test(arguments: [(0, 40, 48, 52), (1, 0, 0, 0), (1, 51, 55, 53), (1, 58, 58, 58), (1, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF)])
+fn palettesOfNoLabelsSayNothing(_ version: Int, _ types: Int, _ labels: Int, _ entries: Int) {
+    // Version 0, offsets of 0, arrays that end a byte past the table, and
+    // ones far past it.
+    let font = labeled(version, types, labels, entries)
+    expect(font.paletteInfo(0) == PaletteInfo() && font.paletteInfo(1) == PaletteInfo())
+    expect(font.paletteEntryName(1) == none && font.palette(1).count == 3)
 }

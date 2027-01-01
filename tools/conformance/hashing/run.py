@@ -20,7 +20,7 @@ import sys
 import zlib
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from common import Tally, ask, build
+from common import Tally, ask, build, parser
 
 M64 = (1 << 64) - 1
 
@@ -91,7 +91,9 @@ def vectors(text, name):
 
 
 def main():
-    data = pathlib.Path(sys.argv[1])
+    arguments = parser(__doc__)
+    arguments.add_argument("data", type=pathlib.Path, help="where sanity_test_vectors.h is")
+    data = arguments.parse_args().data
     text = (data / "sanity_test_vectors.h").read_text(encoding="utf-8")
     program = build(pathlib.Path(__file__).with_name("answer.sb"))
     tally = Tally()

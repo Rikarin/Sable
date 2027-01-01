@@ -11,6 +11,7 @@ bytes that context IDs are worked out by (section 7.1). Each part's checksum is
 the RFC's, or nothing is written.
 """
 
+import argparse
 import base64
 import pathlib
 import re
@@ -32,8 +33,10 @@ def check(name, data, length, crc):
     return data
 
 
-def main():
-    text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+def main(arguments=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("rfc", type=pathlib.Path, help="the RFC's text, rfc7932.txt")
+    text = parser.parse_args(arguments).rfc.read_text(encoding="utf-8")
     start = text.index("Appendix A.  Static Dictionary Data")
     transforms_at = text.index("Appendix B.  List of Word Transformations", start)
     words = "".join(re.findall(r"^ {6}([0-9a-f]+)$", text[start:transforms_at], re.M))
@@ -74,4 +77,5 @@ const brotliData = """
 ''', encoding="utf-8", newline="\n")
 
 
-main()
+if __name__ == "__main__":
+    main()

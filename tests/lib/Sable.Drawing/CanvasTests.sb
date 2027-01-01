@@ -615,3 +615,106 @@ fn aGroupClippedInSvgHasItsClipsCoverageOnce(_ attributes: String) {
     let image = (try! SvgDocument.parse(text)).rasterize()
     expect(Int(image[0, 0].a) >= 254 && (Int(image[1, 0].a) - 128).abs() <= 1, "\(image[0, 0]) \(image[1, 0])")
 }
+
+@test(arguments: everyMode)
+fn aRowIsCompositedByItsModeAsEachPixelIs(_ mode: BlendMode) {
+    // A color over pixels of every alpha, through a coverage that grows from
+    // a pixel to the next: the mode's whole effect, or so much of the way to
+    // it, to the nearest eighth bit.
+    let under = Image(width: 256, height: 1) { x, _ in Rgba8(r: U8(x), g: U8(255 - x), b: 77, a: U8((x * 7) & 255)) }
+    let color = Color.rgba(0.2, 0.9, 0.5, 0.7)
+    let source = color.rgba8.premultiplied()
+    for cover in [1, 0.3] as F32[] {
+        var canvas = Canvas(width: 256, height: 1)
+        canvas.drawImage(under, in: RectF(x: 0, y: 0, width: 256, height: 1), filter: .Nearest)
+        let before = canvas.premultipliedImage
+        canvas.blendMode = mode
+        canvas.fill(.rect(RectF(x: 0, y: 0, width: 256, height: cover)), with: .Solid(color))
+        let after = canvas.premultipliedImage
+        for x in 0..<256 {
+            let whole = mode.apply(source, over: before[x, 0])
+            for (old, new, drawn) in [(before[x, 0].r, whole.r, after[x, 0].r), (before[x, 0].g, whole.g, after[x, 0].g), (before[x, 0].b, whole.b, after[x, 0].b), (before[x, 0].a, whole.a, after[x, 0].a)] {
+                let wanted = F32(old) + (F32(new) - F32(old)) * (cover == 1 ? 1 : 77.0 / 255)
+                // `.Lighter` is held to 255 once it is mixed.
+                let isHeld = mode == .Lighter && new == 255
+                expect(isHeld ? F32(drawn) >= wanted - 1 : (F32(drawn) - wanted).abs() < 1.5, "\(mode) at \(x): \(drawn), not \(wanted)")
+            }
+        }
+    }
+}
+
+@test(skip(if: Runtime.measurement(3) < 0, "no counts of instructions or cycles"))
+fn aFillThatCopiesCostsAboutWhatSourceOverDoes() {
+    var costs: Int[] = []
+    for mode in [BlendMode.SourceOver, .Copy] {
+        var canvas = Canvas(width: 400, height: 400, background: .white)
+        canvas.blendMode = mode
+        let all = Path2D.rect(RectF(x: 0, y: 0, width: 400, height: 400))
+        canvas.fill(all, with: .Solid(.rgba(0.2, 0.4, 0.6)))
+        costs.append(effort { canvas.fill(all, with: .Solid(.rgba(0.2, 0.4, 0.6))) })
+    }
+
+    expect(costs[1] < 4 * costs[0], "\(costs)")
+}
+
+@test
+fn aCanvasOfAnImageDrawsOnItsPixels() {
+    let photo = Image(width: 7, height: 5) { x, y in Rgba8(r: U8(x * 30), g: U8(y * 50), b: 9) }
+    var padded = Image(width: 7, height: 5, fill: Rgba8(r: 0, g: 0, b: 0), stride: 11)
+    for y in 0..<5 {
+        for x in 0..<7 {
+            padded[x, y] = photo[x, y]
+        }
+    }
+
+    for image in [photo, padded, photo.premultiplied()] {
+        var canvas = Canvas(image)
+        expect(canvas.width == 7 && canvas.height == 5 && canvas.image == photo)
+        canvas.layer(opacity: 0.5) { $0.fill(.rect(RectF(x: 6, y: 4, width: 1, height: 1)), with: .Solid(.white)) }
+        expect(canvas.image[5, 4] == photo[5, 4] && canvas.image[6, 4].b > 100 && image[6, 4].b == 9)
+    }
+
+    let clear = Image(width: 1, height: 1, fill: Rgba8(r: 255, g: 0, b: 0, a: 128))
+    expect(Canvas(clear).premultipliedImage[0, 0] == Rgba8(r: 128, g: 0, b: 0, a: 128))
+    expect(Canvas(Image(width: 0, height: 3, fill: Rgba8(r: 0, g: 0, b: 0))).image.width == 0)
+}
+
+@test
+fn aBodyThatThrowsLeavesTheCanvasAsItWas() {
+    let whole = Path2D.rect(RectF(x: 0, y: 0, width: 4, height: 4))
+    fn change(_ canvas: inout Canvas) throws {
+        canvas.transform = Matrix3x2(scale: Vector2(3, 3))
+        canvas.save()
+        canvas.clip(.rect(RectF(x: 0, y: 0, width: 1, height: 1)))
+        canvas.blendMode = .Multiply
+        canvas.antialias = false
+        canvas.beginLayer()
+        canvas.save()
+        canvas.fill(whole, with: .Solid(.black))
+        throw ImageError.Truncated
+    }
+
+    for layered in [true, false] {
+        var canvas = Canvas(width: 4, height: 4, background: .white)
+        canvas.clip(.rect(RectF(x: 1, y: 0, width: 3, height: 4)))
+        canvas.save()
+        let before = canvas.clip
+        expectThrows(ImageError.Truncated) {
+            if layered {
+                try canvas.layer(opacity: 0.5) { try change(&$0) }
+            } else {
+                try canvas.saving { try change(&$0) }
+            }
+        }
+
+        expect(canvas.transform == .identity && canvas.blendMode == .SourceOver && canvas.antialias && canvas.clip == before)
+        // What was drawn by then is there, through both clips.
+        expect(canvas.image[0, 0].r == 255 && canvas.image[3, 0].r == 255 && canvas.image[2, 2].r == (layered ? 127 : 0))
+        // No layer is open, and the state kept before is the one left.
+        canvas.restore()
+        expect(canvas.clip == before)
+        canvas.restore()
+        canvas.fill(whole, with: .Solid(.black))
+        expect(canvas.image[3, 3].r == 0 && canvas.image[0, 3].r == 255)
+    }
+}

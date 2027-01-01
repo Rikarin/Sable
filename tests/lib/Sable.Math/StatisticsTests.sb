@@ -312,7 +312,13 @@ fn aHistogramCountsEachFiniteValueOnce() {
         let finite = xs.filter({ $0.isFinite })
         let h = histogram(xs, bins: bins)
         expect(h.total == finite.count && h.counts.count == bins && h.edges.count == bins + 1)
-        expect(h.edges.allSatisfy({ $0.isFinite }) && (1...bins).allSatisfy({ h.edges[$0 - 1] <= h.edges[$0] }))
+        expect(h.edges.allSatisfy({ $0.isFinite }) && rise(h.edges))
+        // Each value is between its bin's edges, the last bin's upper one its own.
+        for bin in 0..<bins {
+            let inside = finite.filter({ $0 >= h.edges[bin] && ($0 < h.edges[bin + 1] || bin == bins - 1 && $0 == h.edges[bins]) })
+            expect(h.counts[bin] == inside.count)
+        }
+
         if let least = finite.min(), let greatest = finite.max() {
             expect(histogram(xs, bins: bins, range: least...greatest).counts == h.counts)
         }
@@ -593,4 +599,62 @@ fn aQuantileIsNeverPastItsNeighbors() {
             }
         }
     }
+}
+
+@test
+fn aRunningMeanIsTheMeanOfInfinitiesAndOfValuesFarApart() {
+    let most = 1.7e308
+    let runs = [
+        [inf, 1.0], [1.0, inf], [1.0, inf, 2.0, inf], [-inf, 1.0, -1e300], [inf, -inf], [1.0, -inf, 3.0, inf, 5.0], [inf],
+        [nan, 1.0], [inf, nan, 2.0], [most, -most], [-most, most, 0.0], [most, -most, most, -most], [most, most, most], [-most, 1.0, most],
+    ]
+    for run in runs {
+        let expected = mean(run)
+        var all = RunningStatistics()
+        all.add(contentsOf: run)
+        expect(isMean(all.mean, expected), "\(run): \(all.mean), not \(expected)")
+        expect(isMean(all.sum, expected * F64(run.count)), "\(run): a sum of \(all.sum)")
+        for split in 0...run.count {
+            var first = RunningStatistics()
+            first.add(contentsOf: run[..<split])
+            var second = RunningStatistics()
+            second.add(contentsOf: run[split...])
+            let merged = first.merged(with: second)
+            expect(merged.count == run.count && isMean(merged.mean, expected), "\(run) split at \(split): \(merged.mean)")
+        }
+    }
+
+    var far = RunningStatistics()
+    far.add(contentsOf: [most, -most])
+    expect(far.variance() == inf && far.minimum == -most && far.maximum == most)
+    var infinite = RunningStatistics()
+    infinite.add(contentsOf: [1.0, inf, 2.0])
+    expect(infinite.variance().isNaN)
+}
+
+/// Whether a running mean is that of the values, but for its roundings, which
+/// are of the size of the values.
+fn isMean(_ actual: F64, _ expected: F64) -> Bool {
+    if !expected.isFinite {
+        return expected.isNaN ? actual.isNaN : actual == expected
+    }
+
+    return (actual / 1e300 - expected / 1e300).abs() < 1e-7
+}
+
+@test(arguments: [(1e16, 1e16 + 2.0), (-1e16 - 2.0, -1e16), (1.0, 1.0000000000000002), (0.0, 5e-324), (-1e16, 1e16), (1.7976931348623155e308, 1.7976931348623157e308)])
+fn aRangeWithFewerNumbersThanBinsIsMadeWider(_ low: F64, _ high: F64) {
+    for bins in [1, 2, 8, 100] {
+        let h = histogram([low, high, high], bins: bins)
+        expect(rise(h.edges) && h.total == 3, "\(h.edges)")
+        for bin in 0..<bins {
+            let inside = [low, high, high].filter({ $0 >= h.edges[bin] && ($0 < h.edges[bin + 1] || bin == bins - 1 && $0 == h.edges[bins]) })
+            expect(h.counts[bin] == inside.count)
+        }
+
+        expect(histogram([low, high, high], bins: bins, range: low...high).edges == h.edges)
+    }
+
+    // Wide enough, a range is as it was.
+    expect(histogram([1e16, 1e16 + 16.0], bins: 8).edges == [1e16, 1e16 + 2, 1e16 + 4, 1e16 + 6, 1e16 + 8, 1e16 + 10, 1e16 + 12, 1e16 + 14, 1e16 + 16])
 }

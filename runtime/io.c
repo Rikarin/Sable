@@ -1349,8 +1349,9 @@ void sable_memory_counting(bool on) {
 
 // What a benchmark measures by besides the clock: 0 this process's processor
 // time in nanoseconds, 1 that of the processes it has waited for, 2 the
-// instructions it has run and 3 the processor's cycles it took; -1 where the
-// system does not say.
+// instructions all its threads have run and 3 the processor's cycles they
+// took, on Linux from the first time each is asked for; -1 where the system
+// does not say.
 int64_t sable_measurement(int64_t which) {
     return which == 0 || which == 1 ? processor_time(which == 1) : which == 2 || which == 3 ? hardware_counter(which == 3) : -1;
 }

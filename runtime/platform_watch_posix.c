@@ -482,6 +482,10 @@ static void watch_event(WatchState *state, const char *path, uint32_t flags) {
 
     struct stat info;
     bool exists = lstat(path, &info) == 0;
+    if (exists && state->gone) {
+        watch_root(state);
+    }
+
     PathNode *node = path_at(&state->there, relative, false);
     bool known = node != NULL && node->there;
     if (!exists) {
@@ -512,6 +516,10 @@ static void watch_heard(FsEventStream stream, void *context, size_t count, void 
     for (size_t i = 0; i < count; i++) {
         watch_event(state, ((char **)paths)[i], flags[i]);
     }
+
+    // FSEvents may say nothing of the root's own going or coming where it
+    // went with a directory above it, only of what was in it.
+    watch_root(state);
 }
 
 static void watch_nothing(void *context) {

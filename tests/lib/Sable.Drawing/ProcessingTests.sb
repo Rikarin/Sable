@@ -496,3 +496,82 @@ fn aFilterHoldsFewRowsOfTheImage() {
     // The result, 30 KB, 120 KB and 480 KB, and rows of 1.6 KB or 6.4.
     expect(made[0] < 150_000 && made[1] < 400_000 && made[2] < 700_000 && made[3] < 750_000, "\(made)")
 }
+
+/// The box blur as it is defined, in F64, of an image of sRGB-encoded
+/// values with straight alpha: the mean of each window's premultiplied
+/// pixels, the edge pixel taken again.
+fn plainBox(_ image: Image<Rgba8>, _ radius: Int) -> Image<Rgba8> {
+    let share = 1 / F64((2 * radius + 1) * (2 * radius + 1))
+    return Image(width: image.width, height: image.height) { x, y in
+        var sums: F64[] = [0, 0, 0, 0]
+        for dy in -radius...radius {
+            for dx in -radius...radius {
+                let p = image[(x + dx).clamped(to: 0...image.width - 1), (y + dy).clamped(to: 0...image.height - 1)]
+                let a = F64(p.a) / 255
+                sums[0] += F64(p.r) * a
+                sums[1] += F64(p.g) * a
+                sums[2] += F64(p.b) * a
+                sums[3] += a
+            }
+        }
+
+        let a = sums[3]
+        return Rgba8(r: U8((sums[0] / a).rounded()), g: U8((sums[1] / a).rounded()), b: U8((sums[2] / a).rounded()), a: U8((a * share * 255).rounded()))
+    }
+}
+
+@test(arguments: [(1, 1, 3), (1, 9, 2), (9, 1, 30), (7, 5, 1), (7, 5, 2), (7, 5, 3), (7, 5, 4), (7, 5, 5), (7, 5, 6), (7, 5, 7), (7, 5, 20), (5, 40, 6), (40, 5, 6)])
+fn aBoxBlurIsTheMeanOfEachWindow(_ width: Int, _ height: Int, _ radius: Int) {
+    let image = noise(width, height, width * 31 + height)
+    let d = worst(image.boxBlurred(radius: radius, space: .Srgb), plainBox(image, radius))
+    expect(d >= 0 && d <= 1, "\(d)")
+}
+
+@test
+fn aBoxBlurOfAnyRadiusIsOfAFlatImageTheImage() {
+    let flat = Image(width: 6, height: 4, fill: Rgba8(r: 40, g: 90, b: 200, a: 130))
+    for radius in [0, 1, 3, 100, 1 << 40, Int.max] {
+        expect(flat.boxBlurred(radius: radius) == flat, "\(radius)")
+    }
+}
+
+@test(skip(if: Runtime.measurement(3) < 0, "no counts of instructions or cycles"))
+fn aBoxBlursRadiusCostsNothing() {
+    let image = noise(300, 300, 5)
+    var costs: Int[] = []
+    for radius in [5, 100] {
+        costs.append(effort { _ = image.boxBlurred(radius: radius) })
+    }
+
+    expect(costs[1] < 2 * costs[0], "\(costs)")
+}
+
+@test
+fn aVeryBrightPixelOfABoxBlurStaysInItsWindow() {
+    var image = Image(width: 9, height: 1, fill: RgbaF32(r: 0.5, g: 0.5, b: 0.5, a: 1))
+    image[2, 0] = RgbaF32(r: 1e38, g: 1e30, b: 0.5, a: 1)
+    let blurred = image.boxBlurred(radius: 1, space: .Srgb)
+    for x in [0, 4, 5, 8] {
+        expect((blurred[x, 0].r - 0.5).abs() < 1e-6 && (blurred[x, 0].g - 0.5).abs() < 1e-6, "\(x): \(blurred[x, 0])")
+    }
+
+    expect(blurred[2, 0].g > 1e29)
+}
+
+@test
+fn theSizeAnImageHasGivesItBack() {
+    let deep = Image(width: 64, height: 64) { x, y in Rgba16(r: U16(y * 1024 + x * 16), g: U16(x * 1000), b: U16(65535 - y), a: U16(x * 1023)) }
+    let clear = Image(width: 2, height: 1, pixels: [Rgba8(r: 200, g: 3, b: 90, a: 0), Rgba8(r: 7, g: 250, b: 1, a: 1)])
+    for filter in filters {
+        for space in [WorkingSpace.Linear, .Srgb] {
+            expect(deep.resized(to: deep.size, filter: filter, space: space) == deep, "\(filter)")
+            expect(clear.resized(to: clear.size, filter: filter, space: space) == clear, "\(filter)")
+        }
+    }
+
+    // Its pixels are shared.
+    let before = Runtime.allocationCount()
+    _ = deep.resized(to: deep.size)
+    let made = Runtime.allocationCount() - before
+    expect(made == 0, "\(made)")
+}

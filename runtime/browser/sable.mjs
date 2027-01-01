@@ -77,6 +77,15 @@ export class Program {
             this.stopWith = reject;
         });
         this.ended.catch(() => {});
+        /**
+         * The status the program's process would end with, once its `main` has finished and none of the tasks
+         * it left waits for the page or a sleep, or once the program has exited; an error it stopped with.
+         */
+        this.idle = new Promise((resolve, reject) => {
+            this.idleWith = resolve;
+            this.idleStopped = reject;
+        });
+        this.idle.catch(() => {});
         this.finished = false;
         this.over = false;
         this.left = false; // whether 'main' went back to the page before it had finished
@@ -138,6 +147,7 @@ export class Program {
 
         this.finish(status);
         this.later();
+        this.schedule(); // which finds whether a task is left
         return status;
     }
 
@@ -162,8 +172,9 @@ export class Program {
 
         clearTimeout(this.timer);
         this.timer = null;
+        let more; // whether a task waits for the page or a sleep
         try {
-            this.exports.sable_run();
+            more = this.exports.sable_run();
         } catch (error) {
             exited(error);
             return;
@@ -172,6 +183,10 @@ export class Program {
         // A main that has not been called, or that did not wait, has no status here.
         if (this.left && !this.exports.sable_main_waiting()) {
             this.finish(this.exports.sable_main_status());
+        }
+
+        if (this.finished && !more) {
+            this.idleWith(this.status);
         }
 
         this.later();
@@ -250,6 +265,8 @@ export class Program {
     finish(status) {
         if (!this.finished) {
             this.finished = true;
+            this.status = status;
+            this.output.end();
             this.endWith(status);
         }
     }
@@ -264,9 +281,15 @@ export class Program {
         this.over = true;
         this.endedBy = error;
         clearTimeout(this.timer);
+        this.output.end();
         if (error instanceof Exit) {
             this.finish(error.code);
-        } else if (!this.finished) {
+            this.idleWith(error.code);
+            return;
+        }
+
+        this.idleStopped(error);
+        if (!this.finished) {
             this.finished = true;
             this.stopWith(error);
         }
@@ -349,11 +372,14 @@ function unsigned(address) {
  *    and returns them, for functions that read its memory;
  *  - `args`, `env`: the program's arguments after its name, and variables;
  *  - `stdout`, `stderr`: given the text the program writes, as it writes
- *    it; by default the console's, a line at a time.
+ *    it; by default the console's, a line at a time. What is not UTF-8 is
+ *    U+FFFD in text;
+ *  - `bytes`: whether `stdout` and `stderr` are given the bytes written, a
+ *    Uint8Array each time, in place of text.
  */
 export async function load(source, options = {}) {
     let program = null;
-    const output = new Output(options.stdout, options.stderr);
+    const output = new Output(options);
     const system = wasi(() => program.memory, output, options);
     // The page's functions are called once the program runs, by when the
     // Program they are given stands for the one made below.
@@ -430,14 +456,15 @@ async function instantiate(source, imports) {
     return (await WebAssembly.instantiate(source, imports)).instance;
 }
 
-// The standard output and error: text to the page's functions as the
-// program writes it, or to the console a line at a time.
+// The standard output and error: text, or the bytes as they are, to the
+// page's functions as the program writes it, or text to the console a line
+// at a time.
 class Output {
-    constructor(stdout, stderr) {
+    constructor({ stdout, stderr, bytes }) {
         this.streams = [
             null,
-            new Stream(stdout, line => console.log(line)),
-            new Stream(stderr, line => console.error(line)),
+            new Stream(stdout, bytes, line => console.log(line)),
+            new Stream(stderr, bytes, line => console.error(line)),
         ];
     }
 
@@ -449,18 +476,31 @@ class Output {
         this.streams[1].flush();
         this.streams[2].flush();
     }
+
+    end() {
+        this.streams[1].end();
+        this.streams[2].end();
+    }
 }
 
 class Stream {
-    constructor(given, line) {
+    constructor(given, raw, line) {
         this.given = given;
+        this.raw = raw && given !== undefined;
         this.line = line;
         this.decoder = textDecoder();
         this.pending = "";
     }
 
     write(bytes) {
-        const text = this.decoder.decode(bytes, { stream: true });
+        if (this.raw) {
+            this.given(bytes);
+        } else {
+            this.show(this.decoder.decode(bytes, { stream: true }));
+        }
+    }
+
+    show(text) {
         if (this.given) {
             this.given(text);
             return;
@@ -478,6 +518,16 @@ class Stream {
         if (!this.given && this.pending.length > 0) {
             this.line(this.pending);
             this.pending = "";
+        }
+    }
+
+    // The program has finished: a character it left incomplete is shown as
+    // one that is not UTF-8.
+    end() {
+        const rest = this.decoder.decode();
+        if (rest.length > 0) {
+            this.show(rest);
+            this.flush();
         }
     }
 }

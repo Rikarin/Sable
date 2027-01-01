@@ -3,6 +3,8 @@ gen-indic-table.py derives them (to be folded into tools/shaping-tables.py)."""
 
 import os
 
+import ucd
+
 INDIC_BLOCKS = {
     "Devanagari", "Bengali", "Gurmukhi", "Gujarati", "Oriya", "Tamil", "Telugu", "Kannada", "Malayalam", "Myanmar",
     "Khmer", "Vedic Extensions", "General Punctuation", "Superscripts and Subscripts", "Devanagari Extended",
@@ -66,15 +68,12 @@ POSITION_OVERRIDES = {0x0A51: "BELOW_C", 0x0B01: "BEFORE_SUB"}
 
 def ranged(path):
     out = {}
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            line = line.split("#", 1)[0]
-            fields = [x.strip() for x in line.split(";")]
-            if len(fields) < 2:
-                continue
-            first, _, last = fields[0].partition("..")
-            for u in range(int(first, 16), int(last or first, 16) + 1):
-                out[u] = fields[1]
+    for fields in ucd.data_lines(path):
+        if len(fields) < 2:
+            continue
+        first, _, last = fields[0].partition("..")
+        for u in range(int(first, 16), int(last or first, 16) + 1):
+            out[u] = fields[1]
     return out
 
 
@@ -96,9 +95,9 @@ def matra_position(u, pos, block):
     raise AssertionError(pos)
 
 
-def indic_properties(ucd):
+def indic_properties(directory):
     """{code point: (category, position)} for those not (X, END)."""
-    files = [ranged(os.path.join(ucd, name)) for name in
+    files = [ranged(os.path.join(directory, name)) for name in
              ("IndicSyllabicCategory.txt", "IndicPositionalCategory.txt", "Blocks.txt")]
     defaults = ("Other", "Not_Applicable", "No_Block")
     combined = {}

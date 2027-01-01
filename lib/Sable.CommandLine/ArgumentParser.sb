@@ -75,8 +75,20 @@ public struct ArgumentParser {
     }
 
     /// With `--version`, which gives the text, and the short name for it
-    /// if one is given (`-V`). A command that has an option of the name, or
-    /// of `help`, has its own instead.
+    /// if one is given (`-V`). A subcommand takes it too, and gives its own
+    /// version if it has one. A command that has an option of the name, or
+    /// of `help`, has its own instead, and so for their letters.
+    ///
+    /// ```sable
+    /// let tool = ArgumentParser("tool").version("1", short: 'V').subcommand(ArgumentParser("go").version("2")).subcommand(ArgumentParser("stop"))
+    /// for (arguments, version) in [(["-V"], "1\n"), (["go", "--version"], "2\n"), (["stop", "--version"], "1\n")] {
+    ///     do {
+    ///         _ = try tool.parse(arguments)
+    ///     } catch {
+    ///         assert(error == .VersionRequested(text: version))
+    ///     }
+    /// }
+    /// ```
     public fn version(_ text: String, short: Char? = none) -> ArgumentParser {
         var parser = self
         parser.versionText = text
@@ -86,7 +98,8 @@ public struct ArgumentParser {
 
     /// With the help `--help` gives written out, instead of the one made
     /// from the command's options and arguments: for a command whose help
-    /// says more than they do, or says it in a form of its own.
+    /// says more than they do, or says it in a form of its own. `run` and
+    /// `parseOrExit` end it with a line break if it has none.
     ///
     /// ```sable
     /// let parser = ArgumentParser("fmt").helpText("usage: fmt [paths...]").flag("check")
@@ -242,7 +255,7 @@ public struct ArgumentParser {
             choices: choices,
             environment: environment,
             defaultValue: defaultValue,
-            isRequired: isRequired,
+            isRequired: isRequired && defaultValue == none,
             repeats: repeats,
             takesSeveral: takesSeveral,
             implicitValue: implicitValue,
@@ -259,9 +272,11 @@ public struct ArgumentParser {
     /// With a flag, which takes no value: `--name`, or `-s` with a short
     /// name, given any number of times (`ParsedArguments.count`). One not
     /// given is set by the environment variable, if it names one set to
-    /// `1`, `true` or `yes`. Its `aliases` and `isHidden` are an option's.
+    /// `1`, `true`, `yes`, `on` or `y`, in any case; `0`, `false`, `no`,
+    /// `off`, `n` and an empty one do not set it, and any other value is an
+    /// error. Its `aliases` and `isHidden` are an option's.
     /// One that `isInvertible` is turned off again by `--no-name`, or by its
-    /// variable set to `0`, `false` or `no`: it `contains` a value then, and
+    /// variable set to one of the latter: it `contains` a value then, and
     /// its count is 0. Of the two, the last given holds.
     ///
     /// ```sable
@@ -476,32 +491,35 @@ public struct ArgumentParser {
     /// the standard error, where it throws. With `--help` or `--version`,
     /// what they give is written to the standard output, the help in the
     /// styles it shows (`Console.colorSupport`), and 0 given; with a
-    /// mistake, the error and usage written to the standard error and 2
-    /// given. A command given that has no action, nor a parent with one,
-    /// writes its help and gives 0.
+    /// mistake, the error and the usage of the command it was made in
+    /// written to the standard error and 2 given. An `ArgumentParseError`
+    /// the action throws, as `ParsedArguments.value(_:as:)` does for what
+    /// cannot be read, is such a mistake. A command given that has no
+    /// action, nor a parent with one, writes its help and gives 0.
     public fn run(_ arguments: String[] = Environment.arguments(), environment: [String: String] = Environment.variables()) async -> Int {
         var styled = self
         styled.helpColors = Console.colorSupport
+        var levels = [styled]
         var parsed: ParsedArguments? = none
         do {
-            parsed = try styled.parse(arguments, environment: environment)
+            parsed = try styled.read(arguments, environment, reached: &levels)
         } catch {
-            report(error)
+            ArgumentParser.report(error, in: levels)
             return error.exitCode
         }
 
         let given = parsed!
-        var levels = [self]
-        for name in given.command[1...] {
-            levels.append(levels.last!.command(named: name)!)
-        }
-
         var k = levels.count - 1
         while k >= 0 {
             if let body = levels[k].act {
                 do {
                     return try await body(given)
                 } catch {
+                    if let mistake = error as? ArgumentParseError {
+                        ArgumentParser.report(mistake, in: levels)
+                        return mistake.exitCode
+                    }
+
                     Console.writeErrorLine("error: " + error.description())
                     return 1
                 }
@@ -510,14 +528,22 @@ public struct ArgumentParser {
             k -= 1
         }
 
-        Console.write(ArgumentParser.help(of: levels, path: given.command, colors: styled.helpColors))
+        ArgumentParser.report(.HelpRequested(text: ArgumentParser.help(of: levels, colors: styled.helpColors)), in: levels)
         return 0
     }
 
     /// Whether an argument `@path` stands for the arguments in the file at
     /// the path, as .NET's response files: each line's words, split at
     /// spaces outside quotes, with lines that start with `#` left out. A
-    /// file may name another.
+    /// file may name another. An argument that starts with `@` itself is
+    /// written with two, `@@user` for `@user`, on the command line and in a
+    /// file; what follows `--` in either is taken as it is.
+    ///
+    /// ```sable
+    /// let run = ArgumentParser("run").responseFiles().argument("file").passThrough("arguments")
+    /// let parsed = try! run.parse(["@@main.sb", "--", "@user"])
+    /// assert(parsed.value("file") == "@main.sb" && parsed.values("arguments") == ["@user"])
+    /// ```
     public fn responseFiles(_ reads: Bool = true) -> ArgumentParser {
         var parser = self
         parser.readsResponseFiles = reads
@@ -527,8 +553,9 @@ public struct ArgumentParser {
     /// The arguments parsed, the program's own and its environment
     /// variables unless others are given. With `--help` or `--version`,
     /// what they give is written to the standard output and the program
-    /// ends with 0; with a mistake, the error, the usage and a pointer to
-    /// `--help` are written to the standard error and it ends with 2.
+    /// ends with 0; with a mistake, the error, the usage of the command it
+    /// was made in and a pointer to that command's `--help` are written to
+    /// the standard error and it ends with 2.
     ///
     /// ```sable
     /// let parsed = ArgumentParser("ssg").argument("site").parseOrExit(["blog"])
@@ -537,24 +564,31 @@ public struct ArgumentParser {
     public fn parseOrExit(_ arguments: String[] = Environment.arguments(), environment: [String: String] = Environment.variables()) -> ParsedArguments {
         var styled = self
         styled.helpColors = Console.colorSupport
+        var levels = [styled]
         do {
-            return try styled.parse(arguments, environment: environment)
+            return try styled.read(arguments, environment, reached: &levels)
         } catch {
-            report(error)
+            ArgumentParser.report(error, in: levels)
             Runtime.exit(error.exitCode)
         }
     }
 
-    // What a parse's error says, written where it goes.
-    fn report(_ error: ArgumentParseError) {
+    // What a parse's error says, written where it goes: a mistake with the
+    // usage of the last of the commands, which it was made in, and with what
+    // gives that one's help.
+    static fn report(_ error: ArgumentParseError, in levels: ArgumentParser[]) {
         if error.exitCode == 0 {
-            Console.write(error.description())
-        } else {
-            Console.writeErrorLine("error: " + error.description())
+            let text = error.description()
+            Console.write(text.hasSuffix("\n") ? text : text + "\n")
+            return
+        }
+
+        Console.writeErrorLine("error: " + error.description())
+        Console.writeErrorLine("")
+        Console.writeErrorLine(ArgumentParser.usage(of: levels))
+        if let help = ArgumentParser.helpSwitch(in: levels).written.first {
             Console.writeErrorLine("")
-            Console.writeErrorLine(usage())
-            Console.writeErrorLine("")
-            Console.writeErrorLine("For more information, try '--help'.")
+            Console.writeErrorLine("For more information, try '\(levels.map({ $0.name }).joined(separator: " ")) \(help)'.")
         }
     }
 

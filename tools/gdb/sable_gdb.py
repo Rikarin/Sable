@@ -59,7 +59,7 @@ import struct
 
 import gdb
 
-# How much of a string is read, at most.
+# How many of a string's characters are shown where gdb has no limit of its own ('set print elements').
 STRING_LIMIT = 1024
 
 # What a sane record has, at most: a type's name in bytes, its fields or
@@ -525,11 +525,11 @@ def _fields_text(value):
     for field in gdbtype.fields():
         if field.name is None or field.artificial or field.name.startswith("$"):
             continue
-        text = _describe(value[field])
-        parts.append(text if field.name.isdigit() else "%s: %s" % (field.name, text))
         if len(parts) == 8:
             parts.append("...")
             break
+        text = _describe(value[field])
+        parts.append(text if field.name.isdigit() else "%s: %s" % (field.name, text))
     return "(" + ", ".join(parts) + ")"
 
 
@@ -559,28 +559,42 @@ class _Printer(object):
 # String, Char, Type
 # ---------------------------------------------------------------------------
 
+def _string_limit():
+    """How many characters of a string gdb shows, as many as of C's ('set print elements'); None for all."""
+    try:
+        return gdb.parameter("print elements")
+    except (gdb.error, RuntimeError):
+        return STRING_LIMIT
+
+
 def string_text(value):
-    """The text of a String value, or None if it cannot be read."""
+    """The text of a String value, as much of it as gdb shows, and whether that is all; or None if it cannot be read."""
     address = _unsigned(value)
     if address == 0 or _metadata_name(address) != "String":
         return None
-    length = _word(address + 16)
-    data = _read(address + 32, min(length, STRING_LIMIT)) if length <= 1 << 32 else None
+    length, limit = _word(address + 16), _string_limit()
+    if length > 1 << 32:
+        return None
+    # A character has at most four bytes: those cut here are past the limit.
+    data = _read(address + 32, length if limit is None else min(length, 4 * limit))
     if data is None:
         return None
     text = data.decode("utf-8", "replace")
-    return text + ("..." if length > STRING_LIMIT else "")
+    shown = text[:limit]
+    return shown, len(data) == length and len(shown) == len(text)
 
 
 class StringPrinter(_Printer):
     def to_string(self):
-        text = string_text(self.value)
-        if text is None:
+        found = string_text(self.value)
+        if found is None:
             address = _unsigned(self.value)
             if address == 0:
                 return "<null>"
             return "<invalid string at 0x%x>" % address
-        return _quote(text)
+        text, whole = found
+        # The dots after the quotes are no text of the string's.
+        return _quote(text) + ("" if whole else "...")
 
 
 class SomePrinter(_Printer):

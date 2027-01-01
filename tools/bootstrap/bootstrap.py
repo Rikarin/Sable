@@ -109,6 +109,7 @@ Python's standard library only.
 import argparse
 import collections
 import hashlib
+import http.client
 import os
 import platform
 import shlex
@@ -179,13 +180,18 @@ def read_pin(pinned_in=PIN):
 
 
 def download(url, path):
+    """Downloads a file, tried again where it was refused or came cut short:
+    a read of a given size takes an early end for the whole."""
     request = urllib.request.Request(url, headers={"User-Agent": "sable-bootstrap"})
     for attempt in range(3):
         try:
             with urllib.request.urlopen(request, timeout=120) as response, open(path, "wb") as file:
                 shutil.copyfileobj(response, file, 1 << 20)
+                promised, came = response.headers.get("Content-Length"), file.tell()
+            if promised is not None and int(promised) != came:
+                raise OSError(f"the connection ended after {came} of {promised} bytes")
             return
-        except OSError as error:
+        except (OSError, http.client.HTTPException) as error:
             if getattr(error, "code", None) == 404 or attempt == 2:
                 fail(f"could not download {url}: {error}")
             time.sleep(5 * (attempt + 1))
@@ -237,10 +243,27 @@ def check_downloads(base, archive, temporary, expected, pinned_in):
     download(f"{base}/SHA256SUMS", os.path.join(temporary, "SHA256SUMS"))
     published = parse_sums(os.path.join(temporary, "SHA256SUMS")).get(archive)
     actual = sha256(os.path.join(temporary, archive))
+    if published is None:
+        fail(f"the release's SHA256SUMS does not list {archive}: not used")
     if published != expected:
         fail(f"the release's SHA256SUMS gives {archive} {published}, but {pinned_in} pins {expected}: the release changed; pin it again if that is meant")
     if actual != expected:
         fail(f"{archive} is {actual}, not the pinned {expected}: not used")
+
+
+def checked(path, marker, expected):
+    """Whether the file is there and its mark has the checksum pinned."""
+    if not os.path.isfile(path) or not os.path.isfile(marker):
+        return False
+    with open(marker, encoding="utf-8") as file:
+        return file.read().strip() == expected
+
+
+def mark(marker, expected):
+    """Writes the mark, whole or not at all."""
+    with open(marker + f".{os.getpid()}", "w", encoding="utf-8", newline="\n") as file:
+        file.write(expected + "\n")
+    os.replace(file.name, marker)
 
 
 def fetch(into, pinned_in=PIN):
@@ -254,11 +277,9 @@ def fetch(into, pinned_in=PIN):
     directory = os.path.join(into, name)
     sable = os.path.join(directory, "sable" + EXE)
     marker = os.path.join(directory, ".checked")
-    if os.path.isfile(sable) and os.path.isfile(marker):
-        with open(marker, encoding="utf-8") as file:
-            if file.read().strip() == expected:
-                say(f"sable {version} is already in {directory}")
-                return sable
+    if checked(sable, marker, expected):
+        say(f"sable {version} is already in {directory}")
+        return sable
 
     os.makedirs(into, exist_ok=True)
     base = f"https://github.com/{repository()}/releases/download/v{version}"
@@ -270,10 +291,18 @@ def fetch(into, pinned_in=PIN):
         unpack(os.path.join(temporary, archive), unpacked)
         if not os.path.isfile(os.path.join(unpacked, name, "sable" + EXE)):
             fail(f"{archive} has no {name}/sable{EXE} in it")
-        with open(os.path.join(unpacked, name, ".checked"), "w", encoding="utf-8", newline="\n") as file:
-            file.write(expected + "\n")
-        shutil.rmtree(directory, ignore_errors=True)
-        os.replace(os.path.join(unpacked, name), directory)
+        mark(os.path.join(unpacked, name, ".checked"), expected)
+        try:
+            # Another fetch may have put it there meanwhile, and its compiler run.
+            if not checked(sable, marker, expected):
+                if os.path.lexists(directory):
+                    os.replace(directory, os.path.join(temporary, "replaced"))
+                os.replace(os.path.join(unpacked, name), directory)
+        except OSError as error:
+            if not checked(sable, marker, expected):
+                if os.path.isdir(os.path.join(temporary, "replaced")) and not os.path.lexists(directory):
+                    os.replace(os.path.join(temporary, "replaced"), directory)
+                fail(f"could not replace {directory}, which a program may be using: {error}")
 
     say(f"sable {version} is in {directory}")
     return sable
@@ -348,11 +377,9 @@ def fetch_llvm(into=None, pinned_in=LLVM_PIN):
     into = os.path.abspath(into or llvm_default_into(version))
     library = os.path.join(into, llvm_library())
     marker = os.path.join(into, ".checked")
-    if os.path.isfile(library) and os.path.isfile(marker):
-        with open(marker, encoding="utf-8") as file:
-            if file.read().strip() == expected:
-                say(f"sable-llvm {version} is already in {into}")
-                return library
+    if checked(library, marker, expected):
+        say(f"sable-llvm {version} is already in {into}")
+        return library
 
     os.makedirs(into, exist_ok=True)
     base = f"https://github.com/{LLVM_REPOSITORY}/releases/download/v{version}"
@@ -361,9 +388,14 @@ def fetch_llvm(into=None, pinned_in=LLVM_PIN):
         check_downloads(base, archive, temporary, expected, pinned_in)
         unpacked = os.path.join(temporary, "unpacked")
         unpack(os.path.join(temporary, archive), unpacked)
-        install_llvm(os.path.join(unpacked, archive.removesuffix(".tar.xz")), into, archive)
-        with open(marker, "w", encoding="utf-8", newline="\n") as file:
-            file.write(expected + "\n")
+        # Another fetch may have put it there meanwhile, and a compiler have it open.
+        if not checked(library, marker, expected):
+            try:
+                install_llvm(os.path.join(unpacked, archive.removesuffix(".tar.xz")), into, archive)
+                mark(marker, expected)
+            except OSError as error:
+                if not checked(library, marker, expected):
+                    fail(f"could not replace {library}, which a program may be using: {error}")
 
     say(f"sable-llvm {version} is in {into}")
     return library
@@ -372,12 +404,23 @@ def fetch_llvm(into=None, pinned_in=LLVM_PIN):
 def install_llvm(unpacked, into, archive):
     """Moves what an unpacked archive's directory holds (the library and
     licenses/) into 'into', replacing those entries and nothing else there;
-    the check's marker is removed first, and written only once all is in."""
+    the library by one rename, so that there is one at each moment. The check's
+    marker is removed first, and written only once all is in; where the library
+    cannot be replaced, all is left as it was."""
     if not os.path.isfile(os.path.join(unpacked, llvm_library())):
         fail(f"{archive} has no {os.path.basename(unpacked)}/{llvm_library()} in it")
     marker = os.path.join(into, ".checked")
+    was = None
     if os.path.exists(marker):
+        with open(marker, encoding="utf-8") as file:
+            was = file.read().strip()
         os.remove(marker)
+    try:
+        os.replace(os.path.join(unpacked, llvm_library()), os.path.join(into, llvm_library()))
+    except OSError:
+        if was is not None:
+            mark(marker, was)
+        raise
     for name in sorted(os.listdir(unpacked)):
         target = os.path.join(into, name)
         if os.path.isdir(target) and not os.path.islink(target):

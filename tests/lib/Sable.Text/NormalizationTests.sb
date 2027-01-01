@@ -146,3 +146,118 @@ fn aStarterThatDecomposesToMarksIsPutWithThoseBeforeIt() {
     expect("a\u{301}\u{FF9E}".normalized(.NFKD) == "a\u{3099}\u{301}")
     expect("a\u{301}\u{FF9E}".normalized(.NFD) == "a\u{301}\u{FF9E}")
 }
+
+/// The text in NFD or NFC as the standard defines them, a scalar at a time.
+fn normalizedByDefinition(_ text: String, composed: Bool) -> String {
+    var scalars: Char[] = []
+    for scalar in text {
+        for part in scalar.canonicalDecomposition {
+            var at = scalars.count
+            let partClass = part.canonicalCombiningClass
+            while partClass != 0 && at > 0 && scalars[at - 1].canonicalCombiningClass > partClass {
+                at -= 1
+            }
+
+            scalars.insert(part, at: at)
+        }
+    }
+
+    if !composed {
+        return scalars.map { String.fromChar($0) }.joined()
+    }
+
+    var made: Char[] = []
+    var starter = -1
+    for scalar in scalars {
+        let scalarClass = scalar.canonicalCombiningClass
+        let last = made.isEmpty ? 0 : made[made.count - 1].canonicalCombiningClass
+        let blocked = starter != made.count - 1 && (last == 0 || last >= scalarClass)
+        if starter >= 0 && !blocked {
+            if let whole = made[starter].composed(with: scalar) {
+                made[starter] = whole
+                continue
+            }
+        }
+
+        if scalarClass == 0 {
+            starter = made.count
+        }
+
+        made.append(scalar)
+    }
+
+    return made.map { String.fromChar($0) }.joined()
+}
+
+/// Scalars that compose, decompose, or are put in order, of several scripts.
+let normalizationPieces: Gen<String> = .element(of: [
+    "a", "e", "q", "plain text", "é", "ế", "ê", "\u{301}", "\u{302}", "\u{323}", "\u{327}", "\u{345}", "\u{1100}", "\u{1112}", "\u{1161}", "\u{1175}",
+    "\u{11A7}", "\u{11A8}", "\u{11C2}", "\u{11C3}", "가", "각", "한", "힣", "\u{F73}", "\u{F71}", "\u{344}", "\u{212B}", "\u{2126}", "\u{1FAF}", "\u{3B1}",
+    "\u{915}\u{93C}", "\u{958}", "\u{9C7}", "\u{9BE}", "\u{FB01}", "\u{FF9E}", "\u{FDFA}", "ｶ", "\u{1D15E}", "\u{1D165}", "\u{200D}", "😀", "日", "\u{FA1C}", "\u{2FA1D}",
+] as String[])
+
+// #4747, #4748.
+@test
+fn textsNormalizeAsTheStandardDefines() {
+    forAll(normalizationPieces.array(count: 0...9).map { $0.joined() }, cases: 1500) { text in
+        expect(text.normalized(.NFD) == normalizedByDefinition(text, composed: false))
+        expect(text.normalized(.NFC) == normalizedByDefinition(text, composed: true))
+        for form in [NormalizationForm.NFC, .NFD, .NFKC, .NFKD] {
+            let made = text.normalized(form)
+            expect(text.isNormalized(form) == (made == text), "\(text:?)")
+            expect(made.isNormalized(form) && made.normalized(form) == made, "\(text:?)")
+            let around = "é" + text + "\u{301}"
+            let piece = around[String.Index(utf8Offset: 2)..<String.Index(utf8Offset: 2 + text.utf8Count)]
+            expect(piece.normalized(form) == made && piece.isNormalized(form) == (made == text))
+        }
+    }
+}
+
+@test
+fn everyScalarIsNormalizedAsTheStandardDefines() {
+    var wrong = 0
+    for code in 0xA0..<0x30000 {
+        guard let scalar = Char.fromCodePoint(code) else {
+            continue
+        }
+
+        let text = String.fromChar(scalar)
+        let apart = text.normalized(.NFD)
+        let together = text.normalized(.NFC)
+        if (code < 0x3400 || scalar.hasCanonicalDecomposition)
+            && (apart != normalizedByDefinition(text, composed: false) || together != normalizedByDefinition(text, composed: true)) {
+            wrong += 1
+        }
+
+        if text.isNormalized(.NFD) != (apart == text) || text.isNormalized(.NFC) != (together == text)
+            || text.isNormalized(.NFKD) != (text.normalized(.NFKD) == text) || text.isNormalized(.NFKC) != (text.normalized(.NFKC) == text) {
+            wrong += 1
+        }
+    }
+
+    expect(wrong == 0)
+}
+
+@test
+fn normalizingAllocatesNoMoreForALongerText() {
+    for line in ["한국어 문장은 이렇게 쓴다 ", "tiếng Việt có nhiều dấu ", "a\u{301}\u{323}ｶﾞ ﬁ"] {
+        for form in [NormalizationForm.NFC, .NFD, .NFKC, .NFKD] {
+            let text = line.repeated(100)
+            let apart = text.normalized(.NFD)
+            var same = true
+            let made = allocations(during: {
+                same = text.normalized(form) == apart.normalized(form)
+            })
+            expect(made <= 10 && same, "\(made)")
+        }
+    }
+
+    let long = "déjà vu, café crème ".repeated(5000)
+    let apart = long.normalized(.NFD)
+    var right = false
+    assertNoAllocations {
+        right = !long.isNormalized(.NFD) && !long.isNormalized(.NFKD) && long.isNormalized(.NFC) && apart.isNormalized(.NFD) && apart.isNormalized(.NFKD)
+    }
+
+    expect(right)
+}

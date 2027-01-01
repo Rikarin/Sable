@@ -369,15 +369,19 @@ def wycheproof(data):
 
 
 def main():
-    if len(sys.argv) < 3 or sys.argv[1] not in ("fetch", "write", "wycheproof"):
-        sys.exit(__doc__)
-    data = pathlib.Path(sys.argv[2])
-    if sys.argv[1] == "fetch":
-        fetch(data)
+    arguments = common.parser(__doc__)
+    arguments.add_argument("what", choices=["fetch", "write", "wycheproof"])
+    arguments.add_argument("data", type=pathlib.Path)
+    arguments.add_argument("--check", action="store_true", help="of write: write nothing, and fail where a file differs")
+    options = arguments.parse_args()
+    if options.check and options.what != "write":
+        arguments.error("--check is write's")
+    if options.what == "fetch":
+        fetch(options.data)
         return 0
-    if sys.argv[1] == "wycheproof":
-        return wycheproof(data)
-    return write(data, "--check" in sys.argv[3:])
+    if options.what == "wycheproof":
+        return wycheproof(options.data)
+    return write(options.data, options.check)
 
 
 if __name__ == "__main__":

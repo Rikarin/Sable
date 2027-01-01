@@ -664,7 +664,7 @@ fn sweepOf(_ glyph: Int) -> ConicGradient {
     return require(none as ConicGradient?, "no sweep in glyph \(glyph)")
 }
 
-@test(arguments: [(12, 0, 360), (13, 60, 300), (14, 0, 90), (15, 0, 90), (16, 45, 90), (18, 247.5, 292.5), (194, 67, 68)] as (Int, F32, F32)[])
+@test(arguments: [(12, 0, 360), (13, 60, 300), (14, 0, 90), (15, 0, 90), (16, 45, 90), (18, 247.5, 292.5), (193, 67, 68)] as (Int, F32, F32)[])
 fn aSweepsAnglesAreHalfTurnsLessOne(_ glyph: Int, _ from: F32, _ to: F32) {
     let gradient = sweepOf(glyph)
     expect(gradient.startAngle == 0 && (gradient.endAngle - 2 * F32.pi).abs() < 0.0001)
@@ -678,8 +678,10 @@ fn aSweepsAnglesAreHalfTurnsLessOne(_ glyph: Int, _ from: F32, _ to: F32) {
 /// (180 degrees of a half turn on, in 16384ths) repeated or else reflected,
 /// of a color line of the stops (their offsets, in 16384ths, and their
 /// alphas alike). A linear one is from (0, 0) to the first of the points,
-/// and turned by the second.
-fn sharedLine(_ stops: (Int, Int)[], layers: Int, sweep: (Int, Int)? = none, repeated: Bool = true, points: (Int[], Int[]) = ([1000, 0], [0, 1000])) -> Font {
+/// and turned by the second. `radial` are the radii of a radial one about
+/// (0, 0) in place of it, and `extend` is the number of the line's extend
+/// mode, where it is given.
+fn sharedLine(_ stops: (Int, Int)[], layers: Int, sweep: (Int, Int)? = none, repeated: Bool = true, points: (Int[], Int[]) = ([1000, 0], [0, 1000]), radial: (Int, Int)? = none, extend: Int? = none) -> Font {
     // The header, the base glyphs, their paint, and the layers' offsets.
     var colr = U8[](repeating: 0, count: 34 + 10 + 6 + 4 + 4 * layers)
     put16(&colr, 0, 1)
@@ -703,10 +705,18 @@ fn sharedLine(_ stops: (Int, Int)[], layers: Int, sweep: (Int, Int)? = none, rep
         put16(&paint, 8, from & 0xFFFF)
         put16(&paint, 10, to & 0xFFFF)
         paint[20] = repeated ? 1 : 2
+    } else if let (inner, outer) = radial {
+        paint[0] = 6
+        put16(&paint, 8, inner)
+        put16(&paint, 14, outer)
     } else {
         for (k, v) in [points.0, points.1].joined().enumerated() {
             put16(&paint, 8 + 2 * k, v & 0xFFFF)
         }
+    }
+
+    if let extend {
+        paint[20] = U8(extend)
     }
 
     put16(&paint, 21, stops.count)
@@ -923,4 +933,78 @@ fn nothingIsDrawnAtASizeThatIsNotAboveZero(_ name: String, _ size: F32) {
 
     canvas.drawText("A\u{270D}", at: PointF(x: 8, y: 8), font: font, size: size, color: .black)
     expect(canvas.image == Canvas(width: 16, height: 16).image)
+}
+
+/// The paint glyph 1 of the font is filled with.
+fn fillOf(_ font: Font) -> Paint {
+    for p in flattened(paintOf(font, 1)) {
+        if case .Fill(let paint) = p {
+            return paint
+        }
+    }
+
+    return require(none as Paint?, "no fill")
+}
+
+/// The alpha of the paint at a point of the kind of gradient: a distance
+/// along a linear one or from the center of a radial one, or an angle in
+/// degrees of a sweep.
+fn alphaOf(_ paint: Paint, _ at: F32) -> F32 {
+    return match paint {
+        case .Solid(let color) => color.a
+        case .Linear(let g)    => g.color(at: PointF(x: at, y: 70)).a
+        case .Radial(let g)    => g.color(at: PointF(x: 0, y: at)).a
+        case .Conic(let g)     => alphaAt(g, at)
+        case _                 => -1
+    }
+}
+
+/// A font of one gradient of the kind, whose offset 0.5 is at 500 along it
+/// or from its center, or at 90 degrees.
+fn lineOf(_ kind: String, _ stops: (Int, Int)[], _ extend: Int) -> Font {
+    return match kind {
+        case "linear" => sharedLine(stops, layers: 1, extend: extend)
+        case "radial" => sharedLine(stops, layers: 1, radial: (0, 1000), extend: extend)
+        case "sweep"  => sharedLine(stops, layers: 1, sweep: (-16384, 0), extend: extend)
+        case _        => sharedLine(stops, layers: 1, sweep: (0, -16384), extend: extend)
+    }
+}
+
+@test(arguments: ["linear", "radial", "sweep", "sweep back"], [0, 1, 2])
+fn stopsAtOneOffsetAreTwoColorsPaddedAndNothingRepeated(_ kind: String, _ extend: Int) {
+    // The first of the font's stops there before it and the last from it on;
+    // the one between has no effect.
+    let paint = fillOf(lineOf(kind, [(8192, 4096), (8192, 16384), (8192, 12288)], extend))
+    let isSweep = kind.hasPrefix("sweep")
+    let (before, after) = kind == "sweep back" ? (F32(91), F32(89)) : (isSweep ? (F32(89), F32(91)) : (F32(499), F32(501)))
+    expect(alphaOf(paint, before) == (extend == 0 ? 0.25 : 0), "\(paint)")
+    expect(alphaOf(paint, after) == (extend == 0 ? 0.75 : 0), "\(paint)")
+    if !isSweep {
+        expect(alphaOf(paint, 500) == (extend == 0 ? 0.75 : 0), "\(paint)")
+    }
+}
+
+@test(arguments: ["linear", "radial", "sweep"], [0, 1, 2])
+fn aLineOfOneStopIsItsColorAndOfNoneNothing(_ kind: String, _ extend: Int) {
+    let one = fillOf(lineOf(kind, [(8192, 8192)], extend))
+    let empty = fillOf(lineOf(kind, [], extend))
+    for at in [1, 120, 359, 500, 2000] as F32[] {
+        expect(alphaOf(one, at) == 0.5 && alphaOf(empty, at) == 0)
+    }
+}
+
+@test(arguments: [0, 1, 2])
+fn aRadialGradientBetweenOneCirclePaintsNothing(_ extend: Int) {
+    let font = sharedLine([(0, 16384), (16384, 16384)], layers: 1, radial: (500, 500), extend: extend)
+    expect(fillOf(font) == .Solid(.transparent))
+}
+
+@test(arguments: [0, 1, 2])
+fn aSweepOfNoAnglePaintsOnlyPadded(_ extend: Int) {
+    // From 90 degrees to 90.
+    for stops in [[(0, 4096), (16384, 12288)], [(0, 4096)]] {
+        let paint = fillOf(sharedLine(stops, layers: 1, sweep: (-8192, -8192), extend: extend))
+        expect(alphaOf(paint, 45) == (extend == 0 ? 0.25 : 0))
+        expect(alphaOf(paint, 135) == (extend == 0 ? (stops.count == 1 ? 0.25 : 0.75) : 0))
+    }
 }

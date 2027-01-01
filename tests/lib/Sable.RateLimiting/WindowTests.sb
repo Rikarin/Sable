@@ -151,7 +151,7 @@ fn aSlidingWindowsQueueMayTakeMoreThanAWindow() async {
     expect(limiter.idleDuration == none)
     let waiting = Task.spawn { try! await limiter.acquire(permits: 2).isAcquired }
     await Task.settle()
-    assertEqual(limiter.tryAcquire(permits: 2).retryAfter, .seconds(4))
+    assertEqual(limiter.tryAcquire(permits: 2).retryAfter, .seconds(8))
     expect(limiter.tryAcquire(permits: 0).isAcquired == false)
     await clock.advance(by: .seconds(4))
     expect(await waiting.value)
@@ -219,4 +219,105 @@ fn aGrantWithNothingToGiveBackMakesNothing() async {
     let (first, second) = (limiter.tryAcquire(), limiter.tryAcquire())
     first.release()
     expect(second.isAcquired && limiter.statistics.availablePermits == 1)
+}
+
+// Each time limiter of one permit in ten seconds.
+fn tenSecondLimiters<C: Clock>(_ clock: C, queueLimit: Int = 0) -> (any RateLimiter)[] {
+    return [
+        FixedWindowRateLimiter(permitLimit: 1, window: .seconds(10), queueLimit: queueLimit, clock: clock),
+        SlidingWindowRateLimiter(permitLimit: 1, window: .seconds(10), segmentsPerWindow: 5, queueLimit: queueLimit, clock: clock),
+        TokenBucketRateLimiter(tokenLimit: 1, tokensPerPeriod: 1, replenishmentPeriod: .seconds(10), queueLimit: queueLimit, clock: clock),
+    ]
+}
+
+// #5873
+@test
+fn zeroPermitsRefusedSayWhenOneIsFree() async {
+    let clock = TestClock()
+    let limiters = tenSecondLimiters(clock)
+    await clock.advance(by: .seconds(23))
+    for (limiter, left) in zip(limiters, [7, 9, 7]) {
+        expect(limiter.tryAcquire().isAcquired)
+        assertEqual(limiter.tryAcquire().retryAfter, .seconds(left))
+        assertEqual(limiter.tryAcquire(permits: 0).retryAfter, .seconds(left))
+    }
+}
+
+// #5874: a take, a refusal and a refill, and another.
+@test
+fn aWindowHasRoomForEveryInt() async {
+    let clock = TestClock()
+    let limiters: (any RateLimiter)[] = [
+        FixedWindowRateLimiter(permitLimit: .max, window: .seconds(10), queueLimit: .max, clock: clock),
+        SlidingWindowRateLimiter(permitLimit: .max, window: .seconds(10), segmentsPerWindow: 2, queueLimit: .max, clock: clock),
+    ]
+    for limiter in limiters {
+        expect(limiter.tryAcquire(permits: .max).isAcquired)
+        assertEqual(limiter.tryAcquire().retryAfter, .seconds(10))
+        assertEqual(limiter.tryAcquire(permits: .max).retryAfter, .seconds(10))
+        let waiting = Task.spawn { try! await limiter.acquire(permits: .max).isAcquired }
+        await Task.settle()
+        expect(limiter.tryAcquire(permits: .max).retryAfter != none)
+        // The queue is full.
+        expect(!(try! await limiter.acquire()).isAcquired)
+        await clock.advance(by: .seconds(10))
+        expect(await waiting.value)
+        await clock.advance(by: .seconds(10))
+        expect(limiter.tryAcquire(permits: .max).isAcquired)
+    }
+}
+
+// #5875
+@test
+fn aSlidingWindowSaysHowManyWindowsAQueueTakes() async {
+    let clock = TestClock()
+    for limiter in tenSecondLimiters(clock, queueLimit: 3) {
+        expect(limiter.tryAcquire().isAcquired)
+        var waiting: Task<Bool>[] = []
+        for _ in 0..<3 {
+            waiting.append(Task.spawn { try! await limiter.acquire().isAcquired })
+        }
+
+        await Task.settle()
+        for left in [40, 30, 20, 10] {
+            assertEqual(limiter.tryAcquire().retryAfter, .seconds(left))
+            await clock.advance(by: .seconds(10))
+        }
+
+        expect(limiter.tryAcquire().isAcquired)
+        for each in waiting {
+            expect(await each.value)
+        }
+
+        await clock.advance(by: .seconds(10))
+    }
+}
+
+// What each segment frees comes again a window later.
+@test
+fn aSlidingWindowsQueueTakesWhatEachSegmentFrees() async {
+    let clock = TestClock()
+    let limiter = SlidingWindowRateLimiter(permitLimit: 3, window: .seconds(30), segmentsPerWindow: 3, queueLimit: 4, clock: clock)
+    expect(limiter.tryAcquire(permits: 1).isAcquired)
+    await clock.advance(by: .seconds(10))
+    expect(limiter.tryAcquire(permits: 2).isAcquired)
+    var waiting: Task<Bool>[] = []
+    for _ in 0..<4 {
+        waiting.append(Task.spawn { try! await limiter.acquire().isAcquired })
+    }
+
+    await Task.settle()
+    // One at 30s, two at 40s, one at 60s, two at 70s.
+    assertEqual(limiter.tryAcquire(permits: 1).retryAfter, .seconds(60))
+    assertEqual(limiter.tryAcquire(permits: 3).retryAfter, .seconds(80))
+    for (at, granted) in [(20, 1), (10, 3), (20, 4)] {
+        await clock.advance(by: .seconds(at))
+        assertEqual(limiter.statistics.successfulLeases, 2 + granted)
+    }
+
+    await clock.advance(by: .seconds(10))
+    expect(limiter.tryAcquire(permits: 1).isAcquired)
+    for each in waiting {
+        expect(await each.value)
+    }
 }

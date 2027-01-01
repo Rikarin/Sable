@@ -526,6 +526,10 @@ static int copied_frames(StoppedThread *stopped, void **frames, int capacity) {
     return count;
 }
 
+static uintptr_t own_thread(void) {
+    return GetCurrentThreadId();
+}
+
 // The threads that serve a tool: the endpoint's, and what a trace starts.
 static LONG tool_threads[4];
 
@@ -552,7 +556,7 @@ static bool is_tool_thread(DWORD thread) {
 // One caller at a time: a trace's thread and the one that answers "threads"
 // may both be here, and each stop the other in the same moment, with nobody
 // left to let either go on.
-static void each_thread_frames(void (*told)(void **frames, int count, bool waits)) {
+static void each_thread_frames(void (*told)(void **frames, int count, bool waits, uintptr_t thread)) {
     static SRWLOCK stopping = SRWLOCK_INIT;
     HANDLE threads = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (threads == INVALID_HANDLE_VALUE) {
@@ -579,7 +583,7 @@ static void each_thread_frames(void (*told)(void **frames, int count, bool waits
             int count = copy_stopped(thread, stopped) ? copied_frames(stopped, frames, BACKTRACE_DEPTH) : 0;
             CloseHandle(thread);
             if (count > 0) {
-                told(frames, count, is_tool_thread(entry.th32ThreadID));
+                told(frames, count, is_tool_thread(entry.th32ThreadID), entry.th32ThreadID);
             }
         }
     }
@@ -1081,7 +1085,7 @@ static int thread_priority(void) {
 
 // A processor's number is its group's times 64 and its own in the group. A
 // thread is bound within one group: a set across several is refused.
-static bool thread_set_affinity(const int32_t *processors, int32_t count) {
+static bool bind_thread(HANDLE thread, const int32_t *processors, int32_t count) {
     if (count <= 0) {
         return false;
     }
@@ -1097,7 +1101,30 @@ static bool thread_set_affinity(const int32_t *processors, int32_t count) {
         affinity.Mask |= (KAFFINITY)1 << (processors[i] % 64);
     }
 
-    return SetThreadGroupAffinity(GetCurrentThread(), &affinity, NULL) != 0;
+    return SetThreadGroupAffinity(thread, &affinity, NULL) != 0;
+}
+
+static bool thread_set_affinity(const int32_t *processors, int32_t count) {
+    return bind_thread(GetCurrentThread(), processors, count);
+}
+
+static DWORD WINAPI thread_of_nothing(void *argument) {
+    (void)argument;
+    return 0;
+}
+
+// Asked of a thread made for it: the calling one, bound and then put back,
+// would be left in one group where the system lets it run in all.
+static bool thread_affinity_possible(const int32_t *processors, int32_t count) {
+    HANDLE thread = CreateThread(NULL, 65536, thread_of_nothing, NULL, CREATE_SUSPENDED | STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (thread == NULL) {
+        return false;
+    }
+
+    bool bound = bind_thread(thread, processors, count);
+    ResumeThread(thread);
+    CloseHandle(thread);
+    return bound;
 }
 
 static int32_t thread_affinity(int32_t **processors) {

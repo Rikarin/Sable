@@ -288,3 +288,69 @@ fn aCallOfBeforeTheBreakIsNotCountedAfterIt() async {
     _ = await slow.value
     assertEqual(control.state, .Closed)
 }
+
+// #5973
+@test
+fn aControlLetsGoOfABreakerWhosePipelineIsGone() async {
+    let clock = TestClock()
+    let control = CircuitBreakerControl()
+    let options = CircuitBreakerOptions<Int>(failureRatio: 0.5, minimumThroughput: 2, breakDuration: .hours(1), control: control)
+    let other = ResiliencePipelineBuilder<Int>(clock: clock).addCircuitBreaker(options)
+    do {
+        let pipeline = ResiliencePipelineBuilder<Int>(clock: clock).addCircuitBreaker(options).build()
+        for _ in 0..<2 {
+            _ = await fail(pipeline)
+        }
+
+        assertEqual(control.state, .Open)
+    }
+
+    assertEqual(control.state, .Closed)
+    let first = other.build()
+    var second = other.build()
+    for _ in 0..<2 {
+        _ = await fail(second)
+    }
+
+    // The first of those still there.
+    assertEqual(control.state, .Closed)
+    second = other.build()
+    for _ in 0..<2 {
+        _ = await fail(first)
+    }
+
+    assertEqual(control.state, .Open)
+    expect(await succeed(second).isSuccess)
+}
+
+// #5975: a number set after 'init' is looked at as the builder is given it.
+fn buildBreaker(_ change: (inout CircuitBreakerOptions<Int>) -> Void) {
+    var options = CircuitBreakerOptions<Int>()
+    change(&options)
+    ResiliencePipelineBuilder<Int>().addCircuitBreaker(options)
+}
+
+@test(traps: "a failure ratio of -1")
+fn aFailureRatioSetBelowZeroTraps() {
+    buildBreaker { $0.failureRatio = -1.0 }
+}
+
+@test(traps: "a minimum throughput of 0")
+fn aMinimumThroughputSetToNoneTraps() {
+    buildBreaker { $0.minimumThroughput = 0 }
+}
+
+@test(traps: "a sampling duration of 0s and a break of 5s")
+fn aSamplingDurationSetToNoneTraps() {
+    buildBreaker { $0.samplingDuration = .zero }
+}
+
+@test(traps: "a sampling duration of 30s and a break of -1s")
+fn aBreakSetBelowZeroTraps() {
+    buildBreaker { $0.breakDuration = .seconds(-1) }
+}
+
+@test(traps: "a failure ratio of 2")
+fn aFailureRatioAboveOneTraps() {
+    _ = CircuitBreakerOptions<Int>(failureRatio: 2.0)
+}

@@ -2,6 +2,7 @@
 them (to be folded into tools/shaping-tables.py)."""
 
 import os
+import ucd
 from indic import ranged
 
 # The machine's categories (HarfBuzz's exports).
@@ -81,39 +82,33 @@ def use_kind(u, isc, di, gc, jt):
     return found[0]
 
 
-def use_properties(ucd):
+def use_properties(directory):
     """{code point: USE category} for those not O."""
-    isc = ranged(os.path.join(ucd, "IndicSyllabicCategory.txt"))
-    ipc = ranged(os.path.join(ucd, "IndicPositionalCategory.txt"))
-    for u, v in ranged(os.path.join(ucd, "IndicSyllabicCategory-Additional.txt")).items():
+    isc = ranged(os.path.join(directory, "IndicSyllabicCategory.txt"))
+    ipc = ranged(os.path.join(directory, "IndicPositionalCategory.txt"))
+    for u, v in ranged(os.path.join(directory, "IndicSyllabicCategory-Additional.txt")).items():
         isc[u] = "Syllable_Modifier" if v == "Consonant_Final_Modifier" else v
-    for u, v in ranged(os.path.join(ucd, "IndicPositionalCategory-Additional.txt")).items():
+    for u, v in ranged(os.path.join(directory, "IndicPositionalCategory-Additional.txt")).items():
         ipc[u] = "Not_Applicable" if v == "NA" else v
     joining = {}
-    with open(os.path.join(ucd, "ArabicShaping.txt"), encoding="utf-8") as f:
-        for line in f:
-            fields = [x.strip() for x in line.split("#", 1)[0].split(";")]
-            if len(fields) > 2:
-                joining[int(fields[0], 16)] = fields[2]
+    for fields in ucd.data_lines(os.path.join(directory, "ArabicShaping.txt")):
+        if len(fields) > 2:
+            joining[int(fields[0], 16)] = fields[2]
     ignorable = set()
-    with open(os.path.join(ucd, "DerivedCoreProperties.txt"), encoding="utf-8") as f:
-        for line in f:
-            fields = [x.strip() for x in line.split("#", 1)[0].split(";")]
-            if len(fields) > 1 and fields[1] == "Default_Ignorable_Code_Point":
-                first, _, last = fields[0].partition("..")
-                ignorable.update(range(int(first, 16), int(last or first, 16) + 1))
-    scripts = ranged(os.path.join(ucd, "Scripts.txt"))
+    for fields in ucd.data_lines(os.path.join(directory, "DerivedCoreProperties.txt")):
+        if len(fields) > 1 and fields[1] == "Default_Ignorable_Code_Point":
+            first, _, last = fields[0].partition("..")
+            ignorable.update(range(int(first, 16), int(last or first, 16) + 1))
+    scripts = ranged(os.path.join(directory, "Scripts.txt"))
     general = {}
     first = None
-    with open(os.path.join(ucd, "UnicodeData.txt"), encoding="utf-8") as f:
-        for line in f:
-            fields = line.split(";")
-            code = int(fields[0], 16)
-            if fields[1].endswith(", First>"):
-                first = code
-                continue
-            for c in range(first if fields[1].endswith(", Last>") else code, code + 1):
-                general[c] = fields[2]
+    for fields in ucd.data_lines(os.path.join(directory, "UnicodeData.txt")):
+        code = int(fields[0], 16)
+        if fields[1].endswith(", First>"):
+            first = code
+            continue
+        for c in range(first if fields[1].endswith(", Last>") else code, code + 1):
+            general[c] = fields[2]
     out = {}
     for u in set(isc) | set(ipc) | set(joining) | ignorable:
         if scripts.get(u, "Unknown") in DISABLED:

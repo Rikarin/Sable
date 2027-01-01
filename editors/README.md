@@ -44,7 +44,8 @@ escapes. The parser is generated, and not checked in: `tree-sitter generate`.
 The tests check the grammar as data — every rule it names exists, it has every
 keyword the VS Code grammar highlights, the highlight queries name only its
 nodes, fields and tokens — and, where `tree-sitter` is installed, generate the
-parser and read `tests/corpus` and `test/constructs.sb` with it, without an
+parser, run its own tests (`tree-sitter-sable/test/corpus`, each a text and its
+tree) and read `tests/corpus` and `test/constructs.sb` with it, without an
 error node; CI has no `tree-sitter`, so run them where it is after a change to
 the grammar. It follows the syntax as it now is: generators
 (`yield`), `for try`, `unsafe fn`, `throws(E)` and `rethrows(E)` on functions and function types, `async let`,

@@ -133,19 +133,36 @@ static void print_waiting_tasks(void) {
     tasks_let_go(kept, count);
 }
 
+// Whether the frame's function has no name and is in the image that the
+// program's code is in, the runtime's own.
+static bool nameless_in_program(const void *frame, const FramePlace *place) {
+#if defined(__wasi__)
+    (void)frame;
+    (void)place;
+    return false;
+#else
+    const void *at = (const char *)frame - 1;
+    return place->function[0] == '\0' && image_of(at) != NULL && image_of(at) == image_of((const void *)(uintptr_t)print_task);
+#endif
+}
+
 // A thread's frames, the innermost first, if it is in the program's code: the
 // pool's own threads, waiting for work, are counted and not shown. An
-// optimized program on Windows has no names for its own functions, so the
-// thread 'main' is on is told by 'main', which always has one (#3390).
+// optimized program on Windows, and one whose symbols are stripped, has no
+// names for its own functions: a thread is in them there if it is in any of
+// the program's image, and does not wait for work (#2024); one the runtime
+// waits for a child or a name's address on is shown too.
 static int watchdog_shown, watchdog_idle;
 
-static void print_thread_frames(void **frames, int count, bool waits) {
+static void print_thread_frames(void **frames, int count, bool waits, uintptr_t thread) {
     (void)waits;
     static char lines[BACKTRACE_DEPTH][600];
+    static FramePlace place;
+    bool rests = thread_is_resting(thread);
     bool program = false;
     for (int i = 0; i < count; i++) {
-        name_frame(frames[i], lines[i], sizeof lines[i]);
-        program = program || strncmp(lines[i], "sable.", 6) == 0 || strncmp(lines[i], "main ", 5) == 0;
+        name_frame_placed(frames[i], lines[i], sizeof lines[i], &place);
+        program = program || strncmp(lines[i], "sable.", 6) == 0 || strncmp(lines[i], "main ", 5) == 0 || (!rests && nameless_in_program(frames[i], &place));
     }
 
     if (!program) {

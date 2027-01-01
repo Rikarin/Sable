@@ -13,7 +13,9 @@ import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
+sys.path.insert(0, str(HERE))
 import common
+import fetch
 
 tally = common.Tally()
 asked = []
@@ -37,11 +39,11 @@ def size(parameter_set):
 
 
 def acvp_ml_kem(data):
-    for group in data.get("ML-KEM-keyGen-FIPS203", {}).get("testGroups", []):
+    for group in data["ML-KEM-keyGen-FIPS203"]["testGroups"]:
         set = size(group["parameterSet"])
         for test in group["tests"]:
             ask("ACVP ML-KEM keyGen", f"mlkem keygen {set} {word(test['d'] + test['z'])}", equals(test["ek"] + " " + test["dk"]), f"{group['parameterSet']} {test['tcId']}")
-    for group in data.get("ML-KEM-encapDecap-FIPS203", {}).get("testGroups", []):
+    for group in data["ML-KEM-encapDecap-FIPS203"]["testGroups"]:
         set, function = size(group["parameterSet"]), group["function"]
         for test in group["tests"]:
             describe = f"{group['parameterSet']} {test['tcId']}: {test.get('reason', '')}"
@@ -89,12 +91,12 @@ def signature_kind(group):
 
 
 def acvp_ml_dsa(data):
-    for group in data.get("ML-DSA-keyGen-FIPS204", {}).get("testGroups", []):
+    for group in data["ML-DSA-keyGen-FIPS204"]["testGroups"]:
         set = size(group["parameterSet"])
         for test in group["tests"]:
             ask("ACVP ML-DSA keyGen", f"mldsa keygen {set} {word(test['seed'])}", equals(test["pk"] + " " + test["sk"]), f"{group['parameterSet']} {test['tcId']}")
     for mode in ("sigGen", "sigVer"):
-        for group in data.get(f"ML-DSA-{mode}-FIPS204", {}).get("testGroups", []):
+        for group in data[f"ML-DSA-{mode}-FIPS204"]["testGroups"]:
             set, kind = size(group["parameterSet"]), signature_kind(group)
             part = f"ACVP ML-DSA {mode} {kind}"
             for test in group["tests"]:
@@ -132,12 +134,12 @@ def wycheproof_ml_dsa(file, data):
 
 
 def acvp_slh_dsa(data):
-    for group in data.get("SLH-DSA-keyGen-FIPS205", {}).get("testGroups", []):
+    for group in data["SLH-DSA-keyGen-FIPS205"]["testGroups"]:
         set = group["parameterSet"].removeprefix("SLH-DSA-")
         for test in group["tests"]:
             ask("ACVP SLH-DSA keyGen", f"slhdsa keygen {set} {word(test['skSeed'])} {word(test['skPrf'])} {word(test['pkSeed'])}", equals(test["pk"] + " " + test["sk"]), f"{group['parameterSet']} {test['tcId']}")
     for mode in ("sigGen", "sigVer"):
-        for group in data.get(f"SLH-DSA-{mode}-FIPS205", {}).get("testGroups", []):
+        for group in data[f"SLH-DSA-{mode}-FIPS205"]["testGroups"]:
             set, kind = group["parameterSet"].removeprefix("SLH-DSA-"), signature_kind(group)
             part = f"ACVP SLH-DSA {mode} {kind}"
             for test in group["tests"]:
@@ -169,6 +171,8 @@ def main():
     only = arguments.only.split(",")
     if unknown := set(only) - {"mlkem", "mldsa", "slhdsa"}:
         parser.error(f"--only: no algorithm '{min(unknown)}'")
+    prefixes = tuple({"mlkem": ("acvp/ML-KEM-", "wycheproof/mlkem_"), "mldsa": ("acvp/ML-DSA-", "wycheproof/mldsa_"), "slhdsa": ("acvp/SLH-DSA-",)}[name] for name in only)
+    common.require(arguments.data / f"{name}.json" for name in fetch.FILES if name.startswith(sum(prefixes, ())))
     acvp = {file.stem: json.loads(file.read_text(encoding="utf-8")) for file in sorted((arguments.data / "acvp").glob("*.json"))}
     if "mlkem" in only:
         tally.suites(asked, {
@@ -188,4 +192,5 @@ def main():
     tally.finish()
 
 
-main()
+if __name__ == "__main__":
+    main()

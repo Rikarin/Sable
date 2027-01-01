@@ -204,3 +204,124 @@ fn theLimiterIsIdleSinceItsLastPermitCameBack() async {
     await clock.advance(by: .seconds(2))
     assertEqual(limiter.idleDuration, .seconds(2))
 }
+
+// #5878
+@test
+fn zeroPermitsHaveNoPlaceInAQueueOfNone() async {
+    let limiter = ConcurrencyLimiter(permitLimit: 1)
+    let held = limiter.tryAcquire()
+    expect(!(try! await limiter.acquire(permits: 0)).isAcquired)
+    held.release()
+    expect(try! await limiter.acquire(permits: 0).isAcquired)
+    assertEqual(limiter.statistics, RateLimiterStatistics(availablePermits: 1, queuedPermits: 0, successfulLeases: 2, failedLeases: 1))
+}
+
+@test
+fn zeroPermitsHaveAPlaceInTheQueue() async {
+    let limiter = ConcurrencyLimiter(permitLimit: 1, queueLimit: 1)
+    let held = limiter.tryAcquire()
+    let waiting = Task.spawn { try! await limiter.acquire(permits: 0).isAcquired }
+    await Task.settle()
+    assertEqual(limiter.statistics.queuedPermits, 1)
+    expect(!(try! await limiter.acquire(permits: 0)).isAcquired)
+    expect(!(try! await limiter.acquire()).isAcquired)
+    held.release()
+    expect(await waiting.value)
+    assertEqual(limiter.statistics, RateLimiterStatistics(availablePermits: 1, queuedPermits: 0, successfulLeases: 2, failedLeases: 2))
+}
+
+@test
+fn zeroPermitsInTheQueueAreNotCountedInTheTimeToWait() async {
+    let clock = TestClock()
+    let limiter = FixedWindowRateLimiter(permitLimit: 1, window: .seconds(1), queueLimit: 3, clock: clock)
+    expect(limiter.tryAcquire().isAcquired)
+    let waiting = Task.spawn { try! await limiter.acquire(permits: 0).isAcquired }
+    await Task.settle()
+    // It waits before this one, but takes nothing from it.
+    assertEqual(limiter.tryAcquire().retryAfter, .seconds(1))
+    await clock.advance(by: .seconds(1))
+    expect(await waiting.value)
+    expect(limiter.tryAcquire().isAcquired)
+}
+
+// #5876: those that left from between the others are passed over, in either
+// order, and a full queue has the room they had.
+@test(arguments: [QueueProcessingOrder.OldestFirst, QueueProcessingOrder.NewestFirst])
+fn whoLeavesFromTheMiddleIsPassedOver(_ queueOrder: QueueProcessingOrder) async {
+    let limiter = ConcurrencyLimiter(permitLimit: 1, queueLimit: 8, queueOrder: queueOrder)
+    let held = limiter.tryAcquire()
+    let order = Order()
+    var tasks: Task<Void>[] = []
+    for i in 0..<8 {
+        tasks.append(Task.spawn {
+            if let lease = try? await limiter.acquire() {
+                order.add(lease.isAcquired ? "\(i)" : "-\(i)")
+                lease.release()
+            }
+        })
+
+        await Task.settle()
+    }
+
+    for i in [0, 3, 4, 7] {
+        tasks[i].cancel()
+        await tasks[i].value
+    }
+
+    assertEqual(limiter.statistics.queuedPermits, 4)
+    for i in 8..<12 {
+        tasks.append(Task.spawn {
+            let lease = try! await limiter.acquire()
+            order.add("\(i)")
+            lease.release()
+        })
+
+        await Task.settle()
+    }
+
+    for i in [2, 5, 6] {
+        tasks[i].cancel()
+        await tasks[i].value
+    }
+
+    assertEqual(limiter.statistics.queuedPermits, 5)
+    held.release()
+    for task in tasks {
+        await task.value
+    }
+
+    assertEqual(order.text, queueOrder == .OldestFirst ? "1 8 9 10 11" : "11 10 9 8 1")
+    assertEqual(limiter.statistics, RateLimiterStatistics(availablePermits: 1, queuedPermits: 0, successfulLeases: 6, failedLeases: 0))
+}
+
+@test
+fn aNewerRequestPutsOutTheOldestStillThere() async {
+    let limiter = ConcurrencyLimiter(permitLimit: 2, queueLimit: 4, queueOrder: .NewestFirst)
+    let held = limiter.tryAcquire(permits: 2)
+    let order = Order()
+    var tasks: Task<Void>[] = []
+    for i in 0..<5 {
+        tasks.append(Task.spawn {
+            if let lease = try? await limiter.acquire(permits: i == 4 ? 2 : 1) {
+                order.add(lease.isAcquired ? "\(i)" : "-\(i)")
+                lease.release()
+            }
+        })
+
+        await Task.settle()
+        if i == 3 {
+            tasks[0].cancel()
+            await tasks[0].value
+        }
+    }
+
+    await tasks[1].value
+    assertEqual(order.text, "-1")
+    held.release()
+    for task in tasks {
+        await task.value
+    }
+
+    assertEqual(order.text.split(' ').count, 4)
+    assertEqual(limiter.statistics, RateLimiterStatistics(availablePermits: 2, queuedPermits: 0, successfulLeases: 4, failedLeases: 1))
+}

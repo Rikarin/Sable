@@ -46,6 +46,17 @@ public struct Html {
         return Html.attributeEncoder.encode(text)
     }
 
+    /// The same added at the builder's end.
+    ///
+    /// ```sable
+    /// let page = TextBuilder("<p title=")
+    /// Html.escapeAttribute("a b", into: page)
+    /// assert(page.build() == "<p title=a&#x20;b")
+    /// ```
+    public static fn escapeAttribute(_ text: String, into builder: TextBuilder) {
+        Html.attributeEncoder.encode(text, into: builder)
+    }
+
     static var textEncoder: TextEncoder {
         get {
             // All but '"', '&', '\'', '<' and '>'.
@@ -168,28 +179,22 @@ public struct Html {
 
         let terminated = k < end && bytes[k] == 0x3B
         var length = k - start
-        while length > 0 {
-            let record = htmlEntity(text, start, length)
-            if record >= 0 {
-                let at = record * htmlEntityRecordWidth + record / htmlEntityRecordsPerLine
-                if length == k - start && terminated {
-                    return (start + length + 1, entityNumber(at + 6, 5), entityNumber(at + 11, 5))
-                }
-
-                if entityNumber(at + 5, 1) == 1 {
-                    let next = start + length
-                    if inAttribute && next < end && (bytes[next] == 0x3D || isAlphanumeric(bytes[next])) {
-                        return (-1, 0, 0)
-                    }
-
-                    return (next, entityNumber(at + 6, 5), entityNumber(at + 11, 5))
-                }
-            }
-
-            length -= 1
+        let record = longestEntity(text, start, &length, terminated)
+        if record < 0 {
+            return (-1, 0, 0)
         }
 
-        return (-1, 0, 0)
+        let entry = record * htmlEntityRecordWidth + record / htmlEntityRecordsPerLine
+        if length == k - start && terminated {
+            return (start + length + 1, entityNumber(entry + 6, 5), entityNumber(entry + 11, 5))
+        }
+
+        let next = start + length
+        if inAttribute && next < end && (bytes[next] == 0x3D || isAlphanumeric(bytes[next])) {
+            return (-1, 0, 0)
+        }
+
+        return (next, entityNumber(entry + 6, 5), entityNumber(entry + 11, 5))
     }
 }
 
@@ -302,43 +307,70 @@ fn entityNumber(_ at: Int, _ width: Int) -> Int {
     return value
 }
 
-// The record of the name that is the text's so many bytes from the offset,
-// found by bisection; -1 if none is.
-fn htmlEntity(_ text: String, _ start: Int, _ length: Int) -> Int {
-    var low = 0
-    var high = htmlEntityCount
+// The record of the longest name that is all of the text's 'length' letters
+// and digits from the offset, where a ';' is after them, or a legacy one
+// that begins them, and its length; -1 if there is none. The records that
+// begin as the text does are narrowed a letter at a time: for a word that is
+// no name, two or three of them.
+fn longestEntity(_ text: String, _ start: Int, _ length: inout Int, _ terminated: Bool) -> Int {
+    let bytes = text.utf8
+    let count = length
+    if count == 0 || bytes[start] < 0x41 {
+        return -1
+    }
+
+    let first = Int(bytes[start])
+    let letter = first <= 0x5A ? first - 0x41 : first - 0x61 + 26
+    var low = entityLetter(letter)
+    var high = entityLetter(letter + 1)
+    var found = -1
+    var depth = 1
     while low < high {
-        let middle = (low + high) / 2
-        let order = compareEntity(middle, text, start, length)
-        if order == 0 {
-            return middle
+        // The name that ends here is before those that go on.
+        let entry = low * htmlEntityRecordWidth + low / htmlEntityRecordsPerLine
+        if entityNumber(entry + 4, 1) == depth {
+            if (terminated && depth == count) || entityNumber(entry + 5, 1) == 1 {
+                found = low
+                length = depth
+            }
+
+            low += 1
         }
 
-        if order < 0 {
+        if depth == count {
+            break
+        }
+
+        let byte = Int(bytes[start + depth])
+        low = firstEntity(from: low, to: high, atLeast: byte, at: depth)
+        high = firstEntity(from: low, to: high, atLeast: byte + 1, at: depth)
+        depth += 1
+    }
+
+    return found
+}
+
+// The first record of a letter's names, by its place among the letters.
+fn entityLetter(_ letter: Int) -> Int {
+    let digits = htmlEntityLetters.utf8
+    return ((Int(digits[letter * 3]) - 48) << 10) + ((Int(digits[letter * 3 + 1]) - 48) << 5) + Int(digits[letter * 3 + 2]) - 48
+}
+
+// The first record of the range, in which every name has a byte at 'depth'
+// and is the same before it, whose byte there is at least the one given.
+fn firstEntity(from start: Int, to end: Int, atLeast byte: Int, at depth: Int) -> Int {
+    let names = htmlEntityNames.utf8
+    var low = start
+    var high = end
+    while low < high {
+        let middle = (low + high) / 2
+        let p = entityNumber(middle * htmlEntityRecordWidth + middle / htmlEntityRecordsPerLine, 4) + depth
+        if Int(names[p + p / htmlEntityNamesPerLine]) < byte {
             low = middle + 1
         } else {
             high = middle
         }
     }
 
-    return -1
-}
-
-// How the record's name is ordered against the text's bytes: below zero
-// when before them.
-fn compareEntity(_ record: Int, _ text: String, _ start: Int, _ length: Int) -> Int {
-    let at = record * htmlEntityRecordWidth + record / htmlEntityRecordsPerLine
-    let offset = entityNumber(at, 4)
-    let count = entityNumber(at + 4, 1)
-    let names = htmlEntityNames.utf8
-    let bytes = text.utf8
-    for i in 0..<(count < length ? count : length) {
-        let p = offset + i
-        let difference = Int(names[p + p / htmlEntityNamesPerLine]) - Int(bytes[start + i])
-        if difference != 0 {
-            return difference
-        }
-    }
-
-    return count - length
+    return low
 }

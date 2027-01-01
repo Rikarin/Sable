@@ -104,8 +104,9 @@ module.exports = grammar({
 
     // ---- Comments and directives ------------------------------------------
 
-    line_comment: (_) => token(prec(-1, seq("//", /[^\n]*/))),
-    doc_comment: (_) => token(choice(seq("///", /[^\n]*/), seq("//!", /[^\n]*/))),
+    // No line is both: of '/', three begin documentation, and four do not.
+    line_comment: (_) => token(choice(/\/\/([^\/!\n][^\n]*)?/, /\/\/\/\/[^\n]*/)),
+    doc_comment: (_) => token(choice(/\/\/\/([^\/\n][^\n]*)?/, /\/\/![^\n]*/)),
 
     directive: ($) =>
       choice(

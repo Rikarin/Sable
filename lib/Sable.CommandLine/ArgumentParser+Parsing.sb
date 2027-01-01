@@ -17,9 +17,16 @@ extension ArgumentParser {
     /// }
     /// ```
     public fn parse(_ arguments: String[], environment: [String: String] = [:]) throws(ArgumentParseError) -> ParsedArguments {
-        let expanded = readsResponseFiles ? try ArgumentParser.expand(arguments, depth: 0) : arguments
-        let tokens = ArgumentToken.read(expanded)
         var levels = [self]
+        return try read(arguments, environment, reached: &levels)
+    }
+
+    // What `parse` does; `levels`, this command alone at first, has each
+    // subcommand reached after it, whether or not there is a mistake.
+    fn read(_ arguments: String[], _ environment: [String: String], reached levels: inout ArgumentParser[]) throws(ArgumentParseError) -> ParsedArguments {
+        var separatedAlready = false
+        let expanded = readsResponseFiles ? try ArgumentParser.expand(arguments, depth: 0, separated: &separatedAlready) : arguments
+        let tokens = ArgumentToken.read(expanded)
         var parsed = ParsedArguments(command: [name])
         var position = 0
         var separated = false
@@ -51,7 +58,9 @@ extension ArgumentParser {
                         parsed.add(level.keptName!, text)
                     } else if !level.commands.isEmpty && position == 0 {
                         guard let command = level.command(named: text) else {
-                            throw .UnknownCommand(command: text, suggestion: ArgumentParser.nearest(text, among: level.commands.filter({ !$0.isHiddenCommand }).map { $0.name }))
+                            throw .UnknownCommand(command: text, suggestion: ArgumentParser.nearest(text, among: level.commands.filter({ !$0.isHiddenCommand }).flatMap { command in
+                                [[command.name], command.aliasNames].flatMap { $0 }
+                            }))
                         }
 
                         levels.append(command)
@@ -89,21 +98,27 @@ extension ArgumentParser {
         }
 
         let last = levels.last!
+        for level in levels {
+            for name in [level.passedName, level.keptName] {
+                if let name = name {
+                    parsed.arguments.append(name)
+                }
+            }
+        }
+
+        for positional in last.positionals {
+            parsed.arguments.append(positional.name)
+        }
+
         if !last.commands.isEmpty {
             throw .MissingCommand(command: parsed.command.joined(separator: " "))
         }
 
         try last.checkRules(parsed)
-        // The innermost command's first, whose option a parent's of its name
-        // is not.
-        var completed: String[] = []
-        for level in levels.reversed() {
-            for option in level.options {
-                if !completed.contains(option.name) {
-                    completed.append(option.name)
-                    try ArgumentParser.complete(option, environment, &parsed)
-                }
-            }
+        // The innermost command's first; a parent's that one of its options
+        // hides cannot be given here, and is neither read nor needed.
+        for taken in ArgumentParser.taken(by: levels) {
+            try ArgumentParser.complete(taken.option, environment, &parsed)
         }
 
         last.share(&parsed)
@@ -181,11 +196,11 @@ extension ArgumentParser {
         let level = levels.last!
         let isDeclared = ArgumentParser.find(long: name, in: levels) != none
         if name == "help" && !isDeclared {
-            throw .HelpRequested(text: ArgumentParser.help(of: levels, path: parsed.command, colors: helpColors))
+            throw .HelpRequested(text: ArgumentParser.help(of: levels, colors: helpColors))
         }
 
-        if name == "version" && versionText != none && !isDeclared {
-            throw .VersionRequested(text: versionText! + "\n")
+        if name == "version" && !isDeclared, let version = ArgumentParser.version(in: levels) {
+            throw .VersionRequested(text: version.text + "\n")
         }
 
         guard let option = ArgumentParser.find(long: name, in: levels) else {
@@ -204,19 +219,7 @@ extension ArgumentParser {
                 return
             }
 
-            var names = ["--help"]
-            for each in levels {
-                for option in each.options {
-                    if !option.isHidden {
-                        names.append("--" + option.name)
-                        if option.isInvertible {
-                            names.append("--no-" + option.name)
-                        }
-                    }
-                }
-            }
-
-            throw .UnknownOption(option: "--" + name, suggestion: ArgumentParser.nearest("--" + name, among: names))
+            throw .UnknownOption(option: "--" + name, suggestion: ArgumentParser.nearest("--" + name, among: ArgumentParser.longNames(in: levels)))
         }
 
         if option.isFlag {
@@ -242,6 +245,31 @@ extension ArgumentParser {
         try ArgumentParser.store(value, of: option, tokens, &i, into: &parsed)
     }
 
+    // The long names that may be meant there, as they are written: the
+    // options', those hidden left out, with their aliases, then the help's
+    // and the version's.
+    static fn longNames(in levels: ArgumentParser[]) -> String[] {
+        var names: String[] = []
+        for taken in ArgumentParser.taken(by: levels) where !taken.option.isHidden {
+            names.append("--" + taken.option.name)
+            if taken.option.isInvertible {
+                names.append("--no-" + taken.option.name)
+            }
+
+            for other in taken.aliases {
+                names.append("--" + other)
+            }
+        }
+
+        for name in [ArgumentParser.helpSwitch(in: levels).long, ArgumentParser.version(in: levels)?.given.long] {
+            if let name = name {
+                names.append("--" + name)
+            }
+        }
+
+        return names
+    }
+
     // That an option that takes one value was not given one before, in a
     // command that refuses it (`refusingRepeats`), or under one that does.
     fn refuseRepeat(of option: OptionSpec, _ value: String, _ levels: ArgumentParser[], _ parsed: ParsedArguments) throws(ArgumentParseError) {
@@ -265,15 +293,15 @@ extension ArgumentParser {
         while k < letters.count {
             let letter = letters[k]
             k += 1
-            if letter == 'h' && ArgumentParser.find(short: 'h', in: levels) == none {
-                throw .HelpRequested(text: ArgumentParser.help(of: levels, path: parsed.command, colors: helpColors))
-            }
-
-            if letter == versionShort && ArgumentParser.find(short: letter, in: levels) == none {
-                throw .VersionRequested(text: versionText! + "\n")
-            }
-
             guard let option = ArgumentParser.find(short: letter, in: levels) else {
+                if letter == 'h' {
+                    throw .HelpRequested(text: ArgumentParser.help(of: levels, colors: helpColors))
+                }
+
+                if let version = ArgumentParser.version(in: levels), version.given.short == letter {
+                    throw .VersionRequested(text: version.text + "\n")
+                }
+
                 throw .UnknownOption(option: "-\(letter)", suggestion: none)
             }
 
@@ -325,7 +353,7 @@ extension ArgumentParser {
     // `-h` or the version's.
     fn isForeign(_ dashes: String, _ name: String, _ levels: ArgumentParser[]) -> Bool {
         if dashes == "--" {
-            return name != "help" && !(name == "version" && versionText != none) && ArgumentParser.find(long: name, in: levels) == none
+            return name != "help" && !(name == "version" && ArgumentParser.version(in: levels) != none) && ArgumentParser.find(long: name, in: levels) == none
         }
 
         return name.isEmpty || isUnknown(short: name.first!, levels)
@@ -335,7 +363,7 @@ extension ArgumentParser {
     // the version's, which a command that keeps what it does not know keeps
     // whole.
     fn isUnknown(short letter: Char, _ levels: ArgumentParser[]) -> Bool {
-        return letter != 'h' && letter != versionShort && ArgumentParser.find(short: letter, in: levels) == none
+        return letter != 'h' && ArgumentParser.find(short: letter, in: levels) == none && ArgumentParser.version(in: levels)?.given.short != letter
     }
 
     // The argument after an option, as its value: a value, or what looks
@@ -391,11 +419,12 @@ extension ArgumentParser {
 
     // A value of the option: split at its delimiters, if it has them, and
     // added to its values when it repeats or more are `adding`, otherwise
-    // replacing them. The values stored.
-    static fn store(_ value: String, of option: OptionSpec, into parsed: inout ParsedArguments, adding: Bool = false) throws(ArgumentParseError) -> String[] {
+    // replacing them; read from the `variable`, if one is said. The values
+    // stored.
+    static fn store(_ value: String, of option: OptionSpec, into parsed: inout ParsedArguments, adding: Bool = false, variable: String? = none) throws(ArgumentParseError) -> String[] {
         let pieces = option.delimiters.isEmpty ? [value] : ArgumentParser.pieces(of: value, at: option.delimiters)
         for piece in pieces {
-            try check(piece, of: option)
+            try check(piece, of: option, variable: variable)
         }
 
         if !option.repeats && !adding {
@@ -426,9 +455,14 @@ extension ArgumentParser {
     }
 
     // That the value is one of the option's choices, if it has them.
-    static fn check(_ value: String, of option: OptionSpec) throws(ArgumentParseError) {
+    static fn check(_ value: String, of option: OptionSpec, variable: String?) throws(ArgumentParseError) {
         if !option.choices.isEmpty && !option.choices.contains(value) {
-            throw .InvalidValue(option: "--" + option.name, value: value, reason: "it is one of " + option.choices.joined(separator: ", "))
+            let reason = "it is one of " + option.choices.joined(separator: ", ")
+            if let variable = variable {
+                throw .InvalidVariable(variable: variable, option: "--" + option.name, value: value, reason: reason)
+            }
+
+            throw .InvalidValue(option: "--" + option.name, value: value, reason: reason)
         }
     }
 
@@ -489,16 +523,19 @@ extension ArgumentParser {
         if let variable = option.environment, let value = environment[variable] {
             if option.isFlag {
                 let lower = value.lowercased()
-                if lower == "1" || lower == "true" || lower == "yes" {
+                if ["1", "true", "yes", "on", "y"].contains(lower) {
                     parsed.count(flag: option.name)
-                } else if option.isInvertible && (lower == "0" || lower == "false" || lower == "no") {
+                } else if !["0", "false", "no", "off", "n", ""].contains(lower) {
+                    throw .InvalidVariable(variable: variable, option: "--" + option.name, value: value, reason: "it is one of 1, true, yes, on, y, 0, false, no, off, n")
+                } else if option.isInvertible {
                     parsed.turnOff(option.name)
                 }
 
                 return
             }
 
-            _ = try store(value, of: option, into: &parsed)
+            _ = try store(value, of: option, into: &parsed, variable: variable)
+            parsed.variables[option.name] = variable
             return
         }
 
@@ -593,12 +630,20 @@ extension ArgumentParser {
         return previous[y.count]
     }
 
-    // The arguments with each `@path` replaced by the file's.
-    static fn expand(_ arguments: String[], depth: Int) throws(ArgumentParseError) -> String[] {
+    // The arguments with each `@path` replaced by the file's, and each
+    // `@@text` by `@text`, up to the first `--`, in a file or not: whether it
+    // has been `separated` by one.
+    static fn expand(_ arguments: String[], depth: Int, separated: inout Bool) throws(ArgumentParseError) -> String[] {
         var all: String[] = []
         for argument in arguments {
-            if !argument.hasPrefix("@") || argument == "@" {
+            if separated || !argument.hasPrefix("@") || argument == "@" {
+                separated = separated || argument == "--"
                 all.append(argument)
+                continue
+            }
+
+            if argument.hasPrefix("@@") {
+                all.append(argument.slice(from: 1, to: argument.count))
                 continue
             }
 
@@ -614,7 +659,7 @@ extension ArgumentParser {
                 throw .UnreadableResponseFile(path: path, reason: error.description())
             }
 
-            all.append(contentsOf: try expand(ArgumentParser.words(of: text), depth: depth + 1))
+            all.append(contentsOf: try expand(ArgumentParser.words(of: text), depth: depth + 1, separated: &separated))
         }
 
         return all

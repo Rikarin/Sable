@@ -46,21 +46,13 @@ extension SvgDocument {
     /// assert(canvas.image[0, 0] == Rgba8(r: 255, g: 0, b: 0) && canvas.image[3, 0].a == 0)
     /// ```
     public fn render<S: DrawingSink>(element id: String, into sink: inout S, options: SvgRenderOptions = SvgRenderOptions()) -> Bool {
-        guard let index = ids[id] else { return false }
-        let name = nodes[index].name
-        if index != 0 && name != "symbol" && isNeverRendered(name) {
-            return false
-        }
-
-        var r = SvgRender(self, SvgKept(options), nesting: 0)
+        guard let index = drawnElement(id) else { return false }
+        var r = elementRender(options)
         r.makesPixels = sink.drawsPixels()
         r.kept.layerPixels = -sink.layerPixels()
-        let px = size.pixels
-        let box = size.viewBox ?? RectF(x: 0, y: 0, width: px.width, height: px.height)
-        r.viewports.append(SizeF(width: box.width, height: box.height))
         if index == 0 {
             r.element(&sink, 0, r.initialStyle())
-        } else if name == "symbol" {
+        } else if nodes[index].name == "symbol" {
             if nodes[index].props["display"]?.trimmed() != "none" {
                 r.usedViewport(&sink, index, r.styleOf(nodes[index].parent), none, none)
             }
@@ -72,8 +64,52 @@ extension SvgDocument {
         return true
     }
 
+    /// The box of the element of the id and of what is in it, in the user
+    /// space that `render(element:into:)` draws it in, its own transform
+    /// applied: of their geometry, strokes left out, and what a clip or a
+    /// viewport hides included. The options are for the fonts of a text and
+    /// the images an `<image>` names.
+    ///
+    /// None where there is no such element, or it draws nothing that has a
+    /// place.
+    ///
+    /// ```sable
+    /// let sheet = try! SvgDocument.parse("<svg xmlns='http://www.w3.org/2000/svg'><g id='a' transform='translate(30 0)'><rect width='8' height='4'/><circle cx='10' cy='10' r='2'/></g></svg>")
+    /// let box = sheet.bounds(of: "a")!
+    /// assert(box == RectF(x: 30, y: 0, width: 12, height: 12) && sheet.bounds(of: "b") == none)
+    /// // Drawn from the canvas's corner.
+    /// var canvas = Canvas(width: 12, height: 12)
+    /// canvas.transform = Matrix3x2(translation: Vector2(-box.x, -box.y))
+    /// assert(sheet.render(element: "a", into: &canvas) && canvas.image[0, 0].a == 255)
+    /// ```
+    public fn bounds(of id: String, options: SvgRenderOptions = SvgRenderOptions()) -> RectF? {
+        guard let index = drawnElement(id) else { return none }
+        var r = elementRender(options)
+        let style = index == 0 ? r.initialStyle() : r.styleOf(nodes[index].parent)
+        let box = nodes[index].name == "symbol" ? r.symbolBox(index, style) : r.childBox(index, style)
+        r.tellLimits()
+        return box
+    }
+
+    /// The element of the id, if it is one that is drawn.
+    fn drawnElement(_ id: String) -> Int? {
+        guard let index = ids[id] else { return none }
+        let name = nodes[index].name
+        return index != 0 && name != "symbol" && isNeverRendered(name) ? none : index
+    }
+
+    /// What draws an element alone, in the user space of the root.
+    fn elementRender(_ options: SvgRenderOptions) -> SvgRender {
+        var r = SvgRender(self, SvgKept(options), nesting: 0)
+        let px = size.pixels
+        r.viewports.append(size.viewBox.map { SizeF(width: $0.width, height: $0.height) } ?? px)
+        return r
+    }
+
     /// The document drawn on a canvas: of its own size, or of the width or
-    /// the height given (the other found by its aspect ratio), or of both.
+    /// the height given (the other found by its aspect ratio), or of both, to
+    /// which it is then fitted as `render(into:viewport:)` fits it: in its
+    /// shape, unless its `preserveAspectRatio` is `none`.
     ///
     /// A side found from the document is a pixel at least, unless it is 0, and,
     /// as it may be any number, no longer than `options.imageLimits` allow: at its own size a document too large is
@@ -100,7 +136,11 @@ extension SvgDocument {
         }
 
         var canvas = Canvas(width: Int(w.maximum(0)), height: Int(h.maximum(0)), background: background)
-        if px.width > 0 && px.height > 0 {
+        if width != none && height != none {
+            if px.width > 0 && px.height > 0 {
+                render(into: &canvas, viewport: RectF(x: 0, y: 0, width: w, height: h), options: options)
+            }
+        } else if px.width > 0 && px.height > 0 {
             // Scaled from the document's size, as resvg renders it.
             canvas.transform = Matrix3x2(scale: Vector2(w / px.width, h / px.height))
             var o = options

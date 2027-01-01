@@ -1,5 +1,6 @@
 module Sable.Web
 
+import Sable.Net
 import Sable.Net.Http
 import Sable.Time
 import Sable.Web.Server
@@ -25,7 +26,10 @@ import Sable.Web.Server
 /// ```
 public struct CorsPolicy: Sendable {
     /// The origins allowed, as browsers send them: "https://app.example",
-    /// or "https://*.example" for its subdomains.
+    /// or "https://*.example" for its subdomains: a scheme, a host and a
+    /// port that is not the scheme's own, and nothing after. "null" is what
+    /// they send for a page that has none, which any site can make one of.
+    /// `validate` refuses what no browser sends.
     public var origins: String[] = []
 
     /// Any origin is allowed: for a public API of no credentials.
@@ -58,11 +62,91 @@ public struct CorsPolicy: Sendable {
 
     /// What is wrong with the policy; none if nothing is.
     public fn validate() -> String? {
-        if allowCredentials && (allowAnyOrigin || origins.contains("*")) {
+        if allowCredentials && allowAnyOrigin {
             return "a policy that allows credentials must name its origins"
         }
 
+        for origin in origins {
+            if let why = CorsPolicy.fault(ofOrigin: origin) {
+                return "the origin '\(origin)' matches none a browser sends: \(why)"
+            }
+        }
+
         return none
+    }
+
+    /// Why no browser sends the origin, or one the pattern matches: its
+    /// serialization is a scheme, "://", a host and, if it is not the
+    /// scheme's default, a port (the HTML standard's "origin"; RFC 6454
+    /// §6.2).
+    static fn fault(ofOrigin origin: String) -> String? {
+        if origin == "null" {
+            return none
+        }
+
+        if origin == "*" {
+            return "set allowAnyOrigin for any"
+        }
+
+        let parts = origin.split("://")
+        if parts.count > 2 {
+            return "it is not one origin: give each by itself"
+        }
+
+        if parts.count != 2 || parts[0].isEmpty {
+            return "it has no scheme, as in https://app.example"
+        }
+
+        if !parts[0].allSatisfy({ $0.isAsciiAlphanumeric || $0 == '+' || $0 == '-' || $0 == '.' }) {
+            return "its scheme is not one"
+        }
+
+        let authority = parts[1]
+        if authority.contains('/') || authority.contains('?') || authority.contains('#') {
+            return "it ends with the host or the port, with no '/' or path after"
+        }
+
+        // A port is after the last ':', but for those of an IPv6 address.
+        var host = authority
+        let close = authority.lastIndex(of: ']')
+        if let colon = authority.lastIndex(of: ':'), close == none || close! < colon {
+            host = authority[..<colon].toString()
+            let text = authority[authority.index(after: colon)...].toString()
+            guard let port = try? Int.parse(text), port > 0 && port <= 65535 && "\(port)" == text else {
+                return "its port is not one"
+            }
+
+            let scheme = parts[0].toString().asciiLowercased()
+            if (scheme == "https" && port == 443) || (scheme == "http" && port == 80) {
+                return "browsers leave out the port \(port) of \(scheme)"
+            }
+        }
+
+        var name = host
+        if host.hasPrefix("*.") {
+            name = host.dropFirst(2)
+        }
+
+        if name.contains('*') {
+            return "a '*' is the whole first label of a host, as in https://*.app.example"
+        }
+
+        if name.isEmpty {
+            return "it has no host"
+        }
+
+        if name.hasPrefix("[") {
+            let address = try? IpAddress.parse(name.dropFirst(1).dropLast(1))
+            return address != none && !address!.isV4 && name.hasSuffix("]") && host == name ? none : "its host is not one"
+        }
+
+        if !name.allSatisfy({ $0.isAscii }) {
+            return "browsers send its host as '\(Idna.toAscii(name.toString()) ?? "xn--...")'"
+        }
+
+        // The forbidden domain code points of the URL standard, and what
+        // separates origins in a list.
+        return name.allSatisfy({ $0.isAsciiGraphic && !"%<>@[\\]^|,\"".contains($0) }) ? none : "its host is not one"
     }
 
     /// Whether what a response says is another for another origin: a policy

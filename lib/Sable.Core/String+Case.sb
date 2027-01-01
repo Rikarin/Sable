@@ -56,14 +56,14 @@ extension StringProtocol {
     /// scalar as it is: for protocols and file formats, which mean ASCII.
     public fn asciiUppercased() -> String {
         let piece = self.asSubstring
-        return piece.base.shiftingAscii(piece.start, piece.end, from: 0x61, by: 0xE0)
+        return piece.base.shiftingAscii(piece.start, piece.end, from: 0x61)
     }
 
     /// The string with its ASCII letters in lower case, and every other
     /// scalar as it is.
     public fn asciiLowercased() -> String {
         let piece = self.asSubstring
-        return piece.base.shiftingAscii(piece.start, piece.end, from: 0x41, by: 0x20)
+        return piece.base.shiftingAscii(piece.start, piece.end, from: 0x41)
     }
 
     /// The string case-folded in full (Unicode's CaseFolding.txt, statuses
@@ -153,25 +153,48 @@ extension StringProtocol {
 
 extension String {
     /// The bytes from 'start' to 'end' with their ASCII letters of one case,
-    /// the twenty-six from 'first', moved by 'shift' (they are their own
-    /// bytes): the string itself where that is all of it and none is moved.
+    /// the twenty-six from 'first', made the other (they are their own
+    /// bytes): the string itself where that is all of it and it has none.
     /// It takes the bounds and not a Substring, which would hold the string
     /// once more.
-    fn shiftingAscii(_ start: Int, _ end: Int, from first: U8, by shift: U8) -> String {
+    fn shiftingAscii(_ start: Int, _ end: Int, from first: U8) -> String {
         let count = end - start
-        if count <= 128 {
-            return self.shiftingShortAscii(start, count, from: first)
+        return count <= 128 ? self.shiftingShortAscii(start, count, from: first) : self.shiftingLongAscii(start, count, from: first)
+    }
+
+    /// The same of a run of more than 128 bytes, sixteen at a time: what is
+    /// before the first letter to move copied, and the rest written in place.
+    fn shiftingLongAscii(_ start: Int, _ count: Int, from first: U8) -> String {
+        let bytes = self.utf8Slice().slice(from: start, to: start + count)
+        let last = count - 16
+        var at = 0
+        while !asciiLetters(SIMD<U8, 16>.load(from: bytes, at: at), from: first).anyTrue {
+            if at == last {
+                return count == self.utf8Count ? self : self.utf8Slice(start, start + count)
+            }
+
+            // The last sixteen end where the run does, over some seen already.
+            at = last - at < 16 ? last : at + 16
         }
 
-        var bytes: U8[] = []
-        bytes.append(utf8: self, from: start, to: end)
-        if !bytes.shiftAsciiLetters(from: first, by: shift) && count == self.utf8Count {
-            return self
-        }
-
-        // Still well-formed: no byte of a longer sequence is a letter.
+        let changed = SIMD<U8, 16>(repeating: 0x20)
+        let kept = SIMD<U8, 16>()
         unsafe {
-            return Runtime.stringFromValidUtf8(bytes)
+            let buffer = StringBuffer.allocate(capacity: count)
+            buffer.store(utf8: self, from: start, to: start + at, at: 0)
+            while true {
+                let block = SIMD<U8, 16>.load(from: bytes, at: at)
+                buffer.store(block ^ .select(asciiLetters(block, from: first), changed, kept), at: at)
+                if at == last {
+                    break
+                }
+
+                at = last - at < 16 ? last : at + 16
+            }
+
+            // No byte of a longer sequence is a letter: there are as many
+            // scalars, which are known of a whole string and of ASCII.
+            return buffer.finish(count: count, scalars: Runtime.countScalars(self, start, start + count))
         }
     }
 
@@ -214,26 +237,7 @@ extension Substring {
             return false
         }
 
-        let text = base
-        let otherText = other.base
-        let from = start
-        let otherFrom = other.start
-        var i = 0
-        while i < count {
-            let a = text.utf8Byte(from + i)
-            let b = otherText.utf8Byte(otherFrom + i)
-            if a != b {
-                let x = a &- 0x41 < 26 ? a + 32 : a
-                let y = b &- 0x41 < 26 ? b + 32 : b
-                if x != y {
-                    return false
-                }
-            }
-
-            i += 1
-        }
-
-        return true
+        return firstFoldedDifference(base, start, other.base, other.start, count) == count
     }
 
     /// The scalars case-folded, mixed into the hasher (`hashIgnoringCase`).
@@ -295,36 +299,20 @@ extension Substring {
             return orderOfRuns(base, start, end, other.base, other.start, other.end)
         }
 
+        if !numeric {
+            return self.foldedOrder(other)
+        }
+
         let text = base
         let otherText = other.base
         var left = start
         var right = other.start
         let leftEnd = end
         let rightEnd = other.end
-        // As far as both are ASCII: a byte is a scalar, and folds as one.
-        while ignoringCase && !numeric && left < leftEnd && right < rightEnd {
-            let a = text.utf8Byte(left)
-            let b = otherText.utf8Byte(right)
-            if (a | b) >= 0x80 {
-                break
-            }
-
-            if a != b {
-                let x = a &- 0x41 < 26 ? a + 32 : a
-                let y = b &- 0x41 < 26 ? b + 32 : b
-                if x != y {
-                    return x < y ? -1 : 1
-                }
-            }
-
-            left = left + 1
-            right = right + 1
-        }
-
         while left < leftEnd && right < rightEnd {
             var a = text.scalar(at: left)
             var b = otherText.scalar(at: right)
-            if numeric && a.isDigit && b.isDigit {
+            if a.isDigit && b.isDigit {
                 let leftDigits = self.digitRunEnd(left)
                 let rightDigits = other.digitRunEnd(right)
                 let order = Substring.compareDigits(text, left, leftDigits, otherText, right, rightDigits)
@@ -344,6 +332,50 @@ extension Substring {
 
             if a != b {
                 return a < b ? -1 : 1
+            }
+
+            left = text.offsetAfter(left)
+            right = otherText.offsetAfter(right)
+        }
+
+        return left < leftEnd ? 1 : right < rightEnd ? -1 : 0
+    }
+
+    /// How the scalars, each case-folded, order against the other's: negative,
+    /// zero or positive. Only where two bytes differ that are not one ASCII
+    /// letter in two cases is a scalar read and folded.
+    fn foldedOrder(_ other: Substring) -> Int {
+        let text = base
+        let otherText = other.base
+        let leftEnd = end
+        let rightEnd = other.end
+        var left = start
+        var right = other.start
+        while left < leftEnd && right < rightEnd {
+            if (text.utf8Byte(left) & otherText.utf8Byte(right)) < 0x80 {
+                let room = leftEnd - left < rightEnd - right ? leftEnd - left : rightEnd - right
+                let same = firstFoldedDifference(text, left, otherText, right, room)
+                left += same
+                right += same
+                if same == room {
+                    break
+                }
+
+                // The two may differ inside a scalar, which begins alike.
+                while (text.utf8Byte(left) & 0xC0) == 0x80 {
+                    left -= 1
+                    right -= 1
+                }
+            }
+
+            let a = text.scalar(at: left)
+            let b = otherText.scalar(at: right)
+            if a != b {
+                let x = a.caseFolded
+                let y = b.caseFolded
+                if x != y {
+                    return x < y ? -1 : 1
+                }
             }
 
             left = text.offsetAfter(left)
@@ -587,6 +619,86 @@ fn asciiLetters(_ word: U64, _ past: U64) -> U64 {
     let sums = (word & ~tops) &+ past
     return sums & ~(sums &- 0x1A1A_1A1A_1A1A_1A1A) & ~word & tops
 }
+
+/// How many of the 'count' bytes of the text from one offset on are the
+/// other's from another but for the case of ASCII letters, before the first
+/// that is not; offsets inside the two, which is not checked here.
+fn firstFoldedDifference(_ a: String, _ aFrom: Int, _ b: String, _ bFrom: Int, _ count: Int) -> Int {
+    unsafe {
+        let x = a.utf8Slice()
+        let y = b.utf8Slice()
+        let found = firstFoldedDifference(RawMemory.sliceAddress(x) &+ aFrom, RawMemory.sliceAddress(y) &+ bFrom, count)
+        RawMemory.sliceEnd(y)
+        RawMemory.sliceEnd(x)
+        return found
+    }
+}
+
+/// The same of the bytes at two addresses: sixteen a step, the last sixteen
+/// over some seen already; eight to fifteen as two words; and fewer by one.
+@inline(always)
+fn firstFoldedDifference(_ a: Int, _ b: Int, _ count: Int) -> Int {
+    unsafe {
+        var i = 0
+        if count >= 16 {
+            let last = count &- 16
+            while true {
+                let x: SIMD<U8, 16> = RawMemory.loadUnaligned(a &+ i)
+                let y: SIMD<U8, 16> = RawMemory.loadUnaligned(b &+ i)
+                let differs = asciiLowered(x).lanesNotEqual(asciiLowered(y))
+                if differs.anyTrue {
+                    return i &+ differs.firstTrue
+                }
+
+                if i == last {
+                    return count
+                }
+
+                i = last &- i < 16 ? last : i &+ 16
+            }
+        }
+
+        if count >= 8 {
+            let last = count &- 8
+            while true {
+                let x: U64 = RawMemory.loadUnaligned(a &+ i)
+                let y: U64 = RawMemory.loadUnaligned(b &+ i)
+                let differs = asciiLowered(x) ^ asciiLowered(y)
+                if differs != 0 {
+                    return i &+ (differs.trailingZeroCount >> 3)
+                }
+
+                if i == last {
+                    return count
+                }
+
+                i = last
+            }
+        }
+
+        while i < count {
+            let x: U8 = RawMemory.load(a &+ i)
+            let y: U8 = RawMemory.load(b &+ i)
+            if x != y && ((x | 0x20) != (y | 0x20) || (x | 0x20) &- 0x61 >= 26) {
+                break
+            }
+
+            i &+= 1
+        }
+
+        return i
+    }
+}
+
+/// The word with each of its bytes that is an ASCII capital in lower case.
+@inline(always)
+fn asciiLowered(_ word: U64) -> U64 {
+    return word ^ asciiLetters(word, (0x80 - 0x41) * 0x0101_0101_0101_0101) >> 2
+}
+
+/// Which bytes are one of the twenty-six ASCII letters from 'first'.
+@inline(always)
+fn asciiLetters(_ block: SIMD<U8, 16>, from first: U8) -> SIMDMask<16> => (block &- SIMD(repeating: first)).lanesLess(than: 26)
 
 /// Bytes on their way into a hasher, eight to a word, the first the lowest:
 /// what `hashIgnoringCase` feeds the folded string through.

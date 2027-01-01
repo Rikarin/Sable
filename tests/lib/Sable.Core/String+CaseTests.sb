@@ -213,3 +213,121 @@ fn foldedHash(_ text: String) -> Int {
     text.hashIgnoringCase(into: &hasher)
     return hasher.finalize()
 }
+
+// ---- compare(_:options: .IgnoringCase), a scalar at a time (#4580) --------
+
+// The plain loop: each scalar folded, and the two compared.
+fn foldedOrderPlainly(_ a: Substring, _ b: Substring) -> Ordering {
+    var x = a.makeIterator()
+    var y = b.makeIterator()
+    while true {
+        let left = x.next()
+        let right = y.next()
+        guard let c = left, let d = right else {
+            return left != none ? .Greater : right != none ? .Less : .Equal
+        }
+
+        if c.caseFolded != d.caseFolded {
+            return c.caseFolded < d.caseFolded ? .Less : .Greater
+        }
+    }
+}
+
+// Letters in both cases, what folds to a scalar of another width (the Kelvin
+// sign to 'k', 'ẞ' to 'ß', the long s to 's'), and what does not fold.
+let caseScalars: Char[] = ['a', 'A', 'k', 'K', 's', 'Z', 'z', '@', '[', '`', '{', '0', ' ', '\u{7F}',
+    'é', 'É', 'Σ', 'ς', 'σ', 'ÿ', 'Ÿ', '\u{212A}', 'ſ', 'ß', 'ẞ', '€', '中', '\u{301}', '😀', '\u{10400}', '\u{10428}']
+
+@test
+fn textsAreComparedIgnoringCaseAsAScalarAtATime() {
+    let picks = Gen.number(in: 0...caseScalars.count - 1).array(count: 0...40)
+    // Mostly the same scalars in the other case, so that the two agree for long.
+    forAll(picks, Gen.number(in: 0...200), Gen.number(in: 0...2), cases: 1500) { codes, seed, kind in
+        var text = ""
+        var other = ""
+        for (i, code) in codes.enumerated() {
+            let c = caseScalars[kind == 0 ? code % 14 : kind == 1 && i % 9 != 4 ? code % 14 : code]
+            text += String.fromChar(c)
+            let change = (i * 31 + seed) % 97
+            let d = change == 0 ? 'b' : change == 1 ? 'é' : change % 3 == 0 ? c.caseFolded : change % 3 == 1 ? c.uppercased().first! : c
+            other += String.fromChar(d)
+        }
+
+        let pieces = [
+            (text.asSubstring, other.asSubstring),
+            (cutFrom(text, "x", "Aé"), cutFrom(other, "éé", "b")),
+            (text.asSubstring, text.dropLast(seed % 5).asSubstring),
+            (cutFrom(text, "€", "é"), text.asSubstring),
+        ]
+        for (a, b) in pieces {
+            let wanted = foldedOrderPlainly(a, b)
+            expect(a.compare(b, options: .IgnoringCase) == wanted && foldedOrderPlainly(b, a) == b.compare(a, options: .IgnoringCase))
+            expect(a.equals(b, ignoringCase: true) == (wanted == .Equal))
+            expect(a.equalsIgnoringAsciiCase(b) == equalsPlainly(a.toString(), b.toString()))
+        }
+    }
+}
+
+fn cutFrom(_ text: String, _ before: String, _ after: String) -> Substring {
+    let whole = before + text + after
+    return whole[String.Index(utf8Offset: before.utf8Count)..<String.Index(utf8Offset: before.utf8Count + text.utf8Count)]
+}
+
+// Equal words may end inside a scalar, which is then read whole.
+@test
+fn aScalarAcrossEightBytesIsComparedWhole() {
+    for before in 0...9 {
+        let start = "q".repeated(before)
+        for (a, b) in [("\u{10400}", "\u{10428}"), ("中", "丯"), ("É", "é"), ("É", "È"), ("😀", "😁"), ("€", "K")] {
+            for (x, y) in [(start + a, start + b), (start + a + "tail of it", start + b + "TAIL of it"), (start + a + b, start + a + a)] {
+                let wanted = foldedOrderPlainly(x.asSubstring, y.asSubstring)
+                expect(x.compare(y, options: .IgnoringCase) == wanted, "\(x) and \(y)")
+            }
+        }
+    }
+}
+
+// ---- The case of long ASCII texts (#4581) ----------------------------------
+
+@test
+fn aLongTextsAsciiCaseIsChangedInOneAllocation() {
+    for (length, at) in [(129, 0), (129, 128), (136, 70), (144, 143), (1000, 999), (1000, 500)] {
+        let text = blackBox("x".repeated(at) + "Q" + "y".repeated(length - at - 1))
+        let same = blackBox("x".repeated(at) + "q" + "y".repeated(length - at - 1))
+        let wide = blackBox("é" + text)
+        var lower = ""
+        var upper = ""
+        expect(allocations(during: { lower = text.asciiLowercased() }) == 1)
+        expect(lower == same && lower.count == length)
+        expect(allocations(during: { upper = same.uppercased() }) == 1)
+        expect(upper == "X".repeated(at) + "Q" + "Y".repeated(length - at - 1))
+        expect(allocations(during: { lower = same.asciiLowercased() }) == 0)
+        expect(allocations(during: { upper = upper.asciiUppercased() }) == 0)
+        expect(allocations(during: { lower = wide.asciiLowercased() }) == 1)
+        expect(lower == "é" + same && lower.count == length + 1)
+        let piece = wide[String.Index(utf8Offset: 2)...]
+        expect(piece.asciiLowercased() == same && piece.asciiLowercased().count == length)
+        expect(same.asSubstring.dropLast(0).asciiLowercased() == same && piece.dropFirst(1).asciiLowercased() == same.dropFirst(1))
+    }
+}
+
+// Every length about a block's, each byte against its own case mapped.
+@test
+fn aLongTextsAsciiCaseIsThatOfEachByte() {
+    for length in 100...180 {
+        var text = ""
+        for i in 0..<length {
+            text += String.fromChar(caseScalars[(i * 7 + length) % (i % 50 == 49 ? caseScalars.count : 14)])
+        }
+
+        var lower = ""
+        var upper = ""
+        for c in text {
+            lower += String.fromChar(c >= 'A' && c <= 'Z' ? Char.fromCodePoint(c.codePoint + 32)! : c)
+            upper += String.fromChar(c >= 'a' && c <= 'z' ? Char.fromCodePoint(c.codePoint - 32)! : c)
+        }
+
+        expect(text.asciiLowercased() == lower && text.asciiUppercased() == upper, "\(length)")
+        expect(text.asciiLowercased().count == length && text.asciiUppercased().count == length)
+    }
+}

@@ -192,9 +192,9 @@ struct Http2State {
 
     /// The stream as the server's END_STREAM leaves it: over, where this end
     /// has ended it too. Nothing more comes on it.
-    mutating fn endReceiving(_ streamId: Int, _ stream: StreamState, _ now: @Sendable () -> Duration) {
+    mutating fn endReceiving(_ streamId: Int, _ stream: StreamState, _ clock: ElapsedClock) {
         if stream.isSent {
-            forget(streamId, now)
+            forget(streamId, clock)
             return
         }
 
@@ -206,11 +206,11 @@ struct Http2State {
     }
 
     /// The stream over, and room for another.
-    mutating fn forget(_ streamId: Int, _ now: @Sendable () -> Duration) {
+    mutating fn forget(_ streamId: Int, _ clock: ElapsedClock) {
         streams[streamId] = none
         joined.forget(streamId)
         if streams.isEmpty {
-            idleSince = now()
+            idleSince = clock.elapsed
         }
 
         wake()
@@ -231,20 +231,22 @@ final class Http2ClientConnection {
     let maxHeaderSize: Int
 
     /// The handler's clock.
-    let now: @Sendable () -> Duration
+    let clock: ElapsedClock
 
     /// The window each stream is given, and the connection's beyond its
     /// first 65535: what this end can take before it reads.
     static var streamWindow: Int => 4 << 20
     static var connectionWindow: Int => 16 << 20
 
-    init(_ transport: Transport, _ maxHeaderSize: Int, _ now: @escaping @Sendable () -> Duration) {
+    init(_ transport: Transport, _ maxHeaderSize: Int, _ clock: ElapsedClock) {
         self.transport = transport
         self.maxHeaderSize = maxHeaderSize
-        self.now = now
+        self.clock = clock
         frames = Http2FrameReader(transport)
         decoder = HpackDecoder(maxHeaderListSize: maxHeaderSize)
     }
+
+    fn now() -> Duration => clock.elapsed
 
     /// A connection over the transport, its preface and settings sent and
     /// its reading task started: a response's header block, and its fields,
@@ -252,10 +254,9 @@ final class Http2ClientConnection {
     /// server silent, goes by the pool's clock.
     static fn start(_ transport: Transport, _ options: HttpConnectionOptions, _ pool: ConnectionPool) async throws(HttpError) -> Http2ClientConnection {
         let maxHeaderSize = options.maxResponseHeadersLength
-        let now = pool.now
-        let connection = Http2ClientConnection(transport, maxHeaderSize, now)
+        let connection = Http2ClientConnection(transport, maxHeaderSize, pool.clock)
         connection.state.withLock { all in
-            let at = now()
+            let at = pool.clock.elapsed
             all.idleSince = at
             all.heardAt = at
             all.pongAt = at
@@ -282,9 +283,8 @@ final class Http2ClientConnection {
 
         if let delay = options.http2PingDelay {
             let timeout = options.http2PingTimeout
-            let sleep = pool.sleep
             unsafe {
-                let watcher = Task.detached { await connection.watch(delay, timeout, sleep) }
+                let watcher = Task.detached { await connection.watch(delay, timeout) }
                 if connection.state.withLock({ all in
                     all.watcher = watcher
                     return all.failure != none
@@ -306,7 +306,7 @@ final class Http2ClientConnection {
     /// with a request that waits for something, and then no answer to a PING
     /// within the timeout. A request given up counts till something comes:
     /// one after another may time out before the delay is over.
-    fn watch(_ least: Duration, _ timeout: Duration, _ sleep: @Sendable async (Duration) throws -> ()) async {
+    fn watch(_ least: Duration, _ timeout: Duration) async {
         let delay = least < .seconds(1) ? .seconds(1) : least
         let longest = delay < Http2ClientConnection.longestPingDelay ? Http2ClientConnection.longestPingDelay : delay
         var wait = delay
@@ -326,7 +326,7 @@ final class Http2ClientConnection {
             }
 
             if left > .zero {
-                if (try? await sleep(left)) == none {
+                if (try? await clock.sleep(for: left)) == none {
                     return
                 }
 
@@ -341,7 +341,7 @@ final class Http2ClientConnection {
                 _ = Task.detached { try? await connection.write(Http2Frame(.ping, payload: U8[](repeating: 0, count: 8)).encoded()) }
             }
 
-            if (try? await sleep(timeout)) == none {
+            if (try? await clock.sleep(for: timeout)) == none {
                 return
             }
 
@@ -572,7 +572,7 @@ final class Http2ClientConnection {
                 }
 
                 if isOver {
-                    all.forget(streamId, now)
+                    all.forget(streamId, clock)
                 }
 
                 return isOpen
@@ -645,7 +645,7 @@ final class Http2ClientConnection {
         do {
             try await lockWrites()
         } catch {
-            state.withLock { $0.forget(streamId, now) }
+            state.withLock { $0.forget(streamId, clock) }
             closeIfSpent()
             return
         }
@@ -655,7 +655,7 @@ final class Http2ClientConnection {
         let isThere = state.withLock { all in
             let isThere = all.streams[streamId] != none
             if isThere {
-                all.forget(streamId, now)
+                all.forget(streamId, clock)
             }
 
             return isThere
@@ -1326,7 +1326,7 @@ final class Http2ClientConnection {
                                 try all.checkOpened(frame.streamId, frame.type)
                             }
 
-                            all.forget(frame.streamId, now)
+                            all.forget(frame.streamId, clock)
                             return found
                         }
 
@@ -1407,7 +1407,7 @@ final class Http2ClientConnection {
 
             var isQueued = false
             if end {
-                all.endReceiving(frame.streamId, found, now)
+                all.endReceiving(frame.streamId, found, clock)
             } else {
                 if !bytes.isEmpty && !all.joined.mayJoin(queued: found.queued) {
                     found.queued += 1
@@ -1504,7 +1504,7 @@ final class Http2ClientConnection {
 
             found.hasHeaders = true
             if end {
-                all.endReceiving(streamId, found, now)
+                all.endReceiving(streamId, found, clock)
             } else {
                 all.streams[streamId] = found
                 // A body that waits for a window leaves it to a task aside.

@@ -43,10 +43,9 @@ public final class HttpClientHandler: HttpHandler {
     public init<C: Clock>(options: HttpConnectionOptions = HttpConnectionOptions(), clock: C) {
         self.options = options
         failures = none
-        let start = clock.now()
         pool = ConnectionPool(
             idleTimeout: options.pooledConnectionIdleTimeout, lifetime: options.pooledConnectionLifetime, maxPerOrigin: options.maxConnectionsPerServer ?? Int.max,
-            now: { clock.now().durationSince(start) }, sleep: { duration in try await clock.sleep(for: duration) })
+            clock: ElapsedClock(clock))
     }
 
     /// A handler of the options, on the monotonic clock.
@@ -57,12 +56,12 @@ public final class HttpClientHandler: HttpHandler {
     /// One of several that a balancer has, for the address of the options'
     /// `connectTo`: a request it could make no connection for fails as
     /// `Rejected(HttpUnconnected)`.
-    package init(balanced options: HttpConnectionOptions, now: @escaping @Sendable () -> Duration, sleep: @escaping @Sendable async (Duration) throws -> ()) {
+    package init(balanced options: HttpConnectionOptions, clock: ElapsedClock) {
         self.options = options
         failures = Mutex((0, none))
         pool = ConnectionPool(
             idleTimeout: options.pooledConnectionIdleTimeout, lifetime: options.pooledConnectionLifetime, maxPerOrigin: options.maxConnectionsPerServer ?? Int.max,
-            now: now, sleep: sleep)
+            clock: clock)
     }
 
     deinit {
@@ -111,7 +110,7 @@ public final class HttpClientHandler: HttpHandler {
     public fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
         var current = request
         if let timer = request.timer {
-            current.timing = timer.begin(pool.now)
+            current.timing = timer.begin(pool.clock)
         }
 
         var redirects = 0
@@ -466,7 +465,7 @@ public final class HttpClientHandler: HttpHandler {
                     // connection once it is made.
                     let (host, options, pool) = (HttpClientHandler.bare(request.url.hostname), self.options, self.pool)
                     pool.tryHttp3(key, within: options.connectTimeout ?? .minutes(1)) { () async throws(HttpError) in
-                        try await Http3ClientConnection.connect(host: host, port: offered, options: options, now: pool.now)
+                        try await Http3ClientConnection.connect(host: host, port: offered, options: options, clock: pool.clock)
                     }
 
                     port = none
@@ -690,8 +689,8 @@ public final class HttpClientHandler: HttpHandler {
         let began = pool.now()
         do {
             let host = HttpClientHandler.bare(url.hostname)
-            let connection = try await within(options.connectTimeout, pool.sleep, { _ in .Io(.TimedOut) }) {
-                try await Http3ClientConnection.connect(host: host, port: port, options: self.options, now: self.pool.now, timing: timing)
+            let connection = try await within(options.connectTimeout, pool.clock, { _ in .Io(.TimedOut) }) {
+                try await Http3ClientConnection.connect(host: host, port: port, options: self.options, clock: self.pool.clock, timing: timing)
             }
 
             pool.adoptHttp3(key, connection)
@@ -803,7 +802,7 @@ public final class HttpClientHandler: HttpHandler {
     /// offering the protocols, for https and wss; all of it within the
     /// options' `connectTimeout`, `TimedOut` once that is over.
     fn connect(_ url: Url, _ proxy: HttpProxy?, _ protocols: String[], tunnel: Bool = false, onlyGlobal: Bool = false, timing: HttpTimingRun? = none) async throws(HttpError) -> Transport {
-        return try await within(options.connectTimeout, pool.sleep, { _ in .Io(.TimedOut) }) {
+        return try await within(options.connectTimeout, pool.clock, { _ in .Io(.TimedOut) }) {
             try await self.connectNow(url, proxy, protocols, tunnel: tunnel, onlyGlobal: onlyGlobal, timing: timing)
         }
     }

@@ -1,0 +1,94 @@
+module Sable.Time
+
+/// A clock of any kind, as one type: what a class that is given a `C: Clock`
+/// keeps of it, so as not to be generic itself. Its instants are the
+/// monotonic clock's: it begins at the one it is made at, and goes on from
+/// there as the clock it was given does.
+///
+/// ```sable
+/// final class Patience {
+///     let clock: ElapsedClock
+///     let least: Duration
+///
+///     init<C: Clock>(least: Duration, clock: C) {
+///         self.least = least
+///         self.clock = ElapsedClock(clock)
+///     }
+///
+///     var isOver: Bool => clock.elapsed >= least
+///     async fn wait() throws { try await clock.sleep(until: clock.start + least) }
+/// }
+///
+/// let patience = Patience(least: .milliseconds(1), clock: MonotonicClock())
+/// try! await patience.wait()
+/// assert(patience.isOver)
+/// ```
+@immutable
+public final class ElapsedClock: Clock {
+    /// The instant it was made at.
+    public let start: Instant
+
+    // Another clock than that one.
+    let other: OtherClock?
+
+    /// The clock's time from now on.
+    public init<C: Clock>(_ clock: C) {
+        start = .now()
+        other = clock is MonotonicClock ? none : OtherClock(clock)
+    }
+
+    /// Whether it is the monotonic clock, on which the runtime's own timers
+    /// are.
+    package var isMonotonic: Bool => other == none
+
+    /// How long since it was made.
+    public var elapsed: Duration {
+        get {
+            if let clock = other {
+                return clock.elapsed()
+            }
+
+            return start.elapsed
+        }
+    }
+
+    public fn now() -> Instant {
+        if let clock = other {
+            return start + clock.elapsed()
+        }
+
+        return .now()
+    }
+
+    public fn sleep(until deadline: Instant) async throws(CancellationError) {
+        if let clock = other {
+            try await clock.sleepUntil(deadline - start)
+        } else {
+            try await MonotonicClock().sleep(until: deadline)
+        }
+    }
+
+    public fn sleep(for duration: Duration) async throws(CancellationError) {
+        if let clock = other {
+            try await clock.sleepFor(duration)
+        } else {
+            try await MonotonicClock().sleep(for: duration)
+        }
+    }
+}
+
+// What a clock that is not the monotonic one does, for so long since it was
+// kept.
+@immutable
+final class OtherClock {
+    let elapsed: @Sendable () -> Duration
+    let sleepUntil: @Sendable async (Duration) throws(CancellationError) -> ()
+    let sleepFor: @Sendable async (Duration) throws(CancellationError) -> ()
+
+    init<C: Clock>(_ clock: C) {
+        let start = clock.now()
+        elapsed = { clock.now().durationSince(start) }
+        sleepUntil = { since in try await clock.sleep(until: start.saturatingAdding(since)) }
+        sleepFor = { duration in try await clock.sleep(for: duration) }
+    }
+}

@@ -175,17 +175,14 @@ public final class HttpServer: HostedService {
     public let options: HttpServerOptions
     let app: any HttpServerHandler
     let state: Mutex<ServerState> = Mutex(ServerState())
-    let now: @Sendable () -> Duration
-    let sleep: @Sendable async (Duration) throws(CancellationError) -> ()
+    let clock: ElapsedClock
     let tasks: Mutex<Task<()>[]> = Mutex([])
 
     /// A server of the app, its timeouts measured on the clock.
     public init<C: Clock>(options: HttpServerOptions, app: any HttpServerHandler, clock: C) {
         self.options = options
         self.app = app
-        let origin = clock.now()
-        now = { clock.now().durationSince(origin) }
-        sleep = { duration in try await clock.sleep(for: duration) }
+        self.clock = ElapsedClock(clock)
     }
 
     /// A server of the handler, on the monotonic clock.
@@ -414,9 +411,9 @@ public final class HttpServer: HostedService {
             unsafe {
                 timer = Task.detached {
                     do {
-                        try await server.sleep(timeout)
+                        try await server.clock.sleep(for: timeout)
                         await server.abort()
-                        try await server.sleep(HttpServer.canceledTime)
+                        try await server.clock.sleep(for: HttpServer.canceledTime)
                     } catch {
                         return
                     }
@@ -491,7 +488,7 @@ public final class HttpServer: HostedService {
                 }
 
                 do {
-                    try await sleep(pause)
+                    try await clock.sleep(for: pause)
                 } catch {
                     return
                 }
@@ -502,7 +499,7 @@ public final class HttpServer: HostedService {
             pause = .zero
             let (raw, remote, local) = accepted!
             let server = self
-            let timer = ConnectionTimer(now: { server.now() })
+            let timer = ConnectionTimer(server.clock)
             guard let id = admit(PendingConnection(raw), timer) else {
                 raw.close()
                 continue
@@ -536,7 +533,7 @@ public final class HttpServer: HostedService {
 
             let quic = accepted!
             let server = self
-            let timer = ConnectionTimer(now: { server.now() })
+            let timer = ConnectionTimer(server.clock)
             guard let id = admit(PendingQuic(quic), timer) else {
                 let refused = quic
                 unsafe {
@@ -736,13 +733,13 @@ public final class HttpServer: HostedService {
         let limits = options.limits
         while true {
             do {
-                try await sleep(.seconds(1))
+                try await clock.sleep(for: .seconds(1))
             } catch {
                 return
             }
 
             let date = HttpDate.format(.now())
-            let at = now()
+            let at = clock.elapsed
             let (expired, slow, unwatched) = state.withLock { all in
                 all.date = date
                 var expired: (any ServerConnection)[] = []

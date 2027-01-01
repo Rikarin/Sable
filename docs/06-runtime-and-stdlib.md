@@ -2364,7 +2364,7 @@ Sable.Concurrency   Channel and ThrowingChannel (unbounded, or bounded with
                     raw memory)
 Sable.Time          Instant Duration (checked, saturating, ISO 8601),
                     Clock: MonotonicClock SuspendingClock SystemClock;
-                    Stopwatch, measure; UtcDateTime (the moment),
+                    ElapsedClock, Stopwatch, measure; UtcDateTime (the moment),
                     Date TimeOfDay LocalDateTime (civil), UtcOffset
                     OffsetDateTime, TimeZone (IANA, TZif, POSIX rules)
                     ZonedDateTime, Period, Weekday Month, Disambiguation;
@@ -4627,6 +4627,11 @@ the machine sleeps:
 Interpreted programs have one clock for the first two, the monotonic one.
 The runtime's timers are on the monotonic clock; the other two clocks sleep
 on it and look again.
+
+A class that keeps the clock it is given, without being generic itself,
+keeps an `ElapsedClock` of it: one type for every clock, which tells the time
+since it was made. Of the monotonic clock it is one object and calls no
+closure. What goes by the date keeps a `HostClock` (`Sable.Hosting`).
 
 `TestClock` (`Sable.Concurrency`) is advanced by hand. Its determinism on a
 pool of threads rests on `Task.settle()` (`Sable.Core`): the runtime counts

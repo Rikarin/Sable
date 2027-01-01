@@ -166,7 +166,7 @@ struct TokenState {
 @immutable
 public final class RefreshingTokenSource: AccessTokenSource {
     let fetch: @Sendable async () throws -> AccessToken
-    let elapsed: @Sendable () -> Duration
+    let clock: ElapsedClock
     let state: Mutex<TokenState> = Mutex(TokenState())
 
     /// How long before it expires a token is fetched again: half its life at
@@ -174,8 +174,7 @@ public final class RefreshingTokenSource: AccessTokenSource {
     public let refreshBefore: Duration
 
     public init<C: Clock>(clock: C, refreshBefore: Duration = Duration.seconds(30), _ fetch: @escaping @Sendable async () throws -> AccessToken) {
-        let start = clock.now()
-        self.elapsed = { clock.now().durationSince(start) }
+        self.clock = ElapsedClock(clock)
         self.refreshBefore = refreshBefore
         self.fetch = fetch
     }
@@ -186,7 +185,7 @@ public final class RefreshingTokenSource: AccessTokenSource {
     }
 
     public fn token(after refused: String?) async throws(HttpError) -> String {
-        let now = elapsed()
+        let now = clock.elapsed
         // Who is canceled already starts no fetch.
         let mayStart = !Task.isCanceled
         let (kept, joined, isOwn) = state.withLock { held -> (String?, (SharedFlight<String>, Oneshot<Outcome<String, any Error>>)?, Bool) in
@@ -595,17 +594,17 @@ public final class HttpLoggingHandler: HttpHandler {
     public let inner: any HttpHandler
     public let options: HttpLoggingOptions
     let logger: Mutex<Logger>
-    let clock: FactoryClock
+    let clock: ElapsedClock
 
     public init<C: Clock>(_ inner: any HttpHandler, logger: Logger, options: HttpLoggingOptions = HttpLoggingOptions(), clock: C) {
         self.inner = inner
         self.logger = Mutex(logger)
         self.options = options
-        self.clock = FactoryClock(clock)
+        self.clock = ElapsedClock(clock)
     }
 
     /// One of the handlers of a named client, all writing to one logger.
-    init(_ inner: any HttpHandler, shared: Mutex<Logger>, options: HttpLoggingOptions, clock: FactoryClock) {
+    init(_ inner: any HttpHandler, shared: Mutex<Logger>, options: HttpLoggingOptions, clock: ElapsedClock) {
         self.inner = inner
         self.logger = shared
         self.options = options
@@ -617,7 +616,7 @@ public final class HttpLoggingHandler: HttpHandler {
     }
 
     public fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
-        let start = clock.elapsed()
+        let start = clock.elapsed
         let url = request.url
         let shown = url.protocolText + "//" + url.hostAndPort + url.path + (options.logQuery ? url.search : "")
         var fields = [field("method", request.method.name), field("url", shown)]
@@ -626,7 +625,7 @@ public final class HttpLoggingHandler: HttpHandler {
         do {
             response = try await inner.send(request)
         } catch {
-            fields.append(field("duration_ms", (clock.elapsed() - start).inMilliseconds))
+            fields.append(field("duration_ms", (clock.elapsed - start).inMilliseconds))
             fields.append(field("error", error.description()))
             write(.Error, fields)
             throw error
@@ -634,7 +633,7 @@ public final class HttpLoggingHandler: HttpHandler {
 
         fields.append(field("status", response.status.code))
         fields.append(contentsOf: options.fields(of: response.headers, named: "response", showing: options.responseHeaders, secret: request.secretHeaders))
-        fields.append(field("duration_ms", (clock.elapsed() - start).inMilliseconds))
+        fields.append(field("duration_ms", (clock.elapsed - start).inMilliseconds))
         write(options.level, fields)
         return response
     }

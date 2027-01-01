@@ -168,3 +168,58 @@ fn instantsLessThanAMicrosecondApartAreToldApart() {
     expect(found, "no two readings less than a microsecond apart differ")
 }
 #endif
+
+// ElapsedClock: another clock's time since it was wrapped, a sleep on it that
+// clock's own, and no closure for the monotonic clock.
+
+@test
+fn anElapsedClockTellsTheTimeSinceItWasMade() async throws {
+    let steps = StepClock(steps: Atomic(100))
+    let clock = ElapsedClock(steps)
+    expect(clock.elapsed == .seconds(1))
+    expect(clock.now() == clock.start + .seconds(2))
+
+    try await clock.sleep(until: clock.start + .seconds(40))
+    expect(clock.elapsed == .seconds(40))
+    try await clock.sleep(for: .seconds(9))
+    expect(clock.elapsed == .seconds(50))
+}
+
+@test
+fn anElapsedClockOfAnotherOneIsAsFar() async throws {
+    let clock = ElapsedClock(ElapsedClock(StepClock(steps: Atomic(0))))
+    try await clock.sleep(until: clock.start + .hours(1))
+    expect(clock.elapsed >= .hours(1))
+}
+
+@test
+fn anElapsedClockOfTheMonotonicOneIsOneObject() async throws {
+    let clock = ElapsedClock(MonotonicClock())
+    expect(clock.elapsed < .minutes(1))
+    try await clock.sleep(until: clock.start + .milliseconds(2))
+    expect(clock.elapsed >= .milliseconds(2))
+    let before = clock.elapsed
+    try await clock.sleep(for: .milliseconds(2))
+    expect(clock.elapsed - before >= .milliseconds(2))
+
+    let made = allocations(during: { _ = ElapsedClock(MonotonicClock()) })
+    expect(made <= 1)
+    assertNoAllocations { _ = clock.elapsed }
+}
+
+@test
+fn aCanceledSleepOfAnElapsedClockThrows() async {
+    let own = ElapsedClock(MonotonicClock())
+    let other = ElapsedClock(SuspendingClock())
+    let sleepers = [
+        Task.spawn { (try? await own.sleep(for: .max)) == none },
+        Task.spawn { (try? await own.sleep(until: own.start + .hours(1))) == none },
+        Task.spawn { (try? await other.sleep(for: .max)) == none },
+        Task.spawn { (try? await other.sleep(until: other.start + .hours(1))) == none },
+    ]
+    await Task.settle()
+    for sleeper in sleepers {
+        sleeper.cancel()
+        expect(await sleeper.value)
+    }
+}

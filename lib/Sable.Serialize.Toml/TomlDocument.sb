@@ -71,15 +71,32 @@ public struct TomlDocument {
         return find(path)?.value
     }
 
-    /// Where the value's key is written, or for an element the value; none
-    /// when nothing is there.
+    /// Where the value's key is written, or for an element the value, or
+    /// its header; of a table that only dotted keys or the headers of others
+    /// make, and of an array of tables, where the first that names it starts.
+    /// None when nothing is there, and for the document itself.
     public fn position(_ path: String[]) -> Position? {
-        guard let node = find(path) else {
+        guard let node = find(path), !path.isEmpty else {
             return none
         }
 
-        let start = node.itemStart >= 0 ? node.itemStart : node.headerStart
-        return start < 0 ? none : TomlError(bytes, start, "").position
+        let start = node.itemStart >= 0 ? node.itemStart : node.headerStart >= 0 ? node.headerStart : firstNamed(node)
+        return TomlError(bytes, start, "").position
+    }
+
+    // Where the first line that is the value, or names it, starts.
+    fn firstNamed(_ node: TomlNode) -> Int {
+        if node.itemStart >= 0 {
+            return node.itemStart
+        }
+
+        var first = node.headerStart >= 0 ? node.headerStart : bytes.count
+        for i in 0..<node.parts.count {
+            let start = firstNamed(node.node(i))
+            first = start < first ? start : first
+        }
+
+        return first
     }
 
     // ---- Finding -------------------------------------------------------------
@@ -155,7 +172,7 @@ public struct TomlDocument {
                 } else if limit < left.count {
                     limit *= 2
                 } else {
-                    limit = Int.max
+                    limit = .max
                 }
             }
         } catch {
@@ -245,6 +262,16 @@ public struct TomlDocument {
                 case .Append(let path, _) => {
                     added[tomlPath(path), default: find(path)?.parts.count ?? 0] += 1
                 }
+                case .Insert(let path, _, _) => {
+                    if made.find(path)?.parts.count != find(path)!.parts.count + 1 {
+                        return fault(path, "cannot be added to there")
+                    }
+                }
+                case .Rename(let path, let key) => {
+                    if made.find(renamed(path, key)) == none {
+                        return fault(path, "cannot be renamed so")
+                    }
+                }
                 case _ => { }
             }
         }
@@ -265,10 +292,13 @@ public struct TomlDocument {
     // What the edit is, in the document as it is.
     fn step(_ edit: TomlEdit, _ plan: inout TomlPlan) throws(SerializeError) -> TomlStep {
         return match edit {
-            case .Set(let path, let value)       => try setting(path, value, &plan)
-            case .Append(let path, let value)    => try appending(path, value, &plan)
-            case .Remove(let path)               => try removing(path, &plan)
-            case .Comment(let path, let comment) => try commenting(path, comment, &plan)
+            case .Set(let path, let value)               => try setting(path, value, &plan)
+            case .Append(let path, let value)            => try appending(path, value, &plan)
+            case .Insert(let path, let index, let value) => try inserting(path, index, value, &plan)
+            case .Rename(let path, let key)              => try renaming(path, key, &plan)
+            case .Remove(let path)                       => try removing(path, &plan)
+            case .Comment(let path, let comment)         => try commenting(path, comment, &plan)
+            case .Trailing(let path, let comment)        => try trailing(path, comment, &plan)
             case .Keep(let path) => !plan.edits.isEmpty
                 ? .Waits
                 : .Edits(edits: find(path) == none ? [.Set(path: path, value: .Table(table: TomlTable()))] : [])
@@ -636,19 +666,27 @@ public struct TomlDocument {
         return .Splices(splices: [insertItem(node, tomlInline(value), "")])
     }
 
-    fn appendTable(_ path: String[], _ table: TomlTable, _ plan: inout TomlPlan) -> TomlSplice {
-        // The header has no indexes: a table in an array is in its last.
-        let nodes = chain(path)
+    // The names a header has for what is there, which has no indexes: a table
+    // in an array is in its last.
+    fn headerNames(_ nodes: TomlNode[], _ path: String[]) -> String[] {
         var names: String[] = []
-        var element: TomlNode? = none
         for i in 0..<path.count {
-            if i < nodes.count && nodes[i].isArray {
-                // An item of a plain array is written in it, not under a header.
-                if i + 1 < nodes.count && nodes[i].isTableArray {
-                    element = nodes[i + 1]
-                }
-            } else {
+            if i >= nodes.count || !nodes[i].isArray {
                 names.append(path[i])
+            }
+        }
+
+        return names
+    }
+
+    fn appendTable(_ path: String[], _ table: TomlTable, _ plan: inout TomlPlan) -> TomlSplice {
+        let nodes = chain(path)
+        let names = headerNames(nodes, path)
+        var element: TomlNode? = none
+        for i in 0..<(nodes.count - 1) {
+            // An item of a plain array is written in it, not under a header.
+            if i < path.count && nodes[i].isTableArray {
+                element = nodes[i + 1]
             }
         }
 
@@ -671,6 +709,173 @@ public struct TomlDocument {
         body.append(utf8: "[[" + tomlPath(names) + "]]" + newline)
         writeTomlTable(&body, table, names, newline)
         return insertSection(asciiText(body, 0), at, stack, plan)
+    }
+
+    /// Puts the value into the array there, before the item at the index and
+    /// its comments, or at the end where the index is how many items there
+    /// are; the array is made when there is none and the index is 0. On a
+    /// line of its own where that item is.
+    ///
+    /// ```sable
+    /// var document = try! TomlDocument.parse("a = [\n  1, # one\n  3,\n]\n")
+    /// try! document.insert(["a"], at: 1, .Integer(value: 2))
+    /// assert(document.text() == "a = [\n  1, # one\n  2,\n  3,\n]\n")
+    /// ```
+    public mutating fn insert(_ path: String[], at index: Int, _ value: TomlValue) throws(SerializeError) {
+        try run([.Insert(path: path, index: index, value: value)])
+    }
+
+    fn inserting(_ path: String[], _ index: Int, _ value: TomlValue, _ plan: inout TomlPlan) throws(SerializeError) -> TomlStep {
+        if !plan.isFree(path, TomlTouch.place) {
+            return .Waits
+        }
+
+        let nodes = chain(path)
+        let node = nodes[nodes.count - 1]
+        let count = nodes.count == path.count + 1 && node.isArray ? node.parts.count : 0
+        if index == count || nodes.count == path.count + 1 && !node.isArray {
+            return .Edits(edits: [.Append(path: path, value: value)])
+        }
+
+        if index < 0 || index > count {
+            throw fault(path, "has \(count) items, so none can be put at \(index)")
+        }
+
+        if let reason = tomlFault(value)?.reason {
+            throw fault(path, reason)
+        }
+
+        plan.touch(path, path.count, TomlTouch.place)
+        if node.isTableArray {
+            guard let table = value.table else {
+                throw fault(path, "is an array of tables, and the value is \(value.kindName)")
+            }
+
+            let names = headerNames(nodes, path)
+            let next = node.node(index)
+            var body: U8[] = []
+            body.append(utf8: "[[" + tomlPath(names) + "]]" + newline)
+            writeTomlTable(&body, table, names, newline)
+            body.append(utf8: newline)
+            let at = commentStart(next.headerStart, next.leadStart)
+            return .Splices(splices: [TomlSplice(start: at, end: at, text: asciiText(body, 0))])
+        }
+
+        let start = node.itemStart(index)
+        if !hasOwnLine(node, index) {
+            return .Splices(splices: [TomlSplice(start: start, end: start, text: tomlInline(value) + ", ")])
+        }
+
+        let at = commentStart(start, itemFloor(node, index))
+        return .Splices(splices: [TomlSplice(start: at, end: at, text: indentation(lineStart(start)) + tomlInline(value) + "," + newline)])
+    }
+
+    // ---- Renaming ------------------------------------------------------------
+
+    /// Gives the value there another key, wherever its key is written: of its
+    /// own line, of the dotted keys that go through it, and of its header and
+    /// those of the tables in it. Its place and its comments stay.
+    ///
+    /// Throws, with nothing changed, when nothing is there, when its table has
+    /// a value of that key already, and for an array's item, which has none.
+    ///
+    /// ```sable
+    /// var document = try! TomlDocument.parse("[a] # all\nx.y = 1\nx.z = 2\n[a.b]\n")
+    /// try! document.rename(["a", "x"], to: "w")
+    /// try! document.rename(["a"], to: "c d")
+    /// assert(document.text() == "[\"c d\"] # all\nw.y = 1\nw.z = 2\n[\"c d\".b]\n")
+    /// ```
+    public mutating fn rename(_ path: String[], to key: String) throws(SerializeError) {
+        try run([.Rename(path: path, key: key)])
+    }
+
+    fn renamed(_ path: String[], _ key: String) -> String[] {
+        var renamed = path
+        renamed[path.count - 1] = key
+        return renamed
+    }
+
+    fn renaming(_ path: String[], _ key: String, _ plan: inout TomlPlan) throws(SerializeError) -> TomlStep {
+        if path.isEmpty {
+            throw fault(path, "the document itself has no key")
+        }
+
+        let after = renamed(path, key)
+        if !plan.isFree(path, TomlTouch.place) || !plan.isFree(after, TomlTouch.place) {
+            return .Waits
+        }
+
+        let nodes = chain(path)
+        if nodes.count != path.count + 1 {
+            throw fault(path, "is not there to be renamed")
+        }
+
+        let parent = nodes[path.count - 1]
+        if parent.isArray {
+            throw fault(path, "is an array's item, which has no key")
+        }
+
+        if path[path.count - 1] == key {
+            return .Splices(splices: [])
+        }
+
+        if parent.places[key] != none {
+            throw fault(path, "cannot be renamed: its table has '\(key)' already")
+        }
+
+        // Which part the key is of the dotted keys of the section, or inline
+        // table, that it is in.
+        var part = 0
+        for i in 1..<path.count {
+            let node = nodes[i]
+            part = node.state == .Header || node.state == .Inline ? 0 : node.isArray ? part : part + 1
+        }
+
+        var splices: TomlSplice[] = []
+        rename(nodes[path.count], part, headerNames(nodes, path).count - 1, TomlText.key(key), &splices)
+        plan.touch(path, path.count, TomlTouch.place)
+        plan.touch(after, path.count, TomlTouch.place)
+        return .Splices(splices: splices)
+    }
+
+    // The key written anew wherever the value is or is named: the part of
+    // that index of a 'key = value' above its first header, and of a header.
+    fn rename(_ node: TomlNode, _ part: Int, _ headerPart: Int, _ key: String, _ splices: inout TomlSplice[]) {
+        if node.itemStart >= 0 {
+            if part >= 0 {
+                splices.append(keySplice(node.itemStart, part, key))
+            }
+
+            return
+        }
+
+        var below = part
+        if node.headerStart >= 0 {
+            splices.append(keySplice(node.headerStart + (bytes[node.headerStart + 1] == 0x5B ? 2 : 1), headerPart, key))
+            below = -1
+        }
+
+        for i in 0..<node.parts.count {
+            rename(node.node(i), below, headerPart, key, &splices)
+        }
+    }
+
+    // The part of that index of the dotted key there, which has been read
+    // before, replaced.
+    fn keySplice(_ at: Int, _ part: Int, _ key: String) -> TomlSplice {
+        var parser = TomlParser(bytes, maximumDepth)
+        parser.at = at
+        for _ in 0..<part {
+            parser.skipSpace()
+            _ = try! parser.keyPart()
+            parser.skipSpace()
+            parser.at += 1
+        }
+
+        parser.skipSpace()
+        let start = parser.at
+        _ = try! parser.keyPart()
+        return TomlSplice(start: start, end: parser.at, text: key)
     }
 
     // The end of the last line of the table and all the tables in it.
@@ -710,14 +915,7 @@ public struct TomlDocument {
             return .Splices(splices: [])
         }
 
-        // The innermost array or inline table on the way holds items.
-        var holder: TomlNode? = none
-        for i in 0..<path.count {
-            if nodes[i].start >= 0 {
-                holder = nodes[i]
-            }
-        }
-
+        let holder = self.holder(nodes)
         // An item's going moves the indexes of those after it.
         let table = nodes[path.count - 1]
         if holder != none || table.isArray {
@@ -755,6 +953,21 @@ public struct TomlDocument {
 
         plan.touch(path, path.count, TomlTouch.place)
         return .Splices(splices: splices)
+    }
+
+    // The innermost array or inline table on the way to the last of the
+    // nodes, which has items.
+    fn holder(_ nodes: TomlNode[]) -> TomlNode? {
+        var i = nodes.count - 2
+        while i >= 0 {
+            if nodes[i].start >= 0 {
+                return nodes[i]
+            }
+
+            i -= 1
+        }
+
+        return none
     }
 
     // Where the items the value is written as start: its own, or each of
@@ -862,9 +1075,14 @@ public struct TomlDocument {
         return at
     }
 
+    // The end of what is before the item: the item before, or the bracket.
+    fn itemFloor(_ holder: TomlNode, _ i: Int) -> Int {
+        return i > 0 ? holder.itemEnd(i - 1) : holder.start + 1
+    }
+
     // Whether the item is the first on its line, only spaces before it.
     fn startsItsLine(_ holder: TomlNode, _ i: Int) -> Bool {
-        let floor = i > 0 ? holder.itemEnd(i - 1) : holder.start + 1
+        let floor = itemFloor(holder, i)
         var at = holder.itemStart(i)
         while at > floor && (bytes[at - 1] == 0x20 || bytes[at - 1] == 0x09) {
             at -= 1
@@ -884,7 +1102,7 @@ public struct TomlDocument {
     fn ownText(_ holder: TomlNode, _ i: Int) -> (Int, Int) {
         let start = holder.itemStart(i)
         let tail = itemTail(holder, i)
-        let floor = i > 0 ? holder.itemEnd(i - 1) : holder.start + 1
+        let floor = itemFloor(holder, i)
         let endsLine = bytes[tail] == 0x0A || bytes[tail] == 0x0D
         if startsItsLine(holder, i) {
             if endsLine {
@@ -927,24 +1145,102 @@ public struct TomlDocument {
 
     // ---- Comments ------------------------------------------------------------
 
-    // The comments of a statement's or a header's lines: where they start,
-    // and the line they are above.
-    fn comments(_ path: String[]) -> (Int, Int)? {
-        guard let node = find(path) else {
+    // What has the lines that comments of the value are on: the value, and
+    // where it is an item of one the holder and its index, or -1.
+    fn lineOf(_ path: String[]) -> (node: TomlNode, holder: TomlNode, index: Int)? {
+        let nodes = chain(path)
+        if nodes.count != path.count + 1 {
             return none
+        }
+
+        let node = nodes[path.count]
+        guard let holder = holder(nodes) else {
+            return node.isStatement || node.headerStart >= 0 ? (node: node, holder: node, index: -1) : none
+        }
+
+        if node.itemStart < 0 {
+            return none
+        }
+
+        let index = holder.isArray
+            ? holder.parts.partitionPoint(where: { $0.start < node.itemStart })
+            : holder.itemStarts.partitionPoint(where: { $0 < node.itemStart })
+        return (node: node, holder: holder, index: index)
+    }
+
+    // The comments of a statement's, a header's or an item's lines: where
+    // they start, and the line they are above.
+    fn comments(_ path: String[]) -> (Int, Int)? {
+        guard let (node, holder, index) = lineOf(path) else {
+            return none
+        }
+
+        if index >= 0 {
+            return startsItsLine(holder, index) ? (commentStart(node.itemStart, itemFloor(holder, index)), lineStart(node.itemStart)) : none
         }
 
         let start = node.isStatement ? node.itemStart : node.headerStart
-        if start < 0 {
-            return none
-        }
-
         return (commentStart(start, node.leadStart), lineStart(start))
     }
 
+    // What is after the value on its last line, past the comma of an item:
+    // where that starts, where the comment is or -1, and where the line ends;
+    // none where there is more than that.
+    fn tail(_ path: String[]) -> (Int, Int, Int)? {
+        guard let (node, _, index) = lineOf(path) else {
+            return none
+        }
+
+        var start = node.end
+        if index < 0 && !node.isStatement {
+            // Past the header.
+            var parser = TomlParser(bytes, maximumDepth)
+            parser.at = node.headerStart + (bytes[node.headerStart + 1] == 0x5B ? 2 : 1)
+            _ = try! parser.key()
+            start = parser.at
+            while start < bytes.count && bytes[start] == 0x5D {
+                start += 1
+            }
+        }
+
+        var at = skipSpaces(start)
+        if index >= 0 && bytes[at] == 0x2C {
+            start = at + 1
+            at = skipSpaces(start)
+        }
+
+        var end = at
+        while end < bytes.count && bytes[end] != 0x0A {
+            end += 1
+        }
+
+        if end < bytes.count && end > at && bytes[end - 1] == 0x0D {
+            end -= 1
+        }
+
+        let hasComment = at < end && bytes[at] == 0x23
+        return hasComment || at == end ? (start, hasComment ? at : -1, end) : none
+    }
+
+    fn skipSpaces(_ from: Int) -> Int {
+        var at = from
+        while at < bytes.count && (bytes[at] == 0x20 || bytes[at] == 0x09) {
+            at += 1
+        }
+
+        return at
+    }
+
+    // The comment's text, without the '#' and a space after it.
+    fn uncommented(_ line: String) -> String {
+        let text = line.trimmed()
+        return text.slice(from: text.hasPrefix("# ") ? 2 : 1, to: text.count)
+    }
+
     /// The comment on the lines right above the value's line or its table's
-    /// header, a line each and without its `#`; none when there is none, or
-    /// the value has no line of its own.
+    /// header, or above an item that is the first of its line, a line each
+    /// and without its `#`; none when there is none, or the value has no line
+    /// of its own. The one after the value is its `trailingComment`.
     public fn comment(_ path: String[]) -> String? {
         guard let (start, end) = comments(path) else {
             return none
@@ -956,15 +1252,13 @@ public struct TomlDocument {
 
         var lines: String[] = []
         for line in asciiText(bytes[start..<end].toArray(), 0).lines() {
-            var text = line.trimmed()
-            text = text.hasPrefix("# ") ? text.slice(from: 2, to: text.count) : text.slice(from: 1, to: text.count)
-            lines.append(text)
+            lines.append(uncommented(line))
         }
 
         return lines.joined(separator: "\n")
     }
 
-    /// Makes the comment above the value's line or its table's header that,
+    /// Makes the comment that `comment` gives, above the value's line, that,
     /// a line of it on each; or takes it out, for none. The empty string is a
     /// lone `#`, and one that ends in a line feed has an empty `#` last, as
     /// `comment` gives them.
@@ -1004,5 +1298,54 @@ public struct TomlDocument {
 
         plan.touch(path, path.count, TomlTouch.comment)
         return .Splices(splices: [TomlSplice(start: start, end: end, text: text)])
+    }
+
+    /// The comment after the value on its line, or after its table's header,
+    /// or an item and its comma, without its `#`; none when there is none.
+    ///
+    /// ```sable
+    /// var document = try! TomlDocument.parse("name = 'a'  # short\nsizes = [\n  1,\n  2\n]\n")
+    /// assert(document.trailingComment(["name"]) == "short")
+    /// try! document.setTrailingComment(["name"], "shorter")
+    /// try! document.setTrailingComment(["sizes", "0"], "the first")
+    /// assert(document.text() == "name = 'a'  # shorter\nsizes = [\n  1, # the first\n  2\n]\n")
+    /// ```
+    public fn trailingComment(_ path: String[]) -> String? {
+        guard let (_, comment, end) = tail(path), comment >= 0 else {
+            return none
+        }
+
+        return uncommented(asciiText(bytes[comment..<end].toArray(), 0))
+    }
+
+    /// Makes the comment that `trailingComment` gives that, or takes it out,
+    /// for none; the empty string is a lone `#`. Throws for a comment of more
+    /// than one line, and where the value has none of its own or more after
+    /// it on the line, which the comment would take in.
+    public mutating fn setTrailingComment(_ path: String[], _ comment: String?) throws(SerializeError) {
+        try run([.Trailing(path: path, comment: comment)])
+    }
+
+    fn trailing(_ path: String[], _ comment: String?, _ plan: inout TomlPlan) throws(SerializeError) -> TomlStep {
+        if !plan.isFree(path, TomlTouch.trailing) {
+            return .Waits
+        }
+
+        guard let (start, old, end) = tail(path) else {
+            throw fault(path, "has no end of a line of its own to put a comment at")
+        }
+
+        plan.touch(path, path.count, TomlTouch.trailing)
+        guard let comment = comment else {
+            return .Splices(splices: old < 0 ? [] : [TomlSplice(start: start, end: end, text: "")])
+        }
+
+        if comment.contains("\n") || comment.contains("\r") {
+            throw fault(path, "a comment at the end of a line has one line")
+        }
+
+        // The space before the one there stays.
+        let text = comment.isEmpty ? "#" : "# " + comment
+        return .Splices(splices: [old < 0 ? TomlSplice(start: start, end: end, text: " " + text) : TomlSplice(start: old, end: end, text: text)])
     }
 }

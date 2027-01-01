@@ -397,11 +397,20 @@ fn qpackAndUnknownStreamsAreReadPastAndRequestsGoOn() async throws {
     ("data after the trailers", .frameUnexpected),
     ("a section after the trailers", .frameUnexpected),
     ("a goaway after the trailers", .frameUnexpected),
+    ("a body cut short", .frameError),
+    ("a body cut short before its first byte", .frameError),
+    ("a frame's head cut short", .frameError),
+    ("a frame of an extension cut short", .frameError),
+    ("trailers cut short", .frameError),
+    ("trailers QPACK cannot read", .qpackDecompressionFailed),
+    ("a frame after the trailers cut short", .frameError),
+    ("a section in a tunnel", .frameUnexpected),
+    ("a tunnel cut short", .frameError),
 ])
 fn aRequestStreamThatBreaksTheRulesEndsTheConnection(_ name: String, _ code: Http3ErrorCode) async throws {
     let pki = TestPki()
     var options = http3Options(pki, .http3Only)
-    options.limits.maxRequestHeadSize = 200
+    options.limits.maxRequestHeadSize = 400
     let running = await start(options) { request in text("read \((try await request.body.bytes()).count)") }
     let quic = try await rawHttp3(running.port, pki)
     let control = try await openControl(quic, Http3Settings().frame().encoded())
@@ -409,15 +418,24 @@ fn aRequestStreamThatBreaksTheRulesEndsTheConnection(_ name: String, _ code: Htt
     let head = http3Head("POST", "/")
     let trailers = http3Fields(["x-sum", "1"])
     let bytes = match name {
-        case "settings after the head"      => joined([head, Http3Settings().frame().encoded()])
-        case "a goaway after the head"      => joined([head, Http3Frame.goaway(id: 0).encoded()])
-        case "a promise after the head"     => joined([head, Http3Frame(Http3Frame.pushPromise, payload: [0, 0, 0]).encoded()])
-        case "HTTP/2's ping after the head" => joined([head, Http3Frame(0x06, payload: counting(8)).encoded()])
-        case "data after the trailers"      => joined([head, trailers, Http3Frame(Http3Frame.data, payload: [1]).encoded()])
-        case "a section after the trailers" => joined([head, trailers, trailers])
-        case "a goaway after the trailers"  => joined([head, trailers, Http3Frame.goaway(id: 0).encoded()])
-        case "data first"                   => Http3Frame(Http3Frame.data, payload: [1]).encoded()
-        case "a broken section"             => Http3Frame(Http3Frame.headers, payload: [0xFF, 0xFF, 0xFF]).encoded()
+        case "settings after the head"                => joined([head, Http3Settings().frame().encoded()])
+        case "a goaway after the head"                => joined([head, Http3Frame.goaway(id: 0).encoded()])
+        case "a promise after the head"               => joined([head, Http3Frame(Http3Frame.pushPromise, payload: [0, 0, 0]).encoded()])
+        case "HTTP/2's ping after the head"           => joined([head, Http3Frame(0x06, payload: counting(8)).encoded()])
+        case "data after the trailers"                => joined([head, trailers, Http3Frame(Http3Frame.data, payload: [1]).encoded()])
+        case "a section after the trailers"           => joined([head, trailers, trailers])
+        case "a goaway after the trailers"            => joined([head, trailers, Http3Frame.goaway(id: 0).encoded()])
+        case "a body cut short"                       => joined([head, hex("00 0A 0102")])
+        case "a body cut short before its first byte" => joined([head, hex("00 0A")])
+        case "a frame's head cut short"               => joined([head, hex("00 01 01 00")])
+        case "a frame of an extension cut short"      => joined([head, hex("21 05 00")])
+        case "trailers cut short"                     => joined([head, hex("00 01 01 01 0A 0000")])
+        case "trailers QPACK cannot read"             => joined([head, hex("00 01 01 01 03 FFFFFF")])
+        case "a frame after the trailers cut short"   => joined([head, trailers, hex("21 05 00")])
+        case "a section in a tunnel"                  => joined([http3Head("CONNECT", "/", [":protocol", "websocket"]), hex("00 01 01"), trailers])
+        case "a tunnel cut short"                     => joined([http3Head("CONNECT", "/", [":protocol", "websocket"]), hex("00 0A 0102")])
+        case "data first"                             => Http3Frame(Http3Frame.data, payload: [1]).encoded()
+        case "a broken section"                       => Http3Frame(Http3Frame.headers, payload: [0xFF, 0xFF, 0xFF]).encoded()
         // RFC 9204 §4.5.1: the base goes on past the section's end.
         case "a section of a base cut short" => Http3Frame(Http3Frame.headers, payload: [0x00, 0x7F]).encoded()
         default                              => Http3Frame(Http3Frame.pushPromise, payload: [0, 0, 0]).encoded()
@@ -447,27 +465,15 @@ fn bodyFrames(_ name: String) -> U8[] {
             var encoder = QpackEncoder()
             bytes.append(contentsOf: Http3Frame(Http3Frame.headers, payload: encoder.encode(trailers)).encoded())
         }
-        case "cut short" => {
-            QuicVarint.append(Http3Frame.data, to: &bytes)
-            QuicVarint.append(10, to: &bytes)
-            bytes.append(contentsOf: [1, 2])
-        }
-        case "broken trailers" => {
-            bytes.append(contentsOf: Http3Frame(Http3Frame.data, payload: "ab".utf8Bytes()).encoded())
-            bytes.append(contentsOf: Http3Frame(Http3Frame.headers, payload: [0xFF, 0xFF, 0xFF]).encoded())
-        }
         default => {
             bytes.append(contentsOf: Http3Frame(Http3Frame.data, payload: "ab".utf8Bytes()).encoded())
-            QuicVarint.append(Http3Frame.headers, to: &bytes)
-            QuicVarint.append(10, to: &bytes)
-            bytes.append(contentsOf: [1])
         }
     }
 
     return bytes
 }
 
-@test(arguments: [("trailers", "abcd|4"), ("cut short", "broken|"), ("broken trailers", "broken|"), ("trailers cut short", "broken|")])
+@test(arguments: [("trailers", "abcd|4"), ("no trailers", "ab|")])
 fn aRequestsBodyIsReadFromItsFrames(_ name: String, _ expected: String) async throws {
     let pki = TestPki()
     let running = await start(http3Options(pki, .http3Only)) { request in
@@ -2176,4 +2182,9 @@ fn anIdleConnectionOverHttp3EndsByAGoaway() async throws {
     expect(quic.error?.code == Http3ErrorCode.noError.code, "\(quic.error:?)")
     _ = own.id
     await running.stop()
+}
+
+/// The bytes the hexadecimal digits are.
+fn hex(_ text: String) -> U8[] {
+    return try! Hex.decode(text.replacing(" ", with: ""))
 }

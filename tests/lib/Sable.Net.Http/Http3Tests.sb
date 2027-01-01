@@ -3609,21 +3609,31 @@ fn aFrameAfterTheTrailersEndsTheConnection(_ after: (Int, Bool), hasTrailers: Bo
 
 /// What on a request's stream ends the connection and not the request alone,
 /// each with its code: DATA before the response's header section (RFC 9114
-/// §4.1), and a section QPACK cannot decode, the response's or its trailers
-/// (RFC 9204 §2.2).
+/// §4.1), a section QPACK cannot decode, the response's or its trailers (RFC
+/// 9204 §2.2), and a frame cut off by the stream's end (RFC 9114 §7.1).
 @test(arguments: [
     ("DATA first", Http3ErrorCode.frameUnexpected),
     ("a broken head", .qpackDecompressionFailed),
     ("broken trailers", .qpackDecompressionFailed),
+    ("a head cut short", .frameError),
+    ("a body cut short", .frameError),
+    ("a frame's head cut short", .frameError),
+    ("trailers cut short", .frameError),
+    ("a frame of an extension cut short", .frameError),
 ], timeout: .seconds(60))
 fn aFaultOfAResponsesStreamEndsTheConnection(_ what: String, _ expected: Http3ErrorCode) async {
     var script = Http3Script()
     let head = Http3Frame(Http3Frame.headers, payload: statusSection("200"))
     let broken = Http3Frame(Http3Frame.headers, payload: [0x00, 0x00, 0x80])
     script.raw = match what {
-        case "DATA first"    => frames([Http3Frame(Http3Frame.data, payload: [1]), head])
-        case "a broken head" => frames([broken])
-        default              => frames([head, broken])
+        case "DATA first"                        => frames([Http3Frame(Http3Frame.data, payload: [1]), head])
+        case "a broken head"                     => frames([broken])
+        case "a head cut short"                  => hex("01 05 00")
+        case "a body cut short"                  => cutShort(head, "00 0A 010203")
+        case "a frame's head cut short"          => cutShort(head, "00 01 01 00")
+        case "trailers cut short"                => cutShort(head, "00 01 01 01 0A 0000")
+        case "a frame of an extension cut short" => cutShort(head, "21 05 00")
+        default                                  => frames([head, broken])
     }
 
     let error = await failure(script)
@@ -3632,8 +3642,9 @@ fn aFaultOfAResponsesStreamEndsTheConnection(_ what: String, _ expected: Http3Er
 }
 
 /// In the tunnel of an extended CONNECT only DATA and the frames of extensions
-/// may come (RFC 9114 §4.4), and no DATA before its answer.
-@test(arguments: ["a section", "DATA first"], timeout: .seconds(60))
+/// may come (RFC 9114 §4.4), and no DATA before its answer; nor may the
+/// stream end inside a frame (§7.1).
+@test(arguments: ["a section", "DATA first", "a frame cut short"], timeout: .seconds(60))
 fn aFrameThatMayNotBeInATunnelEndsTheConnection(_ what: String) async throws {
     let pki = TestPki()
     let listener = listenHttp3(pki)
@@ -3656,7 +3667,14 @@ fn aFrameThatMayNotBeInATunnelEndsTheConnection(_ what: String) async throws {
         // A text message of "a", the server's: not masked.
         let text = Http3Frame(Http3Frame.data, payload: [0x81, 1, 0x61])
         let more = Http3Frame(Http3Frame.headers, payload: statusSection("", ["x-more", "1"]))
-        try? await stream.write(frames(what == "DATA first" ? [unknown, text, answer] : [answer, unknown, text, more]))
+        if what == "a frame cut short" {
+            try? await stream.write(frames([answer, text]))
+            try? await stream.write(hex("00 0A 810561"))
+            stream.finishWriting()
+        } else {
+            try? await stream.write(frames(what == "DATA first" ? [unknown, text, answer] : [answer, unknown, text, more]))
+        }
+
         while (try? await connection.acceptStream()) != none { }
         _ = (control.id, others.count)
         return connection.error
@@ -3671,9 +3689,10 @@ fn aFrameThatMayNotBeInATunnelEndsTheConnection(_ what: String) async throws {
         thrown = error
     }
 
-    expect((thrown?.description() ?? "").contains("H3_FRAME_UNEXPECTED"), "\(thrown:?)")
+    let code: Http3ErrorCode = what == "a frame cut short" ? .frameError : .frameUnexpected
+    expect(what == "a frame cut short" ? thrown != none : (thrown?.description() ?? "").contains("\(code)"), "\(thrown:?)")
     let ended = await server.value
-    expect(ended?.code == Http3ErrorCode.frameUnexpected.code, "\(ended:?)")
+    expect(ended?.code == code.code, "\(ended:?)")
     await listener.close()
 }
 
@@ -3905,4 +3924,11 @@ fn whatEndsAConnectionAsItsStreamsOpenIsSaid(_ what: String) async throws {
     await server.value
     connections.closeConnections()
     await listener.close()
+}
+
+/// The frame, and after it the bytes the digits are.
+fn cutShort(_ head: Http3Frame, _ rest: String) -> U8[] {
+    var bytes = head.encoded()
+    bytes.append(contentsOf: hex(rest))
+    return bytes
 }

@@ -156,3 +156,45 @@ fn noSinkNoTrace() throws {
     expect(pair.run { pair in pair.client.isEstablished && pair.server.isEstablished })
     expect(QuicConnectionOptions().qlog == none)
 }
+
+/// The flags of the 1-RTT packets of the trace, sent or received, and how
+/// many of the others have any.
+fn flags(_ sink: Kept, _ way: String) throws -> (Int[], Int) {
+    var flags: Int[] = []
+    var others = 0
+    for object in try parsed(sink.all(), of: sink.all()[0].0).dropFirst(1) where try object.field("name").decodeString() == "transport:packet_\(way)" {
+        let header = try object.field("data").field("header")
+        if try header.field("packet_type").decodeString() == "1RTT" {
+            flags.append(try header.field("flags").decodeInt())
+        } else if (try? header.field("flags").decodeInt()) != none {
+            others += 1
+        }
+    }
+
+    return (flags, others)
+}
+
+/// A 1-RTT packet's flags say its key phase, which turns at an update of the
+/// keys, in what either end sends and receives.
+@test
+fn aKeyUpdateIsSeenInTheFlagsOf1RttPackets() throws {
+    let identity = QuicTestIdentity()
+    let sink = Kept()
+    var clientOptions = identity.clientOptions()
+    clientOptions.connection.qlog = sink
+    var pair = QuicPair(clientOptions: clientOptions, serverOptions: identity.serverOptions())
+    pair.advance(.milliseconds(100))
+    for way in ["sent", "received"] {
+        let (flags, others) = try flags(sink, way)
+        expect(others == 0 && !flags.isEmpty && flags.allSatisfy { ($0 & 0xFC) == 0x40 })
+    }
+
+    expect(pair.client.updateKeys())
+    let id = try require(pair.client.openStream(bidirectional: false))
+    try pair.client.write(id, [1, 2])
+    pair.exchange()
+    for way in ["sent", "received"] {
+        let (flags, others) = try flags(sink, way)
+        expect(others == 0 && (flags.last! & 0xFC) == 0x44, "\(way): \(flags)")
+    }
+}

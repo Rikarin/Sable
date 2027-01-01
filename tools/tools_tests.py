@@ -14,6 +14,7 @@ tools/conformance/http/run.py makes of a report with nothing in it; which events
 tools/conformance/clef/run.py takes for its own; which generators
 tools/conformance/random/run.py passes;
 where tools/conformance/pkcs12/make.py runs OpenSSL;
+what tools/conformance/quic/run.py reads of its cases;
 what tools/conformance/publickey/run.py says of a type of test it does not know;
 what tools/conformance/compression/run.py makes of a compressor that fails, and
 of a file whose bytes no command says, and
@@ -36,6 +37,7 @@ import json
 import os
 import pathlib
 import re
+import socket
 import struct
 import subprocess
 import sys
@@ -2013,6 +2015,86 @@ class AKindOfTestTheScriptDoesNotKnow(unittest.TestCase):
         self.assertRegex(said.getvalue(), r"XdhCompNew .* 1 skipped  \(1 not known to this script\)")
         self.assertRegex(said.getvalue(), r"HpkeTest .* 1 skipped  \(1 HPKE\)")
         self.assertNotIn("AeadTest", said.getvalue())
+
+
+def quic_packet(kind, payload, token=b""):
+    """A long header's packet of version 1, unprotected: of no use but to be measured."""
+    head = bytes([0xC0 | kind << 4, 0, 0, 0, 1, 2, 7, 7, 1, 9])
+    if kind == 0:
+        head += bytes([len(token)]) + token
+    return head + (0x4000 | len(payload)).to_bytes(2, "big") + payload
+
+
+class TheQuicScriptsOwnCases(unittest.TestCase):
+    """conformance/quic/run.py's reading of a case, and its relay, with no endpoint."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.quic = load("conformance/quic/run.py")
+
+    def test_the_bytes_of_0rtt_packets_are_counted(self):
+        early = quic_packet(1, b"x" * 300)
+        self.assertEqual(self.quic.early_bytes(quic_packet(0, b"y" * 70, b"token") + early), len(early))
+        self.assertEqual(self.quic.early_bytes(early + early), 2 * len(early))
+        self.assertEqual(self.quic.early_bytes(quic_packet(2, b"y" * 70) + b"\x40short"), 0)
+
+    def test_an_answer_waits_for_the_early_data(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
+            server.bind(("127.0.0.1", 0))
+            server.settimeout(60)
+            relay = self.quic.Relay(server.getsockname()[1], 400)
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as first, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as second:
+                    for client in (first, second):
+                        client.settimeout(60)
+                        client.connect(("127.0.0.1", relay.port))
+                    # The first connection's answers pass.
+                    first.send(b"\x40a")
+                    server.sendto(b"answer", server.recvfrom(100)[1])
+                    self.assertEqual(first.recv(100), b"answer")
+                    second.send(quic_packet(0, b"y" * 70) + quic_packet(1, b"x" * 300))
+                    _, source = server.recvfrom(2000)
+                    server.sendto(b"one", source)
+                    server.sendto(b"two", source)
+                    # Both are held by the time the relay has carried one more of the first's.
+                    first.send(b"\x40b")
+                    server.sendto(b"again", server.recvfrom(100)[1])
+                    self.assertEqual(first.recv(100), b"again")
+                    client = relay.clients[second.getsockname()]
+                    self.assertTrue(client.holds)
+                    second.send(quic_packet(1, b"x" * 300))
+                    self.assertEqual([second.recv(100), second.recv(100)], [b"one", b"two"])
+            finally:
+                relay.close()
+
+    def test_an_update_of_the_keys_is_looked_for_both_ways(self):
+        def trace(sent, received):
+            return [[{"name": f"transport:packet_{way}", "data": {"header": {"packet_type": "1RTT", "packet_number": 1, "flags": flags}, "frames": []}}
+                     for way, flags in (("sent", sent), ("received", received))]]
+
+        self.assertIsNone(self.quic.checked("keyupdate", trace(0x45, 0x44)))
+        self.assertEqual(self.quic.checked("keyupdate", trace(0x41, 0x44)), "no packet sent is of the next key phase")
+        self.assertEqual(self.quic.checked("keyupdate", trace(0x45, 0x40)), "no packet received is of the next key phase")
+
+    def test_early_data_is_held_to_the_runners_limit(self):
+        def packet(kind, length):
+            return {"name": "transport:packet_sent", "data": {"header": {"packet_type": kind, "packet_number": 1}, "raw": {"length": length}, "frames": []}}
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertIsNone(self.quic.checked("zerortt", [[packet("0RTT", 6000), packet("1RTT", 4000)], [packet("1RTT", 1000)]]))
+            self.assertEqual(self.quic.checked("zerortt", [[packet("1RTT", 1001)], [packet("0RTT", 6000), packet("1RTT", 4000)]]), "more than 5000 bytes went in 1-RTT packets")
+            self.assertEqual(self.quic.checked("zerortt", [[], [packet("1RTT", 50)]]), "nothing went in 0-RTT packets")
+
+    def test_a_server_that_does_not_listen_did_not_start(self):
+        real = self.quic.process_tree.Program
+        for said in ("not listening on 127.0.0.1: '127.0.0.1:1' is in use", "listening on 127.0.0.1:1"):
+            program = [sys.executable, "-I", "-c", f"import time\nprint({said!r}, flush=True)\nwhile True: time.sleep(1)"]
+            with mock.patch.object(self.quic.process_tree, "Program", lambda _, **options: real(program, **options)):
+                process, line = self.quic.start_server("endpoint", "handshake", "www", "certs", 1, 2)
+            self.assertEqual(line, said)
+            self.assertEqual(process is None, said.startswith("not"))
+            if process:
+                common.stop(process)
 
 
 if __name__ == "__main__":

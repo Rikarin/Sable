@@ -8634,7 +8634,7 @@ it, every option checked where it is written:
 
 ```sable
 @derive(Serializable)
-@serialize(renameAll: .SnakeCase)   // or .CamelCase, .PascalCase, .ScreamingSnakeCase, .KebabCase
+@serialize(renameAll: .SnakeCase)   // or .CamelCase, .PascalCase, .ScreamingSnakeCase, .KebabCase, .ScreamingKebabCase
 struct Account {
     var userName: String            // "user_name"
     @serialize(rename: "id")
@@ -8669,6 +8669,14 @@ union Id {
     Unknown                         // null: one case at most carries nothing
 }
 ```
+
+`renameAll:` takes a name's words apart: one starts at an upper-case letter of
+any alphabet, and upper-case letters one after another are one word, the last of
+them starting the next where a lower-case letter follows. `userID` is `user_id`
+and `HTTPServer` is `http_server`. `.CamelCase` and `.PascalCase` change the
+first word alone: `HTTPServerID` is `httpServerID`. The compiler calls
+`NamingPolicy.apply`, so a derived type's keys are those it gives; two fields
+that come to one key are an error (S3071).
 
 A property's key is its own name, also where its value is kept in storage of
 the compiler's (`field`, `willSet`, `didSet`). A `lazy` property is left out:

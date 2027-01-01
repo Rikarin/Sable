@@ -1809,9 +1809,11 @@ Sable.Math          the elementary functions (sin, exp, pow, gamma, …),
                     isqrt, gcd and modInverse by Lehmer's steps, log,
                     two's-complement bits, bytes into a buffer),
                     statistics generic over every number type (mean,
-                    median, mode, quantiles, variance, covariance,
-                    correlation, histogram; compensated and two-pass;
-                    RunningStatistics by Welford, mergeable),
+                    weighted, geometric and harmonic too, median, mode,
+                    quantiles, variance, covariance, correlation, linearFit,
+                    histogram; compensated and two-pass; decimals' sum, mean
+                    and quantiles exact; RunningStatistics by Welford,
+                    mergeable),
                     and distributions over any generator (uniform, normal,
                     exponential, Bernoulli, weighted index, gamma, beta,
                     log-normal, binomial, Poisson; the same draws on every

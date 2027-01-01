@@ -40,23 +40,13 @@ fn measured<T: Measurable>(_ value: T, _ origin: T?) -> F64 {
 
 // The compensated sum of the values' measures, from the origin if given one.
 fn wideSum<T: Measurable>(_ values: T[:], from origin: T? = none) -> F64 {
-    var total = 0.0
-    var lost = 0.0
+    var sum = CompensatedSum { }
     for value in values {
-        let x = measured(value, origin)
-        let next = total + x
-        // What the addition rounded away, from whichever was smaller.
-        if total.abs() >= x.abs() {
-            lost = lost + ((total - next) + x)
-        } else {
-            lost = lost + ((x - next) + total)
-        }
-
-        total = next
+        sum.add(measured(value, origin))
     }
 
     // Infinities, and NaN, are what they are; a compensation for them is NaN.
-    return total.isFinite ? total + lost : total
+    return sum.total.isFinite ? sum.value : sum.total
 }
 
 fn wideMean<T: Measurable>(_ values: T[:], from origin: T? = none) -> F64 {
@@ -89,8 +79,8 @@ fn wideMean<T: Measurable>(_ values: T[:], from origin: T? = none) -> F64 {
 
 // How two runs of as many values lie about their means: the sums of the
 // deviations' products, of the first with itself, of the second with itself,
-// and of the two. One pass for each mean, and one for the sums.
-fn deviationProducts<T: Measurable>(_ xs: T[:], _ ys: T[:], from x0: T?, _ y0: T?) -> (xx: F64, yy: F64, xy: F64) {
+// and of the two; and the means. One pass for each mean, and one for the sums.
+fn deviationProducts<T: Measurable>(_ xs: T[:], _ ys: T[:], from x0: T?, _ y0: T?) -> (xx: F64, yy: F64, xy: F64, x: F64, y: F64) {
     let mx = wideMean(xs, from: x0)
     let my = wideMean(ys, from: y0)
     var xx = 0.0
@@ -110,7 +100,7 @@ fn deviationProducts<T: Measurable>(_ xs: T[:], _ ys: T[:], from x0: T?, _ y0: T
 
     // The deviations sum to zero but for the means' error: take it out.
     let n = F64(xs.count)
-    return (xx: xx - dxs * dxs / n, yy: yy - dys * dys / n, xy: xy - dxs * dys / n)
+    return (xx: xx - dxs * dxs / n, yy: yy - dys * dys / n, xy: xy - dxs * dys / n, x: mx, y: my)
 }
 
 fn wideCovariance<T: Measurable>(_ xs: T[:], _ ys: T[:], _ kind: VarianceKind, from x0: T? = none, _ y0: T? = none) -> F64 {
@@ -147,7 +137,7 @@ fn wideCorrelation<T: Measurable>(_ xs: T[:], _ ys: T[:], from x0: T? = none, _ 
     }
 
     let n = F64(xs.count)
-    let (xx, yy, xy) = deviationProducts(xs, ys, from: x0, y0)
+    let (xx, yy, xy, _, _) = deviationProducts(xs, ys, from: x0, y0)
     let (vx, vy) = (xx / n, yy / n)
     if isOrdinary(vx) && isOrdinary(vy) && isOrdinary(vx * vy) {
         return correlationOf(xy / n, vx, vy)
@@ -162,6 +152,47 @@ fn wideCorrelation<T: Measurable>(_ xs: T[:], _ ys: T[:], from x0: T? = none, _ 
 
     let near = deviationProducts(left, right, from: none, none)
     return correlationOf(near.xy / n, near.xx / n, near.yy / n)
+}
+
+// The line y = intercept + slope · x with the least sum of squares of what each
+// y is from it: through the means, with the slope xy / xx.
+fn wideFit<T: Measurable>(_ xs: T[:], _ ys: T[:], from x0: T? = none, _ y0: T? = none) -> (slope: F64, intercept: F64) {
+    let nothing = (slope: F64.nan, intercept: F64.nan)
+    if xs.count != ys.count || xs.count < 2 {
+        return nothing
+    }
+
+    // Where the origins are on the line of the distances from them.
+    let originX = x0?.measure ?? 0.0
+    let originY = y0?.measure ?? 0.0
+    let n = F64(xs.count)
+    let sums = deviationProducts(xs, ys, from: x0, y0)
+    if isOrdinary(sums.xx / n) && isOrdinary(sums.yy / n) {
+        let slope = sums.xy / sums.xx
+        let intercept = slope.fusedMultiplyAdd(-(originX + sums.x), originY + sums.y)
+        if intercept.isFinite {
+            return (slope: slope, intercept: intercept)
+        }
+    }
+
+    // As the correlation does: of numbers brought to about 1.
+    guard let powerX = powerToOne(xs, from: x0) else {
+        return nothing
+    }
+
+    guard let powerY = powerToOne(ys, from: y0) else {
+        // All the one number, on a level line, or one is no number.
+        let level = ys[0].measure
+        return ys.allSatisfy({ $0 == ys[0] }) && level.isFinite ? (slope: 0.0, intercept: level) : nothing
+    }
+
+    let left = xs.map({ measured($0, x0).scaled(byPowerOfTwo: powerX) })
+    let right = ys.map({ measured($0, y0).scaled(byPowerOfTwo: powerY) })
+    let near = deviationProducts(left, right, from: none, none)
+    let slope = near.xy / near.xx
+    let x = near.x + originX.scaled(byPowerOfTwo: powerX)
+    let y = near.y + originY.scaled(byPowerOfTwo: powerY)
+    return (slope: slope.scaled(byPowerOfTwo: powerX - powerY), intercept: slope.fusedMultiplyAdd(-x, y).scaled(byPowerOfTwo: 0 - powerY))
 }
 
 // The root of the variance. Where the variance leaves what an F64 holds
@@ -482,6 +513,18 @@ public fn correlation<T>(_ xs: T[:], _ ys: T[:]) -> T where T: FloatingPoint, T:
     return T.rounding(wideValue: wideCorrelation(xs, ys))
 }
 
+/// The straight line nearest paired values, `y = intercept + slope · x`, by
+/// least squares: NumPy's `polyfit` of degree 1. NaN for runs of different
+/// lengths or fewer than two, or where the xs do not vary.
+///
+/// ```sable
+/// let (slope, intercept) = linearFit([0.0, 1.0, 2.0], [1.0, 3.0, 5.0])
+/// assert(slope == 2.0 && intercept == 1.0)
+/// ```
+public fn linearFit<T>(_ xs: T[:], _ ys: T[:]) -> (slope: F64, intercept: F64) where T: FloatingPoint, T: Measurable {
+    return wideFit(xs, ys)
+}
+
 // ---- Integers: an F64 where the answer need not be an integer ----------------
 
 /// The integers' sum, exact: an overflow traps, as '+' does.
@@ -594,6 +637,16 @@ public fn correlation<T>(_ xs: T[:], _ ys: T[:]) -> F64 where T: BinaryInteger, 
     return wideCorrelation(xs, ys, from: xs.first, ys.first)
 }
 
+/// The straight line nearest paired integers, by least squares.
+///
+/// ```sable
+/// let (slope, intercept) = linearFit([1, 2, 3], [10, 8, 6])
+/// assert(slope == -2.0 && intercept == 12.0)
+/// ```
+public fn linearFit<T>(_ xs: T[:], _ ys: T[:]) -> (slope: F64, intercept: F64) where T: BinaryInteger, T: Measurable {
+    return wideFit(xs, ys, from: xs.first, ys.first)
+}
+
 // ---- Any number --------------------------------------------------------------
 
 /// The values that come most often, in ascending order: more than one when
@@ -680,6 +733,47 @@ public fn histogram<T: Measurable>(_ values: T[:], bins: Int) -> Histogram {
 /// equal values is.
 public fn histogram<T: Measurable>(_ values: T[:], bins: Int, range: ClosedRange<F64>) -> Histogram {
     return counted(values, bins, range.lowerBound, range.upperBound)
+}
+
+/// The values counted into the bins between the edges given, which may be
+/// of any widths: one bin fewer than there are edges. Each edge must be above
+/// the one before, or it traps, and the first and the last may be infinite. NaN
+/// and values outside the edges are not counted.
+///
+/// ```sable
+/// let ages = histogram([3, 17, 18, 40, 64, 65, 101], edges: [0.0, 18.0, 65.0, .infinity])
+/// assert(ages.counts == [2, 3, 2])
+/// ```
+public fn histogram<T: Measurable>(_ values: T[:], edges: F64[:]) -> Histogram {
+    precondition(edges.count >= 2, "a histogram of \(edges.count) edges")
+    for i in 1..<edges.count {
+        precondition(edges[i - 1] < edges[i], "a histogram's edges must rise")
+    }
+
+    let bins = edges.count - 1
+    var counts = Int[](repeating: 0, count: bins)
+    for value in values {
+        let x = value.measure
+        if !(x >= edges[0] && x <= edges[bins]) {
+            continue
+        }
+
+        // The last edge that is not above the value, but for the last of all.
+        var low = 0
+        var high = bins
+        while high - low > 1 {
+            let middle = (low + high) / 2
+            if edges[middle] <= x {
+                low = middle
+            } else {
+                high = middle
+            }
+        }
+
+        counts[low] += 1
+    }
+
+    return Histogram { edges: edges.toArray(), counts: counts }
 }
 
 fn counted<T: Measurable>(_ values: T[:], _ bins: Int, _ from: F64, _ to: F64) -> Histogram {

@@ -46,7 +46,25 @@ fn localUrl(_ path: String, _ query: String) -> String {
 public final class RequestContext {
     /// The request; a middleware may hand on another in its place
     /// (`HttpServerRequest.replacing`), whose query and form are then what
-    /// `query` and `form` read.
+    /// `query` and `form` read. One of another path or method is routed
+    /// again: `endpoint` and `routeValues` are its own from there on, and what
+    /// was checked before (authorization, an antiforgery token, a rate limit,
+    /// a time limit) was checked of the path it had: an endpoint that requires
+    /// it is not run, and the request is answered 500 (`EndpointError`). So
+    /// what writes a path anew comes before the middleware that check.
+    ///
+    /// ```sable
+    /// let app = WebApplication()
+    /// app.use { context, next in
+    ///     if context.request.path == "/old" {
+    ///         context.request = context.request.replacing(target: "/new")
+    ///     }
+    ///
+    ///     return try await next.run(context)
+    /// }
+    /// app.get("/new") { () in "moved in" }
+    /// assert(try! await (await app.handle(HttpServerRequest(.get, "/old"))).body.text() == "moved in")
+    /// ```
     public var request: HttpServerRequest {
         get => heldRequest
         set {
@@ -56,7 +74,21 @@ public final class RequestContext {
                 formCache = none
             }
 
+            let before = heldRequest
             heldRequest = newValue
+            if let router = router, before.path != newValue.path || before.method != newValue.method {
+                endpoint = none
+                routeValues = Dictionary()
+                heldRequest.route = none
+                route(by: router)
+                // What was checked before was another path's: of the same
+                // endpoint, it may have been for another of its values.
+                if !items.isEmpty {
+                    for key in RequestContext.checks {
+                        items.remove(key)
+                    }
+                }
+            }
         }
     }
 
@@ -140,17 +172,24 @@ public final class RequestContext {
         cancellation = request.aborted
     }
 
+    /// What the middleware that check what an endpoint requires leave, each
+    /// of the path the request had.
+    static let checks: String[] = [
+        AuthorizationMiddleware.itemKey, VersionedActions.itemKey, AntiforgeryMiddleware.itemKey, RateLimitingMiddleware.itemKey,
+        RequestTimeoutMiddleware.itemKey,
+    ]
+
     /// The endpoint that answers the request, and its route's values: by the
     /// router, which stays the context's.
     fn route(by router: Router) {
         self.router = router
-        guard let (found, values) = router.match(request.method, request.path) else {
+        guard let (found, values) = router.match(heldRequest.method, heldRequest.path) else {
             return
         }
 
         endpoint = found
         routeValues = values
-        request.route = found.template.text
+        heldRequest.route = found.template.text
     }
 
     /// The scope of services left to what runs on beside the response, by

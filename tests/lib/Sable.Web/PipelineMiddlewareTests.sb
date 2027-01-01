@@ -1795,3 +1795,78 @@ fn aGroupDescribesItsEndpointsOperations() throws {
     expect(first["responses"]!.keys.sorted() == ["200", "202", "409"] && first["requestBody"] != none)
     expect(paths["/a/c"]!["post"]!["summary"]!.string == "Its own")
 }
+
+/// An application that writes requests anew before its middleware, or after
+/// those that check.
+fn rewriting(_ isBefore: Bool) -> WebApplication {
+    let app = WebApplication()
+    let rewrite = { app in
+        app.use { context, next in
+            var method: HttpMethod? = none
+            if context.request.method == .post, let wanted = context.header("X-HTTP-Method-Override") {
+                method = HttpMethod(wanted)
+            }
+
+            let target = context.request.path.hasPrefix("/old/") ? "/new" + context.request.target.dropFirst(4).toString() : none
+            if method != none || target != none {
+                context.request = context.request.replacing(method: method, target: target)
+            }
+
+            return try await next.run(context)
+        }
+    } as (WebApplication) -> Void
+
+    if isBefore {
+        rewrite(app)
+    }
+
+    app.use { context, next in
+        if let name = context.header("X-User") {
+            context.principal = .authenticated(name)
+        }
+
+        return try await next.run(context)
+    }
+
+    app.use(AuthorizationMiddleware())
+    if !isBefore {
+        rewrite(app)
+    }
+
+    app.get("/new/{id:int}") { (context: RequestContext) in "\(context.route("id")!) \(context.query("q") ?? "-") \(context.endpoint!.template.text)" }
+    app.delete("/new/{id:int}") { (context: RequestContext) in "deleted \(context.route("id")!)" }.requireAuthorization()
+    app.post("/new/{id:int}") { (context: RequestContext) in "posted" }
+    return app
+}
+
+@test(arguments: [
+    (HttpMethod.get, "/old/7?q=a", none, 200, "7 a /new/{id:int}"), (.get, "/new/7", none, 200, "7 - /new/{id:int}"), (.get, "/old/x", none, 404, none),
+    (.put, "/old/7", none, 405, none), (.post, "/new/7", none, 200, "posted"), (.post, "/new/7", "DELETE", 200, "deleted 7"),
+    (.post, "/old/8", "DELETE", 200, "deleted 8"),
+])
+async fn aRequestWrittenAnewIsRoutedAgain(_ method: HttpMethod, _ target: String, _ override: String?, _ status: Int, _ body: String?) throws {
+    var headers = HttpHeaders([HttpField("X-User", "ada")])
+    if let name = override {
+        headers.add("X-HTTP-Method-Override", name)
+    }
+
+    let request = HttpServerRequest(method, target, headers: headers)
+    let response = await rewriting(true).handle(request)
+    expect(response.status.code == status)
+    if let text = body {
+        expect(try await response.body.text() == text)
+    }
+
+    // What the server names the request by is the route that answered.
+    expect(request.route == (status == 200 ? "/new/{id:int}" : none))
+}
+
+@test
+async fn whatWasCheckedBeforeAPathIsWrittenAnewIsNotCheckedForTheNewOne() throws {
+    let asked = HttpHeaders([HttpField("X-HTTP-Method-Override", "DELETE")])
+    // Anyone may post; only a user may delete.
+    expect((await rewriting(true).handle(HttpServerRequest(.post, "/new/7", headers: asked))).status == .unauthorized)
+    let late = await rewriting(false).handle(HttpServerRequest(.post, "/new/7", headers: asked))
+    expect(late.status == .internalServerError)
+    expect(try await late.body.text().contains("AuthorizationMiddleware"))
+}

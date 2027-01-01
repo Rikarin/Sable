@@ -76,7 +76,7 @@ fn aTaggedServiceWithNoScopeOfItsTagIsSaid() {
     services.addScoped(Int.self, tag: "request") { _scope in 1 }
     provider(services).withScope { scope in
         let error = expectThrows(ServiceError.self) { _ = try scope.resolve(Int.self) }
-        assertEqual(error?.description() ?? "", "Int is shared in a scope tagged \"request\", and was asked for in none")
+        assertEqual(error?.description() ?? "", "Int is shared in a scope tagged \"request\", and was asked for in none that has its registration")
     }
 }
 
@@ -331,26 +331,26 @@ fn aScopeIsNoDearerForThoseBeforeIt() {
 }
 
 /// Two scopes with registrations of their own, one after the other, whose
-/// tagged services are both kept by the scope they were begun in.
+/// tagged services are each kept by the scope they were registered in, and
+/// shared by those begun in it.
 @test
 fn taggedServicesOfTwoScopesAreApart() {
     let record = Record()
     let provider = try! ServiceCollection().build()
     provider.withScope(tag: "outer") { outer in
         for name in ["a", "b"] {
-            try! outer.withScope(adding: { added in
+            try! outer.withScope(tag: "outer", adding: { added in
                 added.addScoped(Unit.self, tag: "outer") { _scope in Unit(record, name) }
                 added.addScoped(Told.self) { scope in Told { text: (try scope.resolve(Unit.self)).name } }
             }) { scope in
                 assertEqual((try! scope.resolve(Told.self)).text, name)
-                expect((try! scope.resolve(Unit.self)) === (try! scope.resolve(Unit.self)))
+                let unit = try! scope.resolve(Unit.self)
+                scope.withScope { inner in expect((try! inner.resolve(Unit.self)) === unit) }
             }
         }
 
-        assertEqual(record.all, "")
+        assertEqual(record.all, "disposed a disposed b")
     }
-
-    assertEqual(record.all, "disposed b disposed a")
 }
 
 // Disposed only by waiting.
@@ -474,4 +474,34 @@ fn whatIsPutInPlaceOfATaggedServiceKeepsItsTag() throws {
             expect(try inner.resolve(Ticket.self) === object && inner.resolve(Int[].self) == [2])
         }
     }
+}
+
+/// What a scope registers is not known to the scopes it was begun in, which
+/// outlive it: its tag is not theirs (#5616).
+@test
+fn aTagIsNotLookedForPastTheScopeThatRegisteredTheService() throws {
+    let record = Record()
+    let adding = { (added: inout ServiceCollection) in
+        added.addSingleton(Int.self, value: 5)
+        added.add(ServiceDescriptor.of(Unit.self, .Scoped, from: [ServiceDependency(Int.self)]) { scope in Unit(record, "\(try scope.resolve(Int.self))") }.tagged("request"))
+    }
+
+    let provider = try ServiceCollection().build()
+    try provider.withScope(tag: "request") { outer in
+        try outer.withScope(adding: adding) { inner in
+            expectThrows(saying: "ScopeTreeTests.Unit is shared in a scope tagged \"request\", and was asked for in none that has its registration") { _ = try inner.resolve(Unit.self) }
+            // One begun in it is.
+            try inner.withScope(tag: "request") { innermost in
+                let unit = try innermost.resolve(Unit.self)
+                try innermost.withScope { last in expect((try last.resolve(Unit.self)) === unit) }
+                try innermost.withScope(adding: { _ in }) { last in expect((try last.resolve(Unit.self)) === unit) }
+            }
+
+            assertEqual(record.all, "disposed 5")
+        }
+
+        try outer.withScope(tag: "request", adding: adding) { inner in assertEqual((try inner.resolve(Unit.self)).name, "5") }
+    }
+
+    assertEqual(record.all, "disposed 5 disposed 5")
 }

@@ -18,7 +18,8 @@ import Sable.Text
 /// case, and the upper case first of two that differ in that alone. An
 /// `xsl:number` in letters (`format="a"`) has those from a to z, whatever
 /// `lang` says, and one of a language that is not written in Latin letters is
-/// an error.
+/// an error. Its `i` and `I` are Roman numerals, and with the `letter-value`
+/// `alphabetic` letters, from a on.
 ///
 /// Templates call each other to any depth in what they end with, so a loop
 /// may be written as a template whose last instruction calls it: the call
@@ -374,7 +375,7 @@ final class XsltCompiler {
             // A module that is a literal result element: a template for the
             // root node (§2.3).
             let template = template(precedence, least)
-            template.pattern = try pattern("/", element, "the stylesheet")
+            template.pattern = try pattern("/", element, base, "the stylesheet")
             template.body = [try instruction(element, base, false)]
             addRules(template)
             return
@@ -425,7 +426,7 @@ final class XsltCompiler {
                 }
 
                 if let matching = element.attribute("match") {
-                    template.pattern = try pattern(matching, element, "xsl:template")
+                    template.pattern = try pattern(matching, element, base, "xsl:template")
                 } else if template.name == none {
                     throw XsltError("xsl:template: a template has a match or a name")
                 } else if template.mode != 0 {
@@ -458,7 +459,7 @@ final class XsltCompiler {
                     throw XsltError("xsl:key: no namespace for \(name)")
                 }
 
-                let matching = try pattern(try attributeValue(element, "match"), element, "xsl:key")
+                let matching = try pattern(try attributeValue(element, "match"), element, base, "xsl:key")
                 let use = try expression(try attributeValue(element, "use"), element, "xsl:key")
                 var all = sheet.keys[expanded] ?? []
                 all.append(XsltKeyDefinition(pattern: matching, use: use))
@@ -903,17 +904,18 @@ final class XsltCompiler {
             }
             case "number" => {
                 made = XsltInstruction(.Number, at)
-                var numbering = XsltNumbering(level: element.attribute("level") ?? "single", count: none, from: none, value: none, format: try avt(element.attribute("format") ?? "1", element, at), lang: none, groupingSeparator: none, groupingSize: none)
-                if numbering.level != "single" && numbering.level != "multiple" && numbering.level != "any" {
-                    throw XsltError("\(at): no level \(numbering.level)")
+                let level = element.attribute("level") ?? "single"
+                guard let counted = xsltLevel(level) else {
+                    throw XsltError("\(at): no level \(level)")
                 }
 
+                var numbering = XsltNumbering(level: counted, count: none, from: none, value: none, format: try avt(element.attribute("format") ?? "1", element, at), lang: none, groupingSeparator: none, groupingSize: none)
                 if let count = element.attribute("count") {
-                    numbering.count = try pattern(count, element, at)
+                    numbering.count = try pattern(count, element, base, at)
                 }
 
                 if let from = element.attribute("from") {
-                    numbering.from = try pattern(from, element, at)
+                    numbering.from = try pattern(from, element, base, at)
                 }
 
                 if let value = element.attribute("value") {
@@ -927,6 +929,15 @@ final class XsltCompiler {
                     }
 
                     numbering.lang = language
+                }
+
+                if let letters = element.attribute("letter-value") {
+                    let value = try avt(letters, element, at)
+                    if !forwards, let known = value.literal {
+                        try xsltCheckLetterValue(known, at)
+                    }
+
+                    numbering.letterValue = value
                 }
 
                 if let separator = element.attribute("grouping-separator") {
@@ -1164,8 +1175,9 @@ final class XsltCompiler {
     }
 
     // A pattern (§5.2): a union of location path patterns, each kept as the
-    // path from the root that selects the nodes it matches.
-    fn pattern(_ text: String, _ element: XmlElement, _ at: String) throws(XsltError) -> XsltPattern {
+    // path from the root that selects the nodes it matches. One that evaluates
+    // an expression does so where it is written, as an xsl:key's `use` does.
+    fn pattern(_ text: String, _ element: XmlElement, _ base: String, _ at: String) throws(XsltError) -> XsltPattern {
         let parsed = try expression(text, element, at)
         var alternatives: XPathExpression[] = []
         xsltAlternatives(parsed, &alternatives)
@@ -1203,6 +1215,13 @@ final class XsltCompiler {
                 default => {
                     throw XsltError("\(at): \(text): no pattern")
                 }
+            }
+
+            if at == "xsl:key" || !made.alternatives[made.alternatives.count - 1].isDirect {
+                let site = XsltInstruction(.Unknown, at)
+                site.scope = xsltScope(element)
+                site.base = base
+                sheet.patternSites[patterns] = site
             }
 
             patterns += 1

@@ -647,3 +647,43 @@ fn aServerNameNotAskedForIsRefusedInTls12() throws {
     let error = expectThrows(TlsError.self) { try client.receive(flight) }
     expect(error?.alert == .unsupportedExtension, "\(error:?)")
 }
+
+/// The client's hello with TLS_FALLBACK_SCSV (0x5600) in the place of its
+/// last suite.
+fn fallenBack(_ hello: U8[]) -> U8[] {
+    var changed = hello
+    // The record's header, the message's, the version, the random and an
+    // empty session id; then the suites after their length.
+    let at = 5 + 4 + 2 + 32 + 1
+    let end = at + 2 + (Int(hello[at]) << 8 | Int(hello[at + 1]))
+    changed[end - 2] = 0x56
+    changed[end - 1] = 0
+    return changed
+}
+
+// RFC 7507 §3.
+@test
+fn aClientThatFellBackFromAVersionTheServerSpeaksIsRefused() {
+    let pki = TestPki(key: key("p256"))
+    var server = TlsServerConnection(options: pki.serverOptions())
+    var client = tls12Client(pki)
+    let error = expectThrows(TlsError.self) { try server.receive(fallenBack(client.takeOutgoing())) }
+    expect(error?.alert == .inappropriateFallback, "\(error:?)")
+    assertEqual(server.takeOutgoing(), [21, 3, 3, 0, 2, 2, 86])
+}
+
+@test
+fn aClientThatFellBackToTheServersNewestVersionIsAnswered() throws {
+    let pki = TestPki(key: key("p256"))
+    var options = pki.serverOptions()
+    options.maximumVersion = .Tls12
+    var server = TlsServerConnection(options: options)
+    var client = tls12Client(pki)
+    try server.receive(fallenBack(client.takeOutgoing()))
+    expect(server.version == .Tls12)
+    // And so is one that offers TLS 1.3 to a server of it.
+    server = TlsServerConnection(options: pki.serverOptions())
+    client = TlsClientConnection(host: "localhost", options: pki.clientOptions())
+    try server.receive(fallenBack(client.takeOutgoing()))
+    expect(server.version == .Tls13)
+}

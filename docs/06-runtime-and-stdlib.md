@@ -8832,12 +8832,14 @@ a `Decoder` is a value that can be asked for its parts, as decoders, more than
 once, which is what lets an untagged union try its cases. A format conforms
 to both and serves every type. In JSON a struct and a map are objects, bytes a
 base64 string, a `Duration` its whole nanoseconds and a `UtcDateTime` an ISO
-8601 string in UTC (`"2026-11-17T09:05:03Z"`). A `Date`
+8601 string in UTC (`"2026-11-17T09:05:03Z"`), which every format has but
+MessagePack, where it is a timestamp (`encodeDateTime`). A `Date`
 (`"2026-11-17"`), a `TimeOfDay` (`"09:05:03"`) and a `LocalDateTime`
 (`"2026-11-17T09:05:03"`) are ISO 8601's strings with no offset, an
 `OffsetDateTime` one with its offset, and a `ZonedDateTime` RFC 9557's, with
 its time zone after it; a year that is not from 0 to 9999, which RFC 3339 has no
-form of, is refused in all of them, written and read.
+form of, is refused in all of them, written and read (a timestamp has any).
+
 
 Bytes are a `U8[]`, wherever one is: a field, in an optional, an array or a
 dictionary. CBOR and MessagePack write its bytes, YAML `!!binary`, and JSON,

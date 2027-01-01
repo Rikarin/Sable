@@ -21,6 +21,10 @@ struct AxisRuns {
         step = strides[at]
     }
 
+    /// Whether the axis is gone along a slice at a time: not where it is the
+    /// contiguous one, or the rest is short, or a run has not two elements.
+    var isSliced: Bool => step != 1 && length > 1 && elementCount(rest) >= slicedRest
+
     /// The shape a reduction along the axis gives.
     fn shape(keeping: Bool, at axis: Int) -> Int[] => keeping ? inserting(1, into: rest, at: axis) : rest
 }
@@ -50,21 +54,19 @@ extension TensorView {
 }
 
 /// The sums along an axis, of any number type: each run's, from zero, where
-/// the axis is the contiguous one; else each place of the rest added to a
-/// slice at a time, which goes along the rest's own runs.
+/// the axis is the contiguous one or the rest is short; else each place of the
+/// rest added to a slice at a time, which goes along the rest's own runs.
 fn sums<T: Numeric>(_ view: TensorView<T>, axis: Int, keepingDimension: Bool) -> Tensor<T> {
     let at = normalizedAxis(axis, rank: view.rank)
-    let along = AxisRuns(view.shape, view.strides, axis: at)
-    let shape = along.shape(keeping: keepingDimension, at: at)
-    if along.step == 1 || along.length <= 1 {
+    guard let along = slicedRuns(view, axis: at) else {
         return view.reduced(axis: at, keepingDimension: keepingDimension) { runSum($0, $1, $2, $3) }
     }
 
     var made = T[](repeating: T.zero, count: elementCount(along.rest))
     let x = view.storage
-    var k = 0
-    while k < along.length {
-        var runs = Runs(along.rest, along.restStrides, view.offset + k * along.step)
+    var runs = Runs(along.rest, along.restStrides, view.offset)
+    for k in 0..<along.length {
+        runs.restart(at: view.offset + k * along.step)
         var o = 0
         while runs.next() {
             var p = runs.a
@@ -76,16 +78,15 @@ fn sums<T: Numeric>(_ view: TensorView<T>, axis: Int, keepingDimension: Bool) ->
                 i += 1
             }
         }
-
-        k += 1
     }
 
-    return Tensor(storage: made, shape: shape, layout: .RowMajor)
+    return Tensor(storage: made, shape: along.shape(keeping: keepingDimension, at: at), layout: .RowMajor)
 }
 
 /// The sums along an axis of F32s or F64s, by Sable.Math's kernels: each
-/// run's a vector at a time where the axis is the contiguous one; else a
-/// slice at a time added to the sums, a vector at a time along the rest.
+/// run's by itself where the axis is the contiguous one (a vector at a time) or
+/// the rest is short; else a slice at a time added to the sums, a vector at a
+/// time along the rest.
 @inline(always)
 fn vectorSums<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ view: TensorView<T>, axis: Int, keepingDimension: Bool, _ zero: SIMD<T, N>) -> Tensor<T> {
     let at = normalizedAxis(axis, rank: view.rank)
@@ -93,7 +94,7 @@ fn vectorSums<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ view: TensorView<T>
     let shape = along.shape(keeping: keepingDimension, at: at)
     let count = elementCount(along.rest)
     let x = view.storage
-    if along.step == 1 || along.length <= 1 {
+    if !along.isSliced {
         var made: T[] = []
         made.append(holes: count)
         var runs = Runs(along.rest, along.restStrides, view.offset)
@@ -112,9 +113,9 @@ fn vectorSums<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ view: TensorView<T>
         return Tensor(storage: made, shape: shape, layout: .RowMajor)
     }
 
-    let contiguous = contiguousStrides(along.rest, .RowMajor)
+    var runs = Runs(along.rest, contiguousStrides(along.rest, .RowMajor), 0, along.restStrides, view.offset, layout: .RowMajor)
     let made = slicedSums(count, along.length, zero) { (made: inout T[], k: Int) in
-        var runs = Runs(along.rest, contiguous, 0, along.restStrides, view.offset + k * along.step, layout: .RowMajor)
+        runs.restart(at: 0, view.offset + k * along.step)
         while runs.next() {
             arithmeticRunInPlace(.Add, &made, runs.a, x, runs.b, runs.bStep, runs.length, zero)
         }
@@ -181,14 +182,14 @@ fn halfTotal<T>(_ view: TensorView<T>, _ widen: (T) -> F32) -> F32 {
 @inline(always)
 fn halfSums<T>(_ view: TensorView<T>, axis: Int, keepingDimension: Bool, _ widen: (T) -> F32, _ narrow: (F32) -> T) -> Tensor<T> {
     let at = normalizedAxis(axis, rank: view.rank)
-    let along = AxisRuns(view.shape, view.strides, axis: at)
-    if along.step == 1 || along.length <= 1 {
+    guard let along = slicedRuns(view, axis: at) else {
         return view.reduced(axis: at, keepingDimension: keepingDimension) { narrow(strideSum($0, $1, $2, $3, widen)) }
     }
 
     let x = view.storage
+    var runs = Runs(along.rest, along.restStrides, view.offset)
     let totals = slicedSums(elementCount(along.rest), along.length, SIMD<F32, f32Step>()) { (made: inout F32[], k: Int) in
-        var runs = Runs(along.rest, along.restStrides, view.offset + k * along.step)
+        runs.restart(at: view.offset + k * along.step)
         var o = 0
         while runs.next() {
             var p = runs.a
@@ -369,12 +370,11 @@ fn vectorRunExtreme<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ x: T[:], _ st
 /// gone along a slice at a time: fewer are gone along a run at a time.
 const slicedRest = 8
 
-/// The runs along an axis that is reduced a slice at a time: none where the
-/// axis is the contiguous one, or the rest is short, or a run has not two
-/// elements.
+/// The runs along an axis that is reduced a slice at a time: none where each
+/// run is reduced by itself.
 fn slicedRuns<T>(_ view: TensorView<T>, axis at: Int) -> AxisRuns? {
     let along = AxisRuns(view.shape, view.strides, axis: at)
-    return along.step == 1 || along.length <= 1 || elementCount(along.rest) < slicedRest ? none : along
+    return along.isSliced ? along : none
 }
 
 /// The first slice across an axis, row-major: the best of each run so far, and

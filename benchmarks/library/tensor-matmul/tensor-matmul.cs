@@ -8,13 +8,14 @@ using System.Numerics.Tensors;
 // is the Tensor<T> itself, its Add broadcasting and its Multiply in place.
 // stack is the same product for each pair, max TensorPrimitives' Max and
 // IndexOfMax, max-axis TensorPrimitives' Max of each row and the best so far and
-// a loop for the places, and gathered a copy of each row's span.
+// a loop for the places, sum-axis a loop of each column, and gathered a copy of each row's span.
 [Benchmark("library/tensor-matmul", "matmul")]
 [Benchmark("library/tensor-matmul", "broadcast")]
 [Benchmark("library/tensor-matmul", "broadcast-tensor")]
 [Benchmark("library/tensor-matmul", "stack")]
 [Benchmark("library/tensor-matmul", "max")]
 [Benchmark("library/tensor-matmul", "max-axis")]
+[Benchmark("library/tensor-matmul", "sum-axis")]
 [Benchmark("library/tensor-matmul", "gathered")]
 static class LibraryTensorMatmul {
     public static Func<string> Setup(string name) =>
@@ -24,6 +25,7 @@ static class LibraryTensorMatmul {
             "stack" => Stack(),
             "max" => Greatest(),
             "max-axis" => GreatestOfColumns(),
+            "sum-axis" => SumOfColumns(),
             "gathered" => Gathered(),
             _ => BroadcastTensor(),
         };
@@ -125,6 +127,23 @@ static class LibraryTensorMatmul {
             }
 
             return $"{(long)(values[17] + values[999])} {places[17] + places[999]}";
+        };
+    }
+
+    static Func<string> SumOfColumns() {
+        var t = new float[200_000];
+        for (var i = 0; i < t.Length; i++) {
+            t[i] = (i / 2 * 7 + i % 2) % 13;
+        }
+
+        return () => {
+            var (first, second) = (0f, 0f);
+            for (var i = 0; i < t.Length; i += 2) {
+                first += t[i];
+                second += t[i + 1];
+            }
+
+            return $"{(long)first} {(long)second}";
         };
     }
 

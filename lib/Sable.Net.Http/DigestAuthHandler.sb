@@ -5,6 +5,60 @@ import Sable.Crypto
 import Sable.Net
 import Sable.Text
 
+/// The challenges a handler answered, each with the origin it is of: no more
+/// than `most`, past which the one used longest ago goes.
+struct KeptChallenges {
+    var all: Dictionary<String, (DigestChallenge, Int)> = Dictionary()
+
+    /// The number of the last use.
+    var uses: Int = 0
+
+    static var most: Int => 256
+
+    init() { }
+
+    /// The origin's challenge, counted for one request more; none if it has
+    /// asked for none.
+    mutating fn next(of origin: String) -> DigestChallenge? {
+        guard var (challenge, _) = all[origin] else {
+            return none
+        }
+
+        challenge.count += 1
+        keep(challenge, of: origin)
+        return challenge
+    }
+
+    /// The challenge as it is answered the first time: a nonce sent before
+    /// goes on being counted.
+    mutating fn answer(_ challenge: DigestChallenge, of origin: String) -> DigestChallenge {
+        var answered = challenge
+        answered.count = 1
+        if let (before, _) = all[origin], before.nonce == challenge.nonce {
+            answered.count = before.count + 1
+        }
+
+        keep(answered, of: origin)
+        return answered
+    }
+
+    mutating fn keep(_ challenge: DigestChallenge, of origin: String) {
+        uses += 1
+        if all[origin] == none && all.count >= KeptChallenges.most {
+            var oldest = ""
+            var used = Int.max
+            for (each, (_, when)) in all where when < used {
+                oldest = each
+                used = when
+            }
+
+            all.remove(oldest)
+        }
+
+        all[origin] = (challenge, uses)
+    }
+}
+
 /// A handler that answers a server's Digest challenge (RFC 7616): a
 /// request refused (401) with a `WWW-Authenticate: Digest …` is sent once
 /// more with credentials of the user and password, and later requests are
@@ -17,7 +71,9 @@ import Sable.Text
 /// Each request has credentials of its own URL: one that a redirect led to is
 /// answered itself, and not the request that was redirected. They are sent to
 /// the origin of the request alone, none to another that a redirect leads to;
-/// and to an origin that has not asked for them, only once it has.
+/// and to an origin that has not asked for them, only once it has. Each
+/// origin's challenge is kept for its own later requests (§3.3), those of the
+/// 256 origins asked last.
 ///
 /// A request that has its own `Authorization` is sent as it is, and one
 /// whose body cannot be sent again is not sent again.
@@ -38,9 +94,9 @@ public final class DigestAuthHandler: Debug, HttpHandler {
     let user: String
     let password: String
 
-    /// The challenge answered last, of which origin, and how many requests
-    /// its nonce has been sent with.
-    let last: Mutex<(String, DigestChallenge)?> = Mutex(none)
+    /// The challenge answered last of each origin, and how many requests its
+    /// nonce has been sent with.
+    let kept: Mutex<KeptChallenges> = Mutex(KeptChallenges())
 
     /// How many redirects to a URL that asks for credentials are followed.
     static var mostRedirects: Int => 10
@@ -61,19 +117,7 @@ public final class DigestAuthHandler: Debug, HttpHandler {
 
         let origin = request.url.origin
         var current = request
-        var sent = last.withLock { state -> DigestChallenge? in
-            guard var (of, counted) = state else {
-                return none
-            }
-
-            if of != origin {
-                return none
-            }
-
-            counted.count += 1
-            state = (of, counted)
-            return counted
-        }
+        var sent = kept.withLock { $0.next(of: origin) }
 
         // Whether the credentials sent answer a challenge of this very URL.
         var isAnswer = false
@@ -120,18 +164,7 @@ public final class DigestAuthHandler: Debug, HttpHandler {
                 current.body = replay
             }
 
-            sent = last.withLock { state in
-                var answered = challenge
-                // A nonce sent before goes on being counted.
-                answered.count = 1
-                if let (of, before) = state, of == origin && before.nonce == challenge.nonce {
-                    answered.count = before.count + 1
-                }
-
-                state = (origin, answered)
-                return answered
-            }
-
+            sent = kept.withLock { $0.answer(challenge, of: origin) }
             isAnswer = true
             response.body.close()
         }

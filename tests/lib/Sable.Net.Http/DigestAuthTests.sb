@@ -294,3 +294,56 @@ fn aRedirectIsAnsweredOnceAndNotWithoutEnd() async throws {
     listener.close()
     _ = await server.value
 }
+
+// ---- A challenge for each origin, and a session's client nonce (#4993, #4994) ------
+
+/// A handler whose hosts each take their own nonce alone, the host's name,
+/// and the log of who was asked with which nonce and count.
+fn hostsOfTheirOwnNonces(_ parameters: String, _ log: Mutex<String[]>) -> FakeHttpHandler {
+    let fake = FakeHttpHandler()
+    fake.respond(always: true) { request in
+        let host = request.url.hostname
+        let sent = request.headers.authorization
+        log.withLock { $0.append("\(host) \(sent?.parameter("nonce") ?? "-") \(sent?.parameter("nc") ?? "-")") }
+        if sent?.parameter("nonce") == host {
+            return HttpResponse(.ok)
+        }
+
+        return HttpResponse(.unauthorized, headers: HttpHeaders([HttpField("WWW-Authenticate", "Digest realm=\"r\", nonce=\"\(host)\", \(parameters)")]))
+    }
+
+    return fake
+}
+
+@test
+fn eachOriginHasItsOwnChallenge() async throws {
+    let log: Mutex<String[]> = Mutex([])
+    let client = HttpClient(DigestAuthHandler(hostsOfTheirOwnNonces("qop=\"auth\"", log), user: "u", password: "p"))
+    for _ in 0..<3 {
+        for host in ["a.test", "b.test"] {
+            expect(try await client.get("https://\(host)/").status == .ok)
+        }
+    }
+
+    expect(log.withLock { $0 } == [
+        "a.test - -", "a.test a.test 00000001", "b.test - -", "b.test b.test 00000001",
+        "a.test a.test 00000002", "b.test b.test 00000002", "a.test a.test 00000003", "b.test b.test 00000003",
+    ])
+}
+
+@test
+fn aHandlerKeepsTheChallengesOfTheOriginsAskedLast() async throws {
+    let log: Mutex<String[]> = Mutex([])
+    let client = HttpClient(DigestAuthHandler(hostsOfTheirOwnNonces("qop=\"auth\"", log), user: "u", password: "p"))
+    for i in 0..<256 {
+        _ = try await client.get("https://h\(i).test/")
+    }
+
+    // Used again, the first stays, and the second goes for one more.
+    _ = try await client.get("https://h0.test/")
+    _ = try await client.get("https://h256.test/")
+    log.withLock { $0 = [] }
+    _ = try await client.get("https://h0.test/")
+    _ = try await client.get("https://h1.test/")
+    expect(log.withLock { $0 } == ["h0.test h0.test 00000003", "h1.test - -", "h1.test h1.test 00000001"])
+}

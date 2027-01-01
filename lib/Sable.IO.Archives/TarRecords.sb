@@ -65,6 +65,18 @@ struct TarRecords {
             return
         }
 
+        if value.isEmpty {
+            // What was said of all so far is taken back: a field's that the
+            // headers have themselves, too.
+            if TarRecords.isField(key) {
+                allFields[key] = ""
+            } else if let last = all.remove(key) {
+                allBytes -= key.utf8Count + last.utf8Count
+            }
+
+            return
+        }
+
         var read = TarEntry("")
         if !(try TarRecords.set(key, value, on: &read)) {
             allBytes += value.utf8Count - (all[key]?.utf8Count ?? -key.utf8Count)
@@ -191,14 +203,22 @@ struct TarRecords {
             longLink = none
         }
 
+        // What the entry's own headers say, for a record that says nothing.
+        let name = said.isEmpty && allFields.isEmpty ? "" : entry.name
+        let size = entry.size
         for (key, value) in allFields {
-            _ = try TarRecords.set(key, value, on: &entry)
+            if value.isEmpty {
+                _ = TarRecords.takeBack(key, from: &entry, name: name, size: size)
+            } else {
+                _ = try TarRecords.set(key, value, on: &entry)
+            }
         }
 
         var isOfSparse = isSparse
         for (key, value) in said {
             isOfSparse = isOfSparse || key.hasPrefix("GNU.sparse.")
-            if !(try TarRecords.set(key, value, on: &entry)) {
+            let isField = value.isEmpty ? TarRecords.takeBack(key, from: &entry, name: name, size: size) : try TarRecords.set(key, value, on: &entry)
+            if !isField {
                 entry.attributes[key] = value
             }
         }
@@ -210,6 +230,35 @@ struct TarRecords {
         if isOfSparse {
             throw .Unsupported(what: "a sparse file in a tar archive")
         }
+    }
+
+    /// Whether an entry has a field for a record of the keyword.
+    static fn isField(_ key: String) -> Bool {
+        return match key {
+            case "path", "linkpath", "uname", "gname", "uid", "gid", "mtime", "size" => true
+            case _                                                                   => false
+        }
+    }
+
+    /// The entry's field that a record is for as if nothing had been said of
+    /// it, by its header or by a record of all: what a record of no value asks
+    /// for (POSIX.1-2017, pax, "pax Extended Header"). The name and the size,
+    /// which an entry cannot be without, are its header's. False where there
+    /// is no field for it.
+    static fn takeBack(_ key: String, from entry: inout TarEntry, name: String, size: Int) -> Bool {
+        match key {
+            case "path"     => { entry.name = name }
+            case "linkpath" => { entry.linkTarget = "" }
+            case "uname"    => { entry.userName = "" }
+            case "gname"    => { entry.groupName = "" }
+            case "uid"      => { entry.userId = 0 }
+            case "gid"      => { entry.groupId = 0 }
+            case "mtime"    => { entry.modified = .unixEpoch }
+            case "size"     => { entry.size = size }
+            case _          => { return false }
+        }
+
+        return true
     }
 
     /// A record's value in the entry's field it is for: false where there is

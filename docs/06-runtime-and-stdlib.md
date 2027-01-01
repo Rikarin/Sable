@@ -7747,8 +7747,10 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   is that for a store of one's own. Both libraries are loaded when
   asked for (runtime/trust.c), so no program links with them. Elsewhere, and in
   the interpreter, the distribution's bundle is read. SSL_CERT_FILE and
-  SSL_CERT_DIR, where they are set, are read instead on every system. A
-  certificate of a bundle that cannot be read, its Base64 or its DER, is left
+  SSL_CERT_DIR, where one of them is set to something, are read instead on
+  every system, as OpenSSL reads them: the certificates of both are trusted,
+  and SSL_CERT_DIR names directories with a `:` between them, or a `;` on
+  Windows. A certificate of a bundle that cannot be read, its Base64 or its DER, is left
   out and the rest taken. Where that leaves none, or the file cannot be read,
   the store says why (`TrustStore.whyEmpty`), and so does what a verifier
   then throws (`CertificateError.NoRoots`, in a TLS client's error);

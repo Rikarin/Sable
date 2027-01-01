@@ -8,9 +8,12 @@ extension TrustStore {
     /// Security framework's roots and what the user and the administrator
     /// have set, on Windows the ROOT store without the Disallowed one and
     /// without the roots Windows distrusts for servers, and elsewhere the
-    /// bundle of certificates the distribution has, or that SSL_CERT_FILE or
-    /// SSL_CERT_DIR names. Those are asked for wherever they are set, instead
-    /// of the system's.
+    /// bundle of certificates the distribution has.
+    ///
+    /// SSL_CERT_FILE, a file's path, and SSL_CERT_DIR, those of directories
+    /// with a `:` between them, or a `;` on Windows, are read instead of the
+    /// system's wherever one of them is set: the certificates of both, where
+    /// both are. A variable that is set to nothing is as one that is not set.
     ///
     /// A root of Windows' under which only what was issued until some time
     /// counts comes with that time (`lastIssue(of:)`). On macOS a certificate
@@ -44,12 +47,8 @@ extension TrustStore {
     /// _ = CertificateVerifier(roots: roots)
     /// ```
     public static fn system() -> TrustStore {
-        if let file = Environment.variable("SSL_CERT_FILE") {
-            return readFile(file)
-        }
-
-        if let directory = Environment.variable("SSL_CERT_DIR") {
-            return readDirectory(directory)
+        if let store = named(file: Environment.variable("SSL_CERT_FILE") ?? "", directories: Environment.variable("SSL_CERT_DIR") ?? "") {
+            return store
         }
 
         if let store = native() {
@@ -74,6 +73,53 @@ extension TrustStore {
         return TrustStore(found.certificates, lastIssues: [:], whyEmpty: problem ?? "the system has no bundle of certificates where one is looked for, and \(found.whyEmpty ?? "")")
     }
 
+    /// The certificates of the file and of the directories that the
+    /// environment names, as OpenSSL reads its two variables; none where both
+    /// are empty.
+    static fn named(file: String, directories: String) -> TrustStore? {
+        if file.isEmpty && directories.isEmpty {
+            return none
+        }
+
+        var stores: TrustStore[] = []
+        if !file.isEmpty {
+            stores.append(readFile(file))
+        }
+
+        #if os(windows)
+        let separator = ";"
+        #else
+        let separator = ":"
+        #endif
+        for directory in directories.split(separator) {
+            if !directory.isEmpty {
+                stores.append(readDirectory("\(directory)"))
+            }
+        }
+
+        return stores.isEmpty ? TrustStore([], lastIssues: [:], whyEmpty: "SSL_CERT_DIR names no directory") : together(stores)
+    }
+
+    /// The certificates of every store, each once; where there is none, why
+    /// of each.
+    static fn together(_ stores: TrustStore[]) -> TrustStore {
+        var all: Certificate[] = []
+        var reasons: String[] = []
+        for store in stores {
+            for certificate in store.certificates {
+                if !all.contains(certificate) {
+                    all.append(certificate)
+                }
+            }
+
+            if let reason = store.whyEmpty {
+                reasons.append(reason)
+            }
+        }
+
+        return TrustStore(all, lastIssues: [:], whyEmpty: reasons.joined(separator: ", and "))
+    }
+
     /// The certificates of a file in PEM; where it has none, why.
     static fn readFile(_ path: some PathLike) -> TrustStore {
         let name = path.filePath
@@ -95,7 +141,6 @@ extension TrustStore {
     }
 
     static fn readDirectory(_ path: String) -> TrustStore {
-        var all: Certificate[] = []
         let names: String[]
         do {
             names = try Directory.list(path)
@@ -103,16 +148,9 @@ extension TrustStore {
             return TrustStore([], lastIssues: [:], whyEmpty: "'\(path)' cannot be read: \(error.description())")
         }
 
-        for name in names {
-            for certificate in readFile(pathInside(path, name)).certificates {
-                // A directory has each by its name and by its hash.
-                if !all.contains(certificate) {
-                    all.append(certificate)
-                }
-            }
-        }
-
-        return TrustStore(all, lastIssues: [:], whyEmpty: "no file of '\(path)' has a certificate that can be read")
+        // A directory has each by its name and by its hash.
+        let found = together(names.map { readFile(pathInside(path, $0)) })
+        return TrustStore(found.certificates, lastIssues: [:], whyEmpty: "no file of '\(path)' has a certificate that can be read")
     }
 
     /// The runtime's, if it has any: what is trusted and not distrusted, and

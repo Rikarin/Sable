@@ -354,6 +354,10 @@ output.add(file: "Views.sb", text, mappings: [
 ])
 ```
 
+A line of an input ends where an editor has it end: at `\n`, `\r\n` and
+`\r`, and nowhere else. `copied` finds an input's lines once, so that a
+mapping costs the same wherever in the input it is.
+
 A copied span (`copied: true`) is the input's text as it is: a diagnostic in
 it points at the input, its line and column there, and the language server's
 rename and references of a name in it edit and find it in the input. A span

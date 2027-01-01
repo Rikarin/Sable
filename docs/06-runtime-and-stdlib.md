@@ -7558,7 +7558,9 @@ the usage of the command it was made in and a pointer to that one's
   PowerShell script (`CompletionShell`, `Parsable` for a `completions
   <shell>` argument) that completes each level's subcommands, options,
   choices and file names; what is hidden is not completed, and an alias is
-  not offered, but the value after one is completed.
+  not offered, but the value after one is completed. The words after an
+  option that takes several are its values, up to the next option or `--`,
+  and after `--` only arguments are completed.
 - **Commands.** An option, a flag or a subcommand has `aliases`; one
   `isHidden` (`hidden()`) is taken but neither shown, completed nor
   suggested. `action(_:)` is what a command does, and `run()` parses and

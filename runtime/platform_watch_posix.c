@@ -496,7 +496,7 @@ typedef struct WatchedDirectory {
 
 typedef struct WatchState {
     void *watch;
-    char *root; // as given, or the directory of the file watched
+    char *root; // its real path, or that of the directory of the file watched
     char *only; // the one name in it watched, or NULL
     bool recursive;
     int inotify;
@@ -648,17 +648,20 @@ static void watch_renamed(WatchState *state, const char *from, const char *to) {
 }
 
 static void *watch_open(void *watch, const char *name, bool recursive, FileError *error) {
+    // Absolute: what is found later is looked for by it, wherever the
+    // program's current directory is by then.
     struct stat info;
-    char *file = NULL;
-    if (stat(name, &info) != 0 || (!S_ISDIR(info.st_mode) && (file = realpath(name, NULL)) == NULL)) {
+    char *root = realpath(name, NULL);
+    if (root == NULL || stat(root, &info) != 0) {
         file_failed(error);
+        free(root);
         return NULL;
     }
 
     int descriptor = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (descriptor < 0) {
         file_failed(error);
-        free(file);
+        free(root);
         return NULL;
     }
 
@@ -668,15 +671,14 @@ static void *watch_open(void *watch, const char *name, bool recursive, FileError
     }
 
     state->watch = watch;
-    if (file != NULL) {
-        // Absolute, so a separator is before its name.
-        char *last = strrchr(file, '/');
-        state->only = watch_copy(last + 1);
-        last[last == file ? 1 : 0] = '\0';
-        state->root = file;
-    } else {
-        state->root = watch_copy(name);
+    state->root = root;
+    if (S_ISDIR(info.st_mode)) {
         state->recursive = recursive;
+    } else {
+        // Absolute, so a separator is before its name.
+        char *last = strrchr(root, '/');
+        state->only = watch_copy(last + 1);
+        last[last == root ? 1 : 0] = '\0';
     }
 
     state->inotify = descriptor;

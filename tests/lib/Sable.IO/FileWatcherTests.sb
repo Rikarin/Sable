@@ -5,6 +5,7 @@ module FileWatcherTests
 import IoSupport
 import Sable.Concurrency
 import Sable.IO
+import Sable.Process
 import Sable.Testing
 import Sable.Text
 import Sable.Time
@@ -499,4 +500,38 @@ fn theTwoHalvesOfARenameComeToTwoLoops(temp: TemporaryFiles) async throws {
     try File.rename(from: old, to: new)
     expect(await comes(watcher, .Removed, old))
     expect(await comes(watcher, .Created, new))
+}
+
+// The test run again in a process of its own, which is given the directory
+// (directoryAlone), after what 'sh' is to do first.
+fn runAlone(_ test: String, _ directory: FilePath, after setup: String = "") async throws {
+    let program = Runtime.executablePath()
+    let command = setup.isEmpty ? Command(program) : Command("sh").arguments(["-c", "\(setup) && exec \"$0\" \"$@\"", program])
+    let done = try await command.arguments(["--run-test", "FileWatcherTests.\(test)"]).environment("SABLE_TEST_AGAIN", "\(directory)").output()
+    expect(done.succeeded, "\(done.status:?): \(done.output)\(done.errors)")
+}
+
+// The directory the test is given where it is run again.
+fn directoryAlone() -> FilePath? => Runtime.environment("SABLE_TEST_AGAIN").map { FilePath($0) }
+
+// A path that is relative is that of where the program was as it began to
+// watch, also for a directory found later (#2029).
+@test(skip(if: Runtime.executablePath().isEmpty, "no program to run again: the interpreter"))
+fn aRelativePathIsWatchedWhereverTheProgramGoes(temp: TemporaryFiles) async throws {
+    guard let directory = directoryAlone() else {
+        try await runAlone("aRelativePathIsWatchedWhereverTheProgramGoes", try temp.path.canonical())
+        return
+    }
+
+    expect(Environment.changeCurrentDirectory(to: directory))
+    try Directory.create("tree")
+    // Of the same name where it goes: not to be taken for it.
+    try Directory.create("elsewhere/tree/new", recursive: true)
+    let watcher = try FileWatcher.watch("tree")
+    expect(Environment.changeCurrentDirectory(to: "elsewhere"))
+    try Directory.create(directory.appending("tree/new"))
+    expect(await comes(watcher, .Created, FilePath("tree/new")))
+    try File.write(directory.appending("tree/new/x"), "x")
+    expect(await comes(watcher, .Created, FilePath("tree/new/x")))
+    expect(Environment.changeCurrentDirectory(to: "/"))
 }

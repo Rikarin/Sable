@@ -1790,6 +1790,14 @@ static int64_t socket_read_descriptors(PlatformSocket socket, void *bytes, int64
     return socket_fail_as(NET_ERROR_UNSUPPORTED);
 }
 
+static int64_t socket_send_memory(PlatformSocket socket, const void *bytes, int64_t size, const PlatformAddress *address) {
+    (void)socket;
+    (void)bytes;
+    (void)size;
+    (void)address;
+    return socket_fail_as(NET_ERROR_UNSUPPORTED);
+}
+
 static PlatformSocket socket_listen(const PlatformAddress *address, int backlog, int flags) {
     SOCKET handle = socket_open(address, SOCK_STREAM);
     if (handle == INVALID_SOCKET) {

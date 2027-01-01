@@ -946,6 +946,11 @@ static PlatformSocket socket_adopt(int descriptor, int kind);
 enum { NET_DESCRIPTORS_MOST = 253, NET_DESCRIPTORS_ROOM = 512 };
 static int64_t socket_write_descriptors(PlatformSocket socket, const void *bytes, int64_t size, const int32_t *descriptors, int count);
 static int64_t socket_read_descriptors(PlatformSocket socket, void *bytes, int64_t size, int32_t *descriptors, int room, int *count, bool *lost);
+// The bytes put in a file of memory that no one can change any more, and that
+// file's descriptor sent to the address in a datagram with no bytes, which is
+// how systemd's journal is sent what no datagram holds: how many bytes the file
+// has. Linux alone; NET_ERROR_UNSUPPORTED elsewhere.
+static int64_t socket_send_memory(PlatformSocket socket, const void *bytes, int64_t size, const PlatformAddress *address);
 // A descriptor of the C library's closed, or made another of; -1 for failure.
 static bool descriptor_close(int descriptor, FileError *error);
 static int descriptor_duplicate(int descriptor, FileError *error);

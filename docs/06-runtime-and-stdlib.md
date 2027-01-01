@@ -1943,7 +1943,7 @@ Sable.Net           Url (WHATWG URL parsing, as browsers do: WPT's
                     EcnCodepoint),
                     UnixListener UnixStream UnixDatagramSocket
                     (PeerCredentials; a stream's descriptors sent and
-                    received); Dns, HappyEyeballs (RFC 8305),
+                    received, a datagram's received); Dns, HappyEyeballs (RFC 8305),
                     NetworkInterface (below); Ping (PingOptions PingReply
                     PingStatus), RawSocket (IpProtocol), IcmpMessage
                     Ipv4Header Ipv6Header InternetChecksum, NetworkChange

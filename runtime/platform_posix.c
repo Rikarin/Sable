@@ -3335,6 +3335,91 @@ static int64_t socket_send_to(PlatformSocket socket, const void *bytes, int64_t 
     }
 }
 
+#if defined(__linux__)
+// memfd_create's and the seals' names, for a C library older than them.
+#ifndef MFD_ALLOW_SEALING
+#define MFD_CLOEXEC 1U
+#define MFD_ALLOW_SEALING 2U
+#endif
+#ifndef F_ADD_SEALS
+#define F_ADD_SEALS 1033
+#define F_SEAL_SEAL 1
+#define F_SEAL_SHRINK 2
+#define F_SEAL_GROW 4
+#define F_SEAL_WRITE 8
+#endif
+
+static int64_t socket_send_descriptor(int fd, int descriptor, struct sockaddr_storage *to, socklen_t length) {
+    struct msghdr message = { 0 };
+    union {
+        struct cmsghdr align;
+        char bytes[CMSG_SPACE(sizeof(int))];
+    } control;
+    memset(&control, 0, sizeof control);
+    message.msg_name = to;
+    message.msg_namelen = length;
+    message.msg_control = control.bytes;
+    message.msg_controllen = sizeof control.bytes;
+    struct cmsghdr *data = CMSG_FIRSTHDR(&message);
+    data->cmsg_level = SOL_SOCKET;
+    data->cmsg_type = SCM_RIGHTS;
+    data->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(data), &descriptor, sizeof descriptor);
+    for (;;) {
+        if (sendmsg(fd, &message, SOCKET_SEND_FLAGS) >= 0) {
+            return 0;
+        }
+
+        if (errno != EINTR) {
+            return socket_blocks() ? IO_WOULD_BLOCK : socket_fail();
+        }
+    }
+}
+#endif
+
+static int64_t socket_send_memory(PlatformSocket socket, const void *bytes, int64_t size, const PlatformAddress *address) {
+#if defined(__linux__)
+    struct sockaddr_storage to;
+    socklen_t length = socket_address(address, &to);
+    if (length == 0) {
+        return socket_fail_as(NET_ERROR_INVALID);
+    }
+
+    int file = (int)syscall(SYS_memfd_create, "sable-datagram", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (file < 0) {
+        return socket_fail();
+    }
+
+    int64_t sent = 0;
+    for (int64_t at = 0; at < size;) {
+        ssize_t wrote = write(file, (const char *)bytes + at, (size_t)(size - at));
+        if (wrote > 0) {
+            at += wrote;
+        } else if (wrote == 0 || errno != EINTR) {
+            sent = socket_fail();
+            break;
+        }
+    }
+
+    if (sent == 0 && fcntl(file, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL) != 0) {
+        sent = socket_fail();
+    }
+
+    if (sent == 0) {
+        sent = socket_send_descriptor((int)socket, file, &to, length);
+    }
+
+    close(file);
+    return sent == 0 ? size : sent;
+#else
+    (void)socket;
+    (void)bytes;
+    (void)size;
+    (void)address;
+    return socket_fail_as(NET_ERROR_UNSUPPORTED);
+#endif
+}
+
 // macOS names these only for RFC 3542's API.
 #if defined(__APPLE__)
 #ifndef IPV6_TCLASS

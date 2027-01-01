@@ -1170,3 +1170,46 @@ fn main() async {
 
     print(version())
 }
+//=== each-patch-is-tried-once-whatever-threads-ask
+//@ steps
+//@ timeout: 600
+// #4929: no patch is tried twice, nor passed over, where several threads ask
+// at once. The files are no patches, so each one tried is an error that
+// names it.
+sable build main.sb --hot -o main | -
+$ ./main
+//--- main.sb
+module Main
+
+import Sable.Concurrency
+import Sable.Interop
+import Sable.IO
+
+@main
+fn main() {
+    try! Directory.create("patches", recursive: true)
+    for i in 1...200 {
+        try! File.write(FilePath("patches/\(i).patch"), "x")
+    }
+
+    unsafe { _ = Runtime.setEnvironment("SABLE_HOT_PATCHES", "patches") }
+    let tried: Mutex<String[]> = Mutex([])
+    Thread.scope { scope in
+        for _ in 0..<4 {
+            scope.spawn {
+                for _ in 0..<200 {
+                    do {
+                        _ = try HotReload.applyPending()
+                    } catch .NotLoaded(let path, _) {
+                        tried.withLock { $0.append(FilePath(path).fileName ?? "") }
+                    } catch {
+                        tried.withLock { $0.append(error.description()) }
+                    }
+                }
+            }
+        }
+    }
+
+    let names = tried.withLock { $0 }
+    print("tried \(names.count), each once: \((1...200).allSatisfy { i in names.contains("\(i).patch") })")
+}

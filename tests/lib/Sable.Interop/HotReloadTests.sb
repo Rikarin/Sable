@@ -5,6 +5,7 @@ module HotReloadTests
 // tests, building both. Run with
 //     tools/stdlib-coverage.sh Sable.Interop
 
+import Sable.Concurrency
 import Sable.Interop
 import Sable.IO
 import Sable.Testing
@@ -94,7 +95,7 @@ fn anEmptyDirectoryOfPatchesAppliesNone() {
 }
 
 @test
-fn thePatchesAreTakenByTheirNumberAndOneThatFailsIsNotTriedAgain() {
+fn thePatchesAreTakenByTheirNumberAndEachIsTriedOnce() {
     withPatches("numbered") { directory in
         try! File.write(directory.appending("1.patch"), "not a patch")
         try! File.write(directory.appending("3.patch"), "not reached")
@@ -105,5 +106,31 @@ fn thePatchesAreTakenByTheirNumberAndOneThatFailsIsNotTriedAgain() {
 
         // It counts as taken, and there is no 2.patch: 3.patch waits.
         assertEqual(try! HotReload.applyPending(), 0)
+
+        // Each of the rest is tried once, whatever threads ask: an error each,
+        // as they are no patches.
+        for i in 2...200 {
+            try! File.write(directory.appending("\(i).patch"), "not a patch")
+        }
+
+        let errors = Mutex(0)
+        Thread.scope { scope in
+            for _ in 0..<4 {
+                scope.spawn {
+                    for _ in 0..<199 {
+                        if (try? HotReload.applyPending()) == none {
+                            errors.withLock { $0 += 1 }
+                        }
+                    }
+                }
+            }
+        }
+
+        assertEqual(errors.withLock { $0 }, 199)
+
+        // None was passed over: the next is the one after them.
+        assertEqual(try! HotReload.applyPending(), 0)
+        try! File.write(directory.appending("201.patch"), "not a patch")
+        expectThrows { _ = try HotReload.applyPending() }
     }
 }

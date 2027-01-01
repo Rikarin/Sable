@@ -983,7 +983,7 @@ fn aControllersArraysMayBeLeftOutAndVersionsNameThePathsParametersAlike() throws
     let document = try app.openApiDocument()
     expect(at(document, "/described/arrays", "get", "parameters") == #"[{"name":"tags","in":"query","schema":{"type":"array","items":{"type":"string"}}},{"name":"n","in":"query","schema":{"type":"array","items":{"type":"integer"}}}]"#)
     // Two actions of one operation: what the last says of a parameter stays.
-    expect(at(document, "/described/{id}", "get", "parameters") == #"[{"name":"id","in":"path","required":true,"schema":{"type":"string"}},{"name":"page","in":"query","schema":{"type":"integer"}}]"#)
+    expect(at(document, "/described/{id}", "get", "parameters") == #"[{"name":"id","in":"path","required":true,"schema":{"type":"string"}},{"name":"page","in":"query","schema":{"type":"integer"}},{"name":"api-version","in":"query","required":true,"schema":{"type":"string","enum":["1.0","2.0"]}}]"#)
 }
 
 @controller("versions")
@@ -1017,8 +1017,8 @@ fn anOperationSaysOfItsMethodsActionsAlone() throws {
     actions[2].methods = [.get, .post]
     expect(try app.mapActions(actions).count == 1)
     let document = try app.openApiDocument()
-    expect(operation(document, "/versions/{id}", "get")!.text() == #"{"tags":["versions"],"operationId":"versions_find","parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}},{"name":"area","in":"query","required":true,"schema":{"type":"string"}},{"name":"page","in":"query","schema":{"type":"integer"}}],"responses":{"200":{"description":"OK","content":{"application/json":{"schema":{"type":"integer"}}}}}}"#)
-    expect(operation(document, "/versions/{id}", "post")!.text() == ##"{"tags":["versions"],"operationId":"versions_save","parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}},{"name":"page","in":"query","schema":{"type":"integer"}}],"requestBody":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/NewPet"}}},"required":true},"responses":{"200":{"description":"OK","content":{"application/json":{"schema":{"type":"integer"}}}}}}"##)
+    expect(operation(document, "/versions/{id}", "get")!.text() == #"{"tags":["versions"],"operationId":"versions_find","parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}},{"name":"area","in":"query","required":true,"schema":{"type":"string"}},{"name":"page","in":"query","schema":{"type":"integer"}},{"name":"api-version","in":"query","required":true,"schema":{"type":"string","enum":["1.0","2.0"]}}],"responses":{"200":{"description":"OK","content":{"application/json":{"schema":{"type":"integer"}}}}}}"#)
+    expect(operation(document, "/versions/{id}", "post")!.text() == ##"{"tags":["versions"],"operationId":"versions_save","parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}},{"name":"page","in":"query","schema":{"type":"integer"}},{"name":"api-version","in":"query","required":true,"schema":{"type":"string","enum":["1.0","2.0"]}}],"requestBody":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/NewPet"}}},"required":true},"responses":{"200":{"description":"OK","content":{"application/json":{"schema":{"type":"integer"}}}}}}"##)
 }
 
 // ---- Types of one name ---------------------------------------------------------------
@@ -1250,4 +1250,112 @@ fn aSecuritySchemeAddedAgainIsInThePlaceOfTheFirst() throws {
     let document = try OpenApi.document(of: [], options)
     expect(document["components"]!.text() == #"{"securitySchemes":{"k":{"type":"http","scheme":"basic"},"other":{"type":"mutualTLS"}}}"#)
     expect(document["security"]!.text() == #"[{"other":[]}]"#)
+}
+
+@controller("v")
+struct VController {
+    @get("{id}")
+    @apiVersion("2.0")
+    fn two(id: Int, @query("q") q: Int) -> String {
+        return "two"
+    }
+
+    @get("{id}")
+    @apiVersion("3.0", deprecated: "1.0")
+    fn one(id: Int, @query("q") q: String) -> Int {
+        return id
+    }
+
+    @post("{id}")
+    @apiVersion("1.0")
+    fn old(id: Int, pet: NewPet) -> String {
+        return "old"
+    }
+
+    @get("always")
+    fn always() -> String {
+        return "always"
+    }
+}
+
+/// The document of the version, its versions read so.
+fn versionDocument(_ version: ApiVersion?, _ readers: ApiVersionReader[] = [.Query("api-version")], otherwise: ApiVersion? = none) throws -> JsonValue {
+    let app = WebApplication()
+    var given = ControllerOptions()
+    given.versioning.readers = readers
+    given.versioning.defaultVersion = otherwise
+    try app.mapActions(VController.actions(), given)
+    var options = OpenApiOptions()
+    options.apiVersion = version
+    return try app.openApiDocument(options)
+}
+
+@test
+fn aDocumentOfOneVersionSaysWhatItAnswers() throws {
+    let two = try versionDocument(ApiVersion(2))
+    expect(operation(two, "/v/{id}", "get")!.text() == #"{"tags":["v"],"operationId":"v_two","parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"integer"}},{"name":"q","in":"query","required":true,"schema":{"type":"integer"}},{"name":"api-version","in":"query","required":true,"schema":{"type":"string","enum":["2.0"]}}],"responses":{"200":{"description":"OK","content":{"text/plain":{"schema":{"type":"string"}}}}}}"#)
+    // One that no action of that version answers is none of its operations.
+    expect(operation(two, "/v/{id}", "post") == none && operation(two, "/v/always", "get") != none)
+    expect(two["components"] == none)
+    let one = try versionDocument(ApiVersion(1))
+    expect(operation(one, "/v/{id}", "get")!.text() == #"{"tags":["v"],"operationId":"v_one","parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"integer"}},{"name":"q","in":"query","required":true,"schema":{"type":"string"}},{"name":"api-version","in":"query","required":true,"schema":{"type":"string","enum":["1.0"]}}],"responses":{"200":{"description":"OK","content":{"application/json":{"schema":{"type":"integer"}}}}},"deprecated":true}"#)
+    expect(operation(one, "/v/{id}", "post")!["requestBody"] != none && one["components"]!["schemas"]!.keys == ["NewPet"])
+    expect(at(one, "/v/always", "get", "parameters") == "nothing")
+    expect(operation(try versionDocument(ApiVersion(3)), "/v/{id}", "get")!["deprecated"] == none)
+    expect(try versionDocument(ApiVersion(4))["paths"]!.keys == ["/v/always"])
+}
+
+@test(arguments: [
+    ([ApiVersionReader.Query("api-version")], ApiVersion(2), #"{"name":"api-version","in":"query","schema":{"type":"string","enum":["2.0"]}}"#),
+    ([.MediaType("v"), .Header("X-V"), .Query("v")], .init(1), #"{"name":"X-V","in":"header","required":true,"schema":{"type":"string","enum":["2.0"]}}"#),
+    ([.Query("q")], .init(1), ""), ([.MediaType("v")], .init(1), ""), ([.Query("v"), .Route("id")], .init(1), ""),
+])
+fn anOperationHasTheParameterItsVersionIsReadFrom(_ readers: ApiVersionReader[], _ otherwise: ApiVersion, _ expected: String) throws {
+    let document = try versionDocument(ApiVersion(2), readers, otherwise: otherwise)
+    let parameters = at(document, "/v/{id}", "get", "parameters")
+    let own = #"[{"name":"id","in":"path","required":true,"schema":{"type":"integer"}},{"name":"q","in":"query","required":true,"schema":{"type":"integer"}}"#
+    expect(parameters == own + (expected.isEmpty ? "" : ",") + expected + "]")
+}
+
+@test
+fn aDocumentOfNoVersionNamesEachOfThem() throws {
+    let document = try versionDocument(none, otherwise: ApiVersion(1))
+    expect(at(document, "/v/{id}", "get", "parameters").hasSuffix(#"{"name":"api-version","in":"query","schema":{"type":"string","enum":["1.0","2.0","3.0"]}}]"#))
+}
+
+@test
+fn aDocumentOfAVersionIsServed() async throws {
+    let app = WebApplication()
+    try app.mapActions(VController.actions())
+    for version in [1, 2] {
+        var options = OpenApiOptions()
+        options.apiVersion = ApiVersion(version)
+        app.mapOpenApi("/v\(version).json", options)
+    }
+
+    for (path, id) in [("/v1.json", "v_one"), ("/v2.json", "v_two")] {
+        let served = try await (await app.handle(HttpServerRequest(.get, path))).body.json(JsonValue.self)
+        expect(operation(served, "/v/{id}", "get")!["operationId"]!.string == id)
+    }
+}
+
+/// An endpoint, not kept.
+final class Watched {
+    weak var endpoint: Endpoint? = none
+}
+
+// What describes an endpoint is kept by it, and is not to keep it.
+@test
+fn anEndpointOfActionsGoesWithItsApplication() throws {
+    var action = ControllerAction(controller: "a", name: "one", methods: [.get], base: "a", template: "{id}") { _ in HttpResponse(.ok) }
+    action.versions = [ApiVersion(1)]
+    let watched = Watched()
+    do {
+        let app = WebApplication()
+        watched.endpoint = try app.mapActions([action]).first
+        expect(watched.endpoint != none)
+        _ = try app.openApiDocument()
+    }
+
+    expect(watched.endpoint == none)
 }

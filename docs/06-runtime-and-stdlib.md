@@ -7071,7 +7071,10 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   (`WebResult.describeResponses`), and its route's constraints. It adds what
   they cannot say by `withSummary`, `withDescription`, `withTags`,
   `withSecurity`, `accepts`, `produces`, `producesProblem` and, for anything
-  else, `withOpenApi`, or leaves itself out by `excludeFromDescription`. A
+  else, `withOpenApi`, or leaves itself out by `excludeFromDescription`. An
+  operation of a versioned action has the parameter its version is read from,
+  and `OpenApiOptions.apiVersion` makes the document of one version
+  (`app.mapOpenApi("/v2.json", options)`). A
   request costs nothing for it: a description is run only as a document is
   made. The other way, `@openApiClient` (docs/08) writes a typed client from
   a document as the program is compiled. `examples/11-openapi.sb` has both

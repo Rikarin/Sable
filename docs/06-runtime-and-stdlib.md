@@ -9211,7 +9211,7 @@ actor or the task that started them may start or run any.
 `Sable.Concurrency`'s, over runtime/parallel.c.
 
 - **Threads.** `Thread.spawn(name:stackSize:priority:)` starts one of the
-  system's, and gives a `JoinHandle<T, E>`: `join()` and `join(atMost:)`
+  system's, and gives a `JoinHandle<T, E>`: `join()` and `join(within:)`
   block, `await value()` suspends, `isFinished` and `detach()`; what the body
   throws, the join throws, and a trap stops the program as on any thread. A
   thread ends by returning, and a program waits for every one it started,

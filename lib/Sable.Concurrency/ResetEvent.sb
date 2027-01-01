@@ -1,8 +1,14 @@
 module Sable.Concurrency
 
+import Sable.Time
+
 // Events that threads wait on until another sets them. Each is a flag
 // behind a lock and a condition; a waiter blocks its thread, as Semaphore's
 // and CountdownLatch's do.
+//
+// A ManualResetEvent that is set is passed by a look at its flag alone, with
+// no lock: the flag is stored set with release and looked at with acquire, so
+// that what the thread that set it wrote before is seen by each that passes.
 
 /// A gate threads wait at until it is set, and that stays open until it is
 /// reset: .NET's `ManualResetEvent(Slim)`. Setting it lets every thread
@@ -10,7 +16,7 @@ module Sable.Concurrency
 ///
 /// ```sable
 /// let ready = ManualResetEvent()
-/// assert(!ready.wait(within: 0))
+/// assert(!ready.wait(within: .zero))
 /// ready.set()
 /// ready.wait()
 /// assert(ready.isSet)
@@ -46,7 +52,7 @@ public final class ManualResetEvent {
     public fn set() {
         Runtime.lockAcquire(lock)
         if !flag.load(ordering: .Relaxed) {
-            flag.store(true, ordering: .Relaxed)
+            flag.store(true, ordering: .Release)
             sets.add(1, ordering: .Relaxed)
             changed.notifyAll()
         }
@@ -59,8 +65,13 @@ public final class ManualResetEvent {
         flag.store(false)
     }
 
-    /// Waits until it is set.
+    /// Waits until it is set. It costs no more than a look at a flag where it
+    /// is set already, however many threads come at once.
     public fn wait() {
+        if flag.load(ordering: .Acquire) {
+            return
+        }
+
         Runtime.lockAcquire(lock)
         let since = sets.load(ordering: .Relaxed)
         while !flag.load(ordering: .Relaxed) && sets.load(ordering: .Relaxed) == since {
@@ -70,10 +81,14 @@ public final class ManualResetEvent {
         Runtime.lockRelease(lock)
     }
 
-    /// Waits until it is set, no longer than so many nanoseconds: whether
+    /// Waits until it is set, no longer than the duration: whether
     /// it was.
-    public fn wait(within nanoseconds: Int) -> Bool {
-        let deadline = deadline(after: nanoseconds)
+    public fn wait(within duration: Duration) -> Bool {
+        if flag.load(ordering: .Acquire) {
+            return true
+        }
+
+        let deadline = deadline(after: duration)
         Runtime.lockAcquire(lock)
         let since = sets.load(ordering: .Relaxed)
         while !flag.load(ordering: .Relaxed) && sets.load(ordering: .Relaxed) == since {
@@ -99,7 +114,7 @@ public final class ManualResetEvent {
 /// turn.set()
 /// turn.wait()
 /// assert(!turn.isSet)
-/// assert(!turn.wait(within: 0))
+/// assert(!turn.wait(within: .zero))
 /// ```
 @immutable
 public final class AutoResetEvent {
@@ -145,10 +160,10 @@ public final class AutoResetEvent {
         Runtime.lockRelease(lock)
     }
 
-    /// As 'wait()', waiting no longer than so many nanoseconds: whether it
+    /// As 'wait()', waiting no longer than the duration: whether it
     /// went through.
-    public fn wait(within nanoseconds: Int) -> Bool {
-        let deadline = deadline(after: nanoseconds)
+    public fn wait(within duration: Duration) -> Bool {
+        let deadline = deadline(after: duration)
         Runtime.lockAcquire(lock)
         while !flag.load(ordering: .Relaxed) {
             if Runtime.monotonicNanoseconds() >= deadline {

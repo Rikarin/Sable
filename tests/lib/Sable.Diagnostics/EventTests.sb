@@ -250,3 +250,76 @@ fn whatTheRuntimeDoesNotCountHasNoPoint() {
 
     expect(now.isCounting || (now.bytesAllocated == 0 && now.retains == 0 && now.releases == 0))
 }
+
+// A source whose events no listener wants is not asked about at each (#4894),
+// but is as soon as the listeners change.
+@immutable
+final class CountingListener: EventListener {
+    let asked: Atomic<Int> = Atomic(0)
+    let told: Atomic<Int> = Atomic(0)
+    let wanted: Atomic<Bool>
+
+    init(_ wanted: Bool) {
+        self.wanted = Atomic(wanted)
+    }
+
+    fn wants(_ source: EventSource) -> Bool {
+        asked.add(1)
+        return wanted.load()
+    }
+
+    fn written(_ event: EventRecord) {
+        told.add(1)
+    }
+}
+
+@test
+fn aSourceNoListenerWantsIsAskedAboutAsTheListenersChange() {
+    let source = EventSource("Tests.Unwanted")
+    let quiet = CountingListener(false)
+    let listening = Events.addListener(quiet)
+    for _ in 0..<3 {
+        source.write("e")
+    }
+
+    expect(quiet.asked.load() == 1 && quiet.told.load() == 0)
+    let eager = CountingListener(true)
+    let second = Events.addListener(eager)
+    source.write("e")
+    source.write("e")
+    expect(eager.told.load() == 2 && quiet.asked.load() == 3)
+    second.cancel()
+    quiet.wanted.store(true)
+    source.write("e")
+    source.write("e")
+    expect(quiet.told.load() == 2 && eager.told.load() == 2)
+    listening.cancel()
+    source.write("e")
+    expect(quiet.told.load() == 2)
+}
+
+// Listeners come and go while other threads write: each that stays hears all.
+@test
+fn listenersOfEventsComeAndGoWhileTheyAreWritten() {
+    let source = EventSource("Tests.Busy")
+    let stays = CountingListener(true)
+    let listening = Events.addListener(stays)
+    let threads = (0..<4).map { _ in
+        Thread.spawn {
+            for _ in 0..<2000 {
+                source.write("e")
+            }
+        }
+    }.toArray()
+
+    for _ in 0..<50 {
+        Events.addListener(CountingListener(false)).cancel()
+    }
+
+    for thread in threads {
+        thread.join()
+    }
+
+    listening.cancel()
+    expect(stays.told.load() == 8000)
+}

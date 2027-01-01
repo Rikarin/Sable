@@ -41,6 +41,11 @@ public final class EventSource: Sendable {
     /// dotted: "Sable.Net.Http".
     public let name: String
 
+    // The count of the listeners' changes at which none wanted the source's
+    // events (ListenerList.changes): until the next, an event is written in
+    // loads alone.
+    let unwanted: Atomic<Int> = Atomic(0)
+
     public init(_ name: String) {
         self.name = name
     }
@@ -52,17 +57,32 @@ public final class EventSource: Sendable {
     /// Writes the event: to each listener that wants this source's, on this
     /// thread, as it is written, and to the trace a tool is recording.
     public fn write(_ event: String, _ attributes: KeyValue[] = []) {
-        if Events.isListening {
-            let record = EventRecord(source: name, name: event, attributes: attributes)
-            for listener in Events.current() {
-                if listener.wants(self) {
-                    listener.written(record)
-                }
-            }
+        if Events.isListening && unwanted.load() != Events.listeners.changes.load() {
+            tell(event, attributes)
         }
 
         if Events.tracing() {
             Events.send(name, event, attributes)
+        }
+    }
+
+    // Tells the listeners that want it, or notes that none does.
+    @inline(never)
+    fn tell(_ event: String, _ attributes: KeyValue[]) {
+        // Read before the listeners are: one that comes meanwhile is asked.
+        let changes = Events.listeners.changes.load()
+        // One for all of them, made for the first.
+        var record: EventRecord? = none
+        for listener in Events.listeners.snapshot() {
+            if listener.wants(self) {
+                let told = record ?? EventRecord(source: name, name: event, attributes: attributes)
+                record = told
+                listener.written(told)
+            }
+        }
+
+        if record == none {
+            unwanted.store(changes)
         }
     }
 }
@@ -71,7 +91,10 @@ public final class EventSource: Sendable {
 /// source's, and each it wanted as it is written, on the thread that wrote
 /// it, so each returns soon. .NET's `EventListener`.
 public protocol EventListener: Sendable {
-    /// Whether the source's events are wanted: by default, all are.
+    /// Whether the source's events are wanted: by default, all are. Asked at
+    /// each event, by the thread that writes it; once every listener has said
+    /// no to a source, it is not asked about that one again until a listener
+    /// is added or canceled.
     fn wants(_ source: EventSource) -> Bool
 
     /// An event written.

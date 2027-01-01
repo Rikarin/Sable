@@ -1250,7 +1250,8 @@ SableArray *sable_env_bytes(const SableMetadata *type) {
 // objects' and buffers', counted as retains are, 8 and 9 raw memory's blocks
 // and bytes, counted so too, 10 and 11 blocks retired through the epochs and
 // freed of them, counted always: epochs.c, 12 the process's resident memory
-// now and 13 the most it has held).
+// now and 13 the most it has held, each 0 where the system does not say, 14
+// whether what is counted only under SABLE_STATS is counted now).
 int64_t sable_memory_statistic(int64_t which) {
     switch (which) {
         case 0:
@@ -1281,6 +1282,8 @@ int64_t sable_memory_statistic(int64_t which) {
             return resident_memory();
         case 13:
             return peak_memory();
+        case 14:
+            return sable_counting ? 1 : 0;
         default:
             return 0;
     }

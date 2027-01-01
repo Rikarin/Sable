@@ -5176,13 +5176,14 @@ a reference-counted runtime (#244):
 - **Counters.** `MemoryStatistics` (Sable.Core) has the memory manager's
   counts — allocations and frees, objects alive, bytes, retains and releases
   (counted only while counting is on: `SABLE_STATS`, a benchmark's memory
-  pass, or a tool reading them, for a while), and the memory the process holds now and at
+  pass, or a tool reading them, for a while: `isCounting`), and the memory the process holds now and at
   most, as the system says (`/proc/self/statm` and `VmHWM`, `task_info`, the
   working set). `TaskStatistics` (Sable.Concurrency) has the executor's: tasks
   spawned, alive, queued and asleep, workers, tasks stolen, and the
   reactor's: its wakes, the sockets, pipes and events it watches, and the
   tasks waiting for one. `RuntimeMetrics.observe(on:)` makes both a meter's
-  observable instruments.
+  observable instruments; one whose count is not kept, or not told by the
+  system, has no point.
 - **Events.** An `EventSource` writes named events with attributes to the
   listeners in the program (`Events.addListener`; `InMemoryEventListener`
   for a test) and, while a tool traces it, into a buffer the runtime keeps

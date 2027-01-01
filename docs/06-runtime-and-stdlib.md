@@ -6129,8 +6129,9 @@ let id = try await scope.resolve(Mediator.self).send(PlaceOrder { item: "tea" })
   `NotificationHandler` of them, in the order registered, as the
   mediator's `PublishStrategy` says: `.Sequential`, the first error
   stopping the rest (MediatR's `ForeachAwaitPublisher`), or `.Concurrent`,
-  each in a child task and the first error of their order thrown once all
-  have finished (`TaskWhenAllPublisher`). A handler is Sendable for that.
+  each in a child task (`TaskWhenAllPublisher`): once all have finished, the
+  error of the one that failed is thrown, or, where more did, an
+  `AggregateError` of theirs in that order. A handler is Sendable for that.
   One that the scope cannot make counts as one that threw.
   `publish` of an `any Notification` tells the handlers of the type of what
   it holds, so a list of events is published one by one, and then those of

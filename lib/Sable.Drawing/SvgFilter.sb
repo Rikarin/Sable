@@ -150,14 +150,14 @@ fn feFilterItems(_ text: String) -> FeItem[]? {
     var r = PathDataReader(bytes: b)
     var items: FeItem[] = []
     while true {
-        r.skipWhite()
+        r.skipCssSpace()
         if r.at >= b.count {
             return items
         }
 
         if feStartsWith(b, r.at, "none") {
             r.at += 4
-            r.skipWhite()
+            r.skipCssSpace()
             return r.at >= b.count ? items : none
         }
 
@@ -176,13 +176,13 @@ fn feFilterItems(_ text: String) -> FeItem[]? {
 
         let name = String.fromUtf8Lossy(b[nameStart..<r.at])
 
-        r.skipWhite()
+        r.skipCssSpace()
         if r.at >= b.count || b[r.at] != 0x28 {
             return none
         }
 
         r.at += 1
-        r.skipWhite()
+        r.skipCssSpace()
         var item = FeItem(name: name)
         let closed = r.at < b.count && b[r.at] == 0x29
         match name {
@@ -209,36 +209,26 @@ fn feFilterItems(_ text: String) -> FeItem[]? {
                     item.color = c
                     current = isCurrent
                     colored = !isCurrent
-                    r.skipWhite()
+                    r.skipCssSpace()
                 }
 
                 for _ in 0..<2 {
-                    // svgtypes reads no comma between them (a number would
-                    // skip it).
-                    if r.at < b.count && b[r.at] == 0x2C {
-                        return none
-                    }
-
                     guard let l = r.length() else { return none }
                     if l.unit == .Percent {
                         return none
                     }
 
                     item.lengths.append(l)
-                    r.skipWhite()
+                    r.skipCssSpace()
                 }
 
                 let at = r.at
-                if r.at < b.count && b[r.at] == 0x2C {
-                    return none
-                }
-
                 if let l = r.length() {
                     if l.value < 0 || l.unit == .Percent {
                         r.at = at
                     } else {
                         item.lengths.append(l)
-                        r.skipWhite()
+                        r.skipCssSpace()
                     }
                 } else {
                     r.at = at
@@ -254,7 +244,7 @@ fn feFilterItems(_ text: String) -> FeItem[]? {
                 if closed {
                     item.numbers.append(0)
                 } else {
-                    guard let n = r.number() else { return none }
+                    guard let n = r.bareNumber() else { return none }
                     var degrees = n
                     if feStartsWith(b, r.at, "deg") {
                         r.at += 3
@@ -278,7 +268,7 @@ fn feFilterItems(_ text: String) -> FeItem[]? {
                 if closed {
                     item.numbers.append(1)
                 } else {
-                    guard var n = r.number() else { return none }
+                    guard var n = r.bareNumber() else { return none }
                     if r.at < b.count && b[r.at] == 0x25 {
                         r.at += 1
                         n /= 100
@@ -294,7 +284,7 @@ fn feFilterItems(_ text: String) -> FeItem[]? {
             case _ => return none
         }
 
-        r.skipWhite()
+        r.skipCssSpace()
         if r.at >= b.count || b[r.at] != 0x29 {
             return none
         }
@@ -372,38 +362,6 @@ fn feNumber(_ text: String?) -> F32? {
     guard let t = text else { return none }
     guard let l = SvgLength.parse(t.trimmed()) else { return none }
     return l.unit == .None ? l.value : none
-}
-
-/// The numbers of a list, or none where it is not one.
-fn feNumberList(_ text: String?) -> F32[]? {
-    guard let t = text else { return none }
-    var r = PathDataReader(bytes: t.utf8Bytes())
-    var found: F32[] = []
-    while true {
-        r.skipSpace()
-        if r.at >= r.bytes.count {
-            return found
-        }
-
-        if r.bytes[r.at] == 0x2C && !found.isEmpty {
-            r.at += 1
-            continue
-        }
-
-        guard let n = r.number() else { return none }
-        found.append(n)
-    }
-}
-
-/// The numbers at the head of a list, up to the first that is not one.
-fn feLeadingNumbers(_ text: String) -> F32[] {
-    var r = PathDataReader(bytes: text.utf8Bytes())
-    var found: F32[] = []
-    while let n = r.number() {
-        found.append(n)
-    }
-
-    return found
 }
 
 /// The rectangle of whole pixels a rectangle is in, as usvg's
@@ -923,7 +881,7 @@ extension SvgRender {
     /// `stdDeviation` across and down, of the scale: two numbers at most,
     /// a negative one 0.
     fn filterDeviations(_ index: Int, _ fallback: String, _ scale: RectF) -> (F32, F32) {
-        let n = feLeadingNumbers(prop(index, "stdDeviation") ?? fallback)
+        let n = prop(index, "stdDeviation").flatMap(numberList) ?? numberList(fallback) ?? []
         var sx: F32 = 0
         var sy: F32 = 0
         if n.count == 1 {
@@ -1043,7 +1001,7 @@ extension SvgRender {
             }
             case "feColorMatrix" => {
                 p.inputs = [filterInput(index, "in", earlier)]
-                let values = feNumberList(prop(index, "values"))
+                let values = prop(index, "values").flatMap(numberList)
                 p.op = "matrix"
                 match (prop(index, "type") ?? "").trimmed() {
                     case "saturate" => {
@@ -1082,7 +1040,7 @@ extension SvgRender {
                 p.op = (prop(index, "operator") ?? "").trimmed() == "dilate" ? "dilate" : "erode"
                 var rx = scale.width
                 var ry = scale.height
-                if let list = feNumberList(prop(index, "radius")) {
+                if let list = prop(index, "radius").flatMap(numberList) {
                     var x: F32 = 0
                     var y: F32 = 0
                     if list.count == 2 {
@@ -1122,7 +1080,7 @@ extension SvgRender {
             case "feTurbulence" => {
                 var fx: F32 = 0
                 var fy: F32 = 0
-                if let list = feNumberList(prop(index, "baseFrequency")) {
+                if let list = prop(index, "baseFrequency").flatMap(numberList) {
                     var x: F32 = 0
                     var y: F32 = 0
                     if list.count == 2 {
@@ -1181,7 +1139,7 @@ extension SvgRender {
         match type.trimmed() {
             case "identity" => return FeTransfer()
             case "table", "discrete" => {
-                let values = feNumberList(prop(index, "tableValues")) ?? []
+                let values = prop(index, "tableValues").flatMap(numberList) ?? []
                 return FeTransfer(kind: type.trimmed() == "table" ? 1 : 2, values: values)
             }
             case "linear" => return FeTransfer(kind: 3, slope: feNumber(prop(index, "slope")) ?? 1, intercept: feNumber(prop(index, "intercept")) ?? 0)
@@ -1196,8 +1154,7 @@ extension SvgRender {
         p.node = index
         var orderX = 3
         var orderY = 3
-        if let text = prop(index, "order") {
-            let n = feLeadingNumbers(text)
+        if let n = prop(index, "order").flatMap(numberList) {
             let x = !n.isEmpty ? feInt(n[0]) : 3
             let y = n.count > 1 ? feInt(n[1]) : x
             if x > 0 && y > 0 {
@@ -1207,7 +1164,7 @@ extension SvgRender {
         }
 
         var kernel: F32[] = []
-        if let list = feNumberList(prop(index, "kernelMatrix")) {
+        if let list = prop(index, "kernelMatrix").flatMap(numberList) {
             if list.count == orderX * orderY {
                 kernel = list
             }

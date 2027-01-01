@@ -735,7 +735,9 @@ static bool file_copy(const char *from, const char *to, bool replace, FileError 
 
 static bool fs_space(const char *name, DriveSpace *space, FileError *error) {
     wchar_t *wide = to_wide_path(name);
-    size_t room = wcslen(wide) + 64;
+    // The root is some of the whole path, which a relative one says nothing
+    // of: a volume may be mounted in a folder. (And a '\\' at its end.)
+    size_t room = (size_t)GetFullPathNameW(wide, 0, NULL, NULL) + wcslen(wide) + 8;
     wchar_t *root = malloc(room * sizeof(wchar_t));
     if (root == NULL) {
         sable_trap("out of memory");

@@ -4,13 +4,39 @@
 [Benchmark("library/date-time", "pattern")]
 [Benchmark("library/date-time", "duration")]
 [Benchmark("library/date-time", "sort")]
+[Benchmark("library/date-time", "read mail")]
+[Benchmark("library/date-time", "read pattern")]
 static class LibraryDateTime {
     public static Func<string> Setup(string what) => what switch {
         "round trip" => RoundTrip,
         "pattern" => Pattern,
         "duration" => Duration,
-        _ => Sort,
+        "sort" => Sort,
+        _ => () => Read(what == "read mail"),
     };
+
+    static string Read(bool mail) {
+        checked {
+            const string named = "dddd, d MMMM yyyy HH:mm:ss.fff zzz";
+            const string header = "ddd, d MMM yyyy HH:mm:ss zzz";
+            var culture = System.Globalization.CultureInfo.InvariantCulture;
+            var texts = new List<string>();
+            for (long i = 0; i < 100; i++) {
+                var moment = DateTimeOffset.FromUnixTimeMilliseconds(946684800120 + i * 2_719_123_456).ToOffset(TimeSpan.FromHours(1));
+                var text = moment.ToString(mail ? header : named, culture);
+                // A header's offset has no colon.
+                texts.Add(mail ? text.Remove(text.Length - 3, 1) : text);
+            }
+
+            long total = 0;
+            for (var i = 0; i < 50000; i++) {
+                var back = mail ? DateTimeOffset.Parse(texts[i % 100], culture) : DateTimeOffset.ParseExact(texts[i % 100], named, culture);
+                total += back.ToUnixTimeSeconds() % 1000 + back.Day;
+            }
+
+            return total.ToString();
+        }
+    }
 
     static string Sort() {
         checked {

@@ -1,0 +1,60 @@
+module TraceContextBench
+
+import Sable.Diagnostics
+import Sable.Testing
+
+// What a span costs as it goes on: its context put in a request's headers
+// ('traceparent'), as a client does for each request, its ids as text, and a
+// record written in it, which carries both. Of each there is no more than the
+// strings to allocate (#4913). No port: .NET keeps the text of an id in it, so
+// that there is nothing to measure there.
+
+let context: SpanContext = SpanContext(traceId: TraceId(high: 0x4bf9_2f35_77b3_4da6, low: 0xa3ce_929d_0e0e_4736), spanId: SpanId(value: 0x00f0_67aa_0ba9_02b7))
+
+@immutable
+final class Discard: LogSink {
+    public fn write(_ record: LogRecord) { }
+}
+
+let log = Logger("bench", sinks: [Discard()])
+
+@bench
+fn inject(_ b: Bencher) {
+    let propagator = TraceContextPropagator()
+    b.check(b.iterate {
+        var length = 0
+        for _ in 0..<1000 {
+            propagator.inject(context) { _, value in length += value.utf8Count }
+        }
+
+        return "\(length)"
+    })
+}
+
+@bench
+fn ids(_ b: Bencher) {
+    b.check(b.iterate {
+        var length = 0
+        for _ in 0..<1000 {
+            length += context.traceId.hex.utf8Count + context.spanId.hex.utf8Count
+        }
+
+        return "\(length)"
+    })
+}
+
+@bench
+fn logInSpan(_ b: Bencher) {
+    let listening = Tracing.addListener(SimpleSpanProcessor(InMemorySpanExporter()))
+    Tracer("bench").withSpan("work") { _ in
+        b.check(b.iterate {
+            for _ in 0..<1000 {
+                log.info("polled")
+            }
+
+            return "done"
+        })
+    }
+
+    listening.cancel()
+}

@@ -64,6 +64,11 @@ int64_t sable_terminal_read(int64_t milliseconds) {
     return terminal_read(milliseconds);
 }
 
+// What the program's end does, and the program goes on.
+void sable_terminal_restore_for_tests(void) {
+    terminal_restore();
+}
+
 // A program that ends in raw mode, or on the alternate screen, leaves the
 // terminal as it found it.
 SABLE_AT_EXIT(terminal_at_exit) {

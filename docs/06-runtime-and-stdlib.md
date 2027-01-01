@@ -4808,8 +4808,9 @@ console's and the kitty protocol's.
   held twice so that a new one is written where no handler reads), with a
   descriptor of its own of the terminal. Each part of a program has its own;
   all of them, and `Console`'s, are undone in the reverse of the order they
-  were done in, once, by whoever comes first. A process forked undoes nothing
-  of its parent's.
+  were done in, once, by whoever comes first, and the program ends after that,
+  whichever thread ends it (it is waited for a second at most). A process
+  forked undoes nothing of its parent's.
 - **Ctrl+C** is `Signal.Interrupt` (`Console.interrupts`, in Sable.Process).
 - **Tests** run a test again under a pseudoterminal the runtime makes
   (`Runtime.ptyOpen`, `ptyAttach`; `Command.terminal` where it is to be the

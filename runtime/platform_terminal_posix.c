@@ -277,7 +277,6 @@ static void terminal_erase_status(int shown) {
 static void terminal_restore(void) {
     if (terminal_owner == getpid()) {
         terminal_undo_all();
-        terminal_erase_status(__atomic_exchange_n(&terminal_shown, 0, __ATOMIC_ACQ_REL));
     }
 }
 

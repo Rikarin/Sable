@@ -163,9 +163,21 @@ static bool terminal_note_is(int64_t order) {
     return terminal_note_of(order) != NULL;
 }
 
+// How many milliseconds the next note waits once it is taken before it is
+// undone, for a test of who waits for whom.
+static int64_t terminal_delay;
+
+void sable_terminal_delay_undo_for_tests(int64_t milliseconds) {
+    __atomic_store_n(&terminal_delay, milliseconds, __ATOMIC_SEQ_CST);
+}
+
 // The note taken by whoever comes to undo it first, and undone.
 static void terminal_note_undo(TerminalNote *note, int64_t order) {
     if (__atomic_compare_exchange_n(&note->order, &order, 0, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+        for (int64_t left = __atomic_exchange_n(&terminal_delay, 0, __ATOMIC_SEQ_CST); left > 0; left--) {
+            sable_time_sleep(1000000);
+        }
+
         const TerminalTexts *texts = terminal_texts(note);
         terminal_place_undo(&note->place, texts->bytes[0], texts->length[0]);
         terminal_place_close(&note->place);
@@ -184,7 +196,13 @@ static void terminal_note_close(int64_t order) {
     terminal_release(held);
 }
 
-// All of it, as the program ends, the last done first.
+// The platform's: the lines of status erased that what is shown has.
+static void terminal_erase_status(int shown);
+
+// All of it, as the program ends, the last done first. What another thread
+// has taken to undo is undone as this returns, as the program ends then. That
+// is waited for a second at most: a crash in the midst of undoing comes here
+// on the thread that was at it.
 static void terminal_undo_all(void) {
     TerminalHeld held = terminal_hold();
     __atomic_add_fetch(&terminal_readers, 1, __ATOMIC_SEQ_CST);
@@ -204,6 +222,11 @@ static void terminal_undo_all(void) {
         }
     }
 
+    terminal_erase_status((int)__atomic_exchange_n(&terminal_shown, 0, __ATOMIC_SEQ_CST));
     __atomic_sub_fetch(&terminal_readers, 1, __ATOMIC_SEQ_CST);
+    for (int i = 0; i < 1000 && __atomic_load_n(&terminal_readers, __ATOMIC_SEQ_CST) != 0; i++) {
+        sable_time_sleep(1000000);
+    }
+
     terminal_release(held);
 }

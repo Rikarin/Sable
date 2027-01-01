@@ -130,8 +130,11 @@ static void terminal_own(void) {
 
 static void terminal_restore(void) {
     terminal_undo_all();
-    // The lines of status on standard error's console erased.
-    int lines = (int)(InterlockedExchange(&terminal_shown, 0) >> TERMINAL_STATUS_SHIFT);
+}
+
+// The lines of status on standard error's console erased.
+static void terminal_erase_status(int shown) {
+    int lines = shown >> TERMINAL_STATUS_SHIFT;
     if (lines > 0) {
         char text[32];
         DWORD written;

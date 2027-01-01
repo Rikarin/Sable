@@ -14,7 +14,9 @@
 # the SDK's build-tools (aapt2, zipalign, apksigner with a debug key made
 # here) and, with a device or emulator adb lists, installed and started;
 # what it prints is in logcat under the tag "sable", and shown here; the
-# script's status is then the app's.
+# script's status is then the app's, which is there under "sable.exit". The
+# app is dev.sable.<name>, the file's name in small letters, with "app_"
+# before one that starts with no letter.
 #
 # Needs ANDROID_HOME (or ~/Library/Android/sdk) with build-tools, a
 # platform and the NDK, and keytool (a JDK) for the debug key.
@@ -22,7 +24,11 @@ set -eu
 
 source=$1
 root=$(cd "$(dirname "$0")/../.." && pwd)
-name=$(basename "$source" .sb | tr -c 'a-z0-9\n' '_')
+name=$(basename "$source" .sb | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n' '_')
+case $name in
+    [a-z]*) ;;
+    *) name=app_$name ;;
+esac
 out=${2:-$(mktemp -d)}
 sdk=${ANDROID_HOME:-$HOME/Library/Android/sdk}
 ndk=${ANDROID_NDK_HOME:-$(ls -d "$sdk"/ndk/* | sort -V | tail -1)}
@@ -89,18 +95,17 @@ if "$adb" get-state >/dev/null 2>&1; then
     fi
     "$adb" logcat -c
     "$adb" shell am start -W -n "dev.sable.$name/android.app.NativeActivity" >/dev/null
-    # The app finishes as its main returns: wait for its last line.
+    # The app says its status as its main returns, after all it printed.
+    status=
     for _ in $(seq 60); do
-        if "$adb" logcat -d -s sable:I | grep -q "exit status"; then
-            break
-        fi
+        status=$("$adb" logcat -d -s sable.exit:I | sed -n 's/^.* sable\.exit *: *\(-\{0,1\}[0-9][0-9]*\).*$/\1/p' | tail -1)
+        [ -z "$status" ] || break
         sleep 1
     done
     "$adb" logcat -d -s sable:I | sed -n 's/^.* sable *: //p'
-    status=$("$adb" logcat -d -s sable:I | sed -n 's/^.*exit status \([0-9-]*\).*$/\1/p' | tail -1)
     if [ -z "$status" ]; then
         echo "apk.sh: dev.sable.$name did not finish" >&2
         exit 1
     fi
-    exit "$status"
+    exit "$((status & 255))"
 fi

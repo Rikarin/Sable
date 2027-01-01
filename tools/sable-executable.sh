@@ -8,13 +8,14 @@
 #
 # prints, in order of choice:
 #
-# 1. $SABLE, if it is set;
+# 1. $SABLE, if it is set: a path, or a command on PATH, made absolute, so a
+#    script asks before it changes directory;
 # 2. else the compiler in Sable, compiler/target/<profile>/sable: the
 #    release profile's for Release, the dev profile's for Debug, else the
 #    other's.
 #
-# With no compiler to be found it fails, saying how to get one; with
-# --missing-ok it prints where the compiler would be.
+# With no compiler to be found, or none that $SABLE names, it fails, saying
+# so; with --missing-ok it prints where the compiler would be.
 
 sable_executable() {
     _sable_configuration=Debug
@@ -29,7 +30,17 @@ sable_executable() {
     done
 
     if [ -n "${SABLE:-}" ]; then
-        printf '%s\n' "$SABLE"
+        _sable_found=$(command -v "$SABLE" 2>/dev/null) || _sable_found=
+        if [ -z "$_sable_found" ] && [ -z "$_sable_missing_ok" ]; then
+            echo "SABLE is '$SABLE', which is neither a file to run nor a command on PATH" >&2
+            return 1
+        fi
+        _sable_found=${_sable_found:-$SABLE}
+        case $_sable_found in
+            /* | [A-Za-z]:[/\\]*) ;;
+            */*) _sable_found=$(pwd)/$_sable_found ;;
+        esac
+        printf '%s\n' "$_sable_found"
         return 0
     fi
 

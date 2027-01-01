@@ -13,7 +13,22 @@
 #
 # A program's peak memory is GNU time's, where there is one (Linux); the
 # ports' sleepers say their own besides.
+#
+# REQUIRE names dotnet, go or swift, apart by commas or spaces, and not with
+# arguments, which leave the ports out.
 set -euo pipefail
+
+required=" "
+for name in $(printf '%s' "${REQUIRE:-}" | tr ',' ' '); do
+    case "$name" in
+        dotnet | go | swift) required="$required$name " ;;
+        *) echo "concurrency.sh: REQUIRE names '$name', which is none of dotnet, go and swift" >&2; exit 2 ;;
+    esac
+done
+if [[ "$required" != " " && $# -ne 0 ]]; then
+    echo "concurrency.sh: REQUIRE is for the ports, which a run with arguments leaves out" >&2
+    exit 2
+fi
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$root/tools/sable-executable.sh"
@@ -50,7 +65,6 @@ done
 # missing, or that does not build or run, is said so and passed over, unless
 # REQUIRE names it.
 compare="$root/benchmarks/concurrency/compare"
-required=",${REQUIRE:-},"
 failed=()
 port() {
     local name="$1"
@@ -80,7 +94,7 @@ compared() {
         return 0
     fi
 
-    if [[ "$required" == *",$key,"* ]]; then
+    if [[ "$required" == *" $key "* ]]; then
         failed+=("$key")
     fi
 

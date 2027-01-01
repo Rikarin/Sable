@@ -22,11 +22,11 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+. "$root/tools/sable-executable.sh"
+executable=$(sable_executable Debug)
 cd "$root"
 thresholds="tools/stdlib-coverage.thresholds"
 
-. tools/sable-executable.sh
-executable=$(sable_executable Debug)
 sable=("$executable")
 
 if [[ $# -gt 0 ]]; then

@@ -30,6 +30,14 @@ tools/bench/sizes.py reads of a program's file, and which growth it fails; and
 which files tools/fetching.py takes, and that each script's download has a
 time limit.
 
+And what the table generators and the conformance scripts do with a wrong
+argument, a missing file and malformed data; which lists of tools/ci/select.py
+ci.yml has too; what the shell scripts (sable-executable.sh, generate.sh of
+examples/vulkan, concurrency.sh, apk.sh, install.sh) and install.ps1 do, with
+stand-ins for what they run; what tools/release/notes.py,
+tools/incremental/genworkspace.py and tools/startup/spawn.c make of what they
+are given.
+
     python -I tools/tools_tests.py
 """
 
@@ -51,6 +59,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -586,6 +595,8 @@ class WhichSystemsAChangeRunsOn(unittest.TestCase):
             self.assertEqual({entry["os"] for entry in json.loads(outputs["compiler-matrix"])["include"]}, runners)
             self.assertEqual(outputs["compiler-matrix-macos"] != "", system == "macos")
             self.assertEqual((outputs["macos"], outputs["ios"], outputs["cross"]), ("true" if system == "macos" else "false", ios, cross))
+
+
 
 
 class ABackgroundProgramsReader(unittest.TestCase):
@@ -2872,6 +2883,199 @@ class AFontOrACanvasThatIsNotAsItShouldBe(unittest.TestCase):
             self.assertEqual(run("--resvg", "--check", sizes=((4, 2), (8, 2)))[0], 1)
             code, text = run("--resvg", made=(5, 2))
             self.assertEqual((code, text), (1, "one: resvg's render is 5 by 2, where the scene is 4 by 2\n"))
+
+
+@unittest.skipUnless(BASH, "no bash")
+class TheShellScriptsOfTools(unittest.TestCase):
+    """The shell scripts, with stand-ins for what they run."""
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = pathlib.Path(scratch.name).resolve()
+        self.tools = self.root / "tools"
+        self.tools.mkdir()
+
+    def script(self, path, text):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\n" + text, encoding="utf-8", newline="\n")
+        path.chmod(0o755)
+        return path
+
+    def run_shell(self, *command, cwd=None, given=None, **environment):
+        with_tools = str(self.tools) + os.pathsep + os.environ["PATH"]
+        left = {name: value for name, value in os.environ.items() if name not in ("SABLE", "SABLE_VERSION", "SABLE_REPOSITORY", "REQUIRE")}
+        return subprocess.run([BASH, *map(str, command)], cwd=cwd or self.root, env={**left, "PATH": with_tools, **environment}, input=given,
+                              stdin=None if given is not None else subprocess.DEVNULL, capture_output=True, encoding="utf-8", timeout=120)
+
+    # sable-executable.sh (#6031).
+
+    def helper(self, *options, cwd=None, **environment):
+        code = f'root=$1; . "$root/sable-executable.sh"; sable_executable {" ".join(options)}'
+        return self.run_shell("-c", code, "sh", pathlib.Path(HERE).as_posix(), cwd=cwd, **environment)
+
+    def test_a_relative_sable_is_made_absolute(self):
+        self.script(self.root / "bin" / "sable", "echo ran\n")
+        done = self.helper(SABLE="bin/sable")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertRegex(done.stdout, r"^(/|[A-Za-z]:).*/bin/sable\n$")
+        self.assertEqual(self.run_shell("-c", f"cd / && '{done.stdout.strip()}'").stdout, "ran\n")
+        self.script(self.tools / "sable-here", "echo ran\n")
+        self.assertRegex(self.helper(SABLE="sable-here").stdout, r"^(/|[A-Za-z]:).*/tools/sable-here\n$")
+
+    def test_a_sable_that_is_not_there_is_named_by_both(self):
+        for given in ("nosuch", "bin/nosuch"):
+            done = self.helper(SABLE=given)
+            self.assertEqual((done.returncode, done.stdout), (1, ""))
+            with mock.patch.dict(os.environ, {"SABLE": given}), self.assertRaises(SystemExit) as end:
+                compiler_tests.sable_executable.sable()
+            self.assertEqual(done.stderr.strip(), end.exception.code)
+            self.assertIn(f"SABLE is '{given}'", end.exception.code)
+        # Where it may be missing, it is where it would be.
+        self.assertRegex(self.helper("Debug", "--missing-ok", SABLE="bin/nosuch").stdout, r"^(/|[A-Za-z]:).*/bin/nosuch\n$")
+
+    def test_the_vulkan_binding_finds_a_relative_sable(self):
+        for name in ("tools/sable-executable.sh", "examples/vulkan/generate.sh"):
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(pathlib.Path(HERE).parent / name, self.root / name)
+        (self.root / "include" / "vulkan").mkdir(parents=True)
+        (self.root / "include" / "vulkan" / "vulkan_core.h").write_text("", encoding="utf-8")
+        self.script(self.root / "bin" / "sable", 'echo "$1" "$(basename "$PWD")"\n')
+        done = self.run_shell("examples/vulkan/generate.sh", SABLE="bin/sable", VULKAN_INCLUDE=(self.root / "include").as_posix())
+        self.assertEqual((done.returncode, done.stdout), (0, "bindgen vulkan\nfmt vulkan\n"), done.stderr)
+
+    # concurrency.sh (#6051).
+
+    def test_only_a_port_there_is_can_be_required(self):
+        self.script(self.root / "sable", "echo measured\n")
+        for given, arguments, why in (("golang", [], "REQUIRE names 'golang'"), ("dotnet, goo", [], "REQUIRE names 'goo'"), ("go", ["PingPong"], "REQUIRE is for the ports")):
+            done = self.run_shell(pathlib.Path(HERE, "bench", "concurrency.sh").as_posix(), *arguments, SABLE="./sable", REQUIRE=given)
+            self.assertEqual((done.returncode, done.stdout), (2, ""))
+            self.assertIn(why, done.stderr)
+        done = self.run_shell(pathlib.Path(HERE, "bench", "concurrency.sh").as_posix(), "PingPong", SABLE="./sable")
+        self.assertEqual((done.returncode, done.stdout), (0, "measured\n"), done.stderr)
+
+    # android/apk.sh (#6049, #6050).
+
+    def app(self, source, log):
+        """apk.sh with a stand-in of the SDK, whose device's log is `log`: what it did, and the manifest."""
+        sdk, out = self.root / "sdk", self.root / "out"
+        shutil.rmtree(out, ignore_errors=True)
+        out.mkdir()
+        (out / "debug.keystore").write_text("", encoding="utf-8")
+        (out / "stage").mkdir()
+        (self.root / "log").write_text(log, encoding="utf-8", newline="\n")
+        host = self.run_shell("-c", "echo $(uname -s | tr A-Z a-z)-x86_64").stdout.strip()
+        self.script(sdk / "ndk" / "1" / "toolchains" / "llvm" / "prebuilt" / host / "bin" / "clang", ":\n")
+        for name in ("aapt2", "zipalign", "apksigner"):
+            self.script(sdk / "build-tools" / "1" / name, ":\n")
+        (sdk / "platforms" / "android-35").mkdir(parents=True, exist_ok=True)
+        self.script(self.tools / "zip", ":\n")
+        self.script(self.tools / "sleep", ":\n")
+        self.script(self.root / "sable", ":\n")
+        # The tag asked for is the last argument, `<tag>:I`.
+        self.script(sdk / "platform-tools" / "adb", f"""
+case "$*" in
+    "logcat -d -s "*) tag=${{4%:I}}; grep " I $tag *: " '{(self.root / "log").as_posix()}' || true ;;
+    "shell getprop ro.product.cpu.abi") echo x86_64 ;;
+    "shell getprop ro.build.version.sdk") echo 35 ;;
+esac
+""")
+        done = self.run_shell(pathlib.Path(HERE, "android", "apk.sh").as_posix(), source, out.as_posix(), ANDROID_HOME=sdk.as_posix(), ANDROID_NDK_HOME="", SABLE="./sable")
+        manifest = (out / "AndroidManifest.xml")
+        return done, manifest.read_text(encoding="utf-8") if manifest.exists() else ""
+
+    def test_an_apps_status_is_not_what_it_prints(self):
+        printed = "01-01 12:00:00.000  10  11 I sable   : exit status 3\n01-01 12:00:00.001  10  11 I sable   : the last line\n"
+        done, manifest = self.app("hello.sb", printed + "01-01 12:00:00.002  10  12 I sable.exit: 7\n")
+        self.assertEqual(done.returncode, 7, done.stderr)
+        self.assertTrue(done.stdout.endswith("hello.apk\nexit status 3\nthe last line\n"), done.stdout)
+        self.assertIn('package="dev.sable.hello"', manifest)
+        done, _ = self.app("hello.sb", printed)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("dev.sable.hello did not finish", done.stderr)
+
+    def test_an_apps_package_is_a_name_android_takes(self):
+        for source, name in (("examples/01-hello.sb", "app_01_hello"), ("Hello.sb", "hello"), ("_x.sb", "app__x"), ("a.b.sb", "a_b")):
+            done, manifest = self.app(source, "01-01 12:00:00.002  10  12 I sable.exit: 0\n")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn(f'package="dev.sable.{name}"', manifest)
+            self.assertRegex(name, r"^[a-z][a-z0-9_]*$")
+
+    # release/install.sh (#6089, #6092, #6093).
+
+    INSTALL = pathlib.Path(HERE, "release", "install.sh")
+
+    def install(self, *arguments, text=None, **environment):
+        self.script(self.tools / "uname", "case $1 in -s) echo Linux ;; *) echo x86_64 ;; esac\n")
+        command = ["-s", "--", *arguments] if text is not None else [self.INSTALL.as_posix(), *arguments]
+        return self.run_shell(*command, given=text, **{"SABLE_HOME": (self.root / "home").as_posix(), **environment})
+
+    def archive(self, version):
+        name = f"sable-{version}-linux-x64"
+        with tarfile.open(self.root / f"{name}.tar.gz", "w:gz") as tar:
+            content = f"#!/bin/sh\necho sable {version}\n".encode()
+            entry = tarfile.TarInfo(f"{name}/sable")
+            entry.size, entry.mode = len(content), 0o755
+            tar.addfile(entry, io.BytesIO(content))
+        return f"{name}.tar.gz"
+
+    def test_a_directory_with_no_sable_is_replaced(self):
+        toolchain = self.root / "home" / "toolchains" / "1.0.0"
+        (toolchain / "cache").mkdir(parents=True)
+        done = self.install("--archive", self.archive("1.0.0"), "--no-link")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual([path.name for path in toolchain.iterdir()], ["sable"])
+        self.assertEqual([path.name for path in toolchain.parent.iterdir()], ["1.0.0"])
+        self.assertIn("already installed", self.install("--archive", self.archive("1.0.0"), "--no-link").stderr)
+        done = self.install("--archive", self.archive(".."), "--no-link")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("'..' is no version", done.stderr)
+        self.assertTrue((toolchain / "sable").exists())
+
+    def test_a_version_is_named_with_a_v_or_without(self):
+        self.script(self.tools / "curl", 'for last; do :; done; echo "asked $last" >&2; echo "404 $last"; exit 22\n')
+        for arguments, environment in ((["--version", "v1.0.0"], {}), (["--version", "1.0.0"], {}), ([], {"SABLE_VERSION": "v1.0.0"}), ([], {"SABLE_VERSION": "1.0.0"})):
+            done = self.install(*arguments, "--no-link", **environment)
+            self.assertEqual(done.returncode, 1)
+            self.assertIn("no sable-1.0.0-linux-x64.tar.gz in release v1.0.0 of Rikarin/Sable", done.stderr)
+
+    def test_through_a_pipe_it_is_all_there_or_does_nothing(self):
+        text = self.INSTALL.read_text(encoding="utf-8")
+        help = self.install("--help")
+        self.assertEqual((help.returncode, help.stderr), (0, ""))
+        for name in ("SABLE_HOME", "SABLE_VERSION", "SABLE_REPOSITORY", "--archive"):
+            self.assertRegex(help.stdout, rf"(?m)^    {name} ")
+        self.assertEqual(self.install("--help", text=text).stdout, help.stdout)
+        # Each line it may be cut after: nothing is run, or the shell says it is cut.
+        archive = self.archive("1.0.0")
+        lines = text.splitlines(keepends=True)
+        self.assertEqual(lines[-1], 'main "$@"\n')
+        for cut in (len(lines) - 1, len(lines) - 2, len(lines) - 40, len(lines) // 2):
+            self.install("--archive", archive, "--no-link", text="".join(lines[:cut]))
+            self.assertFalse((self.root / "home").exists(), cut)
+        self.assertEqual(self.install("--archive", archive, "--no-link", text=text).returncode, 0)
+        self.assertTrue((self.root / "home" / "toolchains" / "1.0.0" / "sable").exists())
+
+
+@unittest.skipUnless(os.name == "nt" and os.environ.get("PROCESSOR_ARCHITECTURE") == "AMD64", "install.ps1 is for Windows on x64")
+class TheWindowsInstallScript(unittest.TestCase):
+    def test_a_directory_with_no_sable_is_replaced(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            (root / "home" / "toolchains" / "3.0.0" / "cache").mkdir(parents=True)
+            with tarfile.open(root / "sable-3.0.0-win-x64.tar.gz", "w:gz") as tar:
+                entry = tarfile.TarInfo("sable-3.0.0-win-x64/sable.exe")
+                entry.size = 1
+                tar.addfile(entry, io.BytesIO(b"x"))
+            done = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", os.path.join(HERE, "release", "install.ps1"), "-Archive", str(root / "sable-3.0.0-win-x64.tar.gz"), "-NoLink"],
+                                  env={**os.environ, "SABLE_HOME": str(root / "home")}, stdin=subprocess.DEVNULL, capture_output=True, timeout=300)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual([str(path.relative_to(root / "home")) for path in (root / "home").rglob("*") if path.is_file()], [os.path.join("toolchains", "3.0.0", "sable.exe")])
+
+
+
+
 
 
 if __name__ == "__main__":

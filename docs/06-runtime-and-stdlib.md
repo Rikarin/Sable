@@ -1882,8 +1882,8 @@ Sable.IO            Reader Writer Seekable (and async ones, both of which with a
                     for tests and of what a program embeds, CompositeFileSystem of layers;
                     watch(filter), a CancellationToken canceled as what the
                     filter matches changes: .NET's IFileProvider.Watch), FileWatcher (below; renames, filters),
-                    PathLike (a String or a
-                    FilePath), FilePath (platform bytes, POSIX and Windows rules:
+                    PathLike (a String, a FilePath, an
+                    OsString or an OsStr), FilePath (platform bytes, POSIX and Windows rules:
                     drives, UNC, verbatim; components, lexical
                     normalization, relative paths, canonical) and Path
                     over it, MappedFile (read-only, read-write and
@@ -4834,8 +4834,14 @@ as `ColorSupport` says (NO_COLOR, CLICOLOR_FORCE, TERM, COLORTERM), the rest
 where it is a terminal, whatever CLICOLOR_FORCE says. Windows' console
 is asked to read them (virtual terminal processing) and to send keys as a
 terminal does (virtual terminal input); its keys are read as events, UTF-16
-made UTF-8. `KeyEvent.decode` reads what terminals send, xterm's, the Linux
-console's and the kitty protocol's.
+made UTF-8. `KeyEvent.decode` reads what terminals send: xterm's sequences, its
+`modifyOtherKeys` (`ESC[27;5;13~`), the Linux console's, and the kitty
+protocol's `CSI u`. Of that protocol, the keypad's keys are the digits, signs
+and keys they type, F13 to F35 are `.Function`, a key that has no `Key` (Caps
+Lock, a media key, a modifier alone) is `.Unrecognized`, the second number of
+`97:65` is the character with Shift held, and the `:2` and `:3` of a key that
+comes again or is let go are the event's `kind`. `KeyEvent.parse` reads what
+`description()` writes, for the bindings of a settings file.
 
 - **A line that is not shown** as it is typed, a password's or a token's, is
   `Console.readLine(echo: false)`: raw mode for as long as it is read, with

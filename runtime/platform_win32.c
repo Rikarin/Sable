@@ -2942,10 +2942,17 @@ static int64_t stream_redirect(int which, PlatformFile file, FileError *error) {
     }
 
     HANDLE copy;
-    int descriptor = -1;
-    if (!DuplicateHandle(GetCurrentProcess(), (HANDLE)(intptr_t)file, GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS)
-        || (descriptor = _open_osfhandle((intptr_t)copy, _O_BINARY)) < 0) {
+    if (!DuplicateHandle(GetCurrentProcess(), (HANDLE)(intptr_t)file, GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
         file_failed(error);
+        _close(saved);
+        return 0;
+    }
+
+    int descriptor = _open_osfhandle((intptr_t)copy, _O_BINARY);
+    if (descriptor < 0) {
+        // No descriptor left: the handle is none's yet, which would close it.
+        descriptor_failed(error);
+        CloseHandle(copy);
         _close(saved);
         return 0;
     }

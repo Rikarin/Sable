@@ -27,17 +27,44 @@ module Sable.Diagnostics
 public struct Panic {
     /// Has every trap from now on said by the hook, in place of the
     /// report: the hook before it is dropped. It runs on the thread that
-    /// trapped, so what it captures is shared between threads.
-    public static fn setHook(_ hook: @escaping (PanicInfo) -> Void) {
+    /// trapped while others go on, so it captures only what threads may
+    /// share: a value, or an object that is Sendable, as a `Mutex` is.
+    ///
+    /// ```sable
+    /// import Sable.Concurrency
+    ///
+    /// let seen: Mutex<String[]> = Mutex([])
+    /// Panic.setHook { info in seen.withLock { $0.append(info.message) } }
+    /// Panic.takeHook().call(PanicInfo(message: "the end", site: "", frames: []))
+    /// assert(seen.withLock { $0 } == ["the end"])
+    /// ```
+    public static fn setHook(_ hook: @escaping @Sendable (PanicInfo) -> Void) {
         Runtime.setTrapHook({ message, site, frames in hook(PanicInfo(message: message, site: site, frames: frames)) })
+    }
+
+    /// The same of a hook `takeHook` gave.
+    public static fn setHook(_ hook: PanicHook) {
+        setHook({ info in hook.call(info) })
     }
 
     /// The hook set, taken out, the default report in its place again; the
     /// default report itself when none was set, so that a hook can be put
     /// in front of whatever was there and still call it.
-    public static fn takeHook() -> (PanicInfo) -> Void {
+    ///
+    /// ```sable
+    /// let previous = Panic.takeHook()
+    /// Panic.setHook { info in
+    ///     Runtime.writeError("the shop is closed\n")
+    ///     previous.call(info)
+    /// }
+    /// _ = Panic.takeHook()
+    /// ```
+    public static fn takeHook() -> PanicHook {
         let taken = Runtime.takeTrapHook(otherwise: { message, site, frames in Panic.defaultHook(PanicInfo(message: message, site: site, frames: frames)) })
-        return { info in taken(info.message, info.site, info.backtrace.frames) }
+        // It was given to 'setTrapHook', which takes none but a '@Sendable' one.
+        unsafe {
+            return PanicHook({ info in taken(info.message, info.site, info.backtrace.frames) })
+        }
     }
 
     /// The report a trap gives without a hook, on standard error: the

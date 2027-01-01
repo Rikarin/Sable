@@ -428,3 +428,109 @@ final class Again: TransactionResource {
 
     fn rollback() async { }
 }
+
+// Ends the transaction in one way or another, and says so once it has.
+fn end(_ transaction: Transaction, _ how: String, _ journal: Journal) async {
+    do {
+        match how {
+            case "rollback" => await transaction.rollback()
+            case "commit"   => try await transaction.commit()
+            default         => try await transaction.run { journal.add("work") }
+        }
+
+        journal.add("returned")
+    } catch {
+        journal.add(error is TransactionError ? "threw" : "threw another")
+    }
+}
+
+// #5995: nothing that ends with a rolled-back transaction does before every
+// resource has been told.
+@test(arguments: ["rollback", "commit", "run"])
+fn theEndOfATransactionWaitsForARollbackInAnotherTask(_ how: String) async {
+    let journal = Journal()
+    let reached = Promise<Bool, Never>()
+    let gate = Promise<Bool, Never>()
+    let transaction = Transaction()
+    try! transaction.enlist(Recorder("first", journal))
+    try! transaction.enlist(Held(reached, gate))
+    let rolling = Task.spawn { await transaction.rollback() }
+    _ = await reached.value()
+    let ending = Task.spawn { await end(transaction, how, journal) }
+    await Task.settle()
+    assertEqual(journal.text, "")
+    gate.succeed(true)
+    await ending.value
+    assertEqual(journal.text, how == "rollback" ? "first:rollback returned" : "first:rollback threw")
+    await rolling.value
+}
+
+// The rollback is the commit's own, which a resource refused.
+@test(arguments: ["rollback", "commit", "run"])
+fn theEndOfATransactionWaitsForTheRollbackOfACommit(_ how: String) async {
+    let journal = Journal()
+    let reached = Promise<Bool, Never>()
+    let gate = Promise<Bool, Never>()
+    let transaction = Transaction()
+    try! transaction.enlist(Held(reached, gate))
+    try! transaction.enlist(Recorder("last", Journal(), vote: .Throws))
+    let committing = Task.spawn { await end(transaction, "commit", journal) }
+    _ = await reached.value()
+    assertEqual(transaction.status, .Aborted)
+    let ending = Task.spawn { await end(transaction, how, journal) }
+    await Task.settle()
+    assertEqual(journal.text, "")
+    gate.succeed(true)
+    await ending.value
+    await committing.value
+    assertEqual(journal.text.split(' ').map { $0.toString() }.sorted(), how == "rollback" ? ["returned", "threw"] : ["threw", "threw"])
+}
+
+// What is asked of the transaction by a resource as it rolls back does not
+// wait for itself.
+@immutable
+final class Asking: TransactionResource {
+    let transaction: Transaction
+    let journal: Journal
+    let refuses: Bool
+
+    init(_ transaction: Transaction, _ journal: Journal, refuses: Bool) {
+        self.transaction = transaction
+        self.journal = journal
+        self.refuses = refuses
+    }
+
+    fn prepare() async throws -> PrepareVote {
+        if refuses {
+            throw Failure("no")
+        }
+
+        return .Prepared
+    }
+
+    fn commit() async { }
+
+    fn rollback() async {
+        for how in ["rollback", "commit", "run"] {
+            await end(transaction, how, journal)
+        }
+
+        await withTaskGroup(of: Void.self) { group in
+            group.spawn { await end(self.transaction, "rollback", self.journal) }
+        }
+    }
+}
+
+@test(arguments: [ResourceDurability.Volatile, ResourceDurability.Durable], [false, true])
+fn aResourceThatRollsBackMayAskTheTransactionTo(_ durability: ResourceDurability, _ refuses: Bool) async {
+    let journal = Journal()
+    let transaction = Transaction()
+    try! transaction.enlist(Asking(transaction, journal, refuses: refuses), durability: durability)
+    if refuses {
+        await end(transaction, "commit", Journal())
+    } else {
+        await transaction.rollback()
+    }
+
+    assertEqual(journal.text, "returned threw threw returned")
+}

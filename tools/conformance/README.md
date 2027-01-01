@@ -216,7 +216,8 @@ SLH-DSA's), on Windows 11 x64 in December 2026, the greatest |t| was 1.98
 profile it is of: `rfc5280`, `crl`, `pathlen` and `pathological` by
 `CertificateProfile.Rfc5280`, `webpki` by `.WebPki`, and `bettertls`, `cve` and
 `online`, whose certificates are made by neither's rules, by `.Compatible`;
-`--profile` runs all by one.
+`--profile` runs all by one. The cases another profile's say the opposite of
+(`CASES`) are run, and are to fail by their own.
 
 ## jose: RFC 7520's cookbook, the COSE Working Group's examples and Wycheproof
 
@@ -776,7 +777,8 @@ takes text: `File.read` would make U+FFFD of what is not.
 https://github.com/yaml/yaml-test-suite, the `data` branch at
 `6ad3d2c62885d82fc349026c136ef560838fdf3d`, MIT. `run.py` lists the files that
 are not as the suite has them, by design, under `KNOWN`: the same key twice in
-a mapping is read as events and makes no nodes.
+a mapping is read as events and makes no nodes. They are run, and one that
+passes fails the script: it is to be taken out of the list.
 
 ## xml: the W3C XML Conformance Test Suite
 
@@ -803,13 +805,15 @@ text at the top let): names, attributes in any order, text with white space
 at its ends and between elements left out (an indenting processor adds it),
 comments and processing instructions, namespace declarations not compared;
 otherwise as text with white space runs made one. Cases compared by hand
-are skipped, and those `KNOWN` lists, each by why it is not claimed: errors
+are skipped. Those `KNOWN` lists are run and are to fail, one that passes
+being a failure of the script until it is taken out of the list; `--only`
+says the answer to a case, listed or not. Each has why it is not claimed: errors
 XSLT 1.0 lets a processor recover from that the Microsoft cases want
 raised, encodings the reader does not read, external DTDs and URIs
 outside the suite, numbering and sorting by a language's rules, and
 serialization details (HTML entities, encodings, indentation) the
-references have otherwise. At this writing 2724 pass, none fail and 449
-are skipped (Lotus 1626 of 1669, Microsoft 846 standard of 1073 and 252
+references have otherwise. When those were skipped, 2724 passed, none failed and
+449 were skipped (Lotus 1626 of 1669, Microsoft 846 standard of 1073 and 252
 execution-error of 431).
 
 ## xpath: System.Xml.XPath

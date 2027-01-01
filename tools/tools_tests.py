@@ -1579,6 +1579,85 @@ class DataThatIsNotThere(unittest.TestCase):
         tally.skip("WebP", "no dwebp on PATH")
         self.assertEqual(self.finished(tally)[0], 0)
 
+    def test_a_known_failure_is_counted_and_one_that_passes_fails(self):
+        tally = common.Tally()
+        tally.check("one", True, "")
+        tally.known("one", False, "by design", "a")
+        tally.known("two", False, "by design", "b")
+        code, said = self.finished(tally)
+        self.assertEqual(code, 0, said)
+        self.assertRegex(said, r"(?m)^one +1 passed +0 failed +1 known to fail +0 skipped  \(1 by design\)$")
+        self.assertRegex(said, r"(?m)^all +1 passed +0 failed +2 known to fail +0 skipped$")
+        with contextlib.redirect_stdout(io.StringIO()) as shown:
+            tally.known("two", True, "by design", "c")
+        self.assertEqual(shown.getvalue(), "FAIL two: c: passes, and is listed as one that does not: by design. Take it out of the list\n")
+        self.assertEqual(self.finished(tally)[0], 1)
+
+    def test_the_yaml_script_runs_its_known_cases(self):
+        with tempfile.TemporaryDirectory() as directory:
+            case = pathlib.Path(directory, "2JQS")
+            case.mkdir()
+            for name, text in (("in.yaml", "{}"), ("===", "Twice"), ("test.event", "+STR\n-STR\n")):
+                (case / name).write_text(text, encoding="utf-8")
+            read = {"events": "+STR\t-STR", "emitted": "+STR\t-STR", "printed": "error twice", "stream": "other"}
+            code, said = self.run_script("yaml/run.py", directory, answer=lambda line: read[line.split("\t")[0]])
+            self.assertEqual(code, 0, said)
+            self.assertRegex(said, r"(?m)^all +2 passed +0 failed +2 known to fail +0 skipped$")
+            code, said = self.run_script("yaml/run.py", directory, answer=lambda line: {**read, "stream": "same"}[line.split("\t")[0]])
+            self.assertEqual(code, 1, said)
+            self.assertIn("FAIL stream: 2JQS Twice: passes, and is listed", said)
+
+    def test_the_x509_script_runs_its_known_cases(self):
+        name = "rfc5280::nc::permitted-dns-match-noncritical"
+        case = {"id": name, "features": None, "extended_key_usage": [], "validation_kind": "SERVER", "validation_time": None, "max_chain_depth": None,
+                "peer_certificate": "", "untrusted_intermediates": [], "trusted_certs": [], "crls": [], "expected_result": "FAILURE"}
+        with tempfile.TemporaryDirectory() as directory:
+            limbo = pathlib.Path(directory, "limbo.json")
+            limbo.write_text(json.dumps({"testcases": [case]}), encoding="utf-8")
+            for answer, arguments, wanted, line in (("valid", [], 0, "1 known to fail"), ("invalid", [], 1, f"FAIL rfc5280: {name}: passes"),
+                                                    ("invalid", ["--profile", "webpki"], 0, "1 passed"), ("valid", ["--profile", "webpki"], 1, "1 failed")):
+                with self.subTest(answer=answer, arguments=arguments):
+                    code, said = self.run_script("x509/run.py", limbo, *arguments, answer=lambda _: answer)
+                    self.assertEqual(code, wanted, said)
+                    self.assertIn(line, said)
+
+    def test_the_xslt_script_runs_its_known_cases(self):
+        def case(name, compared=""):
+            return (f"<test-case id='{name}'><file-path>f</file-path><scenario operation='standard'><input-file role='principal-stylesheet'>{name}.xsl</input-file>"
+                    f"<input-file role='principal-data'>a.xml</input-file><output-file {compared}>o</output-file></scenario></test-case>")
+
+        with tempfile.TemporaryDirectory() as directory:
+            tests = pathlib.Path(directory, "TESTS")
+            tests.mkdir()
+            (tests / "catalog.xml").write_text("<s><test-catalog submitter='S'><major-path>m</major-path>"
+                                               + case("sort_sort08") + case("sort_sort01") + case("sort_hand", "compare='manual'") + "</test-catalog></s>", encoding="utf-8")
+            script = load("conformance/xml/xslt-run.py")
+
+            def run(wrong, *arguments):
+                asked = []
+
+                def answers(_, requests):
+                    asked.extend(re.search(r"(\w+)\.xsl", request)[1] for request in requests)
+                    return ["differs" if name in wrong else "ok" for name in asked]
+
+                said = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", newline="\n")
+                with mock.patch.object(script, "build"), mock.patch.object(script, "answers", answers), mock.patch.object(sys, "argv", ["xslt-run.py", directory, *arguments]), \
+                        contextlib.redirect_stdout(said), self.assertRaises(SystemExit) as end:
+                    script.main()
+                said.seek(0)
+                return end.exception.code, asked, said.read()
+
+            code, asked, said = run({"sort_sort08"})
+            self.assertEqual((code, asked), (0, ["sort_sort08", "sort_sort01"]), said)
+            self.assertRegex(said, r"(?m)^all +1 passed +0 failed +1 known to fail +1 skipped$")
+            self.assertNotIn("sort_sort08:", said)
+            code, _, said = run(set())
+            self.assertEqual(code, 1)
+            self.assertIn("FAIL S standard: sort_sort08: passes, and is listed", said)
+            code, asked, said = run({"sort_sort08", "sort_hand"}, "--only", "sort_")
+            self.assertEqual((code, asked), (0, ["sort_sort08", "sort_sort01", "sort_hand"]), said)
+            self.assertIn("sort_sort08: differs\nsort_sort01: ok\nsort_hand: differs\n", said)
+
     def test_the_scripts_say_so(self):
         with tempfile.TemporaryDirectory() as directory:
             nowhere, empty = pathlib.Path(directory, "nowhere"), pathlib.Path(directory, "empty")
@@ -2233,7 +2312,7 @@ class AWebPAndItsReference(unittest.TestCase):
                 replies.append("error ImageError.Broken" if name == "refused" else "1 2 1")
             return replies
 
-        tally = load("conformance/common.py").Tally()
+        tally = drawing.Tally()
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(sys.modules, {"PIL": pillow}), mock.patch.object(drawing, "ask", answers), \
                 mock.patch.object(drawing.shutil, "which", lambda _: by == "dwebp" or None), mock.patch.object(drawing.subprocess, "run", dwebp), contextlib.redirect_stdout(io.StringIO()) as said:
             root = pathlib.Path(directory)

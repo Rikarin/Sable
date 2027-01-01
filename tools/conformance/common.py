@@ -150,10 +150,12 @@ def nist_files(tally, suite, script, paths):
 
 
 class Tally:
-    """Counts what passed, failed and was skipped, by the part of a suite."""
+    """Counts what passed, failed, failed as it is known to and was skipped,
+    by the part of a suite."""
 
     def __init__(self):
         self.parts = {}
+        self.expected = {}
         self.shown = 0
         self.not_there = 0
 
@@ -166,6 +168,17 @@ class Tally:
         if not passed and self.shown < 200:
             self.shown += 1
             print(f"FAIL {part}: {describe}")
+
+    def known(self, part, passed, reason, describe):
+        """A case run though it is listed as one that fails, for the reason:
+        counted so where it does. One that passes fails the script, which is
+        to list it no more."""
+        if passed:
+            self.check(part, False, f"{describe}: passes, and is listed as one that does not: {reason}. Take it out of the list")
+            return
+        self.part(part)
+        reasons = self.expected.setdefault(part, {})
+        reasons[reason] = reasons.get(reason, 0) + 1
 
     def skip(self, part, reason):
         reasons = self.part(part)[2]
@@ -187,18 +200,25 @@ class Tally:
                 self.absent(name)
 
     def count(self):
-        return sum(passed + failed + sum(skipped.values()) for passed, failed, skipped in self.parts.values())
+        return sum(passed + failed + sum(skipped.values()) for passed, failed, skipped in self.parts.values()) + sum(sum(reasons.values()) for reasons in self.expected.values())
 
     def finish(self):
         """Says the counts, and ends the script: with 1 if a case failed, or
         if none was found, as where the data is at another path."""
         width = max((len(name) for name in self.parts), default=0)
-        total = [0, 0, 0]
+        total = [0, 0, 0, 0]
+
+        def line(name, passed, failed, known, skipped, reasons=""):
+            listed = f"  {known:5} known to fail" if self.expected else ""
+            print(f"{name:{width}}  {passed:6} passed  {failed:4} failed{listed}  {skipped:5} skipped" + (f"  ({reasons})" if reasons else ""))
+
         for name, (passed, failed, skipped) in sorted(self.parts.items()):
-            reasons = "; ".join(f"{count} {reason}" for reason, count in sorted(skipped.items()))
-            print(f"{name:{width}}  {passed:6} passed  {failed:4} failed  {sum(skipped.values()):5} skipped" + (f"  ({reasons})" if reasons else ""))
-            total = [total[0] + passed, total[1] + failed, total[2] + sum(skipped.values())]
-        print(f"{'all':{width}}  {total[0]:6} passed  {total[1]:4} failed  {total[2]:5} skipped")
+            known = self.expected.get(name, {})
+            reasons = "; ".join(f"{count} {reason}" for reason, count in [*sorted(known.items()), *sorted(skipped.items())])
+            counts = [passed, failed, sum(known.values()), sum(skipped.values())]
+            line(name, *counts, reasons)
+            total = [a + b for a, b in zip(total, counts)]
+        line("all", *total)
         nothing = self.count() == self.not_there
         if nothing:
             print("no case was found: is the data where the script was told, and is what it was asked for there?")

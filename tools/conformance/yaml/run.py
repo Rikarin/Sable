@@ -8,7 +8,7 @@ where there is an 'error' file; it has the same but for style once its events,
 and once its nodes, are written; out.yaml and emit.yaml, the same document
 written by another, have them too; it is the values in.json says, and still is once
 it is decoded and encoded as Serializable values; and a YamlStream gives it back
-byte for byte."""
+byte for byte. Those KNOWN lists are to fail."""
 
 import json
 import pathlib
@@ -82,23 +82,26 @@ def main():
     for (kind, _, case), answer in zip(asked, answers):
         place = case.relative_to(data).as_posix()
         name = place + " " + (case / "===").read_text(encoding="utf-8").strip()
-        if (kind, place) in KNOWN:
-            tally.skip(kind, KNOWN[kind, place])
-            continue
         expected = (case / "test.event").read_text(encoding="utf-8").rstrip("\n").split("\n")
         got = answer.split("\t")
+        wanted = expected
         if kind == "events" and (case / "error").exists():
-            tally.check("invalid", answer.startswith("error"), f"{name}: {answer}")
+            part, same, wanted = "invalid", answer.startswith("error"), "an error"
         elif kind == "events":
-            tally.check("valid", got == expected, f"{name}: {answer}, not {expected}")
+            part, same = "valid", got == expected
         elif kind == "stream":
-            tally.check("stream", answer == "same", f"{name}: {answer}")
+            part, same, wanted = "stream", answer == "same", "the same"
         elif kind in ("json", "encoded"):
-            want = values((case / "in.json").read_text(encoding="utf-8"))
-            tally.check(kind, not answer.startswith("error") and json.loads(answer) == want, f"{name}: {answer}, not {want}")
+            wanted = values((case / "in.json").read_text(encoding="utf-8"))
+            part, same = kind, not answer.startswith("error") and json.loads(answer) == wanted
         else:
-            tally.check(kind, unstyled(got) == unstyled(expected), f"{name}: {answer}, not {expected}")
+            part, same = kind, unstyled(got) == unstyled(expected)
+        if (kind, place) in KNOWN:
+            tally.known(part, same, KNOWN[kind, place], name)
+        else:
+            tally.check(part, same, f"{name}: {answer}, not {wanted}")
     tally.finish()
 
 
-main()
+if __name__ == "__main__":
+    main()

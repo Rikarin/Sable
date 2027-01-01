@@ -7,8 +7,9 @@ module Sable.Math
 // carry, so nothing here traps on overflow.
 //
 // Multiplication is schoolbook below KARATSUBA_THRESHOLD limbs, Karatsuba
-// up to TOOM3_THRESHOLD, and Toom-3 (Bodrato's interpolation) above it;
-// division is Knuth's algorithm D below BURNIKEL_ZIEGLER_THRESHOLD limbs
+// up to TOOM3_THRESHOLD, and Toom-3 (Bodrato's interpolation) above it; a
+// square is taken the same ways, each made of squares, with thresholds of its
+// own; division is Knuth's algorithm D below BURNIKEL_ZIEGLER_THRESHOLD limbs
 // of divisor and Burnikel–Ziegler's recursive division above it. The
 // thresholds were measured with benchmarks/library/bigint-*'s
 // numbers, on Apple silicon, when Toom-3's interpolation was worked in
@@ -20,6 +21,14 @@ let KARATSUBA_THRESHOLD = 48
 
 /// From this many limbs in the shorter factor, Toom-3 rather than Karatsuba.
 let TOOM3_THRESHOLD = 250
+
+/// Below this many limbs, a schoolbook square: it makes about half of a
+/// product's limb products, so that Karatsuba pays later. This one and the next
+/// were measured on x86-64.
+let KARATSUBA_SQUARE_THRESHOLD = 56
+
+/// From this many limbs, a Toom-3 square rather than a Karatsuba one.
+let TOOM3_SQUARE_THRESHOLD = 250
 
 /// From this many limbs in the divisor, and as many more in the dividend,
 /// Burnikel–Ziegler rather than schoolbook division.
@@ -272,8 +281,12 @@ fn shiftLimbsRight(_ a: U64[:], _ bits: Int) -> U64[] {
 /// a * b, in a.count + b.count limbs, by whichever algorithm suits their
 /// lengths. Past the schoolbook's, in one run of limbs (`mulAt`): the
 /// product, the factors and all the scratch the products under it need,
-/// sized at once.
+/// sized at once. A run times itself is a square.
 fn mulLimbs(_ a: U64[:], _ b: U64[:]) -> U64[] {
+    if a.count == b.count && a.sharesElements(with: b) {
+        return squareLimbs(a)
+    }
+
     if a.count < b.count {
         return mulLimbs(b, a)
     }
@@ -567,6 +580,20 @@ fn toom3At(_ work: inout U64[], _ r: Int, _ a: Int, _ n: Int, _ b: Int, _ m: Int
     let minusOneNegative = pSigns.0 != qSigns.0
     let minusTwoNegative = pSigns.1 != qSigns.1
 
+    toom3SumAt(&work, r, n + m, k, r0, minusOneNegative, minusTwoNegative)
+}
+
+/// The product of 'count' limbs at r from the five values Toom-3 found of it
+/// at 0, 1, -1, -2 and infinity, each of 2k + 2 limbs and one after the other
+/// from r0 on, which are used up: magnitudes, of which those at -1 and -2 may
+/// be a negative's.
+fn toom3SumAt(_ work: inout U64[], _ r: Int, _ count: Int, _ k: Int, _ r0: Int, _ minusOneNegative: Bool, _ minusTwoNegative: Bool) {
+    let wide = 2 * k + 2
+    let rOne = r0 + wide
+    let rMinusOne = rOne + wide
+    let rMinusTwo = rMinusOne + wide
+    let rInfinity = rMinusTwo + wide
+
     // The product's coefficients: r3 = (r(-2) - r(1)) / 3,
     // r1 = (r(1) - r(-1)) / 2, r2 = r(-1) - r(0), r3 = (r2 - r3) / 2 + 2·r(∞),
     // r2 = r2 + r1 - r(∞), r1 = r1 - r3.
@@ -584,7 +611,7 @@ fn toom3At(_ work: inout U64[], _ r: Int, _ a: Int, _ n: Int, _ b: Int, _ m: Int
     let r1Final = signedAddAt(&work, rOne, rOne, r1Negative, rMinusTwo, !r3Negative, wide)
     precondition(!r1Final && !r2Negative && !r3Negative, "Toom-3's coefficients are not negative")
 
-    clearAt(&work, r, n + m)
+    clearAt(&work, r, count)
     addAt(&work, r, r0, wide)
     addAt(&work, r + k, rOne, wide)
     addAt(&work, r + 2 * k, rMinusOne, wide)
@@ -718,6 +745,170 @@ fn divideByThreeAt(_ work: inout U64[], _ x: Int, _ count: Int) {
         carry = limb < carry ? 1 : 0
         carry = carry &+ (quotient > 0x5555555555555555 ? 1 : 0) &+ (quotient > 0xAAAAAAAAAAAAAAAA ? 1 : 0)
     }
+}
+
+// ---- Squares -----------------------------------------------------------------
+
+/// a², in twice a.count limbs, by whichever algorithm suits its length: as
+/// mulLimbs makes a product.
+fn squareLimbs(_ a: U64[:]) -> U64[] {
+    let n = a.count
+    if n < KARATSUBA_SQUARE_THRESHOLD {
+        return schoolbookSquare(a)
+    }
+
+    var work: U64[] = []
+    work.reserveCapacity(3 * n + squareScratch(n))
+    work.append(repeating: 0, count: 2 * n)
+    work.append(contentsOf: a)
+    work.append(repeating: 0, count: squareScratch(n))
+    squareAt(&work, 0, 2 * n, n, 3 * n)
+    return work.slice(from: 0, to: 2 * n).toArray()
+}
+
+/// a², each product of two different limbs made once: O(n²), in half of
+/// schoolbookMul's products.
+fn schoolbookSquare(_ a: U64[:]) -> U64[] {
+    let n = a.count
+    var square = zeroLimbs(2 * n)
+    var i = 0
+    while i < n {
+        let factor = U128(a[i])
+        var carry: U64 = 0
+        var j = i + 1
+        var k = 2 * i + 1
+        while j < n {
+            let t = U128(a[j]) &* factor &+ U128(square[k]) &+ U128(carry)
+            square[k] = t unchecked as U64
+            carry = (t >> 64) unchecked as U64
+            j = j + 1
+            k = k + 1
+        }
+
+        square[k] = carry
+        i = i + 1
+    }
+
+    var carries: (bit: U64, sum: U64) = (bit: 0, sum: 0)
+    i = 0
+    while i < n {
+        (square[2 * i], square[2 * i + 1], carries) = doubledWithSquare(square[2 * i], square[2 * i + 1], a[i], carries)
+        i = i + 1
+    }
+
+    return square
+}
+
+/// Two limbs of a square's sum of products, doubled, and the square of the
+/// limb that is theirs added: with what is carried into them, the bit the
+/// doubling moves up and the sum's carry, and what is carried out.
+@inline(always)
+fn doubledWithSquare(_ low: U64, _ high: U64, _ limb: U64, _ carried: (bit: U64, sum: U64)) -> (U64, U64, (bit: U64, sum: U64)) {
+    let square = U128(limb) &* U128(limb)
+    let first = U128(low << 1 | carried.bit) &+ (square & 18446744073709551615) &+ U128(carried.sum)
+    let second = U128(high << 1 | low >> 63) &+ (square >> 64) &+ (first >> 64)
+    return (first unchecked as U64, second unchecked as U64, (bit: high >> 63, sum: (second >> 64) unchecked as U64))
+}
+
+/// How many limbs of scratch `squareAt` needs for a number of n limbs.
+fn squareScratch(_ n: Int) -> Int {
+    if n < KARATSUBA_SQUARE_THRESHOLD {
+        return 0
+    }
+
+    if n < TOOM3_SQUARE_THRESHOLD {
+        // The sum and its square, and what that needs, the largest of the
+        // three.
+        let k = (n + 1) / 2
+        return 3 * k + 3 + squareScratch(k + 1)
+    }
+
+    // Four values of k + 1 limbs, five squares of 2k + 2, and what the
+    // largest of the five needs.
+    let k = (n + 2) / 3
+    return 4 * (k + 1) + 5 * (2 * k + 2) + squareScratch(k + 1)
+}
+
+/// work[r..<r + 2n] = work[a..<a + n]², the square apart from the number and
+/// from the scratch, which is from s on and as long as squareScratch says.
+fn squareAt(_ work: inout U64[], _ r: Int, _ a: Int, _ n: Int, _ s: Int) {
+    if n < KARATSUBA_SQUARE_THRESHOLD {
+        schoolbookSquareAt(&work, r, a, n)
+    } else if n < TOOM3_SQUARE_THRESHOLD {
+        karatsubaSquareAt(&work, r, a, n, s)
+    } else {
+        toom3SquareAt(&work, r, a, n, s)
+    }
+}
+
+/// squareAt's square as schoolbookSquare makes it.
+fn schoolbookSquareAt(_ work: inout U64[], _ r: Int, _ a: Int, _ n: Int) {
+    clearAt(&work, r, 2 * n)
+    var i = 0
+    while i < n {
+        let factor = U128(work[a + i])
+        var carry: U64 = 0
+        var j = a + i + 1
+        var k = r + 2 * i + 1
+        while j < a + n {
+            let t = U128(work[j]) &* factor &+ U128(work[k]) &+ U128(carry)
+            work[k] = t unchecked as U64
+            carry = (t >> 64) unchecked as U64
+            j = j + 1
+            k = k + 1
+        }
+
+        work[k] = carry
+        i = i + 1
+    }
+
+    var carries: (bit: U64, sum: U64) = (bit: 0, sum: 0)
+    i = 0
+    while i < n {
+        let low = r + 2 * i
+        (work[low], work[low + 1], carries) = doubledWithSquare(work[low], work[low + 1], work[a + i], carries)
+        i = i + 1
+    }
+}
+
+/// squareAt's square by Karatsuba: karatsubaAt of a number and itself, one sum
+/// for its two.
+fn karatsubaSquareAt(_ work: inout U64[], _ r: Int, _ a: Int, _ n: Int, _ s: Int) {
+    let k = (n + 1) / 2
+    let middle = s + k + 1
+    let next = middle + 2 * k + 2
+    squareAt(&work, r, a, k, next)
+    squareAt(&work, r + 2 * k, a + k, n - k, next)
+    sumAt(&work, s, a, k, a + k, n - k)
+    // (a0 + a1)² - a0² - a1² = 2·a0·a1.
+    squareAt(&work, middle, s, k + 1, next)
+    subtractAt(&work, middle, 2 * k + 2, r, 2 * k)
+    subtractAt(&work, middle, 2 * k + 2, r + 2 * k, 2 * (n - k))
+    addAt(&work, r + k, middle, 2 * k + 2)
+}
+
+/// squareAt's square by Toom-3: toom3At of a number and itself, whose values'
+/// squares are never negative.
+fn toom3SquareAt(_ work: inout U64[], _ r: Int, _ a: Int, _ n: Int, _ s: Int) {
+    let k = (n + 2) / 3
+    let a2 = n - 2 * k
+    let values = k + 1
+    let wide = 2 * k + 2
+    let minusOne = s + values
+    let minusTwo = minusOne + values
+    let part = minusTwo + values
+    let r0 = part + values
+    let next = r0 + 5 * wide
+    _ = toomValuesAt(&work, a, k, k, a2, s, minusOne, minusTwo, part)
+    squareAt(&work, r0, a, k, next)
+    work[r0 + 2 * k] = 0
+    work[r0 + 2 * k + 1] = 0
+    squareAt(&work, r0 + wide, s, values, next)
+    squareAt(&work, r0 + 2 * wide, minusOne, values, next)
+    squareAt(&work, r0 + 3 * wide, minusTwo, values, next)
+    clearAt(&work, r0 + 4 * wide, wide)
+    squareAt(&work, r0 + 4 * wide, a + 2 * k, a2, next)
+    toom3SumAt(&work, r, 2 * n, k, r0, false, false)
 }
 
 // ---- Division ----------------------------------------------------------------

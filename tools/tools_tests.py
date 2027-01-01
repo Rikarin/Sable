@@ -41,6 +41,14 @@ are given.
     python -I tools/tools_tests.py
 """
 
+import sys
+
+# The scripts are written for the Python CONTRIBUTING.md asks for: on an older
+# one some of these tests fail for what it lacks, not for what a script does.
+OLDEST = (3, 12)
+if sys.version_info < OLDEST:
+    sys.exit(f"tools/tools_tests.py: Python {'.'.join(map(str, OLDEST))} or later is needed (CONTRIBUTING.md), and this is {sys.version.split()[0]}")
+
 import ast
 import concurrent.futures
 import contextlib
@@ -58,7 +66,6 @@ import socket
 import shutil
 import struct
 import subprocess
-import sys
 import tarfile
 import tempfile
 import threading
@@ -2824,6 +2831,10 @@ class ScriptsThatTakeNoOptionTheyDoNotKnow(unittest.TestCase):
             status, _, said = self.said(f"conformance/{script}.py", *arguments)
             self.assertEqual(status, 2, script)
             self.assertIn("error: ", said)
+
+    def test_the_oldest_python_is_the_one_contributing_asks_for(self):
+        text = pathlib.Path(HERE, "..", "CONTRIBUTING.md").read_text(encoding="utf-8")
+        self.assertIn(f"Python {'.'.join(map(str, OLDEST))} or later", text)
 
     def test_what_does_not_go_together_says_the_usage(self):
         for script, *arguments in (("grpc/run", "self", "program"), ("grpc/run", "server"), ("grpc/run", "both"), ("http/run", "redbot"), ("http/run", "h2spec"),

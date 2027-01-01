@@ -33,7 +33,14 @@ public struct Ed25519PrivateKey: Equatable, Debug, Sendable {
 
     init(checked seed: U8[:]) {
         let memory = SecretMemory(count: 96)
-        var digest = Sha512.hash(seed).bytes
+        let work = WorkMemory(count: 192)
+        defer {
+            work.done()
+        }
+
+        var digest: U8[..64] = []
+        digest.append(repeating: 0, count: 64)
+        hashed(seed, [], by: .Sha512, into: &digest)
         digest[0] = digest[0] & 248
         digest[31] = (digest[31] & 127) | 64
         var encoded: U8[] = []
@@ -41,10 +48,10 @@ public struct Ed25519PrivateKey: Equatable, Debug, Sendable {
             store(seed, at: memory.address)
             Wide.fromLittleEndian(memory.address + 32, digest[..<32], 4)
             store(digest[32...], at: memory.address + 64)
-            let point = SecretMemory(count: 192)
-            Edwards25519.multiplyBase(point.address, memory.address + 32)
-            Edwards25519.pack(point.address + 160, point.address)
-            Wide.appendLittleEndian(to: &encoded, point.address + 160, count: 32)
+            encoded.reserveCapacity(32)
+            Edwards25519.multiplyBase(work.address, memory.address + 32)
+            Edwards25519.pack(work.address + 160, work.address)
+            Wide.appendLittleEndian(to: &encoded, work.address + 160, count: 32)
         }
 
         digest.zeroSecurely()
@@ -67,14 +74,28 @@ public struct Ed25519PrivateKey: Equatable, Debug, Sendable {
 
     /// The message's signature, of 64 bytes.
     public fn sign(_ message: U8[:]) -> U8[] {
-        var nonceHash = Sha512()
-        var secret = memory.bytes(from: 64, count: 32)
-        nonceHash.update(secret)
-        secret.zeroSecurely()
-        nonceHash.update(message)
-        var nonce = nonceHash.finalizeAndReset().bytes
+        // What is hashed before the message: the secret prefix, and then the
+        // nonce's point and the public key.
+        var prefix: U8[..64] = []
+        var digest: U8[..64] = []
+        digest.append(repeating: 0, count: 64)
+        unsafe {
+            var i = 0
+            while i < 32 {
+                prefix.append(load8(memory.address + 64 + i))
+                i += 1
+            }
+        }
+
+        hashed(prefix, message, by: .Sha512, into: &digest)
+        prefix.zeroSecurely()
+        prefix.removeAll()
         let order = ed25519Order
-        let work = SecretMemory(count: 64 + 32 + 32 + 32 + 192 + order.powerScratchBytes)
+        let work = WorkMemory(count: 64 + 32 + 32 + 32 + 192 + order.powerScratchBytes)
+        defer {
+            work.done()
+        }
+
         let wideScalar = work.address
         let r = wideScalar + 64
         let k = r + 32
@@ -82,18 +103,25 @@ public struct Ed25519PrivateKey: Equatable, Debug, Sendable {
         let point = a + 32
         let scratch = point + 192
         var signature: U8[] = []
+        signature.reserveCapacity(64)
         unsafe {
-            Wide.fromLittleEndian(wideScalar, nonce, 8)
+            Wide.fromLittleEndian(wideScalar, digest, 8)
+            digest.zeroSecurely()
             order.reduce(r, wideScalar, 8, scratch: scratch)
             order.leave(k, r, scratch: scratch)
             Edwards25519.multiplyBase(point, k)
             Edwards25519.pack(point + 160, point)
             Wide.appendLittleEndian(to: &signature, point + 160, count: 32)
-            var challenge = Sha512()
-            challenge.update(signature)
-            challenge.update(publicKey.bytes)
-            challenge.update(message)
-            Wide.fromLittleEndian(wideScalar, challenge.finalizeAndReset().bytes, 8)
+            for byte in signature {
+                prefix.append(byte)
+            }
+
+            for byte in publicKey.bytes {
+                prefix.append(byte)
+            }
+
+            hashed(prefix, message, by: .Sha512, into: &digest)
+            Wide.fromLittleEndian(wideScalar, digest, 8)
             order.reduce(k, wideScalar, 8, scratch: scratch)
             order.enter(a, memory.address + 32, scratch: scratch)
             order.multiply(k, k, a, scratch: scratch)
@@ -102,7 +130,6 @@ public struct Ed25519PrivateKey: Equatable, Debug, Sendable {
             Wide.appendLittleEndian(to: &signature, r, count: 32)
         }
 
-        nonce.zeroSecurely()
         return signature
     }
 

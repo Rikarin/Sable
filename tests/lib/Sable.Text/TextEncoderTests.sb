@@ -73,9 +73,9 @@ fn whatTheSettingsAllowIsWrittenAsItIs() {
 @test
 fn whatIsUnsafeIsEscapedWhateverIsAllowed() {
     let everything = TextEncoder(.Html, allowing: [UnicodeRange.all])
-    // A C1 control, a format character, the separators, private use and an
-    // unassigned code point.
-    expect(everything.encode("\u{85}\u{200B}\u{2028}\u{2029}\u{E000}\u{378}") == "&#x85;&#x200B;&#x2028;&#x2029;&#xE000;&#x378;")
+    // A format character, the separators, private use and an unassigned code
+    // point; not a C1 control, which HTML has no reference for.
+    expect(everything.encode("\u{85}\u{200B}\u{2028}\u{2029}\u{E000}\u{378}") == "\u{85}&#x200B;&#x2028;&#x2029;&#xE000;&#x378;")
     expect(everything.encode("<'+>") == "&lt;&#x27;&#x2B;&gt;")
 }
 
@@ -290,11 +290,10 @@ fn attacksAreInertInEachContext(_ attack: String) {
     }
 }
 
-// Text HTML can hold: no NUL, and no C1 control, which a reference cannot
-// stand for.
+// Text HTML can hold: no NUL, which a reference cannot stand for.
 fn htmlCanHold(_ text: String) -> Bool {
     for c in text {
-        if c.codePoint == 0 || (c.codePoint >= 0x80 && c.codePoint <= 0x9F) {
+        if c.codePoint == 0 {
             return false
         }
     }
@@ -408,8 +407,9 @@ fn whatIsWrittenAsItIsIsByItsCategory() {
         }
 
         let isSafe = match character.generalCategory {
-            case .Control, .Format, .LineSeparator, .ParagraphSeparator, .Surrogate, .PrivateUse, .Unassigned => false
-            default                                                                                           => true
+            case .Control                                                                           => true // No reference stands for it.
+            case .Format, .LineSeparator, .ParagraphSeparator, .Surrogate, .PrivateUse, .Unassigned => false
+            default                                                                                 => true
         }
 
         if html.allows(character) != isSafe && wrong.count < 5 {
@@ -447,4 +447,28 @@ fn aTextIsEscapedAsEachOfItsCharactersIs() {
             expect(.fromUtf8Lossy(bytes) == each)
         }
     }
+}
+
+@test
+fn noReferenceOfHtmlsIsReadAsAnotherCharacter() {
+    // #4757: '&#x85;' is '…' to HTML, as Windows-1252 has it.
+    for encoder in [TextEncoder(.Html), TextEncoder(.Html, allowing: [.all]), TextEncoder(.Html, allowing: [])] {
+        for code in 1...0xFF {
+            let character = Char.fromCodePoint(code)!
+            let encoded = encoder.encode("a\(character)b")
+            expect(Html.unescape(encoded) == "a\(character)b", "\(code:x)")
+            var output: U8[] = []
+            _ = encoder.encode(utf8: "a\(character)b".utf8Bytes(), into: &output)
+            expect(.fromUtf8Lossy(output) == encoded)
+            var room = U8[](repeating: 0, count: 16)
+            let written = encoder.escape(character, into: &room, at: 0)
+            expect(Html.unescape(.fromUtf8Lossy(room[0..<written])) == "\(character)", "\(code:x)")
+        }
+
+        expect(encoder.allows('\u{80}') && encoder.encode("\u{80}\u{9F}") == "\u{80}\u{9F}")
+        expect(encoder.encode("\u{0}") == "&#x0;" && Html.unescape("&#x0;") == "\u{FFFD}")
+    }
+
+    expect(TextEncoder(.JavaScript).encode("\u{85}") == "\\u0085")
+    expect(TextEncoder(.Css).encode("\u{85}") == "\\85 ")
 }

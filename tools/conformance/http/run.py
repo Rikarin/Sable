@@ -23,11 +23,9 @@ It prints what failed and how many passed, and exits with 1 if any failed."""
 
 import json
 import pathlib
-import socket
 import subprocess
 import sys
 import tempfile
-import time
 import xml.etree.ElementTree as ElementTree
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
@@ -50,49 +48,13 @@ ALLOWED_WARNINGS = {
 HTTP1_PREFACE = ("http2/3.5", "Sends invalid connection preface")
 
 
-def free_ports(count):
-    sockets = [socket.socket() for _ in range(count)]
-    try:
-        for s in sockets:
-            s.bind(("127.0.0.1", 0))
-        return [s.getsockname()[1] for s in sockets]
-    finally:
-        for s in sockets:
-            s.close()
-
-
-def wait_until_listening(port, process, seconds=60):
-    """Waits, a bounded number of times, for the server to listen."""
-    for _ in range(seconds * 10):
-        if process.poll() is not None:
-            sys.exit(f"the server ended with {process.returncode} before it listened")
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
-                return
-        except OSError:
-            time.sleep(0.1)
-    sys.exit(f"nothing listened on {port}")
-
-
-def start(ports, everywhere=False):
-    """server.sb, built and listening on the ports; and its first line."""
+def serving(ports, everywhere=False):
+    """server.sb, built and listening on the ports, for a `with`, which is
+    given its first line."""
     command = [str(common.build(HERE / "server.sb"))] + [str(port) for port in ports]
     if everywhere:
         command.append("0.0.0.0")
-    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    first = process.stdout.readline().decode().strip()
-    for port in ports:
-        wait_until_listening(port, process)
-    return process, first
-
-
-def stop(process):
-    process.terminate()
-    try:
-        process.wait(timeout=30)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait()
+    return common.serving(command, ports, says_line=True, stderr=subprocess.DEVNULL)
 
 
 def h2spec(program, ports):
@@ -169,23 +131,17 @@ def redbot(command, host, port, asset):
 def main():
     if len(sys.argv) < 3 or sys.argv[1] not in ("h2spec", "redbot"):
         sys.exit(__doc__)
-    ports = free_ports(3)
+    ports = common.free_ports(3)
     if sys.argv[1] == "h2spec":
-        server, _ = start(ports)
-        try:
+        with serving(ports):
             return h2spec(sys.argv[2], ports)
-        finally:
-            stop(server)
 
     rest = sys.argv[2:]
     host = "127.0.0.1"
     if rest[0] == "--host":
         host, rest = rest[1], rest[2:]
-    server, asset = start(ports, everywhere=host != "127.0.0.1")
-    try:
+    with serving(ports, everywhere=host != "127.0.0.1") as asset:
         return redbot(rest, host, ports[0], asset)
-    finally:
-        stop(server)
 
 
 if __name__ == "__main__":

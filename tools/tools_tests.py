@@ -7,7 +7,8 @@ what tools/affected-tests.py plans and runs; what
 tools/selfhost/baseline.py --hold compares, and what it takes no times of; which answers of a language server
 tools/lsp-bench.py takes no times of; what tools/ci/select.py runs a change
 on; what tools/process_tree.py ends; how tools/compiler-tests.py sends a console event; how tools/spelling/ respells files and
-a branch's commits; what tools/conformance/grpc/run.py makes of a client that ends early; what
+a branch's commits; what tools/conformance/grpc/run.py makes of a client that ends early or not at all; how
+tools/conformance/common.py starts and stops a server; what
 tools/conformance/otel/run.py reads of a collector's log; what
 tools/conformance/http/run.py makes of a report with nothing in it; which events
 tools/conformance/clef/run.py takes for its own; which generators
@@ -70,6 +71,8 @@ check_jobs = load("check-jobs.py")
 compare = load("bench/compare.py")
 sizes = compare.sizes
 arc_overhead = load("bench/arc_overhead.py")
+# What each script of tools/conformance imports as `common`, so all share it.
+common = load("conformance/common.py")
 
 
 class WhatTheLibrarysTestsLeaveOut(unittest.TestCase):
@@ -1009,37 +1012,79 @@ class AGrpcClientThatEndsEarly(unittest.TestCase):
     def setUpClass(cls):
         cls.grpc = load("conformance/grpc/run.py")
 
-    def tallied(self, lines, status):
-        said = io.StringIO()
-        with contextlib.redirect_stdout(said):
-            result = self.grpc.tally(["empty_unary", "large_unary", "ping_pong"], lines, status)
-        return result, said.getvalue()
+    def said(self, output, status=0, says_ok=True, error=b""):
+        with mock.patch.object(self.grpc.process_tree, "run", lambda command, limit: subprocess.CompletedProcess(command, status, output, error)):
+            return self.grpc.run_case("ping_pong", ["client"], says_ok)
 
-    def test_every_case_passed(self):
-        self.assertEqual(self.tallied(["ok empty_unary", "ok large_unary", "ok ping_pong"], 0), (0, "interop: 3 passed, 0 failed\n"))
+    def test_a_case_passes_as_its_client_says_so_and_ends_with_0(self):
+        self.assertEqual(self.said(b"ok ping_pong\n"), "ok ping_pong")
+        self.assertEqual(self.said(b"", says_ok=False), "ok ping_pong")
 
     def test_a_case_nothing_is_said_of_has_failed(self):
         for status in (0, 134):
-            result, said = self.tallied(["ok empty_unary"], status)
-            self.assertEqual(result, 1)
-            self.assertIn("failed large_unary: ", said)
-            self.assertIn("failed ping_pong: ", said)
-            self.assertIn("interop: 1 passed, 2 failed", said)
+            self.assertEqual(self.said(b"", status), f"failed ping_pong: the client ended with {status} and said nothing of it")
+            self.assertEqual(self.said(b"ok empty_unary\n", status), f"failed ping_pong: the client ended with {status}: ok empty_unary")
 
-    def test_a_client_that_said_nothing_has_failed_every_case(self):
-        result, said = self.tallied([], 134)
-        self.assertEqual(result, 1)
-        self.assertIn("interop: 0 passed, 3 failed", said)
+    def test_a_case_that_failed_has_its_clients_words(self):
+        self.assertEqual(self.said(b"failed ping_pong: a: b\n", 1), "failed ping_pong: a: b")
+        self.assertEqual(self.said(b"one\ntwo\n", 1, says_ok=False), "failed ping_pong: the client ended with 1: two")
 
-    def test_a_case_that_failed_is_counted_once(self):
-        result, said = self.tallied(["ok empty_unary", "failed large_unary: a: b", "ok ping_pong"], 1)
-        self.assertEqual(result, 1)
-        self.assertEqual(said, "failed large_unary: a: b\ninterop: 2 passed, 1 failed\n")
+    def test_a_client_that_ends_badly_after_its_case_has_failed_it(self):
+        self.assertEqual(self.said(b"ok ping_pong\n", 134, error=b"fatal error\n"), "failed ping_pong: the client ended with 134: fatal error")
 
-    def test_an_end_that_is_no_cases_has_failed(self):
-        result, said = self.tallied(["ok empty_unary", "ok large_unary", "ok ping_pong"], 134)
+    def test_a_case_past_its_limit_has_failed_and_the_next_runs(self):
+        def run(command, limit):
+            if command[-1] == "large_unary":
+                raise subprocess.TimeoutExpired(command, limit)
+            return subprocess.CompletedProcess(command, 0, f"ok {command[-1]}\n".encode(), b"")
+
+        said = io.StringIO()
+        with mock.patch.object(self.grpc.process_tree, "run", run), contextlib.redirect_stdout(said):
+            result = self.grpc.run_client(1, None, ["empty_unary", "large_unary", "ping_pong"])
         self.assertEqual(result, 1)
-        self.assertIn("the client ended with 134 after its last case", said)
+        self.assertEqual(said.getvalue(), "failed large_unary: it took more than 120 s\ninterop: 2 passed, 1 failed\n")
+
+
+class AServerOfASuitesScript(unittest.TestCase):
+    """#6098: conformance/common.py's server, which was left running when it
+    did not listen in time."""
+
+    SLEEPS = "import time\nwhile True: time.sleep(1)"
+    LISTENS = "import socket, sys, time\ns = socket.create_server(('127.0.0.1', int(sys.argv[1])))\nprint('here', flush=True)\nwhile True: time.sleep(1)"
+
+    def served(self, program, seconds, **options):
+        """What ended the script, the line it was given, and the process."""
+        made, real, line = [], common.process_tree.Program, None
+        [port] = common.free_ports(1)
+
+        def start(*arguments, **given):
+            made.append(real(*arguments, **given))
+            return made[-1]
+
+        with mock.patch.object(common.process_tree, "Program", start):
+            try:
+                with common.serving([sys.executable, "-I", "-c", program, str(port)], [port], seconds=seconds, **options) as line:
+                    self.assertIsNone(made[0].poll())
+                why = None
+            except SystemExit as end:
+                why = str(end.code).replace(str(port), "PORT")
+        self.assertIsNotNone(made[0].poll())
+        return why, line
+
+    def test_one_that_does_not_listen_is_stopped(self):
+        self.assertEqual(self.served(self.SLEEPS, 0.3), ("nothing listened on PORT", None))
+
+    def test_one_that_says_nothing_is_stopped(self):
+        self.assertEqual(self.served(self.SLEEPS, 0.3, says_line=True), ("the server said nothing in 0.3 s", None))
+
+    def test_one_that_ends_is_said_to(self):
+        self.assertEqual(self.served("raise SystemExit(3)", 60), ("the server ended with 3 before it listened", None))
+
+    def test_one_that_listens_serves_and_is_stopped(self):
+        self.assertEqual(self.served(self.LISTENS, 60, says_line=True), (None, "here"))
+
+    def test_free_ports_are_each_another(self):
+        self.assertEqual(len(set(common.free_ports(50))), 50)
 
 
 class ATimeTheSystemMeasuresAsNothing(unittest.TestCase):
@@ -1427,9 +1472,6 @@ done:                                             ; preds = %%present, %%entry
 class DataThatIsNotThere(unittest.TestCase):
     """#4223: a conformance script that found no case ended with 0."""
 
-    # Loaded as what each script imports it as, so that all share it.
-    common = load("conformance/common.py")
-
     def finished(self, tally):
         said = io.StringIO()
         with contextlib.redirect_stdout(said), self.assertRaises(SystemExit) as end:
@@ -1440,8 +1482,8 @@ class DataThatIsNotThere(unittest.TestCase):
         """A script's exit code and what it says, with no program built: each request is given `answer`'s."""
         said = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", newline="\n")
         with (
-            mock.patch.object(self.common, "build", lambda program: program),
-            mock.patch.object(self.common, "ask", lambda program, lines: [answer(line) for line in lines]),
+            mock.patch.object(common, "build", lambda program: program),
+            mock.patch.object(common, "ask", lambda program, lines: [answer(line) for line in lines]),
             mock.patch.object(sys, "argv", [path, *map(str, arguments)]),
             contextlib.redirect_stdout(said), contextlib.redirect_stderr(said),
             self.assertRaises(SystemExit) as end,
@@ -1453,25 +1495,25 @@ class DataThatIsNotThere(unittest.TestCase):
         return end.exception.code, said.read()
 
     def test_a_tally_of_nothing_fails(self):
-        code, said = self.finished(self.common.Tally())
+        code, said = self.finished(common.Tally())
         self.assertEqual(code, 1)
         self.assertIn("no case was found", said)
 
     def test_a_suite_that_is_not_there_is_named_and_is_no_case(self):
-        tally, asked = self.common.Tally(), []
+        tally, asked = common.Tally(), []
         tally.suites(asked, {"One": lambda: None, "Two": lambda: None})
         code, said = self.finished(tally)
         self.assertEqual(code, 1)
         self.assertRegex(said, r"One +0 passed +0 failed +1 skipped  \(1 not there\)\nTwo ")
         # Beside a suite that is, it is a skip like the rest.
         for there in (lambda: asked.append("a case"), lambda: tally.skip("Two", "for its size")):
-            tally = self.common.Tally()
+            tally = common.Tally()
             tally.suites(asked, {"One": lambda: None, "Two": there})
             self.assertEqual(set(tally.parts), {"One"} | ({"Two"} if tally.count() == 2 else set()))
         self.assertEqual(self.finished(tally)[0], 0)
 
     def test_a_tally_whose_every_case_is_skipped_passes(self):
-        tally = self.common.Tally()
+        tally = common.Tally()
         tally.skip("WebP", "no dwebp on PATH")
         self.assertEqual(self.finished(tally)[0], 0)
 

@@ -1,14 +1,20 @@
 """What the suites' scripts share: building the Sable program that answers
-for the library, and asking it."""
+for the library, and asking it; and a server of a suite's, run while its
+clients are."""
 
+import contextlib
 import pathlib
 import re
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "tools"))
+import process_tree  # noqa: E402
 import sable_executable  # noqa: E402
 
 
@@ -39,6 +45,80 @@ def ask(executable, lines):
         at = lines[len(answers)][:300] if len(answers) < len(lines) else "the end"
         sys.exit(f"{executable} ended with {done.returncode} after {len(answers)} of {len(lines)} answers, at: {at}")
     return answers
+
+
+def free_ports(count, kind=socket.SOCK_STREAM):
+    """Ports of 127.0.0.1 that were free, each another: all are held till the
+    last is taken."""
+    with contextlib.ExitStack() as held:
+        sockets = [held.enter_context(socket.socket(socket.AF_INET, kind)) for _ in range(count)]
+        for each in sockets:
+            each.bind(("127.0.0.1", 0))
+        return [each.getsockname()[1] for each in sockets]
+
+
+def first_line(process, seconds):
+    """The first line the program writes, "" where it wrote none before it
+    ended; None if it wrote none in time. The rest of what it says is read, so
+    that its pipe never fills."""
+    lines, came = [], threading.Event()
+
+    def read():
+        with process.stdout as said:
+            lines.append(said.readline())
+            came.set()
+            while said.read(1 << 16):
+                pass
+
+    threading.Thread(target=read, daemon=True).start()
+    return lines[0].decode(errors="replace").strip() if came.wait(seconds) else None
+
+
+def wait_until_listening(port, process, deadline, what):
+    """Waits for the program to listen, till time.monotonic() is the
+    deadline: Windows does not refuse a connection at once, so that a count of
+    tries is no limit of time."""
+    while (left := deadline - time.monotonic()) > 0:
+        if process.poll() is not None:
+            sys.exit(f"{what} ended with {process.returncode} before it listened")
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=min(left, 0.5)):
+                return
+        except OSError:
+            time.sleep(0.1)
+    sys.exit(f"nothing listened on {port}")
+
+
+def stop(process):
+    """Ends the server, with what it started, and waits for it, so that its
+    program can be removed."""
+    process.terminate()
+    try:
+        process.wait(timeout=60)
+    except subprocess.TimeoutExpired:
+        pass
+    process.end()
+
+
+@contextlib.contextmanager
+def serving(command, ports, what="the server", seconds=60, says_line=False, **options):
+    """The program run, from when it listens on each port to the end of the
+    `with`, which is given the first line it writes where it says one. It ends
+    the script if it does not in so many seconds, and is stopped however that
+    goes."""
+    if says_line:
+        options["stdout"] = subprocess.PIPE
+    process = process_tree.Program(command, **options)
+    try:
+        deadline = time.monotonic() + seconds
+        line = first_line(process, seconds) if says_line else None
+        if says_line and line is None:
+            sys.exit(f"{what} said nothing in {seconds} s")
+        for port in ports:
+            wait_until_listening(port, process, deadline, what)
+        yield line
+    finally:
+        stop(process)
 
 
 # Whose NIST's files are, by the names CAVP's archives and ACVP's directories

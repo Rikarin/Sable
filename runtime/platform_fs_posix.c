@@ -40,6 +40,7 @@ static void metadata_of(const struct stat *info, FileMetadata *metadata) {
     metadata->device = (int64_t)info->st_dev;
     metadata->links = (int64_t)info->st_nlink;
     metadata->has_identity = 1;
+    metadata->inode_rest = 0;
 #if defined(__wasi__)
     // No user owns a file WASI shows.
     metadata->uid = metadata->gid = metadata->has_owner = 0;
@@ -97,6 +98,7 @@ static int statx_metadata(int fd, const char *name, int flags, FileMetadata *met
     metadata->device = (int64_t)makedev(info.stx_dev_major, info.stx_dev_minor);
     metadata->links = (int64_t)info.stx_nlink;
     metadata->has_identity = 1;
+    metadata->inode_rest = 0;
     metadata->uid = (int64_t)info.stx_uid;
     metadata->gid = (int64_t)info.stx_gid;
     metadata->has_owner = 1;

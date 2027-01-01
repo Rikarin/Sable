@@ -879,6 +879,9 @@ typedef struct FileMetadata {
     // What it takes on the disk, in bytes, where the system says.
     int64_t allocated;
     int64_t has_allocated;
+    // What of the file's number 'inode' has no room for: the upper half of
+    // the 128 bits ReFS numbers by, and 0 elsewhere.
+    int64_t inode_rest;
 } FileMetadata;
 
 // Opened as the flags say, a file made with the permissions (POSIX's mode

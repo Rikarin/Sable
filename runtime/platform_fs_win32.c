@@ -40,6 +40,28 @@ static bool is_socket(HANDLE handle, DWORD attributes) {
            && GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &tag, sizeof tag) && is_socket_tag(tag.ReparseTag);
 }
 
+// Which file it is: by the 128 bits the file system numbers its files with
+// where it says them, as ReFS has no number of 64 for each, else by its
+// index; and the volume, by as much of its serial number.
+static void file_identity(HANDLE handle, const BY_HANDLE_FILE_INFORMATION *info, FileMetadata *metadata) {
+    // FILE_ID_INFO and FileIdInfo, which headers for an older Windows lack.
+    struct {
+        uint64_t volume;
+        uint64_t id[2];
+    } whole;
+    if (GetFileInformationByHandleEx(handle, (FILE_INFO_BY_HANDLE_CLASS)18, &whole, sizeof whole)) {
+        metadata->inode = (int64_t)whole.id[0];
+        metadata->inode_rest = (int64_t)whole.id[1];
+        metadata->device = (int64_t)whole.volume;
+    } else {
+        metadata->inode = (int64_t)(((uint64_t)info->nFileIndexHigh << 32) | info->nFileIndexLow);
+        metadata->inode_rest = 0;
+        metadata->device = (int64_t)info->dwVolumeSerialNumber;
+    }
+
+    metadata->has_identity = 1;
+}
+
 static bool handle_metadata(HANDLE handle, FileMetadata *metadata, FileError *error) {
     BY_HANDLE_FILE_INFORMATION info;
     if (!GetFileInformationByHandle(handle, &info)) {
@@ -56,10 +78,8 @@ static bool handle_metadata(HANDLE handle, FileMetadata *metadata, FileError *er
     time_of(info.ftCreationTime, metadata->created);
     metadata->has_created = 1;
     metadata->attributes = (int64_t)info.dwFileAttributes;
-    metadata->inode = (int64_t)(((uint64_t)info.nFileIndexHigh << 32) | info.nFileIndexLow);
-    metadata->device = (int64_t)info.dwVolumeSerialNumber;
+    file_identity(handle, &info, metadata);
     metadata->links = (int64_t)info.nNumberOfLinks;
-    metadata->has_identity = 1;
     metadata->uid = metadata->gid = metadata->has_owner = 0;
     // Of the handle there is, and so next to nothing beside opening it;
     // GetCompressedFileSize opens the file again, and says the length of one
@@ -711,10 +731,11 @@ static bool file_copy(const char *from, const char *to, bool replace, FileError 
             // A file copied to itself is one it has open.
             HANDLE a = fs_open(source, FILE_READ_ATTRIBUTES, SHARE_ALL, true);
             HANDLE b = fs_open(target, FILE_READ_ATTRIBUTES, SHARE_ALL, true);
-            BY_HANDLE_FILE_INFORMATION one, other;
-            if (replace && a != INVALID_HANDLE_VALUE && b != INVALID_HANDLE_VALUE && GetFileInformationByHandle(a, &one)
-                && GetFileInformationByHandle(b, &other) && one.dwVolumeSerialNumber == other.dwVolumeSerialNumber
-                && one.nFileIndexHigh == other.nFileIndexHigh && one.nFileIndexLow == other.nFileIndexLow) {
+            FileMetadata one, other;
+            FileError ignored;
+            if (replace && a != INVALID_HANDLE_VALUE && b != INVALID_HANDLE_VALUE && handle_metadata(a, &one, &ignored)
+                && handle_metadata(b, &other, &ignored) && one.device == other.device && one.inode == other.inode
+                && one.inode_rest == other.inode_rest) {
                 error->kind = FILE_ERROR_INVALID;
             }
             if (a != INVALID_HANDLE_VALUE) {
